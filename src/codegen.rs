@@ -581,6 +581,21 @@ yev_rt_channel_close:
     pop r12
     pop rbx
     ret
+# ---- recover close reply: rdi = recover control ----
+# Close the in-flight ask reply channel recorded by
+# yev_rt_recover_set_reply (closure batch 27-a), waking
+# the asker with None when its actor died mid-ask.
+    .globl yev_rt_recover_close_reply
+yev_rt_recover_close_reply:
+    mov rax, [rdi + 160]
+    test rax, rax
+    jz .Lrecover_close_reply_done
+    mov qword ptr [rdi + 160], 0
+    mov rdi, rax
+    jmp yev_rt_channel_close
+.Lrecover_close_reply_done:
+    xor eax, eax
+    ret
 # ---- field reads under the mutex ----
     .globl yev_rt_channel_is_closed
 yev_rt_channel_is_closed:

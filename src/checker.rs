@@ -27,8 +27,10 @@ pub enum Type {
     /// Fixed-size array `Array<T, N>` (list representation,
     /// length checked at construction).
     Array(Box<Type>, usize),
-    /// Boxed trait object `dyn Trait`.
-    Dyn(String),
+    /// Boxed trait object `dyn Trait`, with
+    /// associated-type bindings (`dyn Iter<Item =
+    /// Int>`, closure29-d; sorted by associated name).
+    Dyn(String, Vec<(String, Type)>),
     Int128,
     UInt128,
     Float16,
@@ -171,6 +173,11 @@ pub const NET12_BUILTINS: &[(&str, &str, &str, &str)] = &[
     ("udp_get_broadcast", "I", "I", "yev_rt_udp_get_broadcast"),
     ("udp_set_ttl", "II", "B", "yev_rt_udp_set_ttl"),
     ("udp_get_ttl", "I", "I", "yev_rt_udp_get_ttl"),
+    ("udp_set_ecn", "II", "B", "yev_rt_udp_set_ecn"),
+    ("udp_get_ecn", "I", "I", "yev_rt_udp_get_ecn"),
+    ("udp_set_recv_ecn", "IB", "B", "yev_rt_udp_set_recv_ecn"),
+    ("udp_recv_from_ecn", "I", "S", "yev_rt_udp_recv_from_ecn"),
+    ("udp_last_recv_ecn", "", "I", "yev_rt_udp_last_recv_ecn"),
     (
         "udp_set_multicast_ttl",
         "II",
@@ -338,6 +345,22 @@ pub const NET12_BUILTINS: &[(&str, &str, &str, &str)] = &[
         "yev_rt_udp_leave_multicast6",
     ),
     ("sock_family", "I", "I", "yev_rt_sock_family"),
+    // Closure27-c Stage 11 tails: NSS, getaddrinfo
+    // sorting, unbound sockets, batch senders, connect
+    // error aggregation.
+    ("net_nss_hosts", "", "S", "yev_rt_net_nss_hosts"),
+    ("net_sort_addresses", "S", "S", "yev_rt_net_sort_addresses"),
+    ("net_connect_errors", "", "S", "yev_rt_net_connect_errors"),
+    ("sock_open", "II", "I", "yev_rt_sock_open"),
+    ("sock_bind", "ISI", "B", "yev_rt_sock_bind"),
+    ("sock_listen", "II", "B", "yev_rt_sock_listen"),
+    ("sock_connect", "ISI", "B", "yev_rt_sock_connect"),
+    (
+        "udp_recv_batch_from",
+        "III",
+        "S",
+        "yev_rt_udp_recv_batch_from",
+    ),
 ];
 pub fn net12_builtin(name: &str) -> Option<(&'static str, &'static str, &'static str)> {
     NET12_BUILTINS
@@ -390,6 +413,10 @@ pub const IO_BUILTINS: &[(&str, &str, &str, &str)] = &[
     ("io_close_fd", "I", "I", "yev_rt_io_close_fd"),
     ("io_fsync_fd", "I", "I", "yev_rt_io_fsync_fd"),
     ("io_ftruncate", "II", "I", "yev_rt_io_ftruncate"),
+    // Closure27-e: OS thread id (gettid), so debugger/trace
+    // events can carry per-thread identity. Main thread id
+    // equals the pid; spawned threads differ.
+    ("io_thread_id", "", "I", "yev_rt_io_thread_id"),
 ];
 pub fn io_builtin(name: &str) -> Option<(&'static str, &'static str, &'static str)> {
     IO_BUILTINS
@@ -460,6 +487,16 @@ pub enum AssocConst {
 pub fn associated_const(owner: &str, name: &str) -> Option<(Type, AssocConst)> {
     let ty = Type::from_name(owner)?;
     if ty.is_integer() {
+        // UInt128::MAX does not fit the i128 payload; it
+        // is carried as the all-ones bit pattern (-1) and
+        // boxed as [lo, hi] by the lowering (closure 26-a).
+        if ty == Type::UInt128 {
+            return match name {
+                "MIN" => Some((ty, AssocConst::Int(0))),
+                "MAX" => Some((ty, AssocConst::Int(-1))),
+                _ => None,
+            };
+        }
         let (min, max) = ty.int_range()?;
         return match name {
             "MIN" => Some((ty, AssocConst::Int(min))),
@@ -629,7 +666,21 @@ impl Type {
             Type::Result(a, b) => format!("Result<{}, {}>", a.display(), b.display()),
             Type::List(t) => format!("List<{}>", t.display()),
             Type::Array(t, n) => format!("Array<{}, {}>", t.display(), n),
-            Type::Dyn(t) => format!("dyn {t}"),
+            Type::Dyn(t, binds) => {
+                let binds: Vec<String> = binds
+                    .iter()
+                    .map(|(n, ty)| format!("{n} = {}", ty.display()))
+                    .collect();
+                match generic_instance(t) {
+                    Some((base, args)) => {
+                        let mut parts: Vec<String> = args.iter().map(|a| a.display()).collect();
+                        parts.extend(binds);
+                        format!("dyn {base}<{}>", parts.join(", "))
+                    }
+                    None if binds.is_empty() => format!("dyn {t}"),
+                    None => format!("dyn {t}<{}>", binds.join(", ")),
+                }
+            }
             Type::Int128 => "Int128".into(),
             Type::UInt128 => "UInt128".into(),
             Type::Float16 => "Float16".into(),
@@ -785,7 +836,15 @@ pub fn type_code(ty: &Type) -> String {
         Type::Result(a, b) => format!("Result{}{}", enc(type_code(a)), enc(type_code(b))),
         Type::List(t) => format!("List{}", enc(type_code(t))),
         Type::Array(t, n) => format!("Array{}{}", n, enc(type_code(t))),
-        Type::Dyn(t) => format!("Dyn{}", enc(t.clone())),
+        Type::Dyn(t, binds) => format!(
+            "Dyn{}{}{}",
+            enc(t.clone()),
+            binds.len(),
+            binds
+                .iter()
+                .map(|(n, ty)| format!("{}{}", enc(n.clone()), enc(type_code(ty))))
+                .collect::<String>()
+        ),
         Type::Int128 => "Int128".into(),
         Type::UInt128 => "UInt128".into(),
         Type::Float16 => "Float16".into(),
@@ -826,6 +885,20 @@ pub fn subst_type_expr(te: &TypeExpr, subst: &HashMap<String, TypeExpr>) -> Type
             items.iter().map(|i| subst_type_expr(i, subst)).collect(),
             *span,
         ),
+        TypeExpr::Generic(name, args, span) if name == "$assoc_bind" => TypeExpr::Generic(
+            name.clone(),
+            args.iter()
+                .enumerate()
+                .map(|(i, a)| {
+                    if i == 0 {
+                        a.clone()
+                    } else {
+                        subst_type_expr(a, subst)
+                    }
+                })
+                .collect(),
+            *span,
+        ),
         TypeExpr::Generic(name, args, span) => TypeExpr::Generic(
             name.clone(),
             args.iter().map(|a| subst_type_expr(a, subst)).collect(),
@@ -863,6 +936,13 @@ pub fn subst_type(ty: &Type, subst: &HashMap<String, Type>) -> Type {
         ),
         Type::List(t) => Type::List(Box::new(subst_type(t, subst))),
         Type::Tuple(ts) => Type::Tuple(ts.iter().map(|t| subst_type(t, subst)).collect()),
+        Type::Dyn(name, binds) => Type::Dyn(
+            name.clone(),
+            binds
+                .iter()
+                .map(|(n, t)| (n.clone(), subst_type(t, subst)))
+                .collect(),
+        ),
         Type::Ref(m, t) => Type::Ref(*m, Box::new(subst_type(t, subst))),
         Type::Fn(is_async, params, ret) => Type::Fn(
             *is_async,
@@ -912,6 +992,26 @@ pub fn generator_type_of(inner: &Type) -> Type {
     let encoded = format!("Generator${}", type_code(inner));
     register_generic_instance(&encoded, "Generator", std::slice::from_ref(inner));
     Type::Named(encoded)
+}
+
+/// Separately-compiled vtable ABI v1 class id: FNV-1a
+/// 64-bit over `yev-class-v1\0<name>`, folded to a
+/// positive 63-bit integer (never 0, the standalone
+/// marker). Deterministic across compilations and
+/// independent of declaration/import order, so a class
+/// compiled in one unit dispatches correctly in another.
+pub fn stable_class_id(name: &str) -> i64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in b"yev-class-v1\0".iter().chain(name.as_bytes()) {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let id = (hash & 0x7fff_ffff_ffff_ffff) as i64;
+    if id == 0 {
+        1
+    } else {
+        id
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1022,6 +1122,11 @@ struct VarInfo {
     /// Captured by the enclosing closure (moving it out is rejected:
     /// a closure may be called more than once).
     captured: bool,
+    /// Closure28-c: declared `pure fn(...)` (a
+    /// parameter or annotated local), so calling it
+    /// from a `pure fn` and passing it where a pure
+    /// closure is required are both allowed.
+    pure_closure: bool,
 }
 
 pub struct Checker {
@@ -1045,7 +1150,6 @@ pub struct Checker {
     /// instance created after that (inferred in a body) is
     /// finalized on creation instead.
     classes_resolved: bool,
-    next_class_id: i64,
     validated_classes: HashSet<String>,
     layout_reported: HashSet<String>,
     /// Checker-synthesized methods (`@derive` on an extended
@@ -1085,7 +1189,7 @@ pub struct Checker {
     /// name), declaration span -> key, and call span ->
     /// chosen key for YIR.
     pub overloads: HashMap<String, Vec<String>>,
-    pub overload_decl_keys: HashMap<(usize, usize), String>,
+    pub overload_decl_keys: HashMap<(usize, usize, String), String>,
     pub overload_call_keys: HashMap<(usize, usize), String>,
     /// Overloaded inherent methods: (owner, method) -> keys
     /// (`owner$method$ov1`, ...; a generic overload keeps
@@ -1160,6 +1264,19 @@ pub struct Checker {
     /// discarded (for `@must_use`). Taken by the first `check_expr`
     /// call, so only a call in exactly that position counts.
     discard_stmt: bool,
+    /// Closure28-c: `pure fn(...)` parameter flags
+    /// per declaration key (free name, `Owner$method`,
+    /// `Trait$method`), for checking arguments passed
+    /// where a pure closure is required.
+    pure_param_flags: HashMap<String, Vec<bool>>,
+    /// Closure28-c: arguments recorded at call sites
+    /// against a `pure fn(...)` parameter, judged in
+    /// the purity pass once pure keys are known:
+    /// (argument, argument was a pure-typed local).
+    pending_pure_args: Vec<(Expr, bool)>,
+    /// Closure28-c: pure-closure parameter names of
+    /// the pure declaration being validated.
+    pure_closure_params: HashSet<String>,
 }
 
 /// Closure23r2: the plain (base) name of a pinned
@@ -1191,18 +1308,28 @@ pub fn fn_base_name(name: &str) -> &str {
 /// pinned, hidden and scope-set names display as
 /// the written base name; overload keys display
 /// without their `$ovN` suffix.
-pub fn fn_display_name(name: &str) -> &str {
+pub fn fn_display_name(name: &str) -> String {
     if let Some(rest) = name.strip_prefix("$scope$") {
         if let Some((hash, base)) = rest.split_once('$') {
             if hash.len() == 16 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
-                return base.split("$ov").next().unwrap_or(base);
+                return base.split("$ov").next().unwrap_or(base).to_string();
             }
         }
     }
     let base = fn_base_name(name);
-    match base.rsplit_once("$ov") {
+    let shown = match base.rsplit_once("$ov") {
         Some((head, tail)) if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) => head,
         _ => base,
+    };
+    // Closure28-c: an alias/mangled declaration
+    // (`lib$helper`) displays as the qualified name
+    // the user wrote (`lib::helper`), never leaking
+    // the internal `$` form in diagnostics (the
+    // same-alias collision message named it raw).
+    if shown.starts_with('$') {
+        shown.to_string()
+    } else {
+        shown.replace('$', "::")
     }
 }
 
@@ -1570,7 +1697,6 @@ impl Checker {
             class_templates: HashMap::new(),
             impl_decls: Vec::new(),
             classes_resolved: false,
-            next_class_id: 1,
             validated_classes: HashSet::new(),
             layout_reported: HashSet::new(),
             synthesized_methods: Vec::new(),
@@ -1620,6 +1746,9 @@ impl Checker {
             super_pending: None,
             super_parent: None,
             discard_stmt: false,
+            pure_param_flags: HashMap::new(),
+            pending_pure_args: Vec::new(),
+            pure_closure_params: HashSet::new(),
         }
     }
 
@@ -1667,7 +1796,7 @@ impl Checker {
             format!(": {msg}")
         };
         let display = display
-            .replace(key, fn_display_name(key))
+            .replace(key, &fn_display_name(key))
             .replace('$', "::");
         self.err(span, "E205", format!("use of deprecated {display}{suffix}"));
     }
@@ -1727,7 +1856,7 @@ impl Checker {
     /// a statement is an error (E205).
     fn check_must_use(&mut self, span: Span, key: &str, display: &str, discarded: bool) {
         if discarded && self.must_use.contains(key) {
-            let display = &display.replace(key, fn_display_name(key));
+            let display = &display.replace(key, &fn_display_name(key));
             self.err(
                 span,
                 "E205",
@@ -1764,7 +1893,7 @@ impl Checker {
     /// Return type of an RTTI builtin (closure batch 12).
     pub fn rtti_return_type(mode: &str) -> Type {
         match mode {
-            "class_depth" => Type::Int,
+            "class_depth" | "class_id" => Type::Int,
             "class_is_abstract" | "class_is_final" | "class_is_sealed" => Type::Bool,
             _ => Type::Str,
         }
@@ -1853,6 +1982,7 @@ impl Checker {
             "class_depth" => {
                 self.class_ancestors(class).len().to_string()
             }
+            "class_id" => stable_class_id(class).to_string(),
             "class_is_abstract" => info
                 .map(|c| c.is_abstract)
                 .unwrap_or(false)
@@ -1937,12 +2067,29 @@ impl Checker {
     pub fn is_subtype(&self, sub: &Type, sup: &Type) -> bool {
         match (sub, sup) {
             (Type::Named(a), Type::Named(b)) => a == b || self.is_subclass(a, b),
-            (Type::Named(a), Type::Dyn(t)) => {
-                self.trait_impls.contains(&(t.clone(), a.clone()))
+            (Type::Named(a), Type::Dyn(t, binds)) => {
+                (self.trait_impls.contains(&(t.clone(), a.clone()))
                     || self
                         .trait_impls
                         .contains(&(t.clone(), Self::base_owner_name(a)))
-                    || self.class_satisfies_trait(a, t)
+                    || self.class_satisfies_trait(a, t))
+                    // An associated type fixed through
+                    // `dyn` (explicit binding, supertrait
+                    // constraint, or trait default) is
+                    // concrete through the trait object;
+                    // only an impl assigning exactly it
+                    // may coerce. Unfixed associated
+                    // types do not block coercion (their
+                    // methods are E205 at the call).
+                    && self.trait_all_assoc(t).iter().all(|(_, aname, _)| {
+                        match self.dyn_assoc_type(t, binds, aname) {
+                            Some(dty) => {
+                                self.assoc_type_of(&Type::Named(a.clone()), aname)
+                                    == Some(dty)
+                            }
+                            None => true,
+                        }
+                    })
             }
             (Type::Ref(sub_mut, a), Type::Ref(sup_mut, b)) => {
                 // &mut Dog -> &mut Animal and &Animal; &Dog -> &Animal.
@@ -2517,7 +2664,7 @@ impl Checker {
                 | Type::Str
                 | Type::List(_)
                 | Type::Array(_, _)
-                | Type::Dyn(_)
+                | Type::Dyn(..)
                 | Type::Int128
                 | Type::UInt128 => return false,
             }
@@ -2658,6 +2805,19 @@ impl Checker {
             TypeExpr::Tuple(ts, _) => {
                 Type::Tuple(ts.iter().map(|t| self.resolve_type(t)).collect())
             }
+            TypeExpr::Generic(name, args, _) if name == "$pure_fn" => {
+                // Closure28-c: `pure fn(A) -> R`; the
+                // value type is the plain fn type, the
+                // purity is tracked separately.
+                match args.first() {
+                    Some(TypeExpr::Fn(params, ret, _)) => Type::Fn(
+                        false,
+                        params.iter().map(|t| self.resolve_type(t)).collect(),
+                        Box::new(self.resolve_type(ret)),
+                    ),
+                    _ => Type::Error,
+                }
+            }
             TypeExpr::Generic(name, args, span) if name == "$async_fn" => {
                 // `async fn(A) -> R` (parser encoding, see ast.rs).
                 match args.first() {
@@ -2704,7 +2864,45 @@ impl Checker {
                         format!("unknown trait `{trait_name}` in `dyn {trait_name}`"),
                     );
                 }
-                Type::Dyn(trait_name)
+                // Closure29-d: associated-type bindings
+                // (`dyn Iter<Item = Int>`), validated
+                // against the trait (supertraits
+                // included) and sorted by name so the
+                // type identity is order-independent.
+                let mut binds: Vec<(String, Type)> = Vec::new();
+                for arg in args.iter().skip(1) {
+                    if let TypeExpr::Generic(bname, bargs, bspan) = arg {
+                        if bname == "$assoc_bind" && bargs.len() == 2 {
+                            if let TypeExpr::Named(aname, _) = &bargs[0] {
+                                if binds.iter().any(|(n, _)| n == aname) {
+                                    self.err(
+                                        *bspan,
+                                        "E101",
+                                        format!(
+                                            "duplicate associated-type binding `{aname}` in `dyn {trait_name}`"
+                                        ),
+                                    );
+                                } else if !self
+                                    .trait_all_assoc(&trait_name)
+                                    .iter()
+                                    .any(|(_, n, _)| n == aname)
+                                {
+                                    self.err(
+                                        *bspan,
+                                        "E101",
+                                        format!(
+                                            "trait `{trait_name}` has no associated type `{aname}` to bind in `dyn {trait_name}`"
+                                        ),
+                                    );
+                                }
+                                let ty = self.resolve_type(&bargs[1]);
+                                binds.push((aname.clone(), ty));
+                            }
+                        }
+                    }
+                }
+                binds.sort_by(|a, b| a.0.cmp(&b.0));
+                Type::Dyn(trait_name, binds)
             }
             TypeExpr::Generic(name, args, span) if name == "$assoc" => {
                 let owner = match args.first() {
@@ -2716,6 +2914,29 @@ impl Checker {
                     _ => String::new(),
                 };
                 self.resolve_assoc_type(&owner, &assoc, *span)
+            }
+            // `Box<Int>::Item`: associated type of a
+            // generic owner with concrete arguments.
+            TypeExpr::Generic(name, args, span) if name == "$assoc_owner" => {
+                let assoc = match args.get(1) {
+                    Some(TypeExpr::Named(n, _)) => n.clone(),
+                    _ => String::new(),
+                };
+                let owner_ty = match args.first() {
+                    Some(owner) => self.resolve_type(owner),
+                    None => Type::Error,
+                };
+                match self.assoc_type_of(&owner_ty, &assoc) {
+                    Some(t) => t,
+                    None => {
+                        self.err(
+                            *span,
+                            "E101",
+                            format!("no associated type `{assoc}` for `{}`", owner_ty.display()),
+                        );
+                        Type::Error
+                    }
+                }
             }
             TypeExpr::Generic(name, args, span) => {
                 self.check_deprecated_type(*span, name);
@@ -2747,6 +2968,21 @@ impl Checker {
             };
         }
         if self.current_type_params.iter().any(|(n, _)| n == owner) {
+            // A supertrait constraint on the bound
+            // (`T: B`, `trait B: A<Item = Int>`) fixes
+            // the associated type concretely.
+            if let Some(bound) = self
+                .current_type_params
+                .iter()
+                .find(|(n, _)| n == owner)
+                .and_then(|(_, b)| b.clone())
+            {
+                for one in Self::bound_traits(&bound) {
+                    if let Some(ty) = self.supertrait_assoc_constraint(one, assoc) {
+                        return ty;
+                    }
+                }
+            }
             return Type::Param(format!("{owner}::{assoc}"));
         }
         self.lookup_assoc_type(owner, assoc, span)
@@ -2783,9 +3019,51 @@ impl Checker {
         }
     }
 
+    /// Associated type `assoc` of a concrete owner type,
+    /// substituting the owner's type arguments into an
+    /// assignment that mentions its parameters (`impl
+    /// Iter for Box<T> { type Item = T; }` gives
+    /// `Box<Int>::Item = Int`). None when no impl assigns
+    /// it (or several traits assign different types).
+    pub fn assoc_type_of(&self, concrete: &Type, assoc: &str) -> Option<Type> {
+        let owner = match concrete {
+            Type::Named(n) => Self::base_owner_name(n),
+            other => other.display(),
+        };
+        let mut found: Vec<Type> = Vec::new();
+        for ((_, o, a), ty) in &self.assoc_impls {
+            if *o == owner && a == assoc {
+                let resolved = match concrete {
+                    Type::Named(n) => match generic_instance(n) {
+                        Some((base, args)) => {
+                            let params = self.impl_type_params(&base);
+                            let subst: HashMap<String, Type> = params
+                                .iter()
+                                .map(|(p, _)| p.clone())
+                                .zip(args.iter().cloned())
+                                .collect();
+                            subst_type(ty, &subst)
+                        }
+                        None => ty.clone(),
+                    },
+                    _ => ty.clone(),
+                };
+                if !found.contains(&resolved) {
+                    found.push(resolved);
+                }
+            }
+        }
+        if found.len() == 1 {
+            found.into_iter().next()
+        } else {
+            None
+        }
+    }
+
     /// Add `T::Assoc` entries for every associated type of
     /// each concrete type in `subst`, so `subst_type`
-    /// resolves `Param("T::Item")`.
+    /// resolves `Param("T::Item")` to the impl's concrete
+    /// assignment (owner type arguments substituted).
     pub fn enrich_assoc_subst(&self, subst: &mut HashMap<String, Type>) {
         let entries: Vec<(String, Type)> =
             subst.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
@@ -2794,14 +3072,18 @@ impl Checker {
                 continue;
             }
             let owner = match &concrete {
-                Type::Named(n) => Self::base_owner_name(n).to_string(),
+                Type::Named(n) => Self::base_owner_name(n),
                 other => other.display(),
             };
-            for ((_, o, a), ty) in &self.assoc_impls {
-                if *o == owner {
-                    subst
-                        .entry(format!("{param}::{a}"))
-                        .or_insert_with(|| ty.clone());
+            let names: Vec<String> = self
+                .assoc_impls
+                .keys()
+                .filter(|(_, o, _)| *o == owner)
+                .map(|(_, _, a)| a.clone())
+                .collect();
+            for a in names {
+                if let Some(ty) = self.assoc_type_of(&concrete, &a) {
+                    subst.entry(format!("{param}::{a}")).or_insert(ty);
                 }
             }
         }
@@ -3384,6 +3666,13 @@ impl Checker {
 
     pub fn unify(pattern: &Type, actual: &Type, subst: &mut HashMap<String, Type>) -> bool {
         match (pattern, actual) {
+            // An associated-type placeholder (`T::Item`)
+            // is never inferred from the argument itself:
+            // it is determined by `T`'s impl (filled by
+            // `enrich_assoc_subst`), and the argument is
+            // then checked against that concrete type.
+            // Binding it here accepted any argument type.
+            (Type::Param(n), _) if n.contains("::") => true,
             (Type::Param(n), t) => match subst.get(n) {
                 Some(existing) => existing == t,
                 None => {
@@ -3498,7 +3787,22 @@ impl Checker {
                 Some(Type::Array(Box::new(elem), n))
             }
             TypeExpr::Generic(name, args, _) if name == "$dyn" => match args.first()? {
-                TypeExpr::Named(n, _) => Some(Type::Dyn(n.clone())),
+                TypeExpr::Named(n, _) => {
+                    let mut binds: Vec<(String, Type)> = Vec::new();
+                    for arg in args.iter().skip(1) {
+                        if let TypeExpr::Generic(bname, bargs, _) = arg {
+                            if bname == "$assoc_bind" && bargs.len() == 2 {
+                                if let TypeExpr::Named(aname, _) = &bargs[0] {
+                                    let ty =
+                                        self.resolve_type_clone_params(&bargs[1], extra_params)?;
+                                    binds.push((aname.clone(), ty));
+                                }
+                            }
+                        }
+                    }
+                    binds.sort_by(|a, b| a.0.cmp(&b.0));
+                    Some(Type::Dyn(n.clone(), binds))
+                }
                 _ => None,
             },
             TypeExpr::Generic(name, args, _) if name == "$assoc" => {
@@ -3525,14 +3829,30 @@ impl Checker {
                 {
                     Some(Type::Param(format!("{owner}::{assoc}")))
                 } else {
-                    self.assoc_impls
-                        .iter()
-                        .find(|((_, oo, a), _)| {
-                            (oo == &owner || oo.as_str() == Self::base_owner_name(&owner))
-                                && *a == assoc
-                        })
-                        .map(|(_, t)| t.clone())
+                    self.assoc_type_of(&Type::Named(owner), &assoc)
                 }
+            }
+            TypeExpr::Generic(name, args, _) if name == "$pure_fn" => match args.first()? {
+                TypeExpr::Fn(params, ret, _) => {
+                    let mut ps = Vec::new();
+                    for t in params {
+                        ps.push(self.resolve_type_clone_params(t, extra_params)?);
+                    }
+                    Some(Type::Fn(
+                        false,
+                        ps,
+                        Box::new(self.resolve_type_clone_params(ret, extra_params)?),
+                    ))
+                }
+                _ => None,
+            },
+            TypeExpr::Generic(name, args, _) if name == "$assoc_owner" => {
+                let assoc = match args.get(1)? {
+                    TypeExpr::Named(n, _) => n.clone(),
+                    _ => return None,
+                };
+                let owner_ty = self.resolve_type_clone_params(args.first()?, extra_params)?;
+                self.assoc_type_of(&owner_ty, &assoc)
             }
             TypeExpr::Generic(name, args, _) if name == "$async_fn" => match args.first()? {
                 TypeExpr::Fn(params, ret, _) => {
@@ -3758,7 +4078,7 @@ impl Checker {
                 }
             }
             ExprKind::Index(base, _) => match self.guess_type(base)?.deref() {
-                Type::List(elem) => Some(*elem),
+                Type::List(elem) | Type::Array(elem, _) => Some(*elem),
                 // Closure19-e: index read on a user type
                 // guesses the `get` return type, so an
                 // operator on the result dispatches.
@@ -3775,8 +4095,8 @@ impl Checker {
                 // Closure20-e: index read through
                 // `dyn Trait` guesses the trait `get`
                 // return type (`Self` as the trait object).
-                Type::Dyn(trait_name) => self
-                    .dyn_operator_sig(&trait_name, "get")
+                Type::Dyn(trait_name, _dyn_binds) => self
+                    .dyn_operator_sig(&trait_name, &_dyn_binds, "get")
                     .filter(|sig| sig.params.len() == 2 && !sig.is_async)
                     .map(|sig| sig.ret),
                 _ => None,
@@ -3861,22 +4181,57 @@ impl Checker {
                         });
                     }
                     match name.as_str() {
-                        "class_depth" => Some(Type::Int),
+                        "class_depth" | "class_id" => Some(Type::Int),
                         "class_is_abstract" | "class_is_final" | "class_is_sealed" => {
                             Some(Type::Bool)
                         }
-                        "to_string" | "input" | "arg" | "char_string" | "byte_string"
-                        | "tcp_recv" | "os_random" | "class_name" | "class_parent_name"
-                        | "class_ancestors" | "class_fields" | "class_methods" | "class_traits"
-                        | "class_subclasses" | "class_metadata" | "udp_recv" | "udp_recv_from"
-                        | "udp_peer_host" | "net_resolve" | "net_parse_ip" | "net_error_string"
-                        | "net_hostname" | "tcp_peer_host" | "tcp_local_host" | "tcp_recv_n"
-                        | "udp_local_host" | "udp_peek" | "net_idna_to_ascii"
-                        | "net_search_domains" | "udp_recv_trunc" | "udp_recv_batch"
-                        | "tcp_info" => Some(Type::Str),
-                        "print" | "println" | "eprint" | "eprintln" | "sleep_ms" => {
-                            Some(Type::Unit)
-                        }
+                        "to_string"
+                        | "debug_render"
+                        | "input"
+                        | "arg"
+                        | "char_string"
+                        | "byte_string"
+                        | "tcp_recv"
+                        | "os_random"
+                        | "class_name"
+                        | "class_parent_name"
+                        | "class_ancestors"
+                        | "class_fields"
+                        | "class_methods"
+                        | "class_traits"
+                        | "class_subclasses"
+                        | "class_metadata"
+                        | "udp_recv"
+                        | "udp_recv_from"
+                        | "udp_recv_from_ecn"
+                        | "udp_peer_host"
+                        | "net_resolve"
+                        | "net_parse_ip"
+                        | "net_error_string"
+                        | "net_hostname"
+                        | "tcp_peer_host"
+                        | "tcp_local_host"
+                        | "tcp_recv_n"
+                        | "udp_local_host"
+                        | "udp_peek"
+                        | "net_idna_to_ascii"
+                        | "net_search_domains"
+                        | "__yev_recover_message"
+                        | "udp_recv_trunc"
+                        | "udp_recv_batch"
+                        | "udp_recv_batch_from"
+                        | "tcp_info"
+                        | "net_nss_hosts"
+                        | "net_sort_addresses"
+                        | "net_connect_errors" => Some(Type::Str),
+                        "print"
+                        | "println"
+                        | "eprint"
+                        | "eprintln"
+                        | "sleep_ms"
+                        | "__yev_recover_disarm"
+                        | "__yev_recover_set_reply"
+                        | "__yev_recover_close_reply" => Some(Type::Unit),
                         "panic" | "exit" => Some(Type::Never),
                         "read_file" => Some(Type::Result(Box::new(Type::Str), Box::new(Type::Str))),
                         "list_dir" => Some(Type::Result(
@@ -3910,6 +4265,8 @@ impl Checker {
                         | "udp_disconnect"
                         | "udp_set_broadcast"
                         | "udp_set_ttl"
+                        | "udp_set_ecn"
+                        | "udp_set_recv_ecn"
                         | "udp_set_multicast_ttl"
                         | "udp_set_multicast_loop"
                         | "udp_join_multicast"
@@ -3935,6 +4292,9 @@ impl Checker {
                         | "udp_set_multicast_if"
                         | "udp_join_multicast6"
                         | "udp_leave_multicast6"
+                        | "sock_bind"
+                        | "sock_listen"
+                        | "sock_connect"
                         | "is_dir"
                         | "is_symlink"
                         | "make_dir"
@@ -3964,6 +4324,8 @@ impl Checker {
                         | "udp_bind_reuse_addr"
                         | "udp_get_broadcast"
                         | "udp_get_ttl"
+                        | "udp_get_ecn"
+                        | "udp_last_recv_ecn"
                         | "sock_get_recv_buffer"
                         | "sock_get_send_buffer"
                         | "sock_get_reuseaddr"
@@ -3985,6 +4347,7 @@ impl Checker {
                         | "sock_get_linger"
                         | "tcp_get_quickack"
                         | "sock_family"
+                        | "sock_open"
                         | "file_try_lock" => Some(Type::Int),
                         "toFloat" | "float_from_bits" => Some(Type::Float),
                         "toInt8" => Some(Type::Int8),
@@ -4009,6 +4372,8 @@ impl Checker {
                             }
                         }
                         "cancel_token" => Some(Type::Named("CancelToken".to_string())),
+                        "__yev_recover_new" | "__yev_recover_arm" => Some(Type::Int),
+                        "__yev_recover_kill" => Some(Type::Bool),
                         "sleep_cancellable" => Some(Type::Bool),
                         "spawn_cancellable" => {
                             let t = self.guess_type(args.get(1)?)?;
@@ -4109,15 +4474,14 @@ impl Checker {
         }
     }
 
-    fn guess_method_type(&self, bt: &Type, method: &str, _args: &[Expr]) -> Option<Type> {
-        if let Type::Dyn(trait_name) = bt {
-            let tdecl = self.traits.get(trait_name)?;
-            let m = tdecl.methods.iter().find(|m| m.name == method)?;
-            let ret = self.resolve_type_clone_params(&m.ret, &["Self".to_string()])?;
-            let mut subst: HashMap<String, Type> = HashMap::new();
-            subst.insert("Self".to_string(), Type::Dyn(trait_name.clone()));
-            let ret = subst_type(&ret, &subst);
-            return Some(if m.is_async { task_type_of(&ret) } else { ret });
+    fn guess_method_type(&self, bt: &Type, method: &str, args: &[Expr]) -> Option<Type> {
+        if let Type::Dyn(trait_name, _dyn_binds) = bt {
+            let sig = self.dyn_operator_sig(trait_name, _dyn_binds, method)?;
+            return Some(if sig.is_async {
+                task_type_of(&sig.ret)
+            } else {
+                sig.ret
+            });
         }
         if let Type::Param(pname) = bt {
             let bound = self
@@ -4125,15 +4489,30 @@ impl Checker {
                 .iter()
                 .find(|(n, _)| n == pname)
                 .and_then(|(_, b)| b.clone())?;
-            let (_tdecl, m) = Self::bound_traits(&bound).into_iter().find_map(|one| {
-                let tdecl = self.traits.get(one)?;
-                let m = tdecl.methods.iter().find(|m| m.name == method)?;
-                Some((tdecl, m))
-            })?;
+            let (_owner, _tdecl, m) = self.bound_method(&bound, method)?;
+            let mut extra = vec!["Self".to_string()];
+            extra.extend(m.type_params.iter().map(|(n, _)| n.clone()));
             let mut subst: HashMap<String, Type> = HashMap::new();
             subst.insert("Self".to_string(), Type::Param(pname.clone()));
-            let ret = self.resolve_type_clone_params(&m.ret, &["Self".to_string()])?;
+            // Generic trait method: infer its parameters
+            // from the argument guesses, as the checker
+            // proper does.
+            for (arg, (_, pty, _)) in args.iter().zip(m.params.iter().skip(1)) {
+                if let (Some(actual), Some(pattern)) = (
+                    self.guess_type(arg),
+                    self.resolve_type_clone_params(pty, &extra),
+                ) {
+                    Self::unify(&subst_type(&pattern, &subst), &actual, &mut subst);
+                }
+            }
+            let ret = self.resolve_type_clone_params(&m.ret, &extra)?;
             let ret = subst_type(&ret, &subst);
+            if m.type_params
+                .iter()
+                .any(|(n, _)| !subst.contains_key(n) && ret == Type::Param(n.clone()))
+            {
+                return None;
+            }
             return Some(if m.is_async { task_type_of(&ret) } else { ret });
         }
         let owner = match bt {
@@ -4251,6 +4630,57 @@ impl Checker {
     }
 
     pub fn check_program(&mut self, prog: &Program) -> Vec<Diagnostic> {
+        // Closure28-c: `pure fn(...)` parameter flags
+        // per declaration, known before bodies check
+        // so call sites can record pure arguments.
+        for item in &prog.items {
+            match item {
+                Item::Fn(f) => {
+                    self.pure_param_flags.insert(
+                        f.name.clone(),
+                        f.params
+                            .iter()
+                            .map(|(_, ty, _)| Self::is_pure_fn_type(ty))
+                            .collect(),
+                    );
+                }
+                Item::Impl(im) => {
+                    for m in &im.methods {
+                        self.pure_param_flags.insert(
+                            format!("{}${}", im.type_name, m.name),
+                            m.params
+                                .iter()
+                                .map(|(_, ty, _)| Self::is_pure_fn_type(ty))
+                                .collect(),
+                        );
+                    }
+                }
+                Item::Class(c) => {
+                    for m in &c.methods {
+                        self.pure_param_flags.insert(
+                            format!("{}${}", c.name, m.decl.name),
+                            m.decl
+                                .params
+                                .iter()
+                                .map(|(_, ty, _)| Self::is_pure_fn_type(ty))
+                                .collect(),
+                        );
+                    }
+                }
+                Item::Trait(t) => {
+                    for m in &t.methods {
+                        self.pure_param_flags.insert(
+                            format!("{}${}", t.name, m.name),
+                            m.params
+                                .iter()
+                                .map(|(_, ty, _)| Self::is_pure_fn_type(ty))
+                                .collect(),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
         // Pre-scan destructor owners so `is_copy` (a type
         // with a destructor is never Copy) is exact from
         // the first signature on.
@@ -4301,6 +4731,7 @@ impl Checker {
             "eprint",
             "eprintln",
             "to_string",
+            "debug_render",
             "panic",
             "read_file",
             "write_file",
@@ -4358,6 +4789,11 @@ impl Checker {
             "udp_set_broadcast",
             "udp_get_broadcast",
             "udp_set_ttl",
+            "udp_set_ecn",
+            "udp_get_ecn",
+            "udp_set_recv_ecn",
+            "udp_recv_from_ecn",
+            "udp_last_recv_ecn",
             "udp_get_ttl",
             "udp_set_multicast_ttl",
             "udp_set_multicast_loop",
@@ -4410,6 +4846,14 @@ impl Checker {
             "udp_join_multicast6",
             "udp_leave_multicast6",
             "sock_family",
+            "net_nss_hosts",
+            "net_sort_addresses",
+            "net_connect_errors",
+            "sock_open",
+            "sock_bind",
+            "sock_listen",
+            "sock_connect",
+            "udp_recv_batch_from",
             "rename_file",
             "io_read_file",
             "io_read_range",
@@ -4435,6 +4879,7 @@ impl Checker {
             "io_close_fd",
             "io_fsync_fd",
             "io_ftruncate",
+            "io_thread_id",
             "fsync_file",
             "fsync_dir",
             "list_dir",
@@ -4469,6 +4914,13 @@ impl Checker {
             "float_bits",
             "float_from_bits",
             "spawn",
+            "__yev_recover_new",
+            "__yev_recover_arm",
+            "__yev_recover_disarm",
+            "__yev_recover_kill",
+            "__yev_recover_message",
+            "__yev_recover_set_reply",
+            "__yev_recover_close_reply",
             "channel",
             "cancel_token",
             "sleep_cancellable",
@@ -4479,6 +4931,7 @@ impl Checker {
             "class_parent_name",
             "class_ancestors",
             "class_depth",
+            "class_id",
             "class_is_abstract",
             "class_is_final",
             "class_is_sealed",
@@ -4569,7 +5022,7 @@ impl Checker {
                             format!("{}$ov{}", f.name, base_idx)
                         };
                         self.overload_decl_keys
-                            .insert((f.span.line, f.span.col), key.clone());
+                            .insert((f.span.line, f.span.col, f.name.clone()), key.clone());
                         self.overloads
                             .entry(base.clone())
                             .or_default()
@@ -4584,7 +5037,7 @@ impl Checker {
                 if let Item::Fn(f) = item {
                     let key = self
                         .overload_decl_keys
-                        .get(&(f.span.line, f.span.col))
+                        .get(&(f.span.line, f.span.col, f.name.clone()))
                         .cloned()
                         .unwrap_or_else(|| f.name.clone());
                     self.fn_decl_by_key.insert(key, f.clone());
@@ -4726,7 +5179,7 @@ impl Checker {
                     Item::Fn(f) => {
                         let key = self
                             .overload_decl_keys
-                            .get(&(f.span.line, f.span.col))
+                            .get(&(f.span.line, f.span.col, f.name.clone()))
                             .cloned()
                             .unwrap_or_else(|| f.name.clone());
                         candidates.push((
@@ -5017,6 +5470,55 @@ impl Checker {
                 }
             }
         }
+        // Closure29-d: pre-register every trait impl's
+        // associated-type assignments (diagnostics
+        // suppressed; `check_impl_decl` re-resolves and
+        // reports) so `Self::Item` resolves regardless
+        // of impl order — `impl B for S` may precede
+        // `impl A for S` when `B: A`.
+        {
+            let before = self.errors.len();
+            for item in &prog.items {
+                if let Item::Impl(im) = item {
+                    if let Some(trait_name) = &im.trait_name {
+                        self.ensure_trait(trait_name);
+                        if let Some(tdecl) = self.traits.get(trait_name).cloned() {
+                            for (aname, aty, _) in &im.assoc_types {
+                                if tdecl.assoc_types.iter().any(|(n, _, _)| n == aname) {
+                                    self.current_impl = Some(im.type_name.clone());
+                                    self.current_type_params = self.impl_type_params_for(im);
+                                    let ty = self.resolve_type(aty);
+                                    self.current_type_params = Vec::new();
+                                    self.current_impl = None;
+                                    self.assoc_impls
+                                        .entry((
+                                            trait_name.clone(),
+                                            im.type_name.clone(),
+                                            aname.clone(),
+                                        ))
+                                        .or_insert(ty);
+                                }
+                            }
+                            for (aname, default, _) in &tdecl.assoc_types {
+                                if let Some(dty) = default {
+                                    let key =
+                                        (trait_name.clone(), im.type_name.clone(), aname.clone());
+                                    if !self.assoc_impls.contains_key(&key) {
+                                        self.current_impl = Some(im.type_name.clone());
+                                        self.current_type_params = self.impl_type_params_for(im);
+                                        let ty = self.resolve_type(dty);
+                                        self.current_type_params = Vec::new();
+                                        self.current_impl = None;
+                                        self.assoc_impls.insert(key, ty);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            self.errors.truncate(before);
+        }
         // pass 1b: signatures and type bodies
         for item in &prog.items {
             match item {
@@ -5119,7 +5621,7 @@ impl Checker {
                     }
                     let key = self
                         .overload_decl_keys
-                        .get(&(f.span.line, f.span.col))
+                        .get(&(f.span.line, f.span.col, f.name.clone()))
                         .cloned()
                         .unwrap_or_else(|| f.name.clone());
                     // Two overloads with identical parameter
@@ -5220,7 +5722,7 @@ impl Checker {
         let main_sig = main_decl.and_then(|decl| {
             let key = self
                 .overload_decl_keys
-                .get(&(decl.span.line, decl.span.col))
+                .get(&(decl.span.line, decl.span.col, decl.name.clone()))
                 .cloned()
                 .unwrap_or_else(|| "main".to_string());
             self.fns.get(&key)
@@ -5249,7 +5751,7 @@ impl Checker {
                     self.current_type_params = f.type_params.clone();
                     let key = self
                         .overload_decl_keys
-                        .get(&(f.span.line, f.span.col))
+                        .get(&(f.span.line, f.span.col, f.name.clone()))
                         .cloned()
                         .unwrap_or_else(|| f.name.clone());
                     self.check_fn_as(f, &key);
@@ -5364,7 +5866,7 @@ impl Checker {
                     Item::Fn(f) if f.is_pure => {
                         pure_keys.insert(
                             self.overload_decl_keys
-                                .get(&(f.span.line, f.span.col))
+                                .get(&(f.span.line, f.span.col, f.name.clone()))
                                 .cloned()
                                 .unwrap_or_else(|| f.name.clone()),
                         );
@@ -5383,7 +5885,59 @@ impl Checker {
                             }
                         }
                     }
+                    // Closure28-c: a `pure fn` trait
+                    // method keys dyn/bound dispatch
+                    // (`Trait$method`, the key those
+                    // call sites record), so a pure
+                    // function may call through it; the
+                    // implementation is required pure
+                    // at the impl check.
+                    Item::Trait(t) => {
+                        for m in &t.methods {
+                            if m.is_pure {
+                                pure_keys.insert(format!("{}${}", t.name, m.name));
+                            }
+                        }
+                    }
                     _ => {}
+                }
+            }
+            // Closure28-c: judge recorded pure-closure
+            // arguments: a pure function by name, a
+            // pure-typed local, or a lambda whose body
+            // is pure. Anything else is refused where
+            // a `pure fn(...)` value is required.
+            {
+                let pending = std::mem::take(&mut self.pending_pure_args);
+                for (arg, pure_var) in pending {
+                    let ok = pure_var
+                        || match &arg.kind {
+                            ExprKind::Name(name) => {
+                                pure_keys.contains(name)
+                                    || self
+                                        .generic_key_for(name)
+                                        .is_some_and(|key| pure_keys.contains(&key))
+                                    || self
+                                        .overload_call_keys
+                                        .get(&(arg.span.line, arg.span.col))
+                                        .is_some_and(|key| pure_keys.contains(key))
+                            }
+                            ExprKind::Lambda { body, .. } => {
+                                let before = self.errors.len();
+                                self.check_pure_expr(body, "closure", &pure_keys);
+                                let clean = self.errors.len() == before;
+                                self.errors.truncate(before);
+                                clean
+                            }
+                            _ => false,
+                        };
+                    if !ok {
+                        self.err(
+                            arg.span,
+                            "E102",
+                            "this value is not known to be pure; a `pure fn(...)` parameter takes a `pure fn`, a pure-typed closure, or a lambda with a pure body",
+                        );
+                    }
                 }
             }
             let validate = |checker: &mut Self, decl: &FnDecl| {
@@ -5400,10 +5954,17 @@ impl Checker {
                             );
                         }
                     }
-                    checker.check_pure_block(&decl.body, fn_display_name(&decl.name), &pure_keys);
+                    checker.pure_closure_params = decl
+                        .params
+                        .iter()
+                        .filter(|(_, ty, _)| Self::is_pure_fn_type(ty))
+                        .map(|(name, _, _)| name.clone())
+                        .collect();
+                    checker.check_pure_block(&decl.body, &fn_display_name(&decl.name), &pure_keys);
+                    checker.pure_closure_params.clear();
                 }
                 if decl.is_tailrec {
-                    checker.check_tailrec_block(&decl.body, fn_display_name(&decl.name), true);
+                    checker.check_tailrec_block(&decl.body, &fn_display_name(&decl.name), true);
                 }
             };
             for item in &prog.items {
@@ -5475,6 +6036,69 @@ impl Checker {
                 );
             }
         }
+        // Closure29-d: supertrait obligations, checked
+        // after every impl is registered so impl order
+        // in the source does not matter. Implementing
+        // `B` requires implementing each supertrait,
+        // and an associated-type constraint
+        // (`trait B: Iter<Item = Int>`) must match the
+        // supertrait impl's assignment.
+        {
+            let impls = self.impl_decls.clone();
+            for im in &impls {
+                let Some(trait_name) = &im.trait_name else {
+                    continue;
+                };
+                if !self.traits.contains_key(trait_name) {
+                    continue;
+                }
+                for sup in self.trait_closure(trait_name).into_iter().skip(1) {
+                    let satisfied = self.class_satisfies_trait(&im.type_name, &sup)
+                        || self
+                            .trait_impls
+                            .contains(&(sup.clone(), im.type_name.clone()));
+                    if !satisfied {
+                        self.err(
+                            im.span,
+                            "E102",
+                            format!(
+                                "`impl {trait_name} for {}` requires `impl {sup} for {}`: `{sup}` is a supertrait of `{trait_name}`",
+                                im.type_name, im.type_name
+                            ),
+                        );
+                    }
+                }
+                if let Some(tdecl) = self.traits.get(trait_name).cloned() {
+                    for s in &tdecl.supertraits {
+                        for (aname, aty, aspan) in &s.assoc {
+                            self.current_impl = Some(im.type_name.clone());
+                            self.current_type_params = self.impl_type_params_for(im);
+                            let want = self.resolve_type(aty);
+                            self.current_type_params = Vec::new();
+                            self.current_impl = None;
+                            if type_contains_param(&want) {
+                                continue;
+                            }
+                            let got = self.assoc_type_of(&Type::Named(im.type_name.clone()), aname);
+                            if let Some(got) = got {
+                                if got != want {
+                                    self.err(
+                                        *aspan,
+                                        "E102",
+                                        format!(
+                                            "associated type `{aname}` of `{}` is {}, but supertrait constraint of `{trait_name}` requires {}",
+                                            im.type_name,
+                                            got.display(),
+                                            want.display()
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         self.check_instantiation_limit();
         std::mem::take(&mut self.errors)
     }
@@ -5501,6 +6125,184 @@ impl Checker {
     /// `A + B` is stored joined with `+`.
     pub fn bound_traits(bound: &str) -> Vec<&str> {
         bound.split('+').filter(|b| !b.is_empty()).collect()
+    }
+
+    /// Encoded identity of a supertrait use, matching
+    /// the parser's trait-use encoding (`Conv<Int>` ->
+    /// `Conv$Int`).
+    pub fn supertrait_encoded(s: &Supertrait) -> String {
+        fn enc(t: &TypeExpr) -> String {
+            match t {
+                TypeExpr::Named(name, _) => name.clone(),
+                TypeExpr::Generic(name, args, _) => {
+                    let mut out = name.clone();
+                    for a in args {
+                        out.push('$');
+                        out.push_str(&enc(a));
+                    }
+                    out
+                }
+                TypeExpr::List(inner, _) => format!("List${}", enc(inner)),
+                TypeExpr::Option(inner, _) => format!("Option${}", enc(inner)),
+                TypeExpr::Ref(_, inner, _) => format!("Ref${}", enc(inner)),
+                TypeExpr::Tuple(items, _) => {
+                    let mut out = "Tuple".to_string();
+                    for i in items {
+                        out.push('$');
+                        out.push_str(&enc(i));
+                    }
+                    out
+                }
+                other => format!("{other:?}"),
+            }
+        }
+        let mut out = s.name.clone();
+        for a in &s.args {
+            out.push('$');
+            out.push_str(&enc(a));
+        }
+        out
+    }
+
+    /// Closure29-d: `trait_name` plus every supertrait
+    /// reachable from it, in declaration order (the
+    /// trait itself first), deduplicated. A diamond
+    /// (`D: B + C`, both `: A`) lists `A` once. Cycles
+    /// are rejected at declaration; the visited set
+    /// keeps this total regardless.
+    pub fn trait_closure(&self, trait_name: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut stack = vec![trait_name.to_string()];
+        while let Some(name) = stack.pop() {
+            if out.contains(&name) {
+                continue;
+            }
+            out.push(name.clone());
+            if let Some(tdecl) = self.traits.get(&name) {
+                // Push reversed so declaration order pops
+                // first (depth-first, own supertraits
+                // before their supertraits' siblings is
+                // not required; order only fixes the
+                // vtable layout, which both sides share).
+                for s in tdecl.supertraits.iter().rev() {
+                    stack.push(Self::supertrait_encoded(s));
+                }
+            }
+        }
+        out
+    }
+
+    /// Every method visible through `trait_name`: its
+    /// own methods, then supertraits' (deduplicated by
+    /// name), each with the trait that declares it.
+    pub fn trait_all_methods(&self, trait_name: &str) -> Vec<(String, TraitMethod)> {
+        let mut out: Vec<(String, TraitMethod)> = Vec::new();
+        for owner in self.trait_closure(trait_name) {
+            if let Some(tdecl) = self.traits.get(&owner) {
+                for m in &tdecl.methods {
+                    if !out.iter().any(|(_, om)| om.name == m.name) {
+                        out.push((owner.clone(), m.clone()));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The trait in `trait_name`'s closure declaring
+    /// `method`, with the method declaration.
+    pub fn trait_method_owner(
+        &self,
+        trait_name: &str,
+        method: &str,
+    ) -> Option<(String, TraitDecl, TraitMethod)> {
+        for owner in self.trait_closure(trait_name) {
+            let tdecl = self.traits.get(&owner)?;
+            if let Some(m) = tdecl.methods.iter().find(|m| m.name == method) {
+                return Some((owner, tdecl.clone(), m.clone()));
+            }
+        }
+        None
+    }
+
+    /// Every associated type visible through
+    /// `trait_name`: (declaring trait, name, default),
+    /// deduplicated by name.
+    pub fn trait_all_assoc(&self, trait_name: &str) -> Vec<(String, String, Option<TypeExpr>)> {
+        let mut out: Vec<(String, String, Option<TypeExpr>)> = Vec::new();
+        for owner in self.trait_closure(trait_name) {
+            if let Some(tdecl) = self.traits.get(&owner) {
+                for (aname, default, _) in &tdecl.assoc_types {
+                    if !out.iter().any(|(_, n, _)| n == aname) {
+                        out.push((owner.clone(), aname.clone(), default.clone()));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// A supertrait associated-type constraint visible
+    /// through `trait_name` (`trait B: Iter<Item =
+    /// Int>` constrains `Item` for every `B`), resolved
+    /// to a concrete type when it mentions no
+    /// parameters.
+    pub fn supertrait_assoc_constraint(&self, trait_name: &str, assoc: &str) -> Option<Type> {
+        for owner in self.trait_closure(trait_name) {
+            let Some(tdecl) = self.traits.get(&owner) else {
+                continue;
+            };
+            for s in &tdecl.supertraits {
+                for (aname, aty, _) in &s.assoc {
+                    if aname == assoc {
+                        let ty = self.resolve_type_clone_params(aty, &[])?;
+                        if !type_contains_param(&ty) {
+                            return Some(ty);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// The concrete type of associated type `assoc` as
+    /// seen through `dyn trait_name` with the given
+    /// bindings: an explicit binding wins, then a
+    /// supertrait constraint, then the trait default.
+    /// None when none of those fixes it (the method is
+    /// then not dispatchable through the trait object).
+    pub fn dyn_assoc_type(
+        &self,
+        trait_name: &str,
+        binds: &[(String, Type)],
+        assoc: &str,
+    ) -> Option<Type> {
+        if let Some((_, ty)) = binds.iter().find(|(n, _)| n == assoc) {
+            return Some(ty.clone());
+        }
+        if let Some(ty) = self.supertrait_assoc_constraint(trait_name, assoc) {
+            return Some(ty);
+        }
+        for (owner, aname, _) in self.trait_all_assoc(trait_name) {
+            if aname == assoc {
+                return self.dyn_assoc_default(&owner, assoc);
+            }
+        }
+        None
+    }
+
+    /// Find a method visible through a (possibly
+    /// multiple) bound, searching supertraits too:
+    /// (declaring trait, its declaration, the method).
+    pub fn bound_method(
+        &self,
+        bound: &str,
+        method: &str,
+    ) -> Option<(String, TraitDecl, TraitMethod)> {
+        Self::bound_traits(bound)
+            .into_iter()
+            .find_map(|one| self.trait_method_owner(one, method))
     }
 
     fn check_type_param_bounds(&mut self, f: &FnDecl) {
@@ -5540,9 +6342,18 @@ impl Checker {
     /// There is no bounded-impl syntax in the language; this is
     /// the documented core-trait rule (docs/closure-core.md).
     fn impl_type_params_for(&self, im: &ImplDecl) -> Vec<(String, Option<String>)> {
+        // `impl Clone for List` / `impl Default for
+        // Box<T>` are conditional: the element/parameter
+        // must itself be Clone/Default, so the impl's
+        // type parameters carry that bound. A rich
+        // (grouped/alias) import renames the trait
+        // (`$scope$<hash>$Clone`, `alias$Clone`), so
+        // recognise the base name and bind the renamed
+        // trait itself.
         let bound = match im.trait_name.as_deref() {
-            Some("Clone") => Some("Clone".to_string()),
-            Some("Default") => Some("Default".to_string()),
+            Some(t) if matches!(t.rsplit('$').next(), Some("Clone" | "Default")) => {
+                Some(t.to_string())
+            }
             _ => None,
         };
         self.impl_type_params(&im.type_name)
@@ -5611,12 +6422,43 @@ impl Checker {
         decl.name = name.to_string();
         decl.type_params = Vec::new();
         for m in &mut decl.methods {
+            // A generic method's own parameters shadow
+            // the trait's; do not substitute those names.
+            let inner: HashMap<String, TypeExpr> = subst
+                .iter()
+                .filter(|(n, _)| !m.type_params.iter().any(|(p, _)| p == *n))
+                .map(|(n, t)| (n.clone(), t.clone()))
+                .collect();
             for (_, ty, _) in &mut m.params {
-                *ty = subst_type_expr(ty, &subst);
+                *ty = subst_type_expr(ty, &inner);
             }
-            m.ret = subst_type_expr(&m.ret, &subst);
+            m.ret = subst_type_expr(&m.ret, &inner);
+        }
+        for (_, default, _) in &mut decl.assoc_types {
+            if let Some(d) = default {
+                *d = subst_type_expr(d, &subst);
+            }
+        }
+        for s in &mut decl.supertraits {
+            for a in &mut s.args {
+                *a = subst_type_expr(a, &subst);
+            }
+            for (_, aty, _) in &mut s.assoc {
+                *aty = subst_type_expr(aty, &subst);
+            }
         }
         self.traits.insert(name.to_string(), decl);
+        // Instantiate supertraits too, so closure walks
+        // find them (`trait C<T>: Conv<T>` used as
+        // `C<Int>` needs `Conv$Int` present).
+        let supers: Vec<String> = self.traits[name]
+            .supertraits
+            .iter()
+            .map(Self::supertrait_encoded)
+            .collect();
+        for sup in supers {
+            self.ensure_trait(&sup);
+        }
         true
     }
 
@@ -5659,6 +6501,17 @@ impl Checker {
         }
     }
 
+    /// Declaration of a trait by encoded name, falling
+    /// back to the generic template (`Conv$T` before
+    /// instantiation resolves to the `Conv` template).
+    fn trait_decl_any(&self, name: &str) -> Option<TraitDecl> {
+        if let Some(d) = self.traits.get(name) {
+            return Some(d.clone());
+        }
+        let base = name.split('$').next().unwrap_or(name);
+        self.trait_templates.get(base).cloned()
+    }
+
     fn validate_trait(&mut self, t: &TraitDecl) {
         self.check_dup_names(
             t.assoc_types.iter().map(|(n, _, sp)| (n.as_str(), *sp)),
@@ -5668,6 +6521,246 @@ impl Checker {
             t.methods.iter().map(|m| (m.name.as_str(), m.span)),
             "trait method",
         );
+        // Closure29-d: supertraits exist, are acyclic,
+        // and their methods/associated types are
+        // inherited without redeclaration (there is no
+        // trait-method override; rename instead).
+        {
+            fn mentions_param(ty: &TypeExpr, params: &[String]) -> bool {
+                match ty {
+                    TypeExpr::Named(n, _) => params.contains(n),
+                    TypeExpr::Option(i, _) | TypeExpr::List(i, _) | TypeExpr::Ref(_, i, _) => {
+                        mentions_param(i, params)
+                    }
+                    TypeExpr::Result(a, b, _) => {
+                        mentions_param(a, params) || mentions_param(b, params)
+                    }
+                    TypeExpr::Tuple(ts, _) => ts.iter().any(|x| mentions_param(x, params)),
+                    TypeExpr::Generic(_, args, _) => args.iter().any(|x| mentions_param(x, params)),
+                    TypeExpr::Fn(ps, r, _) => {
+                        ps.iter().any(|x| mentions_param(x, params)) || mentions_param(r, params)
+                    }
+                }
+            }
+            for s in &t.supertraits {
+                let encoded = Self::supertrait_encoded(s);
+                let param_args = s.args.iter().any(|a| mentions_param(a, &t.type_params));
+                let known = if param_args {
+                    // Do not instantiate `Conv<T>` with a
+                    // parameter; the template must exist
+                    // with matching arity.
+                    match self.trait_templates.get(&s.name) {
+                        Some(tpl) => tpl.type_params.len() == s.args.len(),
+                        None => self.traits.contains_key(&s.name) && s.args.is_empty(),
+                    }
+                } else {
+                    self.ensure_trait(&encoded)
+                };
+                if !known {
+                    self.err(
+                        s.span,
+                        "E101",
+                        format!("unknown supertrait `{}` of trait `{}`", s.name, t.name),
+                    );
+                    continue;
+                }
+                // Associated-type constraints name an
+                // associated type of the supertrait
+                // (inherited ones included), once each.
+                let mut seen_bind: HashSet<&str> = HashSet::new();
+                for (aname, aty, aspan) in &s.assoc {
+                    if !seen_bind.insert(aname.as_str()) {
+                        self.err(
+                            *aspan,
+                            "E101",
+                            format!(
+                                "duplicate associated-type constraint `{aname}` on supertrait `{}`",
+                                s.name
+                            ),
+                        );
+                    }
+                    let mut assoc_names: Vec<String> = Vec::new();
+                    let mut stack = vec![encoded.clone()];
+                    let mut visited: HashSet<String> = HashSet::new();
+                    while let Some(owner) = stack.pop() {
+                        if !visited.insert(owner.clone()) {
+                            continue;
+                        }
+                        if let Some(d) = self.trait_decl_any(&owner) {
+                            for (n, _, _) in &d.assoc_types {
+                                assoc_names.push(n.clone());
+                            }
+                            for sup in &d.supertraits {
+                                stack.push(Self::supertrait_encoded(sup));
+                            }
+                        }
+                    }
+                    if !assoc_names.iter().any(|n| n == aname) {
+                        self.err(
+                            *aspan,
+                            "E101",
+                            format!(
+                                "supertrait `{}` has no associated type `{aname}` to constrain",
+                                s.name
+                            ),
+                        );
+                    }
+                    let saved = std::mem::replace(
+                        &mut self.current_type_params,
+                        t.type_params.iter().map(|n| (n.clone(), None)).collect(),
+                    );
+                    let ty = self.resolve_type(aty);
+                    self.current_type_params = saved;
+                    self.check_type_refs(*aspan, &ty, false, "an associated-type constraint");
+                }
+            }
+            // Cycle check over encoded names.
+            fn visit(
+                checker: &Checker,
+                node: &str,
+                stack: &mut Vec<String>,
+                done: &mut HashSet<String>,
+            ) -> bool {
+                if stack.iter().any(|n| n == node) {
+                    return true;
+                }
+                if done.contains(node) {
+                    return false;
+                }
+                stack.push(node.to_string());
+                let mut cycle = false;
+                if let Some(d) = checker.trait_decl_any(node) {
+                    for sup in &d.supertraits {
+                        if visit(checker, &Checker::supertrait_encoded(sup), stack, done) {
+                            cycle = true;
+                            break;
+                        }
+                    }
+                }
+                stack.pop();
+                done.insert(node.to_string());
+                cycle
+            }
+            // The trait's own node: its template name, or
+            // the instantiated name when validate runs on
+            // a concrete declaration.
+            if visit(self, &t.name, &mut Vec::new(), &mut HashSet::new()) {
+                self.err(
+                    t.span,
+                    "E102",
+                    format!("cyclic supertrait relation involving trait `{}`", t.name),
+                );
+            }
+            // Inherited members: redeclaration is an
+            // error, and two supertraits contributing
+            // the same associated type from different
+            // declarations is ambiguous.
+            let mut inherited_methods: Vec<(String, String)> = Vec::new();
+            let mut inherited_assoc: Vec<(String, String)> = Vec::new();
+            {
+                let mut stack: Vec<String> =
+                    t.supertraits.iter().map(Self::supertrait_encoded).collect();
+                let mut visited: HashSet<String> = HashSet::new();
+                while let Some(owner) = stack.pop() {
+                    if !visited.insert(owner.clone()) {
+                        continue;
+                    }
+                    if let Some(d) = self.trait_decl_any(&owner) {
+                        for m in &d.methods {
+                            inherited_methods.push((owner.clone(), m.name.clone()));
+                        }
+                        for (n, _, _) in &d.assoc_types {
+                            inherited_assoc.push((owner.clone(), n.clone()));
+                        }
+                        for sup in &d.supertraits {
+                            stack.push(Self::supertrait_encoded(sup));
+                        }
+                    }
+                }
+            }
+            for m in &t.methods {
+                if let Some((owner, _)) = inherited_methods.iter().find(|(_, n)| *n == m.name) {
+                    self.err(
+                        m.span,
+                        "E101",
+                        format!(
+                            "method `{}` is already declared by supertrait `{owner}` of `{}`; trait methods cannot be overridden, rename one",
+                            m.name, t.name
+                        ),
+                    );
+                }
+            }
+            for (aname, _, aspan) in &t.assoc_types {
+                if let Some((owner, _)) = inherited_assoc.iter().find(|(_, n)| n == aname) {
+                    self.err(
+                        *aspan,
+                        "E101",
+                        format!(
+                            "associated type `{aname}` is already declared by supertrait `{owner}` of `{}`; constrain it in the supertrait list instead (`trait {}: {owner}<{aname} = ...>`)",
+                            t.name, t.name
+                        ),
+                    );
+                }
+            }
+            let mut assoc_owners: HashMap<&str, &str> = HashMap::new();
+            for (owner, aname) in &inherited_assoc {
+                match assoc_owners.get(aname.as_str()) {
+                    Some(prev) if *prev != owner.as_str() => {
+                        self.err(
+                            t.span,
+                            "E101",
+                            format!(
+                                "associated type `{aname}` is inherited by `{}` from both `{prev}` and `{owner}`; it is ambiguous",
+                                t.name
+                            ),
+                        );
+                    }
+                    _ => {
+                        assoc_owners.insert(aname.as_str(), owner.as_str());
+                    }
+                }
+            }
+        }
+        for m in &t.methods {
+            // Closure29-d: generic trait method
+            // parameters are distinct, do not shadow
+            // the trait's parameters, and their bounds
+            // name known traits.
+            let mut seen: HashSet<&str> = HashSet::new();
+            for (pname, bound) in &m.type_params {
+                if !seen.insert(pname.as_str()) {
+                    self.err(
+                        m.span,
+                        "E101",
+                        format!(
+                            "duplicate type parameter `{pname}` on trait method `{}`",
+                            m.name
+                        ),
+                    );
+                }
+                if t.type_params.contains(pname) {
+                    self.err(
+                        m.span,
+                        "E101",
+                        format!(
+                            "type parameter `{pname}` of trait method `{}` shadows the trait's parameter of the same name; rename one",
+                            m.name
+                        ),
+                    );
+                }
+                if let Some(bound) = bound {
+                    for trait_name in Self::bound_traits(bound) {
+                        if !self.ensure_trait(trait_name) {
+                            self.err(
+                                m.span,
+                                "E101",
+                                format!("unknown trait `{trait_name}` in bound on `{pname}`"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
         for m in &t.methods {
             let sig = self.trait_method_sig(t, m);
             for (i, ((pname, _, pspan), pty)) in m.params.iter().zip(sig.params.iter()).enumerate()
@@ -5683,6 +6776,20 @@ impl Checker {
                     "E203",
                     format!("trait method `{}` cannot return a borrowed value", m.name),
                 );
+            }
+            if m.is_pure {
+                for ((pname, pty, pspan), _) in m.params.iter().zip(sig.params.iter()) {
+                    if matches!(pty, TypeExpr::Ref(true, _, _)) {
+                        self.err(
+                            *pspan,
+                            "E102",
+                            format!(
+                                "`pure fn {}` cannot take `&mut` parameter `{pname}`; purity means no observable mutation",
+                                m.name
+                            ),
+                        );
+                    }
+                }
             }
             if m.is_async {
                 let has_self = m
@@ -5706,7 +6813,11 @@ impl Checker {
         let saved_impl = self.current_impl.replace("Self".to_string());
         let saved_params = std::mem::replace(
             &mut self.current_type_params,
-            t.type_params.iter().map(|n| (n.clone(), None)).collect(),
+            t.type_params
+                .iter()
+                .map(|n| (n.clone(), None))
+                .chain(m.type_params.iter().cloned())
+                .collect(),
         );
         let params: Vec<Type> = m
             .params
@@ -5723,14 +6834,47 @@ impl Checker {
         }
     }
 
+    /// Default type of trait `trait_name`'s associated
+    /// type `assoc`, when it declares one that does not
+    /// mention `Self`/parameters. Through `dyn Trait`
+    /// such an associated type is that concrete type,
+    /// and only impls assigning exactly it may coerce
+    /// (see `is_subtype`).
+    pub fn dyn_assoc_default(&self, trait_name: &str, assoc: &str) -> Option<Type> {
+        let tdecl = self.traits.get(trait_name)?;
+        let (_, default, _) = tdecl.assoc_types.iter().find(|(n, _, _)| n == assoc)?;
+        let ty = self.resolve_type_clone_params(default.as_ref()?, &[])?;
+        if type_contains_param(&ty) {
+            None
+        } else {
+            Some(ty)
+        }
+    }
+
     /// Signature of a trait method as seen through
-    /// `dyn Trait`: `Self` becomes the trait object.
-    pub fn dyn_method_sig(&mut self, trait_name: &str, method: &str) -> Option<FnSig> {
-        let tdecl = self.traits.get(trait_name).cloned()?;
-        let m = tdecl.methods.iter().find(|m| m.name == method)?.clone();
+    /// `dyn Trait`: `Self` becomes the trait object
+    /// (with its associated-type bindings), and
+    /// `Self::Assoc` becomes the bound / constrained /
+    /// default associated type when one fixes it.
+    /// Supertrait methods are visible too.
+    pub fn dyn_method_sig(
+        &mut self,
+        trait_name: &str,
+        binds: &[(String, Type)],
+        method: &str,
+    ) -> Option<FnSig> {
+        let (_, tdecl, m) = self.trait_method_owner(trait_name, method)?;
         let raw = self.trait_method_sig(&tdecl, &m);
         let mut subst: HashMap<String, Type> = HashMap::new();
-        subst.insert("Self".to_string(), Type::Dyn(trait_name.to_string()));
+        subst.insert(
+            "Self".to_string(),
+            Type::Dyn(trait_name.to_string(), binds.to_vec()),
+        );
+        for (_, aname, _) in self.trait_all_assoc(trait_name) {
+            if let Some(dty) = self.dyn_assoc_type(trait_name, binds, &aname) {
+                subst.insert(format!("Self::{aname}"), dty);
+            }
+        }
         Some(FnSig {
             params: raw.params.iter().map(|t| subst_type(t, &subst)).collect(),
             ret: subst_type(&raw.ret, &subst),
@@ -5738,69 +6882,104 @@ impl Checker {
         })
     }
 
+    /// Vtable method names for `dyn trait_name`, in
+    /// layout order: own dispatchable methods, then
+    /// supertraits'. Generic methods have no vtable
+    /// slot (not dispatchable through `dyn`, E205 at
+    /// the call), exactly as associated functions.
     pub fn dyn_trait_methods(&self, trait_name: &str) -> Vec<String> {
-        match self.traits.get(trait_name) {
-            Some(t) => t
-                .methods
-                .iter()
-                .filter(|m| {
-                    m.params
+        self.trait_all_methods(trait_name)
+            .into_iter()
+            .filter(|(_, m)| {
+                m.type_params.is_empty()
+                    && m.params
                         .first()
                         .map(|(n, _, _)| n == "self")
                         .unwrap_or(false)
-                })
-                .map(|m| m.name.clone())
-                .collect(),
-            None => Vec::new(),
-        }
+            })
+            .map(|(_, m)| m.name)
+            .collect()
     }
 
     /// Closure20-e: signature of a trait method as seen
     /// through `dyn Trait`, read-only (for operator/index
     /// dispatch decisions): `Self` becomes the trait
     /// object, exactly as `dyn_method_sig`. None when the
-    /// trait has no such method or it has no `self`.
-    pub fn dyn_operator_sig(&self, trait_name: &str, method: &str) -> Option<FnSig> {
-        let tdecl = self.traits.get(trait_name)?;
-        let m = tdecl.methods.iter().find(|m| m.name == method)?;
-        if m.params
-            .first()
-            .map(|(n, _, _)| n != "self")
-            .unwrap_or(true)
+    /// trait has no such method, it has no `self`, or it
+    /// is generic (not dispatchable through `dyn`).
+    pub fn dyn_operator_sig(
+        &self,
+        trait_name: &str,
+        binds: &[(String, Type)],
+        method: &str,
+    ) -> Option<FnSig> {
+        let (_, _tdecl, m) = self.trait_method_owner(trait_name, method)?;
+        if !m.type_params.is_empty()
+            || m.params
+                .first()
+                .map(|(n, _, _)| n != "self")
+                .unwrap_or(true)
         {
             return None;
         }
         // Intercept `Self` (and references to it) before
         // delegating: resolve_type_clone_params only
         // resolves `Self` inside an impl.
-        fn resolve_dyn(checker: &Checker, trait_name: &str, ty: &TypeExpr) -> Option<Type> {
+        fn resolve_dyn(
+            checker: &Checker,
+            trait_name: &str,
+            binds: &[(String, Type)],
+            ty: &TypeExpr,
+        ) -> Option<Type> {
             match ty {
                 TypeExpr::Named(name, _) if name == "Self" => {
-                    Some(Type::Dyn(trait_name.to_string()))
+                    Some(Type::Dyn(trait_name.to_string(), binds.to_vec()))
                 }
                 TypeExpr::Ref(m, inner, _) => Some(Type::Ref(
                     *m,
-                    Box::new(resolve_dyn(checker, trait_name, inner)?),
+                    Box::new(resolve_dyn(checker, trait_name, binds, inner)?),
                 )),
-                TypeExpr::Option(t, _) => {
-                    Some(Type::Option(Box::new(resolve_dyn(checker, trait_name, t)?)))
-                }
-                TypeExpr::List(t, _) => {
-                    Some(Type::List(Box::new(resolve_dyn(checker, trait_name, t)?)))
-                }
+                TypeExpr::Option(t, _) => Some(Type::Option(Box::new(resolve_dyn(
+                    checker, trait_name, binds, t,
+                )?))),
+                TypeExpr::List(t, _) => Some(Type::List(Box::new(resolve_dyn(
+                    checker, trait_name, binds, t,
+                )?))),
                 TypeExpr::Result(a, b, _) => Some(Type::Result(
-                    Box::new(resolve_dyn(checker, trait_name, a)?),
-                    Box::new(resolve_dyn(checker, trait_name, b)?),
+                    Box::new(resolve_dyn(checker, trait_name, binds, a)?),
+                    Box::new(resolve_dyn(checker, trait_name, binds, b)?),
                 )),
                 TypeExpr::Tuple(ts, _) => Some(Type::Tuple(
                     ts.iter()
-                        .map(|t| resolve_dyn(checker, trait_name, t))
+                        .map(|t| resolve_dyn(checker, trait_name, binds, t))
                         .collect::<Option<Vec<_>>>()?,
                 )),
+                TypeExpr::Generic(name, args, _) if name == "$assoc" => {
+                    // `Self::Item` through dyn is the
+                    // bound / constrained / default
+                    // associated type; without one the
+                    // method is not dispatchable (E205
+                    // at the call site in the checker).
+                    let assoc = match args.get(1) {
+                        Some(TypeExpr::Named(n, _)) => n.clone(),
+                        _ => return None,
+                    };
+                    checker
+                        .dyn_assoc_type(trait_name, binds, &assoc)
+                        .or(Some(Type::Param(format!("Self::{assoc}"))))
+                }
                 _ => {
                     let resolved = checker.resolve_type_clone_params(ty, &["Self".to_string()])?;
                     let mut subst: HashMap<String, Type> = HashMap::new();
-                    subst.insert("Self".to_string(), Type::Dyn(trait_name.to_string()));
+                    subst.insert(
+                        "Self".to_string(),
+                        Type::Dyn(trait_name.to_string(), binds.to_vec()),
+                    );
+                    for (_, aname, _) in checker.trait_all_assoc(trait_name) {
+                        if let Some(dty) = checker.dyn_assoc_type(trait_name, binds, &aname) {
+                            subst.insert(format!("Self::{aname}"), dty);
+                        }
+                    }
                     Some(subst_type(&resolved, &subst))
                 }
             }
@@ -5808,9 +6987,9 @@ impl Checker {
         let params: Vec<Type> = m
             .params
             .iter()
-            .map(|(_, ty, _)| resolve_dyn(self, trait_name, ty))
+            .map(|(_, ty, _)| resolve_dyn(self, trait_name, binds, ty))
             .collect::<Option<Vec<_>>>()?;
-        let ret = resolve_dyn(self, trait_name, &m.ret)?;
+        let ret = resolve_dyn(self, trait_name, binds, &m.ret)?;
         Some(FnSig {
             params,
             ret,
@@ -6453,8 +7632,35 @@ impl Checker {
         if let Some(info) = self.classes.get_mut(name) {
             info.in_hierarchy = in_hierarchy;
             if in_hierarchy && info.id == 0 {
-                info.id = self.next_class_id;
-                self.next_class_id += 1;
+                // Closure batch 28: separately-compiled
+                // vtable ABI v1 -- the class id in slot 0
+                // is a deterministic hash of the class
+                // name, not a whole-program sequence
+                // number, so separately compiled units
+                // agree on it (see docs/INHERITANCE.md).
+                info.id = stable_class_id(name);
+            }
+        }
+        if in_hierarchy {
+            let id = stable_class_id(name);
+            let collision = self
+                .classes
+                .iter()
+                .find(|(other, info)| other.as_str() != name && info.in_hierarchy && info.id == id)
+                .map(|(other, _)| other.clone());
+            if let Some(other) = collision {
+                if !self.layout_reported.insert(format!("{name}$stable-id")) {
+                    // Already reported on an earlier layout.
+                } else {
+                    let span = self.classes[name].span;
+                    self.err(
+                    span,
+                    "E102",
+                    format!(
+                        "class `{name}` collides with `{other}` in the stable vtable ABI class id; rename one of them"
+                    ),
+                );
+                }
             }
         }
         if !in_hierarchy {
@@ -6667,14 +7873,20 @@ impl Checker {
                         .contains(&(trait_name.clone(), Self::base_owner_name(c)))
             });
             if !satisfied && (info.is_abstract || info.is_sealed) {
-                let tdecl = self.traits[&trait_name].clone();
-                satisfied = tdecl.methods.iter().all(|req| {
+                // Supertrait methods are part of the
+                // obligation (`implements B`, `B: A`).
+                let reqs = self.trait_all_methods(&trait_name);
+                satisfied = reqs.iter().all(|(owner, req)| {
+                    if !req.type_params.is_empty() {
+                        return false;
+                    }
                     let Some((_, decl)) = self.lookup_declared_method(name, &req.name) else {
                         return false;
                     };
                     if !decl.is_abstract {
                         return false;
                     }
+                    let tdecl = self.traits[owner].clone();
                     let want = self.trait_method_sig(&tdecl, req);
                     let Some(got) = self.fns.get(&decl.key).cloned() else {
                         return false;
@@ -8653,10 +9865,8 @@ impl Checker {
         for name in self.class_order.clone() {
             self.validate_parent_link(&name);
         }
-        // Layout in declaration order (class ids follow it
-        // for classes known by now; late instances take the
-        // next ids).
-        self.next_class_id = 1;
+        // Layout in declaration order; class ids are the
+        // stable ABI hash of the name (closure batch 28).
         for name in self.class_order.clone() {
             if let Some(info) = self.classes.get_mut(&name) {
                 info.id = 0;
@@ -8725,13 +9935,19 @@ impl Checker {
         {
             return true;
         }
-        let Some(tdecl) = self.traits.get(trait_name) else {
+        if !self.traits.contains_key(trait_name) {
             return false;
-        };
+        }
+        // `implements B` where `B: A` also declares the
+        // supertrait obligation.
         let declared = self.class_chain(class).iter().any(|c| {
             self.classes
                 .get(c)
-                .map(|info| info.implements.iter().any(|(t, _)| t == trait_name))
+                .map(|info| {
+                    info.implements
+                        .iter()
+                        .any(|(t, _)| self.trait_closure(t).iter().any(|x| x == trait_name))
+                })
                 .unwrap_or(false)
         });
         // An abstract class type itself satisfies the trait:
@@ -8745,7 +9961,7 @@ impl Checker {
             .unwrap_or(false);
         declared
             && (class_abstract
-                || tdecl.methods.iter().all(|req| {
+                || self.trait_all_methods(trait_name).iter().all(|(_, req)| {
                     matches!(
                         self.lookup_declared_method(class, &req.name),
                         Some((_, d)) if !d.is_abstract
@@ -9179,12 +10395,39 @@ impl Checker {
         if let Some(trait_name) = &im.trait_name {
             self.ensure_trait(trait_name);
             if let Some(tdecl) = self.traits.get(trait_name).cloned() {
+                let mut seen_assoc: HashSet<&str> = HashSet::new();
                 for (aname, aty, aspan) in &im.assoc_types {
-                    if !tdecl.assoc_types.iter().any(|(n, _, _)| n == aname) {
+                    if !seen_assoc.insert(aname.as_str()) {
                         self.err(
                             *aspan,
                             "E101",
-                            format!("trait `{trait_name}` has no associated type `{aname}`"),
+                            format!(
+                                "duplicate associated type `{aname}` in `impl {trait_name} for {}`",
+                                im.type_name
+                            ),
+                        );
+                        continue;
+                    }
+                    if !tdecl.assoc_types.iter().any(|(n, _, _)| n == aname) {
+                        // Inherited associated types are
+                        // assigned in the supertrait's impl.
+                        let inherited = self
+                            .trait_all_assoc(trait_name)
+                            .into_iter()
+                            .find(|(_, n, _)| n == aname)
+                            .map(|(owner, _, _)| owner);
+                        self.err(
+                            *aspan,
+                            "E101",
+                            match inherited {
+                                Some(owner) => format!(
+                                    "associated type `{aname}` belongs to supertrait `{owner}`; assign it in `impl {owner} for {}`",
+                                    im.type_name
+                                ),
+                                None => format!(
+                                    "trait `{trait_name}` has no associated type `{aname}`"
+                                ),
+                            },
                         );
                         continue;
                     }
@@ -9194,15 +10437,25 @@ impl Checker {
                     self.current_type_params = Vec::new();
                     self.current_impl = None;
                     let key = (trait_name.clone(), im.type_name.clone(), aname.clone());
-                    if self.assoc_impls.insert(key, ty).is_some() {
-                        self.err(
-                            *aspan,
-                            "E101",
-                            format!(
-                                "duplicate associated type `{aname}` in `impl {trait_name} for {}`",
-                                im.type_name
-                            ),
-                        );
+                    // Pre-registration (closure29-d) may
+                    // already hold this exact assignment;
+                    // that is not a duplicate. A
+                    // different existing assignment is.
+                    match self.assoc_impls.get(&key) {
+                        Some(existing) if *existing == ty => {}
+                        Some(_) => {
+                            self.err(
+                                *aspan,
+                                "E101",
+                                format!(
+                                    "duplicate associated type `{aname}` in `impl {trait_name} for {}`",
+                                    im.type_name
+                                ),
+                            );
+                        }
+                        None => {
+                            self.assoc_impls.insert(key, ty);
+                        }
                     }
                 }
                 for (aname, default, _) in &tdecl.assoc_types {
@@ -9211,7 +10464,9 @@ impl Checker {
                         match default {
                             Some(dty) => {
                                 self.current_impl = Some(im.type_name.clone());
+                                self.current_type_params = self.impl_type_params_for(im);
                                 let ty = self.resolve_type(dty);
+                                self.current_type_params = Vec::new();
                                 self.current_impl = None;
                                 self.assoc_impls.insert(key, ty);
                             }
@@ -9234,16 +10489,10 @@ impl Checker {
             self.current_type_params = self.impl_type_params_for(im);
             self.current_type_params.extend(m.type_params.clone());
             if !m.type_params.is_empty() {
-                if im.trait_name.is_some() {
-                    self.err(
-                        m.span,
-                        "E102",
-                        format!(
-                            "generic method `{}` cannot implement a trait method; put it in an inherent `impl {}` block",
-                            m.name, im.type_name
-                        ),
-                    );
-                }
+                // Closure29-d: a generic method may
+                // implement a generic trait method; the
+                // trait comparison below checks the
+                // parameters match (names may differ).
                 self.generic_fns
                     .entry(format!("{}${}", im.type_name, m.name))
                     .or_insert_with(|| m.clone());
@@ -9394,6 +10643,50 @@ impl Checker {
                                 );
                             }
                             Some(m) => {
+                                // Closure29-d: generic trait
+                                // method parameters match by
+                                // position (names may differ);
+                                // bounds must be identical.
+                                if req.type_params.len() != m.type_params.len()
+                                    || req
+                                        .type_params
+                                        .iter()
+                                        .zip(m.type_params.iter())
+                                        .any(|((_, wb), (_, gb))| wb != gb)
+                                {
+                                    self.err(
+                                        m.span,
+                                        "E102",
+                                        format!(
+                                            "method `{}` does not match trait `{trait_name}`: the trait declares {} type parameter(s) ({}) but the implementation declares {} ({})",
+                                            m.name,
+                                            req.type_params.len(),
+                                            req.type_params
+                                                .iter()
+                                                .map(|(n, b)| match b {
+                                                    Some(b) => format!("{n}: {b}"),
+                                                    None => n.clone(),
+                                                })
+                                                .collect::<Vec<_>>()
+                                                .join(", "),
+                                            m.type_params.len(),
+                                            m.type_params
+                                                .iter()
+                                                .map(|(n, b)| match b {
+                                                    Some(b) => format!("{n}: {b}"),
+                                                    None => n.clone(),
+                                                })
+                                                .collect::<Vec<_>>()
+                                                .join(", "),
+                                        ),
+                                    );
+                                }
+                                let mut subst = subst.clone();
+                                for ((wn, _), (gn, _)) in
+                                    req.type_params.iter().zip(m.type_params.iter())
+                                {
+                                    subst.insert(wn.clone(), Type::Param(gn.clone()));
+                                }
                                 let want_sig = self.trait_method_sig(&tdecl, req);
                                 let want = FnSig {
                                     params: want_sig
@@ -9415,6 +10708,16 @@ impl Checker {
                                         .first()
                                         .map(|(n, _, _)| n == "self")
                                         .unwrap_or(false);
+                                if req.is_pure && !m.is_pure {
+                                    self.err(
+                                        m.span,
+                                        "E102",
+                                        format!(
+                                            "method `{}` must be declared `pure` to implement trait `{trait_name}`: the trait method is `pure fn {}`",
+                                            m.name, req.name
+                                        ),
+                                    );
+                                }
                                 if !self_name_ok
                                     || want.params != got.params
                                     || want.ret != got.ret
@@ -9442,13 +10745,22 @@ impl Checker {
                     }
                     for m in &im.methods {
                         if !tdecl.methods.iter().any(|r| r.name == m.name) {
+                            let inherited = self
+                                .trait_method_owner(trait_name, &m.name)
+                                .map(|(owner, _, _)| owner);
                             self.err(
                                 m.span,
                                 "E102",
-                                format!(
-                                    "method `{}` is not declared in trait `{trait_name}`; put it in an inherent `impl {}` block",
-                                    m.name, im.type_name
-                                ),
+                                match inherited {
+                                    Some(owner) => format!(
+                                        "method `{}` belongs to supertrait `{owner}`; implement it in `impl {owner} for {}`",
+                                        m.name, im.type_name
+                                    ),
+                                    None => format!(
+                                        "method `{}` is not declared in trait `{trait_name}`; put it in an inherent `impl {}` block",
+                                        m.name, im.type_name
+                                    ),
+                                },
                             );
                         }
                     }
@@ -10154,6 +11466,33 @@ impl Checker {
         Type::Unit
     }
 
+    /// Closure28-c: is this written type a
+    /// `pure fn(...)` closure type?
+    fn is_pure_fn_type(ty: &TypeExpr) -> bool {
+        matches!(ty, TypeExpr::Generic(name, _, _) if name == "$pure_fn")
+    }
+
+    /// Closure28-c: record arguments passed against
+    /// `pure fn(...)` parameters of the callee keyed
+    /// `key` (args start at parameter `skip`), to be
+    /// judged in the purity pass.
+    fn note_pure_args(&mut self, key: &str, args: &[Expr], skip: usize) {
+        let Some(flags) = self.pure_param_flags.get(key).cloned() else {
+            return;
+        };
+        for (i, arg) in args.iter().enumerate() {
+            if flags.get(skip + i).copied().unwrap_or(false) {
+                let pure_var = match &arg.kind {
+                    ExprKind::Name(name) => {
+                        self.lookup(name).map(|v| v.pure_closure).unwrap_or(false)
+                    }
+                    _ => false,
+                };
+                self.pending_pure_args.push((arg.clone(), pure_var));
+            }
+        }
+    }
+
     fn check_pure_block(&mut self, block: &Block, fname: &str, pure_keys: &HashSet<String>) {
         for stmt in &block.stmts {
             self.check_pure_stmt(stmt, fname, pure_keys);
@@ -10268,10 +11607,12 @@ impl Checker {
                         let pure_builtin = matches!(
                             name.as_str(),
                             "to_string"
+                                | "debug_render"
                                 | "class_name"
                                 | "class_parent_name"
                                 | "class_ancestors"
                                 | "class_depth"
+                                | "class_id"
                                 | "class_is_abstract"
                                 | "class_is_final"
                                 | "class_is_sealed"
@@ -10297,6 +11638,7 @@ impl Checker {
                             .cloned()
                             .or_else(|| self.generic_key_for(name));
                         let pure = pure_builtin
+                            || self.pure_closure_params.contains(name)
                             || selected
                                 .as_deref()
                                 .is_some_and(|key| pure_keys.contains(key))
@@ -10772,7 +12114,7 @@ impl Checker {
         let saved_defer = std::mem::replace(&mut self.in_defer, 0);
         self.ret_ty = sig.ret.clone();
         self.scopes.push(HashMap::new());
-        for ((pname, _, pspan), pty) in f.params.iter().zip(sig.params.iter()) {
+        for ((pname, pwritten, pspan), pty) in f.params.iter().zip(sig.params.iter()) {
             if self.scopes.last().unwrap().contains_key(pname) {
                 self.err(*pspan, "E101", format!("duplicate parameter `{pname}`"));
             }
@@ -10784,6 +12126,7 @@ impl Checker {
                     moved: false,
                     borrow_of: Vec::new(),
                     captured: false,
+                    pure_closure: Self::is_pure_fn_type(pwritten),
                 },
             );
         }
@@ -11602,6 +12945,7 @@ impl Checker {
                         moved: false,
                         borrow_of: Vec::new(),
                         captured: false,
+                        pure_closure: false,
                     },
                     arm.span,
                 );
@@ -11659,6 +13003,18 @@ impl Checker {
                 value,
             } => {
                 let declared = ty.as_ref().map(|t| self.resolve_type(t));
+                // Closure28-c: `let f: pure fn(...) = v`
+                // judges v as a pure closure value.
+                let pure_let = ty.as_ref().map(Self::is_pure_fn_type).unwrap_or(false);
+                if pure_let {
+                    let pure_var = match &value.kind {
+                        ExprKind::Name(name) => {
+                            self.lookup(name).map(|v| v.pure_closure).unwrap_or(false)
+                        }
+                        _ => false,
+                    };
+                    self.pending_pure_args.push((value.clone(), pure_var));
+                }
                 let got = self.check_expr(value, declared.as_ref());
                 if let Some(d) = &declared {
                     self.expect_type(value.span, d, &got, "initializer");
@@ -11677,6 +13033,7 @@ impl Checker {
                         moved: false,
                         borrow_of,
                         captured: false,
+                        pure_closure: pure_let,
                     },
                     *span,
                 );
@@ -11734,9 +13091,9 @@ impl Checker {
                             .filter(|(_, _, sig)| sig.params.len() == 2),
                         // Closure20-e: compound assignment
                         // through `dyn Trait`.
-                        Type::Dyn(trait_name) => operator_method_name(*op)
+                        Type::Dyn(trait_name, _dyn_binds) => operator_method_name(*op)
                             .and_then(|method| {
-                                self.dyn_operator_sig(&trait_name, method)
+                                self.dyn_operator_sig(&trait_name, &_dyn_binds, method)
                                     .map(|sig| (trait_name.clone(), method.to_string(), sig))
                             })
                             .filter(|(_, _, sig)| sig.params.len() == 2 && !sig.is_async),
@@ -11755,8 +13112,8 @@ impl Checker {
                                         match &base { Type::Named(o) => o, _ => "" }))
                                 || matches!(&**inner, Type::Param(n)
                                     if matches!(&base, Type::Param(o) if n == o))
-                                || matches!(&**inner, Type::Dyn(n)
-                                    if matches!(&base, Type::Dyn(o) if n == o))
+                                || matches!(&**inner, Type::Dyn(n, _)
+                                    if matches!(&base, Type::Dyn(o, _) if n == o))
                     );
                     let ret_ok = sig.ret == base
                         || matches!(&sig.ret, Type::Named(n)
@@ -11998,6 +13355,7 @@ impl Checker {
                             moved: false,
                             borrow_of: Vec::new(),
                             captured: false,
+                            pure_closure: false,
                         },
                         *span,
                     );
@@ -12110,6 +13468,7 @@ impl Checker {
                             moved: false,
                             borrow_of: Vec::new(),
                             captured: false,
+                            pure_closure: false,
                         },
                         *span,
                     );
@@ -12167,6 +13526,7 @@ impl Checker {
                                         moved: false,
                                         borrow_of: Vec::new(),
                                         captured: false,
+                                        pure_closure: false,
                                     },
                                     *span,
                                 );
@@ -12374,8 +13734,8 @@ impl Checker {
                     // Closure20-e: index assignment
                     // through `dyn Trait` (`g[i] = v` is
                     // the trait object's `set`).
-                    Type::Dyn(trait_name) => self
-                        .dyn_operator_sig(&trait_name, "set")
+                    Type::Dyn(trait_name, _dyn_binds) => self
+                        .dyn_operator_sig(&trait_name, &_dyn_binds, "set")
                         .filter(|sig| !sig.is_async)
                         .map(|sig| (None, sig)),
                     _ => None,
@@ -12391,8 +13751,8 @@ impl Checker {
                                         == Self::base_owner_name(owner)))
                                 || matches!(&**inner, Type::Param(n)
                                     if matches!(&base_deref, Type::Param(o) if n == o))
-                                || matches!(&**inner, Type::Dyn(n)
-                                    if matches!(&base_deref, Type::Dyn(o) if n == o))
+                                || matches!(&**inner, Type::Dyn(n, _)
+                                    if matches!(&base_deref, Type::Dyn(o, _) if n == o))
                     );
                     if sig.params.len() != 3
                         || sig.is_async
@@ -12429,8 +13789,8 @@ impl Checker {
                             Type::Param(pname) => self
                                 .bound_operator_sig(&pname, "get")
                                 .map(|sig| (None, sig)),
-                            Type::Dyn(trait_name) => self
-                                .dyn_operator_sig(&trait_name, "get")
+                            Type::Dyn(trait_name, _dyn_binds) => self
+                                .dyn_operator_sig(&trait_name, &_dyn_binds, "get")
                                 .filter(|sig| !sig.is_async)
                                 .map(|sig| (None, sig)),
                             _ => None,
@@ -12476,7 +13836,7 @@ impl Checker {
                             "; define `fn set(self: &mut Self, index, value) -> Unit` to enable index assignment"
                         } else if matches!(other, Type::Param(_)) {
                             "; add a trait bound declaring `fn set(self: &mut Self, index, value) -> Unit` to enable index assignment"
-                        } else if matches!(other, Type::Dyn(_)) {
+                        } else if matches!(other, Type::Dyn(..)) {
                             "; the trait must declare `fn set(self: &mut Self, index, value) -> Unit` to enable index assignment through `dyn`"
                         } else {
                             ""
@@ -12896,9 +14256,11 @@ impl Checker {
                 // `dyn Trait` (`g[i]` is `g.get(i)`);
                 // check_method's dyn path validates the
                 // receiver and index types.
-                if let Some(Type::Dyn(trait_name)) = self.guess_type(base).map(|t| t.deref()) {
+                if let Some(Type::Dyn(trait_name, _dyn_binds)) =
+                    self.guess_type(base).map(|t| t.deref())
+                {
                     if self
-                        .dyn_operator_sig(&trait_name, "get")
+                        .dyn_operator_sig(&trait_name, &_dyn_binds, "get")
                         .map(|sig| sig.params.len() == 2 && !sig.is_async)
                         .unwrap_or(false)
                     {
@@ -13260,9 +14622,11 @@ impl Checker {
                 // `dyn Trait` (`g[i]` is `g.get(i)`);
                 // check_method's dyn path validates the
                 // receiver and index types.
-                if let Some(Type::Dyn(trait_name)) = self.guess_type(base).map(|t| t.deref()) {
+                if let Some(Type::Dyn(trait_name, _dyn_binds)) =
+                    self.guess_type(base).map(|t| t.deref())
+                {
                     if self
-                        .dyn_operator_sig(&trait_name, "get")
+                        .dyn_operator_sig(&trait_name, &_dyn_binds, "get")
                         .map(|sig| sig.params.len() == 2 && !sig.is_async)
                         .unwrap_or(false)
                     {
@@ -13279,7 +14643,7 @@ impl Checker {
                 let it = self.check_expr(idx, Some(&Type::Int));
                 self.expect_type(idx.span, &Type::Int, &it, "index");
                 match bt.deref() {
-                    Type::List(elem) => {
+                    Type::List(elem) | Type::Array(elem, _) => {
                         // Indexing a non-Copy element yields
                         // an independent deep copy; the list
                         // keeps its own element (YIR clones
@@ -13884,9 +15248,9 @@ impl Checker {
                 }
                 // Closure20-e: unary operator through
                 // `dyn Trait` (`-v` is `v.neg()`).
-                Some(Type::Dyn(trait_name))
+                Some(Type::Dyn(trait_name, _dyn_binds))
                     if self
-                        .dyn_operator_sig(&trait_name, method)
+                        .dyn_operator_sig(&trait_name, &_dyn_binds, method)
                         .map(|sig| sig.params.len() == 1 && !sig.is_async)
                         .unwrap_or(false) =>
                 {
@@ -14013,14 +15377,12 @@ impl Checker {
             .iter()
             .find(|(n, _)| n == pname)
             .and_then(|(_, b)| b.clone())?;
-        let m = Self::bound_traits(&bound).into_iter().find_map(|one| {
-            let tdecl = self.traits.get(one)?;
-            tdecl.methods.iter().find(|m| m.name == method).cloned()
-        })?;
-        if m.params
-            .first()
-            .map(|(n, _, _)| n != "self")
-            .unwrap_or(true)
+        let (_, _, m) = self.bound_method(&bound, method)?;
+        if !m.type_params.is_empty()
+            || m.params
+                .first()
+                .map(|(n, _, _)| n != "self")
+                .unwrap_or(true)
         {
             return None;
         }
@@ -14071,10 +15433,27 @@ impl Checker {
             // Closure20-e: binary operator through
             // `dyn Trait` (`a + b` is `a.add(&b)` when
             // the trait declares `add`).
-            Some(Type::Dyn(trait_name)) => self
-                .dyn_operator_sig(&trait_name, method)
+            Some(Type::Dyn(trait_name, _dyn_binds)) => self
+                .dyn_operator_sig(&trait_name, &_dyn_binds, method)
                 .map(|sig| sig.params.len() == 2 && !sig.is_async)
                 .unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    /// Types `==`/`!=` can compare: scalars, String, and
+    /// containers/tuples whose elements can, plus a named
+    /// type with an `eq` method (derive or manual) and a
+    /// type parameter (its bound's `eq`, or identity for
+    /// an unbounded parameter, as before).
+    pub fn supports_equality(&self, ty: &Type) -> bool {
+        match ty.deref() {
+            t if t.is_numeric() => true,
+            Type::Bool | Type::Str | Type::Char | Type::Error | Type::Param(_) => true,
+            Type::List(e) | Type::Array(e, _) | Type::Option(e) => self.supports_equality(&e),
+            Type::Result(a, b) => self.supports_equality(&a) && self.supports_equality(&b),
+            Type::Tuple(ts) => ts.iter().all(|t| self.supports_equality(t)),
+            Type::Named(owner) => self.lookup_method(&owner, "eq").is_some(),
             _ => false,
         }
     }
@@ -14097,8 +15476,8 @@ impl Checker {
                         .bound_operator_sig(&pname, method)
                         .map(|sig| matches!(sig.params.get(1), Some(Type::Ref(_, _))))
                         .unwrap_or(false),
-                    Some(Type::Dyn(trait_name)) => self
-                        .dyn_operator_sig(&trait_name, method)
+                    Some(Type::Dyn(trait_name, _dyn_binds)) => self
+                        .dyn_operator_sig(&trait_name, &_dyn_binds, method)
                         .map(|sig| matches!(sig.params.get(1), Some(Type::Ref(_, _))))
                         .unwrap_or(false),
                     _ => false,
@@ -14153,12 +15532,7 @@ impl Checker {
                         format!("cannot compare {} with {}", ld.display(), rd.display()),
                     );
                 }
-                if !(ld.is_numeric()
-                    || matches!(
-                        ld,
-                        Type::Bool | Type::Str | Type::Char | Type::Error | Type::Param(_)
-                    ))
-                {
+                if !self.supports_equality(&ld) {
                     self.err(
                         span,
                         "E102",
@@ -14318,16 +15692,23 @@ impl Checker {
             .find(|(n, _)| n == owner)
             .and_then(|(_, b)| b.clone())
         {
-            let found = Self::bound_traits(&bound).into_iter().find_map(|one| {
-                let tdecl = self.traits.get(one).cloned()?;
-                if tdecl.methods.iter().any(|m| m.name == *variant) {
-                    Some((one.to_string(), tdecl))
-                } else {
-                    None
-                }
-            });
-            if let Some((bound, tdecl)) = found {
-                if let Some(m) = tdecl.methods.iter().find(|m| m.name == *variant) {
+            let found = self.bound_method(&bound, variant);
+            if let Some((bound, tdecl, m)) = found {
+                {
+                    let m = &m;
+                    if !m.type_params.is_empty() {
+                        self.err(
+                            span,
+                            "E205",
+                            format!(
+                                "generic associated function `{owner}::{variant}` of trait `{bound}` cannot be called through a bound yet; call it on the concrete type"
+                            ),
+                        );
+                        for a in args {
+                            self.check_expr(a, None);
+                        }
+                        return Type::Error;
+                    }
                     let has_self = m
                         .params
                         .first()
@@ -14372,6 +15753,7 @@ impl Checker {
                         self.check_expr(arg, None);
                     }
                     let key = format!("{bound}${variant}");
+                    self.note_pure_args(&key, args, 0);
                     self.overload_call_keys
                         .insert((span.line, span.col), key.clone());
                     self.check_deprecated(span, &key, &format!("function `{bound}::{variant}`"));
@@ -15058,6 +16440,7 @@ impl Checker {
                     moved: false,
                     borrow_of: Vec::new(),
                     captured: !allow_move,
+                    pure_closure: false,
                 },
             );
         }
@@ -15070,6 +16453,7 @@ impl Checker {
                     moved: false,
                     borrow_of: Vec::new(),
                     captured: false,
+                    pure_closure: false,
                 },
             );
         }
@@ -15162,10 +16546,17 @@ impl Checker {
         match ty {
             Type::Error => {}
             Type::Param(p) => {
+                // A bound on a subtrait implies its
+                // supertraits (`T: B` where `B: A`
+                // satisfies a requirement `T: A`).
                 let ok = self.current_type_params.iter().any(|(n, b)| {
                     n == p
                         && b.as_deref()
-                            .map(|b| Self::bound_traits(b).contains(&trait_name))
+                            .map(|b| {
+                                Self::bound_traits(b).iter().any(|one| {
+                                    self.trait_closure(one).iter().any(|c| c == trait_name)
+                                })
+                            })
                             .unwrap_or(false)
                 });
                 if !ok {
@@ -15439,6 +16830,7 @@ impl Checker {
             &format!("`{}`", fn_display_name(name)),
             discarded,
         );
+        self.note_pure_args(name, args, 0);
         let tpl = self.generic_fns.get(name).cloned().unwrap();
         self.check_simultaneous_borrows(span, &args.iter().collect::<Vec<_>>());
         let sig = self.fns.get(name).cloned().unwrap();
@@ -15779,6 +17171,7 @@ impl Checker {
             &format!("`{}`", fn_display_name(name)),
             discarded,
         );
+        self.note_pure_args(&key, args, 0);
         self.overload_call_keys.insert((span.line, span.col), key);
         for (arg, pty) in args.iter().zip(sig.params.iter()) {
             self.check_arg(arg, pty);
@@ -15881,8 +17274,9 @@ impl Checker {
                     return Type::Error;
                 }
                 "class_name" | "class_parent_name" | "class_ancestors" | "class_depth"
-                | "class_is_abstract" | "class_is_final" | "class_is_sealed" | "class_fields"
-                | "class_methods" | "class_traits" | "class_subclasses" | "class_metadata" => {
+                | "class_id" | "class_is_abstract" | "class_is_final" | "class_is_sealed"
+                | "class_fields" | "class_methods" | "class_traits" | "class_subclasses"
+                | "class_metadata" => {
                     if args.len() != 1 {
                         self.err(
                             span,
@@ -15908,6 +17302,24 @@ impl Checker {
                         }
                     }
                     return Self::rtti_return_type(name);
+                }
+                // Closure27-e: debug_render(value) renders any
+                // value the way the debugger/trace hosts show
+                // it (scalars, quoted strings, lists, options,
+                // results, tuples, structs, enums), decided by
+                // the concrete type at monomorphization, so a
+                // generic `T` renders its real value instead
+                // of `<T>`. Depth/element caps keep it bounded;
+                // handles (fn/channel/task/dyn) render as
+                // `<Type>`, never a fake value.
+                "debug_render" => {
+                    if args.len() != 1 {
+                        self.err(span, "E102", "`debug_render` takes exactly one argument");
+                    }
+                    for arg in args {
+                        self.check_expr_borrowed(arg);
+                    }
+                    return Type::Str;
                 }
                 "to_string" => {
                     if args.len() != 1 {
@@ -16135,6 +17547,77 @@ impl Checker {
                         }
                     }
                     return self.cancel_token_type();
+                }
+                "__yev_recover_new" => {
+                    // Internal (closure batch 27-a): actor /
+                    // supervision recovery control. Not a
+                    // public panic-catching API; the public
+                    // surfaces are the actor handle's
+                    // brutal_kill/failure_message and
+                    // std/supervision child specs.
+                    if !args.is_empty() {
+                        self.err(span, "E102", "`__yev_recover_new` takes no arguments");
+                        for arg in args {
+                            self.check_expr(arg, None);
+                        }
+                    }
+                    return Type::Int;
+                }
+                "__yev_recover_arm"
+                | "__yev_recover_disarm"
+                | "__yev_recover_kill"
+                | "__yev_recover_message" => {
+                    if args.len() != 1 {
+                        self.err(
+                            span,
+                            "E102",
+                            format!("`{name}` takes exactly one recover-control argument"),
+                        );
+                    }
+                    for arg in args {
+                        self.check_arg(arg, &Type::Int);
+                    }
+                    return match name.as_str() {
+                        "__yev_recover_arm" => Type::Int,
+                        "__yev_recover_kill" => Type::Bool,
+                        "__yev_recover_message" => Type::Str,
+                        _ => Type::Unit,
+                    };
+                }
+                "__yev_recover_set_reply" => {
+                    if args.len() != 2 {
+                        self.err(
+                            span,
+                            "E102",
+                            "`__yev_recover_set_reply` takes a recover control and a reply channel",
+                        );
+                    }
+                    if let Some(a) = args.first() {
+                        self.check_arg(a, &Type::Int);
+                    }
+                    if let Some(a) = args.get(1) {
+                        let t = self.check_expr_borrowed(a).deref();
+                        let ok = t == Type::Int
+                            || t == Type::Error
+                            || matches!(&t, Type::Named(n) if Self::channel_elem(n).is_some());
+                        if !ok {
+                            self.err(
+                                a.span,
+                                "E102",
+                                format!("`__yev_recover_set_reply` reply must be a channel or 0, found {}", t.display()),
+                            );
+                        }
+                    }
+                    return Type::Unit;
+                }
+                "__yev_recover_close_reply" => {
+                    if args.len() != 1 {
+                        self.err(span, "E102", "`__yev_recover_close_reply` takes exactly one recover-control argument");
+                    }
+                    for arg in args {
+                        self.check_arg(arg, &Type::Int);
+                    }
+                    return Type::Unit;
                 }
                 "sleep_cancellable" => {
                     if args.len() != 2 {
@@ -16415,6 +17898,7 @@ impl Checker {
                 _ => {}
             }
             if let Some(sig) = self.fns.get(name).cloned() {
+                self.note_pure_args(name, args, 0);
                 if args.len() != sig.params.len() {
                     self.err(
                         span,
@@ -16760,22 +18244,37 @@ impl Checker {
         // one overload's annotation govern its
         // siblings.
         self.check_simultaneous_borrows(span, &args.iter().collect::<Vec<_>>());
-        if let Type::Dyn(trait_name) = &derefed {
+        if let Type::Dyn(trait_name, _dyn_binds) = &derefed {
             let trait_name = trait_name.clone();
-            match self.dyn_method_sig(&trait_name, method) {
+            let dyn_binds = _dyn_binds.clone();
+            match self.dyn_method_sig(&trait_name, &dyn_binds, method) {
                 Some(sig) => {
+                    let owner_method = self.trait_method_owner(&trait_name, method);
+                    let owner_trait = owner_method
+                        .as_ref()
+                        .map(|(o, _, _)| o.clone())
+                        .unwrap_or_else(|| trait_name.clone());
                     let has_self = !sig.params.is_empty()
-                        && self
-                            .traits
-                            .get(&trait_name)
-                            .and_then(|t| t.methods.iter().find(|m| m.name == method))
-                            .map(|m| {
+                        && owner_method
+                            .as_ref()
+                            .map(|(_, _, m)| {
                                 m.params
                                     .first()
                                     .map(|(n, _, _)| n == "self")
                                     .unwrap_or(false)
                             })
                             .unwrap_or(false);
+                    if owner_method
+                        .as_ref()
+                        .map(|(_, _, m)| !m.type_params.is_empty())
+                        .unwrap_or(false)
+                    {
+                        self.err(span, "E205", format!("method `{method}` is generic; a generic method cannot be dispatched through `dyn {trait_name}` (call it on a concrete value or through a trait bound)"));
+                        for a in args {
+                            self.check_expr(a, None);
+                        }
+                        return Type::Error;
+                    }
                     if !has_self {
                         self.err(span, "E102", format!("`{method}` is an associated function of trait `{trait_name}`; it cannot be called on `dyn {trait_name}`"));
                         for a in args {
@@ -16783,11 +18282,37 @@ impl Checker {
                         }
                         return Type::Error;
                     }
-                    if matches!(sig.params.first(), Some(Type::Dyn(_))) {
+                    if matches!(sig.params.first(), Some(Type::Dyn(..))) {
                         self.err(span, "E205", format!("method `{method}` takes `self` by value; `dyn {trait_name}` dispatch needs `self: &Self` or `self: &mut Self`"));
                     }
-                    if crate::checker::type_contains_param(&sig.ret) {
-                        self.err(span, "E205", format!("method `{method}` returns an associated type; that is not supported through `dyn {trait_name}` yet"));
+                    // An associated type not fixed by a
+                    // binding, supertrait constraint, or
+                    // default is unknown through the
+                    // trait object.
+                    fn assoc_param(t: &Type) -> Option<String> {
+                        match t {
+                            Type::Param(n) => n.strip_prefix("Self::").map(|a| a.to_string()),
+                            Type::Option(e)
+                            | Type::List(e)
+                            | Type::Array(e, _)
+                            | Type::Ref(_, e) => assoc_param(e),
+                            Type::Result(a, b) => assoc_param(a).or_else(|| assoc_param(b)),
+                            Type::Tuple(ts) => ts.iter().find_map(assoc_param),
+                            Type::Fn(_, ps, r) => {
+                                ps.iter().find_map(assoc_param).or_else(|| assoc_param(r))
+                            }
+                            Type::Dyn(_, binds) => binds.iter().find_map(|(_, t)| assoc_param(t)),
+                            _ => None,
+                        }
+                    }
+                    if let Some(aname) = sig
+                        .params
+                        .iter()
+                        .skip(1)
+                        .find_map(assoc_param)
+                        .or_else(|| assoc_param(&sig.ret))
+                    {
+                        self.err(span, "E205", format!("method `{method}` mentions associated type `{aname}`, which is not known through `dyn {trait_name}`; bind it as `dyn {trait_name}<{aname} = ...>`"));
                     }
                     // Closure20-e: `Self` through dyn is
                     // supported at the top level only
@@ -16798,7 +18323,7 @@ impl Checker {
                     // `List<Self>`) has no such meaning.
                     fn dyn_contains(t: &Type) -> bool {
                         match t {
-                            Type::Dyn(_) => true,
+                            Type::Dyn(..) => true,
                             Type::Ref(_, inner) => dyn_contains(inner),
                             Type::List(e) | Type::Array(e, _) | Type::Option(e) => dyn_contains(e),
                             Type::Result(a, b) => dyn_contains(a) || dyn_contains(b),
@@ -16811,9 +18336,9 @@ impl Checker {
                         }
                     }
                     fn dyn_top_level(t: &Type, trait_name: &str) -> bool {
-                        matches!(t, Type::Dyn(n) if n == trait_name)
+                        matches!(t, Type::Dyn(n, _) if n == trait_name)
                             || matches!(t, Type::Ref(_, inner)
-                                if matches!(&**inner, Type::Dyn(n) if n == trait_name))
+                                if matches!(&**inner, Type::Dyn(n, _) if n == trait_name))
                             || !dyn_contains(t)
                     }
                     if sig
@@ -16849,10 +18374,11 @@ impl Checker {
                     // Closure24: an annotation on the
                     // trait method itself governs dyn
                     // dispatch.
-                    let key = format!("{trait_name}${method}");
+                    let key = format!("{owner_trait}${method}");
+                    self.note_pure_args(&key, args, 1);
                     self.overload_call_keys
                         .insert((span.line, span.col), key.clone());
-                    self.check_deprecated(span, &key, &format!("method `{trait_name}::{method}`"));
+                    self.check_deprecated(span, &key, &format!("method `{owner_trait}::{method}`"));
                     self.check_must_use(
                         span,
                         &key,
@@ -16881,17 +18407,121 @@ impl Checker {
                 .find(|(n, _)| n == pname)
                 .and_then(|(_, b)| b.clone());
             if let Some(bound) = bound {
-                let found = Self::bound_traits(&bound).into_iter().find_map(|one| {
-                    let tdecl = self.traits.get(one).cloned()?;
-                    let m = tdecl.methods.iter().find(|m| m.name == method).cloned()?;
-                    Some((one.to_string(), tdecl, m))
-                });
+                let found = self.bound_method(&bound, method);
                 if let Some((trait_name, tdecl, m)) = found {
                     {
                         let m = &m;
                         let raw = self.trait_method_sig(&tdecl, m);
                         let mut subst: HashMap<String, Type> = HashMap::new();
                         subst.insert("Self".to_string(), Type::Param(pname.clone()));
+                        for (_, aname, _) in self.trait_all_assoc(&trait_name) {
+                            // The constraint lives on the
+                            // subtrait in the bound
+                            // (`T: B`, `B: A<Item = Int>`),
+                            // not on the declaring trait.
+                            let bound = self
+                                .current_type_params
+                                .iter()
+                                .find(|(n, _)| n == pname)
+                                .and_then(|(_, b)| b.clone());
+                            let ty = bound.as_deref().and_then(|b| {
+                                Self::bound_traits(b)
+                                    .iter()
+                                    .find_map(|one| self.supertrait_assoc_constraint(one, &aname))
+                            });
+                            if let Some(ty) = ty {
+                                subst.insert(format!("Self::{aname}"), ty.clone());
+                                subst.insert(format!("{pname}::{aname}"), ty);
+                            }
+                        }
+                        // Closure29-d: generic trait
+                        // method through a bound: infer
+                        // its parameters from explicit
+                        // type arguments, the arguments,
+                        // and the expected return, exactly
+                        // as a concrete generic method.
+                        // The receiver parameter itself is
+                        // pre-bound so inference cannot
+                        // capture it.
+                        if !m.type_params.is_empty() {
+                            subst.insert(pname.clone(), Type::Param(pname.clone()));
+                            if let Some(explicit_tys) = &explicit {
+                                if explicit_tys.len() != m.type_params.len() {
+                                    self.err(
+                                        span,
+                                        "E102",
+                                        format!(
+                                            "method `{method}` takes {} type argument(s), found {}",
+                                            m.type_params.len(),
+                                            explicit_tys.len()
+                                        ),
+                                    );
+                                }
+                                for ((mpname, _), ty) in
+                                    m.type_params.iter().zip(explicit_tys.iter())
+                                {
+                                    subst.insert(mpname.clone(), ty.clone());
+                                }
+                            }
+                            for (arg, pty) in args.iter().zip(raw.params.iter().skip(1)) {
+                                if let Some(actual) = self.guess_type(arg) {
+                                    Self::unify(&subst_type(pty, &subst), &actual, &mut subst);
+                                }
+                            }
+                            if let Some(exp) = expected {
+                                Self::unify(&subst_type(&raw.ret, &subst), exp, &mut subst);
+                            }
+                            let missing: Vec<&str> = m
+                                .type_params
+                                .iter()
+                                .filter(|(n, _)| !subst.contains_key(n))
+                                .map(|(n, _)| n.as_str())
+                                .collect();
+                            if !missing.is_empty() {
+                                self.err(
+                                    span,
+                                    "E102",
+                                    format!(
+                                        "cannot infer type argument(s) {} of method `{method}` from its arguments",
+                                        missing.join(", ")
+                                    ),
+                                );
+                                for a in args {
+                                    self.check_expr(a, None);
+                                }
+                                return Type::Error;
+                            }
+                            for (mpname, mbound) in &m.type_params {
+                                let ty = subst[mpname].clone();
+                                if let Some(mbound) = mbound {
+                                    self.check_trait_bound(span, &ty, mbound, mpname);
+                                }
+                            }
+                            // Record the instantiation for
+                            // YIR: the concrete owner is
+                            // only known at monomorphisation,
+                            // so key it by trait; lowering
+                            // finds it by call span.
+                            let arg_tys: Vec<Type> = m
+                                .type_params
+                                .iter()
+                                .map(|(n, _)| subst[n].clone())
+                                .collect();
+                            let trait_key = format!("$trait${trait_name}${method}");
+                            self.call_instantiations.insert(
+                                (span.line, span.col, trait_key.clone()),
+                                (trait_key.clone(), arg_tys.clone()),
+                            );
+                            // Explicit turbofish reaches YIR
+                            // as `$method$<name>`; record
+                            // that alias too (lowering
+                            // retargets the trait key to the
+                            // concrete owner).
+                            self.call_instantiations.insert(
+                                (span.line, span.col, format!("$method${method}")),
+                                (trait_key, arg_tys),
+                            );
+                        }
                         let sig = FnSig {
                             params: raw.params.iter().map(|t| subst_type(t, &subst)).collect(),
                             ret: subst_type(&raw.ret, &subst),
@@ -16931,6 +18561,7 @@ impl Checker {
                             self.check_expr(arg, None);
                         }
                         let key = format!("{trait_name}${method}");
+                        self.note_pure_args(&key, args, 1);
                         self.overload_call_keys
                             .insert((span.line, span.col), key.clone());
                         self.check_deprecated(
@@ -17037,6 +18668,7 @@ impl Checker {
             }
             // Closure24: annotation enforcement follows
             // the selected overload exactly.
+            self.note_pure_args(&key, args, 1);
             self.check_deprecated(span, &key, &format!("method `{decl_owner}::{method}`"));
             self.check_must_use(span, &key, &format!("`{decl_owner}::{method}`"), discarded);
             let raw = self.fns.get(&key).cloned().unwrap();
@@ -18306,6 +19938,7 @@ impl Checker {
                         moved: false,
                         borrow_of: Vec::new(),
                         captured: false,
+                        pure_closure: false,
                     },
                     arm.span,
                 );
@@ -18717,6 +20350,7 @@ pub fn type_contains_param(ty: &Type) -> bool {
         Type::Named(n) => generic_instance(n)
             .map(|(_, args)| args.iter().any(type_contains_param))
             .unwrap_or(false),
+        Type::Dyn(_, binds) => binds.iter().any(|(_, t)| type_contains_param(t)),
         _ => false,
     }
 }
