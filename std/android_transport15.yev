@@ -67,6 +67,7 @@
 //    named as such.
 
 import "bluetooth_nfc.yev";
+import "crypto.yev";
 import "hot_reload.yev";
 
 // ---------- GATT operation queue ----------
@@ -1359,4 +1360,303 @@ fn and20_ble_ad_uuid32_count(ad: &String) -> Int {
         i = i + 1;
     }
     return count;
+}
+
+// ------------------------------------------------------------
+// Stable aliases (closure36-a): this unit's public names
+// historically carry the closure-batch number that added
+// them (e.g. the `11` in `dns11_...`). The names below are
+// the stable, batch-free spellings; each is a pure alias
+// (type alias, constant alias, or one-line forwarding
+// function) for the original, which keeps working
+// unchanged (additions only). Prefer the stable spelling
+// in new code. Note: a type alias names the type (usable
+// in signatures) but struct literals still use the
+// original struct name. 101 aliases in this unit.
+const ANDROID_GATT_DISCOVER: Int = AND15_GATT_DISCOVER;
+const ANDROID_GATT_READ: Int = AND15_GATT_READ;
+const ANDROID_GATT_WRITE: Int = AND15_GATT_WRITE;
+const ANDROID_GATT_WRITE_NO_RESPONSE: Int = AND15_GATT_WRITE_NO_RESPONSE;
+const ANDROID_GATT_SET_NOTIFY: Int = AND15_GATT_SET_NOTIFY;
+const ANDROID_GATT_REQUEST_MTU: Int = AND15_GATT_REQUEST_MTU;
+const ANDROID_GATT_READ_RSSI: Int = AND15_GATT_READ_RSSI;
+const ANDROID_GATT_OK: Int = AND15_GATT_OK;
+const ANDROID_GATT_ERR_NOT_CONNECTED: Int = AND15_GATT_ERR_NOT_CONNECTED;
+const ANDROID_GATT_ERR_NOT_DISCOVERED: Int = AND15_GATT_ERR_NOT_DISCOVERED;
+const ANDROID_GATT_ERR_QUEUE_FULL: Int = AND15_GATT_ERR_QUEUE_FULL;
+const ANDROID_GATT_ERR_BAD_OP: Int = AND15_GATT_ERR_BAD_OP;
+const ANDROID_GATT_ERR_STALE_EPOCH: Int = AND15_GATT_ERR_STALE_EPOCH;
+const ANDROID_GATT_ERR_NO_ACTIVE: Int = AND15_GATT_ERR_NO_ACTIVE;
+const ANDROID_GATT_ACT_NONE: Int = AND15_GATT_ACT_NONE;
+const ANDROID_GATT_ACT_ISSUE: Int = AND15_GATT_ACT_ISSUE;
+const ANDROID_GATT_ACT_RETRY: Int = AND15_GATT_ACT_RETRY;
+const ANDROID_GATT_ACT_DISCONNECT: Int = AND15_GATT_ACT_DISCONNECT;
+const ANDROID_GATT_QUEUE_MAX: Int = AND15_GATT_QUEUE_MAX;
+const ANDROID_GATT_OP_TIMEOUT_MS: Int = AND15_GATT_OP_TIMEOUT_MS;
+const ANDROID_GATT_STATUS_SUCCESS: Int = AND15_GATT_STATUS_SUCCESS;
+const ANDROID_GATT_STATUS_ERROR_133: Int = AND15_GATT_STATUS_ERROR_133;
+type ANDROIDGattOp = And15GattOp;
+type ANDROIDGattQueue = And15GattQueue;
+fn android_copy(s: &String) -> String {
+    return and15_copy(s);
+}
+fn android_gatt_queue_new() -> And15GattQueue {
+    return and15_gatt_queue_new();
+}
+fn android_gatt_connected(queue: &mut And15GattQueue) -> Unit {
+    and15_gatt_connected(queue);
+}
+fn android_gatt_disconnected(queue: &mut And15GattQueue) -> Int {
+    return and15_gatt_disconnected(queue);
+}
+fn android_gatt_enqueue(
+    queue: &mut And15GattQueue,
+    kind: Int,
+    uuid: &String,
+    payload: &String,
+    subscribe: Bool,
+    mtu: Int
+) -> Int {
+    return and15_gatt_enqueue(queue, kind, uuid, payload, subscribe, mtu);
+}
+fn android_gatt_enqueue_write(
+    queue: &mut And15GattQueue,
+    mgr: &BtnManager,
+    address: &String,
+    uuid: &String,
+    payload: &String,
+    with_response: Bool
+) -> Int {
+    return and15_gatt_enqueue_write(queue, mgr, address, uuid, payload, with_response);
+}
+fn android_gatt_enqueue_read(
+    queue: &mut And15GattQueue,
+    mgr: &BtnManager,
+    address: &String,
+    uuid: &String
+) -> Int {
+    return and15_gatt_enqueue_read(queue, mgr, address, uuid);
+}
+type ANDROIDGattNext = And15GattNext;
+fn android_gatt_empty_op() -> And15GattOp {
+    return and15_gatt_empty_op();
+}
+fn android_clone_op(op: &And15GattOp) -> And15GattOp {
+    return and15_clone_op(op);
+}
+fn android_gatt_next(
+    queue: &mut And15GattQueue,
+    now_ms: Int
+) -> And15GattNext {
+    return and15_gatt_next(queue, now_ms);
+}
+type ANDROIDGattComplete = And15GattComplete;
+fn android_gatt_complete(
+    queue: &mut And15GattQueue,
+    op_id: Int,
+    epoch: Int,
+    status: Int,
+    negotiated_mtu: Int
+) -> And15GattComplete {
+    return and15_gatt_complete(queue, op_id, epoch, status, negotiated_mtu);
+}
+fn android_gatt_check_timeout(
+    queue: &mut And15GattQueue,
+    now_ms: Int
+) -> And15GattComplete {
+    return and15_gatt_check_timeout(queue, now_ms);
+}
+fn android_gatt_cccd_value(properties: Int, subscribe: Bool) -> Int {
+    return and15_gatt_cccd_value(properties, subscribe);
+}
+fn android_gatt_bringup(
+    queue: &mut And15GattQueue,
+    requested_mtu: Int
+) -> Bool {
+    return and15_gatt_bringup(queue, requested_mtu);
+}
+fn android_ble_permissions(sdk: Int, scanning: Bool) -> List<String> {
+    return and15_ble_permissions(sdk, scanning);
+}
+fn android_ble_scan_never_for_location(sdk: Int) -> Bool {
+    return and15_ble_scan_never_for_location(sdk);
+}
+const ANDROID_HR_FRAME_HELLO: Int = AND15_HR_FRAME_HELLO;
+const ANDROID_HR_FRAME_OFFER: Int = AND15_HR_FRAME_OFFER;
+const ANDROID_HR_FRAME_CHUNK: Int = AND15_HR_FRAME_CHUNK;
+const ANDROID_HR_FRAME_ACK: Int = AND15_HR_FRAME_ACK;
+const ANDROID_HR_FRAME_NACK: Int = AND15_HR_FRAME_NACK;
+const ANDROID_HR_FRAME_APPLY: Int = AND15_HR_FRAME_APPLY;
+const ANDROID_HR_FRAME_VERDICT: Int = AND15_HR_FRAME_VERDICT;
+const ANDROID_HR_MAX_FRAME_PAYLOAD: Int = AND15_HR_MAX_FRAME_PAYLOAD;
+const ANDROID_HR_MAX_BUNDLE_BYTES: Int = AND15_HR_MAX_BUNDLE_BYTES;
+const ANDROID_HR_HEADER_BYTES: Int = AND15_HR_HEADER_BYTES;
+fn android_u32be(value: Int) -> String {
+    return and15_u32be(value);
+}
+fn android_read_u32(data: &String, at: Int) -> Int {
+    return and15_read_u32(data, at);
+}
+fn android_hr_frame_encode(
+    frame_type: Int,
+    generation: Int,
+    sequence: Int,
+    total_chunks: Int,
+    payload: &String
+) -> String {
+    return and15_hr_frame_encode(frame_type, generation, sequence, total_chunks, payload);
+}
+type ANDROIDHrFrame = And15HrFrame;
+fn android_hr_frame_bad(reason: &String) -> And15HrFrame {
+    return and15_hr_frame_bad(reason);
+}
+fn android_hr_frame_decode(frame: &String) -> And15HrFrame {
+    return and15_hr_frame_decode(frame);
+}
+fn android_hr_chunk_count(bundle_bytes: Int, chunk_payload: Int) -> Int {
+    return and15_hr_chunk_count(bundle_bytes, chunk_payload);
+}
+type ANDROIDHrReceiver = And15HrReceiver;
+fn android_hr_receiver_new(
+    generation: Int,
+    total_chunks: Int,
+    total_bytes: Int,
+    expected_checksum: Int
+) -> And15HrReceiver {
+    return and15_hr_receiver_new(generation, total_chunks, total_bytes, expected_checksum);
+}
+fn android_hr_receiver_accept(
+    receiver: &mut And15HrReceiver,
+    frame: &And15HrFrame
+) -> String {
+    return and15_hr_receiver_accept(receiver, frame);
+}
+fn android_hr_receiver_missing(receiver: &And15HrReceiver) -> List<Int> {
+    return and15_hr_receiver_missing(receiver);
+}
+fn android_hr_receiver_bundle(receiver: &And15HrReceiver) -> String {
+    return and15_hr_receiver_bundle(receiver);
+}
+fn android_is_loopback_host(host: &String) -> Bool {
+    return and15_is_loopback_host(host);
+}
+type ANDROIDHrTransportDecision = And15HrTransportDecision;
+fn android_hr_transport_decide(
+    debug_build: Bool,
+    host: &String,
+    token_ok: Bool,
+    protocol_version: Int,
+    change_kind: Int,
+    schema_compat: Int,
+    generation: Int,
+    current_generation: Int,
+    bundle_bytes: Int
+) -> And15HrTransportDecision {
+    return and15_hr_transport_decide(debug_build, host, token_ok, protocol_version, change_kind, schema_compat, generation, current_generation, bundle_bytes);
+}
+fn android_hr_offer_completed(
+    session: &mut HrSession,
+    receiver: &And15HrReceiver,
+    debug_build: Bool,
+    host: &String,
+    token_ok: Bool,
+    change_kind: Int,
+    schema_compat: Int,
+    now_ms: Int
+) -> Int {
+    return and15_hr_offer_completed(session, receiver, debug_build, host, token_ok, change_kind, schema_compat, now_ms);
+}
+fn android_chr(b: Int) -> String {
+    return and16_chr(b);
+}
+fn android_ble_ad_encode(
+    flags: Int,
+    name: &String,
+    uuid16: &List<Int>
+) -> String {
+    return and16_ble_ad_encode(flags, name, uuid16);
+}
+fn android_ble_ad_valid(data: &String) -> Bool {
+    return and16_ble_ad_valid(data);
+}
+fn android_ble_ad_find(data: &String, ad_type: Int) -> String {
+    return and16_ble_ad_find(data, ad_type);
+}
+const ANDROID_AD_UUID128_INCOMPLETE: Int = AND17_AD_UUID128_INCOMPLETE;
+const ANDROID_AD_UUID128_COMPLETE: Int = AND17_AD_UUID128_COMPLETE;
+const ANDROID_AD_TX_POWER: Int = AND17_AD_TX_POWER;
+const ANDROID_AD_MANUFACTURER: Int = AND17_AD_MANUFACTURER;
+const ANDROID_BLE_LEGACY_MAX: Int = AND17_BLE_LEGACY_MAX;
+fn android_ble_ad_structure(ad_type: Int, payload: &String) -> String {
+    return and17_ble_ad_structure(ad_type, payload);
+}
+fn android_ble_ad_manufacturer(
+    company_id: Int,
+    payload: &String
+) -> String {
+    return and17_ble_ad_manufacturer(company_id, payload);
+}
+fn android_ble_ad_company_id(payload: &String) -> Int {
+    return and17_ble_ad_company_id(payload);
+}
+fn android_ble_ad_uuid128(uuids: &List<String>, complete: Bool) -> String {
+    return and17_ble_ad_uuid128(uuids, complete);
+}
+fn android_ble_ad_uuid128_first(payload: &String) -> String {
+    return and17_ble_ad_uuid128_first(payload);
+}
+fn android_ble_ad_tx_power(dbm: Int) -> String {
+    return and17_ble_ad_tx_power(dbm);
+}
+fn android_ble_ad_tx_power_value(payload: &String) -> Int {
+    return and17_ble_ad_tx_power_value(payload);
+}
+fn android_ble_split_decision(structures: &List<String>) -> Int {
+    return and17_ble_split_decision(structures);
+}
+const ANDROID_AD_SERVICE_DATA16: Int = AND18_AD_SERVICE_DATA16;
+const ANDROID_AD_NAME_SHORTENED: Int = AND18_AD_NAME_SHORTENED;
+const ANDROID_AD_NAME_COMPLETE: Int = AND18_AD_NAME_COMPLETE;
+fn android_ble_ad_service_data16(uuid16: Int, payload: &String) -> String {
+    return and18_ble_ad_service_data16(uuid16, payload);
+}
+fn android_ble_service_data_uuid(payload: &String) -> Int {
+    return and18_ble_service_data_uuid(payload);
+}
+fn android_ble_service_data_body(payload: &String) -> String {
+    return and18_ble_service_data_body(payload);
+}
+fn android_scan_match(
+    ad: &String,
+    service_uuid16: Int,
+    name_prefix: &String,
+    company_id: Int
+) -> Bool {
+    return and18_scan_match(ad, service_uuid16, name_prefix, company_id);
+}
+const ANDROID_AD_UUID16_INCOMPLETE: Int = AND19_AD_UUID16_INCOMPLETE;
+const ANDROID_AD_UUID16_COMPLETE: Int = AND19_AD_UUID16_COMPLETE;
+fn android_ble_ad_uuid16_list(uuids: &List<Int>, complete: Bool) -> String {
+    return and19_ble_ad_uuid16_list(uuids, complete);
+}
+fn android_ble_conn_params_valid(
+    interval_units: Int,
+    latency: Int,
+    timeout_units: Int
+) -> Bool {
+    return and19_ble_conn_params_valid(interval_units, latency, timeout_units);
+}
+fn android_scan_params_valid(
+    window_units: Int,
+    interval_units: Int
+) -> Bool {
+    return and19_scan_params_valid(window_units, interval_units);
+}
+const ANDROID_AD_UUID32_INCOMPLETE: Int = AND20_AD_UUID32_INCOMPLETE;
+const ANDROID_AD_UUID32_COMPLETE: Int = AND20_AD_UUID32_COMPLETE;
+fn android_ble_ad_uuid32_list(uuids: &List<Int>, complete: Bool) -> String {
+    return and20_ble_ad_uuid32_list(uuids, complete);
+}
+fn android_ble_ad_uuid32_count(ad: &String) -> Int {
+    return and20_ble_ad_uuid32_count(ad);
 }

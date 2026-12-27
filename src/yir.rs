@@ -28,6 +28,9 @@ pub enum Inst {
     ConstStr(Temp, String),
     LoadLocal(Temp, Local),
     StoreLocal(Local, Temp),
+    // IR completeness: handled by codegen/opt;
+    // lowering emits the Cast/address forms today.
+    #[allow(dead_code)]
     AddrLocal(Temp, Local),
     Bin(Temp, BinOp, Temp, Temp, Type),
     /// Wrapping integer arithmetic (`wrapping_add` etc.):
@@ -40,7 +43,13 @@ pub enum Inst {
     BinOverflow(Temp, BinOp, Temp, Temp, Type),
     Neg(Temp, Temp, Type),
     Not(Temp, Temp),
+    // IR completeness: handled by codegen/opt;
+    // lowering emits the Cast/address forms today.
+    #[allow(dead_code)]
     ToFloat(Temp, Temp),
+    // IR completeness: handled by codegen/opt;
+    // lowering emits the Cast/address forms today.
+    #[allow(dead_code)]
     ToInt(Temp, Temp),
     /// Checked explicit conversion between numeric types (and
     /// Char <-> integer): overflow, NaN/infinity to integer and
@@ -56,6 +65,9 @@ pub enum Inst {
     AllocBox(Temp, usize), // zeroed heap box of N 8-byte slots
     FieldLoad(Temp, Temp, usize, Type),
     FieldStore(Temp, usize, Temp),
+    // IR completeness: handled by codegen/opt;
+    // lowering emits the Cast/address forms today.
+    #[allow(dead_code)]
     FieldAddr(Temp, Temp, usize),
     DropLocal(Local, Type),
     /// Static field cell load/store (`Owner$field` global
@@ -261,6 +273,7 @@ impl YirModule {
             "yev_rt_net_clear_error",
             "yev_rt_net_idna_to_ascii",
             "yev_rt_net_search_domains",
+            "yev_rt_net_dnssec_last_status",
             "yev_rt_tcp_connect_happy",
             "yev_rt_tcp_connect_start",
             "yev_rt_sock_connect_result",
@@ -2079,13 +2092,6 @@ impl<'a> Lower<'a> {
         (tail, ty)
     }
 
-    fn loop_target(
-        &self,
-        label: &Option<String>,
-    ) -> Option<(Option<String>, String, String, usize, usize)> {
-        self.loop_target_idx(label).map(|(_, target)| target)
-    }
-
     fn loop_target_idx(
         &self,
         label: &Option<String>,
@@ -3272,18 +3278,6 @@ impl<'a> Lower<'a> {
         let t = self.temp(ret.clone());
         self.emit(Inst::LoadLocal(t, result));
         (t, ret.clone())
-    }
-
-    /// Call a computed property's getter (`value: None`) or setter.
-    fn property_call(
-        &mut self,
-        base_t: Temp,
-        base_ty: &Type,
-        prop: &str,
-        setter: bool,
-        value: Option<Temp>,
-    ) -> Option<(Temp, Type)> {
-        self.property_call_direct(base_t, base_ty, prop, setter, value, false)
     }
 
     fn property_call_direct(
