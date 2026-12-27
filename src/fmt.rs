@@ -70,6 +70,7 @@ pub fn format_program_with_source(prog: &Program, source: &str) -> String {
             .get(index + 1)
             .map(item_start)
             .unwrap_or((usize::MAX, usize::MAX));
+        fmt.insert_semi_tail(&mut text, item_span(item).end_pos(), 0);
         fmt.take_trailing(
             item_span(item).line,
             item_span(item).end_pos().0,
@@ -90,21 +91,38 @@ pub fn format_program_with_source(prog: &Program, source: &str) -> String {
     wrap_long_lines(&out)
 }
 
-/// Line wrapping (closure stage 9): a formatted line longer
-/// than 100 columns that contains a call/argument or list
-/// bracket with top-level commas is broken one argument per
-/// line, indented one level, closing bracket on its own line.
-/// Applied recursively to still-long argument lines. Lines with
-/// trailing comments and lines without a breakable bracket are
-/// left alone. Idempotent because the AST printer re-emits the
+/// Line wrapping (closure stage 9, extended closure21): a
+/// formatted line longer than 100 columns is broken at the
+/// first construct that can break, in order: a bracket,
+/// brace or generic-angle list with top-level commas (one
+/// element per line, closing bracket on its own line), a
+/// top-level binary-operator chain, a method/field dot
+/// chain, or a lambda parameter list between pipes.
+/// Applied recursively to still-long resulting lines (a
+/// long head or tail wraps at its own dots/operators).
+/// A trailing line comment is detached, the code wrapped,
+/// and the comment re-attached to the last line, so a
+/// commented long line wraps like an uncommented one.
+/// Lines inside a block comment, and a line that is only a
+/// comment, are never touched: wrapping comment text
+/// would corrupt it (closure21; it previously did).
+/// Idempotent because the AST printer re-emits the
 /// single-line form and this pass re-wraps it identically.
+/// A line with nothing breakable (one long string literal,
+/// one long name) stays long, honestly.
 const FMT_MAX_WIDTH: usize = 100;
 
 fn wrap_long_lines(text: &str) -> String {
     let mut out = String::new();
+    let mut in_block_comment = false;
     for line in text.lines() {
-        out.push_str(&wrap_one_line(line));
+        if in_block_comment {
+            out.push_str(line);
+        } else {
+            out.push_str(&wrap_one_line(line));
+        }
         out.push('\n');
+        in_block_comment = block_comment_state(line, in_block_comment);
     }
     if !text.ends_with('\n') && out.ends_with('\n') {
         out.pop();
@@ -112,44 +130,571 @@ fn wrap_long_lines(text: &str) -> String {
     out
 }
 
-fn wrap_one_line(line: &str) -> String {
-    if line.chars().count() <= FMT_MAX_WIDTH {
-        return line.to_string();
-    }
-    // Find the first '(' or '[' outside strings/comments whose
-    // matching close holds a top-level comma.
-    let bytes: Vec<char> = line.chars().collect();
-    let mut in_string = false;
-    let mut escaped = false;
+/// Whether `line` ends inside a block comment, given the
+/// state it started in. Strings, char literals and line
+/// comments are skipped so comment markers inside them do
+/// not flip the state.
+fn block_comment_state(line: &str, mut in_block: bool) -> bool {
+    let chars: Vec<char> = line.chars().collect();
     let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                in_string = false;
+    while i < chars.len() {
+        if in_block {
+            if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                in_block = false;
+                i += 2;
+            } else {
+                i += 1;
             }
-            i += 1;
             continue;
         }
-        if c == '"' {
-            in_string = true;
-        } else if c == '/' && i + 1 < bytes.len() && bytes[i + 1] == '/' {
-            return line.to_string();
-        } else if c == '(' || c == '[' {
-            if let Some(wrapped) = try_wrap_at(line, &bytes, i) {
-                return wrapped;
+        match chars[i] {
+            '"' => {
+                i += 1;
+                while i < chars.len() {
+                    if chars[i] == '\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if chars[i] == '"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
             }
+            '\'' if chars.get(i + 2) == Some(&'\'') => i += 3,
+            '\'' if chars.get(i + 1) == Some(&'\\') && chars.get(i + 3) == Some(&'\'') => i += 4,
+            '/' if chars.get(i + 1) == Some(&'/') => break,
+            '/' if chars.get(i + 1) == Some(&'*') => {
+                in_block = true;
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    in_block
+}
+
+/// Byte index of a trailing `//` comment outside strings,
+/// char literals and block comments, if any.
+fn trailing_line_comment(line: &str) -> Option<usize> {
+    let chars: Vec<(usize, char)> = line.char_indices().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let (byte, c) = chars[i];
+        match c {
+            '"' => {
+                i += 1;
+                while i < chars.len() {
+                    if chars[i].1 == '\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if chars[i].1 == '"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            '\'' if chars.get(i + 2).map(|(_, c)| *c) == Some('\'') => i += 3,
+            '\'' if chars.get(i + 1).map(|(_, c)| *c) == Some('\\')
+                && chars.get(i + 3).map(|(_, c)| *c) == Some('\'') =>
+            {
+                i += 4
+            }
+            '/' if chars.get(i + 1).map(|(_, c)| *c) == Some('/') => return Some(byte),
+            '/' if chars.get(i + 1).map(|(_, c)| *c) == Some('*') => {
+                i += 2;
+                while i + 1 < chars.len() && !(chars[i].1 == '*' && chars[i + 1].1 == '/') {
+                    i += 1;
+                }
+                i = (i + 2).min(chars.len());
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn wrap_one_line(line: &str) -> String {
+    wrap_one_line_d(line, 0)
+}
+
+/// Depth-bounded wrapping: a pathological line whose
+/// wrapped form keeps re-wrapping (found in std/toml.yev,
+/// closure21) must not recurse until the stack overflows.
+/// The bound is deterministic, so idempotence holds: the
+/// printer re-emits the single-line form and this pass
+/// re-wraps it to the same bounded result.
+const FMT_WRAP_MAX_DEPTH: usize = 8;
+
+fn wrap_one_line_d(line: &str, depth: usize) -> String {
+    if depth > FMT_WRAP_MAX_DEPTH || line.chars().count() <= FMT_MAX_WIDTH {
+        return line.to_string();
+    }
+    let trimmed = line.trim_start();
+    if trimmed.starts_with("//") || (trimmed.starts_with("/*") && trimmed.ends_with("*/")) {
+        // A comment-only line cannot wrap.
+        return line.to_string();
+    }
+    if let Some(at) = trailing_line_comment(line) {
+        let code = line[..at].trim_end();
+        if code.chars().count() > FMT_MAX_WIDTH {
+            let wrapped = wrap_code_line(code, depth);
+            if wrapped != code {
+                return format!("{wrapped} {}", &line[at..]);
+            }
+        }
+        return line.to_string();
+    }
+    wrap_code_line(line, depth)
+}
+
+/// Wrap one long code line (no trailing line comment).
+fn wrap_code_line(line: &str, depth: usize) -> String {
+    // First bracket/brace/angle list with top-level commas.
+    let bytes: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            '"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == '\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == '"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            '\'' if bytes.get(i + 2) == Some(&'\'') => {
+                i += 3;
+                continue;
+            }
+            '/' if bytes.get(i + 1) == Some(&'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == '*' && bytes[i + 1] == '/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            '(' | '[' | '{' => {
+                if let Some(wrapped) = try_wrap_at(line, &bytes, i, depth) {
+                    return wrap_result_lines(&wrapped, depth);
+                }
+            }
+            '<' if i > 0
+                && (bytes[i - 1].is_alphanumeric()
+                    || bytes[i - 1] == '_'
+                    || bytes[i - 1] == '>')
+                && bytes
+                    .get(i + 1)
+                    .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '&' | '(')) =>
+            {
+                if let Some(wrapped) = try_wrap_angle(line, &bytes, i, depth) {
+                    return wrap_result_lines(&wrapped, depth);
+                }
+            }
+            _ => {}
         }
         i += 1;
     }
-    // Closure16 stage 9: a long line with no breakable
-    // bracket (a binary-operator chain) wraps at its
-    // top-level operators instead of staying over width.
-    wrap_at_operators(line).unwrap_or_else(|| line.to_string())
+    if let Some(wrapped) = wrap_at_operators(line) {
+        return wrap_result_lines(&wrapped, depth);
+    }
+    if let Some(wrapped) = wrap_at_dots(line) {
+        return wrap_result_lines(&wrapped, depth);
+    }
+    if let Some(wrapped) = wrap_lambda_params(line) {
+        return wrap_result_lines(&wrapped, depth);
+    }
+    line.to_string()
+}
+
+/// Recursively wrap any still-long line of a wrapped
+/// result (a long head before the bracket, a long tail
+/// after it, a long segment). Each recursive call works
+/// on a strictly shorter line than the original, so this
+/// terminates; a line that cannot wrap stays as it is.
+fn wrap_result_lines(text: &str, depth: usize) -> String {
+    text.lines()
+        .map(|line| {
+            if line.chars().count() > FMT_MAX_WIDTH {
+                wrap_one_line_d(line, depth + 1)
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Wrap a long method/field chain at its top-level dots:
+/// `let x = obj.first().second().third()...;` breaks
+/// before a `.name`, continuation lines indented one
+/// extra level, segments packed greedily to the width
+/// (closure21 stage 9). Only dots at bracket depth 0
+/// outside strings, char literals and block comments
+/// count; ranges (`..`), spreads (`...`) and float
+/// literals (`1.5`) never break. `?.` breaks before the
+/// `?`. The token stream is unchanged.
+fn wrap_at_dots(line: &str) -> Option<String> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut breaks: Vec<usize> = Vec::new(); // char index of '.' or '?' of '?.'
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '"' => {
+                i += 1;
+                while i < chars.len() {
+                    if chars[i] == '\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if chars[i] == '"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            '\'' if chars.get(i + 2) == Some(&'\'') => {
+                i += 3;
+                continue;
+            }
+            '/' if chars.get(i + 1) == Some(&'*') => {
+                i += 2;
+                while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                    i += 1;
+                }
+                i = (i + 2).min(chars.len());
+                continue;
+            }
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            '.' if depth == 0 => {
+                let prev = if i == 0 { None } else { Some(chars[i - 1]) };
+                let next = chars.get(i + 1).copied();
+                let safe_nav = prev == Some('?');
+                let breakable = next.is_some_and(|n| n.is_alphanumeric() || n == '_')
+                    && prev.is_some_and(|p| {
+                        p.is_alphanumeric() || matches!(p, '_' | ')' | ']' | '?' | '>')
+                    })
+                    && !(prev.is_some_and(|p| p.is_ascii_digit())
+                        && next.is_some_and(|n| n.is_ascii_digit()));
+                if breakable {
+                    breaks.push(if safe_nav { i - 1 } else { i });
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if breaks.len() < 2 {
+        return None;
+    }
+    let indent_len = line.len() - line.trim_start().len();
+    let indent = &line[..indent_len];
+    let cont = format!("{indent}    ");
+    let char_to_byte = |idx: usize| -> usize {
+        line.char_indices()
+            .nth(idx)
+            .map(|(b, _)| b)
+            .unwrap_or(line.len())
+    };
+    let mut segments: Vec<String> = Vec::new();
+    segments.push(line[..char_to_byte(breaks[0])].to_string());
+    for (n, at) in breaks.iter().enumerate() {
+        let end = breaks.get(n + 1).copied().unwrap_or(chars.len());
+        segments.push(line[char_to_byte(*at)..char_to_byte(end)].to_string());
+    }
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut current = segments[0].clone();
+    for segment in &segments[1..] {
+        if current.chars().count() + segment.chars().count() <= FMT_MAX_WIDTH {
+            current.push_str(segment);
+        } else {
+            out_lines.push(current);
+            current = format!("{cont}{segment}");
+        }
+    }
+    out_lines.push(current);
+    if out_lines.len() < 2 {
+        return None;
+    }
+    Some(out_lines.join("\n"))
+}
+
+/// Wrap a long lambda parameter list between its pipes:
+/// `let f = |alpha: Int, beta: Int, ...| body;` breaks
+/// one parameter per line, closing pipe starting the body
+/// line (closure21 stage 9). Only a pipe in lambda
+/// position (after `=`, `(`, `,`, `[`, `return` or
+/// `async`) whose parameter text looks like a parameter
+/// list counts, so or-patterns never break here.
+fn wrap_lambda_params(line: &str) -> Option<String> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '"' {
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == '"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i = (i + 2).min(chars.len());
+            continue;
+        }
+        if chars[i] != '|' || chars.get(i + 1) == Some(&'|') {
+            i += 1;
+            continue;
+        }
+        // Lambda position?
+        let before: String = chars[..i].iter().collect();
+        let before = before.trim_end();
+        let lambda_pos = before.ends_with('=')
+            || before.ends_with('(')
+            || before.ends_with(',')
+            || before.ends_with('[')
+            || before.ends_with("return")
+            || before.ends_with("async");
+        if !lambda_pos {
+            i += 1;
+            continue;
+        }
+        // Find the closing pipe and top-level commas.
+        let mut depth = 0i32;
+        let mut angle = 0i32;
+        let mut commas: Vec<usize> = Vec::new();
+        let mut close: Option<usize> = None;
+        let mut j = i + 1;
+        while j < chars.len() {
+            match chars[j] {
+                '"' => {
+                    j += 1;
+                    while j < chars.len() && chars[j] != '"' {
+                        if chars[j] == '\\' {
+                            j += 1;
+                        }
+                        j += 1;
+                    }
+                }
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                '<' if j > 0 && (chars[j - 1].is_alphanumeric() || chars[j - 1] == '_') => {
+                    angle += 1
+                }
+                '>' if angle > 0 => angle -= 1,
+                ',' if depth == 0 && angle == 0 => commas.push(j),
+                '|' if depth == 0 && chars.get(j + 1) != Some(&'|') => {
+                    close = Some(j);
+                    break;
+                }
+                ';' if depth == 0 => break,
+                _ => {}
+            }
+            j += 1;
+        }
+        let close = close?;
+        if commas.is_empty() {
+            return None;
+        }
+        let params: String = chars[i + 1..close].iter().collect();
+        if params.contains("=>") || params.contains('{') && !params.contains("fn(") {
+            return None;
+        }
+        let char_to_byte = |idx: usize| -> usize {
+            line.char_indices()
+                .nth(idx)
+                .map(|(b, _)| b)
+                .unwrap_or(line.len())
+        };
+        let indent_len = line.len() - line.trim_start().len();
+        let indent = &line[..indent_len];
+        let arg_indent = format!("{indent}    ");
+        let mut parts: Vec<String> = Vec::new();
+        let mut start = i + 1;
+        for comma in &commas {
+            parts.push(
+                line[char_to_byte(start)..char_to_byte(*comma)]
+                    .trim()
+                    .to_string(),
+            );
+            start = comma + 1;
+        }
+        parts.push(
+            line[char_to_byte(start)..char_to_byte(close)]
+                .trim()
+                .to_string(),
+        );
+        if parts.iter().any(|p| p.is_empty()) {
+            return None;
+        }
+        let mut out = String::new();
+        out.push_str(&line[..char_to_byte(i + 1)]);
+        out.push('\n');
+        for (idx, part) in parts.iter().enumerate() {
+            out.push_str(&arg_indent);
+            out.push_str(part);
+            if idx + 1 < parts.len() {
+                out.push(',');
+            }
+            out.push('\n');
+        }
+        out.push_str(indent);
+        out.push_str(&line[char_to_byte(close)..]);
+        return Some(out);
+    }
+    None
+}
+
+/// Wrap a long generic type argument list at its angle
+/// brackets: `Map<String, List<...>>` breaks one argument
+/// per line like a call (closure21 stage 9). The opener
+/// must touch the type name (`Map<`, never a spaced
+/// comparison), and commas count only at angle depth 1
+/// outside any bracket.
+fn try_wrap_angle(line: &str, bytes: &[char], open: usize, wrap_depth: usize) -> Option<String> {
+    let mut angle = 0i32;
+    let mut depth = 0i32;
+    let mut commas: Vec<usize> = Vec::new();
+    let mut close: Option<usize> = None;
+    let mut i = open;
+    while i < bytes.len() {
+        match bytes[i] {
+            '"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == '\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == '"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            '/' if bytes.get(i + 1) == Some(&'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == '*' && bytes[i + 1] == '/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            '<' if i > 0
+                && (bytes[i - 1].is_alphanumeric()
+                    || bytes[i - 1] == '_'
+                    || bytes[i - 1] == '>') =>
+            {
+                angle += 1
+            }
+            '>' if angle > 0 => {
+                angle -= 1;
+                if angle == 0 {
+                    close = Some(i);
+                    break;
+                }
+            }
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+            }
+            ',' if angle == 1 && depth == 0 => commas.push(i),
+            ';' if angle == 1 && depth == 0 => return None,
+            _ => {}
+        }
+        i += 1;
+    }
+    let close = close?;
+    if commas.is_empty() {
+        return None;
+    }
+    Some(wrap_parts(line, open, close, &commas, wrap_depth))
+}
+
+/// Shared one-element-per-line rendering for bracket,
+/// brace and angle wrapping: head through the opener,
+/// each element indented one level (recursively wrapped
+/// when still long), closing bracket with the tail.
+fn wrap_parts(
+    line: &str,
+    open: usize,
+    close: usize,
+    commas: &[usize],
+    wrap_depth: usize,
+) -> String {
+    let indent_len = line.len() - line.trim_start().len();
+    let indent = &line[..indent_len];
+    let arg_indent = format!("{indent}    ");
+    let char_to_byte = |idx: usize| -> usize {
+        line.char_indices()
+            .nth(idx)
+            .map(|(b, _)| b)
+            .unwrap_or(line.len())
+    };
+    let mut parts: Vec<String> = Vec::new();
+    let mut start = open + 1;
+    for comma in commas {
+        parts.push(
+            line[char_to_byte(start)..char_to_byte(*comma)]
+                .trim()
+                .to_string(),
+        );
+        start = comma + 1;
+    }
+    parts.push(
+        line[char_to_byte(start)..char_to_byte(close)]
+            .trim()
+            .to_string(),
+    );
+    let head = &line[..char_to_byte(open + 1)];
+    let tail = &line[char_to_byte(close)..];
+    let mut out = String::new();
+    out.push_str(head);
+    out.push('\n');
+    for (idx, part) in parts.iter().enumerate() {
+        let arg_line = format!("{arg_indent}{part}");
+        let wrapped = wrap_one_line_d(&arg_line, wrap_depth + 1);
+        out.push_str(&wrapped);
+        if idx + 1 < parts.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str(indent);
+    out.push_str(tail);
+    out
 }
 
 /// Wrap a long line at top-level (depth-0) binary
@@ -164,12 +709,17 @@ fn wrap_one_line(line: &str) -> String {
 /// as for bracket wrapping. `None` when there is no
 /// top-level operator to break at.
 fn wrap_at_operators(line: &str) -> Option<String> {
-    const OPS: [&str; 16] = [
-        " && ", " || ", " == ", " != ", " <= ", " >= ", " ?? ", " + ", " - ", " * ", " / ", " % ",
-        " < ", " > ", " & ", " | ",
+    const OPS: [&str; 17] = [
+        " && ", " || ", " == ", " != ", " <= ", " >= ", " ?? ", " |> ", " + ", " - ", " * ", " / ",
+        " % ", " < ", " > ", " & ", " | ",
     ];
     let chars: Vec<char> = line.chars().collect();
-    let mut breaks: Vec<usize> = Vec::new(); // char index of the space before the operator
+    // Char index of the space before the operator, by
+    // bracket depth: depth 0 preferred, depth 1 (inside a
+    // single call/index bracket, e.g. a dot-chain
+    // continuation `.push("a" + "b" + ...)`) as fallback
+    // (closure21 stage 9).
+    let mut breaks_by_depth: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
     let mut depth = 0i32;
     let mut i = 0;
     while i < chars.len() {
@@ -218,16 +768,21 @@ fn wrap_at_operators(line: &str) -> Option<String> {
             }
             '(' | '[' | '{' => depth += 1,
             ')' | ']' | '}' => depth -= 1,
-            ' ' if depth == 0 => {
+            ' ' if (0..=1).contains(&depth) => {
                 let rest: String = chars[i..].iter().take(4).collect();
                 if OPS.iter().any(|op| rest.starts_with(op)) {
-                    breaks.push(i);
+                    breaks_by_depth[depth as usize].push(i);
                 }
             }
             _ => {}
         }
         i += 1;
     }
+    let breaks = if !breaks_by_depth[0].is_empty() {
+        breaks_by_depth.into_iter().next().expect("depth 0")
+    } else {
+        breaks_by_depth.into_iter().nth(1).expect("depth 1")
+    };
     if breaks.is_empty() {
         return None;
     }
@@ -268,32 +823,55 @@ fn wrap_at_operators(line: &str) -> Option<String> {
     Some(out_lines.join("\n"))
 }
 
-fn try_wrap_at(line: &str, bytes: &[char], open: usize) -> Option<String> {
+/// Try wrapping at the bracket/brace at `open`: its
+/// matching close must hold a top-level comma. A brace
+/// list (struct literal/pattern, import names) wraps
+/// like a call (closure21 stage 9); a brace holding a
+/// top-level `;` is a block, never a list, and is left
+/// alone. Strings, char literals and block comments are
+/// skipped, so commas inside them never split.
+fn try_wrap_at(line: &str, bytes: &[char], open: usize, wrap_depth: usize) -> Option<String> {
     let open_c = bytes[open];
-    let close_c = if open_c == '(' { ')' } else { ']' };
+    let close_c = match open_c {
+        '(' => ')',
+        '[' => ']',
+        '{' => '}',
+        _ => return None,
+    };
     let mut depth = 0i32;
     let mut angle = 0i32;
-    let mut in_string = false;
-    let mut escaped = false;
     let mut commas: Vec<usize> = Vec::new();
     let mut close: Option<usize> = None;
     let mut i = open;
     while i < bytes.len() {
-        let c = bytes[i];
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                in_string = false;
+        match bytes[i] {
+            '"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == '\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == '"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
             }
-            i += 1;
-            continue;
-        }
-        match c {
-            '"' => in_string = true,
-            '/' if i + 1 < bytes.len() && bytes[i + 1] == '/' => return None,
+            '\'' if bytes.get(i + 2) == Some(&'\'') => {
+                i += 3;
+                continue;
+            }
+            '/' if bytes.get(i + 1) == Some(&'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == '*' && bytes[i + 1] == '/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
             '<' if i > 0
                 && (bytes[i - 1].is_alphanumeric()
                     || bytes[i - 1] == '_'
@@ -306,7 +884,7 @@ fn try_wrap_at(line: &str, bytes: &[char], open: usize) -> Option<String> {
             ')' | ']' | '}' => {
                 depth -= 1;
                 if depth == 0 {
-                    if c != close_c {
+                    if bytes[i] != close_c {
                         return None;
                     }
                     close = Some(i);
@@ -314,6 +892,7 @@ fn try_wrap_at(line: &str, bytes: &[char], open: usize) -> Option<String> {
                 }
             }
             ',' if depth == 1 && angle == 0 => commas.push(i),
+            ';' if depth == 1 && open_c == '{' => return None,
             _ => {}
         }
         i += 1;
@@ -322,51 +901,32 @@ fn try_wrap_at(line: &str, bytes: &[char], open: usize) -> Option<String> {
     if commas.is_empty() {
         return None;
     }
-    let indent_len = line.len() - line.trim_start().len();
-    let indent = &line[..indent_len];
-    let arg_indent = format!("{indent}    ");
     let char_to_byte = |idx: usize| -> usize {
         line.char_indices()
             .nth(idx)
             .map(|(b, _)| b)
             .unwrap_or(line.len())
     };
-    let mut parts: Vec<String> = Vec::new();
+    // An empty element (trailing comma) is not a list to
+    // break: `f(a,)` canonical form has none, but a
+    // one-element tuple `(a,)` must not wrap either.
     let mut start = open + 1;
     for comma in &commas {
-        parts.push(
-            line[char_to_byte(start)..char_to_byte(*comma)]
-                .trim()
-                .to_string(),
-        );
+        if line[char_to_byte(start)..char_to_byte(*comma)]
+            .trim()
+            .is_empty()
+        {
+            return None;
+        }
         start = comma + 1;
     }
-    parts.push(
-        line[char_to_byte(start)..char_to_byte(close)]
-            .trim()
-            .to_string(),
-    );
-    if parts.iter().any(|p| p.is_empty()) {
+    if line[char_to_byte(start)..char_to_byte(close)]
+        .trim()
+        .is_empty()
+    {
         return None;
     }
-    let head = &line[..char_to_byte(open + 1)];
-    let tail = &line[char_to_byte(close)..];
-    let mut out = String::new();
-    out.push_str(head);
-    out.push('\n');
-    for (idx, part) in parts.iter().enumerate() {
-        out.push_str(&arg_indent);
-        let arg_line = format!("{arg_indent}{part}");
-        let wrapped = wrap_one_line(&arg_line);
-        out.push_str(wrapped.trim_start());
-        if idx + 1 < parts.len() {
-            out.push(',');
-        }
-        out.push('\n');
-    }
-    out.push_str(indent);
-    out.push_str(tail);
-    Some(out)
+    Some(wrap_parts(line, open, close, &commas, wrap_depth))
 }
 
 /// Effective start of an expression: operator/postfix spans
@@ -379,6 +939,7 @@ fn expr_start(e: &Expr) -> (usize, usize) {
     match &e.kind {
         ExprKind::Binary(_, lhs, _)
         | ExprKind::Coalesce(lhs, _)
+        | ExprKind::Pipeline(lhs, _)
         | ExprKind::Call(lhs, _)
         | ExprKind::Field(lhs, _)
         | ExprKind::Index(lhs, _)
@@ -412,6 +973,8 @@ fn item_start(item: &Item) -> (usize, usize) {
         Item::Enum(e) => &e.annotations,
         Item::Const(c) => &c.annotations,
         Item::Class(c) => &c.annotations,
+        Item::Trait(t) => &t.annotations,
+        Item::TypeAlias(a) => &a.annotations,
         _ => &[],
     };
     start_with_annotations(anns, item_span(item))
@@ -477,6 +1040,23 @@ fn stmt_span(stmt: &Stmt) -> Span {
         | Stmt::GuardLet { span, .. } => *span,
         Stmt::LocalFn(decl) => decl.span,
         Stmt::Expr(e) => e.span,
+    }
+}
+
+/// Effective start of a statement: an expression
+/// statement's span sits on its operator/callee token, so
+/// a dot-wrapped call (`session.audit` newline `.push(..)`)
+/// would otherwise look like it starts a line later and
+/// invent a blank line before it on the second format
+/// (closure21 stage 9).
+fn stmt_start(stmt: &Stmt) -> (usize, usize) {
+    match stmt {
+        Stmt::Expr(e) => expr_start(e),
+        Stmt::LocalFn(decl) => start_with_annotations(&decl.annotations, decl.span),
+        _ => {
+            let span = stmt_span(stmt);
+            (span.line, span.col)
+        }
     }
 }
 
@@ -657,6 +1237,14 @@ impl CommentScanner {
     }
 }
 
+/// One `where` bound segment lifted out of the comment
+/// queue (closure23 stage 9; see `extract_where`).
+struct WhereSegment {
+    param: String,
+    tokens: Vec<String>,
+    comments: Vec<(usize, Comment)>,
+}
+
 struct Formatter {
     comments: Vec<Comment>,
     next_comment: usize,
@@ -671,6 +1259,175 @@ struct Formatter {
 impl Formatter {
     fn peek_comment(&self) -> Option<&Comment> {
         self.comments.get(self.next_comment)
+    }
+
+    fn source_char(&self, pos: (usize, usize)) -> Option<char> {
+        self.source_lines
+            .get(pos.0.checked_sub(1)?)
+            .and_then(|line| line.get(pos.1.checked_sub(1)?))
+            .copied()
+    }
+
+    /// The last non-whitespace source character before
+    /// `pos`, with its position.
+    fn prev_non_ws(&self, pos: (usize, usize)) -> Option<(char, (usize, usize))> {
+        let (mut line, mut col) = pos;
+        loop {
+            if col > 1 {
+                col -= 1;
+            } else if line > 1 {
+                line -= 1;
+                col = self.source_lines.get(line - 1).map_or(1, |l| l.len() + 1);
+                continue;
+            } else {
+                return None;
+            }
+            match self.source_char((line, col)) {
+                Some(c) if !c.is_whitespace() => return Some((c, (line, col))),
+                Some(_) => {}
+                None => {
+                    if line == 1 {
+                        return None;
+                    }
+                    line -= 1;
+                    col = self.source_lines.get(line - 1).map_or(1, |l| l.len() + 1);
+                }
+            }
+        }
+    }
+
+    /// Position of the `)` matching the `(` at `open`,
+    /// skipping strings, char literals and comments.
+    fn matching_close_paren(&self, open: (usize, usize)) -> Option<(usize, usize)> {
+        let mut depth = 0usize;
+        let mut line = open.0;
+        let mut scanned = 0usize;
+        while let Some(text) = self.source_lines.get(line - 1) {
+            let mut col = if line == open.0 { open.1 } else { 1 };
+            while col <= text.len() {
+                scanned += 1;
+                if scanned > 200_000 {
+                    return None;
+                }
+                let c = text[col - 1];
+                let next = text.get(col).copied();
+                match c {
+                    '"' => {
+                        col += 1;
+                        while col <= text.len() {
+                            match text[col - 1] {
+                                '\\' => col += 2,
+                                '"' => {
+                                    col += 1;
+                                    break;
+                                }
+                                _ => col += 1,
+                            }
+                        }
+                    }
+                    '\'' if text.get(col + 1) == Some(&'\'') => col += 3,
+                    '\'' if next == Some('\\') && text.get(col + 2) == Some(&'\'') => col += 4,
+                    '/' if next == Some('/') => break,
+                    '/' if next == Some('*') => {
+                        col += 2;
+                        let mut closed = false;
+                        while col <= text.len() {
+                            if text[col - 1] == '*' && text.get(col) == Some(&'/') {
+                                col += 2;
+                                closed = true;
+                                break;
+                            }
+                            col += 1;
+                        }
+                        if !closed {
+                            // Block comment continues on the
+                            // next line; the outer loop's
+                            // line advance must not lose it,
+                            // so give up rather than guess.
+                            return None;
+                        }
+                    }
+                    '(' => {
+                        depth += 1;
+                        col += 1;
+                    }
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some((line, col));
+                        }
+                        col += 1;
+                    }
+                    _ => col += 1,
+                }
+            }
+            line += 1;
+        }
+        None
+    }
+
+    /// Whether `e` was written inside dropped parentheses
+    /// (closure22 stage 9): its recorded end is a `)` (the
+    /// source-preserving parser records the closing paren
+    /// of a grouped expression) and the `(` immediately
+    /// before its start closes at that end (allowing
+    /// nested groups `((x))`, whose inner close sits
+    /// before the recorded outer end with only `)`s
+    /// between). A call argument's preceding `(` closes
+    /// after the argument's own end, so it is not grouped.
+    fn grouped_paren(&self, e: &Expr) -> bool {
+        if e.span.end_line == 0 || self.source_char(e.span.end_pos()) != Some(')') {
+            return false;
+        }
+        // The character before the expression, skipping
+        // whitespace and any comments sitting between the
+        // dropped `(` and the expression (`(/* c */ a)`).
+        let mut pos = expr_start(e);
+        let open = loop {
+            let Some((c, at)) = self.prev_non_ws(pos) else {
+                return false;
+            };
+            if let Some(comment) = self.comments.iter().find(|comment| {
+                let start = (comment.line, comment.col);
+                let last = comment.text.rsplit('\n').next().unwrap_or("");
+                let end = if comment.end_line == comment.line {
+                    (comment.line, comment.col + comment.text.chars().count())
+                } else {
+                    (comment.end_line, last.chars().count() + 1)
+                };
+                start <= at && at < end
+            }) {
+                pos = (comment.line, comment.col);
+                continue;
+            }
+            if c != '(' {
+                return false;
+            }
+            break at;
+        };
+        let Some(close) = self.matching_close_paren(open) else {
+            return false;
+        };
+        if close > e.span.end_pos() {
+            return false;
+        }
+        // Between the inner group's close and the recorded
+        // end there may only be further closing parens.
+        let mut pos = close;
+        while pos < e.span.end_pos() {
+            pos = if pos.1 > self.source_lines.get(pos.0 - 1).map_or(0, |l| l.len()) {
+                (pos.0 + 1, 1)
+            } else {
+                (pos.0, pos.1 + 1)
+            };
+            match self.source_char(pos) {
+                Some(')') if pos == e.span.end_pos() => return true,
+                Some(')') => {}
+                Some(c) if c.is_whitespace() => {}
+                _ => return false,
+            }
+        }
+        close == e.span.end_pos()
     }
 
     /// Emit pending comments starting before `pos`, at
@@ -777,6 +1534,164 @@ impl Formatter {
         out
     }
 
+    /// Like `take_inline_before`, but a comment directly
+    /// after a `(` is left for the grouped sub-expression
+    /// it opens (`(/* c */ 1 + 2) * 3`, closure23 round 2:
+    /// the outer composite used to claim it and print it
+    /// before the parentheses).
+    fn take_inline_before_deferring_grouped(
+        &mut self,
+        pos: (usize, usize),
+        indent: usize,
+    ) -> String {
+        let mut out = String::new();
+        while let Some(comment) = self.peek_comment() {
+            if (comment.line, comment.col) >= pos
+                || matches!(
+                    self.prev_non_ws((comment.line, comment.col)),
+                    Some(('(', _))
+                )
+            {
+                break;
+            }
+            let comment = comment.clone();
+            self.next_comment += 1;
+            if comment.text.starts_with("//") {
+                out.push_str(&comment.text);
+                out.push('\n');
+                out.push_str(&"    ".repeat(indent + 1));
+            } else {
+                let pad = "    ".repeat(indent + 1);
+                out.push_str(&render_comment(&comment.text, &pad));
+                out.push(' ');
+            }
+        }
+        out
+    }
+
+    /// Whether only whitespace and comments sit in the
+    /// source range `[start, end)`.
+    fn code_range_empty(&self, start: (usize, usize), end: (usize, usize)) -> bool {
+        let (mut line, mut col) = start;
+        while (line, col) < end {
+            let Some(chars) = self.source_lines.get(line - 1) else {
+                return false;
+            };
+            if col > chars.len() {
+                line += 1;
+                col = 1;
+                continue;
+            }
+            let c = chars[col - 1];
+            let next = chars.get(col).copied();
+            if c.is_whitespace() {
+                col += 1;
+            } else if c == '/' && next == Some('/') {
+                col = chars.len() + 1;
+            } else if c == '/' && next == Some('*') {
+                col += 2;
+                loop {
+                    let Some(chars) = self.source_lines.get(line - 1) else {
+                        return false;
+                    };
+                    if col > chars.len() {
+                        line += 1;
+                        col = 1;
+                        if (line, col) >= end {
+                            break;
+                        }
+                        continue;
+                    }
+                    if chars[col - 1] == '*' && chars.get(col) == Some(&'/') {
+                        col += 2;
+                        break;
+                    }
+                    col += 1;
+                }
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Comments written directly after a token (`a. /* c */
+    /// b`, `a?. /* c */ b`, closure23 round 2), as a
+    /// leading-space fragment the caller prints between
+    /// the token and what follows. Claimed only when
+    /// nothing but whitespace/comments sits between the
+    /// token and the comment, so a comment after the
+    /// following name is never stolen here.
+    fn take_after_token(
+        &mut self,
+        token_pos: (usize, usize),
+        token_len: usize,
+        indent: usize,
+    ) -> String {
+        let start = (token_pos.0, token_pos.1 + token_len);
+        let mut out = String::new();
+        while let Some(comment) = self.peek_comment() {
+            let pos = (comment.line, comment.col);
+            if pos < start || !self.code_range_empty(start, pos) {
+                break;
+            }
+            let comment = comment.clone();
+            self.next_comment += 1;
+            if out.is_empty() {
+                out.push(' ');
+            }
+            if comment.text.starts_with("//") {
+                out.push_str(&comment.text);
+                out.push('\n');
+                out.push_str(&"    ".repeat(indent + 1));
+            } else {
+                let pad = "    ".repeat(indent + 1);
+                out.push_str(&render_comment(&comment.text, &pad));
+                out.push(' ');
+            }
+        }
+        out
+    }
+
+    /// Render a qualified / bracketed head (`a::b`,
+    /// `Option<`, `m!`, `f::<`) with a comment between
+    /// its tokens in its exact slot (closure23 round 2).
+    /// The written head tokens must be exactly the
+    /// rendered ones; a comment after the head is not
+    /// scanned and keeps its own claim.
+    fn claim_head_tokens(
+        &mut self,
+        rendered: &str,
+        scan_from: (usize, usize),
+        boundary: (usize, usize),
+        indent: usize,
+    ) -> String {
+        let rendered_tokens: Vec<String> = pattern_tokens(rendered)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        let k = rendered_tokens.len();
+        if k < 2 || boundary <= scan_from {
+            return rendered.to_string();
+        }
+        let Some((source_tokens, _, comments)) = self.scan_source_limited(scan_from, boundary, k)
+        else {
+            return rendered.to_string();
+        };
+        if source_tokens != rendered_tokens {
+            return rendered.to_string();
+        }
+        let inside: Vec<(usize, (usize, usize))> = comments
+            .into_iter()
+            .filter(|(slot, _)| *slot > 0 && *slot < k)
+            .collect();
+        if inside.is_empty() {
+            return rendered.to_string();
+        }
+        self.claim_aligned(rendered.to_string(), &source_tokens, &inside, indent)
+            .unwrap_or_else(|| rendered.to_string())
+    }
+
     /// A comment after the last sub-expression of a bracketed
     /// construct (`compute(10, 20 /* c */)`, `[1, 2 /* c */]`)
     /// stays inside the brackets (closure13 stage 9; the
@@ -790,7 +1705,61 @@ impl Formatter {
         if e.span.end_line == 0 {
             return String::new();
         }
-        let inline = self.take_inline_before(e.span.end_pos(), indent);
+        // Closure22: for a grouped expression (`(f(x)
+        // /* c */)`) the recorded end is the dropped
+        // paren, not this construct's own close; a comment
+        // after the own close belongs to the paren (the
+        // `expr` wrapper prints it inside the parens), so
+        // stop before it instead of pulling it inside the
+        // brackets.
+        // Closure23 round 2: the recorded end can be the
+        // statement `;` (an expression statement's span
+        // end overwrites the call's), so claim only a
+        // comment whose following code starts with this
+        // construct's closing bracket (or a trailing
+        // comma before it), or which sits directly
+        // before a recorded closing bracket. A comment
+        // after the close (`println(1) /* c */;`) is
+        // left for the statement tail claim instead of
+        // moving inside the brackets.
+        let grouped = self.grouped_paren(e);
+        let mut inline = String::new();
+        while let Some(comment) = self.peek_comment() {
+            if (comment.line, comment.col) >= e.span.end_pos() {
+                break;
+            }
+            if grouped
+                && matches!(
+                    self.prev_non_ws((comment.line, comment.col)),
+                    Some((')' | ']' | '}', _))
+                )
+            {
+                break;
+            }
+            let inside = match self.code_between(comment, e.span.end_pos()) {
+                Some(code) => {
+                    (code.is_empty()
+                        && matches!(self.source_char(e.span.end_pos()), Some(')' | ']' | '}')))
+                        || code.starts_with([')', ']', '}'])
+                        || (code.starts_with(',') && code[1..].starts_with([')', ']', '}']))
+                }
+                None => false,
+            };
+            if !inside {
+                break;
+            }
+            let comment = comment.clone();
+            self.next_comment += 1;
+            if comment.text.starts_with("//") {
+                inline.push_str(&comment.text);
+                inline.push('\n');
+                inline.push_str(&"    ".repeat(indent + 1));
+            } else {
+                let pad = "    ".repeat(indent + 1);
+                inline.push_str(&render_comment(&comment.text, &pad));
+                inline.push(' ');
+            }
+        }
         if inline.is_empty() {
             return String::new();
         }
@@ -963,15 +1932,19 @@ impl Formatter {
     /// used to relocate before the value/body that
     /// followed). `boundary` is where the construct after
     /// the pattern starts (guard, arm body, or scrutinee)
-    /// and `marker` is the code that must appear between
-    /// the comment and that boundary for the comment to
-    /// belong to the pattern: `=>` for a match arm, `if`
-    /// at the end for a guarded arm, `=` at the end for a
-    /// let-pattern. A comment after the marker (inside
-    /// the guard/scrutinee) has none of it between itself
-    /// and the boundary and is not claimed here. Returns
-    /// "" or a leading-space fragment printed after the
-    /// rendered pattern.
+    /// and `marker` is the exact code that must appear
+    /// between the comment and that boundary for the
+    /// comment to belong after the pattern/name: `=>`
+    /// for a match arm, `if` for a guarded arm, `=` for
+    /// a let-pattern, `:`/`=`/`in` for a binding name
+    /// (closure23 stage 9: the claim used to accept any
+    /// code merely ending in the marker, so a comment
+    /// before the name — `let /* c */ x = 1`,
+    /// `{ x: 1, /* c */ y: 2 }` — was stolen to after
+    /// the name; interior pattern comments are claimed
+    /// by the alignment in `pattern_text_c`, not here).
+    /// Returns "" or a leading-space fragment printed
+    /// after the rendered pattern/name.
     fn take_pattern_comment(
         &mut self,
         boundary: (usize, usize),
@@ -984,13 +1957,7 @@ impl Formatter {
                 break;
             }
             let in_pattern = match self.code_between(comment, boundary) {
-                Some(code) => {
-                    if marker == "=>" {
-                        code.contains("=>")
-                    } else {
-                        code.ends_with(marker)
-                    }
-                }
+                Some(code) => code == marker,
                 None => false,
             };
             if !in_pattern {
@@ -1012,28 +1979,37 @@ impl Formatter {
         out
     }
 
-    /// A comment inside a type-parameter list
-    /// (`fn f<T /* c */>(v: T)`, closure17 stage 9)
-    /// stays inside the angle brackets; it used to
-    /// relocate before the first parameter. `boundary`
-    /// is where the parameter list (or return type, for
-    /// a parameterless declaration) starts: the comment
-    /// is claimed only when a `>` appears in the code
-    /// between it and the boundary, so a comment before
-    /// the first parameter itself is not claimed here.
-    /// Returns "" or a leading-space fragment printed
-    /// before the closing `>`.
-    fn take_type_param_comment(&mut self, boundary: (usize, usize), indent: usize) -> String {
+    /// A comment after the last sub-expression / sub-type /
+    /// header element of a construct, before the punctuation
+    /// that closes it (`let x = 1 + 2 /* c */;`,
+    /// `if a && b /* c */ {`, `List<Int /* c */>`,
+    /// closure21 stage 9): it stays in that exact place
+    /// instead of relocating to trailing position after the
+    /// `;` or inside the following block. Claimed only when
+    /// the comment starts before `boundary` (the closing
+    /// punctuation or following construct) and the code
+    /// between the comment and `boundary` satisfies `pred`
+    /// (usually empty: nothing but the comment sits between
+    /// the last element and the punctuation). Returns "" or
+    /// a leading-space fragment; a line comment continues
+    /// on the next line at `indent`, where the caller then
+    /// prints the punctuation.
+    fn take_tail_comment(
+        &mut self,
+        boundary: (usize, usize),
+        pred: &dyn Fn(&str) -> bool,
+        indent: usize,
+    ) -> String {
         let mut out = String::new();
         while let Some(comment) = self.peek_comment() {
             if (comment.line, comment.col) >= boundary {
                 break;
             }
-            let inside = match self.code_between(comment, boundary) {
-                Some(code) => code.contains('>'),
+            let claim = match self.code_between(comment, boundary) {
+                Some(code) => pred(&code),
                 None => false,
             };
-            if !inside {
+            if !claim {
                 break;
             }
             let comment = comment.clone();
@@ -1042,7 +2018,7 @@ impl Formatter {
                 out.push(' ');
                 out.push_str(&comment.text);
                 out.push('\n');
-                out.push_str(&"    ".repeat(indent + 1));
+                out.push_str(&"    ".repeat(indent));
             } else {
                 let pad = "    ".repeat(indent + 1);
                 out.push(' ');
@@ -1050,6 +2026,805 @@ impl Formatter {
             }
         }
         out
+    }
+
+    /// A comment after the last sub-expression of a
+    /// statement/item, before its `;` (`let x = 1 + 2
+    /// /* c */;`, closure21 stage 9), inserted before the
+    /// rendered `;` instead of trailing after it. `end_pos`
+    /// is the statement/item span end, which must be the
+    /// `;` itself in the source.
+    fn insert_semi_tail(&mut self, text: &mut String, end_pos: (usize, usize), indent: usize) {
+        if !text.ends_with(';') {
+            return;
+        }
+        let is_semi = self
+            .source_lines
+            .get(end_pos.0.wrapping_sub(1))
+            .and_then(|line| line.get(end_pos.1.wrapping_sub(1)))
+            == Some(&';');
+        if !is_semi {
+            return;
+        }
+        let tail = self.take_tail_comment(end_pos, &|code| code.is_empty(), indent);
+        if !tail.is_empty() {
+            text.insert_str(text.len() - 1, &tail);
+        }
+    }
+
+    /// Render a pattern with comments inside it in their
+    /// exact place (`Some(/* c */ v)`, `Rect(w /* c */, h)`,
+    /// `Point { x: /* c */ px, .. }`, `1 /* c */ | 2`,
+    /// closure21 stage 9). Patterns carry no spans, so the
+    /// placement is reconstructed from the source: the
+    /// rendered pattern's token sequence is aligned against
+    /// the source tokens starting at `scan_from` (up to the
+    /// `marker` token before `boundary`), and each comment
+    /// found between source tokens is re-inserted at the
+    /// aligned rendered slot. The alignment covers every
+    /// canonicalization that changes the token sequence
+    /// (closure22/23 stage 9): struct shorthand `x: x` ->
+    /// `x` (the field name and colon are deleted, so a
+    /// comment before the binding lands before the
+    /// shorthand name and one after it lands after), a
+    /// re-escaped or re-based literal (`"a\u{9}b"` ->
+    /// `"a\tb"`, `0x10` -> `16`: same literal class,
+    /// substituted), the inserted comma of a one-element
+    /// tuple pattern `(a)` -> `(a,)`, and a dropped
+    /// trailing comma (`(a, b /* c */,)` -> `(a, b /* c */)`,
+    /// `Point { x, .. /* c */, }`). The alignment is total
+    /// (closure23): any remaining token difference aligns
+    /// by cheapest edit, so a comment inside the pattern
+    /// always lands at its nearest rendered slot, never
+    /// after the whole pattern. A comment after the whole
+    /// pattern is claimed by `take_pattern_comment`.
+    fn pattern_text_c(
+        &mut self,
+        rendered: String,
+        scan_from: (usize, usize),
+        boundary: (usize, usize),
+        marker: &str,
+        indent: usize,
+    ) -> String {
+        let aligned = self
+            .scan_pattern_source(scan_from, boundary)
+            .and_then(|(mut source_tokens, _, comments)| {
+                // The scan runs to `boundary`, so the last
+                // token is the marker (`=>`, guard `if`, or
+                // let `=`) separating pattern from what
+                // follows; the pattern is everything before
+                // it. Comments at or after that slot sit
+                // after the pattern and stay for the
+                // after-pattern claim.
+                if source_tokens.last().map(String::as_str) != Some(marker) {
+                    return None;
+                }
+                source_tokens.pop();
+                let inside: Vec<(usize, (usize, usize))> = comments
+                    .into_iter()
+                    .filter(|(slot, _)| *slot < source_tokens.len())
+                    .collect();
+                Some((source_tokens, inside))
+            })
+            .and_then(|(source_tokens, inside)| {
+                self.claim_aligned(rendered.clone(), &source_tokens, &inside, indent)
+            });
+        let out = aligned.unwrap_or(rendered);
+        let comment = self.take_pattern_comment(boundary, marker, indent);
+        format!("{out}{comment}")
+    }
+
+    /// Align `source_tokens` against the rendered text and
+    /// claim the comments at the given source slots from
+    /// the head of the comment queue, re-inserting each at
+    /// its aligned rendered slot (closure23 stage 9; the
+    /// shared mechanism behind pattern, trait-use and
+    /// bound comment placement). `None` — claiming
+    /// nothing — when the queue head is not exactly those
+    /// comments, so a caller whose scan range was wrong
+    /// never steals a comment from elsewhere.
+    fn claim_aligned(
+        &mut self,
+        rendered: String,
+        source_tokens: &[String],
+        comments: &[(usize, (usize, usize))],
+        indent: usize,
+    ) -> Option<String> {
+        if !comments.iter().enumerate().all(|(i, (_, pos))| {
+            self.comments
+                .get(self.next_comment + i)
+                .is_some_and(|c| (c.line, c.col) == *pos)
+        }) {
+            return None;
+        }
+        let rendered_names: Vec<String> = pattern_tokens(&rendered)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        let slot_map = align_tokens(source_tokens, &rendered_names);
+        let claimed: Vec<(usize, Comment)> = comments
+            .iter()
+            .map(|(slot, _)| {
+                let comment = self.comments[self.next_comment].clone();
+                self.next_comment += 1;
+                (slot_map[*slot], comment)
+            })
+            .collect();
+        Some(insert_aligned_comments(rendered, &claimed, indent))
+    }
+
+    /// Remove and return the still-pending comments whose
+    /// start lies in `[start, end)`, in source order
+    /// (closure23 stage 9). A `where` clause canonicalizes
+    /// into the type-parameter list, which prints before
+    /// the clause's source position (after `implements`,
+    /// the parameters and the return type), so its
+    /// comments must be lifted out of the queue ahead of
+    /// the header comments that precede them in the
+    /// source but print after the type parameters.
+    fn extract_comments_between(
+        &mut self,
+        start: (usize, usize),
+        end: (usize, usize),
+    ) -> Vec<Comment> {
+        let mut taken = Vec::new();
+        let mut i = self.next_comment;
+        while i < self.comments.len() {
+            let pos = (self.comments[i].line, self.comments[i].col);
+            if pos >= start && pos < end {
+                taken.push(self.comments.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        taken
+    }
+
+    /// Lift comments written between a declaration
+    /// keyword and its name (`trait /* c */ Named`,
+    /// `let /* c */ x = 1`, `fn /* c */ f()`, closure23
+    /// stage 9; they used to relocate inside the body or
+    /// before the first member/parameter) out of the
+    /// queue, as a fragment printed before the name.
+    /// `boundary` is a position after the name.
+    fn extract_before_name(
+        &mut self,
+        start: (usize, usize),
+        name: &str,
+        boundary: (usize, usize),
+        indent: usize,
+    ) -> String {
+        let Some((tokens, positions, _)) = self.scan_source_limited(start, boundary, 32) else {
+            return String::new();
+        };
+        let Some(idx) = tokens
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, t)| t.as_str() == name)
+            .map(|(i, _)| i)
+        else {
+            return String::new();
+        };
+        // Only comments after the token immediately
+        // before the name (the declaration keyword):
+        // a comment between a modifier and that keyword
+        // (`abstract /* c */ class Shape`) belongs to
+        // the modifier head, claimed separately
+        // (closure23 round 2).
+        let extracted = self.extract_comments_between(positions[idx - 1], positions[idx]);
+        let mut out = String::new();
+        for comment in &extracted {
+            if comment.text.starts_with("//") {
+                out.push_str(&comment.text);
+                out.push('\n');
+                out.push_str(&"    ".repeat(indent + 1));
+            } else {
+                let pad = "    ".repeat(indent + 1);
+                out.push_str(&render_comment(&comment.text, &pad));
+                out.push(' ');
+            }
+        }
+        out
+    }
+
+    /// Render a declaration head — modifiers plus the
+    /// declaration keyword, or modifiers plus a field
+    /// name (`abstract class`, `pub abstract fn`,
+    /// `pure inline fn`, `pub lazy cache`) — with a
+    /// comment between any two head tokens in its exact
+    /// slot (closure23 round 2; it used to print as a
+    /// leading comment line, or before the name). The
+    /// written head tokens are the rendered ones in some
+    /// order (modifiers canonicalize: `inline pure` ->
+    /// `pure inline`), so a comment follows the token it
+    /// was written after. A comment still pending before
+    /// the head sat between an annotation and the
+    /// declaration and prints before the head. Claims
+    /// nothing when the source head is not exactly the
+    /// rendered token multiset, or the queue head is not
+    /// exactly these comments. `boundary` is a position
+    /// after the head (the name, parameters, or type).
+    fn claim_modifier_head(
+        &mut self,
+        rendered_head: &str,
+        scan_from: (usize, usize),
+        boundary: (usize, usize),
+        indent: usize,
+    ) -> String {
+        let rendered_tokens: Vec<String> = pattern_tokens(rendered_head)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        let k = rendered_tokens.len();
+        if k == 0 || boundary <= scan_from {
+            return rendered_head.to_string();
+        }
+        let Some((source_tokens, _, comments)) = self.scan_source_limited(scan_from, boundary, k)
+        else {
+            return rendered_head.to_string();
+        };
+        if source_tokens.len() != k {
+            return rendered_head.to_string();
+        }
+        let mut sorted_source = source_tokens.clone();
+        let mut sorted_rendered = rendered_tokens.clone();
+        sorted_source.sort();
+        sorted_rendered.sort();
+        if sorted_source != sorted_rendered {
+            return rendered_head.to_string();
+        }
+        // Pending comments before the head (between an
+        // annotation and the declaration), then the head
+        // comments in source order.
+        let mut expected: Vec<(usize, (usize, usize))> = Vec::new();
+        let mut i = self.next_comment;
+        while let Some(comment) = self.comments.get(i) {
+            if (comment.line, comment.col) >= scan_from {
+                break;
+            }
+            expected.push((0, (comment.line, comment.col)));
+            i += 1;
+        }
+        for (slot, pos) in comments {
+            if slot == 0 || slot >= k {
+                continue;
+            }
+            // The comment follows source token `slot - 1`;
+            // print it after that token's rendered place.
+            let token = &source_tokens[slot - 1];
+            let occurrence = source_tokens[..slot].iter().filter(|t| *t == token).count();
+            let rendered_slot = rendered_tokens
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| *t == token)
+                .nth(occurrence - 1)
+                .map(|(idx, _)| idx + 1)
+                .unwrap_or(slot);
+            expected.push((rendered_slot, pos));
+        }
+        if !expected.iter().enumerate().all(|(j, (_, pos))| {
+            self.comments
+                .get(self.next_comment + j)
+                .is_some_and(|c| (c.line, c.col) == *pos)
+        }) {
+            return rendered_head.to_string();
+        }
+        let claimed: Vec<(usize, Comment)> = expected
+            .into_iter()
+            .map(|(slot, _)| {
+                let comment = self.comments[self.next_comment].clone();
+                self.next_comment += 1;
+                (slot, comment)
+            })
+            .collect();
+        insert_aligned_comments(rendered_head.to_string(), &claimed, indent)
+    }
+
+    /// Render one annotation with a comment inside it
+    /// in its exact slot (`@derive(/* c */ Clone, Eq
+    /// /* c */)`, `@ /* c */ derive(Clone)`, closure23
+    /// round 2; it used to relocate inside the following
+    /// body). A comment pending before the annotation
+    /// sat between two annotations and prints before it.
+    fn claim_annotation(&mut self, ann: &Annotation, indent: usize) -> String {
+        let rendered = annotation_text(ann);
+        let rendered_tokens: Vec<String> = pattern_tokens(&rendered)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        let k = rendered_tokens.len();
+        let scan_from = (ann.span.line, ann.span.col);
+        let Some((source_tokens, _, comments)) =
+            self.scan_source_limited(scan_from, (ann.span.line + 50, 1), k)
+        else {
+            return rendered;
+        };
+        if source_tokens.len() != k
+            || !source_tokens
+                .iter()
+                .zip(&rendered_tokens)
+                .all(|(a, b)| a == b || (a.starts_with('"') && b.starts_with('"')))
+        {
+            return rendered;
+        }
+        let mut expected: Vec<(usize, (usize, usize))> = Vec::new();
+        let mut i = self.next_comment;
+        while let Some(comment) = self.comments.get(i) {
+            if (comment.line, comment.col) >= scan_from {
+                break;
+            }
+            expected.push((0, (comment.line, comment.col)));
+            i += 1;
+        }
+        for (slot, pos) in comments {
+            if slot < k {
+                expected.push((slot, pos));
+            }
+        }
+        if !expected.iter().enumerate().all(|(j, (_, pos))| {
+            self.comments
+                .get(self.next_comment + j)
+                .is_some_and(|c| (c.line, c.col) == *pos)
+        }) {
+            return rendered;
+        }
+        let claimed: Vec<(usize, Comment)> = expected
+            .into_iter()
+            .map(|(slot, _)| {
+                let comment = self.comments[self.next_comment].clone();
+                self.next_comment += 1;
+                (slot, comment)
+            })
+            .collect();
+        insert_aligned_comments(rendered, &claimed, indent)
+    }
+
+    /// Render a trait use with comments inside it in
+    /// their exact place (`Sized<Int /* c */>`,
+    /// `Conv</* c */ Int, String>`, closure23 stage 9;
+    /// it used to print after the trait or inside the
+    /// following body). `span` is the trait name, and
+    /// `boundary` is where the next construct starts; the
+    /// use's own token extent is found by angle-bracket
+    /// balance, so a comment after the use (before a
+    /// comma, `where`, or `{`) prints after it and a
+    /// comment beyond that is never claimed here.
+    fn trait_use_text_c(
+        &mut self,
+        name: &str,
+        span: Span,
+        boundary: (usize, usize),
+        indent: usize,
+    ) -> String {
+        let rendered = trait_use_display(name);
+        let start = (span.line, span.col);
+        if boundary <= start {
+            return rendered;
+        }
+        let Some((tokens, _, comments)) = self.scan_pattern_source(start, boundary) else {
+            return rendered;
+        };
+        let base = rendered.split('<').next().unwrap_or(&rendered);
+        if tokens.first().map(String::as_str) != Some(base) {
+            return rendered;
+        }
+        let use_len = if tokens.get(1).map(String::as_str) == Some("<") {
+            let mut depth = 0usize;
+            let mut end = None;
+            for (i, token) in tokens.iter().enumerate().skip(1) {
+                match token.as_str() {
+                    "<" => depth += 1,
+                    ">" => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = Some(i + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            match end {
+                Some(end) => end,
+                None => return rendered,
+            }
+        } else {
+            1
+        };
+        let inside: Vec<(usize, (usize, usize))> = comments
+            .into_iter()
+            .filter(|(slot, _)| *slot <= use_len)
+            .collect();
+        self.claim_aligned(rendered.clone(), &tokens[..use_len], &inside, indent)
+            .unwrap_or(rendered)
+    }
+
+    /// Lift a header's `where` clause comments out of the
+    /// queue (closure23 stage 9), grouped by bound
+    /// segment: each segment is one `T: Bound + Bound`
+    /// with its source tokens and the comments inside it
+    /// at their source slots, ready to align into the
+    /// type-parameter list the clause canonicalizes into.
+    /// Comments before the first bound parameter (right
+    /// after `where`) come back separately as the lead,
+    /// keeping their established placement after the
+    /// header. `scan_from`/`boundary` delimit the header
+    /// (class: declaration to first member; function:
+    /// declaration to body or `;`).
+    fn extract_where(
+        &mut self,
+        scan_from: (usize, usize),
+        boundary: (usize, usize),
+    ) -> (Vec<WhereSegment>, Vec<Comment>) {
+        let Some((tokens, positions, comments)) = self.scan_pattern_source(scan_from, boundary)
+        else {
+            return (Vec::new(), Vec::new());
+        };
+        // The `where` keyword at bracket depth zero whose
+        // following tokens are bound-shaped (`T: ...`); a
+        // parameter or field named `where` sits inside
+        // brackets or is not followed by that shape.
+        let mut depth = 0isize;
+        let mut where_idx = None;
+        for (i, token) in tokens.iter().enumerate() {
+            match token.as_str() {
+                "<" | "(" | "[" => depth += 1,
+                ">" | ")" | "]" => depth -= 1,
+                "where" if depth == 0 && tokens.get(i + 2).map(String::as_str) == Some(":") => {
+                    where_idx = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let Some(where_idx) = where_idx else {
+            return (Vec::new(), Vec::new());
+        };
+        // The clause ends at the body brace, the abstract
+        // `;`, or a contract clause, at depth zero.
+        let mut depth = 0isize;
+        let mut stop_idx = tokens.len();
+        for (i, token) in tokens.iter().enumerate().skip(where_idx + 1) {
+            match token.as_str() {
+                "<" | "(" | "[" => depth += 1,
+                ">" | ")" | "]" => depth -= 1,
+                "{" | ";" | "requires" | "ensures" if depth == 0 => {
+                    stop_idx = i;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        // Split into bound segments at top-level commas.
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut depth = 0isize;
+        let mut seg_start = where_idx + 1;
+        for (i, token) in tokens.iter().enumerate().take(stop_idx).skip(where_idx + 1) {
+            match token.as_str() {
+                "<" | "(" | "[" => depth += 1,
+                ">" | ")" | "]" => depth -= 1,
+                "," if depth == 0 => {
+                    ranges.push((seg_start, i));
+                    seg_start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        if seg_start < stop_idx {
+            ranges.push((seg_start, stop_idx));
+        }
+        if ranges.is_empty()
+            || ranges
+                .iter()
+                .any(|(a, b)| b - a < 3 || tokens[a + 1] != ":")
+        {
+            return (Vec::new(), Vec::new());
+        }
+        let end_pos = positions.get(stop_idx).copied().unwrap_or(boundary);
+        let extracted = self.extract_comments_between(positions[where_idx], end_pos);
+        // Match extracted comments back to their scan slots.
+        let mut by_pos: Vec<((usize, usize), Comment)> = extracted
+            .into_iter()
+            .map(|c| ((c.line, c.col), c))
+            .collect();
+        let mut segments: Vec<WhereSegment> = ranges
+            .iter()
+            .map(|(a, b)| WhereSegment {
+                param: tokens[*a].clone(),
+                tokens: tokens[*a..*b].to_vec(),
+                comments: Vec::new(),
+            })
+            .collect();
+        let mut lead = Vec::new();
+        for (slot, pos) in comments {
+            if slot <= where_idx || slot > stop_idx {
+                continue;
+            }
+            let Some(at) = by_pos.iter().position(|(p, _)| *p == pos) else {
+                continue;
+            };
+            let (_, comment) = by_pos.remove(at);
+            if slot == where_idx + 1 {
+                lead.push(comment);
+                continue;
+            }
+            // The segment this slot belongs to: the last
+            // segment starting at or before it (a comment
+            // right after a comma has the next segment's
+            // start as its slot).
+            let seg = ranges.iter().rposition(|(a, _)| *a <= slot).unwrap_or(0);
+            let seg_slot = slot - ranges[seg].0;
+            segments[seg].comments.push((seg_slot, comment));
+        }
+        (segments, lead)
+    }
+
+    /// Render a type-parameter list with comments inside
+    /// it — and inside any `where` bound that
+    /// canonicalizes into it — in their exact place
+    /// (`fn f<T: /* c */ Named, U /* c */>(...)`,
+    /// `class Box<T> where T: Sized<Int /* c */>>` ->
+    /// `class Box<T: Sized<Int /* c */>>`, closure23
+    /// stage 9; interior comments used to collect before
+    /// the closing `>` or relocate into the body).
+    /// `scan_from`/`boundary` delimit the header holding
+    /// the written list. Returns "" for no parameters.
+    fn type_params_text_c(
+        &mut self,
+        params: &[(String, Option<String>)],
+        scan_from: (usize, usize),
+        boundary: (usize, usize),
+        where_segments: &[WhereSegment],
+        indent: usize,
+    ) -> String {
+        if params.is_empty() {
+            return String::new();
+        }
+        let rendered: Vec<String> = params
+            .iter()
+            .map(|(n, b)| match b {
+                Some(bound) => format!("{n}: {}", trait_use_display(bound)),
+                None => n.clone(),
+            })
+            .collect();
+        // The written list: the first `<...>` in the
+        // header, split into per-parameter segments.
+        let inline =
+            self.scan_pattern_source(scan_from, boundary)
+                .and_then(|(tokens, _, comments)| {
+                    let open = tokens.iter().position(|t| t == "<")?;
+                    let mut depth = 0isize;
+                    let mut close = None;
+                    for (i, token) in tokens.iter().enumerate().skip(open) {
+                        match token.as_str() {
+                            "<" => depth += 1,
+                            ">" => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    close = Some(i);
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let close = close?;
+                    let mut ranges: Vec<(usize, usize)> = Vec::new();
+                    let mut depth = 0isize;
+                    let mut seg_start = open + 1;
+                    for (i, token) in tokens.iter().enumerate().take(close).skip(open + 1) {
+                        match token.as_str() {
+                            "<" | "(" | "[" => depth += 1,
+                            ">" | ")" | "]" => depth -= 1,
+                            "," if depth == 0 => {
+                                ranges.push((seg_start, i));
+                                seg_start = i + 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if seg_start < close {
+                        ranges.push((seg_start, close));
+                    }
+                    if ranges.len() != params.len() {
+                        return None;
+                    }
+                    let segments: Vec<(Vec<String>, Vec<(usize, (usize, usize))>)> = ranges
+                        .iter()
+                        .enumerate()
+                        .map(|(index, (a, b))| {
+                            let seg_comments = comments
+                                .iter()
+                                .filter(|(slot, _)| {
+                                    // A comment after the last
+                                    // segment, before `>`, belongs
+                                    // to that segment's tail.
+                                    (*slot >= *a && *slot <= *b)
+                                        || (index + 1 == ranges.len() && *slot == close)
+                                })
+                                .map(|(slot, pos)| (slot - a, *pos))
+                                .collect();
+                            (tokens[*a..*b].to_vec(), seg_comments)
+                        })
+                        .collect();
+                    Some(segments)
+                });
+        // Inline comments claim from the queue head, in
+        // source order across segments; if the head is not
+        // exactly them, claim none of them here.
+        let inline_claimable = inline.as_ref().is_some_and(|segments| {
+            let positions: Vec<(usize, usize)> = segments
+                .iter()
+                .flat_map(|(_, cs)| cs.iter().map(|(_, pos)| *pos))
+                .collect();
+            positions.iter().enumerate().all(|(i, pos)| {
+                self.comments
+                    .get(self.next_comment + i)
+                    .is_some_and(|c| (c.line, c.col) == *pos)
+            })
+        });
+        let mut parts: Vec<String> = Vec::new();
+        for (index, (name, _)) in params.iter().enumerate() {
+            let segment = &rendered[index];
+            let rendered_names: Vec<String> = pattern_tokens(segment)
+                .into_iter()
+                .map(|(t, _)| t)
+                .collect();
+            let mut claimed: Vec<(usize, Comment)> = Vec::new();
+            if inline_claimable {
+                if let Some(segments) = &inline {
+                    let (source_tokens, seg_comments) = &segments[index];
+                    let slot_map = align_tokens(source_tokens, &rendered_names);
+                    for (slot, _) in seg_comments {
+                        let comment = self.comments[self.next_comment].clone();
+                        self.next_comment += 1;
+                        claimed.push((slot_map[*slot], comment));
+                    }
+                }
+            }
+            for where_seg in where_segments.iter().filter(|s| s.param == *name) {
+                let slot_map = align_tokens(&where_seg.tokens, &rendered_names);
+                for (slot, comment) in &where_seg.comments {
+                    claimed.push((slot_map[*slot], comment.clone()));
+                }
+            }
+            parts.push(insert_aligned_comments(segment.clone(), &claimed, indent));
+        }
+        format!("<{}>", parts.join(", "))
+    }
+
+    /// Render a simple type-parameter list (struct, enum,
+    /// trait, actor) with interior comments in place.
+    fn simple_type_params_text_c(
+        &mut self,
+        params: &[String],
+        scan_from: (usize, usize),
+        boundary: (usize, usize),
+        indent: usize,
+    ) -> String {
+        let params: Vec<(String, Option<String>)> = params
+            .iter()
+            .map(|p| match p.split_once(": ") {
+                // A preserving parse stores a written trait
+                // bound as `T: Bound` (closure23).
+                Some((name, bound)) => (name.to_string(), Some(bound.replace(" + ", "+"))),
+                None => (p.clone(), None),
+            })
+            .collect();
+        self.type_params_text_c(&params, scan_from, boundary, &[], indent)
+    }
+
+    /// Scan every source token from `scan_from` to
+    /// `boundary`, collecting the comments found between
+    /// them, each with the slot (number of tokens before
+    /// it) it sat in, and each token's start position.
+    /// `None` when a token cannot be scanned. The caller
+    /// strips any trailing marker token and decides which
+    /// comment slots are inside the construct (closure22:
+    /// the source may hold more tokens than the rendered
+    /// form, e.g. shorthand; closure23: the same scan
+    /// serves trait uses, type-parameter lists and
+    /// `where` clauses).
+    #[allow(clippy::type_complexity)]
+    fn scan_pattern_source(
+        &self,
+        scan_from: (usize, usize),
+        boundary: (usize, usize),
+    ) -> Option<(
+        Vec<String>,
+        Vec<(usize, usize)>,
+        Vec<(usize, (usize, usize))>,
+    )> {
+        self.scan_source_limited(scan_from, boundary, usize::MAX)
+    }
+
+    fn scan_source_limited(
+        &self,
+        scan_from: (usize, usize),
+        boundary: (usize, usize),
+        limit: usize,
+    ) -> Option<(
+        Vec<String>,
+        Vec<(usize, usize)>,
+        Vec<(usize, (usize, usize))>,
+    )> {
+        // Flatten the source from scan_from to boundary
+        // into (char, line, col) so tokenizing is linear.
+        let mut chars: Vec<(char, usize, usize)> = Vec::new();
+        let mut line = scan_from.0;
+        while line <= boundary.0 && line >= 1 {
+            let Some(text) = self.source_lines.get(line - 1) else {
+                break;
+            };
+            let start_col = if line == scan_from.0 { scan_from.1 } else { 1 };
+            for (i, c) in text.iter().enumerate() {
+                let col = i + 1;
+                if col < start_col {
+                    continue;
+                }
+                if (line, col) >= boundary {
+                    break;
+                }
+                chars.push((*c, line, col));
+            }
+            if (line, usize::MAX) >= boundary {
+                break;
+            }
+            chars.push(('\n', line, text.len() + 1));
+            line += 1;
+            if chars.len() > 4_000_000 {
+                return None;
+            }
+        }
+        let mut tokens: Vec<String> = Vec::new();
+        let mut positions: Vec<(usize, usize)> = Vec::new();
+        let mut comments: Vec<(usize, (usize, usize))> = Vec::new();
+        let mut i = 0;
+        while tokens.len() <= 1_000_000 && tokens.len() < limit {
+            // Skip whitespace and comments.
+            loop {
+                while i < chars.len() && chars[i].0.is_whitespace() {
+                    i += 1;
+                }
+                if i + 1 < chars.len() && chars[i].0 == '/' && chars[i + 1].0 == '/' {
+                    comments.push((tokens.len(), (chars[i].1, chars[i].2)));
+                    while i < chars.len() && chars[i].0 != '\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if i + 1 < chars.len() && chars[i].0 == '/' && chars[i + 1].0 == '*' {
+                    comments.push((tokens.len(), (chars[i].1, chars[i].2)));
+                    i += 2;
+                    let mut closed = false;
+                    while i + 1 < chars.len() {
+                        if chars[i].0 == '*' && chars[i + 1].0 == '/' {
+                            i += 2;
+                            closed = true;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if !closed {
+                        return None;
+                    }
+                    continue;
+                }
+                break;
+            }
+            if i >= chars.len() {
+                break;
+            }
+            let (token, next) = scan_pattern_token(&chars, i)?;
+            positions.push((chars[i].1, chars[i].2));
+            tokens.push(token);
+            i = next;
+        }
+        if tokens.len() > 1_000_000 {
+            return None;
+        }
+        Some((tokens, positions, comments))
     }
 
     /// A comment after a declaration name, before the
@@ -1101,17 +2876,6 @@ impl Formatter {
         out
     }
 
-    /// A comment inside a declaration's type-parameter
-    /// list (`struct P<T /* c */> {`, closure20 stage
-    /// 9), claimed only when the code after it starts
-    /// with the closing `>` — so a comment in a parent
-    /// type argument list or before the first member
-    /// is not stolen. Returns "" or a leading-space
-    /// fragment printed before the closing `>`.
-    fn take_tp_close_comment(&mut self, boundary: (usize, usize), indent: usize) -> String {
-        self.take_decl_comment(boundary, &[">"], indent)
-    }
-
     /// A comment after an enum variant (or its payload
     /// close), before its comma (`A /* c */,`,
     /// `B(Int /* c */),`, closure19 stage 9) stays
@@ -1131,7 +2895,12 @@ impl Formatter {
     ) -> String {
         let mut out = String::new();
         while let Some(comment) = self.peek_comment() {
-            if (comment.line, comment.col) >= boundary {
+            if (comment.line, comment.col) >= boundary
+                || matches!(
+                    self.prev_non_ws((comment.line, comment.col)),
+                    Some((',', _))
+                )
+            {
                 break;
             }
             let own = match self.code_between(comment, boundary) {
@@ -1148,8 +2917,11 @@ impl Formatter {
                             || code == ")"
                             || code == "}"
                             || (code.starts_with(',') && !code.contains(')'))
+                            || (code.is_empty() && self.source_char(boundary) == Some('}'))
                     } else {
-                        code.starts_with(',') || code.starts_with('}')
+                        code.starts_with(',')
+                            || code.starts_with('}')
+                            || (code.is_empty() && self.source_char(boundary) == Some('}'))
                     }
                 }
                 None => false,
@@ -1173,6 +2945,137 @@ impl Formatter {
         out
     }
 
+    /// A comment after a member, before its comma or
+    /// the container's closing brace (`x: Int /* c */}`,
+    /// closure23 round 2: the last member's comment used
+    /// to print after the inserted comma). An empty code
+    /// range claims only when the boundary is the brace
+    /// itself, so a comment after a comma, before the
+    /// next member, is not stolen here.
+    fn take_member_tail(&mut self, boundary: (usize, usize), indent: usize) -> String {
+        // A comment after the comma belongs after it
+        // (leading inside the container), not before it.
+        if self.peek_comment().is_some_and(|comment| {
+            matches!(
+                self.prev_non_ws((comment.line, comment.col)),
+                Some((',', _))
+            )
+        }) {
+            return String::new();
+        }
+        let before_brace = self.source_char(boundary) == Some('}');
+        self.take_tail_comment(
+            boundary,
+            &|code| {
+                code.starts_with(',') || code.starts_with('}') || (before_brace && code.is_empty())
+            },
+            indent,
+        )
+    }
+
+    /// Whether a `}` code token sits in `[start, end)`,
+    /// skipping strings and comments.
+    fn code_contains_close(&self, start: (usize, usize), end: (usize, usize)) -> bool {
+        let (mut line, mut col) = start;
+        while (line, col) < end {
+            let Some(chars) = self.source_lines.get(line - 1) else {
+                return false;
+            };
+            if col > chars.len() {
+                line += 1;
+                col = 1;
+                continue;
+            }
+            let c = chars[col - 1];
+            let next = chars.get(col).copied();
+            match c {
+                '}' => return true,
+                '"' => {
+                    col += 1;
+                    while col <= chars.len() {
+                        match chars[col - 1] {
+                            '\\' => col += 2,
+                            '"' => {
+                                col += 1;
+                                break;
+                            }
+                            _ => col += 1,
+                        }
+                    }
+                }
+                '/' if next == Some('/') => col = chars.len() + 1,
+                '/' if next == Some('*') => {
+                    col += 2;
+                    loop {
+                        let Some(chars) = self.source_lines.get(line - 1) else {
+                            return false;
+                        };
+                        if col > chars.len() {
+                            line += 1;
+                            col = 1;
+                            if (line, col) >= end {
+                                break;
+                            }
+                            continue;
+                        }
+                        if chars[col - 1] == '*' && chars.get(col) == Some(&'/') {
+                            col += 2;
+                            break;
+                        }
+                        col += 1;
+                    }
+                }
+                _ => col += 1,
+            }
+        }
+        false
+    }
+
+    /// Position of a match/select's own closing brace:
+    /// the first `}` token after the last arm's end, or
+    /// `end` itself when that is the brace.
+    fn own_close_pos(&self, last_arm_end: (usize, usize), end: (usize, usize)) -> (usize, usize) {
+        let start = (last_arm_end.0, last_arm_end.1 + 1);
+        if start < end {
+            if let Some((tokens, positions, _)) = self.scan_source_limited(start, end, 16) {
+                for (token, pos) in tokens.iter().zip(&positions) {
+                    if token == "}" {
+                        return *pos;
+                    }
+                }
+            }
+        }
+        end
+    }
+
+    /// Leading comments inside a match/select, before its
+    /// own closing brace. The recorded span end can be
+    /// the statement `;`, so a comment after the closing
+    /// brace (`match x { ... } /* c */;`, closure23
+    /// round 2) must not be claimed inside: it stays for
+    /// the statement tail. `last_arm_end` is the last
+    /// arm's recorded end; the first `}` after it is the
+    /// construct's own close.
+    fn take_leading_inside_close(
+        &mut self,
+        last_arm_end: (usize, usize),
+        end: (usize, usize),
+        indent: usize,
+        out: &mut String,
+        prev_end: Option<usize>,
+    ) {
+        let scan_from = (last_arm_end.0, last_arm_end.1 + 1);
+        let mut prev = prev_end;
+        while let Some(comment) = self.peek_comment() {
+            let pos = (comment.line, comment.col);
+            if pos >= end || self.code_contains_close(scan_from, pos) {
+                break;
+            }
+            let last = self.take_leading((pos.0, pos.1 + 1), indent, out, prev);
+            prev = last.or(prev);
+        }
+    }
+
     /// Comma-joined sub-expressions, in source order (so
     /// intra-expression comments attach to the element that
     /// followed them; a comment before an element's comma
@@ -1189,86 +3092,260 @@ impl Formatter {
         parts.join(", ")
     }
 
+    /// Comma-joined sub-types, in source order: a comment
+    /// before an element's comma stays with that element
+    /// (`Result<Int /* c */, String>`), and a comment after
+    /// the last element stays inside the brackets
+    /// (`List<Int /* c */>`, closure21 stage 9; it used to
+    /// relocate before the value that followed the type).
+    /// `end_pos` is the enclosing type's closing bracket.
+    fn ty_seq(&mut self, tys: &[TypeExpr], end_pos: (usize, usize), indent: usize) -> Vec<String> {
+        self.ty_seq_tail(tys, end_pos, &|code| code.is_empty(), indent)
+    }
+
+    /// `ty_seq` with a caller-chosen last-element tail
+    /// predicate (a generic call's type arguments end at
+    /// a `>` that is not the recorded end, closure23
+    /// round 2).
+    fn ty_seq_tail(
+        &mut self,
+        tys: &[TypeExpr],
+        end_pos: (usize, usize),
+        tail_pred: &dyn Fn(&str) -> bool,
+        indent: usize,
+    ) -> Vec<String> {
+        let mut parts: Vec<String> = Vec::new();
+        for (index, t) in tys.iter().enumerate() {
+            let mut part = self.ty_c(t, indent);
+            if let Some(next) = tys.get(index + 1) {
+                let next_span = ty_span(next);
+                part.push_str(
+                    &self.take_before_comma_comment((next_span.line, next_span.col), indent),
+                );
+            } else {
+                part.push_str(&self.take_tail_comment(end_pos, tail_pred, indent));
+            }
+            parts.push(part);
+        }
+        parts
+    }
+
     /// Render a type, keeping comments inside it in place
     /// (`List</* c */ Int>`, `x: /* c */ Int`; closure13
-    /// stage 9). Each sub-type claims the pending comments
-    /// before its own span, in source order, exactly as
-    /// sub-expressions do. The free `ty` remains the
-    /// comment-free rendering for non-formatter callers.
+    /// stage 9, tails closure21). Each sub-type claims the
+    /// pending comments before its own span, in source
+    /// order, exactly as sub-expressions do. The free `ty`
+    /// remains the comment-free rendering for
+    /// non-formatter callers.
     fn ty_c(&mut self, t: &TypeExpr, indent: usize) -> String {
         let span = ty_span(t);
         let prefix = self.take_inline_before((span.line, span.col), indent);
+        let end_pos = span.end_pos();
         let body = match t {
-            TypeExpr::Named(n, _) => n.clone(),
+            TypeExpr::Named(n, _) => {
+                // Closure23 round 2: `a /* c */ :: B` in a
+                // qualified type name keeps its slot.
+                self.claim_head_tokens(n, (span.line, span.col), (span.line + 50, 1), indent)
+            }
             TypeExpr::Option(inner, _) => {
-                format!("Option<{}>", self.ty_c(inner, indent))
+                // Closure23 round 2: `Option /* c */ <Int>`
+                // keeps its slot instead of moving inside
+                // the angle brackets.
+                let head = self.claim_head_tokens(
+                    "Option<",
+                    (span.line, span.col),
+                    (ty_span(inner).line, ty_span(inner).col),
+                    indent,
+                );
+                let parts = self.ty_seq(std::slice::from_ref(inner.as_ref()), end_pos, indent);
+                format!("{head}{}>", parts[0])
             }
             TypeExpr::Result(a, b, _) => {
-                let a = self.ty_c(a, indent);
-                let b = self.ty_c(b, indent);
-                format!("Result<{a}, {b}>")
+                let head = self.claim_head_tokens(
+                    "Result<",
+                    (span.line, span.col),
+                    (ty_span(a).line, ty_span(a).col),
+                    indent,
+                );
+                let parts = self.ty_seq(&[(**a).clone(), (**b).clone()], end_pos, indent);
+                format!("{head}{}, {}>", parts[0], parts[1])
             }
             TypeExpr::List(inner, _) => {
-                format!("List<{}>", self.ty_c(inner, indent))
+                let head = self.claim_head_tokens(
+                    "List<",
+                    (span.line, span.col),
+                    (ty_span(inner).line, ty_span(inner).col),
+                    indent,
+                );
+                let parts = self.ty_seq(std::slice::from_ref(inner.as_ref()), end_pos, indent);
+                format!("{head}{}>", parts[0])
             }
             TypeExpr::Tuple(ts, _) => {
-                let mut parts: Vec<String> = Vec::new();
-                for t in ts {
-                    parts.push(self.ty_c(t, indent));
-                }
-                if parts.len() == 1 {
-                    format!("({},)", parts[0])
+                if ts.is_empty() {
+                    let tail = self.take_tail_comment(end_pos, &|code| code.is_empty(), indent);
+                    format!("({tail})")
                 } else {
-                    format!("({})", parts.join(", "))
+                    let parts = self.ty_seq(ts, end_pos, indent);
+                    if parts.len() == 1 {
+                        format!("({},)", parts[0])
+                    } else {
+                        format!("({})", parts.join(", "))
+                    }
                 }
             }
             TypeExpr::Generic(n, args, _) if n == "$dyn" => {
-                let inner = self.ty_c(&args[0], indent);
-                format!("dyn {}", trait_use_display(&inner))
+                // Closure23: `dyn /* c */ Sized<Int /* c */>`
+                // keeps both comments in place, aligned
+                // against the source tokens up to the trait
+                // use's end (the type span ends at its last
+                // token).
+                let rendered = format!("dyn {}", trait_use_display(&ty(&args[0])));
+                let boundary = if span.end_line == 0 {
+                    None
+                } else if rendered.contains('<') {
+                    Some((span.end_line, span.end_col + 1))
+                } else {
+                    let name_len = rendered
+                        .strip_prefix("dyn ")
+                        .map(|n| n.chars().count())
+                        .unwrap_or(0);
+                    Some((span.end_line, span.end_col + name_len))
+                };
+                match boundary
+                    .and_then(|boundary| self.scan_pattern_source((span.line, span.col), boundary))
+                {
+                    Some((tokens, _, comments)) => self
+                        .claim_aligned(rendered.clone(), &tokens, &comments, indent)
+                        .unwrap_or(rendered),
+                    None => rendered,
+                }
             }
             TypeExpr::Generic(n, args, _) if n == "Array" && args.len() == 2 => {
+                let head = self.claim_head_tokens(
+                    "Array<",
+                    (span.line, span.col),
+                    (ty_span(&args[0]).line, ty_span(&args[0]).col),
+                    indent,
+                );
                 let elem = self.ty_c(&args[0], indent);
+                // `Array<Int /* c */, 3>`, `Array<Int, /* c */ 3>`,
+                // `Array<Int, 3 /* c */>`: the length is a
+                // synthetic type with no span of its own, so
+                // claim by the code up to the closing `>`.
+                let before_comma =
+                    self.take_tail_comment(end_pos, &|code| code.starts_with(','), indent);
+                let before_len = self.take_tail_comment(
+                    end_pos,
+                    &|code| !code.is_empty() && code.chars().all(|c| c.is_ascii_digit()),
+                    indent,
+                );
                 let len = self.ty_c(&args[1], indent);
+                let tail = self.take_tail_comment(end_pos, &|code| code.is_empty(), indent);
                 format!(
-                    "Array<{}, {}>",
-                    elem,
+                    "{head}{elem}{before_comma},{before_len} {}{tail}>",
                     len.strip_prefix("$const").unwrap_or(&len)
                 )
             }
             TypeExpr::Generic(n, args, _) if n == "$assoc" => {
+                // `T /* c */ :: Out` and `T:: /* c */ Out`:
+                // both sides carry the head's span, so claim
+                // by the code up to the associated name.
                 let a = self.ty_c(&args[0], indent);
+                let before =
+                    self.take_tail_comment(end_pos, &|code| code.starts_with("::"), indent);
+                let after = self.take_tail_comment(end_pos, &|code| code.is_empty(), indent);
                 let b = self.ty_c(&args[1], indent);
-                format!("{a}::{b}")
+                let head = format!("{a}{before}::{after} {b}")
+                    .replace(":: ", "::")
+                    .replace("::/*", ":: /*");
+                if args.len() > 2 {
+                    // Closure23: `alias::Box<Int>`;
+                    // closure23 round 2: `Box /* c */ <Int>`.
+                    let angle = self.take_decl_comment(
+                        (ty_span(&args[2]).line, ty_span(&args[2]).col),
+                        &["<"],
+                        indent,
+                    );
+                    let parts = self.ty_seq(&args[2..], end_pos, indent);
+                    format!("{head}{angle}<{}>", parts.join(", "))
+                } else {
+                    head
+                }
             }
             TypeExpr::Generic(n, args, _) if n == "$async_fn" => {
-                format!("async {}", self.ty_c(&args[0], indent))
+                // Closure23 round 2: `async /* c */ fn(...)`.
+                let inner_span = ty_span(&args[0]);
+                let comment = self.take_tail_comment(
+                    (inner_span.line, inner_span.col),
+                    &|code| code == "fn",
+                    indent,
+                );
+                format!("async{comment} {}", self.ty_c(&args[0], indent))
             }
             TypeExpr::Generic(n, args, _) => {
-                let mut parts: Vec<String> = Vec::new();
-                for a in args {
-                    parts.push(self.ty_c(a, indent));
-                }
-                format!("{}<{}>", n, parts.join(", "))
+                let boundary = args
+                    .first()
+                    .map(|t| (ty_span(t).line, ty_span(t).col))
+                    .unwrap_or(end_pos);
+                let head = self.claim_head_tokens(
+                    &format!("{n}<"),
+                    (span.line, span.col),
+                    boundary,
+                    indent,
+                );
+                let parts = self.ty_seq(args, end_pos, indent);
+                format!("{head}{}>", parts.join(", "))
             }
             TypeExpr::Fn(params, ret, _) => {
-                let mut parts: Vec<String> = Vec::new();
-                for param in params {
-                    parts.push(self.ty_c(param, indent));
-                }
+                // Closure23 round 2: `fn /* c */ (Int)`.
+                let boundary = params
+                    .first()
+                    .map(|t| (ty_span(t).line, ty_span(t).col))
+                    .unwrap_or((ty_span(ret).line, ty_span(ret).col));
+                let head = self.claim_head_tokens("fn(", (span.line, span.col), boundary, indent);
+                let parts = self.ty_seq(params, end_pos, indent);
                 let close = self.take_param_close_comment(
                     (ty_span(ret).line, ty_span(ret).col),
                     ')',
                     indent,
                 );
+                // `fn(Int) /* c */ -> Int` stays before the
+                // arrow instead of relocating after it.
+                let arrow = self.take_tail_comment(
+                    (ty_span(ret).line, ty_span(ret).col),
+                    &|code| code == "->",
+                    indent,
+                );
                 let ret = self.ty_c(ret, indent);
-                format!("fn({}{}) -> {}", parts.join(", "), close, ret)
+                format!("{head}{}{}){arrow} -> {}", parts.join(", "), close, ret)
             }
             TypeExpr::Ref(mutable, inner, _) => {
-                format!(
-                    "&{}{}",
-                    if *mutable { "mut " } else { "" },
-                    self.ty_c(inner, indent)
-                )
+                // Closure23 round 2: `& /* c */ mut Int`
+                // keeps its slot instead of moving after
+                // `mut`.
+                let head = if *mutable {
+                    self.claim_modifier_head(
+                        "& mut",
+                        (span.line, span.col),
+                        (ty_span(inner).line, ty_span(inner).col),
+                        indent,
+                    )
+                } else {
+                    "&".to_string()
+                };
+                let inner = self.ty_c(inner, indent);
+                // `& /* c */ Int` keeps a space before the
+                // comment the inner type claimed as prefix.
+                let gap = if inner.starts_with('/') && !*mutable {
+                    " "
+                } else {
+                    ""
+                };
+                if *mutable {
+                    format!("{head} {inner}")
+                } else {
+                    format!("{head}{gap}{inner}")
+                }
             }
         };
         format!("{prefix}{body}")
@@ -1408,7 +3485,18 @@ pub(crate) fn ty(t: &TypeExpr) -> String {
             )
         }
         TypeExpr::Generic(n, args, _) if n == "$assoc" => {
-            format!("{}::{}", ty(&args[0]), ty(&args[1]))
+            // Closure23: `alias::Box<Int>` carries its
+            // type arguments after owner/member.
+            if args.len() > 2 {
+                format!(
+                    "{}::{}<{}>",
+                    ty(&args[0]),
+                    ty(&args[1]),
+                    args[2..].iter().map(ty).collect::<Vec<_>>().join(", ")
+                )
+            } else {
+                format!("{}::{}", ty(&args[0]), ty(&args[1]))
+            }
         }
         TypeExpr::Generic(n, args, _) if n == "$async_fn" => {
             // `async fn(A) -> R` (parser encoding)
@@ -1475,6 +3563,358 @@ fn render_bound(b: crate::ast::RangeBound) -> String {
         Some(sfx) => format!("{}{}", b.value, sfx.text()),
         None => b.value.to_string(),
     }
+}
+
+/// Align source tokens against rendered tokens
+/// (closure22/23 stage 9), returning for every source
+/// slot (0..=source.len()) the rendered slot a comment in
+/// that source slot belongs in. The alignment is total:
+/// exact matches and same-literal-class substitutions
+/// (a re-escaped or re-based literal) are cheapest, then
+/// deletion of an identifier, `:` or `,` (struct
+/// shorthand `x: x` -> `x`, a dropped trailing comma)
+/// and insertion of punctuation (the comma of
+/// `(a)` -> `(a,)`), then any other deletion, insertion
+/// or substitution — so a canonicalization that renames
+/// or drops a token still maps a comment to its nearest
+/// rendered slot instead of falling back to after the
+/// whole construct. Ties prefer deletion, so shorthand
+/// aligns to the binding copy and a comment before the
+/// binding lands before the shorthand name. A comment
+/// in a slot before an inserted token stays before it;
+/// a comment after the last source token lands after
+/// the last rendered token.
+fn align_tokens(source: &[String], rendered: &[String]) -> Vec<usize> {
+    fn literal_class(token: &str) -> Option<char> {
+        let first = token.chars().next()?;
+        match first {
+            '"' | '\'' => Some(first),
+            c if c.is_ascii_digit() => Some('0'),
+            _ => None,
+        }
+    }
+    fn is_word(token: &str) -> bool {
+        token
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+    }
+    fn delete_cost(token: &str) -> u32 {
+        if token == ":" || token == "," || is_word(token) {
+            10
+        } else {
+            12
+        }
+    }
+    fn insert_cost(token: &str) -> u32 {
+        if is_word(token) || literal_class(token).is_some() {
+            12
+        } else {
+            10
+        }
+    }
+    fn subst_cost(a: &str, b: &str) -> Option<u32> {
+        if a == b {
+            Some(0)
+        } else if literal_class(a).is_some() && literal_class(a) == literal_class(b) {
+            Some(1)
+        } else {
+            Some(15)
+        }
+    }
+    let (n, m) = (source.len(), rendered.len());
+    // The quadratic table is capped; a pathological
+    // construct (a pattern with thousands of tokens)
+    // aligns greedily instead of not at all.
+    if (n + 1).saturating_mul(m + 1) > 4_000_000 {
+        return align_tokens_greedy(source, rendered);
+    }
+    // Edit-distance DP from the end, flat table.
+    let stride = m + 1;
+    let mut cost = vec![0u32; (n + 1) * stride];
+    for i in (0..=n).rev() {
+        for j in (0..=m).rev() {
+            if i == n && j == m {
+                continue;
+            }
+            let mut best = u32::MAX / 4;
+            if i < n && j < m {
+                if let Some(c) = subst_cost(&source[i], &rendered[j]) {
+                    best = best.min(cost[(i + 1) * stride + j + 1].saturating_add(c));
+                }
+            }
+            if i < n {
+                best = best.min(cost[(i + 1) * stride + j].saturating_add(delete_cost(&source[i])));
+            }
+            if j < m {
+                best = best.min(cost[i * stride + j + 1].saturating_add(insert_cost(&rendered[j])));
+            }
+            cost[i * stride + j] = best;
+        }
+    }
+    // Walk the alignment, recording each source slot's
+    // rendered slot before consuming the op at that slot
+    // (so a comment stays before an inserted token).
+    let mut slot_map = vec![usize::MAX; n + 1];
+    let (mut i, mut j) = (0usize, 0usize);
+    loop {
+        if slot_map[i] == usize::MAX {
+            slot_map[i] = j;
+        }
+        if i == n && j == m {
+            break;
+        }
+        let here = cost[i * stride + j];
+        if i < n && cost[(i + 1) * stride + j].saturating_add(delete_cost(&source[i])) == here {
+            // Prefer deletion on a tie (shorthand), but
+            // never delete past an exact match that is
+            // strictly cheaper.
+            let match_cost = if i < n && j < m && source[i] == rendered[j] {
+                Some(cost[(i + 1) * stride + j + 1])
+            } else {
+                None
+            };
+            if match_cost.is_none_or(|c| c >= here) {
+                i += 1;
+                continue;
+            }
+        }
+        if i < n
+            && j < m
+            && subst_cost(&source[i], &rendered[j])
+                .is_some_and(|c| cost[(i + 1) * stride + j + 1].saturating_add(c) == here)
+        {
+            i += 1;
+            j += 1;
+        } else if j < m
+            && cost[i * stride + j + 1].saturating_add(insert_cost(&rendered[j])) == here
+        {
+            j += 1;
+        } else if i < n {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    slot_map[n] = m;
+    slot_map
+}
+
+/// Greedy alignment for constructs too large for the
+/// quadratic table (closure23 stage 9): exact and
+/// literal-class matches, shorthand and trailing-comma
+/// deletion, and lookahead insertion/deletion, so even
+/// a pattern with thousands of tokens keeps its comments
+/// at their exact slots.
+fn align_tokens_greedy(source: &[String], rendered: &[String]) -> Vec<usize> {
+    fn literal_class(token: &str) -> Option<char> {
+        let first = token.chars().next()?;
+        match first {
+            '"' | '\'' => Some(first),
+            c if c.is_ascii_digit() => Some('0'),
+            _ => None,
+        }
+    }
+    let (n, m) = (source.len(), rendered.len());
+    let mut slot_map = vec![usize::MAX; n + 1];
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < n || j < m {
+        if i <= n && slot_map[i] == usize::MAX {
+            slot_map[i] = j;
+        }
+        if i < n
+            && j < m
+            && (source[i] == rendered[j]
+                || (literal_class(&source[i]).is_some()
+                    && literal_class(&source[i]) == literal_class(&rendered[j])))
+        {
+            i += 1;
+            j += 1;
+        } else if i + 2 < n
+            && j < m
+            && source[i + 1] == ":"
+            && source[i] == rendered[j]
+            && source[i + 2] == rendered[j]
+        {
+            // Struct shorthand: delete field name + colon.
+            slot_map[i + 1] = j;
+            slot_map[i + 2] = j;
+            i += 2;
+        } else if i < n
+            && source[i] == ","
+            && source.get(i + 1).is_some_and(|t| t == ")" || t == "}")
+        {
+            i += 1;
+        } else if j < m
+            && (i >= n || !source[i..(i + 3).min(n)].contains(&rendered[j]))
+            && (i >= n || rendered[j..(j + 3).min(m)].contains(&source[i]))
+        {
+            j += 1;
+        } else if i < n && (j >= m || !rendered[j..(j + 3).min(m)].contains(&source[i])) {
+            i += 1;
+        } else if i < n && j < m {
+            i += 1;
+            j += 1;
+        } else if i < n {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    for slot in slot_map.iter_mut() {
+        if *slot == usize::MAX {
+            *slot = m;
+        }
+    }
+    slot_map[n] = m;
+    slot_map
+}
+
+/// Insert comments at rendered token slots into rendered
+/// text (closure23 stage 9), spacing each so it reads as
+/// written: a space before it unless the previous token
+/// opens a bracket, a space after it unless the next
+/// token is closing punctuation, and a line comment
+/// continues the construct on the next line.
+fn insert_aligned_comments(
+    rendered: String,
+    claimed: &[(usize, Comment)],
+    indent: usize,
+) -> String {
+    if claimed.is_empty() {
+        return rendered;
+    }
+    let rendered_tokens = pattern_tokens(&rendered);
+    let mut out = rendered;
+    let mut slots: Vec<usize> = claimed.iter().map(|(slot, _)| *slot).collect();
+    slots.sort_unstable();
+    slots.dedup();
+    // Insert from the last slot backwards so byte offsets
+    // of earlier tokens stay valid.
+    for slot in slots.into_iter().rev() {
+        let group: Vec<&Comment> = claimed
+            .iter()
+            .filter(|(s, _)| *s == slot)
+            .map(|(_, c)| c)
+            .collect();
+        let offset = rendered_tokens
+            .get(slot)
+            .map(|(_, at)| *at)
+            .unwrap_or(out.len());
+        let prev = if slot == 0 {
+            None
+        } else {
+            Some(rendered_tokens[slot - 1].0.as_str())
+        };
+        let next = rendered_tokens
+            .get(slot)
+            .map(|(t, _)| t.as_str())
+            .unwrap_or("");
+        let mut fragment = String::new();
+        for comment in group {
+            let needs_space = (fragment.is_empty()
+                && prev.is_some_and(|p| !matches!(p, "(" | "{" | "[" | "<"))
+                && !out[..offset].ends_with(' '))
+                || fragment.ends_with("*/");
+            if needs_space {
+                fragment.push(' ');
+            }
+            if comment.text.starts_with("//") {
+                fragment.push_str(&comment.text);
+                fragment.push('\n');
+                fragment.push_str(&"    ".repeat(indent + 1));
+            } else {
+                let pad = "    ".repeat(indent + 1);
+                fragment.push_str(&render_comment(&comment.text, &pad));
+                if !matches!(next, "" | "," | ")" | "]" | ">" | ":" | ";" | "." | "(") {
+                    fragment.push(' ');
+                }
+            }
+        }
+        out.insert_str(offset, &fragment);
+    }
+    out
+}
+
+/// Tokenize a rendered pattern into (token, byte offset)
+/// pairs, with the same token rules the source scan uses,
+/// so the two sequences can be matched token for token
+/// (closure21 stage 9).
+fn pattern_tokens(rendered: &str) -> Vec<(String, usize)> {
+    let chars: Vec<(char, usize, usize)> = rendered
+        .char_indices()
+        .map(|(byte, c)| (c, 1, byte))
+        .collect();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].0.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        let offset = chars[i].2;
+        match scan_pattern_token(&chars, i) {
+            Some((token, next)) => {
+                tokens.push((token, offset));
+                i = next;
+            }
+            None => break,
+        }
+    }
+    tokens
+}
+
+/// One pattern token at `chars[i]`: identifier/keyword,
+/// number (a `.` joins only before a digit, so `1..=9`
+/// is `1`, `..=`, `9`), string or char literal as written,
+/// `..=`/`..`/`::`, or a single punctuation character.
+/// The third tuple element is ignored here (byte offset
+/// for rendered text, column for source).
+fn scan_pattern_token(chars: &[(char, usize, usize)], i: usize) -> Option<(String, usize)> {
+    let c = chars.get(i)?.0;
+    let peek = |j: usize| chars.get(j).map(|(c, _, _)| *c);
+    if c.is_alphanumeric() || c == '_' {
+        let mut j = i;
+        while peek(j).is_some_and(|c| c.is_alphanumeric() || c == '_') {
+            j += 1;
+        }
+        // A float literal pattern (`1.5`): the dot joins
+        // only when a digit follows it.
+        if c.is_ascii_digit()
+            && peek(j) == Some('.')
+            && peek(j + 1).is_some_and(|c| c.is_ascii_digit())
+        {
+            j += 1;
+            while peek(j).is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                j += 1;
+            }
+        }
+        return Some((chars[i..j].iter().map(|(c, _, _)| c).collect(), j));
+    }
+    if c == '"' || c == '\'' {
+        let mut j = i + 1;
+        while let Some(ch) = peek(j) {
+            if ch == '\\' {
+                j += 2;
+                continue;
+            }
+            j += 1;
+            if ch == c {
+                return Some((chars[i..j].iter().map(|(c, _, _)| c).collect(), j));
+            }
+            if ch == '\n' {
+                return None;
+            }
+        }
+        return None;
+    }
+    for multi in ["..=", "..", "::", "=>", "->"] {
+        let len = multi.chars().count();
+        if (0..len).all(|k| peek(i + k) == multi.chars().nth(k)) {
+            return Some((multi.to_string(), i + len));
+        }
+    }
+    Some((c.to_string(), i + 1))
 }
 
 fn pattern(p: &Pattern) -> String {
@@ -1574,21 +4014,86 @@ impl Formatter {
         let pad = "    ".repeat(indent);
         for ann in anns {
             out.push_str(&pad);
-            out.push_str(&annotation_text(ann));
+            out.push_str(&self.claim_annotation(ann, indent));
             out.push('\n');
         }
     }
 
     fn format_item(&mut self, item: &Item, indent: usize) -> String {
+        // Closure23: a comment between the declaration
+        // keyword and the name (`struct /* c */ Point`)
+        // stays there instead of relocating inside the
+        // body. Functions handle their own in `fn_decl`;
+        // impl headers align as a whole.
+        let (name, span) = match item {
+            Item::Struct(s) => (Some(s.name.as_str()), s.span),
+            Item::Enum(e) => (Some(e.name.as_str()), e.span),
+            Item::Const(c) => (Some(c.name.as_str()), c.span),
+            Item::Trait(t) => (Some(t.name.as_str()), t.span),
+            Item::TypeAlias(a) => (Some(a.name.as_str()), a.span),
+            Item::Macro(m) => (Some(m.name.as_str()), m.span),
+            Item::Actor(a) => (Some(a.name.as_str()), a.span),
+            Item::Class(c) => (Some(c.name.as_str()), c.span),
+            _ => (None, item_span(item)),
+        };
+        let lead = match name {
+            Some(name) => {
+                self.extract_before_name((span.line, span.col), name, (span.line + 64, 1), indent)
+            }
+            None => String::new(),
+        };
+        let mut text = self.format_item_inner(item, indent);
+        if !lead.is_empty() {
+            if let Some(name) = name {
+                let mut inserted = false;
+                for kw in [
+                    "struct",
+                    "enum",
+                    "trait",
+                    "interface",
+                    "class",
+                    "actor",
+                    "const",
+                    "type",
+                    "macro",
+                ] {
+                    let needle = format!("{kw} {name}");
+                    if let Some(at) = text.find(&needle) {
+                        text.insert_str(at + kw.len() + 1, &lead);
+                        inserted = true;
+                        break;
+                    }
+                }
+                if !inserted {
+                    text = format!("{lead}{text}");
+                }
+            }
+        }
+        text
+    }
+
+    fn format_item_inner(&mut self, item: &Item, indent: usize) -> String {
         let pad = "    ".repeat(indent);
         match item {
-            Item::Import(path, _, kind, cfg) => {
+            Item::Import(path, span, kind, cfg) => {
                 let mut out = match kind {
                     ImportKind::Reexport => format!("pub import \"{}\"", escape(path)),
                     ImportKind::All => format!("import \"{}\"", escape(path)),
                     ImportKind::Alias(a) => format!("import \"{}\" as {a}", escape(path)),
                     ImportKind::Names(names) => format!(
                         "import \"{}\" {{{}}}",
+                        escape(path),
+                        names
+                            .iter()
+                            .map(|(n, a)| match a {
+                                Some(a) => format!("{n} as {a}"),
+                                None => n.clone(),
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                    ImportKind::ReexportNames(names) => format!(
+                        "pub import \"{}\" {{{}}}",
                         escape(path),
                         names
                             .iter()
@@ -1608,12 +4113,42 @@ impl Formatter {
                     }
                 }
                 out.push(';');
+                // Closure23: comments inside the import
+                // (`import /* c */ "path"`, inside a names
+                // list) keep their exact slot instead of
+                // relocating after the `;`.
+                let start = (span.line, span.col);
+                if let Some((tokens, _, comments)) =
+                    self.scan_source_limited(start, (span.line + 50, 1), 256)
+                {
+                    if let Some(semi) = tokens.iter().position(|t| t == ";") {
+                        let inside: Vec<(usize, (usize, usize))> = comments
+                            .into_iter()
+                            .filter(|(slot, _)| *slot <= semi)
+                            .collect();
+                        if !inside.is_empty() {
+                            if let Some(aligned) =
+                                self.claim_aligned(out.clone(), &tokens[..=semi], &inside, indent)
+                            {
+                                out = aligned;
+                            }
+                        }
+                    }
+                }
                 out
             }
             Item::Const(c) => {
                 let mut out = String::new();
                 self.annotations(&c.annotations, indent, &mut out);
                 out.push_str(&pad);
+                // Closure23 round 2: a comment between an
+                // annotation and `const` prints before it.
+                let head = self.claim_modifier_head(
+                    "const",
+                    (c.span.line, c.span.col),
+                    (ty_span(&c.ty).line, ty_span(&c.ty).col),
+                    indent,
+                );
                 // Closure19: `const X /* c */: Int`
                 // keeps the comment with the name.
                 let name_comment = self.take_pattern_comment(
@@ -1622,14 +4157,29 @@ impl Formatter {
                     indent,
                 );
                 let const_ty = self.ty_c(&c.ty, indent);
+                let after_ty =
+                    self.take_tail_comment(expr_start(&c.value), &|code| code == "=", indent);
                 let value = self.expr_indent(&c.value, indent);
                 out.push_str(&format!(
-                    "const {}{}: {} = {};",
-                    c.name, name_comment, const_ty, value
+                    "{head} {}{}: {}{} = {};",
+                    c.name, name_comment, const_ty, after_ty, value
                 ));
                 out[pad.len()..].to_string()
             }
             Item::TypeAlias(a) => {
+                // Closure23 round 2: `@deprecated(...)`
+                // on a type alias formats as written (it
+                // used to be dropped), and a comment
+                // between it and `type` prints before it.
+                let mut out = String::new();
+                self.annotations(&a.annotations, indent, &mut out);
+                out.push_str(&pad);
+                let head = self.claim_modifier_head(
+                    "type",
+                    (a.span.line, a.span.col),
+                    (ty_span(&a.ty).line, ty_span(&a.ty).col),
+                    indent,
+                );
                 // Closure20: `type X /* c */ = Int`.
                 let comment = self.take_pattern_comment(
                     (ty_span(&a.ty).line, ty_span(&a.ty).col),
@@ -1637,14 +4187,24 @@ impl Formatter {
                     indent,
                 );
                 let alias_ty = self.ty_c(&a.ty, indent);
-                format!("type {}{} = {};", a.name, comment, alias_ty)
+                let after_ty =
+                    self.take_tail_comment(a.span.end_pos(), &|code| code.is_empty(), indent);
+                out.push_str(&format!(
+                    "{head} {}{} = {}{};",
+                    a.name, comment, alias_ty, after_ty
+                ));
+                out[pad.len()..].to_string()
             }
             Item::Macro(m) => {
-                // Closure20: `macro m /* c */ (x) => ...`
-                // (a comment inside the parameter list has
-                // `)=>` after it and is not claimed here).
-                let comment = self.take_decl_comment(expr_start(&m.body), &["("], indent);
-                let body = self.expr_indent(&m.body, indent);
+                // Closure20: `macro m /* c */ (x) => ...`;
+                // closure23 round 2: a comment inside the
+                // parameter list (`macro m(/* c */ x)`,
+                // `macro m(x /* c */)`) and one before the
+                // arrow (`macro m(x) /* c */ => ...`) keep
+                // their exact slots instead of relocating
+                // before the body. Parameters carry no
+                // spans, so the whole head aligns against
+                // the source tokens up to the body.
                 let params: Vec<String> = m
                     .params
                     .iter()
@@ -1657,19 +4217,20 @@ impl Formatter {
                         }
                     })
                     .collect();
-                format!(
-                    "macro {}{}({}) => {};",
-                    m.name,
-                    comment,
-                    params.join(", "),
-                    body
-                )
+                let head = format!("macro {}({}) =>", m.name, params.join(", "));
+                let head = self.claim_head_tokens(
+                    &head,
+                    (m.span.line, m.span.col),
+                    expr_start(&m.body),
+                    indent,
+                );
+                let body = self.expr_indent(&m.body, indent);
+                format!("{head} {body};")
             }
             Item::Struct(s) => {
                 let mut out = String::new();
                 self.annotations(&s.annotations, indent, &mut out);
                 out.push_str(&pad);
-                let tp = type_params(&s.type_params);
                 let mut members = String::new();
                 let mut prev_end = None;
                 enum SMember<'a> {
@@ -1678,7 +4239,18 @@ impl Formatter {
                 }
                 let mut smembers: Vec<(usize, usize, SMember)> = Vec::new();
                 for f in &s.fields {
-                    smembers.push((f.2.line, f.2.col, SMember::Field(f)));
+                    // An annotated field starts at its
+                    // annotation (closure23 round 2: its
+                    // interior comments were claimed as
+                    // leading comments of the field).
+                    let start = s
+                        .member_annotations
+                        .iter()
+                        .find(|(n, _)| n == &f.0)
+                        .and_then(|(_, anns)| anns.first())
+                        .map(|a| (a.span.line, a.span.col))
+                        .unwrap_or((f.2.line, f.2.col));
+                    smembers.push((start.0, start.1, SMember::Field(f)));
                 }
                 for f in &s.special_fields {
                     smembers.push((f.4.line, f.4.col, SMember::Special(f)));
@@ -1691,19 +4263,27 @@ impl Formatter {
                 // Closure20: header comments stay with
                 // the struct name / type parameters.
                 let header_boundary = starts.first().copied().unwrap_or_else(|| s.span.end_pos());
+                // Closure23 round 2: a comment between an
+                // annotation and `struct` prints before it.
+                let head = self.claim_modifier_head(
+                    "struct",
+                    (s.span.line, s.span.col),
+                    header_boundary,
+                    indent,
+                );
                 let name_comment = if s.type_params.is_empty() {
                     String::new()
                 } else {
                     self.take_decl_comment(header_boundary, &["<"], indent)
                 };
-                let tp_comment = if s.type_params.is_empty() {
-                    String::new()
-                } else {
-                    self.take_tp_close_comment(header_boundary, indent)
-                };
+                let tp = self.simple_type_params_text_c(
+                    &s.type_params,
+                    (s.span.line, s.span.col),
+                    header_boundary,
+                    indent,
+                );
                 let header_comment = self.take_decl_comment(header_boundary, &["{"], indent);
-                let tp = tp_with_comment(tp, &tp_comment);
-                for (_, _, member) in smembers {
+                for (member_start_line, member_start_col, member) in smembers {
                     let span = match &member {
                         SMember::Field((_, _, span)) => *span,
                         SMember::Special((_, _, _, _, span)) => *span,
@@ -1712,7 +4292,7 @@ impl Formatter {
                     // first let a special field's initializer
                     // claim them as intra-expression comments.
                     let last = self.take_leading(
-                        (span.line, span.col),
+                        (member_start_line, member_start_col),
                         indent + 1,
                         &mut members,
                         prev_end,
@@ -1739,6 +4319,15 @@ impl Formatter {
                     }
                     let mut line = match member {
                         SMember::Field((name, t, _)) => {
+                            // Closure23 round 2: a comment
+                            // between a field annotation and
+                            // the name prints before it.
+                            let head = self.claim_modifier_head(
+                                name,
+                                (span.line, span.col),
+                                (ty_span(t).line, ty_span(t).col),
+                                indent + 1,
+                            );
                             // Closure19: `x /* c */: Int`
                             // keeps the comment with the
                             // field name (closure18 did
@@ -1748,23 +4337,37 @@ impl Formatter {
                                 ":",
                                 indent + 1,
                             );
-                            format!("{}    {name}{comment}: {},", pad, self.ty_c(t, indent + 1))
+                            let t = self.ty_c(t, indent + 1);
+                            let boundary =
+                                next_member_start(&starts, (span.line, span.col), s.span.end_pos());
+                            let after_ty = self.take_member_tail(boundary, indent + 1);
+                            format!("{}    {head}{comment}: {t}{after_ty},", pad)
                         }
                         SMember::Special((is_lazy, name, t, init, _)) => {
+                            // Closure23 round 2: `lazy /* c */
+                            // value` keeps its exact slot.
+                            let head = self.claim_modifier_head(
+                                &format!("{}{name}", if *is_lazy { "lazy " } else { "static " }),
+                                (span.line, span.col),
+                                (ty_span(t).line, ty_span(t).col),
+                                indent + 1,
+                            );
                             let comment = self.take_pattern_comment(
                                 (ty_span(t).line, ty_span(t).col),
                                 ":",
                                 indent + 1,
                             );
                             let t = self.ty_c(t, indent + 1);
+                            let after_ty = self.take_tail_comment(
+                                expr_start(init),
+                                &|code| code == "=",
+                                indent + 1,
+                            );
                             let init = self.expr(init, 0, indent + 1);
-                            format!(
-                                "{}    {}{name}{comment}: {} = {},",
-                                pad,
-                                if *is_lazy { "lazy " } else { "static " },
-                                t,
-                                init
-                            )
+                            let boundary =
+                                next_member_start(&starts, (span.line, span.col), s.span.end_pos());
+                            let tail = self.take_member_tail(boundary, indent + 1);
+                            format!("{}    {head}{comment}: {t}{after_ty} = {init}{tail},", pad,)
                         }
                     };
                     self.take_trailing(
@@ -1781,12 +4384,12 @@ impl Formatter {
                 self.take_leading(s.span.end_pos(), indent + 1, &mut members, prev_end);
                 if members.is_empty() {
                     out.push_str(&format!(
-                        "struct {}{name_comment}{tp}{header_comment} {{}}",
+                        "{head} {}{name_comment}{tp}{header_comment} {{}}",
                         s.name
                     ));
                 } else {
                     out.push_str(&format!(
-                        "struct {}{name_comment}{tp}{header_comment} {{\n{members}{pad}}}",
+                        "{head} {}{name_comment}{tp}{header_comment} {{\n{members}{pad}}}",
                         s.name
                     ));
                 }
@@ -1796,41 +4399,54 @@ impl Formatter {
                 let mut out = String::new();
                 self.annotations(&e.annotations, indent, &mut out);
                 out.push_str(&pad);
-                let tp = type_params(&e.type_params);
                 let mut members = String::new();
                 let mut prev_end = None;
                 let starts: Vec<(usize, usize)> = e
                     .variants
                     .iter()
-                    .map(|(_, _, span)| (span.line, span.col))
+                    .map(|(name, _, span)| {
+                        e.member_annotations
+                            .iter()
+                            .find(|(n, _)| n == name)
+                            .and_then(|(_, anns)| anns.first())
+                            .map(|a| (a.span.line, a.span.col))
+                            .unwrap_or((span.line, span.col))
+                    })
                     .collect();
                 // Closure20: header comments stay with
                 // the enum name / type parameters.
                 let header_boundary = starts.first().copied().unwrap_or_else(|| e.span.end_pos());
+                let head = self.claim_modifier_head(
+                    "enum",
+                    (e.span.line, e.span.col),
+                    header_boundary,
+                    indent,
+                );
                 let name_comment = if e.type_params.is_empty() {
                     String::new()
                 } else {
                     self.take_decl_comment(header_boundary, &["<"], indent)
                 };
-                let tp_comment = if e.type_params.is_empty() {
-                    String::new()
-                } else {
-                    self.take_tp_close_comment(header_boundary, indent)
-                };
+                let tp = self.simple_type_params_text_c(
+                    &e.type_params,
+                    (e.span.line, e.span.col),
+                    header_boundary,
+                    indent,
+                );
                 let header_comment = self.take_decl_comment(header_boundary, &["{"], indent);
-                let tp = tp_with_comment(tp, &tp_comment);
                 for (name, payload, span) in &e.variants {
-                    let last = self.take_leading(
-                        (span.line, span.col),
-                        indent + 1,
-                        &mut members,
-                        prev_end,
-                    );
                     let anns = e
                         .member_annotations
                         .iter()
                         .find(|(n, _)| n == name)
                         .map(|(_, anns)| anns.clone());
+                    let effective_start = anns
+                        .as_ref()
+                        .and_then(|a| a.first())
+                        .map(|a| (a.span.line, a.span.col))
+                        .unwrap_or((span.line, span.col));
+                    let last =
+                        self.take_leading(effective_start, indent + 1, &mut members, prev_end);
                     let start_line = anns
                         .as_ref()
                         .and_then(|a| a.first())
@@ -1842,16 +4458,26 @@ impl Formatter {
                     }
                     let boundary =
                         next_member_start(&starts, (span.line, span.col), e.span.end_pos());
+                    // Closure23 round 2: a comment between
+                    // a variant annotation and the variant
+                    // prints before it.
+                    let vhead =
+                        self.claim_modifier_head(name, (span.line, span.col), boundary, indent + 1);
                     let mut line = if payload.is_empty() {
                         let comment = self.take_variant_comment(boundary, false, indent + 1);
-                        format!("{pad}    {name}{comment},")
+                        format!("{pad}    {vhead}{comment},")
                     } else {
-                        let mut parts: Vec<String> = Vec::new();
-                        for t in payload {
-                            parts.push(self.ty_c(t, indent + 1));
-                        }
+                        // Closure23 round 2: `Circle /* c */
+                        // (Int)` keeps its slot instead of
+                        // moving inside the payload.
+                        let paren = self.take_decl_comment(
+                            (ty_span(&payload[0]).line, ty_span(&payload[0]).col),
+                            &["("],
+                            indent + 1,
+                        );
+                        let parts = self.ty_seq(payload, span.end_pos(), indent + 1);
                         let comment = self.take_variant_comment(boundary, true, indent + 1);
-                        format!("{pad}    {name}({}){comment},", parts.join(", "))
+                        format!("{pad}    {vhead}{paren}({}){comment},", parts.join(", "))
                     };
                     self.take_trailing(
                         span.line,
@@ -1867,18 +4493,23 @@ impl Formatter {
                 self.take_leading(e.span.end_pos(), indent + 1, &mut members, prev_end);
                 if members.is_empty() {
                     out.push_str(&format!(
-                        "enum {}{name_comment}{tp}{header_comment} {{}}",
+                        "{head} {}{name_comment}{tp}{header_comment} {{}}",
                         e.name
                     ));
                 } else {
                     out.push_str(&format!(
-                        "enum {}{name_comment}{tp}{header_comment} {{\n{members}{pad}}}",
+                        "{head} {}{name_comment}{tp}{header_comment} {{\n{members}{pad}}}",
                         e.name
                     ));
                 }
                 out[pad.len()..].to_string()
             }
             Item::Trait(t) => {
+                // Closure23 round 2: `@deprecated(...)`
+                // on a trait formats as written (it used
+                // to be dropped).
+                let mut ann_out = String::new();
+                self.annotations(&t.annotations, indent, &mut ann_out);
                 let mut members = String::new();
                 let mut prev_end = None;
                 let starts: Vec<(usize, usize)> = t
@@ -1894,16 +4525,23 @@ impl Formatter {
                     .min()
                     .copied()
                     .unwrap_or_else(|| t.span.end_pos());
+                let head = self.claim_modifier_head(
+                    if t.is_interface { "interface" } else { "trait" },
+                    (t.span.line, t.span.col),
+                    header_boundary,
+                    indent,
+                );
                 let name_comment = if t.type_params.is_empty() {
                     String::new()
                 } else {
                     self.take_decl_comment(header_boundary, &["<"], indent)
                 };
-                let tp_comment = if t.type_params.is_empty() {
-                    String::new()
-                } else {
-                    self.take_tp_close_comment(header_boundary, indent)
-                };
+                let tp = self.simple_type_params_text_c(
+                    &t.type_params,
+                    (t.span.line, t.span.col),
+                    header_boundary,
+                    indent,
+                );
                 let header_comment = self.take_decl_comment(header_boundary, &["{"], indent);
                 // Associated types and methods interleaved
                 // as written (closure20): rendering all
@@ -1931,6 +4569,18 @@ impl Formatter {
                                 prev_end,
                             );
                             Self::blank_before(&mut members, prev_end, last, aspan.line);
+                            // Closure23 round 2: `type /* c */
+                            // X` keeps its exact slot.
+                            let head = self.claim_modifier_head(
+                                &format!("type {aname}"),
+                                (aspan.line, aspan.col),
+                                next_member_start(
+                                    &starts,
+                                    (aspan.line, aspan.col),
+                                    t.span.end_pos(),
+                                ),
+                                indent + 1,
+                            );
                             // Closure20: `type X /* c */ = T;`
                             // and `type X /* c */;`.
                             let mut line = match default {
@@ -1940,10 +4590,13 @@ impl Formatter {
                                         "=",
                                         indent + 1,
                                     );
-                                    format!(
-                                        "{pad}    type {aname}{comment} = {};",
-                                        self.ty_c(d, indent + 1)
-                                    )
+                                    let d = self.ty_c(d, indent + 1);
+                                    let after_ty = self.take_tail_comment(
+                                        aspan.end_pos(),
+                                        &|code| code.is_empty(),
+                                        indent + 1,
+                                    );
+                                    format!("{pad}    {head}{comment} = {d}{after_ty};")
                                 }
                                 None => {
                                     let comment = self.take_decl_comment(
@@ -1955,7 +4608,7 @@ impl Formatter {
                                         &[";"],
                                         indent + 1,
                                     );
-                                    format!("{pad}    type {aname}{comment};")
+                                    format!("{pad}    {head}{comment};")
                                 }
                             };
                             self.take_trailing(
@@ -1987,6 +4640,24 @@ impl Formatter {
                                 .first()
                                 .map(|(_, _, span)| (span.line, span.col))
                                 .unwrap_or((ty_span(&m.ret).line, ty_span(&m.ret).col));
+                            // Closure23 round 2: `async
+                            // /* c */ fn` keeps its slot.
+                            let mhead = self.claim_modifier_head(
+                                if m.async_postfix || !m.is_async {
+                                    "fn"
+                                } else {
+                                    "async fn"
+                                },
+                                (m.span.line, m.span.col),
+                                name_boundary,
+                                indent + 1,
+                            );
+                            let lead = self.extract_before_name(
+                                (m.span.line, m.span.col),
+                                &m.name,
+                                name_boundary,
+                                indent + 1,
+                            );
                             let name_comment =
                                 self.take_decl_comment(name_boundary, &["("], indent + 1);
                             let mut param_parts: Vec<String> = Vec::new();
@@ -2014,22 +4685,30 @@ impl Formatter {
                                 indent + 1,
                             );
                             let params = format!("{}{}", param_parts.join(", "), close);
+                            let arrow = self.take_tail_comment(
+                                (ty_span(&m.ret).line, ty_span(&m.ret).col),
+                                &|code| code == "->" || code == "async->",
+                                indent + 1,
+                            );
                             let ret = self.ty_c(&m.ret, indent + 1);
                             let mut line = if m.async_postfix {
                                 format!(
-                                    "{pad}    fn {}{name_comment}({params}) async -> {}",
+                                    "{pad}    {mhead} {lead}{}{name_comment}({params}){arrow} async -> {}",
                                     m.name, ret
                                 )
                             } else {
                                 format!(
-                                    "{pad}    {}fn {}{name_comment}({}) -> {}",
-                                    if m.is_async { "async " } else { "" },
-                                    m.name,
-                                    params,
-                                    ret
+                                    "{pad}    {mhead} {lead}{}{name_comment}({}){arrow} -> {}",
+                                    m.name, params, ret
                                 )
                             };
                             line.push_str(&self.clauses(&m.requires, &m.ensures, indent + 1));
+                            let tail = self.take_tail_comment(
+                                m.span.end_pos(),
+                                &|code| code.is_empty(),
+                                indent + 1,
+                            );
+                            line.push_str(&tail);
                             line.push(';');
                             self.take_trailing(
                                 m.span.line,
@@ -2049,17 +4728,14 @@ impl Formatter {
                     }
                 }
                 self.take_leading(t.span.end_pos(), indent + 1, &mut members, prev_end);
-                let tp = tp_with_comment(type_params(&t.type_params), &tp_comment);
                 if members.is_empty() {
                     format!(
-                        "{} {}{name_comment}{tp}{header_comment} {{}}",
-                        if t.is_interface { "interface" } else { "trait" },
+                        "{ann_out}{head} {}{name_comment}{tp}{header_comment} {{}}",
                         t.name
                     )
                 } else {
                     format!(
-                        "{} {}{name_comment}{tp}{header_comment} {{\n{members}{pad}}}",
-                        if t.is_interface { "interface" } else { "trait" },
+                        "{ann_out}{head} {}{name_comment}{tp}{header_comment} {{\n{members}{pad}}}",
                         t.name
                     )
                 }
@@ -2099,8 +4775,23 @@ impl Formatter {
                         IMember::Assoc(f) => (f.2.line, f.2.col),
                     })
                     .collect();
-                // Closure20: `impl X /* c */ {`.
+                // Closure23: every header slot keeps its
+                // comment (`impl /* c */ Sized<Int /* c */>
+                // /* c */ for /* c */ Box /* c */ {`, and
+                // the extension/companion forms), aligned
+                // against the source header tokens.
                 let header_boundary = starts.first().copied().unwrap_or_else(|| im.span.end_pos());
+                let header = self
+                    .scan_pattern_source((im.span.line, im.span.col), header_boundary)
+                    .and_then(|(tokens, _, comments)| {
+                        let end = tokens.iter().position(|t| t == "{").unwrap_or(tokens.len());
+                        let inside: Vec<(usize, (usize, usize))> = comments
+                            .into_iter()
+                            .filter(|(slot, _)| *slot <= end)
+                            .collect();
+                        self.claim_aligned(header.clone(), &tokens[..end], &inside, indent)
+                    })
+                    .unwrap_or(header);
                 let header_comment = self.take_decl_comment(header_boundary, &["{"], indent);
                 for (_, _, member) in imembers {
                     match member {
@@ -2128,15 +4819,31 @@ impl Formatter {
                                 prev_end,
                             );
                             Self::blank_before(&mut members, prev_end, last, span.line);
+                            // Closure23 round 2: `type /* c */
+                            // Item` keeps its exact slot.
+                            let head = self.claim_modifier_head(
+                                &format!("type {name}"),
+                                (span.line, span.col),
+                                (ty_span(t).line, ty_span(t).col),
+                                indent + 1,
+                            );
                             let comment = self.take_pattern_comment(
                                 (ty_span(t).line, ty_span(t).col),
                                 "=",
                                 indent + 1,
                             );
-                            let mut line = format!(
-                                "{pad}    type {name}{comment} = {};",
-                                self.ty_c(t, indent + 1)
+                            let assoc_ty = self.ty_c(t, indent + 1);
+                            let after_ty = self.take_tail_comment(
+                                next_member_start(
+                                    &starts,
+                                    (span.line, span.col),
+                                    im.span.end_pos(),
+                                ),
+                                &|code| code.starts_with(';'),
+                                indent + 1,
                             );
+                            let mut line =
+                                format!("{pad}    {head}{comment} = {assoc_ty}{after_ty};");
                             self.take_trailing(
                                 span.line,
                                 span.end_pos().0,
@@ -2160,15 +4867,30 @@ impl Formatter {
                                 prev_end,
                             );
                             Self::blank_before(&mut members, prev_end, last, span.line);
+                            // Closure23 round 2: `static
+                            // /* c */ made` keeps its slot.
+                            let head = self.claim_modifier_head(
+                                &format!("static {name}"),
+                                (span.line, span.col),
+                                (ty_span(t).line, ty_span(t).col),
+                                indent + 1,
+                            );
                             let comment = self.take_pattern_comment(
                                 (ty_span(t).line, ty_span(t).col),
                                 ":",
                                 indent + 1,
                             );
                             let t = self.ty_c(t, indent + 1);
+                            // Closure23 round 2: `static made:
+                            // Int /* c */ = 0` keeps its slot.
+                            let after_ty = self.take_tail_comment(
+                                expr_start(init),
+                                &|code| code == "=",
+                                indent + 1,
+                            );
                             let init = self.expr(init, 0, indent + 1);
                             let mut line =
-                                format!("{pad}    static {name}{comment}: {} = {};", t, init);
+                                format!("{pad}    {head}{comment}: {}{after_ty} = {};", t, init);
                             self.take_trailing(
                                 span.line,
                                 span.end_pos().0,
@@ -2195,7 +4917,6 @@ impl Formatter {
             }
             Item::Class(c) => self.format_class(c, indent),
             Item::Actor(a) => {
-                let tp = type_params(&a.type_params);
                 // Fields and handlers interleaved as written.
                 enum Member<'a> {
                     Field(&'a (String, TypeExpr, Span)),
@@ -2224,13 +4945,13 @@ impl Formatter {
                 } else {
                     self.take_decl_comment(header_boundary, &["<"], indent)
                 };
-                let tp_comment = if a.type_params.is_empty() {
-                    String::new()
-                } else {
-                    self.take_tp_close_comment(header_boundary, indent)
-                };
+                let tp = self.simple_type_params_text_c(
+                    &a.type_params,
+                    (a.span.line, a.span.col),
+                    header_boundary,
+                    indent,
+                );
                 let header_comment = self.take_decl_comment(header_boundary, &["{"], indent);
-                let tp = tp_with_comment(tp, &tp_comment);
                 let mut body = String::new();
                 let mut prev_end = None;
                 for (_, _, member) in members {
@@ -2248,8 +4969,11 @@ impl Formatter {
                                 ":",
                                 indent + 1,
                             );
-                            let mut line =
-                                format!("{pad}    {name}{comment}: {},", self.ty_c(t, indent + 1));
+                            let t = self.ty_c(t, indent + 1);
+                            let boundary =
+                                next_member_start(&starts, (span.line, span.col), a.span.end_pos());
+                            let after_ty = self.take_member_tail(boundary, indent + 1);
+                            let mut line = format!("{pad}    {name}{comment}: {t}{after_ty},");
                             self.take_trailing(
                                 span.line,
                                 span.end_pos().0,
@@ -2286,7 +5010,7 @@ impl Formatter {
                 let mut out = String::new();
                 self.annotations(&f.annotations, indent, &mut out);
                 out.push_str(&pad);
-                out.push_str(&self.fn_decl(f, indent, false));
+                out.push_str(&self.fn_decl(f, "", indent, false));
                 out[pad.len()..].to_string()
             }
         }
@@ -2297,20 +5021,18 @@ impl Formatter {
         let mut out = String::new();
         self.annotations(&c.annotations, indent, &mut out);
         out.push_str(&pad);
-        if c.is_abstract {
-            out.push_str("abstract ");
-        }
-        if c.is_final {
-            out.push_str("final ");
-        }
-        if c.is_sealed {
-            out.push_str("sealed ");
-        }
         // Closure20: header comments stay with the
         // class name / type parameters / header end.
-        // The type-parameter claim is skipped when the
-        // parent takes type arguments, whose closing
-        // `>` would otherwise be mistaken for it.
+        // Closure22: the type-parameter claim is bounded
+        // by the parent (or first implemented trait), so
+        // it also works when the parent takes type
+        // arguments — their closing `>` is past the
+        // boundary and cannot be mistaken for the
+        // type-parameter close (audit item F5). The
+        // remaining header slots (`extends /* c */ Base`,
+        // `Base /* c */ <Int>`, `implements /* c */ Tr`,
+        // after the parent arguments / a trait) claim in
+        // source order too.
         let header_boundary = c
             .fields
             .iter()
@@ -2323,52 +5045,157 @@ impl Formatter {
             .chain(c.invariants.iter().map(|inv| (inv.span.line, inv.span.col)))
             .min()
             .unwrap_or_else(|| c.span.end_pos());
+        let parent_pos = c.parent.as_ref().map(|(_, span)| (span.line, span.col));
+        let implements_pos = c.implements.first().map(|(_, span)| (span.line, span.col));
+        let tp_boundary = parent_pos.or(implements_pos).unwrap_or(header_boundary);
+        // Closure23 round 2: `abstract /* c */ class
+        // Shape` keeps the comment in the modifier slot
+        // (it used to print before the name).
+        let head = format!(
+            "{}{}{}class",
+            if c.is_abstract { "abstract " } else { "" },
+            if c.is_final { "final " } else { "" },
+            if c.is_sealed { "sealed " } else { "" }
+        );
+        let head =
+            self.claim_modifier_head(&head, (c.span.line, c.span.col), header_boundary, indent);
+        // Closure23: lift `where` bound comments out of
+        // the queue before any header claim can steal
+        // them; they align into the type-parameter list.
+        let (where_segments, where_lead) =
+            self.extract_where((c.span.line, c.span.col), header_boundary);
         let name_comment = if c.type_params.is_empty() {
-            self.take_decl_comment(header_boundary, &["extends", "implements"], indent)
+            self.take_decl_comment(tp_boundary, &["extends", "implements"], indent)
         } else {
-            self.take_decl_comment(header_boundary, &["<"], indent)
+            self.take_decl_comment(tp_boundary, &["<"], indent)
         };
-        let tp_comment = if c.type_params.is_empty() || !c.parent_args.is_empty() {
-            String::new()
-        } else {
-            self.take_tp_close_comment(header_boundary, indent)
-        };
-        out.push_str(&format!("class {}{name_comment}", c.name));
-        if !c.type_params.is_empty() {
-            out.push_str(&format!(
-                "<{}{tp_comment}>",
-                c.type_params
-                    .iter()
-                    .map(|(n, b)| match b {
-                        Some(bound) => format!("{n}: {}", trait_use_display(bound)),
-                        None => n.clone(),
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-        }
-        if let Some((parent, _)) = &c.parent {
-            out.push_str(&format!(" extends {parent}"));
+        let tp = self.type_params_text_c(
+            &c.type_params,
+            (c.span.line, c.span.col),
+            header_boundary,
+            &where_segments,
+            indent,
+        );
+        // A comment after the name/type parameters, before
+        // `extends` / `implements` / `{`.
+        let after_tp_comment = self.take_decl_comment(
+            tp_boundary,
+            &["extends", "implements", "where", "{"],
+            indent,
+        );
+        out.push_str(&format!("{head} {}{name_comment}{tp}", c.name));
+        out.push_str(&after_tp_comment);
+        if let Some((parent, parent_span)) = &c.parent {
+            let parent_pos = (parent_span.line, parent_span.col);
+            let before_parent = self.take_tail_comment(parent_pos, &|code| code.is_empty(), indent);
+            out.push_str(&format!(" extends{before_parent} {parent}"));
             if !c.parent_args.is_empty() {
+                let first_arg = ty_span(&c.parent_args[0]);
+                let before_args =
+                    self.take_decl_comment((first_arg.line, first_arg.col), &["<"], indent);
+                out.push_str(&before_args);
                 let mut parts: Vec<String> = Vec::new();
-                for t in &c.parent_args {
-                    parts.push(self.ty_c(t, indent));
+                for (index, t) in c.parent_args.iter().enumerate() {
+                    let mut part = self.ty_c(t, indent);
+                    if let Some(next) = c.parent_args.get(index + 1) {
+                        let next_span = ty_span(next);
+                        part.push_str(
+                            &self
+                                .take_before_comma_comment((next_span.line, next_span.col), indent),
+                        );
+                    } else {
+                        // A comment after the last argument,
+                        // before the closing `>` (`Base<Int
+                        // /* c */>`), stays inside the angle
+                        // brackets (closure22).
+                        part.push_str(&self.take_tail_comment(
+                            implements_pos.unwrap_or(header_boundary),
+                            &|code| code.starts_with('>'),
+                            indent,
+                        ));
+                    }
+                    parts.push(part);
                 }
                 out.push_str(&format!("<{}>", parts.join(", ")));
             }
+            let after_parent = self.take_decl_comment(
+                implements_pos.unwrap_or(header_boundary),
+                &["implements", "where", "{"],
+                indent,
+            );
+            out.push_str(&after_parent);
         }
         if !c.implements.is_empty() {
-            out.push_str(&format!(
-                " implements {}",
-                c.implements
-                    .iter()
-                    .map(|(n, _)| trait_use_display(n))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
+            let first_pos = implements_pos.expect("implements non-empty");
+            let before_impl = self.take_tail_comment(first_pos, &|code| code.is_empty(), indent);
+            out.push_str(&format!(" implements{before_impl} "));
+            let mut parts: Vec<String> = Vec::new();
+            for (index, (name, span)) in c.implements.iter().enumerate() {
+                // A comment after the comma, before this
+                // trait, leads it (closure23); a comment
+                // inside the trait's arguments stays inside
+                // them, and one after the trait stays after
+                // it, before its comma.
+                let lead = if index == 0 {
+                    String::new()
+                } else {
+                    self.take_inline_before((span.line, span.col), indent)
+                };
+                let boundary = c
+                    .implements
+                    .get(index + 1)
+                    .map(|(_, next)| (next.line, next.col))
+                    .unwrap_or(header_boundary);
+                let mut part = format!(
+                    "{lead}{}",
+                    self.trait_use_text_c(name, *span, boundary, indent)
+                );
+                part.push_str(&self.take_tail_comment(
+                    boundary,
+                    &|code| code == "," || code.starts_with('{') || code.starts_with('>'),
+                    indent,
+                ));
+                parts.push(part);
+            }
+            out.push_str(&parts.join(", "));
         }
-        let header_comment =
-            self.take_decl_comment(header_boundary, &["extends", "implements", "{"], indent);
+        // A comment right after `where`, before the first
+        // bound parameter, keeps its established placement
+        // after the header (`class Box<T> where /* c */
+        // T: Named` -> `class Box<T: Named> /* c */ {`);
+        // comments inside the bound itself aligned into
+        // the type-parameter list above (closure23). The
+        // bound-shaped claim remains as a fallback for a
+        // clause the extraction could not scan.
+        for comment in &where_lead {
+            if comment.text.starts_with("//") {
+                out.push(' ');
+                out.push_str(&comment.text);
+                out.push('\n');
+                out.push_str(&"    ".repeat(indent));
+            } else {
+                let pad = "    ".repeat(indent + 1);
+                out.push(' ');
+                out.push_str(&render_comment(&comment.text, &pad));
+            }
+        }
+        let where_comment = self.take_tail_comment(
+            header_boundary,
+            &|code| {
+                code.contains(':')
+                    && code.ends_with('{')
+                    && code
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '_' | ':' | '+' | ',' | '{'))
+            },
+            indent,
+        );
+        out.push_str(&where_comment);
+        let header_comment = self.take_decl_comment(
+            header_boundary,
+            &["extends", "implements", "where", "{"],
+            indent,
+        );
         if !header_comment.is_empty() {
             out.push_str(&header_comment);
         }
@@ -2404,27 +5231,50 @@ impl Formatter {
                         prev_end,
                     );
                     Self::blank_before(&mut body, prev_end, last, field.span.line);
-                    let mut line = format!("{pad}    ");
-                    if field.vis_written {
-                        line.push_str(field.vis.keyword());
-                        line.push(' ');
-                    }
-                    if field.is_lazy {
-                        line.push_str("lazy ");
-                    }
-                    if field.is_static {
-                        line.push_str("static ");
-                    }
+                    // Closure23 round 2: `pub /* c */ lazy
+                    // cache`, `lazy /* c */ cache` keep
+                    // their exact slots.
+                    let head = format!(
+                        "{}{}{}{}",
+                        if field.vis_written {
+                            format!("{} ", field.vis.keyword())
+                        } else {
+                            String::new()
+                        },
+                        if field.is_lazy { "lazy " } else { "" },
+                        if field.is_static { "static " } else { "" },
+                        field.name
+                    );
+                    let head = self.claim_modifier_head(
+                        &head,
+                        (field.span.line, field.span.col),
+                        (ty_span(&field.ty).line, ty_span(&field.ty).col),
+                        indent + 1,
+                    );
+                    let mut line = format!("{pad}    {head}");
                     let comment = self.take_pattern_comment(
                         (ty_span(&field.ty).line, ty_span(&field.ty).col),
                         ":",
                         indent + 1,
                     );
                     let field_ty = self.ty_c(&field.ty, indent + 1);
-                    line.push_str(&format!("{}{}: {}", field.name, comment, field_ty));
+                    line.push_str(&format!("{comment}: {}", field_ty));
                     if let Some(default) = &field.default {
+                        let after_ty = self.take_tail_comment(
+                            expr_start(default),
+                            &|code| code == "=",
+                            indent + 1,
+                        );
+                        line.push_str(&after_ty);
                         line.push_str(&format!(" = {}", self.expr(default, 0, indent + 1)));
                     }
+                    let boundary = next_member_start(
+                        &starts,
+                        (field.span.line, field.span.col),
+                        c.span.end_pos(),
+                    );
+                    let tail = self.take_member_tail(boundary, indent + 1);
+                    line.push_str(&tail);
                     line.push(',');
                     self.take_trailing(
                         field.span.line,
@@ -2472,7 +5322,15 @@ impl Formatter {
                         prev_end,
                     );
                     Self::blank_before(&mut body, prev_end, last, inv.span.line);
-                    let mut line = format!("{pad}    invariant {}", self.expr(inv, 0, indent + 1));
+                    // Closure23 round 2: `invariant /* c */
+                    // cond` keeps its slot.
+                    let head = self.claim_modifier_head(
+                        "invariant",
+                        (inv.span.line, inv.span.col),
+                        (inv.span.line + 50, 1),
+                        indent + 1,
+                    );
+                    let mut line = format!("{pad}    {head} {}", self.expr(inv, 0, indent + 1));
                     self.take_trailing(
                         inv.span.line,
                         inv.span.end_pos().0,
@@ -2515,8 +5373,8 @@ impl Formatter {
         self.annotations(&decl.annotations, indent + 1, out);
         let pad = "    ".repeat(indent + 1);
         let mut text = format!(
-            "{pad}{prefix}{}",
-            self.fn_decl(decl, indent + 1, is_abstract)
+            "{pad}{}",
+            self.fn_decl(decl, prefix, indent + 1, is_abstract)
         );
         self.take_trailing(
             decl.span.line,
@@ -2536,15 +5394,26 @@ impl Formatter {
     fn clauses(&mut self, requires: &[Expr], ensures: &[Expr], indent: usize) -> String {
         let mut out = String::new();
         let pad = "    ".repeat(indent + 1);
-        for clause in requires {
+        for (kw, clause) in requires
+            .iter()
+            .map(|c| ("requires", c))
+            .chain(ensures.iter().map(|c| ("ensures", c)))
+        {
+            // Closure21: a comment before the clause
+            // keyword (`-> Int /* c */ requires ...`) stays
+            // with the clause instead of relocating before
+            // the clause expression.
+            let comment =
+                self.take_tail_comment(expr_start(clause), &|code| code == kw, indent + 1);
             out.push('\n');
             out.push_str(&pad);
-            out.push_str(&format!("requires {}", self.expr(clause, 0, indent + 1)));
-        }
-        for clause in ensures {
-            out.push('\n');
-            out.push_str(&pad);
-            out.push_str(&format!("ensures {}", self.expr(clause, 0, indent + 1)));
+            if !comment.is_empty() {
+                out.push_str(comment.trim_start());
+                if !comment.ends_with(&pad) {
+                    out.push(' ');
+                }
+            }
+            out.push_str(&format!("{kw} {}", self.expr(clause, 0, indent + 1)));
         }
         out
     }
@@ -2552,58 +5421,153 @@ impl Formatter {
     /// A function/method/property declaration without leading
     /// annotations or indent pad on the first line. Abstract
     /// declarations end with `;` instead of a body.
-    fn fn_decl(&mut self, f: &FnDecl, indent: usize, is_abstract: bool) -> String {
+    fn fn_decl(&mut self, f: &FnDecl, prefix: &str, indent: usize, is_abstract: bool) -> String {
         // Computed properties are `$get$name` / `$set$name`.
         if let Some(prop) = f.name.strip_prefix("$get$") {
+            // Closure23 round 2: `abstract /* c */ get
+            // total` keeps the comment in the modifier
+            // slot; closure23: `get /* c */ total` keeps
+            // it with the property name.
+            let head = self.claim_modifier_head(
+                &format!("{prefix}get"),
+                (f.span.line, f.span.col),
+                (ty_span(&f.ret).line, ty_span(&f.ret).col),
+                indent,
+            );
+            let lead = self.extract_before_name(
+                (f.span.line, f.span.col),
+                prop,
+                (ty_span(&f.ret).line, ty_span(&f.ret).col),
+                indent,
+            );
+            // Closure23 round 2: `get total /* c */ ->
+            // Int` keeps its slot instead of moving after
+            // the arrow.
+            let arrow = self.take_tail_comment(
+                (ty_span(&f.ret).line, ty_span(&f.ret).col),
+                &|code| code == "->",
+                indent,
+            );
             let ret = self.ty_c(&f.ret, indent);
-            let mut sig = format!("get {prop} -> {}", ret);
+            let mut sig = format!("{head} {lead}{prop}{arrow} -> {}", ret);
             sig.push_str(&self.clauses(&f.requires, &f.ensures, indent));
             if is_abstract {
+                let tail =
+                    self.take_tail_comment(f.span.end_pos(), &|code| code.is_empty(), indent);
+                sig.push_str(&tail);
                 sig.push(';');
                 return sig;
             }
             return self.sig_and_body(sig, f, indent);
         }
         if let Some(prop) = f.name.strip_prefix("$set$") {
-            let (value_name, value_ty) = match f.params.get(1) {
+            let boundary = f
+                .params
+                .get(1)
+                .map(|(_, _, span)| (span.line, span.col))
+                .unwrap_or((f.body.span.line, f.body.span.col));
+            let head = self.claim_modifier_head(
+                &format!("{prefix}set"),
+                (f.span.line, f.span.col),
+                boundary,
+                indent,
+            );
+            let lead = self.extract_before_name((f.span.line, f.span.col), prop, boundary, indent);
+            // Closure23 round 2: `set total /* c */ (v:
+            // Int)`, `set total(/* c */ v: Int)` and
+            // `set total(v /* c */: Int)` keep their slots.
+            let paren = self.take_decl_comment(boundary, &["("], indent);
+            let inside = self.take_inline_before(boundary, indent);
+            let (value_name, value_ty, value_comment) = match f.params.get(1) {
                 Some((n, t, _)) => {
+                    let comment =
+                        self.take_pattern_comment((ty_span(t).line, ty_span(t).col), ":", indent);
                     let t = self.ty_c(t, indent);
-                    (n.clone(), t)
+                    (n.clone(), t, comment)
                 }
-                None => ("value".to_string(), "Int".to_string()),
+                None => ("value".to_string(), "Int".to_string(), String::new()),
             };
-            let mut sig = format!("set {prop}({value_name}: {value_ty})");
+            let mut sig = format!(
+                "{head} {lead}{prop}{paren}({inside}{value_name}{value_comment}: {value_ty})"
+            );
             sig.push_str(&self.clauses(&f.requires, &f.ensures, indent));
             if is_abstract {
+                let tail =
+                    self.take_tail_comment(f.span.end_pos(), &|code| code.is_empty(), indent);
+                sig.push_str(&tail);
                 sig.push(';');
                 return sig;
             }
             return self.sig_and_body(sig, f, indent);
         }
-        // Closure20: `fn f /* c */ <T>(...)` and
-        // `fn f<T> /* c */ (...)` stay with the name.
+        // Closure23 round 2: a comment between a
+        // modifier and the next head token (`pub /* c */
+        // abstract fn`, `abstract /* c */ fn area`,
+        // `pure /* c */ fn`, `lazy /* c */ generator
+        // fn`, `async /* c */ fn`) keeps its exact slot
+        // instead of printing as a leading comment.
+        let generator = match f.generator {
+            GeneratorKind::None => "",
+            GeneratorKind::Eager => "generator ",
+            GeneratorKind::Lazy => "lazy generator ",
+        };
+        let modifiers = format!(
+            "{}{}{}{}{}",
+            if f.is_pure { "pure " } else { "" },
+            if f.is_inline { "inline " } else { "" },
+            if f.is_noinline { "noinline " } else { "" },
+            if f.is_tailrec { "tailrec " } else { "" },
+            if f.is_static { "static " } else { "" }
+        );
         let name_boundary = f
             .params
             .first()
             .map(|(_, _, span)| (span.line, span.col))
             .unwrap_or((ty_span(&f.ret).line, ty_span(&f.ret).col));
+        let head = if f.is_init {
+            format!("{prefix}{modifiers}init")
+        } else if f.async_postfix {
+            format!("{prefix}{modifiers}{generator}fn")
+        } else {
+            format!(
+                "{prefix}{modifiers}{generator}{}fn",
+                if f.is_async { "async " } else { "" }
+            )
+        };
+        let head =
+            self.claim_modifier_head(&head, (f.span.line, f.span.col), name_boundary, indent);
+        // Closure23: lift `where` bound comments out of
+        // the queue before any signature claim can steal
+        // them; they align into the type-parameter list.
+        let where_boundary = if is_abstract {
+            f.span.end_pos()
+        } else {
+            (f.body.span.line, f.body.span.col)
+        };
+        let (where_segments, where_lead) =
+            self.extract_where((f.span.line, f.span.col), where_boundary);
+        // Closure20: `fn f /* c */ <T>(...)` and
+        // `fn f<T> /* c */ (...)` stay with the name.
+        let lead = self.extract_before_name(
+            (f.span.line, f.span.col),
+            if f.is_init { "init" } else { &f.name },
+            name_boundary,
+            indent,
+        );
         let name_comment = if f.type_params.is_empty() {
             String::new()
         } else {
             self.take_decl_comment(name_boundary, &["<"], indent)
         };
-        // Closure17: claim a type-parameter-list comment
-        // before the parameter list claims it.
-        let tp_comment = if f.type_params.is_empty() {
-            String::new()
-        } else {
-            let boundary = f
-                .params
-                .first()
-                .map(|(_, _, span)| (span.line, span.col))
-                .unwrap_or((ty_span(&f.ret).line, ty_span(&f.ret).col));
-            self.take_type_param_comment(boundary, indent)
-        };
+        // Closure23: type-parameter interior and bound
+        // comments keep their exact slots.
+        let tp = self.type_params_text_c(
+            &f.type_params,
+            (f.span.line, f.span.col),
+            name_boundary,
+            &where_segments,
+            indent,
+        );
         let header_comment = self.take_decl_comment(name_boundary, &["("], indent);
         let mut param_parts: Vec<String> = Vec::new();
         for (i, (n, t, span)) in f.params.iter().enumerate() {
@@ -2643,59 +5607,57 @@ impl Formatter {
         let close =
             self.take_param_close_comment((ty_span(&f.ret).line, ty_span(&f.ret).col), ')', indent);
         let params = format!("{}{}", param_parts.join(", "), close);
+        // Closure21: `fn f() /* c */ -> Int` stays before
+        // the arrow instead of relocating after it.
+        let arrow = self.take_tail_comment(
+            (ty_span(&f.ret).line, ty_span(&f.ret).col),
+            &|code| code == "->" || code == "async->",
+            indent,
+        );
         // A comment before the return type stays in the
         // signature, before the type that followed it.
         let ret_prefix =
             self.take_inline_before((ty_span(&f.ret).line, ty_span(&f.ret).col), indent);
-        let tp = if f.type_params.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "<{}{}>",
-                f.type_params
-                    .iter()
-                    .map(|(n, b)| match b {
-                        Some(bound) => format!("{n}: {}", trait_use_display(bound)),
-                        None => n.clone(),
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                tp_comment
-            )
-        };
-        let generator = match f.generator {
-            GeneratorKind::None => "",
-            GeneratorKind::Eager => "generator ",
-            GeneratorKind::Lazy => "lazy generator ",
-        };
-        let modifiers = format!(
-            "{}{}{}{}{}",
-            if f.is_pure { "pure " } else { "" },
-            if f.is_inline { "inline " } else { "" },
-            if f.is_noinline { "noinline " } else { "" },
-            if f.is_tailrec { "tailrec " } else { "" },
-            if f.is_static { "static " } else { "" }
-        );
         // `init(params) { ... }` stays in its written form
         // (closure batch 12); semantics are `fn new -> Self`.
         let ret = self.ty_c(&f.ret, indent);
         let mut sig = if f.is_init {
-            format!("{modifiers}init{name_comment}{tp}{header_comment}({params})")
+            format!("{head}{name_comment}{tp}{header_comment}({params})")
         } else if f.async_postfix {
             format!(
-                "{modifiers}{generator}fn {}{name_comment}{tp}{header_comment}({params}) async -> {ret_prefix}{}",
+                "{head} {lead}{}{name_comment}{tp}{header_comment}({params}){arrow} async -> {ret_prefix}{}",
                 f.name, ret
             )
         } else {
             format!(
-                "{modifiers}{generator}{}fn {}{name_comment}{tp}{header_comment}({params}) -> {ret_prefix}{}",
-                if f.is_async { "async " } else { "" },
-                f.name,
-                ret
+                "{head} {lead}{}{name_comment}{tp}{header_comment}({params}){arrow} -> {ret_prefix}{}",
+                f.name, ret
             )
         };
+        // A comment before the `where` keyword, and the
+        // lead comment right after it, stay after the
+        // return type where the clause was written
+        // (closure23); bound-interior comments aligned
+        // into the type-parameter list above.
+        let before_where =
+            self.take_tail_comment(where_boundary, &|code| code.starts_with("where"), indent);
+        sig.push_str(&before_where);
+        for comment in &where_lead {
+            if comment.text.starts_with("//") {
+                sig.push(' ');
+                sig.push_str(&comment.text);
+                sig.push('\n');
+                sig.push_str(&"    ".repeat(indent));
+            } else {
+                let pad = "    ".repeat(indent + 1);
+                sig.push(' ');
+                sig.push_str(&render_comment(&comment.text, &pad));
+            }
+        }
         sig.push_str(&self.clauses(&f.requires, &f.ensures, indent));
         if is_abstract {
+            let tail = self.take_tail_comment(f.span.end_pos(), &|code| code.is_empty(), indent);
+            sig.push_str(&tail);
             sig.push(';');
             return sig;
         }
@@ -2723,6 +5685,15 @@ impl Formatter {
     /// `sig` + body block, with signature trailing comments
     /// as the first lines inside the body.
     fn sig_and_body(&mut self, sig: String, f: &FnDecl, indent: usize) -> String {
+        // Closure21: a comment after the signature, right
+        // before the body brace (`-> Int /* c */ {`), stays
+        // there instead of moving inside the body.
+        let tail = self.take_tail_comment(
+            (f.body.span.line, f.body.span.col),
+            &|code| code.is_empty(),
+            indent,
+        );
+        let sig = format!("{sig}{tail}");
         let comments = self.take_signature_trailing(f);
         let body = self.block(&f.body, indent);
         if comments.is_empty() {
@@ -2760,17 +5731,16 @@ impl Formatter {
         let mut prev_end: Option<usize> = None;
         for (index, stmt) in b.stmts.iter().enumerate() {
             let span = stmt_span(stmt);
-            let last = self.take_leading((span.line, span.col), indent + 1, &mut out, prev_end);
-            Self::blank_before(&mut out, prev_end, last, span.line);
+            let start = stmt_start(stmt);
+            let last = self.take_leading(start, indent + 1, &mut out, prev_end);
+            Self::blank_before(&mut out, prev_end, last, start.0);
             let mut text = format!("{pad}{}", self.stmt_str(stmt, indent + 1));
+            self.insert_semi_tail(&mut text, span.end_pos(), indent + 1);
             let next_start = b
                 .stmts
                 .get(index + 1)
-                .map(|next| {
-                    let span = stmt_span(next);
-                    (span.line, span.col)
-                })
-                .or_else(|| b.tail.as_ref().map(|tail| (tail.span.line, tail.span.col)))
+                .map(stmt_start)
+                .or_else(|| b.tail.as_ref().map(|tail| expr_start(tail)))
                 .unwrap_or(end_pos);
             self.take_trailing(
                 span.line,
@@ -2785,9 +5755,14 @@ impl Formatter {
         }
         if let Some(tail) = &b.tail {
             let span = tail.span;
-            let last = self.take_leading((span.line, span.col), indent + 1, &mut out, prev_end);
-            Self::blank_before(&mut out, prev_end, last, span.line);
+            let start = expr_start(tail);
+            let last = self.take_leading(start, indent + 1, &mut out, prev_end);
+            Self::blank_before(&mut out, prev_end, last, start.0);
             let mut text = format!("{pad}{}", self.expr_indent(tail, indent + 1));
+            // A comment after the tail expression, before
+            // the closing brace, stays after it (closure21).
+            let tail_comment = self.take_tail_comment(end_pos, &|code| code.is_empty(), indent + 1);
+            text.push_str(&tail_comment);
             self.take_trailing(span.line, span.end_pos().0, end_pos, indent + 1, &mut text);
             out.push_str(&text);
             out.push('\n');
@@ -2812,31 +5787,85 @@ impl Formatter {
         let mut out = String::new();
         let pad = "    ".repeat(indent + 1);
         for clause in invariants {
+            let comment =
+                self.take_tail_comment(expr_start(clause), &|code| code == "invariant", indent + 1);
             out.push('\n');
             out.push_str(&pad);
+            if !comment.is_empty() {
+                out.push_str(comment.trim_start());
+                if !comment.ends_with(&pad) {
+                    out.push(' ');
+                }
+            }
             out.push_str(&format!("invariant {}", self.expr(clause, 0, indent + 1)));
         }
         if let Some(variant) = variant {
+            let comment =
+                self.take_tail_comment(expr_start(variant), &|code| code == "variant", indent + 1);
             out.push('\n');
             out.push_str(&pad);
+            if !comment.is_empty() {
+                out.push_str(comment.trim_start());
+                if !comment.ends_with(&pad) {
+                    out.push(' ');
+                }
+            }
             out.push_str(&format!("variant {}", self.expr(variant, 0, indent + 1)));
         }
         out
     }
 
-    fn let_chain(&mut self, segs: &[LetChainSeg], indent: usize) -> String {
+    /// `if let PAT = expr && cond` / `while let ...`
+    /// header, including the leading keyword. Closure23
+    /// round 2: `if /* c */ let ...` and `&& /* c */
+    /// let ...` keep their exact slots (they used to
+    /// relocate before the scrutinee).
+    fn let_chain(
+        &mut self,
+        segs: &[LetChainSeg],
+        kw: &str,
+        kw_span: Span,
+        indent: usize,
+    ) -> String {
+        // `kw` is the rendered head before `let`: `if`,
+        // `while`, or a labeled `outer: while`.
         let mut parts: Vec<String> = Vec::new();
-        for seg in segs {
+        for (index, seg) in segs.iter().enumerate() {
             match seg {
-                LetChainSeg::Pattern(pat, scrut) => {
-                    let pat = pattern(pat);
-                    let comment = self.take_pattern_comment(expr_start(scrut), "=", indent);
-                    parts.push(format!(
-                        "let {pat}{comment} = {}",
-                        self.expr(scrut, 0, indent)
-                    ));
+                LetChainSeg::Pattern(pat, scrut, let_span) => {
+                    let head = if index == 0 {
+                        self.claim_modifier_head(
+                            &format!("{kw} let"),
+                            (kw_span.line, kw_span.col),
+                            expr_start(scrut),
+                            indent,
+                        )
+                    } else {
+                        self.claim_modifier_head(
+                            "let",
+                            (let_span.line, let_span.col),
+                            expr_start(scrut),
+                            indent,
+                        )
+                    };
+                    // Closure21: exact intra-pattern placement,
+                    // scanning from just after the `let`.
+                    let pat = self.pattern_text_c(
+                        pattern(pat),
+                        (let_span.line, let_span.col + 3),
+                        expr_start(scrut),
+                        "=",
+                        indent,
+                    );
+                    parts.push(format!("{head} {pat} = {}", self.expr(scrut, 0, indent)));
                 }
-                LetChainSeg::Cond(cond) => parts.push(self.expr(cond, 0, indent)),
+                LetChainSeg::Cond(cond) => {
+                    if index == 0 {
+                        parts.push(format!("{kw} {}", self.expr(cond, 0, indent)));
+                    } else {
+                        parts.push(self.expr(cond, 0, indent));
+                    }
+                }
             }
         }
         parts.join(" && ")
@@ -2846,12 +5875,20 @@ impl Formatter {
         match stmt {
             Stmt::Let {
                 name,
+                span,
                 ty: t,
                 value,
                 mutable,
-                ..
             } => {
                 let kw = if *mutable { "var" } else { "let" };
+                let lead = self.extract_before_name(
+                    (span.line, span.col),
+                    name,
+                    t.as_ref()
+                        .map(|t| (ty_span(t).line, ty_span(t).col))
+                        .unwrap_or_else(|| expr_start(value)),
+                    indent,
+                );
                 // Closure18: a comment between the name
                 // and its `:`/`=` stays there (`let x
                 // /* c */ = 1`); it used to relocate
@@ -2862,13 +5899,29 @@ impl Formatter {
                         let span = ty_span(t);
                         let comment = self.take_pattern_comment((span.line, span.col), ":", indent);
                         let t = self.ty_c(t, indent);
+                        // Closure21: `let x: Int /* c */ = 1`
+                        // stays after the type.
+                        let after_ty =
+                            self.take_tail_comment(expr_start(value), &|code| code == "=", indent);
                         let value = self.expr_indent(value, indent);
-                        format!("{kw} {name}{comment}: {} = {};", t, value)
+                        format!("{kw} {lead}{name}{comment}: {t}{after_ty} = {value};")
                     }
                     None => {
-                        let comment = self.take_pattern_comment(expr_start(value), "=", indent);
+                        // Closure23 round 2: `let z /* c */
+                        // = (5 |> inc()) + 1` — the code to
+                        // the value start includes the
+                        // dropped paren.
+                        let comment = self.take_tail_comment(
+                            expr_start(value),
+                            &|code| {
+                                code == "="
+                                    || (code.starts_with("=(")
+                                        && code[1..].chars().all(|c| c == '('))
+                            },
+                            indent,
+                        );
                         format!(
-                            "{kw} {name}{comment} = {};",
+                            "{kw} {lead}{name}{comment} = {};",
                             self.expr_indent(value, indent)
                         )
                     }
@@ -2884,24 +5937,61 @@ impl Formatter {
                     Some(op) => format!("{}=", op_str(*op)),
                     None => "=".to_string(),
                 };
-                format!(
-                    "{} {} {};",
-                    self.expr(target, 0, indent),
-                    op,
-                    self.expr_indent(value, indent)
-                )
+                let target = self.expr(target, 0, indent);
+                // Closure21: `x /* c */ = 1` stays after
+                // the assignment target.
+                let tail = self.take_tail_comment(
+                    expr_start(value),
+                    &|code| code == op || code.starts_with(&op),
+                    indent,
+                );
+                format!("{target}{tail} {op} {};", self.expr_indent(value, indent))
             }
             Stmt::GuardLet {
-                name, value, els, ..
+                name,
+                span,
+                value,
+                els,
             } => {
-                let comment = self.take_pattern_comment(expr_start(value), "=", indent);
+                // Closure23 round 2: `guard /* c */ let
+                // v` keeps its exact slot.
+                let head = self.claim_modifier_head(
+                    "guard let",
+                    (span.line, span.col),
+                    expr_start(value),
+                    indent,
+                );
+                let lead = self.extract_before_name(
+                    (span.line, span.col),
+                    name,
+                    expr_start(value),
+                    indent,
+                );
+                let comment = self.take_tail_comment(
+                    expr_start(value),
+                    &|code| {
+                        code == "="
+                            || (code.starts_with("=(") && code[1..].chars().all(|c| c == '('))
+                    },
+                    indent,
+                );
+                let value = self.expr(value, 0, indent);
+                let tail = self.take_tail_comment(
+                    (els.span.line, els.span.col),
+                    &|code| code == "else",
+                    indent,
+                );
+                let after_else = self.take_tail_comment(
+                    (els.span.line, els.span.col),
+                    &|code| code.is_empty(),
+                    indent,
+                );
                 format!(
-                    "guard let {name}{comment} = {} else {}",
-                    self.expr(value, 0, indent),
+                    "{head} {lead}{name}{comment} = {value}{tail} else{after_else} {}",
                     self.block(els, indent)
                 )
             }
-            Stmt::LocalFn(decl) => self.fn_decl(decl, indent, false),
+            Stmt::LocalFn(decl) => self.fn_decl(decl, "", indent, false),
             Stmt::Expr(e) => match &e.kind {
                 ExprKind::DeferExpr(_) => {
                     format!("{};", self.expr_indent(e, indent))
@@ -2913,12 +6003,31 @@ impl Formatter {
             },
             Stmt::Return(Some(e), _) => format!("return {};", self.expr_indent(e, indent)),
             Stmt::Return(None, _) => "return;".into(),
-            Stmt::Break(label, _) => match label {
-                Some(label) => format!("break {label};"),
+            // Closure23 round 2: `break /* c */ outer;`
+            // keeps its exact slot (it used to trail the
+            // semicolon).
+            Stmt::Break(label, span) => match label {
+                Some(label) => {
+                    let head = self.claim_modifier_head(
+                        &format!("break {label}"),
+                        (span.line, span.col),
+                        span.end_pos(),
+                        indent,
+                    );
+                    format!("{head};")
+                }
                 None => "break;".into(),
             },
-            Stmt::Continue(label, _) => match label {
-                Some(label) => format!("continue {label};"),
+            Stmt::Continue(label, span) => match label {
+                Some(label) => {
+                    let head = self.claim_modifier_head(
+                        &format!("continue {label}"),
+                        (span.line, span.col),
+                        span.end_pos(),
+                        indent,
+                    );
+                    format!("{head};")
+                }
                 None => "continue;".into(),
             },
             Stmt::While {
@@ -2928,19 +6037,41 @@ impl Formatter {
                 is_loop,
                 invariants,
                 variant,
-                ..
+                span,
             } => {
-                let prefix = label_prefix(label);
+                // Closure23 round 2: `outer: /* c */ while`
+                // keeps its exact slot.
+                let kw = if *is_loop { "loop" } else { "while" };
+                let head = match label {
+                    Some(label) => format!("{label}: {kw}"),
+                    None => kw.to_string(),
+                };
+                let head = self.claim_modifier_head(
+                    &head,
+                    (span.line, span.col),
+                    if *is_loop {
+                        (body.span.line, body.span.col)
+                    } else {
+                        expr_start(cond)
+                    },
+                    indent,
+                );
                 let header = if *is_loop {
-                    format!("{prefix}loop")
+                    head
                 } else {
-                    format!("{prefix}while {}", self.expr(cond, 0, indent))
+                    format!("{head} {}", self.expr(cond, 0, indent))
                 };
                 let clauses = self.loop_clauses(invariants, variant, indent);
-                format!("{header}{clauses} {}", self.block(body, indent))
+                let tail = self.take_tail_comment(
+                    (body.span.line, body.span.col),
+                    &|code| code.is_empty(),
+                    indent,
+                );
+                format!("{header}{clauses}{tail} {}", self.block(body, indent))
             }
             Stmt::For {
                 name: var,
+                span,
                 from: start,
                 to: end,
                 inclusive,
@@ -2950,22 +6081,41 @@ impl Formatter {
                 variant,
                 ..
             } => {
+                // Closure23 round 2: `outer: /* c */ for`
+                // keeps its exact slot.
+                let head = match label {
+                    Some(label) => format!("{label}: for"),
+                    None => "for".to_string(),
+                };
+                let head = self.claim_modifier_head(
+                    &head,
+                    (span.line, span.col),
+                    expr_start(start),
+                    indent,
+                );
                 // Closure18: `for i /* c */ in 0..3`
                 // keeps the comment with the binding;
                 // it used to relocate after `in`.
+                let lead =
+                    self.extract_before_name((span.line, span.col), var, expr_start(start), indent);
                 let comment = self.take_pattern_comment(expr_start(start), "in", indent);
                 let header = format!(
-                    "{}for {var}{comment} in {}{}{}",
-                    label_prefix(label),
+                    "{head} {lead}{var}{comment} in {}{}{}",
                     self.expr(start, 0, indent),
                     if *inclusive { "..=" } else { ".." },
                     self.expr(end, 0, indent)
                 );
                 let clauses = self.loop_clauses(invariants, variant, indent);
-                format!("{header}{clauses} {}", self.block(body, indent))
+                let tail = self.take_tail_comment(
+                    (body.span.line, body.span.col),
+                    &|code| code.is_empty(),
+                    indent,
+                );
+                format!("{header}{clauses}{tail} {}", self.block(body, indent))
             }
             Stmt::ForEach {
                 name,
+                span,
                 iter,
                 body,
                 label,
@@ -2973,103 +6123,193 @@ impl Formatter {
                 variant,
                 ..
             } => {
+                let head = match label {
+                    Some(label) => format!("{label}: for"),
+                    None => "for".to_string(),
+                };
+                let head = self.claim_modifier_head(
+                    &head,
+                    (span.line, span.col),
+                    expr_start(iter),
+                    indent,
+                );
+                let lead =
+                    self.extract_before_name((span.line, span.col), name, expr_start(iter), indent);
                 let comment = self.take_pattern_comment(expr_start(iter), "in", indent);
                 let header = format!(
-                    "{}for {name}{comment} in {}",
-                    label_prefix(label),
+                    "{head} {lead}{name}{comment} in {}",
                     self.expr(iter, 0, indent)
                 );
                 let clauses = self.loop_clauses(invariants, variant, indent);
-                format!("{header}{clauses} {}", self.block(body, indent))
+                let tail = self.take_tail_comment(
+                    (body.span.line, body.span.col),
+                    &|code| code.is_empty(),
+                    indent,
+                );
+                format!("{header}{clauses}{tail} {}", self.block(body, indent))
             }
             Stmt::LetTuple {
                 names,
                 mutable,
                 value,
-                ..
+                span,
             } => {
-                // Closure17: a comment inside the tuple
-                // pattern stays with the pattern, like
-                // the other pattern forms (closure16);
-                // it used to relocate before the value.
-                let comment = self.take_pattern_comment(expr_start(value), "=", indent);
-                format!(
-                    "{} ({}{}){} = {};",
-                    if *mutable { "var" } else { "let" },
+                // Closure21: a comment inside the tuple
+                // pattern keeps its exact place
+                // (`let (a /* c */, b) = t;`); closure17
+                // kept it with the pattern as a whole.
+                let kw = if *mutable { "var" } else { "let" };
+                let rendered = format!(
+                    "({}{})",
                     names.join(", "),
-                    if names.len() == 1 { "," } else { "" },
-                    comment,
-                    self.expr_indent(value, indent)
-                )
+                    if names.len() == 1 { "," } else { "" }
+                );
+                let pat = self.pattern_text_c(
+                    rendered,
+                    (span.line, span.col + kw.len()),
+                    expr_start(value),
+                    "=",
+                    indent,
+                );
+                format!("{kw} {pat} = {};", self.expr_indent(value, indent))
             }
             Stmt::IfLet {
-                segs, then, els, ..
+                segs,
+                then,
+                els,
+                span,
             } => {
-                let mut s = format!(
-                    "if {} {}",
-                    self.let_chain(segs, indent),
-                    self.block(then, indent)
+                let header = self.let_chain(segs, "if", *span, indent);
+                let tail = self.take_tail_comment(
+                    (then.span.line, then.span.col),
+                    &|code| code.is_empty(),
+                    indent,
                 );
+                let mut s = format!("{header}{tail} {}", self.block(then, indent));
                 if let Some(b) = els {
+                    let boundary = match &**b {
+                        StmtOrBlock::Block(b) => (b.span.line, b.span.col),
+                        StmtOrBlock::If(inner) => {
+                            let span = stmt_span(inner);
+                            (span.line, span.col)
+                        }
+                    };
+                    let else_tail =
+                        self.take_tail_comment(boundary, &|code| code == "else", indent);
+                    // Closure23: `else /* c */ {` / `else
+                    // /* c */ if` keeps its comment.
+                    let after_else = self.take_tail_comment(
+                        boundary,
+                        &|code| code.is_empty() || code == "if",
+                        indent,
+                    );
+                    s.push_str(&else_tail);
                     match &**b {
                         StmtOrBlock::Block(b) => {
-                            s.push_str(&format!(" else {}", self.block(b, indent)))
+                            s.push_str(&format!(" else{after_else} {}", self.block(b, indent)))
                         }
-                        StmtOrBlock::If(inner) => {
-                            s.push_str(&format!(" else {}", self.stmt_str(inner, indent)))
-                        }
+                        StmtOrBlock::If(inner) => s.push_str(&format!(
+                            " else{after_else} {}",
+                            self.stmt_str(inner, indent)
+                        )),
                     }
                 }
                 s
             }
             Stmt::WhileLet {
-                segs, body, label, ..
+                segs,
+                body,
+                label,
+                span,
             } => {
-                let prefix = label_prefix(label);
-                format!(
-                    "{prefix}while {} {}",
-                    self.let_chain(segs, indent),
-                    self.block(body, indent)
-                )
+                let kw = match label {
+                    Some(label) => format!("{label}: while"),
+                    None => "while".to_string(),
+                };
+                let header = self.let_chain(segs, &kw, *span, indent);
+                let tail = self.take_tail_comment(
+                    (body.span.line, body.span.col),
+                    &|code| code.is_empty(),
+                    indent,
+                );
+                format!("{header}{tail} {}", self.block(body, indent))
             }
             Stmt::LetPattern {
                 pattern: pat,
                 mutable,
                 value,
                 els,
-                ..
+                span,
             } => {
                 let kw = if *mutable { "var" } else { "let" };
-                let pat = pattern(pat);
-                let comment = self.take_pattern_comment(expr_start(value), "=", indent);
+                // Closure21: exact intra-pattern placement.
+                let pat = self.pattern_text_c(
+                    pattern(pat),
+                    (span.line, span.col + kw.len()),
+                    expr_start(value),
+                    "=",
+                    indent,
+                );
                 match els {
                     Some(els) => {
                         let value = self.expr(value, 0, indent);
+                        let tail = self.take_tail_comment(
+                            (els.span.line, els.span.col),
+                            &|code| code == "else",
+                            indent,
+                        );
+                        let after_else = self.take_tail_comment(
+                            (els.span.line, els.span.col),
+                            &|code| code.is_empty(),
+                            indent,
+                        );
                         let els = self.block(els, indent);
-                        format!("{kw} {pat}{comment} = {value} else {els}")
+                        format!("{kw} {pat} = {value}{tail} else{after_else} {els}")
                     }
                     None => {
                         let value = self.expr_indent(value, indent);
-                        format!("{kw} {pat}{comment} = {value};")
+                        format!("{kw} {pat} = {value};")
                     }
                 }
             }
             Stmt::If {
                 cond, then, els, ..
             } => {
-                let mut s = format!(
-                    "if {} {}",
-                    self.expr(cond, 0, indent),
-                    self.block(then, indent)
+                let cond = self.expr(cond, 0, indent);
+                // Closure21: `if cond /* c */ {` and
+                // `} /* c */ else {` keep their comments.
+                let tail = self.take_tail_comment(
+                    (then.span.line, then.span.col),
+                    &|code| code.is_empty(),
+                    indent,
                 );
+                let mut s = format!("if {cond}{tail} {}", self.block(then, indent));
                 if let Some(b) = els {
+                    let boundary = match &**b {
+                        StmtOrBlock::Block(b) => (b.span.line, b.span.col),
+                        StmtOrBlock::If(inner) => {
+                            let span = stmt_span(inner);
+                            (span.line, span.col)
+                        }
+                    };
+                    let else_tail =
+                        self.take_tail_comment(boundary, &|code| code == "else", indent);
+                    // Closure23: `else /* c */ {` / `else
+                    // /* c */ if` keeps its comment.
+                    let after_else = self.take_tail_comment(
+                        boundary,
+                        &|code| code.is_empty() || code == "if",
+                        indent,
+                    );
+                    s.push_str(&else_tail);
                     match &**b {
                         StmtOrBlock::Block(b) => {
-                            s.push_str(&format!(" else {}", self.block(b, indent)))
+                            s.push_str(&format!(" else{after_else} {}", self.block(b, indent)))
                         }
-                        StmtOrBlock::If(inner) => {
-                            s.push_str(&format!(" else {}", self.stmt_str(inner, indent)))
-                        }
+                        StmtOrBlock::If(inner) => s.push_str(&format!(
+                            " else{after_else} {}",
+                            self.stmt_str(inner, indent)
+                        )),
                     }
                 }
                 s
@@ -3078,27 +6318,86 @@ impl Formatter {
     }
 
     fn expr_indent(&mut self, e: &Expr, indent: usize) -> String {
-        let prefix = self.take_inline_before(expr_start(e), indent);
-        let body = self.expr_indent_inner(e, indent);
-        format!("{prefix}{body}")
+        // Closure22: kinds that delegate to `expr` go
+        // there directly, so its dropped-paren comment
+        // claim sees the pending lead comment; the
+        // block-like kinds rendered here get the same
+        // claim around their body.
+        match &e.kind {
+            ExprKind::Block(_)
+            | ExprKind::Defer(_)
+            | ExprKind::DeferExpr(_)
+            | ExprKind::Guard { .. }
+            | ExprKind::Select(_)
+            | ExprKind::If(_, _, _)
+            | ExprKind::IfLet(_, _, _)
+            | ExprKind::Match(_, _)
+            | ExprKind::When(_, _) => {
+                let grouped = self.grouped_paren(e);
+                let lead_inside = grouped
+                    && self.peek_comment().is_some_and(|comment| {
+                        (comment.line, comment.col) < expr_start(e)
+                            && matches!(
+                                self.prev_non_ws((comment.line, comment.col)),
+                                Some(('(', _))
+                            )
+                    });
+                let prefix = self.take_inline_before(expr_start(e), indent);
+                let body = self.expr_indent_inner(e, indent);
+                if !grouped {
+                    return format!("{prefix}{body}");
+                }
+                let tail = self.take_tail_comment(
+                    e.span.end_pos(),
+                    &|code| code.chars().all(|c| c == ')'),
+                    indent,
+                );
+                if !lead_inside && tail.is_empty() {
+                    format!("{prefix}{body}")
+                } else {
+                    format!("({prefix}{body}{tail})")
+                }
+            }
+            _ => self.expr(e, 0, indent),
+        }
     }
 
     fn expr_indent_inner(&mut self, e: &Expr, indent: usize) -> String {
         match &e.kind {
             ExprKind::Block(b) => self.block(b, indent),
-            ExprKind::Defer(b) => format!("defer {}", self.block(b, indent)),
+            ExprKind::Defer(b) => {
+                let tail = self.take_tail_comment(
+                    (b.span.line, b.span.col),
+                    &|code| code.is_empty(),
+                    indent,
+                );
+                format!("defer{tail} {}", self.block(b, indent))
+            }
             ExprKind::DeferExpr(inner) => {
                 format!("defer {}", self.expr(inner, 0, indent))
             }
-            ExprKind::Guard { cond, els } => format!(
-                "guard {} else {}",
-                self.expr(cond, 0, indent),
-                self.block(els, indent)
-            ),
+            ExprKind::Guard { cond, els } => {
+                let cond = self.expr(cond, 0, indent);
+                let tail = self.take_tail_comment(
+                    (els.span.line, els.span.col),
+                    &|code| code == "else",
+                    indent,
+                );
+                format!("guard {cond}{tail} else {}", self.block(els, indent))
+            }
             ExprKind::Select(arms) => {
                 let pad = "    ".repeat(indent + 1);
                 let close = "    ".repeat(indent);
-                let mut s = String::from("select {\n");
+                // Closure23 round 2: `select /* c */ {`.
+                let head_tail = match arms.first() {
+                    Some(first) => self.take_tail_comment(
+                        (first.span.line, first.span.col),
+                        &|code| code == "{",
+                        indent,
+                    ),
+                    None => String::new(),
+                };
+                let mut s = format!("select{head_tail} {{\n");
                 let mut prev_end = None;
                 for (index, arm) in arms.iter().enumerate() {
                     let last = self.take_leading(
@@ -3111,42 +6410,146 @@ impl Formatter {
                     let mut line = pad.clone();
                     match &arm.kind {
                         SelectArmKind::Recv { binding, channel } => {
+                            // Closure23 round 2: `v /* c */ =
+                            // ch.recv()` and `ch /* c */ .
+                            // recv /* c */ ()` keep slots.
+                            let bind_comment = self.take_tail_comment(
+                                expr_start(channel),
+                                &|code| code == "=",
+                                indent + 1,
+                            );
                             match binding {
-                                Some(name) => line.push_str(&format!("{name} = ")),
-                                None => line.push_str("_ = "),
+                                Some(name) => line.push_str(&format!("{name}{bind_comment} = ")),
+                                None => line.push_str(&format!("_{bind_comment} = ")),
                             }
-                            line.push_str(&format!("{}.recv()", self.expr(channel, 9, indent)));
+                            let channel = self.expr(channel, 9, indent + 1);
+                            let before_dot = self.take_tail_comment(
+                                (arm.body.span.line, arm.body.span.col),
+                                &|code| code.starts_with(".recv"),
+                                indent + 1,
+                            );
+                            let after_dot = self.take_tail_comment(
+                                (arm.body.span.line, arm.body.span.col),
+                                &|code| code == "recv()" || code == "recv()=>",
+                                indent + 1,
+                            );
+                            let paren = self.take_decl_comment(
+                                (arm.body.span.line, arm.body.span.col),
+                                &["()"],
+                                indent + 1,
+                            );
+                            // `recv(/* c */)` stays inside.
+                            let inside = self.take_tail_comment(
+                                (arm.body.span.line, arm.body.span.col),
+                                &|code| code == ")=>" || code == ")",
+                                indent + 1,
+                            );
+                            let after_dot = if after_dot.ends_with("*/") {
+                                format!("{after_dot} ")
+                            } else {
+                                after_dot
+                            };
+                            line.push_str(&format!(
+                                "{channel}{before_dot}.{after_dot}recv{paren}({inside})"
+                            ));
                         }
                         SelectArmKind::Send {
                             binding,
                             channel,
                             value,
                         } => {
+                            let bind_comment = if binding.is_some() {
+                                self.take_tail_comment(
+                                    expr_start(channel),
+                                    &|code| code == "=",
+                                    indent + 1,
+                                )
+                            } else {
+                                String::new()
+                            };
                             if let Some(name) = binding {
-                                line.push_str(&format!("{name} = "));
+                                line.push_str(&format!("{name}{bind_comment} = "));
                             }
+                            let channel = self.expr(channel, 9, indent + 1);
+                            let before_dot = self.take_tail_comment(
+                                expr_start(value),
+                                &|code| code.starts_with(".send"),
+                                indent + 1,
+                            );
+                            let after_dot = self.take_tail_comment(
+                                expr_start(value),
+                                &|code| code == "send(",
+                                indent + 1,
+                            );
+                            let paren =
+                                self.take_decl_comment(expr_start(value), &["("], indent + 1);
+                            let value = self.expr(value, 0, indent + 1);
+                            let close = self.take_tail_comment(
+                                (arm.body.span.line, arm.body.span.col),
+                                &|code| code == ")=>" || code == ")",
+                                indent + 1,
+                            );
+                            let after_dot = if after_dot.ends_with("*/") {
+                                format!("{after_dot} ")
+                            } else {
+                                after_dot
+                            };
                             line.push_str(&format!(
-                                "{}.send({})",
-                                self.expr(channel, 9, indent),
-                                self.expr(value, 0, indent)
+                                "{channel}{before_dot}.{after_dot}send{paren}({value}{close})"
                             ));
                         }
                         SelectArmKind::Timeout(ms) => {
-                            line.push_str(&format!("timeout({})", self.expr(ms, 0, indent)))
+                            // Closure23 round 2: `timeout /* c */
+                            // (ms)` keeps its slot.
+                            let paren = self.take_decl_comment(expr_start(ms), &["("], indent + 1);
+                            let ms = self.expr(ms, 0, indent + 1);
+                            let close = self.take_tail_comment(
+                                (arm.body.span.line, arm.body.span.col),
+                                &|code| code == ")=>" || code == ")",
+                                indent + 1,
+                            );
+                            line.push_str(&format!("timeout{paren}({ms}{close})"))
                         }
-                        SelectArmKind::Default => line.push_str("default"),
+                        SelectArmKind::Default => {
+                            // `default /* c */ =>` is claimed
+                            // by the header tail below.
+                            line.push_str("default")
+                        }
                     }
-                    line.push_str(" => ");
+                    // Closure21: header/body tail comments
+                    // stay before `=>` / the arm comma.
+                    let header_tail = self.take_tail_comment(
+                        (arm.body.span.line, arm.body.span.col),
+                        &|code| code == "=>",
+                        indent + 1,
+                    );
+                    line.push_str(&header_tail);
+                    let after_arrow = self.take_tail_comment(
+                        (arm.body.span.line, arm.body.span.col),
+                        &|code| code.is_empty(),
+                        indent + 1,
+                    );
+                    line.push_str(&format!(" =>{after_arrow} "));
                     line.push_str(&self.block(&arm.body, indent + 1));
-                    line.push(',');
                     let next_start = arms
                         .get(index + 1)
                         .map(|next| (next.span.line, next.span.col))
                         .unwrap_or_else(|| e.span.end_pos());
+                    let body_tail = self.take_member_tail(next_start, indent + 1);
+                    line.push_str(&body_tail);
+                    line.push(',');
+                    // A trailing comment after the whole
+                    // match/select (`} /* c */;`) is not
+                    // the last arm's trailing comment.
+                    let trailing_before = if index + 1 < arms.len() {
+                        next_start
+                    } else {
+                        self.own_close_pos(arm.span.end_pos(), e.span.end_pos())
+                    };
                     self.take_trailing(
                         arm.span.line,
                         arm.span.end_pos().0,
-                        next_start,
+                        trailing_before,
                         indent + 1,
                         &mut line,
                     );
@@ -3154,24 +6557,62 @@ impl Formatter {
                     s.push('\n');
                     prev_end = Some(arm.span.end_pos().0);
                 }
-                self.take_leading(e.span.end_pos(), indent + 1, &mut s, prev_end);
+                self.take_leading_inside_close(
+                    arms.last()
+                        .map(|arm| arm.span.end_pos())
+                        .unwrap_or((e.span.line, e.span.col)),
+                    e.span.end_pos(),
+                    indent + 1,
+                    &mut s,
+                    prev_end,
+                );
                 s.push_str(&close);
                 s.push('}');
                 s
             }
             ExprKind::If(cond, then, els) => {
+                let cond = self.expr(cond, 0, indent);
+                let tail = self.take_tail_comment(
+                    (then.span.line, then.span.col),
+                    &|code| code.is_empty(),
+                    indent,
+                );
+                let then = self.block(then, indent);
+                let else_tail = self.take_tail_comment(
+                    (els.span.line, els.span.col),
+                    &|code| code == "else",
+                    indent,
+                );
+                let after_else = self.take_tail_comment(
+                    (els.span.line, els.span.col),
+                    &|code| code.is_empty(),
+                    indent,
+                );
                 format!(
-                    "if {} {} else {}",
-                    self.expr(cond, 0, indent),
-                    self.block(then, indent),
+                    "if {cond}{tail} {then}{else_tail} else{after_else} {}",
                     self.block(els, indent)
                 )
             }
             ExprKind::IfLet(segs, then, els) => {
+                let header = self.let_chain(segs, "if", e.span, indent);
+                let tail = self.take_tail_comment(
+                    (then.span.line, then.span.col),
+                    &|code| code.is_empty(),
+                    indent,
+                );
+                let then = self.block(then, indent);
+                let else_tail = self.take_tail_comment(
+                    (els.span.line, els.span.col),
+                    &|code| code == "else",
+                    indent,
+                );
+                let after_else = self.take_tail_comment(
+                    (els.span.line, els.span.col),
+                    &|code| code.is_empty(),
+                    indent,
+                );
                 format!(
-                    "if {} {} else {}",
-                    self.let_chain(segs, indent),
-                    self.block(then, indent),
+                    "{header}{tail} {then}{else_tail} else{after_else} {}",
                     self.block(els, indent)
                 )
             }
@@ -3183,7 +6624,18 @@ impl Formatter {
                 };
                 let pad = "    ".repeat(indent + 1);
                 let close = "    ".repeat(indent);
-                let mut s = format!("{kw} {} {{\n", self.expr(scrut, 0, indent));
+                let scrut = self.expr(scrut, 0, indent);
+                // Closure21: `match v /* c */ {` stays after
+                // the scrutinee instead of moving inside.
+                let scrut_tail = match arms.first() {
+                    Some(first) => self.take_tail_comment(
+                        (first.span.line, first.span.col),
+                        &|code| code == "{",
+                        indent,
+                    ),
+                    None => String::new(),
+                };
+                let mut s = format!("{kw} {scrut}{scrut_tail} {{\n");
                 let mut prev_end = None;
                 for (index, arm) in arms.iter().enumerate() {
                     let last = self.take_leading(
@@ -3193,10 +6645,9 @@ impl Formatter {
                         prev_end,
                     );
                     Self::blank_before(&mut s, prev_end, last, arm.span.line);
-                    let mut line = format!("{pad}{}", pattern(&arm.pattern));
-                    // A comment inside the pattern stays with
-                    // the pattern (closure16), before the
-                    // guard/body it used to relocate into.
+                    // A comment inside the pattern keeps its
+                    // exact place (closure21; closure16 kept
+                    // it with the pattern as a whole).
                     let (boundary, marker) = match &arm.guard {
                         Some(guard) => (expr_start(guard), "if"),
                         None => (
@@ -3207,24 +6658,63 @@ impl Formatter {
                             "=>",
                         ),
                     };
-                    line.push_str(&self.take_pattern_comment(boundary, marker, indent + 1));
+                    let pat = self.pattern_text_c(
+                        pattern(&arm.pattern),
+                        (arm.span.line, arm.span.col),
+                        boundary,
+                        marker,
+                        indent + 1,
+                    );
+                    let mut line = format!("{pad}{pat}");
                     if let Some(guard) = &arm.guard {
                         line.push_str(&format!(" if {}", self.expr(guard, 0, indent + 1)));
+                        // Closure21: guard tail before `=>`.
+                        let guard_tail = self.take_tail_comment(
+                            match &arm.body {
+                                ArmBody::Expr(body) => expr_start(body),
+                                ArmBody::Block(block) => (block.span.line, block.span.col),
+                            },
+                            &|code| code == "=>",
+                            indent + 1,
+                        );
+                        line.push_str(&guard_tail);
                     }
-                    line.push_str(" => ");
+                    // Closure23: `=> /* c */ {` keeps its
+                    // comment before the block.
+                    let after_arrow = match &arm.body {
+                        ArmBody::Block(b) => self.take_tail_comment(
+                            (b.span.line, b.span.col),
+                            &|code| code.is_empty(),
+                            indent + 1,
+                        ),
+                        ArmBody::Expr(_) => String::new(),
+                    };
+                    line.push_str(&format!(" =>{after_arrow} "));
                     match &arm.body {
                         ArmBody::Expr(e) => line.push_str(&self.expr_indent(e, indent + 1)),
                         ArmBody::Block(b) => line.push_str(&self.block(b, indent + 1)),
                     }
-                    line.push(',');
                     let next_start = arms
                         .get(index + 1)
                         .map(|next| (next.span.line, next.span.col))
                         .unwrap_or_else(|| e.span.end_pos());
+                    // Closure21: arm body tail before the
+                    // comma (`1 => 2 + 3 /* c */,`) .
+                    let body_tail = self.take_member_tail(next_start, indent + 1);
+                    line.push_str(&body_tail);
+                    line.push(',');
+                    // A trailing comment after the whole
+                    // match/select (`} /* c */;`) is not
+                    // the last arm's trailing comment.
+                    let trailing_before = if index + 1 < arms.len() {
+                        next_start
+                    } else {
+                        self.own_close_pos(arm.span.end_pos(), e.span.end_pos())
+                    };
                     self.take_trailing(
                         arm.span.line,
                         arm.span.end_pos().0,
-                        next_start,
+                        trailing_before,
                         indent + 1,
                         &mut line,
                     );
@@ -3232,7 +6722,15 @@ impl Formatter {
                     s.push('\n');
                     prev_end = Some(arm.span.end_pos().0);
                 }
-                self.take_leading(e.span.end_pos(), indent + 1, &mut s, prev_end);
+                self.take_leading_inside_close(
+                    arms.last()
+                        .map(|arm| arm.span.end_pos())
+                        .unwrap_or((e.span.line, e.span.col)),
+                    e.span.end_pos(),
+                    indent + 1,
+                    &mut s,
+                    prev_end,
+                );
                 s.push_str(&close);
                 s.push('}');
                 s
@@ -3247,9 +6745,69 @@ impl Formatter {
         // inside the enclosing expression/argument list/header
         // and prints here, in place, instead of relocating to
         // trailing position on the enclosing statement.
-        let prefix = self.take_inline_before(expr_start(e), indent);
+        // Closure22 stage 9: a comment inside dropped
+        // parentheses (`let x = (1 + 2 /* c */);`,
+        // `(/* c */ a) + b`) prints in place: the
+        // parentheses are re-printed around it instead of
+        // the comment relocating after the `;` or before
+        // the following operator. Without such a comment
+        // the parentheses stay dropped, as before.
+        let grouped = self.grouped_paren(e);
+        let lead_inside = grouped
+            && self.peek_comment().is_some_and(|comment| {
+                (comment.line, comment.col) < expr_start(e)
+                    && matches!(
+                        self.prev_non_ws((comment.line, comment.col)),
+                        Some(('(', _))
+                    )
+            });
+        // Closure23 round 2: a composite whose leftmost
+        // sub-expression is grouped leaves a comment
+        // after the `(` for that sub-expression, so it
+        // prints inside the parentheses.
+        let prefix = if matches!(
+            e.kind,
+            ExprKind::Binary(..)
+                | ExprKind::Coalesce(..)
+                | ExprKind::Pipeline(..)
+                | ExprKind::Call(..)
+                | ExprKind::Field(..)
+                | ExprKind::Index(..)
+                | ExprKind::Try(..)
+                | ExprKind::SafeNav(..)
+        ) {
+            self.take_inline_before_deferring_grouped(expr_start(e), indent)
+        } else {
+            self.take_inline_before(expr_start(e), indent)
+        };
         let body = self.expr_inner(e, parent_prec, indent);
-        format!("{prefix}{body}")
+        if !grouped {
+            return format!("{prefix}{body}");
+        }
+        let tail = self.take_tail_comment(
+            e.span.end_pos(),
+            &|code| code.chars().all(|c| c == ')'),
+            indent,
+        );
+        if !lead_inside && tail.is_empty() {
+            return format!("{prefix}{body}");
+        }
+        // A precedence-wrapped body already carries the
+        // parentheses (`(1 + 2) * 3`): put the comments
+        // inside those instead of doubling them.
+        let prec_wrapped = match &e.kind {
+            ExprKind::Binary(op, _, _) => prec(*op) < parent_prec,
+            ExprKind::Coalesce(_, _) => parent_prec > 1,
+            ExprKind::Pipeline(_, _) => parent_prec > 0,
+            ExprKind::Unary(_, _) => parent_prec >= 9,
+            ExprKind::Num(v) => parent_prec >= 9 && v.render().starts_with('-'),
+            _ => false,
+        };
+        if prec_wrapped && body.starts_with('(') && body.ends_with(')') {
+            format!("({prefix}{}{tail})", &body[1..body.len() - 1])
+        } else {
+            format!("({prefix}{body}{tail})")
+        }
     }
 
     fn expr_inner(&mut self, e: &Expr, parent_prec: u8, indent: usize) -> String {
@@ -3297,15 +6855,46 @@ impl Formatter {
                     format!("({items}{close})")
                 }
             }
-            ExprKind::Try(inner) => format!("{}?", self.expr(inner, 9, indent)),
+            ExprKind::Try(inner) => {
+                // Closure23 round 2: `f() /* c */ ?`.
+                let inner = self.expr(inner, 9, indent);
+                let before = self.take_tail_comment(
+                    (e.span.line, e.span.col),
+                    &|code| code.is_empty(),
+                    indent,
+                );
+                format!("{inner}{before}?")
+            }
             ExprKind::Yield(inner) => format!("yield {}", self.expr(inner, 0, indent)),
             ExprKind::YieldFrom(inner) => {
-                format!("yield from {}", self.expr(inner, 0, indent))
+                // Closure23 round 2: `yield /* c */ from
+                // xs` keeps its exact slot.
+                let head = self.claim_modifier_head(
+                    "yield from",
+                    (e.span.line, e.span.col),
+                    expr_start(inner),
+                    indent,
+                );
+                format!("{head} {}", self.expr(inner, 0, indent))
             }
             ExprKind::MacroCall(name, args) => {
+                // Closure23 round 2: `twice /* c */ !(1)`
+                // and `twice! /* c */ (1)` keep their
+                // slots instead of moving inside the args.
+                let boundary = args
+                    .first()
+                    .map(expr_start)
+                    .unwrap_or_else(|| e.span.end_pos());
+                let head = self.claim_head_tokens(
+                    &format!("{name}!"),
+                    (e.span.line, e.span.col),
+                    boundary,
+                    indent,
+                );
+                let paren = self.take_decl_comment(boundary, &["("], indent);
                 let args = self.expr_list(args, indent);
                 let close = self.take_close_comment(e, indent);
-                format!("{name}!({args}{close})")
+                format!("{head}{paren}({args}{close})")
             }
             ExprKind::NamedArg(name, value) => {
                 let comment = self.take_pattern_comment(expr_start(value), ":", indent);
@@ -3314,28 +6903,66 @@ impl Formatter {
             ExprKind::Spread(inner) => format!("...{}", self.expr(inner, 9, indent)),
             ExprKind::IfLet(segs, then, els) => {
                 format!(
-                    "if {} {} else {}",
-                    self.let_chain(segs, indent),
+                    "{} {} else {}",
+                    self.let_chain(segs, "if", e.span, indent),
                     self.block(then, indent),
                     self.block(els, indent)
                 )
             }
-            ExprKind::SafeNav(recv, field, args) => match args {
-                Some(args) => {
-                    let recv = self.expr(recv, 9, indent);
-                    let args = self.expr_list(args, indent);
-                    let close = self.take_close_comment(e, indent);
-                    format!("{recv}?.{field}({args}{close})")
-                }
-                None => format!("{}?.{field}", self.expr(recv, 9, indent)),
-            },
-            ExprKind::Coalesce(lhs, rhs) => {
-                let s = format!(
-                    "{} ?? {}",
-                    self.expr(lhs, 1, indent),
-                    self.expr(rhs, 1, indent)
+            ExprKind::SafeNav(recv, field, args) => {
+                // Closure23 round 2: `a /* c */ ?.b`,
+                // `a?. /* c */ b`, `a?.b /* c */ ()`.
+                let recv = self.expr(recv, 9, indent);
+                let before = self.take_tail_comment(
+                    (e.span.line, e.span.col),
+                    &|code| code.is_empty(),
+                    indent,
                 );
+                let after = self.take_after_token((e.span.line, e.span.col), 2, indent);
+                match args {
+                    Some(args) => {
+                        let boundary = args
+                            .first()
+                            .map(expr_start)
+                            .unwrap_or_else(|| e.span.end_pos());
+                        let paren = self.take_decl_comment(boundary, &["("], indent);
+                        let args = self.expr_list(args, indent);
+                        let close = self.take_close_comment(e, indent);
+                        format!("{recv}{before}?.{after}{field}{paren}({args}{close})")
+                    }
+                    None => format!("{recv}{before}?.{after}{field}"),
+                }
+            }
+            ExprKind::Coalesce(lhs, rhs) => {
+                let lhs = self.expr(lhs, 1, indent);
+                let before_op =
+                    self.take_tail_comment(expr_start(rhs), &|code| code == "??", indent);
+                let s = format!("{lhs}{before_op} ?? {}", self.expr(rhs, 1, indent));
                 if parent_prec > 1 {
+                    format!("({s})")
+                } else {
+                    s
+                }
+            }
+            ExprKind::Pipeline(lhs, rhs) => {
+                // Closure23 round 2: the pipeline prints
+                // as written instead of desugaring to the
+                // call, so a comment before or after `|>`
+                // keeps its exact slot (`x /* c */ |> f()`,
+                // `x |> /* c */ f()`; both used to relocate
+                // before the desugared call). It binds
+                // loosest: the left side is a coalesce-level
+                // expression (a nested pipeline there is the
+                // left-associative chain and needs no
+                // parentheses), the right side is unary.
+                let lhs = match &lhs.kind {
+                    ExprKind::Pipeline(_, _) => self.expr(lhs, 0, indent),
+                    _ => self.expr(lhs, 1, indent),
+                };
+                let before_op =
+                    self.take_tail_comment(expr_start(rhs), &|code| code == "|>", indent);
+                let s = format!("{lhs}{before_op} |> {}", self.expr(rhs, 9, indent));
+                if parent_prec > 0 {
                     format!("({s})")
                 } else {
                     s
@@ -3349,10 +6976,26 @@ impl Formatter {
             ExprKind::Await(inner) => format!("await {}", self.expr(inner, 9, indent)),
             ExprKind::Lambda { params, ret, body }
             | ExprKind::AsyncLambda { params, ret, body } => {
+                // Closure23 round 2: `async /* c */ |x|`
+                // keeps its exact slot (it used to move
+                // inside the pipes).
                 let async_prefix = if matches!(e.kind, ExprKind::AsyncLambda { .. }) {
-                    "async "
+                    let boundary = params
+                        .first()
+                        .map(|(_, _, span)| (span.line, span.col))
+                        .unwrap_or((body.span.line, body.span.col));
+                    let head = self.claim_modifier_head(
+                        "async |",
+                        (e.span.line, e.span.col),
+                        boundary,
+                        indent,
+                    );
+                    // The head already carries the opening
+                    // pipe; the formats below add theirs,
+                    // so keep only the part before it.
+                    head.trim_end_matches('|').to_string()
                 } else {
-                    ""
+                    String::new()
                 };
                 let mut ps_parts: Vec<String> = Vec::new();
                 for (index, (n, t, span)) in params.iter().enumerate() {
@@ -3392,64 +7035,174 @@ impl Formatter {
                 };
                 let close = self.take_param_close_comment(end_pos, '|', indent);
                 let ps = format!("{}{}", ps_parts.join(", "), close);
+                // Closure21: a comment after the closing
+                // pipe stays there in every body form:
+                // `|x| /* c */ -> Int { ... }`,
+                // `|x| -> Int /* c */ { ... }` and
+                // `|x| /* c */ { ... }` used to relocate
+                // after the arrow or inside the block (the
+                // expression-body form already kept it).
                 let r = match ret {
                     Some(t) => {
+                        let arrow = self.take_tail_comment(
+                            (ty_span(t).line, ty_span(t).col),
+                            &|code| code == "->",
+                            indent,
+                        );
                         let t = self.ty_c(t, indent);
-                        format!(" -> {}", t)
+                        format!("{arrow} -> {}", t)
                     }
                     None => String::new(),
                 };
                 match &body.kind {
                     ExprKind::Block(b) => {
-                        format!("{async_prefix}|{ps}|{r} {}", self.block(b, indent))
+                        let tail = self.take_tail_comment(
+                            (b.span.line, b.span.col),
+                            &|code| code.is_empty(),
+                            indent,
+                        );
+                        format!("{async_prefix}|{ps}|{r}{tail} {}", self.block(b, indent))
                     }
-                    _ => format!("{async_prefix}|{ps}|{r} {}", self.expr(body, 0, indent)),
+                    _ => {
+                        // With a return type, the body prefix
+                        // claim would move a ret-tail comment
+                        // to the same place; claim it here so
+                        // the spacing is canonical either way.
+                        let tail = if ret.is_some() {
+                            self.take_tail_comment(
+                                expr_start(body),
+                                &|code| code.is_empty(),
+                                indent,
+                            )
+                        } else {
+                            String::new()
+                        };
+                        format!(
+                            "{async_prefix}|{ps}|{r}{tail} {}",
+                            self.expr(body, 0, indent)
+                        )
+                    }
                 }
             }
             ExprKind::GenericCall(name, type_args, args) => {
+                // Closure23 round 2: every head slot keeps
+                // its comment (`s /* c */ .get::<T>()`,
+                // `s. /* c */ get /* c */ :: /* c */ <T
+                // /* c */> /* c */ ()`, and the plain
+                // `f /* c */ ::<T>()` form).
+                let arg_boundary = args
+                    .first()
+                    .map(expr_start)
+                    .unwrap_or_else(|| e.span.end_pos());
                 if let Some(method) = name.strip_prefix("$method$") {
                     if !args.is_empty() {
-                        let recv = self.expr(&args[0], 0, indent);
-                        let mut parts: Vec<String> = Vec::new();
-                        for t in type_args {
-                            parts.push(self.ty_c(t, indent));
-                        }
+                        let recv = self.expr(&args[0], 9, indent);
+                        let before_dot = self.take_tail_comment(
+                            (e.span.line, e.span.col),
+                            &|code| code.is_empty(),
+                            indent,
+                        );
+                        let after_dot = self.take_after_token((e.span.line, e.span.col), 1, indent);
+                        let ty_boundary = type_args
+                            .first()
+                            .map(|t| (ty_span(t).line, ty_span(t).col))
+                            .unwrap_or(arg_boundary);
+                        let before_colons = self.take_decl_comment(ty_boundary, &["::<"], indent);
+                        let after_colons = self.take_decl_comment(ty_boundary, &["<"], indent);
+                        let parts = self.ty_seq_tail(
+                            type_args,
+                            arg_boundary,
+                            &|code| code.starts_with('>'),
+                            indent,
+                        );
+                        let paren = self.take_decl_comment(arg_boundary, &["("], indent);
                         let rest = self.expr_list(&args[1..], indent);
                         let close = self.take_close_comment(e, indent);
-                        return format!("{recv}.{method}::<{}>({rest}{close})", parts.join(", "));
+                        return format!(
+                            "{recv}{before_dot}.{after_dot}{method}{before_colons}::{after_colons}<{}>{paren}({rest}{close})",
+                            parts.join(", ")
+                        );
                     }
                 }
-                let mut parts: Vec<String> = Vec::new();
-                for t in type_args {
-                    parts.push(self.ty_c(t, indent));
-                }
+                let ty_boundary = type_args
+                    .first()
+                    .map(|t| (ty_span(t).line, ty_span(t).col))
+                    .unwrap_or(arg_boundary);
+                let head = self.claim_head_tokens(
+                    &format!("{name}::<"),
+                    (e.span.line, e.span.col),
+                    ty_boundary,
+                    indent,
+                );
+                let parts = self.ty_seq_tail(
+                    type_args,
+                    arg_boundary,
+                    &|code| code.starts_with('>'),
+                    indent,
+                );
+                let paren = self.take_decl_comment(arg_boundary, &["("], indent);
                 let args = self.expr_list(args, indent);
                 let close = self.take_close_comment(e, indent);
-                format!("{name}::<{}>({args}{close})", parts.join(", "))
+                format!("{head}{}>{paren}({args}{close})", parts.join(", "))
             }
             ExprKind::ListLit(items) => {
                 let items = self.expr_list(items, indent);
                 let close = self.take_close_comment(e, indent);
                 format!("[{items}{close}]")
             }
-            ExprKind::Qualified(parts) => parts.join("::"),
+            ExprKind::Qualified(parts) => {
+                // Closure23 round 2: `A /* c */ ::make`
+                // and `A:: /* c */ make`.
+                self.claim_head_tokens(
+                    &parts.join("::"),
+                    (e.span.line, e.span.col),
+                    (e.span.line + 50, 1),
+                    indent,
+                )
+            }
             ExprKind::StructLit(name, fields) => {
                 if fields.is_empty() {
+                    let name = self.claim_head_tokens(
+                        name,
+                        (e.span.line, e.span.col),
+                        e.span.end_pos(),
+                        indent,
+                    );
+                    let header = self.take_tail_comment(
+                        e.span.end_pos(),
+                        &|code| code == "{}" || code == "{",
+                        indent,
+                    );
                     let close = self.take_close_comment(e, indent);
                     if close.is_empty() {
-                        format!("{name} {{}}")
+                        format!("{name}{header} {{}}")
                     } else {
-                        format!("{name} {{{close} }}")
+                        format!("{name}{header} {{{close} }}")
                     }
                 } else {
+                    // Closure23: `Point /* c */ { x: 1 }`
+                    // and `{ x: 1, /* c */ y: 2 }` keep
+                    // their comments in place.
+                    let name = self.claim_head_tokens(
+                        name,
+                        (e.span.line, e.span.col),
+                        (fields[0].2.line, fields[0].2.col),
+                        indent,
+                    );
+                    let header = self.take_tail_comment(
+                        (fields[0].2.line, fields[0].2.col),
+                        &|code| code == "{",
+                        indent,
+                    );
                     let mut parts: Vec<String> = Vec::new();
-                    for (index, (n, v, _)) in fields.iter().enumerate() {
+                    for (index, (n, v, fspan)) in fields.iter().enumerate() {
+                        let lead = self.take_inline_before((fspan.line, fspan.col), indent);
                         // Closure19: `x /* c */: 1` keeps
                         // the comment with the field name;
                         // claim before the value renders.
                         let comment = self.take_pattern_comment(expr_start(v), ":", indent);
                         let v = self.expr(v, 0, indent);
-                        let mut part = format!("{n}{comment}: {v}");
+                        let mut part = format!("{lead}{n}{comment}: {v}");
                         if let Some((_, next_v, _)) = fields.get(index + 1) {
                             part.push_str(
                                 &self.take_before_comma_comment(expr_start(next_v), indent),
@@ -3458,21 +7211,46 @@ impl Formatter {
                         parts.push(part);
                     }
                     let close = self.take_close_comment(e, indent);
-                    format!("{name} {{ {}{close} }}", parts.join(", "))
+                    format!("{name}{header} {{ {}{close} }}", parts.join(", "))
                 }
             }
             ExprKind::Call(callee, args) => {
+                // Closure23 round 2: `inc /* c */ ()`
+                // keeps its slot instead of moving inside
+                // the parentheses.
                 let callee = self.expr(callee, 9, indent);
+                let boundary = args
+                    .first()
+                    .map(expr_start)
+                    .unwrap_or_else(|| e.span.end_pos());
+                let paren = self.take_decl_comment(boundary, &["("], indent);
                 let args = self.expr_list(args, indent);
                 let close = self.take_close_comment(e, indent);
-                format!("{callee}({args}{close})")
+                format!("{callee}{paren}({args}{close})")
             }
-            ExprKind::Field(recv, name) => format!("{}.{name}", self.expr(recv, 9, indent)),
-            ExprKind::Index(recv, index) => {
+            ExprKind::Field(recv, name) => {
+                // Closure23 round 2: `self /* c */ .side`
+                // and `self. /* c */ side`.
                 let recv = self.expr(recv, 9, indent);
+                let before = self.take_tail_comment(
+                    (e.span.line, e.span.col),
+                    &|code| code.is_empty(),
+                    indent,
+                );
+                let after = self.take_after_token((e.span.line, e.span.col), 1, indent);
+                format!("{recv}{before}.{after}{name}")
+            }
+            ExprKind::Index(recv, index) => {
+                // Closure23 round 2: `xs /* c */ [0]`.
+                let recv = self.expr(recv, 9, indent);
+                let before = self.take_tail_comment(
+                    (e.span.line, e.span.col),
+                    &|code| code.is_empty(),
+                    indent,
+                );
                 let index = self.expr(index, 0, indent);
                 let close = self.take_close_comment(e, indent);
-                format!("{recv}[{index}{close}]")
+                format!("{recv}{before}[{index}{close}]")
             }
             ExprKind::Unary(op, inner) => {
                 let prefix = match op {
@@ -3492,9 +7270,14 @@ impl Formatter {
             ExprKind::Binary(op, lhs, rhs) => {
                 let op = *op;
                 let p = prec(op);
+                let lhs = self.expr(lhs, p, indent);
+                // Closure23: `a /* c */ + b` keeps the
+                // comment before the operator; it used to
+                // move after it (`a + /* c */ b`).
+                let before_op =
+                    self.take_tail_comment(expr_start(rhs), &|code| code == op_str(op), indent);
                 let s = format!(
-                    "{} {} {}",
-                    self.expr(lhs, p, indent),
+                    "{lhs}{before_op} {} {}",
                     op_str(op),
                     self.expr(rhs, p + 1, indent)
                 );
@@ -3513,30 +7296,6 @@ impl Formatter {
             | ExprKind::Select(_)
             | ExprKind::Guard { .. } => self.expr_indent(e, indent),
         }
-    }
-}
-
-fn type_params(params: &[String]) -> String {
-    if params.is_empty() {
-        String::new()
-    } else {
-        format!("<{}>", params.join(", "))
-    }
-}
-
-/// `tp` with a claimed type-parameter comment printed
-/// before its closing `>` (closure20 stage 9).
-fn tp_with_comment(tp: String, comment: &str) -> String {
-    if comment.is_empty() || !tp.ends_with('>') {
-        return tp;
-    }
-    format!("{}{}>", &tp[..tp.len() - 1], comment)
-}
-
-fn label_prefix(label: &Option<String>) -> String {
-    match label {
-        Some(label) => format!("{label}: "),
-        None => String::new(),
     }
 }
 
@@ -3645,7 +7404,8 @@ mod tests {
         assert!(once.contains("x /* fx */: Int,"), "{once}");
         assert!(once.contains("y: /* wy */ Int,"), "{once}");
         assert!(once.contains("A /* va */,"), "{once}");
-        assert!(once.contains("B(Int) /* vb */,"), "{once}");
+        // Closure23: payload comment stays inside.
+        assert!(once.contains("B(Int /* vb */),"), "{once}");
         assert!(once.contains("const K /* kc */: Int = 3;"), "{once}");
         assert!(once.contains("fn f(a /* pa */: Int, b: Int)"), "{once}");
         assert!(once.contains("P { x /* ix */: 1, y: 2 }"), "{once}");
@@ -3663,7 +7423,8 @@ mod tests {
             once.contains("fn add(a: Int, /* second */ b: Int)"),
             "{once}"
         );
-        assert!(once.contains("return a + /* lhs */ b;"), "{once}");
+        // Closure23: operator-before comment stays put.
+        assert!(once.contains("return a /* lhs */ + b;"), "{once}");
         assert!(once.contains("[1, /* two */ 2]"), "{once}");
         assert!(once.contains("f\"v={/* hole */ xs[1]}\""), "{once}");
         assert!(once.contains("add(xs[0], // first\n"), "{once}");
@@ -3712,7 +7473,7 @@ mod tests {
         assert!(once.contains("fn add(a: Int, b: Int /* last */)"), "{once}");
         assert!(once.contains("fn zero( /* none */)"), "{once}");
         assert!(once.contains("fn inc(a: Int // plus\n)"), "{once}");
-        assert!(once.contains("fn after(a: Int) -> /* ret */ Int"), "{once}");
+        assert!(once.contains("fn after(a: Int) /* ret */ -> Int"), "{once}");
         assert!(once.contains("fn(Int /* arg */) -> Int"), "{once}");
         assert!(once.contains("|x: Int /* ex */|"), "{once}");
         assert_eq!(fmt(&once), once);
@@ -3749,9 +7510,9 @@ mod tests {
         );
         assert!(once.contains("[1 /* one */, 2]"), "{once}");
         assert!(once.contains("add(10 /* ten */, xs[0])"), "{once}");
-        assert!(once.contains("Some(v) /* inner */ =>"), "{once}");
-        assert!(once.contains("if let Some(w) /* w */ = o"), "{once}");
-        assert!(once.contains("var Some(z) /* z */ = o else"), "{once}");
+        assert!(once.contains("Some(/* inner */ v) =>"), "{once}");
+        assert!(once.contains("if let Some(/* w */ w) = o"), "{once}");
+        assert!(once.contains("var Some(/* z */ z) = o else"), "{once}");
         assert!(
             once.lines().all(|line| line.chars().count() <= 100),
             "{once}"
@@ -3771,7 +7532,7 @@ mod tests {
                    fn main() -> Int { println(generic(pair((1, 2)))); return 0; }\n";
         let once = fmt(src);
         assert!(once.contains("fn generic<T /* type */>(v: T)"), "{once}");
-        assert!(once.contains("let (a, b) /* first */ = p;"), "{once}");
+        assert!(once.contains("let (a /* first */, b) = p;"), "{once}");
         assert_eq!(fmt(&once), once);
     }
 
@@ -3821,9 +7582,303 @@ mod tests {
             .parse_program()
             .is_err());
     }
+    #[test]
+    fn pattern_comments_keep_exact_place() {
+        // Closure21 stage 9: exact intra-pattern placement.
+        let src = "enum Shape { Circle(Int), Rect(Int, Int), Unit }\n\
+                   fn classify(s: Shape) -> Int {\n    match s {\n        \
+                   Circle(/* r */ r) => { return r; },\n        \
+                   Rect(w /* w */, h) => { return w + h; },\n        \
+                   Unit => { return 0; }\n    };\n    return 0;\n}\n\
+                   fn main() -> Int {\n    let (a /* a */, b) = (1, 2);\n    \
+                   match a {\n        1 /* one */ | 2 => { println(b); },\n        \
+                   _ => { println(0); }\n    };\n    return 0;\n}\n";
+        let once = fmt(src);
+        assert!(once.contains("Circle(/* r */ r) =>"), "{once}");
+        assert!(once.contains("Rect(w /* w */, h) =>"), "{once}");
+        assert!(once.contains("let (a /* a */, b) = (1, 2);"), "{once}");
+        assert!(once.contains("1 /* one */ | 2 =>"), "{once}");
+        assert_eq!(fmt(&once), once);
+    }
+
+    #[test]
+    fn type_and_lambda_pipe_comments_keep_exact_place() {
+        // Closure21 stage 9: type tails, lambda pipe.
+        let src = "fn main() -> Int {\n    \
+                   let a: List<Int /* last */> = [1];\n    \
+                   let f = |x: Int| /* pipe */ -> Int { return x; };\n    \
+                   let g = |x: Int| -> Int /* ret */ { return x; };\n    \
+                   println(a[0] + f(1) + g(2));\n    return 0;\n}\n";
+        let once = fmt(src);
+        assert!(once.contains("List<Int /* last */>"), "{once}");
+        assert!(once.contains("|x: Int| /* pipe */ -> Int {"), "{once}");
+        assert!(once.contains("|x: Int| -> Int /* ret */ {"), "{once}");
+        assert_eq!(fmt(&once), once);
+    }
+
+    #[test]
+    fn last_sub_expression_comments_keep_exact_place() {
+        // Closure21 stage 9: after the last sub-expression.
+        let src = "fn main() -> Int {\n    \
+                   let total = 1 + 2 /* sum */;\n    \
+                   if total > 0 /* positive */ { println(total); }\n    \
+                   match total /* scrut */ {\n        \
+                   3 => println(3) /* arm */,\n        \
+                   _ => { println(0); }\n    };\n    return 0;\n}\n";
+        let once = fmt(src);
+        assert!(once.contains("let total = 1 + 2 /* sum */;"), "{once}");
+        assert!(once.contains("if total > 0 /* positive */ {"), "{once}");
+        assert!(once.contains("match total /* scrut */ {"), "{once}");
+        assert!(once.contains("println(3) /* arm */,"), "{once}");
+        assert_eq!(fmt(&once), once);
+    }
+
+    #[test]
+    fn long_lines_wrap_beyond_brackets() {
+        // Closure21 stage 9: brace lists, dot chains,
+        // lambda parameters, trailing line comments; a
+        // long block comment is never wrapped.
+        let src = "struct Config { alpha_value: Int, beta_value: Int, gamma_value: Int, delta_value: Int, epsilon_value: Int }\n\
+                   struct Builder { total: Int }\n\
+                   impl Builder {\n    fn add(self: &Self, amount: Int) -> Builder { return Builder { total: self.total + amount }; }\n}\n\
+                   fn main() -> Int {\n    \
+                   /* A very long block comment mentioning compute(alpha_value, beta_value, gamma_value, delta_value) and more text to pass width */\n    \
+                   let config = Config { alpha_value: 100000, beta_value: 200000, gamma_value: 300000, delta_value: 400000, epsilon_value: 500000 };\n    \
+                   let built = Builder { total: 0 }.add(1000).add(2000).add(3000).add(4000).add(5000).add(6000).add(7000).add(8000);\n    \
+                   let handler = |alpha_parameter: Int, beta_parameter: Int, gamma_parameter: Int, delta_parameter: Int| -> Int alpha_parameter;\n    \
+                   println(config.alpha_value + built.total + handler(1, 2, 3, 4));\n    return 0;\n}\n";
+        let once = fmt(src);
+        assert!(once.contains("let config = Config {\n"), "{once}");
+        assert!(once.contains("\n        .add("), "{once}");
+        assert!(once.contains("let handler = |\n"), "{once}");
+        assert!(
+            once.contains("compute(alpha_value, beta_value, gamma_value, delta_value) and more text to pass width */"),
+            "{once}"
+        );
+        for line in once.lines() {
+            assert!(
+                line.chars().count() <= 100 || line.trim_start().starts_with("/*"),
+                "line over width: {line}"
+            );
+        }
+        assert_eq!(fmt(&once), once);
+    }
+    #[test]
+    fn pattern_comments_survive_canonicalization() {
+        // Closure22 stage 9: shorthand, re-escaped and
+        // re-based literals, inserted tuple comma.
+        let src = "struct Point { x: Int, y: Int }\n\
+                   fn main() -> Int {\n    \
+                   let p = Point { x: 1, y: 2 };\n    \
+                   match p {\n        \
+                   Point { x: /* before */ x, y: y /* after */ } => { println(x + y); }\n    \
+                   };\n    \
+                   match \"a\\tb\" {\n        \
+                   \"a\\u{0009}b\" /* tab */ | \"z\" => { println(1); },\n        \
+                   _ => { println(0); }\n    \
+                   };\n    \
+                   match 16 {\n        \
+                   0x10 /* hex */ | 1_000 => { println(2); },\n        \
+                   _ => { println(0); }\n    \
+                   };\n    \
+                   let (only /* one */) = (7,);\n    \
+                   println(only);\n    return 0;\n}\n";
+        let once = fmt(src);
+        for want in [
+            "Point { /* before */ x, y /* after */ } =>",
+            "\"a\\tb\" /* tab */ | \"z\" =>",
+            "16 /* hex */ | 1000 =>",
+            "let (only /* one */,)",
+        ] {
+            assert!(once.contains(want), "missing {want:?} in:\n{once}");
+        }
+        assert_eq!(fmt(&once), once);
+    }
+
+    #[test]
+    fn dropped_paren_comments_print_in_place() {
+        // Closure22 stage 9.
+        let src = "fn add(a: Int, b: Int) -> Int { return a + b; }\n\
+                   fn main() -> Int {\n    \
+                   let total = (1 + 2 /* sum */);\n    \
+                   let lead = (/* lead */ 10 + 20);\n    \
+                   let scaled = (10 + 20 /* tail */) * 2;\n    \
+                   let called = (add(5, 6) /* call */);\n    \
+                   if (total > 0 /* cond */) { println(total); }\n    \
+                   println(lead + scaled + called);\n    return 0;\n}\n";
+        let once = fmt(src);
+        for want in [
+            "let total = (1 + 2 /* sum */);",
+            "let lead = (/* lead */ 10 + 20);",
+            "let scaled = (10 + 20 /* tail */) * 2;",
+            "let called = (add(5, 6) /* call */);",
+            "if (total > 0 /* cond */) {",
+        ] {
+            assert!(once.contains(want), "missing {want:?} in:\n{once}");
+        }
+        assert_eq!(fmt(&once), once);
+    }
+
+    #[test]
+    fn class_header_comments_with_parent_args() {
+        // Closure22 stage 9 (audit F5): type-parameter
+        // claim bounded by the parent, header slots in
+        // source order.
+        let src = "class Base<T> { value: Int, }\n\
+                   trait Named { fn name(self: &Self) -> String; }\n\
+                   class Derived<T /* tp */> /* after-tp */ extends /* before-parent */ Base /* before-args */<Int /* arg */> implements /* before-impl */ Named /* after-impl */ { extra: Int, fn name(self: &Self) -> String { return \"d\"; } }\n\
+                   fn main() -> Int { println(1); return 0; }\n";
+        let once = fmt(src);
+        for want in [
+            "class Derived<T /* tp */> /* after-tp */ extends /* before-parent */ Base /* before-args */<Int /* arg */> implements /* before-impl */ Named /* after-impl */ {",
+        ] {
+            assert!(once.contains(want), "missing {want:?} in:\n{once}");
+        }
+        assert_eq!(fmt(&once), once);
+    }
+
+    #[test]
+    fn trait_use_and_where_bound_comments_keep_exact_place() {
+        // Closure23 stage 9: generic implemented trait
+        // arguments, `where` bound trait names, inline
+        // bounds, impl/dyn trait uses, and nested generic
+        // trait arguments rendering without corruption.
+        let src = "trait Named { fn name(self: &Self) -> String; }\n\
+                   trait Sized<T> { fn size(self: &Self) -> Int; }\n\
+                   struct Box<T> { v: T }\n\
+                   class Crate implements Named, Sized<Int /* impl-arg */> { n: Int, fn name(self: &Self) -> String { return \"c\"; } fn size(self: &Self) -> Int { return self.n; } }\n\
+                   class Wrap<T> where T: /* where-before */ Named { value: T, }\n\
+                   class Wrap2<T> where T: Sized<Box<Int /* where-arg */>> { value: T, }\n\
+                   fn pick<T: /* inline-before */ Named>(v: T) -> Int { return 1; }\n\
+                   fn pick2<T>(v: T) -> Int where T: /* fn-where */ Named { return 2; }\n\
+                   impl Sized<Box<Int /* impl-use */>> for Box { fn size(self: &Self) -> Int { return 1; } }\n\
+                   fn take(x: dyn Sized<Int /* dyn-arg */>) -> Int { return 1; }\n\
+                   fn main() -> Int { println(1); return 0; }\n";
+        let once = fmt(src);
+        for want in [
+            "implements Named, Sized<Int /* impl-arg */> {",
+            "class Wrap<T: /* where-before */ Named> {",
+            "class Wrap2<T: Sized<Box<Int /* where-arg */>>> {",
+            "fn pick<T: /* inline-before */ Named>(v: T) -> Int {",
+            "fn pick2<T: /* fn-where */ Named>(v: T) -> Int {",
+            "impl Sized<Box<Int /* impl-use */>> for Box {",
+            "dyn Sized<Int /* dyn-arg */>",
+        ] {
+            assert!(once.contains(want), "missing {want:?} in:\n{once}");
+        }
+        assert_eq!(fmt(&once), once);
+    }
+
+    #[test]
+    fn pipeline_and_modifier_comments_keep_exact_place() {
+        // Closure23 round 2: the two closure23-a
+        // remainders. The pipeline prints as written
+        // instead of desugaring, and a comment between a
+        // modifier and the next head token stays in its
+        // slot (following its modifier when the order
+        // canonicalizes).
+        let src = "abstract /* ac */ class Shape {\n    \
+                   pub /* pv */ abstract /* am */ fn area(self: &Self) -> Int;\n    \
+                   abstract /* ag */ get total /* ga */ -> Int;\n}\n\
+                   inline /* inl */ pure /* pur */ fn inc(x: Int) -> Int { return x + 1; }\n\
+                   fn add(x: Int, n: Int) -> Int { return x + n; }\n\
+                   fn main() -> Int {\n    \
+                   let x = 5 /* before */ |> inc() /* after */;\n    \
+                   let y = 5 |> /* after-op */ inc;\n    \
+                   let z = 5 /* p1 */ |> inc /* p2 */ |> add(10);\n    \
+                   let w = (/* grouped */ 5 |> inc()) + 1;\n    \
+                   println(x + y + z + w);\n    \
+                   return 0;\n}\n";
+        let once = fmt(src);
+        for want in [
+            "abstract /* ac */ class Shape {",
+            "pub /* pv */ abstract /* am */ fn area(self: &Self) -> Int;",
+            "abstract /* ag */ get total /* ga */ -> Int;",
+            "pure /* pur */ inline /* inl */ fn inc(x: Int) -> Int {",
+            "let x = 5 /* before */ |> inc() /* after */;",
+            "let y = 5 |> /* after-op */ inc;",
+            "let z = 5 /* p1 */ |> inc /* p2 */ |> add(10);",
+            "let w = (/* grouped */ 5 |> inc()) + 1;",
+        ] {
+            assert!(once.contains(want), "missing {want:?} in:\n{once}");
+        }
+        assert_eq!(fmt(&once), once);
+    }
+
+    #[test]
+    fn postfix_head_and_annotation_comments_keep_exact_place() {
+        // Closure23 round 2 audit tails: postfix slots,
+        // call/macro/generic/qualified/type heads,
+        // annotation interiors, and trait/type-alias
+        // annotations that used to be dropped.
+        let src = "@derive(/* a1 */ Clone, /* a2 */ Eq /* a3 */)\n\
+                   struct Point { x: Int, y: Int /* last */ }\n\
+                   @deprecated(\"old trait\")\n\
+                   trait OldTrait { fn m(self: &Self) -> Int; }\n\
+                   @deprecated(\"old alias\")\n\
+                   type OldInt = Int;\n\
+                   macro twice(/* lead */ v /* tail */) /* arrow */ => v + v;\n\
+                   fn inc(x: Int) -> Int { return x + 1; }\n\
+                   fn pick<T>(v: T) -> T { return v; }\n\
+                   fn main() -> Int {\n    \
+                   let p = Point { x: 3, y: 4 };\n    \
+                   let xs = [10, 20];\n    \
+                   let a = p /* fb */.x + p. /* fa */ y;\n    \
+                   let b = xs /* ib */ [0] + inc /* cp */ (1);\n    \
+                   let c = pick /* gb */::<Int>(3) + twice! /* ma */ (2);\n    \
+                   let n: Option /* ta */ <Int> = Some(1);\n    \
+                   println(a + b + c);\n    \
+                   println(1) /* after-call */;\n    \
+                   return 0;\n}\n";
+        let once = fmt(src);
+        for want in [
+            "@derive(/* a1 */ Clone, /* a2 */ Eq /* a3 */)",
+            "y: Int /* last */,",
+            "@deprecated(\"old trait\")\ntrait OldTrait {",
+            "@deprecated(\"old alias\")\ntype OldInt = Int;",
+            "macro twice(/* lead */ v /* tail */) /* arrow */ => v + v;",
+            "let a = p /* fb */.x + p. /* fa */ y;",
+            "let b = xs /* ib */[0] + inc /* cp */(1);",
+            "let c = pick /* gb */ ::<Int>(3) + twice! /* ma */(2);",
+            "let n: Option /* ta */ <Int> = Some(1);",
+            "println(1) /* after-call */;",
+        ] {
+            assert!(once.contains(want), "missing {want:?} in:\n{once}");
+        }
+        assert_eq!(fmt(&once), once);
+    }
+
+    #[test]
+    fn pattern_trailing_comma_and_keyword_name_comments() {
+        // Closure23 stage 9: dropped trailing commas in
+        // patterns align instead of falling back, and
+        // keyword-to-name comments stay in place.
+        let src = "struct /* sp */ Point { x: Int, y: Int }\n\
+                   fn /* ff */ main() -> Int {\n    \
+                   let /* ll */ p = Point { x: 1, y: 2 };\n    \
+                   match p {\n        \
+                   Point { x /* sx */, y, /* sc */ } => { println(x + y); }\n    \
+                   };\n    \
+                   let (a /* ta */, b, /* tc */) = (1, 2);\n    \
+                   println(a + b);\n    \
+                   return 0;\n}\n";
+        let once = fmt(src);
+        for want in [
+            "struct /* sp */ Point {",
+            "fn /* ff */ main() -> Int {",
+            "let /* ll */ p = Point { x: 1, y: 2 };",
+            "Point { x /* sx */, y /* sc */ } =>",
+            "let (a /* ta */, b /* tc */) = (1, 2);",
+        ] {
+            assert!(once.contains(want), "missing {want:?} in:\n{once}");
+        }
+        assert_eq!(fmt(&once), once);
+    }
 }
 
-/// `Converter$List$Int` -> `Converter<List<Int>>`.
+/// `Converter$List$Int` -> `Converter<List<Int>>`. A
+/// source-preserving parse already stores the display form
+/// (closure23 stage 9), which passes through unchanged.
 fn trait_use_display(name: &str) -> String {
     // Multiple bounds `A + B` are stored joined with `+`.
     if name.contains('+') {
@@ -3832,6 +7887,9 @@ fn trait_use_display(name: &str) -> String {
             .map(trait_use_display)
             .collect::<Vec<_>>()
             .join(" + ");
+    }
+    if name.contains('<') {
+        return name.to_string();
     }
     let segments: Vec<&str> = name.split('$').collect();
     if segments.len() == 1 {

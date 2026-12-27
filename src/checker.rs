@@ -382,6 +382,14 @@ pub const IO_BUILTINS: &[(&str, &str, &str, &str)] = &[
     ("io_watch_next", "II", "S", "yev_rt_io_watch_next"),
     ("io_watch_close", "I", "B", "yev_rt_io_watch_close"),
     ("io_chmod", "SI", "I", "yev_rt_io_chmod"),
+    ("io_open_rw", "SB", "I", "yev_rt_io_open_rw"),
+    ("io_pread", "III", "R", "yev_rt_io_pread"),
+    ("io_pwrite", "IIS", "I", "yev_rt_io_pwrite"),
+    ("io_lock_range", "IIIB", "I", "yev_rt_io_lock_range"),
+    ("io_unlock_range", "III", "I", "yev_rt_io_unlock_range"),
+    ("io_close_fd", "I", "I", "yev_rt_io_close_fd"),
+    ("io_fsync_fd", "I", "I", "yev_rt_io_fsync_fd"),
+    ("io_ftruncate", "II", "I", "yev_rt_io_ftruncate"),
 ];
 pub fn io_builtin(name: &str) -> Option<(&'static str, &'static str, &'static str)> {
     IO_BUILTINS
@@ -1154,7 +1162,399 @@ pub struct Checker {
     discard_stmt: bool,
 }
 
+/// Closure23r2: the plain (base) name of a pinned
+/// overload declaration (`pick$pin$a` -> `pick`), or
+/// the name itself. A plain copy's function is pinned
+/// when a qualified reference must reach its file's
+/// overload alone; the checker keeps the pinned
+/// declaration in the plain overload set under the
+/// base name, and a direct reference to the pinned
+/// name resolves that declaration alone.
+pub fn fn_base_name(name: &str) -> &str {
+    // Closure24: a scope-set reference
+    // (`pick$scope$...`) groups and displays under
+    // its written name. A hidden declaration name
+    // (`$scope$<hash>$bar`) does not: it is one
+    // copy's declaration and must not join the
+    // plain overload set of its base name.
+    if !name.starts_with('$') {
+        if let Some((base, _)) = name.split_once("$scope$") {
+            return base;
+        }
+    }
+    name.split_once("$pin$")
+        .map(|(base, _)| base)
+        .unwrap_or(name)
+}
+
+/// Closure24: display form of a function key/name:
+/// pinned, hidden and scope-set names display as
+/// the written base name; overload keys display
+/// without their `$ovN` suffix.
+pub fn fn_display_name(name: &str) -> &str {
+    if let Some(rest) = name.strip_prefix("$scope$") {
+        if let Some((hash, base)) = rest.split_once('$') {
+            if hash.len() == 16 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
+                return base.split("$ov").next().unwrap_or(base);
+            }
+        }
+    }
+    let base = fn_base_name(name);
+    match base.rsplit_once("$ov") {
+        Some((head, tail)) if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) => head,
+        _ => base,
+    }
+}
+
+/// Closure24: decode a scope-set reference name
+/// (see the loader's `scope_set_name`) into its
+/// provider declaration names.
+fn scope_set_targets(name: &str) -> Option<Vec<String>> {
+    if name.starts_with('$') {
+        return None;
+    }
+    let (_, encoded) = name.split_once("$scope$")?;
+    if encoded.is_empty() {
+        return None;
+    }
+    let mut targets = Vec::new();
+    for part in encoded.split('+') {
+        let mut target = String::new();
+        let mut chars = part.chars();
+        while let Some(c) = chars.next() {
+            if c == '%' {
+                let hex: String = chars.by_ref().take(2).collect();
+                match hex.as_str() {
+                    "24" => target.push('$'),
+                    "25" => target.push('%'),
+                    "2B" => target.push('+'),
+                    _ => return None,
+                }
+            } else {
+                target.push(c);
+            }
+        }
+        targets.push(target);
+    }
+    Some(targets)
+}
+
+/// Closure24: collect scope-set reference names in
+/// a program (plain references the loader scoped to
+/// their file's visible providers), so the checker
+/// can expand each set to exactly those provider
+/// declarations before checking bodies.
+fn collect_scope_names_expr(e: &Expr, out: &mut Vec<String>) {
+    match &e.kind {
+        ExprKind::Name(name) | ExprKind::GenericCall(name, _, _) => {
+            if scope_set_targets(name).is_some() && !out.contains(name) {
+                out.push(name.clone());
+            }
+            if let ExprKind::GenericCall(_, _, args) = &e.kind {
+                for arg in args {
+                    collect_scope_names_expr(arg, out);
+                }
+            }
+        }
+        ExprKind::Call(callee, args) => {
+            collect_scope_names_expr(callee, out);
+            for arg in args {
+                collect_scope_names_expr(arg, out);
+            }
+        }
+        ExprKind::Unary(_, inner)
+        | ExprKind::Try(inner)
+        | ExprKind::Await(inner)
+        | ExprKind::Yield(inner)
+        | ExprKind::YieldFrom(inner)
+        | ExprKind::Spread(inner)
+        | ExprKind::DeferExpr(inner)
+        | ExprKind::Field(inner, _) => collect_scope_names_expr(inner, out),
+        ExprKind::Binary(_, a, b)
+        | ExprKind::Index(a, b)
+        | ExprKind::Coalesce(a, b)
+        | ExprKind::Pipeline(a, b) => {
+            collect_scope_names_expr(a, out);
+            collect_scope_names_expr(b, out);
+        }
+        ExprKind::StructLit(_, fields) => {
+            for (_, value, _) in fields {
+                collect_scope_names_expr(value, out);
+            }
+        }
+        ExprKind::ListLit(items) | ExprKind::TupleLit(items) | ExprKind::SpreadList(items) => {
+            for item in items {
+                collect_scope_names_expr(item, out);
+            }
+        }
+        ExprKind::Lambda { body, .. } | ExprKind::AsyncLambda { body, .. } => {
+            collect_scope_names_expr(body, out)
+        }
+        ExprKind::If(cond, then, els) => {
+            collect_scope_names_expr(cond, out);
+            collect_scope_names_block(then, out);
+            collect_scope_names_block(els, out);
+        }
+        ExprKind::Match(scrut, arms) | ExprKind::When(scrut, arms) => {
+            collect_scope_names_expr(scrut, out);
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    collect_scope_names_expr(guard, out);
+                }
+                match &arm.body {
+                    ArmBody::Expr(body) => collect_scope_names_expr(body, out),
+                    ArmBody::Block(block) => collect_scope_names_block(block, out),
+                }
+            }
+        }
+        ExprKind::Block(block) | ExprKind::Defer(block) => collect_scope_names_block(block, out),
+        ExprKind::Guard { cond, els } => {
+            collect_scope_names_expr(cond, out);
+            collect_scope_names_block(els, out);
+        }
+        ExprKind::Select(arms) => {
+            for arm in arms {
+                match &arm.kind {
+                    SelectArmKind::Recv { channel, .. } => collect_scope_names_expr(channel, out),
+                    SelectArmKind::Send { channel, value, .. } => {
+                        collect_scope_names_expr(channel, out);
+                        collect_scope_names_expr(value, out);
+                    }
+                    SelectArmKind::Timeout(timeout) => collect_scope_names_expr(timeout, out),
+                    SelectArmKind::Default => {}
+                }
+                collect_scope_names_block(&arm.body, out);
+            }
+        }
+        ExprKind::MacroCall(_, args) => {
+            for arg in args {
+                collect_scope_names_expr(arg, out);
+            }
+        }
+        ExprKind::NamedArg(_, value) => collect_scope_names_expr(value, out),
+        ExprKind::SafeNav(recv, _, args) => {
+            collect_scope_names_expr(recv, out);
+            if let Some(args) = args {
+                for arg in args {
+                    collect_scope_names_expr(arg, out);
+                }
+            }
+        }
+        ExprKind::IfLet(segs, then, els) => {
+            for seg in segs {
+                match seg {
+                    LetChainSeg::Pattern(_, scrut, _) => collect_scope_names_expr(scrut, out),
+                    LetChainSeg::Cond(cond) => collect_scope_names_expr(cond, out),
+                }
+            }
+            collect_scope_names_block(then, out);
+            collect_scope_names_block(els, out);
+        }
+        ExprKind::Interp(segs) => {
+            for seg in segs {
+                if let InterpSeg::Expr(inner) = seg {
+                    collect_scope_names_expr(inner, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_scope_names_block(block: &Block, out: &mut Vec<String>) {
+    for stmt in &block.stmts {
+        collect_scope_names_stmt(stmt, out);
+    }
+    if let Some(tail) = &block.tail {
+        collect_scope_names_expr(tail, out);
+    }
+}
+
+fn collect_scope_names_stmt(stmt: &Stmt, out: &mut Vec<String>) {
+    match stmt {
+        Stmt::Let { value, .. }
+        | Stmt::LetTuple { value, .. }
+        | Stmt::Return(Some(value), _)
+        | Stmt::Expr(value) => collect_scope_names_expr(value, out),
+        Stmt::Assign { place, value, .. } => {
+            collect_scope_names_expr(place, out);
+            collect_scope_names_expr(value, out);
+        }
+        Stmt::If {
+            cond, then, els, ..
+        } => {
+            collect_scope_names_expr(cond, out);
+            collect_scope_names_block(then, out);
+            if let Some(els) = els {
+                match &**els {
+                    StmtOrBlock::Block(block) => collect_scope_names_block(block, out),
+                    StmtOrBlock::If(inner) => collect_scope_names_stmt(inner, out),
+                }
+            }
+        }
+        Stmt::While {
+            cond,
+            body,
+            invariants,
+            variant,
+            ..
+        } => {
+            collect_scope_names_expr(cond, out);
+            for invariant in invariants {
+                collect_scope_names_expr(invariant, out);
+            }
+            if let Some(variant) = variant {
+                collect_scope_names_expr(variant, out);
+            }
+            collect_scope_names_block(body, out);
+        }
+        Stmt::For {
+            from,
+            to,
+            body,
+            invariants,
+            variant,
+            ..
+        } => {
+            collect_scope_names_expr(from, out);
+            collect_scope_names_expr(to, out);
+            for invariant in invariants {
+                collect_scope_names_expr(invariant, out);
+            }
+            if let Some(variant) = variant {
+                collect_scope_names_expr(variant, out);
+            }
+            collect_scope_names_block(body, out);
+        }
+        Stmt::ForEach {
+            iter,
+            body,
+            invariants,
+            variant,
+            ..
+        } => {
+            collect_scope_names_expr(iter, out);
+            for invariant in invariants {
+                collect_scope_names_expr(invariant, out);
+            }
+            if let Some(variant) = variant {
+                collect_scope_names_expr(variant, out);
+            }
+            collect_scope_names_block(body, out);
+        }
+        Stmt::GuardLet { value, els, .. } => {
+            collect_scope_names_expr(value, out);
+            collect_scope_names_block(els, out);
+        }
+        Stmt::IfLet {
+            segs, then, els, ..
+        } => {
+            for seg in segs {
+                match seg {
+                    LetChainSeg::Pattern(_, scrut, _) => collect_scope_names_expr(scrut, out),
+                    LetChainSeg::Cond(cond) => collect_scope_names_expr(cond, out),
+                }
+            }
+            collect_scope_names_block(then, out);
+            if let Some(els) = els {
+                match &**els {
+                    StmtOrBlock::Block(block) => collect_scope_names_block(block, out),
+                    StmtOrBlock::If(inner) => collect_scope_names_stmt(inner, out),
+                }
+            }
+        }
+        Stmt::WhileLet { segs, body, .. } => {
+            for seg in segs {
+                match seg {
+                    LetChainSeg::Pattern(_, scrut, _) => collect_scope_names_expr(scrut, out),
+                    LetChainSeg::Cond(cond) => collect_scope_names_expr(cond, out),
+                }
+            }
+            collect_scope_names_block(body, out);
+        }
+        Stmt::LetPattern { value, els, .. } => {
+            collect_scope_names_expr(value, out);
+            if let Some(els) = els {
+                collect_scope_names_block(els, out);
+            }
+        }
+        Stmt::LocalFn(decl) => collect_scope_names_fn(decl, out),
+        _ => {}
+    }
+}
+
+fn collect_scope_names_fn(decl: &FnDecl, out: &mut Vec<String>) {
+    for default in decl.defaults.iter().flatten() {
+        collect_scope_names_expr(default, out);
+    }
+    for clause in decl.requires.iter().chain(decl.ensures.iter()) {
+        collect_scope_names_expr(clause, out);
+    }
+    collect_scope_names_block(&decl.body, out);
+}
+
+fn collect_scope_names_item(item: &Item, out: &mut Vec<String>) {
+    match item {
+        Item::Fn(decl) => collect_scope_names_fn(decl, out),
+        Item::Const(decl) => collect_scope_names_expr(&decl.value, out),
+        Item::Impl(decl) => {
+            for (_, _, init, _) in &decl.companion_statics {
+                collect_scope_names_expr(init, out);
+            }
+            for method in &decl.methods {
+                collect_scope_names_fn(method, out);
+            }
+        }
+        Item::Class(decl) => {
+            for field in &decl.fields {
+                if let Some(default) = &field.default {
+                    collect_scope_names_expr(default, out);
+                }
+            }
+            for invariant in &decl.invariants {
+                collect_scope_names_expr(invariant, out);
+            }
+            for method in &decl.methods {
+                collect_scope_names_fn(&method.decl, out);
+            }
+        }
+        Item::Struct(decl) => {
+            for (_, _, _, init, _) in &decl.special_fields {
+                collect_scope_names_expr(init, out);
+            }
+        }
+        Item::Trait(decl) => {
+            for method in &decl.methods {
+                for clause in method.requires.iter().chain(method.ensures.iter()) {
+                    collect_scope_names_expr(clause, out);
+                }
+            }
+        }
+        Item::Actor(decl) => {
+            for method in &decl.methods {
+                collect_scope_names_fn(method, out);
+            }
+        }
+        Item::Macro(decl) => collect_scope_names_expr(&decl.body, out),
+        _ => {}
+    }
+}
+
 impl Checker {
+    /// The generic-function key for a written name: the
+    /// name itself, or the pinned generic overload in
+    /// its plain overload set.
+    pub fn generic_key_for(&self, name: &str) -> Option<String> {
+        if self.generic_fns.contains_key(name) {
+            return Some(name.to_string());
+        }
+        self.overloads
+            .get(name)?
+            .iter()
+            .find(|key| self.generic_fns.contains_key(*key))
+            .cloned()
+    }
+
     pub fn new() -> Self {
         Self {
             fns: HashMap::new(),
@@ -1230,6 +1630,12 @@ impl Checker {
     /// in Stage 0 diagnostics, so deprecation rejects rather than
     /// warns; that is the documented semantics.
     fn check_deprecated(&mut self, span: Span, key: &str, display: &str) {
+        // Closure24: annotation records are keyed by
+        // the exact declaration (see the association
+        // pass in `check_program`), so enforcement
+        // follows the overload actually selected and
+        // never falls back to a sibling overload's
+        // record.
         let Some(msg) = self.deprecated.get(key).cloned() else {
             return;
         };
@@ -1260,7 +1666,9 @@ impl Checker {
         } else {
             format!(": {msg}")
         };
-        let display = display.replace('$', "::");
+        let display = display
+            .replace(key, fn_display_name(key))
+            .replace('$', "::");
         self.err(span, "E205", format!("use of deprecated {display}{suffix}"));
     }
 
@@ -1319,6 +1727,7 @@ impl Checker {
     /// a statement is an error (E205).
     fn check_must_use(&mut self, span: Span, key: &str, display: &str, discarded: bool) {
         if discarded && self.must_use.contains(key) {
+            let display = &display.replace(key, fn_display_name(key));
             self.err(
                 span,
                 "E205",
@@ -3374,6 +3783,9 @@ impl Checker {
             },
             ExprKind::Qualified(parts) => self.guess_qualified(parts, &[]),
             ExprKind::GenericCall(name, type_args, args) => {
+                if name == "$reflect$typecheck" {
+                    return args.first().and_then(|inner| self.guess_type(inner));
+                }
                 if name == "is_a" {
                     return Some(Type::Bool);
                 }
@@ -3388,8 +3800,9 @@ impl Checker {
                     register_generic_instance(&encoded, "Channel", &[elem]);
                     return Some(Type::Named(encoded));
                 }
-                let sig = self.fns.get(name)?;
-                let tpl = self.generic_fns.get(name)?;
+                let template = self.generic_key_for(name)?;
+                let sig = self.fns.get(&template)?;
+                let tpl = self.generic_fns.get(&template)?;
                 let mut subst: HashMap<String, Type> = HashMap::new();
                 for ((pname, _), targ) in tpl.type_params.iter().zip(type_args.iter()) {
                     subst.insert(pname.clone(), self.resolve_type_clone(targ)?);
@@ -3427,9 +3840,9 @@ impl Checker {
                             return Some(if is_async { task_type_of(&ret) } else { *ret });
                         }
                     }
-                    if self.generic_fns.contains_key(name) {
-                        let sig = self.fns.get(name)?.clone();
-                        let tpl = self.generic_fns.get(name)?.clone();
+                    if let Some(template) = self.generic_key_for(name) {
+                        let sig = self.fns.get(&template)?.clone();
+                        let tpl = self.generic_fns.get(&template)?.clone();
                         let mut subst: HashMap<String, Type> = HashMap::new();
                         for (arg, pty) in args.iter().zip(sig.params.iter()) {
                             if let Some(actual) = self.guess_type(arg) {
@@ -3631,6 +4044,7 @@ impl Checker {
             },
             ExprKind::SafeNav(..)
             | ExprKind::Coalesce(..)
+            | ExprKind::Pipeline(..)
             | ExprKind::When(..)
             | ExprKind::IfLet(..)
             | ExprKind::SpreadList(_) => None,
@@ -4013,6 +4427,14 @@ impl Checker {
             "io_watch_next",
             "io_watch_close",
             "io_chmod",
+            "io_open_rw",
+            "io_pread",
+            "io_pwrite",
+            "io_lock_range",
+            "io_unlock_range",
+            "io_close_fd",
+            "io_fsync_fd",
+            "io_ftruncate",
             "fsync_file",
             "fsync_dir",
             "list_dir",
@@ -4069,6 +4491,14 @@ impl Checker {
         // Chapter 14 annotation records (synthetic `$meta$…`
         // constants emitted by the parser; they travel with imports,
         // so @deprecated/@must_use work across files).
+        // Closure24: records are collected raw here and
+        // associated with their exact declaration below,
+        // once overload keys exist: a record's span is
+        // its annotation, immediately before the
+        // declaration it annotates, so same-file
+        // overloads each keep their own record instead
+        // of sharing one by name.
+        let mut meta_records: Vec<(&'static str, String, String, Span)> = Vec::new();
         for item in &prog.items {
             if let Item::Const(decl) = item {
                 if let Some(rest) = decl.name.strip_prefix(META_PREFIX) {
@@ -4076,23 +4506,18 @@ impl Checker {
                         ExprKind::Str(msg) => msg.clone(),
                         _ => String::new(),
                     };
-                    if let Some(key) = rest.strip_prefix("deprecated$") {
-                        self.deprecated.insert(key.to_string(), msg);
-                    } else if let Some(key) = rest.strip_prefix("must_use$") {
-                        self.must_use.insert(key.to_string());
-                    } else if let Some(key) = rest.strip_prefix("allow_deprecated$") {
-                        self.allow_deprecated.insert(key.to_string());
-                    } else if let Some(key) = rest.strip_prefix("override$") {
-                        self.override_marks.insert(key.to_string());
-                    } else if let Some(key) = rest.strip_prefix("final$") {
-                        self.final_marks.insert(key.to_string());
-                    } else if let Some(key) = rest.strip_prefix("vis$") {
-                        let vis = match msg.as_str() {
-                            "protected" => Visibility::Protected,
-                            "private" => Visibility::Private,
-                            _ => Visibility::Public,
-                        };
-                        self.vis_marks.insert(key.to_string(), vis);
+                    for kind in [
+                        "deprecated",
+                        "must_use",
+                        "allow_deprecated",
+                        "override",
+                        "final",
+                        "vis",
+                    ] {
+                        if let Some(key) = rest.strip_prefix(&format!("{kind}$")) {
+                            meta_records.push((kind, key.to_string(), msg.clone(), decl.span));
+                            break;
+                        }
                     }
                 }
             }
@@ -4104,26 +4529,54 @@ impl Checker {
         // Overloaded free functions share one name; assign
         // each declaration its mangled key up front.
         {
+            // Closure23r2: pinned declarations
+            // (`pick$pin$a`) group under their base name
+            // for the plain overload set; their own key
+            // is the pinned name itself (a qualified
+            // reference resolves it alone), unless one
+            // file declares several overloads under the
+            // pinned name, which keep `$ovN` keys and
+            // also form the pinned name's own set.
             let mut counts: HashMap<String, usize> = HashMap::new();
+            let mut exact_counts: HashMap<String, usize> = HashMap::new();
             for item in &prog.items {
                 if let Item::Fn(f) = item {
-                    *counts.entry(f.name.clone()).or_default() += 1;
+                    *counts.entry(fn_base_name(&f.name).to_string()).or_default() += 1;
+                    *exact_counts.entry(f.name.clone()).or_default() += 1;
                 }
             }
             let mut indices: HashMap<String, usize> = HashMap::new();
+            let mut base_indices: HashMap<String, usize> = HashMap::new();
             for item in &prog.items {
                 if let Item::Fn(f) = item {
-                    if counts.get(&f.name).copied().unwrap_or(0) > 1 {
+                    let base = fn_base_name(&f.name).to_string();
+                    let base_idx = base_indices.entry(base.clone()).or_default();
+                    *base_idx += 1;
+                    let base_idx = *base_idx;
+                    if counts.get(&base).copied().unwrap_or(0) > 1 {
                         let idx = indices.entry(f.name.clone()).or_default();
                         *idx += 1;
-                        let key = if f.type_params.is_empty() {
-                            format!("{}$ov{}", f.name, idx)
-                        } else {
+                        let key = if !f.type_params.is_empty() {
                             f.name.clone()
+                        } else if exact_counts.get(&f.name).copied().unwrap_or(0) > 1 {
+                            format!("{}$ov{}", f.name, idx)
+                        } else if base != f.name {
+                            f.name.clone()
+                        } else {
+                            // Plain-name overloads keep
+                            // their historical `$ovN`
+                            // numbering across the set.
+                            format!("{}$ov{}", f.name, base_idx)
                         };
                         self.overload_decl_keys
                             .insert((f.span.line, f.span.col), key.clone());
-                        self.overloads.entry(f.name.clone()).or_default().push(key);
+                        self.overloads
+                            .entry(base.clone())
+                            .or_default()
+                            .push(key.clone());
+                        if base != f.name && exact_counts.get(&f.name).copied().unwrap_or(0) > 1 {
+                            self.overloads.entry(f.name.clone()).or_default().push(key);
+                        }
                     }
                 }
             }
@@ -4201,6 +4654,184 @@ impl Checker {
                 }
             }
         }
+        // Closure24: expand scope-set plain references
+        // to exactly their file-visible provider
+        // declarations. The set is the overload set
+        // for that reference; declarations outside it
+        // (another file's same-named functions) never
+        // take part, however well they match.
+        {
+            let mut scope_names: Vec<String> = Vec::new();
+            for item in &prog.items {
+                collect_scope_names_item(item, &mut scope_names);
+            }
+            for scope_name in scope_names {
+                let Some(targets) = scope_set_targets(&scope_name) else {
+                    continue;
+                };
+                let mut keys: Vec<String> = Vec::new();
+                for target in &targets {
+                    for (key, decl) in &self.fn_decl_by_key {
+                        if &decl.name == target && !keys.contains(key) {
+                            keys.push(key.clone());
+                        }
+                    }
+                }
+                // Deterministic order: provider order,
+                // then declaration order within a
+                // provider (fn_decl_by_key is a map, so
+                // sort each provider's keys by span).
+                let mut ordered: Vec<String> = Vec::new();
+                for target in &targets {
+                    let mut provider_keys: Vec<String> = keys
+                        .iter()
+                        .filter(|key| {
+                            self.fn_decl_by_key
+                                .get(*key)
+                                .is_some_and(|decl| &decl.name == target)
+                        })
+                        .cloned()
+                        .collect();
+                    provider_keys.sort_by_key(|key| {
+                        self.fn_decl_by_key
+                            .get(key)
+                            .map(|decl| (decl.span.line, decl.span.col))
+                            .unwrap_or((0, 0))
+                    });
+                    ordered.extend(provider_keys);
+                }
+                if !ordered.is_empty() {
+                    self.overloads.insert(scope_name, ordered);
+                }
+            }
+        }
+        // Closure24: associate each annotation record
+        // with its exact declaration. The record's
+        // span is the annotation itself, immediately
+        // before the declaration in the same file
+        // (span lines are offset per file by
+        // 1_000_000), so the nearest following
+        // declaration with a matching name form is
+        // the annotated one — including one overload
+        // among same-file siblings, whose key
+        // (`pick$ovN`, `S$get$ovN`) the record then
+        // carries. Records with no function/method
+        // candidate (types, fields, variants, consts)
+        // keep their written key.
+        {
+            // (span, exact key, matching name forms)
+            let mut candidates: Vec<(Span, String, Vec<String>)> = Vec::new();
+            for item in &prog.items {
+                match item {
+                    Item::Fn(f) => {
+                        let key = self
+                            .overload_decl_keys
+                            .get(&(f.span.line, f.span.col))
+                            .cloned()
+                            .unwrap_or_else(|| f.name.clone());
+                        candidates.push((
+                            f.span,
+                            key,
+                            vec![
+                                f.name.clone(),
+                                fn_base_name(&f.name).to_string(),
+                                fn_display_name(&f.name).to_string(),
+                            ],
+                        ));
+                    }
+                    Item::Impl(im) => {
+                        for m in &im.methods {
+                            let key = self.method_decl_key(&im.type_name, m);
+                            candidates.push((
+                                m.span,
+                                key,
+                                vec![
+                                    format!("{}${}", im.type_name, m.name),
+                                    format!("{}${}", fn_display_name(&im.type_name), m.name),
+                                ],
+                            ));
+                        }
+                    }
+                    Item::Class(c) => {
+                        for m in &c.methods {
+                            let key = self.method_decl_key(&c.name, &m.decl);
+                            candidates.push((
+                                m.decl.span,
+                                key,
+                                vec![
+                                    format!("{}${}", c.name, m.decl.name),
+                                    format!("{}${}", fn_display_name(&c.name), m.decl.name),
+                                ],
+                            ));
+                        }
+                    }
+                    Item::Trait(t) => {
+                        for m in &t.methods {
+                            candidates.push((
+                                m.span,
+                                format!("{}${}", t.name, m.name),
+                                vec![format!("{}${}", t.name, m.name)],
+                            ));
+                        }
+                    }
+                    Item::Actor(a) => {
+                        for m in &a.methods {
+                            candidates.push((
+                                m.span,
+                                format!("{}${}", a.name, m.name),
+                                vec![format!("{}${}", a.name, m.name)],
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for (kind, key, msg, span) in meta_records {
+                let exact = if key.contains("$type")
+                    || key.contains("$field$")
+                    || key.contains("$variant$")
+                {
+                    key.clone()
+                } else {
+                    candidates
+                        .iter()
+                        .filter(|(decl_span, _, forms)| {
+                            decl_span.line / 1_000_000 == span.line / 1_000_000
+                                && (decl_span.line, decl_span.col) >= (span.line, span.col)
+                                && forms.iter().any(|form| form == &key)
+                        })
+                        .min_by_key(|(decl_span, _, _)| (decl_span.line, decl_span.col))
+                        .map(|(_, exact, _)| exact.clone())
+                        .unwrap_or_else(|| key.clone())
+                };
+                match kind {
+                    "deprecated" => {
+                        self.deprecated.insert(exact, msg);
+                    }
+                    "must_use" => {
+                        self.must_use.insert(exact);
+                    }
+                    "allow_deprecated" => {
+                        self.allow_deprecated.insert(exact);
+                    }
+                    "override" => {
+                        self.override_marks.insert(exact);
+                    }
+                    "final" => {
+                        self.final_marks.insert(exact);
+                    }
+                    "vis" => {
+                        let vis = match msg.as_str() {
+                            "protected" => Visibility::Protected,
+                            "private" => Visibility::Private,
+                            _ => Visibility::Public,
+                        };
+                        self.vis_marks.insert(exact, vis);
+                    }
+                    _ => {}
+                }
+            }
+        }
         let mut declared: HashMap<String, &'static str> = HashMap::new();
         for item in &prog.items {
             if let Item::Const(decl) = item {
@@ -4221,6 +4852,10 @@ impl Checker {
                 Item::Class(c) => (&c.name, c.span, "class"),
                 _ => continue,
             };
+            // Closure23r2: a pinned function declaration
+            // occupies its base name in the top-level
+            // namespace.
+            let name = fn_base_name(name);
             if RESERVED_TYPES.contains(&name) {
                 self.err(
                     span,
@@ -4490,8 +5125,10 @@ impl Checker {
                     // Two overloads with identical parameter
                     // types are a duplicate, whatever the
                     // return type (calls could not choose).
-                    if self.overloads.contains_key(&f.name) && f.type_params.is_empty() {
-                        for other in self.overloads[&f.name].clone() {
+                    if self.overloads.contains_key(fn_base_name(&f.name))
+                        && f.type_params.is_empty()
+                    {
+                        for other in self.overloads[fn_base_name(&f.name)].clone() {
                             if other == key {
                                 continue;
                             }
@@ -4504,7 +5141,7 @@ impl Checker {
                                         "E101",
                                         format!(
                                             "duplicate overload of `{}` with the same parameter types ({}); overloads must differ in parameter types",
-                                            f.name,
+                                            fn_base_name(&f.name),
                                             params
                                                 .iter()
                                                 .map(|t| t.display())
@@ -4717,6 +5354,13 @@ impl Checker {
             let mut pure_keys: HashSet<String> = HashSet::new();
             for item in &prog.items {
                 match item {
+                    // Closure24: purity is exact per
+                    // declaration. No base-name or
+                    // `Owner$method` key is inserted: one
+                    // pure overload must not make its
+                    // impure sibling callable from a pure
+                    // function. Call sites resolve to
+                    // their selected key below.
                     Item::Fn(f) if f.is_pure => {
                         pure_keys.insert(
                             self.overload_decl_keys
@@ -4724,12 +5368,10 @@ impl Checker {
                                 .cloned()
                                 .unwrap_or_else(|| f.name.clone()),
                         );
-                        pure_keys.insert(f.name.clone());
                     }
                     Item::Impl(im) => {
                         for m in &im.methods {
                             if m.is_pure {
-                                pure_keys.insert(format!("{}${}", im.type_name, m.name));
                                 pure_keys.insert(self.method_decl_key(&im.type_name, m));
                             }
                         }
@@ -4737,7 +5379,6 @@ impl Checker {
                     Item::Class(c) => {
                         for m in &c.methods {
                             if m.decl.is_pure {
-                                pure_keys.insert(format!("{}${}", c.name, m.decl.name));
                                 pure_keys.insert(self.method_decl_key(&c.name, &m.decl));
                             }
                         }
@@ -4759,10 +5400,10 @@ impl Checker {
                             );
                         }
                     }
-                    checker.check_pure_block(&decl.body, &decl.name, &pure_keys);
+                    checker.check_pure_block(&decl.body, fn_display_name(&decl.name), &pure_keys);
                 }
                 if decl.is_tailrec {
-                    checker.check_tailrec_block(&decl.body, &decl.name, true);
+                    checker.check_tailrec_block(&decl.body, fn_display_name(&decl.name), true);
                 }
             };
             for item in &prog.items {
@@ -5769,7 +6410,9 @@ impl Checker {
                 {
                     continue;
                 }
-                let key = format!("{}${}", im.type_name, m.name);
+                // Closure24: marks are keyed by the
+                // exact method declaration.
+                let key = self.method_decl_key(&im.type_name, m);
                 let vis = self
                     .vis_marks
                     .get(&key)
@@ -7965,18 +8608,20 @@ impl Checker {
                     let key = format!("{}${}", im.type_name, m.name);
                     // Instance owners keep the overload
                     // suffix under the encoded name.
+                    // Closure24: marks follow the exact
+                    // declaration key.
                     let template_key = self.method_decl_key(&im.type_name, m);
                     let suffix = template_key.strip_prefix(&key).unwrap_or("").to_string();
                     let info = ClassMethodInfo {
                         name: m.name.clone(),
                         vis: self
                             .vis_marks
-                            .get(&key)
+                            .get(&template_key)
                             .copied()
                             .unwrap_or(Visibility::Public),
                         is_abstract: false,
-                        is_final: self.final_marks.contains(&key),
-                        is_override: self.override_marks.contains(&key),
+                        is_final: self.final_marks.contains(&template_key),
+                        is_override: self.override_marks.contains(&template_key),
                         from_trait: im.trait_name.is_some(),
                         in_class_body: false,
                         span: m.span,
@@ -8041,7 +8686,7 @@ impl Checker {
         keys.sort();
         keys.dedup();
         for key in keys {
-            let owner = key.split('$').next().unwrap_or("").to_string();
+            let owner = fn_display_name(key.split('$').next().unwrap_or("")).to_string();
             if !self.classes.contains_key(&owner) && !self.class_templates.contains_key(&owner) {
                 self.err(
                     Span::new(1, 1),
@@ -9209,10 +9854,19 @@ impl Checker {
                     self.check_const_form(a);
                 }
             }
-            ExprKind::GenericCall(_, _, args) => {
-                self.err(e.span, "E102", "const initializer cannot call functions");
-                for a in args {
-                    self.check_const_form(a);
+            ExprKind::GenericCall(name, _, args) => {
+                // Closure24: the reflection
+                // type-check wrapper is not a call;
+                // its inner result decides constness.
+                if name == "$reflect$typecheck" {
+                    for a in args {
+                        self.check_const_form(a);
+                    }
+                } else {
+                    self.err(e.span, "E102", "const initializer cannot call functions");
+                    for a in args {
+                        self.check_const_form(a);
+                    }
                 }
             }
             ExprKind::Lambda { .. } | ExprKind::AsyncLambda { .. } => {
@@ -9255,6 +9909,7 @@ impl Checker {
             }
             ExprKind::SafeNav(..)
             | ExprKind::Coalesce(..)
+            | ExprKind::Pipeline(..)
             | ExprKind::When(..)
             | ExprKind::IfLet(..)
             | ExprKind::Interp(_)
@@ -9552,6 +10207,55 @@ impl Checker {
                 self.check_pure_expr(iter, fname, pure_keys);
                 self.check_pure_block(body, fname, pure_keys);
             }
+            // Closure24: purity walks every form that
+            // can contain a call, not only the common
+            // ones — an impure call in a guard-let
+            // else block or a match guard is still an
+            // effect of the pure function.
+            Stmt::GuardLet { value, els, .. } => {
+                self.check_pure_expr(value, fname, pure_keys);
+                self.check_pure_block(els, fname, pure_keys);
+            }
+            Stmt::IfLet {
+                segs, then, els, ..
+            } => {
+                for seg in segs {
+                    match seg {
+                        LetChainSeg::Pattern(_, scrut, _) => {
+                            self.check_pure_expr(scrut, fname, pure_keys)
+                        }
+                        LetChainSeg::Cond(cond) => self.check_pure_expr(cond, fname, pure_keys),
+                    }
+                }
+                self.check_pure_block(then, fname, pure_keys);
+                if let Some(els) = els {
+                    match &**els {
+                        StmtOrBlock::Block(b) => self.check_pure_block(b, fname, pure_keys),
+                        StmtOrBlock::If(s) => self.check_pure_stmt(s, fname, pure_keys),
+                    }
+                }
+            }
+            Stmt::WhileLet { segs, body, .. } => {
+                for seg in segs {
+                    match seg {
+                        LetChainSeg::Pattern(_, scrut, _) => {
+                            self.check_pure_expr(scrut, fname, pure_keys)
+                        }
+                        LetChainSeg::Cond(cond) => self.check_pure_expr(cond, fname, pure_keys),
+                    }
+                }
+                self.check_pure_block(body, fname, pure_keys);
+            }
+            Stmt::LetPattern { value, els, .. } => {
+                self.check_pure_expr(value, fname, pure_keys);
+                if let Some(els) = els {
+                    self.check_pure_block(els, fname, pure_keys);
+                }
+            }
+            Stmt::LetTuple { value, .. } => self.check_pure_expr(value, fname, pure_keys),
+            Stmt::LocalFn(decl) if decl.is_pure => {
+                self.check_pure_block(&decl.body, &decl.name, pure_keys);
+            }
             _ => {}
         }
     }
@@ -9581,21 +10285,54 @@ impl Checker {
                                 | "panic"
                                 | "assert"
                         ) || conversion_target(name).is_some();
-                        if !pure_builtin && !pure_keys.contains(name) {
+                        // Closure24: purity follows the
+                        // overload actually selected at
+                        // this call site (recorded during
+                        // checking), then the generic
+                        // template, then the written name
+                        // itself for a single declaration.
+                        let selected = self
+                            .overload_call_keys
+                            .get(&(e.span.line, e.span.col))
+                            .cloned()
+                            .or_else(|| self.generic_key_for(name));
+                        let pure = pure_builtin
+                            || selected
+                                .as_deref()
+                                .is_some_and(|key| pure_keys.contains(key))
+                            || (selected.is_none()
+                                && !self.overloads.contains_key(name)
+                                && pure_keys.contains(name));
+                        if !pure {
                             self.err(
                                 e.span,
                                 "E102",
                                 format!(
-                                    "`pure fn {fname}` cannot call `{name}`, which is not declared `pure`"
+                                    "`pure fn {fname}` cannot call `{}`, which is not declared `pure`",
+                                    fn_display_name(name)
                                 ),
                             );
                         }
                     }
                     ExprKind::Field(_, method) => {
-                        let pure_method = pure_keys
-                            .iter()
-                            .any(|k| k.rsplit('$').next() == Some(method.as_str()))
-                            || matches!(
+                        // Closure24: the selected method
+                        // declaration decides; a pure
+                        // overload elsewhere does not
+                        // bless this call. Builtin
+                        // container/string methods keep
+                        // their existing allowance.
+                        let selected = self
+                            .overload_call_keys
+                            .get(&(e.span.line, e.span.col))
+                            .cloned();
+                        // A selected user method decides
+                        // alone: the builtin allowance
+                        // (`get`, `len`, ...) must not
+                        // bless a user method that happens
+                        // to share the name.
+                        let pure_method = match &selected {
+                            Some(key) => pure_keys.contains(key),
+                            None => matches!(
                                 method.as_str(),
                                 "len"
                                     | "is_empty"
@@ -9611,7 +10348,8 @@ impl Checker {
                                     | "trim"
                                     | "upper"
                                     | "lower"
-                            );
+                            ),
+                        };
                         if !pure_method {
                             self.err(
                                 e.span,
@@ -9624,18 +10362,29 @@ impl Checker {
                     }
                     ExprKind::Qualified(parts) => {
                         let key = parts.join("$");
-                        if !pure_keys.contains(&key)
-                            && !matches!(
+                        let selected = self
+                            .overload_call_keys
+                            .get(&(e.span.line, e.span.col))
+                            .cloned();
+                        let pure = selected
+                            .as_deref()
+                            .is_some_and(|selected| pure_keys.contains(selected))
+                            || (selected.is_none() && pure_keys.contains(&key))
+                            || matches!(
                                 parts.last().map(|s| s.as_str()),
                                 Some("Some" | "None" | "Ok" | "Err" | "default")
-                            )
-                        {
+                            );
+                        if !pure {
                             self.err(
                                 e.span,
                                 "E102",
                                 format!(
                                     "`pure fn {fname}` cannot call `{}`, which is not declared `pure`",
-                                    parts.join("::")
+                                    parts
+                                        .iter()
+                                        .map(|part| fn_display_name(part))
+                                        .collect::<Vec<_>>()
+                                        .join("::")
                                 ),
                             );
                         }
@@ -9647,12 +10396,22 @@ impl Checker {
                 }
             }
             ExprKind::GenericCall(name, _, args) => {
-                if !pure_keys.contains(name) {
+                // Closure24: the generic template key
+                // decides (a scope-set name resolves to
+                // its provider template). The synthetic
+                // reflection type-check wrapper is pure.
+                let pure = name == "$reflect$typecheck"
+                    || self
+                        .generic_key_for(name)
+                        .is_some_and(|key| pure_keys.contains(&key))
+                    || pure_keys.contains(name);
+                if !pure {
                     self.err(
                         e.span,
                         "E102",
                         format!(
-                            "`pure fn {fname}` cannot call `{name}`, which is not declared `pure`"
+                            "`pure fn {fname}` cannot call `{}`, which is not declared `pure`",
+                            fn_display_name(name)
                         ),
                     );
                 }
@@ -9703,6 +10462,160 @@ impl Checker {
             }
             ExprKind::Lambda { body, .. } | ExprKind::AsyncLambda { body, .. } => {
                 self.check_pure_expr(body, fname, pure_keys);
+            }
+            // Closure24: remaining call-bearing forms.
+            ExprKind::Name(name) => {
+                // Taking an impure function as a value
+                // inside a pure function hands the
+                // effect to whoever calls it; only a
+                // recorded overload selection or a
+                // hidden/pinned declaration name (which
+                // cannot be a local) is judged here, so
+                // ordinary locals are untouched.
+                let selected = self
+                    .overload_call_keys
+                    .get(&(e.span.line, e.span.col))
+                    .cloned();
+                let judged = selected.or_else(|| {
+                    if name.contains("$pin$") || name.starts_with("$scope$") {
+                        Some(name.clone())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(key) = judged {
+                    if !pure_keys.contains(&key) {
+                        self.err(
+                            e.span,
+                            "E102",
+                            format!(
+                                "`pure fn {fname}` cannot take `{}` as a value, which is not declared `pure`",
+                                fn_display_name(name)
+                            ),
+                        );
+                    }
+                }
+            }
+            ExprKind::Coalesce(a, b) | ExprKind::Pipeline(a, b) => {
+                self.check_pure_expr(a, fname, pure_keys);
+                self.check_pure_expr(b, fname, pure_keys);
+            }
+            ExprKind::When(scrut, arms) => {
+                self.check_pure_expr(scrut, fname, pure_keys);
+                for arm in arms {
+                    if let Some(guard) = &arm.guard {
+                        self.check_pure_expr(guard, fname, pure_keys);
+                    }
+                    match &arm.body {
+                        ArmBody::Expr(body) => self.check_pure_expr(body, fname, pure_keys),
+                        ArmBody::Block(block) => self.check_pure_block(block, fname, pure_keys),
+                    }
+                }
+            }
+            ExprKind::IfLet(segs, then, els) => {
+                for seg in segs {
+                    match seg {
+                        LetChainSeg::Pattern(_, scrut, _) => {
+                            self.check_pure_expr(scrut, fname, pure_keys)
+                        }
+                        LetChainSeg::Cond(cond) => self.check_pure_expr(cond, fname, pure_keys),
+                    }
+                }
+                self.check_pure_block(then, fname, pure_keys);
+                self.check_pure_block(els, fname, pure_keys);
+            }
+            ExprKind::Guard { cond, els } => {
+                self.check_pure_expr(cond, fname, pure_keys);
+                self.check_pure_block(els, fname, pure_keys);
+            }
+            ExprKind::Defer(block) => self.check_pure_block(block, fname, pure_keys),
+            ExprKind::DeferExpr(inner)
+            | ExprKind::Spread(inner)
+            | ExprKind::Yield(inner)
+            | ExprKind::YieldFrom(inner) => self.check_pure_expr(inner, fname, pure_keys),
+            ExprKind::NamedArg(_, value) => self.check_pure_expr(value, fname, pure_keys),
+            ExprKind::SpreadList(items) => {
+                for item in items {
+                    self.check_pure_expr(item, fname, pure_keys);
+                }
+            }
+            ExprKind::Interp(segs) => {
+                for seg in segs {
+                    if let InterpSeg::Expr(inner) = seg {
+                        self.check_pure_expr(inner, fname, pure_keys);
+                    }
+                }
+            }
+            ExprKind::Select(arms) => {
+                self.err(
+                    e.span,
+                    "E102",
+                    format!(
+                        "`pure fn {fname}` cannot `select` on channels; purity means no observable communication"
+                    ),
+                );
+                for arm in arms {
+                    match &arm.kind {
+                        SelectArmKind::Recv { channel, .. } => {
+                            self.check_pure_expr(channel, fname, pure_keys)
+                        }
+                        SelectArmKind::Send { channel, value, .. } => {
+                            self.check_pure_expr(channel, fname, pure_keys);
+                            self.check_pure_expr(value, fname, pure_keys);
+                        }
+                        SelectArmKind::Timeout(timeout) => {
+                            self.check_pure_expr(timeout, fname, pure_keys)
+                        }
+                        SelectArmKind::Default => {}
+                    }
+                    self.check_pure_block(&arm.body, fname, pure_keys);
+                }
+            }
+            ExprKind::SafeNav(recv, method, args) => {
+                self.check_pure_expr(recv, fname, pure_keys);
+                if let Some(args) = args {
+                    let selected = self
+                        .overload_call_keys
+                        .get(&(e.span.line, e.span.col))
+                        .cloned();
+                    let pure_method = match &selected {
+                        Some(key) => pure_keys.contains(key),
+                        None => matches!(
+                            method.as_str(),
+                            "len"
+                                | "is_empty"
+                                | "get"
+                                | "contains"
+                                | "clone"
+                                | "eq"
+                                | "debug"
+                                | "to_string"
+                                | "slice"
+                                | "starts_with"
+                                | "ends_with"
+                                | "trim"
+                                | "upper"
+                                | "lower"
+                        ),
+                    };
+                    if !pure_method {
+                        self.err(
+                            e.span,
+                            "E102",
+                            format!(
+                                "`pure fn {fname}` cannot call method `{method}`, which is not declared `pure`"
+                            ),
+                        );
+                    }
+                    for arg in args {
+                        self.check_pure_expr(arg, fname, pure_keys);
+                    }
+                }
+            }
+            ExprKind::MacroCall(_, args) => {
+                for arg in args {
+                    self.check_pure_expr(arg, fname, pure_keys);
+                }
             }
             _ => {}
         }
@@ -9758,7 +10671,7 @@ impl Checker {
     fn check_tailrec_expr(&mut self, e: &Expr, fname: &str, tail: bool) {
         match &e.kind {
             ExprKind::Call(callee, args) => {
-                if matches!(&callee.kind, ExprKind::Name(n) if n == fname) && !tail {
+                if matches!(&callee.kind, ExprKind::Name(n) if fn_base_name(n) == fname) && !tail {
                     self.err(
                         e.span,
                         "E102",
@@ -12031,8 +12944,15 @@ impl Checker {
                     );
                     return Type::Error;
                 }
-                if self.lookup(name).is_none() && self.fns.contains_key(name) {
-                    self.check_deprecated(e.span, name, &format!("function `{name}`"));
+                if self.lookup(name).is_none()
+                    && self.fns.contains_key(name)
+                    && !self.overloads.contains_key(name)
+                {
+                    self.check_deprecated(
+                        e.span,
+                        name,
+                        &format!("function `{}`", fn_display_name(name)),
+                    );
                 }
                 if self.lookup(name).is_none() {
                     if let Some(Type::Fn(exp_async, params, ret)) = expected {
@@ -12055,6 +12975,11 @@ impl Checker {
                                 })
                                 .collect();
                             if matches.len() == 1 {
+                                self.check_deprecated(
+                                    e.span,
+                                    &matches[0],
+                                    &format!("function `{}`", fn_display_name(name)),
+                                );
                                 self.overload_call_keys
                                     .insert((e.span.line, e.span.col), matches[0].clone());
                                 return want;
@@ -12063,7 +12988,8 @@ impl Checker {
                                 e.span,
                                 "E102",
                                 format!(
-                                    "no overload of `{name}` matches the expected function type {}; annotate with a matching fn type",
+                                    "no overload of `{}` matches the expected function type {}; annotate with a matching fn type",
+                                    fn_base_name(name),
                                     want.display()
                                 ),
                             );
@@ -12074,7 +13000,10 @@ impl Checker {
                                 self.err(
                                     e.span,
                                     "E102",
-                                    format!("generic function `{name}` cannot be used as a value"),
+                                    format!(
+                                        "generic function `{}` cannot be used as a value",
+                                        fn_base_name(name)
+                                    ),
                                 );
                                 return Type::Error;
                             }
@@ -12180,6 +13109,23 @@ impl Checker {
                 self.check_call(e.span, callee, args, expected, discarded)
             }
             ExprKind::GenericCall(name, type_args, args) => {
+                if name == "$reflect$typecheck" {
+                    // Closure24: reflection type
+                    // arguments are type-checked in the
+                    // current type-parameter scope
+                    // (unknown type, nested unknown,
+                    // wrong nested arity all diagnose
+                    // through `resolve_type`); the
+                    // reflection result itself is the
+                    // inner expression.
+                    for ty in type_args {
+                        self.resolve_type(ty);
+                    }
+                    return match args.first() {
+                        Some(inner) => self.check_expr(inner, expected),
+                        None => Type::Error,
+                    };
+                }
                 if name == "$spread_concat" {
                     // `[a, ...list, b]` segment concatenation.
                     let elem = match expected {
@@ -12214,10 +13160,8 @@ impl Checker {
                         Some(tys),
                     );
                 }
-                self.check_deprecated(e.span, name, &format!("function `{name}`"));
-                self.check_must_use(e.span, name, &format!("`{name}`"), discarded);
                 let tys: Vec<Type> = type_args.iter().map(|t| self.resolve_type(t)).collect();
-                self.check_generic_call(e.span, name, Some(tys), args, expected)
+                self.check_generic_call(e.span, name, Some(tys), args, expected, discarded)
             }
             ExprKind::Field(base, field) => {
                 let bt = self.check_expr_borrowed(base);
@@ -12819,6 +13763,7 @@ impl Checker {
             ExprKind::Block(block) => self.check_block(block, expected),
             ExprKind::SafeNav(..)
             | ExprKind::Coalesce(..)
+            | ExprKind::Pipeline(..)
             | ExprKind::When(..)
             | ExprKind::IfLet(..)
             | ExprKind::Interp(_)
@@ -13426,6 +14371,11 @@ impl Checker {
                     for arg in args.iter().skip(sig.params.len()) {
                         self.check_expr(arg, None);
                     }
+                    let key = format!("{bound}${variant}");
+                    self.overload_call_keys
+                        .insert((span.line, span.col), key.clone());
+                    self.check_deprecated(span, &key, &format!("function `{bound}::{variant}`"));
+                    self.check_must_use(span, &key, &format!("`{bound}::{variant}`"), discarded);
                     return self.call_result(&sig);
                 }
             }
@@ -14454,6 +15404,7 @@ impl Checker {
         explicit: Option<Vec<Type>>,
         args: &[Expr],
         expected: Option<&Type>,
+        discarded: bool,
     ) -> Type {
         if name == "channel" {
             return self.check_channel_ctor(span, explicit, args, expected);
@@ -14461,13 +15412,34 @@ impl Checker {
         if name == "downcast" || name == "is_a" {
             return self.check_cast_builtin(span, name, explicit, args);
         }
-        let Some(tpl) = self.generic_fns.get(name).cloned() else {
-            self.err(span, "E101", format!("`{name}` is not a generic function"));
+        // Closure23r2: the written name may be the
+        // plain overload-set name whose generic
+        // overload is pinned (`pick` -> `pick$pin$a`);
+        // the template, signature and instantiation
+        // use the pinned key, diagnostics the base
+        // name, and the recorded instantiation is
+        // keyed by the written name for lowering.
+        let written = name.to_string();
+        let Some(template) = self.generic_key_for(name) else {
+            self.err(
+                span,
+                "E101",
+                format!("`{}` is not a generic function", fn_base_name(name)),
+            );
             for a in args {
                 self.check_expr(a, None);
             }
             return Type::Error;
         };
+        let name = template.as_str();
+        self.check_deprecated(span, name, &format!("function `{}`", fn_display_name(name)));
+        self.check_must_use(
+            span,
+            name,
+            &format!("`{}`", fn_display_name(name)),
+            discarded,
+        );
+        let tpl = self.generic_fns.get(name).cloned().unwrap();
         self.check_simultaneous_borrows(span, &args.iter().collect::<Vec<_>>());
         let sig = self.fns.get(name).cloned().unwrap();
         let mut subst: HashMap<String, Type> = HashMap::new();
@@ -14478,7 +15450,8 @@ impl Checker {
                     span,
                     "E102",
                     format!(
-                        "`{name}` takes {} type argument(s), found {}",
+                        "`{}` takes {} type argument(s), found {}",
+                        fn_base_name(name),
                         tpl.type_params.len(),
                         tys.len()
                     ),
@@ -14541,8 +15514,10 @@ impl Checker {
                 span,
                 "E102",
                 format!(
-                    "cannot infer type argument(s) {} of `{name}`; use {name}::<...>(...)",
-                    missing.join(", ")
+                    "cannot infer type argument(s) {} of `{}`; use {}::<...>(...)",
+                    missing.join(", "),
+                    fn_base_name(name),
+                    fn_base_name(name)
                 ),
             );
             if prechecked.is_none() {
@@ -14558,7 +15533,10 @@ impl Checker {
                 self.err(
                     span,
                     "E203",
-                    format!("type argument `{pname}` of `{name}` cannot be a borrowed value"),
+                    format!(
+                        "type argument `{pname}` of `{}` cannot be a borrowed value",
+                        fn_base_name(name)
+                    ),
                 );
             }
             if let Some(trait_name) = bound {
@@ -14576,7 +15554,7 @@ impl Checker {
             arg_tys.iter().map(type_code).collect::<Vec<_>>().join("$")
         );
         self.call_instantiations.insert(
-            (span.line, span.col, name.to_string()),
+            (span.line, span.col, written.clone()),
             (name.to_string(), arg_tys),
         );
         self.enrich_assoc_subst(&mut subst);
@@ -14601,7 +15579,7 @@ impl Checker {
             self.err(
                 span,
                 "E203",
-                format!("`{name}` cannot return a borrowed value"),
+                format!("`{}` cannot return a borrowed value", fn_base_name(name)),
             );
         }
         if args.len() != concrete.params.len() {
@@ -14609,7 +15587,8 @@ impl Checker {
                 span,
                 "E102",
                 format!(
-                    "`{name}` takes {} argument(s), found {}",
+                    "`{}` takes {} argument(s), found {}",
+                    fn_base_name(name),
                     concrete.params.len(),
                     args.len()
                 ),
@@ -14645,6 +15624,7 @@ impl Checker {
         name: &str,
         args: &[Expr],
         expected: Option<&Type>,
+        discarded: bool,
     ) -> Option<Type> {
         let keys = self.overloads.get(name).cloned().unwrap_or_default();
         // A `$variadic` marker argument guesses as the list
@@ -14660,8 +15640,8 @@ impl Checker {
             .collect();
         let mut scored: Vec<(i64, String, FnSig)> = Vec::new();
         for key in &keys {
-            if key == name {
-                continue; // generic overload
+            if self.generic_fns.contains_key(key) {
+                continue; // generic overload (plain or pinned key)
             }
             let Some(sig) = self.fns.get(key).cloned() else {
                 continue;
@@ -14715,7 +15695,7 @@ impl Checker {
             scored.push((score, key.clone(), sig));
         }
         if scored.is_empty() {
-            if self.generic_fns.contains_key(name) {
+            if self.generic_key_for(name).is_some() {
                 return None;
             }
             let candidates = keys
@@ -14723,7 +15703,8 @@ impl Checker {
                 .filter_map(|k| self.fns.get(k))
                 .map(|sig| {
                     format!(
-                        "`{name}({}) -> {}`",
+                        "`{}({}) -> {}`",
+                        fn_base_name(name),
                         sig.params
                             .iter()
                             .map(|t| t.display())
@@ -14738,7 +15719,8 @@ impl Checker {
                 span,
                 "E102",
                 format!(
-                    "no overload of `{name}` matches {} argument(s) of type ({}); candidates are {candidates}",
+                    "no overload of `{}` matches {} argument(s) of type ({}); candidates are {candidates}",
+                    fn_base_name(name),
                     args.len(),
                     guesses
                         .iter()
@@ -14762,7 +15744,8 @@ impl Checker {
                 .filter(|(score, _, _)| *score == scored[0].0)
                 .map(|(_, _, sig)| {
                     format!(
-                        "`{name}({}) -> {}`",
+                        "`{}({}) -> {}`",
+                        fn_base_name(name),
                         sig.params
                             .iter()
                             .map(|t| t.display())
@@ -14777,7 +15760,8 @@ impl Checker {
                 span,
                 "E102",
                 format!(
-                    "ambiguous call to overloaded `{name}`; it matches {tied} equally well — annotate an argument or the result type to choose"
+                    "ambiguous call to overloaded `{}`; it matches {tied} equally well — annotate an argument or the result type to choose",
+                    fn_base_name(name)
                 ),
             );
             for arg in args {
@@ -14786,6 +15770,15 @@ impl Checker {
             return Some(Type::Error);
         }
         let (_, key, sig) = scored.into_iter().next().unwrap();
+        // Annotation enforcement follows the selected
+        // overload, not the written set name.
+        self.check_deprecated(span, &key, &format!("function `{}`", fn_display_name(name)));
+        self.check_must_use(
+            span,
+            &key,
+            &format!("`{}`", fn_display_name(name)),
+            discarded,
+        );
         self.overload_call_keys.insert((span.line, span.col), key);
         for (arg, pty) in args.iter().zip(sig.params.iter()) {
             self.check_arg(arg, pty);
@@ -14817,9 +15810,20 @@ impl Checker {
                 }
                 return Type::Error;
             }
-            if self.lookup(name).is_none() {
-                self.check_deprecated(span, name, &format!("function `{name}`"));
-                self.check_must_use(span, name, &format!("`{name}`"), discarded);
+            if self.lookup(name).is_none()
+                && !self.overloads.contains_key(name)
+                && self.generic_key_for(name).is_none()
+            {
+                // Overload/generic calls enforce
+                // annotations on the selected overload
+                // inside their resolvers.
+                self.check_deprecated(span, name, &format!("function `{}`", fn_display_name(name)));
+                self.check_must_use(
+                    span,
+                    name,
+                    &format!("`{}`", fn_display_name(name)),
+                    discarded,
+                );
             }
             if let Some(v) = self.lookup(name) {
                 if let Type::Fn(is_async, params, ret) = v.ty.clone() {
@@ -14847,18 +15851,19 @@ impl Checker {
                 }
             }
             if self.overloads.contains_key(name) && self.lookup(name).is_none() {
-                if let Some(ty) = self.check_overload_call(span, name, args, expected) {
+                if let Some(ty) = self.check_overload_call(span, name, args, expected, discarded) {
                     return ty;
                 }
                 // No concrete overload matched: a generic
-                // overload may still apply.
-                if self.generic_fns.contains_key(name) {
-                    return self.check_generic_call(span, name, None, args, expected);
+                // overload may still apply (its key may
+                // be pinned under the plain set name).
+                if self.generic_key_for(name).is_some() {
+                    return self.check_generic_call(span, name, None, args, expected, discarded);
                 }
                 return Type::Error;
             }
-            if self.generic_fns.contains_key(name) {
-                return self.check_generic_call(span, name, None, args, expected);
+            if self.generic_key_for(name).is_some() {
+                return self.check_generic_call(span, name, None, args, expected, discarded);
             }
             match name.as_str() {
                 "super" => {
@@ -15748,16 +16753,12 @@ impl Checker {
             self.check_expr_borrowed(base)
         };
         let derefed = bt.deref();
-        if let Type::Named(owner) = &derefed {
-            // Deprecated/must_use follow the declaring class.
-            let decl_owner = self
-                .lookup_method(owner, method)
-                .map(|(d, _, _)| d)
-                .unwrap_or_else(|| Self::base_owner_name(owner));
-            let key = format!("{decl_owner}${method}");
-            self.check_deprecated(span, &key, &format!("method `{decl_owner}::{method}`"));
-            self.check_must_use(span, &key, &format!("`{decl_owner}::{method}`"), discarded);
-        }
+        // Closure24: deprecated/must_use are checked
+        // after overload selection below, against the
+        // exact selected declaration — never against
+        // the shared `Owner$method` name, which made
+        // one overload's annotation govern its
+        // siblings.
         self.check_simultaneous_borrows(span, &args.iter().collect::<Vec<_>>());
         if let Type::Dyn(trait_name) = &derefed {
             let trait_name = trait_name.clone();
@@ -15845,6 +16846,19 @@ impl Checker {
                     for arg in args.iter().skip(rest.len()) {
                         self.check_expr(arg, None);
                     }
+                    // Closure24: an annotation on the
+                    // trait method itself governs dyn
+                    // dispatch.
+                    let key = format!("{trait_name}${method}");
+                    self.overload_call_keys
+                        .insert((span.line, span.col), key.clone());
+                    self.check_deprecated(span, &key, &format!("method `{trait_name}::{method}`"));
+                    self.check_must_use(
+                        span,
+                        &key,
+                        &format!("`{trait_name}::{method}`"),
+                        discarded,
+                    );
                     return self.call_result(&sig);
                 }
                 None => {
@@ -15916,6 +16930,20 @@ impl Checker {
                         for arg in args.iter().skip(rest.len()) {
                             self.check_expr(arg, None);
                         }
+                        let key = format!("{trait_name}${method}");
+                        self.overload_call_keys
+                            .insert((span.line, span.col), key.clone());
+                        self.check_deprecated(
+                            span,
+                            &key,
+                            &format!("method `{trait_name}::{method}`"),
+                        );
+                        self.check_must_use(
+                            span,
+                            &key,
+                            &format!("`{trait_name}::{method}`"),
+                            discarded,
+                        );
                         return self.call_result(&sig);
                     }
                 }
@@ -16007,6 +17035,10 @@ impl Checker {
                 }
                 return Type::Error;
             }
+            // Closure24: annotation enforcement follows
+            // the selected overload exactly.
+            self.check_deprecated(span, &key, &format!("method `{decl_owner}::{method}`"));
+            self.check_must_use(span, &key, &format!("`{decl_owner}::{method}`"), discarded);
             let raw = self.fns.get(&key).cloned().unwrap();
             // Generic method (`fn wrap<T>(...)`): infer the
             // method's type arguments from the call arguments,
@@ -16773,6 +17805,17 @@ impl Checker {
                 }
             }
             Pattern::Variant(vname, names) => {
+                // Closure23: a qualified variant pattern
+                // (`Mood::Wild`, loader-rewritten
+                // `v2$Mood::Wild` for `v2::Mood::Wild`)
+                // names its owner enum, which must be
+                // the scrutinee's enum; the variant
+                // itself is the last segment.
+                let (pattern_owner, variant_name) = match vname.rsplit_once("::") {
+                    Some((owner, variant)) => (Some(owner.to_string()), variant.to_string()),
+                    None => (None, vname.clone()),
+                };
+                let vname = &variant_name;
                 // Pattern-matching downcast (closure batch 12):
                 // `Dog(d)` / `Dog` against a class scrutinee
                 // tests the dynamic class and binds the value
@@ -16780,7 +17823,8 @@ impl Checker {
                 // related to the static type, as `downcast`.
                 let class_target = match st {
                     Type::Named(encoded)
-                        if self.classes.contains_key(vname)
+                        if pattern_owner.is_none()
+                            && self.classes.contains_key(vname)
                             && self.classes.contains_key(encoded) =>
                     {
                         Some(encoded.clone())
@@ -16820,6 +17864,28 @@ impl Checker {
                         }
                     }
                 } else {
+                    if let Some(owner) = &pattern_owner {
+                        let owner_matches = match st {
+                            Type::Named(encoded) => {
+                                encoded == owner
+                                    || encoded.split('$').next() == Some(owner.as_str())
+                            }
+                            Type::Option(_) => owner == "Option",
+                            Type::Result(..) => owner == "Result",
+                            Type::Error => true,
+                            _ => false,
+                        };
+                        if !owner_matches {
+                            self.err(
+                                span,
+                                "E101",
+                                format!(
+                                    "pattern `{owner}::{vname}` does not match scrutinee {}",
+                                    st.display()
+                                ),
+                            );
+                        }
+                    }
                     let variants = self.variants_of(st);
                     match variants {
                         Some(vs) => match vs.iter().find(|(n, _)| n == vname) {
