@@ -74,6 +74,11 @@ pub enum ImportKind {
     /// macros and contract/reflection seed are
     /// re-exported under the renamed names.
     ReexportNames(Vec<(String, Option<String>)>),
+    /// Closure26: `pub import "x" as alias;` — an
+    /// alias import whose qualifier is re-exported:
+    /// importers of this file reach the copy as
+    /// `alias::name`; plain names are not brought in.
+    ReexportAlias(String),
 }
 
 #[derive(Clone, Debug)]
@@ -376,6 +381,11 @@ pub struct TraitDecl {
     pub methods: Vec<TraitMethod>,
     /// Associated types: (name, default, span).
     pub assoc_types: Vec<(String, Option<TypeExpr>, Span)>,
+    /// Closure29-d: supertraits (`trait B: A + C<Item =
+    /// Int>`). Implementing `B` requires implementing
+    /// each supertrait; a `T: B` bound and `dyn B` see
+    /// the supertraits' methods and associated types.
+    pub supertraits: Vec<Supertrait>,
     /// Written as `interface` rather than `trait`
     /// (formatter only; the two are synonyms).
     pub is_interface: bool,
@@ -385,10 +395,37 @@ pub struct TraitDecl {
     pub annotations: Vec<Annotation>,
 }
 
+/// One supertrait use in a trait declaration:
+/// `A`, `Conv<Int>`, or `Iter<Item = Int>` (an
+/// associated-type constraint on the supertrait).
+#[derive(Clone, Debug)]
+pub struct Supertrait {
+    pub name: String,
+    pub args: Vec<TypeExpr>,
+    pub assoc: Vec<(String, TypeExpr, Span)>,
+    pub span: Span,
+}
+
 #[derive(Clone, Debug)]
 pub struct TraitMethod {
     pub name: String,
+    /// Closure29-d: generic trait method parameters
+    /// (`fn pick<U: Named>(...)`), (name, bound) like
+    /// `FnDecl::type_params`. Such a method is callable
+    /// on a concrete receiver and through a trait bound
+    /// (monomorphised per call); it is not dispatchable
+    /// through `dyn` (E205 at the call).
+    pub type_params: Vec<(String, Option<String>)>,
     pub is_async: bool,
+    /// Closure28-c: `pure fn` trait method; every
+    /// implementation must be `pure`, and a `dyn` /
+    /// bound call from a `pure fn` is then allowed.
+    pub is_pure: bool,
+    /// Closure28-c: annotations as written
+    /// (`@deprecated` / `@must_use`); the record is
+    /// keyed `Trait$method` and governs dyn/bound
+    /// dispatch (formatter prints them as written).
+    pub annotations: Vec<Annotation>,
     /// Written as `fn f(...) async -> T;` (formatter only).
     pub async_postfix: bool,
     pub span: Span,

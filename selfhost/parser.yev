@@ -13993,7 +13993,13 @@ fn lt_is_builtin_name(name: &String) -> Bool {
         "json_string", "json_null", "json_bool",
         "json_int", "json_float", "len", "dup", "str_eq",
         "int_to_string", "to_string", "char_string",
-        "byte_string", "class_name", "is_a", "downcast",
+        "byte_string", "class_name", "class_parent_name",
+        "class_ancestors", "class_depth",
+        "class_is_abstract", "class_is_final",
+        "class_is_sealed", "class_fields",
+        "class_methods", "class_traits",
+        "class_subclasses", "class_metadata",
+        "is_a", "downcast",
         "serialize", "deserialize", "validate",
         "data_encode_int", "data_encode_float",
         "data_encode_bool", "data_encode_string",
@@ -14015,6 +14021,11 @@ fn lt_is_builtin_name(name: &String) -> Bool {
         "read_file", "env", "arg", "arg_count",
         "time_ms", "sleep_ms", "monotonic_ms", "float_bits", "float_from_bits",
         "file_exists", "is_dir", "is_symlink",
+        "channel", "cancel_token", "sleep_cancellable",
+        "toInt", "toFloat", "toInt8", "toInt16",
+        "toInt32", "toByte", "toUInt16", "toUInt32",
+        "toUInt64", "toFloat32", "toChar", "toInt128",
+        "toUInt128", "toFloat16",
     ];
     return lt_in_list(&names, name);
 }
@@ -15065,7 +15076,8 @@ fn lt_builtin_ret(name: &String) -> String {
     if str_eq(name, &"toInt") || str_eq(name, &"toInt64")
         || str_eq(name, &"arg_count")
         || str_eq(name, &"time_ms")
-        || str_eq(name, &"monotonic_ms") {
+        || str_eq(name, &"monotonic_ms")
+        || str_eq(name, &"class_depth") {
         return "Int";
     }
     if str_eq(name, &"toFloat") || str_eq(name, &"toFloat64") {
@@ -15086,6 +15098,13 @@ fn lt_builtin_ret(name: &String) -> String {
         || str_eq(name, &"char_string")
         || str_eq(name, &"byte_string")
         || str_eq(name, &"class_name")
+        || str_eq(name, &"class_parent_name")
+        || str_eq(name, &"class_ancestors")
+        || str_eq(name, &"class_fields")
+        || str_eq(name, &"class_methods")
+        || str_eq(name, &"class_traits")
+        || str_eq(name, &"class_subclasses")
+        || str_eq(name, &"class_metadata")
         || str_eq(name, &"arg")
         || str_eq(name, &"input") {
         return "String";
@@ -15105,7 +15124,10 @@ fn lt_builtin_ret(name: &String) -> String {
     if str_eq(name, &"file_exists")
         || str_eq(name, &"is_dir")
         || str_eq(name, &"is_symlink")
-        || str_eq(name, &"is_a") {
+        || str_eq(name, &"is_a")
+        || str_eq(name, &"class_is_abstract")
+        || str_eq(name, &"class_is_final")
+        || str_eq(name, &"class_is_sealed") {
         return "Bool";
     }
     return "";
@@ -21794,6 +21816,13 @@ fn lt_derive_class(toks: &List<MTok>, d: &LtDecls,
                 + " { fn data_encode(self: Self) -> Result<Json, String> { var __yev_lt_obj: Json = json_object(); ";
             var fi: Int = 0;
             while fi < fields.name.len() {
+                // Lazy cache is derived state, not data
+                // (closure 26-a): never encoded.
+                if lt_starts(&fields.name[fi],
+                             &"__yev_lazy_") {
+                    fi = fi + 1;
+                    continue;
+                }
                 var value: String = "self.";
                 value = value + &fields.name[fi];
                 let expr: String = lt_encode_expr(
@@ -21832,6 +21861,11 @@ fn lt_derive_class(toks: &List<MTok>, d: &LtDecls,
             impls = impls + "\", 1); ";
             fi = 0;
             while fi < fields.name.len() {
+                if lt_starts(&fields.name[fi],
+                             &"__yev_lazy_") {
+                    fi = fi + 1;
+                    continue;
+                }
                 impls = impls
                     + "__yev_lt_s = data_schema_field(&__yev_lt_s, &\"";
                 impls = impls + &fields.name[fi];
@@ -21853,10 +21887,17 @@ fn lt_derive_class(toks: &List<MTok>, d: &LtDecls,
             impls = impls
                 + " { fn data_decode(value: &Json) -> Result<Self, String> { match data_object_check(value, &[";
             var fi: Int = 0;
+            var emitted: Int = 0;
             while fi < fields.name.len() {
-                if fi > 0 {
+                if lt_starts(&fields.name[fi],
+                             &"__yev_lazy_") {
+                    fi = fi + 1;
+                    continue;
+                }
+                if emitted > 0 {
                     impls = impls + ", ";
                 }
+                emitted = emitted + 1;
                 impls = impls + "\"";
                 impls = impls + &fields.name[fi];
                 impls = impls + "\"";
@@ -21871,6 +21912,11 @@ fn lt_derive_class(toks: &List<MTok>, d: &LtDecls,
                 + ", String> = Result::Err(__yev_lt_e); return __yev_lt_r; } }; ";
             fi = 0;
             while fi < fields.name.len() {
+                if lt_starts(&fields.name[fi],
+                             &"__yev_lazy_") {
+                    fi = fi + 1;
+                    continue;
+                }
                 let fname: String = dup(&fields.name[fi]);
                 let fty: String = dup(&fields.ty[fi]);
                 if str_eq(&lt_type_head(&fty), &"Option") {
@@ -21963,8 +22009,13 @@ fn lt_derive_class(toks: &List<MTok>, d: &LtDecls,
                     impls = impls + ", ";
                 }
                 impls = impls + &fields.name[fi];
-                impls = impls + ": __yev_lt_f_";
-                impls = impls + &fields.name[fi];
+                if lt_starts(&fields.name[fi],
+                             &"__yev_lazy_") {
+                    impls = impls + ": []";
+                } else {
+                    impls = impls + ": __yev_lt_f_";
+                    impls = impls + &fields.name[fi];
+                }
                 fi = fi + 1;
             }
             impls = impls
@@ -21976,6 +22027,11 @@ fn lt_derive_class(toks: &List<MTok>, d: &LtDecls,
             impls = impls + "\", 1); ";
             fi = 0;
             while fi < fields.name.len() {
+                if lt_starts(&fields.name[fi],
+                             &"__yev_lazy_") {
+                    fi = fi + 1;
+                    continue;
+                }
                 impls = impls
                     + "__yev_lt_s = data_schema_field(&__yev_lt_s, &\"";
                 impls = impls + &fields.name[fi];
@@ -22490,6 +22546,11 @@ fn lt_derive_value(toks: &List<MTok>, d: &LtDecls,
                     + "var __yev_lt_obj: Json = json_object(); ";
                 fi = 0;
                 while fi < fnames.len() {
+                    if lt_starts(&fnames[fi],
+                                 &"__yev_lazy_") {
+                        fi = fi + 1;
+                        continue;
+                    }
                     var value: String = "self.";
                     value = value + &fnames[fi];
                     let expr: String = lt_encode_expr(
@@ -22648,10 +22709,17 @@ fn lt_derive_value(toks: &List<MTok>, d: &LtDecls,
                 impls = impls
                     + "let __yev_lt_allowed: List<String> = [";
                 fi = 0;
+                var emitted2: Int = 0;
                 while fi < fnames.len() {
-                    if fi > 0 {
+                    if lt_starts(&fnames[fi],
+                                 &"__yev_lazy_") {
+                        fi = fi + 1;
+                        continue;
+                    }
+                    if emitted2 > 0 {
                         impls = impls + ", ";
                     }
+                    emitted2 = emitted2 + 1;
                     impls = impls + "\"" + &fnames[fi] + "\"";
                     fi = fi + 1;
                 }
@@ -22665,6 +22733,11 @@ fn lt_derive_value(toks: &List<MTok>, d: &LtDecls,
                     + ", String> = Result::Err(__yev_lt_e); return __yev_lt_r; } }; ";
                 fi = 0;
                 while fi < fnames.len() {
+                    if lt_starts(&fnames[fi],
+                                 &"__yev_lazy_") {
+                        fi = fi + 1;
+                        continue;
+                    }
                     let fname: String = dup(&fnames[fi]);
                     let fty: String = dup(&ftys[fi]);
                     if str_eq(&lt_type_head(&fty),
@@ -22750,8 +22823,14 @@ fn lt_derive_value(toks: &List<MTok>, d: &LtDecls,
                     if fi > 0 {
                         impls = impls + ", ";
                     }
-                    impls = impls + &fnames[fi]
-                        + ": __yev_lt_f_" + &fnames[fi];
+                    if lt_starts(&fnames[fi],
+                                 &"__yev_lazy_") {
+                        impls = impls + &fnames[fi]
+                            + ": []";
+                    } else {
+                        impls = impls + &fnames[fi]
+                            + ": __yev_lt_f_" + &fnames[fi];
+                    }
                     fi = fi + 1;
                 }
                 impls = impls + " }); }";
@@ -22807,6 +22886,10 @@ fn lt_value_schema(d: &LtDecls, display: &String,
     out = out + display + "\", 1); ";
     var fi: Int = 0;
     while fi < fnames.len() {
+        if lt_starts(&fnames[fi], &"__yev_lazy_") {
+            fi = fi + 1;
+            continue;
+        }
         out = out
             + "__yev_lt_s = data_schema_field(&__yev_lt_s, &\"";
         out = out + &fnames[fi] + "\", ";
@@ -24258,7 +24341,19 @@ fn lt_pass_assoc(toks: &List<MTok>) -> LtOut {
                 }
                 var gen: String = "YevAssocTrait";
                 gen = gen + &trait_name + &owner;
-                if lt_find_type(&d, &gen) < 0 {
+                // Generic owner (closure 26-a): the
+                // generated concrete trait is generic over
+                // the owner's parameters, and the impl
+                // retargets with them, so an associated
+                // type assigned to an owner parameter
+                // (type Item = T) resolves.
+                var owner_params: String = "";
+                let oti2: Int = lt_find_type(&d, &owner);
+                if oti2 >= 0 {
+                    owner_params = dup(&d.ty_params[oti2]);
+                }
+                if lt_find_type(&d, &gen) < 0
+                    && owner_params.len() == 0 {
                     var text: String = "trait ";
                     text = text + &gen + " {\n";
                     var j2: Int = d.ty_body_a[trait_ti];
@@ -24333,8 +24428,29 @@ fn lt_pass_assoc(toks: &List<MTok>) -> LtOut {
                     if mt_kind(toks, hj) == 0
                         && str_eq(&lt_txt(toks, hj),
                                   &trait_name) {
-                        lt_edit(&mut e, hj, hj + 1, &gen,
-                                lt_line(toks, hj));
+                        // Generic owner: the generated
+                        // concrete trait cannot name the
+                        // owner's parameters, so the impl
+                        // becomes inherent (associated
+                        // references are already replaced;
+                        // a generic bound on the trait for
+                        // this owner remains a named tail).
+                        if owner_params.len() == 0 {
+                            lt_edit(&mut e, hj, hj + 1,
+                                    &gen,
+                                    lt_line(toks, hj));
+                        } else {
+                            // Delete `Trait for ` before
+                            // the owner name.
+                            var oi: Int = hj + 1;
+                            while oi < d.imp_body_a[ii]
+                                && !lt_is(toks, oi,
+                                    &owner) {
+                                oi = oi + 1;
+                            }
+                            lt_edit(&mut e, hj, oi, &"",
+                                    lt_line(toks, hj));
+                        }
                         hj = d.imp_body_a[ii];
                     } else {
                         hj = hj + 1;
@@ -25078,6 +25194,2025 @@ fn lt_dyn_coerce(toks: &List<MTok>, d: &LtDecls,
     text = text + &lt_dyn_wrap_text(
         toks, d, &trait_name, va, b, &concrete);
     lt_edit(e, a, b, &text, lt_line(toks, a));
+}
+
+// ---------- closure 26-a: Int128/UInt128/Float16 ----------
+// Wide numerics desugar to generated limb structs (see
+// lt_wide_support_text): type names rewrite, suffixed
+// literals become struct literals with limbs computed here,
+// println/print/eprintln/to_string of a wide value route to
+// the generated formatter, and the conversion functions
+// toInt128/toUInt128/toFloat16/toInt/toFloat wrap/unwrap.
+// Operators then resolve through the generated operator
+// methods in lt_pass_operators, compound assignment through
+// the same methods, exactly as for a user struct.
+
+fn lt_wide_kind(name: &String) -> String {
+    if str_eq(name, &"Int128") { return "YevWideI128"; }
+    if str_eq(name, &"UInt128") { return "YevWideU128"; }
+    if str_eq(name, &"Float16") { return "YevWideF16"; }
+    return "";
+}
+
+fn lt_wide_suffix(text: &String) -> String {
+    // "i128" / "u128" / "f16" when a numeric token carries
+    // that suffix, else "".
+    if lt_contains(text, &"i128")
+        && lt_index_of(text, &"i128") == text.len() - 4 {
+        return "i128";
+    }
+    if lt_contains(text, &"u128")
+        && lt_index_of(text, &"u128") == text.len() - 4 {
+        return "u128";
+    }
+    if lt_contains(text, &"f16")
+        && lt_index_of(text, &"f16") == text.len() - 3 {
+        return "f16";
+    }
+    return "";
+}
+
+fn lt_wide_limbs(digits: &String) -> List<Int> {
+    // Decimal (or 0x/0b/0o) literal body to four 32-bit
+    // limbs, exact. Underscores are ignored.
+    var limbs: List<Int> = [0, 0, 0, 0];
+    var base: Int = 10;
+    var start: Int = 0;
+    if digits.len() > 2 && digits.byte_at(0) == 48 {
+        let c: Int = digits.byte_at(1);
+        if c == 120 || c == 88 { base = 16; start = 2; }
+        if c == 98 || c == 66 { base = 2; start = 2; }
+        if c == 111 || c == 79 { base = 8; start = 2; }
+    }
+    var i: Int = start;
+    while i < digits.len() {
+        let c: Int = digits.byte_at(i);
+        var digit: Int = 0 - 1;
+        if c >= 48 && c <= 57 { digit = c - 48; }
+        if c >= 97 && c <= 102 { digit = c - 87; }
+        if c >= 65 && c <= 70 { digit = c - 55; }
+        if digit >= 0 && digit < base {
+            var carry: Int = digit;
+            var j: Int = 0;
+            while j < 4 {
+                let v: Int = limbs[j] * base + carry;
+                limbs[j] = v & 4294967295;
+                carry = v >> 32;
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return limbs;
+}
+
+fn lt_wide_literal(text: &String, suffix: &String)
+        -> String {
+    let body: String = text.slice(
+        0, text.len() - suffix.len());
+    if str_eq(suffix, &"f16") {
+        return "YevWideF16 { v: __yev_f16_round("
+            + body + ") }";
+    }
+    let limbs: List<Int> = lt_wide_limbs(&body);
+    var out: String = if str_eq(suffix, &"i128") {
+        "YevWideI128"
+    } else {
+        "YevWideU128"
+    };
+    out = out + " { a: " + &int_to_string(limbs[0]);
+    out = out + ", b: " + &int_to_string(limbs[1]);
+    out = out + ", c: " + &int_to_string(limbs[2]);
+    out = out + ", d: " + &int_to_string(limbs[3]);
+    out = out + " }";
+    return out;
+}
+
+fn lt_wide_arg_kind(toks: &List<MTok>, d: &LtDecls,
+                    vars: &LtVars, a: Int, b: Int)
+        -> String {
+    // Wide kind of an argument expression when it is a
+    // suffixed literal, a wide-typed variable, or a call
+    // whose declared return type is wide; else "".
+    if b - a == 1 && mt_kind(toks, a) == 1 {
+        let suffix: String =
+            lt_wide_suffix(&lt_txt(toks, a));
+        if str_eq(&suffix, &"i128") {
+            return "YevWideI128";
+        }
+        if str_eq(&suffix, &"u128") {
+            return "YevWideU128";
+        }
+        if str_eq(&suffix, &"f16") {
+            return "YevWideF16";
+        }
+        return "";
+    }
+    if b - a == 1 && mt_kind(toks, a) == 0 {
+        let ty: String = lt_var_type(
+            vars, &lt_txt(toks, a), a);
+        return lt_wide_kind(&lt_type_head(&ty));
+    }
+    // A top-level comparison/logical operator makes
+    // the result Bool, never wide (checked before the
+    // call/qualified shapes below).
+    var cscan: Int = a;
+    var cdepth: Int = 0;
+    while cscan < b {
+        let ct: String = lt_txt(toks, cscan);
+        if str_eq(&ct, &"(") || str_eq(&ct, &"[") {
+            cdepth = cdepth + 1;
+        } else if str_eq(&ct, &")")
+            || str_eq(&ct, &"]") {
+            cdepth = cdepth - 1;
+        } else if cdepth == 0
+            && (str_eq(&ct, &"==") || str_eq(&ct, &"!=")
+                || str_eq(&ct, &"<") || str_eq(&ct, &">")
+                || str_eq(&ct, &"<=")
+                || str_eq(&ct, &">=")
+                || str_eq(&ct, &"&&")
+                || str_eq(&ct, &"||")) {
+            return "";
+        }
+        cscan = cscan + 1;
+    }
+    // Qualified wide associated constants.
+    if b - a == 3 && lt_is(toks, a + 1, &"::") {
+        return lt_wide_kind(&lt_txt(toks, a));
+    }
+    if b - a >= 3 && mt_kind(toks, a) == 0
+        && lt_is(toks, a + 1, &"(") {
+        let cname: String = lt_txt(toks, a);
+        // Conversion calls decide the kind themselves:
+        // toInt(wide) is Int, toInt128(x) is wide.
+        if str_eq(&cname, &"toInt128") {
+            return "YevWideI128";
+        }
+        if str_eq(&cname, &"toUInt128") {
+            return "YevWideU128";
+        }
+        if str_eq(&cname, &"toFloat16") {
+            return "YevWideF16";
+        }
+        if str_eq(&cname, &"toInt")
+            || str_eq(&cname, &"toFloat")
+            || str_eq(&cname, &"to_string")
+            || str_eq(&cname, &"toFloat32") {
+            return "";
+        }
+        var fi: Int = 0;
+        while fi < d.fn_name.len() {
+            if str_eq(&d.fn_name[fi], &cname)
+                && d.fn_owner[fi].len() == 0 {
+                return lt_wide_kind(
+                    &lt_type_head(&d.fn_ret[fi]));
+            }
+            fi = fi + 1;
+        }
+    }
+    if b - a >= 3 && lt_is(toks, a, &"(")
+        && lt_match(toks, a) == b {
+        return lt_wide_arg_kind(toks, d, vars, a + 1, b - 1);
+    }
+    // A top-level comparison/logical operator makes the
+    // result Bool, never wide.
+    var scan: Int = a;
+    var sdepth: Int = 0;
+    while scan < b {
+        let st: String = lt_txt(toks, scan);
+        if str_eq(&st, &"(") || str_eq(&st, &"[") {
+            sdepth = sdepth + 1;
+        } else if str_eq(&st, &")") || str_eq(&st, &"]") {
+            sdepth = sdepth - 1;
+        } else if sdepth == 0
+            && (str_eq(&st, &"==") || str_eq(&st, &"!=")
+                || str_eq(&st, &"<") || str_eq(&st, &">")
+                || str_eq(&st, &"<=") || str_eq(&st, &">=")
+                || str_eq(&st, &"&&") || str_eq(&st, &"||")) {
+            return "";
+        }
+        scan = scan + 1;
+    }
+    // Parenthesised wide expression: (a + b) where a is
+    // wide-typed. Scan for a wide variable/literal.
+    var i: Int = a;
+    var depth: Int = 0;
+    while i < b {
+        let t: String = lt_txt(toks, i);
+        if str_eq(&t, &"(") || str_eq(&t, &"[") {
+            depth = depth + 1;
+        } else if str_eq(&t, &")") || str_eq(&t, &"]") {
+            depth = depth - 1;
+        } else if depth <= 1 {
+            if str_eq(&t, &"==") || str_eq(&t, &"!=")
+                || str_eq(&t, &"<") || str_eq(&t, &">")
+                || str_eq(&t, &"<=") || str_eq(&t, &">=")
+                || str_eq(&t, &"&&") || str_eq(&t, &"||") {
+                return "";
+            }
+            if mt_kind(toks, i) == 1 {
+                let suffix: String = lt_wide_suffix(&t);
+                if suffix.len() > 0 {
+                    return lt_wide_arg_kind(
+                        toks, d, vars, i, i + 1);
+                }
+            }
+            if mt_kind(toks, i) == 0
+                && !lt_is(toks, i - 1, &".") {
+                let ty: String = lt_var_type(vars, &t, i);
+                let kind: String = lt_wide_kind(
+                    &lt_type_head(&ty));
+                if kind.len() > 0 {
+                    return kind;
+                }
+                // Field/index of a wide element:
+                // s.v, xs[0], xs[0] + xs[1].
+                if lt_is(toks, i + 1, &".")
+                    && i + 2 < b {
+                    var fi2: Int = 0;
+                    while fi2 < d.fld_name.len() {
+                        if str_eq(&d.fld_owner[fi2],
+                                  &lt_type_head(&ty))
+                            && str_eq(&d.fld_name[fi2],
+                                      &lt_txt(toks,
+                                              i + 2)) {
+                            let k2: String =
+                                lt_wide_kind(
+                                    &lt_type_head(
+                                        &d.fld_ty[fi2]));
+                            if k2.len() > 0 {
+                                return k2;
+                            }
+                        }
+                        fi2 = fi2 + 1;
+                    }
+                }
+                if lt_is(toks, i + 1, &"[") {
+                    let args: List<String> =
+                        lt_type_args(&ty);
+                    if args.len() > 0 {
+                        let k3: String = lt_wide_kind(
+                            &lt_type_head(&args[0]));
+                        if k3.len() > 0 {
+                            return k3;
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn lt_pass_wide(toks: &List<MTok>) -> LtOut {
+    var has: Bool = false;
+    var already: Bool = false;
+    var i: Int = 0;
+    while i < toks.len() {
+        let t: String = lt_txt(toks, i);
+        if lt_wide_kind(&t).len() > 0
+            && !lt_is(toks, i - 1, &".") {
+            has = true;
+        }
+        if mt_kind(toks, i) == 1
+            && lt_wide_suffix(&t).len() > 0 {
+            has = true;
+        }
+        if str_eq(&t, &"YevWideI128")
+            && lt_is(toks, i - 1, &"struct") {
+            already = true;
+        }
+        i = i + 1;
+    }
+    var e: LtEdits = lt_edits_new();
+    if !has {
+        return lt_apply_edits(toks, &e, &"", 1);
+    }
+    let d: LtDecls = lt_scan_decls(toks);
+    let vars: LtVars = lt_var_types(toks, &d);
+    i = 0;
+    while i < toks.len() {
+        let t: String = lt_txt(toks, i);
+        // Int128::MAX / MIN, UInt128::MAX / MIN.
+        if (str_eq(&t, &"Int128")
+                || str_eq(&t, &"UInt128"))
+            && lt_is(toks, i + 1, &"::")
+            && (lt_is(toks, i + 2, &"MAX")
+                || lt_is(toks, i + 2, &"MIN")) {
+            let is_max: Bool = lt_is(toks, i + 2, &"MAX");
+            var text: String = "";
+            if str_eq(&t, &"Int128") && is_max {
+                text = "YevWideI128 { a: 4294967295, b: 4294967295, c: 4294967295, d: 2147483647 }";
+            } else if str_eq(&t, &"Int128") {
+                text = "YevWideI128 { a: 0, b: 0, c: 0, d: 2147483648 }";
+            } else if is_max {
+                text = "YevWideU128 { a: 4294967295, b: 4294967295, c: 4294967295, d: 4294967295 }";
+            } else {
+                text = "YevWideU128 { a: 0, b: 0, c: 0, d: 0 }";
+            }
+            lt_edit(&mut e, i, i + 3, &text, lt_line(toks, i));
+            i = i + 3;
+        } else if lt_wide_kind(&t).len() > 0
+            && !lt_is(toks, i - 1, &".")
+            && !lt_is(toks, i - 1, &"struct")
+            && !lt_is(toks, i - 1, &"class")
+            && !lt_is(toks, i - 1, &"enum")
+            && !lt_is(toks, i - 1, &"trait") {
+            // A user declaration of the same name shadows
+            // the builtin; leave those files alone.
+            if lt_find_type(&d, &t) < 0 {
+                lt_edit(&mut e, i, i + 1,
+                    &lt_wide_kind(&t), lt_line(toks, i));
+            }
+            i = i + 1;
+        } else if mt_kind(toks, i) == 1
+            && lt_wide_suffix(&t).len() > 0 {
+            lt_edit(&mut e, i, i + 1,
+                &lt_wide_literal(&t, &lt_wide_suffix(&t)),
+                lt_line(toks, i));
+            i = i + 1;
+        } else if (str_eq(&t, &"println")
+                || str_eq(&t, &"print")
+                || str_eq(&t, &"eprintln")
+                || str_eq(&t, &"to_string"))
+            && lt_is(toks, i + 1, &"(")
+            && !lt_is(toks, i - 1, &".")
+            && !lt_is(toks, i - 1, &"fn") {
+            let close: Int = lt_match(toks, i + 1);
+            if close > i + 2 {
+                let kind: String = lt_wide_arg_kind(
+                    toks, &d, &vars, i + 2, close - 1);
+                if kind.len() > 0 {
+                    var helper: String = "__yev_w_print_i";
+                    if str_eq(&kind, &"YevWideU128") {
+                        helper = "__yev_w_print_u";
+                    }
+                    if str_eq(&kind, &"YevWideF16") {
+                        helper = "__yev_w_print_f";
+                    }
+                    if str_eq(&t, &"to_string") {
+                        lt_edit(&mut e, i, i + 1, &helper,
+                            lt_line(toks, i));
+                        lt_edit(&mut e, i + 2, i + 2, &"&(",
+                            lt_line(toks, i));
+                        lt_edit(&mut e, close - 1,
+                            close - 1, &")",
+                            lt_line(toks, i));
+                    } else {
+                        lt_edit(&mut e, i + 2, i + 2,
+                            &(helper + "(&("),
+                            lt_line(toks, i));
+                        lt_edit(&mut e, close - 1,
+                            close - 1, &"))",
+                            lt_line(toks, i));
+                    }
+                }
+            }
+            i = i + 1;
+        } else if (str_eq(&t, &"toInt128")
+                || str_eq(&t, &"toUInt128")
+                || str_eq(&t, &"toFloat16")
+                || str_eq(&t, &"toInt")
+                || str_eq(&t, &"toFloat"))
+            && lt_is(toks, i + 1, &"(")
+            && !lt_is(toks, i - 1, &".")
+            && !lt_is(toks, i - 1, &"fn") {
+            let close: Int = lt_match(toks, i + 1);
+            if close > i + 2 {
+                let kind: String = lt_wide_arg_kind(
+                    toks, &d, &vars, i + 2, close - 1);
+                // Source kind suffix for the distinct
+                // conversion helpers: wide kind when
+                // known, else Float for a float literal /
+                // Float variable, else Int.
+                var src: String = "int";
+                if str_eq(&kind, &"YevWideI128") {
+                    src = "i128";
+                } else if str_eq(&kind, &"YevWideU128") {
+                    src = "u128";
+                } else if str_eq(&kind, &"YevWideF16") {
+                    src = "f16";
+                } else if close - 1 - (i + 2) == 1
+                    && mt_kind(toks, i + 2) == 1
+                    && lt_contains(
+                        &lt_txt(toks, i + 2), &".") {
+                    src = "float";
+                } else if close - 1 - (i + 2) == 1
+                    && mt_kind(toks, i + 2) == 0 {
+                    let vty: String = lt_var_type(
+                        &vars, &lt_txt(toks, i + 2), i + 2);
+                    if str_eq(&lt_type_head(&vty),
+                            &"Float")
+                        || str_eq(&lt_type_head(&vty),
+                            &"Float32") {
+                        src = "float";
+                    }
+                }
+                var helper: String = "";
+                if str_eq(&t, &"toInt128") {
+                    helper = "__yev_w_i128_from_" + src;
+                } else if str_eq(&t, &"toUInt128") {
+                    helper = "__yev_w_u128_from_" + src;
+                } else if str_eq(&t, &"toFloat16") {
+                    helper = "__yev_w_f16_from_" + src;
+                } else if str_eq(&t, &"toInt")
+                    && kind.len() > 0 {
+                    helper = "__yev_w_" + &src + "_to_int";
+                } else if str_eq(&t, &"toFloat")
+                    && kind.len() > 0 {
+                    helper = "__yev_w_" + &src + "_to_float";
+                }
+                if helper.len() > 0 {
+                    lt_edit(&mut e, i, i + 1, &helper,
+                        lt_line(toks, i));
+                }
+            }
+            i = i + 1;
+        } else {
+            i = i + 1;
+        }
+    }
+    var append: String = "";
+    if !already {
+        append = lt_wide_support_text();
+    }
+    return lt_apply_edits(toks, &e, &append, 1);
+}
+
+fn lt_wide_support_text() -> String {
+    var s: String = "";
+    s = s + "// Generated wide-numeric support (closure 26-a): Int128 /\n";
+    s = s + "// UInt128 as four 32-bit limbs (little-endian), Float16 as a\n";
+    s = s + "// rounded Float. Arithmetic is exact; signed/unsigned\n";
+    s = s + "// overflow, division by zero and shift overflow panic with\n";
+    s = s + "// Stage 0's messages.\n";
+    s = s + "struct YevWideI128 { a: Int, b: Int, c: Int, d: Int }\n";
+    s = s + "struct YevWideU128 { a: Int, b: Int, c: Int, d: Int }\n";
+    s = s + "struct YevWideF16 { v: Float }\n";
+    s = s + "fn __yev_w_limbs_i(x: &YevWideI128) -> List<Int> {\n";
+    s = s + "    return [x.a, x.b, x.c, x.d];\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_limbs_u(x: &YevWideU128) -> List<Int> {\n";
+    s = s + "    return [x.a, x.b, x.c, x.d];\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_from_i(l: &List<Int>) -> YevWideI128 {\n";
+    s = s + "    return YevWideI128 { a: l[0], b: l[1], c: l[2], d: l[3] };\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_from_u(l: &List<Int>) -> YevWideU128 {\n";
+    s = s + "    return YevWideU128 { a: l[0], b: l[1], c: l[2], d: l[3] };\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_add(x: &List<Int>, y: &List<Int>) -> List<Int> {\n";
+    s = s + "    var out: List<Int> = [0, 0, 0, 0, 0];\n";
+    s = s + "    var carry = 0;\n";
+    s = s + "    var i = 0;\n";
+    s = s + "    while i < 4 {\n";
+    s = s + "        let s = x[i] + y[i] + carry;\n";
+    s = s + "        out[i] = s & 4294967295;\n";
+    s = s + "        carry = s >> 32;\n";
+    s = s + "        i += 1;\n";
+    s = s + "    }\n";
+    s = s + "    out[4] = carry;\n";
+    s = s + "    return out;\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_sub(x: &List<Int>, y: &List<Int>) -> List<Int> {\n";
+    s = s + "    var out: List<Int> = [0, 0, 0, 0, 0];\n";
+    s = s + "    var borrow = 0;\n";
+    s = s + "    var i = 0;\n";
+    s = s + "    while i < 4 {\n";
+    s = s + "        var s = x[i] - y[i] - borrow;\n";
+    s = s + "        if s < 0 {\n";
+    s = s + "            s += 4294967296;\n";
+    s = s + "            borrow = 1;\n";
+    s = s + "        } else {\n";
+    s = s + "            borrow = 0;\n";
+    s = s + "        }\n";
+    s = s + "        out[i] = s;\n";
+    s = s + "        i += 1;\n";
+    s = s + "    }\n";
+    s = s + "    out[4] = borrow;\n";
+    s = s + "    return out;\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_cmp_u(x: &List<Int>, y: &List<Int>) -> Int {\n";
+    s = s + "    var i = 3;\n";
+    s = s + "    while i >= 0 {\n";
+    s = s + "        if x[i] != y[i] {\n";
+    s = s + "            if x[i] > y[i] { return 1; }\n";
+    s = s + "            return 0 - 1;\n";
+    s = s + "        }\n";
+    s = s + "        i -= 1;\n";
+    s = s + "    }\n";
+    s = s + "    return 0;\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_neg(x: &List<Int>) -> List<Int> {\n";
+    s = s + "    return __yev_w_sub(&[0, 0, 0, 0], x);\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_is_zero(x: &List<Int>) -> Bool {\n";
+    s = s + "    return x[0] == 0 && x[1] == 0 && x[2] == 0 && x[3] == 0;\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_sign(x: &List<Int>) -> Int {\n";
+    s = s + "    return (x[3] >> 31) & 1;\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_shl1(x: &List<Int>) -> List<Int> {\n";
+    s = s + "    var out: List<Int> = [0, 0, 0, 0];\n";
+    s = s + "    var carry = 0;\n";
+    s = s + "    var i = 0;\n";
+    s = s + "    while i < 4 {\n";
+    s = s + "        out[i] = ((x[i] << 1) & 4294967295) | carry;\n";
+    s = s + "        carry = (x[i] >> 31) & 1;\n";
+    s = s + "        i += 1;\n";
+    s = s + "    }\n";
+    s = s + "    return out;\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_mul_u(x: &List<Int>, y: &List<Int>) -> List<Int> {\n";
+    s = s + "    // Returns 5 limbs; limb 4 is 1 on unsigned overflow.\n";
+    s = s + "    var acc: List<Int> = [0, 0, 0, 0];\n";
+    s = s + "    var cur: List<Int> = [x[0], x[1], x[2], x[3]];\n";
+    s = s + "    var overflow = 0;\n";
+    s = s + "    var bit = 0;\n";
+    s = s + "    while bit < 128 {\n";
+    s = s + "        if ((y[bit / 32] >> (bit % 32)) & 1) == 1 {\n";
+    s = s + "            let s = __yev_w_add(&acc, &cur);\n";
+    s = s + "            if s[4] != 0 { overflow = 1; }\n";
+    s = s + "            acc = [s[0], s[1], s[2], s[3]];\n";
+    s = s + "        }\n";
+    s = s + "        if bit < 127 {\n";
+    s = s + "            if __yev_w_sign(&cur) == 1 {\n";
+    s = s + "                // A later set bit would overflow; record\n";
+    s = s + "                // only if some higher bit of y is set.\n";
+    s = s + "                var j = bit + 1;\n";
+    s = s + "                while j < 128 {\n";
+    s = s + "                    if ((y[j / 32] >> (j % 32)) & 1) == 1 {\n";
+    s = s + "                        overflow = 1;\n";
+    s = s + "                    }\n";
+    s = s + "                    j += 1;\n";
+    s = s + "                }\n";
+    s = s + "            }\n";
+    s = s + "            cur = __yev_w_shl1(&cur);\n";
+    s = s + "        }\n";
+    s = s + "        bit += 1;\n";
+    s = s + "    }\n";
+    s = s + "    return [acc[0], acc[1], acc[2], acc[3], overflow];\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_divmod_u(x: &List<Int>, y: &List<Int>) -> List<Int> {\n";
+    s = s + "    // Returns quotient limbs then remainder limbs (8).\n";
+    s = s + "    var q: List<Int> = [0, 0, 0, 0];\n";
+    s = s + "    var r: List<Int> = [0, 0, 0, 0];\n";
+    s = s + "    var bit = 127;\n";
+    s = s + "    while bit >= 0 {\n";
+    s = s + "        r = __yev_w_shl1(&r);\n";
+    s = s + "        r[0] = r[0] | ((x[bit / 32] >> (bit % 32)) & 1);\n";
+    s = s + "        if __yev_w_cmp_u(&r, y) >= 0 {\n";
+    s = s + "            let s = __yev_w_sub(&r, y);\n";
+    s = s + "            r = [s[0], s[1], s[2], s[3]];\n";
+    s = s + "            q[bit / 32] = q[bit / 32] | (1 << (bit % 32));\n";
+    s = s + "        }\n";
+    s = s + "        bit -= 1;\n";
+    s = s + "    }\n";
+    s = s + "    return [q[0], q[1], q[2], q[3], r[0], r[1], r[2], r[3]];\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_shift_amount(y: &List<Int>, signed: Bool) -> Int {\n";
+    s = s + "    if signed && __yev_w_sign(y) == 1 {\n";
+    s = s + "        panic(&\"shift overflow\");\n";
+    s = s + "    }\n";
+    s = s + "    if y[1] != 0 || y[2] != 0 || y[3] != 0 || y[0] >= 128 {\n";
+    s = s + "        panic(&\"shift overflow\");\n";
+    s = s + "    }\n";
+    s = s + "    return y[0];\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_shl(x: &List<Int>, n: Int) -> List<Int> {\n";
+    s = s + "    var out: List<Int> = [0, 0, 0, 0];\n";
+    s = s + "    let limbs = n / 32;\n";
+    s = s + "    let bits = n % 32;\n";
+    s = s + "    var i = 3;\n";
+    s = s + "    while i >= 0 {\n";
+    s = s + "        var v = 0;\n";
+    s = s + "        if i - limbs >= 0 {\n";
+    s = s + "            v = (x[i - limbs] << bits) & 4294967295;\n";
+    s = s + "            if bits > 0 && i - limbs - 1 >= 0 {\n";
+    s = s + "                v = v | (x[i - limbs - 1] >> (32 - bits));\n";
+    s = s + "            }\n";
+    s = s + "        }\n";
+    s = s + "        out[i] = v;\n";
+    s = s + "        i -= 1;\n";
+    s = s + "    }\n";
+    s = s + "    return out;\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_shr_u(x: &List<Int>, n: Int) -> List<Int> {\n";
+    s = s + "    var out: List<Int> = [0, 0, 0, 0];\n";
+    s = s + "    let limbs = n / 32;\n";
+    s = s + "    let bits = n % 32;\n";
+    s = s + "    var i = 0;\n";
+    s = s + "    while i < 4 {\n";
+    s = s + "        var v = 0;\n";
+    s = s + "        if i + limbs < 4 {\n";
+    s = s + "            v = x[i + limbs] >> bits;\n";
+    s = s + "            if bits > 0 && i + limbs + 1 < 4 {\n";
+    s = s + "                v = v | ((x[i + limbs + 1] << (32 - bits))\n";
+    s = s + "                    & 4294967295);\n";
+    s = s + "            }\n";
+    s = s + "        }\n";
+    s = s + "        out[i] = v;\n";
+    s = s + "        i += 1;\n";
+    s = s + "    }\n";
+    s = s + "    return out;\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_to_string_u(x: &List<Int>) -> String {\n";
+    s = s + "    if __yev_w_is_zero(x) { return \"0\"; }\n";
+    s = s + "    var cur: List<Int> = [x[0], x[1], x[2], x[3]];\n";
+    s = s + "    var chunks: List<Int> = [];\n";
+    s = s + "    while !__yev_w_is_zero(&cur) {\n";
+    s = s + "        var rem = 0;\n";
+    s = s + "        var i = 3;\n";
+    s = s + "        while i >= 0 {\n";
+    s = s + "            let v = rem * 4294967296 + cur[i];\n";
+    s = s + "            cur[i] = v / 1000000000;\n";
+    s = s + "            rem = v % 1000000000;\n";
+    s = s + "            i -= 1;\n";
+    s = s + "        }\n";
+    s = s + "        chunks.push(rem);\n";
+    s = s + "    }\n";
+    s = s + "    var out = to_string(chunks[chunks.len() - 1]);\n";
+    s = s + "    var i = chunks.len() - 2;\n";
+    s = s + "    while i >= 0 {\n";
+    s = s + "        var part = to_string(chunks[i]);\n";
+    s = s + "        while part.len() < 9 { part = \"0\" + part; }\n";
+    s = s + "        out = out + part;\n";
+    s = s + "        i -= 1;\n";
+    s = s + "    }\n";
+    s = s + "    return out;\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_to_string_i(x: &List<Int>) -> String {\n";
+    s = s + "    if __yev_w_sign(x) == 1 {\n";
+    s = s + "        let n = __yev_w_neg(x);\n";
+    s = s + "        return \"-\" + __yev_w_to_string_u(\n";
+    s = s + "            &[n[0], n[1], n[2], n[3]]);\n";
+    s = s + "    }\n";
+    s = s + "    return __yev_w_to_string_u(x);\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_from_int(v: Int) -> List<Int> {\n";
+    s = s + "    let lo = v & 4294967295;\n";
+    s = s + "    var hi = (v >> 32) & 4294967295;\n";
+    s = s + "    var sign = 0;\n";
+    s = s + "    if v < 0 { sign = 4294967295; }\n";
+    s = s + "    return [lo, hi, sign, sign];\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_to_int_i(x: &List<Int>) -> Int {\n";
+    s = s + "    // Stage 0 conversion truncates to the low 64 bits.\n";
+    s = s + "    var v = x[0] | (x[1] << 32);\n";
+    s = s + "    if ((x[1] >> 31) & 1) == 1 {\n";
+    s = s + "        // Rebuild the negative value without overflow.\n";
+    s = s + "        v = (x[1] - 4294967296) * 4294967296 + x[0];\n";
+    s = s + "    }\n";
+    s = s + "    return v;\n";
+    s = s + "}\n";
+    s = s + "fn __yev_f16_round(x: Float) -> Float {\n";
+    s = s + "    // Round a Float to the nearest Float16 value (ties to\n";
+    s = s + "    // even), returned as a Float. Bit-level, exact.\n";
+    s = s + "    if x != x { return x; }\n";
+    s = s + "    let bits = float_bits(x);\n";
+    s = s + "    let sign = (bits >> 63) & 1;\n";
+    s = s + "    var exp = ((bits >> 52) & 2047) - 1023;\n";
+    s = s + "    var mant = bits & 4503599627370495;\n";
+    s = s + "    if exp == 1024 {\n";
+    s = s + "        return x;\n";
+    s = s + "    }\n";
+    s = s + "    if exp > 15 {\n";
+    s = s + "        // Overflow to infinity (Stage 0 Float16 arithmetic).\n";
+    s = s + "        if sign == 1 { return 0.0 - (1.0 / 0.0); }\n";
+    s = s + "        return 1.0 / 0.0;\n";
+    s = s + "    }\n";
+    s = s + "    var m: Int = 0;\n";
+    s = s + "    var e: Int = 0;\n";
+    s = s + "    if exp < -14 {\n";
+    s = s + "        // Subnormal or zero: value = mantissa * 2^-24 with\n";
+    s = s + "        // mantissa < 1024, rounded from the full precision.\n";
+    s = s + "        // Shift the 53-bit significand right by (-14-exp)\n";
+    s = s + "        // extra places beyond the normal 42.\n";
+    s = s + "        let shift = 42 + (0 - 14 - exp);\n";
+    s = s + "        if shift >= 54 {\n";
+    s = s + "            m = 0;\n";
+    s = s + "        } else {\n";
+    s = s + "            let sig = mant | 4503599627370496;\n";
+    s = s + "            var kept = sig >> shift;\n";
+    s = s + "            let dropped_mask = (1 << shift) - 1;\n";
+    s = s + "            let dropped = sig & dropped_mask;\n";
+    s = s + "            let halfway = 1 << (shift - 1);\n";
+    s = s + "            if dropped > halfway\n";
+    s = s + "                || (dropped == halfway && (kept & 1) == 1) {\n";
+    s = s + "                kept += 1;\n";
+    s = s + "            }\n";
+    s = s + "            m = kept;\n";
+    s = s + "        }\n";
+    s = s + "        e = -24;\n";
+    s = s + "        if m == 1024 {\n";
+    s = s + "            // Rounded up to the smallest normal.\n";
+    s = s + "            m = 1024;\n";
+    s = s + "            e = -24;\n";
+    s = s + "        }\n";
+    s = s + "    } else {\n";
+    s = s + "        // Normal: keep 10 mantissa bits, round to even.\n";
+    s = s + "        var kept = mant >> 42;\n";
+    s = s + "        let dropped = mant & 4398046511103;\n";
+    s = s + "        let halfway = 2199023255552;\n";
+    s = s + "        if dropped > halfway\n";
+    s = s + "            || (dropped == halfway && (kept & 1) == 1) {\n";
+    s = s + "            kept += 1;\n";
+    s = s + "            if kept == 1024 {\n";
+    s = s + "                kept = 0;\n";
+    s = s + "                exp += 1;\n";
+    s = s + "                if exp > 15 {\n";
+    s = s + "                    if sign == 1 {\n";
+    s = s + "                        return 0.0 - (1.0 / 0.0);\n";
+    s = s + "                    }\n";
+    s = s + "                    return 1.0 / 0.0;\n";
+    s = s + "                }\n";
+    s = s + "            }\n";
+    s = s + "        }\n";
+    s = s + "        m = 1024 + kept;\n";
+    s = s + "        e = exp - 10;\n";
+    s = s + "    }\n";
+    s = s + "    var value: Float = toFloat(m);\n";
+    s = s + "    var i = 0;\n";
+    s = s + "    if e >= 0 {\n";
+    s = s + "        while i < e { value = value * 2.0; i += 1; }\n";
+    s = s + "    } else {\n";
+    s = s + "        while i < 0 - e { value = value / 2.0; i += 1; }\n";
+    s = s + "    }\n";
+    s = s + "    if sign == 1 { value = 0.0 - value; }\n";
+    s = s + "    return value;\n";
+    s = s + "}\n";
+    s = s + "impl YevWideI128 {\n";
+    s = s + "    fn add(self: &Self, other: &YevWideI128) -> YevWideI128 {\n";
+    s = s + "        let x = __yev_w_limbs_i(self);\n";
+    s = s + "        let y = __yev_w_limbs_i(other);\n";
+    s = s + "        let s = __yev_w_add(&x, &y);\n";
+    s = s + "        let out: List<Int> = [s[0], s[1], s[2], s[3]];\n";
+    s = s + "        if __yev_w_sign(&x) == __yev_w_sign(&y)\n";
+    s = s + "            && __yev_w_sign(&out) != __yev_w_sign(&x) {\n";
+    s = s + "            panic(&\"integer overflow\");\n";
+    s = s + "        }\n";
+    s = s + "        return __yev_w_from_i(&out);\n";
+    s = s + "    }\n";
+    s = s + "    fn sub(self: &Self, other: &YevWideI128) -> YevWideI128 {\n";
+    s = s + "        let x = __yev_w_limbs_i(self);\n";
+    s = s + "        let y = __yev_w_limbs_i(other);\n";
+    s = s + "        let s = __yev_w_sub(&x, &y);\n";
+    s = s + "        let out: List<Int> = [s[0], s[1], s[2], s[3]];\n";
+    s = s + "        if __yev_w_sign(&x) != __yev_w_sign(&y)\n";
+    s = s + "            && __yev_w_sign(&out) != __yev_w_sign(&x) {\n";
+    s = s + "            panic(&\"integer overflow\");\n";
+    s = s + "        }\n";
+    s = s + "        return __yev_w_from_i(&out);\n";
+    s = s + "    }\n";
+    s = s + "    fn mul(self: &Self, other: &YevWideI128) -> YevWideI128 {\n";
+    s = s + "        let x = __yev_w_limbs_i(self);\n";
+    s = s + "        let y = __yev_w_limbs_i(other);\n";
+    s = s + "        let sx = __yev_w_sign(&x);\n";
+    s = s + "        let sy = __yev_w_sign(&y);\n";
+    s = s + "        var ax = [x[0], x[1], x[2], x[3]];\n";
+    s = s + "        var ay = [y[0], y[1], y[2], y[3]];\n";
+    s = s + "        if sx == 1 {\n";
+    s = s + "            let n = __yev_w_neg(&x);\n";
+    s = s + "            ax = [n[0], n[1], n[2], n[3]];\n";
+    s = s + "        }\n";
+    s = s + "        if sy == 1 {\n";
+    s = s + "            let n = __yev_w_neg(&y);\n";
+    s = s + "            ay = [n[0], n[1], n[2], n[3]];\n";
+    s = s + "        }\n";
+    s = s + "        let p = __yev_w_mul_u(&ax, &ay);\n";
+    s = s + "        var out: List<Int> = [p[0], p[1], p[2], p[3]];\n";
+    s = s + "        let neg = sx != sy;\n";
+    s = s + "        if p[4] != 0 {\n";
+    s = s + "            panic(&\"integer overflow\");\n";
+    s = s + "        }\n";
+    s = s + "        if neg {\n";
+    s = s + "            if __yev_w_cmp_u(&out, &[0, 0, 0, 2147483648]) > 0 {\n";
+    s = s + "                panic(&\"integer overflow\");\n";
+    s = s + "            }\n";
+    s = s + "            let n = __yev_w_neg(&out);\n";
+    s = s + "            out = [n[0], n[1], n[2], n[3]];\n";
+    s = s + "        } else if __yev_w_sign(&out) == 1 {\n";
+    s = s + "            panic(&\"integer overflow\");\n";
+    s = s + "        }\n";
+    s = s + "        return __yev_w_from_i(&out);\n";
+    s = s + "    }\n";
+    s = s + "    fn div(self: &Self, other: &YevWideI128) -> YevWideI128 {\n";
+    s = s + "        let x = __yev_w_limbs_i(self);\n";
+    s = s + "        let y = __yev_w_limbs_i(other);\n";
+    s = s + "        if __yev_w_is_zero(&y) {\n";
+    s = s + "            panic(&\"division by zero\");\n";
+    s = s + "        }\n";
+    s = s + "        let sx = __yev_w_sign(&x);\n";
+    s = s + "        let sy = __yev_w_sign(&y);\n";
+    s = s + "        var ax = [x[0], x[1], x[2], x[3]];\n";
+    s = s + "        var ay = [y[0], y[1], y[2], y[3]];\n";
+    s = s + "        if sx == 1 {\n";
+    s = s + "            let n = __yev_w_neg(&x);\n";
+    s = s + "            ax = [n[0], n[1], n[2], n[3]];\n";
+    s = s + "        }\n";
+    s = s + "        if sy == 1 {\n";
+    s = s + "            let n = __yev_w_neg(&y);\n";
+    s = s + "            ay = [n[0], n[1], n[2], n[3]];\n";
+    s = s + "        }\n";
+    s = s + "        let qr = __yev_w_divmod_u(&ax, &ay);\n";
+    s = s + "        var out: List<Int> = [qr[0], qr[1], qr[2], qr[3]];\n";
+    s = s + "        if sx != sy {\n";
+    s = s + "            let n = __yev_w_neg(&out);\n";
+    s = s + "            out = [n[0], n[1], n[2], n[3]];\n";
+    s = s + "        } else if __yev_w_sign(&out) == 1 {\n";
+    s = s + "            panic(&\"integer overflow\");\n";
+    s = s + "        }\n";
+    s = s + "        return __yev_w_from_i(&out);\n";
+    s = s + "    }\n";
+    s = s + "    fn rem(self: &Self, other: &YevWideI128) -> YevWideI128 {\n";
+    s = s + "        let x = __yev_w_limbs_i(self);\n";
+    s = s + "        let y = __yev_w_limbs_i(other);\n";
+    s = s + "        if __yev_w_is_zero(&y) {\n";
+    s = s + "            panic(&\"division by zero\");\n";
+    s = s + "        }\n";
+    s = s + "        let sx = __yev_w_sign(&x);\n";
+    s = s + "        let sy = __yev_w_sign(&y);\n";
+    s = s + "        var ax = [x[0], x[1], x[2], x[3]];\n";
+    s = s + "        var ay = [y[0], y[1], y[2], y[3]];\n";
+    s = s + "        if sx == 1 {\n";
+    s = s + "            let n = __yev_w_neg(&x);\n";
+    s = s + "            ax = [n[0], n[1], n[2], n[3]];\n";
+    s = s + "        }\n";
+    s = s + "        if sy == 1 {\n";
+    s = s + "            let n = __yev_w_neg(&y);\n";
+    s = s + "            ay = [n[0], n[1], n[2], n[3]];\n";
+    s = s + "        }\n";
+    s = s + "        let qr = __yev_w_divmod_u(&ax, &ay);\n";
+    s = s + "        var out: List<Int> = [qr[4], qr[5], qr[6], qr[7]];\n";
+    s = s + "        if sx == 1 {\n";
+    s = s + "            let n = __yev_w_neg(&out);\n";
+    s = s + "            out = [n[0], n[1], n[2], n[3]];\n";
+    s = s + "        }\n";
+    s = s + "        return __yev_w_from_i(&out);\n";
+    s = s + "    }\n";
+    s = s + "    fn eq(self: &Self, other: &YevWideI128) -> Bool {\n";
+    s = s + "        return self.a == other.a && self.b == other.b\n";
+    s = s + "            && self.c == other.c && self.d == other.d;\n";
+    s = s + "    }\n";
+    s = s + "    fn ne(self: &Self, other: &YevWideI128) -> Bool {\n";
+    s = s + "        return !self.eq(other);\n";
+    s = s + "    }\n";
+    s = s + "    fn lt(self: &Self, other: &YevWideI128) -> Bool {\n";
+    s = s + "        let x = __yev_w_limbs_i(self);\n";
+    s = s + "        let y = __yev_w_limbs_i(other);\n";
+    s = s + "        if __yev_w_sign(&x) != __yev_w_sign(&y) {\n";
+    s = s + "            return __yev_w_sign(&x) == 1;\n";
+    s = s + "        }\n";
+    s = s + "        return __yev_w_cmp_u(&x, &y) < 0;\n";
+    s = s + "    }\n";
+    s = s + "    fn le(self: &Self, other: &YevWideI128) -> Bool {\n";
+    s = s + "        return self.lt(other) || self.eq(other);\n";
+    s = s + "    }\n";
+    s = s + "    fn gt(self: &Self, other: &YevWideI128) -> Bool {\n";
+    s = s + "        return other.lt(self);\n";
+    s = s + "    }\n";
+    s = s + "    fn ge(self: &Self, other: &YevWideI128) -> Bool {\n";
+    s = s + "        return other.le(self);\n";
+    s = s + "    }\n";
+    s = s + "    fn bitand(self: &Self, other: &YevWideI128) -> YevWideI128 {\n";
+    s = s + "        return YevWideI128 { a: self.a & other.a,\n";
+    s = s + "            b: self.b & other.b, c: self.c & other.c,\n";
+    s = s + "            d: self.d & other.d };\n";
+    s = s + "    }\n";
+    s = s + "    fn bitor(self: &Self, other: &YevWideI128) -> YevWideI128 {\n";
+    s = s + "        return YevWideI128 { a: self.a | other.a,\n";
+    s = s + "            b: self.b | other.b, c: self.c | other.c,\n";
+    s = s + "            d: self.d | other.d };\n";
+    s = s + "    }\n";
+    s = s + "    fn bitxor(self: &Self, other: &YevWideI128) -> YevWideI128 {\n";
+    s = s + "        return YevWideI128 { a: self.a ^ other.a,\n";
+    s = s + "            b: self.b ^ other.b, c: self.c ^ other.c,\n";
+    s = s + "            d: self.d ^ other.d };\n";
+    s = s + "    }\n";
+    s = s + "    fn shl(self: &Self, other: &YevWideI128) -> YevWideI128 {\n";
+    s = s + "        let y = __yev_w_limbs_i(other);\n";
+    s = s + "        let n = __yev_w_shift_amount(&y, true);\n";
+    s = s + "        return __yev_w_from_i(\n";
+    s = s + "            &__yev_w_shl(&__yev_w_limbs_i(self), n));\n";
+    s = s + "    }\n";
+    s = s + "    fn shr(self: &Self, other: &YevWideI128) -> YevWideI128 {\n";
+    s = s + "        let y = __yev_w_limbs_i(other);\n";
+    s = s + "        let n = __yev_w_shift_amount(&y, true);\n";
+    s = s + "        var out = __yev_w_shr_u(&__yev_w_limbs_i(self), n);\n";
+    s = s + "        if __yev_w_sign(&__yev_w_limbs_i(self)) == 1\n";
+    s = s + "            && n > 0 {\n";
+    s = s + "            let fill = __yev_w_shl(\n";
+    s = s + "                &[4294967295, 4294967295, 4294967295,\n";
+    s = s + "                  4294967295], 128 - n);\n";
+    s = s + "            var i = 0;\n";
+    s = s + "            while i < 4 {\n";
+    s = s + "                out[i] = out[i] | fill[i];\n";
+    s = s + "                i += 1;\n";
+    s = s + "            }\n";
+    s = s + "        }\n";
+    s = s + "        return __yev_w_from_i(&out);\n";
+    s = s + "    }\n";
+    s = s + "    fn neg(self: &Self) -> YevWideI128 {\n";
+    s = s + "        let x = __yev_w_limbs_i(self);\n";
+    s = s + "        if __yev_w_cmp_u(&x, &[0, 0, 0, 2147483648]) == 0 {\n";
+    s = s + "            panic(&\"integer overflow\");\n";
+    s = s + "        }\n";
+    s = s + "        let n = __yev_w_neg(&x);\n";
+    s = s + "        return __yev_w_from_i(&[n[0], n[1], n[2], n[3]]);\n";
+    s = s + "    }\n";
+    s = s + "    fn bitnot(self: &Self) -> YevWideI128 {\n";
+    s = s + "        return YevWideI128 {\n";
+    s = s + "            a: self.a ^ 4294967295, b: self.b ^ 4294967295,\n";
+    s = s + "            c: self.c ^ 4294967295, d: self.d ^ 4294967295 };\n";
+    s = s + "    }\n";
+    s = s + "}\n";
+    s = s + "impl YevWideU128 {\n";
+    s = s + "    fn add(self: &Self, other: &YevWideU128) -> YevWideU128 {\n";
+    s = s + "        let s = __yev_w_add(&__yev_w_limbs_u(self),\n";
+    s = s + "            &__yev_w_limbs_u(other));\n";
+    s = s + "        if s[4] != 0 { panic(&\"integer overflow\"); }\n";
+    s = s + "        return __yev_w_from_u(&[s[0], s[1], s[2], s[3]]);\n";
+    s = s + "    }\n";
+    s = s + "    fn sub(self: &Self, other: &YevWideU128) -> YevWideU128 {\n";
+    s = s + "        let s = __yev_w_sub(&__yev_w_limbs_u(self),\n";
+    s = s + "            &__yev_w_limbs_u(other));\n";
+    s = s + "        if s[4] != 0 { panic(&\"integer overflow\"); }\n";
+    s = s + "        return __yev_w_from_u(&[s[0], s[1], s[2], s[3]]);\n";
+    s = s + "    }\n";
+    s = s + "    fn mul(self: &Self, other: &YevWideU128) -> YevWideU128 {\n";
+    s = s + "        let p = __yev_w_mul_u(&__yev_w_limbs_u(self),\n";
+    s = s + "            &__yev_w_limbs_u(other));\n";
+    s = s + "        if p[4] != 0 { panic(&\"integer overflow\"); }\n";
+    s = s + "        return __yev_w_from_u(&[p[0], p[1], p[2], p[3]]);\n";
+    s = s + "    }\n";
+    s = s + "    fn div(self: &Self, other: &YevWideU128) -> YevWideU128 {\n";
+    s = s + "        let y = __yev_w_limbs_u(other);\n";
+    s = s + "        if __yev_w_is_zero(&y) {\n";
+    s = s + "            panic(&\"division by zero\");\n";
+    s = s + "        }\n";
+    s = s + "        let qr = __yev_w_divmod_u(\n";
+    s = s + "            &__yev_w_limbs_u(self), &y);\n";
+    s = s + "        return __yev_w_from_u(&[qr[0], qr[1], qr[2], qr[3]]);\n";
+    s = s + "    }\n";
+    s = s + "    fn rem(self: &Self, other: &YevWideU128) -> YevWideU128 {\n";
+    s = s + "        let y = __yev_w_limbs_u(other);\n";
+    s = s + "        if __yev_w_is_zero(&y) {\n";
+    s = s + "            panic(&\"division by zero\");\n";
+    s = s + "        }\n";
+    s = s + "        let qr = __yev_w_divmod_u(\n";
+    s = s + "            &__yev_w_limbs_u(self), &y);\n";
+    s = s + "        return __yev_w_from_u(&[qr[4], qr[5], qr[6], qr[7]]);\n";
+    s = s + "    }\n";
+    s = s + "    fn eq(self: &Self, other: &YevWideU128) -> Bool {\n";
+    s = s + "        return self.a == other.a && self.b == other.b\n";
+    s = s + "            && self.c == other.c && self.d == other.d;\n";
+    s = s + "    }\n";
+    s = s + "    fn ne(self: &Self, other: &YevWideU128) -> Bool {\n";
+    s = s + "        return !self.eq(other);\n";
+    s = s + "    }\n";
+    s = s + "    fn lt(self: &Self, other: &YevWideU128) -> Bool {\n";
+    s = s + "        return __yev_w_cmp_u(&__yev_w_limbs_u(self),\n";
+    s = s + "            &__yev_w_limbs_u(other)) < 0;\n";
+    s = s + "    }\n";
+    s = s + "    fn le(self: &Self, other: &YevWideU128) -> Bool {\n";
+    s = s + "        return self.lt(other) || self.eq(other);\n";
+    s = s + "    }\n";
+    s = s + "    fn gt(self: &Self, other: &YevWideU128) -> Bool {\n";
+    s = s + "        return other.lt(self);\n";
+    s = s + "    }\n";
+    s = s + "    fn ge(self: &Self, other: &YevWideU128) -> Bool {\n";
+    s = s + "        return other.le(self);\n";
+    s = s + "    }\n";
+    s = s + "    fn bitand(self: &Self, other: &YevWideU128) -> YevWideU128 {\n";
+    s = s + "        return YevWideU128 { a: self.a & other.a,\n";
+    s = s + "            b: self.b & other.b, c: self.c & other.c,\n";
+    s = s + "            d: self.d & other.d };\n";
+    s = s + "    }\n";
+    s = s + "    fn bitor(self: &Self, other: &YevWideU128) -> YevWideU128 {\n";
+    s = s + "        return YevWideU128 { a: self.a | other.a,\n";
+    s = s + "            b: self.b | other.b, c: self.c | other.c,\n";
+    s = s + "            d: self.d | other.d };\n";
+    s = s + "    }\n";
+    s = s + "    fn bitxor(self: &Self, other: &YevWideU128) -> YevWideU128 {\n";
+    s = s + "        return YevWideU128 { a: self.a ^ other.a,\n";
+    s = s + "            b: self.b ^ other.b, c: self.c ^ other.c,\n";
+    s = s + "            d: self.d ^ other.d };\n";
+    s = s + "    }\n";
+    s = s + "    fn shl(self: &Self, other: &YevWideU128) -> YevWideU128 {\n";
+    s = s + "        let y = __yev_w_limbs_u(other);\n";
+    s = s + "        let n = __yev_w_shift_amount(&y, false);\n";
+    s = s + "        return __yev_w_from_u(\n";
+    s = s + "            &__yev_w_shl(&__yev_w_limbs_u(self), n));\n";
+    s = s + "    }\n";
+    s = s + "    fn shr(self: &Self, other: &YevWideU128) -> YevWideU128 {\n";
+    s = s + "        let y = __yev_w_limbs_u(other);\n";
+    s = s + "        let n = __yev_w_shift_amount(&y, false);\n";
+    s = s + "        return __yev_w_from_u(\n";
+    s = s + "            &__yev_w_shr_u(&__yev_w_limbs_u(self), n));\n";
+    s = s + "    }\n";
+    s = s + "    fn neg(self: &Self) -> YevWideU128 {\n";
+    s = s + "        if !__yev_w_is_zero(&__yev_w_limbs_u(self)) {\n";
+    s = s + "            panic(&\"integer overflow\");\n";
+    s = s + "        }\n";
+    s = s + "        return __yev_w_from_u(&[0, 0, 0, 0]);\n";
+    s = s + "    }\n";
+    s = s + "    fn bitnot(self: &Self) -> YevWideU128 {\n";
+    s = s + "        return YevWideU128 {\n";
+    s = s + "            a: self.a ^ 4294967295, b: self.b ^ 4294967295,\n";
+    s = s + "            c: self.c ^ 4294967295, d: self.d ^ 4294967295 };\n";
+    s = s + "    }\n";
+    s = s + "}\n";
+    s = s + "impl YevWideF16 {\n";
+    s = s + "    fn add(self: &Self, other: &YevWideF16) -> YevWideF16 {\n";
+    s = s + "        return YevWideF16 {\n";
+    s = s + "            v: __yev_f16_round(self.v + other.v) };\n";
+    s = s + "    }\n";
+    s = s + "    fn sub(self: &Self, other: &YevWideF16) -> YevWideF16 {\n";
+    s = s + "        return YevWideF16 {\n";
+    s = s + "            v: __yev_f16_round(self.v - other.v) };\n";
+    s = s + "    }\n";
+    s = s + "    fn mul(self: &Self, other: &YevWideF16) -> YevWideF16 {\n";
+    s = s + "        return YevWideF16 {\n";
+    s = s + "            v: __yev_f16_round(self.v * other.v) };\n";
+    s = s + "    }\n";
+    s = s + "    fn div(self: &Self, other: &YevWideF16) -> YevWideF16 {\n";
+    s = s + "        return YevWideF16 {\n";
+    s = s + "            v: __yev_f16_round(self.v / other.v) };\n";
+    s = s + "    }\n";
+    s = s + "    fn rem(self: &Self, other: &YevWideF16) -> YevWideF16 {\n";
+    s = s + "        return YevWideF16 {\n";
+    s = s + "            v: __yev_f16_round(self.v % other.v) };\n";
+    s = s + "    }\n";
+    s = s + "    fn eq(self: &Self, other: &YevWideF16) -> Bool {\n";
+    s = s + "        return self.v == other.v;\n";
+    s = s + "    }\n";
+    s = s + "    fn ne(self: &Self, other: &YevWideF16) -> Bool {\n";
+    s = s + "        return self.v != other.v;\n";
+    s = s + "    }\n";
+    s = s + "    fn lt(self: &Self, other: &YevWideF16) -> Bool {\n";
+    s = s + "        return self.v < other.v;\n";
+    s = s + "    }\n";
+    s = s + "    fn le(self: &Self, other: &YevWideF16) -> Bool {\n";
+    s = s + "        return self.v <= other.v;\n";
+    s = s + "    }\n";
+    s = s + "    fn gt(self: &Self, other: &YevWideF16) -> Bool {\n";
+    s = s + "        return self.v > other.v;\n";
+    s = s + "    }\n";
+    s = s + "    fn ge(self: &Self, other: &YevWideF16) -> Bool {\n";
+    s = s + "        return self.v >= other.v;\n";
+    s = s + "    }\n";
+    s = s + "    fn neg(self: &Self) -> YevWideF16 {\n";
+    s = s + "        return YevWideF16 { v: 0.0 - self.v };\n";
+    s = s + "    }\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_print_i(x: &YevWideI128) -> String {\n";
+    s = s + "    return __yev_w_to_string_i(&__yev_w_limbs_i(x));\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_print_u(x: &YevWideU128) -> String {\n";
+    s = s + "    return __yev_w_to_string_u(&__yev_w_limbs_u(x));\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_print_f(x: &YevWideF16) -> String {\n";
+    s = s + "    return to_string(x.v);\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_i128_from_int(v: Int) -> YevWideI128 {\n";
+    s = s + "    return __yev_w_from_i(&__yev_w_from_int(v));\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_i128_from_u128(v: YevWideU128) -> YevWideI128 {\n";
+    s = s + "    return YevWideI128 { a: v.a, b: v.b, c: v.c, d: v.d };\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_i128_from_i128(v: YevWideI128) -> YevWideI128 {\n";
+    s = s + "    return v;\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_i128_from_f16(v: YevWideF16) -> YevWideI128 {\n";
+    s = s + "    return __yev_w_i128_from_int(toInt(v.v));\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_i128_from_float(v: Float) -> YevWideI128 {\n";
+    s = s + "    return __yev_w_i128_from_int(toInt(v));\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_u128_from_int(v: Int) -> YevWideU128 {\n";
+    s = s + "    return __yev_w_from_u(&__yev_w_from_int(v));\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_u128_from_i128(v: YevWideI128) -> YevWideU128 {\n";
+    s = s + "    return YevWideU128 { a: v.a, b: v.b, c: v.c, d: v.d };\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_u128_from_u128(v: YevWideU128) -> YevWideU128 {\n";
+    s = s + "    return v;\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_u128_from_f16(v: YevWideF16) -> YevWideU128 {\n";
+    s = s + "    return __yev_w_u128_from_int(toInt(v.v));\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_u128_from_float(v: Float) -> YevWideU128 {\n";
+    s = s + "    return __yev_w_u128_from_int(toInt(v));\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_f16_from_float(v: Float) -> YevWideF16 {\n";
+    s = s + "    return YevWideF16 { v: __yev_f16_round(v) };\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_f16_from_int(v: Int) -> YevWideF16 {\n";
+    s = s + "    return YevWideF16 { v: __yev_f16_round(toFloat(v)) };\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_f16_from_f16(v: YevWideF16) -> YevWideF16 {\n";
+    s = s + "    return v;\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_f16_from_i128(v: YevWideI128) -> YevWideF16 {\n";
+    s = s + "    return __yev_w_f16_from_float(__yev_w_i128_to_float(v));\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_f16_from_u128(v: YevWideU128) -> YevWideF16 {\n";
+    s = s + "    return __yev_w_f16_from_float(__yev_w_u128_to_float(v));\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_i128_to_int(v: YevWideI128) -> Int {\n";
+    s = s + "    return __yev_w_to_int_i(&__yev_w_limbs_i(&v));\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_u128_to_int(v: YevWideU128) -> Int {\n";
+    s = s + "    return __yev_w_to_int_i(&__yev_w_limbs_u(&v));\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_f16_to_int(v: YevWideF16) -> Int {\n";
+    s = s + "    return toInt(v.v);\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_i128_to_float(v: YevWideI128) -> Float {\n";
+    s = s + "    let text = __yev_w_print_i(&v);\n";
+    s = s + "    return __yev_w_parse_float(&text);\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_u128_to_float(v: YevWideU128) -> Float {\n";
+    s = s + "    let text = __yev_w_print_u(&v);\n";
+    s = s + "    return __yev_w_parse_float(&text);\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_parse_float(text: &String) -> Float {\n";
+    s = s + "    var value: Float = 0.0;\n";
+    s = s + "    var i = 0;\n";
+    s = s + "    var neg = false;\n";
+    s = s + "    if text.len() > 0 && text.byte_at(0) == 45 {\n";
+    s = s + "        neg = true;\n";
+    s = s + "        i = 1;\n";
+    s = s + "    }\n";
+    s = s + "    while i < text.len() {\n";
+    s = s + "        value = value * 10.0\n";
+    s = s + "            + toFloat(text.byte_at(i) - 48);\n";
+    s = s + "        i += 1;\n";
+    s = s + "    }\n";
+    s = s + "    if neg { value = 0.0 - value; }\n";
+    s = s + "    return value;\n";
+    s = s + "}\n";
+    s = s + "fn __yev_w_f16_to_float(v: YevWideF16) -> Float {\n";
+    s = s + "    return v.v;\n";
+    s = s + "}\n";
+    return s;
+}
+
+// ---------- closure 26-a: RAII destructors ----------
+// `fn drop(self: &mut Self)` desugars to a generated
+// `__yev_drop_impl` method plus explicit drop calls at
+// scope exit (reverse declaration order), before `return`
+// (all live bindings of the enclosing function), before
+// reassignment of a drop binding, and before
+// `break`/`continue` for bindings declared inside the loop.
+// Bindings of a drop type, of `List<drop>`, and of a struct
+// containing drop fields (recursively) are tracked;
+// parameters of such types drop at function exit. A binding
+// moved by value (returned, assigned, passed as a bare call
+// argument, pushed, stored in a field/list) is not dropped
+// here — the receiver drops it. Explicit `.drop()` in user
+// code is E102 with Stage 0 wording.
+
+fn lt_drop_contains(d: &LtDecls, owners: &List<String>,
+                    ty: &String, depth: Int) -> Bool {
+    if depth > 8 { return false; }
+    let head: String = lt_type_head(ty);
+    if lt_in_list(owners, &head) { return true; }
+    if str_eq(&head, &"List") || str_eq(&head, &"Array") {
+        let args: List<String> = lt_type_args(ty);
+        if args.len() > 0 {
+            return lt_drop_contains(
+                d, owners, &args[0], depth + 1);
+        }
+        return false;
+    }
+    if str_eq(&head, &"Option") {
+        let args: List<String> = lt_type_args(ty);
+        if args.len() > 0 {
+            return lt_drop_contains(
+                d, owners, &args[0], depth + 1);
+        }
+        return false;
+    }
+    // Struct/class containing a drop field.
+    var i: Int = 0;
+    while i < d.fld_owner.len() {
+        if str_eq(&d.fld_owner[i], &head)
+            && lt_drop_contains(
+                d, owners, &d.fld_ty[i], depth + 1) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn lt_drop_stmt(d: &LtDecls, owners: &List<String>,
+                place: &String, ty: &String,
+                depth: Int, uid: Int) -> String {
+    if depth > 8 { return ""; }
+    let head: String = lt_type_head(ty);
+    if lt_in_list(owners, &head) {
+        // Through a mutable copy: the binding may be `let`,
+        // and __yev_drop_impl takes &mut Self as declared.
+        let tmp: String = "__yev_dt_" + &int_to_string(uid);
+        return "{ var " + tmp + " = " + place + "; "
+            + tmp + ".__yev_drop_impl(); }; ";
+    }
+    if str_eq(&head, &"List") || str_eq(&head, &"Array") {
+        let args: List<String> = lt_type_args(ty);
+        if args.len() == 0 { return ""; }
+        let idx: String = "__yev_di_" + &int_to_string(uid);
+        var out: String = "{ var " + idx + " = " + place
+            + ".len() - 1; while " + idx + " >= 0 { ";
+        out = out + &lt_drop_stmt(d, owners,
+            &(place + "[" + idx + "]"), &args[0],
+            depth + 1, uid + 1000);
+        out = out + idx + " -= 1; } }; ";
+        return out;
+    }
+    if str_eq(&head, &"Option") {
+        let args: List<String> = lt_type_args(ty);
+        if args.len() == 0 { return ""; }
+        var out: String = "match " + place + " { Some("
+            + "__yev_dv_" + &int_to_string(uid) + ") => { ";
+        out = out + &lt_drop_stmt(d, owners,
+            &("__yev_dv_" + &int_to_string(uid)), &args[0],
+            depth + 1, uid + 2000);
+        out = out + "}, None => {} }; ";
+        return out;
+    }
+    // Enum containing a drop payload: match and drop it.
+    let eti: Int = lt_find_type(d, &head);
+    if eti >= 0 && str_eq(&d.ty_kind[eti], &"enum") {
+        var out3: String = "match " + place + " { ";
+        var vi: Int = 0;
+        while vi < d.fld_owner.len() {
+            if str_eq(&d.fld_owner[vi], &head) {
+                if d.fld_ty[vi].len() > 0
+                    && lt_drop_contains(
+                        d, owners, &d.fld_ty[vi], 0) {
+                    let vv: String = "__yev_dv_"
+                        + &int_to_string(uid + vi);
+                    out3 = out3 + &d.fld_name[vi] + "("
+                        + vv + ") => { "
+                        + &lt_drop_stmt(d, owners, &vv,
+                            &d.fld_ty[vi], depth + 1,
+                            uid + vi + 50)
+                        + "}, ";
+                } else if d.fld_ty[vi].len() > 0 {
+                    out3 = out3 + &d.fld_name[vi]
+                        + "(_) => {}, ";
+                } else {
+                    out3 = out3 + &d.fld_name[vi]
+                        + " => {}, ";
+                }
+            }
+            vi = vi + 1;
+        }
+        out3 = out3 + "}; ";
+        return out3;
+    }
+    // Containing struct: fields in reverse order. A type
+    // with its own drop already returned above; Stage 0
+    // also drops its fields after the destructor — do the
+    // same when the owner has fields.
+    var out2: String = "";
+    var i: Int = d.fld_owner.len() - 1;
+    while i >= 0 {
+        if str_eq(&d.fld_owner[i], &head)
+            && lt_drop_contains(
+                d, owners, &d.fld_ty[i], 0) {
+            out2 = out2 + &lt_drop_stmt(d, owners,
+                &(place + "." + &d.fld_name[i]),
+                &d.fld_ty[i], depth + 1, uid + i + 1);
+        }
+        i = i - 1;
+    }
+    return out2;
+}
+
+fn lt_drop_stmt_full(d: &LtDecls, owners: &List<String>,
+                     place: &String, ty: &String,
+                     uid: Int) -> String {
+    var out: String = lt_drop_stmt(
+        d, owners, place, ty, 0, uid);
+    // Own destructor first, then fields (Stage 0 order for
+    // a containing type that also declares drop).
+    let head: String = lt_type_head(ty);
+    if lt_in_list(owners, &head) {
+        var fields: String = "";
+        var i: Int = d.fld_owner.len() - 1;
+        while i >= 0 {
+            if str_eq(&d.fld_owner[i], &head)
+                && lt_drop_contains(
+                    d, owners, &d.fld_ty[i], 0) {
+                fields = fields + &lt_drop_stmt(
+                    d, owners,
+                    &(place + "." + &d.fld_name[i]),
+                    &d.fld_ty[i], 1, uid + i + 1);
+            }
+            i = i - 1;
+        }
+        out = out + fields;
+    }
+    return out;
+}
+
+fn lt_pass_drop(toks: &List<MTok>) -> LtOut {
+    var has_drop: Bool = false;
+    var gi: Int = 0;
+    while gi + 1 < toks.len() {
+        if lt_is(toks, gi, &"fn")
+            && lt_is(toks, gi + 1, &"drop") {
+            has_drop = true;
+        }
+        gi = gi + 1;
+    }
+    if !has_drop {
+        let e0: LtEdits = lt_edits_new();
+        return lt_apply_edits(toks, &e0, &"", 1);
+    }
+    let d: LtDecls = lt_scan_decls(toks);
+    var owners: List<String> = [];
+    var i: Int = 0;
+    while i < d.fn_name.len() {
+        if str_eq(&d.fn_name[i], &"drop")
+            && d.fn_owner[i].len() > 0 {
+            let ti: Int = lt_find_type(&d, &d.fn_owner[i]);
+            let is_actor: Bool = ti >= 0
+                && str_eq(&d.ty_kind[ti], &"actor");
+            if !is_actor
+                && !lt_in_list(&owners, &d.fn_owner[i]) {
+                owners.push(dup(&d.fn_owner[i]));
+            }
+        }
+        i = i + 1;
+    }
+    var e: LtEdits = lt_edits_new();
+    if owners.len() == 0 {
+        return lt_apply_edits(toks, &e, &"", 1);
+    }
+    // Explicit user .drop() is refused (Stage 0 E102);
+    // the declaration itself is renamed below.
+    i = 0;
+    while i + 2 < toks.len() {
+        if lt_is(toks, i, &".")
+            && lt_is(toks, i + 1, &"drop")
+            && lt_is(toks, i + 2, &"(") {
+            let recv: String = lt_txt(toks, i - 1);
+            lt_die(toks, i + 1, &"E102",
+                &("destructor runs automatically when the value leaves scope; it cannot be called explicitly"));
+        }
+        i = i + 1;
+    }
+    // Rename declarations fn drop -> fn __yev_drop_impl.
+    i = 0;
+    while i < d.fn_name.len() {
+        if str_eq(&d.fn_name[i], &"drop")
+            && lt_in_list(&owners, &d.fn_owner[i])
+            && d.fn_name_i[i] >= 0 {
+            lt_edit(&mut e, d.fn_name_i[i],
+                d.fn_name_i[i] + 1, &"__yev_drop_impl",
+                lt_line(toks, d.fn_name_i[i]));
+        }
+        i = i + 1;
+    }
+    // Collect bindings: name, type, decl pos, scope close
+    // (exclusive token index of the enclosing block's }),
+    // enclosing fn index, moved flag.
+    var b_name: List<String> = [];
+    var b_ty: List<String> = [];
+    var b_pos: List<Int> = [];
+    var b_close: List<Int> = [];
+    var b_fn: List<Int> = [];
+    // Brace stack with matching closes precomputed.
+    var brace_close: List<Int> = [];
+    i = 0;
+    while i < toks.len() {
+        brace_close.push(0 - 1);
+        i = i + 1;
+    }
+    var stack: List<Int> = [];
+    i = 0;
+    while i < toks.len() {
+        if lt_is(toks, i, &"{") {
+            stack.push(i);
+        } else if lt_is(toks, i, &"}")
+            && stack.len() > 0 {
+            let open: Int = stack[stack.len() - 1];
+            brace_close[open] = i;
+            stack.pop();
+        }
+        i = i + 1;
+    }
+    // Parameters of drop-containing types.
+    i = 0;
+    while i < d.par_name.len() {
+        if d.par_ty[i].len() > 0
+            && !str_eq(&d.par_name[i], &"self")
+            && lt_drop_contains(
+                &d, &owners, &d.par_ty[i], 0) {
+            let fi: Int = d.par_fn[i];
+            if fi >= 0 && d.fn_body_b[fi] >= 0 {
+                b_name.push(dup(&d.par_name[i]));
+                b_ty.push(dup(&d.par_ty[i]));
+                b_pos.push(d.fn_body_a[fi]);
+                b_close.push(d.fn_body_b[fi]);
+                b_fn.push(fi);
+            }
+        }
+        i = i + 1;
+    }
+    // let/var bindings.
+    i = 0;
+    while i + 2 < toks.len() {
+        if (lt_is(toks, i, &"let") || lt_is(toks, i, &"var"))
+            && mt_kind(toks, i + 1) == 0 {
+            let name: String = lt_txt(toks, i + 1);
+            var ty: String = "";
+            var init_a: Int = 0 - 1;
+            if lt_is(toks, i + 2, &":") {
+                let te: Int = lt_type_end(toks, i + 3);
+                ty = lt_join(toks, i + 3, te);
+                if lt_is(toks, te, &"=") {
+                    init_a = te + 1;
+                }
+            } else if lt_is(toks, i + 2, &"=") {
+                init_a = i + 3;
+                // Infer: struct literal head, call return,
+                // list of struct literals, Option::Some(..).
+                if mt_kind(toks, init_a) == 0
+                    && lt_is(toks, init_a + 1, &"{") {
+                    ty = lt_txt(toks, init_a);
+                } else if mt_kind(toks, init_a) == 0
+                    && lt_is(toks, init_a + 1, &"(") {
+                    let cname: String =
+                        lt_txt(toks, init_a);
+                    var fi: Int = 0;
+                    while fi < d.fn_name.len() {
+                        if str_eq(&d.fn_name[fi], &cname)
+                            && d.fn_owner[fi].len() == 0 {
+                            ty = dup(&d.fn_ret[fi]);
+                        }
+                        fi = fi + 1;
+                    }
+                } else if lt_is(toks, init_a, &"[")
+                    && mt_kind(toks, init_a + 1) == 0
+                    && lt_is(toks, init_a + 2, &"{") {
+                    ty = "List<" + &lt_txt(toks, init_a + 1)
+                        + ">";
+                } else if mt_kind(toks, init_a) == 0
+                    && lt_is(toks, init_a + 1, &"::")
+                    && lt_find_type(
+                        &d, &lt_txt(toks, init_a)) >= 0 {
+                    ty = lt_txt(toks, init_a);
+                } else if lt_is(toks, init_a, &"Option")
+                    && lt_is(toks, init_a + 1, &"::") {
+                    // Resolve payload from the argument.
+                    if mt_kind(toks, init_a + 4) == 0
+                        && lt_is(toks, init_a + 5, &"{") {
+                        ty = "Option<"
+                            + &lt_txt(toks, init_a + 4) + ">";
+                    }
+                }
+            }
+            if ty.len() > 0
+                && lt_drop_contains(&d, &owners, &ty, 0) {
+                // Enclosing block: innermost { whose close
+                // is after i and which is not a struct
+                // literal (preceded by a type name) — the
+                // binding statement itself is inside a
+                // block, so the innermost containing brace
+                // that starts before the statement and is
+                // not the initializer's struct literal.
+                var close: Int = toks.len() - 1;
+                var j: Int = 0;
+                var best_open: Int = 0 - 1;
+                while j < i {
+                    if lt_is(toks, j, &"{")
+                        && brace_close[j] > i
+                        && j > best_open {
+                        // Skip struct-literal braces: a
+                        // type name directly before { at
+                        // expression position. Block braces
+                        // follow ) {, else {, do {, or a
+                        // declaration header.
+                        let prev: String =
+                            lt_txt(toks, j - 1);
+                        let prev2: String =
+                            lt_txt(toks, j - 2);
+                        if !(mt_kind(toks, j - 1) == 0
+                            && (str_eq(&prev2, &"=")
+                                || str_eq(&prev2, &"(")
+                                || str_eq(&prev2, &",")
+                                || str_eq(&prev2, &"return")
+                                || str_eq(&prev2, &":")
+                                || str_eq(&prev2, &"["))) {
+                            best_open = j;
+                            close = brace_close[j];
+                        }
+                    }
+                    j = j + 1;
+                }
+                b_name.push(name);
+                b_ty.push(ty);
+                b_pos.push(i);
+                b_close.push(close);
+                b_fn.push(lt_enclosing_fn(&d, i));
+            }
+        }
+        i = i + 1;
+    }
+    if b_name.len() == 0 {
+        return lt_apply_edits(toks, &e, &"", 1);
+    }
+    // Moved analysis: a bare use of the name as a return
+    // value, assignment RHS, call argument, push/insert
+    // argument, field value or list element after the
+    // declaration moves it (the receiver drops it).
+    var b_moved: List<Int> = [];
+    i = 0;
+    while i < b_name.len() {
+        b_moved.push(0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < toks.len() {
+        if mt_kind(toks, i) == 0 {
+            var bi: Int = 0;
+            while bi < b_name.len() {
+                if str_eq(&b_name[bi], &lt_txt(toks, i))
+                    && i > b_pos[bi]
+                    && i < b_close[bi] {
+                    let prev: String = lt_txt(toks, i - 1);
+                    let next: String = lt_txt(toks, i + 1);
+                    let bare_end: Bool =
+                        str_eq(&next, &";")
+                        || str_eq(&next, &",")
+                        || str_eq(&next, &")")
+                        || str_eq(&next, &"]")
+                        || str_eq(&next, &"}");
+                    if bare_end
+                        && (str_eq(&prev, &"return")
+                            || str_eq(&prev, &"=")
+                            || str_eq(&prev, &"(")
+                            || str_eq(&prev, &",")
+                            || str_eq(&prev, &"[")
+                            || str_eq(&prev, &":")) {
+                        // println/print/to_string borrow.
+                        var borrow_call: Bool = false;
+                        if str_eq(&prev, &"(") {
+                            let callee: String =
+                                lt_txt(toks, i - 2);
+                            if str_eq(&callee, &"println")
+                                || str_eq(&callee, &"print")
+                                || str_eq(&callee,
+                                    &"eprintln")
+                                || str_eq(&callee,
+                                    &"to_string") {
+                                borrow_call = true;
+                            }
+                        }
+                        if !borrow_call {
+                            b_moved[bi] = 1;
+                        }
+                    }
+                }
+                bi = bi + 1;
+            }
+        }
+        i = i + 1;
+    }
+    // Scope-exit drops, grouped by close position in
+    // reverse declaration order.
+    var closes: List<Int> = [];
+    i = 0;
+    while i < b_name.len() {
+        if b_moved[i] == 0
+            && !lt_in_list_int(&closes, b_close[i]) {
+            closes.push(b_close[i]);
+        }
+        i = i + 1;
+    }
+    var ci: Int = 0;
+    while ci < closes.len() {
+        var text: String = "";
+        var bi: Int = b_name.len() - 1;
+        while bi >= 0 {
+            if b_moved[bi] == 0
+                && b_close[bi] == closes[ci] {
+                text = text + &lt_drop_stmt_full(
+                    &d, &owners, &b_name[bi], &b_ty[bi],
+                    bi * 7 + 1);
+            }
+            bi = bi - 1;
+        }
+        if text.len() > 0 {
+            lt_edit(&mut e, closes[ci], closes[ci], &text,
+                lt_line(toks, closes[ci]));
+        }
+        ci = ci + 1;
+    }
+    // Return / break / continue / reassignment drops.
+    i = 0;
+    while i < toks.len() {
+        if lt_is(toks, i, &"return")
+            || lt_is(toks, i, &"break")
+            || lt_is(toks, i, &"continue") {
+            let fi: Int = lt_enclosing_fn(&d, i);
+            var text: String = "";
+            var bi: Int = b_name.len() - 1;
+            while bi >= 0 {
+                if b_moved[bi] == 0 && b_fn[bi] == fi
+                    && b_pos[bi] < i
+                    && b_close[bi] > i {
+                    if lt_is(toks, i, &"return") {
+                        text = text + &lt_drop_stmt_full(
+                            &d, &owners, &b_name[bi],
+                            &b_ty[bi], bi * 7 + 3);
+                    } else {
+                        // break/continue: only bindings
+                        // whose block closes before the
+                        // enclosing function body does and
+                        // which were declared after the
+                        // nearest loop header — approximated
+                        // by a close inside the function and
+                        // a declaration after the last
+                        // while/for/loop before i that
+                        // contains the binding.
+                        var loop_a: Int = 0 - 1;
+                        var j: Int = 0;
+                        while j < i {
+                            if (lt_is(toks, j, &"while")
+                                    || lt_is(toks, j, &"for")
+                                    || lt_is(toks, j, &"loop"))
+                                && b_pos[bi] > j {
+                                loop_a = j;
+                            }
+                            j = j + 1;
+                        }
+                        if loop_a >= 0 {
+                            text = text
+                                + &lt_drop_stmt_full(
+                                    &d, &owners, &b_name[bi],
+                                    &b_ty[bi], bi * 7 + 5);
+                        }
+                    }
+                }
+                bi = bi - 1;
+            }
+            if text.len() > 0 {
+                lt_edit(&mut e, i, i, &text,
+                    lt_line(toks, i));
+            }
+        }
+        // Reassignment of a drop binding drops the old
+        // value first: `name = ...;` at statement start.
+        if mt_kind(toks, i) == 0
+            && lt_is(toks, i + 1, &"=")
+            && (lt_is(toks, i - 1, &";")
+                || lt_is(toks, i - 1, &"{")
+                || lt_is(toks, i - 1, &"}")) {
+            var bi: Int = 0;
+            while bi < b_name.len() {
+                if str_eq(&b_name[bi], &lt_txt(toks, i))
+                    && b_moved[bi] == 0
+                    && b_pos[bi] < i
+                    && b_close[bi] > i {
+                    let text: String = lt_drop_stmt_full(
+                        &d, &owners, &b_name[bi], &b_ty[bi],
+                        bi * 7 + 11);
+                    lt_edit(&mut e, i, i, &text,
+                        lt_line(toks, i));
+                }
+                bi = bi + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return lt_apply_edits(toks, &e, &"", 1);
+}
+
+fn lt_in_list_int(list: &List<Int>, v: Int) -> Bool {
+    var i: Int = 0;
+    while i < list.len() {
+        if list[i] == v { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+// ---------- closure 26-a: generic impl owners, Array
+// variable lengths/equality, dyn move-only ----------
+// `impl Box<T>` / `impl Trait for Box<T>` strip the owner
+// type arguments (the cores scope the owner's parameters
+// by owner name). Array variable-to-variable length
+// mismatches and Array equality are E102 as Stage 0.
+// A dyn binding moved by value and then used is E201.
+
+fn lt_pass_genimpl(toks: &List<MTok>) -> LtOut {
+    var e: LtEdits = lt_edits_new();
+    var i: Int = 0;
+    while i + 2 < toks.len() {
+        if lt_is(toks, i, &"impl")
+            && mt_kind(toks, i + 1) == 0 {
+            // impl Owner<...> {  /  impl Trait for Owner<...> {
+            var owner_i: Int = i + 1;
+            if lt_is(toks, i + 2, &"for") {
+                owner_i = i + 3;
+            } else if lt_is(toks, i + 2, &"<") {
+                let close: Int = lt_angle_close(toks, i + 2);
+                if close > 0
+                    && lt_is(toks, close + 1, &"for") {
+                    owner_i = close + 2;
+                }
+            }
+            if owner_i + 1 < toks.len()
+                && mt_kind(toks, owner_i) == 0
+                && lt_is(toks, owner_i + 1, &"<") {
+                let close: Int =
+                    lt_angle_close(toks, owner_i + 1);
+                if close > owner_i + 1
+                    && lt_is(toks, close + 1, &"{") {
+                    lt_edit(&mut e, owner_i + 1,
+                        close + 1, &"",
+                        lt_line(toks, owner_i));
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return lt_apply_edits(toks, &e, &"", 1);
+}
+
+fn lt_array_len_of(ty: &String) -> Int {
+    let args: List<String> = lt_type_args(ty);
+    if str_eq(&lt_type_head(ty), &"Array")
+        && args.len() == 2 {
+        return lt_parse_nonneg_int(&args[1]);
+    }
+    return 0 - 1;
+}
+
+fn lt_pass_array_dyn(toks: &List<MTok>) -> LtOut {
+    var e: LtEdits = lt_edits_new();
+    var has_ad: Bool = false;
+    var gi2: Int = 0;
+    while gi2 < toks.len() {
+        if lt_is(toks, gi2, &"Array")
+            || lt_is(toks, gi2, &"dyn")
+            || lt_is(toks, gi2, &"YevDyn") {
+            has_ad = true;
+        }
+        gi2 = gi2 + 1;
+    }
+    if !has_ad {
+        return lt_apply_edits(toks, &e, &"", 1);
+    }
+    let d: LtDecls = lt_scan_decls(toks);
+    let vars: LtVars = lt_var_types(toks, &d);
+    var i: Int = 0;
+    while i < toks.len() {
+        // Array equality: <array-var> == / != ...
+        if mt_kind(toks, i) == 0
+            && (lt_is(toks, i + 1, &"==")
+                || lt_is(toks, i + 1, &"!="))
+            && !lt_is(toks, i - 1, &".") {
+            let ty: String = lt_var_type(
+                &vars, &lt_txt(toks, i), i);
+            if lt_array_len_of(&ty) >= 0 {
+                lt_die(toks, i + 1, &"E102",
+                    &(ty + " does not support equality"));
+            }
+        }
+        // Initializer / assignment from a variable whose
+        // Array length (or List-ness) differs.
+        if (lt_is(toks, i, &"let") || lt_is(toks, i, &"var"))
+            && mt_kind(toks, i + 1) == 0
+            && lt_is(toks, i + 2, &":") {
+            let te: Int = lt_type_end(toks, i + 3);
+            let ty: String = lt_join(toks, i + 3, te);
+            if lt_array_len_of(&ty) >= 0
+                && lt_is(toks, te, &"=")
+                && mt_kind(toks, te + 1) == 0
+                && (lt_is(toks, te + 2, &";")
+                    || lt_is(toks, te + 2, &",")) {
+                let sty: String = lt_var_type(
+                    &vars, &lt_txt(toks, te + 1), te + 1);
+                if sty.len() > 0
+                    && !str_eq(&sty, &ty) {
+                    lt_die(toks, te + 1, &"E102",
+                        &("type mismatch in initializer: expected "
+                            + ty + ", found " + sty));
+                }
+            }
+        }
+        if mt_kind(toks, i) == 0
+            && lt_is(toks, i + 1, &"=")
+            && mt_kind(toks, i + 2) == 0
+            && lt_is(toks, i + 3, &";")
+            && (lt_is(toks, i - 1, &";")
+                || lt_is(toks, i - 1, &"{")
+                || lt_is(toks, i - 1, &"}")) {
+            let ty: String = lt_var_type(
+                &vars, &lt_txt(toks, i), i);
+            if lt_array_len_of(&ty) >= 0 {
+                let sty: String = lt_var_type(
+                    &vars, &lt_txt(toks, i + 2), i + 2);
+                if sty.len() > 0 && !str_eq(&sty, &ty) {
+                    lt_die(toks, i + 2, &"E102",
+                        &("type mismatch in assignment: expected "
+                            + ty + ", found " + sty));
+                }
+            }
+        }
+        // Call argument: bare Array variable against an
+        // Array parameter of a different length.
+        if mt_kind(toks, i) == 0
+            && lt_is(toks, i + 1, &"(")
+            && !lt_is(toks, i - 1, &".")
+            && !lt_is(toks, i - 1, &"fn") {
+            let cname: String = lt_txt(toks, i);
+            let close: Int = lt_match(toks, i + 1);
+            if close > i + 2 {
+                let pieces: LtRanges = lt_split_top(
+                    toks, i + 2, close - 1, &",");
+                var fi: Int = 0;
+                while fi < d.fn_name.len() {
+                    if str_eq(&d.fn_name[fi], &cname)
+                        && d.fn_owner[fi].len() == 0 {
+                        var ai: Int = 0;
+                        while ai < pieces.starts.len() {
+                            let a: Int = pieces.starts[ai];
+                            let b: Int = pieces.ends[ai];
+                            if b - a == 1
+                                && mt_kind(toks, a) == 0 {
+                                // Parameter type by index.
+                                var pty: String = "";
+                                var seen: Int = 0;
+                                var pi: Int = 0;
+                                while pi < d.par_name.len() {
+                                    if d.par_fn[pi] == fi {
+                                        if seen == ai {
+                                            pty = dup(
+                                                &d.par_ty[pi]);
+                                        }
+                                        seen = seen + 1;
+                                    }
+                                    pi = pi + 1;
+                                }
+                                if lt_array_len_of(&pty)
+                                        >= 0 {
+                                    let sty: String =
+                                        lt_var_type(&vars,
+                                            &lt_txt(toks, a),
+                                            a);
+                                    if sty.len() > 0
+                                        && !str_eq(&sty,
+                                            &pty) {
+                                        lt_die(toks, a,
+                                            &"E102",
+                                            &("type mismatch in argument: expected "
+                                                + pty
+                                                + ", found "
+                                                + sty));
+                                    }
+                                }
+                            }
+                            ai = ai + 1;
+                        }
+                    }
+                    fi = fi + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    // dyn move-only: a dyn-typed binding used bare as an
+    // initializer/argument/return/assignment RHS moves;
+    // any later use is E201 (Stage 0 wording).
+    i = 0;
+    while i + 2 < toks.len() {
+        if (lt_is(toks, i, &"let") || lt_is(toks, i, &"var"))
+            && mt_kind(toks, i + 1) == 0 {
+            var ty: String = "";
+            if lt_is(toks, i + 2, &":") {
+                let te: Int = lt_type_end(toks, i + 3);
+                ty = lt_join(toks, i + 3, te);
+            }
+            if lt_contains(&ty, &"dyn")
+                || lt_contains(&ty, &"YevDyn") {
+                let name: String = lt_txt(toks, i + 1);
+                var moved_at: Int = 0 - 1;
+                var j: Int = i + 2;
+                while j < toks.len() {
+                    if mt_kind(toks, j) == 0
+                        && str_eq(&lt_txt(toks, j), &name)
+                        && !lt_is(toks, j - 1, &".") {
+                        if moved_at >= 0 {
+                            lt_die(toks, j, &"E201",
+                                &("use of moved value `"
+                                    + name + "`"));
+                        }
+                        let prev: String =
+                            lt_txt(toks, j - 1);
+                        let next: String =
+                            lt_txt(toks, j + 1);
+                        if (str_eq(&prev, &"=")
+                                || str_eq(&prev, &"return")
+                                || str_eq(&prev, &"(")
+                                || str_eq(&prev, &","))
+                            && (str_eq(&next, &";")
+                                || str_eq(&next, &",")
+                                || str_eq(&next, &")")) {
+                            moved_at = j;
+                        }
+                    }
+                    j = j + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return lt_apply_edits(toks, &e, &"", 1);
+}
+
+
+fn lt_pass_unknown_generic(toks: &List<MTok>) -> LtOut {
+    // Compiler parity (closure 26-a): an unknown free
+    // function called inside a never-instantiated generic
+    // template is E101 in every tool. Only judged when
+    // the file has no imports (per-file passes cannot see
+    // imported callees; the merged whole-program pass
+    // can, and there imports are already expanded away).
+    var e: LtEdits = lt_edits_new();
+    var i: Int = 0;
+    while i < toks.len() {
+        if lt_is(toks, i, &"import")
+            && mt_kind(toks, i + 1) == 2 {
+            return lt_apply_edits(toks, &e, &"", 1);
+        }
+        i = i + 1;
+    }
+    let d: LtDecls = lt_scan_decls(toks);
+    let vars: LtVars = lt_var_types(toks, &d);
+    var known_blob: String = "\n";
+    var bi: Int = 0;
+    while bi < d.fn_name.len() {
+        known_blob = known_blob + &d.fn_name[bi] + "\n";
+        bi = bi + 1;
+    }
+    var fi: Int = 0;
+    while fi < d.fn_name.len() {
+        if d.fn_params[fi].len() > 0
+            && d.fn_body_a[fi] >= 0 {
+            i = d.fn_body_a[fi];
+            while i < d.fn_body_b[fi] {
+                if mt_kind(toks, i) == 0
+                    && lt_is(toks, i + 1, &"(")
+                    && !lt_is(toks, i - 1, &".")
+                    && !lt_is(toks, i - 1, &"fn")
+                    && !lt_is(toks, i - 1, &"::")
+                    // select arm: timeout(ms) => ...
+                    && !lt_is(toks, lt_match(toks, i + 1),
+                              &"=>") {
+                    let cname: String = lt_txt(toks, i);
+                    // Capitalised callees are variant/
+                    // type constructors (Ok, Some, ...).
+                    var known: Bool =
+                        (cname.len() > 0
+                            && cname.byte_at(0) >= 65
+                            && cname.byte_at(0) <= 90)
+                        || lt_starts(&cname, &"io_")
+                        || lt_starts(&cname, &"net_")
+                        || lt_starts(&cname, &"sock_")
+                        || lt_starts(&cname, &"tcp_")
+                        || lt_starts(&cname, &"udp_")
+                        || lt_starts(&cname, &"spawn_")
+                        || lt_is_builtin_name(&cname)
+                        || lt_find_type(&d, &cname) >= 0
+                        || lt_var_type(&vars, &cname, i)
+                            .len() > 0
+                        || meta_is_keyword(&cname);
+                    if lt_contains(&known_blob,
+                                   &("\n" + &cname
+                                       + "\n")) {
+                        known = true;
+                    }
+                    if !known {
+                        lt_die(toks, i, &"E101",
+                            &("unknown name `" + cname
+                                + "`"));
+                    }
+                }
+                i = i + 1;
+            }
+        }
+        fi = fi + 1;
+    }
+    return lt_apply_edits(toks, &e, &"", 1);
 }
 
 fn lt_pass_dyn(toks: &List<MTok>) -> LtOut {
@@ -26926,6 +29061,32 @@ fn lt_needs_desugar(toks: &List<MTok>) -> Bool {
     var method_owners: List<String> = [];
     var method_names_seen: List<String> = [];
     while i < toks.len() {
+        // Generic impl owner / Array checks (26-a).
+        // Only an impl whose owner/trait carries type
+        // arguments needs the desugar; a plain impl in
+        // every std unit must not trigger it.
+        if lt_is(toks, i, &"Array")
+            || (lt_is(toks, i, &"impl")
+                && (lt_is(toks, i + 2, &"<")
+                    || (lt_is(toks, i + 2, &"for")
+                        && lt_is(toks, i + 4, &"<")))) {
+            return true;
+        }
+        // RAII destructors (closure 26-a).
+        if lt_is(toks, i, &"drop")
+            && (lt_is(toks, i - 1, &"fn")
+                || lt_is(toks, i - 1, &".")) {
+            return true;
+        }
+        // Wide numerics (closure 26-a).
+        if lt_wide_kind(&lt_txt(toks, i)).len() > 0
+            && !lt_is(toks, i - 1, &".") {
+            return true;
+        }
+        if mt_kind(toks, i) == 1
+            && lt_wide_suffix(&lt_txt(toks, i)).len() > 0 {
+            return true;
+        }
         // Boxed dyn Trait (closure25).
         if lt_is(toks, i, &"dyn")
             && mt_kind(toks, i + 1) == 0
@@ -27285,10 +29446,35 @@ fn lt_desugar(src: &String) -> String {
     var langtools2_done: Bool = false;
     while iter < 40 {
         var changed: Int = 0;
+        var outgi: LtOut = lt_pass_genimpl(&toks);
+        if outgi.changed == 1 {
+            changed = 1;
+            toks = outgi.toks;
+        }
         var outa: LtOut = lt_pass_assoc(&toks);
         if outa.changed == 1 {
             changed = 1;
             toks = outa.toks;
+        }
+        var outwide: LtOut = lt_pass_wide(&toks);
+        if outwide.changed == 1 {
+            changed = 1;
+            toks = outwide.toks;
+        }
+        var outdrop: LtOut = lt_pass_drop(&toks);
+        if outdrop.changed == 1 {
+            changed = 1;
+            toks = outdrop.toks;
+        }
+        var outug: LtOut = lt_pass_unknown_generic(&toks);
+        if outug.changed == 1 {
+            changed = 1;
+            toks = outug.toks;
+        }
+        var outad: LtOut = lt_pass_array_dyn(&toks);
+        if outad.changed == 1 {
+            changed = 1;
+            toks = outad.toks;
         }
         var outdyn: LtOut = lt_pass_dyn(&toks);
         if outdyn.changed == 1 {
@@ -27601,10 +29787,36 @@ fn lt_resolve_whole(src: &String) -> String {
                 changed = 1;
                 toks = outp.toks;
             }
+            var outgi: LtOut = lt_pass_genimpl(&toks);
+            if outgi.changed == 1 {
+                changed = 1;
+                toks = outgi.toks;
+            }
             var outa: LtOut = lt_pass_assoc(&toks);
             if outa.changed == 1 {
                 changed = 1;
                 toks = outa.toks;
+            }
+            var outwide: LtOut = lt_pass_wide(&toks);
+            if outwide.changed == 1 {
+                changed = 1;
+                toks = outwide.toks;
+            }
+            var outdrop: LtOut = lt_pass_drop(&toks);
+            if outdrop.changed == 1 {
+                changed = 1;
+                toks = outdrop.toks;
+            }
+            var outug: LtOut =
+                lt_pass_unknown_generic(&toks);
+            if outug.changed == 1 {
+                changed = 1;
+                toks = outug.toks;
+            }
+            var outad: LtOut = lt_pass_array_dyn(&toks);
+            if outad.changed == 1 {
+                changed = 1;
+                toks = outad.toks;
             }
             var outdyn: LtOut = lt_pass_dyn(&toks);
             if outdyn.changed == 1 {
@@ -28516,6 +30728,27 @@ fn lt_check_rich_visibility(src: &String,
             || str_eq(&t, &"for"))
             && mt_kind(&toks, i + 1) == 0 {
             shadow.push(lt_txt(&toks, i + 1));
+        }
+        if str_eq(&t, &"|")
+            && mt_kind(&toks, i + 1) == 0 {
+            // Closure parameters |name: Type, ...| shadow
+            // forbidden names inside the closure (closure
+            // 26-a; the shadow list is file-wide, matching
+            // how let/var/for shadows already work here).
+            var j: Int = i + 1;
+            var expect_name: Bool = true;
+            while j < toks.len()
+                && !lt_is(&toks, j, &"|") {
+                if expect_name
+                    && mt_kind(&toks, j) == 0 {
+                    shadow.push(lt_txt(&toks, j));
+                    expect_name = false;
+                }
+                if lt_is(&toks, j, &",") {
+                    expect_name = true;
+                }
+                j = j + 1;
+            }
         }
         if str_eq(&t, &"=>") {
             // Pattern bindings before the arrow.
