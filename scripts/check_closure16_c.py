@@ -189,13 +189,17 @@ def check_debugger(td):
     src.write_text(DBG_SRC)
     r = run([str(YEVC), "trace", str(src)], timeout=180)
     check("trace generic and async functions, right result",
-          r.returncode == 0 and "identity(v=<T>)" in r.stdout
+          r.returncode == 0 and "identity(v=7)" in r.stdout
           and "later(n=20)" in r.stdout
           and "< later = 21" in r.stdout
           and "\n  53\n" in r.stdout,
           f"rc={r.returncode} out={r.stdout} err={r.stderr}")
-    check("trace still names methods as not traced",
-          "methods are not traced" in r.stdout, r.stdout)
+    # Closure27-e: methods trace with return values and
+    # generic values render concretely.
+    check("trace methods with return value (closure27-e)",
+          "> Counter::add(self=Counter{value=10}, n=5)"
+          in r.stdout and "< Counter::add = 20" in r.stdout,
+          r.stdout)
     r = run([str(YEVC), "debug", str(src),
              "--break", "Counter::add"], timeout=180,
             stdin="set n 100\ncontinue\ncontinue\n")
@@ -577,8 +581,11 @@ def check_cloud(td):
           got.get("ok") == "true" and got.get("status") == "200"
           and got.get("body") == "hello-h2"
           and got.get("alpn") == "h2", str(got) + r.stderr)
-    check("cloud h2 does not pool",
-          got.get("pool_opened") == "0", str(got))
+    # Closure27-e: pooled h2 is the multiplexing pool, so
+    # the first keep-alive h2 request opens one pooled
+    # connection (previously h2 never pooled).
+    check("cloud h2 pools one connection (closure27-e)",
+          got.get("pool_opened") == "1", str(got))
     check("cloud h2 request reached host IPC",
           len(seen) == 1 and seen[0].startswith(b"GET /h2 "),
           str(seen)[:300])

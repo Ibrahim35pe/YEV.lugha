@@ -718,12 +718,12 @@ def mqtt_checks(tmp):
     markers(out, [
         "no_tls [bridge remote SCRAM-PLUS needs TLS "
         "on that side]",
-        "no_binding [bridge remote SCRAM-PLUS needs "
-        "channel binding data]",
+        # Closure batch 28: empty binding auto-derives.
+        "no_binding []",
         "configured []",
         "clone_binding hash",
-        "binding_without_plus [bridge remote "
-        "SCRAM-PLUS needs channel binding data]",
+        "binding_without_plus [bridge remote channel "
+        "binding data needs SCRAM-PLUS]",
         "plain_ok []",
         "local_no_creds [bridge local SCRAM needs "
         "username/password and no static auth data]",

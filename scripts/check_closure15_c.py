@@ -264,9 +264,15 @@ def check_dap_listen(src):
         check("dap remote stopped at breakpoint", stopped,
               str(events)[:500])
         resp = request("threads")
+        # Closure27-e: thread ids are OS thread ids; the
+        # first is main and spawned threads are listed too.
+        threads = resp.get("body", {}).get("threads", [])
         check("dap remote threads",
               resp.get("success") is True
-              and resp["body"]["threads"][0]["id"] == 1, str(resp))
+              and len(threads) >= 2
+              and threads[0]["name"] == "main"
+              and threads[0]["id"] > 1
+              and all(t["id"] > 1 for t in threads), str(resp))
         # Continue until terminated (breakpoint may hit again
         # on other threads; keep continuing).
         terminated = False

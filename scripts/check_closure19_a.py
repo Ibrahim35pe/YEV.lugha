@@ -773,8 +773,10 @@ def main():
             [], [], ["out"]))
         r = run_model(cast_to, "out",
                       numeric=[("x", [3], [42, 1.5, -7])])
+        # Closure27: shortest round-trip float formatting
+        # (NumPy astype(str) semantics): 42.0, not 42.
         expect_str("onnx.string.cast_from_numeric", r,
-                   [3], ["42", "1.5", "-7"])
+                   [3], ["42.0", "1.5", "-7.0"])
 
         size_shape = model(graph(
             [node("Size", ["s"], ["size"]),

@@ -174,8 +174,8 @@ def check_debugger(td):
     src.write_text(DBG_SRC)
     r = run([str(YEVC), "trace", str(src)])
     out = r.stdout
-    check("trace generic method enter/exit, <T> render",
-          "> Box::pick(self=Box{n=10}, v=<T>, fallback=5)"
+    check("trace generic method enter/exit, concrete render",
+          "> Box::pick(self=Box{n=10}, v=1, fallback=5)"
           in out and out.count("< Box::pick") == 1,
           out + r.stderr)
     check("trace async method enter/exit",

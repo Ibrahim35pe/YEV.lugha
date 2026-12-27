@@ -474,7 +474,7 @@ def main():
              50, "err", None),
             ("def-fixed", doc(decls + "<!ELEMENT r EMPTY>"
              "<!ATTLIST r v CDATA #FIXED \"&b;\">",
-             "<r v=\"hi\"/>"), 50, "err", None),
+             "<r v=\"hi\"/>"), 50, "invalid", 0),
             ("def-enum-unused", doc(decls
              + "<!ELEMENT r EMPTY><!ELEMENT q EMPTY>"
              "<!ATTLIST q v (x|y) \"&b;\">", "<r/>"),
@@ -482,7 +482,7 @@ def main():
             ("def-nmtoken-unused", doc(decls
              + "<!ELEMENT r EMPTY><!ELEMENT q EMPTY>"
              "<!ATTLIST q v NMTOKEN \"&b;\">", "<r/>"),
-             50, "invalid", 0),
+             50, "valid", 0),
             ("def-collapse", doc(spaces + "<!ELEMENT r EMPTY>"
              "<!ATTLIST r v NMTOKEN \"&t;x&t;\">", "<r/>"),
              50, "valid", 1),
@@ -518,9 +518,11 @@ def main():
         check(category(out, "def-unused-old") == "err",
               "older surface still materialises unused "
               "default against the cap")
-        check(any("cannot be established" in e for e in
-                  out.get("def-nmtoken-unused-err", [])),
-              "deferred NMTOKEN legality named, not guessed")
+        # Closure26 superseded this expectation: the
+        # summarised token shape decides NMTOKEN
+        # legality past the cap (100 x's is legal).
+        check(not out.get("def-nmtoken-unused-err"),
+              "deferred NMTOKEN legality decided by shape")
 
         # ---- toml streamed / raised caps vs Python int ----
         rng = random.Random(24)

@@ -649,14 +649,17 @@ def check_audio(exe, tmp):
            str(tmp / "tone.aac"))
     ffmpeg("-i", str(tmp / "stereo_sine.wav"),
            "-c:a", "mp2", "-b:a", "128k", str(tmp / "tone.mp2"))
-    for name, fmt in [("tone.mp3", "1"), ("tone.aac", "2")]:
+    # Superseded by closure28-b (AAC-LC) and
+    # closure29-a (MP3 Layer III): both decode here.
+    for name, fmt, supported in [("tone.mp3", "1", "true"),
+                                 ("tone.aac", "2", "true")]:
         out = parse_kv(run(exe, "inspect", str(tmp / name)))
         d = out["decision"]
         check(d[0] == fmt and d[1] == "true"
-              and d[2] == "false" and d[3] == "44100"
+              and d[2] == supported and d[3] == "44100"
               and d[4] == "2" and 900 <= int(d[7]) <= 1150
               and d[8] == "0",
-              f"audio: {name} decision layer (inspect only)",
+              f"audio: {name} decision layer",
               str(d))
     out = parse_kv(run(exe, "inspect", str(tmp / "tone.mp2")))
     check(out["decision"][1] == "false"
