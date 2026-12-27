@@ -2190,8 +2190,13 @@ pub fn release_report(dir: &Path, cfg: &MobileConfig, version: &str) -> ReleaseR
     let (sbom_path, sbom_note) = match tools::read_manifest(dir) {
         Ok(manifest) => {
             let extra = vec![dir.join("yev-registry")];
-            match tools::resolve_dependency_graph(&manifest, &extra) {
-                Ok(deps) => match tools::sbom_components(&manifest, dir, &deps) {
+            match tools::resolve_dependency_graph_scoped(
+                &manifest,
+                dir,
+                &extra,
+                tools::GraphOptions::pinned(),
+            ) {
+                Ok(graph) => match tools::sbom_components_scoped(&manifest, dir, &graph) {
                     Ok((root, components)) => {
                         let text = tools::sbom_cyclonedx(&root, &components, version);
                         match write_file(&sbom_file, &text) {

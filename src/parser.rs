@@ -26,6 +26,11 @@ fn type_head(ty: &TypeExpr) -> String {
 pub struct Parser {
     toks: Vec<Token>,
     pos: usize,
+    /// Span of a `>>` token `expect_gt` split without
+    /// consuming (the inner `>` of nested generics), so
+    /// `parse_type` can record it as the inner type's end
+    /// (closure21 stage 9). Cleared when consumed there.
+    split_gt_span: Option<Span>,
     no_struct_lit: bool,
     depth: usize,
     /// `macro name(params) => expr;` definitions seen in this file.
@@ -134,9 +139,35 @@ pub struct Parser {
     seeded_reflection_structs: std::collections::HashMap<String, Vec<String>>,
     seeded_reflection_enums: std::collections::HashMap<String, Vec<String>>,
     seeded_reflection_class_fields: std::collections::HashMap<String, Vec<String>>,
+    /// Closure23r2: type-parameter counts of reflection
+    /// types, so a generic instantiation in a reflection
+    /// form (`field_count!(Box<Int>)`) is arity-checked.
+    seeded_reflection_arities: std::collections::HashMap<String, usize>,
+    own_reflection_arities: std::collections::HashMap<String, usize>,
+    /// Closure23r2: hyphenated names-import renames
+    /// declared in this file (`{ foo as my-foo }`),
+    /// pre-scanned from the token stream so a usage
+    /// written without spaces (`my-foo()`) is one name,
+    /// not a subtraction. A cfg-gated-off import does
+    /// not contribute its renames.
+    hyphenated_renames: Vec<String>,
+    /// Import qualifiers declared in this file (plain,
+    /// re-export and alias forms, raw and sanitized),
+    /// pre-scanned so named-argument resolution does
+    /// not mistake `qualifier::fn(...)` for an
+    /// associated-function call `Type::method(...)`.
+    import_qualifiers: Vec<String>,
     own_reflection_structs: std::collections::HashMap<String, Vec<String>>,
     own_reflection_enums: std::collections::HashMap<String, Vec<String>>,
     own_reflection_class_fields: std::collections::HashMap<String, Vec<String>>,
+    /// Closure22: contract state that came from the
+    /// loader seed (not declared in this file), so
+    /// `own_contract_seed` can hand the loader only
+    /// this file's own declarations. A declaration in
+    /// this file removes its key again.
+    seeded_contract_keys: std::collections::HashSet<(String, String)>,
+    seeded_invariant_classes: std::collections::HashSet<String>,
+    seeded_class_parents: std::collections::HashSet<String>,
 }
 
 /// One method's effective contract clauses as written (before
@@ -166,6 +197,10 @@ pub struct ContractSeed {
     reflection_structs: std::collections::HashMap<String, Vec<String>>,
     reflection_enums: std::collections::HashMap<String, Vec<String>>,
     reflection_class_fields: std::collections::HashMap<String, Vec<String>>,
+    /// Closure23r2: type-parameter count per reflection
+    /// type name (struct/enum/class), for arity-checking
+    /// `field_count!(Box<Int>)` and friends.
+    reflection_arities: std::collections::HashMap<String, usize>,
 }
 
 impl ContractSeed {
@@ -189,6 +224,43 @@ impl ContractSeed {
         }
         for (name, fields) in other.reflection_class_fields {
             self.reflection_class_fields.entry(name).or_insert(fields);
+        }
+        for (name, arity) in other.reflection_arities {
+            self.reflection_arities.entry(name).or_insert(arity);
+        }
+    }
+
+    /// Closure22: merge keeping the entries already
+    /// present (first provider wins). The loader
+    /// builds one file's seed in import order: the
+    /// first plain import providing a contract owner
+    /// binds the plain owner name in that file, and a
+    /// later version's plain view must not overwrite
+    /// it (its mangled/qualified views use distinct
+    /// owner names and still merge).
+    pub fn merge_first(&mut self, other: ContractSeed) {
+        for (owner, methods) in other.registry {
+            let entry = self.registry.entry(owner).or_default();
+            for (name, contract) in methods {
+                entry.entry(name).or_insert(contract);
+            }
+        }
+        self.classes_with_invariant
+            .extend(other.classes_with_invariant);
+        for (name, parent) in other.class_parents {
+            self.class_parents.entry(name).or_insert(parent);
+        }
+        for (name, fields) in other.reflection_structs {
+            self.reflection_structs.entry(name).or_insert(fields);
+        }
+        for (name, variants) in other.reflection_enums {
+            self.reflection_enums.entry(name).or_insert(variants);
+        }
+        for (name, fields) in other.reflection_class_fields {
+            self.reflection_class_fields.entry(name).or_insert(fields);
+        }
+        for (name, arity) in other.reflection_arities {
+            self.reflection_arities.entry(name).or_insert(arity);
         }
     }
 
@@ -232,6 +304,26 @@ impl ContractSeed {
             }
         }
         names
+    }
+
+    /// Closure24: rewrite every contract clause
+    /// expression in place (the loader scopes plain
+    /// and qualified references in a file's own seed
+    /// to that file's visible providers, so an
+    /// inherited clause binds the defining file's
+    /// declarations wherever it is inlined).
+    pub fn rewrite_clauses(&mut self, f: &mut dyn FnMut(&mut Expr, &[String])) {
+        for methods in self.registry.values_mut() {
+            for contract in methods.values_mut() {
+                for clause in contract
+                    .requires
+                    .iter_mut()
+                    .chain(contract.ensures.iter_mut())
+                {
+                    f(clause, &contract.param_names);
+                }
+            }
+        }
     }
 
     pub fn renamed(
@@ -307,6 +399,63 @@ impl ContractSeed {
                 .iter()
                 .map(|(name, fields)| (rename_key(name), fields.clone()))
                 .collect(),
+            reflection_arities: self
+                .reflection_arities
+                .iter()
+                .map(|(name, arity)| (rename_key(name), *arity))
+                .collect(),
+        }
+    }
+
+    /// Closure22: this seed with only the owner keys
+    /// (registry owners, invariant classes, parent
+    /// links, reflection type names) renamed through
+    /// `map`; clause expressions keep referencing the
+    /// final declaration names. The loader seeds
+    /// plain and qualified owner views of a mangled
+    /// copy (`CoreBase` and `core2$CoreBase` for a
+    /// parent declared as `core2$CoreBase`) so a
+    /// subclass written either way inherits the
+    /// contract, while the inlined clauses still call
+    /// the mangled copy's declarations.
+    pub fn renamed_owners(&self, map: &std::collections::HashMap<String, String>) -> ContractSeed {
+        let rename_key = |name: &String| map.get(name).cloned().unwrap_or_else(|| name.clone());
+        ContractSeed {
+            registry: self
+                .registry
+                .iter()
+                .map(|(owner, methods)| (rename_key(owner), methods.clone()))
+                .collect(),
+            classes_with_invariant: self
+                .classes_with_invariant
+                .iter()
+                .map(&rename_key)
+                .collect(),
+            class_parents: self
+                .class_parents
+                .iter()
+                .map(|(name, parent)| (rename_key(name), rename_key(parent)))
+                .collect(),
+            reflection_structs: self
+                .reflection_structs
+                .iter()
+                .map(|(name, fields)| (rename_key(name), fields.clone()))
+                .collect(),
+            reflection_enums: self
+                .reflection_enums
+                .iter()
+                .map(|(name, variants)| (rename_key(name), variants.clone()))
+                .collect(),
+            reflection_class_fields: self
+                .reflection_class_fields
+                .iter()
+                .map(|(name, fields)| (rename_key(name), fields.clone()))
+                .collect(),
+            reflection_arities: self
+                .reflection_arities
+                .iter()
+                .map(|(name, arity)| (rename_key(name), *arity))
+                .collect(),
         }
     }
 
@@ -317,6 +466,7 @@ impl ContractSeed {
             && self.reflection_structs.is_empty()
             && self.reflection_enums.is_empty()
             && self.reflection_class_fields.is_empty()
+            && self.reflection_arities.is_empty()
     }
 }
 
@@ -391,6 +541,15 @@ pub struct MacroDecl {
     /// empty for a macro defined in the file being parsed.
     /// Diamond imports of one definition dedupe by origin.
     pub origin: String,
+    /// Closure24: sibling macros this macro's body
+    /// invokes, under hidden names
+    /// (`$scope$<hash>$<name>`), reachable closure
+    /// only. The loader seeds them alongside this
+    /// macro wherever it is seeded, so a macro
+    /// imported by name alone still expands its
+    /// sibling invocations in its defining scope,
+    /// without the importer importing the siblings.
+    pub hidden_siblings: Vec<MacroDecl>,
 }
 
 // LetChainSeg lives in ast.rs (formatter preserves chains
@@ -468,11 +627,181 @@ fn set_stmt_end(stmt: &mut Stmt, end: Span) {
     *span = span.with_end(end);
 }
 
+/// Sanitized form of an import qualifier, matching the
+/// loader's `sanitize_ident` (`core-lib` -> `core_lib`).
+fn sanitize_qualifier(name: &str) -> String {
+    let mut out: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if out.is_empty() {
+        out = "import".to_string();
+    }
+    if out.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        out = format!("_{out}");
+    }
+    out
+}
+
+/// Whether an import cfg condition matches this build
+/// (the loader's `cfg_matches`, replicated for the
+/// token pre-scan below).
+fn import_cfg_matches(cfg: &str) -> bool {
+    let (neg, name) = match cfg.strip_prefix('!') {
+        Some(n) => (true, n),
+        None => (false, cfg),
+    };
+    let yes = match name {
+        "linux" => cfg!(target_os = "linux"),
+        "macos" => cfg!(target_os = "macos"),
+        "windows" => cfg!(target_os = "windows"),
+        "android" => cfg!(target_os = "android"),
+        "ios" => cfg!(target_os = "ios"),
+        "unix" => cfg!(unix),
+        "debug" => cfg!(debug_assertions),
+        "release" => !cfg!(debug_assertions),
+        _ => false,
+    };
+    yes != neg
+}
+
+/// Closure23r2: pre-scan this file's import statements
+/// for (a) hyphenated names-import renames
+/// (`{ foo as my-foo }`), so usages written without
+/// spaces parse as one name, and (b) every import
+/// qualifier (plain/re-export/alias, raw and
+/// sanitized), so `qualifier::fn(...)` is not mistaken
+/// for an associated-function call during
+/// named-argument resolution. A cfg-gated-off import
+/// contributes neither (its rename is not in scope,
+/// so `my-foo` stays a subtraction there).
+fn scan_import_names(toks: &[Token]) -> (Vec<String>, Vec<String>) {
+    let ident_at = |i: usize| -> Option<String> {
+        match toks.get(i).map(|t| &t.tok) {
+            Some(Tok::Ident(name)) => Some(name.clone()),
+            _ => None,
+        }
+    };
+    // An identifier with optional `-segment` continuations
+    // (a hyphenated alias/rename as written in the import
+    // statement, where spaces are allowed as for aliases).
+    let hyphenated_at = |mut i: usize| -> Option<(String, usize)> {
+        let mut name = ident_at(i)?;
+        i += 1;
+        while toks.get(i).is_some_and(|t| t.tok == Tok::Minus) && ident_at(i + 1).is_some() {
+            name.push('-');
+            name.push_str(&ident_at(i + 1).unwrap_or_default());
+            i += 2;
+        }
+        Some((name, i))
+    };
+    let mut renames: Vec<String> = Vec::new();
+    let mut qualifiers: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < toks.len() {
+        if !matches!(toks[i].tok, Tok::Import) {
+            i += 1;
+            continue;
+        }
+        let Some(Tok::Str(path)) = toks.get(i + 1).map(|t| &t.tok).cloned() else {
+            i += 1;
+            continue;
+        };
+        let mut j = i + 2;
+        let mut found_renames: Vec<String> = Vec::new();
+        let mut found_qualifiers: Vec<String> = Vec::new();
+        if ident_at(j).as_deref() == Some("as") {
+            if let Some((alias, next)) = hyphenated_at(j + 1) {
+                found_qualifiers.push(sanitize_qualifier(&alias));
+                found_qualifiers.push(alias);
+                j = next;
+            }
+        } else if toks.get(j).is_some_and(|t| t.tok == Tok::LBrace) {
+            j += 1;
+            while let Some((_, next)) = hyphenated_at(j) {
+                j = next;
+                if ident_at(j).as_deref() == Some("as") {
+                    if let Some((alias, next)) = hyphenated_at(j + 1) {
+                        if alias.contains('-') {
+                            found_renames.push(alias);
+                        }
+                        j = next;
+                    } else {
+                        j += 1;
+                    }
+                }
+                if toks.get(j).is_some_and(|t| t.tok == Tok::Comma) {
+                    j += 1;
+                    continue;
+                }
+                break;
+            }
+            if toks.get(j).is_some_and(|t| t.tok == Tok::RBrace) {
+                j += 1;
+            }
+        } else {
+            // Plain / re-export: the qualifier is the
+            // package name, the parent directory, or the
+            // file stem, exactly as the loader derives it.
+            let raw = if let Some(pkg) = path.strip_prefix("pkg:") {
+                pkg.to_string()
+            } else {
+                let rel = std::path::Path::new(&path);
+                rel.parent()
+                    .and_then(|parent| parent.file_name())
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .filter(|name| sanitize_qualifier(name) != "_" && !name.is_empty())
+                    .unwrap_or_else(|| {
+                        rel.file_stem()
+                            .map(|stem| stem.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "import".to_string())
+                    })
+            };
+            found_qualifiers.push(sanitize_qualifier(&raw));
+            found_qualifiers.push(raw);
+        }
+        let mut cfg: Option<String> = None;
+        if toks.get(j).is_some_and(|t| t.tok == Tok::If) {
+            j += 1;
+            let neg = toks.get(j).is_some_and(|t| t.tok == Tok::Bang);
+            if neg {
+                j += 1;
+            }
+            if let Some(name) = ident_at(j) {
+                cfg = Some(if neg { format!("!{name}") } else { name });
+                j += 1;
+            }
+        }
+        if cfg.as_deref().is_none_or(import_cfg_matches) {
+            for name in found_renames {
+                if !renames.contains(&name) {
+                    renames.push(name);
+                }
+            }
+            for name in found_qualifiers {
+                if !qualifiers.contains(&name) {
+                    qualifiers.push(name);
+                }
+            }
+        }
+        i = j.max(i + 1);
+    }
+    (renames, qualifiers)
+}
+
 impl Parser {
     pub fn new(toks: Vec<Token>) -> Self {
+        let (hyphenated_renames, import_qualifiers) = scan_import_names(&toks);
         Self {
             toks,
             pos: 0,
+            split_gt_span: None,
             no_struct_lit: false,
             depth: 0,
             macros: Vec::new(),
@@ -497,9 +826,16 @@ impl Parser {
             seeded_reflection_structs: std::collections::HashMap::new(),
             seeded_reflection_enums: std::collections::HashMap::new(),
             seeded_reflection_class_fields: std::collections::HashMap::new(),
+            seeded_reflection_arities: std::collections::HashMap::new(),
+            own_reflection_arities: std::collections::HashMap::new(),
+            hyphenated_renames,
+            import_qualifiers,
             own_reflection_structs: std::collections::HashMap::new(),
             own_reflection_enums: std::collections::HashMap::new(),
             own_reflection_class_fields: std::collections::HashMap::new(),
+            seeded_contract_keys: std::collections::HashSet::new(),
+            seeded_invariant_classes: std::collections::HashSet::new(),
+            seeded_class_parents: std::collections::HashSet::new(),
         }
     }
 
@@ -533,15 +869,24 @@ impl Parser {
         for (owner, methods) in &seed.registry {
             let entry = self.contract_registry.entry(owner.clone()).or_default();
             for (name, contract) in methods {
+                if !entry.contains_key(name) {
+                    self.seeded_contract_keys
+                        .insert((owner.clone(), name.clone()));
+                }
                 entry
                     .entry(name.clone())
                     .or_insert_with(|| contract.clone());
             }
         }
         for name in &seed.classes_with_invariant {
-            self.classes_with_invariant.insert(name.clone());
+            if self.classes_with_invariant.insert(name.clone()) {
+                self.seeded_invariant_classes.insert(name.clone());
+            }
         }
         for (name, parent) in &seed.class_parents {
+            if !self.class_parents.contains_key(name) {
+                self.seeded_class_parents.insert(name.clone());
+            }
             self.class_parents
                 .entry(name.clone())
                 .or_insert_with(|| parent.clone());
@@ -561,6 +906,11 @@ impl Parser {
                 .entry(name.clone())
                 .or_insert_with(|| fields.clone());
         }
+        for (name, arity) in &seed.reflection_arities {
+            self.seeded_reflection_arities
+                .entry(name.clone())
+                .or_insert(*arity);
+        }
     }
 
     /// The contract state this parse accumulated (seeded plus
@@ -578,6 +928,10 @@ impl Parser {
         for (name, fields) in &self.own_reflection_class_fields {
             reflection_class_fields.insert(name.clone(), fields.clone());
         }
+        let mut reflection_arities = self.seeded_reflection_arities.clone();
+        for (name, arity) in &self.own_reflection_arities {
+            reflection_arities.insert(name.clone(), *arity);
+        }
         ContractSeed {
             registry: self.contract_registry.clone(),
             classes_with_invariant: self.classes_with_invariant.clone(),
@@ -585,6 +939,51 @@ impl Parser {
             reflection_structs,
             reflection_enums,
             reflection_class_fields,
+            reflection_arities,
+        }
+    }
+
+    /// Closure22: only the contract state declared in
+    /// this file (seeded entries excluded), for the
+    /// loader's per-entry export computation. The
+    /// loader renames this seed to the entry's final
+    /// (possibly mangled) owner names itself; seeded
+    /// plain/qualified views of other entries must
+    /// not leak into it.
+    pub fn own_contract_seed(&self) -> ContractSeed {
+        let mut registry = std::collections::HashMap::new();
+        for (owner, methods) in &self.contract_registry {
+            let own: std::collections::HashMap<String, MethodContract> = methods
+                .iter()
+                .filter(|(name, _)| {
+                    !self
+                        .seeded_contract_keys
+                        .contains(&(owner.clone(), (*name).clone()))
+                })
+                .map(|(name, contract)| (name.clone(), contract.clone()))
+                .collect();
+            if !own.is_empty() {
+                registry.insert(owner.clone(), own);
+            }
+        }
+        ContractSeed {
+            registry,
+            classes_with_invariant: self
+                .classes_with_invariant
+                .iter()
+                .filter(|name| !self.seeded_invariant_classes.contains(*name))
+                .cloned()
+                .collect(),
+            class_parents: self
+                .class_parents
+                .iter()
+                .filter(|(name, _)| !self.seeded_class_parents.contains(*name))
+                .map(|(name, parent)| (name.clone(), parent.clone()))
+                .collect(),
+            reflection_structs: self.own_reflection_structs.clone(),
+            reflection_enums: self.own_reflection_enums.clone(),
+            reflection_class_fields: self.own_reflection_class_fields.clone(),
+            reflection_arities: self.own_reflection_arities.clone(),
         }
     }
 
@@ -631,6 +1030,7 @@ impl Parser {
         if *self.peek() == Tok::Shr {
             let span = self.span();
             self.toks[self.pos].tok = Tok::Gt;
+            self.split_gt_span = Some(span);
             return Ok(span);
         }
         self.expect(&Tok::Gt, "`>`")
@@ -658,6 +1058,194 @@ impl Parser {
             }
             _ => Err(self.err_expected("identifier")),
         }
+    }
+
+    /// Closure23: a hyphenated import qualifier ahead
+    /// (`core-lib::name`): the current token is an
+    /// identifier and `-ident` segments lead to `::`.
+    /// Only that exact shape is claimed, so ordinary
+    /// subtraction (`core - lib`) is unaffected.
+    fn hyphenated_qualifier_ahead(&self) -> bool {
+        // Adjacency is required (`core-lib::name`,
+        // no spaces), so a subtraction whose right
+        // side is qualified (`core - lib::value()`)
+        // keeps its meaning.
+        let adjacent = |a: usize, b: usize| -> bool {
+            match (self.toks.get(a), self.toks.get(b)) {
+                (Some(left), Some(right)) => {
+                    let width = match &left.tok {
+                        Tok::Ident(name) => name.len(),
+                        Tok::Minus => 1,
+                        _ => return false,
+                    };
+                    left.span.line == right.span.line && left.span.col + width == right.span.col
+                }
+                _ => false,
+            }
+        };
+        let mut i = self.pos;
+        let mut segments = 0;
+        while self.toks.get(i + 1).is_some_and(|t| t.tok == Tok::Minus)
+            && matches!(self.toks.get(i + 2).map(|t| &t.tok), Some(Tok::Ident(_)))
+            && adjacent(i, i + 1)
+            && adjacent(i + 1, i + 2)
+        {
+            i += 2;
+            segments += 1;
+        }
+        segments > 0
+            && self
+                .toks
+                .get(i + 1)
+                .is_some_and(|t| t.tok == Tok::ColonColon)
+            && adjacent(i, i + 1)
+    }
+
+    /// As above, with the first segment already consumed:
+    /// the current token is `-` and `-ident` segments
+    /// lead to `::`.
+    fn hyphenated_continuation_ahead(&self) -> bool {
+        // The first segment is already consumed; its
+        // end is the previous token. Adjacency as in
+        // `hyphenated_qualifier_ahead`.
+        let adjacent = |a: usize, b: usize| -> bool {
+            match (self.toks.get(a), self.toks.get(b)) {
+                (Some(left), Some(right)) => {
+                    let width = match &left.tok {
+                        Tok::Ident(name) => name.len(),
+                        Tok::Minus => 1,
+                        _ => return false,
+                    };
+                    left.span.line == right.span.line && left.span.col + width == right.span.col
+                }
+                _ => false,
+            }
+        };
+        if self.pos == 0 || !adjacent(self.pos - 1, self.pos) {
+            return false;
+        }
+        let mut i = self.pos;
+        let mut segments = 0;
+        while self.toks.get(i).is_some_and(|t| t.tok == Tok::Minus)
+            && matches!(self.toks.get(i + 1).map(|t| &t.tok), Some(Tok::Ident(_)))
+            && adjacent(i, i + 1)
+        {
+            i += 2;
+            segments += 1;
+        }
+        segments > 0
+            && self.toks.get(i).is_some_and(|t| t.tok == Tok::ColonColon)
+            && adjacent(i - 1, i)
+    }
+
+    /// Consume `-ident` qualifier segments and append
+    /// them to `first` (`core` + `-lib` = `core-lib`).
+    fn parse_hyphenated_segments(&mut self, mut first: String) -> PResult<String> {
+        while *self.peek() == Tok::Minus {
+            self.bump(); // `-`
+            let (segment, _) = self.ident()?;
+            first.push('-');
+            first.push_str(&segment);
+        }
+        Ok(first)
+    }
+
+    /// Closure23r2: the hyphenated names-import rename
+    /// ahead (`my-foo`, written without spaces), if the
+    /// adjacent `-ident` segments join to a rename this
+    /// file declared. The longest matching rename wins,
+    /// so `my-foo-bar` is that rename when declared and
+    /// `(my-foo) - bar` otherwise. Adjacency is required
+    /// exactly as for a hyphenated qualifier, so
+    /// `my - foo` and `my- foo` stay subtractions.
+    fn hyphenated_rename_ahead(&self) -> Option<String> {
+        let adjacent = |a: usize, b: usize| -> bool {
+            match (self.toks.get(a), self.toks.get(b)) {
+                (Some(left), Some(right)) => {
+                    let width = match &left.tok {
+                        Tok::Ident(name) => name.len(),
+                        Tok::Minus => 1,
+                        _ => return false,
+                    };
+                    left.span.line == right.span.line && left.span.col + width == right.span.col
+                }
+                _ => false,
+            }
+        };
+        let first = match self.toks.get(self.pos).map(|t| &t.tok) {
+            Some(Tok::Ident(name)) => name.clone(),
+            _ => return None,
+        };
+        let mut joined = first;
+        let mut i = self.pos;
+        let mut best: Option<String> = None;
+        while self.toks.get(i + 1).is_some_and(|t| t.tok == Tok::Minus)
+            && matches!(self.toks.get(i + 2).map(|t| &t.tok), Some(Tok::Ident(_)))
+            && adjacent(i, i + 1)
+            && adjacent(i + 1, i + 2)
+        {
+            let segment = match &self.toks[i + 2].tok {
+                Tok::Ident(name) => name.clone(),
+                _ => unreachable!(),
+            };
+            joined.push('-');
+            joined.push_str(&segment);
+            i += 2;
+            if self.hyphenated_renames.contains(&joined) {
+                best = Some(joined.clone());
+            }
+        }
+        best
+    }
+
+    /// Consume the hyphenated rename ahead, if any.
+    fn eat_hyphenated_rename(&mut self) -> Option<(String, Span)> {
+        let name = self.hyphenated_rename_ahead()?;
+        let span = self.span();
+        let segments = name.matches('-').count();
+        self.bump(); // first segment
+        for _ in 0..segments {
+            self.bump(); // `-`
+            self.bump(); // segment
+        }
+        Some((name, span))
+    }
+
+    /// A possibly import-qualified name as written:
+    /// `Name`, `alias::Name`, or `core-lib::Name`
+    /// (closure23). Stored joined with `::` for the
+    /// loader to rewrite through its alias maps.
+    /// Closure23r2: a hyphenated names-import rename
+    /// (`My-Base`, `My-Box::make`) is one name here; a
+    /// lowercase rename followed by `::` keeps the
+    /// qualifier reading (`core-lib::pick` when
+    /// `core-lib` is also a rename of a function).
+    fn parse_qualified_path_name(&mut self) -> PResult<(String, Span)> {
+        if let Some(rename) = self.hyphenated_rename_ahead() {
+            let segments = rename.matches('-').count();
+            let after = self.pos + 1 + segments * 2;
+            let qualified = self
+                .toks
+                .get(after)
+                .is_some_and(|t| t.tok == Tok::ColonColon);
+            if !qualified || rename.chars().next().is_some_and(|c| c.is_uppercase()) {
+                let (mut name, span) = self.eat_hyphenated_rename().unwrap();
+                while self.eat(&Tok::ColonColon) {
+                    let (member, _) = self.ident()?;
+                    name = format!("{name}::{member}");
+                }
+                return Ok((name, span));
+            }
+        }
+        let (mut name, span) = self.ident()?;
+        if self.hyphenated_continuation_ahead() {
+            name = self.parse_hyphenated_segments(name)?;
+        }
+        while self.eat(&Tok::ColonColon) {
+            let (member, _) = self.ident()?;
+            name = format!("{name}::{member}");
+        }
+        Ok((name, span))
     }
 
     /// Contextual keywords (`extends`, `override`, `super`, ...)
@@ -713,6 +1301,14 @@ impl Parser {
             // has to record the written form.
             let mut validator = Parser::new(self.toks.clone());
             validator.set_source_name(&self.source_name.clone());
+            // Closure24: the validator inherits this
+            // parser's import seeds (macros, contracts,
+            // reflection types), so formatting a file
+            // that uses an imported macro or reflects
+            // on an imported type validates exactly as
+            // compiling it does.
+            validator.seed_macros(self.seeded_macros.clone());
+            validator.seed_contracts(&self.contract_seed());
             validator.parse_program()?;
         }
         let mut items = Vec::new();
@@ -899,6 +1495,7 @@ impl Parser {
             body,
             span,
             origin: String::new(),
+            hidden_siblings: Vec::new(),
         };
         self.macros.push(decl.clone());
         self.macro_defs.push(decl.clone());
@@ -1018,17 +1615,15 @@ impl Parser {
         let mut parent = None;
         let mut parent_args: Vec<TypeExpr> = Vec::new();
         if self.eat_ident("extends") {
-            let (mut pname, pspan) = self.ident()?;
             // `extends alias::Parent` (closure11): subclass
             // a class brought in by an alias import. The
             // name is stored as written for the formatter;
             // contract lookups normalize `alias::Parent`
             // to the loader's `alias$Parent`, and the
             // loader rewrites the stored parent likewise.
-            if self.eat(&Tok::ColonColon) {
-                let (member, _) = self.ident()?;
-                pname = format!("{pname}::{member}");
-            }
+            // Closure23: the qualifier may be hyphenated
+            // (`extends core-lib::Parent`).
+            let (pname, pspan) = self.parse_qualified_path_name()?;
             if self.eat(&Tok::Lt) {
                 loop {
                     parent_args.push(self.parse_type()?);
@@ -1095,6 +1690,7 @@ impl Parser {
             let mut m_override = false;
             let mut m_lazy = false;
             let mut m_static = false;
+            let mut first_modifier: Option<Span> = None;
             loop {
                 let word = match self.peek() {
                     Tok::Ident(n)
@@ -1118,6 +1714,9 @@ impl Parser {
                     break;
                 }
                 let wspan = self.span();
+                if first_modifier.is_none() {
+                    first_modifier = Some(wspan);
+                }
                 self.bump();
                 match word.as_str() {
                     "pub" | "protected" | "private" => {
@@ -1414,14 +2013,29 @@ impl Parser {
             if fields.len() > member_fields {
                 let f = fields.last_mut().unwrap();
                 f.span = f.span.with_end(end);
+                // Preserving parse: the span starts at
+                // the first modifier (closure23 round 2).
+                if self.preserve_source {
+                    if let Some(first) = first_modifier {
+                        f.span.line = first.line;
+                        f.span.col = first.col;
+                    }
+                }
             }
             if methods.len() > member_methods {
                 let m = methods.last_mut().unwrap();
                 m.decl.span = m.decl.span.with_end(end);
+                if self.preserve_source {
+                    if let Some(first) = first_modifier {
+                        m.decl.span.line = first.line;
+                        m.decl.span.col = first.col;
+                    }
+                }
             }
         }
         self.expect(&Tok::RBrace, "`}`")?;
         if let Some((pname, _)) = &parent {
+            self.seeded_class_parents.remove(&name);
             self.class_parents
                 .insert(name.clone(), pname.replace("::", "$"));
         }
@@ -1441,6 +2055,7 @@ impl Parser {
         };
         let mut invariant_check: Option<FnDecl> = None;
         if has_invariant && !self.preserve_source {
+            self.seeded_invariant_classes.remove(&name);
             self.classes_with_invariant.insert(name.clone());
             let source = self.source_name.clone();
             invariant_check = Some(invariant_check_decl(
@@ -1656,8 +2271,20 @@ impl Parser {
                 "an abstract method cannot be a generator; declare an ordinary abstract method returning a list or `Generator<T>`",
             ));
         }
+        let async_span = if *self.peek() == Tok::Async {
+            Some(self.span())
+        } else {
+            None
+        };
         let async_prefix = self.eat(&Tok::Async);
         let span = self.expect(&Tok::Fn, "`fn`")?;
+        // Preserving parse: the span starts at `async`
+        // when written (closure23 round 2).
+        let span = if self.preserve_source {
+            async_span.unwrap_or(span)
+        } else {
+            span
+        };
         let (name, _) = self.ident()?;
         let mut type_params = self.parse_type_params()?;
         self.expect(&Tok::LParen, "`(`")?;
@@ -1720,6 +2347,8 @@ impl Parser {
             }
         }
         if !requires.is_empty() || !ensures.is_empty() {
+            self.seeded_contract_keys
+                .remove(&(owner.to_string(), name.clone()));
             self.contract_registry
                 .entry(owner.to_string())
                 .or_default()
@@ -3201,21 +3830,42 @@ impl Parser {
                     "`pub import` cannot take an alias; re-export brings the names themselves",
                 ));
             }
-            let (alias, _) = self.ident()?;
+            // Closure23: the alias may be hyphenated
+            // (`as core-lib`), matching a hyphenated
+            // package qualifier; stored as written.
+            let (mut alias, _) = self.ident()?;
+            while *self.peek() == Tok::Minus && matches!(self.peek2(), Tok::Ident(_)) {
+                self.bump(); // `-`
+                let (segment, _) = self.ident()?;
+                alias.push('-');
+                alias.push_str(&segment);
+            }
             kind = ImportKind::Alias(alias);
         } else if self.eat(&Tok::LBrace) {
-            if reexport {
-                return Err(Diagnostic::new(
-                    span,
-                    "E002",
-                    "`pub import` cannot select names yet; write `pub import \"path\";`",
-                ));
-            }
             let mut names = Vec::new();
             loop {
-                let (name, _) = self.ident()?;
+                // Closure23r2: a rename may be hyphenated
+                // (`{ foo as my-foo }`), like a hyphenated
+                // alias; the original name may be too (a
+                // declaration reached under a hyphenated
+                // name). Stored as written; usages are
+                // written without spaces (`my-foo()`).
+                let (mut name, _) = self.ident()?;
+                while *self.peek() == Tok::Minus && matches!(self.peek2(), Tok::Ident(_)) {
+                    self.bump(); // `-`
+                    let (segment, _) = self.ident()?;
+                    name.push('-');
+                    name.push_str(&segment);
+                }
                 let alias = if self.eat_ident("as") {
-                    Some(self.ident()?.0)
+                    let (mut alias, _) = self.ident()?;
+                    while *self.peek() == Tok::Minus && matches!(self.peek2(), Tok::Ident(_)) {
+                        self.bump(); // `-`
+                        let (segment, _) = self.ident()?;
+                        alias.push('-');
+                        alias.push_str(&segment);
+                    }
+                    Some(alias)
                 } else {
                     None
                 };
@@ -3228,7 +3878,11 @@ impl Parser {
                 }
             }
             self.expect(&Tok::RBrace, "`}`")?;
-            kind = ImportKind::Names(names);
+            kind = if reexport {
+                ImportKind::ReexportNames(names)
+            } else {
+                ImportKind::Names(names)
+            };
         }
         let cfg = if self.eat(&Tok::If) {
             let neg = self.eat(&Tok::Bang);
@@ -3294,7 +3948,7 @@ impl Parser {
                         ));
                     }
                 }
-                let decl = self.parse_trait()?;
+                let decl = self.parse_trait(anns.clone())?;
                 let mut items = vec![Item::Trait(decl.clone())];
                 if !self.preserve_source {
                     items.extend(deprecated_type_items(&anns, &decl.name)?);
@@ -3314,7 +3968,7 @@ impl Parser {
                         ));
                     }
                 }
-                let decl = self.parse_type_alias()?;
+                let decl = self.parse_type_alias(anns.clone())?;
                 let mut items = vec![Item::TypeAlias(decl.clone())];
                 if !self.preserve_source {
                     items.extend(deprecated_type_items(&anns, &decl.name)?);
@@ -3339,22 +3993,48 @@ impl Parser {
 
     /// A trait bound / trait use name, with optional type
     /// arguments encoded `Converter$Int` (generic traits).
+    /// In a source-preserving (formatter) parse the use is
+    /// stored in display form (`Converter<List<Int>>`,
+    /// closure23 stage 9): the `$`-encoding is lossy for
+    /// nested generic / tuple / fn / `Result` / `&mut`
+    /// arguments, so formatting from it corrupted the use
+    /// (`Sized<Box, Int>`, or a `Debug` dump for `Result`).
+    /// A preserving parse never reaches the checker, so the
+    /// checker's encoded identity is unchanged.
     fn parse_trait_use(&mut self) -> PResult<(String, Span)> {
-        let (name, span) = self.ident()?;
+        // Closure23: an import-qualified trait
+        // (`b::Show`, `core-lib::Show`) is stored as
+        // written; the loader rewrites it through its
+        // alias maps like a qualified parent.
+        let (name, span) = self.parse_qualified_path_name()?;
         if !self.eat(&Tok::Lt) {
             return Ok((name, span));
         }
-        let mut encoded = name;
+        let mut args = Vec::new();
         loop {
-            let arg = self.parse_type()?;
-            encoded.push('$');
-            encoded.push_str(&encode_type_expr(&arg));
+            args.push(self.parse_type()?);
             if !self.eat(&Tok::Comma) {
                 break;
             }
         }
         self.expect_gt()?;
-        Ok((encoded, span))
+        let encoded = if self.preserve_source {
+            format!(
+                "{name}<{}>",
+                args.iter()
+                    .map(crate::fmt::ty)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        } else {
+            let mut encoded = name;
+            for arg in &args {
+                encoded.push('$');
+                encoded.push_str(&encode_type_expr(arg));
+            }
+            encoded
+        };
+        Ok((encoded, span.with_end(self.prev_span())))
     }
 
     fn parse_type_params(&mut self) -> PResult<Vec<(String, Option<String>)>> {
@@ -3552,6 +4232,12 @@ impl Parser {
         let mut is_noinline = false;
         let mut is_tailrec = false;
         let mut is_static = false;
+        // First modifier token, so a source-preserving
+        // parse can start the declaration span there
+        // (closure23 round 2: a comment between a modifier
+        // and `fn` was claimed as a leading comment
+        // because the span started at `fn`).
+        let mut first_modifier: Option<Span> = None;
         loop {
             let word = match self.peek() {
                 Tok::Ident(n)
@@ -3567,6 +4253,9 @@ impl Parser {
                 _ => break,
             };
             let wspan = self.span();
+            if first_modifier.is_none() {
+                first_modifier = Some(wspan);
+            }
             self.bump();
             let slot = match word.as_str() {
                 "pure" => &mut is_pure,
@@ -3602,12 +4291,18 @@ impl Parser {
         let pending_lazy_method = self.pending_lazy_method;
         self.pending_lazy_method = false;
         let is_lazy = if self.at_lazy_generator_decl() {
+            if first_modifier.is_none() {
+                first_modifier = Some(self.span());
+            }
             self.bump(); // `lazy`
             true
         } else {
             false
         };
         let is_generator = if self.at_generator_decl() {
+            if first_modifier.is_none() {
+                first_modifier = Some(self.span());
+            }
             self.bump(); // `generator`
             true
         } else {
@@ -3629,6 +4324,9 @@ impl Parser {
         }
         // `async fn name(...) -> T` and the specification form
         // `fn name(...) async -> T` are the same declaration.
+        if *self.peek() == Tok::Async && first_modifier.is_none() {
+            first_modifier = Some(self.span());
+        }
         let async_prefix = self.eat(&Tok::Async);
         // Initializer: `init(params) { ... }` in a class or
         // inherent impl desugars to `fn new(params) -> Self`
@@ -4042,6 +4740,10 @@ impl Parser {
             decl.annotations = anns;
             decl.requires = requires.clone();
             decl.ensures = ensures.clone();
+            if let Some(first) = first_modifier {
+                decl.span.line = first.line;
+                decl.span.col = first.col;
+            }
             return Ok((decl, meta, extra));
         }
         if requires.is_empty() && ensures.is_empty() {
@@ -4050,6 +4752,8 @@ impl Parser {
         // Record the effective contract so a subclass override
         // or trait implementation later in this file inherits it.
         if let Some(owner) = owner {
+            self.seeded_contract_keys
+                .remove(&(owner.to_string(), name.clone()));
             self.contract_registry
                 .entry(owner.to_string())
                 .or_default()
@@ -4236,6 +4940,7 @@ impl Parser {
             // followed by `:` and stays a field).
             let mut m_lazy = false;
             let mut m_static = false;
+            let mut modifier_span: Option<Span> = None;
             if matches!(self.peek(), Tok::Ident(n) if n == "lazy" || n == "static")
                 && matches!(self.peek2(), Tok::Ident(_))
                 && *self.peek_at(2) == Tok::Colon
@@ -4244,6 +4949,7 @@ impl Parser {
                     Tok::Ident(n) => n.clone(),
                     _ => unreachable!(),
                 };
+                modifier_span = Some(self.span());
                 self.bump();
                 if kw == "lazy" {
                     m_lazy = true;
@@ -4271,6 +4977,10 @@ impl Parser {
                 self.expect(&Tok::Eq, "`=` (a lazy/static field needs an initializer)")?;
                 let init = self.parse_expr()?;
                 if self.preserve_source {
+                    // The span starts at `lazy`/`static`
+                    // and ends at the initializer
+                    // (closure23 round 2).
+                    let fspan = modifier_span.unwrap_or(fspan).with_end(self.prev_span());
                     special_fields.push((m_lazy, fname, ty, init, fspan));
                 } else if m_static {
                     extra_items.push(Item::Const(ConstDecl {
@@ -4467,14 +5177,46 @@ impl Parser {
     fn parse_impl(&mut self) -> PResult<Vec<Item>> {
         let span = self.expect(&Tok::Impl, "`impl`")?;
         let (first, _) = self.parse_trait_use()?;
+        let first_display = first.clone();
         let (trait_name, type_name) = if self.eat(&Tok::For) {
-            (Some(first), self.ident()?.0)
+            // Closure23: `impl b::Show for b::Box` and
+            // `impl Show for Box<Int>` (the owner is
+            // the base type, as for an inherent impl).
+            let (type_name, _) = self.parse_qualified_path_name()?;
+            if self.eat(&Tok::Lt) {
+                loop {
+                    let _ = self.parse_type()?;
+                    if !self.eat(&Tok::Comma) {
+                        break;
+                    }
+                }
+                self.expect_gt()?;
+            }
+            (Some(first), type_name)
         } else {
             // Inherent impl on a generic type written with
             // arguments (`impl Box<T>`): owner is the base.
-            (None, first.split('$').next().unwrap_or(&first).to_string())
+            // A preserving parse stores the display form
+            // (`Box<T>`), a normal parse the `$`-encoding.
+            (
+                None,
+                first.split(['$', '<']).next().unwrap_or(&first).to_string(),
+            )
         };
-        self.parse_impl_body(span, trait_name, type_name)
+        let mut items = self.parse_impl_body(span, trait_name, type_name)?;
+        if self.preserve_source && first_display.contains('<') {
+            // Formatter only (closure23 stage 9): keep the
+            // written generic owner (`impl Box<T>`); the
+            // body above was parsed under the base name.
+            for item in &mut items {
+                if let Item::Impl(im) = item {
+                    if im.trait_name.is_none() {
+                        im.type_name = first_display.clone();
+                    }
+                }
+            }
+        }
+        Ok(items)
     }
 
     /// `extension Type { methods }` and
@@ -4485,20 +5227,37 @@ impl Parser {
     fn parse_extension(&mut self) -> PResult<Vec<Item>> {
         let span = self.bump().span; // `extension`
         self.meta_expanded = true;
-        let (type_name, _) = self.ident()?;
+        // Closure23: `extension b::Box { ... }`.
+        let (type_name, _) = self.parse_qualified_path_name()?;
+        let mut display = type_name.clone();
         if self.eat(&Tok::Lt) {
+            let mut params = Vec::new();
             loop {
-                let _ = self.ident()?;
-                if self.eat(&Tok::Colon) {
-                    let _ = self.ident()?;
-                }
+                let (param, _) = self.ident()?;
+                let param = if self.eat(&Tok::Colon) {
+                    format!("{param}: {}", self.ident()?.0)
+                } else {
+                    param
+                };
+                params.push(param);
                 if !self.eat(&Tok::Comma) {
                     break;
                 }
             }
             self.expect_gt()?;
+            display = format!("{type_name}<{}>", params.join(", "));
         }
-        self.parse_impl_body(span, None, type_name)
+        let mut items = self.parse_impl_body(span, None, type_name)?;
+        if self.preserve_source {
+            // Formatter only (closure23): the written
+            // type-parameter list stays in the header.
+            for item in &mut items {
+                if let Item::Impl(im) = item {
+                    im.type_name = display.clone();
+                }
+            }
+        }
+        Ok(items)
     }
 
     /// `companion Name { ... }`: the companion object of a
@@ -4509,18 +5268,27 @@ impl Parser {
     fn parse_companion(&mut self) -> PResult<Vec<Item>> {
         let span = self.bump().span; // `companion`
         self.meta_expanded = true;
-        let (type_name, _) = self.ident()?;
+        // Closure23: `companion b::Box { ... }`; its
+        // statics record `$static$b::Box$field` and the
+        // loader rewrites the owner through the alias map.
+        let (type_name, _) = self.parse_qualified_path_name()?;
+        let mut display = type_name.clone();
         if self.eat(&Tok::Lt) {
+            let mut params = Vec::new();
             loop {
-                let _ = self.ident()?;
-                if self.eat(&Tok::Colon) {
-                    let _ = self.ident()?;
-                }
+                let (param, _) = self.ident()?;
+                let param = if self.eat(&Tok::Colon) {
+                    format!("{param}: {}", self.ident()?.0)
+                } else {
+                    param
+                };
+                params.push(param);
                 if !self.eat(&Tok::Comma) {
                     break;
                 }
             }
             self.expect_gt()?;
+            display = format!("{type_name}<{}>", params.join(", "));
         }
         // Static fields first (they may be interleaved with
         // methods in the source; collect both in one pass by
@@ -4534,6 +5302,7 @@ impl Parser {
                 && matches!(self.peek2(), Tok::Ident(_))
                 && *self.peek_at(2) == Tok::Colon;
             if is_static_field {
+                let modifier_span = self.span();
                 self.bump(); // `static`
                 let (fname, fspan) = self.ident()?;
                 self.expect(&Tok::Colon, "`:`")?;
@@ -4543,7 +5312,10 @@ impl Parser {
                 self.eat(&Tok::Semi);
                 self.eat(&Tok::Comma);
                 if self.preserve_source {
-                    statics.push((fname, ty, value, fspan));
+                    // The span starts at `static` and
+                    // ends at the initializer (closure23
+                    // round 2).
+                    statics.push((fname, ty, value, modifier_span.with_end(self.prev_span())));
                 } else {
                     items.push(Item::Const(ConstDecl {
                         annotations: Vec::new(),
@@ -4556,7 +5328,13 @@ impl Parser {
             } else {
                 // One method (with its annotations/meta).
                 let manns = self.parse_annotations()?;
-                let (decl, meta, extra) = self.parse_fn(Some(&type_name), manns, false)?;
+                let (mut decl, meta, extra) = self.parse_fn(Some(&type_name), manns, false)?;
+                if self.preserve_source {
+                    // Record the method end so a trailing
+                    // comment after its body stays
+                    // trailing (closure23 round 2).
+                    decl.span = decl.span.with_end(self.prev_span());
+                }
                 methods.push(decl);
                 methods.extend(extra);
                 items.extend(meta);
@@ -4565,7 +5343,13 @@ impl Parser {
         self.expect(&Tok::RBrace, "`}`")?;
         if !methods.is_empty() || self.preserve_source {
             items.push(Item::Impl(ImplDecl {
-                type_name,
+                // Formatter only (closure23): keep the
+                // written type-parameter list in the header.
+                type_name: if self.preserve_source {
+                    display
+                } else {
+                    type_name
+                },
                 trait_name: None,
                 span,
                 methods,
@@ -4668,6 +5452,7 @@ impl Parser {
             let mut vis: Option<Visibility> = None;
             let mut m_final = false;
             let mut m_override = false;
+            let mut first_modifier: Option<Span> = None;
             loop {
                 let word = match self.peek() {
                     Tok::Ident(n)
@@ -4690,6 +5475,9 @@ impl Parser {
                     break;
                 }
                 let wspan = self.span();
+                if first_modifier.is_none() {
+                    first_modifier = Some(wspan);
+                }
                 self.bump();
                 if trait_name.is_some() {
                     return Err(Diagnostic::new(
@@ -4750,6 +5538,12 @@ impl Parser {
                 method.is_override = m_override;
                 method.span = method.span.with_end(end);
                 if preserve {
+                    // The span starts at the first
+                    // modifier (closure23 round 2).
+                    if let Some(first) = first_modifier {
+                        method.span.line = first.line;
+                        method.span.col = first.col;
+                    }
                     return;
                 }
                 let key = format!("{type_name}${}", method.name);
@@ -4823,7 +5617,7 @@ impl Parser {
         Ok(items)
     }
 
-    fn parse_trait(&mut self) -> PResult<TraitDecl> {
+    fn parse_trait(&mut self, anns: Vec<Annotation>) -> PResult<TraitDecl> {
         let is_interface = *self.peek() == Tok::Interface;
         let span = if is_interface {
             self.expect(&Tok::Interface, "`interface`")?
@@ -4834,7 +5628,16 @@ impl Parser {
         let type_params: Vec<String> = self
             .parse_type_params()?
             .into_iter()
-            .map(|(n, _)| n)
+            .map(|(n, bound)| match bound {
+                // Formatter only (closure23 stage 9): a
+                // written trait type-parameter bound
+                // (`trait Conv<T: Named>`) was silently
+                // dropped by formatting.
+                Some(bound) if self.preserve_source => {
+                    format!("{n}: {}", bound.replace('+', " + "))
+                }
+                _ => n,
+            })
             .collect();
         self.expect(&Tok::LBrace, "`{`")?;
         let mut methods = Vec::new();
@@ -4860,8 +5663,20 @@ impl Parser {
                 assoc_types.push((aname, default, aspan));
                 continue;
             }
+            let async_span = if *self.peek() == Tok::Async {
+                Some(self.span())
+            } else {
+                None
+            };
             let async_prefix = self.eat(&Tok::Async);
             let mspan = self.expect(&Tok::Fn, "`fn`")?;
+            // Preserving parse: the span starts at
+            // `async` when written (closure23 round 2).
+            let mspan = if self.preserve_source {
+                async_span.unwrap_or(mspan)
+            } else {
+                mspan
+            };
             let (mname, _) = self.ident()?;
             self.expect(&Tok::LParen, "`(`")?;
             let mut params = Vec::new();
@@ -4920,6 +5735,8 @@ impl Parser {
                 (Vec::new(), Vec::new())
             };
             if !requires.is_empty() || !ensures.is_empty() {
+                self.seeded_contract_keys
+                    .remove(&(name.clone(), mname.clone()));
                 self.contract_registry
                     .entry(name.clone())
                     .or_default()
@@ -4952,23 +5769,58 @@ impl Parser {
             methods,
             assoc_types,
             is_interface,
+            annotations: if self.preserve_source {
+                anns
+            } else {
+                Vec::new()
+            },
         })
     }
 
-    fn parse_type_alias(&mut self) -> PResult<TypeAliasDecl> {
+    fn parse_type_alias(&mut self, anns: Vec<Annotation>) -> PResult<TypeAliasDecl> {
         let span = self.expect(&Tok::Type, "`type`")?;
         let (name, _) = self.ident()?;
         self.expect(&Tok::Eq, "`=`")?;
         let ty = self.parse_type()?;
         self.expect(&Tok::Semi, "`;`")?;
-        Ok(TypeAliasDecl { name, span, ty })
+        Ok(TypeAliasDecl {
+            name,
+            span,
+            ty,
+            annotations: if self.preserve_source {
+                anns
+            } else {
+                Vec::new()
+            },
+        })
     }
 
     fn parse_type(&mut self) -> PResult<TypeExpr> {
         self.enter()?;
+        self.split_gt_span = None;
         let r = self.parse_type_inner();
         self.leave();
-        r
+        // Record the type's last token as its span end, so
+        // the formatter can keep a comment after the last
+        // sub-type inside the type (`List<Int /* c */>`,
+        // closure21 stage 9). Start line/col are unchanged,
+        // so diagnostics are unaffected.
+        let split_gt = self.split_gt_span.take();
+        r.map(|mut t| {
+            let end = split_gt.unwrap_or_else(|| self.prev_span());
+            let span = match &mut t {
+                TypeExpr::Named(_, span)
+                | TypeExpr::Option(_, span)
+                | TypeExpr::Result(_, _, span)
+                | TypeExpr::List(_, span)
+                | TypeExpr::Tuple(_, span)
+                | TypeExpr::Generic(_, _, span)
+                | TypeExpr::Fn(_, _, span)
+                | TypeExpr::Ref(_, _, span) => span,
+            };
+            *span = span.with_end(end);
+            t
+        })
     }
 
     fn parse_type_inner(&mut self) -> PResult<TypeExpr> {
@@ -5037,14 +5889,19 @@ impl Parser {
             && matches!(self.peek2(), Tok::Ident(_))
         {
             self.bump(); // `dyn`
-            let (trait_name, _) = self.parse_trait_use()?;
+            let (trait_name, trait_span) = self.parse_trait_use()?;
             return Ok(TypeExpr::Generic(
                 "$dyn".to_string(),
-                vec![TypeExpr::Named(trait_name, span)],
-                span,
+                vec![TypeExpr::Named(trait_name, trait_span)],
+                span.with_end(self.prev_span()),
             ));
         }
-        let (name, _) = self.ident()?;
+        // Closure23r2: a hyphenated names-import rename
+        // in type position (`let b: My-Box<Int>`).
+        let (name, _) = match self.eat_hyphenated_rename() {
+            Some(pair) => pair,
+            None => self.ident()?,
+        };
         match name.as_str() {
             "Array" => {
                 self.expect(&Tok::Lt, "`<`")?;
@@ -5091,13 +5948,30 @@ impl Parser {
                 Ok(TypeExpr::List(Box::new(inner), span))
             }
             _ => {
+                // Closure23: an import-qualified type
+                // (`b::Box`, `core-lib::Box`), optionally
+                // generic (`b::Box<Int>`): `$assoc` with
+                // the type arguments after owner/member,
+                // which the loader rewrites to the target
+                // declaration (keeping the arguments).
+                let name = if self.hyphenated_continuation_ahead() {
+                    self.parse_hyphenated_segments(name)?
+                } else {
+                    name
+                };
                 if self.eat(&Tok::ColonColon) {
                     let (assoc, _) = self.ident()?;
-                    return Ok(TypeExpr::Generic(
-                        "$assoc".to_string(),
-                        vec![TypeExpr::Named(name, span), TypeExpr::Named(assoc, span)],
-                        span,
-                    ));
+                    let mut args = vec![TypeExpr::Named(name, span), TypeExpr::Named(assoc, span)];
+                    if self.eat(&Tok::Lt) {
+                        loop {
+                            args.push(self.parse_type()?);
+                            if !self.eat(&Tok::Comma) {
+                                break;
+                            }
+                        }
+                        self.expect_gt()?;
+                    }
+                    return Ok(TypeExpr::Generic("$assoc".to_string(), args, span));
                 }
                 if self.eat(&Tok::Lt) {
                     let mut args = Vec::new();
@@ -5240,17 +6114,43 @@ impl Parser {
                     if matches!(self.peek(), Tok::Ident(_)) && *self.peek2() == Tok::Colon {
                         let (label, lspan) = self.ident()?;
                         self.bump(); // `:`
+                                     // Preserving parse: the statement
+                                     // span starts at the label, so a
+                                     // comment between `label:` and the
+                                     // loop keyword is not claimed as a
+                                     // leading comment (closure23
+                                     // round 2).
+                        let preserve = self.preserve_source;
+                        let labeled = |stmt: Stmt| {
+                            let mut stmt = stmt;
+                            if preserve {
+                                match &mut stmt {
+                                    Stmt::While { span, .. }
+                                    | Stmt::WhileLet { span, .. }
+                                    | Stmt::For { span, .. }
+                                    | Stmt::ForEach { span, .. } => {
+                                        span.line = lspan.line;
+                                        span.col = lspan.col;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            stmt
+                        };
                         match self.peek() {
                             Tok::While => {
-                                stmts.push(self.parse_while(Some(label))?);
+                                let stmt = self.parse_while(Some(label))?;
+                                stmts.push(labeled(stmt));
                                 continue;
                             }
                             Tok::Loop => {
-                                stmts.push(self.parse_loop(Some(label))?);
+                                let stmt = self.parse_loop(Some(label))?;
+                                stmts.push(labeled(stmt));
                                 continue;
                             }
                             Tok::For => {
-                                stmts.push(self.parse_for(Some(label))?);
+                                let stmt = self.parse_for(Some(label))?;
+                                stmts.push(labeled(stmt));
                                 continue;
                             }
                             _ => {
@@ -5446,6 +6346,40 @@ impl Parser {
                     Tok::At => !upper,
                     // `let Some(x) = ...` / `let Point { x } = ...`
                     Tok::LParen | Tok::LBrace => upper,
+                    // Closure23: a qualified pattern head
+                    // (`let v2::Mood::Wild(n) = ... else`,
+                    // `let core-lib::Mood::Wild(n) = ...`).
+                    Tok::ColonColon | Tok::Minus => {
+                        let mut i = self.pos + 1;
+                        let mut qualified = false;
+                        loop {
+                            match self.toks.get(i + 1).map(|t| &t.tok) {
+                                Some(Tok::ColonColon)
+                                    if matches!(
+                                        self.toks.get(i + 2).map(|t| &t.tok),
+                                        Some(Tok::Ident(_))
+                                    ) =>
+                                {
+                                    qualified = true;
+                                    i += 2;
+                                }
+                                Some(Tok::Minus)
+                                    if matches!(
+                                        self.toks.get(i + 2).map(|t| &t.tok),
+                                        Some(Tok::Ident(_))
+                                    ) =>
+                                {
+                                    i += 2;
+                                }
+                                _ => break,
+                            }
+                        }
+                        qualified
+                            && matches!(
+                                self.toks.get(i + 1).map(|t| &t.tok),
+                                Some(Tok::LParen | Tok::LBrace | Tok::Eq)
+                            )
+                    }
                     _ => false,
                 }
             }
@@ -5516,7 +6450,11 @@ impl Parser {
         if self.preserve_source {
             stmts.push(Stmt::GuardLet {
                 name,
-                span,
+                // Record the end so a trailing comment
+                // after the else block stays trailing
+                // (closure23 round 2: it moved to a
+                // leading line on the second format).
+                span: span.with_end(self.prev_span()),
                 value: scrutinee,
                 els,
             });
@@ -5647,7 +6585,7 @@ impl Parser {
                 mutable,
                 value: scrutinee,
                 els,
-                span,
+                span: span.with_end(self.prev_span()),
             });
             let (rest_stmts, rest_tail) = self.parse_block_contents()?;
             stmts.extend(rest_stmts);
@@ -5793,7 +6731,7 @@ impl Parser {
                 }
                 let span = self.bump().span;
                 match self.parse_unary() {
-                    Ok(rhs) => match pipeline_insert(lhs.unwrap(), rhs, span) {
+                    Ok(rhs) => match self.pipeline_join(lhs.unwrap(), rhs, span) {
                         Ok(joined) => lhs = Ok(joined),
                         Err(e) => {
                             lhs = Err(e);
@@ -5824,6 +6762,7 @@ impl Parser {
                     format!("`{kw} let` chain is too long (at most 32 segments)"),
                 ));
             }
+            let let_span = self.span();
             if self.eat(&Tok::Let) {
                 let pattern = self.parse_pattern()?;
                 if matches!(pattern, Pattern::Binding(_) | Pattern::Wildcard) {
@@ -5837,7 +6776,7 @@ impl Parser {
                 }
                 self.expect(&Tok::Eq, "`=` after pattern")?;
                 let scrutinee = self.parse_chain_expr()?;
-                segs.push(LetChainSeg::Pattern(pattern, scrutinee));
+                segs.push(LetChainSeg::Pattern(pattern, scrutinee, let_span));
             } else {
                 let cond = self.parse_chain_expr()?;
                 segs.push(LetChainSeg::Cond(cond));
@@ -5857,7 +6796,7 @@ impl Parser {
         let mut inner = then;
         for seg in segs.into_iter().rev() {
             let expr = match seg {
-                LetChainSeg::Pattern(pattern, scrutinee) => Expr {
+                LetChainSeg::Pattern(pattern, scrutinee, _) => Expr {
                     kind: ExprKind::Match(
                         Box::new(scrutinee),
                         vec![
@@ -6416,9 +7355,79 @@ impl Parser {
             self.chain_tick(&mut chain)?;
             let span = self.bump().span;
             let rhs = self.parse_unary()?;
-            lhs = pipeline_insert(lhs, rhs, span)?;
+            lhs = self.pipeline_join(lhs, rhs, span)?;
         }
         Ok(lhs)
+    }
+
+    /// Join a pipeline stage: a normal parse inserts the
+    /// left side as the first argument of the right-hand
+    /// call; a source-preserving parse keeps `|>` as
+    /// written (closure23 round 2), after validating the
+    /// right-hand shape so both parses reject exactly
+    /// the same programs.
+    fn pipeline_join(&mut self, lhs: Expr, rhs: Expr, span: Span) -> PResult<Expr> {
+        if self.preserve_source {
+            // Validate the right-hand shape exactly as
+            // `pipeline_insert` would (a nested pipeline
+            // on the right, `x |> (y |> g)`, is the call
+            // it desugars to in a normal parse).
+            fn rhs_ok(rhs: &Expr) -> bool {
+                match &rhs.kind {
+                    ExprKind::Call(..)
+                    | ExprKind::GenericCall(..)
+                    | ExprKind::Name(_)
+                    | ExprKind::Qualified(_)
+                    | ExprKind::Lambda { .. }
+                    | ExprKind::AsyncLambda { .. }
+                    | ExprKind::Pipeline(..) => true,
+                    ExprKind::Try(inner) | ExprKind::Await(inner) => rhs_ok(inner),
+                    ExprKind::Field(base, _) => {
+                        if matches!(
+                            base.kind,
+                            ExprKind::Call(..)
+                                | ExprKind::GenericCall(..)
+                                | ExprKind::Try(_)
+                                | ExprKind::Await(_)
+                                | ExprKind::Index(..)
+                                | ExprKind::Pipeline(..)
+                        ) {
+                            rhs_ok(base)
+                        } else {
+                            true
+                        }
+                    }
+                    ExprKind::Index(base, _) => {
+                        if matches!(
+                            base.kind,
+                            ExprKind::Call(..)
+                                | ExprKind::GenericCall(..)
+                                | ExprKind::Try(_)
+                                | ExprKind::Await(_)
+                                | ExprKind::Pipeline(..)
+                        ) {
+                            rhs_ok(base)
+                        } else {
+                            true
+                        }
+                    }
+                    _ => false,
+                }
+            }
+            if !rhs_ok(&rhs) {
+                return Err(Diagnostic::new(
+                    rhs.span,
+                    "E002",
+                    "the right side of `|>` must be a call or a callable: write `x |> f`, `x |> f(a)`, `x |> obj.method(a)` or `x |> |v| ...`",
+                ));
+            }
+            self.meta_expanded = true;
+            return Ok(Expr {
+                kind: ExprKind::Pipeline(Box::new(lhs), Box::new(rhs)),
+                span,
+            });
+        }
+        pipeline_insert(lhs, rhs, span)
     }
 
     /// `a ?? b`: `a` if it is `Some`, else `b` (right
@@ -7072,6 +8081,17 @@ impl Parser {
                     });
                 }
                 self.expect(&Tok::RParen, "`)`")?;
+                if self.preserve_source {
+                    // Record the closing paren as the
+                    // expression's end (closure22 stage 9)
+                    // so the formatter can keep a comment
+                    // inside dropped parentheses in place;
+                    // the start stays the inner expression's.
+                    // A normal parse is unchanged.
+                    let mut first = first;
+                    first.span = first.span.with_end(self.prev_span());
+                    return Ok(first);
+                }
                 Ok(first)
             }
             Tok::LBracket => {
@@ -7172,6 +8192,95 @@ impl Parser {
                 Ok(m)
             }
             Tok::Ident(name) => {
+                // Closure23r2: a hyphenated names-import
+                // rename (`my-foo()`, `my-macro!(...)`,
+                // `My-Box { ... }`, `My-Mood::Wild(n)`,
+                // `my-foo::<Int>(...)`) is one name.
+                if self.hyphenated_rename_ahead().is_some() {
+                    let (rename, _) = self.eat_hyphenated_rename().unwrap();
+                    if *self.peek() == Tok::Bang && *self.peek2() == Tok::LParen {
+                        self.meta_expanded = true;
+                        self.bump(); // !
+                        let args = self.parse_call_args()?;
+                        if self.preserve_source {
+                            return Ok(Expr {
+                                kind: ExprKind::MacroCall(rename, args),
+                                span: span.with_end(self.prev_span()),
+                            });
+                        }
+                        return Ok(Expr {
+                            kind: ExprKind::Call(
+                                Box::new(Expr {
+                                    kind: ExprKind::Name(format!("$macro${rename}")),
+                                    span,
+                                }),
+                                args,
+                            ),
+                            span,
+                        });
+                    }
+                    if !self.no_struct_lit
+                        && *self.peek() == Tok::LBrace
+                        && rename.chars().next().is_some_and(|c| c.is_uppercase())
+                        && (*self.peek2() == Tok::RBrace
+                            || (matches!(self.peek2(), Tok::Ident(_))
+                                && *self.peek_at(2) == Tok::Colon))
+                    {
+                        self.bump(); // {
+                        let mut fields = Vec::new();
+                        if *self.peek() != Tok::RBrace {
+                            loop {
+                                let (fname, fspan) = self.ident()?;
+                                self.expect(&Tok::Colon, "`:`")?;
+                                let value = self.parse_expr()?;
+                                fields.push((fname, value, fspan));
+                                if !self.eat(&Tok::Comma) {
+                                    break;
+                                }
+                                if *self.peek() == Tok::RBrace {
+                                    break;
+                                }
+                            }
+                        }
+                        self.expect(&Tok::RBrace, "`}`")?;
+                        return Ok(Expr {
+                            kind: ExprKind::StructLit(rename, fields),
+                            span: span.with_end(self.prev_span()),
+                        });
+                    }
+                    return self.parse_qualified_tail(vec![rename], span);
+                }
+                // Closure23: a hyphenated qualifier
+                // (`core-lib::name`, `core-lib::m!(...)`).
+                if self.hyphenated_qualifier_ahead() {
+                    self.bump(); // first segment
+                    let qualifier = self.parse_hyphenated_segments(name)?;
+                    self.expect(&Tok::ColonColon, "`::`")?;
+                    let (member, _) = self.ident()?;
+                    if *self.peek() == Tok::Bang && *self.peek2() == Tok::LParen {
+                        self.meta_expanded = true;
+                        self.bump(); // !
+                        let args = self.parse_call_args()?;
+                        let qname = format!("{qualifier}::{member}");
+                        if self.preserve_source {
+                            return Ok(Expr {
+                                kind: ExprKind::MacroCall(qname, args),
+                                span: span.with_end(self.prev_span()),
+                            });
+                        }
+                        return Ok(Expr {
+                            kind: ExprKind::Call(
+                                Box::new(Expr {
+                                    kind: ExprKind::Name(format!("$macro${qname}")),
+                                    span,
+                                }),
+                                args,
+                            ),
+                            span,
+                        });
+                    }
+                    return self.parse_qualified_tail(vec![qualifier, member], span);
+                }
                 // Alias-imported macro: alias::name!(args)
                 // (closure16-e). Only this exact shape is
                 // claimed, so `Type::Variant` paths and
@@ -7210,7 +8319,17 @@ impl Parser {
                     self.meta_expanded = true;
                     self.bump(); // name
                     self.bump(); // !
-                    let args = self.parse_call_args()?;
+                                 // Closure23r2: a reflection form may
+                                 // take a generic instantiation
+                                 // (`field_count!(Box<Int>)`).
+                    let args = if REFLECTION_FORMS.contains(&name.as_str()) {
+                        match self.parse_reflection_generic_args() {
+                            Some(args) => args,
+                            None => self.parse_call_args()?,
+                        }
+                    } else {
+                        self.parse_call_args()?
+                    };
                     if self.preserve_source {
                         return Ok(Expr {
                             kind: ExprKind::MacroCall(name, args),
@@ -7271,41 +8390,234 @@ impl Parser {
                     }
                 }
                 self.bump();
-                if *self.peek() == Tok::ColonColon && matches!(self.peek2(), Tok::Lt) {
-                    self.bump(); // ::
-                    self.bump(); // <
-                    let mut type_args = Vec::new();
-                    loop {
-                        type_args.push(self.parse_type()?);
-                        if !self.eat(&Tok::Comma) {
-                            break;
-                        }
-                    }
-                    self.expect_gt()?;
-                    let args = self.parse_call_args()?;
-                    return Ok(Expr {
-                        kind: ExprKind::GenericCall(name, type_args, args),
-                        span: span.with_end(self.prev_span()),
-                    });
-                }
-                if *self.peek() == Tok::ColonColon {
-                    let mut parts = vec![name];
-                    while self.eat(&Tok::ColonColon) {
-                        let (part, _) = self.ident()?;
-                        parts.push(part);
-                    }
-                    Ok(Expr {
-                        kind: ExprKind::Qualified(parts),
-                        span,
-                    })
-                } else {
-                    Ok(Expr {
-                        kind: ExprKind::Name(name),
-                        span,
-                    })
-                }
+                self.parse_qualified_tail(vec![name], span)
             }
             _ => Err(self.err_expected("expression")),
+        }
+    }
+
+    /// Closure23r2: reflection over a generic
+    /// instantiation (`field_count!(Box<Int>)`,
+    /// `variant_count!(v2::Mood<Int>)`,
+    /// `type_name!(core-lib::Box<List<Int>>)`). Called
+    /// with the reflection form and `!` consumed and
+    /// `(` ahead. Speculative: only the exact shape
+    /// `Head<Type, ...>` followed by `,` or `)` is
+    /// claimed; anything else restores the position and
+    /// the ordinary call-argument parse (and the
+    /// expander's diagnostic) applies unchanged. The
+    /// claimed first argument encodes the seed lookup
+    /// key, the written type-argument count and the
+    /// display form for the expander; a preserving
+    /// (formatter) parse stores the display form alone.
+    fn parse_reflection_generic_args(&mut self) -> Option<Vec<Expr>> {
+        let saved = self.pos;
+        let attempt = (|| -> PResult<Option<Vec<Expr>>> {
+            let span = self.expect(&Tok::LParen, "`(`")?;
+            let head_span = self.span();
+            let (lookup, display) = if let Some((rename, _)) = self.eat_hyphenated_rename() {
+                if *self.peek() == Tok::ColonColon && matches!(self.peek2(), Tok::Ident(_)) {
+                    self.bump(); // `::`
+                    let (member, _) = self.ident()?;
+                    (format!("{rename}${member}"), format!("{rename}::{member}"))
+                } else {
+                    (rename.clone(), rename)
+                }
+            } else if self.hyphenated_qualifier_ahead() {
+                let (first, _) = self.ident()?;
+                let qualifier = self.parse_hyphenated_segments(first)?;
+                self.expect(&Tok::ColonColon, "`::`")?;
+                let (member, _) = self.ident()?;
+                (
+                    format!("{}${member}", sanitize_qualifier(&qualifier)),
+                    format!("{qualifier}::{member}"),
+                )
+            } else {
+                let (first, _) = self.ident()?;
+                if *self.peek() == Tok::ColonColon && matches!(self.peek2(), Tok::Ident(_)) {
+                    self.bump(); // `::`
+                    let (member, _) = self.ident()?;
+                    (
+                        format!("{}${member}", sanitize_qualifier(&first)),
+                        format!("{first}::{member}"),
+                    )
+                } else {
+                    (first.clone(), first)
+                }
+            };
+            if *self.peek() != Tok::Lt {
+                return Ok(None);
+            }
+            self.bump(); // `<`
+            let mut type_args = Vec::new();
+            loop {
+                type_args.push(self.parse_type()?);
+                if !self.eat(&Tok::Comma) {
+                    break;
+                }
+            }
+            self.expect_gt()?;
+            if !matches!(self.peek(), Tok::Comma | Tok::RParen) {
+                return Ok(None);
+            }
+            let display = format!(
+                "{display}<{}>",
+                type_args
+                    .iter()
+                    .map(crate::fmt::ty)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            // Closure24: the written type arguments
+            // travel with the reflection form in a
+            // synthetic `$reflect$typecheck` wrapper,
+            // so the checker type-checks them (unknown
+            // type, nested unknown, wrong nested
+            // arity) instead of discarding them after
+            // the display form. A preserving
+            // (formatter) parse keeps the display form
+            // alone, exactly as written.
+            let first = if self.preserve_source {
+                Expr {
+                    kind: ExprKind::Name(display.clone()),
+                    span: head_span.with_end(self.prev_span()),
+                }
+            } else {
+                let encoded = Expr {
+                    kind: ExprKind::Name(format!(
+                        "$reflect$\u{1}{lookup}\u{1}{}\u{1}{display}",
+                        type_args.len()
+                    )),
+                    span: head_span.with_end(self.prev_span()),
+                };
+                Expr {
+                    kind: ExprKind::GenericCall(
+                        "$reflect$typecheck".to_string(),
+                        type_args,
+                        vec![encoded],
+                    ),
+                    span: head_span.with_end(self.prev_span()),
+                }
+            };
+            let mut args = vec![first];
+            while self.eat(&Tok::Comma) {
+                if *self.peek() == Tok::RParen {
+                    break;
+                }
+                if matches!(self.peek(), Tok::Ident(_)) && *self.peek2() == Tok::Colon {
+                    let (aname, aspan) = self.ident()?;
+                    self.bump(); // `:`
+                    let value = self.parse_expr()?;
+                    args.push(if self.preserve_source {
+                        Expr {
+                            kind: ExprKind::NamedArg(aname, Box::new(value)),
+                            span: aspan,
+                        }
+                    } else {
+                        Expr {
+                            kind: ExprKind::StructLit(
+                                "$named".to_string(),
+                                vec![(aname, value, aspan)],
+                            ),
+                            span: aspan,
+                        }
+                    });
+                } else {
+                    args.push(self.parse_expr()?);
+                }
+            }
+            self.expect(&Tok::RParen, "`)`")?;
+            let _ = span;
+            Ok(Some(args))
+        })();
+        match attempt {
+            Ok(Some(args)) => Some(args),
+            _ => {
+                self.pos = saved;
+                None
+            }
+        }
+    }
+
+    /// The tail of a name/path primary (closure23):
+    /// further `::segment`s, an explicit generic call
+    /// (`pick::<Int>(...)`, `b::pick::<Int>(...)`), a
+    /// qualified struct literal (`b::Box { v: 1 }`),
+    /// or the plain name / qualified path itself.
+    fn parse_qualified_tail(&mut self, mut parts: Vec<String>, span: Span) -> PResult<Expr> {
+        while *self.peek() == Tok::ColonColon && !matches!(self.peek2(), Tok::Lt) {
+            self.bump(); // ::
+            let (part, _) = self.ident()?;
+            parts.push(part);
+        }
+        if *self.peek() == Tok::ColonColon && matches!(self.peek2(), Tok::Lt) {
+            self.bump(); // ::
+            self.bump(); // <
+            let mut type_args = Vec::new();
+            loop {
+                type_args.push(self.parse_type()?);
+                if !self.eat(&Tok::Comma) {
+                    break;
+                }
+            }
+            self.expect_gt()?;
+            let args = self.parse_call_args()?;
+            return Ok(Expr {
+                kind: ExprKind::GenericCall(parts.join("::"), type_args, args),
+                span: span.with_end(self.prev_span()),
+            });
+        }
+        if parts.len() >= 2
+            && !self.no_struct_lit
+            && *self.peek() == Tok::LBrace
+            && parts
+                .last()
+                .is_some_and(|last| last.chars().next().is_some_and(|c| c.is_uppercase()))
+        {
+            // `{ ident :` / `{}` distinguishes a literal
+            // from a block, as for a plain struct literal.
+            let second = self.toks.get(self.pos + 1).map(|t| &t.tok);
+            let third = self.toks.get(self.pos + 2).map(|t| &t.tok);
+            if second == Some(&Tok::RBrace) {
+                self.bump(); // {
+                self.bump(); // }
+                return Ok(Expr {
+                    kind: ExprKind::StructLit(parts.join("::"), Vec::new()),
+                    span: span.with_end(self.prev_span()),
+                });
+            }
+            if matches!(second, Some(Tok::Ident(_))) && third == Some(&Tok::Colon) {
+                self.bump(); // {
+                let mut fields = Vec::new();
+                loop {
+                    let (fname, fspan) = self.ident()?;
+                    self.expect(&Tok::Colon, "`:`")?;
+                    let value = self.parse_expr()?;
+                    fields.push((fname, value, fspan));
+                    if !self.eat(&Tok::Comma) {
+                        break;
+                    }
+                    if *self.peek() == Tok::RBrace {
+                        break;
+                    }
+                }
+                self.expect(&Tok::RBrace, "`}`")?;
+                return Ok(Expr {
+                    kind: ExprKind::StructLit(parts.join("::"), fields),
+                    span: span.with_end(self.prev_span()),
+                });
+            }
+        }
+        if parts.len() >= 2 {
+            Ok(Expr {
+                kind: ExprKind::Qualified(parts),
+                span,
+            })
+        } else {
+            Ok(Expr {
+                kind: ExprKind::Name(parts.pop().unwrap_or_default()),
+                span,
+            })
         }
     }
 
@@ -7544,12 +8856,45 @@ impl Parser {
                 Ok(Pattern::Literal(LitPat::Bool(false)))
             }
             Tok::Ident(name) => {
-                self.bump();
+                // Closure23r2: a hyphenated names-import
+                // rename as a pattern head
+                // (`My-Mood::Wild(n)`, `My-Box { v, .. }`,
+                // `My-Dog(d)`).
+                let renamed = self.eat_hyphenated_rename().map(|(name, _)| name);
+                if renamed.is_none() {
+                    self.bump();
+                }
+                let name = renamed.unwrap_or(name);
                 // `name @ pattern` binds the whole value too.
-                if !name.chars().next().is_some_and(|c| c.is_uppercase()) && self.eat(&Tok::At) {
+                if !name.contains('-')
+                    && !name.chars().next().is_some_and(|c| c.is_uppercase())
+                    && *self.peek() == Tok::At
+                {
+                    self.bump(); // `@`
                     let inner = self.parse_pattern_atom()?;
                     return Ok(Pattern::At(name, Box::new(inner)));
                 }
+                // Closure23: a qualified pattern head —
+                // `Mood::Wild(n)`, `v2::Mood::Wild(n)`,
+                // `core-lib::Mood::Wild`, a qualified
+                // class pattern `v2::Dog(d)`, or a
+                // qualified struct pattern
+                // `v2::Point { x, .. }`. Stored as
+                // written; the loader rewrites the
+                // qualifier through its alias maps and
+                // the checker validates the owner.
+                let mut name = name;
+                if !name.contains('-') && self.hyphenated_continuation_ahead() {
+                    name = self.parse_hyphenated_segments(name)?;
+                }
+                let mut qualified = false;
+                while self.eat(&Tok::ColonColon) {
+                    let (member, _) = self.ident()?;
+                    name = format!("{name}::{member}");
+                    qualified = true;
+                }
+                let head_is_type =
+                    qualified || name.chars().next().is_some_and(|c| c.is_uppercase());
                 if self.eat(&Tok::LParen) {
                     let mut bindings = Vec::new();
                     loop {
@@ -7565,9 +8910,7 @@ impl Parser {
                     }
                     self.expect(&Tok::RParen, "`)`")?;
                     Ok(Pattern::Variant(name, bindings))
-                } else if name.chars().next().is_some_and(|c| c.is_uppercase())
-                    && *self.peek() == Tok::LBrace
-                {
+                } else if head_is_type && *self.peek() == Tok::LBrace {
                     // Struct pattern: `Point { x, y: py, .. }`.
                     self.bump(); // `{`
                     let mut fields: Vec<(String, Pattern)> = Vec::new();
@@ -7605,7 +8948,7 @@ impl Parser {
                     }
                     self.expect(&Tok::RBrace, "`}`")?;
                     Ok(Pattern::Struct { name, fields, rest })
-                } else if name.chars().next().is_some_and(|c| c.is_uppercase()) {
+                } else if head_is_type {
                     Ok(Pattern::Variant(name, Vec::new()))
                 } else {
                     Ok(Pattern::Binding(name))
@@ -7788,6 +9131,89 @@ fn conjoin(clauses: Vec<Expr>, span: Span) -> Expr {
 /// or a key of `map` (see `ContractSeed::renamed`).
 /// Capitalized names are types/variants, which rich
 /// imports either rename through the map or leave valid.
+/// Closure24: decode a scope-set reference name
+/// (see the loader's `scope_set_name`) into its
+/// provider declaration names.
+fn scope_set_targets(name: &str) -> Option<Vec<String>> {
+    if name.starts_with('$') {
+        return None;
+    }
+    let (_, encoded) = name.split_once("$scope$")?;
+    if encoded.is_empty() {
+        return None;
+    }
+    let mut targets = Vec::new();
+    for part in encoded.split('+') {
+        let mut target = String::new();
+        let mut chars = part.chars();
+        while let Some(c) = chars.next() {
+            if c == '%' {
+                let hex: String = chars.by_ref().take(2).collect();
+                match hex.as_str() {
+                    "24" => target.push('$'),
+                    "25" => target.push('%'),
+                    "2B" => target.push('+'),
+                    _ => return None,
+                }
+            } else {
+                target.push(c);
+            }
+        }
+        targets.push(target);
+    }
+    Some(targets)
+}
+
+fn scope_set_name(base: &str, targets: &[String]) -> String {
+    let encoded: Vec<String> = targets
+        .iter()
+        .map(|target| {
+            target
+                .replace('%', "%25")
+                .replace('$', "%24")
+                .replace('+', "%2B")
+        })
+        .collect();
+    format!("{base}$scope${}", encoded.join("+"))
+}
+
+/// Closure24: rename the provider targets encoded
+/// in a scope-set name through a clause rename map.
+fn rename_scope_set_name(
+    name: &str,
+    map: &std::collections::HashMap<String, Expr>,
+) -> Option<String> {
+    let targets = scope_set_targets(name)?;
+    let base = name.split_once("$scope$")?.0;
+    let mut changed = false;
+    let renamed: Vec<String> = targets
+        .iter()
+        .map(|target| {
+            let new = match map.get(target) {
+                Some(Expr {
+                    kind: ExprKind::Name(new),
+                    ..
+                }) => new.clone(),
+                _ => target
+                    .split_once("$pin$")
+                    .and_then(|(pin_base, _)| match map.get(pin_base) {
+                        Some(Expr {
+                            kind: ExprKind::Name(new),
+                            ..
+                        }) => Some(new.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| target.clone()),
+            };
+            if new != *target {
+                changed = true;
+            }
+            new
+        })
+        .collect();
+    changed.then(|| scope_set_name(base, &renamed))
+}
+
 fn clause_has_unmapped_free(
     e: &Expr,
     params: &[String],
@@ -7795,6 +9221,18 @@ fn clause_has_unmapped_free(
 ) -> bool {
     match &e.kind {
         ExprKind::Name(n) => {
+            // Closure24: a scope-set reference binds
+            // its encoded provider declarations; it
+            // is unmapped only when a provider target
+            // is a plain name absent from the map
+            // (pinned/hidden targets are final names
+            // of a copy the map renames by base or
+            // exact key, checked in `rename_names`).
+            if let Some(targets) = scope_set_targets(n) {
+                return targets
+                    .iter()
+                    .any(|target| !target.contains('$') && !map.contains_key(target));
+            }
             n.chars()
                 .next()
                 .is_some_and(|c| c.is_lowercase() || c == '_')
@@ -7816,10 +9254,28 @@ fn clause_has_unmapped_free(
                     .iter()
                     .any(|a| clause_has_unmapped_free(a, params, map))
         }
-        ExprKind::GenericCall(_, _, args) | ExprKind::ListLit(args) | ExprKind::TupleLit(args) => {
-            args.iter()
-                .any(|a| clause_has_unmapped_free(a, params, map))
+        ExprKind::GenericCall(name, _, args) => {
+            // Closure24: the generic callee name is a
+            // free reference like any other.
+            let callee_unmapped = if let Some(targets) = scope_set_targets(name) {
+                targets
+                    .iter()
+                    .any(|target| !target.contains('$') && !map.contains_key(target))
+            } else {
+                name.chars()
+                    .next()
+                    .is_some_and(|c| c.is_lowercase() || c == '_')
+                    && !params.contains(name)
+                    && !map.contains_key(name)
+            };
+            callee_unmapped
+                || args
+                    .iter()
+                    .any(|a| clause_has_unmapped_free(a, params, map))
         }
+        ExprKind::ListLit(args) | ExprKind::TupleLit(args) => args
+            .iter()
+            .any(|a| clause_has_unmapped_free(a, params, map)),
         ExprKind::StructLit(_, fields) => fields
             .iter()
             .any(|(_, v, _)| clause_has_unmapped_free(v, params, map)),
@@ -7873,11 +9329,50 @@ fn clause_stmt_has_unmapped_free(
     }
 }
 
+fn rename_type_names(ty: &mut TypeExpr, map: &std::collections::HashMap<String, Expr>) {
+    match ty {
+        TypeExpr::Named(name, _) | TypeExpr::Generic(name, _, _) => {
+            if let Some(Expr {
+                kind: ExprKind::Name(new),
+                ..
+            }) = map.get(name)
+            {
+                *name = new.clone();
+            }
+            if let TypeExpr::Generic(_, args, _) = ty {
+                for arg in args {
+                    rename_type_names(arg, map);
+                }
+            }
+        }
+        TypeExpr::Option(inner, _) | TypeExpr::List(inner, _) | TypeExpr::Ref(_, inner, _) => {
+            rename_type_names(inner, map)
+        }
+        TypeExpr::Result(a, b, _) => {
+            rename_type_names(a, map);
+            rename_type_names(b, map);
+        }
+        TypeExpr::Tuple(ts, _) => {
+            for t in ts {
+                rename_type_names(t, map);
+            }
+        }
+        TypeExpr::Fn(params, ret, _) => {
+            for param in params {
+                rename_type_names(param, map);
+            }
+            rename_type_names(ret, map);
+        }
+    }
+}
+
 fn rename_names(e: &mut Expr, map: &std::collections::HashMap<String, Expr>) {
     match &mut e.kind {
         ExprKind::Name(n) => {
             if let Some(replacement) = map.get(n) {
                 *e = replacement.clone();
+            } else if let Some(new) = rename_scope_set_name(n, map) {
+                *n = new;
             }
         }
         ExprKind::Lambda { params, body, .. } | ExprKind::AsyncLambda { params, body, .. } => {
@@ -7905,7 +9400,24 @@ fn rename_names(e: &mut Expr, map: &std::collections::HashMap<String, Expr>) {
                 rename_names(a, map);
             }
         }
-        ExprKind::GenericCall(_, _, args) | ExprKind::ListLit(args) | ExprKind::TupleLit(args) => {
+        ExprKind::GenericCall(name, type_args, args) => {
+            if let Some(Expr {
+                kind: ExprKind::Name(new),
+                ..
+            }) = map.get(name)
+            {
+                *name = new.clone();
+            } else if let Some(new) = rename_scope_set_name(name, map) {
+                *name = new;
+            }
+            for ty in type_args {
+                rename_type_names(ty, map);
+            }
+            for a in args {
+                rename_names(a, map);
+            }
+        }
+        ExprKind::ListLit(args) | ExprKind::TupleLit(args) => {
             for a in args {
                 rename_names(a, map);
             }
@@ -9549,7 +11061,7 @@ fn gen_transform_stmt(
         } => {
             for seg in segs {
                 match seg {
-                    LetChainSeg::Pattern(_, scrut) => {
+                    LetChainSeg::Pattern(_, scrut, _) => {
                         gen_transform_expr(scrut, in_defer, lazy, yield_checks)?
                     }
                     LetChainSeg::Cond(cond) => {
@@ -9569,7 +11081,7 @@ fn gen_transform_stmt(
         Stmt::WhileLet { segs, body, .. } => {
             for seg in segs {
                 match seg {
-                    LetChainSeg::Pattern(_, scrut) => {
+                    LetChainSeg::Pattern(_, scrut, _) => {
                         gen_transform_expr(scrut, in_defer, lazy, yield_checks)?
                     }
                     LetChainSeg::Cond(cond) => {
@@ -9615,7 +11127,7 @@ fn gen_transform_expr(
         ExprKind::IfLet(segs, then, els) => {
             for seg in segs {
                 match seg {
-                    LetChainSeg::Pattern(_, scrut) => {
+                    LetChainSeg::Pattern(_, scrut, _) => {
                         gen_transform_expr(scrut, in_defer, lazy, yield_checks)?
                     }
                     LetChainSeg::Cond(cond) => {
@@ -9726,7 +11238,7 @@ fn gen_transform_expr(
             }
             Ok(())
         }
-        ExprKind::Coalesce(a, b) => {
+        ExprKind::Coalesce(a, b) | ExprKind::Pipeline(a, b) => {
             gen_transform_expr(a, in_defer, lazy, yield_checks)?;
             gen_transform_expr(b, in_defer, lazy, yield_checks)
         }
@@ -12724,7 +14236,7 @@ fn map_stmt(stmt: &mut Stmt, f: &mut dyn FnMut(&mut Expr) -> PResult<()>) -> PRe
         } => {
             for seg in segs {
                 match seg {
-                    LetChainSeg::Pattern(_, scrut) => map_expr(scrut, f)?,
+                    LetChainSeg::Pattern(_, scrut, _) => map_expr(scrut, f)?,
                     LetChainSeg::Cond(cond) => map_expr(cond, f)?,
                 }
             }
@@ -12740,7 +14252,7 @@ fn map_stmt(stmt: &mut Stmt, f: &mut dyn FnMut(&mut Expr) -> PResult<()>) -> PRe
         Stmt::WhileLet { segs, body, .. } => {
             for seg in segs {
                 match seg {
-                    LetChainSeg::Pattern(_, scrut) => map_expr(scrut, f)?,
+                    LetChainSeg::Pattern(_, scrut, _) => map_expr(scrut, f)?,
                     LetChainSeg::Cond(cond) => map_expr(cond, f)?,
                 }
             }
@@ -12850,7 +14362,7 @@ fn map_expr(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> PResult<()>) -> PResul
                 }
             }
         }
-        ExprKind::Coalesce(a, b) => {
+        ExprKind::Coalesce(a, b) | ExprKind::Pipeline(a, b) => {
             map_expr(a, f)?;
             map_expr(b, f)?;
         }
@@ -12874,7 +14386,7 @@ fn map_expr(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> PResult<()>) -> PResul
         ExprKind::IfLet(segs, then, els) => {
             for seg in segs {
                 match seg {
-                    LetChainSeg::Pattern(_, scrut) => map_expr(scrut, f)?,
+                    LetChainSeg::Pattern(_, scrut, _) => map_expr(scrut, f)?,
                     LetChainSeg::Cond(cond) => map_expr(cond, f)?,
                 }
             }
@@ -13076,7 +14588,7 @@ impl Subst<'_> {
                     }
                 }
             }
-            ExprKind::Coalesce(a, b) => {
+            ExprKind::Coalesce(a, b) | ExprKind::Pipeline(a, b) => {
                 self.expr(a);
                 self.expr(b);
             }
@@ -13100,7 +14612,7 @@ impl Subst<'_> {
             ExprKind::IfLet(segs, then, els) => {
                 for seg in segs {
                     match seg {
-                        LetChainSeg::Pattern(_, scrut) => self.expr(scrut),
+                        LetChainSeg::Pattern(_, scrut, _) => self.expr(scrut),
                         LetChainSeg::Cond(cond) => self.expr(cond),
                     }
                 }
@@ -13211,7 +14723,7 @@ impl Subst<'_> {
             } => {
                 for seg in segs {
                     match seg {
-                        LetChainSeg::Pattern(_, scrut) => self.expr(scrut),
+                        LetChainSeg::Pattern(_, scrut, _) => self.expr(scrut),
                         LetChainSeg::Cond(cond) => self.expr(cond),
                     }
                 }
@@ -13230,7 +14742,7 @@ impl Subst<'_> {
                 self.bind_label(label);
                 for seg in segs {
                     match seg {
-                        LetChainSeg::Pattern(_, scrut) => self.expr(scrut),
+                        LetChainSeg::Pattern(_, scrut, _) => self.expr(scrut),
                         LetChainSeg::Cond(cond) => self.expr(cond),
                     }
                 }
@@ -13403,6 +14915,10 @@ struct Expander {
     macros: std::collections::HashMap<String, MacroDecl>,
     structs: std::collections::HashMap<String, Vec<String>>,
     enums: std::collections::HashMap<String, Vec<String>>,
+    /// Closure23r2: type-parameter counts, for
+    /// arity-checking a generic instantiation in a
+    /// reflection form.
+    arities: std::collections::HashMap<String, usize>,
     depth: usize,
     counter: usize,
 }
@@ -13518,14 +15034,79 @@ impl Expander {
     }
 
     fn reflection(&self, form: &str, args: &[Expr], span: Span) -> PResult<Expr> {
-        let type_name = match args.first() {
+        // Closure24: unwrap the type-argument
+        // carrier, expand the reflection form, and
+        // re-wrap the result so the checker
+        // type-checks the written type arguments.
+        if let Some(Expr {
+            kind: ExprKind::GenericCall(name, type_args, inner),
+            ..
+        }) = args.first()
+        {
+            if name == "$reflect$typecheck" && inner.len() == 1 {
+                let mut unwrapped: Vec<Expr> = vec![inner[0].clone()];
+                unwrapped.extend(args[1..].iter().cloned());
+                let result = self.reflection(form, &unwrapped, span)?;
+                return Ok(ex(
+                    ExprKind::GenericCall(
+                        "$reflect$typecheck".to_string(),
+                        type_args.clone(),
+                        vec![result],
+                    ),
+                    span,
+                ));
+            }
+        }
+        // Closure23: the type may be import-qualified
+        // (`field_count!(v2::Box)`,
+        // `variant_count!(core-lib::Mood)`), reaching a
+        // second copy's reflection data. The seed keys
+        // such a type `qualifier$Type` (sanitized
+        // qualifier); `type_name!` reports the name as
+        // written.
+        // Closure23r2: a generic instantiation
+        // (`field_count!(Box<Int>)`) arrives encoded
+        // with its seed lookup key, written
+        // type-argument count and display form; the
+        // count is checked against the declaration's
+        // type parameters below.
+        let mut written_arity: Option<usize> = None;
+        let (type_name, display_name) = match args.first() {
             Some(arg) => match &arg.kind {
-                ExprKind::Name(name) => name.clone(),
+                ExprKind::Name(name) if name.starts_with("$reflect$\u{1}") => {
+                    let parts: Vec<&str> = name["$reflect$".len()..].split('\u{1}').collect();
+                    // parts: ["", lookup, arity, display]
+                    if parts.len() == 4 {
+                        written_arity = parts[2].parse().ok();
+                        (parts[1].to_string(), parts[3].to_string())
+                    } else {
+                        (name.clone(), name.clone())
+                    }
+                }
+                ExprKind::Name(name) => (name.clone(), name.clone()),
+                ExprKind::Qualified(parts) if parts.len() == 2 => {
+                    let qualifier: String = parts[0]
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() || c == '_' {
+                                c
+                            } else {
+                                '_'
+                            }
+                        })
+                        .collect();
+                    (
+                        format!("{qualifier}${}", parts[1]),
+                        parts.join("::"),
+                    )
+                }
                 _ => {
                     return Err(Diagnostic::new(
                         arg.span,
                         "E205",
-                        format!("`{form}!(...)` takes a type name, as in `{form}!(Point)`"),
+                        format!(
+                            "`{form}!(...)` takes a type name, as in `{form}!(Point)` or `{form}!(alias::Point)`"
+                        ),
                     ))
                 }
             },
@@ -13533,18 +15114,48 @@ impl Expander {
                 return Err(Diagnostic::new(
                     span,
                     "E205",
-                    format!("`{form}!(...)` takes a type name, as in `{form}!(Point)`"),
+                    format!(
+                        "`{form}!(...)` takes a type name, as in `{form}!(Point)` or `{form}!(alias::Point)`"
+                    ),
                 ))
             }
         };
         let fields = self.structs.get(&type_name);
         let variants = self.enums.get(&type_name);
+        if let Some(written) = written_arity {
+            if fields.is_some() || variants.is_some() {
+                let declared = self.arities.get(&type_name).copied().unwrap_or(0);
+                let base = display_name
+                    .split('<')
+                    .next()
+                    .unwrap_or(&display_name)
+                    .to_string();
+                if declared == 0 {
+                    return Err(Diagnostic::new(
+                        span,
+                        "E205",
+                        format!(
+                            "`{base}` is not a generic type; write `{form}!({base})` without type arguments"
+                        ),
+                    ));
+                }
+                if written != declared {
+                    return Err(Diagnostic::new(
+                        span,
+                        "E205",
+                        format!(
+                            "`{base}` takes {declared} type argument(s) in `{form}!(...)`, found {written}"
+                        ),
+                    ));
+                }
+            }
+        }
         let unknown = || {
             Diagnostic::new(
                 span,
                 "E205",
                 format!(
-                    "reflection cannot see type `{type_name}`; it must be a struct, enum or class defined in this file or imported into it"
+                    "reflection cannot see type `{display_name}`; it must be a struct, enum or class defined in this file or imported into it"
                 ),
             )
         };
@@ -13563,7 +15174,7 @@ impl Expander {
                             span,
                             "E205",
                             format!(
-                                "`{type_name}` is an enum; use `variant_names!({type_name})` / `variant_count!({type_name})`"
+                                "`{display_name}` is an enum; use `variant_names!({display_name})` / `variant_count!({display_name})`"
                             ),
                         ))
                     }
@@ -13601,7 +15212,7 @@ impl Expander {
                             span,
                             "E205",
                             format!(
-                                "`{type_name}` is a struct; use `field_names!({type_name})` / `field_count!({type_name})`"
+                                "`{display_name}` is a struct; use `field_names!({display_name})` / `field_count!({display_name})`"
                             ),
                         ))
                     }
@@ -13619,7 +15230,7 @@ impl Expander {
                 if fields.is_none() && variants.is_none() {
                     return Err(unknown());
                 }
-                Ok(str_ex(&type_name, span))
+                Ok(str_ex(&display_name, span))
             }
             _ => unreachable!(),
         }
@@ -13821,7 +15432,10 @@ fn set_stmt_spans(stmt: &mut Stmt, span: Span) {
             *s = span;
             for seg in segs {
                 match seg {
-                    LetChainSeg::Pattern(_, scrut) => set_expr_spans(scrut, span),
+                    LetChainSeg::Pattern(_, scrut, seg_span) => {
+                        *seg_span = span;
+                        set_expr_spans(scrut, span);
+                    }
                     LetChainSeg::Cond(cond) => set_expr_spans(cond, span),
                 }
             }
@@ -13842,7 +15456,10 @@ fn set_stmt_spans(stmt: &mut Stmt, span: Span) {
             *s = span;
             for seg in segs {
                 match seg {
-                    LetChainSeg::Pattern(_, scrut) => set_expr_spans(scrut, span),
+                    LetChainSeg::Pattern(_, scrut, seg_span) => {
+                        *seg_span = span;
+                        set_expr_spans(scrut, span);
+                    }
                     LetChainSeg::Cond(cond) => set_expr_spans(cond, span),
                 }
             }
@@ -14414,6 +16031,14 @@ fn check_default_const_form(
             }
             true
         }
+        // Closure24: reflection over a generic
+        // instantiation in a default value: the
+        // wrapper only carries type arguments for
+        // the checker; the inner result is the
+        // constant.
+        ExprKind::GenericCall(name, _, args) if name == "$reflect$typecheck" && args.len() == 1 => {
+            return check_default_const_form(&args[0], const_names);
+        }
         _ => false,
     };
     if ok {
@@ -14439,6 +16064,9 @@ impl Parser {
             std::collections::HashMap::new();
         let mut enums: std::collections::HashMap<String, Vec<String>> =
             std::collections::HashMap::new();
+        // Closure23r2: reflection type-parameter counts.
+        let mut arities: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
         for item in &items {
             match item {
                 Item::Fn(decl) => {
@@ -14446,12 +16074,18 @@ impl Parser {
                 }
                 Item::Struct(decl) => {
                     declared.insert(decl.name.clone());
+                    arities
+                        .entry(decl.name.clone())
+                        .or_insert(decl.type_params.len());
                     structs
                         .entry(decl.name.clone())
                         .or_insert_with(|| decl.fields.iter().map(|(n, _, _)| n.clone()).collect());
                 }
                 Item::Enum(decl) => {
                     declared.insert(decl.name.clone());
+                    arities
+                        .entry(decl.name.clone())
+                        .or_insert(decl.type_params.len());
                     enums.entry(decl.name.clone()).or_insert_with(|| {
                         decl.variants.iter().map(|(n, _, _)| n.clone()).collect()
                     });
@@ -14470,6 +16104,9 @@ impl Parser {
                 }
                 Item::Class(decl) => {
                     declared.insert(decl.name.clone());
+                    arities
+                        .entry(decl.name.clone())
+                        .or_insert(decl.type_params.len());
                 }
                 Item::Import(..) | Item::Impl(_) => {}
                 // Source-preserving-parse items; expansion only
@@ -14571,6 +16208,14 @@ impl Parser {
                 .entry(name.clone())
                 .or_insert_with(|| variants.clone());
         }
+        for (name, arity) in &self.seeded_reflection_arities {
+            arities.entry(name.clone()).or_insert(*arity);
+        }
+        self.own_reflection_arities = arities
+            .iter()
+            .filter(|(name, _)| !self.seeded_reflection_arities.contains_key(*name))
+            .map(|(name, arity)| (name.clone(), *arity))
+            .collect();
         self.own_reflection_structs = structs
             .iter()
             .filter(|(name, _)| !self.seeded_reflection_structs.contains_key(*name))
@@ -14651,6 +16296,7 @@ impl Parser {
             macros,
             structs,
             enums,
+            arities,
             depth: 0,
             counter: 0,
         };
@@ -14685,6 +16331,7 @@ impl Parser {
         }
         let sigs = self.fn_sigs.clone();
         let method_sigs = self.method_sigs.clone();
+        let import_qualifiers = self.import_qualifiers.clone();
         map_items(&mut items, &mut |node| {
             let span = node.span;
             match &mut node.kind {
@@ -14711,12 +16358,22 @@ impl Parser {
                             }
                         }
                         ExprKind::Qualified(parts) if parts.len() == 2 => {
+                            // Closure23r2: `qualifier::fn(...)`
+                            // is an imported function, not an
+                            // associated function; its
+                            // named/default arguments resolve
+                            // in the merged-program pass
+                            // against that file's overload
+                            // alone, never against a same-name
+                            // method declared here.
                             let method = &parts[1];
-                            if let Some(candidates) = method_sigs.get(method) {
-                                if call_needs_resolution(args, candidates) {
-                                    let method = method.clone();
-                                    let candidates = candidates.clone();
-                                    resolve_call_candidates(&method, &candidates, args, span)?;
+                            if !import_qualifiers.contains(&parts[0]) {
+                                if let Some(candidates) = method_sigs.get(method) {
+                                    if call_needs_resolution(args, candidates) {
+                                        let method = method.clone();
+                                        let candidates = candidates.clone();
+                                        resolve_call_candidates(&method, &candidates, args, span)?;
+                                    }
                                 }
                             }
                         }
@@ -14947,7 +16604,10 @@ fn shift_stmt_spans(stmt: &mut Stmt, base: Span) {
             shift_span(span, base);
             for seg in segs {
                 match seg {
-                    LetChainSeg::Pattern(_, scrut) => shift_expr_spans(scrut, base),
+                    LetChainSeg::Pattern(_, scrut, seg_span) => {
+                        shift_span(seg_span, base);
+                        shift_expr_spans(scrut, base);
+                    }
                     LetChainSeg::Cond(cond) => shift_expr_spans(cond, base),
                 }
             }
@@ -14965,7 +16625,10 @@ fn shift_stmt_spans(stmt: &mut Stmt, base: Span) {
             shift_span(span, base);
             for seg in segs {
                 match seg {
-                    LetChainSeg::Pattern(_, scrut) => shift_expr_spans(scrut, base),
+                    LetChainSeg::Pattern(_, scrut, seg_span) => {
+                        shift_span(seg_span, base);
+                        shift_expr_spans(scrut, base);
+                    }
                     LetChainSeg::Cond(cond) => shift_expr_spans(cond, base),
                 }
             }
