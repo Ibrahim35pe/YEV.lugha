@@ -1700,3 +1700,2255 @@ fn dns11_dh_shared_from_key(key: &Dns11DhKey,
     return dns11_dh_shared_secret(
         &key.prime, &key.public_value, private_exponent);
 }
+
+// ---------- closure26-d: Kerberos 5 + GSS-API for TKEY ----------
+//
+// The named remainder was "Kerberos stack for TKEY"
+// (stages 12-13): TKEY mode 3 (GSS-API) had message
+// build/parse above but no Kerberos underneath it, so a
+// gss-tsig key could never actually be established.
+// This section is that stack, additions only:
+//
+//   * ASN.1 DER encode/decode for the Kerberos types
+//     (RFC 4120 5.2): PrincipalName, Ticket,
+//     EncryptedData, PA-DATA, KDC-REQ/REP, AP-REQ/REP,
+//     Authenticator, KRB-ERROR, GeneralizedTime.
+//   * The AES encryption profiles (RFC 3962:
+//     aes128-cts-hmac-sha1-96 etype 17 and
+//     aes256-cts-hmac-sha1-96 etype 18) with the
+//     RFC 3961 simplified profile: n-fold, DK key
+//     derivation (Ke/Ki/Kc by usage), CBC-CS3
+//     ciphertext stealing, HMAC-SHA1-96 integrity,
+//     confounder, and string-to-key (PBKDF2-HMAC-SHA1
+//     + DK with the "kerberos" constant). DES/RC4
+//     etypes are refused by name: RFC 8429 deprecates
+//     them and a new stack must not originate them.
+//   * Client flow: AS-REQ (with PA-ENC-TIMESTAMP
+//     preauthentication and ETYPE-INFO2 salt handling
+//     from a KRB-ERROR), AS-REP decryption, TGS-REQ
+//     (PA-TGS-REQ AP-REQ), TGS-REP decryption.
+//   * Service flow: ticket decryption with the
+//     service key, authenticator verification (clock
+//     skew + caller-held replay list), AP-REP for
+//     mutual authentication.
+//   * GSS-API Kerberos mechanism (RFC 4121): initial
+//     context token (OID 1.2.840.113554.1.2.2 wrapping
+//     an AP-REQ whose authenticator carries the
+//     0x8003 checksum), MIC tokens (04 04) and Wrap
+//     tokens (05 04, sealed and unsealed), key usages
+//     22/23/24/25, sequence numbers in the token.
+//   * GSS-TSIG (RFC 3645): TKEY mode-3 exchange
+//     helpers over the TKEY build/parse above, and
+//     TSIG signing/verification with algorithm
+//     "gss-tsig" whose MAC is the GSS MIC token over
+//     the RFC 8945 MAC input.
+//
+// Transport is the caller's (UDP datagram or the TCP
+// 4-octet length framing, krb26_tcp_frame/unframe);
+// entropy is the caller's confounders/nonces, or
+// crypto_os_random through the *_random helpers. No
+// clock is read here: every time is a parameter.
+
+const KRB26_ETYPE_AES128: Int = 17;
+const KRB26_ETYPE_AES256: Int = 18;
+const KRB26_PA_TGS_REQ: Int = 1;
+const KRB26_PA_ENC_TIMESTAMP: Int = 2;
+const KRB26_PA_ETYPE_INFO2: Int = 19;
+const KRB26_USAGE_PA_ENC_TIMESTAMP: Int = 1;
+const KRB26_USAGE_TICKET: Int = 2;
+const KRB26_USAGE_AS_REP: Int = 3;
+const KRB26_USAGE_TGS_AUTHENTICATOR: Int = 7;
+const KRB26_USAGE_TGS_REP: Int = 8;
+const KRB26_USAGE_AP_AUTHENTICATOR: Int = 11;
+const KRB26_USAGE_AP_REP: Int = 12;
+const KRB26_USAGE_GSS_ACCEPTOR_SEAL: Int = 22;
+const KRB26_USAGE_GSS_ACCEPTOR_SIGN: Int = 23;
+const KRB26_USAGE_GSS_INITIATOR_SEAL: Int = 24;
+const KRB26_USAGE_GSS_INITIATOR_SIGN: Int = 25;
+
+struct Krb26Key {
+    etype: Int,
+    key: String
+}
+fn krb26_key_len(etype: Int) -> Int {
+    if etype == KRB26_ETYPE_AES128 { return 16; }
+    if etype == KRB26_ETYPE_AES256 { return 32; }
+    return 0;
+}
+fn krb26_key_valid(key: &Krb26Key) -> Bool {
+    return krb26_key_len(key.etype) > 0
+        && key.key.len() == krb26_key_len(key.etype);
+}
+fn krb26_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+fn krb26_zeros(n: Int) -> String {
+    var out = "";
+    var i = 0;
+    while i < n {
+        out += byte_string(0);
+        i = i + 1;
+    }
+    return out;
+}
+fn krb26_xor(a: &String, b: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < a.len() && i < b.len() {
+        out += byte_string(a.byte_at(i) ^ b.byte_at(i));
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- SHA-1 / HMAC-SHA1 (binary-safe strings) ----
+
+fn krb26_sha1(data: &String) -> String {
+    return crypto_string_of(&sha1_digest(data));
+}
+fn krb26_hmac_sha1(key: &String, data: &String) -> String {
+    var k = krb26_copy(key);
+    if k.len() > 64 {
+        k = krb26_sha1(&k);
+    }
+    while k.len() < 64 {
+        k += byte_string(0);
+    }
+    var ipad = "";
+    var opad = "";
+    var i = 0;
+    while i < 64 {
+        ipad += byte_string(k.byte_at(i) ^ 54);
+        opad += byte_string(k.byte_at(i) ^ 92);
+        i = i + 1;
+    }
+    return krb26_sha1(&(opad + krb26_sha1(&(ipad + krb26_copy(data)))));
+}
+
+// ---- n-fold + DK (RFC 3961 5.1) ----
+
+fn krb26_rotate_right(data: &String, bits: Int) -> String {
+    let total = data.len() * 8;
+    if total == 0 {
+        return "";
+    }
+    var r = bits % total;
+    if r < 0 {
+        r = r + total;
+    }
+    if r == 0 {
+        return krb26_copy(data);
+    }
+    var out = "";
+    var i = 0;
+    while i < data.len() {
+        let src_bit = i * 8 - r;
+        var byte = 0;
+        var bit = 0;
+        while bit < 8 {
+            var pos = (src_bit + bit) % total;
+            if pos < 0 {
+                pos = pos + total;
+            }
+            let b = (data.byte_at(pos / 8)
+                >> (7 - (pos % 8))) & 1;
+            byte = (byte << 1) | b;
+            bit = bit + 1;
+        }
+        out += byte_string(byte);
+        i = i + 1;
+    }
+    return out;
+}
+fn krb26_nfold(data: &String, out_len: Int) -> String {
+    if data.len() == 0 || out_len <= 0 {
+        return "";
+    }
+    // lcm(len, out_len)
+    var a = data.len();
+    var b = out_len;
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    let lcm = data.len() / a * out_len;
+    var expanded = "";
+    var i = 0;
+    while expanded.len() < lcm {
+        expanded += krb26_rotate_right(data, 13 * i);
+        i = i + 1;
+    }
+    // One's-complement addition of out_len chunks.
+    var acc: List<Int> = [];
+    i = 0;
+    while i < out_len {
+        acc.push(0);
+        i = i + 1;
+    }
+    var chunk = 0;
+    while chunk < lcm {
+        var carry = 0;
+        var j = out_len - 1;
+        while j >= 0 {
+            let sum = acc[j]
+                + expanded.byte_at(chunk + j) + carry;
+            acc[j] = sum & 255;
+            carry = sum >> 8;
+            j = j - 1;
+        }
+        while carry > 0 {
+            j = out_len - 1;
+            while j >= 0 && carry > 0 {
+                let sum = acc[j] + carry;
+                acc[j] = sum & 255;
+                carry = sum >> 8;
+                j = j - 1;
+            }
+        }
+        chunk = chunk + out_len;
+    }
+    var out = "";
+    i = 0;
+    while i < out_len {
+        out += byte_string(acc[i]);
+        i = i + 1;
+    }
+    return out;
+}
+fn krb26_aes_block(key: &String, block: &String,
+                   encrypt: Bool) -> String {
+    if block.len() != 16 {
+        return "";
+    }
+    if encrypt {
+        match aes_encrypt_block(&crypto_bytes_of(key),
+                                &crypto_bytes_of(block)) {
+            Some(bytes) => {
+                return crypto_string_of(&bytes);
+            },
+            None => { return ""; }
+        };
+    }
+    match aes_decrypt_block(&crypto_bytes_of(key),
+                            &crypto_bytes_of(block)) {
+        Some(bytes) => {
+            return crypto_string_of(&bytes);
+        },
+        None => { return ""; }
+    };
+}
+// DK(key, constant): encrypt n-fold(constant) under key
+// repeatedly (RFC 3961 5.1, AES profile form).
+fn krb26_dk(key: &Krb26Key, constant: &String) -> String {
+    if !krb26_key_valid(key) {
+        return "";
+    }
+    var out = "";
+    var cur = krb26_nfold(constant, 16);
+    while out.len() < key.key.len() {
+        cur = krb26_aes_block(&key.key, &cur, true);
+        if cur.len() != 16 {
+            return "";
+        }
+        out += krb26_copy(&cur);
+    }
+    return out.slice(0, key.key.len());
+}
+fn krb26_usage_constant(usage: Int, kind: Int) -> String {
+    // 4-octet big-endian usage || one kind octet
+    // (0xAA encryption, 0x55 integrity, 0x99 checksum).
+    return byte_string((usage >> 24) & 255)
+        + byte_string((usage >> 16) & 255)
+        + byte_string((usage >> 8) & 255)
+        + byte_string(usage & 255)
+        + byte_string(kind);
+}
+fn krb26_derive(key: &Krb26Key, usage: Int,
+                kind: Int) -> Krb26Key {
+    return Krb26Key {
+        etype: key.etype,
+        key: krb26_dk(key, &krb26_usage_constant(usage, kind))
+    };
+}
+
+// ---- CBC-CS3 ciphertext stealing (RFC 3962 5) ----
+
+fn krb26_cts_encrypt(key: &String,
+                     plaintext: &String) -> String {
+    let n = plaintext.len();
+    if n < 16 {
+        return "";
+    }
+    let blocks = (n + 15) / 16;
+    var padded = krb26_copy(plaintext);
+    while padded.len() < blocks * 16 {
+        padded += byte_string(0);
+    }
+    var cipher: List<String> = [];
+    var prev = krb26_zeros(16);
+    var i = 0;
+    while i < blocks {
+        let block = padded.slice(i * 16, i * 16 + 16);
+        let enc = krb26_aes_block(key,
+            &krb26_xor(&block, &prev), true);
+        if enc.len() != 16 {
+            return "";
+        }
+        cipher.push(krb26_copy(&enc));
+        prev = krb26_copy(&enc);
+        i = i + 1;
+    }
+    if blocks == 1 {
+        return cipher[0].slice(0, n);
+    }
+    // CS3: swap the last two ciphertext blocks, then
+    // truncate the final (partial) block.
+    var out = "";
+    i = 0;
+    while i < blocks - 2 {
+        out += cipher[i];
+        i = i + 1;
+    }
+    out += cipher[blocks - 1];
+    let tail = n - (blocks - 1) * 16;
+    out += cipher[blocks - 2].slice(0, tail);
+    return out;
+}
+fn krb26_cts_decrypt(key: &String,
+                     ciphertext: &String) -> String {
+    let n = ciphertext.len();
+    if n < 16 {
+        return "";
+    }
+    let blocks = (n + 15) / 16;
+    if blocks == 1 {
+        let dec = krb26_aes_block(key, ciphertext, false);
+        return dec.slice(0, n);
+    }
+    let tail = n - (blocks - 1) * 16;
+    // Undo CS3: the penultimate wire block is the last
+    // CBC block; the truncated tail is the head of the
+    // block before it.
+    let last_full = ciphertext.slice((blocks - 2) * 16,
+                                     (blocks - 1) * 16);
+    let tail_part = ciphertext.slice((blocks - 1) * 16, n);
+    // Decrypt last_full to recover the padded final
+    // plaintext block XOR the previous ciphertext.
+    let dec_last = krb26_aes_block(key, &last_full, false);
+    if dec_last.len() != 16 {
+        return "";
+    }
+    // The previous ciphertext block is tail_part padded
+    // with the tail of dec_last (the stolen bytes).
+    var prev_block = krb26_copy(&tail_part);
+    var i = tail;
+    while i < 16 {
+        prev_block += byte_string(dec_last.byte_at(i));
+        i = i + 1;
+    }
+    var cipher: List<String> = [];
+    i = 0;
+    while i < blocks - 2 {
+        cipher.push(ciphertext.slice(i * 16, i * 16 + 16));
+        i = i + 1;
+    }
+    cipher.push(prev_block);
+    cipher.push(last_full);
+    var out = "";
+    var prev = krb26_zeros(16);
+    i = 0;
+    while i < blocks {
+        let dec = krb26_aes_block(key, &cipher[i], false);
+        if dec.len() != 16 {
+            return "";
+        }
+        out += krb26_xor(&dec, &prev);
+        prev = krb26_copy(&cipher[i]);
+        i = i + 1;
+    }
+    return out.slice(0, n);
+}
+
+// ---- RFC 3961 simplified-profile encrypt/decrypt ----
+
+// Output: CTS(confounder || plaintext) || HMAC-SHA1-96.
+// confounder must be 16 bytes (caller entropy, so tests
+// are deterministic); "" on any invalid input.
+fn krb26_encrypt(key: &Krb26Key, usage: Int,
+                 plaintext: &String,
+                 confounder: &String) -> String {
+    if !krb26_key_valid(key) || confounder.len() != 16
+        || usage < 0 {
+        return "";
+    }
+    let ke = krb26_derive(key, usage, 170);
+    let ki = krb26_derive(key, usage, 85);
+    if !krb26_key_valid(&ke) || !krb26_key_valid(&ki) {
+        return "";
+    }
+    let plain = krb26_copy(confounder) + krb26_copy(plaintext);
+    let cipher = krb26_cts_encrypt(&ke.key, &plain);
+    if cipher.len() != plain.len() {
+        return "";
+    }
+    let mac = krb26_hmac_sha1(&ki.key, &plain);
+    return cipher + mac.slice(0, 12);
+}
+fn krb26_decrypt(key: &Krb26Key, usage: Int,
+                 ciphertext: &String) -> String {
+    // Returns plaintext, or "" on failure. A plaintext
+    // that is legitimately empty also returns "" -- the
+    // Kerberos structures decrypted here are never empty.
+    if !krb26_key_valid(key) || usage < 0
+        || ciphertext.len() < 16 + 12 {
+        return "";
+    }
+    let ke = krb26_derive(key, usage, 170);
+    let ki = krb26_derive(key, usage, 85);
+    if !krb26_key_valid(&ke) || !krb26_key_valid(&ki) {
+        return "";
+    }
+    let body = ciphertext.slice(0, ciphertext.len() - 12);
+    let mac = ciphertext.slice(ciphertext.len() - 12,
+                               ciphertext.len());
+    let plain = krb26_cts_decrypt(&ke.key, &body);
+    if plain.len() != body.len() || plain.len() < 16 {
+        return "";
+    }
+    let expected = krb26_hmac_sha1(&ki.key, &plain)
+        .slice(0, 12);
+    if !crypto_ct_equal(&crypto_bytes_of(&mac),
+                         &crypto_bytes_of(&expected)) {
+        return "";
+    }
+    return plain.slice(16, plain.len());
+}
+// Checksum (Kc derivation, HMAC-SHA1-96).
+fn krb26_checksum(key: &Krb26Key, usage: Int,
+                  data: &String) -> String {
+    if !krb26_key_valid(key) || usage < 0 {
+        return "";
+    }
+    let kc = krb26_derive(key, usage, 153);
+    if !krb26_key_valid(&kc) {
+        return "";
+    }
+    return krb26_hmac_sha1(&kc.key, data).slice(0, 12);
+}
+fn krb26_random_confounder() -> String {
+    match crypto_os_random(16) {
+        Some(bytes) => {
+            return crypto_string_of(&bytes);
+        },
+        None => { return ""; }
+    };
+}
+
+// ---- string-to-key (RFC 3962 4) ----
+
+fn krb26_pbkdf2_sha1(password: &String, salt: &String,
+                     iterations: Int,
+                     out_len: Int) -> String {
+    if iterations <= 0 || out_len <= 0 {
+        return "";
+    }
+    var out = "";
+    var block_index = 1;
+    while out.len() < out_len {
+        var u = krb26_hmac_sha1(password,
+            &(krb26_copy(salt)
+                + byte_string((block_index >> 24) & 255)
+                + byte_string((block_index >> 16) & 255)
+                + byte_string((block_index >> 8) & 255)
+                + byte_string(block_index & 255)));
+        var t = krb26_copy(&u);
+        var i = 1;
+        while i < iterations {
+            u = krb26_hmac_sha1(password, &u);
+            t = krb26_xor(&t, &u);
+            i = i + 1;
+        }
+        out += t;
+        block_index = block_index + 1;
+    }
+    return out.slice(0, out_len);
+}
+fn krb26_string_to_key(etype: Int, password: &String,
+                       salt: &String,
+                       iterations: Int) -> Krb26Key {
+    let key_len = krb26_key_len(etype);
+    if key_len == 0 || iterations <= 0 {
+        return Krb26Key { etype: 0, key: "" };
+    }
+    let tkey = Krb26Key {
+        etype: etype,
+        key: krb26_pbkdf2_sha1(password, salt, iterations,
+                               key_len)
+    };
+    return Krb26Key {
+        etype: etype,
+        key: krb26_dk(&tkey, &"kerberos")
+    };
+}
+// Default salt: realm || principal components (RFC 4120
+// 5.2.7 / RFC 3962 4), no separators.
+fn krb26_default_salt(realm: &String,
+                      components: &List<String>) -> String {
+    var salt = krb26_copy(realm);
+    var i = 0;
+    while i < components.len() {
+        salt += components[i];
+        i = i + 1;
+    }
+    return salt;
+}
+
+// ---- DER ----
+
+fn krb26_der_len(n: Int) -> String {
+    if n < 0 {
+        return "";
+    }
+    if n < 128 {
+        return byte_string(n);
+    }
+    var bytes: List<Int> = [];
+    var v = n;
+    while v > 0 {
+        bytes.push(v & 255);
+        v = v >> 8;
+    }
+    var out = byte_string(128 + bytes.len());
+    var i = bytes.len() - 1;
+    while i >= 0 {
+        out += byte_string(bytes[i]);
+        i = i - 1;
+    }
+    return out;
+}
+fn krb26_tlv(tag: Int, content: &String) -> String {
+    if tag < 0 || tag > 255 {
+        return "";
+    }
+    return byte_string(tag) + krb26_der_len(content.len())
+        + krb26_copy(content);
+}
+fn krb26_ctx(n: Int, content: &String) -> String {
+    return krb26_tlv(160 + n, content);
+}
+fn krb26_app(n: Int, content: &String) -> String {
+    return krb26_tlv(96 + n, content);
+}
+fn krb26_seq(content: &String) -> String {
+    return krb26_tlv(48, content);
+}
+fn krb26_der_int(value: Int) -> String {
+    var bytes: List<Int> = [];
+    if value == 0 {
+        bytes.push(0);
+    } else if value > 0 {
+        var v = value;
+        while v > 0 {
+            bytes.push(v & 255);
+            v = v >> 8;
+        }
+        if bytes[bytes.len() - 1] >= 128 {
+            bytes.push(0);
+        }
+    } else {
+        // Two's complement, minimal length.
+        var nbytes = 1;
+        var fits = false;
+        while !fits && nbytes <= 8 {
+            let limit = 1 << (nbytes * 8 - 1);
+            if value >= 0 - limit && value < limit {
+                fits = true;
+            } else {
+                nbytes = nbytes + 1;
+            }
+        }
+        var v = value;
+        var i = 0;
+        while i < nbytes {
+            bytes.push(v & 255);
+            v = v >> 8;
+            i = i + 1;
+        }
+    }
+    var content = "";
+    var i = bytes.len() - 1;
+    while i >= 0 {
+        content += byte_string(bytes[i]);
+        i = i - 1;
+    }
+    return krb26_tlv(2, &content);
+}
+fn krb26_der_octet(data: &String) -> String {
+    return krb26_tlv(4, data);
+}
+fn krb26_der_general_string(s: &String) -> String {
+    return krb26_tlv(27, s);
+}
+// KerberosFlags BIT STRING: 32 bits, MSB first.
+fn krb26_der_flags(flags: Int) -> String {
+    let content = byte_string(0)
+        + byte_string((flags >> 24) & 255)
+        + byte_string((flags >> 16) & 255)
+        + byte_string((flags >> 8) & 255)
+        + byte_string(flags & 255);
+    return krb26_tlv(3, &content);
+}
+// GeneralizedTime from epoch seconds (UTC, Z form).
+fn krb26_generalized_time(epoch: Int) -> String {
+    if epoch < 0 {
+        return "";
+    }
+    let days = epoch / 86400;
+    var secs = epoch % 86400;
+    let hour = secs / 3600;
+    secs = secs % 3600;
+    let minute = secs / 60;
+    let second = secs % 60;
+    // Civil from days (Howard Hinnant's algorithm).
+    let z = days + 719468;
+    let era = z / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524
+        - doe / 146096) / 365;
+    var year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    var month = mp + 3;
+    if mp >= 10 {
+        month = mp - 9;
+    }
+    if month <= 2 {
+        year = year + 1;
+    }
+    return krb26_pad(year, 4) + krb26_pad(month, 2)
+        + krb26_pad(day, 2) + krb26_pad(hour, 2)
+        + krb26_pad(minute, 2) + krb26_pad(second, 2) + "Z";
+}
+fn krb26_pad(value: Int, width: Int) -> String {
+    var s = to_string(value);
+    while s.len() < width {
+        s = "0" + s;
+    }
+    return s;
+}
+fn krb26_der_time(epoch: Int) -> String {
+    let text = krb26_generalized_time(epoch);
+    if text.len() == 0 {
+        return "";
+    }
+    return krb26_tlv(24, &text);
+}
+fn krb26_parse_generalized_time(text: &String) -> Int {
+    // YYYYMMDDHHMMSSZ only; -1 otherwise.
+    if text.len() != 15 || text.byte_at(14) != 90 {
+        return 0 - 1;
+    }
+    var fields: List<Int> = [];
+    let widths: List<Int> = [4, 2, 2, 2, 2, 2];
+    var pos = 0;
+    var f = 0;
+    while f < 6 {
+        var v = 0;
+        var i = 0;
+        while i < widths[f] {
+            let c = text.byte_at(pos + i);
+            if c < 48 || c > 57 {
+                return 0 - 1;
+            }
+            v = v * 10 + (c - 48);
+            i = i + 1;
+        }
+        fields.push(v);
+        pos = pos + widths[f];
+        f = f + 1;
+    }
+    let year = fields[0];
+    let month = fields[1];
+    let day = fields[2];
+    if month < 1 || month > 12 || day < 1 || day > 31
+        || fields[3] > 23 || fields[4] > 59
+        || fields[5] > 60 {
+        return 0 - 1;
+    }
+    // Days from civil.
+    var y = year;
+    if month <= 2 {
+        y = y - 1;
+    }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 };
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    return days * 86400 + fields[3] * 3600
+        + fields[4] * 60 + fields[5];
+}
+
+struct Krb26Tlv {
+    ok: Bool,
+    tag: Int,
+    content: String,
+    next: Int
+}
+fn krb26_bad_tlv() -> Krb26Tlv {
+    return Krb26Tlv {
+        ok: false, tag: 0, content: "", next: 0
+    };
+}
+fn krb26_read_tlv(data: &String, at: Int) -> Krb26Tlv {
+    if at < 0 || at + 2 > data.len() {
+        return krb26_bad_tlv();
+    }
+    let tag = data.byte_at(at);
+    if (tag & 31) == 31 {
+        return krb26_bad_tlv();
+    }
+    var pos = at + 1;
+    let first_len = data.byte_at(pos);
+    pos = pos + 1;
+    var length = 0;
+    if first_len < 128 {
+        length = first_len;
+    } else {
+        let count = first_len & 127;
+        if count == 0 || count > 4
+            || pos + count > data.len() {
+            return krb26_bad_tlv();
+        }
+        var i = 0;
+        while i < count {
+            length = (length << 8) | data.byte_at(pos + i);
+            i = i + 1;
+        }
+        pos = pos + count;
+    }
+    if length < 0 || pos + length > data.len() {
+        return krb26_bad_tlv();
+    }
+    return Krb26Tlv {
+        ok: true, tag: tag,
+        content: data.slice(pos, pos + length),
+        next: pos + length
+    };
+}
+// Content of context field [n] inside a SEQUENCE body,
+// or "" with found=false via krb26_ctx_field below.
+struct Krb26Field {
+    found: Bool,
+    content: String
+}
+fn krb26_ctx_field(body: &String, n: Int) -> Krb26Field {
+    var pos = 0;
+    while pos < body.len() {
+        let tlv = krb26_read_tlv(body, pos);
+        if !tlv.ok {
+            return Krb26Field { found: false, content: "" };
+        }
+        if tlv.tag == 160 + n {
+            return Krb26Field {
+                found: true,
+                content: krb26_copy(&tlv.content)
+            };
+        }
+        pos = tlv.next;
+    }
+    return Krb26Field { found: false, content: "" };
+}
+// Unwrap one explicit context field holding a single TLV.
+fn krb26_ctx_unwrap(body: &String, n: Int) -> Krb26Tlv {
+    let field = krb26_ctx_field(body, n);
+    if !field.found {
+        return krb26_bad_tlv();
+    }
+    let inner = krb26_read_tlv(&field.content, 0);
+    if !inner.ok || inner.next != field.content.len() {
+        return krb26_bad_tlv();
+    }
+    return inner;
+}
+fn krb26_field_int(body: &String, n: Int) -> Int {
+    // -2^62 sentinel for absent/malformed.
+    let inner = krb26_ctx_unwrap(body, n);
+    if !inner.ok || inner.tag != 2
+        || inner.content.len() == 0
+        || inner.content.len() > 8 {
+        return 0 - 4611686018427387904;
+    }
+    var value = 0;
+    var i = 0;
+    while i < inner.content.len() {
+        value = (value << 8) | inner.content.byte_at(i);
+        i = i + 1;
+    }
+    if inner.content.byte_at(0) >= 128 {
+        value = value
+            - (1 << (inner.content.len() * 8));
+    }
+    return value;
+}
+fn krb26_field_string(body: &String, n: Int,
+                      tag: Int) -> Krb26Field {
+    let inner = krb26_ctx_unwrap(body, n);
+    if !inner.ok || inner.tag != tag {
+        return Krb26Field { found: false, content: "" };
+    }
+    return Krb26Field {
+        found: true, content: krb26_copy(&inner.content)
+    };
+}
+fn krb26_field_time(body: &String, n: Int) -> Int {
+    let field = krb26_field_string(body, n, 24);
+    if !field.found {
+        return 0 - 1;
+    }
+    return krb26_parse_generalized_time(&field.content);
+}
+fn krb26_field_flags(body: &String, n: Int) -> Int {
+    let inner = krb26_ctx_unwrap(body, n);
+    if !inner.ok || inner.tag != 3
+        || inner.content.len() < 1 {
+        return 0 - 1;
+    }
+    var value = 0;
+    var i = 1;
+    while i < inner.content.len() && i <= 4 {
+        value = (value << 8) | inner.content.byte_at(i);
+        i = i + 1;
+    }
+    while i <= 4 {
+        value = value << 8;
+        i = i + 1;
+    }
+    return value;
+}
+
+
+fn krb26_bad_principal() -> Krb26Principal {
+    return Krb26Principal {
+        ok: false, name_type: 0, components: []
+    };
+}
+fn krb26_bad_encrypted() -> Krb26Encrypted {
+    return Krb26Encrypted {
+        ok: false, etype: 0, kvno: 0 - 1, cipher: ""
+    };
+}
+fn krb26_bad_error() -> Krb26Error {
+    return Krb26Error {
+        is_error: false, error_code: 0, realm: "",
+        cname: [], sname: [], e_text: "", padata: []
+    };
+}
+fn krb26_bad_etype_info() -> Krb26EtypeInfo {
+    return Krb26EtypeInfo {
+        found: false, etype: 0, salt: "",
+        iterations: 4096
+    };
+}
+fn krb26_bad_ap_rep() -> Krb26ApRep {
+    return Krb26ApRep {
+        ok: false, ctime: 0, cusec: 0,
+        subkey: Krb26Key { etype: 0, key: "" },
+        seq_number: 0 - 1
+    };
+}
+fn krb26_bad_gss_mic() -> Krb26GssMic {
+    return Krb26GssMic {
+        ok: false, seq: 0 - 1, from_acceptor: false
+    };
+}
+fn krb26_bad_gss_unwrap() -> Krb26GssUnwrap {
+    return Krb26GssUnwrap {
+        ok: false, seq: 0 - 1, from_acceptor: false,
+        sealed: false, data: ""
+    };
+}
+fn krb26_bad_gss_tsig() -> Krb26GssTsigResult {
+    return Krb26GssTsigResult {
+        ok: false, error_code: 16, seq: 0 - 1,
+        key_name: "", unsigned_message: ""
+    };
+}
+fn krb26_bad_tcp_frame() -> Krb26TcpFrame {
+    return Krb26TcpFrame {
+        ok: false, message: "", consumed: 0
+    };
+}
+
+// ---- principals ----
+
+fn krb26_principal_der(name_type: Int,
+                       components: &List<String>) -> String {
+    var names = "";
+    var i = 0;
+    while i < components.len() {
+        names += krb26_der_general_string(&components[i]);
+        i = i + 1;
+    }
+    return krb26_seq(
+        &(krb26_ctx(0, &krb26_der_int(name_type))
+            + krb26_ctx(1, &krb26_seq(&names))));
+}
+struct Krb26Principal {
+    ok: Bool,
+    name_type: Int,
+    components: List<String>
+}
+fn krb26_parse_principal(body: &String, n: Int)
+        -> Krb26Principal {
+    let field = krb26_ctx_field(body, n);
+    if !field.found {
+        return krb26_bad_principal();
+    }
+    let seq = krb26_read_tlv(&field.content, 0);
+    if !seq.ok || seq.tag != 48 {
+        return krb26_bad_principal();
+    }
+    let name_type = krb26_field_int(&seq.content, 0);
+    let names_field = krb26_ctx_field(&seq.content, 1);
+    if !names_field.found {
+        return krb26_bad_principal();
+    }
+    let names_seq = krb26_read_tlv(&names_field.content, 0);
+    if !names_seq.ok || names_seq.tag != 48 {
+        return krb26_bad_principal();
+    }
+    var components: List<String> = [];
+    var pos = 0;
+    while pos < names_seq.content.len() {
+        let item = krb26_read_tlv(&names_seq.content, pos);
+        if !item.ok || item.tag != 27 {
+            return krb26_bad_principal();
+        }
+        components.push(krb26_copy(&item.content));
+        pos = item.next;
+    }
+    return Krb26Principal {
+        ok: true,
+        name_type: if name_type
+            == 0 - 4611686018427387904 { 0 } else { name_type },
+        components: components
+    };
+}
+fn krb26_components_equal(a: &List<String>,
+                          b: &List<String>) -> Bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    var i = 0;
+    while i < a.len() {
+        if &a[i] != &b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// ---- EncryptedData / EncryptionKey / PA-DATA ----
+
+fn krb26_encrypted_data_der(etype: Int, kvno: Int,
+                            cipher: &String) -> String {
+    var body = krb26_ctx(0, &krb26_der_int(etype));
+    if kvno >= 0 {
+        body += krb26_ctx(1, &krb26_der_int(kvno));
+    }
+    body += krb26_ctx(2, &krb26_der_octet(cipher));
+    return krb26_seq(&body);
+}
+struct Krb26Encrypted {
+    ok: Bool,
+    etype: Int,
+    kvno: Int,
+    cipher: String
+}
+fn krb26_parse_encrypted_field(body: &String, n: Int)
+        -> Krb26Encrypted {
+    let field = krb26_ctx_field(body, n);
+    if !field.found {
+        return krb26_bad_encrypted();
+    }
+    let seq = krb26_read_tlv(&field.content, 0);
+    if !seq.ok || seq.tag != 48 {
+        return krb26_bad_encrypted();
+    }
+    let etype = krb26_field_int(&seq.content, 0);
+    let cipher = krb26_field_string(&seq.content, 2, 4);
+    if etype == 0 - 4611686018427387904 || !cipher.found {
+        return krb26_bad_encrypted();
+    }
+    let kvno = krb26_field_int(&seq.content, 1);
+    return Krb26Encrypted {
+        ok: true, etype: etype,
+        kvno: if kvno == 0 - 4611686018427387904 {
+            0 - 1
+        } else {
+            kvno
+        },
+        cipher: krb26_copy(&cipher.content)
+    };
+}
+fn krb26_encryption_key_der(key: &Krb26Key) -> String {
+    return krb26_seq(
+        &(krb26_ctx(0, &krb26_der_int(key.etype))
+            + krb26_ctx(1, &krb26_der_octet(&key.key))));
+}
+fn krb26_parse_encryption_key(body: &String, n: Int)
+        -> Krb26Key {
+    let field = krb26_ctx_field(body, n);
+    if !field.found {
+        return Krb26Key { etype: 0, key: "" };
+    }
+    let seq = krb26_read_tlv(&field.content, 0);
+    if !seq.ok || seq.tag != 48 {
+        return Krb26Key { etype: 0, key: "" };
+    }
+    let etype = krb26_field_int(&seq.content, 0);
+    let value = krb26_field_string(&seq.content, 1, 4);
+    if !value.found
+        || etype == 0 - 4611686018427387904 {
+        return Krb26Key { etype: 0, key: "" };
+    }
+    return Krb26Key {
+        etype: etype, key: krb26_copy(&value.content)
+    };
+}
+fn krb26_pa_data_der(pa_type: Int,
+                     value: &String) -> String {
+    return krb26_seq(
+        &(krb26_ctx(1, &krb26_der_int(pa_type))
+            + krb26_ctx(2, &krb26_der_octet(value))));
+}
+struct Krb26PaData {
+    pa_type: Int,
+    value: String
+}
+fn krb26_parse_pa_sequence(body: &String, n: Int)
+        -> List<Krb26PaData> {
+    var out: List<Krb26PaData> = [];
+    let field = krb26_ctx_field(body, n);
+    if !field.found {
+        return [];
+    }
+    let seq = krb26_read_tlv(&field.content, 0);
+    if !seq.ok || seq.tag != 48 {
+        return [];
+    }
+    var pos = 0;
+    while pos < seq.content.len() {
+        let item = krb26_read_tlv(&seq.content, pos);
+        if !item.ok || item.tag != 48 {
+            return [];
+        }
+        let pa_type = krb26_field_int(&item.content, 1);
+        let value = krb26_field_string(&item.content, 2, 4);
+        if pa_type != 0 - 4611686018427387904
+            && value.found {
+            out.push(Krb26PaData {
+                pa_type: pa_type,
+                value: krb26_copy(&value.content)
+            });
+        }
+        pos = item.next;
+    }
+    return out;
+}
+
+// ---- tickets and credentials ----
+
+struct Krb26Ticket {
+    ok: Bool,
+    raw: String,
+    realm: String,
+    sname: List<String>,
+    enc_etype: Int,
+    enc_kvno: Int,
+    enc_cipher: String
+}
+fn krb26_bad_ticket() -> Krb26Ticket {
+    return Krb26Ticket {
+        ok: false, raw: "", realm: "", sname: [],
+        enc_etype: 0, enc_kvno: 0 - 1, enc_cipher: ""
+    };
+}
+fn krb26_parse_ticket(raw: &String) -> Krb26Ticket {
+    let app = krb26_read_tlv(raw, 0);
+    if !app.ok || app.tag != 97 || app.next != raw.len() {
+        return krb26_bad_ticket();
+    }
+    let seq = krb26_read_tlv(&app.content, 0);
+    if !seq.ok || seq.tag != 48 {
+        return krb26_bad_ticket();
+    }
+    if krb26_field_int(&seq.content, 0) != 5 {
+        return krb26_bad_ticket();
+    }
+    let realm = krb26_field_string(&seq.content, 1, 27);
+    let sname = krb26_parse_principal(&seq.content, 2);
+    let enc = krb26_parse_encrypted_field(&seq.content, 3);
+    if !realm.found || !sname.ok || !enc.ok {
+        return krb26_bad_ticket();
+    }
+    return Krb26Ticket {
+        ok: true, raw: krb26_copy(raw),
+        realm: krb26_copy(&realm.content),
+        sname: sname.components,
+        enc_etype: enc.etype, enc_kvno: enc.kvno,
+        enc_cipher: krb26_copy(&enc.cipher)
+    };
+}
+// Build a ticket (KDC/service side; also how tests and a
+// local KDC mint one). enc_part is EncTicketPart DER.
+fn krb26_build_ticket(realm: &String,
+                      sname: &List<String>,
+                      service_key: &Krb26Key, kvno: Int,
+                      enc_part: &String,
+                      confounder: &String) -> String {
+    if !krb26_key_valid(service_key) {
+        return "";
+    }
+    let cipher = krb26_encrypt(service_key,
+        KRB26_USAGE_TICKET, enc_part, confounder);
+    if cipher.len() == 0 {
+        return "";
+    }
+    let body = krb26_ctx(0, &krb26_der_int(5))
+        + krb26_ctx(1, &krb26_der_general_string(realm))
+        + krb26_ctx(2, &krb26_principal_der(2, sname))
+        + krb26_ctx(3, &krb26_encrypted_data_der(
+            service_key.etype, kvno, &cipher));
+    return krb26_app(1, &krb26_seq(&body));
+}
+fn krb26_enc_ticket_part_der(flags: Int,
+                             session: &Krb26Key,
+                             crealm: &String,
+                             cname: &List<String>,
+                             authtime: Int, starttime: Int,
+                             endtime: Int,
+                             renew_till: Int) -> String {
+    var body = krb26_ctx(0, &krb26_der_flags(flags))
+        + krb26_ctx(1, &krb26_encryption_key_der(session))
+        + krb26_ctx(2, &krb26_der_general_string(crealm))
+        + krb26_ctx(3, &krb26_principal_der(1, cname))
+        + krb26_ctx(4, &krb26_seq(
+            &(krb26_ctx(0, &krb26_der_int(0))
+                + krb26_ctx(1, &krb26_der_octet(&"")))))
+        + krb26_ctx(5, &krb26_der_time(authtime));
+    if starttime > 0 {
+        body += krb26_ctx(6, &krb26_der_time(starttime));
+    }
+    body += krb26_ctx(7, &krb26_der_time(endtime));
+    if renew_till > 0 {
+        body += krb26_ctx(8, &krb26_der_time(renew_till));
+    }
+    return krb26_app(3, &krb26_seq(&body));
+}
+
+struct Krb26Cred {
+    ok: Bool,
+    error: String,
+    crealm: String,
+    cname: List<String>,
+    srealm: String,
+    sname: List<String>,
+    session: Krb26Key,
+    ticket_raw: String,
+    flags: Int,
+    authtime: Int,
+    starttime: Int,
+    endtime: Int,
+    renew_till: Int,
+    nonce: Int
+}
+fn krb26_bad_cred(error: &String) -> Krb26Cred {
+    return Krb26Cred {
+        ok: false, error: krb26_copy(error),
+        crealm: "", cname: [], srealm: "", sname: [],
+        session: Krb26Key { etype: 0, key: "" },
+        ticket_raw: "", flags: 0, authtime: 0,
+        starttime: 0, endtime: 0, renew_till: 0, nonce: 0
+    };
+}
+
+// ---- KDC requests ----
+
+fn krb26_kdc_req_body(cname: &List<String>,
+                      realm: &String,
+                      sname: &List<String>,
+                      till: Int, nonce: Int,
+                      etypes: &List<Int>,
+                      options: Int) -> String {
+    var etype_seq = "";
+    var i = 0;
+    while i < etypes.len() {
+        etype_seq += krb26_der_int(etypes[i]);
+        i = i + 1;
+    }
+    var body = krb26_ctx(0, &krb26_der_flags(options));
+    if cname.len() > 0 {
+        body += krb26_ctx(1,
+            &krb26_principal_der(1, cname));
+    }
+    body += krb26_ctx(2, &krb26_der_general_string(realm));
+    if sname.len() > 0 {
+        body += krb26_ctx(3,
+            &krb26_principal_der(2, sname));
+    }
+    body += krb26_ctx(5, &krb26_der_time(till))
+        + krb26_ctx(7, &krb26_der_int(nonce))
+        + krb26_ctx(8, &krb26_seq(&etype_seq));
+    return krb26_seq(&body);
+}
+fn krb26_kdc_req(msg_type: Int, app_tag: Int,
+                 padata: &List<Krb26PaData>,
+                 body_der: &String) -> String {
+    var body = krb26_ctx(1, &krb26_der_int(5))
+        + krb26_ctx(2, &krb26_der_int(msg_type));
+    if padata.len() > 0 {
+        var pa_seq = "";
+        var i = 0;
+        while i < padata.len() {
+            pa_seq += krb26_pa_data_der(padata[i].pa_type,
+                                        &padata[i].value);
+            i = i + 1;
+        }
+        body += krb26_ctx(3, &krb26_seq(&pa_seq));
+    }
+    body += krb26_ctx(4, body_der);
+    return krb26_app(app_tag, &krb26_seq(&body));
+}
+// PA-ENC-TIMESTAMP value: EncryptedData(usage 1) over
+// PA-ENC-TS-ENC ::= SEQUENCE { [0] patimestamp, [1] pausec }.
+fn krb26_pa_enc_timestamp(key: &Krb26Key, epoch: Int,
+                          usec: Int,
+                          confounder: &String) -> String {
+    var plain_body = krb26_ctx(0, &krb26_der_time(epoch));
+    if usec > 0 {
+        plain_body += krb26_ctx(1, &krb26_der_int(usec));
+    }
+    let cipher = krb26_encrypt(key,
+        KRB26_USAGE_PA_ENC_TIMESTAMP,
+        &krb26_seq(&plain_body), confounder);
+    if cipher.len() == 0 {
+        return "";
+    }
+    return krb26_encrypted_data_der(key.etype, 0 - 1,
+                                    &cipher);
+}
+fn krb26_as_req(cname: &List<String>, realm: &String,
+                till: Int, nonce: Int,
+                etypes: &List<Int>,
+                padata: &List<Krb26PaData>) -> String {
+    let sname: List<String> = ["krbtgt",
+                               krb26_copy(realm)];
+    let body = krb26_kdc_req_body(cname, realm, &sname,
+        till, nonce, etypes, 0);
+    return krb26_kdc_req(10, 10, padata, &body);
+}
+// Authenticator DER. checksum_type < 0 omits [3];
+// subkey etype 0 omits [6]; seq < 0 omits [7].
+fn krb26_authenticator_der(crealm: &String,
+                           cname: &List<String>,
+                           checksum_type: Int,
+                           checksum: &String,
+                           cusec: Int, ctime: Int,
+                           subkey: &Krb26Key,
+                           seq_number: Int) -> String {
+    var body = krb26_ctx(0, &krb26_der_int(5))
+        + krb26_ctx(1, &krb26_der_general_string(crealm))
+        + krb26_ctx(2, &krb26_principal_der(1, cname));
+    if checksum_type >= 0 {
+        let cksum = krb26_seq(
+            &(krb26_ctx(0, &krb26_der_int(checksum_type))
+                + krb26_ctx(1,
+                    &krb26_der_octet(checksum))));
+        body += krb26_ctx(3, &cksum);
+    }
+    body += krb26_ctx(4, &krb26_der_int(cusec))
+        + krb26_ctx(5, &krb26_der_time(ctime));
+    if subkey.etype != 0 {
+        body += krb26_ctx(6,
+            &krb26_encryption_key_der(subkey));
+    }
+    if seq_number >= 0 {
+        body += krb26_ctx(7, &krb26_der_int(seq_number));
+    }
+    return krb26_app(2, &krb26_seq(&body));
+}
+// AP-REQ over a credential. usage is 11 for a service
+// AP-REQ, 7 inside PA-TGS-REQ. gss_flags >= 0 adds the
+// RFC 4121 0x8003 authenticator checksum (channel
+// bindings length + zero bindings + flags, LE words).
+fn krb26_ap_req(cred: &Krb26Cred, usage: Int,
+                ctime: Int, cusec: Int,
+                confounder: &String, mutual: Bool,
+                subkey: &Krb26Key, seq_number: Int,
+                gss_flags: Int) -> String {
+    if !cred.ok || !krb26_key_valid(&cred.session)
+        || cred.ticket_raw.len() == 0 {
+        return "";
+    }
+    var checksum_type = 0 - 1;
+    var checksum = "";
+    if gss_flags >= 0 {
+        checksum_type = 32771;
+        checksum = byte_string(16) + krb26_zeros(3)
+            + krb26_zeros(16)
+            + byte_string(gss_flags & 255)
+            + byte_string((gss_flags >> 8) & 255)
+            + byte_string((gss_flags >> 16) & 255)
+            + byte_string((gss_flags >> 24) & 255);
+    }
+    let authenticator = krb26_authenticator_der(
+        &cred.crealm, &cred.cname, checksum_type,
+        &checksum, cusec, ctime, subkey, seq_number);
+    let cipher = krb26_encrypt(&cred.session, usage,
+        &authenticator, confounder);
+    if cipher.len() == 0 {
+        return "";
+    }
+    let options = if mutual { 536870912 } else { 0 };
+    let body = krb26_ctx(0, &krb26_der_int(5))
+        + krb26_ctx(1, &krb26_der_int(14))
+        + krb26_ctx(2, &krb26_der_flags(options))
+        + krb26_ctx(3, &cred.ticket_raw)
+        + krb26_ctx(4, &krb26_encrypted_data_der(
+            cred.session.etype, 0 - 1, &cipher));
+    return krb26_app(14, &krb26_seq(&body));
+}
+fn krb26_tgs_req(tgt: &Krb26Cred, sname: &List<String>,
+                 till: Int, nonce: Int,
+                 etypes: &List<Int>, ctime: Int,
+                 cusec: Int,
+                 confounder: &String) -> String {
+    let no_subkey = Krb26Key { etype: 0, key: "" };
+    let ap = krb26_ap_req(tgt,
+        KRB26_USAGE_TGS_AUTHENTICATOR, ctime, cusec,
+        confounder, false, &no_subkey, 0 - 1, 0 - 1);
+    if ap.len() == 0 {
+        return "";
+    }
+    let padata: List<Krb26PaData> = [Krb26PaData {
+        pa_type: KRB26_PA_TGS_REQ, value: ap
+    }];
+    let empty_cname: List<String> = [];
+    let body = krb26_kdc_req_body(&empty_cname,
+        &tgt.srealm, sname, till, nonce, etypes, 0);
+    return krb26_kdc_req(12, 12, &padata, &body);
+}
+
+// ---- KDC replies / errors ----
+
+struct Krb26Error {
+    is_error: Bool,
+    error_code: Int,
+    realm: String,
+    cname: List<String>,
+    sname: List<String>,
+    e_text: String,
+    padata: List<Krb26PaData>
+}
+fn krb26_parse_error(data: &String) -> Krb26Error {
+    let app = krb26_read_tlv(data, 0);
+    if !app.ok || app.tag != 126 {
+        return krb26_bad_error();
+    }
+    let seq = krb26_read_tlv(&app.content, 0);
+    if !seq.ok || seq.tag != 48 {
+        return krb26_bad_error();
+    }
+    let code = krb26_field_int(&seq.content, 6);
+    let realm = krb26_field_string(&seq.content, 9, 27);
+    let cname = krb26_parse_principal(&seq.content, 8);
+    let sname = krb26_parse_principal(&seq.content, 10);
+    let e_text = krb26_field_string(&seq.content, 11, 26);
+    // e-data [12] carries a PA-DATA sequence for
+    // preauthentication errors (RFC 4120 7.5.2).
+    var padata: List<Krb26PaData> = [];
+    let e_data = krb26_field_string(&seq.content, 12, 4);
+    if e_data.found {
+        let holder = krb26_ctx(2,
+            &krb26_copy(&e_data.content));
+        // e-data content is the SEQUENCE itself; wrap so
+        // the sequence parser sees [2] SEQUENCE.
+        padata = krb26_parse_pa_sequence(
+            &krb26_ctx(2, &krb26_copy(&e_data.content)), 2);
+        let _ = holder;
+    }
+    return Krb26Error {
+        is_error: true,
+        error_code: if code
+            == 0 - 4611686018427387904 { 0 } else { code },
+        realm: if realm.found {
+            krb26_copy(&realm.content)
+        } else {
+            ""
+        },
+        cname: cname.components,
+        sname: sname.components,
+        e_text: if e_text.found {
+            krb26_copy(&e_text.content)
+        } else {
+            ""
+        },
+        padata: padata
+    };
+}
+struct Krb26EtypeInfo {
+    found: Bool,
+    etype: Int,
+    salt: String,
+    iterations: Int
+}
+// ETYPE-INFO2 entry for one etype from KRB-ERROR padata.
+fn krb26_etype_info2(padata: &List<Krb26PaData>,
+                     etype: Int) -> Krb26EtypeInfo {
+    var i = 0;
+    while i < padata.len() {
+        if padata[i].pa_type == KRB26_PA_ETYPE_INFO2 {
+            let seq = krb26_read_tlv(&padata[i].value, 0);
+            if seq.ok && seq.tag == 48 {
+                var pos = 0;
+                while pos < seq.content.len() {
+                    let entry = krb26_read_tlv(
+                        &seq.content, pos);
+                    if !entry.ok || entry.tag != 48 {
+                        return krb26_bad_etype_info();
+                    }
+                    let entry_etype = krb26_field_int(
+                        &entry.content, 0);
+                    if entry_etype == etype {
+                        let salt = krb26_field_string(
+                            &entry.content, 1, 27);
+                        let iter_field = krb26_field_string(
+                            &entry.content, 2, 4);
+                        var iterations = 4096;
+                        if iter_field.found
+                            && iter_field.content.len() == 4 {
+                            iterations =
+                                (iter_field.content
+                                    .byte_at(0) << 24)
+                                | (iter_field.content
+                                    .byte_at(1) << 16)
+                                | (iter_field.content
+                                    .byte_at(2) << 8)
+                                | iter_field.content
+                                    .byte_at(3);
+                        }
+                        return Krb26EtypeInfo {
+                            found: true, etype: etype,
+                            salt: if salt.found {
+                                krb26_copy(&salt.content)
+                            } else {
+                                ""
+                            },
+                            iterations: iterations
+                        };
+                    }
+                    pos = entry.next;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return krb26_bad_etype_info();
+}
+// Parse + decrypt an AS-REP (usage 3, key = long-term
+// client key) or TGS-REP (usage 8, key = TGT session
+// key). expected_nonce < 0 skips the nonce check.
+fn krb26_parse_kdc_rep(data: &String, key: &Krb26Key,
+                       expected_msg_type: Int,
+                       expected_nonce: Int) -> Krb26Cred {
+    let err = krb26_parse_error(data);
+    if err.is_error {
+        return krb26_bad_cred(
+            &("KRB-ERROR " + to_string(err.error_code)
+                + " " + err.e_text));
+    }
+    let app = krb26_read_tlv(data, 0);
+    if !app.ok || app.next != data.len()
+        || (app.tag != 107 && app.tag != 109) {
+        return krb26_bad_cred(&"not a KDC-REP");
+    }
+    let seq = krb26_read_tlv(&app.content, 0);
+    if !seq.ok || seq.tag != 48 {
+        return krb26_bad_cred(&"malformed KDC-REP");
+    }
+    if krb26_field_int(&seq.content, 0) != 5
+        || krb26_field_int(&seq.content, 1)
+            != expected_msg_type {
+        return krb26_bad_cred(&"KDC-REP version/type");
+    }
+    let crealm = krb26_field_string(&seq.content, 3, 27);
+    let cname = krb26_parse_principal(&seq.content, 4);
+    let ticket_field = krb26_ctx_field(&seq.content, 5);
+    let enc = krb26_parse_encrypted_field(&seq.content, 6);
+    if !crealm.found || !cname.ok || !ticket_field.found
+        || !enc.ok {
+        return krb26_bad_cred(&"KDC-REP fields missing");
+    }
+    if enc.etype != key.etype {
+        return krb26_bad_cred(
+            &"KDC-REP enc-part etype mismatch");
+    }
+    let usage = if expected_msg_type == 11 {
+        KRB26_USAGE_AS_REP
+    } else {
+        KRB26_USAGE_TGS_REP
+    };
+    let plain = krb26_decrypt(key, usage, &enc.cipher);
+    if plain.len() == 0 {
+        return krb26_bad_cred(
+            &"KDC-REP enc-part decrypt failed");
+    }
+    let enc_app = krb26_read_tlv(&plain, 0);
+    let want_tag = if expected_msg_type == 11 {
+        121
+    } else {
+        122
+    };
+    if !enc_app.ok || enc_app.tag != want_tag {
+        return krb26_bad_cred(&"EncKDCRepPart tag");
+    }
+    let enc_seq = krb26_read_tlv(&enc_app.content, 0);
+    if !enc_seq.ok || enc_seq.tag != 48 {
+        return krb26_bad_cred(&"EncKDCRepPart malformed");
+    }
+    let session = krb26_parse_encryption_key(
+        &enc_seq.content, 0);
+    if !krb26_key_valid(&session) {
+        return krb26_bad_cred(&"session key invalid");
+    }
+    let nonce = krb26_field_int(&enc_seq.content, 2);
+    if expected_nonce >= 0 && nonce != expected_nonce {
+        return krb26_bad_cred(&"KDC-REP nonce mismatch");
+    }
+    let srealm = krb26_field_string(&enc_seq.content, 9, 27);
+    let sname = krb26_parse_principal(&enc_seq.content, 10);
+    let ticket = krb26_parse_ticket(&ticket_field.content);
+    if !ticket.ok {
+        return krb26_bad_cred(&"ticket malformed");
+    }
+    return Krb26Cred {
+        ok: true, error: "",
+        crealm: krb26_copy(&crealm.content),
+        cname: cname.components,
+        srealm: if srealm.found {
+            krb26_copy(&srealm.content)
+        } else {
+            krb26_copy(&ticket.realm)
+        },
+        sname: if sname.ok {
+            sname.components
+        } else {
+            ticket.sname
+        },
+        session: session,
+        ticket_raw: krb26_copy(&ticket_field.content),
+        flags: krb26_field_flags(&enc_seq.content, 4),
+        authtime: krb26_field_time(&enc_seq.content, 5),
+        starttime: krb26_field_time(&enc_seq.content, 6),
+        endtime: krb26_field_time(&enc_seq.content, 7),
+        renew_till: krb26_field_time(&enc_seq.content, 8),
+        nonce: nonce
+    };
+}
+
+// ---- AP exchange (service side) ----
+
+struct Krb26ApResult {
+    ok: Bool,
+    error: String,
+    crealm: String,
+    cname: List<String>,
+    sname: List<String>,
+    session: Krb26Key,
+    subkey: Krb26Key,
+    ctime: Int,
+    cusec: Int,
+    seq_number: Int,
+    mutual: Bool,
+    gss_flags: Int,
+    ticket_endtime: Int
+}
+fn krb26_bad_ap(error: &String) -> Krb26ApResult {
+    return Krb26ApResult {
+        ok: false, error: krb26_copy(error),
+        crealm: "", cname: [], sname: [],
+        session: Krb26Key { etype: 0, key: "" },
+        subkey: Krb26Key { etype: 0, key: "" },
+        ctime: 0, cusec: 0, seq_number: 0 - 1,
+        mutual: false, gss_flags: 0 - 1,
+        ticket_endtime: 0
+    };
+}
+// Verify an AP-REQ against the service long-term key.
+// now/skew bound the authenticator time; replay holds
+// "crealm/cname/ctime/cusec" keys the caller persists
+// across calls (appended on success). usage is 11, or 7
+// for the AP-REQ inside PA-TGS-REQ at a KDC.
+fn krb26_ap_verify(ap_req: &String,
+                   service_key: &Krb26Key, usage: Int,
+                   now: Int, skew_seconds: Int,
+                   replay: &mut List<String>)
+        -> Krb26ApResult {
+    let app = krb26_read_tlv(ap_req, 0);
+    if !app.ok || app.tag != 110
+        || app.next != ap_req.len() {
+        return krb26_bad_ap(&"not an AP-REQ");
+    }
+    let seq = krb26_read_tlv(&app.content, 0);
+    if !seq.ok || seq.tag != 48
+        || krb26_field_int(&seq.content, 0) != 5
+        || krb26_field_int(&seq.content, 1) != 14 {
+        return krb26_bad_ap(&"AP-REQ version/type");
+    }
+    let options = krb26_field_flags(&seq.content, 2);
+    let ticket_field = krb26_ctx_field(&seq.content, 3);
+    let auth_enc = krb26_parse_encrypted_field(
+        &seq.content, 4);
+    if !ticket_field.found || !auth_enc.ok {
+        return krb26_bad_ap(&"AP-REQ fields missing");
+    }
+    let ticket = krb26_parse_ticket(&ticket_field.content);
+    if !ticket.ok {
+        return krb26_bad_ap(&"ticket malformed");
+    }
+    if ticket.enc_etype != service_key.etype {
+        return krb26_bad_ap(&"ticket etype mismatch");
+    }
+    let ticket_plain = krb26_decrypt(service_key,
+        KRB26_USAGE_TICKET, &ticket.enc_cipher);
+    if ticket_plain.len() == 0 {
+        return krb26_bad_ap(&"ticket decrypt failed");
+    }
+    let t_app = krb26_read_tlv(&ticket_plain, 0);
+    if !t_app.ok || t_app.tag != 99 {
+        return krb26_bad_ap(&"EncTicketPart tag");
+    }
+    let t_seq = krb26_read_tlv(&t_app.content, 0);
+    if !t_seq.ok || t_seq.tag != 48 {
+        return krb26_bad_ap(&"EncTicketPart malformed");
+    }
+    let session = krb26_parse_encryption_key(
+        &t_seq.content, 1);
+    let crealm = krb26_field_string(&t_seq.content, 2, 27);
+    let cname = krb26_parse_principal(&t_seq.content, 3);
+    let endtime = krb26_field_time(&t_seq.content, 7);
+    let starttime = krb26_field_time(&t_seq.content, 6);
+    if !krb26_key_valid(&session) || !crealm.found
+        || !cname.ok {
+        return krb26_bad_ap(&"EncTicketPart fields");
+    }
+    if endtime > 0 && now > endtime {
+        return krb26_bad_ap(&"ticket expired");
+    }
+    if starttime > 0 && now < starttime {
+        return krb26_bad_ap(&"ticket not yet valid");
+    }
+    if auth_enc.etype != session.etype {
+        return krb26_bad_ap(
+            &"authenticator etype mismatch");
+    }
+    let auth_plain = krb26_decrypt(&session, usage,
+                                   &auth_enc.cipher);
+    if auth_plain.len() == 0 {
+        return krb26_bad_ap(
+            &"authenticator decrypt failed");
+    }
+    let a_app = krb26_read_tlv(&auth_plain, 0);
+    if !a_app.ok || a_app.tag != 98 {
+        return krb26_bad_ap(&"Authenticator tag");
+    }
+    let a_seq = krb26_read_tlv(&a_app.content, 0);
+    if !a_seq.ok || a_seq.tag != 48
+        || krb26_field_int(&a_seq.content, 0) != 5 {
+        return krb26_bad_ap(&"Authenticator malformed");
+    }
+    let a_realm = krb26_field_string(&a_seq.content, 1, 27);
+    let a_name = krb26_parse_principal(&a_seq.content, 2);
+    let cusec = krb26_field_int(&a_seq.content, 4);
+    let ctime = krb26_field_time(&a_seq.content, 5);
+    if !a_realm.found || !a_name.ok || ctime < 0 {
+        return krb26_bad_ap(&"Authenticator fields");
+    }
+    if &a_realm.content != &crealm.content
+        || !krb26_components_equal(&a_name.components,
+                                   &cname.components) {
+        return krb26_bad_ap(
+            &"authenticator principal != ticket client");
+    }
+    var drift = now - ctime;
+    if drift < 0 {
+        drift = 0 - drift;
+    }
+    if drift > skew_seconds {
+        return krb26_bad_ap(
+            &"authenticator outside clock skew");
+    }
+    var replay_key = krb26_copy(&crealm.content);
+    var i = 0;
+    while i < cname.components.len() {
+        replay_key += "/" + cname.components[i];
+        i = i + 1;
+    }
+    replay_key += "@" + to_string(ctime) + "."
+        + to_string(cusec);
+    i = 0;
+    while i < replay.len() {
+        if &replay[i] == &replay_key {
+            return krb26_bad_ap(
+                &"authenticator replay");
+        }
+        i = i + 1;
+    }
+    replay.push(replay_key);
+    // GSS checksum (0x8003) flags, when present.
+    var gss_flags = 0 - 1;
+    let cksum_field = krb26_ctx_field(&a_seq.content, 3);
+    if cksum_field.found {
+        let c_seq = krb26_read_tlv(&cksum_field.content, 0);
+        if c_seq.ok && c_seq.tag == 48
+            && krb26_field_int(&c_seq.content, 0) == 32771 {
+            let data = krb26_field_string(
+                &c_seq.content, 1, 4);
+            if data.found && data.content.len() == 24 {
+                gss_flags = data.content.byte_at(20)
+                    | (data.content.byte_at(21) << 8)
+                    | (data.content.byte_at(22) << 16)
+                    | (data.content.byte_at(23) << 24);
+            }
+        }
+    }
+    let subkey = krb26_parse_encryption_key(
+        &a_seq.content, 6);
+    let seq_number = krb26_field_int(&a_seq.content, 7);
+    return Krb26ApResult {
+        ok: true, error: "",
+        crealm: krb26_copy(&crealm.content),
+        cname: cname.components,
+        sname: ticket.sname,
+        session: session,
+        subkey: subkey,
+        ctime: ctime, cusec: cusec,
+        seq_number: if seq_number
+            == 0 - 4611686018427387904 {
+            0 - 1
+        } else {
+            seq_number
+        },
+        mutual: options > 0
+            && (options & 536870912) != 0,
+        gss_flags: gss_flags,
+        ticket_endtime: endtime
+    };
+}
+// AP-REP for mutual authentication (usage 12).
+fn krb26_ap_rep(session: &Krb26Key, ctime: Int,
+                cusec: Int, subkey: &Krb26Key,
+                seq_number: Int,
+                confounder: &String) -> String {
+    var plain_body = krb26_ctx(0, &krb26_der_time(ctime))
+        + krb26_ctx(1, &krb26_der_int(cusec));
+    if subkey.etype != 0 {
+        plain_body += krb26_ctx(2,
+            &krb26_encryption_key_der(subkey));
+    }
+    if seq_number >= 0 {
+        plain_body += krb26_ctx(3,
+            &krb26_der_int(seq_number));
+    }
+    let plain = krb26_app(27, &krb26_seq(&plain_body));
+    let cipher = krb26_encrypt(session,
+        KRB26_USAGE_AP_REP, &plain, confounder);
+    if cipher.len() == 0 {
+        return "";
+    }
+    let body = krb26_ctx(0, &krb26_der_int(5))
+        + krb26_ctx(1, &krb26_der_int(15))
+        + krb26_ctx(2, &krb26_encrypted_data_der(
+            session.etype, 0 - 1, &cipher));
+    return krb26_app(15, &krb26_seq(&body));
+}
+struct Krb26ApRep {
+    ok: Bool,
+    ctime: Int,
+    cusec: Int,
+    subkey: Krb26Key,
+    seq_number: Int
+}
+fn krb26_parse_ap_rep(data: &String,
+                      session: &Krb26Key) -> Krb26ApRep {
+    let app = krb26_read_tlv(data, 0);
+    if !app.ok || app.tag != 111 {
+        return krb26_bad_ap_rep();
+    }
+    let seq = krb26_read_tlv(&app.content, 0);
+    if !seq.ok || seq.tag != 48 {
+        return krb26_bad_ap_rep();
+    }
+    let enc = krb26_parse_encrypted_field(&seq.content, 2);
+    if !enc.ok || enc.etype != session.etype {
+        return krb26_bad_ap_rep();
+    }
+    let plain = krb26_decrypt(session,
+        KRB26_USAGE_AP_REP, &enc.cipher);
+    if plain.len() == 0 {
+        return krb26_bad_ap_rep();
+    }
+    let p_app = krb26_read_tlv(&plain, 0);
+    if !p_app.ok || p_app.tag != 123 {
+        return krb26_bad_ap_rep();
+    }
+    let p_seq = krb26_read_tlv(&p_app.content, 0);
+    if !p_seq.ok || p_seq.tag != 48 {
+        return krb26_bad_ap_rep();
+    }
+    let seq_number = krb26_field_int(&p_seq.content, 3);
+    return Krb26ApRep {
+        ok: true,
+        ctime: krb26_field_time(&p_seq.content, 0),
+        cusec: krb26_field_int(&p_seq.content, 1),
+        subkey: krb26_parse_encryption_key(
+            &p_seq.content, 2),
+        seq_number: if seq_number
+            == 0 - 4611686018427387904 {
+            0 - 1
+        } else {
+            seq_number
+        }
+    };
+}
+
+// ---- GSS-API Kerberos mechanism (RFC 4121) ----
+
+// Initial context token: [APPLICATION 0] OID || TOK_ID
+// 01 00 || AP-REQ.
+fn krb26_gss_init_token(ap_req: &String) -> String {
+    // OID 1.2.840.113554.1.2.2
+    let oid = byte_string(6) + byte_string(9)
+        + byte_string(42) + byte_string(134)
+        + byte_string(72) + byte_string(134)
+        + byte_string(247) + byte_string(18)
+        + byte_string(1) + byte_string(2)
+        + byte_string(2);
+    return krb26_tlv(96,
+        &(oid + byte_string(1) + byte_string(0)
+            + krb26_copy(ap_req)));
+}
+fn krb26_gss_parse_init_token(token: &String) -> String {
+    let app = krb26_read_tlv(token, 0);
+    if !app.ok || app.tag != 96 || app.next != token.len()
+        || app.content.len() < 13 {
+        return "";
+    }
+    let oid = krb26_read_tlv(&app.content, 0);
+    if !oid.ok || oid.tag != 6 || oid.content.len() != 9
+        || oid.content.byte_at(0) != 42
+        || oid.content.byte_at(8) != 2 {
+        return "";
+    }
+    if app.content.byte_at(11) != 1
+        || app.content.byte_at(12) != 0 {
+        return "";
+    }
+    return app.content.slice(13, app.content.len());
+}
+fn krb26_gss_seq_bytes(seq: Int) -> String {
+    var out = "";
+    var shift = 56;
+    while shift >= 0 {
+        out += byte_string((seq >> shift) & 255);
+        shift = shift - 8;
+    }
+    return out;
+}
+fn krb26_gss_read_seq(data: &String, at: Int) -> Int {
+    var value = 0;
+    var i = 0;
+    while i < 8 {
+        value = (value << 8) | data.byte_at(at + i);
+        i = i + 1;
+    }
+    return value;
+}
+// MIC token (RFC 4121 4.2.6.1): header 16 || checksum
+// over {message | header}, Kc usage 25 initiator /
+// 23 acceptor.
+fn krb26_gss_mic(key: &Krb26Key, initiator: Bool,
+                 seq: Int, message: &String) -> String {
+    if !krb26_key_valid(key) || seq < 0 {
+        return "";
+    }
+    let flags = if initiator { 0 } else { 1 };
+    let header = byte_string(4) + byte_string(4)
+        + byte_string(flags)
+        + byte_string(255) + byte_string(255)
+        + byte_string(255) + byte_string(255)
+        + byte_string(255)
+        + krb26_gss_seq_bytes(seq);
+    let usage = if initiator {
+        KRB26_USAGE_GSS_INITIATOR_SIGN
+    } else {
+        KRB26_USAGE_GSS_ACCEPTOR_SIGN
+    };
+    let checksum = krb26_checksum(key, usage,
+        &(krb26_copy(message) + header));
+    if checksum.len() != 12 {
+        return "";
+    }
+    return header + checksum;
+}
+struct Krb26GssMic {
+    ok: Bool,
+    seq: Int,
+    from_acceptor: Bool
+}
+fn krb26_gss_verify_mic(key: &Krb26Key, token: &String,
+                        message: &String,
+                        expect_acceptor: Bool)
+        -> Krb26GssMic {
+    if token.len() != 28 || token.byte_at(0) != 4
+        || token.byte_at(1) != 4 {
+        return krb26_bad_gss_mic();
+    }
+    let flags = token.byte_at(2);
+    if (flags & 2) != 0 {
+        return krb26_bad_gss_mic();
+    }
+    let from_acceptor = (flags & 1) != 0;
+    if from_acceptor != expect_acceptor {
+        return krb26_bad_gss_mic();
+    }
+    let header = token.slice(0, 16);
+    let usage = if from_acceptor {
+        KRB26_USAGE_GSS_ACCEPTOR_SIGN
+    } else {
+        KRB26_USAGE_GSS_INITIATOR_SIGN
+    };
+    let expected = krb26_checksum(key, usage,
+        &(krb26_copy(message) + header));
+    if !crypto_ct_equal(
+            &crypto_bytes_of(&token.slice(16, 28)),
+            &crypto_bytes_of(&expected)) {
+        return krb26_bad_gss_mic();
+    }
+    return Krb26GssMic {
+        ok: true, seq: krb26_gss_read_seq(token, 8),
+        from_acceptor: from_acceptor
+    };
+}
+// Wrap token (RFC 4121 4.2.6.2). Unsealed: header ||
+// data || checksum{data | header with EC/RRC zero},
+// EC = checksum length. Sealed: header ||
+// encrypt(data | filler | header) under the seal usage
+// (profile encryption appends its HMAC), EC = filler
+// length, RRC = 0 as emitted; a received RRC rotation
+// is undone before decryption.
+fn krb26_gss_wrap(key: &Krb26Key, initiator: Bool,
+                  seq: Int, data: &String, seal: Bool,
+                  confounder: &String) -> String {
+    if !krb26_key_valid(key) || seq < 0 {
+        return "";
+    }
+    var flags = if initiator { 0 } else { 1 };
+    if seal {
+        flags = flags | 2;
+    }
+    let usage = if initiator {
+        KRB26_USAGE_GSS_INITIATOR_SEAL
+    } else {
+        KRB26_USAGE_GSS_ACCEPTOR_SEAL
+    };
+    if !seal {
+        let header_zero = byte_string(5) + byte_string(4)
+            + byte_string(flags) + byte_string(255)
+            + krb26_zeros(4) + krb26_gss_seq_bytes(seq);
+        let checksum = krb26_checksum(key, usage,
+            &(krb26_copy(data) + header_zero));
+        if checksum.len() != 12 {
+            return "";
+        }
+        let header = byte_string(5) + byte_string(4)
+            + byte_string(flags) + byte_string(255)
+            + byte_string(0) + byte_string(12)
+            + byte_string(0) + byte_string(0)
+            + krb26_gss_seq_bytes(seq);
+        return header + krb26_copy(data) + checksum;
+    }
+    // Filler so data|filler|header leaves no residue:
+    // profile plaintext is confounder(16) + that, and
+    // CTS needs no padding, so filler only aligns the
+    // total to a block multiple as RFC 4121 requires
+    // for profiles with residue.
+    var filler_len = (16 - ((data.len() + 16) % 16)) % 16;
+    let header_zero = byte_string(5) + byte_string(4)
+        + byte_string(flags) + byte_string(255)
+        + krb26_zeros(4) + krb26_gss_seq_bytes(seq);
+    let plain = krb26_copy(data)
+        + krb26_zeros(filler_len) + header_zero;
+    let cipher = krb26_encrypt(key, usage, &plain,
+                               confounder);
+    if cipher.len() == 0 {
+        return "";
+    }
+    let header = byte_string(5) + byte_string(4)
+        + byte_string(flags) + byte_string(255)
+        + byte_string((filler_len >> 8) & 255)
+        + byte_string(filler_len & 255)
+        + byte_string(0) + byte_string(0)
+        + krb26_gss_seq_bytes(seq);
+    return header + cipher;
+}
+struct Krb26GssUnwrap {
+    ok: Bool,
+    seq: Int,
+    from_acceptor: Bool,
+    sealed: Bool,
+    data: String
+}
+fn krb26_gss_unwrap(key: &Krb26Key, token: &String,
+                    expect_acceptor: Bool)
+        -> Krb26GssUnwrap {
+    if token.len() < 16 || token.byte_at(0) != 5
+        || token.byte_at(1) != 4 {
+        return krb26_bad_gss_unwrap();
+    }
+    let flags = token.byte_at(2);
+    let from_acceptor = (flags & 1) != 0;
+    if from_acceptor != expect_acceptor {
+        return krb26_bad_gss_unwrap();
+    }
+    let sealed = (flags & 2) != 0;
+    let ec = (token.byte_at(4) << 8) | token.byte_at(5);
+    let rrc = (token.byte_at(6) << 8) | token.byte_at(7);
+    let seq = krb26_gss_read_seq(token, 8);
+    let usage = if from_acceptor {
+        KRB26_USAGE_GSS_ACCEPTOR_SEAL
+    } else {
+        KRB26_USAGE_GSS_INITIATOR_SEAL
+    };
+    if !sealed {
+        if ec != 12 || token.len() < 16 + ec {
+            return krb26_bad_gss_unwrap();
+        }
+        let data = token.slice(16, token.len() - ec);
+        var header_zero = token.slice(0, 4)
+            + krb26_zeros(4) + token.slice(8, 16);
+        let expected = krb26_checksum(key, usage,
+            &(krb26_copy(&data) + header_zero));
+        if !crypto_ct_equal(
+                &crypto_bytes_of(
+                    &token.slice(token.len() - ec,
+                                 token.len())),
+                &crypto_bytes_of(&expected)) {
+            return krb26_bad_gss_unwrap();
+        }
+        return Krb26GssUnwrap {
+            ok: true, seq: seq,
+            from_acceptor: from_acceptor,
+            sealed: false, data: data
+        };
+    }
+    var body = token.slice(16, token.len());
+    if rrc > 0 {
+        if rrc >= body.len() {
+            return krb26_bad_gss_unwrap();
+        }
+        // Undo the right rotation of the encrypted part.
+        body = body.slice(body.len() - rrc, body.len())
+            + body.slice(0, body.len() - rrc);
+    }
+    let plain = krb26_decrypt(key, usage, &body);
+    if plain.len() < 16 + ec {
+        return krb26_bad_gss_unwrap();
+    }
+    // Trailer is the header with EC/RRC zeroed.
+    let trailer = plain.slice(plain.len() - 16,
+                              plain.len());
+    let header_zero = token.slice(0, 4) + krb26_zeros(4)
+        + token.slice(8, 16);
+    if &trailer != &header_zero {
+        return krb26_bad_gss_unwrap();
+    }
+    return Krb26GssUnwrap {
+        ok: true, seq: seq,
+        from_acceptor: from_acceptor, sealed: true,
+        data: plain.slice(0, plain.len() - 16 - ec)
+    };
+}
+
+// ---- GSS-TSIG (RFC 3645) over TKEY mode 3 ----
+
+// Client TKEY query carrying the GSS initial token.
+fn krb26_gss_tkey_query(id: Int, key_name: &String,
+                        ap_req: &String, inception: Int,
+                        expiration: Int) -> String {
+    let token = krb26_gss_init_token(ap_req);
+    if token.len() == 0 {
+        return "";
+    }
+    return dns11_tkey_build_query(id, key_name,
+        &"gss-tsig", inception, expiration,
+        DNS11_TKEY_MODE_GSSAPI, 0, &token, &"");
+}
+// Server TKEY response carrying the AP-REP token (or an
+// error code with no token).
+fn krb26_gss_tkey_response(id: Int, key_name: &String,
+                           ap_rep: &String,
+                           inception: Int,
+                           expiration: Int,
+                           error_code: Int) -> String {
+    var token = "";
+    if ap_rep.len() > 0 {
+        token = krb26_gss_init_token(ap_rep);
+    }
+    return dns11_tkey_build_query(id, key_name,
+        &"gss-tsig", inception, expiration,
+        DNS11_TKEY_MODE_GSSAPI, error_code, &token, &"");
+}
+// Sign a DNS message with gss-tsig: TSIG MAC is the GSS
+// MIC token over the RFC 8945 MAC input.
+fn krb26_gss_tsig_sign(message: &String,
+                       key_name: &String,
+                       key: &Krb26Key, initiator: Bool,
+                       seq: Int, time_signed: Int,
+                       fudge: Int,
+                       prior_mac: &String) -> String {
+    if message.len() < 12 || fudge < 0 || fudge > 65535
+        || dns_canonical_wire(key_name).len() == 0 {
+        return "";
+    }
+    let parsed = dns_tsig_parse(message);
+    if !parsed.ok || parsed.present {
+        return "";
+    }
+    let mac_input = dns_tsig_mac_input(message, key_name,
+        &"gss-tsig", time_signed, fudge, 0, &"", prior_mac);
+    let mac = krb26_gss_mic(key, initiator, seq,
+                            &mac_input);
+    if mac.len() == 0 {
+        return "";
+    }
+    var rdata = dns_canonical_wire(&"gss-tsig");
+    var shift = 40;
+    while shift >= 0 {
+        rdata += byte_string((time_signed >> shift) & 255);
+        shift = shift - 8;
+    }
+    rdata += dns_u16be(fudge) + dns_u16be(mac.len()) + mac
+        + dns_u16be(dns_read_u16(message, 0))
+        + dns_u16be(0) + dns_u16be(0);
+    let record = dns_canonical_wire(key_name)
+        + dns_u16be(DNS_TYPE_TSIG)
+        + dns_u16be(DNS_CLASS_ANY)
+        + dns_u16be(0) + dns_u16be(0)
+        + dns_u16be(rdata.len()) + rdata;
+    let ar = dns_read_u16(message, 10) + 1;
+    return message.slice(0, 10) + dns_u16be(ar)
+        + message.slice(12, message.len()) + record;
+}
+struct Krb26GssTsigResult {
+    ok: Bool,
+    error_code: Int,
+    seq: Int,
+    key_name: String,
+    unsigned_message: String
+}
+fn krb26_gss_tsig_verify(message: &String,
+                         key_name: &String,
+                         key: &Krb26Key,
+                         expect_acceptor: Bool,
+                         now: Int,
+                         prior_mac: &String)
+        -> Krb26GssTsigResult {
+    let info = dns_tsig_parse(message);
+    if !info.ok || !info.present {
+        return krb26_bad_gss_tsig();
+    }
+    if !dns_names_equal(&info.key_name, key_name) {
+        var out = krb26_bad_gss_tsig();
+        out.error_code = 17;
+        return out;
+    }
+    var alg = "";
+    var i = 0;
+    while i < info.algorithm.len() {
+        var b = info.algorithm.byte_at(i);
+        if b >= 65 && b <= 90 {
+            b = b + 32;
+        }
+        alg += byte_string(b);
+        i = i + 1;
+    }
+    if &alg != &"gss-tsig" && &alg != &"gss-tsig." {
+        var out = krb26_bad_gss_tsig();
+        out.error_code = 21;
+        return out;
+    }
+    let mac_input = dns_tsig_mac_input(
+        &info.unsigned_message, &info.key_name,
+        &info.algorithm, info.time_signed, info.fudge,
+        info.tsig_error, &info.other, prior_mac);
+    let mic = krb26_gss_verify_mic(key, &info.mac,
+        &mac_input, expect_acceptor);
+    if !mic.ok {
+        return krb26_bad_gss_tsig();
+    }
+    if now > 0 {
+        var skew = now - info.time_signed;
+        if skew < 0 {
+            skew = 0 - skew;
+        }
+        if skew > info.fudge {
+            var out = krb26_bad_gss_tsig();
+            out.error_code = 18;
+            return out;
+        }
+    }
+    return Krb26GssTsigResult {
+        ok: true, error_code: info.tsig_error,
+        seq: mic.seq,
+        key_name: krb26_copy(&info.key_name),
+        unsigned_message: krb26_copy(
+            &info.unsigned_message)
+    };
+}
+
+// ---- KDC TCP framing (RFC 4120 7.2.2) ----
+
+fn krb26_tcp_frame(message: &String) -> String {
+    let n = message.len();
+    return byte_string((n >> 24) & 255)
+        + byte_string((n >> 16) & 255)
+        + byte_string((n >> 8) & 255)
+        + byte_string(n & 255) + krb26_copy(message);
+}
+struct Krb26TcpFrame {
+    ok: Bool,
+    message: String,
+    consumed: Int
+}
+fn krb26_tcp_unframe(data: &String) -> Krb26TcpFrame {
+    if data.len() < 4 {
+        return krb26_bad_tcp_frame();
+    }
+    let n = (data.byte_at(0) << 24)
+        | (data.byte_at(1) << 16)
+        | (data.byte_at(2) << 8) | data.byte_at(3);
+    if n < 0 || data.len() < 4 + n {
+        return krb26_bad_tcp_frame();
+    }
+    return Krb26TcpFrame {
+        ok: true, message: data.slice(4, 4 + n),
+        consumed: 4 + n
+    };
+}

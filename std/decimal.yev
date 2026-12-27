@@ -316,16 +316,20 @@ fn decimal_digits_divmod(a: &String, b: &String) -> (String, String) {
     return (quotient.slice(s2, quotient.len()), rem);
 }
 fn decimal_zeros(n: Int) -> String {
+    // Closure28-c: binary doubling, so building a
+    // wide zero run takes O(log n) concatenations
+    // instead of one append per 16 zeros.
     var out = "";
-    var chunk = "0000000000000000";
+    var chunk = "0";
     var remaining = n;
-    while remaining >= 16 {
-        out = out + &chunk;
-        remaining = remaining - 16;
-    }
     while remaining > 0 {
-        out = out + "0";
-        remaining = remaining - 1;
+        if remaining % 2 == 1 {
+            out = out + &chunk;
+        }
+        remaining = remaining / 2;
+        if remaining > 0 {
+            chunk = chunk + &chunk;
+        }
     }
     return out;
 }
@@ -425,6 +429,56 @@ fn decimal_to_string(d: &Decimal) -> String {
             + d.digits.slice(point, d.digits.len());
     }
     return out + "0." + decimal_zeros(0 - point) + &d.digits;
+}
+// Closure28-c: exact length of the plain rendering,
+// computed from the exponent without materialising
+// it, and a bounded plain renderer: a wide exponent
+// (1E+100000000) no longer forces a hundred-million
+// character string on a caller that only wanted a
+// bounded rendering. `decimal_to_string` keeps its
+// plain-notation contract for callers that ask for
+// it by name; the limited form returns None past
+// the caller's cap, before building anything.
+fn decimal_plain_len(d: &Decimal) -> Int {
+    var len = d.digits.len();
+    if d.sign < 0 {
+        len = len + 1;
+    }
+    if d.exp >= 0 {
+        return len + d.exp;
+    }
+    let point = d.digits.len() + d.exp;
+    if point > 0 {
+        return len + 1;
+    }
+    return len + 2 + (0 - point);
+}
+fn decimal_to_string_limited(d: &Decimal,
+        max_len: Int) -> Option<String> {
+    if max_len < 0 || decimal_plain_len(d) > max_len {
+        return Option::None;
+    }
+    return Option::Some(decimal_to_string(d));
+}
+fn decimalx_to_string_limited(x: &DecimalX,
+        max_len: Int) -> Option<String> {
+    if x.kind == DECIMALX_INFINITY
+        || x.kind == DECIMALX_NAN {
+        let text = decimalx_to_string(x);
+        if max_len < 0 || text.len() > max_len {
+            return Option::None;
+        }
+        return Option::Some(text);
+    }
+    var extra = 0;
+    if x.value.sign == 0 && x.neg {
+        extra = 1;
+    }
+    if max_len < 0
+        || decimal_plain_len(&x.value) + extra > max_len {
+        return Option::None;
+    }
+    return Option::Some(decimalx_to_string(x));
 }
 // Scientific notation in Python's style: one digit, optional fraction,
 // then E with an always-signed exponent: "1.20E+3", "5E-7".
@@ -2839,48 +2893,45 @@ fn decimalx_ctx_exp(ctx: &DecimalContext, x: &DecimalX)
     if !decimal_context_valid(ctx) {
         return Option::None;
     }
-    var work = ctx.precision + 10;
-    if work > 1000 {
-        work = 1000;
-    }
-    match decimalx_exp_ext(x, work, ctx.rounding) {
-        Some(r) => {
-            return decimalx_ctx_finalize(ctx, &r);
-        },
-        None => { return Option::None; }
+    // Correctly rounded via the closure29-b Ziv loop
+    // on the signal surface with traps off (Python
+    // rounds exp to nearest whatever the context
+    // rounding mode; the signal form does the same).
+    var sig = DecimalSignalContext {
+        base: decimal_context_clone(ctx), traps: 0,
+        flags: 0
     };
+    return decimalx_ctx_exp_sig(&mut sig, x);
 }
 fn decimalx_ctx_ln(ctx: &DecimalContext, x: &DecimalX)
         -> Option<DecimalX> {
     if !decimal_context_valid(ctx) {
         return Option::None;
     }
-    var work = ctx.precision + 10;
-    if work > 1000 {
-        work = 1000;
-    }
-    match decimalx_ln_ext(x, work, ctx.rounding) {
-        Some(r) => {
-            return decimalx_ctx_finalize(ctx, &r);
-        },
-        None => { return Option::None; }
+    // Correctly rounded via the closure29-b Ziv loop
+    // on the signal surface with traps off (Python
+    // rounds ln to nearest whatever the context
+    // rounding mode; the signal form does the same).
+    var sig = DecimalSignalContext {
+        base: decimal_context_clone(ctx), traps: 0,
+        flags: 0
     };
+    return decimalx_ctx_ln_sig(&mut sig, x);
 }
 fn decimalx_ctx_log10(ctx: &DecimalContext, x: &DecimalX)
         -> Option<DecimalX> {
     if !decimal_context_valid(ctx) {
         return Option::None;
     }
-    var work = ctx.precision + 10;
-    if work > 1000 {
-        work = 1000;
-    }
-    match decimalx_log10_ext(x, work, ctx.rounding) {
-        Some(r) => {
-            return decimalx_ctx_finalize(ctx, &r);
-        },
-        None => { return Option::None; }
+    // Correctly rounded via the closure29-b Ziv loop
+    // on the signal surface with traps off (Python
+    // rounds log10 to nearest whatever the context
+    // rounding mode; the signal form does the same).
+    var sig = DecimalSignalContext {
+        base: decimal_context_clone(ctx), traps: 0,
+        flags: 0
     };
+    return decimalx_ctx_log10_sig(&mut sig, x);
 }
 // Integer power in the context. 0**0 is NaN here (Python
 // Context.power), unlike the exact GDA surface above.
@@ -2918,11 +2969,10 @@ fn decimalx_ctx_power_int(ctx: &DecimalContext,
     };
 }
 // Power with an extended exponent: an integral exponent is
-// the integer power; otherwise exp(y * ln(x)) at guard
-// precision, then the context. Python's power is correctly
-// rounded; this form is accurate to the guard digits, which
-// settles every case except a result within that distance
-// of a rounding boundary. Domain answers follow Python:
+// the integer power; otherwise the closure29-b Ziv loop
+// (rigorous interval exp(y * ln(x)) plus exact rational
+// boundary detection), correctly rounded like Python's
+// power. Domain answers follow Python:
 // negative base with a fractional exponent and 0**0 are
 // NaN, 0**negative is Infinity, 1**anything is 1 padded to
 // the precision, anything**0 is 1 (NaN base propagates).
@@ -2988,23 +3038,15 @@ fn decimalx_ctx_power(ctx: &DecimalContext, a: &DecimalX,
         }
         return Option::Some(decimalx_zero(false));
     }
-    var work = ctx.precision + 15;
-    if work > 1000 {
-        work = 1000;
-    }
-    let ln_a = match decimal_ln(&a.value, work,
-            DECIMAL_ROUND_HALF_EVEN) {
-        Some(v) => v,
-        None => { return Option::None; }
+    // Fractional exponent: correctly rounded via the
+    // closure29-b Ziv loop on the signal surface with
+    // traps off, including exact rational boundary
+    // detection (1.1025**0.5 at precision 2).
+    var sig = DecimalSignalContext {
+        base: decimal_context_clone(ctx), traps: 0,
+        flags: 0
     };
-    let product = decimal_mul(&ln_a, &b.value);
-    match decimal_exp(&product, work, ctx.rounding) {
-        Some(r) => {
-            return decimalx_ctx_finalize(
-                ctx, &decimalx_finite(&r));
-        },
-        None => { return Option::None; }
-    };
+    return decimalx_ctx_power_sig(&mut sig, a, b);
 }
 // max/min in the context (winner rounded into it), and the
 // magnitude forms: the operand with the larger (max_mag) or
@@ -4319,7 +4361,7 @@ fn decimalx_ctx_is_zero(ctx: &DecimalContext, x: &DecimalX)
 //     intermediates to 4000000 coefficient digits in total,
 //     multiplication to 100000000 digit-pairs, quantize
 //     shifts and as_integer_ratio exponents to 1000000, and
-//     transcendental work to 5000 digits. The *_wide / *_sig
+//     transcendental work to 20000 digits. The *_wide / *_sig
 //     forms are the ones honouring the wide caps; a wide
 //     DecimalContext handed to the older operations is still
 //     rejected by them exactly as before.
@@ -4328,12 +4370,15 @@ fn decimalx_ctx_is_zero(ctx: &DecimalContext, x: &DecimalX)
 //     operand is exact and only one sticky tail remains, so
 //     the result rounds exactly without materialising the
 //     exponent gap (bounded by the wide intermediate cap).
-//   * exp/ln/log10/power use a Ziv loop: guard precision
-//     grows until two successive guard levels round to the
-//     same context result with the guard tail clear of the
-//     rounding boundary, which is the correctly rounded
-//     result except for a value landing within the final
-//     guard distance of a boundary (named in the docs).
+//   * exp/ln/log10/power use a Ziv loop with exact
+//     boundary analysis (closure29-b): rigorous
+//     interval arithmetic encloses the true value,
+//     guard precision doubles until both interval
+//     endpoints finalise to the same context form
+//     (the proof of correct rounding), an exactly
+//     rational power is detected and finalised
+//     exactly, and at the 20000-digit work cap the
+//     loop refuses rather than answering unproven.
 const DECIMAL_SIGNAL_INVALID_OPERATION: Int = 1;
 const DECIMAL_SIGNAL_FLOAT_OPERATION: Int = 2;
 const DECIMAL_SIGNAL_DIVISION_BY_ZERO: Int = 4;
@@ -4352,7 +4397,7 @@ const DECIMAL_WIDE_MAX_EMIN_EMAX: Int = 100000000;
 const DECIMAL_WIDE_MAX_PARSE_EXPONENT: Int = 100000000;
 const DECIMAL_WIDE_MAX_INTERMEDIATE: Int = 4000000;
 const DECIMAL_WIDE_MAX_MUL_PAIRS: Int = 100000000;
-const DECIMAL_WIDE_MAX_WORK: Int = 5000;
+const DECIMAL_WIDE_MAX_WORK: Int = 20000;
 
 fn decimal_signal_name(bit: Int) -> String {
     if bit == DECIMAL_SIGNAL_INVALID_OPERATION {
@@ -6482,96 +6527,1800 @@ fn decimal_transcendental_guard(kind: Int, x: &DecimalX,
     return decimal_exp_wide(
         &product, work, DECIMAL_ROUND_HALF_EVEN);
 }
+// ---------- closure29-b: exact boundary analysis ----------
+// Rigorous interval (ball) arithmetic for the
+// transcendental Ziv loop. Every interval operation
+// rounds its endpoints outward (FLOOR for lo, CEILING
+// for hi) to the work precision, series tails are
+// widened by a proven geometric bound, and square
+// roots are candidate values verified by exact
+// squaring. An interval therefore always contains
+// the true value. The Ziv loop answers only when
+// both endpoints finalise to the same context form
+// with the same signals: every value in the interval,
+// the true value included, then rounds to that form,
+// so the answer is the correctly rounded one. Guard
+// precision doubles until that happens; the interval
+// width is O(work * 10^-work) relative, so it tends
+// to zero and the loop settles for every true value
+// that is not exactly on a rounding boundary.
+// Exact-boundary values are handled before the loop:
+// exp/ln of a non-zero rational and log10 of a
+// rational other than a power of ten are never a
+// (rational) boundary value -- e^r is irrational for
+// rational r != 0 (Hermite), ln(a) = r would give
+// a = e^r, and log10(a) = u/v in lowest terms forces
+// a^v = 10^u, whose prime exponents force v = 1 --
+// while a fractional power can be exactly rational
+// (1.1025^0.5 = 1.05, a halfway value at precision
+// 2), so power gets an exact rational detection
+// below. If the work cap is reached without the
+// endpoints agreeing, the loop refuses (None)
+// rather than answering a value it cannot prove.
+struct DecimalInterval {
+    lo: Decimal,
+    hi: Decimal
+}
+fn decimal_interval_clone(a: &DecimalInterval)
+        -> DecimalInterval {
+    return DecimalInterval {
+        lo: decimal_clone(&a.lo),
+        hi: decimal_clone(&a.hi)
+    };
+}
+fn decimal_interval_zero() -> DecimalInterval {
+    return DecimalInterval {
+        lo: decimal_zero(), hi: decimal_zero()
+    };
+}
+fn decimal_interval_round_lo(d: &Decimal, work: Int)
+        -> Option<Decimal> {
+    if d.sign == 0 {
+        return Option::Some(decimal_clone(d));
+    }
+    return decimal_round_sig_wide(
+        d, work, DECIMAL_ROUND_FLOOR);
+}
+fn decimal_interval_round_hi(d: &Decimal, work: Int)
+        -> Option<Decimal> {
+    if d.sign == 0 {
+        return Option::Some(decimal_clone(d));
+    }
+    return decimal_round_sig_wide(
+        d, work, DECIMAL_ROUND_CEILING);
+}
+// Round both endpoints outward to `work` significant
+// digits. None if the result would be empty (a bug
+// guard: outward rounding cannot empty a valid
+// interval) or the work precision is out of range.
+fn decimal_interval_make(lo: &Decimal, hi: &Decimal,
+        work: Int) -> Option<DecimalInterval> {
+    if work < 1 || work > DECIMAL_WIDE_MAX_PRECISION {
+        return Option::None;
+    }
+    let lo2 = match decimal_interval_round_lo(lo, work) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    let hi2 = match decimal_interval_round_hi(hi, work) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    if decimal_compare(&lo2, &hi2) > 0 {
+        return Option::None;
+    }
+    return Option::Some(DecimalInterval {
+        lo: lo2, hi: hi2
+    });
+}
+fn decimal_interval_point(d: &Decimal, work: Int)
+        -> Option<DecimalInterval> {
+    return decimal_interval_make(d, d, work);
+}
+fn decimal_interval_exact(d: &Decimal) -> DecimalInterval {
+    return DecimalInterval {
+        lo: decimal_clone(d), hi: decimal_clone(d)
+    };
+}
+fn decimal_interval_neg(a: &DecimalInterval)
+        -> DecimalInterval {
+    return DecimalInterval {
+        lo: decimal_neg(&a.hi), hi: decimal_neg(&a.lo)
+    };
+}
+fn decimal_interval_abs_bound(a: &DecimalInterval)
+        -> Decimal {
+    let lo = decimal_abs(&a.lo);
+    let hi = decimal_abs(&a.hi);
+    if decimal_compare(&lo, &hi) >= 0 {
+        return lo;
+    }
+    return hi;
+}
+// Directed quantize to exponent `target` without
+// materialising a huge exponent gap: a value whose
+// adjusted exponent is below the target has magnitude
+// below one ulp at the target, so its floor/ceiling
+// there is 0 or one signed ulp.
+fn decimal_interval_quantize_lo(d: &Decimal, target: Int)
+        -> Option<Decimal> {
+    if d.sign == 0 {
+        return Option::Some(Decimal {
+            sign: 0, digits: "0", exp: target
+        });
+    }
+    if decimal_adjusted_exp(d) < target {
+        if d.sign > 0 {
+            return Option::Some(Decimal {
+                sign: 0, digits: "0", exp: target
+            });
+        }
+        return Option::Some(Decimal {
+            sign: 0 - 1, digits: "1", exp: target
+        });
+    }
+    return decimal_quantize_wide(
+        d, target, DECIMAL_ROUND_FLOOR);
+}
+fn decimal_interval_quantize_hi(d: &Decimal, target: Int)
+        -> Option<Decimal> {
+    if d.sign == 0 {
+        return Option::Some(Decimal {
+            sign: 0, digits: "0", exp: target
+        });
+    }
+    if decimal_adjusted_exp(d) < target {
+        if d.sign < 0 {
+            return Option::Some(Decimal {
+                sign: 0, digits: "0", exp: target
+            });
+        }
+        return Option::Some(Decimal {
+            sign: 1, digits: "1", exp: target
+        });
+    }
+    return decimal_quantize_wide(
+        d, target, DECIMAL_ROUND_CEILING);
+}
+// Addition by directed quantize to a common exponent
+// chosen from the larger operand magnitude: exact
+// alignment of a huge exponent gap is never built,
+// and cancellation only widens the interval by the
+// quantize ulps, which vanish as work grows.
+fn decimal_interval_add(a: &DecimalInterval,
+        b: &DecimalInterval, work: Int)
+        -> Option<DecimalInterval> {
+    var adj_max = 0;
+    var have = false;
+    let ends: List<Decimal> = [
+        decimal_clone(&a.lo), decimal_clone(&a.hi),
+        decimal_clone(&b.lo), decimal_clone(&b.hi)
+    ];
+    var i = 0;
+    while i < ends.len() {
+        if ends[i].sign != 0 {
+            let adj = decimal_adjusted_exp(&ends[i]);
+            if !have || adj > adj_max {
+                adj_max = adj;
+            }
+            have = true;
+        }
+        i = i + 1;
+    }
+    if !have {
+        return Option::Some(decimal_interval_zero());
+    }
+    let target = adj_max - work + 1;
+    let a_lo = match decimal_interval_quantize_lo(
+            &a.lo, target) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    let b_lo = match decimal_interval_quantize_lo(
+            &b.lo, target) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    let a_hi = match decimal_interval_quantize_hi(
+            &a.hi, target) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    let b_hi = match decimal_interval_quantize_hi(
+            &b.hi, target) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    let lo = decimal_add_wide(&a_lo, &b_lo);
+    let hi = decimal_add_wide(&a_hi, &b_hi);
+    return decimal_interval_make(&lo, &hi, work);
+}
+fn decimal_interval_sub(a: &DecimalInterval,
+        b: &DecimalInterval, work: Int)
+        -> Option<DecimalInterval> {
+    let neg_b = decimal_interval_neg(b);
+    return decimal_interval_add(a, &neg_b, work);
+}
+// Multiplication: operands are first widened to
+// work+5 digits so exact products stay bounded even
+// for exact long-coefficient inputs; sign-known cases
+// need two products, the straddling case four.
+fn decimal_interval_mul(a: &DecimalInterval,
+        b: &DecimalInterval, work: Int)
+        -> Option<DecimalInterval> {
+    let a2 = match decimal_interval_make(
+            &a.lo, &a.hi, work + 5) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    let b2 = match decimal_interval_make(
+            &b.lo, &b.hi, work + 5) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    let a_pos = a2.lo.sign >= 0;
+    let a_neg = a2.hi.sign <= 0;
+    let b_pos = b2.lo.sign >= 0;
+    let b_neg = b2.hi.sign <= 0;
+    var lo = decimal_zero();
+    var hi = decimal_zero();
+    if a_pos && b_pos {
+        lo = decimal_mul_wide(&a2.lo, &b2.lo);
+        hi = decimal_mul_wide(&a2.hi, &b2.hi);
+    } else if a_neg && b_neg {
+        lo = decimal_mul_wide(&a2.hi, &b2.hi);
+        hi = decimal_mul_wide(&a2.lo, &b2.lo);
+    } else if a_pos && b_neg {
+        lo = decimal_mul_wide(&a2.hi, &b2.lo);
+        hi = decimal_mul_wide(&a2.lo, &b2.hi);
+    } else if a_neg && b_pos {
+        lo = decimal_mul_wide(&a2.lo, &b2.hi);
+        hi = decimal_mul_wide(&a2.hi, &b2.lo);
+    } else {
+        let p1 = decimal_mul_wide(&a2.lo, &b2.lo);
+        let p2 = decimal_mul_wide(&a2.lo, &b2.hi);
+        let p3 = decimal_mul_wide(&a2.hi, &b2.lo);
+        let p4 = decimal_mul_wide(&a2.hi, &b2.hi);
+        lo = decimal_clone(&p1);
+        hi = decimal_clone(&p1);
+        let rest: List<Decimal> = [p2, p3, p4];
+        var i = 0;
+        while i < rest.len() {
+            if decimal_compare(&rest[i], &lo) < 0 {
+                lo = decimal_clone(&rest[i]);
+            }
+            if decimal_compare(&rest[i], &hi) > 0 {
+                hi = decimal_clone(&rest[i]);
+            }
+            i = i + 1;
+        }
+    }
+    return decimal_interval_make(&lo, &hi, work);
+}
+// Division: the denominator must not contain zero.
+// Corner quotients with directed rounding enclose
+// the quotient range. Operands are widened to
+// work+10 digits first, preserving relative width
+// for exact long-coefficient inputs.
+fn decimal_interval_div(a: &DecimalInterval,
+        b: &DecimalInterval, work: Int)
+        -> Option<DecimalInterval> {
+    let a2 = match decimal_interval_make(
+            &a.lo, &a.hi, work + 10) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    let b2 = match decimal_interval_make(
+            &b.lo, &b.hi, work + 10) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    if b2.lo.sign <= 0 && b2.hi.sign >= 0 {
+        return Option::None;
+    }
+    let nums: List<Decimal> = [
+        decimal_clone(&a2.lo), decimal_clone(&a2.hi)
+    ];
+    let dens: List<Decimal> = [
+        decimal_clone(&b2.lo), decimal_clone(&b2.hi)
+    ];
+    var lo = decimal_zero();
+    var hi = decimal_zero();
+    var have = false;
+    var i = 0;
+    while i < 2 {
+        var j = 0;
+        while j < 2 {
+            let q_lo = match decimal_div_wide(
+                    &nums[i], &dens[j], work + 5,
+                    DECIMAL_ROUND_FLOOR) {
+                Some(v) => v,
+                None => { return Option::None; }
+            };
+            let q_hi = match decimal_div_wide(
+                    &nums[i], &dens[j], work + 5,
+                    DECIMAL_ROUND_CEILING) {
+                Some(v) => v,
+                None => { return Option::None; }
+            };
+            if !have || decimal_compare(&q_lo, &lo) < 0 {
+                lo = decimal_clone(&q_lo);
+            }
+            if !have || decimal_compare(&q_hi, &hi) > 0 {
+                hi = decimal_clone(&q_hi);
+            }
+            have = true;
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return decimal_interval_make(&lo, &hi, work);
+}
+fn decimal_interval_mul_int(a: &DecimalInterval,
+        n: Int, work: Int) -> Option<DecimalInterval> {
+    if n == 0 {
+        return Option::Some(decimal_interval_zero());
+    }
+    var mag = n;
+    if mag < 0 {
+        mag = 0 - mag;
+    }
+    var lo = decimal_clone(&a.lo);
+    var hi = decimal_clone(&a.hi);
+    if n < 0 {
+        lo = decimal_clone(&a.hi);
+        hi = decimal_clone(&a.lo);
+    }
+    var lo2 = decimal_zero();
+    var hi2 = decimal_zero();
+    if lo.sign != 0 {
+        let digits = decimal_digits_mul_small_wide(
+            &lo.digits, mag);
+        lo2 = decimal_make(
+            lo.sign * (if n < 0 { 0 - 1 } else { 1 }),
+            &digits, lo.exp);
+    }
+    if hi.sign != 0 {
+        let digits2 = decimal_digits_mul_small_wide(
+            &hi.digits, mag);
+        hi2 = decimal_make(
+            hi.sign * (if n < 0 { 0 - 1 } else { 1 }),
+            &digits2, hi.exp);
+    }
+    return decimal_interval_make(&lo2, &hi2, work);
+}
+// Directed division of one endpoint by a small
+// integer, in linear time: the coefficient is padded
+// with six zeros first so the directed adjustment is
+// below the work ulp, then integer-divided by |n|.
+fn decimal_div_int_directed(d: &Decimal, n: Int,
+        ceiling: Bool) -> Option<Decimal> {
+    if n == 0 {
+        return Option::None;
+    }
+    if d.sign == 0 {
+        return Option::Some(decimal_zero());
+    }
+    var mag = n;
+    if mag < 0 {
+        mag = 0 - mag;
+    }
+    if mag > 1000000000 {
+        let mode = if ceiling {
+            DECIMAL_ROUND_CEILING
+        } else {
+            DECIMAL_ROUND_FLOOR
+        };
+        return decimal_div_wide(
+            d, &decimal_from_int(n), 100000, mode);
+    }
+    let digits = d.digits + "000000";
+    var pieces: List<String> = [];
+    var carry = 0;
+    var i = 0;
+    while i < digits.len() {
+        let cur = carry * 10 + (digits.byte_at(i) - 48);
+        let q = cur / mag;
+        carry = cur % mag;
+        pieces.push(byte_string(48 + q));
+        i = i + 1;
+    }
+    var quot = decimal_join_pieces(&pieces);
+    var s = 0;
+    while s + 1 < quot.len() && quot.byte_at(s) == 48 {
+        s = s + 1;
+    }
+    quot = quot.slice(s, quot.len());
+    let quot_sign = d.sign * (if n < 0 { 0 - 1 } else { 1 });
+    // Magnitude rounds up exactly when the directed
+    // rounding moves away from zero and a remainder
+    // was dropped.
+    var up = false;
+    if carry != 0 {
+        if ceiling && quot_sign > 0 {
+            up = true;
+        }
+        if !ceiling && quot_sign < 0 {
+            up = true;
+        }
+    }
+    if up {
+        quot = decimal_digits_add_wide(&quot, &"1");
+    }
+    if quot == "0" {
+        return Option::Some(decimal_zero());
+    }
+    return Option::Some(Decimal {
+        sign: quot_sign, digits: quot, exp: d.exp - 6
+    });
+}
+fn decimal_interval_div_int(a: &DecimalInterval,
+        n: Int, work: Int) -> Option<DecimalInterval> {
+    if n == 0 {
+        return Option::None;
+    }
+    var lo_src = decimal_clone(&a.lo);
+    var hi_src = decimal_clone(&a.hi);
+    if n < 0 {
+        lo_src = decimal_clone(&a.hi);
+        hi_src = decimal_clone(&a.lo);
+    }
+    let lo = match decimal_div_int_directed(
+            &lo_src, n, false) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    let hi = match decimal_div_int_directed(
+            &hi_src, n, true) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    return decimal_interval_make(&lo, &hi, work);
+}
+// Widen by a proven absolute bound (series tails).
+fn decimal_interval_widen(a: &DecimalInterval,
+        bound: &Decimal, work: Int)
+        -> Option<DecimalInterval> {
+    if bound.sign == 0 {
+        return decimal_interval_make(&a.lo, &a.hi, work);
+    }
+    let spread = DecimalInterval {
+        lo: decimal_neg(&decimal_abs(bound)),
+        hi: decimal_abs(bound)
+    };
+    return decimal_interval_add(a, &spread, work);
+}
+fn decimal_interval_shift_pow10(a: &DecimalInterval,
+        k: Int) -> DecimalInterval {
+    var lo = decimal_clone(&a.lo);
+    var hi = decimal_clone(&a.hi);
+    lo.exp = lo.exp + k;
+    hi.exp = hi.exp + k;
+    return DecimalInterval { lo: lo, hi: hi };
+}
+// Square root of a non-negative interval. The
+// candidate comes from the existing guard-precision
+// root; the enclosure is then verified by exact
+// squaring, widening the candidate margin by ten
+// until lo^2 <= a.lo and hi^2 >= a.hi both hold.
+// The verification, not the candidate's provenance,
+// is the proof.
+fn decimal_interval_sqrt(a: &DecimalInterval, work: Int)
+        -> Option<DecimalInterval> {
+    if a.lo.sign < 0 {
+        return Option::None;
+    }
+    if a.hi.sign == 0 {
+        return Option::Some(decimal_interval_zero());
+    }
+    let cand = match decimal_sqrt_wide(
+            &a.hi, work + 8, DECIMAL_ROUND_HALF_EVEN) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    if cand.sign == 0 {
+        return Option::None;
+    }
+    let adj = decimal_adjusted_exp(&cand);
+    var delta_exp = adj - work;
+    var result: Option<DecimalInterval> = Option::None;
+    var tries = 0;
+    while tries < 16 {
+        let delta = Decimal {
+            sign: 1, digits: "1", exp: delta_exp
+        };
+        var lo = decimal_add_wide(
+            &cand, &decimal_neg(&delta));
+        if lo.sign < 0 {
+            lo = decimal_zero();
+        }
+        let hi = decimal_add_wide(&cand, &delta);
+        let lo_sq = decimal_mul_wide(&lo, &lo);
+        let hi_sq = decimal_mul_wide(&hi, &hi);
+        if decimal_compare(&lo_sq, &a.lo) <= 0
+            && decimal_compare(&hi_sq, &a.hi) >= 0 {
+            result = decimal_interval_make(
+                &lo, &hi, work);
+            tries = 16;
+        } else {
+            delta_exp = delta_exp + 1;
+            tries = tries + 1;
+        }
+    }
+    return result;
+}
+// atanh(t) = t + t^3/3 + t^5/5 + ... for |t| <= 0.71.
+// Successive terms shrink by t^2 <= 0.5041, so the tail
+// after any term is below 2.02 times the next term
+// (three times it, with margin); the
+// series stops when that bound is below the work
+// ulp of the sum and widens the sum by it.
+fn decimal_interval_atanh(t: &DecimalInterval, work: Int)
+        -> Option<DecimalInterval> {
+    let bound = decimal_interval_abs_bound(t);
+    let limit = Decimal { sign: 1, digits: "71", exp: 0 - 2 };
+    if decimal_compare(&bound, &limit) > 0 {
+        return Option::None;
+    }
+    if bound.sign == 0 {
+        return Option::Some(decimal_interval_zero());
+    }
+    let t2 = match decimal_interval_mul(t, t, work) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    var term = match decimal_interval_make(
+            &t.lo, &t.hi, work) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    var sum = decimal_interval_clone(&term);
+    var j = 0;
+    var done = false;
+    while !done {
+        if j > work * 4 + 1000 {
+            return Option::None;
+        }
+        var next = match decimal_interval_mul(
+                &term, &t2, work) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+        next = match decimal_interval_mul_int(
+                &next, 2 * j + 1, work) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+        next = match decimal_interval_div_int(
+                &next, 2 * j + 3, work) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+        let next_bound = decimal_interval_abs_bound(&next);
+        var tail = decimal_mul_wide(
+            &next_bound, &decimal_from_int(3));
+        let sum_bound = decimal_interval_abs_bound(&sum);
+        if tail.sign == 0
+            || decimal_adjusted_exp(&tail)
+                < decimal_adjusted_exp(&sum_bound)
+                    - work - 6 {
+            sum = match decimal_interval_widen(
+                    &sum, &tail, work) {
+                Some(v) => v,
+                None => { return Option::None; }
+            };
+            done = true;
+        } else {
+            sum = match decimal_interval_add(
+                    &sum, &next, work) {
+                Some(v) => v,
+                None => { return Option::None; }
+            };
+            term = next;
+            j = j + 1;
+        }
+    }
+    return Option::Some(sum);
+}
+fn decimal_interval_ln(a: &DecimalInterval, work: Int,
+        ln10: &DecimalInterval, have_ln10: Bool)
+        -> Option<DecimalInterval> {
+    if a.lo.sign <= 0 {
+        return Option::None;
+    }
+    // a = m * 10^k with m in [0.32, 3.2): the decade
+    // is chosen from lo, then m >= 3.2 shifts once.
+    var k = decimal_adjusted_exp(&a.lo);
+    var m = decimal_interval_shift_pow10(a, 0 - k);
+    let three_two = Decimal {
+        sign: 1, digits: "32", exp: 0 - 1
+    };
+    if decimal_compare(&m.lo, &three_two) >= 0 {
+        m = decimal_interval_shift_pow10(&m, 0 - 1);
+        k = k + 1;
+    }
+    let inner = work + 5;
+    var factor = 2;
+    var atanh = decimal_interval_zero();
+    let lo_bound = Decimal {
+        sign: 1, digits: "9", exp: 0 - 1
+    };
+    let hi_bound = Decimal {
+        sign: 1, digits: "11", exp: 0 - 1
+    };
+    if decimal_compare(&m.lo, &lo_bound) >= 0
+        && decimal_compare(&m.hi, &hi_bound) <= 0 {
+        // m near 1: t = (m-1)/(m+1) directly, with
+        // m-1 formed exactly for a point input so a
+        // value like 1+10^-100000 keeps its relative
+        // precision instead of cancelling at the work
+        // exponent. The atanh series then converges
+        // with t^2 <= 0.0028.
+        var num = decimal_interval_zero();
+        var den = decimal_interval_zero();
+        if decimal_compare(&m.lo, &m.hi) == 0 {
+            let one = decimal_from_int(1);
+            num = decimal_interval_exact(
+                &decimal_add_wide(
+                    &m.lo, &decimal_neg(&one)));
+            den = decimal_interval_exact(
+                &decimal_add_wide(&m.lo, &one));
+        } else {
+            let one_iv = decimal_interval_exact(
+                &decimal_from_int(1));
+            num = match decimal_interval_sub(
+                    &m, &one_iv, inner) {
+                Some(v) => v,
+                None => { return Option::None; }
+            };
+            den = match decimal_interval_add(
+                    &m, &one_iv, inner) {
+                Some(v) => v,
+                None => { return Option::None; }
+            };
+        }
+        if num.lo.sign == 0 && num.hi.sign == 0 {
+            atanh = decimal_interval_zero();
+        } else {
+            let t = match decimal_interval_div(
+                    &num, &den, inner) {
+                Some(v) => v,
+                None => { return Option::None; }
+            };
+            atanh = match decimal_interval_atanh(
+                    &t, inner) {
+                Some(v) => v,
+                None => { return Option::None; }
+            };
+        }
+    } else {
+        // Six interval square roots: r = m^(1/64) is
+        // within 0.019 of 1, so t = (r-1)/(r+1) has
+        // t^2 <= 0.00009 and the series gains about
+        // four digits per term. Cancellation in r-1
+        // is bounded because m is outside [0.9, 1.1].
+        var r = decimal_interval_clone(&m);
+        var i = 0;
+        while i < 6 {
+            r = match decimal_interval_sqrt(&r, inner) {
+                Some(v) => v,
+                None => { return Option::None; }
+            };
+            i = i + 1;
+        }
+        factor = 128;
+        let one_iv = decimal_interval_exact(
+            &decimal_from_int(1));
+        let num = match decimal_interval_sub(
+                &r, &one_iv, inner) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+        let den = match decimal_interval_add(
+                &r, &one_iv, inner) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+        let t = match decimal_interval_div(
+                &num, &den, inner) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+        atanh = match decimal_interval_atanh(&t, inner) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+    }
+    let ln_m = match decimal_interval_mul_int(
+            &atanh, factor, inner) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    if k == 0 {
+        return decimal_interval_make(
+            &ln_m.lo, &ln_m.hi, work);
+    }
+    var ln10_iv = decimal_interval_clone(ln10);
+    if !have_ln10 {
+        ln10_iv = match decimal_interval_ln10(work + 10) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+    }
+    let k_term = match decimal_interval_mul_int(
+            &ln10_iv, k, inner) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    return decimal_interval_add(&ln_m, &k_term, work);
+}
+// ln(10) from the same machinery, with no constant
+// taken on trust: ln(10) = 2 * ln(sqrt(10)), and
+// sqrt(10) lies in the k = 0 decade, so the inner
+// ln needs no ln(10) of its own.
+fn decimal_interval_ln10(work: Int)
+        -> Option<DecimalInterval> {
+    let ten = decimal_interval_exact(
+        &decimal_from_int(10));
+    let root = match decimal_interval_sqrt(
+            &ten, work + 10) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    let dummy = decimal_interval_zero();
+    let ln_root = match decimal_interval_ln(
+            &root, work + 10, &dummy, false) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    return decimal_interval_mul_int(&ln_root, 2, work);
+}
+// Width of an interval as an adjusted exponent
+// (very negative for a narrow interval), used to
+// decide whether a supplied ln(10) is precise
+// enough for a wider internal computation.
+fn decimal_interval_width_adj(a: &DecimalInterval)
+        -> Int {
+    let width = decimal_add_wide(
+        &a.hi, &decimal_neg(&a.lo));
+    if width.sign == 0 {
+        return 0 - 1000000000;
+    }
+    return decimal_adjusted_exp(&width);
+}
+fn decimal_interval_ln10_at(work: Int,
+        hint: &DecimalInterval, have_hint: Bool)
+        -> Option<DecimalInterval> {
+    if have_hint
+        && decimal_interval_width_adj(hint) <= 0 - work {
+        return Option::Some(
+            decimal_interval_clone(hint));
+    }
+    return decimal_interval_ln10(work);
+}
+fn decimal_int_digits(n: Int) -> Int {
+    var mag = n;
+    if mag < 0 {
+        mag = 0 - mag;
+    }
+    var digits = 1;
+    while mag >= 10 {
+        mag = mag / 10;
+        digits = digits + 1;
+    }
+    return digits;
+}
+// exp(a) by decade reduction a = r + k*ln(10) with
+// |r| < ln(10), Taylor at r/64 (terms shrink by at
+// most 0.037 per step, tail at most twice the next
+// term), six interval squarings, and an exact
+// power-of-ten shift. Internal work grows by the
+// digits of k so the reduction cancellation and the
+// squaring amplification stay below the work ulp.
+fn decimal_interval_exp(a: &DecimalInterval, work: Int,
+        ln10: &DecimalInterval, have_ln10: Bool)
+        -> Option<DecimalInterval> {
+    let a_bound = decimal_interval_abs_bound(a);
+    let four = decimal_from_int(4);
+    var k = 0;
+    var inner = work + 15;
+    var r = decimal_interval_clone(a);
+    if decimal_compare(&a_bound, &four) > 0 {
+        // Approximate k = trunc(a / ln(10)) from a
+        // guard-precision quotient of the nearer
+        // endpoint; being off by one only moves r by
+        // ln(10), which the range check below absorbs
+        // by adjusting k once.
+        let ln10_iv = match decimal_interval_ln10_at(
+                work + 30, ln10, have_ln10) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+        var mid = decimal_clone(&a.lo);
+        if decimal_compare(
+                &decimal_abs(&a.hi),
+                &decimal_abs(&a.lo)) < 0 {
+            mid = decimal_clone(&a.hi);
+        }
+        var q_prec = decimal_adjusted_exp(&mid) + 3;
+        if q_prec < 10 {
+            q_prec = 10;
+        }
+        if q_prec > 100000 {
+            return Option::None;
+        }
+        let ln10_mid = decimal_clone(&ln10_iv.lo);
+        let q = match decimal_div_wide(
+                &mid, &ln10_mid, q_prec,
+                DECIMAL_ROUND_HALF_EVEN) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+        k = match decimal_to_int_trunc(&q) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+        inner = work + decimal_int_digits(k) + 15;
+        if inner > DECIMAL_WIDE_MAX_PRECISION {
+            return Option::None;
+        }
+        let ln10_wide = match decimal_interval_ln10_at(
+                inner + 10, ln10, have_ln10) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+        var tries = 0;
+        var placed = false;
+        while tries < 3 && !placed {
+            let k_term = match decimal_interval_mul_int(
+                    &ln10_wide, k, inner) {
+                Some(v) => v,
+                None => { return Option::None; }
+            };
+            r = match decimal_interval_sub(
+                    a, &k_term, inner) {
+                Some(v) => v,
+                None => { return Option::None; }
+            };
+            let r_bound = decimal_interval_abs_bound(&r);
+            if decimal_compare(&r_bound, &four) <= 0 {
+                placed = true;
+            } else if r.lo.sign > 0 {
+                k = k + 1;
+                tries = tries + 1;
+            } else {
+                k = k - 1;
+                tries = tries + 1;
+            }
+        }
+        if !placed {
+            return Option::None;
+        }
+    }
+    let s = match decimal_interval_div_int(&r, 64, inner) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    let s_bound = decimal_interval_abs_bound(&s);
+    if decimal_compare(&s_bound, &decimal_from_int(1)) > 0 {
+        return Option::None;
+    }
+    var term = match decimal_interval_point(
+            &decimal_from_int(1), inner) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    var sum = decimal_interval_clone(&term);
+    var n = 0;
+    var done = false;
+    while !done {
+        if n > inner * 4 + 1000 {
+            return Option::None;
+        }
+        var next = match decimal_interval_mul(
+                &term, &s, inner) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+        next = match decimal_interval_div_int(
+                &next, n + 1, inner) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+        let next_bound = decimal_interval_abs_bound(&next);
+        let tail = decimal_mul_wide(
+            &next_bound, &decimal_from_int(2));
+        let sum_bound = decimal_interval_abs_bound(&sum);
+        if tail.sign == 0
+            || decimal_adjusted_exp(&tail)
+                < decimal_adjusted_exp(&sum_bound)
+                    - inner - 6 {
+            sum = match decimal_interval_widen(
+                    &sum, &tail, inner) {
+                Some(v) => v,
+                None => { return Option::None; }
+            };
+            done = true;
+        } else {
+            sum = match decimal_interval_add(
+                    &sum, &next, inner) {
+                Some(v) => v,
+                None => { return Option::None; }
+            };
+            term = next;
+            n = n + 1;
+        }
+    }
+    var i = 0;
+    while i < 6 {
+        sum = match decimal_interval_mul(
+                &sum, &sum, inner) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+        i = i + 1;
+    }
+    let shifted = decimal_interval_shift_pow10(&sum, k);
+    return decimal_interval_make(
+        &shifted.lo, &shifted.hi, work);
+}
+fn decimal_interval_log10(a: &DecimalInterval,
+        work: Int, ln10: &DecimalInterval,
+        have_ln10: Bool) -> Option<DecimalInterval> {
+    let ln10_iv = match decimal_interval_ln10_at(
+            work + 15, ln10, have_ln10) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    let ln_a = match decimal_interval_ln(
+            a, work + 10, &ln10_iv, true) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    return decimal_interval_div(&ln_a, &ln10_iv, work);
+}
+// x^y for x > 0 as exp(y * ln(x)) in interval
+// arithmetic. Internal work grows by the digits of
+// the product y*ln(x), because exp turns an absolute
+// product width into a relative result width.
+fn decimal_interval_power(x: &Decimal, y: &Decimal,
+        work: Int, ln10: &DecimalInterval,
+        have_ln10: Bool) -> Option<DecimalInterval> {
+    // Product magnitude estimate from a guard ln(x);
+    // only its adjusted exponent is used, and the
+    // internal margin absorbs an estimate off by a
+    // decade or two. A zero guard ln(x) means ln(x)
+    // is below the guard scale, so the product is at
+    // most about |y| * 10^-25 in magnitude.
+    var prod_adj = 0;
+    match decimal_ln_wide(
+            x, 30, DECIMAL_ROUND_HALF_EVEN) {
+        Some(ln_approx) => {
+            if ln_approx.sign == 0 {
+                prod_adj = decimal_adjusted_exp(y) - 25;
+            } else {
+                prod_adj = decimal_adjusted_exp(y)
+                    + decimal_adjusted_exp(&ln_approx) + 1;
+            }
+        },
+        None => { return Option::None; }
+    };
+    var inner = work + 15;
+    if prod_adj > 0 {
+        inner = inner + prod_adj;
+    }
+    if inner > DECIMAL_WIDE_MAX_PRECISION {
+        return Option::None;
+    }
+    let ln10_iv = match decimal_interval_ln10_at(
+            inner + 15, ln10, have_ln10) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    let x_iv = decimal_interval_exact(x);
+    let ln_x = match decimal_interval_ln(
+            &x_iv, inner, &ln10_iv, true) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    let y_iv = match decimal_interval_point(y, inner) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    let product = match decimal_interval_mul(
+            &y_iv, &ln_x, inner) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    return decimal_interval_exp(
+        &product, work, &ln10_iv, true);
+}
+// Exact rational power detection. x > 0 and y are
+// finite decimals, hence rationals. Write the
+// reduced exponent y = p/q (q >= 1) and factor x as
+// C * 2^e2 * 5^e5 with C coprime to 10. Then x^y is
+// rational exactly when q divides e2 and e5 and C is
+// a perfect q-th power D^q, and the value is then
+// D^p * 2^(e2*p/q) * 5^(e5*p/q). A rational value
+// that is a rounding boundary at the context
+// precision is a terminating decimal with at most
+// precision+1 significant digits, so detection only
+// has to materialise terminating values within a
+// digit budget around the precision; a proven-exact
+// value outside that budget (non-terminating, or a
+// coefficient far longer than the precision) cannot
+// be the boundary, and the interval loop is left to
+// settle it. State: 0 = not proven exact (either
+// proven irrational or beyond the detection budget),
+// 1 = exact value materialised, 2 = proven exact
+// rational but not materialised (not a boundary at
+// this precision, by the digit argument above).
+struct DecimalExactPower {
+    state: Int,
+    value: Decimal
+}
+fn decimal_exact_none() -> DecimalExactPower {
+    return DecimalExactPower {
+        state: 0, value: decimal_zero()
+    };
+}
+fn decimal_exact_large() -> DecimalExactPower {
+    return DecimalExactPower {
+        state: 2, value: decimal_zero()
+    };
+}
+// Divide a digit string by a small integer:
+// (quotient digits, remainder).
+fn decimal_digits_divmod_small(a: &String, m: Int)
+        -> (String, Int) {
+    var pieces: List<String> = [];
+    var carry = 0;
+    var i = 0;
+    while i < a.len() {
+        let cur = carry * 10 + (a.byte_at(i) - 48);
+        let q = cur / m;
+        carry = cur % m;
+        pieces.push(byte_string(48 + q));
+        i = i + 1;
+    }
+    var quot = decimal_join_pieces(&pieces);
+    var s = 0;
+    while s + 1 < quot.len() && quot.byte_at(s) == 48 {
+        s = s + 1;
+    }
+    return (quot.slice(s, quot.len()), carry);
+}
+// Strip all factors of `prime` (2 or 5) from a digit
+// string, dividing by prime^10 chunks first. Returns
+// (core digits, exponent, ok); ok is false when the
+// work budget is exceeded, in which case the caller
+// treats exactness as unproven rather than guessing.
+fn decimal_digits_strip_prime(a: &String, prime: Int)
+        -> (String, Int, Bool) {
+    var digits = a.slice(0, a.len());
+    var count = 0;
+    var chunk = 1;
+    var chunk_exp = 0;
+    // Largest prime power keeping carry * 10 + digit
+    // comfortably inside Int in the divmod below.
+    while chunk * prime <= 100000000 {
+        chunk = chunk * prime;
+        chunk_exp = chunk_exp + 1;
+    }
+    var work = 0;
+    var stripping = true;
+    while stripping {
+        let last = digits.byte_at(digits.len() - 1) - 48;
+        var divisible = false;
+        if prime == 2 && last % 2 == 0 {
+            divisible = true;
+        }
+        if prime == 5 && (last == 0 || last == 5) {
+            divisible = true;
+        }
+        if !divisible
+            || (digits.len() == 1
+                && digits.byte_at(0) == 48) {
+            stripping = false;
+        } else {
+            work = work + digits.len();
+            if work > 60000000 {
+                return (digits.slice(0, digits.len()),
+                    count, false);
+            }
+            if count + chunk_exp <= 100000000 {
+                let (q, rem) = decimal_digits_divmod_small(
+                    &digits, chunk);
+                if rem == 0
+                    && !(q.len() == 1
+                        && q.byte_at(0) == 48) {
+                    digits = q;
+                    count = count + chunk_exp;
+                } else {
+                    let (q2, rem2) =
+                        decimal_digits_divmod_small(
+                            &digits, prime);
+                    if rem2 != 0 {
+                        stripping = false;
+                    } else {
+                        digits = q2;
+                        count = count + 1;
+                    }
+                }
+            } else {
+                stripping = false;
+            }
+        }
+    }
+    return (digits.slice(0, digits.len()), count, true);
+}
+// Multiply a digit string by prime^exp in chunks,
+// refusing (empty string) past a digit cap.
+fn decimal_digits_mul_prime_pow(a: &String, prime: Int,
+        exp: Int, cap: Int) -> String {
+    var digits = a.slice(0, a.len());
+    var left = exp;
+    var chunk = 1;
+    var chunk_exp = 0;
+    while chunk_exp < 10 {
+        chunk = chunk * prime;
+        chunk_exp = chunk_exp + 1;
+    }
+    while left >= chunk_exp {
+        if digits.len() > cap {
+            return "";
+        }
+        digits = decimal_digits_mul_small_wide(
+            &digits, chunk);
+        left = left - chunk_exp;
+    }
+    while left > 0 {
+        if digits.len() > cap {
+            return "";
+        }
+        digits = decimal_digits_mul_small_wide(
+            &digits, prime);
+        left = left - 1;
+    }
+    if digits.len() > cap {
+        return "";
+    }
+    return digits;
+}
+// Digit-string power with a digit cap: "" past cap.
+fn decimal_digits_pow_cap(a: &String, exp: Int,
+        cap: Int) -> String {
+    if exp == 0 {
+        return "1";
+    }
+    var result = "1";
+    var base = a.slice(0, a.len());
+    var e = exp;
+    while e > 0 {
+        if e % 2 == 1 {
+            if result.len() + base.len() - 1 > cap {
+                return "";
+            }
+            result = decimal_digits_mul_wide(
+                &result, &base);
+            if result.len() > cap {
+                return "";
+            }
+        }
+        e = e / 2;
+        if e > 0 {
+            if base.len() * 2 - 1 > cap {
+                return "";
+            }
+            base = decimal_digits_mul_wide(&base, &base);
+            if base.len() > cap {
+                return "";
+            }
+        }
+    }
+    return result;
+}
+// Floor q-th root candidate adjustment: starting
+// from a candidate integer digit string, step up or
+// down while the exact power comparison says so.
+// Returns the exact root digits, "" when the
+// candidate is not within the step budget of a
+// perfect power (including the not-a-perfect-power
+// case, where the floor root's power differs).
+fn decimal_digits_root_exact(c: &String, q: Int,
+        cand: &String) -> (String, Int) {
+    var root = cand.slice(0, cand.len());
+    if root.len() == 0
+        || (root.len() == 1 && root.byte_at(0) == 48) {
+        root = "1";
+    }
+    var steps = 0;
+    var settled = false;
+    while !settled {
+        if steps > 100 {
+            return ("", 2);
+        }
+        let pow = decimal_digits_pow_cap(
+            &root, q, c.len() + 1);
+        if pow.len() == 0 {
+            // root^q exceeds c: step down.
+            let (down, rem) = decimal_digits_divmod_small(
+                &decimal_digits_sub_wide(&root, &"1"), 1);
+            if down.len() == 1
+                && down.byte_at(0) == 48 {
+                return ("", 0);
+            }
+            root = down;
+            steps = steps + 1;
+        } else if decimal_digits_cmp(&pow, c) == 0 {
+            return (root.slice(0, root.len()), 1);
+        } else if decimal_digits_cmp(&pow, c) > 0 {
+            root = decimal_digits_sub_wide(&root, &"1");
+            if root.len() == 1
+                && root.byte_at(0) == 48 {
+                return ("", 0);
+            }
+            steps = steps + 1;
+        } else {
+            let up = decimal_digits_add_wide(&root, &"1");
+            let pow_up = decimal_digits_pow_cap(
+                &up, q, c.len() + 1);
+            if pow_up.len() > 0
+                && decimal_digits_cmp(&pow_up, c) == 0 {
+                return (up.slice(0, up.len()), 1);
+            }
+            if pow_up.len() == 0
+                || decimal_digits_cmp(&pow_up, c) > 0 {
+                return ("", 0);
+            }
+            root = up;
+            steps = steps + 1;
+        }
+    }
+    return ("", 2);
+}
+// Perfect q-th power test for a digit string C
+// coprime to 10. Returns (root digits, state) with
+// state 1 = perfect power, 0 = proven not, 2 =
+// beyond budget. The candidate root comes from the
+// guard sqrt (q = 2) or guard exp(ln(C)/q); exact
+// power comparison decides.
+fn decimal_digits_perfect_power(c: &String, q: Int)
+        -> (String, Int) {
+    if c == "1" {
+        return ("1", 1);
+    }
+    if q == 1 {
+        return (c.slice(0, c.len()), 1);
+    }
+    if c.len() > 20000 {
+        return ("", 2);
+    }
+    // 2^q > 10^len >= C once q >= 4*len, so a larger
+    // q cannot have a perfect power above 1 here.
+    if q >= 4 * c.len() {
+        return ("", 0);
+    }
+    var root_digits = (c.len() + q - 1) / q;
+    if root_digits < 1 {
+        root_digits = 1;
+    }
+    var cand = "";
+    if q == 2 {
+        let c_dec = Decimal {
+            sign: 1, digits: c.slice(0, c.len()), exp: 0
+        };
+        match decimal_sqrt_wide(
+                &c_dec, root_digits + 5,
+                DECIMAL_ROUND_HALF_EVEN) {
+            Some(s) => {
+                // Integer part of the candidate root.
+                let adj = decimal_adjusted_exp(&s);
+                if adj + 1 >= s.digits.len() {
+                    cand = s.digits
+                        + decimal_zeros_wide(
+                            adj + 1 - s.digits.len());
+                } else {
+                    cand = s.digits.slice(0, adj + 1);
+                }
+            },
+            None => { return ("", 2); }
+        };
+    } else {
+        let c_dec = Decimal {
+            sign: 1, digits: c.slice(0, c.len()), exp: 0
+        };
+        let ln_c = match decimal_ln_wide(
+                &c_dec, root_digits + 25,
+                DECIMAL_ROUND_HALF_EVEN) {
+            Some(v) => v,
+            None => { return ("", 2); }
+        };
+        let scaled = match decimal_div_wide(
+                &ln_c, &decimal_from_int(q),
+                root_digits + 20,
+                DECIMAL_ROUND_HALF_EVEN) {
+            Some(v) => v,
+            None => { return ("", 2); }
+        };
+        match decimal_exp_wide(
+                &scaled, root_digits + 10,
+                DECIMAL_ROUND_HALF_EVEN) {
+            Some(s) => {
+                let adj = decimal_adjusted_exp(&s);
+                if adj < 0 {
+                    cand = "1";
+                } else if adj + 1 >= s.digits.len() {
+                    cand = s.digits
+                        + decimal_zeros_wide(
+                            adj + 1 - s.digits.len());
+                } else {
+                    cand = s.digits.slice(0, adj + 1);
+                }
+            },
+            None => { return ("", 2); }
+        };
+    }
+    if cand == "" || cand == "0" {
+        cand = "1";
+    }
+    let (root, root_state) =
+        decimal_digits_root_exact(c, q, &cand);
+    if root_state != 1 {
+        // State 0: the floor root was reached and
+        // its power differs from C, so C is proven
+        // not a perfect power. State 2: the guard
+        // candidate was too far from the root to
+        // decide within the step budget.
+        return ("", root_state);
+    }
+    return (root, 1);
+}
+fn decimal_power_exact(x: &Decimal, y: &Decimal,
+        precision: Int) -> DecimalExactPower {
+    if x.sign <= 0 || y.sign == 0 {
+        return decimal_exact_none();
+    }
+    if x.exp > 2000000000 || x.exp < 0 - 2000000000
+        || y.exp > 2000000000
+        || y.exp < 0 - 2000000000 {
+        return decimal_exact_none();
+    }
+    // Reduced exponent y = p/q. Strip trailing zeros
+    // of the coefficient into the exponent first, so
+    // at most one of v2, v5 is non-zero. The length
+    // cap applies after stripping: a boundary value
+    // padded with zeros (1.1025000...0) is still the
+    // boundary value and must be detected.
+    var y_end = y.digits.len();
+    while y_end > 1
+        && y.digits.byte_at(y_end - 1) == 48 {
+        y_end = y_end - 1;
+    }
+    var y_digits = y.digits.slice(0, y_end);
+    var y_exp = y.exp + (y.digits.len() - y_end);
+    if y_digits.len() > 20000 {
+        return decimal_exact_none();
+    }
+    var q = 1;
+    var p_digits = y_digits.slice(0, y_digits.len());
+    var p_sign = y.sign;
+    if y_exp >= 0 {
+        // Integer exponent: q = 1, p = y itself. A
+        // huge p only materialises for x a power of
+        // ten (handled by the caller thresholds and
+        // the integer-power path); report large.
+        if y_exp > 6 || y_digits.len() > 7 {
+            return decimal_exact_large();
+        }
+        var i = 0;
+        while i < y_exp {
+            p_digits = p_digits + "0";
+            i = i + 1;
+        }
+    } else {
+        let a = 0 - y_exp;
+        let (core2, v2, ok2) =
+            decimal_digits_strip_prime(&y_digits, 2);
+        if !ok2 {
+            return decimal_exact_none();
+        }
+        let (core5, v5, ok5) =
+            decimal_digits_strip_prime(&y_digits, 5);
+        if !ok5 {
+            return decimal_exact_none();
+        }
+        var a2 = a;
+        if v2 < a2 {
+            a2 = a - v2;
+        } else {
+            a2 = 0;
+        }
+        var a5 = a;
+        if v5 < a5 {
+            a5 = a - v5;
+        } else {
+            a5 = 0;
+        }
+        // q = 2^a2 * 5^a5. Past these bounds q
+        // exceeds any exponent e2/e5 an admitted x
+        // can carry and any perfect-power root, so
+        // exactness would need x = 1 (handled by the
+        // caller); treat as not exact here.
+        if a2 > 40 || a5 > 18 {
+            return decimal_exact_none();
+        }
+        q = 1;
+        var i = 0;
+        while i < a2 {
+            q = q * 2;
+            i = i + 1;
+        }
+        i = 0;
+        while i < a5 {
+            q = q * 5;
+            i = i + 1;
+        }
+        // p = core * 2^max(0,v2-a) * 5^max(0,v5-a),
+        // where core is y_digits with both primes
+        // stripped (at most one strip changed it).
+        var core = y_digits.slice(0, y_digits.len());
+        if v2 > 0 {
+            core = core2;
+        }
+        if v5 > 0 {
+            core = core5;
+        }
+        var extra2 = 0;
+        if v2 > a {
+            extra2 = v2 - a;
+        }
+        var extra5 = 0;
+        if v5 > a {
+            extra5 = v5 - a;
+        }
+        p_digits = decimal_digits_mul_prime_pow(
+            &core, 2, extra2, 25000);
+        if p_digits == "" {
+            return decimal_exact_none();
+        }
+        p_digits = decimal_digits_mul_prime_pow(
+            &p_digits, 5, extra5, 25000);
+        if p_digits == "" {
+            return decimal_exact_none();
+        }
+    }
+    // Factor x = C * 2^e2 * 5^e5, C coprime to 10.
+    var x_end = x.digits.len();
+    while x_end > 1
+        && x.digits.byte_at(x_end - 1) == 48 {
+        x_end = x_end - 1;
+    }
+    var x_digits = x.digits.slice(0, x_end);
+    var x_exp = x.exp + (x.digits.len() - x_end);
+    if x_digits.len() > 20000 {
+        return decimal_exact_none();
+    }
+    let (x_core2, xv2, xok2) =
+        decimal_digits_strip_prime(&x_digits, 2);
+    if !xok2 {
+        return decimal_exact_none();
+    }
+    let (x_core5, xv5, xok5) =
+        decimal_digits_strip_prime(&x_digits, 5);
+    if !xok5 {
+        return decimal_exact_none();
+    }
+    var core_c = x_digits.slice(0, x_digits.len());
+    if xv2 > 0 {
+        core_c = x_core2;
+    }
+    if xv5 > 0 {
+        core_c = x_core5;
+    }
+    let e2 = xv2 + x_exp;
+    let e5 = xv5 + x_exp;
+    if e2 % q != 0 || e5 % q != 0 {
+        return decimal_exact_none();
+    }
+    var p_int = 0;
+    var p_fits = true;
+    if p_digits.len() > 9 {
+        p_fits = false;
+    } else {
+        var pi = 0;
+        while pi < p_digits.len() {
+            p_int = p_int * 10
+                + (p_digits.byte_at(pi) - 48);
+            pi = pi + 1;
+        }
+    }
+    if core_c != "1" {
+        // The exact coefficient, if it exists, is a
+        // multiple of D^|p| where D^q = C, so it has
+        // at least |p| * (digits(D) - 1) + 1 digits.
+        // Past precision + 1 digits it cannot be a
+        // rounding boundary at this precision whether
+        // or not C is a perfect power, and the
+        // interval loop settles the value; skip the
+        // perfect-power test in that case. A huge |p|
+        // with D > 1 is the same case.
+        if !p_fits {
+            return decimal_exact_large();
+        }
+        let root_min_digits = (core_c.len() - 1) / q;
+        if root_min_digits > 0
+            && p_int > (precision + 1) / root_min_digits {
+            return decimal_exact_large();
+        }
+    }
+    let (root_d, power_state) =
+        decimal_digits_perfect_power(&core_c, q);
+    if power_state == 0 {
+        return decimal_exact_none();
+    }
+    if power_state == 2 {
+        return decimal_exact_none();
+    }
+    // Exact rational value exists. Materialise it as
+    // a terminating decimal within a digit budget
+    // around the context precision; outside the
+    // budget it cannot be the rounding boundary.
+    var cap = precision + 100;
+    if cap < 2000 {
+        cap = 2000;
+    }
+    if cap > 120000 {
+        cap = 120000;
+    }
+    if !p_fits {
+        // C = 1 and |p| huge: the value is a power of
+        // ten (or 1); materialising the exponent
+        // product is left to the caller's overflow /
+        // underflow thresholds and the interval loop.
+        return decimal_exact_large();
+    }
+    let p_signed = p_sign * p_int;
+    if root_d != "1" && p_signed < 0 {
+        // Denominator D^|p| with D coprime to 10 and
+        // D > 1: non-terminating, never a boundary.
+        return decimal_exact_large();
+    }
+    var coeff = "1";
+    if root_d != "1" {
+        if p_int > 1000000 {
+            return decimal_exact_large();
+        }
+        coeff = decimal_digits_pow_cap(
+            &root_d, p_int, cap);
+        if coeff == "" {
+            return decimal_exact_large();
+        }
+    }
+    // 2^E2 * 5^E5 with E2 = (e2/q)*p, E5 = (e5/q)*p,
+    // factored as 10^t times a single prime power,
+    // converting a negative prime exponent into a
+    // coefficient factor and a power-of-ten shift.
+    let e2q = e2 / q;
+    let e5q = e5 / q;
+    if (e2q > 1000000000 || e2q < 0 - 1000000000
+            || e5q > 1000000000
+            || e5q < 0 - 1000000000)
+        && p_int > 1 {
+        return decimal_exact_large();
+    }
+    let big_e2 = e2q * p_signed;
+    let big_e5 = e5q * p_signed;
+    var t = big_e2;
+    if big_e5 < t {
+        t = big_e5;
+    }
+    let rest2 = big_e2 - t;
+    let rest5 = big_e5 - t;
+    var exp10 = t;
+    if rest2 > 0 {
+        if rest2 > cap * 4 {
+            return decimal_exact_large();
+        }
+        coeff = decimal_digits_mul_prime_pow(
+            &coeff, 2, rest2, cap);
+        if coeff == "" {
+            return decimal_exact_large();
+        }
+    }
+    if rest5 > 0 {
+        if rest5 > cap * 2 {
+            return decimal_exact_large();
+        }
+        coeff = decimal_digits_mul_prime_pow(
+            &coeff, 5, rest5, cap);
+        if coeff == "" {
+            return decimal_exact_large();
+        }
+    }
+    // rest2/rest5 are >= 0 by construction (t is the
+    // minimum), so the value is coeff * 10^exp10.
+    return DecimalExactPower {
+        state: 1,
+        value: Decimal {
+            sign: 1, digits: coeff, exp: exp10
+        }
+    };
+}
+// Public exact-value form: Some(v) when x^y is a
+// terminating rational materialised within the
+// budget above (precision hint 2000 digits).
+fn decimal_power_exact_value(x: &Decimal, y: &Decimal)
+        -> Option<Decimal> {
+    let exact = decimal_power_exact(x, y, 2000);
+    if exact.state == 1 {
+        return Option::Some(exact.value);
+    }
+    return Option::None;
+}
 fn decimalx_same_form(a: &DecimalX, b: &DecimalX) -> Bool {
     return a.kind == b.kind && a.neg == b.neg
         && a.value.sign == b.value.sign
         && a.value.digits == b.value.digits
         && a.value.exp == b.value.exp;
 }
-// Ziv loop: guard precision grows until two successive
-// levels finalize to the same context form and the guard
-// tail is clear of every rounding boundary (half-way and
-// the directed-mode ends). That result is the correctly
-// rounded one; only a true value within the final guard
-// distance of a boundary can still settle wrong, and then
-// the last level is answered.
+// One interval transcendental value: kind 0 exp(x),
+// 1 ln(x), 2 log10(x), 3 x^y (fractional y, x > 0).
+// The interval always contains the true value.
+fn decimal_transcendental_interval(kind: Int,
+        x: &DecimalX, y: &DecimalX, work: Int,
+        ln10: &DecimalInterval, have_ln10: Bool)
+        -> Option<DecimalInterval> {
+    let x_iv = decimal_interval_exact(&x.value);
+    if kind == 0 {
+        return decimal_interval_exp(
+            &x_iv, work, ln10, have_ln10);
+    }
+    if kind == 1 {
+        return decimal_interval_ln(
+            &x_iv, work, ln10, have_ln10);
+    }
+    if kind == 2 {
+        return decimal_interval_log10(
+            &x_iv, work, ln10, have_ln10);
+    }
+    return decimal_interval_power(
+        &x.value, &y.value, work, ln10, have_ln10);
+}
+// Ziv loop with exact boundary analysis: guard
+// precision doubles until the rigorous interval's
+// endpoints finalise to the same context form with
+// the same signals, which proves that form is the
+// correctly rounded result. An exactly rational
+// power (the only kind that can land exactly on a
+// rounding boundary; see the interval section) is
+// detected and finalised exactly first. At the
+// 20000-digit work cap the loop refuses (None, no
+// signals) instead of answering an unproven value:
+// a caller can tell that refusal from a trap, and
+// no wrong rounding is ever returned.
 fn decimal_transcendental_ziv(ctx: &DecimalContext,
         kind: Int, x: &DecimalX, y: &DecimalX)
         -> (Option<DecimalX>, Int) {
     let prior = DECIMAL_SIGNAL_INEXACT
         | DECIMAL_SIGNAL_ROUNDED;
-    var guard_digits = 30;
-    var previous = decimalx_nan(false);
-    var have_previous = false;
-    var last_value: Option<DecimalX> = Option::None;
-    var last_signals = 0;
-    var level = 0;
-    while level < 8 {
-        var work = ctx.precision + guard_digits;
-        if work > DECIMAL_WIDE_MAX_WORK {
-            work = DECIMAL_WIDE_MAX_WORK;
+    if kind == 3 {
+        let exact = decimal_power_exact(
+            &x.value, &y.value, ctx.precision);
+        if exact.state == 1 {
+            let exact_len = exact.value.digits.len();
+            var value = exact.value;
+            // Pad to precision+5 digits so finalize
+            // produces the precision-digit form
+            // Python's power returns (2.00, not 2),
+            // exactly as a guard value would.
+            let want = ctx.precision + 5;
+            if value.digits.len() < want {
+                value.digits = value.digits
+                    + decimal_zeros_wide(
+                        want - value.digits.len());
+                value.exp = value.exp
+                    - (want - exact_len);
+            }
+            var out = decimalx_finite(&value);
+            out.neg = false;
+            return decimalx_ctx_finalize_wide_info(
+                ctx, &out, prior);
         }
-        let value = match decimal_transcendental_guard(
-                kind, x, y, work) {
+    }
+    if ctx.precision + 20 > DECIMAL_WIDE_MAX_WORK {
+        return (Option::None, 0);
+    }
+    var guard_digits = 20;
+    var settled = false;
+    var answer: Option<DecimalX> = Option::None;
+    var answer_signals = 0;
+    while !settled {
+        let work = ctx.precision + guard_digits;
+        // One ln(10) interval per level, shared by
+        // the evaluators that need it; exp of a small
+        // argument and ln in the k = 0 decade do not.
+        var ln10 = decimal_interval_zero();
+        var have_ln10 = false;
+        var need_ln10 = kind == 2 || kind == 3;
+        if kind == 1
+            && decimal_adjusted_exp(&x.value) != 0 {
+            need_ln10 = true;
+        }
+        if kind == 0 {
+            let bound = decimal_abs(&x.value);
+            if decimal_compare(
+                    &bound, &decimal_from_int(4)) > 0 {
+                need_ln10 = true;
+            }
+        }
+        if need_ln10 {
+            ln10 = match decimal_interval_ln10(
+                    work + 30) {
+                Some(v) => v,
+                None => { return (Option::None, 0); }
+            };
+            have_ln10 = true;
+        }
+        let interval = match
+                decimal_transcendental_interval(
+                    kind, x, y, work, &ln10, have_ln10) {
             Some(v) => v,
             None => { return (Option::None, 0); }
         };
-        var out = decimalx_finite(&value);
-        if value.sign == 0 {
-            out.neg = false;
+        var lo_out = decimalx_finite(&interval.lo);
+        var hi_out = decimalx_finite(&interval.hi);
+        // A zero endpoint takes the sign of the true
+        // value when the interval lies on one side
+        // of zero, so underflow-to-zero forms agree.
+        if interval.lo.sign == 0
+            && interval.hi.sign < 0 {
+            lo_out.neg = true;
         }
-        let (result, signals) =
+        if interval.hi.sign == 0
+            && interval.lo.sign > 0 {
+            hi_out.neg = false;
+        }
+        let (lo_result, lo_signals) =
             decimalx_ctx_finalize_wide_info(
-                ctx, &out, prior);
-        match result {
-            Some(r) => {
-                last_signals = signals;
-                // Guard-tail clearance: the twelve digits
-                // below the precision, padded with zeros.
-                var clear = true;
-                if value.sign != 0
-                    && value.digits.len() > ctx.precision {
-                    var tail = value.digits.slice(
-                        ctx.precision, value.digits.len());
-                    while tail.len() < 12 {
-                        tail = tail + "0";
+                ctx, &lo_out, prior);
+        let (hi_result, hi_signals) =
+            decimalx_ctx_finalize_wide_info(
+                ctx, &hi_out, prior);
+        match lo_result {
+            Some(lo_r) => {
+                match hi_result {
+                    Some(hi_r) => {
+                        if lo_signals == hi_signals
+                            && decimalx_same_form(
+                                &lo_r, &hi_r) {
+                            answer = Option::Some(lo_r);
+                            answer_signals = lo_signals;
+                            settled = true;
+                        }
+                    },
+                    None => {
+                        return (Option::None, 0);
                     }
-                    let head = tail.slice(0, 12);
-                    // An all-zero or all-nine tail is
-                    // the exact-result case (4**0.5):
-                    // the guard value sits on a context
-                    // value, half an ulp from the
-                    // boundary, so it is clear.
-                    if (head > "000000000000"
-                            && head <= "000000000100")
-                        || (head >= "999999999900"
-                            && head < "999999999999")
-                        || (head >= "499999999900"
-                            && head <= "500000000100") {
-                        clear = false;
-                    }
-                }
-                let same = have_previous && clear
-                    && decimalx_same_form(&r, &previous);
-                previous = decimalx_clone(&r);
-                last_value = Option::Some(
-                    decimalx_clone(&previous));
-                have_previous = true;
-                if same {
-                    return (Option::Some(
-                        decimalx_clone(&previous)), signals);
-                }
+                };
             },
             None => { return (Option::None, 0); }
         };
-        if work >= DECIMAL_WIDE_MAX_WORK {
-            level = 8;
-        } else {
-            guard_digits = guard_digits * 2 + 10;
-            level = level + 1;
+        if !settled {
+            if work >= DECIMAL_WIDE_MAX_WORK {
+                // Work cap reached without proof:
+                // refuse rather than guess.
+                return (Option::None, 0);
+            }
+            guard_digits = guard_digits * 2;
+            if ctx.precision + guard_digits
+                > DECIMAL_WIDE_MAX_WORK {
+                guard_digits = DECIMAL_WIDE_MAX_WORK
+                    - ctx.precision;
+            }
         }
     }
-    return (last_value, last_signals);
+    return (answer, answer_signals);
 }
 // Overflow/underflow thresholds for exp and fractional
 // power: past (Emax+2)*ln(10) the result certainly

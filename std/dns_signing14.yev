@@ -98,8 +98,16 @@ fn dns14_bad_key(error: &String) -> Dns14Key {
 }
 fn dns14_dnskey_rdata(flags: Int,
                       public_key: &String) -> String {
+    return dns26_dnskey_rdata_alg(flags,
+        DNS14_ALG_ED25519, public_key);
+}
+// Algorithm-aware DNSKEY rdata (closure26-d): Ed25519
+// (15) and Ed448 (16, RFC 8080) are the signing
+// algorithms this unit builds keys for.
+fn dns26_dnskey_rdata_alg(flags: Int, algorithm: Int,
+                          public_key: &String) -> String {
     return dns_u16be(flags & 65535) + byte_string(3)
-        + byte_string(DNS14_ALG_ED25519)
+        + byte_string(algorithm & 255)
         + dns_copy_str(public_key);
 }
 // Build a signing key from a caller-supplied 32-byte
@@ -160,8 +168,8 @@ fn dns14_key_revoked(key: &Dns14Key) -> Dns14Key {
         return dns14_bad_key(&key.error);
     }
     let flags = key.flags | DNS14_FLAG_REVOKED;
-    let rdata = dns14_dnskey_rdata(flags,
-                                   &key.public_key);
+    let rdata = dns26_dnskey_rdata_alg(flags,
+        key.algorithm, &key.public_key);
     let record = dns_make_record(&key.zone,
         DNS_TYPE_DNSKEY, key.dnskey.ttl, &rdata);
     return Dns14Key {
@@ -319,7 +327,8 @@ fn dns14_rrsig_sign(rrset: &List<DnsRawRecord>,
     // canonicalisation builds the exact signed data.
     var placeholder_sig = "";
     i = 0;
-    while i < 64 {
+    let sig_len = if key.algorithm == 16 { 114 } else { 64 };
+    while i < sig_len {
         placeholder_sig += byte_string(0);
         i = i + 1;
     }
@@ -340,16 +349,30 @@ fn dns14_rrsig_sign(rrset: &List<DnsRawRecord>,
         return dns14_empty_record();
     }
     var signature = "";
-    match ed25519_sign(&crypto_bytes_of(&key.seed),
-                       &crypto_bytes_of(&signed_data)) {
-        Some(bytes) => {
-            signature = crypto_string_of(&bytes);
-        },
-        None => {
-            return dns14_empty_record();
-        }
-    };
-    if signature.len() != 64 {
+    if key.algorithm == 16 {
+        match ed448_sign(&crypto_bytes_of(&key.seed),
+                         &crypto_bytes_of(&signed_data)) {
+            Some(bytes) => {
+                signature = crypto_string_of(&bytes);
+            },
+            None => {
+                return dns14_empty_record();
+            }
+        };
+    } else if key.algorithm == DNS14_ALG_ED25519 {
+        match ed25519_sign(&crypto_bytes_of(&key.seed),
+                           &crypto_bytes_of(&signed_data)) {
+            Some(bytes) => {
+                signature = crypto_string_of(&bytes);
+            },
+            None => {
+                return dns14_empty_record();
+            }
+        };
+    } else {
+        return dns14_empty_record();
+    }
+    if signature.len() != sig_len {
         return dns14_empty_record();
     }
     var out = dns_make_record(&rrset[0].name,
@@ -1595,4 +1618,111 @@ fn dns20_wildcard_owner(owner_wire: &String,
         i = i + 1;
     }
     return "*." + dns_labels_presentation(&suffix);
+}
+
+// ---------- closure26-d: Ed448 signing (alg 16) ----------
+//
+// RFC 8080 algorithm 16. The Ed448 primitive
+// (ed448_public_key / ed448_sign, RFC 8032 5.2) already
+// existed in std/crypto.yev and the validator in
+// std/dns.yev already verified alg 16; the named
+// remainder was the signing side. A key is built from a
+// caller-supplied 57-byte seed; the public key is 57
+// bytes and RRSIG signatures are 114 bytes. The key is
+// a plain Dns14Key with algorithm 16, so DS/CDS/CDNSKEY,
+// revocation, rollover timers and whole-zone signing
+// (dns14_sign_zone, which signs through
+// dns14_rrsig_sign) all work for it unchanged.
+const DNS26_ALG_ED448: Int = 16;
+fn dns26_ed448_key_from_seed(zone: &String,
+                             seed: &String,
+                             is_ksk: Bool,
+                             ttl: Int) -> Dns14Key {
+    let zone_wire = dns_canonical_wire(zone);
+    if zone_wire.len() == 0 {
+        return dns14_bad_key(&"invalid zone name");
+    }
+    if seed.len() != 57 {
+        return dns14_bad_key(
+            &"Ed448 seed must be 57 bytes");
+    }
+    if ttl < 0 || ttl > 2147483647 {
+        return dns14_bad_key(&"invalid DNSKEY TTL");
+    }
+    var public_key = "";
+    match ed448_public_key(&crypto_bytes_of(seed)) {
+        Some(bytes) => {
+            public_key = crypto_string_of(&bytes);
+        },
+        None => {
+            return dns14_bad_key(&"invalid Ed448 seed");
+        }
+    };
+    if public_key.len() != 57 {
+        return dns14_bad_key(&"invalid Ed448 seed");
+    }
+    let flags = if is_ksk {
+        DNS14_FLAGS_KSK
+    } else {
+        DNS14_FLAGS_ZSK
+    };
+    let rdata = dns26_dnskey_rdata_alg(flags,
+        DNS26_ALG_ED448, &public_key);
+    let record = dns_make_record(zone, DNS_TYPE_DNSKEY,
+                                 ttl, &rdata);
+    if record.name_wire.len() == 0
+        || record.rdata_canonical.len() == 0 {
+        return dns14_bad_key(&"cannot build DNSKEY");
+    }
+    return Dns14Key {
+        ok: true, error: "", zone: dns_copy_str(zone),
+        zone_wire: zone_wire, is_ksk: is_ksk,
+        flags: flags, algorithm: DNS26_ALG_ED448,
+        key_tag: dns_key_tag(&rdata),
+        public_key: public_key,
+        seed: dns_copy_str(seed), dnskey: record
+    };
+}
+// Verify an RRSIG this unit produced (alg 15 or 16)
+// against the RRset, through the validator's own
+// signed-data reconstruction. False on any mismatch,
+// wrong algorithm, or malformed signature length.
+fn dns26_rrsig_verify(rrset: &List<DnsRawRecord>,
+                      rrsig: &DnsRawRecord,
+                      key: &Dns14Key) -> Bool {
+    if !key.ok || rrset.len() == 0
+        || rrsig.rtype != DNS_TYPE_RRSIG {
+        return false;
+    }
+    let signed_data = dns_signed_data(rrset, rrsig);
+    if signed_data.len() == 0 {
+        return false;
+    }
+    // Signature is the tail of the RRSIG rdata after the
+    // fixed 18-byte head and the signer name wire.
+    let head_len = 18 + key.zone_wire.len();
+    if rrsig.rdata.len() <= head_len {
+        return false;
+    }
+    let signature = rrsig.rdata.slice(head_len,
+                                      rrsig.rdata.len());
+    if key.algorithm == DNS26_ALG_ED448 {
+        if signature.len() != 114 {
+            return false;
+        }
+        return ed448_verify(
+            &crypto_bytes_of(&key.public_key),
+            &crypto_bytes_of(&signed_data),
+            &crypto_bytes_of(&signature));
+    }
+    if key.algorithm == DNS14_ALG_ED25519 {
+        if signature.len() != 64 {
+            return false;
+        }
+        return ed25519_verify(
+            &crypto_bytes_of(&key.public_key),
+            &crypto_bytes_of(&signed_data),
+            &crypto_bytes_of(&signature));
+    }
+    return false;
 }
