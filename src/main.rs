@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 #![allow(clippy::type_complexity)]
 
 mod assembler;
@@ -3215,7 +3214,7 @@ fn collect_macro_invocations_stmt(stmt: &ast::Stmt, out: &mut Vec<String>) {
 /// The free-function name a declaration key
 /// (`fn:pick(Int)`, generic `decl:pick`) provides,
 /// when `is_fn` confirms the name is a function.
-fn fn_provider_name<'a>(key: &'a str, is_fn: impl Fn(&str) -> bool) -> Option<&'a str> {
+fn fn_provider_name(key: &str, is_fn: impl Fn(&str) -> bool) -> Option<&str> {
     match key.strip_prefix("fn:") {
         Some(rest) => rest.split('(').next(),
         None => key.strip_prefix("decl:").filter(|rest| is_fn(rest)),
@@ -6841,6 +6840,7 @@ fn check_source_files(path: &str, src: &str) -> Vec<FileDiag> {
     }
 }
 
+#[cfg(test)]
 fn check_source(path: &str, src: &str) -> Vec<diag::Diagnostic> {
     check_source_files(path, src)
         .into_iter()
@@ -6864,6 +6864,7 @@ fn usage_text() -> String {
          \x20 yevc emit-asm-aarch64 <file.yev> [--opt]\n\
          \x20 yevc build <file.yev> -o <output> [--opt] [--opt-stats] [--mode=debug|release|profile|sanitized|reproducible] [--lto] [--pgo=<profile.json>] [--size] [--debug-info] [--strip] [--linker=cc] [--debug-map] [--contracts=<level>]\n\
          \x20 yevc disasm <executable> [--check]\n\
+         \x20 yevc assemble <file.s> -o <output> [--entry <label>]\n\
          \x20 yevc build <project-dir> [--locked] [--offline] [--frozen] [--features <a,b>] [--no-default-features] [--allow-build-scripts]\n\
          \x20 yevc new <name>\n\
          \x20 yevc init [dir] [--name <name>]\n\
@@ -6920,6 +6921,7 @@ fn usage_text() -> String {
          \x20 yevc debug-native --core <core-file> [<executable>]\n\
          \x20 yevc mobile init <dir> --name <app name> --id <com.example.app> [--platforms android,ios] [--permission camera=\"reason\"]\n\
          \x20 yevc mobile check <dir> [--json]\n\
+         \x20 yevc mobile build <dir> [--out <dir>] [--version-code N] [--keystore <path>] [--no-aab]\n\
          \x20 yevc mobile privacy <dir> [--json] [--out <dir>]\n\
          \x20 yevc mobile release <dir> [--json] [--out <dir>]\n\
          \x20 yevc mobile android <dir>\n\
@@ -6965,6 +6967,20 @@ fn read_source(path: &str) -> Result<String, ExitCode> {
 }
 
 fn main() -> ExitCode {
+    // Deep recursive descent / codegen on large programs (e.g. the
+    // Android app with embedded font data) overflows the default
+    // 8 MiB main-thread stack in debug builds; run on a big stack.
+    match std::thread::Builder::new()
+        .name("yevc-main".to_string())
+        .stack_size(512 * 1024 * 1024)
+        .spawn(real_main)
+    {
+        Ok(handle) => handle.join().unwrap_or(ExitCode::FAILURE),
+        Err(_) => real_main(),
+    }
+}
+
+fn real_main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let Some(cmd) = args.get(1).map(|s| s.as_str()) else {
         return usage_error("no command given");
@@ -7123,6 +7139,7 @@ fn main() -> ExitCode {
             return cmd_verify(&rest[0]);
         }
         "disasm" => return cmd_disasm(rest),
+        "assemble" => return cmd_assemble(rest),
         "sbom" => return cmd_sbom(rest),
         "audit" => return cmd_audit(rest),
         "bench" => return cmd_bench(rest),
@@ -7696,15 +7713,14 @@ fn plugin_audit_source(source: &str, declared: &[String], label: &str) -> Result
                         ));
                     }
                 }
-                lexer::Tok::Ident(name) => {
+                lexer::Tok::Ident(name)
                     if matches!(toks.get(i + 1).map(|t| &t.tok), Some(lexer::Tok::Bang))
-                        && matches!(toks.get(i + 2).map(|t| &t.tok), Some(lexer::Tok::LParen))
-                    {
-                        return Err(format!(
-                            "sandbox: macro invocation `{name}!` is \
+                        && matches!(toks.get(i + 2).map(|t| &t.tok), Some(lexer::Tok::LParen)) =>
+                {
+                    return Err(format!(
+                        "sandbox: macro invocation `{name}!` is \
                              refused in isolated plugin source ({label})"
-                        ));
-                    }
+                    ));
                 }
                 _ => {}
             }
@@ -7791,8 +7807,7 @@ fn plugin_audit_source(source: &str, declared: &[String], label: &str) -> Result
 /// timeout or refusal is a named error and exit 1,
 /// never a host crash. On platforms without probed
 /// sandbox layers the run is process isolation + audit
-/// + cleared env + timeout, reported as exactly that
-/// on stderr.
+/// + cleared env + timeout, reported as exactly that on stderr.
 fn cmd_plugin_run(args: &[String]) -> ExitCode {
     let mut path: Option<String> = None;
     let mut capability: Option<String> = None;
@@ -8337,6 +8352,87 @@ fn cmd_disasm(args: &[String]) -> ExitCode {
             }
         }
     }
+}
+
+/// `yevc assemble <file.s> -o <output> [--entry <label>]`:
+/// assemble x86-64 assembly in YEV's own dialect (the output
+/// of `yevc emit-asm` or of the self-host compiler) and link
+/// a static ELF with YEV's own assembler + linker. This is
+/// the same path `yevc build` uses by default; exposing it
+/// removes the external `cc`/`as`+`ld` step that assembling
+/// self-host compiler output previously required
+/// (closure36-e). Entry defaults to `_start`.
+fn cmd_assemble(args: &[String]) -> ExitCode {
+    let mut path: Option<&String> = None;
+    let mut output: Option<&String> = None;
+    let mut entry: &str = "_start";
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" => {
+                let Some(value) = args.get(i + 1) else {
+                    return usage_error("`assemble -o` takes an output path");
+                };
+                if output.is_some() {
+                    return usage_error("`assemble` takes exactly one `-o` output");
+                }
+                output = Some(value);
+                i += 2;
+            }
+            "--entry" => {
+                let Some(value) = args.get(i + 1) else {
+                    return usage_error("`assemble --entry` takes a label");
+                };
+                entry = value;
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                return usage_error(&format!("unknown flag `{other}` for `assemble`"));
+            }
+            _ => {
+                if path.is_some() {
+                    return usage_error("`assemble` takes exactly one assembly file");
+                }
+                path = Some(&args[i]);
+                i += 1;
+            }
+        }
+    }
+    let (Some(path), Some(output)) = (path, output) else {
+        return usage_error("`assemble` takes <file.s> -o <output> [--entry <label>]");
+    };
+    let src = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("yevc: cannot read {path}: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let assembled = match assembler::assemble(&src) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("yevc: assembler error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let elf = match assembler::link_elf_opts(&assembled, entry, false, &[]) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("yevc: linker error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(e) = std::fs::write(output, elf) {
+        eprintln!("yevc: cannot write {output}: {e}");
+        return ExitCode::from(2);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(output, std::fs::Permissions::from_mode(0o755));
+    }
+    println!("built: {output}");
+    ExitCode::SUCCESS
 }
 
 /// Parse one `--features <a,b>` / `--features=<a,b>`
@@ -9321,25 +9417,6 @@ fn build_entry(entry: &std::path::Path, output: &std::path::Path) -> ExitCode {
 /// Validate a manifest for build/publish; returns an error message.
 fn validate_manifest(m: &tools::Manifest, require_declared: bool) -> Result<(), String> {
     tools::validate_manifest_basic(m, require_declared)
-}
-
-fn cmd_build_project(dir: &str) -> ExitCode {
-    cmd_build_project_opts(dir, false, false, false)
-}
-
-fn cmd_build_project_quiet(dir: &str, quiet: bool) -> ExitCode {
-    cmd_build_project_opts(dir, quiet, false, false)
-}
-
-/// Build a project directory, a workspace member, or a whole
-/// workspace (every member). The full dependency graph resolves
-/// first (lock pins honoured, vendor/workspace/path sources
-/// included) and an existing lockfile is integrity-checked before
-/// anything is built: a tampered lock fails instead of being
-/// silently rewritten. `--locked` also refuses a missing/stale
-/// lock and never rewrites it; `--offline` forbids network fetches.
-fn cmd_build_project_opts(dir: &str, quiet: bool, locked: bool, offline: bool) -> ExitCode {
-    cmd_build_project_features(dir, quiet, locked, offline, &[], true)
 }
 
 fn cmd_build_project_features(
@@ -14357,7 +14434,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
             let stderr_path = tmp_dir.join(format!("unit-{idx}-{tidx}.err"));
             match run_test_binary(
                 &bin,
-                &[name.to_string()],
+                std::slice::from_ref(name),
                 &stdout_path,
                 &stderr_path,
                 timeout_ms,
@@ -14531,6 +14608,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
 

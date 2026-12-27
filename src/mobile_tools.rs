@@ -1,16 +1,25 @@
-//! `yevc mobile`: mobile project scaffolding and static checks.
+//! `yevc mobile`: mobile project scaffolding, static checks and
+//! the Android build.
 //!
 //! Scope, honestly: this module generates and validates the
 //! declarative mobile layer of a YEV project — the `[mobile]`
 //! section of `yev.toml`, `android/AndroidManifest.xml`,
 //! `ios/Info.plist`, `ios/PrivacyInfo.xcprivacy`, a privacy report
 //! and a release-readiness report (with an SBOM from the existing
-//! `tools` SBOM generator). It does **not** build an APK/AAB or an
-//! iOS archive/IPA: APK packaging lives in the compiler repo's
-//! `scripts/build_android.py` (Android SDK/NDK + your own release
-//! keystore), there is no AAB bundler yet, and iOS archives require
-//! macOS + Xcode + an Apple Developer account. `mobile release`
-//! reports exactly those gaps instead of pretending otherwise.
+//! `tools` SBOM generator) — and, since closure batch 36,
+//! `yevc mobile build` builds a signed APK (and, when bundletool
+//! is present, a signed AAB) itself: it ports the proven
+//! `scripts/build_android_app.py` pipeline (emit-asm per ABI, NDK
+//! clang, javac + d8, aapt2, zipalign, apksigner, bundletool)
+//! into yevc, with SDK/NDK/JDK discovery and named errors for
+//! whatever is missing. The Android bridge (C adapter + Java
+//! shim + icon/resources) is a general template generated from
+//! the declared name/package/icon/permissions only — the proven
+//! Tasks-app bridge/shim sources are embedded in yevc and
+//! re-parameterised per project, never hardcoded to
+//! `com.yev.tasks`. iOS archives still require macOS + Xcode +
+//! an Apple Developer account; `mobile release` reports exactly
+//! those gaps instead of pretending otherwise.
 //!
 //! The checks are static and declaration-based: they scan the
 //! manifest declarations and the `.yev` sources for cleartext HTTP,
@@ -21,7 +30,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
 
 use crate::tools;
 
@@ -64,13 +73,6 @@ impl Finding {
             message,
         }
     }
-    fn warning(code: &'static str, message: String) -> Self {
-        Finding {
-            severity: "warning",
-            code,
-            message,
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -100,6 +102,12 @@ pub struct MobileConfig {
     pub min_android: Option<String>,
     pub target_android: Option<String>,
     pub min_ios: Option<String>,
+    /// `[mobile] icon = "assets/icon.png"`: launcher icon PNG,
+    /// relative to the project. Empty = generated vector icon.
+    pub icon: String,
+    /// `[mobile] icon_color = "#RRGGBB"`: generated-icon colour.
+    /// Empty = derived deterministically from the app name.
+    pub icon_color: String,
     pub permissions: Vec<Permission>,
     pub data: Vec<DataDecl>,
     pub has_mobile_section: bool,
@@ -163,6 +171,7 @@ fn normalize_permission(name: &str) -> String {
         "record_audio" | "mic" => "microphone".to_string(),
         "face_id" | "fingerprint" => "biometrics".to_string(),
         "network" => "internet".to_string(),
+        "haptics" | "vibrate" => "vibration".to_string(),
         _ => n,
     }
 }
@@ -272,6 +281,14 @@ pub fn permission_info(name: &str) -> Option<PermissionInfo> {
             ios_usage_key: None,
             implied_data: Some("call_log"),
             dangerous: true,
+        },
+        "vibration" => PermissionInfo {
+            // Normal (install-time) permission; haptic patterns
+            // are silently dropped by the OS without it.
+            android: &["android.permission.VIBRATE"],
+            ios_usage_key: None,
+            implied_data: None,
+            dangerous: false,
         },
         "background_location" => PermissionInfo {
             android: &["android.permission.ACCESS_BACKGROUND_LOCATION"],
@@ -562,6 +579,8 @@ pub fn parse_mobile_config(text: &str) -> Result<MobileConfig, String> {
                 "min_android" | "minAndroid" => cfg.min_android = Some(toml_string(v)),
                 "target_android" | "targetAndroid" => cfg.target_android = Some(toml_string(v)),
                 "min_ios" | "minIOS" | "min_ios_version" => cfg.min_ios = Some(toml_string(v)),
+                "icon" => cfg.icon = toml_string(v),
+                "icon_color" | "iconColor" => cfg.icon_color = toml_string(v),
                 // Array form declares permissions without reasons;
                 // `mobile check` flags those until reasons are
                 // added under [mobile.permissions].
@@ -708,16 +727,121 @@ fn ensure_generatable(cfg: &MobileConfig, platform: &str) -> MResult<()> {
     Ok(())
 }
 
-pub fn android_manifest(cfg: &MobileConfig) -> String {
+/// Deep-link scheme derived from the package name
+/// (`my-store` -> `mystore://app/...`), never a reserved scheme.
+fn android_scheme(cfg: &MobileConfig) -> String {
+    let slug: String = cfg
+        .package_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_lowercase();
+    let reserved = [
+        "http",
+        "https",
+        "file",
+        "content",
+        "android",
+        "intent",
+        "market",
+        "tel",
+        "sms",
+        "mailto",
+        "data",
+        "javascript",
+    ];
+    if slug.is_empty()
+        || slug.chars().next().is_some_and(|c| c.is_ascii_digit())
+        || reserved.contains(&slug.as_str())
+    {
+        format!("yev{slug}")
+    } else {
+        slug
+    }
+}
+
+/// Generated launcher-icon colour: `[mobile] icon_color` when set
+/// (validated `#RRGGBB`), else a deterministic palette pick from
+/// the app name, so two apps do not ship identical icons.
+fn android_icon_color(cfg: &MobileConfig) -> String {
+    let declared = cfg.icon_color.trim();
+    if declared.len() == 7
+        && declared.starts_with('#')
+        && declared[1..].chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return declared.to_uppercase();
+    }
+    derived_icon_color(&cfg.display_name, cfg.app_id())
+}
+
+fn derived_icon_color(display_name: &str, app_id: &str) -> String {
+    const PALETTE: [&str; 8] = [
+        "#00C853", "#1565C0", "#6A1B9A", "#C62828", "#EF6C00", "#00838F", "#4527A0", "#2E7D32",
+    ];
+    let mut hash: u32 = 2166136261;
+    for byte in display_name.bytes().chain(app_id.bytes()) {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(16777619);
+    }
+    PALETTE[(hash as usize) % PALETTE.len()].to_string()
+}
+
+fn android_icon_accent_int(cfg: &MobileConfig) -> i64 {
+    i64::from_str_radix(&android_icon_color(cfg)[1..], 16).unwrap_or(0x00C853)
+}
+
+/// Optional hardware features implied by the declared
+/// permissions only, all `required=false` so the app installs
+/// everywhere and reports capability honestly at runtime.
+fn android_features(cfg: &MobileConfig) -> Vec<&'static str> {
+    let mut features = vec!["android.hardware.touchscreen"];
+    for perm in dedup_permissions(cfg) {
+        let implied: &[&'static str] = match normalize_permission(&perm.name).as_str() {
+            "camera" => &["android.hardware.camera.any"],
+            "location" | "location_precise" | "location_approximate" | "background_location" => {
+                &["android.hardware.location", "android.hardware.location.gps"]
+            }
+            "microphone" => &["android.hardware.microphone"],
+            "biometrics" => &[
+                "android.hardware.fingerprint",
+                "android.hardware.biometrics.face",
+            ],
+            "bluetooth" => &[
+                "android.hardware.bluetooth",
+                "android.hardware.bluetooth_le",
+            ],
+            "nfc" => &["android.hardware.nfc"],
+            _ => &[],
+        };
+        for feature in implied {
+            if !features.contains(feature) {
+                features.push(feature);
+            }
+        }
+    }
+    features
+}
+
+/// The general Android manifest: toolchain Java shim activity
+/// (`<applicationId>.YevActivity`, the FlutterActivity role — it
+/// exists only because AccessibilityNodeProvider, onNewIntent
+/// and onActivityResult cannot be reached from native code),
+/// file/share providers under this app's own authorities, the
+/// generated icon, and exactly the permissions declared in
+/// yev.toml (each with its reason as a comment).
+fn android_manifest_version(cfg: &MobileConfig, version_code: u32, version_name: &str) -> String {
+    let app_id = cfg.app_id();
     let mut out = String::new();
     out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
-    out.push_str(
-        "<!-- Generated by `yevc mobile android` from yev.toml [mobile].\n     Only permissions declared there (each with a reason) appear below. -->\n",
-    );
     out.push_str(&format!(
-        "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\"\n    package=\"{}\"\n    android:versionCode=\"1\"\n    android:versionName=\"{}\">\n",
-        xml_escape(cfg.app_id()),
-        xml_escape(&cfg.version)
+        "<!-- Generated by `yevc mobile android` / `yevc mobile build` from\n     yev.toml [mobile] for {} ({}). Only permissions declared\n     there (each with a reason) appear below. -->\n",
+        xml_comment(&cfg.display_name),
+        xml_comment(app_id)
+    ));
+    out.push_str(&format!(
+        "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\"\n    package=\"{}\"\n    android:versionCode=\"{version_code}\"\n    android:versionName=\"{}\">\n",
+        xml_escape(app_id),
+        xml_escape(version_name)
     ));
     out.push_str(&format!(
         "    <uses-sdk android:minSdkVersion=\"{}\" android:targetSdkVersion=\"{}\" />\n",
@@ -750,14 +874,606 @@ pub fn android_manifest(cfg: &MobileConfig) -> String {
             ));
         }
     }
-    out.push_str(&format!(
-        "    <application android:label=\"{}\" android:hasCode=\"false\"\n        android:allowBackup=\"false\" android:usesCleartextTraffic=\"false\">\n",
-        xml_escape(&cfg.display_name)
-    ));
+    for feature in android_features(cfg) {
+        out.push_str(&format!(
+            "    <uses-feature android:name=\"{feature}\"\n        android:required=\"false\" />\n"
+        ));
+    }
     out.push_str(
-        "        <activity android:name=\"android.app.NativeActivity\"\n            android:exported=\"true\"\n            android:configChanges=\"orientation|keyboardHidden|screenSize\">\n            <meta-data android:name=\"android.app.lib_name\" android:value=\"yev\" />\n            <intent-filter>\n                <action android:name=\"android.intent.action.MAIN\" />\n                <category android:name=\"android.intent.category.LAUNCHER\" />\n            </intent-filter>\n        </activity>\n    </application>\n</manifest>\n",
+        "    <application\n        android:label=\"@string/app_name\"\n        android:icon=\"@mipmap/ic_launcher\"\n        android:roundIcon=\"@mipmap/ic_launcher\"\n        android:hasCode=\"true\"\n        android:extractNativeLibs=\"true\"\n        android:allowBackup=\"false\"\n        android:supportsRtl=\"true\"\n        android:usesCleartextTraffic=\"false\"\n        android:theme=\"@android:style/Theme.Material.NoActionBar\">\n",
     );
+    out.push_str(&format!(
+        "        <activity android:name=\"{}.YevActivity\"\n            android:exported=\"true\"\n            android:launchMode=\"singleTop\"\n            android:windowSoftInputMode=\"adjustResize\"\n            android:configChanges=\"orientation|keyboardHidden|screenSize|density|uiMode|locale|layoutDirection|fontScale|screenLayout|smallestScreenSize\">\n            <meta-data android:name=\"android.app.lib_name\"\n                android:value=\"yev\" />\n            <intent-filter>\n                <action android:name=\"android.intent.action.MAIN\" />\n                <category android:name=\"android.intent.category.LAUNCHER\" />\n            </intent-filter>\n            <intent-filter>\n                <action android:name=\"android.intent.action.VIEW\" />\n                <category android:name=\"android.intent.category.DEFAULT\" />\n                <category android:name=\"android.intent.category.BROWSABLE\" />\n                <data android:scheme=\"{}\" android:host=\"app\" />\n            </intent-filter>\n            <intent-filter>\n                <action android:name=\"android.intent.action.SEND\" />\n                <category android:name=\"android.intent.category.DEFAULT\" />\n                <data android:mimeType=\"text/plain\" />\n            </intent-filter>\n        </activity>\n",
+        xml_escape(app_id),
+        xml_escape(&android_scheme(cfg))
+    ));
+    out.push_str(&format!(
+        "        <provider\n            android:name=\"{0}.YevFileProvider\"\n            android:authorities=\"{0}.fileprovider\"\n            android:exported=\"false\"\n            android:grantUriPermissions=\"true\" />\n        <provider\n            android:name=\"{0}.YevShareProvider\"\n            android:authorities=\"{0}.shareprovider\"\n            android:exported=\"false\"\n            android:grantUriPermissions=\"true\" />\n    </application>\n</manifest>\n",
+        xml_escape(app_id)
+    ));
     out
+}
+
+// ---------------------------------------------------------------------
+// General Android bridge template (closure batch 36, item 20)
+//
+// The proven bridge/shim sources from the Tasks app are embedded
+// in yevc and re-parameterised per project: package id (Java
+// package, JNI symbol prefix, provider authorities, notification
+// action), display name (notification title, share subject,
+// accessibility host label), deep-link scheme, keystore alias,
+// state file and notification routes/labels. Nothing in the
+// generated template names com.yev.tasks or the Tasks app.
+// ---------------------------------------------------------------------
+
+const BRIDGE_C_TEMPLATE: &str = include_str!("../android/yev_android_bridge.c");
+const BRIDGE_LOGIC_TEMPLATE: &str = include_str!("../android/yev_android_logic.h");
+const SHIM_JAVA_TEMPLATES: [(&str, &str); 6] = [
+    (
+        "YevActivity.java",
+        include_str!("../android/java/com/yev/tasks/YevActivity.java"),
+    ),
+    (
+        "YevA11yTree.java",
+        include_str!("../android/java/com/yev/tasks/YevA11yTree.java"),
+    ),
+    (
+        "YevFileProvider.java",
+        include_str!("../android/java/com/yev/tasks/YevFileProvider.java"),
+    ),
+    (
+        "YevHardwareSessions.java",
+        include_str!("../android/java/com/yev/tasks/YevHardwareSessions.java"),
+    ),
+    (
+        "YevSessionPolicy.java",
+        include_str!("../android/java/com/yev/tasks/YevSessionPolicy.java"),
+    ),
+    (
+        "YevShareProvider.java",
+        include_str!("../android/java/com/yev/tasks/YevShareProvider.java"),
+    ),
+];
+
+/// JNI name mangling for a package id: `_` -> `_1`, `.` -> `_`.
+fn jni_escape_package(app_id: &str) -> String {
+    let mut out = String::new();
+    for c in app_id.chars() {
+        match c {
+            '_' => out.push_str("_1"),
+            '.' => out.push('_'),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Escape a display name for a C or Java string literal (UTF-8
+/// bytes are kept as-is; both compilers read UTF-8 sources).
+fn c_java_escape(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' | '\r' => out.push(' '),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Re-parameterise one embedded bridge/shim source for `cfg`.
+fn android_template_source(cfg: &MobileConfig, source: &str) -> String {
+    let app_id = cfg.app_id();
+    let scheme = android_scheme(cfg);
+    let entry_name = Path::new(&cfg.entry)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "main.yev".to_string());
+    source
+        .replace(
+            "Java_com_yev_tasks_",
+            &format!("Java_{}_", jni_escape_package(app_id)),
+        )
+        .replace("com/yev/tasks", &app_id.replace('.', "/"))
+        .replace("com.yev.tasks", app_id)
+        .replace("yevtasks://app", &format!("{scheme}://app"))
+        .replace("yev_tasks_backup", &format!("{scheme}_backup"))
+        .replace("yev_tasks_state.txt", "yev_state.txt")
+        .replace("yev_tasks.yev", &entry_name)
+        .replace("\"/tasks/open\"", "\"/open\"")
+        .replace("\"/tasks/done\"", "\"/done\"")
+        .replace("\"/tasks\"", "\"/\"")
+        .replace("إشعارات التذكير مفعّلة", "Notifications are on")
+        .replace("المتبقية", "Open")
+        .replace("المنجزة", "Done")
+        .replace("مشاركة المهام", "Share")
+        .replace("مشاركة ملف", "Share file")
+        .replace("مهامي", &c_java_escape(&cfg.display_name))
+}
+
+pub struct AndroidTemplateFile {
+    /// Path relative to the project root, `/`-separated.
+    pub rel: String,
+    pub content: Vec<u8>,
+}
+
+/// Every generated Android file for this project: manifest,
+/// bridge C + logic header, Java shim under the app's own
+/// package, and resources (app name + icon). `icon_png` is the
+/// `[mobile] icon` PNG bytes when declared; otherwise a vector
+/// icon in the app's colour is generated.
+pub fn android_template_files(
+    cfg: &MobileConfig,
+    version_code: u32,
+    version_name: &str,
+    icon_png: Option<&[u8]>,
+) -> Vec<AndroidTemplateFile> {
+    let mut files = Vec::new();
+    let mut push = |rel: String, content: Vec<u8>| {
+        files.push(AndroidTemplateFile { rel, content });
+    };
+    push(
+        "android/AndroidManifest.xml".to_string(),
+        android_manifest_version(cfg, version_code, version_name).into_bytes(),
+    );
+    push(
+        "android/yev_android_bridge.c".to_string(),
+        android_template_source(cfg, BRIDGE_C_TEMPLATE).into_bytes(),
+    );
+    push(
+        "android/yev_android_logic.h".to_string(),
+        android_template_source(cfg, BRIDGE_LOGIC_TEMPLATE).into_bytes(),
+    );
+    let package_path = cfg.app_id().replace('.', "/");
+    for (name, source) in SHIM_JAVA_TEMPLATES {
+        push(
+            format!("android/java/{package_path}/{name}"),
+            android_template_source(cfg, source).into_bytes(),
+        );
+    }
+    let strings = format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n    <string name=\"app_name\">{}</string>\n</resources>\n",
+        xml_escape(&cfg.display_name)
+    );
+    push(
+        "android/res/values/strings.xml".to_string(),
+        strings.clone().into_bytes(),
+    );
+    push(
+        "android/res/values-ar/strings.xml".to_string(),
+        strings.into_bytes(),
+    );
+    match icon_png {
+        Some(png) => push(
+            "android/res/mipmap-xxxhdpi/ic_launcher.png".to_string(),
+            png.to_vec(),
+        ),
+        None => {
+            let color = android_icon_color(cfg);
+            push(
+                "android/res/drawable/ic_launcher_background.xml".to_string(),
+                format!(
+                    "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<vector xmlns:android=\"http://schemas.android.com/apk/res/android\"\n    android:width=\"108dp\"\n    android:height=\"108dp\"\n    android:viewportWidth=\"108\"\n    android:viewportHeight=\"108\">\n    <path\n        android:fillColor=\"{color}\"\n        android:pathData=\"M0,0 L108,0 L108,108 L0,108 Z\" />\n</vector>\n"
+                )
+                .into_bytes(),
+            );
+            // Generic mark: a white diamond with a centre dot,
+            // drawn as vector paths (no app-specific artwork).
+            push(
+                "android/res/drawable/ic_launcher_foreground.xml".to_string(),
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<vector xmlns:android=\"http://schemas.android.com/apk/res/android\"\n    android:width=\"108dp\"\n    android:height=\"108dp\"\n    android:viewportWidth=\"108\"\n    android:viewportHeight=\"108\">\n    <path\n        android:fillColor=\"#FFFFFF\"\n        android:pathData=\"M54,22 L82,54 L54,86 L26,54 Z M54,40 L68,54 L54,68 L40,54 Z\" />\n</vector>\n"
+                    .to_string()
+                    .into_bytes(),
+            );
+            push(
+                "android/res/mipmap-anydpi-v26/ic_launcher.xml".to_string(),
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<adaptive-icon xmlns:android=\"http://schemas.android.com/apk/res/android\">\n    <background android:drawable=\"@drawable/ic_launcher_background\" />\n    <foreground android:drawable=\"@drawable/ic_launcher_foreground\" />\n</adaptive-icon>\n"
+                    .to_string()
+                    .into_bytes(),
+            );
+            push(
+                "android/res/mipmap-anydpi/ic_launcher.xml".to_string(),
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<layer-list xmlns:android=\"http://schemas.android.com/apk/res/android\">\n    <item android:drawable=\"@drawable/ic_launcher_background\" />\n    <item android:drawable=\"@drawable/ic_launcher_foreground\" />\n</layer-list>\n"
+                    .to_string()
+                    .into_bytes(),
+            );
+        }
+    }
+    files
+}
+
+/// Read the declared `[mobile] icon` PNG, if any, with a named
+/// error when it is missing or not a PNG.
+fn load_icon_png(dir: &Path, cfg: &MobileConfig) -> MResult<Option<Vec<u8>>> {
+    if cfg.icon.trim().is_empty() {
+        return Ok(None);
+    }
+    let path = dir.join(cfg.icon.trim());
+    let bytes = std::fs::read(&path).map_err(|e| {
+        MobileError::io(format!(
+            "[mobile] icon {} cannot be read: {e}",
+            path.display()
+        ))
+    })?;
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err(MobileError::refused(format!(
+            "[mobile] icon {} is not a PNG file; declare a PNG launcher icon or remove the icon key for a generated one",
+            path.display()
+        )));
+    }
+    Ok(Some(bytes))
+}
+
+/// The `yev_android_*` contract the bridge calls (28 functions,
+/// docs/deepen10-android.md + wave 11/12 additions). An entry
+/// that defines none of them gets the default template app
+/// below; a partial set is a named build error.
+const ANDROID_CONTRACT: [&str; 28] = [
+    "yev_android_create",
+    "yev_android_resize",
+    "yev_android_lifecycle",
+    "yev_android_touch",
+    "yev_android_key",
+    "yev_android_text",
+    "yev_android_permission_result",
+    "yev_android_deep_link",
+    "yev_android_frame",
+    "yev_android_state_info",
+    "yev_android_os_settings",
+    "yev_android_permission_state",
+    "yev_android_a11y_tree",
+    "yev_android_a11y_action",
+    "yev_android_a11y_set_text",
+    "yev_android_poll_announcement",
+    "yev_android_haptic_pattern",
+    "yev_android_share_text",
+    "yev_android_file_result",
+    "yev_android_shared_text",
+    "yev_android_secure_payload",
+    "yev_android_secure_restore",
+    "yev_android_secure_result",
+    "yev_android_sensors_wanted",
+    "yev_android_sensor_capabilities",
+    "yev_android_sensor_status",
+    "yev_android_adapter_facts",
+    "yev_android_sensor_event",
+];
+
+/// Default Android app written by `mobile init` (and injected by
+/// `mobile build` into an entry with no contract functions): a
+/// real, self-contained YEV app implementing the whole bridge
+/// contract — accent-coloured frame, tap counter, accessibility
+/// tree naming the app — with no imports, so it builds anywhere.
+/// Replace its screens with your own; keep the function names.
+fn default_android_contract(cfg: &MobileConfig) -> String {
+    let name = c_java_escape(&cfg.display_name);
+    let accent = android_icon_accent_int(cfg);
+    format!(
+        r##"// Android entry points called by the platform bridge
+// (android/yev_android_bridge.c, generated by yevc). The app
+// developer writes only YEV; keep these function names and
+// signatures, and build your screens inside them. Returning 1
+// asks the bridge to redraw; 0 means nothing changed.
+struct YevAndroidApp {{
+    w_dp: Int,
+    h_dp: Int,
+    density_milli: Int,
+    rtl: Int,
+    dark: Int,
+    taps: Int,
+    events: Int,
+    accent: Int
+}}
+
+fn yev_template_int_text(n: Int) -> String {{
+    if n == 0 {{
+        return "0";
+    }}
+    let digits = "0123456789";
+    var out = "";
+    var x = n;
+    while x != 0 {{
+        var d = x % 10;
+        if d < 0 {{
+            d = 0 - d;
+        }}
+        out = digits.slice(d, d + 1) + out;
+        x = x / 10;
+    }}
+    if n < 0 {{
+        out = "-" + out;
+    }}
+    return out;
+}}
+
+fn yev_template_escape(s: &String) -> String {{
+    var out = "";
+    var i = 0;
+    while i < s.len() {{
+        let b = s.byte_at(i);
+        if b == 37 {{
+            out = out + "%25";
+        }} else if b == 124 {{
+            out = out + "%7C";
+        }} else if b == 10 {{
+            out = out + "%0A";
+        }} else if b == 13 {{
+            out = out + "%0D";
+        }} else {{
+            out = out + s.slice(i, i + 1);
+        }}
+        i = i + 1;
+    }}
+    return out;
+}}
+
+fn yev_android_create(state_path: &String, w_dp: Int, h_dp: Int,
+                      density_milli: Int, rtl: Int,
+                      system_dark: Int) -> YevAndroidApp {{
+    let _path = state_path.len();
+    return YevAndroidApp {{
+        w_dp: w_dp,
+        h_dp: h_dp,
+        density_milli: density_milli,
+        rtl: rtl,
+        dark: system_dark,
+        taps: 0,
+        events: 0,
+        accent: {accent}
+    }};
+}}
+
+fn yev_android_resize(app: &mut YevAndroidApp, w_dp: Int,
+                      h_dp: Int, density_milli: Int) -> Int {{
+    app.w_dp = w_dp;
+    app.h_dp = h_dp;
+    if density_milli > 0 {{
+        app.density_milli = density_milli;
+    }}
+    return 1;
+}}
+
+fn yev_android_lifecycle(app: &mut YevAndroidApp,
+                         event: Int) -> Int {{
+    app.events = app.events + 1;
+    let _event = event;
+    return 1;
+}}
+
+fn yev_android_touch(app: &mut YevAndroidApp, action: Int,
+                     x_dp: Int, y_dp: Int) -> Int {{
+    let _x = x_dp;
+    let _y = y_dp;
+    if action == 1 {{
+        app.taps = app.taps + 1;
+    }}
+    return 1;
+}}
+
+fn yev_android_key(app: &mut YevAndroidApp, code: Int) -> Int {{
+    let _code = code;
+    app.events = app.events + 1;
+    return 1;
+}}
+
+fn yev_android_text(app: &mut YevAndroidApp,
+                    text: &String) -> Int {{
+    let _len = text.len();
+    app.events = app.events + 1;
+    return 1;
+}}
+
+fn yev_android_permission_result(app: &mut YevAndroidApp,
+                                 granted: Int) -> Int {{
+    let _granted = granted;
+    app.events = app.events + 1;
+    return 1;
+}}
+
+fn yev_android_deep_link(app: &mut YevAndroidApp,
+                         uri: &String) -> Int {{
+    let _len = uri.len();
+    app.events = app.events + 1;
+    return 1;
+}}
+
+fn yev_android_frame(app: &mut YevAndroidApp, w_px: Int,
+                     h_px: Int) -> List<Int> {{
+    if w_px <= 0 || h_px <= 0 {{
+        return [];
+    }}
+    var bg = 16448250;
+    if app.dark == 1 {{
+        bg = 1184274;
+    }}
+    let bar_h = h_px / 8 + 1;
+    var side = w_px / 3;
+    if h_px / 3 < side {{
+        side = h_px / 3;
+    }}
+    if side < 1 {{
+        side = 1;
+    }}
+    let x0 = (w_px - side) / 2;
+    let y0 = (h_px - side) / 2;
+    var pixels: List<Int> = [];
+    var y = 0;
+    while y < h_px {{
+        var x = 0;
+        while x < w_px {{
+            var color = bg;
+            if y < bar_h {{
+                color = app.accent;
+            }} else if x >= x0 && x < x0 + side
+                && y >= y0 && y < y0 + side {{
+                color = app.accent;
+            }}
+            pixels.push(color);
+            x = x + 1;
+        }}
+        y = y + 1;
+    }}
+    return pixels;
+}}
+
+fn yev_android_state_info(app: &YevAndroidApp) -> Int {{
+    return app.taps;
+}}
+
+fn yev_android_os_settings(app: &mut YevAndroidApp,
+                           font_scale_milli: Int,
+                           safe_l: Int, safe_t: Int,
+                           safe_r: Int, safe_b: Int,
+                           os_bits: Int) -> Int {{
+    let _font = font_scale_milli;
+    let _insets = safe_l + safe_t + safe_r + safe_b;
+    let _bits = os_bits;
+    app.events = app.events + 1;
+    return 1;
+}}
+
+fn yev_android_permission_state(app: &mut YevAndroidApp,
+                                granted: Int) -> Int {{
+    let _granted = granted;
+    return 0;
+}}
+
+fn yev_android_a11y_tree(app: &mut YevAndroidApp) -> String {{
+    let name = yev_template_escape(&"{name}");
+    var w = app.w_dp;
+    var h = app.h_dp;
+    if w <= 0 {{
+        w = 360;
+    }}
+    if h <= 0 {{
+        h = 640;
+    }}
+    var out = "0|-1|0|15|" + name + "|||1|0|0|";
+    out = out + yev_template_int_text(w) + "|";
+    out = out + yev_template_int_text(h) + "|0|0\n";
+    out = out + "1|0|1|1|taps " + yev_template_int_text(app.taps);
+    out = out + "|||1|0|0|" + yev_template_int_text(w) + "|";
+    out = out + yev_template_int_text(h) + "|0|0\n";
+    return out;
+}}
+
+fn yev_android_a11y_action(app: &mut YevAndroidApp, index: Int,
+                           action: Int) -> Int {{
+    let _action = action;
+    if index == 0 || index == 1 {{
+        app.taps = app.taps + 1;
+        return 1;
+    }}
+    return 0 - 1;
+}}
+
+fn yev_android_a11y_set_text(app: &mut YevAndroidApp,
+                             index: Int,
+                             text: &String) -> Int {{
+    let _index = index;
+    let _len = text.len();
+    let _events = app.events;
+    return 0 - 1;
+}}
+
+fn yev_android_poll_announcement(app: &mut YevAndroidApp)
+    -> String {{
+    let _taps = app.taps;
+    return "";
+}}
+
+fn yev_android_haptic_pattern(app: &YevAndroidApp) -> Int {{
+    let _taps = app.taps;
+    return 0;
+}}
+
+fn yev_android_share_text(app: &YevAndroidApp) -> String {{
+    let _taps = app.taps;
+    return "{name}\n";
+}}
+
+fn yev_android_file_result(app: &mut YevAndroidApp, op: Int,
+                           outcome: Int,
+                           text: &String) -> Int {{
+    let _op = op;
+    let _outcome = outcome;
+    let _len = text.len();
+    app.events = app.events + 1;
+    return 1;
+}}
+
+fn yev_android_shared_text(app: &mut YevAndroidApp,
+                           text: &String) -> Int {{
+    let _len = text.len();
+    app.events = app.events + 1;
+    return 1;
+}}
+
+fn yev_android_secure_payload(app: &YevAndroidApp) -> String {{
+    let _taps = app.taps;
+    return "";
+}}
+
+fn yev_android_secure_restore(app: &mut YevAndroidApp,
+                              payload: &String) -> Int {{
+    let _len = payload.len();
+    app.events = app.events + 1;
+    return 1;
+}}
+
+fn yev_android_secure_result(app: &mut YevAndroidApp, op: Int,
+                             outcome: Int) -> Int {{
+    let _op = op;
+    let _outcome = outcome;
+    app.events = app.events + 1;
+    return 1;
+}}
+
+fn yev_android_sensors_wanted(app: &YevAndroidApp) -> Int {{
+    let _taps = app.taps;
+    return 0;
+}}
+
+fn yev_android_sensor_capabilities(app: &mut YevAndroidApp,
+                                   mask: Int) -> Int {{
+    let _mask = mask;
+    let _taps = app.taps;
+    return 0;
+}}
+
+fn yev_android_sensor_status(app: &mut YevAndroidApp,
+                             sensor_type: Int,
+                             outcome: Int) -> Int {{
+    let _type = sensor_type;
+    let _outcome = outcome;
+    let _taps = app.taps;
+    return 0;
+}}
+
+fn yev_android_adapter_facts(app: &mut YevAndroidApp, facts: Int,
+                             gles_milli: Int, sdk: Int) -> Int {{
+    let _facts = facts;
+    let _gles = gles_milli;
+    let _sdk = sdk;
+    let _taps = app.taps;
+    return 0;
+}}
+
+fn yev_android_sensor_event(app: &mut YevAndroidApp,
+                            sensor_type: Int,
+                            x_milli: Int, y_milli: Int,
+                            z_milli: Int,
+                            accuracy: Int) -> Int {{
+    let _type = sensor_type;
+    let _values = x_milli + y_milli + z_milli + accuracy;
+    let _taps = app.taps;
+    return 0;
+}}
+"##
+    )
 }
 
 pub fn ios_info_plist(cfg: &MobileConfig) -> String {
@@ -887,13 +1603,27 @@ fn write_file(path: &Path, content: &str) -> MResult<()> {
         .map_err(|e| MobileError::io(format!("cannot write {}: {e}", path.display())))
 }
 
+fn write_bytes(path: &Path, content: &[u8]) -> MResult<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| MobileError::io(format!("cannot create {}: {e}", parent.display())))?;
+    }
+    std::fs::write(path, content)
+        .map_err(|e| MobileError::io(format!("cannot write {}: {e}", path.display())))
+}
+
+/// Generate the whole general Android template into the project
+/// (manifest, bridge, Java shim, resources) from yev.toml only.
 fn generate_android(dir: &Path, cfg: &MobileConfig) -> MResult<Vec<String>> {
     ensure_generatable(cfg, "android")?;
-    write_file(
-        &dir.join("android/AndroidManifest.xml"),
-        &android_manifest(cfg),
-    )?;
-    Ok(vec!["android/AndroidManifest.xml".to_string()])
+    let icon_png = load_icon_png(dir, cfg)?;
+    let files = android_template_files(cfg, 1, &cfg.version, icon_png.as_deref());
+    let mut written = Vec::new();
+    for file in &files {
+        write_bytes(&dir.join(&file.rel), &file.content)?;
+        written.push(file.rel.clone());
+    }
+    Ok(written)
 }
 
 fn generate_ios(dir: &Path, cfg: &MobileConfig) -> MResult<Vec<String>> {
@@ -1550,6 +2280,9 @@ pub struct InitOptions {
 
 pub struct InitReport {
     pub display_name: String,
+    // Part of the init report shape returned to the
+    // CLI; the current printer shows display_name/id.
+    #[allow(dead_code)]
     pub package_name: String,
     pub id: String,
     pub created: Vec<String>,
@@ -1644,6 +2377,8 @@ pub fn init_mobile(dir: &Path, options: &InitOptions) -> MResult<InitReport> {
         min_android: Some(options.min_android.to_string()),
         target_android: Some("34".to_string()),
         min_ios: Some(options.min_ios.clone()),
+        icon: String::new(),
+        icon_color: derived_icon_color(display_name, &options.id),
         permissions: permissions.clone(),
         data: vec![
             DataDecl {
@@ -1670,7 +2405,7 @@ pub fn init_mobile(dir: &Path, options: &InitOptions) -> MResult<InitReport> {
         .collect::<Vec<_>>()
         .join(", ");
     let mut toml = format!(
-        "[package]\nname = \"{}\"\nversion = \"0.1.0\"\nentry = \"src/main.yev\"\n\n[dependencies]\n\n[mobile]\nname = \"{}\"\nid = \"{}\"\napplication_id = \"{}\"\nbundle_id = \"{}\"\nplatforms = [{}]\nmin_android = {}\ntarget_android = 34\nmin_ios = \"{}\"\n\n# Every permission needs a user-facing reason. `yevc mobile check`\n# refuses a permission without one, and the platform files are\n# generated from this list only.\n[mobile.permissions]\n",
+        "[package]\nname = \"{}\"\nversion = \"0.1.0\"\nentry = \"src/main.yev\"\n\n[dependencies]\n\n[mobile]\nname = \"{}\"\nid = \"{}\"\napplication_id = \"{}\"\nbundle_id = \"{}\"\nplatforms = [{}]\nmin_android = {}\ntarget_android = 34\nmin_ios = \"{}\"\nicon_color = \"{}\"\n# icon = \"assets/icon.png\"  # optional PNG launcher icon;\n# without it a vector icon in icon_color is generated.\n# Build a signed APK/AAB with: yevc mobile build <dir>\n\n# Every permission needs a user-facing reason. `yevc mobile check`\n# refuses a permission without one, and the platform files are\n# generated from this list only.\n[mobile.permissions]\n",
         toml_escape(&package_name),
         toml_escape(display_name),
         toml_escape(&options.id),
@@ -1679,6 +2414,7 @@ pub fn init_mobile(dir: &Path, options: &InitOptions) -> MResult<InitReport> {
         platforms_toml,
         options.min_android,
         toml_escape(&options.min_ios),
+        cfg.icon_color,
     );
     for perm in &permissions {
         toml.push_str(&format!(
@@ -1699,9 +2435,10 @@ pub fn init_mobile(dir: &Path, options: &InitOptions) -> MResult<InitReport> {
     }
 
     let main_yev = format!(
-        "// {} — YEV mobile app entry point.\n// Network calls must use https://; secrets belong in a secret\n// store, never in source; notifications must not carry\n// sensitive data. `yevc mobile check` enforces all three.\nfn main() -> Int {{\n    println(\"Hello, {}\");\n    return 0;\n}}\n",
+        "// {} — YEV mobile app entry point.\n// Network calls must use https://; keep credentials in a\n// credential store, never in source. `yevc mobile check`\n// enforces both. Build the Android app with one command:\n//   yevc mobile build <this directory>\nfn main() -> Int {{\n    println(\"Hello, {}\");\n    return 0;\n}}\n\n{}",
         display_name.replace('\n', " "),
-        display_name.replace(['"', '\\', '\n'], " ")
+        display_name.replace(['"', '\\', '\n'], " "),
+        default_android_contract(&cfg)
     );
 
     let mut report = InitReport {
@@ -1729,11 +2466,15 @@ pub fn init_mobile(dir: &Path, options: &InitOptions) -> MResult<InitReport> {
         &mut report,
     )?;
     if cfg.has_platform("android") {
-        write_new(
-            "android/AndroidManifest.xml",
-            &android_manifest(&cfg),
-            &mut report,
-        )?;
+        for file in android_template_files(&cfg, 1, &cfg.version, None) {
+            let path = dir.join(&file.rel);
+            if path.exists() {
+                report.kept.push(file.rel);
+            } else {
+                write_bytes(&path, &file.content)?;
+                report.created.push(file.rel);
+            }
+        }
     }
     if cfg.has_platform("ios") {
         write_new("ios/Info.plist", &ios_info_plist(&cfg), &mut report)?;
@@ -1971,6 +2712,9 @@ pub struct ReleaseReport {
     pub ready: bool,
     pub json: String,
     pub text: String,
+    // Part of the release report shape; the SBOM path
+    // is also embedded in `text`/`json` today.
+    #[allow(dead_code)]
     pub sbom_path: Option<String>,
 }
 
@@ -2073,7 +2817,7 @@ pub fn release_report(dir: &Path, cfg: &MobileConfig, version: &str) -> ReleaseR
         };
         if apks.is_empty() {
             apk.missing.push(
-                "built APK (yevc does not build one here; the YEV repo's scripts/build_android.py builds a signed APK from a .yev file given the Android SDK/NDK and your release keystore)"
+                "built APK (run `yevc mobile build <dir>`; it builds and signs the APK itself given the Android SDK/NDK/JDK and your release keystore)"
                     .to_string(),
             );
         } else {
@@ -2089,7 +2833,7 @@ pub fn release_report(dir: &Path, cfg: &MobileConfig, version: &str) -> ReleaseR
         };
         if aabs.is_empty() {
             aab.missing.push(
-                "built AAB (no AAB bundler in YEV tooling yet; Google Play requires an AAB, so Play release is not possible from yevc alone today)"
+                "built AAB (run `yevc mobile build <dir>`; it builds the AAB via bundletool when bundletool is present — set BUNDLETOOL_JAR if it is not found)"
                     .to_string(),
             );
         } else {
@@ -2289,6 +3033,1835 @@ pub fn release_report(dir: &Path, cfg: &MobileConfig, version: &str) -> ReleaseR
 }
 
 // ---------------------------------------------------------------------
+// `mobile build`: signed APK/AAB built by yevc itself
+// (closure batch 36, item 19 — port of the proven
+// scripts/build_android_app.py pipeline into mobile_tools.rs)
+// ---------------------------------------------------------------------
+
+// Minimal ZIP writer/reader + DEFLATE inflate: yevc has no
+// dependencies, and the build must append classes.dex/libyev.so
+// to the aapt2 APK, read the proto-format APK back for the AAB,
+// and list/hash APK entries for the SBOM. Written entries are
+// stored (uncompressed) with fixed 1980 timestamps, so builds
+// are byte-reproducible; the manifest declares
+// extractNativeLibs=true so stored .so files load everywhere.
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut table = [0u32; 256];
+    for (i, slot) in table.iter_mut().enumerate() {
+        let mut c = i as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 {
+                0xEDB88320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+        }
+        *slot = c;
+    }
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc = table[((crc ^ u32::from(byte)) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+fn zip_write_stored(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for (name, data) in entries {
+        let offset = out.len() as u32;
+        let crc = crc32(data);
+        let size = data.len() as u32;
+        let name_bytes = name.as_bytes();
+        // Local file header, fixed DOS date 1980-01-01.
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 names
+        out.extend_from_slice(&0u16.to_le_bytes()); // stored
+        out.extend_from_slice(&0u16.to_le_bytes()); // time
+        out.extend_from_slice(&0x0021u16.to_le_bytes()); // 1980-01-01
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+        // Central directory header.
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        central.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        central.extend_from_slice(&0x0800u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0x0021u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes()); // extra
+        central.extend_from_slice(&0u16.to_le_bytes()); // comment
+        central.extend_from_slice(&0u16.to_le_bytes()); // disk
+        central.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        central.extend_from_slice(&(0o644u32 << 16).to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name_bytes);
+    }
+    let central_offset = out.len() as u32;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+    out.extend_from_slice(&central_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // comment
+    out
+}
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    bit: u32,
+}
+
+impl BitReader<'_> {
+    fn bits(&mut self, count: u32) -> Result<u32, String> {
+        let mut value = 0u32;
+        for i in 0..count {
+            let byte = *self.data.get(self.pos).ok_or("deflate stream ends early")?;
+            value |= u32::from((byte >> self.bit) & 1) << i;
+            self.bit += 1;
+            if self.bit == 8 {
+                self.bit = 0;
+                self.pos += 1;
+            }
+        }
+        Ok(value)
+    }
+    fn align_byte(&mut self) {
+        if self.bit != 0 {
+            self.bit = 0;
+            self.pos += 1;
+        }
+    }
+}
+
+/// Canonical Huffman decoder built from code lengths.
+struct Huffman {
+    /// (code, length, symbol) sorted by (length, code).
+    entries: Vec<(u32, u32, u16)>,
+    max_len: u32,
+}
+
+impl Huffman {
+    fn new(lengths: &[u8]) -> Result<Huffman, String> {
+        let max_len = u32::from(*lengths.iter().max().unwrap_or(&0));
+        if max_len == 0 || max_len > 15 {
+            return Err("invalid deflate Huffman code lengths".to_string());
+        }
+        let mut bl_count = [0u32; 16];
+        for &len in lengths {
+            if len > 0 {
+                bl_count[len as usize] += 1;
+            }
+        }
+        let mut next_code = [0u32; 16];
+        let mut code = 0u32;
+        for len in 1..16 {
+            code = (code + bl_count[len - 1]) << 1;
+            next_code[len] = code;
+        }
+        let mut entries = Vec::new();
+        for (symbol, &len) in lengths.iter().enumerate() {
+            if len > 0 {
+                let len = u32::from(len);
+                entries.push((next_code[len as usize], len, symbol as u16));
+                next_code[len as usize] += 1;
+            }
+        }
+        entries.sort_by_key(|&(code, len, _)| (len, code));
+        Ok(Huffman { entries, max_len })
+    }
+    fn decode(&self, reader: &mut BitReader) -> Result<u16, String> {
+        let mut code = 0u32;
+        for len in 1..=self.max_len {
+            code = (code << 1) | reader.bits(1)?;
+            for &(entry_code, entry_len, symbol) in &self.entries {
+                if entry_len == len && entry_code == code {
+                    return Ok(symbol);
+                }
+            }
+        }
+        Err("invalid deflate Huffman code".to_string())
+    }
+}
+
+/// RFC 1951 DEFLATE decompression (stored, fixed and dynamic
+/// Huffman blocks), enough to read aapt2/bundletool output.
+fn inflate(data: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
+    const LENGTH_BASE: [usize; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+        131, 163, 195, 227, 258,
+    ];
+    const LENGTH_EXTRA: [u32; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    const DIST_BASE: [usize; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ];
+    const DIST_EXTRA: [u32; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+        13, 13,
+    ];
+    let mut reader = BitReader {
+        data,
+        pos: 0,
+        bit: 0,
+    };
+    let mut out: Vec<u8> = Vec::with_capacity(expected_len);
+    loop {
+        let last = reader.bits(1)? == 1;
+        match reader.bits(2)? {
+            0 => {
+                reader.align_byte();
+                let len_bytes = data
+                    .get(reader.pos..reader.pos + 4)
+                    .ok_or("deflate stored block ends early")?;
+                let len = usize::from(u16::from_le_bytes([len_bytes[0], len_bytes[1]]));
+                let nlen = usize::from(u16::from_le_bytes([len_bytes[2], len_bytes[3]]));
+                if len != (!nlen & 0xFFFF) {
+                    return Err("deflate stored block length check failed".to_string());
+                }
+                reader.pos += 4;
+                let chunk = data
+                    .get(reader.pos..reader.pos + len)
+                    .ok_or("deflate stored block ends early")?;
+                out.extend_from_slice(chunk);
+                reader.pos += len;
+            }
+            block_type @ (1 | 2) => {
+                let (literal, distance) = if block_type == 1 {
+                    let mut lit_lengths = [0u8; 288];
+                    for (i, slot) in lit_lengths.iter_mut().enumerate() {
+                        *slot = match i {
+                            0..=143 => 8,
+                            144..=255 => 9,
+                            256..=279 => 7,
+                            _ => 8,
+                        };
+                    }
+                    (Huffman::new(&lit_lengths)?, Huffman::new(&[5u8; 30])?)
+                } else {
+                    let hlit = reader.bits(5)? as usize + 257;
+                    let hdist = reader.bits(5)? as usize + 1;
+                    let hclen = reader.bits(4)? as usize + 4;
+                    const ORDER: [usize; 19] = [
+                        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+                    ];
+                    let mut code_lengths = [0u8; 19];
+                    for &index in ORDER.iter().take(hclen) {
+                        code_lengths[index] = reader.bits(3)? as u8;
+                    }
+                    let code_huffman = Huffman::new(&code_lengths)?;
+                    let mut lengths = vec![0u8; hlit + hdist];
+                    let mut i = 0;
+                    while i < lengths.len() {
+                        match code_huffman.decode(&mut reader)? {
+                            symbol @ 0..=15 => {
+                                lengths[i] = symbol as u8;
+                                i += 1;
+                            }
+                            16 => {
+                                if i == 0 {
+                                    return Err("deflate repeat with no previous length".into());
+                                }
+                                let previous = lengths[i - 1];
+                                let repeat = reader.bits(2)? as usize + 3;
+                                for _ in 0..repeat {
+                                    if i >= lengths.len() {
+                                        return Err("deflate code lengths overflow".into());
+                                    }
+                                    lengths[i] = previous;
+                                    i += 1;
+                                }
+                            }
+                            17 => {
+                                let repeat = reader.bits(3)? as usize + 3;
+                                i += repeat;
+                                if i > lengths.len() {
+                                    return Err("deflate code lengths overflow".into());
+                                }
+                            }
+                            18 => {
+                                let repeat = reader.bits(7)? as usize + 11;
+                                i += repeat;
+                                if i > lengths.len() {
+                                    return Err("deflate code lengths overflow".into());
+                                }
+                            }
+                            _ => return Err("invalid deflate code-length symbol".into()),
+                        }
+                    }
+                    (
+                        Huffman::new(&lengths[..hlit])?,
+                        Huffman::new(&lengths[hlit..])?,
+                    )
+                };
+                loop {
+                    let symbol = literal.decode(&mut reader)?;
+                    match symbol {
+                        0..=255 => out.push(symbol as u8),
+                        256 => break,
+                        257..=285 => {
+                            let index = (symbol - 257) as usize;
+                            if index >= LENGTH_BASE.len() {
+                                return Err("invalid deflate length symbol".into());
+                            }
+                            let length =
+                                LENGTH_BASE[index] + reader.bits(LENGTH_EXTRA[index])? as usize;
+                            let dist_symbol = distance.decode(&mut reader)? as usize;
+                            if dist_symbol >= DIST_BASE.len() {
+                                return Err("invalid deflate distance symbol".into());
+                            }
+                            let dist = DIST_BASE[dist_symbol]
+                                + reader.bits(DIST_EXTRA[dist_symbol])? as usize;
+                            if dist > out.len() {
+                                return Err("deflate distance reaches before output".into());
+                            }
+                            let start = out.len() - dist;
+                            for offset in 0..length {
+                                let byte = out[start + offset];
+                                out.push(byte);
+                            }
+                        }
+                        _ => return Err("invalid deflate literal/length symbol".into()),
+                    }
+                }
+            }
+            _ => return Err("invalid deflate block type".to_string()),
+        }
+        if last {
+            break;
+        }
+    }
+    if out.len() != expected_len {
+        return Err(format!(
+            "deflate output is {} bytes, expected {expected_len}",
+            out.len()
+        ));
+    }
+    Ok(out)
+}
+
+/// Read every entry of a ZIP archive (stored or deflated),
+/// verifying CRCs. Used for the aapt2 APKs and the SBOM.
+fn zip_read_entries(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let read_u16 = |bytes: &[u8], at: usize| -> Result<u16, String> {
+        bytes
+            .get(at..at + 2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .ok_or_else(|| "zip archive ends early".to_string())
+    };
+    let read_u32 = |bytes: &[u8], at: usize| -> Result<u32, String> {
+        bytes
+            .get(at..at + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .ok_or_else(|| "zip archive ends early".to_string())
+    };
+    // End of central directory: scan the trailing comment window.
+    let window = data.len().saturating_sub(65_557);
+    let mut eocd = None;
+    for at in (window..data.len().saturating_sub(21)).rev() {
+        if read_u32(data, at)? == 0x0605_4b50 {
+            eocd = Some(at);
+            break;
+        }
+    }
+    let eocd = eocd.ok_or("not a zip archive (no end-of-central-directory)")?;
+    let count = usize::from(read_u16(data, eocd + 10)?);
+    let mut at = read_u32(data, eocd + 16)? as usize;
+    let mut entries = Vec::new();
+    for _ in 0..count {
+        if read_u32(data, at)? != 0x0201_4b50 {
+            return Err("zip central directory is corrupt".to_string());
+        }
+        let method = read_u16(data, at + 10)?;
+        let crc = read_u32(data, at + 16)?;
+        let compressed_size = read_u32(data, at + 20)? as usize;
+        let size = read_u32(data, at + 24)? as usize;
+        let name_len = usize::from(read_u16(data, at + 28)?);
+        let extra_len = usize::from(read_u16(data, at + 30)?);
+        let comment_len = usize::from(read_u16(data, at + 32)?);
+        let local_offset = read_u32(data, at + 42)? as usize;
+        let name_bytes = data
+            .get(at + 46..at + 46 + name_len)
+            .ok_or("zip central directory ends early")?;
+        let name = String::from_utf8_lossy(name_bytes).to_string();
+        if read_u32(data, local_offset)? != 0x0403_4b50 {
+            return Err(format!("zip local header for {name} is corrupt"));
+        }
+        let local_name_len = usize::from(read_u16(data, local_offset + 26)?);
+        let local_extra_len = usize::from(read_u16(data, local_offset + 28)?);
+        let data_start = local_offset + 30 + local_name_len + local_extra_len;
+        let compressed = data
+            .get(data_start..data_start + compressed_size)
+            .ok_or("zip entry data ends early")?;
+        let content = match method {
+            0 => compressed.to_vec(),
+            8 => inflate(compressed, size)?,
+            other => return Err(format!("zip entry {name} uses unsupported method {other}")),
+        };
+        if content.len() != size || crc32(&content) != crc {
+            return Err(format!("zip entry {name} fails its CRC/size check"));
+        }
+        entries.push((name, content));
+        at += 46 + name_len + extra_len + comment_len;
+    }
+    Ok(entries)
+}
+
+// ---- Android toolchain discovery (SDK / NDK / JDK / bundletool) ----
+
+pub struct AndroidTools {
+    pub sdk: PathBuf,
+    pub build_tools: PathBuf,
+    pub android_jar: PathBuf,
+    pub platform_api: u32,
+    pub ndk: PathBuf,
+    pub ndk_bin: PathBuf,
+    pub sysroot_lib: PathBuf,
+    pub jdk: Option<PathBuf>,
+    pub java: PathBuf,
+    pub javac: PathBuf,
+    pub keytool: PathBuf,
+    pub jarsigner: PathBuf,
+    pub bundletool: Option<Vec<String>>,
+}
+
+impl AndroidTools {
+    fn build_tool(&self, name: &str) -> PathBuf {
+        find_executable(&self.build_tools, name).unwrap_or_else(|| self.build_tools.join(name))
+    }
+    fn summary(&self) -> String {
+        format!(
+            "Android SDK: {}\nbuild-tools: {}\nplatform: android-{} ({})\nNDK: {}\nJDK: {} (java: {})",
+            self.sdk.display(),
+            self.build_tools.display(),
+            self.platform_api,
+            self.android_jar.display(),
+            self.ndk.display(),
+            self.jdk
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "from PATH".to_string()),
+            self.java.display()
+        )
+    }
+}
+
+fn find_executable(dir: &Path, name: &str) -> Option<PathBuf> {
+    [
+        dir.join(name),
+        dir.join(format!("{name}.exe")),
+        dir.join(format!("{name}.bat")),
+    ]
+    .into_iter()
+    .find(|candidate| candidate.is_file())
+}
+
+fn on_path_path(program: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths).find_map(|dir| find_executable(&dir, program))
+}
+
+fn version_key(name: &str) -> Vec<u64> {
+    name.split(|c: char| !c.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .map(|part| part.parse().unwrap_or(0))
+        .collect()
+}
+
+/// Newest subdirectory of `parent` whose name passes `accept`.
+fn newest_subdir(parent: &Path, accept: impl Fn(&str, &Path) -> bool) -> Option<PathBuf> {
+    let mut candidates: Vec<(Vec<u64>, PathBuf)> = std::fs::read_dir(parent)
+        .ok()?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| path.is_dir())
+        .filter(|path| {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            accept(&name, path)
+        })
+        .map(|path| {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            (version_key(&name), path)
+        })
+        .collect();
+    candidates.sort();
+    candidates.pop().map(|(_, path)| path)
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+}
+
+/// Discover the Android toolchain, collecting *every* problem so
+/// one run names all missing pieces and how to install them,
+/// instead of failing one tool at a time.
+fn discover_android_tools(target_sdk: u32, want_aab: bool) -> MResult<AndroidTools> {
+    let mut problems: Vec<String> = Vec::new();
+
+    // SDK root: explicit env is authoritative; otherwise the
+    // conventional per-user locations.
+    let sdk_env = std::env::var("ANDROID_HOME")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| ("ANDROID_HOME", v))
+        .or_else(|| {
+            std::env::var("ANDROID_SDK_ROOT")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(|v| ("ANDROID_SDK_ROOT", v))
+        });
+    let sdk = match &sdk_env {
+        Some((var, value)) => {
+            let path = PathBuf::from(value);
+            if path.is_dir() {
+                Some(path)
+            } else {
+                problems.push(format!(
+                    "{var}={value} is not a directory; point it at your Android SDK or unset it"
+                ));
+                None
+            }
+        }
+        None => home_dir().and_then(|home| {
+            [
+                home.join("Android/sdk"),
+                home.join("Library/Android/sdk"),
+                home.join("Android/Sdk"),
+            ]
+            .into_iter()
+            .find(|path| path.is_dir())
+        }),
+    };
+    if sdk.is_none() && sdk_env.is_none() {
+        problems.push(
+            "Android SDK not found (ANDROID_HOME/ANDROID_SDK_ROOT unset, no ~/Android/sdk); install the SDK command-line tools and set ANDROID_HOME"
+                .to_string(),
+        );
+    }
+
+    let mut build_tools = None;
+    let mut android_jar = None;
+    let mut platform_api = 0;
+    let mut ndk = None;
+    if let Some(sdk) = &sdk {
+        build_tools = newest_subdir(&sdk.join("build-tools"), |_, path| {
+            ["aapt2", "zipalign", "apksigner", "d8"]
+                .iter()
+                .all(|tool| find_executable(path, tool).is_some())
+        });
+        if build_tools.is_none() {
+            problems.push(format!(
+                "no complete build-tools under {} (need aapt2, zipalign, apksigner, d8); install with: sdkmanager \"build-tools;34.0.0\"",
+                sdk.join("build-tools").display()
+            ));
+        }
+        // Platform: exact target API, else the closest above it.
+        let mut platforms: Vec<(u32, PathBuf)> = std::fs::read_dir(sdk.join("platforms"))
+            .map(|entries| {
+                entries
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter_map(|path| {
+                        let name = path.file_name()?.to_string_lossy().to_string();
+                        let api: u32 = name.strip_prefix("android-")?.parse().ok()?;
+                        let jar = path.join("android.jar");
+                        jar.is_file().then_some((api, jar))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        platforms.sort();
+        match platforms
+            .iter()
+            .find(|(api, _)| *api == target_sdk)
+            .or_else(|| platforms.iter().find(|(api, _)| *api > target_sdk))
+        {
+            Some((api, jar)) => {
+                platform_api = *api;
+                android_jar = Some(jar.clone());
+            }
+            None => problems.push(format!(
+                "no android.jar for API {target_sdk} under {} (found: {}); install with: sdkmanager \"platforms;android-{target_sdk}\"",
+                sdk.join("platforms").display(),
+                if platforms.is_empty() {
+                    "none".to_string()
+                } else {
+                    platforms
+                        .iter()
+                        .map(|(api, _)| format!("android-{api}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            )),
+        }
+        let ndk_env = std::env::var("ANDROID_NDK_HOME")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| ("ANDROID_NDK_HOME", v))
+            .or_else(|| {
+                std::env::var("NDK_HOME")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                    .map(|v| ("NDK_HOME", v))
+            });
+        ndk = match &ndk_env {
+            Some((var, value)) => {
+                let path = PathBuf::from(value);
+                if path.is_dir() {
+                    Some(path)
+                } else {
+                    problems.push(format!(
+                        "{var}={value} is not a directory; point it at your Android NDK or unset it"
+                    ));
+                    None
+                }
+            }
+            None => newest_subdir(&sdk.join("ndk"), |_, _| true).or_else(|| {
+                let bundle = sdk.join("ndk-bundle");
+                bundle.is_dir().then_some(bundle)
+            }),
+        };
+        if ndk.is_none() && ndk_env.is_none() {
+            problems.push(format!(
+                "Android NDK not found under {} (no ndk/<version> or ndk-bundle); install with: sdkmanager \"ndk;26.3.11579264\" or set ANDROID_NDK_HOME",
+                sdk.display()
+            ));
+        }
+    }
+
+    let host_tag = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => "linux-x86_64",
+        ("macos", _) => "darwin-x86_64",
+        ("windows", "x86_64") => "windows-x86_64",
+        (os, arch) => {
+            problems.push(format!(
+                "no Android NDK prebuilt toolchain is known for this host ({os}/{arch}); the NDK ships linux-x86_64, darwin-x86_64 and windows-x86_64 hosts"
+            ));
+            ""
+        }
+    };
+    let mut ndk_bin = None;
+    let mut sysroot_lib = None;
+    if let Some(ndk) = &ndk {
+        if !host_tag.is_empty() {
+            let prebuilt = ndk.join("toolchains/llvm/prebuilt");
+            let bin = prebuilt.join(host_tag).join("bin");
+            if bin.is_dir() {
+                sysroot_lib = Some(prebuilt.join(host_tag).join("sysroot/usr/lib"));
+                ndk_bin = Some(bin);
+            } else {
+                let available = std::fs::read_dir(&prebuilt)
+                    .map(|entries| {
+                        entries
+                            .filter_map(|e| {
+                                e.ok().map(|e| e.file_name().to_string_lossy().to_string())
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_else(|_| "none".to_string());
+                problems.push(format!(
+                    "NDK {} has no {host_tag} host toolchain (available: {available}); install the NDK build for this machine",
+                    ndk.display()
+                ));
+            }
+        }
+        for tool in ["llvm-strip", "llvm-nm"] {
+            if let Some(bin) = &ndk_bin {
+                if find_executable(bin, tool).is_none() {
+                    problems.push(format!("NDK tool {tool} missing from {}", bin.display()));
+                }
+            }
+        }
+    }
+
+    // JDK 17+: JAVA_HOME (authoritative when set), a per-user
+    // JDK beside the SDK, the system JVM directory, then PATH.
+    let java_home_env = std::env::var("JAVA_HOME")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    if let Some(value) = &java_home_env {
+        if find_executable(&PathBuf::from(value).join("bin"), "javac").is_none() {
+            problems.push(format!(
+                "JAVA_HOME={value} has no bin/javac; point it at a JDK 17+ or unset it"
+            ));
+        }
+    }
+    let jdk_candidates: Vec<PathBuf> = {
+        let mut list = Vec::new();
+        if let Some(value) = &java_home_env {
+            list.push(PathBuf::from(value));
+        }
+        if let Some(home) = home_dir() {
+            if let Some(jdk) = newest_subdir(&home.join("Android"), |name, path| {
+                name.starts_with("jdk") && find_executable(&path.join("bin"), "javac").is_some()
+            }) {
+                list.push(jdk);
+            }
+        }
+        if let Some(jvm) = newest_subdir(Path::new("/usr/lib/jvm"), |_, path| {
+            find_executable(&path.join("bin"), "javac").is_some()
+        }) {
+            list.push(jvm);
+        }
+        list
+    };
+    let jdk = jdk_candidates
+        .into_iter()
+        .find(|path| find_executable(&path.join("bin"), "javac").is_some());
+    let jdk_tool = |name: &str| -> Option<PathBuf> {
+        jdk.as_ref()
+            .and_then(|home| find_executable(&home.join("bin"), name))
+            .or_else(|| on_path_path(name))
+    };
+    let java = jdk_tool("java");
+    let javac = jdk_tool("javac");
+    let keytool = jdk_tool("keytool");
+    let jarsigner = jdk_tool("jarsigner");
+    for (name, found) in [
+        ("java", &java),
+        ("javac", &javac),
+        ("keytool", &keytool),
+        ("jarsigner", &jarsigner),
+    ] {
+        if found.is_none() {
+            problems.push(format!(
+                "JDK tool {name} not found (JAVA_HOME unset or incomplete, nothing on PATH); install JDK 17+ and set JAVA_HOME"
+            ));
+        }
+    }
+    if let Some(java) = &java {
+        match Command::new(java).arg("-version").output() {
+            Ok(output) => {
+                let text = String::from_utf8_lossy(&output.stderr).to_string()
+                    + &String::from_utf8_lossy(&output.stdout);
+                let major = text.split('"').nth(1).and_then(|version| {
+                    let mut parts = version.split('.');
+                    let first: u32 = parts.next()?.parse().ok()?;
+                    if first == 1 {
+                        parts.next()?.parse().ok()
+                    } else {
+                        Some(first)
+                    }
+                });
+                match major {
+                    Some(major) if major >= 17 => {}
+                    Some(major) => problems.push(format!(
+                        "JDK at {} is version {major}; Android build-tools 34 (d8/apksigner) need JDK 17+ — install JDK 17+ and set JAVA_HOME",
+                        java.display()
+                    )),
+                    None => problems.push(format!(
+                        "could not parse the JDK version from `{} -version`; install JDK 17+ and set JAVA_HOME",
+                        java.display()
+                    )),
+                }
+            }
+            Err(e) => problems.push(format!(
+                "JDK java at {} cannot run: {e}; install JDK 17+ and set JAVA_HOME",
+                java.display()
+            )),
+        }
+    }
+
+    if !problems.is_empty() {
+        return Err(MobileError::io(format!(
+            "Android build tools are incomplete:\n{}",
+            problems
+                .iter()
+                .map(|p| format!("  - {p}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )));
+    }
+    Ok(AndroidTools {
+        sdk: sdk.unwrap(),
+        build_tools: build_tools.unwrap(),
+        android_jar: android_jar.unwrap(),
+        platform_api,
+        ndk: ndk.unwrap(),
+        ndk_bin: ndk_bin.unwrap(),
+        sysroot_lib: sysroot_lib.unwrap(),
+        jdk,
+        java: java.unwrap(),
+        javac: javac.unwrap(),
+        keytool: keytool.unwrap(),
+        jarsigner: jarsigner.unwrap(),
+        bundletool: if want_aab {
+            discover_bundletool()
+        } else {
+            None
+        },
+    })
+}
+
+/// bundletool command prefix, or None: `$BUNDLETOOL_JAR`, a
+/// `bundletool` on PATH, or the Gradle-cache library jar run by
+/// main class (the proven script's route).
+fn discover_bundletool() -> Option<Vec<String>> {
+    if let Ok(jar) = std::env::var("BUNDLETOOL_JAR") {
+        if Path::new(&jar).is_file() {
+            return Some(vec!["-jar".to_string(), jar]);
+        }
+    }
+    if let Some(path) = on_path_path("bundletool") {
+        return Some(vec![path.display().to_string()]);
+    }
+    let cache = home_dir()?.join(".gradle/caches/modules-2/files-2.1");
+    let bundletool_dir = cache.join("com.android.tools.build/bundletool");
+    let mut found: Vec<PathBuf> = Vec::new();
+    let mut jars: Vec<PathBuf> = Vec::new();
+    fn collect(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        if depth == 0 {
+            return;
+        }
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.filter_map(|e| e.ok()) {
+                let path = entry.path();
+                if path.is_dir() {
+                    collect(&path, depth - 1, out);
+                } else if path.extension().is_some_and(|ext| ext == "jar") {
+                    out.push(path);
+                }
+            }
+        }
+    }
+    collect(&bundletool_dir, 4, &mut found);
+    found.retain(|path| {
+        path.file_name()
+            .map(|n| n.to_string_lossy().starts_with("bundletool-"))
+            .unwrap_or(false)
+    });
+    found.sort();
+    if found.is_empty() {
+        return None;
+    }
+    collect(&cache, 6, &mut jars);
+    jars.retain(|path| {
+        !path
+            .file_name()
+            .map(|n| n.to_string_lossy().contains("sources"))
+            .unwrap_or(false)
+    });
+    jars.sort();
+    Some(vec![
+        "-cp".to_string(),
+        jars.iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(":"),
+        "com.android.tools.build.bundletool.BundleToolMain".to_string(),
+    ])
+}
+
+// ---- running external tools ----
+
+fn tool_env(tools: &AndroidTools) -> Vec<(String, String)> {
+    let mut env = vec![
+        ("ZERO_AR_DATE".to_string(), "1".to_string()),
+        ("SOURCE_DATE_EPOCH".to_string(), "0".to_string()),
+    ];
+    if let Some(jdk) = &tools.jdk {
+        env.push(("JAVA_HOME".to_string(), jdk.display().to_string()));
+        let path = std::env::var("PATH").unwrap_or_default();
+        env.push((
+            "PATH".to_string(),
+            format!("{}:{path}", jdk.join("bin").display()),
+        ));
+    }
+    env
+}
+
+fn show_command(program: &Path, args: &[String]) -> String {
+    let mut shown = program.display().to_string();
+    for arg in args {
+        shown.push(' ');
+        shown.push_str(arg);
+    }
+    if shown.len() > 300 {
+        shown.truncate(300);
+        shown.push_str(" ...");
+    }
+    shown
+}
+
+/// Run one build tool, echoing the command (never secrets:
+/// passwords travel by environment-variable reference only) and
+/// returning captured stdout; failures name the tool and carry
+/// the tail of its output.
+fn run_tool(
+    tools: &AndroidTools,
+    program: &Path,
+    args: &[String],
+    extra_env: &[(String, String)],
+    what: &str,
+) -> MResult<Vec<u8>> {
+    println!("+ {}", show_command(program, args));
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in tool_env(tools).iter().chain(extra_env.iter()) {
+        command.env(key, value);
+    }
+    let output = command
+        .output()
+        .map_err(|e| MobileError::io(format!("{what}: cannot run {}: {e}", program.display())))?;
+    if !output.status.success() {
+        let tail = |bytes: &[u8]| {
+            let text = String::from_utf8_lossy(bytes).to_string();
+            let lines: Vec<&str> = text.lines().collect();
+            lines[lines.len().saturating_sub(20)..].join("\n")
+        };
+        return Err(MobileError::io(format!(
+            "{what} failed ({}):\n{}{}",
+            output.status,
+            tail(&output.stdout),
+            tail(&output.stderr)
+        )));
+    }
+    Ok(output.stdout)
+}
+
+fn collect_files(dir: &Path, extensions: &[&str], out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            collect_files(&path, extensions, out);
+        } else if extensions.iter().any(|ext| {
+            path.extension()
+                .map(|e| e.to_string_lossy().eq_ignore_ascii_case(ext))
+                .unwrap_or(false)
+        }) {
+            out.push(path);
+        }
+    }
+}
+
+/// Fail the build if libyev.so references a symbol absent from
+/// the bionic stubs at the app's min API: BIND_NOW resolves
+/// every symbol at dlopen, so one glibc-only name (the
+/// closure35 crash) makes the app exit on tap before any YEV
+/// code runs. Weak symbols are exempt.
+fn audit_undefined_symbols(
+    tools: &AndroidTools,
+    abi: &str,
+    triple: &str,
+    min_sdk: u32,
+    lib: &Path,
+) -> MResult<()> {
+    let stub_root = tools.sysroot_lib.join(triple);
+    let mut api = min_sdk;
+    while api > 21 && !stub_root.join(api.to_string()).is_dir() {
+        api -= 1;
+    }
+    let stub_dir = stub_root.join(api.to_string());
+    if !stub_dir.is_dir() {
+        return Err(MobileError::io(format!(
+            "NDK bionic stubs for {triple} API {min_sdk} not found under {}; cannot audit libyev.so symbols",
+            stub_root.display()
+        )));
+    }
+    let nm =
+        find_executable(&tools.ndk_bin, "llvm-nm").unwrap_or_else(|| tools.ndk_bin.join("llvm-nm"));
+    let mut available = BTreeSet::new();
+    for name in [
+        "libc.so",
+        "liblog.so",
+        "libandroid.so",
+        "libdl.so",
+        "libm.so",
+    ] {
+        let out = run_tool(
+            tools,
+            &nm,
+            &["-D".to_string(), stub_dir.join(name).display().to_string()],
+            &[],
+            "llvm-nm (bionic stubs)",
+        )?;
+        for line in String::from_utf8_lossy(&out).lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 3 {
+                available.insert(parts[2].split('@').next().unwrap_or("").to_string());
+            }
+        }
+    }
+    let out = run_tool(
+        tools,
+        &nm,
+        &["-D".to_string(), lib.display().to_string()],
+        &[],
+        "llvm-nm (libyev.so)",
+    )?;
+    let mut missing = Vec::new();
+    for line in String::from_utf8_lossy(&out).lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() == 2 && parts[0] == "U" {
+            let symbol = parts[1].split('@').next().unwrap_or("");
+            if !available.contains(symbol) {
+                missing.push(symbol.to_string());
+            }
+        }
+    }
+    if !missing.is_empty() {
+        return Err(MobileError::io(format!(
+            "{abi}: undefined symbols absent from API {api} bionic (the app would fail to load): {}",
+            missing.join(", ")
+        )));
+    }
+    println!("symbol audit {abi}: all undefined symbols exist at API {api}");
+    Ok(())
+}
+
+// ---- the build pipeline ----
+
+pub struct BuildOptions {
+    pub out_dir: Option<PathBuf>,
+    pub version_code: u32,
+    pub version_name: Option<String>,
+    pub keystore: Option<PathBuf>,
+    pub abis: Vec<String>,
+    pub no_aab: bool,
+}
+
+pub struct BuildReport {
+    pub apk: PathBuf,
+    pub apk_sha256: String,
+    pub aab: Option<PathBuf>,
+    pub aab_sha256: Option<String>,
+    pub sbom: PathBuf,
+    pub privacy: PathBuf,
+    pub notes: Vec<String>,
+}
+
+/// abi -> (yevc emit command, clang target prefix, bionic triple)
+const ANDROID_ABIS: [(&str, &str, &str, &str); 2] = [
+    (
+        "arm64-v8a",
+        "emit-asm-aarch64",
+        "aarch64-linux-android",
+        "aarch64-linux-android",
+    ),
+    (
+        "x86_64",
+        "emit-asm",
+        "x86_64-linux-android",
+        "x86_64-linux-android",
+    ),
+];
+
+fn output_slug(cfg: &MobileConfig) -> String {
+    let slug: String = cfg
+        .package_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let slug = slug.trim_matches('-').to_string();
+    if slug.is_empty() {
+        "app".to_string()
+    } else {
+        slug
+    }
+}
+
+fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+/// Build a signed APK (and AAB when bundletool is present) for
+/// the project, one command from `mobile init`. Everything is
+/// generated from yev.toml [mobile]: name, package, icon and
+/// declared permissions only.
+pub fn build_android(
+    dir: &Path,
+    cfg: &MobileConfig,
+    options: &BuildOptions,
+) -> MResult<BuildReport> {
+    ensure_generatable(cfg, "android")?;
+    let min_sdk = cfg.min_android_sdk();
+    let target_sdk = cfg.target_android_sdk();
+    if !(21..=35).contains(&min_sdk) {
+        return Err(MobileError::refused(format!(
+            "min_android = {min_sdk} is outside the supported 21-35 range (the bridge is proven from API 21); set min_android in [mobile]"
+        )));
+    }
+    if target_sdk < min_sdk || target_sdk > 35 {
+        return Err(MobileError::refused(format!(
+            "target_android = {target_sdk} must be between min_android ({min_sdk}) and 35"
+        )));
+    }
+    if options.version_code < 1 {
+        return Err(MobileError::refused("--version-code must be >= 1"));
+    }
+    let version_name = options
+        .version_name
+        .clone()
+        .unwrap_or_else(|| cfg.version.clone());
+    let abis: Vec<&(&str, &str, &str, &str)> = ANDROID_ABIS
+        .iter()
+        .filter(|(abi, _, _, _)| options.abis.iter().any(|want| want == abi))
+        .collect();
+    if abis.is_empty() {
+        return Err(MobileError::refused(
+            "no ABI selected; use --abi arm64-v8a,x86_64 (or one of them)",
+        ));
+    }
+    let entry = dir.join(&cfg.entry);
+    if !entry.is_file() {
+        return Err(MobileError::io(format!(
+            "entry {} does not exist (from [package] entry in yev.toml)",
+            entry.display()
+        )));
+    }
+    let icon_png = load_icon_png(dir, cfg)?;
+    let tools = discover_android_tools(target_sdk, !options.no_aab)?;
+    println!("{}", tools.summary());
+
+    let out_dir = options
+        .out_dir
+        .clone()
+        .unwrap_or_else(|| dir.join("build/android"));
+    std::fs::create_dir_all(&out_dir)
+        .map_err(|e| MobileError::io(format!("cannot create {}: {e}", out_dir.display())))?;
+    let work = std::env::temp_dir().join(format!(
+        "yev-mobile-build-{}-{}",
+        std::process::id(),
+        output_slug(cfg)
+    ));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work)
+        .map_err(|e| MobileError::io(format!("cannot create {}: {e}", work.display())))?;
+    let result = build_android_inner(
+        dir,
+        cfg,
+        options,
+        &tools,
+        &out_dir,
+        &work,
+        &entry,
+        icon_png.as_deref(),
+        min_sdk,
+        target_sdk,
+        &version_name,
+        &abis,
+    );
+    match &result {
+        Ok(_) => {
+            let _ = std::fs::remove_dir_all(&work);
+        }
+        Err(error) => {
+            return Err(MobileError {
+                code: error.code,
+                message: format!(
+                    "{}\nintermediates kept in {}",
+                    error.message,
+                    work.display()
+                ),
+            });
+        }
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_android_inner(
+    dir: &Path,
+    cfg: &MobileConfig,
+    options: &BuildOptions,
+    tools: &AndroidTools,
+    out_dir: &Path,
+    work: &Path,
+    entry: &Path,
+    icon_png: Option<&[u8]>,
+    min_sdk: u32,
+    target_sdk: u32,
+    version_name: &str,
+    abis: &[&(&str, &str, &str, &str)],
+) -> MResult<BuildReport> {
+    let mut notes: Vec<String> = Vec::new();
+    let slug = output_slug(cfg);
+
+    // Generated template (manifest/bridge/shim/resources).
+    let gen = work.join("gen");
+    for file in android_template_files(cfg, options.version_code, version_name, icon_png) {
+        write_bytes(&gen.join(&file.rel), &file.content)?;
+    }
+    let gen_android = gen.join("android");
+    let manifest_path = gen_android.join("AndroidManifest.xml");
+    let bridge_path = gen_android.join("yev_android_bridge.c");
+
+    // Signing key: explicit keystore, else the project's stable
+    // debug keystore (generated once, reused so installs upgrade
+    // in place). Passwords come from the environment only.
+    let custom_keystore = options
+        .keystore
+        .clone()
+        .or_else(|| env_nonempty("YEV_KEYSTORE").map(PathBuf::from))
+        .or_else(|| env_nonempty("YEV_ANDROID_KEYSTORE").map(PathBuf::from))
+        .or_else(|| env_nonempty("ANDROID_KEYSTORE").map(PathBuf::from));
+    let (keystore, ks_pass, key_pass, key_alias) = match &custom_keystore {
+        Some(path) => {
+            if !path.is_file() {
+                return Err(MobileError::io(format!(
+                    "keystore {} does not exist; create a release key with keytool and keep it backed up outside the repo",
+                    path.display()
+                )));
+            }
+            let ks_pass = env_nonempty("YEV_KEYSTORE_PASSWORD").ok_or_else(|| {
+                MobileError::refused(
+                    "custom keystore needs YEV_KEYSTORE_PASSWORD in the environment (passwords are never taken as flags)",
+                )
+            })?;
+            let key_alias = env_nonempty("YEV_KEY_ALIAS").ok_or_else(|| {
+                MobileError::refused(
+                    "custom keystore needs YEV_KEY_ALIAS in the environment (the key alias inside the keystore)",
+                )
+            })?;
+            let key_pass = env_nonempty("YEV_KEY_PASSWORD").unwrap_or_else(|| ks_pass.clone());
+            (path.clone(), ks_pass, key_pass, key_alias)
+        }
+        None => {
+            let path = dir.join("android/debug.keystore");
+            if !(path.is_file() && std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 0) {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        MobileError::io(format!("cannot create {}: {e}", parent.display()))
+                    })?;
+                }
+                let dname_name: String = cfg
+                    .display_name
+                    .chars()
+                    .filter(|c| !matches!(c, ',' | '=' | '+' | '"' | '<' | '>' | ';' | '\\'))
+                    .collect();
+                println!("generating stable debug keystore: {}", path.display());
+                run_tool(
+                    tools,
+                    &tools.keytool,
+                    &[
+                        "-genkeypair".to_string(),
+                        "-keystore".to_string(),
+                        path.display().to_string(),
+                        "-storepass:env".to_string(),
+                        "YEV_DEBUG_KS_PASS".to_string(),
+                        "-keypass:env".to_string(),
+                        "YEV_DEBUG_KS_PASS".to_string(),
+                        "-alias".to_string(),
+                        "androiddebugkey".to_string(),
+                        "-keyalg".to_string(),
+                        "RSA".to_string(),
+                        "-keysize".to_string(),
+                        "2048".to_string(),
+                        "-validity".to_string(),
+                        "10000".to_string(),
+                        "-dname".to_string(),
+                        format!("CN={dname_name} Debug,O=YEV,C=EG"),
+                    ],
+                    &[("YEV_DEBUG_KS_PASS".to_string(), "android".to_string())],
+                    "keytool (debug keystore)",
+                )?;
+            } else {
+                println!("reusing keystore: {}", path.display());
+            }
+            notes.push(
+                "signed with the project debug keystore (android/debug.keystore); pass --keystore with your own release key (YEV_KEYSTORE_PASSWORD/YEV_KEY_ALIAS in the environment) to publish"
+                    .to_string(),
+            );
+            (
+                path,
+                "android".to_string(),
+                "android".to_string(),
+                "androiddebugkey".to_string(),
+            )
+        }
+    };
+    let sign_env = vec![
+        ("YEV_KS_PASS".to_string(), ks_pass),
+        ("YEV_KEY_PASS".to_string(), key_pass),
+    ];
+
+    // Native libraries per ABI: yevc emit-asm + NDK clang.
+    let yevc = std::env::current_exe()
+        .map_err(|e| MobileError::io(format!("cannot locate the running yevc: {e}")))?;
+    let mut compile_entry = entry.to_path_buf();
+    let mut combined_entry: Option<PathBuf> = None;
+    let mut libs: Vec<(String, PathBuf)> = Vec::new();
+    for (abi, emit, clang_prefix, triple) in abis {
+        let asm = run_tool(
+            tools,
+            &yevc,
+            &[emit.to_string(), compile_entry.display().to_string()],
+            &[],
+            &format!("yevc {emit} ({abi})"),
+        )?;
+        if libs.is_empty() && combined_entry.is_none() {
+            // Contract check on the first ABI's assembly.
+            let asm_text = String::from_utf8_lossy(&asm);
+            let missing: Vec<&str> = ANDROID_CONTRACT
+                .iter()
+                .copied()
+                .filter(|name| {
+                    let label = format!("_YEV{}:", name.replace('_', "__"));
+                    !asm_text.contains(&label)
+                })
+                .collect();
+            if missing.len() == ANDROID_CONTRACT.len() {
+                // No contract at all: inject the default template
+                // app beside the entry (relative imports keep
+                // resolving) so an init project builds as-is.
+                let source = std::fs::read_to_string(entry).map_err(|e| {
+                    MobileError::io(format!("cannot read {}: {e}", entry.display()))
+                })?;
+                let combined =
+                    entry.with_file_name(format!(".yev-android-entry-{}.yev", std::process::id()));
+                write_file(
+                    &combined,
+                    &format!("{source}\n{}", default_android_contract(cfg)),
+                )?;
+                notes.push(format!(
+                    "entry {} defines no yev_android_* functions; the default template app was injected for this build (run `yevc mobile init` for a scaffold that includes it, or define the contract yourself)",
+                    entry.display()
+                ));
+                compile_entry = combined.clone();
+                combined_entry = Some(combined);
+                // Re-emit this ABI from the combined entry.
+                let asm = run_tool(
+                    tools,
+                    &yevc,
+                    &[emit.to_string(), compile_entry.display().to_string()],
+                    &[],
+                    &format!("yevc {emit} ({abi})"),
+                )?;
+                libs.push(build_native_lib(
+                    tools,
+                    work,
+                    abi,
+                    clang_prefix,
+                    triple,
+                    min_sdk,
+                    &asm,
+                    &bridge_path,
+                )?);
+                continue;
+            } else if !missing.is_empty() {
+                return Err(MobileError::refused(format!(
+                    "entry {} defines some but not all yev_android_* contract functions; missing: {}. Define all 28 (see the `mobile init` scaffold) or none for the default template app",
+                    entry.display(),
+                    missing.join(", ")
+                )));
+            }
+        }
+        libs.push(build_native_lib(
+            tools,
+            work,
+            abi,
+            clang_prefix,
+            triple,
+            min_sdk,
+            &asm,
+            &bridge_path,
+        )?);
+    }
+    if let Some(combined) = &combined_entry {
+        let _ = std::fs::remove_file(combined);
+    }
+
+    // Java shim -> classes.dex (javac + d8).
+    let mut java_sources = Vec::new();
+    collect_files(&gen_android.join("java"), &["java"], &mut java_sources);
+    if java_sources.is_empty() {
+        return Err(MobileError::io(
+            "generated Java shim sources are missing; this is a yevc bug",
+        ));
+    }
+    let classes_dir = work.join("shim-classes");
+    std::fs::create_dir_all(&classes_dir)
+        .map_err(|e| MobileError::io(format!("cannot create {}: {e}", classes_dir.display())))?;
+    let mut javac_args = vec![
+        "-encoding".to_string(),
+        "UTF-8".to_string(),
+        "-source".to_string(),
+        "8".to_string(),
+        "-target".to_string(),
+        "8".to_string(),
+        "-g:none".to_string(),
+        "-cp".to_string(),
+        tools.android_jar.display().to_string(),
+        "-d".to_string(),
+        classes_dir.display().to_string(),
+    ];
+    javac_args.extend(java_sources.iter().map(|path| path.display().to_string()));
+    run_tool(tools, &tools.javac, &javac_args, &[], "javac (Java shim)")?;
+    let mut class_files = Vec::new();
+    collect_files(&classes_dir, &["class"], &mut class_files);
+    let dex_dir = work.join("dex");
+    std::fs::create_dir_all(&dex_dir)
+        .map_err(|e| MobileError::io(format!("cannot create {}: {e}", dex_dir.display())))?;
+    let mut d8_args = vec![
+        "--lib".to_string(),
+        tools.android_jar.display().to_string(),
+        "--min-api".to_string(),
+        min_sdk.to_string(),
+        "--output".to_string(),
+        dex_dir.display().to_string(),
+    ];
+    d8_args.extend(class_files.iter().map(|path| path.display().to_string()));
+    run_tool(tools, &tools.build_tool("d8"), &d8_args, &[], "d8")?;
+    let dex = dex_dir.join("classes.dex");
+    println!(
+        "shim dex: {} bytes",
+        std::fs::metadata(&dex).map(|m| m.len()).unwrap_or(0)
+    );
+
+    // Resources + manifest link (aapt2), APK and proto variant.
+    let link_apk = |proto: bool| -> MResult<PathBuf> {
+        let compiled = work.join(if proto {
+            "compiled-res-proto"
+        } else {
+            "compiled-res"
+        });
+        std::fs::create_dir_all(&compiled)
+            .map_err(|e| MobileError::io(format!("cannot create {}: {e}", compiled.display())))?;
+        let mut res_files = Vec::new();
+        collect_files(&gen_android.join("res"), &["xml", "png"], &mut res_files);
+        let mut compile_args = vec![
+            "compile".to_string(),
+            "-o".to_string(),
+            compiled.display().to_string(),
+        ];
+        compile_args.extend(res_files.iter().map(|path| path.display().to_string()));
+        run_tool(
+            tools,
+            &tools.build_tool("aapt2"),
+            &compile_args,
+            &[],
+            "aapt2 compile",
+        )?;
+        let mut flat: Vec<PathBuf> = std::fs::read_dir(&compiled)
+            .map(|entries| {
+                entries
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|path| path.is_file())
+                    .collect()
+            })
+            .unwrap_or_default();
+        flat.sort();
+        let unsigned = work.join(if proto {
+            "unsigned-proto.apk"
+        } else {
+            "unsigned.apk"
+        });
+        let mut link_args = vec![
+            "link".to_string(),
+            "-o".to_string(),
+            unsigned.display().to_string(),
+            "-I".to_string(),
+            tools.android_jar.display().to_string(),
+            "--manifest".to_string(),
+            manifest_path.display().to_string(),
+            "--min-sdk-version".to_string(),
+            min_sdk.to_string(),
+            "--target-sdk-version".to_string(),
+            target_sdk.to_string(),
+            "--version-code".to_string(),
+            options.version_code.to_string(),
+            "--version-name".to_string(),
+            version_name.to_string(),
+        ];
+        if proto {
+            link_args.push("--proto-format".to_string());
+        }
+        link_args.extend(flat.iter().map(|path| path.display().to_string()));
+        run_tool(
+            tools,
+            &tools.build_tool("aapt2"),
+            &link_args,
+            &[],
+            "aapt2 link",
+        )?;
+        Ok(unsigned)
+    };
+
+    let unsigned = link_apk(false)?;
+    let unsigned_bytes = std::fs::read(&unsigned)
+        .map_err(|e| MobileError::io(format!("cannot read {}: {e}", unsigned.display())))?;
+    let mut entries = zip_read_entries(&unsigned_bytes).map_err(MobileError::io)?;
+    entries.push((
+        "classes.dex".to_string(),
+        std::fs::read(&dex)
+            .map_err(|e| MobileError::io(format!("cannot read {}: {e}", dex.display())))?,
+    ));
+    let mut sorted_libs = libs.clone();
+    sorted_libs.sort();
+    for (abi, lib) in &sorted_libs {
+        entries.push((
+            format!("lib/{abi}/libyev.so"),
+            std::fs::read(lib)
+                .map_err(|e| MobileError::io(format!("cannot read {}: {e}", lib.display())))?,
+        ));
+    }
+    let packed = work.join("packed.apk");
+    write_bytes(&packed, &zip_write_stored(&entries))?;
+    let aligned = work.join("aligned.apk");
+    run_tool(
+        tools,
+        &tools.build_tool("zipalign"),
+        &[
+            "-f".to_string(),
+            "4".to_string(),
+            packed.display().to_string(),
+            aligned.display().to_string(),
+        ],
+        &[],
+        "zipalign",
+    )?;
+    let apk = out_dir.join(format!("{slug}.apk"));
+    run_tool(
+        tools,
+        &tools.build_tool("apksigner"),
+        &[
+            "sign".to_string(),
+            "--ks".to_string(),
+            keystore.display().to_string(),
+            "--ks-pass".to_string(),
+            "env:YEV_KS_PASS".to_string(),
+            "--key-pass".to_string(),
+            "env:YEV_KEY_PASS".to_string(),
+            "--ks-key-alias".to_string(),
+            key_alias.clone(),
+            "--out".to_string(),
+            apk.display().to_string(),
+            aligned.display().to_string(),
+        ],
+        &sign_env,
+        "apksigner sign",
+    )?;
+    let verify = run_tool(
+        tools,
+        &tools.build_tool("apksigner"),
+        &[
+            "verify".to_string(),
+            "--verbose".to_string(),
+            apk.display().to_string(),
+        ],
+        &[],
+        "apksigner verify",
+    )?;
+    print!("{}", String::from_utf8_lossy(&verify));
+    let idsig = PathBuf::from(format!("{}.idsig", apk.display()));
+    let _ = std::fs::remove_file(&idsig);
+    let apk_bytes = std::fs::read(&apk)
+        .map_err(|e| MobileError::io(format!("cannot read {}: {e}", apk.display())))?;
+    let apk_sha256 = tools::sha256_hex(&apk_bytes);
+    println!("built APK: {} ({} bytes)", apk.display(), apk_bytes.len());
+    println!("sha256: {apk_sha256}");
+
+    // Per-release SBOM + privacy report from the packaged APK
+    // and the generated manifest actually shipped.
+    let (sbom_path, privacy_path) = write_sbom_and_privacy(
+        cfg,
+        out_dir,
+        &slug,
+        &apk_bytes,
+        &manifest_path,
+        options.version_code,
+        version_name,
+    )?;
+
+    // AAB via bundletool when present (store channel).
+    let mut aab = None;
+    let mut aab_sha256 = None;
+    if options.no_aab {
+        notes.push("AAB skipped (--no-aab)".to_string());
+    } else if let Some(bundletool) = &tools.bundletool {
+        let proto_apk = link_apk(true)?;
+        let proto_bytes = std::fs::read(&proto_apk)
+            .map_err(|e| MobileError::io(format!("cannot read {}: {e}", proto_apk.display())))?;
+        let proto_entries = zip_read_entries(&proto_bytes).map_err(MobileError::io)?;
+        let base = work.join("bundle/base");
+        let mut module_entries: Vec<(String, Vec<u8>)> = Vec::new();
+        for (name, content) in proto_entries {
+            let rel = if name == "AndroidManifest.xml" {
+                Some("manifest/AndroidManifest.xml".to_string())
+            } else if name == "resources.pb" || name.starts_with("res/") {
+                Some(name.clone())
+            } else {
+                None
+            };
+            if let Some(rel) = rel {
+                write_bytes(&base.join(&rel), &content)?;
+                module_entries.push((rel, content));
+            }
+        }
+        for (abi, lib) in &sorted_libs {
+            let content = std::fs::read(lib)
+                .map_err(|e| MobileError::io(format!("cannot read {}: {e}", lib.display())))?;
+            let rel = format!("lib/{abi}/libyev.so");
+            write_bytes(&base.join(&rel), &content)?;
+            module_entries.push((rel, content));
+        }
+        let dex_content = std::fs::read(&dex)
+            .map_err(|e| MobileError::io(format!("cannot read {}: {e}", dex.display())))?;
+        write_bytes(&base.join("dex/classes.dex"), &dex_content)?;
+        module_entries.push(("dex/classes.dex".to_string(), dex_content));
+        module_entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let module_zip = work.join("base.zip");
+        write_bytes(&module_zip, &zip_write_stored(&module_entries))?;
+        let aab_path = out_dir.join(format!("{slug}.aab"));
+        let (program, prefix): (PathBuf, Vec<String>) = if bundletool
+            .first()
+            .map(|a| a.starts_with('-'))
+            .unwrap_or(false)
+        {
+            (tools.java.clone(), bundletool.clone())
+        } else {
+            (PathBuf::from(&bundletool[0]), Vec::new())
+        };
+        let mut build_args = prefix.clone();
+        build_args.extend([
+            "build-bundle".to_string(),
+            format!("--modules={}", module_zip.display()),
+            format!("--output={}", aab_path.display()),
+            "--overwrite".to_string(),
+        ]);
+        run_tool(tools, &program, &build_args, &[], "bundletool build-bundle")?;
+        let mut validate_args = prefix;
+        validate_args.extend([
+            "validate".to_string(),
+            format!("--bundle={}", aab_path.display()),
+        ]);
+        run_tool(tools, &program, &validate_args, &[], "bundletool validate")?;
+        run_tool(
+            tools,
+            &tools.jarsigner,
+            &[
+                "-keystore".to_string(),
+                keystore.display().to_string(),
+                "-storepass:env".to_string(),
+                "YEV_KS_PASS".to_string(),
+                "-keypass:env".to_string(),
+                "YEV_KEY_PASS".to_string(),
+                aab_path.display().to_string(),
+                key_alias.clone(),
+            ],
+            &sign_env,
+            "jarsigner (AAB)",
+        )?;
+        let aab_bytes = std::fs::read(&aab_path)
+            .map_err(|e| MobileError::io(format!("cannot read {}: {e}", aab_path.display())))?;
+        let digest = tools::sha256_hex(&aab_bytes);
+        println!(
+            "built AAB: {} ({} bytes)",
+            aab_path.display(),
+            aab_bytes.len()
+        );
+        println!("sha256: {digest}");
+        aab = Some(aab_path);
+        aab_sha256 = Some(digest);
+    } else {
+        notes.push(
+            "AAB skipped: bundletool not found (set BUNDLETOOL_JAR to the standalone bundletool jar, or install bundletool on PATH); the signed APK above is complete"
+                .to_string(),
+        );
+    }
+
+    Ok(BuildReport {
+        apk,
+        apk_sha256,
+        aab,
+        aab_sha256,
+        sbom: sbom_path,
+        privacy: privacy_path,
+        notes,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_native_lib(
+    tools: &AndroidTools,
+    work: &Path,
+    abi: &str,
+    clang_prefix: &str,
+    triple: &str,
+    min_sdk: u32,
+    asm: &[u8],
+    bridge_path: &Path,
+) -> MResult<(String, PathBuf)> {
+    let asm_path = work.join(format!("yev-{abi}.s"));
+    write_bytes(&asm_path, asm)?;
+    // Highest clang wrapper at or below min_sdk (targeting a
+    // lower API than minSdk is safe; the symbol audit still
+    // checks at min_sdk).
+    let mut clang = None;
+    let mut api = min_sdk;
+    while api >= 21 {
+        let candidate = format!("{clang_prefix}{api}-clang");
+        if let Some(path) = find_executable(&tools.ndk_bin, &candidate) {
+            clang = Some(path);
+            break;
+        }
+        api -= 1;
+    }
+    let clang = clang.ok_or_else(|| {
+        MobileError::io(format!(
+            "NDK clang wrapper {clang_prefix}<api>-clang (api 21-{min_sdk}) not found in {}; the NDK install looks incomplete",
+            tools.ndk_bin.display()
+        ))
+    })?;
+    let lib = work.join(abi).join("libyev.so");
+    if let Some(parent) = lib.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| MobileError::io(format!("cannot create {}: {e}", parent.display())))?;
+    }
+    run_tool(
+        tools,
+        &clang,
+        &[
+            "-shared".to_string(),
+            "-O2".to_string(),
+            "-Wall".to_string(),
+            "-Wextra".to_string(),
+            "-Werror".to_string(),
+            "-fno-ident".to_string(),
+            "-Wdate-time".to_string(),
+            // The YEV runtime references its own writable
+            // globals PC-relative; bind them locally so the
+            // shared library links on x86_64 as well as arm64.
+            "-Wl,-Bsymbolic".to_string(),
+            "-o".to_string(),
+            lib.display().to_string(),
+            asm_path.display().to_string(),
+            bridge_path.display().to_string(),
+            "-llog".to_string(),
+            "-landroid".to_string(),
+        ],
+        &[],
+        &format!("NDK clang ({abi})"),
+    )?;
+    let strip = find_executable(&tools.ndk_bin, "llvm-strip")
+        .unwrap_or_else(|| tools.ndk_bin.join("llvm-strip"));
+    run_tool(
+        tools,
+        &strip,
+        &["--strip-all".to_string(), lib.display().to_string()],
+        &[],
+        &format!("llvm-strip ({abi})"),
+    )?;
+    audit_undefined_symbols(tools, abi, triple, min_sdk, &lib)?;
+    println!(
+        "native lib {abi}: {} bytes",
+        std::fs::metadata(&lib).map(|m| m.len()).unwrap_or(0)
+    );
+    Ok((abi.to_string(), lib))
+}
+
+/// SBOM (CycloneDX 1.5) + privacy report derived from the APK
+/// and manifest actually packaged, not hand-maintained.
+fn write_sbom_and_privacy(
+    cfg: &MobileConfig,
+    out_dir: &Path,
+    slug: &str,
+    apk_bytes: &[u8],
+    manifest_path: &Path,
+    version_code: u32,
+    version_name: &str,
+) -> MResult<(PathBuf, PathBuf)> {
+    let mut entries = zip_read_entries(apk_bytes).map_err(MobileError::io)?;
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let components = entries
+        .iter()
+        .map(|(name, content)| {
+            format!(
+                "    {{\"type\": \"file\", \"name\": \"{}\", \"hashes\": [{{\"alg\": \"SHA-256\", \"content\": \"{}\"}}], \"properties\": [{{\"name\": \"yev:size-bytes\", \"value\": \"{}\"}}]}}",
+                tools::json_escape(name),
+                tools::sha256_hex(content),
+                content.len()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",\n");
+    let sbom = format!(
+        "{{\n  \"bomFormat\": \"CycloneDX\",\n  \"specVersion\": \"1.5\",\n  \"metadata\": {{\"component\": {{\"type\": \"application\", \"name\": \"{}\", \"version\": \"{}\", \"properties\": [{{\"name\": \"yev:version-code\", \"value\": \"{version_code}\"}}]}}}},\n  \"components\": [\n{components}\n  ]\n}}\n",
+        tools::json_escape(cfg.app_id()),
+        tools::json_escape(version_name)
+    );
+    let sbom_path = out_dir.join(format!("{slug}.sbom.json"));
+    write_file(&sbom_path, &sbom)?;
+
+    let manifest = std::fs::read_to_string(manifest_path)
+        .map_err(|e| MobileError::io(format!("cannot read {}: {e}", manifest_path.display())))?;
+    let extract = |needle: &str| -> Vec<String> {
+        let mut found = BTreeSet::new();
+        let mut rest = manifest.as_str();
+        while let Some(pos) = rest.find(needle) {
+            let tail = &rest[pos + needle.len()..];
+            if let Some(end) = tail.find('"') {
+                found.insert(tail[..end].to_string());
+            }
+            rest = &rest[pos + needle.len()..];
+        }
+        found.into_iter().collect()
+    };
+    let permissions = extract("uses-permission android:name=\"");
+    let features = extract("uses-feature android:name=\"");
+    let internet = permissions
+        .iter()
+        .any(|p| p == "android.permission.INTERNET");
+    let privacy = format!(
+        "{{\n  \"package\": \"{}\",\n  \"versionName\": \"{}\",\n  \"versionCode\": {version_code},\n  \"permissions\": [{}],\n  \"optionalFeatures\": [{}],\n  \"internetPermission\": {internet},\n  \"allowBackup\": {},\n  \"cleartextTraffic\": {},\n  \"dataCollection\": \"{}\"\n}}\n",
+        tools::json_escape(cfg.app_id()),
+        tools::json_escape(version_name),
+        json_string_list(&permissions),
+        json_string_list(&features),
+        manifest.contains("android:allowBackup=\"true\""),
+        manifest.contains("android:usesCleartextTraffic=\"true\""),
+        if internet {
+            "INTERNET permission declared in yev.toml; see the privacy report (`yevc mobile privacy`) for the declared inventory"
+        } else {
+            "none: no INTERNET permission, all state stays on device"
+        }
+    );
+    let privacy_path = out_dir.join(format!("{slug}.privacy.json"));
+    write_file(&privacy_path, &privacy)?;
+    println!("wrote SBOM: {}", sbom_path.display());
+    println!("wrote privacy report: {}", privacy_path.display());
+    Ok((sbom_path, privacy_path))
+}
+
+// ---------------------------------------------------------------------
 // CLI: `yevc mobile <init|check|privacy|release|android|ios> ...`
 // Exit codes follow the rest of yevc: 0 ok, 1 check/refusal,
 // 2 usage or I/O.
@@ -2298,6 +4871,7 @@ fn mobile_usage() -> &'static str {
     "usage:\n\
      \x20 yevc mobile init <dir> --name <app name> --id <com.example.app> [--platforms android,ios] [--min-android 24] [--min-ios 15.0] [--permission camera=\"reason\"]\n\
      \x20 yevc mobile check <dir> [--json]\n\
+     \x20 yevc mobile build <dir> [--out <dir>] [--version-code N] [--version-name X] [--keystore <path>] [--abi arm64-v8a,x86_64] [--no-aab]\n\
      \x20 yevc mobile privacy <dir> [--json] [--out <dir>]\n\
      \x20 yevc mobile release <dir> [--json] [--out <dir>]\n\
      \x20 yevc mobile android <dir>\n\
@@ -2495,6 +5069,7 @@ fn cmd_mobile_init(args: &[String]) -> ExitCode {
                 println!("  kept existing {rel}");
             }
             println!("next: yevc mobile check {dir}");
+            println!("build the Android app: yevc mobile build {dir}");
             ExitCode::SUCCESS
         }
         Err(code) => code,
@@ -2658,21 +5233,141 @@ fn cmd_mobile_generate(cmd: &str, args: &[String]) -> ExitCode {
     }
 }
 
+fn cmd_mobile_build(args: &[String]) -> ExitCode {
+    let mut dir: Option<String> = None;
+    let mut options = BuildOptions {
+        out_dir: None,
+        version_code: 1,
+        version_name: None,
+        keystore: None,
+        abis: vec!["arm64-v8a".to_string(), "x86_64".to_string()],
+        no_aab: false,
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let (flag, inline_value) = match arg.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
+            _ => (arg, None),
+        };
+        let take_value = |i: &mut usize| -> Option<String> {
+            if let Some(v) = &inline_value {
+                *i += 1;
+                Some(v.clone())
+            } else {
+                match args.get(*i + 1) {
+                    Some(v) => {
+                        let v = v.clone();
+                        *i += 2;
+                        Some(v)
+                    }
+                    None => None,
+                }
+            }
+        };
+        match flag {
+            "--out" | "-o" => match take_value(&mut i) {
+                Some(v) => options.out_dir = Some(PathBuf::from(v)),
+                None => return usage_error("`mobile build --out` needs a directory"),
+            },
+            "--version-code" => match take_value(&mut i) {
+                Some(v) => match v.trim().parse::<u32>() {
+                    Ok(n) if n >= 1 => options.version_code = n,
+                    _ => return usage_error("`mobile build --version-code` needs an integer >= 1"),
+                },
+                None => return usage_error("`mobile build --version-code` needs a number"),
+            },
+            "--version-name" => match take_value(&mut i) {
+                Some(v) => options.version_name = Some(v),
+                None => return usage_error("`mobile build --version-name` needs a version"),
+            },
+            "--keystore" => match take_value(&mut i) {
+                Some(v) => options.keystore = Some(PathBuf::from(v)),
+                None => return usage_error("`mobile build --keystore` needs a path"),
+            },
+            "--abi" | "--abis" => match take_value(&mut i) {
+                Some(v) => {
+                    options.abis = v
+                        .split(',')
+                        .map(|abi| abi.trim().to_string())
+                        .filter(|abi| !abi.is_empty())
+                        .collect();
+                    if options
+                        .abis
+                        .iter()
+                        .any(|abi| !matches!(abi.as_str(), "arm64-v8a" | "x86_64"))
+                    {
+                        return usage_error("`mobile build --abi` takes arm64-v8a and/or x86_64");
+                    }
+                }
+                None => return usage_error("`mobile build --abi` needs arm64-v8a,x86_64"),
+            },
+            "--no-aab" => {
+                options.no_aab = true;
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                return usage_error(&format!("unknown flag `{other}` for `mobile build`"));
+            }
+            other => {
+                if dir.is_some() {
+                    return usage_error("`mobile build` takes exactly one project directory");
+                }
+                dir = Some(other.to_string());
+                i += 1;
+            }
+        }
+    }
+    let Some(dir) = dir else {
+        return usage_error("`mobile build` takes a project directory");
+    };
+    let dir_path = Path::new(&dir);
+    let cfg = match mobile_exit(load_config(dir_path)) {
+        Ok(cfg) => cfg,
+        Err(code) => return code,
+    };
+    println!(
+        "mobile build {} ({}) in {dir}",
+        cfg.display_name,
+        cfg.app_id()
+    );
+    match mobile_exit(build_android(dir_path, &cfg, &options)) {
+        Ok(report) => {
+            println!("APK: {} sha256:{}", report.apk.display(), report.apk_sha256);
+            if let Some(aab) = &report.aab {
+                println!(
+                    "AAB: {} sha256:{}",
+                    aab.display(),
+                    report.aab_sha256.as_deref().unwrap_or("-")
+                );
+            }
+            println!("SBOM: {}", report.sbom.display());
+            println!("privacy: {}", report.privacy.display());
+            for note in &report.notes {
+                println!("note: {note}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(code) => code,
+    }
+}
+
 pub fn cmd_mobile(args: &[String], version: &str) -> ExitCode {
     let Some(sub) = args.first().map(|s| s.as_str()) else {
         return usage_error(
-            "`mobile` needs a subcommand: init, check, privacy, release, android or ios",
+            "`mobile` needs a subcommand: init, check, build, privacy, release, android or ios",
         );
     };
     let rest = &args[1..];
     match sub {
         "init" => cmd_mobile_init(rest),
         "check" => cmd_mobile_check(rest),
+        "build" => cmd_mobile_build(rest),
         "privacy" => cmd_mobile_privacy(rest),
         "release" => cmd_mobile_release(rest, version),
         "android" | "ios" => cmd_mobile_generate(sub, rest),
         other => usage_error(&format!(
-            "unknown mobile subcommand `{other}` (init, check, privacy, release, android, ios)"
+            "unknown mobile subcommand `{other}` (init, check, build, privacy, release, android, ios)"
         )),
     }
 }
@@ -2712,6 +5407,86 @@ mod tests {
         assert!(secret_kind("let password = env(\"APP_PASSWORD\");").is_none());
         assert!(secret_kind("let api_key = \"your_api_key_here\";").is_none());
         assert!(secret_kind("println(\"hello\");").is_none());
+    }
+
+    #[test]
+    fn zip_roundtrip_and_inflate_known_vector() {
+        let entries = vec![
+            ("AndroidManifest.xml".to_string(), b"<manifest/>".to_vec()),
+            ("lib/arm64-v8a/libyev.so".to_string(), vec![7u8; 1000]),
+        ];
+        let archive = zip_write_stored(&entries);
+        assert_eq!(zip_read_entries(&archive).unwrap(), entries);
+        // Reproducible: same entries, same bytes.
+        assert_eq!(zip_write_stored(&entries), archive);
+        // Raw DEFLATE stream produced by zlib for a known input.
+        let hex = "8b740d53c8cd4fcacc4955482acdcc4951c8cc4bcb492c495528492d2ed153881c951e95a69634032313330b2b1b3b072717370f2f1fbf80a090b088a898b884a494b48cac9cbc82a292b28aaa9aba86a696b68eae9ebe81a191b189a999b985a595b58dad9dbd83a393b38bab9bbb87a797b78faf9f7f4060507048685878446454744c6c5c7c426252724a6a5a7a466656764e6e5e7e4161517149695979456555754d6d5d7d436353734b6b5b7b476757774f6f5fff848993264f993a6dfa8c99b366cf993b6ffe82858b162f59ba6cf98a95ab56af59bb6efd868d9b366fd9ba6dfb8e9dbb76efd9bb6fff8183870e1f397aecf88993a74e9f397beefc858b972e5fb97aedfa8d9bb76edfb97beffe83878f1e3f79faecf98b97af5ebf79fbeefd878f9f3e7ff9faedfb8f9fbf7efff9fbef3f00";
+        let compressed: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        let mut expected = b"YEV mobile build inflate test. ".repeat(20);
+        expected.extend(0u8..=255);
+        assert_eq!(inflate(&compressed, expected.len()).unwrap(), expected);
+        assert_eq!(crc32(&expected), 4255798771);
+    }
+
+    #[test]
+    fn android_template_is_parameterised_not_tasks() {
+        for (name, id) in [
+            ("متجر فازي", "com.example.store"),
+            ("Notes", "org.sample.notes_app"),
+        ] {
+            let cfg = parse_mobile_config(&format!(
+                "[package]\nname = \"app\"\nversion = \"1.2.3\"\nentry = \"src/main.yev\"\n\n[mobile]\nname = \"{name}\"\nid = \"{id}\"\napplication_id = \"{id}\"\nplatforms = [\"android\"]\nmin_android = 24\n\n[mobile.permissions]\nnotifications = \"Remind you.\"\nvibration = \"Haptic feedback.\"\n"
+            ))
+            .unwrap();
+            let files = android_template_files(&cfg, 7, "1.2.3", None);
+            let all: String = files
+                .iter()
+                .map(|f| String::from_utf8_lossy(&f.content).to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !all.contains("com.yev.tasks"),
+                "template leaks Tasks package"
+            );
+            assert!(!all.contains("com/yev/tasks"), "template leaks Tasks path");
+            assert!(
+                !all.contains("Java_com_yev_tasks"),
+                "template leaks Tasks JNI"
+            );
+            assert!(!all.contains("yevtasks"), "template leaks Tasks scheme");
+            assert!(all.contains(&format!("package {id};")));
+            assert!(all.contains(&format!("{id}.YevActivity")));
+            assert!(all.contains(&format!("{id}.fileprovider")));
+            assert!(all.contains(&format!(
+                "Java_{}_YevActivity_nativeWarmIntent",
+                jni_escape_package(id)
+            )));
+            // Permissions only in the manifest (the bridge code
+            // maps adapter names to permission strings, but only
+            // declared permissions are requested): declared ones
+            // present, others absent.
+            let manifest = files
+                .iter()
+                .find(|f| f.rel == "android/AndroidManifest.xml")
+                .map(|f| String::from_utf8_lossy(&f.content).to_string())
+                .unwrap();
+            assert!(manifest.contains("android.permission.POST_NOTIFICATIONS"));
+            assert!(manifest.contains("android.permission.VIBRATE"));
+            assert!(!manifest.contains("android.permission.CAMERA"));
+            assert!(!manifest.contains("android.permission.INTERNET"));
+            let rels: Vec<&str> = files.iter().map(|f| f.rel.as_str()).collect();
+            assert!(rels.contains(&"android/AndroidManifest.xml"));
+            assert!(rels.contains(&"android/yev_android_bridge.c"));
+            assert!(rels.iter().any(|r| r.ends_with("YevActivity.java")));
+            assert!(rels.contains(&"android/res/mipmap-anydpi-v26/ic_launcher.xml"));
+        }
+        assert_eq!(
+            jni_escape_package("org.sample.notes_app"),
+            "org_sample_notes_1app"
+        );
     }
 
     #[test]
