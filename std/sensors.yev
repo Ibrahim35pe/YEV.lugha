@@ -23,6 +23,14 @@
 // steps since boot. Timestamps are logical milliseconds.
 
 // ---- outcomes ----
+//
+// Adapter status (closure36-c): DECISION/PROCESSING LAYER in
+// std, with one real wired path: the Tasks app bridge
+// (android/yev_android_bridge.c) reads the NDK ASensorManager
+// and feeds events into that app's yev_android_sensor_* entry
+// points. That contract is app-specific, not a generic std
+// API; the Java startSensor in YevHardwareSessions.java is
+// compile-verified but uncalled. Device proof is pending.
 const SENS_OK: Int = 1;
 const SENS_DENIED: Int = 2;
 const SENS_UNAVAILABLE: Int = 3;

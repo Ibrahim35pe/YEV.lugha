@@ -9,9 +9,10 @@
 // entries and verifies size + CRC-32 -- a corrupted archive is
 // reported, never handed back as if it were good.
 //
-// Honest limits: no DEFLATE. A deflated entry (method 8, what
-// most tools produce by default) is reported as an error naming
-// the entry, not silently skipped or returned compressed.
+// DEFLATE (method 8) is supported via zip_build_deflated /
+// zip_build_ex and zip_parse_full (inflate with size cap +
+// CRC verify); the original zip_build/zip_parse pair remains
+// stored-only and rejects deflated entries explicitly.
 // ZIP64, encryption, data descriptors and multi-disk archives
 // are likewise rejected explicitly. Entry names are validated
 // against path traversal ("..", absolute paths, backslashes)

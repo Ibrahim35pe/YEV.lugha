@@ -14,6 +14,12 @@
 // stable id (never reused). Panels can auto-layout their direct
 // children (vbox/hbox with padding and gap) via ui_relayout, and
 // free-standing layout helpers position explicit id lists.
+// Text: every widget label renders through the gfx text engine
+// (gfx_draw_text_unicode: Arabic shaping, bidi ordering,
+// anti-aliased rasterization). The byte-wise ASCII draw_text is
+// never used for widget text -- it turned Arabic labels into
+// '?' glyphs (closure34-d audit).
+//
 // Events queue up in the app; the program polls them with
 // ui_poll_event (the SDL-style model -- closures cannot be stored
 // in lists and called in current YEV, so callbacks are not used).
@@ -853,17 +859,29 @@ fn ui_key(app: &mut UiApp, key: Int) -> Unit {
             let text = app.widgets[at].text.slice(
                 0, app.widgets[at].text.len());
             if text.len() > 0 {
-                app.widgets[at].text = text.slice(0, text.len() - 1);
+                // Remove one codepoint, not one byte (Arabic).
+                let cps = gfx_utf8_decode(&text);
+                var kept = "";
+                var ci = 0;
+                while ci + 1 < cps.len() {
+                    kept += gfx_utf8_encode_one(cps[ci]);
+                    ci = ci + 1;
+                }
+                app.widgets[at].text = kept;
                 ui_emit(app, UI_EVENT_CHANGE, app.focus_id,
                         app.pointer_x, app.pointer_y, 0,
                         app.widgets[at].text.len());
             }
-        } else if key >= 32 && key <= 126 {
+        } else if key >= 32 && key != 127 {
+            // Printable codepoints, not just ASCII (Arabic).
             let max_len = app.widgets[at].value;
-            if max_len <= 0 || app.widgets[at].text.len() < max_len {
+            if max_len <= 0
+                || gfx_utf8_decode(&app.widgets[at].text).len()
+                    < max_len {
                 let cur = app.widgets[at].text.slice(
                     0, app.widgets[at].text.len());
-                app.widgets[at].text = cur + byte_string(key);
+                app.widgets[at].text = cur
+                    + gfx_utf8_encode_one(key);
                 ui_emit(app, UI_EVENT_CHANGE, app.focus_id,
                         app.pointer_x, app.pointer_y, 0,
                         app.widgets[at].text.len());
@@ -903,13 +921,18 @@ fn ui_maybe_disabled(color: Int, enabled: Bool) -> Int {
     }
     return gfx_lerp_color(color, GFX_GRAY, 600);
 }
+fn ui_draw_text(canvas: &mut GfxCanvas, x: Int, y: Int,
+                text: &String, color: Int, scale: Int) -> Unit {
+    let _ = gfx_draw_text_unicode(canvas, x, y, text, color,
+                                  scale);
+}
 fn ui_draw_centered_text(canvas: &mut GfxCanvas, x: Int, y: Int,
                          w: Int, h: Int, text: &String, color: Int,
                          scale: Int) -> Unit {
-    let tw = gfx_text_width(text, scale);
-    let th = gfx_text_height(text, scale);
-    canvas.draw_text(x + (w - tw) / 2, y + (h - th) / 2, text,
-                     color, scale);
+    let tw = gfx_measure_text_unicode(text, scale);
+    let th = gfx_text_height_unicode(text, scale);
+    ui_draw_text(canvas, x + (w - tw) / 2, y + (h - th) / 2,
+                 text, color, scale);
 }
 
 fn ui_render_widget(app: &UiApp, at: Int,
@@ -948,13 +971,14 @@ fn ui_render_widget(app: &UiApp, at: Int,
         canvas.fill_rect(w.x, w.y, w.w, w.h, bg);
         canvas.draw_rect(w.x, w.y, w.w, w.h, border, 1);
         if w.text.len() > 0 {
-            canvas.draw_text(w.x + 6, w.y + 4, &w.text, fg, scale);
+            ui_draw_text(canvas, w.x + 6, w.y + 4, &w.text, fg,
+                             scale);
         }
     } else if w.kind == UI_LABEL {
         if w.bg >= 0 {
             canvas.fill_rect(w.x, w.y, w.w, w.h, bg);
         }
-        canvas.draw_text(w.x, w.y, &w.text, fg, scale);
+        ui_draw_text(canvas, w.x, w.y, &w.text, fg, scale);
     } else if w.kind == UI_BUTTON {
         if w.enabled && app.pressed_id == w.id {
             bg = gfx_shade(bg, 0 - 120);
@@ -983,9 +1007,9 @@ fn ui_render_widget(app: &UiApp, at: Int,
                              w.x + 11 * scale, box_y + 3 * scale,
                              accent, scale);
         }
-        canvas.draw_text(w.x + box + 6,
-                         w.y + (w.h - 7 * scale) / 2, &w.text, fg,
-                         scale);
+        ui_draw_text(canvas, w.x + box + 6,
+                     w.y + (w.h - 7 * scale) / 2, &w.text, fg,
+                     scale);
     } else if w.kind == UI_SLIDER {
         let cy = w.y + w.h / 2;
         canvas.fill_rect(w.x, cy - 2, w.w, 4, border);
@@ -1014,15 +1038,26 @@ fn ui_render_widget(app: &UiApp, at: Int,
         let edge = if app.focus_id == w.id { accent } else { border };
         canvas.draw_rect(w.x, w.y, w.w, w.h, edge, 1);
         // Show the tail of the text when it overflows the field.
-        let max_chars = (w.w - 10) / (GFX_FONT_ADVANCE * scale);
+        // Trimming is by codepoint and measured width, never by
+        // bytes (a byte cut splits UTF-8 and Arabic letters).
         var shown = w.text.slice(0, w.text.len());
-        if max_chars >= 0 && shown.len() > max_chars {
-            shown = shown.slice(shown.len() - max_chars, shown.len());
+        while shown.len() > 0
+            && gfx_measure_text_unicode(&shown, scale)
+                > w.w - 10 {
+            let cps = gfx_utf8_decode(&shown);
+            var parts: List<String> = [];
+            var ci = 1;
+            while ci < cps.len() {
+                parts.push(gfx_utf8_encode_one(cps[ci]));
+                ci = ci + 1;
+            }
+            shown = gfx_join_pieces(parts);
         }
         let ty = w.y + (w.h - 7 * scale) / 2;
-        canvas.draw_text(w.x + 5, ty, &shown, fg, scale);
+        ui_draw_text(canvas, w.x + 5, ty, &shown, fg, scale);
         if app.focus_id == w.id {
-            let caret_x = w.x + 5 + gfx_text_width(&shown, scale) + 1;
+            let caret_x = w.x + 5
+                + gfx_measure_text_unicode(&shown, scale) + 1;
             canvas.draw_vline(caret_x, ty, 7 * scale, accent);
         }
     }
@@ -1204,11 +1239,11 @@ fn ui_dropdown_selected_text(app: &UiApp, id: Int) -> String {
     }
     return options[index].slice(0, options[index].len());
 }
-// Greedy word wrap to at most max_chars bytes per line (words are
-// space-separated; a word longer than the line is hard-split).
-// Byte-based: multi-byte UTF-8 counts per byte and a hard split
-// can cut a sequence -- wrap Arabic with a generous limit or
-// pre-shape; documented limit.
+// Greedy word wrap to at most max_chars codepoints per line
+// (words are space-separated; a word longer than the line is
+// hard-split). Codepoint-based: Arabic letters count once and a
+// hard split never cuts a UTF-8 sequence (closure34-d; the old
+// byte-based wrap mangled Arabic).
 fn ui_wrap_text(text: &String, max_chars: Int) -> List<String> {
     var lines: List<String> = [];
     if max_chars <= 0 {
@@ -1216,45 +1251,75 @@ fn ui_wrap_text(text: &String, max_chars: Int) -> List<String> {
             lines.push(text.slice(0, text.len()));
         }
     } else {
-    var line = "";
+    let cps = gfx_utf8_decode(text);
+    var line: List<Int> = [];
     var i = 0;
-    while i <= text.len() {
+    while i <= cps.len() {
         var word_end = i;
-        while word_end < text.len() && text.byte_at(word_end) != 32
-            && text.byte_at(word_end) != 10 {
+        while word_end < cps.len() && cps[word_end] != 32
+            && cps[word_end] != 10 {
             word_end = word_end + 1;
         }
-        var word = text.slice(i, word_end);
+        var word: List<Int> = [];
+        var k = i;
+        while k < word_end {
+            word.push(cps[k]);
+            k = k + 1;
+        }
         while word.len() > max_chars {
             if line.len() > 0 {
-                lines.push(line);
-                line = "";
+                lines.push(ui_cps_to_string(&line));
+                line = [];
             }
-            lines.push(word.slice(0, max_chars));
-            word = word.slice(max_chars, word.len());
+            var head: List<Int> = [];
+            var rest: List<Int> = [];
+            k = 0;
+            while k < word.len() {
+                if k < max_chars {
+                    head.push(word[k]);
+                } else {
+                    rest.push(word[k]);
+                }
+                k = k + 1;
+            }
+            lines.push(ui_cps_to_string(&head));
+            word = rest;
         }
         if word.len() > 0 {
             if line.len() == 0 {
                 line = word;
             } else if line.len() + 1 + word.len() <= max_chars {
-                line += " ";
-                line += &word;
+                line.push(32);
+                k = 0;
+                while k < word.len() {
+                    line.push(word[k]);
+                    k = k + 1;
+                }
             } else {
-                lines.push(line);
+                lines.push(ui_cps_to_string(&line));
                 line = word;
             }
         }
-        if word_end < text.len() && text.byte_at(word_end) == 10 {
-            lines.push(line);
-            line = "";
+        if word_end < cps.len() && cps[word_end] == 10 {
+            lines.push(ui_cps_to_string(&line));
+            line = [];
         }
         i = word_end + 1;
     }
     if line.len() > 0 || lines.len() == 0 {
-        lines.push(line);
+        lines.push(ui_cps_to_string(&line));
     }
     }
     return lines;
+}
+fn ui_cps_to_string(cps: &List<Int>) -> String {
+    var parts: List<String> = [];
+    var i = 0;
+    while i < cps.len() {
+        parts.push(gfx_utf8_encode_one(cps[i]));
+        i = i + 1;
+    }
+    return gfx_join_pieces(parts);
 }
 // Mirror every widget horizontally inside the app width (RTL
 // layout flip). Applying it twice restores the original layout.
@@ -1305,8 +1370,9 @@ fn ui_render_extra(app: &UiApp, canvas: &mut GfxCanvas) -> Unit {
                 canvas.fill_rect(x, y, w, h, app.theme_field);
                 canvas.draw_rect(x, y, w, h, app.theme_border, 1);
                 let label = ui_dropdown_selected_text(app, id);
-                canvas.draw_text(x + 4, y + 4, &label, app.theme_fg,
-                                 app.widgets[i].text_scale);
+                ui_draw_text(canvas, x + 4, y + 4, &label,
+                             app.theme_fg,
+                             app.widgets[i].text_scale);
                 canvas.fill_triangle(x + w - 14, y + h / 2 - 3,
                                      x + w - 6, y + h / 2 - 3,
                                      x + w - 10, y + h / 2 + 3,
@@ -1320,9 +1386,9 @@ fn ui_render_extra(app: &UiApp, canvas: &mut GfxCanvas) -> Unit {
                                          app.theme_panel);
                         canvas.draw_rect(x, oy, w, h,
                                          app.theme_border, 1);
-                        canvas.draw_text(x + 4, oy + 4, &options[k],
-                                         app.theme_fg,
-                                         app.widgets[i].text_scale);
+                        ui_draw_text(canvas, x + 4, oy + 4,
+                                     &options[k], app.theme_fg,
+                                     app.widgets[i].text_scale);
                         k = k + 1;
                     }
                 }
@@ -1677,8 +1743,8 @@ fn ui_vlist_render(vl: &UiVirtualList, canvas: &mut GfxCanvas,
             let band = if index % 2 == 0 { band_a } else { band_b };
             canvas.fill_rect(x, clip_y, w, clip_h, band);
             if index < labels.len() && row_y >= y - 8 {
-                canvas.draw_text(x + 4, row_y + 2, &labels[index],
-                                 fg, 1);
+                ui_draw_text(canvas, x + 4, row_y + 2,
+                             &labels[index], fg, 1);
             }
             drawn = drawn + 1;
         }

@@ -71,8 +71,10 @@
 // validated like a staple).
 // No 0-RTT (early data is never sent or accepted), no
 // post-handshake auth.
-// tcp_connect reaches "localhost" or a dotted IPv4 literal
-// only; the TLS server name is separate (SNI + hostname).
+// tcp_connect resolves hostnames (own resolver on x86-64,
+// getaddrinfo on AArch64) and dials IPv4/IPv6; the TLS
+// server name is separate (SNI + hostname). Live TLS proof
+// so far is loopback-only (see docs/TLS.md).
 // The connection handle is TlsClient on both sides.
 //
 // Verified in tests/tls/ against openssl s_server/s_client

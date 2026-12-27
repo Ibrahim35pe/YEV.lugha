@@ -462,9 +462,11 @@ fn main() -> Int {
         headers_raw: "GET /file HTTP/1.1\r\nRange: bytes=0-1,4-5\r\n\r\n",
         param_names: [], param_values: []
     };
-    ap_int(&mut c, &"range multi ignored as 200",
+    // Multi-range is honoured as 206 multipart/byteranges
+    // since closure31-d (this expectation was stale).
+    ap_int(&mut c, &"range multi honoured as 206",
         server_range_response(&multi_req, &"text/plain",
-            &"0123456789").status, 200);
+            &"0123456789").status, 206);
     let stale_req = ServerRequest {
         method: "GET", path: "/file", query: "", body: "",
         headers_raw: "GET /file HTTP/1.1\r\nRange: bytes=0-1\r\nIf-Range: \"stale\"\r\n\r\n",

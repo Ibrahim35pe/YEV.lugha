@@ -4,12 +4,31 @@
 // state, expiry, integrity tags and redacted diagnostics.
 //
 // Honest scope, stated plainly because this is security code:
-//   * This file invents NO cryptography. There is no home-made
-//     cipher here and no claim that values are encrypted at
-//     rest. Real at-rest protection is the platform adapter's
-//     job (Android Keystore / iOS Keychain with hardware-backed
-//     keys); this layer is the policy/model the adapter enforces
-//     and the app programs against.
+//   * At-rest encryption (closure36-c, additions only): the
+//     sec_encrypt_*/sec_decrypt_* and sec_vault_*_encrypted /
+//     sec_*_encrypted_secret_file APIs at the end of this file
+//     are REAL generic AEAD -- ChaCha20-Poly1305 from
+//     std/crypto.yev (RFC 8439, vector-tested there), a fresh
+//     OS-CSPRNG nonce per envelope, and either a passphrase
+//     stretched with PBKDF2-HMAC-SHA256 (fresh 16-byte salt,
+//     600000 iterations by default) or a raw 32-byte key the
+//     platform adapter supplies (e.g. a data key unwrapped by
+//     Android Keystore / iOS Keychain). A wrong passphrase/key
+//     or any tampering fails the Poly1305 tag and returns
+//     SEC_ERR_DECRYPT with no plaintext. The envelope is hex
+//     text, so a raw file holding it does not contain the
+//     secret. What this does NOT do: the in-memory vault above
+//     still holds plaintext while unlocked (lock revokes API
+//     access; values are not zeroized), the plain snapshot
+//     export still carries settings/files only, and there is
+//     still no generic Keystore/Keychain adapter in std --
+//     Android Keystore AES-256-GCM exists only in the Tasks
+//     app bridge (android/yev_android_bridge.c, its own
+//     payload), and iOS Keychain has no adapter yet. A caller
+//     wanting hardware-backed keys must obtain the raw key
+//     from its platform adapter and pass it in; a caller with
+//     only a passphrase gets PBKDF2, whose strength is the
+//     passphrase's strength.
 //   * The SHA-256 tag on each secret (from std/hash.yev) is an
 //     INTEGRITY check: it detects corruption or tampering of
 //     the stored value. It is not encryption and not a keyed
@@ -39,6 +58,7 @@
 
 import "hash.yev";
 import "encoding.yev";
+import "crypto.yev";
 
 const SEC_OK: Int = 0;
 const SEC_ERR_BAD_KEY: Int = 1;
@@ -59,6 +79,10 @@ const SEC_ERR_AUTH_UNAVAILABLE: Int = 12;
 const SEC_ERR_INVALIDATED: Int = 13;
 const SEC_ERR_KEYSTORE_UNAVAILABLE: Int = 14;
 const SEC_ERR_POLICY_DENIED: Int = 15;
+// closure36-c at-rest encryption outcomes.
+const SEC_ERR_DECRYPT: Int = 16;
+const SEC_ERR_NO_RANDOM: Int = 17;
+const SEC_ERR_IO: Int = 18;
 
 // Compartments (the separation the spec requires).
 const SEC_COMPARTMENT_SETTINGS: Int = 0;
@@ -1094,6 +1118,15 @@ fn sec_error_name(code: Int) -> String {
     if code == SEC_ERR_POLICY_DENIED {
         return "policy-denied";
     }
+    if code == SEC_ERR_DECRYPT {
+        return "decrypt-failed";
+    }
+    if code == SEC_ERR_NO_RANDOM {
+        return "no-os-random";
+    }
+    if code == SEC_ERR_IO {
+        return "io";
+    }
     return "invalid";
 }
 
@@ -2006,4 +2039,432 @@ fn sec_backup_excluded_keys(store: &SecPolicyStore)
         i = i + 1;
     }
     return out;
+}
+
+// ---------- at-rest encryption (closure36-c) ----------
+//
+// Generic AEAD envelope, additions only: nothing above changed
+// behaviour. Format (one line of hex text, safe to store in a
+// plain file -- the secret is not in it):
+//
+//   yevsec-enc1:chacha20poly1305:pbkdf2-sha256:<iterations>:
+//       <salt hex>:<nonce hex>:<ciphertext||tag hex>
+//   yevsec-enc1:chacha20poly1305:raw-key:0::<nonce hex>:
+//       <ciphertext||tag hex>
+//
+// The whole header (everything before the last colon) plus the
+// caller-supplied context string is the AEAD additional data,
+// so an envelope cannot be moved to a different context (a
+// different secret name, the vault blob instead of a single
+// secret) or have its KDF parameters altered without failing
+// the tag. Nonce (12 bytes) and salt (16 bytes) come from the
+// OS CSPRNG (crypto_os_random); if the OS cannot supply them
+// the call fails with SEC_ERR_NO_RANDOM -- there is no weaker
+// fallback. Derived keys are zeroized after use (best effort:
+// String copies of a passphrase cannot be, which is one more
+// reason to prefer a platform-supplied raw key where one
+// exists). Decryption caps the stored iteration count so a
+// crafted envelope cannot make the reader burn unbounded CPU
+// before the tag check rejects it.
+
+const SEC_ENC_PBKDF2_DEFAULT_ITERATIONS: Int = 600000;
+const SEC_ENC_PBKDF2_MAX_ITERATIONS: Int = 2000000;
+const SEC_ENC_MAX_PLAINTEXT_BYTES: Int = 4194304;
+
+fn sec_enc_fail(code: Int) -> SecSecretResult {
+    return SecSecretResult { ok: false, error: code, value: "" };
+}
+fn sec_enc_ok(value: String) -> SecSecretResult {
+    return SecSecretResult {
+        ok: true, error: SEC_OK, value: value
+    };
+}
+fn sec_enc_zeroize(bytes: &mut List<Int>) -> Unit {
+    var i = 0;
+    while i < bytes.len() {
+        bytes[i] = 0;
+        i = i + 1;
+    }
+}
+fn sec_enc_split_colons(s: &String) -> List<String> {
+    var parts: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i < s.len() {
+        if s.byte_at(i) == 58 {
+            parts.push(s.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    parts.push(s.slice(start, s.len()));
+    return parts;
+}
+// Bounded unsigned parse: -1 on empty/non-digit/overflow-ish
+// input (more than 10 digits), never wraps.
+fn sec_enc_parse_uint(s: &String) -> Int {
+    if s.len() == 0 || s.len() > 10 {
+        return -1;
+    }
+    var value = 0;
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b < 48 || b > 57 {
+            return -1;
+        }
+        value = value * 10 + b - 48;
+        i = i + 1;
+    }
+    return value;
+}
+// Which key source an envelope needs: "pbkdf2-sha256",
+// "raw-key", or "" when it is not a yevsec-enc1 envelope.
+fn sec_enc_envelope_kdf(envelope: &String) -> String {
+    let parts = sec_enc_split_colons(envelope);
+    if parts.len() != 7 || parts[0] != "yevsec-enc1"
+        || parts[1] != "chacha20poly1305" {
+        return "";
+    }
+    if parts[2] == "pbkdf2-sha256" || parts[2] == "raw-key" {
+        return sec_copy(&parts[2]);
+    }
+    return "";
+}
+fn sec_enc_seal(key: &List<Int>, header: &String,
+                context: &String, plaintext: &String)
+        -> SecSecretResult {
+    let nonce = match crypto_os_random(12) {
+        Some(bytes) => bytes,
+        None => {
+            return sec_enc_fail(SEC_ERR_NO_RANDOM);
+        },
+    };
+    let full_header = header + ":" + crypto_hex(&nonce);
+    let aad = crypto_bytes_of(
+        &(full_header + "\n" + context));
+    let sealed = match chacha20_poly1305_encrypt(
+        key, &nonce, &crypto_bytes_of(plaintext), &aad) {
+        Some(bytes) => bytes,
+        None => {
+            return sec_enc_fail(SEC_ERR_BAD_INPUT);
+        },
+    };
+    return sec_enc_ok(full_header + ":" + crypto_hex(&sealed));
+}
+fn sec_enc_open(key: &List<Int>, parts: &List<String>,
+                context: &String) -> SecSecretResult {
+    let nonce = match crypto_unhex(&parts[5]) {
+        Some(bytes) => bytes,
+        None => {
+            return sec_enc_fail(SEC_ERR_BAD_INPUT);
+        },
+    };
+    let sealed = match crypto_unhex(&parts[6]) {
+        Some(bytes) => bytes,
+        None => {
+            return sec_enc_fail(SEC_ERR_BAD_INPUT);
+        },
+    };
+    if nonce.len() != 12 || sealed.len() < 16
+        || sealed.len() - 16 > SEC_ENC_MAX_PLAINTEXT_BYTES {
+        return sec_enc_fail(SEC_ERR_BAD_INPUT);
+    }
+    var header = "";
+    var i = 0;
+    while i < 6 {
+        if i > 0 {
+            header += ":";
+        }
+        header += &parts[i];
+        i = i + 1;
+    }
+    let aad = crypto_bytes_of(&(header + "\n" + context));
+    let plain = match chacha20_poly1305_decrypt(
+        key, &nonce, &sealed, &aad) {
+        Some(bytes) => bytes,
+        None => {
+            return sec_enc_fail(SEC_ERR_DECRYPT);
+        },
+    };
+    return sec_enc_ok(crypto_string_of(&plain));
+}
+fn sec_enc_key_ok(key: &List<Int>) -> Bool {
+    return key.len() == 32 && crypto_bytes_valid(key)
+        && !crypto_is_all_zero(key);
+}
+// Encrypt with a raw 32-byte key supplied by the platform
+// adapter (Keystore/Keychain-unwrapped data key, OS keyring).
+// The key itself is never stored in the envelope.
+fn sec_encrypt_with_key(key: &List<Int>, context: &String,
+                        plaintext: &String)
+        -> SecSecretResult {
+    if !sec_enc_key_ok(key) {
+        return sec_enc_fail(SEC_ERR_BAD_INPUT);
+    }
+    if plaintext.len() > SEC_ENC_MAX_PLAINTEXT_BYTES {
+        return sec_enc_fail(SEC_ERR_TOO_BIG);
+    }
+    return sec_enc_seal(
+        key, &"yevsec-enc1:chacha20poly1305:raw-key:0:",
+        context, plaintext);
+}
+fn sec_decrypt_with_key(key: &List<Int>, context: &String,
+                        envelope: &String)
+        -> SecSecretResult {
+    if !sec_enc_key_ok(key) {
+        return sec_enc_fail(SEC_ERR_BAD_INPUT);
+    }
+    let parts = sec_enc_split_colons(envelope);
+    if sec_enc_envelope_kdf(envelope) != "raw-key"
+        || parts[3] != "0" || parts[4].len() != 0 {
+        return sec_enc_fail(SEC_ERR_BAD_INPUT);
+    }
+    return sec_enc_open(key, &parts, context);
+}
+// Encrypt with a passphrase. iterations == 0 selects the
+// default (600000, the OWASP PBKDF2-HMAC-SHA256 figure);
+// explicit values must be within 1..SEC_ENC_PBKDF2_MAX.
+fn sec_encrypt_with_passphrase(passphrase: &String,
+                               context: &String,
+                               plaintext: &String,
+                               iterations: Int)
+        -> SecSecretResult {
+    if passphrase.len() == 0 {
+        return sec_enc_fail(SEC_ERR_BAD_INPUT);
+    }
+    if plaintext.len() > SEC_ENC_MAX_PLAINTEXT_BYTES {
+        return sec_enc_fail(SEC_ERR_TOO_BIG);
+    }
+    var rounds = iterations;
+    if rounds == 0 {
+        rounds = SEC_ENC_PBKDF2_DEFAULT_ITERATIONS;
+    }
+    if rounds < 1 || rounds > SEC_ENC_PBKDF2_MAX_ITERATIONS {
+        return sec_enc_fail(SEC_ERR_BAD_INPUT);
+    }
+    let salt = match crypto_os_random(16) {
+        Some(bytes) => bytes,
+        None => {
+            return sec_enc_fail(SEC_ERR_NO_RANDOM);
+        },
+    };
+    var key = match crypto_pbkdf2(
+        256, &crypto_bytes_of(passphrase), &salt, rounds, 32) {
+        Some(bytes) => bytes,
+        None => {
+            return sec_enc_fail(SEC_ERR_BAD_INPUT);
+        },
+    };
+    let header = "yevsec-enc1:chacha20poly1305:pbkdf2-sha256:"
+        + to_string(rounds) + ":" + crypto_hex(&salt);
+    let out = sec_enc_seal(&key, &header, context, plaintext);
+    sec_enc_zeroize(&mut key);
+    return out;
+}
+fn sec_decrypt_with_passphrase(passphrase: &String,
+                               context: &String,
+                               envelope: &String)
+        -> SecSecretResult {
+    if passphrase.len() == 0 {
+        return sec_enc_fail(SEC_ERR_BAD_INPUT);
+    }
+    let parts = sec_enc_split_colons(envelope);
+    if sec_enc_envelope_kdf(envelope) != "pbkdf2-sha256" {
+        return sec_enc_fail(SEC_ERR_BAD_INPUT);
+    }
+    let rounds = sec_enc_parse_uint(&parts[3]);
+    if rounds < 1 || rounds > SEC_ENC_PBKDF2_MAX_ITERATIONS {
+        return sec_enc_fail(SEC_ERR_BAD_INPUT);
+    }
+    let salt = match crypto_unhex(&parts[4]) {
+        Some(bytes) => bytes,
+        None => {
+            return sec_enc_fail(SEC_ERR_BAD_INPUT);
+        },
+    };
+    if salt.len() != 16 {
+        return sec_enc_fail(SEC_ERR_BAD_INPUT);
+    }
+    var key = match crypto_pbkdf2(
+        256, &crypto_bytes_of(passphrase), &salt, rounds, 32) {
+        Some(bytes) => bytes,
+        None => {
+            return sec_enc_fail(SEC_ERR_BAD_INPUT);
+        },
+    };
+    let out = sec_enc_open(&key, &parts, context);
+    sec_enc_zeroize(&mut key);
+    return out;
+}
+// One named secret, context-bound to its name: the envelope
+// for "api_token" will not decrypt as "refresh_token".
+fn sec_encrypt_secret_value(key_name: &String,
+                            value: &String,
+                            passphrase: &String,
+                            iterations: Int)
+        -> SecSecretResult {
+    if !sec_key_valid(key_name) {
+        return sec_enc_fail(SEC_ERR_BAD_KEY);
+    }
+    if value.len() == 0 {
+        return sec_enc_fail(SEC_ERR_BAD_INPUT);
+    }
+    if value.len() > SEC_MAX_SECRET_BYTES {
+        return sec_enc_fail(SEC_ERR_TOO_BIG);
+    }
+    return sec_encrypt_with_passphrase(
+        passphrase, &("secret:" + key_name), value, iterations);
+}
+fn sec_decrypt_secret_value(key_name: &String,
+                            envelope: &String,
+                            passphrase: &String)
+        -> SecSecretResult {
+    if !sec_key_valid(key_name) {
+        return sec_enc_fail(SEC_ERR_BAD_KEY);
+    }
+    return sec_decrypt_with_passphrase(
+        passphrase, &("secret:" + key_name), envelope);
+}
+// Whole secrets compartment as one encrypted blob (restore
+// semantics on import: replaces the compartment). Requires an
+// unlocked vault both ways; expired secrets are not exported
+// and expired-on-import entries are dropped, never revived.
+fn sec_vault_export_encrypted(vault: &mut SecVault,
+                              passphrase: &String,
+                              iterations: Int, now: Int)
+        -> SecSecretResult {
+    let gate = sec_require_unlocked(vault, now);
+    if gate != SEC_OK {
+        return sec_enc_fail(gate);
+    }
+    var plain = "YEVSEC-SECRETS1\n";
+    var i = 0;
+    while i < vault.secrets.len() {
+        let entry = &vault.secrets[i];
+        if entry.expires_at == 0 || entry.expires_at > now {
+            plain += "K " + base64_encode(&entry.key) + " "
+                + to_string(entry.expires_at) + " "
+                + base64_encode(&entry.value) + "\n";
+        }
+        i = i + 1;
+    }
+    plain += "END\n";
+    return sec_encrypt_with_passphrase(
+        passphrase, &"vault-secrets", &plain, iterations);
+}
+fn sec_vault_import_encrypted(vault: &mut SecVault,
+                              envelope: &String,
+                              passphrase: &String, now: Int)
+        -> Int {
+    let gate = sec_require_unlocked(vault, now);
+    if gate != SEC_OK {
+        return gate;
+    }
+    let opened = sec_decrypt_with_passphrase(
+        passphrase, &"vault-secrets", envelope);
+    if !opened.ok {
+        return opened.error;
+    }
+    let lines = sec_split_lines(&opened.value);
+    if lines.len() < 2 || lines[0] != "YEVSEC-SECRETS1"
+        || lines[lines.len() - 1] != "END" {
+        return SEC_ERR_TAMPERED_SNAPSHOT;
+    }
+    // Parse and validate everything before touching the vault:
+    // a bad blob changes nothing (all-or-nothing restore).
+    var restored: List<SecSecret> = [];
+    var total = 0;
+    var i = 1;
+    while i < lines.len() - 1 {
+        let parts = sec_split_spaces(&lines[i]);
+        if parts.len() != 4 || parts[0] != "K" {
+            return SEC_ERR_TAMPERED_SNAPSHOT;
+        }
+        let expires_at = sec_enc_parse_uint(&parts[2]);
+        let key = match base64_decode(&parts[1]) {
+            Some(v) => v,
+            None => {
+                return SEC_ERR_TAMPERED_SNAPSHOT;
+            },
+        };
+        let value = match base64_decode(&parts[3]) {
+            Some(v) => v,
+            None => {
+                return SEC_ERR_TAMPERED_SNAPSHOT;
+            },
+        };
+        if expires_at < 0 || !sec_key_valid(&key)
+            || value.len() == 0
+            || value.len() > SEC_MAX_SECRET_BYTES {
+            return SEC_ERR_TAMPERED_SNAPSHOT;
+        }
+        var dup = false;
+        var d = 0;
+        while d < restored.len() {
+            if restored[d].key == &key {
+                dup = true;
+            }
+            d = d + 1;
+        }
+        if dup {
+            return SEC_ERR_TAMPERED_SNAPSHOT;
+        }
+        if expires_at == 0 || expires_at > now {
+            total = total + value.len();
+            if restored.len() >= SEC_MAX_ENTRIES
+                || total > SEC_MAX_TOTAL_SECRET_BYTES {
+                return SEC_ERR_TOO_BIG;
+            }
+            restored.push(SecSecret {
+                key: sec_copy(&key),
+                value: sec_copy(&value),
+                tag: sec_tag(vault, &key, &value),
+                version: 1,
+                created_at: now,
+                expires_at: expires_at,
+                access_count: 0,
+                last_access: 0
+            });
+        }
+        i = i + 1;
+    }
+    vault.secrets = restored;
+    return SEC_OK;
+}
+// Encrypted single-secret file: the file on disk holds only
+// the envelope line, never the secret. Reading tolerates one
+// trailing newline; anything else malformed fails closed.
+fn sec_write_encrypted_secret_file(path: &String,
+                                   key_name: &String,
+                                   value: &String,
+                                   passphrase: &String,
+                                   iterations: Int) -> Int {
+    let sealed = sec_encrypt_secret_value(
+        key_name, value, passphrase, iterations);
+    if !sealed.ok {
+        return sealed.error;
+    }
+    if write_file(path, &(sealed.value + "\n")) {
+        return SEC_OK;
+    }
+    return SEC_ERR_IO;
+}
+fn sec_read_encrypted_secret_file(path: &String,
+                                  key_name: &String,
+                                  passphrase: &String)
+        -> SecSecretResult {
+    var text = match read_file(path) {
+        Ok(content) => content,
+        Err(e) => {
+            return sec_enc_fail(SEC_ERR_IO);
+        },
+    };
+    if text.len() > 0 && text.byte_at(text.len() - 1) == 10 {
+        text = text.slice(0, text.len() - 1);
+    }
+    if text.len() > 0 && text.byte_at(text.len() - 1) == 13 {
+        text = text.slice(0, text.len() - 1);
+    }
+    return sec_decrypt_secret_value(key_name, &text, passphrase);
 }
