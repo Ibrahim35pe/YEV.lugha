@@ -2138,7 +2138,7 @@ impl<'a> Lower<'a> {
             } => {
                 // The place (base and index) is evaluated exactly
                 // once, before the right-hand side.
-                let prepared = self.prepare_place(place);
+                let prepared = self.prepare_place(place, value);
                 let place_ty = prepared.ty();
                 match compound {
                     None => {
@@ -2187,13 +2187,18 @@ impl<'a> Lower<'a> {
                         // `place = place.method(v)`, receiver
                         // and place evaluated once (checker
                         // validated the `&Self` shape).
+                        let value_guess = self.guess_ty(value);
                         let op_method = match &operand_ty {
                             Type::Named(owner) => crate::checker::operator_method_name(*op)
                                 .and_then(|method| {
                                     self.checker
-                                        .method_sig_for(owner, method)
-                                        .filter(|(_, sig)| sig.params.len() == 2)
-                                        .map(|(_, sig)| (method, sig))
+                                        .method_sig_for_args(
+                                            owner,
+                                            method,
+                                            std::slice::from_ref(&value_guess),
+                                        )
+                                        .filter(|(_, sig, _)| sig.params.len() == 2)
+                                        .map(|(_, sig, _)| (method, sig))
                                 }),
                             // Closure20-e: compound
                             // assignment through `dyn Trait`.
@@ -2215,6 +2220,7 @@ impl<'a> Lower<'a> {
                                     Some((t, _)) => t,
                                     None => old,
                                 };
+                            self.temp_types.insert(result, place_ty.deref_ty());
                             self.store_prepared(store_ref, result);
                         } else {
                             let (rhs, _) = self.expr(value, Some(&operand_ty));
@@ -2237,6 +2243,7 @@ impl<'a> Lower<'a> {
                                     self.emit(Inst::Bin(t, *op, old, rhs, operand_ty));
                                     t
                                 };
+                            self.temp_types.insert(result, place_ty.deref_ty());
                             self.store_prepared(store_ref, result);
                         }
                     }
@@ -3019,7 +3026,7 @@ impl<'a> Lower<'a> {
     }
 
     /// Evaluate an assignment place (base and index) exactly once.
-    fn prepare_place(&mut self, place: &Expr) -> PreparedPlace {
+    fn prepare_place(&mut self, place: &Expr, value: &Expr) -> PreparedPlace {
         match &place.kind {
             ExprKind::Name(name) => match self.lookup(name) {
                 Some(v) => PreparedPlace::Local {
@@ -3079,10 +3086,15 @@ impl<'a> Lower<'a> {
                 // User-type index place: `set` decides the
                 // index and value types (checker-validated).
                 if let Type::Named(owner) = base_ty.deref_ty() {
-                    if let Some((_, sig)) = self.checker.method_sig_for(&owner, "set") {
+                    let set_guesses = [self.guess_ty(idx), self.guess_ty(value)];
+                    if let Some((_, sig, _)) =
+                        self.checker
+                            .method_sig_for_args(&owner, "set", &set_guesses)
+                    {
                         if sig.params.len() == 3 {
                             let idx_ty = sig.params[1].deref_ty();
-                            let (idx_t, _) = self.expr(idx, Some(&idx_ty));
+                            let (idx_t, idx_actual) = self.expr(idx, Some(&idx_ty));
+                            self.temp_types.insert(idx_t, idx_actual);
                             return PreparedPlace::UserIndex {
                                 base_t,
                                 base_ty,
@@ -3438,12 +3450,24 @@ impl<'a> Lower<'a> {
             Type::Named(owner) => owner,
             _ => return None,
         };
-        let (decl_owner, _sig) = self.checker.method_sig_for(&owner, method)?;
-        if self.checker.needs_dispatch(&owner, method) {
-            let (_, lowered) = self.ensure_method_lowered(&decl_owner, method, &owner)?;
-            return Some(self.virtual_call(
+        // Closure32-a: choose among same-name operator
+        // overloads by the argument temp types (compound
+        // assignment and index `get`/`set` places), not by
+        // the method-table entry.
+        let arg_guesses: Vec<Option<Type>> = arg_temps
+            .iter()
+            .map(|t| self.temp_types.get(t).cloned())
+            .collect();
+        let (decl_owner, _sig, chosen_key) =
+            self.checker
+                .method_sig_for_args(&owner, method, &arg_guesses)?;
+        if self.checker.needs_dispatch_key(&owner, method, &chosen_key) {
+            let (_, lowered) =
+                self.ensure_method_lowered_key(&decl_owner, method, &chosen_key, &owner)?;
+            return Some(self.virtual_call_key(
                 &owner,
                 method,
+                &chosen_key,
                 base_t,
                 arg_temps,
                 &lowered.ret.clone(),
@@ -3451,12 +3475,14 @@ impl<'a> Lower<'a> {
         }
         // One possible implementation calls directly, even
         // when the static declaration is abstract.
-        let decl_owner = {
-            let groups = self.checker.dispatch_targets(&owner, method);
+        let (decl_owner, chosen_key) = {
+            let groups = self
+                .checker
+                .dispatch_targets_key(&owner, method, &chosen_key);
             if groups.len() == 1 {
-                groups[0].1.clone()
+                (groups[0].2.clone(), groups[0].1.clone())
             } else {
-                decl_owner
+                (decl_owner, chosen_key)
             }
         };
         let concrete = if self.checker.classes.contains_key(&decl_owner) {
@@ -3464,7 +3490,8 @@ impl<'a> Lower<'a> {
         } else {
             owner.clone()
         };
-        let (key, sig) = self.ensure_method_lowered(&decl_owner, method, &concrete)?;
+        let (key, sig) =
+            self.ensure_method_lowered_key(&decl_owner, method, &chosen_key, &concrete)?;
         if let Some(self_ty) = sig.params.first() {
             self.temp_types.insert(base_t, self_ty.clone());
         }
@@ -5136,15 +5163,18 @@ impl<'a> Lower<'a> {
                 let bt = self.guess_ty(base)?.deref_ty();
                 self.checker.readable_field_type(&bt, field)
             }
-            ExprKind::Index(base, _) => match self.guess_ty(base)?.deref_ty() {
+            ExprKind::Index(base, idx) => match self.guess_ty(base)?.deref_ty() {
                 Type::List(elem) | Type::Array(elem, _) => Some(*elem),
                 // Closure19-e: user-type index read guesses
                 // the `get` return type.
-                Type::Named(owner) => self
-                    .checker
-                    .method_sig_for(&owner, "get")
-                    .filter(|(_, sig)| sig.params.len() == 2 && !sig.is_async)
-                    .map(|(_, sig)| sig.ret),
+                Type::Named(owner) => {
+                    let idx_guess = self.guess_ty(idx);
+                    self.checker
+                        .method_sig_for_args(&owner, "get", &[idx_guess])
+                }
+                .map(|(decl, sig, _)| (decl, sig))
+                .filter(|(_, sig)| sig.params.len() == 2 && !sig.is_async)
+                .map(|(_, sig)| sig.ret),
                 // Closure20-e: dyn index read guesses
                 // the trait `get` return type.
                 Type::Dyn(trait_name, _dyn_binds) => self
@@ -9496,7 +9526,7 @@ impl<'a> Lower<'a> {
                                     // wrapper (see
                                     // `$asyncvirtual$`).
                                     return self.spawn_wrapped(captures, ret, |names| {
-                                        virtual_call_expr(&owner, &method, &chosen_key, names)
+                                        virtual_call_expr(&owner, method, &chosen_key, names)
                                     });
                                 }
                                 return self.spawn_wrapped(captures, ret, |names| {

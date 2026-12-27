@@ -264,6 +264,11 @@ fn server_format_response(resp: &ServerResponse) -> String {
     pieces.push(to_string(server_wire_body_len(code,
         resp.body.len())));
     pieces.push("\r\nConnection: close\r\n");
+    if !server_response_has_date(resp) {
+        pieces.push("Date: ");
+        pieces.push(server_date_header_value());
+        pieces.push("\r\n");
+    }
     var i = 0;
     while i < resp.extra_headers.len() {
         // Extra headers were validated on the way in; re-check so
@@ -952,6 +957,22 @@ fn server_header_has_token(req: &ServerRequest, name: &String,
 // server_parse_request accepts.
 fn server_read_conn(client: Int,
                     buffer: &mut ServerBuffer) -> ServerConnRead {
+    return server_read_conn_deadline(client, buffer, 0);
+}
+// deadline_abs_ms is a monotonic_ms() instant (0 = none):
+// the whole request (headers + body) must arrive by then,
+// so a slow-drip client sending a byte per per-recv timeout
+// is cut off with 408 instead of holding the connection.
+fn server_read_conn_deadline(client: Int,
+                    buffer: &mut ServerBuffer,
+                    deadline_abs_ms: Int) -> ServerConnRead {
+    return server_read_conn_deadline_cap(
+        client, buffer, deadline_abs_ms, 0);
+}
+fn server_read_conn_deadline_cap(client: Int,
+                    buffer: &mut ServerBuffer,
+                    deadline_abs_ms: Int,
+                    per_recv_cap_ms: Int) -> ServerConnRead {
     var sent_continue = false;
     var done = false;
     while !done {
@@ -1077,8 +1098,30 @@ fn server_read_conn(client: Int,
                 };
             }
         }
+        if deadline_abs_ms > 0 {
+            let remaining = deadline_abs_ms
+                - monotonic_ms();
+            if remaining <= 0 {
+                buffer.text = "";
+                return server_conn_error(408,
+                    &"request timeout");
+            }
+            var wait_ms = remaining;
+            if per_recv_cap_ms > 0
+                && per_recv_cap_ms < wait_ms {
+                wait_ms = per_recv_cap_ms;
+            }
+            tcp_set_timeout(client, wait_ms);
+        }
         let chunk: String = tcp_recv(client);
         if chunk.len() == 0 {
+            if deadline_abs_ms > 0
+                && monotonic_ms() >= deadline_abs_ms
+                && buffer.text.len() > 0 {
+                buffer.text = "";
+                return server_conn_error(408,
+                    &"request timeout");
+            }
             if buffer.text.len() == 0 {
                 return ServerConnRead {
                     text: "", is_error: true,
@@ -1586,6 +1629,11 @@ fn server_format_response_full(resp: &ServerResponse) -> String {
     pieces.push("\r\nContent-Length: ");
     pieces.push(to_string(resp.body.len()));
     pieces.push("\r\nConnection: close\r\n");
+    if !server_response_has_date(resp) {
+        pieces.push("Date: ");
+        pieces.push(server_date_header_value());
+        pieces.push("\r\n");
+    }
     var i = 0;
     while i < resp.extra_headers.len() {
         let header = server_copy_string(&resp.extra_headers[i]);
@@ -1843,6 +1891,11 @@ fn server_format_response_chunked(resp: &ServerResponse) -> String {
     pieces.push(server_safe_content_type(&resp.content_type));
     pieces.push("\r\nTransfer-Encoding: chunked");
     pieces.push("\r\nConnection: close\r\n");
+    if !server_response_has_date(resp) {
+        pieces.push("Date: ");
+        pieces.push(server_date_header_value());
+        pieces.push("\r\n");
+    }
     var i = 0;
     while i < resp.extra_headers.len() {
         let header = server_copy_string(&resp.extra_headers[i]);
@@ -1899,6 +1952,11 @@ fn server_format_response_conn(resp: &ServerResponse,
         pieces.push("\r\nConnection: keep-alive\r\n");
     } else {
         pieces.push("\r\nConnection: close\r\n");
+    }
+    if !server_response_has_date(resp) {
+        pieces.push("Date: ");
+        pieces.push(server_date_header_value());
+        pieces.push("\r\n");
     }
     var i = 0;
     while i < resp.extra_headers.len() {
@@ -3603,6 +3661,20 @@ fn server_tls_config_ready(config: &TlsServerConfig)
 fn server_read_tls_conn(conn: &mut TlsClient,
                         buffer: &mut ServerBuffer)
         -> ServerConnRead {
+    return server_read_tls_conn_deadline(conn, buffer, 0);
+}
+fn server_read_tls_conn_deadline(conn: &mut TlsClient,
+                        buffer: &mut ServerBuffer,
+                        deadline_abs_ms: Int)
+        -> ServerConnRead {
+    return server_read_tls_conn_deadline_cap(
+        conn, buffer, deadline_abs_ms, 0);
+}
+fn server_read_tls_conn_deadline_cap(conn: &mut TlsClient,
+                        buffer: &mut ServerBuffer,
+                        deadline_abs_ms: Int,
+                        per_recv_cap_ms: Int)
+        -> ServerConnRead {
     var sent_continue = false;
     var done = false;
     while !done {
@@ -3744,8 +3816,30 @@ fn server_read_tls_conn(conn: &mut TlsClient,
                 };
             }
         }
+        if deadline_abs_ms > 0 {
+            let remaining = deadline_abs_ms
+                - monotonic_ms();
+            if remaining <= 0 {
+                buffer.text = "";
+                return server_conn_error(408,
+                    &"request timeout");
+            }
+            var wait_ms = remaining;
+            if per_recv_cap_ms > 0
+                && per_recv_cap_ms < wait_ms {
+                wait_ms = per_recv_cap_ms;
+            }
+            tcp_set_timeout(conn.fd, wait_ms);
+        }
         let chunk = tls_recv(conn);
         if chunk.len() == 0 {
+            if deadline_abs_ms > 0
+                && monotonic_ms() >= deadline_abs_ms
+                && buffer.text.len() > 0 {
+                buffer.text = "";
+                return server_conn_error(408,
+                    &"request timeout");
+            }
             if buffer.text.len() == 0 {
                 return ServerConnRead {
                     text: "", is_error: true,
@@ -3870,6 +3964,10 @@ fn server_dispatch_h2(srv: &Server,
     var headers: List<Http2Header> = [];
     headers.push(http2_header(&"content-type",
         &response.content_type));
+    if !server_response_has_date(&response) {
+        headers.push(http2_header(&"date",
+            &server_date_header_value()));
+    }
     i = 0;
     while i < response.extra_headers.len() {
         let raw = &response.extra_headers[i];
@@ -5833,7 +5931,8 @@ struct ServerStream {
     started: Bool,
     finished: Bool,
     status: Int,
-    bytes_sent: Int
+    bytes_sent: Int,
+    extra_headers: List<String>
 }
 
 fn server_stream_begin(stream: &mut ServerStream,
@@ -5856,12 +5955,24 @@ fn server_stream_begin(stream: &mut ServerStream,
         stream.finished = true;
         return true;
     }
-    let head = "HTTP/1.1 " + to_string(code) + " "
+    var head = "HTTP/1.1 " + to_string(code) + " "
         + server_status_text_full(code)
         + "\r\nContent-Type: "
         + server_safe_content_type(content_type)
         + "\r\nTransfer-Encoding: chunked"
-        + "\r\nConnection: close\r\n\r\n";
+        + "\r\nConnection: close\r\n"
+        + "Date: " + server_date_header_value()
+        + "\r\n";
+    var hi = 0;
+    while hi < stream.extra_headers.len() {
+        let header = server_copy_string(
+            &stream.extra_headers[hi]);
+        if server_extra_header_safe(&header) {
+            head = head + header + "\r\n";
+        }
+        hi = hi + 1;
+    }
+    head = head + "\r\n";
     tcp_send(stream.client, &head);
     stream.bytes_sent = stream.bytes_sent + head.len();
     return true;
@@ -5951,7 +6062,8 @@ fn server_serve_streaming_n(
                         var stream = ServerStream {
                             client: client, started: false,
                             finished: false, status: 0,
-                            bytes_sent: 0
+                            bytes_sent: 0,
+                            extra_headers: []
                         };
                         handler(request, &mut stream);
                         if !stream.started {
@@ -6062,4 +6174,2382 @@ fn server_pad_year(year: Int) -> String {
 
 fn server_date_header_value() -> String {
     return server_http_date(time_ms());
+}
+
+// ---- closure batch 32 track D: server tails ----
+//
+// The closable remainders named in docs/closure31-d.md:
+// graceful shutdown + statistics for the TLS/concurrent
+// variants, a total per-request deadline (slow-drip),
+// streaming over TLS/HTTP/2 and streaming static bodies,
+// per-peer rate limiting inside the router path, and
+// automatic Date emission (the formatters, streaming head
+// and h2 dispatch now emit Date unless the handler set
+// one). Plus WebSocket permessage-deflate negotiation in
+// the server serving loop (std/websocket.yev had it; this
+// unit's loop did not). HTTP/3 router integration and
+// gRPC are not named in either spec document (QUIC server
+// transport exists in std/quic*.yev); not invented here.
+
+fn server_parse_uint(text: &String) -> Int {
+    var value = 0;
+    var i = 0;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if b < 48 || b > 57 {
+            return value;
+        }
+        value = value * 10 + (b - 48);
+        i = i + 1;
+    }
+    return value;
+}
+
+fn server_response_has_date(resp: &ServerResponse) -> Bool {
+    var i = 0;
+    while i < resp.extra_headers.len() {
+        let header = &resp.extra_headers[i];
+        var colon = 0 - 1;
+        var k = 0;
+        while k < header.len() && colon < 0 {
+            if header.byte_at(k) == 58 {
+                colon = k;
+            }
+            k = k + 1;
+        }
+        if colon > 0 && server_ascii_ieq(
+                &server_trim(&header.slice(0, colon)),
+                &"Date") {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn server_stream_header(stream: &mut ServerStream,
+                        name: &String,
+                        value: &String) -> Bool {
+    if stream.started || stream.finished {
+        return false;
+    }
+    var resp = server_text(200, &"");
+    if !server_response_header(&mut resp, name, value) {
+        return false;
+    }
+    stream.extra_headers.push(
+        server_copy_string(&resp.extra_headers[0]));
+    return true;
+}
+
+// ---- per-peer rate limiting ----
+
+struct ServerPeerLimiter {
+    peers: List<String>,
+    buckets: List<ServerRateLimiter>,
+    last_seen_ms: List<Int>,
+    capacity: Int,
+    refill_per_second: Int,
+    max_peers: Int
+}
+
+fn server_peer_limiter(capacity: Int,
+                       refill_per_second: Int,
+                       max_peers: Int)
+        -> ServerPeerLimiter {
+    var cap = max_peers;
+    if cap < 1 {
+        cap = 1;
+    }
+    return ServerPeerLimiter {
+        peers: [], buckets: [], last_seen_ms: [],
+        capacity: capacity,
+        refill_per_second: refill_per_second,
+        max_peers: cap
+    };
+}
+
+// One token for `peer` at now_ms. Each peer gets its own
+// bucket; a new peer beyond max_peers evicts the
+// least-recently-seen peer (its bucket resets if it
+// returns -- the bound is on memory, stated plainly).
+fn server_peer_rate_allow(limiter: &mut ServerPeerLimiter,
+                          peer: &String,
+                          now_ms: Int) -> Bool {
+    var at = 0 - 1;
+    var i = 0;
+    while i < limiter.peers.len() && at < 0 {
+        if &limiter.peers[i] == peer {
+            at = i;
+        }
+        i = i + 1;
+    }
+    if at < 0 {
+        if limiter.peers.len() >= limiter.max_peers {
+            var oldest = 0;
+            i = 1;
+            while i < limiter.peers.len() {
+                if limiter.last_seen_ms[i]
+                    < limiter.last_seen_ms[oldest] {
+                    oldest = i;
+                }
+                i = i + 1;
+            }
+            limiter.peers.remove(oldest);
+            limiter.buckets.remove(oldest);
+            limiter.last_seen_ms.remove(oldest);
+        }
+        limiter.peers.push(server_copy_string(peer));
+        limiter.buckets.push(server_rate_limiter(
+            limiter.capacity,
+            limiter.refill_per_second));
+        limiter.last_seen_ms.push(now_ms);
+        at = limiter.peers.len() - 1;
+    }
+    limiter.last_seen_ms[at] = now_ms;
+    var bucket = limiter.buckets[at];
+    let allowed = server_rate_allow(&mut bucket, now_ms);
+    limiter.buckets[at] = bucket;
+    return allowed;
+}
+
+fn server_peer_count(limiter: &ServerPeerLimiter) -> Int {
+    return limiter.peers.len();
+}
+
+// Dispatch through the per-peer limiter: 429 +
+// Retry-After when this peer's bucket is empty; other
+// peers are unaffected.
+fn server_dispatch_peer_rate_limited(
+        srv: &Server, req: ServerRequest,
+        peer: &String,
+        limiter: &mut ServerPeerLimiter,
+        now_ms: Int) -> ServerResponse {
+    if server_peer_rate_allow(limiter, peer, now_ms) {
+        return server_dispatch(srv, req);
+    }
+    var resp = server_text(429, &"too many requests");
+    if limiter.refill_per_second > 0 {
+        server_response_header(&mut resp, &"Retry-After",
+            &"1");
+    }
+    return resp;
+}
+
+// ---- deadline + statistics connection handlers ----
+
+// One plain connection, counted, with a total deadline
+// per request (deadline_ms <= 0 = none; the per-recv
+// timeout from options still applies). When `limiter`
+// capacity > 0 each request is also charged to the
+// peer's bucket inside the router path.
+fn server_handle_client_full(
+        srv: &Server, client: Int, max_requests: Int,
+        options: &ServerOptions, deadline_ms: Int,
+        limiter: &mut ServerPeerLimiter) -> ServerStats {
+    var stats = server_stats_new();
+    stats.connections = 1;
+    if options.read_timeout_ms > 0 {
+        tcp_set_timeout(client, options.read_timeout_ms);
+    }
+    let peer = tcp_peer_host(client);
+    var buffer = ServerBuffer { text: "" };
+    var open = true;
+    while open && stats.requests < max_requests {
+        var deadline_abs = 0;
+        if deadline_ms > 0 {
+            deadline_abs = monotonic_ms() + deadline_ms;
+        }
+        let read = server_read_conn_deadline_cap(
+            client, &mut buffer, deadline_abs,
+            options.read_timeout_ms);
+        if !read.has_request {
+            open = false;
+        } else if read.is_error {
+            tcp_send(client, &read.text);
+            stats.requests = stats.requests + 1;
+            stats.errors = stats.errors + 1;
+            stats.bytes_sent = stats.bytes_sent
+                + read.text.len();
+            open = false;
+        } else {
+            match server_parse_request(&read.text) {
+                Some(request) => {
+                    let head_only =
+                        &request.method == &"HEAD";
+                    var response = server_text(500, &"");
+                    if limiter.capacity > 0 {
+                        response =
+                            server_dispatch_peer_rate_limited(
+                                srv, request, &peer,
+                                limiter, monotonic_ms());
+                    } else {
+                        response =
+                            server_dispatch(srv, request);
+                    }
+                    let keep = read.keep_alive
+                        && stats.requests + 1
+                            < max_requests;
+                    let wire = server_format_response_conn(
+                        &response, keep, head_only);
+                    tcp_send(client, &wire);
+                    stats.requests = stats.requests + 1;
+                    if response.status >= 400 {
+                        stats.errors = stats.errors + 1;
+                    }
+                    stats.bytes_sent = stats.bytes_sent
+                        + wire.len();
+                    if !keep {
+                        open = false;
+                    }
+                },
+                None => {
+                    let wire = server_format_response(
+                        &server_text(400,
+                            &"malformed request line"));
+                    tcp_send(client, &wire);
+                    stats.requests = stats.requests + 1;
+                    stats.errors = stats.errors + 1;
+                    stats.bytes_sent = stats.bytes_sent
+                        + wire.len();
+                    open = false;
+                }
+            };
+        }
+    }
+    tcp_close(client);
+    return stats;
+}
+
+fn server_no_peer_limiter() -> ServerPeerLimiter {
+    return server_peer_limiter(0, 0, 1);
+}
+
+// Serve exactly n requests (sequential) with per-request
+// deadline; returns statistics.
+fn server_serve_deadline_n(srv: &Server, port: Int,
+                           n: Int,
+                           options: &ServerOptions,
+                           deadline_ms: Int)
+        -> ServerStats {
+    var limiter = server_no_peer_limiter();
+    return server_serve_full_n(srv, port, n, options,
+        deadline_ms, &mut limiter);
+}
+
+// Sequential serving with deadline + per-peer limiting
+// in the router path; returns statistics.
+fn server_serve_peer_limited_n(
+        srv: &Server, port: Int, n: Int,
+        options: &ServerOptions, deadline_ms: Int,
+        limiter: &mut ServerPeerLimiter) -> ServerStats {
+    return server_serve_full_n(srv, port, n, options,
+        deadline_ms, limiter);
+}
+
+fn server_serve_full_n(srv: &Server, port: Int, n: Int,
+                       options: &ServerOptions,
+                       deadline_ms: Int,
+                       limiter: &mut ServerPeerLimiter)
+        -> ServerStats {
+    var stats = server_stats_new();
+    if n <= 0 {
+        return stats;
+    }
+    let listener: Int = tcp_listen(port);
+    if listener < 0 {
+        return stats;
+    }
+    while stats.requests < n {
+        let client: Int = tcp_accept(listener);
+        if client >= 0 {
+            var cap = options.max_requests_per_conn;
+            if cap <= 0 || cap > n - stats.requests {
+                cap = n - stats.requests;
+            }
+            let one = server_handle_client_full(
+                srv, client, cap, options, deadline_ms,
+                limiter);
+            server_stats_add(&mut stats, &one);
+        }
+    }
+    tcp_close(listener);
+    return stats;
+}
+
+// ---- concurrent serving: statistics + shutdown ----
+
+// Concurrent (thread-per-connection) serving until
+// total_requests responses, with per-request deadline;
+// returns aggregated statistics. Per-peer limiting is
+// not offered here: the limiter is single-owner state
+// and handlers run on connection threads (sequential
+// and TLS-sequential variants carry it).
+fn server_serve_concurrent_stats_n(
+        srv: &Server, port: Int, total_requests: Int,
+        options: &ServerOptions, deadline_ms: Int)
+        -> ServerStats {
+    var stats = server_stats_new();
+    if total_requests <= 0 {
+        return stats;
+    }
+    let listener: Int = tcp_listen(port);
+    if listener < 0 {
+        return stats;
+    }
+    return server_concurrent_listener_stats(
+        srv, listener, total_requests, options,
+        deadline_ms, channel(1), false);
+}
+
+// Concurrent serving until a stop signal: in-flight
+// connections drain, then statistics return.
+fn server_serve_concurrent_until(
+        srv: &Server, port: Int,
+        options: &ServerOptions, deadline_ms: Int,
+        stop: Channel<Int>) -> ServerStats {
+    var stats = server_stats_new();
+    let listener: Int = tcp_listen(port);
+    if listener < 0 {
+        return stats;
+    }
+    return server_concurrent_listener_stats(
+        srv, listener, 0, options, deadline_ms, stop,
+        true);
+}
+
+fn server_concurrent_listener_stats(
+        srv: &Server, listener: Int,
+        total_requests: Int,
+        options: &ServerOptions, deadline_ms: Int,
+        stop: Channel<Int>, until_stop: Bool)
+        -> ServerStats {
+    var stats = server_stats_new();
+    var max_conn = options.max_connections;
+    if max_conn <= 0 {
+        max_conn = 64;
+    }
+    let done: Channel<ServerStats> = channel(1024);
+    var in_flight = 0;
+    var stopping = false;
+    var finished = false;
+    while !finished {
+        if until_stop && !stopping {
+            select {
+                v = stop.recv() => {
+                    match v {
+                        Some(_x) => { stopping = true; },
+                        None => { stopping = true; },
+                    };
+                },
+                timeout(1) => {},
+            }
+        }
+        let want_more = if until_stop {
+            !stopping
+        } else {
+            stats.requests < total_requests
+        };
+        if want_more && in_flight < max_conn {
+            let client: Int = tcp_accept_timeout(
+                listener, 50);
+            if client >= 0 {
+                in_flight = in_flight + 1;
+                let conn_srv = server_clone(srv);
+                let conn_options = ServerOptions {
+                    read_timeout_ms:
+                        options.read_timeout_ms,
+                    max_requests_per_conn:
+                        options.max_requests_per_conn,
+                    max_connections:
+                        options.max_connections
+                };
+                let conn_done: Channel<ServerStats> = done;
+                spawn(|| -> Int {
+                    var no_limiter =
+                        server_no_peer_limiter();
+                    var cap =
+                        conn_options.max_requests_per_conn;
+                    if cap <= 0 {
+                        cap = 100;
+                    }
+                    let one = server_handle_client_full(
+                        &conn_srv, client, cap,
+                        &conn_options, deadline_ms,
+                        &mut no_limiter);
+                    conn_done.send(one);
+                    return one.requests;
+                });
+            } else {
+                select {
+                    v = done.recv() => {
+                        match v {
+                            Some(one) => {
+                                server_stats_add(
+                                    &mut stats, &one);
+                                in_flight
+                                    = in_flight - 1;
+                            },
+                            None => {},
+                        };
+                    },
+                    timeout(1) => {},
+                }
+            }
+        } else if in_flight > 0 {
+            match done.recv() {
+                Some(one) => {
+                    server_stats_add(&mut stats, &one);
+                    in_flight = in_flight - 1;
+                },
+                None => {
+                    in_flight = 0;
+                },
+            };
+        }
+        if until_stop {
+            if stopping && in_flight == 0 {
+                finished = true;
+            }
+        } else if stats.requests >= total_requests
+            && in_flight == 0 {
+            finished = true;
+        }
+    }
+    tcp_close(listener);
+    return stats;
+}
+
+// ---- TLS serving: statistics + shutdown + deadline ----
+
+// One TLS HTTP/1.1 connection, counted, deadline-aware,
+// optionally per-peer limited. Caller closes the conn.
+fn server_handle_tls_http1_full(
+        srv: &Server, conn: &mut TlsClient,
+        max_requests: Int, options: &ServerOptions,
+        deadline_ms: Int,
+        limiter: &mut ServerPeerLimiter) -> ServerStats {
+    var stats = server_stats_new();
+    stats.connections = 1;
+    let peer = tcp_peer_host(conn.fd);
+    var buffer = ServerBuffer { text: "" };
+    var open = true;
+    while open && stats.requests < max_requests {
+        var deadline_abs = 0;
+        if deadline_ms > 0 {
+            deadline_abs = monotonic_ms() + deadline_ms;
+        }
+        let read = server_read_tls_conn_deadline_cap(
+            conn, &mut buffer, deadline_abs,
+            options.read_timeout_ms);
+        if !read.has_request {
+            open = false;
+        } else if read.is_error {
+            tls_send(conn, &read.text);
+            stats.requests = stats.requests + 1;
+            stats.errors = stats.errors + 1;
+            stats.bytes_sent = stats.bytes_sent
+                + read.text.len();
+            open = false;
+        } else {
+            match server_parse_request(&read.text) {
+                Some(request) => {
+                    let head_only =
+                        &request.method == &"HEAD";
+                    var response = server_text(500, &"");
+                    if limiter.capacity > 0 {
+                        response =
+                            server_dispatch_peer_rate_limited(
+                                srv, request, &peer,
+                                limiter, monotonic_ms());
+                    } else {
+                        response =
+                            server_dispatch(srv, request);
+                    }
+                    let keep = read.keep_alive
+                        && stats.requests + 1
+                            < max_requests;
+                    let wire = server_format_response_conn(
+                        &response, keep, head_only);
+                    tls_send(conn, &wire);
+                    stats.requests = stats.requests + 1;
+                    if response.status >= 400 {
+                        stats.errors = stats.errors + 1;
+                    }
+                    stats.bytes_sent = stats.bytes_sent
+                        + wire.len();
+                    if !keep {
+                        open = false;
+                    }
+                },
+                None => {
+                    let wire = server_format_response(
+                        &server_text(400,
+                            &"malformed request line"));
+                    tls_send(conn, &wire);
+                    stats.requests = stats.requests + 1;
+                    stats.errors = stats.errors + 1;
+                    stats.bytes_sent = stats.bytes_sent
+                        + wire.len();
+                    open = false;
+                }
+            };
+        }
+    }
+    return stats;
+}
+
+// One TLS connection (handshake included), counted.
+// h2 requests are counted through the dispatch closure;
+// bytes_sent for h2 is response body + header bytes
+// (frame overhead excluded, stated plainly).
+fn server_handle_tls_conn_full(
+        srv: &Server, fd: Int,
+        config: &TlsServerConfig,
+        options: &ServerOptions, deadline_ms: Int,
+        limiter: &mut ServerPeerLimiter) -> ServerStats {
+    var stats = server_stats_new();
+    stats.connections = 1;
+    if options.read_timeout_ms > 0 {
+        tcp_set_timeout(fd, options.read_timeout_ms);
+    }
+    var ready = server_tls_config_ready(config);
+    var result = tls_accept_config(fd, &ready);
+    match result {
+        Ok(conn) => {
+            var accepted = conn;
+            let negotiated = tls_negotiated_alpn(&accepted);
+            if &negotiated == &"h2" {
+                let counted: Channel<String> =
+                    channel(1024);
+                let counted_tx: Channel<String> = counted;
+                let conn_srv = server_clone(srv);
+                var h2config = http2_config();
+                h2config.max_header_list_size
+                    = SERVER_MAX_HEADER;
+                h2config.max_body_size = SERVER_MAX_BODY;
+                let h2fd = accepted.fd;
+                var h2 = http2_conn_start(h2fd, true,
+                    accepted, false, h2config);
+                if !h2.closed
+                    && http2_server_finish_accept(
+                        &mut h2).len() == 0 {
+                    let handler = |request: Http2Request|
+                            -> Http2ServerResponse {
+                        let response = server_dispatch_h2(
+                            &conn_srv, &request);
+                        var bytes = response.body.len();
+                        var hi = 0;
+                        while hi
+                            < response.headers.len() {
+                            bytes = bytes
+                                + response.headers[hi]
+                                    .name.len()
+                                + response.headers[hi]
+                                    .value.len() + 4;
+                            hi = hi + 1;
+                        }
+                        counted_tx.send(
+                            to_string(response.status)
+                            + " " + to_string(bytes));
+                        return response;
+                    };
+                    http2_serve_connection(&mut h2,
+                        handler);
+                }
+                http2_conn_close(&mut h2);
+                var draining = true;
+                while draining {
+                    select {
+                        v = counted.recv() => {
+                            match v {
+                                Some(line) => {
+                                    var sp = 0;
+                                    while sp < line.len()
+                                        && line.byte_at(sp)
+                                            != 32 {
+                                        sp = sp + 1;
+                                    }
+                                    let status = server_parse_uint(
+                                        &line.slice(0, sp));
+                                    let bytes = server_parse_uint(
+                                        &line.slice(sp + 1,
+                                            line.len()));
+                                    stats.requests
+                                        = stats.requests
+                                        + 1;
+                                    if status >= 400 {
+                                        stats.errors
+                                            = stats.errors
+                                            + 1;
+                                    }
+                                    stats.bytes_sent
+                                        = stats.bytes_sent
+                                        + bytes;
+                                },
+                                None => {
+                                    draining = false;
+                                },
+                            };
+                        },
+                        timeout(1) => {
+                            draining = false;
+                        },
+                    }
+                }
+            } else if negotiated.len() == 0
+                    || &negotiated == &"http/1.1" {
+                var cap = options.max_requests_per_conn;
+                if cap <= 0 {
+                    cap = 100;
+                }
+                let one = server_handle_tls_http1_full(
+                    srv, &mut accepted, cap, options,
+                    deadline_ms, limiter);
+                stats.requests = one.requests;
+                stats.errors = one.errors;
+                stats.bytes_sent = one.bytes_sent;
+                tls_close(&mut accepted);
+            } else {
+                tls_close(&mut accepted);
+            }
+        },
+        Err(_reason) => {
+            stats.errors = stats.errors + 1;
+        }
+    };
+    return stats;
+}
+
+// Serve exactly n TLS connections (sequential) with
+// deadline; returns statistics. Invalid credentials or
+// listen failure: zero stats.
+fn server_serve_tls_stats_n(
+        srv: &Server, port: Int,
+        config: &TlsServerConfig, n: Int,
+        options: &ServerOptions, deadline_ms: Int)
+        -> ServerStats {
+    var limiter = server_no_peer_limiter();
+    return server_serve_tls_full_n(srv, port, config, n,
+        options, deadline_ms, &mut limiter);
+}
+
+// TLS sequential with per-peer limiting in the router
+// path (http/1.1; h2 dispatch is not peer-charged --
+// the peer is known but the multiplexed handler closure
+// cannot own the single-owner limiter).
+fn server_serve_tls_peer_limited_n(
+        srv: &Server, port: Int,
+        config: &TlsServerConfig, n: Int,
+        options: &ServerOptions, deadline_ms: Int,
+        limiter: &mut ServerPeerLimiter) -> ServerStats {
+    return server_serve_tls_full_n(srv, port, config, n,
+        options, deadline_ms, limiter);
+}
+
+fn server_serve_tls_full_n(
+        srv: &Server, port: Int,
+        config: &TlsServerConfig, n: Int,
+        options: &ServerOptions, deadline_ms: Int,
+        limiter: &mut ServerPeerLimiter) -> ServerStats {
+    var stats = server_stats_new();
+    if n <= 0 || !server_tls_credentials_ok(config) {
+        return stats;
+    }
+    let listener: Int = tcp_listen(port);
+    if listener < 0 {
+        return stats;
+    }
+    var served = 0;
+    while served < n {
+        let fd: Int = tcp_accept(listener);
+        if fd >= 0 {
+            let one = server_handle_tls_conn_full(
+                srv, fd, config, options, deadline_ms,
+                limiter);
+            server_stats_add(&mut stats, &one);
+            served = served + 1;
+        }
+    }
+    tcp_close(listener);
+    return stats;
+}
+
+// TLS sequential until a stop signal (graceful
+// shutdown): the in-flight connection finishes, then
+// statistics return.
+fn server_serve_tls_until(
+        srv: &Server, port: Int,
+        config: &TlsServerConfig,
+        options: &ServerOptions, deadline_ms: Int,
+        stop: Channel<Int>) -> ServerStats {
+    var stats = server_stats_new();
+    if !server_tls_credentials_ok(config) {
+        return stats;
+    }
+    let listener: Int = tcp_listen(port);
+    if listener < 0 {
+        return stats;
+    }
+    var limiter = server_no_peer_limiter();
+    var running = true;
+    while running {
+        var stop_seen = false;
+        select {
+            v = stop.recv() => {
+                match v {
+                    Some(_x) => { stop_seen = true; },
+                    None => { stop_seen = true; },
+                };
+            },
+            timeout(1) => {},
+        }
+        if stop_seen {
+            running = false;
+        } else {
+            let fd: Int = tcp_accept_timeout(listener, 50);
+            if fd >= 0 {
+                let one = server_handle_tls_conn_full(
+                    srv, fd, config, options,
+                    deadline_ms, &mut limiter);
+                server_stats_add(&mut stats, &one);
+            }
+        }
+    }
+    tcp_close(listener);
+    return stats;
+}
+
+// Concurrent TLS serving with statistics + deadline,
+// exactly n connections.
+fn server_serve_tls_concurrent_stats_n(
+        srv: &Server, port: Int,
+        config: &TlsServerConfig, n: Int,
+        options: &ServerOptions, deadline_ms: Int)
+        -> ServerStats {
+    var stats = server_stats_new();
+    if n <= 0 || !server_tls_credentials_ok(config) {
+        return stats;
+    }
+    let listener: Int = tcp_listen(port);
+    if listener < 0 {
+        return stats;
+    }
+    return server_tls_concurrent_listener_stats(
+        srv, listener, config, n, options, deadline_ms,
+        channel(1), false);
+}
+
+// Concurrent TLS serving until a stop signal: in-flight
+// connections drain, then statistics return.
+fn server_serve_tls_concurrent_until(
+        srv: &Server, port: Int,
+        config: &TlsServerConfig,
+        options: &ServerOptions, deadline_ms: Int,
+        stop: Channel<Int>) -> ServerStats {
+    var stats = server_stats_new();
+    if !server_tls_credentials_ok(config) {
+        return stats;
+    }
+    let listener: Int = tcp_listen(port);
+    if listener < 0 {
+        return stats;
+    }
+    return server_tls_concurrent_listener_stats(
+        srv, listener, config, 0, options, deadline_ms,
+        stop, true);
+}
+
+fn server_tls_concurrent_listener_stats(
+        srv: &Server, listener: Int,
+        config: &TlsServerConfig, n: Int,
+        options: &ServerOptions, deadline_ms: Int,
+        stop: Channel<Int>, until_stop: Bool)
+        -> ServerStats {
+    var stats = server_stats_new();
+    var max_conn = options.max_connections;
+    if max_conn <= 0 {
+        max_conn = 64;
+    }
+    let done: Channel<ServerStats> = channel(1024);
+    var accepted = 0;
+    var in_flight = 0;
+    var stopping = false;
+    var finished = false;
+    while !finished {
+        if until_stop && !stopping {
+            select {
+                v = stop.recv() => {
+                    match v {
+                        Some(_x) => { stopping = true; },
+                        None => { stopping = true; },
+                    };
+                },
+                timeout(1) => {},
+            }
+        }
+        let want_more = if until_stop {
+            !stopping
+        } else {
+            accepted < n
+        };
+        if want_more && in_flight < max_conn {
+            let fd: Int = tcp_accept_timeout(listener, 50);
+            if fd >= 0 {
+                accepted = accepted + 1;
+                in_flight = in_flight + 1;
+                let conn_srv = server_clone(srv);
+                let conn_config =
+                    server_copy_tls_config(config);
+                let conn_options = ServerOptions {
+                    read_timeout_ms:
+                        options.read_timeout_ms,
+                    max_requests_per_conn:
+                        options.max_requests_per_conn,
+                    max_connections:
+                        options.max_connections
+                };
+                let conn_done: Channel<ServerStats> = done;
+                spawn(|| -> Int {
+                    var no_limiter =
+                        server_no_peer_limiter();
+                    let one =
+                        server_handle_tls_conn_full(
+                            &conn_srv, fd, &conn_config,
+                            &conn_options, deadline_ms,
+                            &mut no_limiter);
+                    conn_done.send(one);
+                    return one.requests;
+                });
+            } else {
+                select {
+                    v = done.recv() => {
+                        match v {
+                            Some(one) => {
+                                server_stats_add(
+                                    &mut stats, &one);
+                                in_flight
+                                    = in_flight - 1;
+                            },
+                            None => {},
+                        };
+                    },
+                    timeout(1) => {},
+                }
+            }
+        } else if in_flight > 0 {
+            match done.recv() {
+                Some(one) => {
+                    server_stats_add(&mut stats, &one);
+                    in_flight = in_flight - 1;
+                },
+                None => {
+                    in_flight = 0;
+                },
+            };
+        }
+        if until_stop {
+            if stopping && in_flight == 0 {
+                finished = true;
+            }
+        } else if accepted >= n && in_flight == 0 {
+            finished = true;
+        }
+    }
+    tcp_close(listener);
+    return stats;
+}
+
+// ---- streaming over TLS ----
+
+struct ServerTlsStream {
+    conn: TlsClient,
+    started: Bool,
+    finished: Bool,
+    status: Int,
+    bytes_sent: Int,
+    extra_headers: List<String>
+}
+
+fn server_tls_stream_header(stream: &mut ServerTlsStream,
+                            name: &String,
+                            value: &String) -> Bool {
+    if stream.started || stream.finished {
+        return false;
+    }
+    var resp = server_text(200, &"");
+    if !server_response_header(&mut resp, name, value) {
+        return false;
+    }
+    stream.extra_headers.push(
+        server_copy_string(&resp.extra_headers[0]));
+    return true;
+}
+
+fn server_tls_stream_begin(stream: &mut ServerTlsStream,
+                           status: Int,
+                           content_type: &String)
+        -> Bool {
+    if stream.started || stream.finished {
+        return false;
+    }
+    var code = status;
+    if code < 100 || code > 599 {
+        code = 500;
+    }
+    stream.status = code;
+    stream.started = true;
+    if server_status_no_body(code) {
+        let wire = server_format_response_conn(
+            &server_text(code, &""), false, false);
+        tls_send(&mut stream.conn, &wire);
+        stream.bytes_sent = stream.bytes_sent + wire.len();
+        stream.finished = true;
+        return true;
+    }
+    var head = "HTTP/1.1 " + to_string(code) + " "
+        + server_status_text_full(code)
+        + "\r\nContent-Type: "
+        + server_safe_content_type(content_type)
+        + "\r\nTransfer-Encoding: chunked"
+        + "\r\nConnection: close\r\n"
+        + "Date: " + server_date_header_value() + "\r\n";
+    var hi = 0;
+    while hi < stream.extra_headers.len() {
+        let header = server_copy_string(
+            &stream.extra_headers[hi]);
+        if server_extra_header_safe(&header) {
+            head = head + header + "\r\n";
+        }
+        hi = hi + 1;
+    }
+    head = head + "\r\n";
+    tls_send(&mut stream.conn, &head);
+    stream.bytes_sent = stream.bytes_sent + head.len();
+    return true;
+}
+
+fn server_chunk_frame(chunk: &String) -> String {
+    let hex = "0123456789abcdef";
+    var size = chunk.len();
+    var digits: List<Int> = [];
+    while size > 0 {
+        digits.push(size % 16);
+        size = size / 16;
+    }
+    var frame = "";
+    var k = digits.len() - 1;
+    while k >= 0 {
+        frame = frame + hex.slice(digits[k], digits[k] + 1);
+        k = k - 1;
+    }
+    return frame + "\r\n"
+        + chunk.slice(0, chunk.len()) + "\r\n";
+}
+
+fn server_tls_stream_write(stream: &mut ServerTlsStream,
+                           chunk: &String) -> Bool {
+    if !stream.started || stream.finished {
+        return false;
+    }
+    if chunk.len() == 0 {
+        return true;
+    }
+    let frame = server_chunk_frame(chunk);
+    tls_send(&mut stream.conn, &frame);
+    stream.bytes_sent = stream.bytes_sent + frame.len();
+    return true;
+}
+
+fn server_tls_stream_end(stream: &mut ServerTlsStream)
+        -> Bool {
+    if !stream.started || stream.finished {
+        return false;
+    }
+    tls_send(&mut stream.conn, &"0\r\n\r\n");
+    stream.bytes_sent = stream.bytes_sent + 5;
+    stream.finished = true;
+    return true;
+}
+
+// Serve exactly n TLS connections with a streaming
+// handler (sequential, deadline-aware). ALPN is pinned
+// to http/1.1: the streaming handler speaks HTTP/1.1
+// chunked; HTTP/2 streaming is the h2 variant below.
+fn server_serve_streaming_tls_n(
+        handler: fn(ServerRequest, &mut ServerTlsStream)
+            -> Unit,
+        port: Int, config: &TlsServerConfig, n: Int,
+        options: &ServerOptions, deadline_ms: Int)
+        -> ServerStats {
+    var stats = server_stats_new();
+    if n <= 0 || !server_tls_credentials_ok(config) {
+        return stats;
+    }
+    let listener: Int = tcp_listen(port);
+    if listener < 0 {
+        return stats;
+    }
+    var served = 0;
+    while served < n {
+        let fd: Int = tcp_accept(listener);
+        if fd >= 0 {
+            served = served + 1;
+            stats.connections = stats.connections + 1;
+            if options.read_timeout_ms > 0 {
+                tcp_set_timeout(fd,
+                    options.read_timeout_ms);
+            }
+            var ready = server_copy_tls_config(config);
+            ready.alpn = "http/1.1";
+            ready.alpn_list = [];
+            var result = tls_accept_config(fd, &ready);
+            match result {
+                Ok(conn) => {
+                    var accepted = conn;
+                    var buffer = ServerBuffer { text: "" };
+                    var deadline_abs = 0;
+                    if deadline_ms > 0 {
+                        deadline_abs = monotonic_ms()
+                            + deadline_ms;
+                    }
+                    let read =
+                        server_read_tls_conn_deadline_cap(
+                            &mut accepted, &mut buffer,
+                            deadline_abs,
+                            options.read_timeout_ms);
+                    if !read.has_request {
+                        tls_close(&mut accepted);
+                    } else if read.is_error {
+                        tls_send(&mut accepted, &read.text);
+                        stats.requests
+                            = stats.requests + 1;
+                        stats.errors = stats.errors + 1;
+                        stats.bytes_sent
+                            = stats.bytes_sent
+                            + read.text.len();
+                        tls_close(&mut accepted);
+                    } else {
+                        match server_parse_request(
+                                &read.text) {
+                            Some(request) => {
+                                var stream =
+                                    ServerTlsStream {
+                                    conn: accepted,
+                                    started: false,
+                                    finished: false,
+                                    status: 0,
+                                    bytes_sent: 0,
+                                    extra_headers: []
+                                };
+                                handler(request,
+                                    &mut stream);
+                                if !stream.started {
+                                    server_tls_stream_begin(
+                                        &mut stream, 204,
+                                        &"text/plain");
+                                } else if !stream.finished {
+                                    server_tls_stream_end(
+                                        &mut stream);
+                                }
+                                stats.requests
+                                    = stats.requests + 1;
+                                if stream.status >= 400 {
+                                    stats.errors
+                                        = stats.errors + 1;
+                                }
+                                stats.bytes_sent
+                                    = stats.bytes_sent
+                                    + stream.bytes_sent;
+                                tls_close(
+                                    &mut stream.conn);
+                            },
+                            None => {
+                                let wire =
+                                    server_format_response(
+                                        &server_text(400,
+                                            &"malformed request line"));
+                                tls_send(&mut accepted,
+                                    &wire);
+                                stats.requests
+                                    = stats.requests + 1;
+                                stats.errors
+                                    = stats.errors + 1;
+                                stats.bytes_sent
+                                    = stats.bytes_sent
+                                    + wire.len();
+                                tls_close(&mut accepted);
+                            }
+                        };
+                    }
+                },
+                Err(_reason) => {
+                    stats.errors = stats.errors + 1;
+                }
+            };
+        }
+    }
+    tcp_close(listener);
+    return stats;
+}
+
+// ---- streaming over HTTP/2 ----
+//
+// The handler writes pieces into a ServerH2Stream; each
+// piece goes out as its own DATA frame. Production is
+// synchronous (the handler runs to completion before
+// frames are sent, as with the plain router handler);
+// what this closes is the framing/API tail, stated
+// plainly rather than claimed as async production.
+
+struct ServerH2Stream {
+    started: Bool,
+    finished: Bool,
+    status: Int,
+    content_type: String,
+    extra_headers: List<String>,
+    pieces: List<String>,
+    bytes_sent: Int
+}
+
+fn server_h2_stream_new() -> ServerH2Stream {
+    return ServerH2Stream {
+        started: false, finished: false, status: 0,
+        content_type: "", extra_headers: [],
+        pieces: [], bytes_sent: 0
+    };
+}
+
+fn server_h2_stream_header(stream: &mut ServerH2Stream,
+                           name: &String,
+                           value: &String) -> Bool {
+    if stream.started || stream.finished {
+        return false;
+    }
+    var resp = server_text(200, &"");
+    if !server_response_header(&mut resp, name, value) {
+        return false;
+    }
+    stream.extra_headers.push(
+        server_copy_string(&resp.extra_headers[0]));
+    return true;
+}
+
+fn server_h2_stream_begin(stream: &mut ServerH2Stream,
+                          status: Int,
+                          content_type: &String)
+        -> Bool {
+    if stream.started || stream.finished {
+        return false;
+    }
+    var code = status;
+    if code < 100 || code > 599 {
+        code = 500;
+    }
+    stream.status = code;
+    stream.content_type
+        = server_safe_content_type(content_type);
+    stream.started = true;
+    if server_status_no_body(code) {
+        stream.finished = true;
+    }
+    return true;
+}
+
+fn server_h2_stream_write(stream: &mut ServerH2Stream,
+                          chunk: &String) -> Bool {
+    if !stream.started || stream.finished {
+        return false;
+    }
+    if chunk.len() > 0 {
+        stream.pieces.push(
+            chunk.slice(0, chunk.len()));
+        stream.bytes_sent = stream.bytes_sent
+            + chunk.len();
+    }
+    return true;
+}
+
+fn server_h2_stream_end(stream: &mut ServerH2Stream)
+        -> Bool {
+    if !stream.started || stream.finished {
+        return false;
+    }
+    stream.finished = true;
+    return true;
+}
+
+fn server_request_from_h2(request: &Http2Request)
+        -> ServerRequest {
+    var path = server_copy_string(&request.path);
+    var query = "";
+    var i = 0;
+    while i < path.len() {
+        if path.byte_at(i) == 63 {
+            query = path.slice(i + 1, path.len());
+            path = path.slice(0, i);
+            i = path.len();
+        } else {
+            i = i + 1;
+        }
+    }
+    if path.len() == 0 {
+        path = "/";
+    }
+    var headers_raw = "";
+    if request.authority.len() > 0 {
+        headers_raw = headers_raw + "host: "
+            + request.authority + "\r\n";
+    }
+    i = 0;
+    while i < request.headers.len() {
+        let name = &request.headers[i].name;
+        if name.len() > 0 && name.byte_at(0) != 58
+                && !server_ascii_ieq(name, &"host") {
+            headers_raw = headers_raw + name + ": "
+                + request.headers[i].value + "\r\n";
+        }
+        i = i + 1;
+    }
+    return ServerRequest {
+        method: server_copy_string(&request.method),
+        path: path, query: query,
+        body: server_copy_string(&request.body),
+        headers_raw: headers_raw,
+        param_names: [], param_values: []
+    };
+}
+
+// Send one collected h2 stream: headers (with Date),
+// then each piece as its own DATA frame.
+fn server_h2_stream_send(conn: &mut Http2Conn,
+                         stream_id: Int,
+                         stream: &ServerH2Stream,
+                         head_only: Bool) -> String {
+    var headers: List<Http2Header> = [];
+    headers.push(http2_header(&":status",
+        &to_string(stream.status)));
+    headers.push(http2_header(&"content-type",
+        &stream.content_type));
+    headers.push(http2_header(&"date",
+        &server_date_header_value()));
+    var i = 0;
+    while i < stream.extra_headers.len() {
+        let raw = &stream.extra_headers[i];
+        var colon = 0 - 1;
+        var k = 0;
+        while k < raw.len() && colon < 0 {
+            if raw.byte_at(k) == 58 {
+                colon = k;
+            }
+            k = k + 1;
+        }
+        if colon > 0 {
+            let name = server_lower_string(
+                &server_trim(&raw.slice(0, colon)));
+            let value = server_trim(
+                &raw.slice(colon + 1, raw.len()));
+            if name != "connection"
+                    && name != "content-length"
+                    && name != "transfer-encoding"
+                    && name != "keep-alive"
+                    && name != "content-type"
+                    && name != "date" {
+                headers.push(http2_header(&name, &value));
+            }
+        }
+        i = i + 1;
+    }
+    let send_body = !head_only
+        && !server_status_no_body(stream.status)
+        && stream.pieces.len() > 0;
+    let failure = http2_conn_send_headers(conn,
+        stream_id, &headers, !send_body);
+    if failure.len() > 0 {
+        return failure;
+    }
+    if send_body {
+        i = 0;
+        while i < stream.pieces.len() {
+            let last = i + 1 == stream.pieces.len();
+            let data_failure = http2_conn_send_data(
+                conn, stream_id, &stream.pieces[i], last);
+            if data_failure.len() > 0 {
+                return data_failure;
+            }
+            i = i + 1;
+        }
+    }
+    return "";
+}
+
+// Serve exactly n TLS connections with an h2 streaming
+// handler (ALPN pinned to h2, sequential connections,
+// multiplexed streams assembled per stream).
+fn server_serve_streaming_h2_n(
+        handler: fn(ServerRequest, &mut ServerH2Stream)
+            -> Unit,
+        port: Int, config: &TlsServerConfig, n: Int,
+        options: &ServerOptions) -> ServerStats {
+    var stats = server_stats_new();
+    if n <= 0 || !server_tls_credentials_ok(config) {
+        return stats;
+    }
+    let listener: Int = tcp_listen(port);
+    if listener < 0 {
+        return stats;
+    }
+    var handlers: List<fn(ServerRequest,
+        &mut ServerH2Stream) -> Unit> = [];
+    handlers.push(handler);
+    var served = 0;
+    while served < n {
+        let fd: Int = tcp_accept(listener);
+        if fd >= 0 {
+            served = served + 1;
+            stats.connections = stats.connections + 1;
+            if options.read_timeout_ms > 0 {
+                tcp_set_timeout(fd,
+                    options.read_timeout_ms);
+            }
+            var ready = server_copy_tls_config(config);
+            ready.alpn = "h2";
+            ready.alpn_list = [];
+            var result = tls_accept_config(fd, &ready);
+            match result {
+                Ok(conn) => {
+                    var accepted = conn;
+                    var h2config = http2_config();
+                    h2config.max_header_list_size
+                        = SERVER_MAX_HEADER;
+                    h2config.max_body_size
+                        = SERVER_MAX_BODY;
+                    let h2fd = accepted.fd;
+                    var h2 = http2_conn_start(h2fd, true,
+                        accepted, false, h2config);
+                    if h2.closed
+                        || http2_server_finish_accept(
+                            &mut h2).len() > 0 {
+                        stats.errors = stats.errors + 1;
+                    } else {
+                        var assemblies:
+                            List<Http2Assembly> = [];
+                        var open = true;
+                        while open {
+                            let event =
+                                http2_conn_next_event(
+                                    &mut h2);
+                            if event.kind
+                                == HTTP2_EVENT_HEADERS {
+                                assemblies.push(
+                                    Http2Assembly {
+                                    stream_id:
+                                        event.stream_id,
+                                    headers:
+                                        http2_clone_headers(
+                                            &event.headers),
+                                    body_parts: [],
+                                    body_total: 0,
+                                    trailers: []
+                                });
+                                if event.end_stream {
+                                    let at =
+                                        assemblies.len()
+                                        - 1;
+                                    let assembly =
+                                        assemblies[at];
+                                    assemblies.remove(at);
+                                    server_h2_stream_dispatch(
+                                        &mut h2, &handlers,
+                                        &assembly,
+                                        &mut stats);
+                                }
+                            } else if event.kind
+                                == HTTP2_EVENT_DATA {
+                                var at = 0 - 1;
+                                var ai = 0;
+                                while ai
+                                    < assemblies.len()
+                                    && at < 0 {
+                                    if assemblies[ai]
+                                        .stream_id
+                                        == event.stream_id {
+                                        at = ai;
+                                    }
+                                    ai = ai + 1;
+                                }
+                                if at >= 0 {
+                                    if event.data.len()
+                                        > 0 {
+                                        assemblies[at]
+                                            .body_parts
+                                            .push(event.data
+                                                .slice(0,
+                                                    event.data
+                                                        .len()));
+                                        assemblies[at]
+                                            .body_total
+                                            = assemblies[at]
+                                                .body_total
+                                            + event.data
+                                                .len();
+                                    }
+                                    if event.end_stream {
+                                        let assembly =
+                                            assemblies[at];
+                                        assemblies
+                                            .remove(at);
+                                        server_h2_stream_dispatch(
+                                            &mut h2,
+                                            &handlers,
+                                            &assembly,
+                                            &mut stats);
+                                    }
+                                }
+                            } else if event.kind
+                                == HTTP2_EVENT_TRAILERS {
+                                var at = 0 - 1;
+                                var ai = 0;
+                                while ai
+                                    < assemblies.len()
+                                    && at < 0 {
+                                    if assemblies[ai]
+                                        .stream_id
+                                        == event.stream_id {
+                                        at = ai;
+                                    }
+                                    ai = ai + 1;
+                                }
+                                if at >= 0 {
+                                    assemblies[at].trailers
+                                        = http2_clone_headers(
+                                            &event.headers);
+                                    if event.end_stream {
+                                        let assembly =
+                                            assemblies[at];
+                                        assemblies
+                                            .remove(at);
+                                        server_h2_stream_dispatch(
+                                            &mut h2,
+                                            &handlers,
+                                            &assembly,
+                                            &mut stats);
+                                    }
+                                }
+                            } else if event.kind
+                                == HTTP2_EVENT_CLOSED
+                                || event.kind
+                                    == HTTP2_EVENT_ERROR {
+                                open = false;
+                            } else if event.kind
+                                == HTTP2_EVENT_GOAWAY_RECEIVED
+                                && assemblies.len()
+                                    == 0 {
+                                open = false;
+                            }
+                        }
+                    }
+                    http2_conn_close(&mut h2);
+                },
+                Err(_reason) => {
+                    stats.errors = stats.errors + 1;
+                }
+            };
+        }
+    }
+    tcp_close(listener);
+    return stats;
+}
+
+fn server_h2_stream_dispatch(
+        conn: &mut Http2Conn,
+        handlers: &List<fn(ServerRequest,
+            &mut ServerH2Stream) -> Unit>,
+        assembly: &Http2Assembly,
+        stats: &mut ServerStats) -> Unit {
+    var body = "";
+    var i = 0;
+    while i < assembly.body_parts.len() {
+        body = body + assembly.body_parts[i]
+            .slice(0, assembly.body_parts[i].len());
+        i = i + 1;
+    }
+    let h2req = Http2Request {
+        stream_id: assembly.stream_id,
+        method: http2_headers_get(&assembly.headers,
+            &":method"),
+        protocol: http2_headers_get(&assembly.headers,
+            &":protocol"),
+        scheme: http2_headers_get(&assembly.headers,
+            &":scheme"),
+        path: http2_headers_get(&assembly.headers,
+            &":path"),
+        authority: http2_headers_get(&assembly.headers,
+            &":authority"),
+        headers: http2_clone_headers(&assembly.headers),
+        body: body,
+        trailers: http2_clone_headers(
+            &assembly.trailers)
+    };
+    let request = server_request_from_h2(&h2req);
+    let head_only = &request.method == &"HEAD";
+    var stream = server_h2_stream_new();
+    handlers[0](request, &mut stream);
+    if !stream.started {
+        server_h2_stream_begin(&mut stream, 204,
+            &"text/plain");
+    }
+    if !stream.finished {
+        server_h2_stream_end(&mut stream);
+    }
+    let failure = server_h2_stream_send(conn,
+        assembly.stream_id, &stream, head_only);
+    stats.requests = stats.requests + 1;
+    if stream.status >= 400 || failure.len() > 0 {
+        stats.errors = stats.errors + 1;
+    }
+    stats.bytes_sent = stats.bytes_sent
+        + stream.bytes_sent;
+}
+
+// ---- streaming static-file bodies ----
+//
+// server_static_file resolves the path (traversal
+// refusal, index.html, ETag, Range) and returns the
+// body; these variants then write that body in
+// chunk_size pieces instead of one buffered response.
+// The file itself is still read whole: the runtime has
+// no ranged-read primitive (read_file only), stated
+// plainly -- what closes is the wire/API tail.
+
+fn server_stream_static_file(
+        stream: &mut ServerStream, root: &String,
+        req: &ServerRequest, chunk_size: Int) -> Bool {
+    let resp = server_static_file(root, req);
+    var i = 0;
+    while i < resp.extra_headers.len() {
+        let header = &resp.extra_headers[i];
+        var colon = 0 - 1;
+        var k = 0;
+        while k < header.len() && colon < 0 {
+            if header.byte_at(k) == 58 {
+                colon = k;
+            }
+            k = k + 1;
+        }
+        if colon > 0 {
+            server_stream_header(stream,
+                &server_trim(&header.slice(0, colon)),
+                &server_trim(&header.slice(colon + 1,
+                    header.len())));
+        }
+        i = i + 1;
+    }
+    if !server_stream_begin(stream, resp.status,
+            &resp.content_type) {
+        return false;
+    }
+    if server_status_no_body(resp.status)
+        || &req.method == &"HEAD" {
+        return true;
+    }
+    var size = chunk_size;
+    if size <= 0 {
+        size = 8192;
+    }
+    var at = 0;
+    while at < resp.body.len() {
+        var end = at + size;
+        if end > resp.body.len() {
+            end = resp.body.len();
+        }
+        if !server_stream_write(stream,
+                &resp.body.slice(at, end)) {
+            return false;
+        }
+        at = end;
+    }
+    return server_stream_end(stream);
+}
+
+fn server_tls_stream_static_file(
+        stream: &mut ServerTlsStream, root: &String,
+        req: &ServerRequest, chunk_size: Int) -> Bool {
+    let resp = server_static_file(root, req);
+    var i = 0;
+    while i < resp.extra_headers.len() {
+        let header = &resp.extra_headers[i];
+        var colon = 0 - 1;
+        var k = 0;
+        while k < header.len() && colon < 0 {
+            if header.byte_at(k) == 58 {
+                colon = k;
+            }
+            k = k + 1;
+        }
+        if colon > 0 {
+            server_tls_stream_header(stream,
+                &server_trim(&header.slice(0, colon)),
+                &server_trim(&header.slice(colon + 1,
+                    header.len())));
+        }
+        i = i + 1;
+    }
+    if !server_tls_stream_begin(stream, resp.status,
+            &resp.content_type) {
+        return false;
+    }
+    if server_status_no_body(resp.status)
+        || &req.method == &"HEAD" {
+        return true;
+    }
+    var size = chunk_size;
+    if size <= 0 {
+        size = 8192;
+    }
+    var at = 0;
+    while at < resp.body.len() {
+        var end = at + size;
+        if end > resp.body.len() {
+            end = resp.body.len();
+        }
+        if !server_tls_stream_write(stream,
+                &resp.body.slice(at, end)) {
+            return false;
+        }
+        at = end;
+    }
+    return server_tls_stream_end(stream);
+}
+
+fn server_h2_stream_static_file(
+        stream: &mut ServerH2Stream, root: &String,
+        req: &ServerRequest, chunk_size: Int) -> Bool {
+    let resp = server_static_file(root, req);
+    var i = 0;
+    while i < resp.extra_headers.len() {
+        let header = &resp.extra_headers[i];
+        var colon = 0 - 1;
+        var k = 0;
+        while k < header.len() && colon < 0 {
+            if header.byte_at(k) == 58 {
+                colon = k;
+            }
+            k = k + 1;
+        }
+        if colon > 0 {
+            server_h2_stream_header(stream,
+                &server_trim(&header.slice(0, colon)),
+                &server_trim(&header.slice(colon + 1,
+                    header.len())));
+        }
+        i = i + 1;
+    }
+    if !server_h2_stream_begin(stream, resp.status,
+            &resp.content_type) {
+        return false;
+    }
+    if server_status_no_body(resp.status)
+        || &req.method == &"HEAD" {
+        return true;
+    }
+    var size = chunk_size;
+    if size <= 0 {
+        size = 8192;
+    }
+    var at = 0;
+    while at < resp.body.len() {
+        var end = at + size;
+        if end > resp.body.len() {
+            end = resp.body.len();
+        }
+        if !server_h2_stream_write(stream,
+                &resp.body.slice(at, end)) {
+            return false;
+        }
+        at = end;
+    }
+    return server_h2_stream_end(stream);
+}
+
+// ---- WebSocket permessage-deflate (RFC 7692) ----
+//
+// std/websocket.yev negotiates the extension; this
+// unit's serving loop did not. server_serve_websocket_
+// deflate_n negotiates it when offered (no context
+// takeover either way), inflates RSV1 messages and
+// deflates replies. The inflater below is this unit's
+// own (stored/fixed/dynamic DEFLATE, output-capped);
+// importing std/media.yev for its inflater would pull
+// the whole media/gfx tree into every server program.
+
+struct ServerBitReader {
+    data: String,
+    pos: Int,
+    bit: Int,
+    failed: Bool
+}
+
+fn server_bits_read(r: &mut ServerBitReader,
+                    count: Int) -> Int {
+    var value = 0;
+    var i = 0;
+    while i < count {
+        if r.pos >= r.data.len() {
+            r.failed = true;
+            return 0;
+        }
+        let byte = r.data.byte_at(r.pos);
+        if ((byte >> r.bit) & 1) != 0 {
+            value = value | (1 << i);
+        }
+        r.bit = r.bit + 1;
+        if r.bit == 8 {
+            r.bit = 0;
+            r.pos = r.pos + 1;
+        }
+        i = i + 1;
+    }
+    return value;
+}
+
+struct ServerHuffman {
+    counts: List<Int>,
+    symbols: List<Int>
+}
+
+fn server_huffman_build(lengths: &List<Int>)
+        -> ServerHuffman {
+    var counts: List<Int> = [];
+    var i = 0;
+    while i < 16 {
+        counts.push(0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < lengths.len() {
+        if lengths[i] > 0 && lengths[i] < 16 {
+            counts[lengths[i]]
+                = counts[lengths[i]] + 1;
+        }
+        i = i + 1;
+    }
+    var offsets: List<Int> = [];
+    i = 0;
+    while i < 16 {
+        offsets.push(0);
+        i = i + 1;
+    }
+    var total = 0;
+    i = 1;
+    while i < 16 {
+        offsets[i] = total;
+        total = total + counts[i];
+        i = i + 1;
+    }
+    var symbols: List<Int> = [];
+    i = 0;
+    while i < total {
+        symbols.push(0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < lengths.len() {
+        if lengths[i] > 0 && lengths[i] < 16 {
+            symbols[offsets[lengths[i]]] = i;
+            offsets[lengths[i]]
+                = offsets[lengths[i]] + 1;
+        }
+        i = i + 1;
+    }
+    return ServerHuffman {
+        counts: counts, symbols: symbols
+    };
+}
+
+// Canonical Huffman decode (puff-style); -1 on failure.
+fn server_huffman_decode(r: &mut ServerBitReader,
+                         h: &ServerHuffman) -> Int {
+    var code = 0;
+    var first = 0;
+    var index = 0;
+    var len = 1;
+    while len < 16 {
+        code = code | server_bits_read(r, 1);
+        if r.failed {
+            return 0 - 1;
+        }
+        let count = h.counts[len];
+        if code - first < count {
+            return h.symbols[index + (code - first)];
+        }
+        index = index + count;
+        first = (first + count) << 1;
+        code = code << 1;
+        len = len + 1;
+    }
+    return 0 - 1;
+}
+
+fn server_inflate_lengths() -> List<Int> {
+    return [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17,
+        19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99,
+        115, 131, 163, 195, 227, 258];
+}
+fn server_inflate_length_extra() -> List<Int> {
+    return [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2,
+        2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+}
+fn server_inflate_distances() -> List<Int> {
+    return [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49,
+        65, 97, 129, 193, 257, 385, 513, 769, 1025,
+        1537, 2049, 3073, 4097, 6145, 8193, 12289,
+        16385, 24577];
+}
+fn server_inflate_distance_extra() -> List<Int> {
+    return [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5,
+        6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12,
+        12, 13, 13];
+}
+
+// Inflate one raw DEFLATE stream, output capped at
+// max_out bytes. None on any malformed input.
+fn server_inflate(data: &String, max_out: Int)
+        -> Option<String> {
+    var r = ServerBitReader {
+        data: server_copy_string(data),
+        pos: 0, bit: 0, failed: false
+    };
+    var out: List<Int> = [];
+    var final_block = false;
+    while !final_block {
+        final_block = server_bits_read(&mut r, 1) != 0;
+        let block_type = server_bits_read(&mut r, 2);
+        if r.failed {
+            return Option::None;
+        }
+        if block_type == 0 {
+            if r.bit != 0 {
+                r.bit = 0;
+                r.pos = r.pos + 1;
+            }
+            if r.pos + 4 > r.data.len() {
+                return Option::None;
+            }
+            let len = r.data.byte_at(r.pos)
+                | (r.data.byte_at(r.pos + 1) << 8);
+            let nlen = r.data.byte_at(r.pos + 2)
+                | (r.data.byte_at(r.pos + 3) << 8);
+            r.pos = r.pos + 4;
+            if len != (nlen ^ 65535)
+                || r.pos + len > r.data.len()
+                || out.len() + len > max_out {
+                return Option::None;
+            }
+            var i = 0;
+            while i < len {
+                out.push(r.data.byte_at(r.pos + i));
+                i = i + 1;
+            }
+            r.pos = r.pos + len;
+        } else if block_type == 1 || block_type == 2 {
+            var lit_lengths: List<Int> = [];
+            var dist_lengths: List<Int> = [];
+            if block_type == 1 {
+                var i = 0;
+                while i < 288 {
+                    if i < 144 {
+                        lit_lengths.push(8);
+                    } else if i < 256 {
+                        lit_lengths.push(9);
+                    } else if i < 280 {
+                        lit_lengths.push(7);
+                    } else {
+                        lit_lengths.push(8);
+                    }
+                    i = i + 1;
+                }
+                i = 0;
+                while i < 32 {
+                    dist_lengths.push(5);
+                    i = i + 1;
+                }
+            } else {
+                let hlit = server_bits_read(&mut r, 5)
+                    + 257;
+                let hdist = server_bits_read(&mut r, 5)
+                    + 1;
+                let hclen = server_bits_read(&mut r, 4)
+                    + 4;
+                if r.failed || hlit > 288
+                    || hdist > 32 {
+                    return Option::None;
+                }
+                let order = [16, 17, 18, 0, 8, 7, 9, 6,
+                    10, 5, 11, 4, 12, 3, 13, 2, 14, 1,
+                    15];
+                var code_lengths: List<Int> = [];
+                var i = 0;
+                while i < 19 {
+                    code_lengths.push(0);
+                    i = i + 1;
+                }
+                i = 0;
+                while i < hclen {
+                    code_lengths[order[i]]
+                        = server_bits_read(&mut r, 3);
+                    i = i + 1;
+                }
+                if r.failed {
+                    return Option::None;
+                }
+                let code_huff = server_huffman_build(
+                    &code_lengths);
+                var lengths: List<Int> = [];
+                while lengths.len() < hlit + hdist {
+                    let symbol = server_huffman_decode(
+                        &mut r, &code_huff);
+                    if symbol < 0 {
+                        return Option::None;
+                    }
+                    if symbol < 16 {
+                        lengths.push(symbol);
+                    } else if symbol == 16 {
+                        if lengths.len() == 0 {
+                            return Option::None;
+                        }
+                        let prev = lengths[
+                            lengths.len() - 1];
+                        var repeat = 3
+                            + server_bits_read(&mut r, 2);
+                        while repeat > 0 {
+                            lengths.push(prev);
+                            repeat = repeat - 1;
+                        }
+                    } else if symbol == 17 {
+                        var repeat = 3
+                            + server_bits_read(&mut r, 3);
+                        while repeat > 0 {
+                            lengths.push(0);
+                            repeat = repeat - 1;
+                        }
+                    } else {
+                        var repeat = 11
+                            + server_bits_read(&mut r, 7);
+                        while repeat > 0 {
+                            lengths.push(0);
+                            repeat = repeat - 1;
+                        }
+                    }
+                    if r.failed
+                        || lengths.len() > hlit + hdist {
+                        return Option::None;
+                    }
+                }
+                var i2 = 0;
+                while i2 < hlit {
+                    lit_lengths.push(lengths[i2]);
+                    i2 = i2 + 1;
+                }
+                i2 = 0;
+                while i2 < hdist {
+                    dist_lengths.push(
+                        lengths[hlit + i2]);
+                    i2 = i2 + 1;
+                }
+            }
+            let lit_huff = server_huffman_build(
+                &lit_lengths);
+            let dist_huff = server_huffman_build(
+                &dist_lengths);
+            let length_base = server_inflate_lengths();
+            let length_extra
+                = server_inflate_length_extra();
+            let dist_base = server_inflate_distances();
+            let dist_extra
+                = server_inflate_distance_extra();
+            var block_done = false;
+            while !block_done {
+                let symbol = server_huffman_decode(
+                    &mut r, &lit_huff);
+                if symbol < 0 || r.failed {
+                    return Option::None;
+                }
+                if symbol < 256 {
+                    out.push(symbol);
+                    if out.len() > max_out {
+                        return Option::None;
+                    }
+                } else if symbol == 256 {
+                    block_done = true;
+                } else {
+                    let li = symbol - 257;
+                    if li >= 29 {
+                        return Option::None;
+                    }
+                    var length = length_base[li];
+                    if length_extra[li] > 0 {
+                        length = length
+                            + server_bits_read(&mut r,
+                                length_extra[li]);
+                    }
+                    let dsymbol = server_huffman_decode(
+                        &mut r, &dist_huff);
+                    if dsymbol < 0 || dsymbol >= 30
+                        || r.failed {
+                        return Option::None;
+                    }
+                    var distance = dist_base[dsymbol];
+                    if dist_extra[dsymbol] > 0 {
+                        distance = distance
+                            + server_bits_read(&mut r,
+                                dist_extra[dsymbol]);
+                    }
+                    if distance > out.len()
+                        || out.len() + length
+                            > max_out {
+                        return Option::None;
+                    }
+                    var copied = 0;
+                    while copied < length {
+                        out.push(out[out.len()
+                            - distance]);
+                        copied = copied + 1;
+                    }
+                }
+            }
+        } else {
+            return Option::None;
+        }
+    }
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < out.len() {
+        pieces.push(byte_string(out[i]));
+        i = i + 1;
+    }
+    return Option::Some(server_join_pieces(pieces));
+}
+
+// RFC 7692 section 7.2 transforms, round-trip verified
+// on compress ("" = send uncompressed, which the RFC
+// allows); decompress is output-capped at 16 MiB.
+fn server_ws_pmd_decompress(payload: &String)
+        -> Option<String> {
+    let tail = byte_string(0) + byte_string(0)
+        + byte_string(255) + byte_string(255)
+        + byte_string(1) + byte_string(0) + byte_string(0)
+        + byte_string(255) + byte_string(255);
+    match server_inflate(
+            &(payload.slice(0, payload.len()) + tail),
+            SERVER_MAX_BODY) {
+        Some(data) => {
+            return Option::Some(data);
+        },
+        None => {
+            return server_inflate(payload,
+                SERVER_MAX_BODY);
+        },
+    };
+}
+
+fn server_ws_pmd_compress(payload: &String) -> String {
+    if payload.len() == 0 {
+        return "";
+    }
+    let compressed = server_deflate(payload);
+    if compressed.len() == 0 {
+        return "";
+    }
+    let transformed = byte_string(
+        compressed.byte_at(0) & 254)
+        + compressed.slice(1, compressed.len());
+    match server_ws_pmd_decompress(&transformed) {
+        Some(round_trip) => {
+            if &round_trip == payload {
+                return transformed.slice(
+                    0, transformed.len());
+            }
+        },
+        None => {},
+    };
+    let aligned = transformed.slice(0, transformed.len())
+        + byte_string(0);
+    match server_ws_pmd_decompress(&aligned) {
+        Some(round_trip) => {
+            if &round_trip == payload {
+                return aligned.slice(0, aligned.len());
+            }
+            return "";
+        },
+        None => {
+            return "";
+        },
+    };
+}
+
+fn server_ws_offers_deflate(req: &ServerRequest) -> Bool {
+    let value = server_header(req,
+        &"Sec-WebSocket-Extensions");
+    var start = 0;
+    var i = 0;
+    while i <= value.len() {
+        if i == value.len() || value.byte_at(i) == 44 {
+            var part = server_trim(
+                &value.slice(start, i));
+            var semi = 0;
+            while semi < part.len()
+                && part.byte_at(semi) != 59 {
+                semi = semi + 1;
+            }
+            part = server_trim(&part.slice(0, semi));
+            if server_ascii_ieq(&part,
+                    &"permessage-deflate") {
+                return true;
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn server_websocket_frame_rsv1(opcode: Int,
+                               payload: &String)
+        -> String {
+    let frame = server_websocket_frame(opcode, payload);
+    return byte_string(frame.byte_at(0) | 64)
+        + frame.slice(1, frame.len());
+}
+
+// Like server_serve_websocket_n, plus permessage-
+// deflate: negotiated when the client offers it,
+// RSV1 messages inflated before the handler, replies
+// deflated with RSV1 (uncompressed when compression
+// does not round-trip). Fragmented compressed messages
+// are reassembled then inflated whole (RFC 7692: RSV1
+// on the first fragment only). Returns messages
+// handled, or -1 on listener/handshake failure.
+fn server_serve_websocket_deflate_n(
+        port: Int, max_messages: Int,
+        read_timeout_ms: Int,
+        handler: fn(&String) -> Option<String>) -> Int {
+    let listener: Int = tcp_listen(port);
+    if listener < 0 {
+        return 0 - 1;
+    }
+    let client: Int = tcp_accept(listener);
+    tcp_close(listener);
+    if client < 0 {
+        return 0 - 1;
+    }
+    if read_timeout_ms > 0 {
+        tcp_set_timeout(client, read_timeout_ms);
+    }
+    var buffer = "";
+    var header_end = 0 - 1;
+    while header_end < 0 {
+        let chunk: String = tcp_recv(client);
+        if chunk.len() == 0 {
+            tcp_close(client);
+            return 0 - 1;
+        }
+        buffer = buffer + chunk;
+        header_end = server_header_end(&buffer);
+        if header_end < 0
+            && buffer.len() > SERVER_MAX_HEADER {
+            tcp_send(client,
+                &"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            tcp_close(client);
+            return 0 - 1;
+        }
+    }
+    let head = buffer.slice(0, header_end);
+    var rest = buffer.slice(header_end, buffer.len());
+    var request_ok = false;
+    var handshake = "";
+    var use_deflate = false;
+    match server_parse_request(&head) {
+        Some(request) => {
+            if server_is_websocket_upgrade(&request) {
+                use_deflate
+                    = server_ws_offers_deflate(&request);
+                let key = server_header(&request,
+                    &"Sec-WebSocket-Key");
+                handshake =
+                    "HTTP/1.1 101 Switching Protocols\r\n"
+                    + "Upgrade: websocket\r\n"
+                    + "Connection: Upgrade\r\n"
+                    + "Sec-WebSocket-Accept: "
+                    + server_websocket_accept(&key)
+                    + "\r\n";
+                if use_deflate {
+                    handshake = handshake
+                        + "Sec-WebSocket-Extensions: "
+                        + "permessage-deflate; "
+                        + "server_no_context_takeover; "
+                        + "client_no_context_takeover\r\n";
+                }
+                handshake = handshake + "\r\n";
+                request_ok = key.len() > 0;
+            }
+        },
+        None => {},
+    };
+    if !request_ok {
+        tcp_send(client,
+            &"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        tcp_close(client);
+        return 0 - 1;
+    }
+    tcp_send(client, &handshake);
+    var handled = 0;
+    var fragment = "";
+    var fragment_opcode = 0;
+    var fragment_rsv1 = false;
+    var open = true;
+    while open && (max_messages <= 0
+        || handled < max_messages) {
+        var rsv1 = false;
+        var frame = server_ws_incomplete();
+        if rest.len() >= 2 {
+            let b0 = rest.byte_at(0);
+            rsv1 = (b0 & 64) != 0;
+            if (b0 & 48) != 0 {
+                frame = server_ws_error(
+                    &"reserved WebSocket bits set");
+            } else {
+                let stripped = byte_string(b0 & 191)
+                    + rest.slice(1, rest.len());
+                frame = server_websocket_decode(&stripped);
+            }
+        }
+        if !frame.complete {
+            let chunk: String = tcp_recv(client);
+            if chunk.len() == 0 {
+                open = false;
+            } else {
+                rest = rest + chunk;
+            }
+        } else if !frame.ok {
+            server_ws_protocol_close(client);
+            open = false;
+        } else {
+            rest = rest.slice(frame.consumed, rest.len());
+            if rsv1 && !use_deflate {
+                server_ws_protocol_close(client);
+                open = false;
+            } else if frame.opcode == SERVER_WS_PING {
+                tcp_send(client, &server_websocket_frame(
+                    SERVER_WS_PONG, &frame.payload));
+            } else if frame.opcode == SERVER_WS_PONG {
+            } else if frame.opcode == SERVER_WS_CLOSE {
+                tcp_send(client, &server_websocket_frame(
+                    SERVER_WS_CLOSE, &frame.payload));
+                open = false;
+            } else if frame.opcode == 1
+                || frame.opcode == 2 {
+                if fragment_opcode != 0 {
+                    server_ws_protocol_close(client);
+                    open = false;
+                } else if frame.fin {
+                    var message = frame.payload.slice(
+                        0, frame.payload.len());
+                    var inflated_ok = true;
+                    if rsv1 {
+                        match server_ws_pmd_decompress(
+                                &message) {
+                            Some(plain) => {
+                                message = plain;
+                            },
+                            None => {
+                                inflated_ok = false;
+                            },
+                        };
+                    }
+                    if !inflated_ok {
+                        server_ws_protocol_close(client);
+                        open = false;
+                    } else {
+                        match handler(&message) {
+                            Some(reply) => {
+                                server_ws_send_reply(
+                                    client, frame.opcode,
+                                    &reply, use_deflate);
+                            },
+                            None => {},
+                        };
+                        handled = handled + 1;
+                    }
+                } else {
+                    fragment = frame.payload.slice(
+                        0, frame.payload.len());
+                    fragment_opcode = frame.opcode;
+                    fragment_rsv1 = rsv1;
+                }
+            } else if frame.opcode == 0 {
+                if fragment_opcode == 0 || rsv1 {
+                    server_ws_protocol_close(client);
+                    open = false;
+                } else {
+                    fragment = fragment + frame.payload;
+                    if frame.fin {
+                        var message = fragment.slice(
+                            0, fragment.len());
+                        var inflated_ok = true;
+                        if fragment_rsv1 {
+                            match server_ws_pmd_decompress(
+                                    &message) {
+                                Some(plain) => {
+                                    message = plain;
+                                },
+                                None => {
+                                    inflated_ok = false;
+                                },
+                            };
+                        }
+                        if !inflated_ok {
+                            server_ws_protocol_close(
+                                client);
+                            open = false;
+                        } else {
+                            match handler(&message) {
+                                Some(reply) => {
+                                    server_ws_send_reply(
+                                        client,
+                                        fragment_opcode,
+                                        &reply,
+                                        use_deflate);
+                                },
+                                None => {},
+                            };
+                            handled = handled + 1;
+                        }
+                        fragment = "";
+                        fragment_opcode = 0;
+                        fragment_rsv1 = false;
+                    }
+                }
+            }
+        }
+    }
+    tcp_close(client);
+    return handled;
+}
+
+fn server_ws_send_reply(client: Int, opcode: Int,
+                        reply: &String,
+                        use_deflate: Bool) -> Unit {
+    if use_deflate {
+        let compressed = server_ws_pmd_compress(reply);
+        if compressed.len() > 0
+            && compressed.len() < reply.len() {
+            tcp_send(client,
+                &server_websocket_frame_rsv1(
+                    opcode, &compressed));
+            return;
+        }
+    }
+    tcp_send(client,
+        &server_websocket_frame(opcode, reply));
 }
