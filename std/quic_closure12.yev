@@ -933,3 +933,205 @@ fn quic12_multi_close(server: &mut Quic12MultiServer)
     server.ccs = [];
     server.cc_peers = [];
 }
+
+// ------------------------------------------------------------
+// Stable aliases (closure36-a): this unit's public names
+// historically carry the closure-batch number that added
+// them (e.g. the `11` in `dns11_...`). The names below are
+// the stable, batch-free spellings; each is a pure alias
+// (type alias, constant alias, or one-line forwarding
+// function) for the original, which keeps working
+// unchanged (additions only). Prefer the stable spelling
+// in new code. Note: a type alias names the type (usable
+// in signatures) but struct literals still use the
+// original struct name. 60 aliases in this unit.
+fn quic_copy(s: &String) -> String {
+    return quic12_copy(s);
+}
+const QUIC_ALGO_RENO: Int = QUIC12_ALGO_RENO;
+const QUIC_ALGO_CUBIC: Int = QUIC12_ALGO_CUBIC;
+const QUIC_ALGO_BBR: Int = QUIC12_ALGO_BBR;
+fn quic_algo_name(algo: Int) -> String {
+    return quic12_algo_name(algo);
+}
+fn quic_choose_cc(
+    min_rtt_ms: Int,
+    smoothed_rtt_ms: Int,
+    loss_permille: Int,
+    cwnd_bytes: Int
+) -> Int {
+    return quic12_choose_cc(min_rtt_ms, smoothed_rtt_ms, loss_permille, cwnd_bytes);
+}
+fn quic_choose_cc_reason(
+    min_rtt_ms: Int,
+    smoothed_rtt_ms: Int,
+    loss_permille: Int,
+    cwnd_bytes: Int
+) -> String {
+    return quic12_choose_cc_reason(min_rtt_ms, smoothed_rtt_ms, loss_permille, cwnd_bytes);
+}
+const QUIC_HS_ACT_NONE: Int = QUIC12_HS_ACT_NONE;
+const QUIC_HS_ACT_ENTER_CSS: Int = QUIC12_HS_ACT_ENTER_CSS;
+const QUIC_HS_ACT_EXIT_CSS: Int = QUIC12_HS_ACT_EXIT_CSS;
+const QUIC_HS_ACT_EXIT_SLOW_START: Int = QUIC12_HS_ACT_EXIT_SLOW_START;
+const QUIC_HS_L: Int = QUIC12_HS_L;
+const QUIC_HS_CSS_ROUNDS: Int = QUIC12_HS_CSS_ROUNDS;
+const QUIC_HS_CSS_GROWTH_DIVISOR: Int = QUIC12_HS_CSS_GROWTH_DIVISOR;
+fn quic_hystart_eta(last_round_min_rtt_ms: Int) -> Int {
+    return quic12_hystart_eta(last_round_min_rtt_ms);
+}
+type QuicHyStart = Quic12HyStart;
+fn quic_hystart_new(initial_cwnd: Int) -> Quic12HyStart {
+    return quic12_hystart_new(initial_cwnd);
+}
+type QuicHyStartResult = Quic12HyStartResult;
+fn quic_hystart_on_ack(
+    hs: &mut Quic12HyStart,
+    acked_bytes: Int,
+    rtt_ms: Int,
+    cwnd: Int
+) -> Quic12HyStartResult {
+    return quic12_hystart_on_ack(hs, acked_bytes, rtt_ms, cwnd);
+}
+const QUIC_BBR_STARTUP: Int = QUIC12_BBR_STARTUP;
+const QUIC_BBR_DRAIN: Int = QUIC12_BBR_DRAIN;
+const QUIC_BBR_PROBE_BW: Int = QUIC12_BBR_PROBE_BW;
+const QUIC_BBR_PROBE_RTT: Int = QUIC12_BBR_PROBE_RTT;
+fn quic_bbr_state_name(state: Int) -> String {
+    return quic12_bbr_state_name(state);
+}
+fn quic_bbr_cycle_gain(index: Int) -> Float {
+    return quic12_bbr_cycle_gain(index);
+}
+type QuicBbr = Quic12Bbr;
+fn quic_bbr_new(max_datagram: Int, now_ms: Int) -> Quic12Bbr {
+    return quic12_bbr_new(max_datagram, now_ms);
+}
+fn quic_bbr_bdp(bbr: &Quic12Bbr) -> Int {
+    return quic12_bbr_bdp(bbr);
+}
+fn quic_bbr_pacing_rate(bbr: &Quic12Bbr) -> Float {
+    return quic12_bbr_pacing_rate(bbr);
+}
+fn quic_bbr_enter_probe_bw(bbr: &mut Quic12Bbr) -> Unit {
+    quic12_bbr_enter_probe_bw(bbr);
+}
+fn quic_bbr_on_ack(
+    bbr: &mut Quic12Bbr,
+    acked_bytes: Int,
+    interval_ms: Int,
+    rtt_ms: Int,
+    inflight_bytes: Int,
+    now_ms: Int
+) -> Unit {
+    quic12_bbr_on_ack(bbr, acked_bytes, interval_ms, rtt_ms, inflight_bytes, now_ms);
+}
+fn quic_bbr_on_loss(bbr: &mut Quic12Bbr, persistent: Bool) -> Bool {
+    return quic12_bbr_on_loss(bbr, persistent);
+}
+const QUIC_GATE_OK: Int = QUIC12_GATE_OK;
+const QUIC_GATE_CWND: Int = QUIC12_GATE_CWND;
+const QUIC_GATE_PACING: Int = QUIC12_GATE_PACING;
+type QuicCc = Quic12Cc;
+fn quic_cc_new(algo: Int, max_datagram: Int, now_ms: Int) -> Quic12Cc {
+    return quic12_cc_new(algo, max_datagram, now_ms);
+}
+fn quic_cc_cwnd(cc: &Quic12Cc) -> Int {
+    return quic12_cc_cwnd(cc);
+}
+fn quic_cc_ssthresh(cc: &Quic12Cc) -> Int {
+    return quic12_cc_ssthresh(cc);
+}
+fn quic_cc_pacing_rate(cc: &Quic12Cc) -> Float {
+    return quic12_cc_pacing_rate(cc);
+}
+fn quic_cc_refresh_pacer(cc: &mut Quic12Cc) -> Unit {
+    quic12_cc_refresh_pacer(cc);
+}
+type QuicGate = Quic12Gate;
+fn quic_cc_send_gate(
+    cc: &mut Quic12Cc,
+    bytes: Int,
+    now_ms: Int
+) -> Quic12Gate {
+    return quic12_cc_send_gate(cc, bytes, now_ms);
+}
+fn quic_cc_on_send(
+    cc: &mut Quic12Cc,
+    bytes: Int,
+    mark: Int,
+    now_ms: Int
+) -> Unit {
+    quic12_cc_on_send(cc, bytes, mark, now_ms);
+}
+fn quic_cc_congestion_event(
+    cc: &mut Quic12Cc,
+    event_time_ms: Int,
+    now_ms: Int,
+    persistent: Bool
+) -> Bool {
+    return quic12_cc_congestion_event(cc, event_time_ms, now_ms, persistent);
+}
+type QuicAckResult = Quic12AckResult;
+type QuicMultiServer = Quic12MultiServer;
+fn quic_multi_listen(
+    port: Int,
+    config: &QuicServerConfig,
+    max_conns: Int,
+    max_per_address: Int,
+    algo: Int
+) -> Result<Quic12MultiServer, String> {
+    return quic12_multi_listen(port, config, max_conns, max_per_address, algo);
+}
+fn quic_multi_sync_ccs(server: &mut Quic12MultiServer) -> Unit {
+    quic12_multi_sync_ccs(server);
+}
+fn quic_multi_pump(server: &mut Quic12MultiServer, wait_ms: Int) -> Int {
+    return quic12_multi_pump(server, wait_ms);
+}
+fn quic_multi_conn_count(server: &Quic12MultiServer) -> Int {
+    return quic12_multi_conn_count(server);
+}
+fn quic_multi_established_count(server: &Quic12MultiServer) -> Int {
+    return quic12_multi_established_count(server);
+}
+fn quic_round_robin(ready: &List<Bool>, cursor: Int) -> Int {
+    return quic12_round_robin(ready, cursor);
+}
+fn quic_multi_next_readable(server: &mut Quic12MultiServer) -> Int {
+    return quic12_multi_next_readable(server);
+}
+fn quic_multi_readable_stream(
+    server: &Quic12MultiServer,
+    slot: Int
+) -> Int {
+    return quic12_multi_readable_stream(server, slot);
+}
+fn quic_multi_stream_recv(
+    server: &mut Quic12MultiServer,
+    slot: Int,
+    stream_id: Int
+) -> QuicStreamRead {
+    return quic12_multi_stream_recv(server, slot, stream_id);
+}
+type QuicSendResult = Quic12SendResult;
+fn quic_multi_stream_send(
+    server: &mut Quic12MultiServer,
+    slot: Int,
+    stream_id: Int,
+    data: &String,
+    fin: Bool,
+    now_ms: Int
+) -> Quic12SendResult {
+    return quic12_multi_stream_send(server, slot, stream_id, data, fin, now_ms);
+}
+fn quic_multi_idle_slots(
+    server: &Quic12MultiServer,
+    now_ms: Int,
+    idle_ms: Int
+) -> List<Int> {
+    return quic12_multi_idle_slots(server, now_ms, idle_ms);
+}
+fn quic_multi_close(server: &mut Quic12MultiServer) -> Unit {
+    quic12_multi_close(server);
+}

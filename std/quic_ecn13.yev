@@ -324,3 +324,99 @@ fn quic26_ecn_recv(fd: Int) -> Quic26EcnDatagram {
         peer_port: udp_peer_port(fd)
     };
 }
+
+// ------------------------------------------------------------
+// Stable aliases (closure36-a): this unit's public names
+// historically carry the closure-batch number that added
+// them (e.g. the `11` in `dns11_...`). The names below are
+// the stable, batch-free spellings; each is a pure alias
+// (type alias, constant alias, or one-line forwarding
+// function) for the original, which keeps working
+// unchanged (additions only). Prefer the stable spelling
+// in new code. Note: a type alias names the type (usable
+// in signatures) but struct literals still use the
+// original struct name. 34 aliases in this unit.
+const QUIC_ECN_NOT_ECT: Int = QUIC13_ECN_NOT_ECT;
+const QUIC_ECN_ECT1: Int = QUIC13_ECN_ECT1;
+const QUIC_ECN_ECT0: Int = QUIC13_ECN_ECT0;
+const QUIC_ECN_CE: Int = QUIC13_ECN_CE;
+const QUIC_IPPROTO_IP: Int = QUIC13_IPPROTO_IP;
+const QUIC_IP_TOS: Int = QUIC13_IP_TOS;
+const QUIC_IP_RECVTOS: Int = QUIC13_IP_RECVTOS;
+const QUIC_IPPROTO_IPV6: Int = QUIC13_IPPROTO_IPV6;
+const QUIC_IPV6_TCLASS: Int = QUIC13_IPV6_TCLASS;
+const QUIC_IPV6_RECVTCLASS: Int = QUIC13_IPV6_RECVTCLASS;
+fn quic_ecn_mark_sendable(mark: Int) -> Bool {
+    return quic13_ecn_mark_sendable(mark);
+}
+fn quic_ecn_tos_byte(dscp: Int, mark: Int) -> Int {
+    return quic13_ecn_tos_byte(dscp, mark);
+}
+fn quic_ecn_of_tos_byte(tos: Int) -> Int {
+    return quic13_ecn_of_tos_byte(tos);
+}
+fn quic_dscp_of_tos_byte(tos: Int) -> Int {
+    return quic13_dscp_of_tos_byte(tos);
+}
+fn quic_ecn_remark_tos(tos: Int, mark: Int) -> Int {
+    return quic13_ecn_remark_tos(tos, mark);
+}
+fn quic_ipv4_checksum(header: &String) -> Int {
+    return quic13_ipv4_checksum(header);
+}
+fn quic_ecn_mark_ipv4_header(header: &String, mark: Int) -> String {
+    return quic13_ecn_mark_ipv4_header(header, mark);
+}
+fn quic_ecn_mark_ipv6_header(header: &String, mark: Int) -> String {
+    return quic13_ecn_mark_ipv6_header(header, mark);
+}
+fn quic_ecn_of_ipv4_header(header: &String) -> Int {
+    return quic13_ecn_of_ipv4_header(header);
+}
+fn quic_ecn_of_ipv6_header(header: &String) -> Int {
+    return quic13_ecn_of_ipv6_header(header);
+}
+fn quic_u32le(value: Int) -> String {
+    return quic13_u32le(value);
+}
+fn quic_u64le(value: Int) -> String {
+    return quic13_u64le(value);
+}
+fn quic_read_u32le(data: &String, at: Int) -> Int {
+    return quic13_read_u32le(data, at);
+}
+fn quic_cmsg_int(level: Int, ctype: Int, value: Int) -> String {
+    return quic13_cmsg_int(level, ctype, value);
+}
+fn quic_ecn_cmsg_ipv4(dscp: Int, mark: Int) -> String {
+    return quic13_ecn_cmsg_ipv4(dscp, mark);
+}
+fn quic_ecn_cmsg_ipv6(dscp: Int, mark: Int) -> String {
+    return quic13_ecn_cmsg_ipv6(dscp, mark);
+}
+fn quic_ecn_parse_cmsg(control: &String, is_ipv6: Bool) -> Int {
+    return quic13_ecn_parse_cmsg(control, is_ipv6);
+}
+fn quic_ecn_cmsg_for_gate(
+    gate_mark: Int,
+    dscp: Int,
+    is_ipv6: Bool
+) -> String {
+    return quic13_ecn_cmsg_for_gate(gate_mark, dscp, is_ipv6);
+}
+fn quic_ecn_mark_socket(fd: Int, dscp: Int, mark: Int) -> Bool {
+    return quic26_ecn_mark_socket(fd, dscp, mark);
+}
+fn quic_ecn_socket_mark(fd: Int) -> Int {
+    return quic26_ecn_socket_mark(fd);
+}
+fn quic_ecn_socket_dscp(fd: Int) -> Int {
+    return quic26_ecn_socket_dscp(fd);
+}
+fn quic_ecn_recv_enable(fd: Int) -> Bool {
+    return quic26_ecn_recv_enable(fd);
+}
+type QuicEcnDatagram = Quic26EcnDatagram;
+fn quic_ecn_recv(fd: Int) -> Quic26EcnDatagram {
+    return quic26_ecn_recv(fd);
+}

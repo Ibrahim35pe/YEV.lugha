@@ -1719,3 +1719,188 @@ fn regex11_posix_search_mixed(pattern: &String,
         }
     };
 }
+
+// ------------------------------------------------------------
+// Stable aliases (closure36-a): this unit's public names
+// historically carry the closure-batch number that added
+// them (e.g. the `11` in `dns11_...`). The names below are
+// the stable, batch-free spellings; each is a pure alias
+// (type alias, constant alias, or one-line forwarding
+// function) for the original, which keeps working
+// unchanged (additions only). Prefer the stable spelling
+// in new code. Note: a type alias names the type (usable
+// in signatures) but struct literals still use the
+// original struct name. 41 aliases in this unit.
+fn regex_dummy_re() -> Regex {
+    return regex11_dummy_re();
+}
+fn regex_dummy_bre() -> RegexBytes {
+    return regex11_dummy_bre();
+}
+fn regex_error(message: &String) -> Regex11 {
+    return regex11_error(message);
+}
+fn regex_copy(s: &String) -> String {
+    return regex11_copy(s);
+}
+fn regex_copy_strings(xs: &List<String>) -> List<String> {
+    return regex11_copy_strings(xs);
+}
+fn regex_leading_flags(pattern: &String) -> (Int, String, Int) {
+    return regex11_leading_flags(pattern);
+}
+fn regex_flags_byte_mode(flags: &String) -> Bool {
+    return regex11_flags_byte_mode(flags);
+}
+fn regex_flags_without_u(flags: &String) -> String {
+    return regex11_flags_without_u(flags);
+}
+fn regex_contains_byte_flag(pattern: &String) -> Bool {
+    return regex11_contains_byte_flag(pattern);
+}
+fn regex_mode_switches(pattern: &String) -> (Bool, Bool) {
+    return regex11_mode_switches(pattern);
+}
+fn regex_is_mixed(re: &Regex11) -> Bool {
+    return regex11_is_mixed(re);
+}
+fn regex_capture_named(
+    re: &Regex11,
+    text: &String,
+    name: &String
+) -> Option<(Int, Int)> {
+    return regex11_capture_named(re, text, name);
+}
+fn regex_multi_fold(cp: Int) -> String {
+    return regex11_multi_fold(cp);
+}
+fn regex_is_turkic(locale: &String) -> Bool {
+    return regex11_is_turkic(locale);
+}
+type RegexFolded = Regex11Folded;
+fn regex_full_fold_locale(text: &String, locale: &String) -> Regex11Folded {
+    return regex11_full_fold_locale(text, locale);
+}
+fn regex_unfold_span(
+    folded: &Regex11Folded,
+    start: Int,
+    end: Int) -> (Int, Int
+) {
+    return regex11_unfold_span(folded, start, end);
+}
+fn regex_escape_literal(s: &String) -> String {
+    return regex11_escape_literal(s);
+}
+fn regex_decode_escape_cp(pattern: &String, pos: Int) -> (Int, Int) {
+    return regex11_decode_escape_cp(pattern, pos);
+}
+type RegexRewrite = Regex11Rewrite;
+fn regex_rewrite_error(message: &String) -> Regex11Rewrite {
+    return regex11_rewrite_error(message);
+}
+fn regex_rewrite_class(
+    pattern: &String,
+    pos: Int,
+    locale: &String) -> (Bool, String, Int, String
+) {
+    return regex11_rewrite_class(pattern, pos, locale);
+}
+fn regex_rewrite_pattern(
+    pattern: &String,
+    locale: &String
+) -> Regex11Rewrite {
+    return regex11_rewrite_pattern(pattern, locale);
+}
+type RegexFoldMatch = Regex11FoldMatch;
+fn regex_full_fold_search_locale(
+    pattern: &String,
+    text: &String,
+    locale: &String
+) -> Regex11FoldMatch {
+    return regex11_full_fold_search_locale(pattern, text, locale);
+}
+fn regex_full_fold_search(
+    pattern: &String,
+    text: &String
+) -> Regex11FoldMatch {
+    return regex11_full_fold_search(pattern, text);
+}
+type RegexPosix = Regex11Posix;
+type RegexWalk = Regex11Walk;
+fn regex_caps_better(a: &List<Int>, b: &List<Int>) -> Bool {
+    return regex11_caps_better(a, b);
+}
+fn regex_walk_key(state: Int, pos: Int, caps: &List<Int>) -> String {
+    return regex11_walk_key(state, pos, caps);
+}
+fn regex_walk(
+    w: &mut Regex11Walk,
+    state: Int,
+    pos: Int,
+    caps: &List<Int>
+) -> Unit {
+    regex11_walk(w, state, pos, caps);
+}
+fn regex_posix_walk_at_budget(
+    re: &Regex,
+    text: &String,
+    start_pos: Int,
+    budget: Int
+) -> Regex11Posix {
+    return regex11_posix_walk_at_budget(re, text, start_pos, budget);
+}
+fn regex_caps_dominates(
+    a: &List<Int>,
+    b: &List<Int>,
+    group_count: Int
+) -> Bool {
+    return regex11_caps_dominates(a, b, group_count);
+}
+fn regex_posix_tdfa_at_budget(
+    re: &Regex,
+    text: &String,
+    start_pos: Int,
+    budget: Int
+) -> Regex11Posix {
+    return regex11_posix_tdfa_at_budget(re, text, start_pos, budget);
+}
+fn regex_posix_captures_at_budget(
+    re: &Regex,
+    text: &String,
+    start_pos: Int,
+    budget: Int
+) -> Regex11Posix {
+    return regex11_posix_captures_at_budget(re, text, start_pos, budget);
+}
+fn regex_posix_captures_at(
+    re: &Regex,
+    text: &String,
+    start_pos: Int
+) -> Regex11Posix {
+    return regex11_posix_captures_at(re, text, start_pos);
+}
+fn regex_posix_captures_from(
+    re: &Regex,
+    text: &String,
+    any_start: Bool
+) -> Regex11Posix {
+    return regex11_posix_captures_from(re, text, any_start);
+}
+fn regex_posix_captures(re: &Regex, text: &String) -> Regex11Posix {
+    return regex11_posix_captures(re, text);
+}
+fn regex_posix_captures_any_start(
+    re: &Regex,
+    text: &String
+) -> Regex11Posix {
+    return regex11_posix_captures_any_start(re, text);
+}
+fn regex_posix_search(pattern: &String, text: &String) -> Regex11Posix {
+    return regex11_posix_search(pattern, text);
+}
+fn regex_posix_search_mixed(
+    pattern: &String,
+    text: &String
+) -> Regex11Posix {
+    return regex11_posix_search_mixed(pattern, text);
+}

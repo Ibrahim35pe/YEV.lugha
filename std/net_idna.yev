@@ -10,7 +10,10 @@
 // it before dialing, and the mapping is the full case
 // folding of std/text.yev (ß -> ss under transitional
 // processing, final sigma, dotted capital I) plus NFC,
-// not the runtime's ASCII/Latin-1/Greek/Cyrillic subset.
+// not the old runtime subset. Since closure34a the
+// x86-64 runtime itself does full UTS #46 in the resolver
+// path; this unit remains the portable YEV surface (and
+// the AArch64 path) with the declared subset below.
 //
 // What is implemented, honestly scoped:
 //   * RFC 3492 punycode encode/decode for a label.

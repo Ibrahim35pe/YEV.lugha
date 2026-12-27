@@ -2,7 +2,8 @@
 //
 // Typed surface over the runtime socket builtins: hostname
 // resolution (IPv4/IPv6 literals, localhost, /etc/hosts and
-// DNS on x86-64; the platform resolver on AArch64), TCP dial
+// DNSSEC-validating DNS with UTS #46 IDNA processing on
+// x86-64; the platform resolver on AArch64), TCP dial
 // with connect timeout and retry/backoff, dual-stack and
 // address-specific listeners, UDP connected and unconnected
 // datagrams with broadcast/multicast, socket options
@@ -875,9 +876,27 @@ fn tcp_conn_recv_exact_deadline(conn: &TcpConn, n: Int,
     return Result::Ok(out);
 }
 
-// IDNA: net_idna_to_ascii is the runtime builtin (the
-// resolver applies it to every host argument); decoding
-// back to Unicode is here in YEV.
+// IDNA: net_idna_to_ascii is the runtime builtin (full
+// UTS #46 nontransitional processing; the resolver applies
+// it to every host argument before any DNS query);
+// decoding back to Unicode is here in YEV.
+//
+// DNSSEC: the x86-64 resolver validates the chain of trust
+// from the built-in root anchor (DS/RRSIG/NSEC/NSEC3) and
+// fails closed on bogus data. net_dnssec_last_status()
+// reports the last DNS resolution: 0 none, 1 secure,
+// 2 insecure (proven no-DS delegation), 3 bogus, 4 off
+// (YEV_DNSSEC=off). YEV_DNS_NAMESERVER="ip[:port]" and
+// YEV_DNSSEC_ANCHOR="zone=tag,alg,digest,hex[;...]"
+// override the server/anchor for tests; malformed values
+// fail closed.
+fn net_dnssec_status_name(status: Int) -> String {
+    if status == 1 { return "secure"; }
+    if status == 2 { return "insecure"; }
+    if status == 3 { return "bogus"; }
+    if status == 4 { return "off"; }
+    return "none";
+}
 fn net_utf8_encode_cp(cp: Int) -> String {
     if cp < 0 || cp > 1114111 || (cp >= 55296 && cp < 57344) {
         return "";

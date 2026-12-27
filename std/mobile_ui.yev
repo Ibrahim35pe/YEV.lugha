@@ -679,30 +679,15 @@ fn mui_font_size(app: &MuiApp, style: Int) -> Int {
     let base = mui_base_font_size(app, style);
     return mui_max((base * app.font_scale_milli + 500) / 1000, 1);
 }
-// Average glyph advance is 3/5 of the font size; text measures
-// by Unicode codepoints (closure fix: Arabic measured 2x wide
-// when counted by UTF-8 bytes). Longest line wins.
+// Text width in dp, measured with the real text engine at the
+// exact scale the renderer draws (closure34-d). The old estimate
+// (3/5 of the font size per codepoint) understated the drawn
+// width by ~40%, so Arabic and Latin labels overflowed their
+// buttons/cards and centering drifted.
 fn mui_text_width(app: &MuiApp, text: &String, style: Int) -> Int {
-    let font = mui_font_size(app, style);
-    var best = 0;
-    var line = 0;
-    let cps = gfx_utf8_decode(text);
-    var i = 0;
-    while i < cps.len() {
-        if cps[i] == 10 {
-            if line > best {
-                best = line;
-            }
-            line = 0;
-        } else if cps[i] != 13 {
-            line = line + 1;
-        }
-        i = i + 1;
-    }
-    if line > best {
-        best = line;
-    }
-    return best * font * 3 / 5;
+    let px = gfx_measure_text_milli(
+        text, mui_render_scale_milli(app, style));
+    return mui_px_to_dp(app, px);
 }
 fn mui_line_height(app: &MuiApp, style: Int) -> Int {
     return mui_max(mui_font_size(app, style) * 7 / 5, 1);
@@ -4572,7 +4557,15 @@ fn mui_maybe_disabled(color: Int, enabled: Bool) -> Int {
     }
     return gfx_lerp_color(color, GFX_GRAY, 600);
 }
-// Bitmap-font scale for a node's text at the app density.
+// Text scale for a node's text at the app density, in
+// milli-scale (1000 = scale 1). The outline font's em is
+// 9.6 * scale px; mapping em to ~1.1x the dp font size keeps
+// Arabic ascenders/dots legible at body sizes without the old
+// integer-scale jumps (closure34-d).
+fn mui_render_scale_milli(app: &MuiApp, style: Int) -> Int {
+    let px = mui_dp_to_px(app, mui_font_size(app, style));
+    return mui_clamp(px * 115, 500, 12000);
+}
 fn mui_render_text_scale(app: &MuiApp, style: Int) -> Int {
     let px = mui_dp_to_px(app, mui_font_size(app, style));
     return mui_clamp(px / 7, 1, 8);
@@ -4580,23 +4573,24 @@ fn mui_render_text_scale(app: &MuiApp, style: Int) -> Int {
 fn mui_draw_text_dp(app: &MuiApp, canvas: &mut GfxCanvas, x: Int,
                     y: Int, text: &String, color: Int,
                     style: Int) -> Unit {
-    // Unicode-aware: Arabic runs shape RTL, other codepoints are
-    // one glyph each (closure fix; was one '?' per UTF-8 byte).
-    let _ = gfx_draw_text_unicode(canvas, mui_dp_to_px(app, x),
-                                  mui_dp_to_px(app, y), text, color,
-                                  mui_render_text_scale(app, style));
+    // Text engine: Arabic shaping, bidi ordering of mixed
+    // Arabic/English/numbers, anti-aliased rasterization
+    // (closure34-d).
+    let _ = gfx_draw_text_milli(
+        canvas, mui_dp_to_px(app, x), mui_dp_to_px(app, y),
+        text, color, mui_render_scale_milli(app, style));
 }
 fn mui_draw_centered(app: &MuiApp, canvas: &mut GfxCanvas, x: Int,
                      y: Int, w: Int, h: Int, text: &String,
                      color: Int, style: Int) -> Unit {
-    let scale = mui_render_text_scale(app, style);
-    let tw = gfx_measure_text_unicode(text, scale);
-    let th = gfx_text_height(text, scale);
-    let _ = gfx_draw_text_unicode(
+    let scale_milli = mui_render_scale_milli(app, style);
+    let tw = gfx_measure_text_milli(text, scale_milli);
+    let th = gfx_text_height_milli(text, scale_milli);
+    let _ = gfx_draw_text_milli(
         canvas,
         mui_dp_to_px(app, x) + (mui_dp_to_px(app, w) - tw) / 2,
         mui_dp_to_px(app, y) + (mui_dp_to_px(app, h) - th) / 2,
-        text, color, scale);
+        text, color, scale_milli);
 }
 fn mui_fill_dp(app: &MuiApp, canvas: &mut GfxCanvas, x: Int,
                y: Int, w: Int, h: Int, color: Int) -> Unit {
@@ -4987,9 +4981,16 @@ fn mui_render_node(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
             (x + w - text_x - 12)
                 / mui_max(mui_text_width(app, &"M", MUI_TEXT_BODY),
                           1), 0);
-        if shown.len() > max_chars && max_chars > 0 {
-            shown = shown.slice(shown.len() - max_chars,
-                                shown.len());
+        // Trim by codepoints, never bytes (Arabic UTF-8).
+        let shown_all = gfx_utf8_decode(&shown);
+        if shown_all.len() > max_chars && max_chars > 0 {
+            var tail = "";
+            var ti = shown_all.len() - max_chars;
+            while ti < shown_all.len() {
+                tail += gfx_utf8_encode_one(shown_all[ti]);
+                ti = ti + 1;
+            }
+            shown = tail;
         }
         mui_draw_text_dp(app, canvas, text_x, value_y, &shown,
                          shown_color, MUI_TEXT_BODY);

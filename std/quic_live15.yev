@@ -2011,3 +2011,340 @@ fn quic20_is_persistent_congestion(
     }
     return 0;
 }
+
+// ------------------------------------------------------------
+// Stable aliases (closure36-a): this unit's public names
+// historically carry the closure-batch number that added
+// them (e.g. the `11` in `dns11_...`). The names below are
+// the stable, batch-free spellings; each is a pure alias
+// (type alias, constant alias, or one-line forwarding
+// function) for the original, which keeps working
+// unchanged (additions only). Prefer the stable spelling
+// in new code. Note: a type alias names the type (usable
+// in signatures) but struct literals still use the
+// original struct name. 68 aliases in this unit.
+const QUIC_EARLY_NONE: Int = QUIC15_EARLY_NONE;
+const QUIC_EARLY_OFFERED: Int = QUIC15_EARLY_OFFERED;
+const QUIC_EARLY_ACCEPTED: Int = QUIC15_EARLY_ACCEPTED;
+const QUIC_EARLY_REJECTED: Int = QUIC15_EARLY_REJECTED;
+const QUIC_EARLY_DISCARDED: Int = QUIC15_EARLY_DISCARDED;
+type QuicBinding = Quic15Binding;
+fn quic_binding_new(replay_capacity: Int) -> Quic15Binding {
+    return quic15_binding_new(replay_capacity);
+}
+fn quic_install_initial_keys(
+    conn: &mut QuicConn,
+    binding: &Quic15Binding,
+    dcid: &List<Int>
+) -> Bool {
+    return quic15_install_initial_keys(conn, binding, dcid);
+}
+fn quic_bind_chosen(
+    conn: &mut QuicConn,
+    binding: &mut Quic15Binding,
+    version: Int,
+    dcid: &List<Int>
+) -> Bool {
+    return quic15_bind_chosen(conn, binding, version, dcid);
+}
+fn quic_bind_version(
+    conn: &mut QuicConn,
+    binding: &mut Quic15Binding,
+    peer_versions: &List<Int>,
+    dcid: &List<Int>
+) -> Int {
+    return quic15_bind_version(conn, binding, peer_versions, dcid);
+}
+fn quic_long_header(
+    logical_type: Int,
+    version: Int,
+    dcid: &List<Int>,
+    scid: &List<Int>,
+    token: &List<Int>,
+    length: Int
+) -> List<Int> {
+    return quic15_long_header(logical_type, version, dcid, scid, token, length);
+}
+fn quic_version_negotiation_choice(
+    binding: &Quic15Binding,
+    packet: &List<Int>
+) -> Int {
+    return quic15_version_negotiation_choice(binding, packet);
+}
+fn quic_frame_allowed_early(kind: Int) -> Bool {
+    return quic15_frame_allowed_early(kind);
+}
+fn quic_install_remembered(
+    conn: &mut QuicConn,
+    binding: &mut Quic15Binding,
+    max_data: Int,
+    max_stream_data: Int,
+    max_streams_bidi: Int,
+    max_streams_uni: Int
+) -> Unit {
+    quic15_install_remembered(conn, binding, max_data, max_stream_data, max_streams_bidi, max_streams_uni);
+}
+fn quic_client_offer_early(
+    conn: &mut QuicConn,
+    binding: &mut Quic15Binding,
+    psk: &List<Int>,
+    suite: Int,
+    client_hello_hash: &List<Int>,
+    ticket_version: Int,
+    max_early_data: Int,
+    remembered_max_data: Int,
+    remembered_max_stream_data: Int,
+    remembered_max_streams_bidi: Int,
+    remembered_max_streams_uni: Int
+) -> QuicEarlyDataDecision {
+    return quic15_client_offer_early(conn, binding, psk, suite, client_hello_hash, ticket_version, max_early_data, remembered_max_data, remembered_max_stream_data, remembered_max_streams_bidi, remembered_max_streams_uni);
+}
+fn quic_server_accept_early(
+    conn: &mut QuicConn,
+    binding: &mut Quic15Binding,
+    offer: &QuicEarlyDataOffer,
+    psk: &List<Int>,
+    suite: Int,
+    client_hello_hash: &List<Int>,
+    ticket: &List<Int>,
+    client_random: &List<Int>,
+    now_ms: Int,
+    remembered_max_stream_data: Int,
+    remembered_max_streams_uni: Int
+) -> QuicEarlyDataDecision {
+    return quic15_server_accept_early(conn, binding, offer, psk, suite, client_hello_hash, ticket, client_random, now_ms, remembered_max_stream_data, remembered_max_streams_uni);
+}
+type QuicPacketResult = Quic15PacketResult;
+fn quic_packet_fail(reason: &String) -> Quic15PacketResult {
+    return quic15_packet_fail(reason);
+}
+fn quic_protect_long(
+    conn: &mut QuicConn,
+    binding: &Quic15Binding,
+    logical_type: Int,
+    space: Int,
+    keys: &QuicKeys,
+    frames: &List<QuicFrame>,
+    record_stream_id: Int,
+    record_stream_offset: Int,
+    record_stream_len: Int,
+    record_stream_fin: Bool
+) -> Quic15PacketResult {
+    return quic15_protect_long(conn, binding, logical_type, space, keys, frames, record_stream_id, record_stream_offset, record_stream_len, record_stream_fin);
+}
+fn quic_send_early_stream(
+    conn: &mut QuicConn,
+    binding: &mut Quic15Binding,
+    stream_id: Int,
+    data: &List<Int>,
+    fin: Bool
+) -> Quic15PacketResult {
+    return quic15_send_early_stream(conn, binding, stream_id, data, fin);
+}
+fn quic_send_early_frames(
+    conn: &mut QuicConn,
+    binding: &mut Quic15Binding,
+    frames: &List<QuicFrame>
+) -> Quic15PacketResult {
+    return quic15_send_early_frames(conn, binding, frames);
+}
+fn quic_send_early_datagram(
+    conn: &mut QuicConn,
+    binding: &mut Quic15Binding,
+    stream_id: Int,
+    data: &List<Int>,
+    fin: Bool
+) -> Quic15PacketResult {
+    return quic15_send_early_datagram(conn, binding, stream_id, data, fin);
+}
+type QuicRecvResult = Quic15RecvResult;
+fn quic_recv_fail(reason: &String) -> Quic15RecvResult {
+    return quic15_recv_fail(reason);
+}
+fn quic_recv_early_packet(
+    conn: &mut QuicConn,
+    binding: &mut Quic15Binding,
+    packet: &List<Int>
+) -> Quic15RecvResult {
+    return quic15_recv_early_packet(conn, binding, packet);
+}
+fn quic_client_early_verdict(
+    conn: &mut QuicConn,
+    binding: &mut Quic15Binding,
+    accepted: Bool
+) -> Bool {
+    return quic15_client_early_verdict(conn, binding, accepted);
+}
+fn quic_discard_early(binding: &mut Quic15Binding) -> Unit {
+    quic15_discard_early(binding);
+}
+fn quic_next_app_secret(
+    binding: &Quic15Binding,
+    secret: &List<Int>,
+    suite: Int
+) -> List<Int> {
+    return quic15_next_app_secret(binding, secret, suite);
+}
+fn quic_send_initial_crypto(
+    conn: &mut QuicConn,
+    binding: &mut Quic15Binding,
+    crypto_data: &List<Int>
+) -> Quic15PacketResult {
+    return quic15_send_initial_crypto(conn, binding, crypto_data);
+}
+fn quic_recv_initial_packet(
+    conn: &mut QuicConn,
+    binding: &mut Quic15Binding,
+    packet: &List<Int>
+) -> Quic15RecvResult {
+    return quic15_recv_initial_packet(conn, binding, packet);
+}
+fn quic_chr(b: Int) -> String {
+    return quic16_chr(b);
+}
+fn quic_early_data_ext_client() -> String {
+    return quic16_early_data_ext_client();
+}
+fn quic_early_data_ext_ticket(max_early: Int) -> String {
+    return quic16_early_data_ext_ticket(max_early);
+}
+fn quic_early_data_ext_parse(ext: &String, is_ticket: Bool) -> Int {
+    return quic16_early_data_ext_parse(ext, is_ticket);
+}
+fn quic_psk_obfuscated_age(age_ms: Int, age_add: Int) -> Int {
+    return quic16_psk_obfuscated_age(age_ms, age_add);
+}
+fn quic_psk_age_within(
+    obfuscated: Int,
+    age_add: Int,
+    server_age_ms: Int,
+    tolerance_ms: Int
+) -> Bool {
+    return quic16_psk_age_within(obfuscated, age_add, server_age_ms, tolerance_ms);
+}
+fn quic_ecn_ack_valid(
+    prev0: Int,
+    prev1: Int,
+    prevce: Int,
+    ect0: Int,
+    ect1: Int,
+    ce: Int,
+    acked: Int
+) -> Bool {
+    return quic16_ecn_ack_valid(prev0, prev1, prevce, ect0, ect1, ce, acked);
+}
+fn quic_pacing_delay_us(bytes: Int, rate_bps: Int) -> Int {
+    return quic16_pacing_delay_us(bytes, rate_bps);
+}
+const QUIC_EXT_PRE_SHARED_KEY: Int = QUIC17_EXT_PRE_SHARED_KEY;
+const QUIC_EXT_EARLY_DATA: Int = QUIC17_EXT_EARLY_DATA;
+const QUIC_EXT_PSK_MODES: Int = QUIC17_EXT_PSK_MODES;
+const QUIC_PSK_DHE_KE: Int = QUIC17_PSK_DHE_KE;
+fn quic_hello_ext_len_at(hello: &List<Int>) -> Int {
+    return quic17_hello_ext_len_at(hello);
+}
+fn quic_hello_ext_position(hello: &List<Int>, wanted: Int) -> Int {
+    return quic17_hello_ext_position(hello, wanted);
+}
+fn quic_psk_client_hello(
+    base: &List<Int>,
+    identity: &List<Int>,
+    psk: &List<Int>,
+    suite: Int,
+    is_resumption: Bool,
+    obfuscated_age: Int,
+    offer_early_data: Bool
+) -> List<Int> {
+    return quic17_psk_client_hello(base, identity, psk, suite, is_resumption, obfuscated_age, offer_early_data);
+}
+type QuicPskOffer = Quic17PskOffer;
+fn quic_psk_offer_bad(error: &String) -> Quic17PskOffer {
+    return quic17_psk_offer_bad(error);
+}
+fn quic_psk_offer_parse(hello: &List<Int>, suite: Int) -> Quic17PskOffer {
+    return quic17_psk_offer_parse(hello, suite);
+}
+fn quic_psk_binder_valid(
+    hello: &List<Int>,
+    psk: &List<Int>,
+    suite: Int,
+    is_resumption: Bool
+) -> Bool {
+    return quic17_psk_binder_valid(hello, psk, suite, is_resumption);
+}
+fn quic_psk_selected_ext(index: Int) -> List<Int> {
+    return quic17_psk_selected_ext(index);
+}
+fn quic_psk_selected_parse(ext: &List<Int>) -> Int {
+    return quic17_psk_selected_parse(ext);
+}
+fn quic_ee_early_data_state(ee: &List<Int>) -> Int {
+    return quic17_ee_early_data_state(ee);
+}
+const QUIC_CC_CUBIC: Int = QUIC18_CC_CUBIC;
+const QUIC_CC_BBR: Int = QUIC18_CC_BBR;
+fn quic_ecn_counts(marks: &List<Int>) -> List<Int> {
+    return quic18_ecn_counts(marks);
+}
+fn quic_ce_response_factor_milli(prev_ce: Int, new_ce: Int) -> Int {
+    return quic18_ce_response_factor_milli(prev_ce, new_ce);
+}
+fn quic_cc_select(loss_ppm: Int, rtt_us: Int, bw_bps: Int) -> Int {
+    return quic18_cc_select(loss_ppm, rtt_us, bw_bps);
+}
+fn quic_hystart_exit(rtt_min_us: Int, rtt_cur_us: Int) -> Int {
+    return quic18_hystart_exit(rtt_min_us, rtt_cur_us);
+}
+fn quic_pacing_tokens(
+    current: Int,
+    capacity: Int,
+    rate_bps: Int,
+    elapsed_us: Int
+) -> Int {
+    return quic18_pacing_tokens(current, capacity, rate_bps, elapsed_us);
+}
+const QUIC_CLOCK_GRANULARITY_US: Int = QUIC19_CLOCK_GRANULARITY_US;
+fn quic_ack_delay_decode(encoded: Int, exponent: Int) -> Int {
+    return quic19_ack_delay_decode(encoded, exponent);
+}
+fn quic_rtt_update(
+    smoothed_us: Int,
+    var_us: Int,
+    min_us: Int,
+    latest_us: Int,
+    ack_delay_us: Int,
+    max_ack_delay_us: Int,
+    handshake_confirmed: Bool
+) -> List<Int> {
+    return quic19_rtt_update(smoothed_us, var_us, min_us, latest_us, ack_delay_us, max_ack_delay_us, handshake_confirmed);
+}
+fn quic_pto_us(
+    smoothed_us: Int,
+    var_us: Int,
+    max_ack_delay_us: Int,
+    backoff: Int
+) -> Int {
+    return quic19_pto_us(smoothed_us, var_us, max_ack_delay_us, backoff);
+}
+const QUIC_PACKET_THRESHOLD: Int = QUIC20_PACKET_THRESHOLD;
+const QUIC_PERSISTENT_THRESHOLD: Int = QUIC20_PERSISTENT_THRESHOLD;
+fn quic_loss_delay_us(latest_us: Int, smoothed_us: Int) -> Int {
+    return quic20_loss_delay_us(latest_us, smoothed_us);
+}
+fn quic_packet_lost(
+    packet_number: Int,
+    largest_acked: Int,
+    sent_us: Int,
+    now_us: Int,
+    latest_us: Int,
+    smoothed_us: Int
+) -> Int {
+    return quic20_packet_lost(packet_number, largest_acked, sent_us, now_us, latest_us, smoothed_us);
+}
+fn quic_persistent_congestion_us(
+    smoothed_us: Int,
+    var_us: Int,
+    max_ack_delay_us: Int
+) -> Int {
+    return quic20_persistent_congestion_us(smoothed_us, var_us, max_ack_delay_us);
+}
