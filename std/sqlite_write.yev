@@ -73,12 +73,14 @@
 //     on recovery and truncated on the next commit. Reader
 //     handles hold snapshot images, so readers never block
 //     the writer and see the database as of their open; a
-//     stale handle writing or checkpointing over a newer WAL
-//     is refused by name. Model boundary: one writer at a
-//     time, and no live SQLite connection may hold the
-//     database while YEV writes/checkpoints WAL (detected via
-//     the -shm wal-index, which YEV does not maintain, and
-//     refused by name rather than risking lost frames).
+//     stale handle writing over a newer WAL is refused by
+//     name. The -shm wal-index is maintained live under
+//     SQLite's own protocol (POSIX byte-range locks, hash
+//     table, read marks; closure batch 25), so YEV commits
+//     and checkpoints beside a live foreign SQLite
+//     connection: its snapshot readers are undisturbed, its
+//     fresh readers see YEV frames, and a contended writer
+//     or checkpoint lock is a named busy refusal.
 //  9. CHECK constraints (column and table, named and
 //     unnamed), FOREIGN KEY enforcement under
 //     sqlitew_set_foreign_keys (default off, as in SQLite):
@@ -143,20 +145,19 @@
 // skipped), ALTER
 // TABLE add/rename/drop column and rename table (closure
 // pass, named refusals in that section), no UTF-16
-// databases (refused), no -shm wal-index
-// maintenance (see the WAL model boundary in 8), and no
-// concurrent writers (single-writer model, with stale-writer
-// detection in WAL mode). Durability (wave 11): journal, WAL
+// databases (refused), and no concurrent writers beyond
+// SQLite's one-writer-at-a-time WAL rule (the write lock
+// serialises YEV and foreign writers; a stale handle is
+// refused by name). Durability (wave 11): journal, WAL
 // and main-file writes are fsynced in commit order and the
 // containing directory is fsynced after journal/WAL creation
 // and deletion, and every persist/checkpoint/journal-mode
 // change/recovery runs under an exclusive non-blocking flock
 // on "<path>-yevlock" (a contended writer fails fast with
 // "database is locked by another writer" instead of
-// interleaving file writes). This is not SQLite's own POSIX
-// byte-range locking: a live SQLite connection is still
-// detected/refused only as described in 8, and there is no
-// pwrite, so whole-file rewrites remain. The page image is
+// interleaving file writes). WAL commits/checkpoints also
+// take SQLite's own POSIX byte-range locks on the -shm
+// wal-index (see 8). The page image is
 // held in memory; rollback
 // mode rewrites the whole file per commit and WAL checkpoint
 // rewrites the main file, so this is not yet a
@@ -4455,15 +4456,13 @@ fn sqlitew_persist_unlocked(db: &mut SqliteWDb) -> Bool {
 // own page image, so a reader never blocks the writer and
 // sees the database as of its open -- the same isolation a
 // SQLite WAL read transaction gives). Commit appends frames
-// for changed pages only; checkpoint copies the committed
-// image into the main file and truncates the WAL. There is
-// no -shm index: readers here replay the WAL themselves, and
-// SQLite readers build their own -shm from the WAL, so the
-// files stay fully interoperable. Checkpointing while another
-// SQLite connection holds a read snapshot is outside the
-// model (SQLite would defer the WAL restart; this writer
-// truncates), so checkpoint/close only when no foreign reader
-// is active -- ordinary commits never disturb readers.
+// for changed pages only; checkpoint copies frames up to
+// the smallest active read mark into the main file. The
+// -shm wal-index is maintained live (closure batch 25
+// section below), so a foreign SQLite connection may hold
+// the database throughout: ordinary commits never disturb
+// its readers, and checkpoint/close defer truncation
+// while a reader holds an older snapshot, as SQLite does.
 
 fn sqlitew_wal_path(path: &String) -> String {
     return path.slice(0, path.len()) + "-wal";
@@ -4554,21 +4553,765 @@ fn sqlitew_wal_shm_present(db: &SqliteWDb) -> Bool {
         Err(e) => { return false; }
     };
 }
-fn sqlitew_persist_wal(db: &mut SqliteWDb) -> Bool {
-    if sqlitew_wal_shm_present(db) {
-        // A live SQLite connection maintains the -shm
-        // wal-index; appending frames it does not know about
-        // could lose them when it checkpoints on close.
-        // Refuse by name instead of corrupting.
-        return sqlitew_fail(db,
-            &"WAL database is open in another SQLite connection (-shm present): close it before writing");
+// ---- Closure batch 25 track A: live -shm maintenance ----
+//
+// The wal-index is now maintained live, beside a concurrent
+// foreign SQLite connection, following SQLite's own protocol
+// (verified empirically against Python sqlite3 3.45.1):
+//
+//   * Layout: 32768-byte regions. Region 0: 48-byte header,
+//     its duplicate at 48, six u32 marks at 96 (aReadMark[0]
+//     is the checkpoint mark, aReadMark[1] the empty-snapshot
+//     reader slot, aReadMark[2..5] reader slots), the lock
+//     bytes at 120..127, the dead-man's-switch byte at 128
+//     (with a u32 at 128 mirroring the checkpoint/recovery
+//     frame count), aPgno[4062] u32 at 136, aHash[8192] u16
+//     at 16384. Later regions: aPgno at the region base,
+//     aHash at +16384, 4062 frames per region. Header fields
+//     are native-endian (little-endian here); the salt words
+//     are the WAL header's salt bytes read natively.
+//   * Hash: slot = (pgno * 383) & 8191, linear probing to
+//     the first empty slot; the slot holds the frame number
+//     within its region, aPgno[frame-1] the page number.
+//   * Locks (POSIX fcntl byte ranges on the -shm file):
+//     120 write, 121 checkpoint, 122 recover, 123..127 the
+//     five reader slots (shared), 128 dead-man's switch
+//     (shared while a connection is live; the last connection
+//     to close takes it exclusively and removes the files).
+//     All locks here are non-blocking: contention is a named
+//     busy refusal, never a wait and never corruption.
+//   * Append: DMS shared + write exclusive, verify the WAL
+//     still matches this handle, append+fsync frames, insert
+//     hash/pgno entries, then publish the new header
+//     (duplicate copy first, then the first copy) with
+//     mxFrame/nPage/frame-checksum/iChange updated. A reader
+//     holding an older snapshot keeps its read mark and is
+//     undisturbed; a fresh reader sees the new frames.
+//   * Checkpoint: checkpoint lock (plus write lock for
+//     RESTART/TRUNCATE), copy frames up to the smallest
+//     active read mark into the main file, publish the
+//     checkpoint mark. Active readers are detected by
+//     probing their slot locks, not by stale mark values.
+//   * Recovery: a missing/empty/invalid/behind index is
+//     rebuilt from the WAL under the recover lock when no
+//     reader is active; with an active reader it refuses.
+//
+// POSIX lock caveat honoured throughout: closing any fd for
+// the -shm file in this process would drop its locks, so
+// while a live session is open nothing else opens the -shm
+// (no read_file/write_file on it; pread/pwrite on the held
+// fd only), and sessions are never nested.
+
+const SQLITEW_SHM_REGION: Int = 32768;
+const SQLITEW_SHM_FRAMES_PER_REGION: Int = 4062;
+const SQLITEW_SHM_HASH_SIZE: Int = 8192;
+const SQLITEW_SHM_LOCK_WRITE: Int = 120;
+const SQLITEW_SHM_LOCK_CKPT: Int = 121;
+const SQLITEW_SHM_LOCK_RECOVER: Int = 122;
+const SQLITEW_SHM_LOCK_DMS: Int = 128;
+
+struct SqliteWalShmLive {
+    fd: Int,
+    error: String,
+    busy: Bool,
+    size: Int,
+    header_valid: Bool,
+    change: Int,
+    big_file_ckpt: Int,
+    mx_frame: Int,
+    n_page: Int,
+    frame_ck1: Int,
+    frame_ck2: Int,
+    salt1: Int,
+    salt2: Int,
+    marks: List<Int>,
+    recover_held: Bool
+}
+
+fn sqlitew_shm_path(path: &String) -> String {
+    return path.slice(0, path.len()) + "-shm";
+}
+fn sqlitew_u32le_bytes(v: Int) -> String {
+    return byte_string(v & 255)
+        + byte_string((v >> 8) & 255)
+        + byte_string((v >> 16) & 255)
+        + byte_string((v >> 24) & 255);
+}
+fn sqlitew_u16le_bytes(v: Int) -> String {
+    return byte_string(v & 255)
+        + byte_string((v >> 8) & 255);
+}
+fn sqlitew_bswap32(v: Int) -> Int {
+    return ((v & 255) << 24) + (((v >> 8) & 255) << 16)
+        + (((v >> 16) & 255) << 8) + ((v >> 24) & 255);
+}
+fn sqlitew_shm_live_error(message: &String, busy: Bool)
+        -> SqliteWalShmLive {
+    return SqliteWalShmLive {
+        fd: 0 - 1,
+        error: message.slice(0, message.len()),
+        busy: busy, size: 0, header_valid: false,
+        change: 0, big_file_ckpt: 0, mx_frame: 0, n_page: 0,
+        frame_ck1: 0, frame_ck2: 0, salt1: 0, salt2: 0,
+        marks: [0, 0, 0, 4294967295, 4294967295, 4294967295],
+        recover_held: false
+    };
+}
+// Positioned read on the held fd; "" on error. Short reads
+// at EOF return what there is.
+fn sqlitew_live_read(fd: Int, offset: Int, length: Int)
+        -> String {
+    match io_pread(fd, offset, length) {
+        Ok(data) => { return data.slice(0, data.len()); },
+        Err(e) => { return ""; }
+    };
+}
+fn sqlitew_live_write(fd: Int, offset: Int,
+                      data: &String) -> Bool {
+    return io_pwrite(fd, offset, data) == 0;
+}
+// One 48-byte header copy, little-endian, checksum over the
+// first 40 bytes in the same byte order.
+fn sqlitew_shm_header_bytes(db: &SqliteWDb, change: Int,
+                            big_file_ckpt: Int,
+                            mx_frame: Int, n_page: Int,
+                            frame_ck1: Int, frame_ck2: Int,
+                            salt1_native: Int,
+                            salt2_native: Int) -> String {
+    var sz_page = db.page_size;
+    if sz_page == 65536 {
+        sz_page = 1;
     }
-    if db.committed_exists
-        && sqlitew_main_file_counter(db)
-            != db.main_change_counter {
+    var header = sqlitew_u32le_bytes(3007000);
+    header += sqlitew_u32le_bytes(0);
+    header += sqlitew_u32le_bytes(change & 4294967295);
+    header += byte_string(1);
+    header += byte_string(big_file_ckpt & 255);
+    header += sqlitew_u16le_bytes(sz_page);
+    header += sqlitew_u32le_bytes(mx_frame);
+    header += sqlitew_u32le_bytes(n_page);
+    header += sqlitew_u32le_bytes(frame_ck1);
+    header += sqlitew_u32le_bytes(frame_ck2);
+    header += sqlitew_u32le_bytes(salt1_native);
+    header += sqlitew_u32le_bytes(salt2_native);
+    let ck = sqlite_wal_checksum(&header, 0, 40, false, 0, 0);
+    header += sqlitew_u32le_bytes(ck.s1);
+    header += sqlitew_u32le_bytes(ck.s2);
+    return header;
+}
+// Publish the header: duplicate copy first, then the first
+// copy, as SQLite's walIndexWriteHdr does, so a concurrent
+// reader validating either copy sees a consistent header.
+fn sqlitew_live_publish_header(db: &SqliteWDb,
+                               live: &mut SqliteWalShmLive)
+        -> Bool {
+    let header = sqlitew_shm_header_bytes(
+        db, live.change, live.big_file_ckpt, live.mx_frame,
+        live.n_page, live.frame_ck1, live.frame_ck2,
+        live.salt1, live.salt2);
+    if !sqlitew_live_write(live.fd, 48, &header) {
+        return false;
+    }
+    return sqlitew_live_write(live.fd, 0, &header);
+}
+fn sqlitew_live_publish_marks(live: &SqliteWalShmLive)
+        -> Bool {
+    var bytes = "";
+    var i = 0;
+    while i < 6 {
+        bytes += sqlitew_u32le_bytes(live.marks[i]);
+        i = i + 1;
+    }
+    if !sqlitew_live_write(live.fd, 96, &bytes) {
+        return false;
+    }
+    // The u32 at 128 mirrors the checkpoint mark (observed
+    // in SQLite recovery/checkpoint; kept in step here).
+    return sqlitew_live_write(live.fd, 128,
+        &sqlitew_u32le_bytes(live.marks[0]));
+}
+// Parse the header area already read into live (marks and
+// the preferred valid header copy). Returns header validity.
+fn sqlitew_live_parse(live: &mut SqliteWalShmLive,
+                      data: &String) -> Bool {
+    var marks: List<Int> = [];
+    var i = 0;
+    while i < 6 {
+        if data.len() >= 100 + i * 4 {
+            marks.push(sqlitew_shm_u32(data, 96 + i * 4, true));
+        } else if i < 3 {
+            marks.push(0);
+        } else {
+            marks.push(4294967295);
+        }
+        i = i + 1;
+    }
+    live.marks = marks;
+    let first_ok = sqlitew_shm_header_ok(data, 0, true);
+    let dup_ok = sqlitew_shm_header_ok(data, 48, true);
+    live.header_valid = first_ok || dup_ok;
+    if !live.header_valid {
+        return false;
+    }
+    var at = 0;
+    if !first_ok {
+        at = 48;
+    }
+    live.change = sqlitew_shm_u32(data, at + 8, true);
+    live.big_file_ckpt = data.byte_at(at + 13);
+    live.mx_frame = sqlitew_shm_u32(data, at + 16, true);
+    live.n_page = sqlitew_shm_u32(data, at + 20, true);
+    live.frame_ck1 = sqlitew_shm_u32(data, at + 24, true);
+    live.frame_ck2 = sqlitew_shm_u32(data, at + 28, true);
+    live.salt1 = sqlitew_shm_u32(data, at + 32, true);
+    live.salt2 = sqlitew_shm_u32(data, at + 36, true);
+    return true;
+}
+// Open the -shm (creating it), take the DMS shared lock and
+// the requested exclusive locks, and read the header area.
+// On any failure the fd is closed and error/busy describe
+// it; the caller must not touch the -shm by path while the
+// session is open.
+fn sqlitew_shm_live_acquire(db: &SqliteWDb, need_write: Bool,
+                            need_ckpt: Bool)
+        -> SqliteWalShmLive {
+    let shm_path = sqlitew_shm_path(&db.path);
+    let fd = io_open_rw(&shm_path, true);
+    if fd < 0 {
+        return sqlitew_shm_live_error(
+            &"cannot open WAL -shm wal-index", false);
+    }
+    var live = sqlitew_shm_live_error(&"", false);
+    live.fd = fd;
+    if io_lock_range(fd, SQLITEW_SHM_LOCK_DMS, 1, false) != 0 {
+        io_close_fd(fd);
+        return sqlitew_shm_live_error(
+            &"WAL -shm wal-index is locked by another SQLite connection",
+            true);
+    }
+    if need_write
+        && io_lock_range(fd, SQLITEW_SHM_LOCK_WRITE, 1, true)
+            != 0 {
+        io_close_fd(fd);
+        return sqlitew_shm_live_error(
+            &"database is locked by another SQLite writer (-shm write lock)",
+            true);
+    }
+    if need_ckpt
+        && io_lock_range(fd, SQLITEW_SHM_LOCK_CKPT, 1, true)
+            != 0 {
+        io_close_fd(fd);
+        return sqlitew_shm_live_error(
+            &"WAL checkpoint is locked by another SQLite connection (-shm checkpoint lock)",
+            true);
+    }
+    let stat = io_stat(&shm_path, false);
+    if stat.len() >= 3 && stat[0] == 0 {
+        live.size = stat[2];
+    }
+    if live.size < SQLITEW_SHM_REGION {
+        // Fresh or torn index file: extend to one region
+        // (zero-filled). A live foreign connection always
+        // has at least one full region, so this cannot
+        // truncate a maintained index.
+        if io_ftruncate(fd, SQLITEW_SHM_REGION) != 0 {
+            io_close_fd(fd);
+            return sqlitew_shm_live_error(
+                &"cannot size WAL -shm wal-index", false);
+        }
+        live.size = SQLITEW_SHM_REGION;
+    }
+    let data = sqlitew_live_read(fd, 0, 136);
+    if data.len() < 136 {
+        io_close_fd(fd);
+        return sqlitew_shm_live_error(
+            &"cannot read WAL -shm wal-index", false);
+    }
+    sqlitew_live_parse(&mut live, &data);
+    return live;
+}
+fn sqlitew_shm_live_close(live: &mut SqliteWalShmLive) -> Unit {
+    if live.fd >= 0 {
+        io_close_fd(live.fd);
+        live.fd = 0 - 1;
+    }
+}
+// Close, removing the -shm file when no other connection
+// holds the DMS lock (last-connection behaviour). The
+// exclusive conversion fails, leaving our shared lock
+// intact, while a foreign connection is live.
+fn sqlitew_shm_live_close_remove(db: &SqliteWDb,
+                                 live: &mut SqliteWalShmLive)
+        -> Unit {
+    var remove = false;
+    if live.fd >= 0
+        && io_lock_range(live.fd, SQLITEW_SHM_LOCK_DMS, 1, true)
+            == 0 {
+        remove = true;
+    }
+    sqlitew_shm_live_close(live);
+    if remove {
+        remove_file(&sqlitew_shm_path(&db.path));
+        sqlitew_sync_dir_of(&db.path);
+    }
+}
+// True when a foreign connection holds the DMS lock (the
+// -shm exists and is live). Probing must happen with no
+// live session open in this process.
+fn sqlitew_shm_foreign_live(path: &String) -> Bool {
+    let shm_path = sqlitew_shm_path(path);
+    if !file_exists(&shm_path) {
+        return false;
+    }
+    let fd = io_open_rw(&shm_path, false);
+    if fd < 0 {
+        return true;
+    }
+    let held = io_lock_range(fd, SQLITEW_SHM_LOCK_DMS, 1, true)
+        != 0;
+    io_close_fd(fd);
+    return held;
+}
+// Active reader slots, detected by probing each slot lock
+// exclusively. With hold=true the probed locks stay held
+// (released when the session closes) so no new reader can
+// start during a RESTART/TRUNCATE; otherwise each probe is
+// released immediately. Returns slot indices 1..5.
+fn sqlitew_live_active_readers(live: &SqliteWalShmLive,
+                               hold: Bool) -> List<Int> {
+    var active: List<Int> = [];
+    var slot = 1;
+    while slot <= 5 {
+        let byte = 122 + slot;
+        if io_lock_range(live.fd, byte, 1, true) != 0 {
+            active.push(slot);
+        } else if !hold {
+            io_unlock_range(live.fd, byte, 1);
+        }
+        slot = slot + 1;
+    }
+    return active;
+}
+// Smallest active read mark, capped at mx_frame; mx_frame
+// itself when no reader is active.
+fn sqlitew_live_ckpt_upto(live: &SqliteWalShmLive,
+                          active: &List<Int>) -> Int {
+    var upto = live.mx_frame;
+    var i = 0;
+    while i < active.len() {
+        var mark = live.marks[active[i]];
+        if mark > live.mx_frame {
+            mark = live.mx_frame;
+        }
+        if mark < upto {
+            upto = mark;
+        }
+        i = i + 1;
+    }
+    return upto;
+}
+fn sqlitew_live_take_recover(live: &mut SqliteWalShmLive)
+        -> Bool {
+    if live.recover_held {
+        return true;
+    }
+    if io_lock_range(live.fd, SQLITEW_SHM_LOCK_RECOVER, 1, true)
+            != 0 {
+        return false;
+    }
+    live.recover_held = true;
+    return true;
+}
+// Insert frames (first_frame..first_frame+pages.len()-1)
+// into the hash/pgno arrays. The caller holds the write
+// lock, so the hash array cannot change under the
+// read-modify-write; readers only read it.
+fn sqlitew_live_insert_frames(live: &mut SqliteWalShmLive,
+                              first_frame: Int,
+                              pages: &List<Int>) -> Bool {
+    var done = 0;
+    while done < pages.len() {
+        let frame = first_frame + done;
+        let region = (frame - 1)
+            / SQLITEW_SHM_FRAMES_PER_REGION;
+        let region_base = region * SQLITEW_SHM_REGION;
+        // Frames of this region in the current chunk.
+        var chunk = 0;
+        while done + chunk < pages.len()
+            && (first_frame + done + chunk - 1)
+                / SQLITEW_SHM_FRAMES_PER_REGION == region {
+            chunk = chunk + 1;
+        }
+        let needed = region_base + SQLITEW_SHM_REGION;
+        if live.size < needed {
+            if io_ftruncate(live.fd, needed) != 0 {
+                return false;
+            }
+            live.size = needed;
+        }
+        let pgno_base = if region == 0 {
+            136
+        } else {
+            region_base
+        };
+        let first_in_region = frame
+            - region * SQLITEW_SHM_FRAMES_PER_REGION;
+        var pgno_bytes = "";
+        var j = 0;
+        while j < chunk {
+            pgno_bytes += sqlitew_u32le_bytes(pages[done + j]);
+            j = j + 1;
+        }
+        if !sqlitew_live_write(live.fd,
+                pgno_base + (first_in_region - 1) * 4,
+                &pgno_bytes) {
+            return false;
+        }
+        let hash_base = region_base + 16384;
+        var hash = sqlitew_live_read(live.fd, hash_base,
+            SQLITEW_SHM_HASH_SIZE * 2);
+        if hash.len() < SQLITEW_SHM_HASH_SIZE * 2 {
+            hash += sqlitew_zeros(
+                SQLITEW_SHM_HASH_SIZE * 2 - hash.len());
+        }
+        j = 0;
+        while j < chunk {
+            let pgno = pages[done + j];
+            var slot = (pgno * 383)
+                & (SQLITEW_SHM_HASH_SIZE - 1);
+            var probes = 0;
+            while probes < SQLITEW_SHM_HASH_SIZE {
+                let existing = hash.byte_at(slot * 2)
+                    + (hash.byte_at(slot * 2 + 1) << 8);
+                if existing == 0 {
+                    break;
+                }
+                slot = (slot + 1)
+                    & (SQLITEW_SHM_HASH_SIZE - 1);
+                probes = probes + 1;
+            }
+            if probes >= SQLITEW_SHM_HASH_SIZE {
+                return false;
+            }
+            let in_region = first_in_region + j;
+            hash = sqlitew_splice(&hash, slot * 2,
+                &sqlitew_u16le_bytes(in_region));
+            j = j + 1;
+        }
+        if !sqlitew_live_write(live.fd, hash_base, &hash) {
+            return false;
+        }
+        done = done + chunk;
+    }
+    return true;
+}
+// Zero the pgno/hash arrays of every region up to
+// frame_count and reset the marks: a fresh WAL generation
+// or a full index rebuild.
+fn sqlitew_live_clear_index(live: &mut SqliteWalShmLive,
+                            frame_count: Int) -> Bool {
+    var regions = 1;
+    if frame_count > 0 {
+        regions = (frame_count - 1)
+            / SQLITEW_SHM_FRAMES_PER_REGION + 1;
+    }
+    let needed = regions * SQLITEW_SHM_REGION;
+    if live.size < needed {
+        if io_ftruncate(live.fd, needed) != 0 {
+            return false;
+        }
+        live.size = needed;
+    }
+    var region = 0;
+    while region < regions {
+        let base = region * SQLITEW_SHM_REGION;
+        let start = if region == 0 { 136 } else { base };
+        let zeros = sqlitew_zeros(base + SQLITEW_SHM_REGION
+            - start);
+        if !sqlitew_live_write(live.fd, start, &zeros) {
+            return false;
+        }
+        region = region + 1;
+    }
+    live.marks = [0, 0, 0, 4294967295, 4294967295, 4294967295];
+    return sqlitew_live_publish_marks(live);
+}
+// Page numbers of WAL frames first..last (1-based) read
+// from the -wal file, or [] on error.
+fn sqlitew_wal_frame_pages(db: &SqliteWDb, first: Int,
+                           last: Int) -> List<Int> {
+    var pages: List<Int> = [];
+    if last < first {
+        return [];
+    }
+    let wal_path = sqlitew_wal_path(&db.path);
+    var wal = "";
+    match read_file(&wal_path) {
+        Ok(content) => { wal = content; },
+        Err(e) => { return []; }
+    };
+    let frame_size = 24 + db.page_size;
+    var frame = first;
+    while frame <= last {
+        let at = 32 + (frame - 1) * frame_size;
+        if at + 4 > wal.len() {
+            return [];
+        }
+        pages.push(sqlite_u32be(&wal, at));
+        frame = frame + 1;
+    }
+    return pages;
+}
+// Bring the index in step with the WAL this handle has
+// verified (db.wal_frames frames, db.wal_salt1/2), before
+// appending or checkpointing. The caller holds the write
+// lock. A current index is left alone; a behind index is
+// extended; an invalid/foreign/beyond-WAL index is rebuilt
+// under the recover lock when no reader is active, and
+// refused by name while one is.
+fn sqlitew_live_prepare(db: &mut SqliteWDb,
+                        live: &mut SqliteWalShmLive) -> Bool {
+    let salts_match = live.header_valid
+        && sqlitew_bswap32(live.salt1) == db.wal_salt1
+        && sqlitew_bswap32(live.salt2) == db.wal_salt2;
+    if salts_match && live.mx_frame == db.wal_frames {
+        return true;
+    }
+    if salts_match && live.mx_frame < db.wal_frames
+        && db.wal_valid_bytes > 0 {
+        // Crash between WAL append and index publish, or a
+        // checkpoint-only session: extend the index.
+        let pages = sqlitew_wal_frame_pages(db,
+            live.mx_frame + 1, db.wal_frames);
+        if pages.len() != db.wal_frames - live.mx_frame {
+            return sqlitew_fail(db,
+                &"cannot read WAL frames to repair -shm wal-index");
+        }
+        if !sqlitew_live_insert_frames(live,
+                live.mx_frame + 1, &pages) {
+            return sqlitew_fail(db,
+                &"cannot update WAL -shm wal-index");
+        }
+        live.mx_frame = db.wal_frames;
+        live.n_page = db.committed_pages.len();
+        live.frame_ck1 = db.wal_checksum1;
+        live.frame_ck2 = db.wal_checksum2;
+        live.change = (live.change + 1) & 4294967295;
+        if !sqlitew_live_publish_header(db, live) {
+            return sqlitew_fail(db,
+                &"cannot update WAL -shm wal-index header");
+        }
+        return true;
+    }
+    // Invalid, foreign-generation, or beyond-WAL index.
+    // Rebuilding is safe only with no active reader: an
+    // idle foreign connection revalidates the header on
+    // its next transaction, an active reader does not.
+    let active = sqlitew_live_active_readers(live, false);
+    if active.len() > 0 {
+        return sqlitew_fail(db,
+            &"WAL -shm wal-index is stale while a SQLite reader is active: close it before writing");
+    }
+    if !sqlitew_live_take_recover(live) {
+        return sqlitew_fail(db,
+            &"database is locked by another SQLite connection (-shm recover lock)");
+    }
+    if !sqlitew_live_clear_index(live, db.wal_frames) {
+        return sqlitew_fail(db,
+            &"cannot rebuild WAL -shm wal-index");
+    }
+    if db.wal_frames > 0 {
+        let pages = sqlitew_wal_frame_pages(db, 1,
+            db.wal_frames);
+        if pages.len() != db.wal_frames {
+            return sqlitew_fail(db,
+                &"cannot read WAL frames to rebuild -shm wal-index");
+        }
+        if !sqlitew_live_insert_frames(live, 1, &pages) {
+            return sqlitew_fail(db,
+                &"cannot rebuild WAL -shm wal-index");
+        }
+    }
+    live.mx_frame = db.wal_frames;
+    live.n_page = db.committed_pages.len();
+    live.frame_ck1 = db.wal_checksum1;
+    live.frame_ck2 = db.wal_checksum2;
+    live.salt1 = sqlitew_bswap32(db.wal_salt1);
+    live.salt2 = sqlitew_bswap32(db.wal_salt2);
+    live.change = (live.change + 1) & 4294967295;
+    live.header_valid = true;
+    // Recovery publishes the frame count at offset 128.
+    live.marks[0] = 0;
+    if !sqlitew_live_publish_marks(live)
+        || !sqlitew_live_write(live.fd, 128,
+            &sqlitew_u32le_bytes(live.mx_frame))
+        || !sqlitew_live_publish_header(db, live) {
+        return sqlitew_fail(db,
+            &"cannot rebuild WAL -shm wal-index header");
+    }
+    return true;
+}
+// Copy WAL frames up to `upto` into the main file and
+// publish the checkpoint mark. The image is built from the
+// main file plus frames 1..upto, so it is correct even
+// when this handle's committed image is newer (upto below
+// mxFrame because a reader holds an older snapshot) or the
+// WAL was appended by a foreign writer (passive checkpoint
+// of a stale handle). Caller holds the checkpoint lock.
+fn sqlitew_live_checkpoint_copy(db: &mut SqliteWDb,
+                                live: &mut SqliteWalShmLive,
+                                upto: Int) -> Bool {
+    if upto > live.marks[0] || upto == live.mx_frame {
+        var main = "";
+        if file_exists(&db.path) {
+            match read_file(&db.path) {
+                Ok(content) => { main = content; },
+                Err(e) => {
+                    return sqlitew_fail(db, &e);
+                }
+            };
+        }
+        var wal = "";
+        let wal_path = sqlitew_wal_path(&db.path);
+        if file_exists(&wal_path) {
+            match read_file(&wal_path) {
+                Ok(content) => { wal = content; },
+                Err(e) => {
+                    return sqlitew_fail(db, &e);
+                }
+            };
+        }
+        let frame_size = 24 + db.page_size;
+        var image = main.slice(0, main.len());
+        var db_pages = image.len() / db.page_size;
+        var frame = 1;
+        while frame <= upto {
+            let at = 32 + (frame - 1) * frame_size;
+            if at + frame_size > wal.len() {
+                return sqlitew_fail(db,
+                    &"WAL frame missing at checkpoint");
+            }
+            let pgno = sqlite_u32be(&wal, at);
+            let commit_pages = sqlite_u32be(&wal, at + 4);
+            if pgno >= 1 {
+                let need = pgno * db.page_size;
+                if image.len() < need {
+                    image += sqlitew_zeros(need - image.len());
+                }
+                image = sqlitew_splice(&image,
+                    (pgno - 1) * db.page_size,
+                    &wal.slice(at + 24, at + frame_size));
+            }
+            if commit_pages > 0 {
+                db_pages = commit_pages;
+            }
+            frame = frame + 1;
+        }
+        if db_pages > 0 {
+            let want = db_pages * db.page_size;
+            if image.len() < want {
+                image += sqlitew_zeros(want - image.len());
+            } else if image.len() > want {
+                image = image.slice(0, want);
+            }
+        }
+        let main_fd = io_open_rw(&db.path, true);
+        if main_fd < 0 {
+            return sqlitew_fail(db,
+                &"cannot open database file at checkpoint");
+        }
+        var ok = io_pwrite(main_fd, 0, &image) == 0
+            && io_ftruncate(main_fd, image.len()) == 0
+            && io_fsync_fd(main_fd) == 0;
+        io_close_fd(main_fd);
+        if !ok {
+            return sqlitew_fail(db,
+                &"cannot write database file at checkpoint");
+        }
+        if !sqlitew_sync_dir_of(&db.path) {
+            return sqlitew_fail(db,
+                &"cannot fsync database directory at checkpoint");
+        }
+    }
+    if upto > live.marks[0] {
+        live.marks[0] = upto;
+        if !sqlitew_live_publish_marks(live) {
+            return sqlitew_fail(db,
+                &"cannot publish WAL checkpoint mark");
+        }
+    }
+    return true;
+}
+// Main-file change counter check that tolerates a foreign
+// checkpoint of this handle's own frames: the counter is
+// either what it was at open/last checkpoint, or this
+// handle's latest committed counter.
+fn sqlitew_main_counter_ok(db: &SqliteWDb) -> Bool {
+    if !db.committed_exists {
+        return true;
+    }
+    let counter = sqlitew_main_file_counter(db);
+    return counter == db.main_change_counter
+        || counter == db.change_counter;
+}
+
+fn sqlitew_persist_wal(db: &mut SqliteWDb) -> Bool {
+    // Live wal-index session: DMS shared + write exclusive.
+    // A foreign reader holding a snapshot does not block
+    // this; a foreign writer does, by name.
+    var live = sqlitew_shm_live_acquire(db, true, false);
+    if live.fd < 0 {
+        return sqlitew_fail(db, &live.error);
+    }
+    if !sqlitew_main_counter_ok(db) {
+        sqlitew_shm_live_close(&mut live);
         return sqlitew_fail(db,
             &"WAL changed by another writer: reopen the database");
     }
+    // Verify the WAL still matches this handle before
+    // touching the index (a foreign commit since open is a
+    // stale-handle refusal, as before).
+    db.error = "";
+    sqlitew_wal_read_current(db);
+    if db.error.len() > 0 {
+        let message = db.error.slice(0, db.error.len());
+        sqlitew_shm_live_close(&mut live);
+        return sqlitew_fail(db, &message);
+    }
+    if !sqlitew_live_prepare(db, &mut live) {
+        let message = db.error.slice(0, db.error.len());
+        sqlitew_shm_live_close(&mut live);
+        return sqlitew_fail(db, &message);
+    }
+    // A fully checkpointed WAL with no active reader starts
+    // a fresh generation on the next write, as SQLite does
+    // (walRestartHdr): new salts, frame numbering from 1,
+    // index reset. With an active reader the frames append
+    // to the current generation instead.
+    var reset_generation = db.wal_valid_bytes == 0;
+    if !reset_generation && db.wal_frames > 0
+        && live.marks[0] >= db.wal_frames {
+        let active = sqlitew_live_active_readers(&live, false);
+        if active.len() == 0 {
+            reset_generation = true;
+        }
+    }
+    if reset_generation
+        && !sqlitew_live_take_recover(&mut live) {
+        sqlitew_shm_live_close(&mut live);
+        return sqlitew_fail(db,
+            &"database is locked by another SQLite connection (-shm recover lock)");
+    }
+    // Saved WAL state, restored if the append fails before
+    // the frames are durable.
+    let saved_frames = db.wal_frames;
+    let saved_valid_bytes = db.wal_valid_bytes;
+    let saved_salt1 = db.wal_salt1;
+    let saved_salt2 = db.wal_salt2;
+    let saved_ck1 = db.wal_checksum1;
+    let saved_ck2 = db.wal_checksum2;
+    let saved_big_endian = db.wal_big_endian;
+    let saved_seq = db.wal_checkpoint_seq;
     db.change_counter = (db.change_counter + 1) & 4294967295;
     sqlitew_render_header(db);
     // Changed pages relative to the committed image.
@@ -4591,23 +5334,25 @@ fn sqlitew_persist_wal(db: &mut SqliteWDb) -> Bool {
         changed.push(1);
     }
     let wal_path = sqlitew_wal_path(&db.path);
-    db.error = "";
-    let replay = sqlitew_wal_read_current(db);
-    if db.error.len() > 0 {
-        db.change_counter = (db.change_counter - 1)
-            & 4294967295;
-        sqlitew_render_header(db);
-        return false;
-    }
     var pieces: List<String> = [];
     var s1 = db.wal_checksum1;
     var s2 = db.wal_checksum2;
-    if db.wal_valid_bytes == 0 {
-        // Fresh WAL (new, checkpointed, or recovered empty):
-        // write a new header with fresh salts.
-        db.wal_salt1 = sqlitew_random_u32();
+    if reset_generation {
+        // Fresh WAL generation: checkpoint sequence and
+        // salt-1 advance, salt-2 is fresh randomness, as in
+        // SQLite's restart header. A brand-new WAL (no
+        // frames ever) keeps sequence 0 and random salts.
+        if saved_frames > 0 || saved_valid_bytes > 0 {
+            db.wal_checkpoint_seq = (db.wal_checkpoint_seq + 1)
+                & 4294967295;
+            db.wal_salt1 = (db.wal_salt1 + 1) & 4294967295;
+        } else {
+            db.wal_salt1 = sqlitew_random_u32();
+        }
         db.wal_salt2 = sqlitew_random_u32();
         db.wal_big_endian = false;
+        db.wal_frames = 0;
+        db.wal_valid_bytes = 0;
         let header = sqlitew_wal_header_bytes(db);
         let ck = sqlite_wal_checksum(
             &header, 0, 24, false, 0, 0);
@@ -4623,6 +5368,7 @@ fn sqlitew_persist_wal(db: &mut SqliteWDb) -> Bool {
                 db.change_counter = (db.change_counter - 1)
                     & 4294967295;
                 sqlitew_render_header(db);
+                sqlitew_shm_live_close(&mut live);
                 return sqlitew_fail(db, &e);
             }
         };
@@ -4632,6 +5378,7 @@ fn sqlitew_persist_wal(db: &mut SqliteWDb) -> Bool {
                 db.change_counter = (db.change_counter - 1)
                     & 4294967295;
                 sqlitew_render_header(db);
+                sqlitew_shm_live_close(&mut live);
                 return sqlitew_fail(db,
                     &"cannot truncate torn WAL tail");
             }
@@ -4665,7 +5412,7 @@ fn sqlitew_persist_wal(db: &mut SqliteWDb) -> Bool {
     }
     let blob = sqlitew_join_pieces(pieces);
     var appended = false;
-    if db.wal_valid_bytes == 0 {
+    if reset_generation {
         appended = write_file(&wal_path, &blob);
     } else {
         appended = append_file(&wal_path, &blob);
@@ -4676,21 +5423,32 @@ fn sqlitew_persist_wal(db: &mut SqliteWDb) -> Bool {
         db.change_counter = (db.change_counter - 1)
             & 4294967295;
         sqlitew_render_header(db);
+        db.wal_frames = saved_frames;
+        db.wal_valid_bytes = saved_valid_bytes;
+        db.wal_salt1 = saved_salt1;
+        db.wal_salt2 = saved_salt2;
+        db.wal_checksum1 = saved_ck1;
+        db.wal_checksum2 = saved_ck2;
+        db.wal_big_endian = saved_big_endian;
+        db.wal_checkpoint_seq = saved_seq;
+        sqlitew_shm_live_close(&mut live);
         return sqlitew_fail(db, &"cannot append to WAL file");
     }
     // Commit frames are durable only once the WAL is fsynced
     // (and, for a fresh WAL, its directory entry too).
     var synced = fsync_file(&wal_path);
-    if synced && db.wal_valid_bytes == 0 {
+    if synced && reset_generation {
         synced = sqlitew_sync_dir_of(&db.path);
     }
     if !synced {
         db.change_counter = (db.change_counter - 1)
             & 4294967295;
         sqlitew_render_header(db);
+        sqlitew_shm_live_close(&mut live);
         return sqlitew_fail(db, &"cannot fsync WAL file");
     }
-    if db.wal_valid_bytes == 0 {
+    let first_frame = db.wal_frames + 1;
+    if reset_generation {
         db.wal_valid_bytes = 32;
     }
     db.wal_valid_bytes = db.wal_valid_bytes
@@ -4702,8 +5460,42 @@ fn sqlitew_persist_wal(db: &mut SqliteWDb) -> Bool {
     db.committed_exists = true;
     db.txn_dirty = false;
     db.error = "";
+    // Publish the frames in the wal-index: reset the index
+    // for a fresh generation, insert the new frames, then
+    // the header with the new mxFrame. The frames are
+    // already durable in the WAL; if publishing fails the
+    // index is behind the WAL and the next writer repairs
+    // it (sqlitew_live_prepare), but the failure is named.
+    var published = true;
+    if reset_generation {
+        published = sqlitew_live_clear_index(&mut live,
+            db.wal_frames);
+    }
+    if published {
+        published = sqlitew_live_insert_frames(&mut live,
+            first_frame, &changed);
+    }
+    if published {
+        live.mx_frame = db.wal_frames;
+        live.n_page = db.pages.len();
+        live.frame_ck1 = s1;
+        live.frame_ck2 = s2;
+        live.salt1 = sqlitew_bswap32(db.wal_salt1);
+        live.salt2 = sqlitew_bswap32(db.wal_salt2);
+        live.change = (live.change + 1) & 4294967295;
+        live.header_valid = true;
+        published = sqlitew_live_publish_header(db, &mut live);
+    }
+    sqlitew_shm_live_close(&mut live);
+    if !published {
+        return sqlitew_fail(db,
+            &"cannot publish WAL frames in -shm wal-index");
+    }
     // Auto-checkpoint (best effort, like SQLite: a failed
-    // auto-checkpoint does not fail the commit).
+    // auto-checkpoint does not fail the commit). It runs
+    // after the live session closes: sessions never nest,
+    // because closing one fd drops this process's POSIX
+    // locks on the -shm file.
     if db.wal_autocheckpoint > 0
         && db.wal_frames >= db.wal_autocheckpoint {
         sqlitew_wal_checkpoint_unlocked(db);
@@ -4739,14 +5531,7 @@ fn sqlitew_wal_checkpoint_unlocked(db: &mut SqliteWDb) -> Int {
     if db.journal_mode != "wal" {
         return 0;
     }
-    if sqlitew_wal_shm_present(db) {
-        sqlitew_fail(db,
-            &"WAL database is open in another SQLite connection (-shm present): close it before checkpointing");
-        return 0 - 1;
-    }
-    if db.committed_exists
-        && sqlitew_main_file_counter(db)
-            != db.main_change_counter {
+    if !sqlitew_main_counter_ok(db) {
         sqlitew_fail(db,
             &"WAL changed by another writer: reopen the database");
         return 0 - 1;
@@ -4756,31 +5541,61 @@ fn sqlitew_wal_checkpoint_unlocked(db: &mut SqliteWDb) -> Int {
     if db.error.len() > 0 {
         return 0 - 1;
     }
-    let frames = db.wal_frames;
-    let image = sqlitew_join_pieces(
-        sqlitew_copy_pages(&db.committed_pages));
-    if !write_file(&db.path, &image) {
-        sqlitew_fail(db,
-            &"cannot write database file at checkpoint");
+    // TRUNCATE semantics under the live protocol: write +
+    // checkpoint locks, copy up to the smallest active read
+    // mark, and truncate only once every frame is copied.
+    // A reader holding an older snapshot makes this fail by
+    // name (the partial checkpoint progress is kept, as
+    // SQLite keeps it); closing then leaves the WAL for
+    // the remaining connection.
+    var live = sqlitew_shm_live_acquire(db, true, true);
+    if live.fd < 0 {
+        sqlitew_fail(db, &live.error);
         return 0 - 1;
     }
-    if !fsync_file(&db.path) {
+    if !sqlitew_live_prepare(db, &mut live) {
+        let message = db.error.slice(0, db.error.len());
+        sqlitew_shm_live_close(&mut live);
+        sqlitew_fail(db, &message);
+        return 0 - 1;
+    }
+    let active = sqlitew_live_active_readers(&live, false);
+    let upto = sqlitew_live_ckpt_upto(&live, &active);
+    if !sqlitew_live_checkpoint_copy(db, &mut live, upto) {
+        let message = db.error.slice(0, db.error.len());
+        sqlitew_shm_live_close(&mut live);
+        sqlitew_fail(db, &message);
+        return 0 - 1;
+    }
+    let frames = db.wal_frames;
+    if upto < frames {
+        sqlitew_shm_live_close(&mut live);
         sqlitew_fail(db,
-            &"cannot fsync database file at checkpoint");
+            &"WAL checkpoint blocked by a live SQLite reader (-shm read mark): close it before checkpointing");
         return 0 - 1;
     }
     let wal_path = sqlitew_wal_path(&db.path);
     if file_exists(&wal_path) {
         if !write_file(&wal_path, &"") {
+            sqlitew_shm_live_close(&mut live);
             sqlitew_fail(db, &"cannot truncate WAL file");
             return 0 - 1;
         }
         if !fsync_file(&wal_path)
             || !sqlitew_sync_dir_of(&db.path) {
+            sqlitew_shm_live_close(&mut live);
             sqlitew_fail(db,
                 &"cannot fsync WAL file at checkpoint");
             return 0 - 1;
         }
+    }
+    // Reset the index to the empty generation (mxFrame 0,
+    // marks and hash cleared), as SQLite's TRUNCATE does.
+    var reset = sqlitew_live_clear_index(&mut live, 0);
+    if reset {
+        live.mx_frame = 0;
+        live.n_page = db.committed_pages.len();
+        reset = sqlitew_live_publish_header(db, &mut live);
     }
     db.wal_frames = 0;
     db.wal_valid_bytes = 0;
@@ -4789,6 +5604,14 @@ fn sqlitew_wal_checkpoint_unlocked(db: &mut SqliteWDb) -> Int {
     db.wal_checkpoint_seq = (db.wal_checkpoint_seq + 1)
         & 4294967295;
     db.main_change_counter = db.change_counter;
+    // Last-connection behaviour: remove the -shm when no
+    // foreign connection holds it.
+    sqlitew_shm_live_close_remove(db, &mut live);
+    if !reset {
+        sqlitew_fail(db,
+            &"cannot reset WAL -shm wal-index at checkpoint");
+        return 0 - 1;
+    }
     db.error = "";
     return frames;
 }
@@ -4811,16 +5634,16 @@ fn sqlitew_copy_checkpoint(c: &SqliteWCheckpoint)
         error: c.error.slice(0, c.error.len()) };
 }
 
-// Checkpoint with an explicit mode (case-insensitive):
-// PASSIVE / FULL copy the committed image into the main
-// file and leave the WAL in place (later commits append);
-// RESTART also resets the WAL to a fresh header so the
-// next commit starts at frame 1; TRUNCATE also truncates
-// the WAL to zero bytes. In this single-writer model there
-// are no reader marks to wait for, so FULL never reports
-// busy; a live SQLite connection (-shm present) makes
-// PASSIVE report busy=1 and the other modes fail by name,
-// rather than risking frames that connection owns.
+// Checkpoint with an explicit mode (case-insensitive),
+// under the live wal-index protocol: PASSIVE copies frames
+// up to the smallest active read mark and leaves the WAL
+// in place; FULL does the same and reports busy=1 when a
+// reader holds it back from the last frame; RESTART also
+// resets the WAL to a fresh generation (busy=1 while any
+// reader is active); TRUNCATE also truncates the WAL to
+// zero bytes once every frame is copied (busy=1 while a
+// reader holds an older snapshot). A live foreign SQLite
+// connection is checkpointed beside, not refused.
 fn sqlitew_wal_checkpoint_mode(db: &mut SqliteWDb,
                                mode: &String)
         -> SqliteWCheckpoint {
@@ -4849,83 +5672,190 @@ fn sqlitew_wal_checkpoint_mode(db: &mut SqliteWDb,
         file_unlock(handle);
         return sqlitew_copy_checkpoint(&out);
     }
-    out.log_frames = db.wal_frames;
-    if sqlitew_wal_shm_present(db) {
-        if &upper == &"PASSIVE" {
-            out.busy = 1;
-        } else {
-            out.error = "WAL database is open in another "
-                + "SQLite connection (-shm present): "
-                + "close it before checkpointing";
+    // PASSIVE/FULL take only the checkpoint lock, so a
+    // foreign writer may append while frames are copied
+    // (the copy is bounded by the mxFrame read under the
+    // checkpoint lock); RESTART/TRUNCATE also take the
+    // write lock and hold the reader-slot probes.
+    let need_write = &upper == &"RESTART"
+        || &upper == &"TRUNCATE";
+    var live = sqlitew_shm_live_acquire(db, need_write, true);
+    if live.fd < 0 {
+        out.busy = 1;
+        out.log_frames = db.wal_frames;
+        out.error = live.error.slice(0, live.error.len());
+        file_unlock(handle);
+        return sqlitew_copy_checkpoint(&out);
+    }
+    // Does this handle still match the WAL? A stale handle
+    // may still PASSIVE/FULL checkpoint from the files when
+    // the index is current, as a SQLite connection can;
+    // RESTART/TRUNCATE need the handle's own state.
+    var db_matches = sqlitew_main_counter_ok(db);
+    if db_matches {
+        db.error = "";
+        sqlitew_wal_read_current(db);
+        if db.error.len() > 0 {
+            db_matches = false;
+            db.error = "";
         }
-        file_unlock(handle);
-        return sqlitew_copy_checkpoint(&out);
     }
-    if db.committed_exists
-        && sqlitew_main_file_counter(db)
-            != db.main_change_counter {
-        out.error = "WAL changed by another writer: "
-            + "reopen the database";
-        file_unlock(handle);
-        return sqlitew_copy_checkpoint(&out);
-    }
-    db.error = "";
-    sqlitew_wal_read_current(db);
-    if db.error.len() > 0 {
-        out.error = db.error.slice(0, db.error.len());
-        file_unlock(handle);
-        return sqlitew_copy_checkpoint(&out);
-    }
-    let frames = db.wal_frames;
-    let image = sqlitew_join_pieces(
-        sqlitew_copy_pages(&db.committed_pages));
-    if !write_file(&db.path, &image)
-        || !fsync_file(&db.path) {
-        out.error = "cannot write database file at checkpoint";
-        file_unlock(handle);
-        return sqlitew_copy_checkpoint(&out);
-    }
-    db.main_change_counter = db.change_counter;
-    out.checkpointed = frames;
-    let wal_path = sqlitew_wal_path(&db.path);
-    if &upper == &"RESTART" {
-        db.wal_checkpoint_seq = (db.wal_checkpoint_seq + 1)
-            & 4294967295;
-        db.wal_salt1 = sqlitew_random_u32();
-        db.wal_salt2 = sqlitew_random_u32();
-        db.wal_big_endian = false;
-        let header = sqlitew_wal_header_bytes(db);
-        let ck = sqlite_wal_checksum(
-            &header, 0, 24, false, 0, 0);
-        if !write_file(&wal_path, &header)
-            || !fsync_file(&wal_path)
-            || !sqlitew_sync_dir_of(&db.path) {
-            out.error = "cannot reset WAL file at checkpoint";
+    var mx = live.mx_frame;
+    if db_matches {
+        let salts_match = live.header_valid
+            && sqlitew_bswap32(live.salt1) == db.wal_salt1
+            && sqlitew_bswap32(live.salt2) == db.wal_salt2;
+        if !salts_match || live.mx_frame != db.wal_frames {
+            // Index needs repair, which needs the write
+            // lock. PASSIVE/FULL without it checkpoint up
+            // to the index's mxFrame and report busy.
+            var can_repair = need_write;
+            if !can_repair
+                && io_lock_range(live.fd,
+                    SQLITEW_SHM_LOCK_WRITE, 1, true) == 0 {
+                can_repair = true;
+            }
+            if can_repair {
+                if !sqlitew_live_prepare(db, &mut live) {
+                    out.error = db.error.slice(
+                        0, db.error.len());
+                    db.error = "";
+                    sqlitew_shm_live_close(&mut live);
+                    file_unlock(handle);
+                    return sqlitew_copy_checkpoint(&out);
+                }
+                mx = db.wal_frames;
+            } else {
+                out.busy = 1;
+            }
+        } else {
+            mx = db.wal_frames;
+        }
+    } else {
+        // Stale handle: checkpoint from the files only when
+        // the index agrees with the WAL on disk.
+        var wal = "";
+        let wal_path = sqlitew_wal_path(&db.path);
+        if file_exists(&wal_path) {
+            match read_file(&wal_path) {
+                Ok(content) => { wal = content; },
+                Err(e) => { wal = ""; }
+            };
+        }
+        let replay = sqlite_wal_replay(&"", &wal);
+        let index_current = live.header_valid
+            && replay.header_valid
+            && sqlitew_bswap32(live.salt1) == replay.salt1
+            && sqlitew_bswap32(live.salt2) == replay.salt2
+            && live.mx_frame <= replay.valid_frames;
+        if need_write || !index_current {
+            out.busy = 1;
+            out.log_frames = live.mx_frame;
+            out.error = "WAL changed by another writer: "
+                + "reopen the database";
+            sqlitew_shm_live_close(&mut live);
             file_unlock(handle);
             return sqlitew_copy_checkpoint(&out);
         }
-        db.wal_frames = 0;
-        db.wal_valid_bytes = 32;
-        db.wal_checksum1 = ck.s1;
-        db.wal_checksum2 = ck.s2;
-    } else if &upper == &"TRUNCATE" {
-        if file_exists(&wal_path) {
-            if !write_file(&wal_path, &"")
-                || !fsync_file(&wal_path)
-                || !sqlitew_sync_dir_of(&db.path) {
-                out.error = "cannot truncate WAL file";
+        mx = live.mx_frame;
+    }
+    out.log_frames = mx;
+    let active = sqlitew_live_active_readers(&live,
+        need_write);
+    let upto = sqlitew_live_ckpt_upto(&live, &active);
+    if !sqlitew_live_checkpoint_copy(db, &mut live, upto) {
+        out.error = db.error.slice(0, db.error.len());
+        db.error = "";
+        sqlitew_shm_live_close(&mut live);
+        file_unlock(handle);
+        return sqlitew_copy_checkpoint(&out);
+    }
+    out.checkpointed = upto;
+    if db_matches && upto == mx {
+        db.main_change_counter = db.change_counter;
+    }
+    let wal_path = sqlitew_wal_path(&db.path);
+    if &upper == &"FULL" && upto < mx {
+        out.busy = 1;
+    } else if &upper == &"RESTART" {
+        if active.len() > 0 {
+            out.busy = 1;
+        } else {
+            // Reset to a fresh WAL generation immediately
+            // (SQLite defers this to the next write; the
+            // frame count this API reports is already 0).
+            db.wal_checkpoint_seq = (db.wal_checkpoint_seq + 1)
+                & 4294967295;
+            db.wal_salt1 = (db.wal_salt1 + 1) & 4294967295;
+            db.wal_salt2 = sqlitew_random_u32();
+            db.wal_big_endian = false;
+            let header = sqlitew_wal_header_bytes(db);
+            let ck = sqlite_wal_checksum(
+                &header, 0, 24, false, 0, 0);
+            var reset = write_file(&wal_path, &header)
+                && fsync_file(&wal_path)
+                && sqlitew_sync_dir_of(&db.path)
+                && sqlitew_live_clear_index(&mut live, 0);
+            if reset {
+                live.mx_frame = 0;
+                live.n_page = db.committed_pages.len();
+                live.frame_ck1 = ck.s1;
+                live.frame_ck2 = ck.s2;
+                live.salt1 = sqlitew_bswap32(db.wal_salt1);
+                live.salt2 = sqlitew_bswap32(db.wal_salt2);
+                live.change = (live.change + 1) & 4294967295;
+                reset = sqlitew_live_publish_header(
+                    db, &mut live);
+            }
+            if !reset {
+                out.error =
+                    "cannot reset WAL file at checkpoint";
+                sqlitew_shm_live_close(&mut live);
                 file_unlock(handle);
                 return sqlitew_copy_checkpoint(&out);
             }
+            db.wal_frames = 0;
+            db.wal_valid_bytes = 32;
+            db.wal_checksum1 = ck.s1;
+            db.wal_checksum2 = ck.s2;
         }
-        db.wal_frames = 0;
-        db.wal_valid_bytes = 0;
-        db.wal_checksum1 = 0;
-        db.wal_checksum2 = 0;
-        db.wal_checkpoint_seq = (db.wal_checkpoint_seq + 1)
-            & 4294967295;
+    } else if &upper == &"TRUNCATE" {
+        if upto < mx {
+            out.busy = 1;
+        } else {
+            var reset = true;
+            if file_exists(&wal_path) {
+                reset = write_file(&wal_path, &"")
+                    && fsync_file(&wal_path)
+                    && sqlitew_sync_dir_of(&db.path);
+            }
+            if reset {
+                reset = sqlitew_live_clear_index(&mut live, 0);
+            }
+            if reset {
+                live.mx_frame = 0;
+                live.n_page = db.committed_pages.len();
+                reset = sqlitew_live_publish_header(
+                    db, &mut live);
+            }
+            if !reset {
+                out.error =
+                    "cannot truncate WAL file at checkpoint";
+                sqlitew_shm_live_close(&mut live);
+                file_unlock(handle);
+                return sqlitew_copy_checkpoint(&out);
+            }
+            db.wal_frames = 0;
+            db.wal_valid_bytes = 0;
+            db.wal_checksum1 = 0;
+            db.wal_checksum2 = 0;
+            db.wal_checkpoint_seq = (db.wal_checkpoint_seq + 1)
+                & 4294967295;
+            out.log_frames = 0;
+        }
     }
     db.error = "";
+    sqlitew_shm_live_close(&mut live);
     file_unlock(handle);
     return sqlitew_copy_checkpoint(&out);
 }
@@ -4982,7 +5912,7 @@ fn sqlitew_set_journal_mode_unlocked(db: &mut SqliteWDb,
         return sqlitew_fail(db,
             &"cannot change journal mode from within a transaction");
     }
-    if sqlitew_wal_shm_present(db) {
+    if sqlitew_shm_foreign_live(&db.path) {
         return sqlitew_fail(db,
             &"WAL database is open in another SQLite connection (-shm present): close it before changing journal mode");
     }
@@ -29758,4 +30688,233 @@ fn sqlitew_rename_virtual_inner(db: &mut SqliteWDb,
         i = i + 1;
     }
     return sqlitew_alter_finish(db);
+}
+
+// ---- Closure batch 24 track E: -shm wal-index inspection ----
+//
+// Stage 6's named remainder is live -shm wal-index maintenance
+// for a concurrent foreign SQLite connection (POSIX byte-range
+// locks plus the hash table, updated while that connection is
+// open). That is still not claimed: the writer above keeps
+// refusing by name while a non-empty -shm is present. What is
+// added here is the read-only half plus provably-stale
+// recovery, so a -shm left behind by a crashed process no
+// longer blocks writes forever with no way to tell it apart
+// from a live one:
+//
+//   * sqlitew_wal_shm_info(path) parses the wal-index header
+//     (48 bytes, duplicated at offset 48; native-endian fields
+//     -- both endiannesses are tried and the header checksum
+//     over the first 40 bytes decides, exactly as SQLite's
+//     walIndexRecover validates it), the six marks at
+//     offset 96 (checkpoint mark, empty-snapshot slot,
+//     four reader slots), and cross-checks the header salts and
+//     mxFrame against the -wal file beside it.
+//   * classification is one of:
+//       "absent"        no -shm file (or an empty one, which
+//                       the writer already treats as absent)
+//       "current"       valid header, salts match the -wal,
+//                       mxFrame within the valid WAL frames:
+//                       a live connection may own this index
+//                       -- never touched here
+//       "stale-invalid" neither header copy validates
+//                       (version/checksum): no live connection
+//                       can be maintaining it
+//       "stale-salt"    valid header but its salts do not
+//                       match the -wal header (or there is no
+//                       valid -wal): the index belongs to an
+//                       older WAL generation
+//       "stale-beyond-wal" salts match but mxFrame is past
+//                       the WAL's valid frames (torn tail):
+//                       reported, but NOT auto-recovered --
+//                       a writer mid-append is not excluded
+//                       by this evidence alone
+//   * sqlitew_wal_shm_recover_stale(path) removes the -shm
+//     only for "stale-invalid" / "stale-salt" (SQLite itself
+//     rebuilds the index from the WAL on next open) and
+//     returns the classification it acted on; "absent" is a
+//     no-op success, "current" / "stale-beyond-wal" refuse
+//     and remove nothing. The existing writer refusals are
+//     unchanged: recovery is an explicit caller decision.
+
+struct SqliteWalShmInfo {
+    present: Bool,
+    classification: String,
+    header_valid: Bool,
+    duplicate_valid: Bool,
+    little_endian: Bool,
+    version: Int,
+    change_counter: Int,
+    is_init: Bool,
+    page_size: Int,
+    mx_frame: Int,
+    n_page: Int,
+    salt1: Int,
+    salt2: Int,
+    read_marks: List<Int>,
+    wal_header_valid: Bool,
+    wal_salt_match: Bool,
+    wal_valid_frames: Int
+}
+
+fn sqlitew_shm_u32(data: &String, at: Int,
+                   little_endian: Bool) -> Int {
+    return sqlite_wal_word(data, at, !little_endian);
+}
+
+// One 48-byte wal-index header copy at `at`: valid when the
+// version is 3007000 and the stored checksum equals the WAL
+// checksum of the first 40 bytes in the same byte order.
+fn sqlitew_shm_header_ok(data: &String, at: Int,
+                         little_endian: Bool) -> Bool {
+    if data.len() < at + 48 {
+        return false;
+    }
+    if sqlitew_shm_u32(data, at, little_endian) != 3007000 {
+        return false;
+    }
+    let ck = sqlite_wal_checksum(
+        data, at, 40, !little_endian, 0, 0);
+    return ck.s1 == sqlitew_shm_u32(data, at + 40, little_endian)
+        && ck.s2 == sqlitew_shm_u32(data, at + 44, little_endian);
+}
+
+fn sqlitew_wal_shm_info(path: &String) -> SqliteWalShmInfo {
+    var info = SqliteWalShmInfo {
+        present: false,
+        classification: "absent",
+        header_valid: false,
+        duplicate_valid: false,
+        little_endian: true,
+        version: 0,
+        change_counter: 0,
+        is_init: false,
+        page_size: 0,
+        mx_frame: 0,
+        n_page: 0,
+        salt1: 0,
+        salt2: 0,
+        read_marks: [],
+        wal_header_valid: false,
+        wal_salt_match: false,
+        wal_valid_frames: 0
+    };
+    let shm_path = path.slice(0, path.len()) + "-shm";
+    var data = "";
+    if file_exists(&shm_path) {
+        match read_file(&shm_path) {
+            Ok(content) => { data = content; },
+            Err(e) => { data = ""; }
+        };
+    }
+    if data.len() > 0 {
+        info.present = true;
+        // Byte order is whichever makes a header copy
+        // validate; little-endian is tried first (every
+        // platform this runs on today), big-endian indexes
+        // stay readable.
+        var little = true;
+        var first_ok = sqlitew_shm_header_ok(&data, 0, true);
+        var dup_ok = sqlitew_shm_header_ok(&data, 48, true);
+        if !first_ok && !dup_ok {
+            let be_first = sqlitew_shm_header_ok(
+                &data, 0, false);
+            let be_dup = sqlitew_shm_header_ok(
+                &data, 48, false);
+            if be_first || be_dup {
+                little = false;
+                first_ok = be_first;
+                dup_ok = be_dup;
+            }
+        }
+        info.little_endian = little;
+        info.header_valid = first_ok;
+        info.duplicate_valid = dup_ok;
+        if !first_ok && !dup_ok {
+            info.classification = "stale-invalid";
+        } else {
+            // Prefer the first copy; fall back to the
+            // duplicate, as walIndexRecover does when the
+            // first is torn.
+            var at = 0;
+            if !first_ok {
+                at = 48;
+            }
+            info.version = sqlitew_shm_u32(&data, at, little);
+            info.change_counter = sqlitew_shm_u32(
+                &data, at + 8, little);
+            info.is_init = data.byte_at(at + 12) != 0;
+            if little {
+                info.page_size = data.byte_at(at + 14)
+                    + (data.byte_at(at + 15) << 8);
+            } else {
+                info.page_size = (data.byte_at(at + 14) << 8)
+                    + data.byte_at(at + 15);
+            }
+            info.mx_frame = sqlitew_shm_u32(
+                &data, at + 16, little);
+            info.n_page = sqlitew_shm_u32(
+                &data, at + 20, little);
+            info.salt1 = sqlitew_shm_u32(
+                &data, at + 32, little);
+            info.salt2 = sqlitew_shm_u32(
+                &data, at + 36, little);
+            var marks: List<Int> = [];
+            var m = 0;
+            while m < 6 {
+                if data.len() >= 96 + m * 4 + 4 {
+                    marks.push(sqlitew_shm_u32(
+                        &data, 96 + m * 4, little));
+                }
+                m = m + 1;
+            }
+            info.read_marks = marks;
+            // Cross-check against the -wal beside it. The
+            // wal-index copies the WAL header's 8 salt
+            // bytes verbatim, so read both salt words in
+            // the index's byte order and compare.
+            let wal_path = sqlitew_wal_path(path);
+            var wal = "";
+            if file_exists(&wal_path) {
+                match read_file(&wal_path) {
+                    Ok(content) => { wal = content; },
+                    Err(e) => { wal = ""; }
+                };
+            }
+            let replay = sqlite_wal_replay(&"", &wal);
+            info.wal_header_valid = replay.header_valid;
+            info.wal_valid_frames = replay.valid_frames;
+            if replay.header_valid && wal.len() >= 24 {
+                let wal_salt1 = sqlitew_shm_u32(
+                    &wal, 16, little);
+                let wal_salt2 = sqlitew_shm_u32(
+                    &wal, 20, little);
+                info.wal_salt_match = wal_salt1 == info.salt1
+                    && wal_salt2 == info.salt2;
+            }
+            if !info.wal_salt_match {
+                info.classification = "stale-salt";
+            } else if info.mx_frame > info.wal_valid_frames {
+                info.classification = "stale-beyond-wal";
+            } else {
+                info.classification = "current";
+            }
+        }
+    }
+    return info;
+}
+
+// Remove a provably stale -shm (see classification above).
+// Returns the classification: "absent" (no-op), the stale
+// class removed, or "current" / "stale-beyond-wal" when it
+// refused and removed nothing.
+fn sqlitew_wal_shm_recover_stale(path: &String) -> String {
+    let info = sqlitew_wal_shm_info(path);
+    if &info.classification == &"stale-invalid"
+            || &info.classification == &"stale-salt" {
+        let shm_path = path.slice(0, path.len()) + "-shm";
+        remove_file(&shm_path);
+    }
+    return info.classification.slice(
+        0, info.classification.len());
 }

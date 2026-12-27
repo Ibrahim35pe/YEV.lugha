@@ -4603,3 +4603,52 @@ fn server_serve_tls_websocket_n(
     tcp_close(listener);
     return true;
 }
+
+// ---- Closure batch 24 track E: constant-time credential
+// checks (stage 6 constant-time audit tail) ----
+//
+// server_basic_auth / server_bearer_token above only parse;
+// a caller comparing the result with == leaks where the
+// first difference is (and, with && short-circuiting,
+// whether the username matched before the password is even
+// looked at). These checks always compare both fields in
+// constant time (length itself is not hidden, as with
+// hash_constant_time_equal in std/hash.yev) and combine the
+// results without short-circuiting. Best-effort source-level
+// property, not a formal side-channel guarantee.
+
+fn server_ct_equal(a: &String, b: &String) -> Bool {
+    var diff = a.len() ^ b.len();
+    var limit = a.len();
+    if b.len() < limit {
+        limit = b.len();
+    }
+    var i = 0;
+    while i < limit {
+        diff = diff | (a.byte_at(i) ^ b.byte_at(i));
+        i = i + 1;
+    }
+    return diff == 0;
+}
+
+// True only when the request carries well-formed Basic auth
+// for exactly this username/password. An empty expected
+// password never matches (a configured credential must
+// exist), and both comparisons run either way.
+fn server_basic_auth_check(req: &ServerRequest,
+                           username: &String,
+                           password: &String) -> Bool {
+    let auth = server_basic_auth(req);
+    let user_ok = server_ct_equal(&auth.username, username);
+    let pass_ok = server_ct_equal(&auth.password, password);
+    return auth.ok && password.len() > 0 && user_ok && pass_ok;
+}
+
+// True only when the request carries exactly this bearer
+// token. An empty expected token never matches.
+fn server_bearer_token_check(req: &ServerRequest,
+                             token: &String) -> Bool {
+    let presented = server_bearer_token(req);
+    let token_ok = server_ct_equal(&presented, token);
+    return token.len() > 0 && token_ok;
+}
