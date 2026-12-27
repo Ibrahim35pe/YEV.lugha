@@ -268,12 +268,11 @@ def langtools_cases():
         ' var b: Array<Int, 3> = [1, 2, 3]; b = a;'
         ' return 0; }'},
         "E102", "type mismatch in assignment")
-    reject("array_equality", {"main.yev":
+    diff("array_equality", {"main.yev":
         'fn main() -> Int {'
         ' let a: Array<Int, 2> = [1, 2];'
         ' let b: Array<Int, 2> = [1, 2];'
-        ' println(a == b); return 0; }'},
-        "E102", "does not support equality")
+        ' println(a == b); return 0; }'})
     reject("dyn_move", {"main.yev":
         'trait Shape { fn area(self: &Self) -> Int; }'
         ' struct Sq { s: Int, }'

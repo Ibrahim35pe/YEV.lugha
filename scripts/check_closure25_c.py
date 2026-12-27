@@ -166,7 +166,7 @@ def main():
     reject("array_badlen_return",{"main.yev":'fn make() -> Array<Int, 2> { return [7]; } fn main() -> Int { println(make()[0]); return 0; }'},"E102","array literal has 1",tools=("parser","checker","compiler"))
     reject("array_badlen_field",{"main.yev":'struct S { v: Array<Int, 2>, } fn main() -> Int { let s = S { v: [1] }; println(s.v[0]); return 0; }'},"E102","array literal has 1",tools=("parser","checker","compiler"))
     reject("array_const_len",{"main.yev":'const N: Int = 3; fn main() -> Int { let a: Array<Int, N> = [1, 2, 3]; println(a.len()); return 0; }'},"E002","needs a non-negative integer literal length",tools=("parser","checker","compiler"))
-    reject("array_print",{"main.yev":'fn main() -> Int { let a: Array<Int, 2> = [1, 2]; println(a); return 0; }'},"E102","cannot print Array<Int,2>",tools=("checker","compiler"))
+    reject("array_print",{"main.yev":'fn main() -> Int { let a: Array<Int, 2> = [1, 2]; println(a); return 0; }'},"E102","cannot print Array<Int, 2>",tools=("checker","compiler"))
     reject("rich_unselected",{"lib.yev":'fn chosen() -> Int { return 1; } fn unchosen() -> Int { return 2; }',"main.yev":'import "lib.yev" { chosen }; fn main() -> Int { println(unchosen()); return 0; }'},"E101","unknown function `unchosen`")
     reject("rich_alias_plain",{"lib.yev":'fn thing() -> Int { return 7; }',"main.yev":'import "lib.yev" as geo; fn main() -> Int { println(thing()); return 0; }'},"E101","unknown function `thing`")
     diff("rich_alias_ok",{"lib.yev":'fn thing() -> Int { return 7; }',"main.yev":'import "lib.yev" as geo; fn main() -> Int { println(geo::thing()); return 0; }'})

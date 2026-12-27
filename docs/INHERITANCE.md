@@ -258,8 +258,16 @@ parses the full inheritance syntax into a structured form
 inheritance semantics and the self-hosted compiler executes
 inheritance programs with Stage-0-identical behaviour
 (differential corpus `tests/selfhost5/`, byte-identical fixed
-point preserved); properties and compiler imports remain
-clear subset rejections there.
+point preserved). Closure batch 32 track B
+(`docs/closure32-b.md`) closed the remaining parity
+surfaces: virtual properties, generic classes and extending
+generic instantiations, `@derive` on extended classes,
+`super(...)` chaining, imported parents, `init(...)`
+initializers, pattern-matching downcast with sealed
+exhaustiveness, by-value and async virtual methods,
+virtual associated methods, the full RTTI set and the
+stable ABI v1 `class_id` value (identical numbers,
+including generic instances).
 
 ## Diagnostics
 
@@ -318,8 +326,8 @@ partial, 3 documentary) — the counts do not change.
 
 - Generic classes, extending a generic class, `@derive` on
   extended/generic classes and `super(...)` chaining are
-  implemented (closure stage 1, `docs/closure-langtools.md`);
-  self-host parity for them remains a named gap.
+  implemented (closure stage 1, `docs/closure-langtools.md`)
+  with self-host parity (closure batch 32 track B).
 - Constructors/destructors in the specification's full sense
   (RAII `drop`); `init(...)` initializers (closure stage 4,
   desugaring to `fn new(...) -> Self`), associated
@@ -341,19 +349,16 @@ partial, 3 documentary) — the counts do not change.
   (match/if-let/let-else/guard/or/nested/borrowed;
   sealed scrutinees are exhaustive when every direct
   subclass is covered). Self-host parity for the batch-12
-  surface remains a named gap, as does struct-pattern
-  `let ... else` (the parser cannot tell a downcast
-  struct pattern from an exact one; use `Dog(d)` there).
-- Covariant return types are not allowed (invariant override
-  signatures); associated methods cannot be virtual.
-  Async/by-value virtual dispatch is supported in the
-  Stage 0 compiler (closure batch 15); self-host parity for
-  it remains a named gap.
+  surface, including struct-pattern `let ... else`, landed
+  in closure batch 32 track B.
+- Covariant return types are allowed on overrides;
+  abstract associated functions are virtual associated
+  methods (closure batch 18), and async/by-value virtual
+  dispatch is supported (closure batch 15) — all with
+  self-host parity since closure batch 32 track B.
 - Dispatch is class-id branching over the stable
   separately-compiled vtable ABI v1 below; there is no
   dynamic loading of class hierarchies at runtime.
-- Self-hosted checker/compiler do not execute inheritance
-  (parser awareness + subset rejection only).
 - Multiple class inheritance: absent by design (spec chapter 9).
 
 ## Separately-compiled vtable ABI v1 (closure batch 28)
@@ -379,4 +384,10 @@ dispatches correctly when linked with another:
 - Virtual dispatch compares slot 0 against the stable ids
   of the concrete subclasses; because the ids are stable,
   the comparison table compiled in one unit matches objects
-  constructed in another.
+  constructed in another. The YEV-written compiler keeps an
+  internal type index in slot 0 for its own dispatch
+  comparisons and returns the stable id from `class_id`
+  through a per-dynamic-class mapping, so the observable
+  value is identical; linking objects between the two
+  compilers (different runtimes) is not a supported
+  surface.

@@ -1,0 +1,63 @@
+// Closure batch 32 track C outside trial: stage 5
+// self-host umbrella features in one program --
+// supertraits, bound associated-type constraint,
+// dyn binding + upcast, generic trait method,
+// builtin-owner impl, wide conversion, Array equality.
+trait Named {
+    fn name(self: &Self) -> String;
+}
+trait SizedNamed: Named {
+    fn size(self: &Self) -> Int;
+}
+trait Iter {
+    type Item;
+    fn next(self: &mut Self) -> Option<Self::Item>;
+}
+trait Conv {
+    fn conv<U>(self: &Self, x: U) -> U;
+}
+trait Describe {
+    fn describe(self: &Self) -> String;
+}
+impl Describe for List {
+    fn describe(self: &Self) -> String {
+        return "list";
+    }
+}
+struct Counter { n: Int, }
+impl Named for Counter {
+    fn name(self: &Self) -> String { return "counter"; }
+}
+impl SizedNamed for Counter {
+    fn size(self: &Self) -> Int { return self.n; }
+}
+impl Iter for Counter {
+    type Item = Int;
+    fn next(self: &mut Self) -> Option<Int> {
+        self.n += 1;
+        return Option::Some(self.n);
+    }
+}
+impl Conv for Counter {
+    fn conv<U>(self: &Self, x: U) -> U { return x; }
+}
+fn first<T: Iter<Item = Int>>(x: &mut T) -> Int {
+    return match x.next() { Some(v) => v, None => 0 };
+}
+fn main() -> Int {
+    var c = Counter { n: 41 };
+    println(first(&mut c));
+    println(c.conv(7));
+    let d: dyn SizedNamed = Counter { n: 9 };
+    let a: dyn Named = d;
+    println(a.name());
+    var it: dyn Iter<Item = Int> = Counter { n: 100 };
+    println(match it.next() { Some(v) => v, None => 0 });
+    let xs: List<Int> = [1, 2];
+    println(xs.describe());
+    println(toInt128(1000000000.0 * 1000000000.0));
+    let arr: Array<Int, 2> = [1, 2];
+    let arr2: Array<Int, 2> = [1, 2];
+    println(arr == arr2);
+    return 0;
+}
