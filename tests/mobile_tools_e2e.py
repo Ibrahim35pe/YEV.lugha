@@ -21,7 +21,14 @@ Real flow, no mocks, in a temporary directory:
      account) instead of claiming a build.
   5. `mobile android` / `mobile ios` regenerate platform files
      from yev.toml (declared permissions only, usage descriptions
-     from the reasons) and refuse undeclared platforms.
+     from the reasons) and refuse undeclared platforms. The
+     Android template (bridge C, Java shim, icon/resources) is
+     generated for the project's own package/name/permissions,
+     never hardcoded to the Tasks app.
+  6. `mobile build` with no Android SDK fails with a named,
+     complete missing-tools report; when an SDK/NDK/JDK is
+     present it builds a signed, apksigner-verified APK (and an
+     AAB when bundletool is present) in one command.
 
 Requires target/debug/yevc (cargo build first).
 """
@@ -315,6 +322,60 @@ def main():
         assert {a["artifact"] for a in release["artifacts"]} == {
             "Android APK", "Android AAB (Google Play)"}
         print("[ok] android-only project: ios refused, scoped report")
+
+        # ---- 8. mobile build: template + signed APK/AAB ----
+        for rel in ("android/yev_android_bridge.c",
+                    "android/yev_android_logic.h",
+                    "android/java/com/example/store/YevActivity.java",
+                    "android/res/values/strings.xml",
+                    "android/res/mipmap-anydpi-v26/ic_launcher.xml"):
+            assert os.path.isfile(os.path.join(app, rel)), rel
+        generated = ""
+        for dirpath, _dirs, files in os.walk(
+                os.path.join(app, "android")):
+            for name in files:
+                generated += read(os.path.join(dirpath, name))
+        assert "com.yev.tasks" not in generated
+        assert "yevtasks" not in generated
+        assert "com.example.store.YevActivity" in generated
+        assert "package com.example.store;" in generated
+        # No SDK in the isolated env: one complete named report.
+        r = run([YEVC, "mobile", "build", app], td, expect=2)
+        assert "Android build tools are incomplete" in r.stderr, \
+            r.stderr
+        assert "Android SDK" in r.stderr, r.stderr
+        print("[ok] mobile build: template is per-package, "
+              "missing tools named")
+        sdk = os.environ.get("ANDROID_HOME") or os.path.join(
+            os.path.expanduser("~"), "Android", "sdk")
+        if os.path.isdir(sdk):
+            r = subprocess.run(
+                [YEVC, "mobile", "build", app,
+                 "--abi", "arm64-v8a"],
+                capture_output=True, text=True, timeout=900)
+            assert r.returncode == 0, r.stdout + r.stderr
+            apk = os.path.join(app, "build/android/store.apk")
+            assert os.path.isfile(apk), r.stdout
+            assert "Verifies" in r.stdout, r.stdout
+            assert "symbol audit arm64-v8a" in r.stdout, r.stdout
+            if "AAB skipped: bundletool not found" not in r.stdout:
+                assert os.path.isfile(os.path.join(
+                    app, "build/android/store.aab")), r.stdout
+            build_tools = os.path.join(sdk, "build-tools")
+            versions = sorted(os.listdir(build_tools))
+            aapt2 = os.path.join(build_tools, versions[-1], "aapt2")
+            badging = subprocess.run(
+                [aapt2, "dump", "badging", apk],
+                capture_output=True, text=True, timeout=60).stdout
+            assert "name='com.example.store'" in badging, badging
+            assert "android.permission.CAMERA" in badging, badging
+            assert "RECORD_AUDIO" not in badging, badging
+            print("[ok] mobile build: signed APK"
+                  + ("" if "AAB skipped" in r.stdout else "/AAB")
+                  + " built and verified by yevc itself")
+        else:
+            print("[skip] mobile build: no Android SDK on this "
+                  "machine (missing-tools path checked above)")
 
     print("mobile_tools_e2e: all checks passed")
 

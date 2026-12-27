@@ -350,8 +350,10 @@ fn main() -> Int {
           regex_match_str(&"\\D+", &"abc"));
     check(&mut c, &"class with predefined",
           regex_match_str(&"[\\da-f]+", &"09af"));
+    // [] is the empty class (declared, closure-stage10);
+    // a literal ] in a class is written [\]a].
     check(&mut c, &"class bracket literal",
-          regex_match_str(&"[]a]+", &"]a]"));
+          regex_match_str(&"[\\]a]+", &"]a]"));
     check(&mut c, &"class dash literal",
           regex_match_str(&"[a-]+", &"a-a"));
     check(&mut c, &"repeat exact",

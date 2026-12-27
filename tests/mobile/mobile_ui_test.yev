@@ -149,15 +149,16 @@ fn main() -> Int {
               MUI_TEXT_BODY), 14);
     check_int(&mut c, &"font title", mui_font_size(&app,
               MUI_TEXT_TITLE), 22);
+    // closure34-d: true outline-font measure (was a 3/5 estimate)
     check_int(&mut c, &"text width", mui_text_width(&app, &"Hello",
-              MUI_TEXT_BODY), 42);
+              MUI_TEXT_BODY), 35);
     check_int(&mut c, &"line height", mui_line_height(&app,
               MUI_TEXT_BODY), 19);
     mui_set_font_scale_milli(&mut app, 1500);
     check_int(&mut c, &"dynamic type 1.5x",
               mui_font_size(&app, MUI_TEXT_BODY), 21);
     check_int(&mut c, &"dynamic text width",
-              mui_text_width(&app, &"Hello", MUI_TEXT_BODY), 63);
+              mui_text_width(&app, &"Hello", MUI_TEXT_BODY), 53);
     mui_set_font_scale_milli(&mut app, 9000);
     check_int(&mut c, &"font scale clamped", app.font_scale_milli,
               2000);
@@ -208,10 +209,10 @@ fn main() -> Int {
     let go = mui_button(&mut app2, root2, &"Save");
     mui_layout(&mut app2);
     check_int(&mut c, &"col text x", mui_get_x(&app2, hi), 16);
-    check_int(&mut c, &"col text w", mui_get_w(&app2, hi), 16);
+    check_int(&mut c, &"col text w", mui_get_w(&app2, hi), 15);
     check_int(&mut c, &"col button x", mui_get_x(&app2, go), 16);
     check_int(&mut c, &"col button w measured",
-              mui_get_w(&app2, go), 65);
+              mui_get_w(&app2, go), 67);
     check_int(&mut c, &"col button y", mui_get_y(&app2, go), 43);
 
     var app3 = mui_app_new(360, 640);
@@ -279,7 +280,7 @@ fn main() -> Int {
     check_str(&mut c, &"badge 99+", &mui_badge_text(&app5, big_badge),
               &"99+");
     check_int(&mut c, &"badge 99+ w", mui_get_w(&app5, big_badge),
-              33);
+              34);
 
     println("== flex/safe-area/keyboard inset/orientation ==");
     var app6 = mui_app_new(360, 640);

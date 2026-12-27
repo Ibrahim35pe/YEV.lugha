@@ -1,0 +1,210 @@
+// Closure36-c: generic at-rest encryption in
+// std/secure_storage.yev -- real ChaCha20-Poly1305 AEAD
+// envelope, passphrase (PBKDF2-HMAC-SHA256) and raw
+// platform-key forms, vault export/import, encrypted file.
+// Low iteration counts keep the test fast; the production
+// default is SEC_ENC_PBKDF2_DEFAULT_ITERATIONS (600000).
+// Run: yevc run tests/engines3/secure_enc_test.yev
+import "../../std/secure_storage.yev";
+
+struct Checks {
+    passed: Int,
+    failed: Int,
+}
+
+fn check(c: & mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name);
+    }
+}
+
+fn contains(haystack: &String, needle: &String) -> Bool {
+    if needle.len() == 0 || needle.len() > haystack.len() {
+        return false;
+    }
+    var i = 0;
+    while i + needle.len() <= haystack.len() {
+        if haystack.slice(i, i + needle.len()) == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn flip_last_hex(s: &String) -> String {
+    let last = s.byte_at(s.len() - 1);
+    var replacement = "0";
+    if last == 48 {
+        replacement = "1";
+    }
+    return s.slice(0, s.len() - 1) + replacement;
+}
+
+fn main() -> Int {
+    var c = Checks { passed: 0, failed: 0 };
+    println("== secure storage at-rest encryption ==");
+    let secret = "s3cr3t-value-123";
+    let sealed = sec_encrypt_secret_value(&"api_token", &secret, &"correct horse", 2000);
+    check(&mut c, &"passphrase seal ok", sealed.ok);
+    check(&mut c, &"envelope hides secret", !contains(&sealed.value, &secret));
+    check(&mut c, &"envelope kdf label", sec_enc_envelope_kdf(&sealed.value) == "pbkdf2-sha256");
+    let opened = sec_decrypt_secret_value(&"api_token", &sealed.value, &"correct horse");
+    check(&mut c, &"passphrase roundtrip", opened.ok && opened.value == secret);
+    let wrong = sec_decrypt_secret_value(&"api_token", &sealed.value, &"wrong horse");
+    check(
+        &mut c,
+        &"wrong passphrase fails closed",
+        !wrong.ok && wrong.error == SEC_ERR_DECRYPT && wrong.value.len() == 0
+    );
+    let tampered = flip_last_hex(&sealed.value);
+    let tamper_open = sec_decrypt_secret_value(&"api_token", &tampered, &"correct horse");
+    check(
+        &mut c,
+        &"tampered ciphertext fails",
+        !tamper_open.ok && tamper_open.error == SEC_ERR_DECRYPT
+    );
+    let other_name = sec_decrypt_secret_value(&"refresh_token", &sealed.value, &"correct horse");
+    check(
+        &mut c,
+        &"context binding: other key name fails",
+        !other_name.ok && other_name.error == SEC_ERR_DECRYPT
+    );
+    let resealed = sec_encrypt_secret_value(&"api_token", &secret, &"correct horse", 2000);
+    check(&mut c, &"fresh salt/nonce per envelope", resealed.ok && resealed.value != sealed.value);
+    check(
+        &mut c,
+        &"empty passphrase refused",
+        !sec_encrypt_secret_value(&"api_token", &secret, &"", 2000).ok
+    );
+    check(
+        &mut c,
+        &"bad key name refused",
+        sec_encrypt_secret_value(&"bad key", &secret, &"pw", 2000).error == SEC_ERR_BAD_KEY
+    );
+    check(&mut c, &"default iterations is 600000", SEC_ENC_PBKDF2_DEFAULT_ITERATIONS == 600000);
+    // Raw platform key form.
+    var key: List<Int> = [];
+    var i = 0;
+    while i < 32 {
+        key.push(i + 1);
+        i = i + 1;
+    }
+    var wrong_key: List<Int> = [];
+    i = 0;
+    while i < 32 {
+        wrong_key.push(200 - i);
+        i = i + 1;
+    }
+    let raw_sealed = sec_encrypt_with_key(&key, &"secret:api_token", &secret);
+    check(&mut c, &"raw-key seal ok", raw_sealed.ok);
+    check(&mut c, &"raw envelope hides secret", !contains(&raw_sealed.value, &secret));
+    check(&mut c, &"raw envelope kdf label", sec_enc_envelope_kdf(&raw_sealed.value) == "raw-key");
+    let raw_opened = sec_decrypt_with_key(&key, &"secret:api_token", &raw_sealed.value);
+    check(&mut c, &"raw-key roundtrip", raw_opened.ok && raw_opened.value == secret);
+    let raw_wrong = sec_decrypt_with_key(&wrong_key, &"secret:api_token", &raw_sealed.value);
+    check(
+        &mut c,
+        &"wrong raw key fails closed",
+        !raw_wrong.ok && raw_wrong.error == SEC_ERR_DECRYPT
+    );
+    check(
+        &mut c,
+        &"cross-kdf: passphrase envelope as raw",
+        !sec_decrypt_with_key(&key, &"secret:api_token", &sealed.value).ok
+    );
+    check(
+        &mut c,
+        &"cross-kdf: raw envelope as passphrase",
+        !sec_decrypt_with_passphrase(&"correct horse", &"secret:api_token", &raw_sealed.value).ok
+    );
+    var short_key: List<Int> = [1, 2, 3];
+    check(&mut c, &"short raw key refused", !sec_encrypt_with_key(&short_key, &"ctx", &secret).ok);
+    var zero_key: List<Int> = [];
+    i = 0;
+    while i < 32 {
+        zero_key.push(0);
+        i = i + 1;
+    }
+    check(
+        &mut c,
+        &"all-zero raw key refused",
+        !sec_encrypt_with_key(&zero_key, &"ctx", &secret).ok
+    );
+    // Vault export/import.
+    var vault = sec_vault_new(&"test-salt");
+    check(
+        &mut c,
+        &"locked export refused",
+        !sec_vault_export_encrypted(&mut vault, &"pw", 2000, 1000).ok
+    );
+    check(&mut c, &"unlock", sec_unlock(&mut vault, true, 1000) == SEC_OK);
+    check(
+        &mut c,
+        &"put secret",
+        sec_secret_put(&mut vault, &"api_token", &secret, 1000, 0) == SEC_OK
+    );
+    check(
+        &mut c,
+        &"put expiring secret",
+        sec_secret_put(&mut vault, &"short_lived", &"gone", 1000, 1500) == SEC_OK
+    );
+    let blob = sec_vault_export_encrypted(&mut vault, &"vault pw", 2000, 1000);
+    check(&mut c, &"vault export ok", blob.ok);
+    check(
+        &mut c,
+        &"vault blob hides secrets",
+        !contains(&blob.value, &secret) && !contains(&blob.value, &"api_token")
+    );
+    var restored = sec_vault_new(&"other-salt");
+    sec_unlock(&mut restored, true, 2000);
+    let bad_import = sec_vault_import_encrypted(&mut restored, &blob.value, &"wrong pw", 2000);
+    check(&mut c, &"wrong-passphrase import fails", bad_import == SEC_ERR_DECRYPT);
+    check(&mut c, &"failed import leaves vault unchanged", restored.secrets.len() == 0);
+    let good_import = sec_vault_import_encrypted(&mut restored, &blob.value, &"vault pw", 2000);
+    check(&mut c, &"vault import ok", good_import == SEC_OK);
+    let got = sec_secret_get(&mut restored, &"api_token", 2000);
+    check(&mut c, &"restored secret readable", got.ok && got.value == secret);
+    check(&mut c, &"expired secret not revived", restored.secrets.len() == 1);
+    // Encrypted file: raw bytes on disk hold no secret.
+    let path = "/tmp/yev_secure_enc_test.txt";
+    check(
+        &mut c,
+        &"write encrypted file",
+        sec_write_encrypted_secret_file(&path, &"api_token", &secret, &"file pw", 2000) == SEC_OK
+    );
+    let raw_file = match read_file(&path) {
+        Ok(content) => content,
+        Err(e) => "",
+    };
+    check(&mut c, &"raw file hides secret", raw_file.len() > 0 && !contains(&raw_file, &secret));
+    let from_file = sec_read_encrypted_secret_file(&path, &"api_token", &"file pw");
+    check(&mut c, &"read encrypted file", from_file.ok && from_file.value == secret);
+    let file_wrong = sec_read_encrypted_secret_file(&path, &"api_token", &"nope");
+    check(
+        &mut c,
+        &"file wrong passphrase fails",
+        !file_wrong.ok && file_wrong.error == SEC_ERR_DECRYPT
+    );
+    check(
+        &mut c,
+        &"missing file is io error",
+        sec_read_encrypted_secret_file(
+            &"/tmp/yev_secure_enc_missing.txt",
+            &"api_token",
+            &"file pw"
+        ).error == SEC_ERR_IO
+    );
+    print("checks passed: ");
+    println(c.passed);
+    print("checks failed: ");
+    println(c.failed);
+    if c.failed > 0 {
+        return 1;
+    }
+    println("ALL CHECKS PASSED");
+    return 0;
+}
