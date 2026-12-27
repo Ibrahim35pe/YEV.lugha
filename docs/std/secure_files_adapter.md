@@ -36,9 +36,13 @@ The Android side of the FileProvider plan is
 android/java/com/yev/tasks/YevShareProvider.java.
 Device proof of all of it remains (2), phone last.
 
+## Status
+
+**(2) complete except deferred device/platform proof** — component `secure_storage`; audit basis: closure16-d (2) list #6. See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/secure_files_adapter.yev";

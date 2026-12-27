@@ -99,9 +99,13 @@ of path components / tree entries; watch costs one blocked
 producer task and O(1) per event. Pure Path/Bytes helpers
 have no effect and need no permissions.
 
+## Status
+
+**(2) complete except deferred device/platform proof** — component `io`; audit basis: closure16-d (2) list #12. See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/io.yev";
@@ -125,7 +129,7 @@ import "../../std/io.yev";
 fn main() -> Int {
     let path = path_join(&path_new(&"docs"), &path_new(&"guide.md"));
     println("path=" + path_text(&path));
-    println("absolute=" + to_string(path_is_absolute(&path_new(&"/tmp/x"))));
+    println("absolute=" + to_string(path_is_absolute(&path_new(&"/absolute/x"))));
     println("valid=" + to_string(path_is_valid(&path)));
     return 0;
 }
@@ -154,7 +158,7 @@ valid=true
 
 ## Functions
 
-59 top-level functions. Methods on the types above are documented by their declarations in `std/io.yev` and by `yevc doc std/io.yev`.
+60 top-level functions. Methods on the types above are documented by their declarations in `std/io.yev` and by `yevc doc std/io.yev`.
 
 ```text
 fn io_error_kind(error: &IoError) -> String
@@ -186,6 +190,7 @@ fn bytes_to_string(data: &Bytes) -> Result<String, IoError>
 fn io_file_info(path: &Path, follow: Bool) -> Result<FileInfo, IoError>
 fn stat(path: &Path) -> Result<FileInfo, IoError>
 fn symlink_metadata(path: &Path) -> Result<FileInfo, IoError>
+fn readRange(path: &Path, offset: Int, length: Int) -> Result<Bytes, IoError>
 fn readBytes(path: &Path) -> Result<Bytes, IoError>
 fn readText(path: &Path) -> Result<String, IoError>
 fn writeBytes(path: &Path, data: &Bytes) -> Result<(), IoError>

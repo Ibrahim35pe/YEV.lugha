@@ -50,9 +50,13 @@ or a dotted IPv4 literal only (see std/dns.yev). TLS
 offline queue are in the closure-stage-4 section at the
 end of this unit.
 
+## Status
+
+**(3) not yet complete in the documents' full sense** — component `mqtt5`; audit basis: not in (1)/(2) audit lists; named remainders remain (closure33-audit counter). See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/mqtt5.yev";
@@ -129,7 +133,7 @@ u32=70000
 
 ## Functions
 
-107 top-level functions. Methods on the types above are documented by their declarations in `std/mqtt5.yev` and by `yevc doc std/mqtt5.yev`.
+116 top-level functions. Methods on the types above are documented by their declarations in `std/mqtt5.yev` and by `yevc doc std/mqtt5.yev`.
 
 ```text
 fn mqtt5_reason_name(code: Int) -> String
@@ -182,6 +186,9 @@ fn mqtt5_parse_auth(packet: &MqttPacket) -> Mqtt5Auth
 fn mqtt5_dead_conn() -> Mqtt5Conn
 fn mqtt5_clone_conn(conn: &Mqtt5Conn) -> Mqtt5Conn
 fn mqtt5_conn_allocate_id(conn: &mut Mqtt5Conn) -> Int
+fn mqtt5_conn_is_tls(conn: &Mqtt5Conn) -> Bool
+fn mqtt5_conn_alpn(conn: &Mqtt5Conn) -> String
+fn mqtt5_conn_buffered(conn: &Mqtt5Conn) -> Bool
 fn mqtt5_conn_send_raw(conn: &mut Mqtt5Conn, bytes: &String) -> Bool
 fn mqtt5_conn_close_socket(conn: &mut Mqtt5Conn) -> Unit
 fn mqtt5_conn_fail(conn: &mut Mqtt5Conn, reason: Int, message: &String) -> Bool
@@ -192,7 +199,13 @@ fn mqtt5_conn_queue_publish(conn: &mut Mqtt5Conn, packet: &MqttPacket) -> Bool
 fn mqtt5_conn_complete_ack(conn: &mut Mqtt5Conn, ack: &Mqtt5Ack) -> Unit
 fn mqtt5_conn_handle_background(conn: &mut Mqtt5Conn, packet: &MqttPacket) -> Int
 fn mqtt5_wait_ack(conn: &mut Mqtt5Conn, packet_id: Int) -> Bool
+fn mqtt5_connect_handshake(conn_in: Mqtt5Conn, options: &Mqtt5ConnectOptions, has_callback: Bool, callback: fn(String, String) -> String) -> Mqtt5ConnectResult
 fn mqtt5_connect_impl(host: &String, port: Int, options: &Mqtt5ConnectOptions, has_callback: Bool, callback: fn(String, String) -> String) -> Mqtt5ConnectResult
+fn mqtt5_connect_tls_config_impl( host: &String, port: Int, server_name: &String, config: &TlsClientConfig, options: &Mqtt5ConnectOptions, has_callback: Bool, callback: fn(String, String) -> String) -> Mqtt5ConnectResult
+fn mqtt5_connect_tls_config(host: &String, port: Int, server_name: &String, config: &TlsClientConfig, options: &Mqtt5ConnectOptions) -> Mqtt5ConnectResult
+fn mqtt5_connect_tls_full(host: &String, port: Int, server_name: &String, ca_pem: &String, options: &Mqtt5ConnectOptions) -> Mqtt5ConnectResult
+fn mqtt5_connect_tls_with_auth_binding( host: &String, port: Int, server_name: &String, config: &TlsClientConfig, options: &Mqtt5ConnectOptions, callback: fn(String, String, String) -> String) -> Mqtt5ConnectResult
+fn mqtt5_connect_tls_with_auth(host: &String, port: Int, server_name: &String, config: &TlsClientConfig, options: &Mqtt5ConnectOptions, callback: fn(String, String) -> String) -> Mqtt5ConnectResult
 fn mqtt5_connect(host: &String, port: Int, options: &Mqtt5ConnectOptions) -> Mqtt5ConnectResult
 fn mqtt5_connect_with_auth(host: &String, port: Int, options: &Mqtt5ConnectOptions, callback: fn(String, String) -> String) -> Mqtt5ConnectResult
 fn mqtt5_publish_async(conn: &mut Mqtt5Conn, topic: &String, payload: &String, options: &Mqtt5PublishOptions) -> Int

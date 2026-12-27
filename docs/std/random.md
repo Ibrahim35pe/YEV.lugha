@@ -9,14 +9,20 @@ deterministic for a given seed on every platform. Period is
 2^64 - 1 for any non-zero state. This is a fast statistical
 PRNG for games, simulations, and shuffling -- it is NOT
 cryptographically secure and must not be used for keys, tokens,
-or gambling-grade draws.
+or gambling-grade draws. closure21-c adds the rng_secure_*
+surface drawing from the OS CSPRNG (getrandom) with no
+fallback, for exactly those uses.
 
 Bounded integers use rejection sampling over 32-bit draws, so
 rng_range is unbiased (no modulo bias) for ranges up to 2^32.
 
+## Status
+
+**(3) not yet complete in the documents' full sense** — component `random`; audit basis: not in (1)/(2) audit lists; named remainders remain (closure33-audit counter). See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/random.yev";
@@ -58,7 +64,7 @@ deterministic=1
 
 ## Functions
 
-49 top-level functions. Methods on the types above are documented by their declarations in `std/random.yev` and by `yevc doc std/random.yev`.
+63 top-level functions. Methods on the types above are documented by their declarations in `std/random.yev` and by `yevc doc std/random.yev`.
 
 ```text
 fn rng_new(seed: Int) -> Rng
@@ -110,4 +116,18 @@ fn rng_seed_from_string(s: &String) -> Rng
 fn rng_clone(rng: &Rng) -> Rng
 fn rng_state_export(rng: &Rng) -> String
 fn rng_state_import(text: &String) -> Option<Rng>
+fn rng_secure_bytes(n: Int) -> Option<String>
+fn rng_secure_byte_list(n: Int) -> Option<List<Int> >
+fn rng_secure_u64() -> Option<Int>
+fn rng_secure_range(lo: Int, hi: Int) -> Option<Int>
+fn rng_secure_bool() -> Option<Bool>
+fn rng_secure_hex(digits: Int) -> Option<String>
+fn rng_secure_uuid_v4() -> Option<String>
+fn rng_new_secure() -> Option<Rng>
+fn rng_secure_shuffle_ints(xs: &mut List<Int>) -> Bool
+fn rng_secure_shuffle_strings(xs: &mut List<String>) -> Bool
+fn rng_secure_shuffle_ints_atomic(xs: &mut List<Int>) -> Bool
+fn rng_secure_shuffle_strings_atomic( xs: &mut List<String>) -> Bool
+fn rng_secure_shuffled_ints(xs: &List<Int>) -> Option<List<Int> >
+fn rng_secure_shuffled_strings(xs: &List<String>) -> Option<List<String> >
 ```

@@ -34,9 +34,13 @@ and .tmp sidecar files are part of the store; the rename
 replaces the inode, so file permissions/ownership of a
 pre-existing store file are not preserved across a rewrite.
 
+## Status
+
+**(3) not yet complete in the documents' full sense** — component `kv`; audit basis: not in (1)/(2) audit lists; named remainders remain (closure33-audit counter). See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/kv.yev";
@@ -79,14 +83,16 @@ missing=
 - `struct KvCacheEntry`
 - `struct KvCache`
 - `struct KvStats`
+- `struct KvExpectation`
 - `struct KvJsonParser`
 - `struct KvCacheStats`
 - `struct KvScanPage`
 - `struct KvDiff`
+- `struct KvSetResult`
 
 ## Functions
 
-103 top-level functions. Methods on the types above are documented by their declarations in `std/kv.yev` and by `yevc doc std/kv.yev`.
+127 top-level functions. Methods on the types above are documented by their declarations in `std/kv.yev` and by `yevc doc std/kv.yev`.
 
 ```text
 fn kv_join_pieces(parts: List<String>) -> String
@@ -168,6 +174,7 @@ fn kv_put_ttl(path: &String, key: &String, value: &String, ttl_ms: Int, now_ms: 
 fn kv_set_expiry(path: &String, key: &String, ttl_ms: Int, now_ms: Int) -> Bool
 fn kv_purge_expired(path: &String, now_ms: Int) -> Int
 fn kv_apply_batch(path: &String, puts: &List<KvPair>, deletes: &List<String>) -> Bool
+fn kv_apply_batch_if(path: &String, expected: &List<KvExpectation>, puts: &List<KvPair>, deletes: &List<String>) -> Bool
 fn kv_join_ref(pieces: &List<String>) -> String
 fn kv_copy_pairs(pairs: &List<KvPair>) -> List<KvPair>
 fn kv_utf8_valid(s: &String) -> Bool
@@ -194,10 +201,25 @@ fn kv_change_token(path: &String) -> Int
 fn kv_changed_since(path: &String, token: Int) -> Bool
 fn kv_compare_and_swap(path: &String, key: &String, expected: Option<String>, new_value: Option<String>) -> Bool
 fn kv_get_or_put(path: &String, key: &String, value: &String) -> String
+fn kv_compare_and_swap_at(path: &String, key: &String, expected: Option<String>, new_value: Option<String>, now_ms: Int) -> Bool
+fn kv_apply_batch_if_at(path: &String, expected: &List<KvExpectation>, puts: &List<KvPair>, deletes: &List<String>, now_ms: Int) -> Bool
+fn kv18_entry_value(entries: &List<KvPair>, key: &String) -> Option<String>
+fn kv18_live(entries: &List<KvPair>, key: &String, now_ms: Int) -> Bool
+fn kv18_without(entries: &List<KvPair>, key: &String) -> List<KvPair>
+fn kv_rename_at(path: &String, from_key: &String, to_key: &String, replace: Bool, now_ms: Int) -> Bool
+fn kv_copy_at(path: &String, from_key: &String, to_key: &String, replace: Bool, now_ms: Int) -> Bool
+fn kv_expire_at_if(path: &String, key: &String, expires_at_ms: Int, mode: &String, now_ms: Int) -> Bool
+fn kv_get_and_expire_at(path: &String, key: &String, ttl_ms: Int, now_ms: Int) -> Option<String>
+fn kv19_next_with(entries: &List<KvPair>, key: &String, value: &String, now_ms: Int) -> List<KvPair>
+fn kv_append_at(path: &String, key: &String, suffix: &String, now_ms: Int) -> Int
+fn kv_strlen_at(path: &String, key: &String, now_ms: Int) -> Int
+fn kv_get_range_at(path: &String, key: &String, start: Int, end: Int, now_ms: Int) -> String
+fn kv_set_range_at(path: &String, key: &String, offset: Int, value: &String, now_ms: Int) -> Int
+fn kv_incr_by_float_at(path: &String, key: &String, delta: Float, now_ms: Int) -> Option<Float>
+fn kv_get_del_at(path: &String, key: &String, now_ms: Int) -> Option<String>
+fn kv_set_refused() -> KvSetResult
+fn kv_copy_opt(value: &Option<String>) -> Option<String>
+fn kv_set_options_at(path: &String, key: &String, value: &String, condition: &String, ttl_ms: Int, keep_ttl: Bool, get_old: Bool, now_ms: Int) -> KvSetResult
+fn kv_mset_nx_at(path: &String, pairs: &List<KvPair>, now_ms: Int) -> Bool
+fn kv_mget_at(path: &String, keys: &List<String>, now_ms: Int) -> List<Option<String>>
 ```
-
-Closure14: atomic compare-and-swap
-(`kv_compare_and_swap`, `None` expected = absent,
-`None` new value = delete) and `kv_get_or_put`, read +
-comparison + write under the store lock; a contended
-lock fails fast.

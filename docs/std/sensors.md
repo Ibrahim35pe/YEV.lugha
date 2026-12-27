@@ -24,9 +24,23 @@ angular velocity rad/s, magnetic field uT, pressure hPa, light
 lux, proximity cm, heart rate bpm, step counter cumulative
 steps since boot. Timestamps are logical milliseconds.
 
+## Adapter status
+
+Adapter status (closure36-c): DECISION/PROCESSING LAYER in
+std, with one real wired path: the Tasks app bridge
+(android/yev_android_bridge.c) reads the NDK ASensorManager
+and feeds events into that app's yev_android_sensor_* entry
+points. That contract is app-specific, not a generic std
+API; the Java startSensor in YevHardwareSessions.java is
+compile-verified but uncalled. Device proof is pending.
+
+## Status
+
+**(2) complete except deferred device/platform proof** — component `sensors`; audit basis: closure16-d (2) list #11. See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/sensors.yev";
@@ -101,11 +115,11 @@ permission=false
 
 ## Constants
 
-`SENS_OK`, `SENS_DENIED`, `SENS_UNAVAILABLE`, `SENS_INVALID`, `SENS_NOT_READY`, `SENS_TYPE_ACCELEROMETER`, `SENS_TYPE_GYROSCOPE`, `SENS_TYPE_MAGNETOMETER`, `SENS_TYPE_BAROMETER`, `SENS_TYPE_LIGHT`, `SENS_TYPE_PROXIMITY`, `SENS_TYPE_STEP_COUNTER`, `SENS_TYPE_HEART_RATE`, `SENS_TYPE_GRAVITY`, `SENS_TYPE_LINEAR_ACCEL`, `SENS_TYPE_ROTATION`, `SENS_TYPE_HUMIDITY`, `SENS_TYPE_TEMPERATURE`, `SENS_TYPE_STEP_DETECTOR`, `SENS_TYPE_SIGNIFICANT_MOTION`, `SENS_TYPE_GAME_ROTATION`, `SENS_TYPE_GEOMAGNETIC_ROTATION`, `SENS_TYPE_GYRO_UNCALIBRATED`, `SENS_TYPE_MAG_UNCALIBRATED`, `SENS_TYPE_ACCEL_UNCALIBRATED`, `SENS_TYPE_STATIONARY_DETECT`, `SENS_TYPE_MOTION_DETECT`, `SENS_TYPE_TILT_DETECTOR`, `SENS_PERIOD_NORMAL_MS`, `SENS_PERIOD_UI_MS`, `SENS_PERIOD_GAME_MS`, `SENS_ACCURACY_UNRELIABLE`, `SENS_ACCURACY_LOW`, `SENS_ACCURACY_MEDIUM`, `SENS_ACCURACY_HIGH`, `SENS_LIGHT_DARK`, `SENS_LIGHT_DIM`, `SENS_LIGHT_INDOOR`, `SENS_LIGHT_BRIGHT`, `SENS_LIGHT_SUNLIGHT`, `SENS_GRAVITY_MPS2`, `SENS_PI`, `SENS_CATEGORY_MOTION`, `SENS_CATEGORY_ENVIRONMENT`, `SENS_CATEGORY_POSITION`, `SENS_CATEGORY_BODY`, `SENS_PERM_GRANTED`, `SENS_PERM_DENIED`, `SENS_PERM_DENIED_PERMANENT`, `SENS_PERM_LIMITED`, `SENS_PERM_UNAVAILABLE`, `SENS_PERM_NEEDS_SETTINGS`, `SENS_PERM_CANCELLED`, `SENS_ACTIVITY_UNKNOWN`, `SENS_ACTIVITY_STILL`, `SENS_ACTIVITY_WALKING`, `SENS_ACTIVITY_RUNNING`, `SENS_ACTIVITY_CYCLING`, `SENS_ACTIVITY_VEHICLE`, `SENS_ORIENT_PORTRAIT`, `SENS_ORIENT_PORTRAIT_REVERSE`, `SENS_ORIENT_LANDSCAPE_LEFT`, `SENS_ORIENT_LANDSCAPE_RIGHT`, `SENS_ORIENT_FACE_UP`, `SENS_ORIENT_FACE_DOWN`, `SENS_PRESSURE_FALLING`, `SENS_PRESSURE_STEADY`, `SENS_PRESSURE_RISING`
+`SENS_OK`, `SENS_DENIED`, `SENS_UNAVAILABLE`, `SENS_INVALID`, `SENS_NOT_READY`, `SENS_TYPE_ACCELEROMETER`, `SENS_TYPE_GYROSCOPE`, `SENS_TYPE_MAGNETOMETER`, `SENS_TYPE_BAROMETER`, `SENS_TYPE_LIGHT`, `SENS_TYPE_PROXIMITY`, `SENS_TYPE_STEP_COUNTER`, `SENS_TYPE_HEART_RATE`, `SENS_TYPE_GRAVITY`, `SENS_TYPE_LINEAR_ACCEL`, `SENS_TYPE_ROTATION`, `SENS_TYPE_HUMIDITY`, `SENS_TYPE_TEMPERATURE`, `SENS_TYPE_STEP_DETECTOR`, `SENS_TYPE_SIGNIFICANT_MOTION`, `SENS_TYPE_GAME_ROTATION`, `SENS_TYPE_GEOMAGNETIC_ROTATION`, `SENS_TYPE_GYRO_UNCALIBRATED`, `SENS_TYPE_MAG_UNCALIBRATED`, `SENS_TYPE_ACCEL_UNCALIBRATED`, `SENS_TYPE_STATIONARY_DETECT`, `SENS_TYPE_MOTION_DETECT`, `SENS_TYPE_TILT_DETECTOR`, `SENS_PERIOD_NORMAL_MS`, `SENS_PERIOD_UI_MS`, `SENS_PERIOD_GAME_MS`, `SENS_ACCURACY_UNRELIABLE`, `SENS_ACCURACY_LOW`, `SENS_ACCURACY_MEDIUM`, `SENS_ACCURACY_HIGH`, `SENS_LIGHT_DARK`, `SENS_LIGHT_DIM`, `SENS_LIGHT_INDOOR`, `SENS_LIGHT_BRIGHT`, `SENS_LIGHT_SUNLIGHT`, `SENS_GRAVITY_MPS2`, `SENS_PI`, `SENS_CATEGORY_MOTION`, `SENS_CATEGORY_ENVIRONMENT`, `SENS_CATEGORY_POSITION`, `SENS_CATEGORY_BODY`, `SENS_PERM_GRANTED`, `SENS_PERM_DENIED`, `SENS_PERM_DENIED_PERMANENT`, `SENS_PERM_LIMITED`, `SENS_PERM_UNAVAILABLE`, `SENS_PERM_NEEDS_SETTINGS`, `SENS_PERM_CANCELLED`, `SENS_ACTIVITY_UNKNOWN`, `SENS_ACTIVITY_STILL`, `SENS_ACTIVITY_WALKING`, `SENS_ACTIVITY_RUNNING`, `SENS_ACTIVITY_CYCLING`, `SENS_ACTIVITY_VEHICLE`, `SENS_ORIENT_PORTRAIT`, `SENS_ORIENT_PORTRAIT_REVERSE`, `SENS_ORIENT_LANDSCAPE_LEFT`, `SENS_ORIENT_LANDSCAPE_RIGHT`, `SENS_ORIENT_FACE_UP`, `SENS_ORIENT_FACE_DOWN`, `SENS_PRESSURE_FALLING`, `SENS_PRESSURE_STEADY`, `SENS_PRESSURE_RISING`, `SENS17_DELAY_FASTEST`, `SENS17_DELAY_GAME`, `SENS17_DELAY_UI`, `SENS17_DELAY_NORMAL`, `SENS18_REPORTING_CONTINUOUS`, `SENS18_REPORTING_ON_CHANGE`, `SENS18_REPORTING_ONE_SHOT`, `SENS18_REPORTING_SPECIAL_TRIGGER`
 
 ## Functions
 
-176 top-level functions. Methods on the types above are documented by their declarations in `std/sensors.yev` and by `yevc doc std/sensors.yev`.
+190 top-level functions. Methods on the types above are documented by their declarations in `std/sensors.yev` and by `yevc doc std/sensors.yev`.
 
 ```text
 fn sens_copy(s: &String) -> String
@@ -284,4 +298,18 @@ fn sens_manager_pause_background(m: &mut SensManager) -> Int
 fn sens_manager_total_power_ma_milli( m: &SensManager, reg: &SensRegistry) -> Int
 fn sens_fft_magnitudes(samples: &List<Float>, hann_window: Bool) -> List<Float>
 fn sens_dominant_frequency_millihz(samples: &List<Float>, sample_rate_hz: Int) -> Int
+fn sens16_android_type_id(sens_type: Int) -> Int
+fn sens16_complementary_deg(prev_deg: Float, gyro_dps: Float, dt_ms: Int, accel_deg: Float, alpha_milli: Int) -> Float
+fn sens17_android_delay_us(preset: Int) -> Int
+fn sens17_effective_period_us(requested_us: Int, min_delay_us: Int, max_delay_us: Int) -> Int
+fn sens17_fifo_samples_needed(period_us: Int, latency_us: Int) -> Int
+fn sens17_batching_decision(period_us: Int, latency_us: Int, fifo_capacity: Int) -> Int
+fn sens17_effective_latency_us(period_us: Int, latency_us: Int, fifo_capacity: Int) -> Int
+fn sens18_registration_valid(mode: Int, latency_us: Int, fifo_capacity: Int, wake_up: Bool, background: Bool) -> Bool
+fn sens18_flush_decision(pending: Int, fifo_capacity: Int, elapsed_us: Int, latency_us: Int) -> Int
+fn sens18_wake_up_required(mode: Int, latency_us: Int, background: Bool) -> Bool
+fn sens19_step_delta(previous: Int, current: Int) -> List<Int>
+fn sens19_event_decision(timestamp_ms: Int, now_ms: Int, max_age_ms: Int, accuracy: Int, min_accuracy: Int) -> Int
+fn sens20_quat_delta_rotation_vector( a: &SensQuat, b: &SensQuat) -> SensVec
+fn sens20_quat_from_delta_rotation_vector( v: &SensVec) -> SensQuat
 ```

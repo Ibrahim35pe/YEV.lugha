@@ -21,9 +21,13 @@ levels are 0..22. Distances are haversine on a spherical Earth
 (~0.5%), ETAs use declared per-mode speeds -- planning numbers,
 not live traffic.
 
+## Status
+
+**(2) complete except deferred device/platform proof** — component `maps`; audit basis: closure16-d (2) list #8. See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/maps.yev";
@@ -89,7 +93,7 @@ blank=true
 
 ## Functions
 
-139 top-level functions. Methods on the types above are documented by their declarations in `std/maps.yev` and by `yevc doc std/maps.yev`.
+157 top-level functions. Methods on the types above are documented by their declarations in `std/maps.yev` and by `yevc doc std/maps.yev`.
 
 ```text
 fn maps_copy(s: &String) -> String
@@ -231,4 +235,22 @@ fn maps_plus_code_value(b: Int) -> Int
 fn maps_plus_code_encode(point: &MapsPoint, code_length: Int) -> String
 fn maps_plus_code_is_valid(code: &String) -> Bool
 fn maps_plus_code_decode(code: &String) -> MapsPoint
+fn maps16_tile_parent_x(x: Int, zoom: Int) -> Int
+fn maps16_tile_child_x(x: Int, zoom: Int, east: Bool) -> Int
+fn maps16_tile_bounds_west(x: Int, zoom: Int) -> Float
+fn maps16_tile_bounds_east(x: Int, zoom: Int) -> Float
+fn maps16_tile_bounds_north(y: Int, zoom: Int) -> Float
+fn maps16_tile_bounds_south(y: Int, zoom: Int) -> Float
+fn maps16_mvt_x_milli(lon: Float, x: Int, zoom: Int, extent: Int) -> Int
+fn maps17_mvt_y_milli(lat: Float, y: Int, zoom: Int, extent: Int) -> Int
+fn maps17_tile_contains(lat: Float, lon: Float, x: Int, y: Int, zoom: Int) -> Bool
+fn maps17_tile_centre_lon(x: Int, zoom: Int) -> Float
+fn maps17_tile_centre_lat(y: Int, zoom: Int) -> Float
+fn maps18_quadkey_decode(key: &String) -> List<Int>
+fn maps18_tile_neighbour_x(x: Int, zoom: Int, dx: Int) -> Int
+fn maps18_tile_neighbour_y(y: Int, zoom: Int, dy: Int) -> Int
+fn maps18_scale_denominator(lat: Float, zoom: Int, dpi: Int) -> Float
+fn maps19_rhumb_destination(a: &MapsPoint, bearing_deg: Float, distance_m: Float) -> MapsPoint
+fn maps20_great_circle_intersection( a: &MapsPoint, bearing_a_deg: Float, b: &MapsPoint, bearing_b_deg: Float) -> MapsPoint
+fn maps20_antipode(a: &MapsPoint) -> MapsPoint
 ```

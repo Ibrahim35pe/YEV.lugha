@@ -30,9 +30,13 @@ under (?m); \z is strict end. Spans are byte offsets,
 end exclusive. An invalid pattern compiles to ok=false
 with a named error, never to an empty matcher.
 
+## Status
+
+**(3) not yet complete in the documents' full sense** — component `regex_bytes`; audit basis: not in (1)/(2) audit lists; named remainders remain (closure33-audit counter). See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/regex_bytes.yev";
@@ -79,7 +83,7 @@ first=id
 
 ## Constants
 
-`RB_CHAR`, `RB_SPLIT`, `RB_JMP`, `RB_SAVE`, `RB_ASSERT`, `RB_MATCH`, `RB_ANY`, `RB_A_BOL`, `RB_A_EOL`, `RB_A_BOT`, `RB_A_EOT`, `RB_A_WORDB`, `RB_A_NWORDB`
+`RB_CHAR`, `RB_SPLIT`, `RB_JMP`, `RB_SAVE`, `RB_ASSERT`, `RB_MATCH`, `RB_ANY`, `RB_A_BOL`, `RB_A_EOL`, `RB_A_BOT`, `RB_A_EOT`, `RB_A_WORDB`, `RB_A_NWORDB`, `RB_A_WORD_START`, `RB_A_WORD_END`, `RB_A_WORD_START_HALF`, `RB_A_WORD_END_HALF`
 
 ## Functions
 

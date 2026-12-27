@@ -6,12 +6,31 @@ separated compartments -- settings (plain preferences), files
 state, expiry, integrity tags and redacted diagnostics.
 
 Honest scope, stated plainly because this is security code:
-* This file invents NO cryptography. There is no home-made
-cipher here and no claim that values are encrypted at
-rest. Real at-rest protection is the platform adapter's
-job (Android Keystore / iOS Keychain with hardware-backed
-keys); this layer is the policy/model the adapter enforces
-and the app programs against.
+* At-rest encryption (closure36-c, additions only): the
+sec_encrypt_*/sec_decrypt_* and sec_vault_*_encrypted /
+sec_*_encrypted_secret_file APIs at the end of this file
+are REAL generic AEAD -- ChaCha20-Poly1305 from
+std/crypto.yev (RFC 8439, vector-tested there), a fresh
+OS-CSPRNG nonce per envelope, and either a passphrase
+stretched with PBKDF2-HMAC-SHA256 (fresh 16-byte salt,
+600000 iterations by default) or a raw 32-byte key the
+platform adapter supplies (e.g. a data key unwrapped by
+Android Keystore / iOS Keychain). A wrong passphrase/key
+or any tampering fails the Poly1305 tag and returns
+SEC_ERR_DECRYPT with no plaintext. The envelope is hex
+text, so a raw file holding it does not contain the
+secret. What this does NOT do: the in-memory vault above
+still holds plaintext while unlocked (lock revokes API
+access; values are not zeroized), the plain snapshot
+export still carries settings/files only, and there is
+still no generic Keystore/Keychain adapter in std --
+Android Keystore AES-256-GCM exists only in the Tasks
+app bridge (android/yev_android_bridge.c, its own
+payload), and iOS Keychain has no adapter yet. A caller
+wanting hardware-backed keys must obtain the raw key
+from its platform adapter and pass it in; a caller with
+only a passphrase gets PBKDF2, whose strength is the
+passphrase's strength.
 * The SHA-256 tag on each secret (from std/hash.yev) is an
 INTEGRITY check: it detects corruption or tampering of
 the stored value. It is not encryption and not a keyed
@@ -39,9 +58,13 @@ compartment instead of silently storing it in the clear.
 after an idle timeout, failed unlocks lock out with
 escalating delay, and expired secrets are purged on read.
 
+## Status
+
+**(2) complete except deferred device/platform proof** — component `secure_storage`; audit basis: closure16-d (2) list #6. See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/secure_storage.yev";
@@ -98,11 +121,11 @@ unlocked=false
 
 ## Constants
 
-`SEC_OK`, `SEC_ERR_BAD_KEY`, `SEC_ERR_LOCKED`, `SEC_ERR_NOT_FOUND`, `SEC_ERR_EXPIRED`, `SEC_ERR_INTEGRITY`, `SEC_ERR_TOO_BIG`, `SEC_ERR_USE_SECRETS`, `SEC_ERR_LOCKOUT`, `SEC_ERR_BAD_INPUT`, `SEC_ERR_TAMPERED_SNAPSHOT`, `SEC_ERR_AUTH_REQUIRED`, `SEC_ERR_AUTH_UNAVAILABLE`, `SEC_ERR_INVALIDATED`, `SEC_ERR_KEYSTORE_UNAVAILABLE`, `SEC_ERR_POLICY_DENIED`, `SEC_COMPARTMENT_SETTINGS`, `SEC_COMPARTMENT_FILES`, `SEC_COMPARTMENT_SECRETS`, `SEC_ACCESS_WHEN_UNLOCKED`, `SEC_ACCESS_AFTER_FIRST_UNLOCK`, `SEC_ACCESS_WHEN_PASSCODE_SET`, `SEC_PLATFORM_UNKNOWN`, `SEC_PLATFORM_ANDROID`, `SEC_PLATFORM_IOS`, `SEC_MAX_SETTINGS_VALUE`, `SEC_MAX_FILE_BYTES`, `SEC_MAX_SECRET_BYTES`, `SEC_MAX_ENTRIES`, `SEC_MAX_TOTAL_FILE_BYTES`, `SEC_MAX_TOTAL_SECRET_BYTES`, `SEC_UNLOCK_IDLE_SECONDS`, `SEC_MAX_UNLOCK_FAILURES`
+`SEC_OK`, `SEC_ERR_BAD_KEY`, `SEC_ERR_LOCKED`, `SEC_ERR_NOT_FOUND`, `SEC_ERR_EXPIRED`, `SEC_ERR_INTEGRITY`, `SEC_ERR_TOO_BIG`, `SEC_ERR_USE_SECRETS`, `SEC_ERR_LOCKOUT`, `SEC_ERR_BAD_INPUT`, `SEC_ERR_TAMPERED_SNAPSHOT`, `SEC_ERR_AUTH_REQUIRED`, `SEC_ERR_AUTH_UNAVAILABLE`, `SEC_ERR_INVALIDATED`, `SEC_ERR_KEYSTORE_UNAVAILABLE`, `SEC_ERR_POLICY_DENIED`, `SEC_ERR_DECRYPT`, `SEC_ERR_NO_RANDOM`, `SEC_ERR_IO`, `SEC_COMPARTMENT_SETTINGS`, `SEC_COMPARTMENT_FILES`, `SEC_COMPARTMENT_SECRETS`, `SEC_ACCESS_WHEN_UNLOCKED`, `SEC_ACCESS_AFTER_FIRST_UNLOCK`, `SEC_ACCESS_WHEN_PASSCODE_SET`, `SEC_PLATFORM_UNKNOWN`, `SEC_PLATFORM_ANDROID`, `SEC_PLATFORM_IOS`, `SEC_MAX_SETTINGS_VALUE`, `SEC_MAX_FILE_BYTES`, `SEC_MAX_SECRET_BYTES`, `SEC_MAX_ENTRIES`, `SEC_MAX_TOTAL_FILE_BYTES`, `SEC_MAX_TOTAL_SECRET_BYTES`, `SEC_UNLOCK_IDLE_SECONDS`, `SEC_MAX_UNLOCK_FAILURES`, `SEC_ENC_PBKDF2_DEFAULT_ITERATIONS`, `SEC_ENC_PBKDF2_MAX_ITERATIONS`, `SEC_ENC_MAX_PLAINTEXT_BYTES`
 
 ## Functions
 
-82 top-level functions. Methods on the types above are documented by their declarations in `std/secure_storage.yev` and by `yevc doc std/secure_storage.yev`.
+101 top-level functions. Methods on the types above are documented by their declarations in `std/secure_storage.yev` and by `yevc doc std/secure_storage.yev`.
 
 ```text
 fn sec_copy(s: &String) -> String
@@ -187,4 +210,23 @@ fn sec_managed_secret_get(vault: &mut SecVault, store: &mut SecPolicyStore, devi
 fn sec_managed_secret_delete(vault: &mut SecVault, store: &mut SecPolicyStore, key: &String, now: Int) -> Int
 fn sec_on_enrollment_changed(vault: &mut SecVault, store: &SecPolicyStore, new_enrollment_version: Int) -> Int
 fn sec_backup_excluded_keys(store: &SecPolicyStore) -> List<String>
+fn sec_enc_fail(code: Int) -> SecSecretResult
+fn sec_enc_ok(value: String) -> SecSecretResult
+fn sec_enc_zeroize(bytes: &mut List<Int>) -> Unit
+fn sec_enc_split_colons(s: &String) -> List<String>
+fn sec_enc_parse_uint(s: &String) -> Int
+fn sec_enc_envelope_kdf(envelope: &String) -> String
+fn sec_enc_seal(key: &List<Int>, header: &String, context: &String, plaintext: &String) -> SecSecretResult
+fn sec_enc_open(key: &List<Int>, parts: &List<String>, context: &String) -> SecSecretResult
+fn sec_enc_key_ok(key: &List<Int>) -> Bool
+fn sec_encrypt_with_key(key: &List<Int>, context: &String, plaintext: &String) -> SecSecretResult
+fn sec_decrypt_with_key(key: &List<Int>, context: &String, envelope: &String) -> SecSecretResult
+fn sec_encrypt_with_passphrase(passphrase: &String, context: &String, plaintext: &String, iterations: Int) -> SecSecretResult
+fn sec_decrypt_with_passphrase(passphrase: &String, context: &String, envelope: &String) -> SecSecretResult
+fn sec_encrypt_secret_value(key_name: &String, value: &String, passphrase: &String, iterations: Int) -> SecSecretResult
+fn sec_decrypt_secret_value(key_name: &String, envelope: &String, passphrase: &String) -> SecSecretResult
+fn sec_vault_export_encrypted(vault: &mut SecVault, passphrase: &String, iterations: Int, now: Int) -> SecSecretResult
+fn sec_vault_import_encrypted(vault: &mut SecVault, envelope: &String, passphrase: &String, now: Int) -> Int
+fn sec_write_encrypted_secret_file(path: &String, key_name: &String, value: &String, passphrase: &String, iterations: Int) -> Int
+fn sec_read_encrypted_secret_file(path: &String, key_name: &String, passphrase: &String) -> SecSecretResult
 ```

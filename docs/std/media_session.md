@@ -14,9 +14,13 @@ by the caller through msess_tick, so behaviour is fully
 deterministic and testable. Invalid commands change nothing,
 return false and are counted in rejected_commands.
 
+## Status
+
+**(3) not yet complete in the documents' full sense** — component `media_session`; audit basis: not in (1)/(2) audit lists; named remainders remain (closure33-audit counter). See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/media_session.yev";
@@ -63,11 +67,11 @@ has_current=false
 
 ## Constants
 
-`MSESS_IDLE`, `MSESS_PREPARED`, `MSESS_PLAYING`, `MSESS_PAUSED`, `MSESS_BUFFERING`, `MSESS_STOPPED`, `MSESS_ENDED`, `MSESS_ERROR`, `MSESS_REPEAT_OFF`, `MSESS_REPEAT_ALL`, `MSESS_REPEAT_ONE`, `MSESS_OUTPUT_SPEAKER`, `MSESS_OUTPUT_HEADPHONES`, `MSESS_OUTPUT_BLUETOOTH`, `MSESS_OUTPUT_HDMI`, `MSESS_OUTPUT_UNKNOWN`, `MSESS_INTERRUPT_TRANSIENT`, `MSESS_INTERRUPT_PERMANENT`, `MSESS_INTERRUPT_DUCK`, `MSESS_CMD_PLAY`, `MSESS_CMD_PAUSE`, `MSESS_CMD_TOGGLE`, `MSESS_CMD_NEXT`, `MSESS_CMD_PREVIOUS`, `MSESS_CMD_FORWARD_10S`, `MSESS_CMD_BACK_10S`, `MSESS_CMD_STOP`
+`MSESS_IDLE`, `MSESS_PREPARED`, `MSESS_PLAYING`, `MSESS_PAUSED`, `MSESS_BUFFERING`, `MSESS_STOPPED`, `MSESS_ENDED`, `MSESS_ERROR`, `MSESS_REPEAT_OFF`, `MSESS_REPEAT_ALL`, `MSESS_REPEAT_ONE`, `MSESS_OUTPUT_SPEAKER`, `MSESS_OUTPUT_HEADPHONES`, `MSESS_OUTPUT_BLUETOOTH`, `MSESS_OUTPUT_HDMI`, `MSESS_OUTPUT_UNKNOWN`, `MSESS_INTERRUPT_TRANSIENT`, `MSESS_INTERRUPT_PERMANENT`, `MSESS_INTERRUPT_DUCK`, `MSESS_CMD_PLAY`, `MSESS_CMD_PAUSE`, `MSESS_CMD_TOGGLE`, `MSESS_CMD_NEXT`, `MSESS_CMD_PREVIOUS`, `MSESS_CMD_FORWARD_10S`, `MSESS_CMD_BACK_10S`, `MSESS_CMD_STOP`, `MSESS_ACT_PLAY`, `MSESS_ACT_PAUSE`, `MSESS_ACT_STOP`, `MSESS_ACT_SEEK`, `MSESS_ACT_NEXT`, `MSESS_ACT_PREVIOUS`, `MSESS_ACT_FORWARD`, `MSESS_ACT_BACK`
 
 ## Functions
 
-63 top-level functions. Methods on the types above are documented by their declarations in `std/media_session.yev` and by `yevc doc std/media_session.yev`.
+71 top-level functions. Methods on the types above are documented by their declarations in `std/media_session.yev` and by `yevc doc std/media_session.yev`.
 
 ```text
 fn msess_state_name(state: Int) -> String
@@ -133,4 +137,12 @@ fn msess_encode(s: &MsessSession) -> String
 fn msess_parse_int(text: &String) -> Int
 fn msess_split_fields(line: &String) -> List<String>
 fn msess_decode(text: &String) -> Option<MsessSession>
+fn msess_supported_actions(s: &MsessSession) -> Int
+fn msess_can_command(s: &MsessSession, command: Int) -> Bool
+fn msess_upcoming_ids(s: &MsessSession, max_count: Int) -> List<Int>
+fn msess_is_audible(s: &MsessSession) -> Bool
+fn msess_queue_total_ms(s: &MsessSession) -> Int
+fn msess_queue_progress_milli(s: &MsessSession) -> Int
+fn msess_seek_target_ms(s: &MsessSession, delta_ms: Int) -> Int
+fn msess_seek_would_complete(s: &MsessSession, delta_ms: Int) -> Bool
 ```

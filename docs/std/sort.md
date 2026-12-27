@@ -3,9 +3,13 @@
 YEV standard library: sorting and searching (written in YEV).
 Lists are sorted in place through &mut; search returns an index or -1.
 
+## Status
+
+**(3) not yet complete in the documents' full sense** — component `sort`; audit basis: not in (1)/(2) audit lists; named remainders remain (closure33-audit counter). See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/sort.yev";
@@ -28,7 +32,8 @@ import "../../std/sort.yev";
 fn main() -> Int {
     var xs = [5, 2, 9, 1, 7];
     sort_ints(&mut xs);
-    println("sorted=" + to_string(xs[0]) + "," + to_string(xs[1]) + "," + to_string(xs[2]) + "," + to_string(xs[3]) + "," + to_string(xs[4]));
+    println("sorted=" + to_string(xs[0]) + "," + to_string(xs[1]) + "," + to_string(xs[2]) + ","
+        + to_string(xs[3]) + "," + to_string(xs[4]));
     var names = ["sara", "ali", "omar"];
     sort_strings(&mut names);
     println("first=" + names[0]);

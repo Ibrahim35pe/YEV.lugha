@@ -12,7 +12,10 @@ AArch64 included -- gets the same behaviour by calling
 it before dialing, and the mapping is the full case
 folding of std/text.yev (ß -> ss under transitional
 processing, final sigma, dotted capital I) plus NFC,
-not the runtime's ASCII/Latin-1/Greek/Cyrillic subset.
+not the old runtime subset. Since closure34a the
+x86-64 runtime itself does full UTS #46 in the resolver
+path; this unit remains the portable YEV surface (and
+the AArch64 path) with the declared subset below.
 
 What is implemented, honestly scoped:
 * RFC 3492 punycode encode/decode for a label.
@@ -46,9 +49,13 @@ use, noncharacters and unassigned-looking planes are
 NOT checked (no derived table here). That boundary is
 named, not hidden.
 
+## Status
+
+**(3) not yet complete in the documents' full sense** — component `net_idna`; audit basis: not in (1)/(2) audit lists; named remainders remain (closure33-audit counter). See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/net_idna.yev";

@@ -26,9 +26,13 @@ local parts in addresses, no IDN/SMTPUTF8 addresses.
 tcp_connect only reaches "localhost" or a dotted IPv4
 literal (see std/dns.yev).
 
+## Status
+
+**(3) not yet complete in the documents' full sense** — component `smtp`; audit basis: not in (1)/(2) audit lists; named remainders remain (closure33-audit counter). See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/smtp.yev";

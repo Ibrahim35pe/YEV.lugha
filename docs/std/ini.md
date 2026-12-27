@@ -29,8 +29,10 @@ configparser's BasicInterpolation: %(name)s references
 %% for a literal percent sign.
 
 Documented limits/differences:
-* Keys are lower-cased ASCII-only (configparser lower-cases
-Unicode); section names and values are byte-preserved UTF-8.
+* Keys are lower-cased with full Unicode rules (closure
+stage 9); section names and values are byte-preserved UTF-8.
+closure21-c adds ini_parse_lenient (configparser
+strict=False) and ini_format_with_options.
 * Interpolation recursion is capped at depth 10 (configparser
 caps at MAX_INTERPOLATION_DEPTH = 10 as well) and a missing
 or malformed reference yields None instead of an exception.
@@ -40,9 +42,13 @@ indented continuation lines, so format/parse round-trips.
 * Values containing \r are rejected by ini_set (the parser
 treats \r\n and \n as line endings).
 
+## Status
+
+**(3) not yet complete in the documents' full sense** — component `ini`; audit basis: not in (1)/(2) audit lists; named remainders remain (closure33-audit counter). See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/ini.yev";
@@ -87,10 +93,11 @@ port=8080
 ## Types
 
 - `struct Ini`
+- `struct IniOptionsDoc`
 
 ## Functions
 
-40 top-level functions. Methods on the types above are documented by their declarations in `std/ini.yev` and by `yevc doc std/ini.yev`.
+49 top-level functions. Methods on the types above are documented by their declarations in `std/ini.yev` and by `yevc doc std/ini.yev`.
 
 ```text
 fn ini_join_pieces(parts: &List<String>) -> String
@@ -106,6 +113,8 @@ fn ini_name_ok(name: &String, is_section: Bool) -> Bool
 fn ini_set(ini: &mut Ini, section: &String, key: &String, value: &String) -> Bool
 fn ini_indent_of(line: &String) -> Int
 fn ini_parse(s: &String) -> Result<Ini, String>
+fn ini_parse_lenient(s: &String) -> Result<Ini, String>
+fn ini_parse_impl(s: &String, strict: Bool) -> Result<Ini, String>
 fn ini_is_valid(s: &String) -> Bool
 fn ini_sections(ini: &Ini) -> List<String>
 fn ini_has_section(ini: &Ini, section: &String) -> Bool
@@ -133,4 +142,11 @@ fn ini_merge(ini: &mut Ini, other: &Ini) -> Int
 fn ini_interpolate_extended(ini: &Ini, section: &String, value: &String, depth: Int) -> Option<String>
 fn ini_get_extended(ini: &Ini, section: &String, key: &String) -> Option<String>
 fn ini_parse_with_options(src: &String, delimiter: Int, comment: Int, inline_comment: Int, allow_no_value: Bool) -> Option<Ini>
+fn ini_format_with_options(ini: &Ini, delimiter: Int, space_around: Bool) -> String
+fn ini_options_doc_has_no_value(doc: &IniOptionsDoc, section: &String, key: &String) -> Bool
+fn ini_options_doc_get(doc: &IniOptionsDoc, section: &String, key: &String) -> Option<String>
+fn ini_parse_with_options_full(src: &String, delimiter: Int, comment: Int, inline_comment: Int, allow_no_value: Bool) -> Option<IniOptionsDoc>
+fn ini_format_options_doc(doc: &IniOptionsDoc, delimiter: Int, space_around: Bool) -> String
+fn ini_parse_with_options_doc(src: &String, delimiter: Int, comment: Int, inline_comment: Int, allow_no_value: Bool) -> Option<IniOptionsDoc>
+fn ini_format_with_options_doc(doc: &IniOptionsDoc, delimiter: Int, space_around: Bool) -> String
 ```

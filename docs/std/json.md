@@ -10,9 +10,13 @@ object key. (They used to search for the literal text "\"key\":",
 which matched keys inside strings and nested objects, ignored
 escapes, and could not tell a missing key from a wrong type.)
 
+## Status
+
+**(1) complete in full here** — component `data/json`; audit basis: closure16-d ch.20 (1); closure-data.md. See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/json.yev";

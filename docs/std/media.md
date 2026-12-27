@@ -18,9 +18,13 @@ Images ride on std/gfx.yev canvases. BMP is 24-bit uncompressed
 32-bit and top-down rows. Image ops return new canvases and
 never mutate their input.
 
+## Status
+
+**(3) not yet complete in the documents' full sense** — component `media`; audit basis: not in (1)/(2) audit lists; named remainders remain (closure33-audit counter). See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/media.yev";
@@ -77,6 +81,7 @@ clamp=-32768
 - `struct MediaJpegLossless`
 - `struct MediaJpegArithEnc`
 - `struct MediaIccProfile`
+- `struct MediaGifInfo`
 
 ## Constants
 
@@ -84,7 +89,7 @@ clamp=-32768
 
 ## Functions
 
-209 top-level functions. Methods on the types above are documented by their declarations in `std/media.yev` and by `yevc doc std/media.yev`.
+267 top-level functions. Methods on the types above are documented by their declarations in `std/media.yev` and by `yevc doc std/media.yev`.
 
 ```text
 fn media_join_pieces(parts: List<String>) -> String
@@ -251,6 +256,7 @@ fn media_jpeg_ceil_div(a: Int, b: Int) -> Int
 fn media_jpeg_clamp_sample(dec: &MediaJpegDecoder, value: Int) -> Int
 fn media_jpeg_sample_to_byte(dec: &MediaJpegDecoder, value: Int) -> Int
 fn media_jpeg_decode_result(data: &String) -> Result<MediaJpegImage, String>
+fn media_jpeg_decode_result_inner(data: &String, allow_differential: Bool) -> Result<MediaJpegImage, String>
 fn media_jpeg_decode(data: &String) -> Option<MediaJpegImage>
 fn media_jpeg_decode_canvas(data: &String) -> Option<GfxCanvas>
 fn media_jpeg_load(path: &String) -> Option<MediaJpegImage>
@@ -296,4 +302,61 @@ fn media_icc_parse(profile: &String) -> MediaIccProfile
 fn media_icc_srgb_encode(linear: Float) -> Int
 fn media_icc_apply_to_srgb(canvas: &GfxCanvas, profile: &String) -> Result<GfxCanvas, String>
 fn media_jpeg_decode_icc_srgb(data: &String) -> Result<MediaJpegImage, String>
+fn media_jpeg_diff_category(diff: Int, bound_l: Int, bound_u: Int) -> Int
+fn media_jpeg_arith_decode_bin(data: &String, st: &mut MediaJpegArith, index: Int, qe_table: &List<Int>, nl_table: &List<Int>, nm_table: &List<Int>) -> Int
+fn media_jpeg_lossless_arith_context(da: Int, db: Int, bound_l: Int, bound_u: Int) -> (Int, Int)
+fn media_jpeg_lossless_arith_diff_decode(data: &String, st: &mut MediaJpegArith, tbl: Int, da: Int, db: Int, bound_l: Int, bound_u: Int, qe_table: &List<Int>, nl_table: &List<Int>, nm_table: &List<Int>) -> Int
+fn media_jpeg_lossless_arith_diff_encode(enc: &mut MediaJpegArithEnc, tbl: Int, da: Int, db: Int, diff: Int) -> Unit
+fn media_jpeg_lossless_arith_diff_encode_dac(enc: &mut MediaJpegArithEnc, tbl: Int, da: Int, db: Int, diff: Int, bound_l: Int, bound_u: Int) -> Unit
+fn media_jpeg_lossless_scan_arith(data: &String, dec: &mut MediaJpegLossless, pos: Int, scan_comps: &List<Int>, predictor: Int, point_transform: Int) -> (Int, Int, String)
+fn media_jpeg_encode_lossless_arith_ids(width: Int, height: Int, components: Int, precision: Int, predictor: Int, point_transform: Int, restart_interval: Int, samples: &List<Int>, ids: &List<Int>) -> String
+fn media_jpeg_encode_lossless_arith_ids_dac(width: Int, height: Int, components: Int, precision: Int, predictor: Int, point_transform: Int, restart_interval: Int, samples: &List<Int>, ids: &List<Int>, bound_l: Int, bound_u: Int) -> String
+fn media_jpeg_encode_lossless_arith_planes(width: Int, height: Int, components: Int, precision: Int, predictor: Int, point_transform: Int, restart_interval: Int, samples: &List<Int>) -> String
+fn media_jpeg_encode_lossless_arith_planes_dac(width: Int, height: Int, components: Int, precision: Int, predictor: Int, point_transform: Int, restart_interval: Int, samples: &List<Int>, bound_l: Int, bound_u: Int) -> String
+fn media_jpeg_encode_lossless_arith(canvas: &GfxCanvas, predictor: Int) -> String
+fn media_jpeg_trunc_shift(value: Int, al: Int) -> Int
+fn media_jpeg_arith_encode_ac_first(enc: &mut MediaJpegArithEnc, coeffs: &List<Int>, tbl: Int, ss: Int, se: Int, al: Int) -> Unit
+fn media_jpeg_arith_encode_ac_refine(enc: &mut MediaJpegArithEnc, coeffs: &List<Int>, tbl: Int, ss: Int, se: Int, al: Int) -> Unit
+fn media_jpeg_encode_progressive_arithmetic_planes(width: Int, height: Int, components: Int, precision: Int, quality: Int, samples: &List<Int>) -> String
+fn media_jpeg_encode_progressive_arithmetic(canvas: &GfxCanvas, quality: Int) -> String
+fn media_jpeg_has_dhp(data: &String) -> Bool
+fn media_jpeg_upsample_planes(planes: &List<Int>, components: Int, width: Int, height: Int, expand_h: Bool, expand_v: Bool) -> (List<Int>, Int, Int)
+fn media_jpeg_decode_hierarchical_result(data: &String) -> Result<MediaJpegImage, String>
+fn media_jpeg_encode_hierarchical_lossless_ids(width: Int, height: Int, components: Int, precision: Int, arithmetic: Bool, samples: &List<Int>, ids: &List<Int>) -> String
+fn media_jpeg_lossless_scan_encode(width: Int, height: Int, components: Int, precision: Int, predictor: Int, samples: &List<Int>, arithmetic: Bool) -> String
+fn media_jpeg_differential_scan_encode(width: Int, height: Int, components: Int, diffs_in: &List<Int>, arithmetic: Bool) -> String
+fn media_jpeg_encode_hierarchical_lossless_planes(width: Int, height: Int, components: Int, precision: Int, arithmetic: Bool, samples: &List<Int>) -> String
+fn media_jpeg_encode_hierarchical_lossless(canvas: &GfxCanvas, arithmetic: Bool) -> String
+fn media_jpeg_encode_progressive_arithmetic_planes_restart(width: Int, height: Int, components: Int, precision: Int, quality: Int, samples: &List<Int>, restart_interval: Int) -> String
+fn media_jpeg_encode_progressive_arithmetic_restart(canvas: &GfxCanvas, quality: Int, restart_interval: Int) -> String
+fn media_jpeg_encode_hierarchical_dct_planes(width: Int, height: Int, components: Int, precision: Int, arithmetic: Bool, quality: Int, samples: &List<Int>) -> String
+fn media_jpeg_encode_hierarchical_dct(canvas: &GfxCanvas, quality: Int, arithmetic: Bool) -> String
+fn media_jpeg_sampled_geometry(width: Int, height: Int, components: Int, hs: &List<Int>, vs: &List<Int>) -> (List<Int>, List<Int>, List<Int>, Int, Int)
+fn media_jpeg_samples_in_range(samples: &List<Int>, count: Int, precision: Int) -> Bool
+fn media_jpeg_lossless_arith_sampled_scan(width: Int, height: Int, hs: &List<Int>, vs: &List<Int>, widths: &List<Int>, heights: &List<Int>, offsets: &List<Int>, hmax: Int, vmax: Int, precision: Int, scan_comps: &List<Int>, predictor: Int, point_transform: Int, bounds_l: &List<Int>, bounds_u: &List<Int>, restart_interval: Int, samples: &List<Int>) -> String
+fn media_jpeg_encode_lossless_arith_sampled(width: Int, height: Int, components: Int, precision: Int, hs: &List<Int>, vs: &List<Int>, predictors: &List<Int>, points: &List<Int>, bounds_l: &List<Int>, bounds_u: &List<Int>, restart_interval: Int, interleaved: Bool, samples: &List<Int>) -> String
+fn media_jpeg_arith_encode_dc_diff_dac(enc: &mut MediaJpegArithEnc, tbl: Int, context: Int, diff: Int, bound_l: Int, bound_u: Int) -> Int
+fn media_jpeg_arith_encode_ac_value_dac(enc: &mut MediaJpegArithEnc, tbl: Int, bin_in: Int, k: Int, value: Int, kx: Int) -> Unit
+fn media_jpeg_arith_encode_ac_first_dac(enc: &mut MediaJpegArithEnc, coeffs: &List<Int>, tbl: Int, ss: Int, se: Int, al: Int, kx: Int) -> Unit
+fn media_jpeg_progressive_default_script(components: Int) -> List<Int>
+fn media_jpeg_progressive_script_valid(components: Int, script: &List<Int>) -> Bool
+fn media_jpeg_sampled_coeffs(width: Int, height: Int, components: Int, precision: Int, hs: &List<Int>, vs: &List<Int>, widths: &List<Int>, heights: &List<Int>, offsets: &List<Int>, hmax: Int, vmax: Int, quality: Int, samples: &List<Int>) -> (List<Int>, List<Int>, List<Int>, List<Int>)
+fn media_jpeg_block_coeffs(all_coeffs: &List<Int>, coeff_offsets: &List<Int>, blocks_x: &List<Int>, comp: Int, bx: Int, by: Int) -> List<Int>
+fn media_jpeg_progressive_frame(width: Int, height: Int, components: Int, precision: Int, hs: &List<Int>, vs: &List<Int>, quality: Int, samples: &List<Int>, script: &List<Int>, restart_interval: Int, arithmetic: Bool, differential: Bool, marker: Int, dc_l: &List<Int>, dc_u: &List<Int>, ac_k: &List<Int>) -> String
+fn media_jpeg_encode_progressive_arithmetic_sampled(width: Int, height: Int, components: Int, precision: Int, hs: &List<Int>, vs: &List<Int>, quality: Int, samples: &List<Int>, script_in: &List<Int>, restart_interval: Int, dc_l: &List<Int>, dc_u: &List<Int>, ac_k: &List<Int>) -> String
+fn media_jpeg_encode_progressive_huffman_sampled(width: Int, height: Int, components: Int, precision: Int, hs: &List<Int>, vs: &List<Int>, quality: Int, samples: &List<Int>, script_in: &List<Int>, restart_interval: Int) -> String
+fn media_jpeg_encode_hierarchical_lossless_levels(width: Int, height: Int, components: Int, precision: Int, arithmetic: Bool, levels: Int, samples: &List<Int>) -> String
+fn media_jpeg_encode_hierarchical_dct_sampled(width: Int, height: Int, components: Int, precision: Int, arithmetic: Bool, quality: Int, hs: &List<Int>, vs: &List<Int>, samples: &List<Int>) -> String
+fn media_jpeg_encode_hierarchical_progressive_dct_planes(width: Int, height: Int, components: Int, precision: Int, arithmetic: Bool, quality: Int, samples: &List<Int>) -> String
+fn media_gif_info_bad() -> MediaGifInfo
+fn media_gif_is_gif(data: &String) -> Bool
+fn media_gif_skip_blocks(data: &String, pos: Int) -> Int
+fn media_gif_info(data: &String) -> MediaGifInfo
+fn media_gif_lzw_decode(data: &String, pos: Int, min_code: Int, want: Int) -> List<Int>
+fn media_gif_decode(data: &String) -> Option<GfxCanvas>
+fn media_gif_load(path: &String) -> Option<GfxCanvas>
+fn media_gif_lzw_encode(indices: &List<Int>, min_code: Int) -> String
+fn media_byte_string(b: Int) -> String
+fn media_gif_encode(canvas: &GfxCanvas) -> String
+fn media_gif_save(canvas: &GfxCanvas, path: &String) -> Bool
 ```

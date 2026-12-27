@@ -20,9 +20,24 @@ Distances are haversine on a spherical Earth (mean radius
 displacement and plausibility, not for surveying. Timestamps
 are logical milliseconds supplied by the caller.
 
+## Adapter status
+
+Adapter status (closure36-c): DECISION LAYER ONLY in std.
+A real LocationManager subscription exists in
+android/java/com/yev/tasks/YevHardwareSessions.java
+(startLocation, compile-verified) but nothing instantiates
+or calls it, the Tasks manifest declares no location
+permission, and there is no generic YEV-facing location
+channel yet; the C bridge only probes location/GPS
+hardware and permission facts.
+
+## Status
+
+**(2) complete except deferred device/platform proof** — component `location`; audit basis: closure16-d (2) list #4. See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/location.yev";

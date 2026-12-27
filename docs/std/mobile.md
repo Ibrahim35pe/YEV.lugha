@@ -37,9 +37,22 @@ enqueueing for a model with no policy) is refused.
 * diagnostics text is redacted (secrets, emails, phones)
 before it is stored or shown.
 
+## Adapter status
+
+Adapter status (closure36-c): DECISION/MODEL LAYER in
+std. The Tasks app imports this unit and its Android
+bridge feeds real lifecycle/permission/settings events
+into that app's contract, which is the one wired consumer;
+there is no generic mobile runtime that runs an arbitrary
+YEV app on Android, and no iOS adapter at all.
+
+## Status
+
+**(3) not yet complete in the documents' full sense** — component `mobile`; audit basis: not in (1)/(2) audit lists; named remainders remain (closure33-audit counter). See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/mobile.yev";

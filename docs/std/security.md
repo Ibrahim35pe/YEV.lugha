@@ -113,9 +113,13 @@ per spec 20.9; the implementations are YEV's own code, not
 an audited provider, and that limit is stated in
 docs/closure-security.md rather than hidden.
 
+## Status
+
+**(2) complete except deferred device/platform proof** — component `security/crypto`; audit basis: closure16-d (2) list #23. See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/security.yev";

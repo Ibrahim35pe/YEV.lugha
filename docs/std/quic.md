@@ -28,20 +28,31 @@ Honest limits (enumerated in docs/deepen13-quic.md): no
 messages are captured and exposed, not yet usable), no
 QUIC v2 negotiation, x25519 key share only (the TLS
 stack's groups), one connection per UDP socket on the
-server side, ECN counts always zero (no socket surface),
-and migration needs an unconnected socket: where the
+server side, and migration needs an unconnected socket: where the
 environment refuses explicit-address sendto (EPERM, as in
 this sandbox) the connection falls back to a connected
 UDP socket and migration is reported unavailable by name
 rather than faked. Congestion control is NewReno without
-pacing or HyStart; persistent-congestion collapse is
-approximated. Everything else above is exercised against
+pacing or HyStart. Closure batch 26 adopted the
+RFC 9002 decisions in this live loop: packet/time-
+threshold loss with a loss timer in the pump, one
+congestion response per recovery period, persistent-
+congestion collapse over the exact lost span, and ECN
+marking/counting on the live socket (ECT(0) out via
+IP_TOS/IPV6_TCLASS, received codepoints counted per
+packet-number space into ACK_ECN, CE increase as a
+congestion event). Everything else above is exercised
+against
 an independent Python QUIC peer in
 scripts/check_deepen13_quic.py.
 
+## Status
+
+**(3) not yet complete in the documents' full sense** — component `quic`; audit basis: not in (1)/(2) audit lists; named remainders remain (closure33-audit counter). See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/quic.yev";
@@ -118,7 +129,7 @@ error=NO_ERROR
 
 ## Functions
 
-159 top-level functions. Methods on the types above are documented by their declarations in `std/quic.yev` and by `yevc doc std/quic.yev`.
+163 top-level functions. Methods on the types above are documented by their declarations in `std/quic.yev` and by `yevc doc std/quic.yev`.
 
 ```text
 fn quic_error_name(code: Int) -> String
@@ -180,6 +191,8 @@ fn quic_loss_delay_ms(rtt: &QuicRtt) -> Int
 fn quic_congestion_new(max_datagram: Int) -> QuicCongestion
 fn quic_cc_on_ack(cc: &mut QuicCongestion, acked_bytes: Int) -> Unit
 fn quic_cc_on_loss(cc: &mut QuicCongestion, persistent: Bool) -> Unit
+fn quic_congestion_event(conn: &mut QuicConn, sent_ms: Int, persistent: Bool) -> Bool
+fn quic_is_persistent_congestion(conn: &QuicConn, first_loss_ms: Int, last_loss_ms: Int) -> Bool
 fn quic_migration_decide(peer_disabled: Bool, is_server: Bool, validated: Bool, challenge_age_ms: Int, validation_timeout_ms: Int, same_address: Bool, spinning_nat_suspected: Bool) -> QuicPathDecision
 fn quic_build_client_hello(random: &List<Int>, public_key: &List<Int>, server_name: &String, alpn: &String, suites: &List<Int>, params: &QuicTransportParams, cookie: &List<Int>) -> List<Int>
 fn quic_find_extension(message: &List<Int>, wanted: Int) -> QuicExtension
@@ -196,6 +209,7 @@ fn quic_new_pn_space() -> QuicPnSpace
 fn quic_client_config(ca_pem: &String, alpn: &String) -> QuicClientConfig
 fn quic_server_config(cert_chain_pem: &String, private_key_pem: &String, alpn: &String) -> QuicServerConfig
 fn quic_random_bytes(count: Int) -> List<Int>
+fn quic_ecn_enable(conn: &mut QuicConn) -> Bool
 fn quic_new_conn(fd: Int, is_server: Bool, local_params: &QuicTransportParams, max_datagram: Int, timeout_ms: Int) -> QuicConn
 fn quic_conn_failed(conn: &QuicConn) -> Bool
 fn quic_fail(conn: &mut QuicConn, problem: &String) -> Unit
@@ -235,6 +249,7 @@ fn quic_process_datagram(conn: &mut QuicConn, datagram: &List<Int>) -> Unit
 fn quic_handle_retry(conn: &mut QuicConn, packet: &List<Int>, header: &QuicPacketHeader) -> Unit
 fn quic_effective_idle_timeout(conn: &QuicConn) -> Int
 fn quic_pto_deadline(conn: &QuicConn) -> Int
+fn quic_loss_deadline(conn: &QuicConn) -> Int
 fn quic_pump(conn: &mut QuicConn, wait_ms: Int) -> Bool
 fn quic_pump_until(conn: &mut QuicConn, deadline_ms: Int) -> Unit
 fn quic_client_connect(host: &String, port: Int, server_name: &String, config: &QuicClientConfig) -> Result<QuicConn, String>

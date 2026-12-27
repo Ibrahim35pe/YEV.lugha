@@ -27,9 +27,13 @@ a named outcome, not a silent drop.
 cancellation, and more picks than the declared maximum is
 an invalid result, not a clamp.
 
+## Status
+
+**(3) not yet complete in the documents' full sense** — component `photo`; audit basis: not in (1)/(2) audit lists; named remainders remain (closure33-audit counter). See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/photo.yev";
@@ -82,11 +86,11 @@ extension=jpg
 
 ## Constants
 
-`PHOTO_OK`, `PHOTO_DENIED`, `PHOTO_CANCELLED`, `PHOTO_UNAVAILABLE`, `PHOTO_INVALID`, `PHOTO_DUPLICATE`, `PHOTO_LIMIT`, `PHOTO_NOT_FOUND`, `PHOTO_FORMAT_JPEG`, `PHOTO_FORMAT_PNG`, `PHOTO_FORMAT_HEIC`, `PHOTO_FORMAT_RAW`, `PHOTO_FORMAT_WEBP`, `PHOTO_ACCESS_NONE`, `PHOTO_ACCESS_LIMITED`, `PHOTO_ACCESS_FULL`, `PHOTO_MAX_DIMENSION`
+`PHOTO_OK`, `PHOTO_DENIED`, `PHOTO_CANCELLED`, `PHOTO_UNAVAILABLE`, `PHOTO_INVALID`, `PHOTO_DUPLICATE`, `PHOTO_LIMIT`, `PHOTO_NOT_FOUND`, `PHOTO_FORMAT_JPEG`, `PHOTO_FORMAT_PNG`, `PHOTO_FORMAT_HEIC`, `PHOTO_FORMAT_RAW`, `PHOTO_FORMAT_WEBP`, `PHOTO_ACCESS_NONE`, `PHOTO_ACCESS_LIMITED`, `PHOTO_ACCESS_FULL`, `PHOTO_MAX_DIMENSION`, `PHOTO_ACTION_NONE`, `PHOTO_ACTION_REQUEST`, `PHOTO_ACTION_MANAGE_LIMITED`, `PHOTO_ACTION_REQUEST_FULL`, `PHOTO_ACTION_OPEN_SETTINGS`, `PHOTO_EXPORT_COPY`, `PHOTO_EXPORT_TRANSCODE_LOSSLESS`, `PHOTO_EXPORT_TRANSCODE_LOSSY`, `PHOTO_EXPORT_REFUSED`
 
 ## Functions
 
-68 top-level functions. Methods on the types above are documented by their declarations in `std/photo.yev` and by `yevc doc std/photo.yev`.
+78 top-level functions. Methods on the types above are documented by their declarations in `std/photo.yev` and by `yevc doc std/photo.yev`.
 
 ```text
 fn photo_copy(s: &String) -> String
@@ -157,4 +161,14 @@ fn photo_cos(x: Float) -> Float
 fn photo_sqrt(x: Float) -> Float
 fn photo_atan2(y: Float, x: Float) -> Float
 fn photo_atan(x: Float) -> Float
+fn photo_access_action(access: Int, want_full: Bool, permanently_denied: Bool) -> Int
+fn photo_access_action_name(action: Int) -> String
+fn photo_selection_prune(sel: &mut PhotoSelection, lib: &PhotoLibrary) -> Int
+fn photo_library_retain(lib: &mut PhotoLibrary, ids: &List<String>) -> Int
+fn photo_evict_plan(lib: &PhotoLibrary, quota_bytes: Int) -> List<String>
+fn photo_format_known(format: Int) -> Bool
+fn photo_export_decision(format: Int, target_format: Int, allow_lossy: Bool) -> Int
+fn photo_selection_remaining(sel: &PhotoSelection) -> Int
+fn photo_picker_max_pick(sel: &PhotoSelection) -> Int
+fn photo_picker_should_open(sel: &PhotoSelection, access: Int) -> Bool
 ```

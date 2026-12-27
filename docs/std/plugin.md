@@ -47,9 +47,13 @@ permission / quota enforcement is real; in-process code
 isolation is not claimed (isolation is the child-process
 runner above).
 
+## Status
+
+**(2) complete except deferred device/platform proof** — component `plugin`; audit basis: closure33-audit: promoted (3)->(2). See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/plugin.yev";

@@ -4,7 +4,8 @@ YEV network library (yev.net, spec 20.7; written in YEV).
 
 Typed surface over the runtime socket builtins: hostname
 resolution (IPv4/IPv6 literals, localhost, /etc/hosts and
-DNS on x86-64; the platform resolver on AArch64), TCP dial
+DNSSEC-validating DNS with UTS #46 IDNA processing on
+x86-64; the platform resolver on AArch64), TCP dial
 with connect timeout and retry/backoff, dual-stack and
 address-specific listeners, UDP connected and unconnected
 datagrams with broadcast/multicast, socket options
@@ -22,9 +23,13 @@ std/https.yev, on by default there with mandatory
 certificate verification (spec 20.7); this unit is the
 plain transport underneath.
 
+## Status
+
+**(3) not yet complete in the documents' full sense** — component `net`; audit basis: not in (1)/(2) audit lists; named remainders remain (closure33-audit counter). See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/net.yev";
@@ -81,10 +86,14 @@ backoff=800
 - `struct UdpTruncPacket`
 - `actor TcpListenerActor`
 - `actor UdpConnActor`
+- `struct NetGaiRule`
+- `struct NetAddrClass`
+- `struct NetSocket`
+- `struct NetConnectAttempt`
 
 ## Functions
 
-152 top-level functions. Methods on the types above are documented by their declarations in `std/net.yev` and by `yevc doc std/net.yev`.
+178 top-level functions. Methods on the types above are documented by their declarations in `std/net.yev` and by `yevc doc std/net.yev`.
 
 ```text
 fn net_last_error_info() -> NetError
@@ -171,6 +180,7 @@ fn udp_conn_set_read_deadline(conn: &UdpConn, deadline_ms: Int) -> Bool
 fn udp_conn_set_write_deadline(conn: &UdpConn, deadline_ms: Int) -> Bool
 fn tcp_conn_recv_deadline(conn: &TcpConn, deadline_ms: Int) -> Result<String, NetFailure>
 fn tcp_conn_recv_exact_deadline(conn: &TcpConn, n: Int, deadline_ms: Int) -> Result<String, NetFailure>
+fn net_dnssec_status_name(status: Int) -> String
 fn net_utf8_encode_cp(cp: Int) -> String
 fn net_puny_adapt(delta: Int, numpoints: Int, first: Bool) -> Int
 fn net_puny_digit_value(b: Int) -> Int
@@ -239,4 +249,29 @@ fn net_puny_encode_label(cps: &List<Int>) -> String
 fn net_uts46_label_to_ascii(cps: &List<Int>, transitional: Bool) -> String
 fn net_uts46_to_ascii(host: &String) -> String
 fn net_uts46_to_ascii_mode(host: &String, transitional: Bool) -> String
+fn net_nss_hosts_text() -> String
+fn net_split_ws(text: &String) -> List<String>
+fn net_nss_modules() -> List<String>
+fn net_resolve_nss(host: &String) -> List<String>
+fn net_sort_address_list(addresses: &List<String>) -> List<String>
+fn net_parse_signed(text: &String) -> Int
+fn net_parse_gai_conf(text: &String) -> List<NetGaiRule>
+fn net_strip_comments(text: &String) -> String
+fn net_gai_rules() -> List<NetGaiRule>
+fn net_ip_bytes(ip: &String) -> List<Int>
+fn net_address_class(ip: &String) -> NetAddrClass
+fn net_prefix_matches(bytes: &List<Int>, rule: &NetGaiRule) -> Bool
+fn net_address_class_with_rules( ip: &String, rules: &List<NetGaiRule>) -> NetAddrClass
+fn net_sort_addresses_policy( addresses: &List<String>, gai_text: &String) -> List<String>
+fn net_sock_open(family: Int, kind: Int) -> NetSocket
+fn net_sock_bind(sock: &NetSocket, host: &String, port: Int) -> Bool
+fn net_sock_listen(sock: &NetSocket, backlog: Int) -> Bool
+fn net_sock_connect(sock: &NetSocket, host: &String, port: Int) -> Bool
+fn net_sock_close(sock: &NetSocket) -> Bool
+fn net_sock_set_v6only(sock: &NetSocket, on: Bool) -> Bool
+fn tcp_listen_v6only(port: Int, v6only: Bool, reuse: Bool) -> TcpListener
+fn udp_bind_v6only(port: Int, v6only: Bool, reuse: Bool) -> UdpConn
+fn net_decode_batch_from(encoded: &String) -> List<UdpPacket>
+fn udp_conn_recv_batch_from(conn: &UdpConn, count: Int, max_bytes: Int) -> List<UdpPacket>
+fn net_connect_attempts() -> List<NetConnectAttempt>
 ```

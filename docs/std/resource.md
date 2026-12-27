@@ -21,9 +21,13 @@ parsing. Limits are explicit: at most RESOURCE_MAX_ENTRIES
 entries and RESOURCE_MAX_ENTRY_BYTES bytes per entry; exceeding
 either is a plain `false` / parse error, not a truncation.
 
+## Status
+
+**(2) complete except deferred device/platform proof** — component `resource`; audit basis: closure16-d (2) list #26. See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/resource.yev";
@@ -73,6 +77,7 @@ greeting=hello
 - `struct ResourceBudgetVerdict`
 - `struct ResourceIndexEntry`
 - `struct ResourceIndex`
+- `struct ResourceStream`
 
 ## Constants
 
@@ -80,7 +85,7 @@ greeting=hello
 
 ## Functions
 
-82 top-level functions. Methods on the types above are documented by their declarations in `std/resource.yev` and by `yevc doc std/resource.yev`.
+92 top-level functions. Methods on the types above are documented by their declarations in `std/resource.yev` and by `yevc doc std/resource.yev`.
 
 ```text
 fn resource_copy(s: &String) -> String
@@ -165,4 +170,14 @@ fn resource_mkdir_p(path: &String) -> Bool
 fn resource_extract_all_mkdir(bundle: &ResourceBundle, dir: &String) -> ResourceExtractResult
 fn resource_sign_bundle(bundle: &ResourceBundle, seed: &List<Int>) -> Option<List<Int>>
 fn resource_verify_bundle_signature(bundle: &ResourceBundle, public_key: &List<Int>, signature: &List<Int>) -> Bool
+fn resource_stream_bad(path: &String, error: &String) -> ResourceStream
+fn resource_stream_open(path: &String) -> ResourceStream
+fn resource_stream_open_chunked(path: &String, chunk_bytes: Int) -> ResourceStream
+fn resource_stream_index_of(stream: &ResourceStream, name: &String) -> Int
+fn resource_stream_names(stream: &ResourceStream) -> List<String>
+fn resource_stream_get(stream: &ResourceStream, name: &String) -> Option<String>
+fn resource_stream_verify_entry(stream: &ResourceStream, name: &String, chunk_bytes: Int) -> Bool
+fn resource_stream_get_range(stream: &ResourceStream, name: &String, offset: Int, length: Int) -> Option<String>
+fn resource_stream_get_range_verified(stream: &ResourceStream, name: &String, offset: Int, length: Int, chunk_bytes: Int) -> Option<String>
+fn resource_stream_extract_entry(stream: &ResourceStream, name: &String, dest: &String, chunk_bytes: Int) -> Bool
 ```

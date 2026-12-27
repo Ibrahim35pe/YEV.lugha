@@ -22,13 +22,20 @@ carries seed + case index, and prop_replay_* regenerates
 the exact original failing input. Stage 7 adds
 stateful/model-based testing, a failure database and
 bucket-coverage-guided corpus feedback (value buckets,
-not instrumented code coverage). There is still no test
-discovery: a property is code that calls a runner and
-records the result (prop_assert into a testkit suite).
+not instrumented code coverage). Closure batch 16:
+`yevc test` discovers zero-argument
+`fn prop_*() -> PropResult` in src/, lib/ and
+tests/, runs each in its own process and prints
+this report; prop_assert into a testkit suite
+remains available.
+
+## Status
+
+**(3) not yet complete in the documents' full sense** — component `proptest`; audit basis: not in (1)/(2) audit lists; named remainders remain (closure33-audit counter). See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
 
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/proptest.yev";

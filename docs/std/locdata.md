@@ -29,9 +29,13 @@ categories, then yesterday/today/tomorrow/now),
 35 plural categories, 36 numbering system, 37 resolved locale,
 38 default calendar, 39 era name, 40 weekday names long (in date).
 
+## Status
+
+**(1) complete in full here** — component `localization`; audit basis: closure16-d ch.20 (1); closure-localization.md. See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/locdata.yev";

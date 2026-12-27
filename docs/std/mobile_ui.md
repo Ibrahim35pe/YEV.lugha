@@ -46,9 +46,13 @@ Events queue in the app (the SDL-style model of std/ui.yev --
 closures cannot be stored in lists and called in current YEV,
 so callbacks are not used); poll them with mui_poll_event.
 
+## Status
+
+**(2) complete except deferred device/platform proof** — component `android`; audit basis: closure16-d (2) list #30. See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/mobile_ui.yev";
@@ -110,7 +114,7 @@ text=42
 
 ## Functions
 
-395 top-level functions. Methods on the types above are documented by their declarations in `std/mobile_ui.yev` and by `yevc doc std/mobile_ui.yev`.
+396 top-level functions. Methods on the types above are documented by their declarations in `std/mobile_ui.yev` and by `yevc doc std/mobile_ui.yev`.
 
 ```text
 fn mui_default_tokens() -> MuiTokens
@@ -366,6 +370,7 @@ fn mui_a11y_issue_count(app: &mut MuiApp) -> Int
 fn mui_resolved_fg(app: &MuiApp, id: Int) -> Int
 fn mui_resolved_bg(app: &MuiApp, id: Int) -> Int
 fn mui_maybe_disabled(color: Int, enabled: Bool) -> Int
+fn mui_render_scale_milli(app: &MuiApp, style: Int) -> Int
 fn mui_render_text_scale(app: &MuiApp, style: Int) -> Int
 fn mui_draw_text_dp(app: &MuiApp, canvas: &mut GfxCanvas, x: Int, y: Int, text: &String, color: Int, style: Int) -> Unit
 fn mui_draw_centered(app: &MuiApp, canvas: &mut GfxCanvas, x: Int, y: Int, w: Int, h: Int, text: &String, color: Int, style: Int) -> Unit
