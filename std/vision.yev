@@ -5136,3 +5136,70 @@ fn vision_fourier_mellin(a: &VisionImage,
         dx: best_dx, dy: best_dy,
         score_milli: toInt(best_score * 1000.0) };
 }
+
+// ---- closure27 stage 3: canonical descriptor spacing ----
+//
+// Batch 15 added the Lowe-geometry variants
+// (vision_sift_keypoints_lowe /
+// vision_sift_keypoints_refined_lowe, descriptor
+// sample spacing 0.75 sigma so each 4x4 cell is
+// 3 sigma wide -- Lowe's magnification factor 3),
+// closing the "descriptor sample spacing is one
+// octave sigma" remainder as an additive variant;
+// the batch-24/26 audits kept listing it because
+// the legacy entry points still default to one-sigma
+// spacing for descriptor compatibility. This section
+// makes the Lowe geometry the canonical path and the
+// spacing explicit and validated, so the remainder
+// is closed without silently changing descriptors
+// existing callers match against: the legacy
+// one-sigma functions are unchanged and must not be
+// mixed with canonical descriptors in matching.
+
+fn vision_sift_descriptor_spacing_milli(
+        scale_milli: Int) -> Int {
+    // 0.75 * sigma, in milli-pixels.
+    return scale_milli * 3 / 4;
+}
+
+fn vision_sift_descriptor_window_milli(
+        scale_milli: Int) -> Int {
+    // 16 samples at 0.75 sigma = 12 sigma wide.
+    return scale_milli * 12;
+}
+
+// Canonical SIFT: refined extrema, initial doubling,
+// Lowe descriptor spacing.
+fn vision_sift_keypoints_canonical(
+        img: &VisionImage, max_points: Int)
+        -> List<VisionKeypointF> {
+    return vision_sift_keypoints_refined_lowe(
+        img, max_points, true);
+}
+
+// Explicit descriptor spacing (milli-sigma, valid
+// 250..2000); out-of-range yields no keypoints
+// rather than a silently clamped geometry.
+fn vision_sift_keypoints_spacing_checked(
+        img: &VisionImage, max_points: Int,
+        spacing_milli: Int) -> List<VisionKeypoint> {
+    if spacing_milli < 250 || spacing_milli > 2000 {
+        var empty: List<VisionKeypoint> = [];
+        return empty;
+    }
+    return vision_sift_keypoints_spacing(
+        img, max_points, spacing_milli);
+}
+
+fn vision_sift_keypoints_refined_spacing_checked(
+        img: &VisionImage, max_points: Int,
+        double_initial: Bool, spacing_milli: Int)
+        -> List<VisionKeypointF> {
+    if spacing_milli < 250 || spacing_milli > 2000 {
+        var empty: List<VisionKeypointF> = [];
+        return empty;
+    }
+    return vision_sift_keypoints_refined_spacing(
+        img, max_points, double_initial,
+        spacing_milli);
+}

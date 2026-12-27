@@ -143,6 +143,10 @@ struct TlsClient {
     version: Int,
     resumed: Bool,
     peer_identity: String,
+    // Closure batch 28: peer leaf certificate DER as
+    // hex ("" when the peer presented none / PSK), for
+    // tls-server-end-point channel binding derivation.
+    peer_certificate_hex: String,
     session_ticket: List<Int>,
     session_secret: List<Int>,
     session_nonce: List<Int>,
@@ -3699,6 +3703,7 @@ fn tls13_client_finish(hs: &TlsClientHandshake) -> Result<TlsClient, String> {
     // Early secret: PSK when the server selected our identity.
     var resumed = false;
     var peer_identity = "";
+    var peer_certificate_hex = "";
     var early_secret = tls_hkdf_extract(suite, &crypto_zeros(0), &crypto_zeros(tls_hash_len(suite)));
     if hs.hello.psk_index >= 0 {
         if hs.hello.psk_index != 0 {
@@ -3806,6 +3811,7 @@ fn tls13_client_finish(hs: &TlsClientHandshake) -> Result<TlsClient, String> {
             return Result::Err("certificate verification failed: " + verify_problem);
         }
         peer_identity = crypto_hex(&chain[0].subject_der);
+        peer_certificate_hex = crypto_hex(&chain[0].raw);
         flight = tls_read_flight(&mut transport, &server_hs_keys, flight_seq, &flight_stream, 1);
         if flight.error.len() > 0 {
             let problem = flight.error.slice(0, flight.error.len());
@@ -3911,7 +3917,7 @@ fn tls13_client_finish(hs: &TlsClientHandshake) -> Result<TlsClient, String> {
         }
         at = at + chunk_len;
     }
-    return Result::Ok(TlsClient { fd: fd, raw_buffer: crypto_slice(&transport.buffer, 0, transport.buffer.len()), client_keys: tls_traffic_keys(&client_app_secret, suite), server_keys: tls_traffic_keys(&server_app_secret, suite), client_secret: client_app_secret, server_secret: server_app_secret, client_seq: 0, server_seq: 0, closed: false, error: "", negotiated_alpn: negotiated_alpn, suite: suite, is_server: false, pending_handshake: flight_stream, version: TLS_VERSION_13, resumed: resumed, peer_identity: peer_identity, session_ticket: [], session_secret: resumption_secret, session_nonce: [], session_age_add: 0, session_lifetime: 0, session_issued: 0, session_server_name: hs.server_name.slice(0, hs.server_name.len()), ems: false, session_id_bytes: [] });
+    return Result::Ok(TlsClient { fd: fd, raw_buffer: crypto_slice(&transport.buffer, 0, transport.buffer.len()), client_keys: tls_traffic_keys(&client_app_secret, suite), server_keys: tls_traffic_keys(&server_app_secret, suite), client_secret: client_app_secret, server_secret: server_app_secret, client_seq: 0, server_seq: 0, closed: false, error: "", negotiated_alpn: negotiated_alpn, suite: suite, is_server: false, pending_handshake: flight_stream, version: TLS_VERSION_13, resumed: resumed, peer_identity: peer_identity, peer_certificate_hex: peer_certificate_hex, session_ticket: [], session_secret: resumption_secret, session_nonce: [], session_age_add: 0, session_lifetime: 0, session_issued: 0, session_server_name: hs.server_name.slice(0, hs.server_name.len()), ems: false, session_id_bytes: [] });
 }
 
 fn tls12_client_finish(hs: &TlsClientHandshake) -> Result<TlsClient, String> {
@@ -3929,6 +3935,7 @@ fn tls12_client_finish(hs: &TlsClientHandshake) -> Result<TlsClient, String> {
     var server_keys = TlsKeys { key: [], iv: [], suite: 0 };
     var resumed = false;
     var peer_identity = "";
+    var peer_certificate_hex = "";
     var new_ticket: List<Int> = [];
     var new_lifetime = 0;
     var ems = hs.hello.ems;
@@ -4057,6 +4064,7 @@ fn tls12_client_finish(hs: &TlsClientHandshake) -> Result<TlsClient, String> {
                 return Result::Err("certificate verification failed: " + verify_problem);
             }
             peer_identity = crypto_hex(&chain[0].subject_der);
+        peer_certificate_hex = crypto_hex(&chain[0].raw);
             saw_certificate = true;
             cert_message_saved = crypto_slice(&message, 0, message.len());
             chain12 = chain;
@@ -4337,7 +4345,7 @@ fn tls12_client_finish(hs: &TlsClientHandshake) -> Result<TlsClient, String> {
         return Result::Err("extra handshake data after Finished");
     }
     let negotiated_alpn = hs.hello.alpn.slice(0, hs.hello.alpn.len());
-    return Result::Ok(TlsClient { fd: fd, raw_buffer: crypto_slice(&reader.buffer, 0, reader.buffer.len()), client_keys: client_keys, server_keys: server_keys, client_secret: [], server_secret: [], client_seq: client_seq, server_seq: reader.recv_seq, closed: false, error: "", negotiated_alpn: negotiated_alpn, suite: suite, is_server: false, pending_handshake: [], version: TLS_VERSION_12, resumed: resumed, peer_identity: peer_identity, session_ticket: new_ticket, session_secret: master, session_nonce: [], session_age_add: 0, session_lifetime: new_lifetime, session_issued: time_ms() / 1000, session_server_name: hs.server_name.slice(0, hs.server_name.len()), ems: ems, session_id_bytes: crypto_slice(&hs.hello.session_id, 0, hs.hello.session_id.len()) });
+    return Result::Ok(TlsClient { fd: fd, raw_buffer: crypto_slice(&reader.buffer, 0, reader.buffer.len()), client_keys: client_keys, server_keys: server_keys, client_secret: [], server_secret: [], client_seq: client_seq, server_seq: reader.recv_seq, closed: false, error: "", negotiated_alpn: negotiated_alpn, suite: suite, is_server: false, pending_handshake: [], version: TLS_VERSION_12, resumed: resumed, peer_identity: peer_identity, peer_certificate_hex: peer_certificate_hex, session_ticket: new_ticket, session_secret: master, session_nonce: [], session_age_add: 0, session_lifetime: new_lifetime, session_issued: time_ms() / 1000, session_server_name: hs.server_name.slice(0, hs.server_name.len()), ems: ems, session_id_bytes: crypto_slice(&hs.hello.session_id, 0, hs.hello.session_id.len()) });
 }
 
 // ---------- application data ----------
@@ -4396,6 +4404,64 @@ fn tls_resumed(client: &TlsClient) -> Bool {
 // peer presented no certificate and none was required.
 fn tls_peer_identity(client: &TlsClient) -> String {
     return client.peer_identity.slice(0, client.peer_identity.len());
+}
+// Peer leaf certificate DER as hex ("" when none).
+fn tls_peer_certificate_hex(client: &TlsClient)
+        -> String {
+    return client.peer_certificate_hex.slice(
+        0, client.peer_certificate_hex.len());
+}
+// tls-server-end-point channel binding data (RFC 5929)
+// derived from the peer leaf certificate: the hash
+// named by the certificate's signature algorithm
+// (MD5/SHA-1 upgraded to SHA-256, as RFC 5929 requires),
+// over the whole DER. "" when no certificate was
+// presented or its signature algorithm is unknown.
+// Closure batch 28: this is the auto-derivation the
+// MQTT bridge PLUS binding previously needed from the
+// operator.
+fn tls_channel_binding_end_point(client: &TlsClient)
+        -> String {
+    if client.peer_certificate_hex.len() == 0 {
+        return "";
+    }
+    let der = match crypto_unhex(
+            &client.peer_certificate_hex) {
+        Some(bytes) => bytes,
+        None => {
+            return "";
+        },
+    };
+    let cert = match x509_parse_certificate(&der) {
+        Some(parsed) => parsed,
+        None => {
+            return "";
+        },
+    };
+    let hash_id = x509_sig_hash_id(cert.sig_alg);
+    var text = "";
+    var i = 0;
+    while i < der.len() {
+        text += byte_string(der[i] & 255);
+        i = i + 1;
+    }
+    var digest: List<Int> = [];
+    if hash_id == 384 {
+        digest = sha384_digest(&text);
+    } else if hash_id == 512 {
+        digest = sha512_digest(&text);
+    } else {
+        // SHA-256, and the RFC 5929 upgrade for
+        // MD5/SHA-1/EdDSA signature hashes.
+        digest = sha256_digest(&text);
+    }
+    var out = "";
+    i = 0;
+    while i < digest.len() {
+        out += byte_string(digest[i] & 255);
+        i = i + 1;
+    }
+    return out;
 }
 
 // Opaque session string for a later tls_connect_config
@@ -5737,6 +5803,7 @@ fn tls_select_handshake(config: &TlsServerConfig, credentials: &TlsServerCredent
                 var secret: List<Int> = [];
                 var is_resumption = false;
                 var peer_identity = "";
+    var peer_certificate_hex = "";
                 var ticket = tls_bad_ticket(&"");
                 var usable = false;
                 if psk_key.len() > 0 && crypto_ct_equal(&identity, &crypto_bytes_of(&config.psk_identity)) {
@@ -6428,6 +6495,7 @@ fn tls13_server_finish(hs: &TlsServerHandshake) -> Result<TlsClient, String> {
     }
     // Client flight.
     var peer_identity = hs.selection.peer_identity.slice(0, hs.selection.peer_identity.len());
+    var peer_certificate_hex = "";
     var flight_stream: List<Int> = [];
     var flight_seq = 0;
     var client_transcript = crypto_slice(&transcript, 0, transcript.len());
@@ -6484,6 +6552,7 @@ fn tls13_server_finish(hs: &TlsServerHandshake) -> Result<TlsClient, String> {
                 },
             };
             peer_identity = crypto_hex(&chain[0].subject_der);
+        peer_certificate_hex = crypto_hex(&chain[0].raw);
             client_flight = tls_read_flight(&mut transport, &client_hs_keys, flight_seq, &flight_stream, 1);
             if client_flight.error.len() > 0 {
                 let problem = client_flight.error.slice(0, client_flight.error.len());
@@ -6567,7 +6636,7 @@ fn tls13_server_finish(hs: &TlsServerHandshake) -> Result<TlsClient, String> {
             }
         }
     }
-    return Result::Ok(TlsClient { fd: fd, raw_buffer: crypto_slice(&transport.buffer, 0, transport.buffer.len()), client_keys: tls_traffic_keys(&client_app_secret, suite), server_keys: server_app_keys, client_secret: client_app_secret, server_secret: server_app_secret, client_seq: 0, server_seq: app_server_seq, closed: false, error: "", negotiated_alpn: hs.selection.alpn.slice(0, hs.selection.alpn.len()), suite: suite, is_server: true, pending_handshake: flight_stream, version: TLS_VERSION_13, resumed: psk_accepted, peer_identity: peer_identity, session_ticket: [], session_secret: [], session_nonce: [], session_age_add: 0, session_lifetime: 0, session_issued: 0, session_server_name: hs.hello.server_name.slice(0, hs.hello.server_name.len()), ems: false, session_id_bytes: [] });
+    return Result::Ok(TlsClient { fd: fd, raw_buffer: crypto_slice(&transport.buffer, 0, transport.buffer.len()), client_keys: tls_traffic_keys(&client_app_secret, suite), server_keys: server_app_keys, client_secret: client_app_secret, server_secret: server_app_secret, client_seq: 0, server_seq: app_server_seq, closed: false, error: "", negotiated_alpn: hs.selection.alpn.slice(0, hs.selection.alpn.len()), suite: suite, is_server: true, pending_handshake: flight_stream, version: TLS_VERSION_13, resumed: psk_accepted, peer_identity: peer_identity, peer_certificate_hex: peer_certificate_hex, session_ticket: [], session_secret: [], session_nonce: [], session_age_add: 0, session_lifetime: 0, session_issued: 0, session_server_name: hs.hello.server_name.slice(0, hs.hello.server_name.len()), ems: false, session_id_bytes: [] });
 }
 
 fn tls12_server_finish(hs: &TlsServerHandshake, session_cache: &mut List<TlsSessionCacheEntry>) -> Result<TlsClient, String> {
@@ -6628,6 +6697,7 @@ fn tls12_server_finish(hs: &TlsServerHandshake, session_cache: &mut List<TlsSess
     var client_keys = TlsKeys { key: [], iv: [], suite: 0 };
     var server_keys = TlsKeys { key: [], iv: [], suite: 0 };
     var peer_identity = hs.selection.peer_identity.slice(0, hs.selection.peer_identity.len());
+    var peer_certificate_hex = "";
     var reader = Tls12Reader { fd: fd, buffer: crypto_slice(&transport.buffer, 0, transport.buffer.len()), pending: [], recv_keys: TlsKeys { key: [], iv: [], suite: 0 }, recv_seq: 0, encrypted: false, error: "" };
     if resumed {
         master = crypto_slice(&hs.selection.ticket.secret, 0, hs.selection.ticket.secret.len());
@@ -6792,6 +6862,7 @@ fn tls12_server_finish(hs: &TlsServerHandshake, session_cache: &mut List<TlsSess
                         },
                     };
                     peer_identity = crypto_hex(&chain[0].subject_der);
+        peer_certificate_hex = crypto_hex(&chain[0].raw);
                     client_cert_chain = chain;
                     client_cert_present = true;
                 } else if hs.config.require_client_cert {
@@ -6943,7 +7014,7 @@ fn tls12_server_finish(hs: &TlsServerHandshake, session_cache: &mut List<TlsSess
         }
         session_cache.push(TlsSessionCacheEntry { session_id: crypto_slice(&session_id, 0, session_id.len()), suite: suite, master: crypto_slice(&master, 0, master.len()), identity: peer_identity.slice(0, peer_identity.len()), alpn: hs.selection.alpn.slice(0, hs.selection.alpn.len()), ems: ems, expiry: time_ms() / 1000 + 86400 });
     }
-    return Result::Ok(TlsClient { fd: fd, raw_buffer: crypto_slice(&reader.buffer, 0, reader.buffer.len()), client_keys: client_keys, server_keys: server_keys, client_secret: [], server_secret: [], client_seq: reader.recv_seq, server_seq: 1, closed: false, error: "", negotiated_alpn: hs.selection.alpn.slice(0, hs.selection.alpn.len()), suite: suite, is_server: true, pending_handshake: [], version: TLS_VERSION_12, resumed: resumed, peer_identity: peer_identity, session_ticket: [], session_secret: [], session_nonce: [], session_age_add: 0, session_lifetime: 0, session_issued: 0, session_server_name: hs.hello.server_name.slice(0, hs.hello.server_name.len()), ems: ems, session_id_bytes: crypto_slice(&session_id, 0, session_id.len()) });
+    return Result::Ok(TlsClient { fd: fd, raw_buffer: crypto_slice(&reader.buffer, 0, reader.buffer.len()), client_keys: client_keys, server_keys: server_keys, client_secret: [], server_secret: [], client_seq: reader.recv_seq, server_seq: 1, closed: false, error: "", negotiated_alpn: hs.selection.alpn.slice(0, hs.selection.alpn.len()), suite: suite, is_server: true, pending_handshake: [], version: TLS_VERSION_12, resumed: resumed, peer_identity: peer_identity, peer_certificate_hex: peer_certificate_hex, session_ticket: [], session_secret: [], session_nonce: [], session_age_add: 0, session_lifetime: 0, session_issued: 0, session_server_name: hs.hello.server_name.slice(0, hs.hello.server_name.len()), ems: ems, session_id_bytes: crypto_slice(&session_id, 0, session_id.len()) });
 }
 
 fn tls12_seal_ticket(hs: &TlsServerHandshake, suite: Int, master: &List<Int>, peer_identity: &String, ems: Bool) -> List<Int> {
