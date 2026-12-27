@@ -1558,3 +1558,740 @@ fn quoted_printable_decode(s: &String) -> Option<String> {
     }
     return encoding_bytes_to_string(&out);
 }
+
+// ---------- closure21-c: Z85 and Crockford base32 ----------
+// Z85 (ZeroMQ RFC 32): 4 bytes <-> 5 chars, no padding; input
+// length must be a multiple of 4 (encode) / 5 (decode). Decode
+// rejects values above 0xFFFFFFFF and non-alphabet bytes.
+fn encoding_z85_alphabet() -> String {
+    return "0123456789abcdefghijklmnopqrstuvwxyz"
+        + "ABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#";
+}
+fn encoding_z85_value(b: Int) -> Int {
+    let alphabet = encoding_z85_alphabet();
+    var i = 0;
+    while i < alphabet.len() {
+        if alphabet.byte_at(i) == b {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn z85_encode_bytes(bytes: &List<Int>) -> Option<String> {
+    if !encoding_bytes_valid(bytes) || bytes.len() % 4 != 0 {
+        return Option::None;
+    }
+    let alphabet = encoding_z85_alphabet();
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < bytes.len() {
+        var value = bytes[i] * 16777216 + bytes[i + 1] * 65536
+            + bytes[i + 2] * 256 + bytes[i + 3];
+        var chunk = "";
+        var divisor = 52200625;
+        var k = 0;
+        while k < 5 {
+            let digit = value / divisor;
+            chunk = chunk
+                + alphabet.slice(digit, digit + 1);
+            value = value - digit * divisor;
+            divisor = divisor / 85;
+            k = k + 1;
+        }
+        pieces.push(chunk);
+        i = i + 4;
+    }
+    return Option::Some(encoding_join_pieces(pieces));
+}
+fn z85_encode(s: &String) -> Option<String> {
+    var bytes: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        bytes.push(s.byte_at(i));
+        i = i + 1;
+    }
+    return z85_encode_bytes(&bytes);
+}
+fn z85_decode_bytes(s: &String) -> Option<List<Int> > {
+    if s.len() % 5 != 0 {
+        return Option::None;
+    }
+    var out: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        var value = 0;
+        var k = 0;
+        while k < 5 {
+            let digit = encoding_z85_value(s.byte_at(i + k));
+            if digit < 0 {
+                return Option::None;
+            }
+            value = value * 85 + digit;
+            k = k + 1;
+        }
+        if value > 4294967295 {
+            return Option::None;
+        }
+        out.push(value / 16777216);
+        out.push((value / 65536) % 256);
+        out.push((value / 256) % 256);
+        out.push(value % 256);
+        i = i + 5;
+    }
+    return Option::Some(out);
+}
+fn z85_decode(s: &String) -> Option<String> {
+    return match z85_decode_bytes(s) {
+        Some(bytes) => encoding_bytes_to_string(&bytes),
+        None => Option::None
+    };
+}
+// Crockford base32: alphabet 0-9 A-Z without I L O U, no padding,
+// 5 bits per symbol, most-significant first; a final partial
+// group is left-aligned (zero-filled low bits). Decode is
+// case-insensitive, ignores hyphens, maps I/L to 1 and O to 0,
+// and rejects non-zero fill bits in the final symbol (so the
+// encoding is canonical) and lengths that cannot occur
+// (symbol count mod 8 in {1, 3, 6}).
+fn encoding_crockford_alphabet() -> String {
+    return "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+}
+fn crockford_encode_bytes(bytes: &List<Int>) -> Option<String> {
+    if !encoding_bytes_valid(bytes) {
+        return Option::None;
+    }
+    let alphabet = encoding_crockford_alphabet();
+    var pieces: List<String> = [];
+    var acc = 0;
+    var bits = 0;
+    var i = 0;
+    while i < bytes.len() {
+        acc = (acc << 8) | bytes[i];
+        bits = bits + 8;
+        while bits >= 5 {
+            bits = bits - 5;
+            let digit = (acc >> bits) & 31;
+            pieces.push(alphabet.slice(digit, digit + 1));
+        }
+        acc = acc & ((1 << bits) - 1);
+        i = i + 1;
+    }
+    if bits > 0 {
+        let digit = (acc << (5 - bits)) & 31;
+        pieces.push(alphabet.slice(digit, digit + 1));
+    }
+    return Option::Some(encoding_join_pieces(pieces));
+}
+fn crockford_encode(s: &String) -> Option<String> {
+    var bytes: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        bytes.push(s.byte_at(i));
+        i = i + 1;
+    }
+    return crockford_encode_bytes(&bytes);
+}
+fn encoding_crockford_value(b: Int) -> Int {
+    var c = b;
+    if c >= 97 && c <= 122 {
+        c = c - 32;
+    }
+    if c == 73 || c == 76 {
+        return 1;
+    }
+    if c == 79 {
+        return 0;
+    }
+    let alphabet = encoding_crockford_alphabet();
+    var i = 0;
+    while i < alphabet.len() {
+        if alphabet.byte_at(i) == c {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn crockford_decode_bytes(s: &String) -> Option<List<Int> > {
+    var symbols: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b != 45 {
+            let value = encoding_crockford_value(b);
+            if value < 0 {
+                return Option::None;
+            }
+            symbols.push(value);
+        }
+        i = i + 1;
+    }
+    let rem = symbols.len() % 8;
+    if rem == 1 || rem == 3 || rem == 6 {
+        return Option::None;
+    }
+    var out: List<Int> = [];
+    var acc = 0;
+    var bits = 0;
+    i = 0;
+    while i < symbols.len() {
+        acc = (acc << 5) | symbols[i];
+        bits = bits + 5;
+        if bits >= 8 {
+            bits = bits - 8;
+            out.push((acc >> bits) & 255);
+            acc = acc & ((1 << bits) - 1);
+        }
+        i = i + 1;
+    }
+    if acc != 0 {
+        return Option::None;
+    }
+    return Option::Some(out);
+}
+fn crockford_decode(s: &String) -> Option<String> {
+    return match crockford_decode_bytes(s) {
+        Some(bytes) => encoding_bytes_to_string(&bytes),
+        None => Option::None
+    };
+}
+
+// ---------- closure22-d: streaming / chunked codecs ----------
+// Incremental encoder/decoder state for the block encodings.
+// Feed arbitrary chunk boundaries: update emits only complete
+// groups, finish flushes the padded (or, for Z85, necessarily
+// aligned) tail. Concatenating every update output plus the
+// finish output equals the one-shot encoding of the whole
+// input, and likewise for decoding. After finish, or after an
+// error (None), the stream is dead: further calls return None.
+// Crockford is a bit stream, so its state is the partial-symbol
+// accumulator; its decoder keeps the symbol count so the
+// canonical final-symbol and impossible-length rules still
+// apply at finish. A padded base64/base32 group ends the
+// stream: any further non-empty input is an error.
+// Closure23-e adds base85, ascii85 and quoted-printable to the
+// same state machines: 4-byte / 5-char groups with a partial
+// tail at finish for the 85s ("z" zero groups in ascii85), and
+// for quoted-printable the output column plus one held
+// space/tab on encode, a held partial escape on decode.
+const ENCODING_STREAM_BASE64: Int = 0;
+const ENCODING_STREAM_BASE64URL: Int = 1;
+const ENCODING_STREAM_BASE32: Int = 2;
+const ENCODING_STREAM_BASE32HEX: Int = 3;
+const ENCODING_STREAM_HEX: Int = 4;
+const ENCODING_STREAM_Z85: Int = 5;
+const ENCODING_STREAM_CROCKFORD: Int = 6;
+const ENCODING_STREAM_BASE85: Int = 7;
+const ENCODING_STREAM_ASCII85: Int = 8;
+const ENCODING_STREAM_QUOTED_PRINTABLE: Int = 9;
+
+struct EncodingEncoder {
+    kind: Int,
+    pending: List<Int>,
+    acc: Int,
+    bits: Int,
+    finished: Bool
+}
+struct EncodingDecoder {
+    kind: Int,
+    pending: String,
+    acc: Int,
+    bits: Int,
+    symbols: Int,
+    saw_pad: Bool,
+    finished: Bool
+}
+fn encoding_stream_group(kind: Int) -> Int {
+    // Encoder input group size in bytes (0 = bit stream / hex).
+    if kind == ENCODING_STREAM_BASE64
+        || kind == ENCODING_STREAM_BASE64URL {
+        return 3;
+    }
+    if kind == ENCODING_STREAM_BASE32
+        || kind == ENCODING_STREAM_BASE32HEX {
+        return 5;
+    }
+    if kind == ENCODING_STREAM_Z85
+        || kind == ENCODING_STREAM_BASE85
+        || kind == ENCODING_STREAM_ASCII85 {
+        return 4;
+    }
+    return 0;
+}
+fn encoding_stream_text_group(kind: Int) -> Int {
+    // Decoder input group size in characters.
+    if kind == ENCODING_STREAM_BASE64
+        || kind == ENCODING_STREAM_BASE64URL {
+        return 4;
+    }
+    if kind == ENCODING_STREAM_BASE32
+        || kind == ENCODING_STREAM_BASE32HEX {
+        return 8;
+    }
+    if kind == ENCODING_STREAM_Z85
+        || kind == ENCODING_STREAM_BASE85
+        || kind == ENCODING_STREAM_ASCII85 {
+        return 5;
+    }
+    if kind == ENCODING_STREAM_HEX {
+        return 2;
+    }
+    return 0;
+}
+fn encoding_encoder_new(kind: Int) -> Option<EncodingEncoder> {
+    if kind < 0 || kind > 9 {
+        return Option::None;
+    }
+    return Option::Some(EncodingEncoder {
+        kind: kind, pending: [], acc: 0, bits: 0,
+        finished: false
+    });
+}
+fn encoding_decoder_new(kind: Int) -> Option<EncodingDecoder> {
+    if kind < 0 || kind > 9 {
+        return Option::None;
+    }
+    return Option::Some(EncodingDecoder {
+        kind: kind, pending: "", acc: 0, bits: 0, symbols: 0,
+        saw_pad: false, finished: false
+    });
+}
+fn encoding_stream_encode_group(kind: Int, bytes: &List<Int>)
+        -> Option<String> {
+    if kind == ENCODING_STREAM_BASE64 {
+        return base64_encode_bytes(bytes);
+    }
+    if kind == ENCODING_STREAM_BASE64URL {
+        return match encoding_bytes_to_string(bytes) {
+            Some(text) => Option::Some(base64_url_encode(&text)),
+            None => Option::None
+        };
+    }
+    if kind == ENCODING_STREAM_BASE32 {
+        return base32_encode_bytes(bytes);
+    }
+    if kind == ENCODING_STREAM_BASE32HEX {
+        return base32hex_encode_bytes(bytes);
+    }
+    if kind == ENCODING_STREAM_Z85 {
+        return z85_encode_bytes(bytes);
+    }
+    if kind == ENCODING_STREAM_BASE85 {
+        return base85_encode_bytes(bytes);
+    }
+    if kind == ENCODING_STREAM_ASCII85 {
+        return ascii85_encode_bytes(bytes);
+    }
+    if kind == ENCODING_STREAM_HEX {
+        return hex_encode_bytes(bytes);
+    }
+    return crockford_encode_bytes(bytes);
+}
+// Closure23-e quoted-printable streaming state: acc is the
+// output column, pending holds at most one space/tab byte whose
+// literal-vs-encoded form depends on the next byte (literal
+// unless a newline or the end of the stream follows, exactly as
+// the one-shot encoder decides). Soft wraps ("=\n" before the
+// token that would pass column 75) match the one-shot form, so
+// concatenated chunked output equals quoted_printable_encode.
+fn encoding_qp_token(b: Int, literal_ws: Bool) -> String {
+    if (b >= 33 && b <= 126 && b != 61)
+        || ((b == 32 || b == 9) && literal_ws) {
+        return byte_string(b);
+    }
+    let hex = "0123456789ABCDEF";
+    return "=" + hex.slice(b / 16, b / 16 + 1)
+        + hex.slice(b % 16, b % 16 + 1);
+}
+fn encoding_qp_emit(enc: &mut EncodingEncoder,
+        pieces: &mut List<String>, token: &String) -> Unit {
+    if enc.acc + token.len() > 75 {
+        pieces.push("=\n");
+        enc.acc = 0;
+    }
+    enc.acc = enc.acc + token.len();
+    pieces.push(token.slice(0, token.len()));
+}
+fn encoding_encoder_update(enc: &mut EncodingEncoder,
+        chunk: &List<Int>) -> Option<String> {
+    if enc.finished || !encoding_bytes_valid(chunk) {
+        enc.finished = true;
+        return Option::None;
+    }
+    if enc.kind == ENCODING_STREAM_HEX {
+        return hex_encode_bytes(chunk);
+    }
+    if enc.kind == ENCODING_STREAM_QUOTED_PRINTABLE {
+        var pieces: List<String> = [];
+        var i = 0;
+        while i < chunk.len() {
+            let b = chunk[i];
+            if enc.pending.len() > 0 {
+                let held = enc.pending[0];
+                enc.pending = [];
+                encoding_qp_emit(enc, &mut pieces,
+                    &encoding_qp_token(held, b != 10));
+            }
+            if b == 10 {
+                pieces.push("\n");
+                enc.acc = 0;
+            } else if b == 32 || b == 9 {
+                enc.pending.push(b);
+            } else {
+                encoding_qp_emit(enc, &mut pieces,
+                    &encoding_qp_token(b, false));
+            }
+            i = i + 1;
+        }
+        return Option::Some(encoding_join_pieces(pieces));
+    }
+    if enc.kind == ENCODING_STREAM_CROCKFORD {
+        let alphabet = encoding_crockford_alphabet();
+        var pieces: List<String> = [];
+        var i = 0;
+        while i < chunk.len() {
+            enc.acc = (enc.acc << 8) | chunk[i];
+            enc.bits = enc.bits + 8;
+            while enc.bits >= 5 {
+                enc.bits = enc.bits - 5;
+                let digit = (enc.acc >> enc.bits) & 31;
+                pieces.push(alphabet.slice(digit, digit + 1));
+            }
+            enc.acc = enc.acc & ((1 << enc.bits) - 1);
+            i = i + 1;
+        }
+        return Option::Some(encoding_join_pieces(pieces));
+    }
+    var i = 0;
+    while i < chunk.len() {
+        enc.pending.push(chunk[i]);
+        i = i + 1;
+    }
+    let group = encoding_stream_group(enc.kind);
+    var pieces: List<String> = [];
+    while enc.pending.len() >= group {
+        var block: List<Int> = [];
+        var k = 0;
+        while k < group {
+            block.push(enc.pending[k]);
+            k = k + 1;
+        }
+        match encoding_stream_encode_group(enc.kind, &block) {
+            Some(text) => { pieces.push(text); },
+            None => {
+                enc.finished = true;
+                return Option::None;
+            }
+        };
+        var kept: List<Int> = [];
+        k = group;
+        while k < enc.pending.len() {
+            kept.push(enc.pending[k]);
+            k = k + 1;
+        }
+        enc.pending = kept;
+    }
+    return Option::Some(encoding_join_pieces(pieces));
+}
+fn encoding_encoder_finish(enc: &mut EncodingEncoder)
+        -> Option<String> {
+    if enc.finished {
+        return Option::None;
+    }
+    enc.finished = true;
+    if enc.kind == ENCODING_STREAM_HEX {
+        return Option::Some("");
+    }
+    if enc.kind == ENCODING_STREAM_QUOTED_PRINTABLE {
+        if enc.pending.len() == 0 {
+            return Option::Some("");
+        }
+        var pieces: List<String> = [];
+        let held = enc.pending[0];
+        enc.pending = [];
+        encoding_qp_emit(enc, &mut pieces,
+            &encoding_qp_token(held, false));
+        return Option::Some(encoding_join_pieces(pieces));
+    }
+    if enc.kind == ENCODING_STREAM_CROCKFORD {
+        if enc.bits == 0 {
+            return Option::Some("");
+        }
+        let alphabet = encoding_crockford_alphabet();
+        let digit = (enc.acc << (5 - enc.bits)) & 31;
+        return Option::Some(alphabet.slice(digit, digit + 1));
+    }
+    if enc.pending.len() == 0 {
+        return Option::Some("");
+    }
+    if enc.kind == ENCODING_STREAM_Z85 {
+        // Z85 has no partial group: total length must be a
+        // multiple of 4, exactly as the one-shot form.
+        return Option::None;
+    }
+    return encoding_stream_encode_group(enc.kind, &enc.pending);
+}
+fn encoding_stream_decode_group(kind: Int, text: &String)
+        -> Option<List<Int> > {
+    if kind == ENCODING_STREAM_BASE64 {
+        return base64_decode_bytes(text);
+    }
+    if kind == ENCODING_STREAM_BASE64URL {
+        return match base64_url_decode(text) {
+            Some(raw) => {
+                var out: List<Int> = [];
+                var i = 0;
+                while i < raw.len() {
+                    out.push(raw.byte_at(i));
+                    i = i + 1;
+                }
+                Option::Some(out)
+            },
+            None => Option::None
+        };
+    }
+    if kind == ENCODING_STREAM_BASE32 {
+        return base32_decode_bytes(text);
+    }
+    if kind == ENCODING_STREAM_BASE32HEX {
+        return base32hex_decode_bytes(text);
+    }
+    if kind == ENCODING_STREAM_Z85 {
+        return z85_decode_bytes(text);
+    }
+    if kind == ENCODING_STREAM_BASE85 {
+        return base85_decode_bytes(text);
+    }
+    if kind == ENCODING_STREAM_ASCII85 {
+        return ascii85_decode_bytes(text);
+    }
+    if kind == ENCODING_STREAM_HEX {
+        return hex_decode_bytes(text);
+    }
+    return crockford_decode_bytes(text);
+}
+fn encoding_decoder_update(dec: &mut EncodingDecoder,
+        chunk: &String) -> Option<List<Int> > {
+    if dec.finished {
+        return Option::None;
+    }
+    if dec.saw_pad && chunk.len() > 0 {
+        dec.finished = true;
+        return Option::None;
+    }
+    if dec.kind == ENCODING_STREAM_CROCKFORD {
+        var out: List<Int> = [];
+        var i = 0;
+        while i < chunk.len() {
+            let b = chunk.byte_at(i);
+            if b != 45 {
+                let value = encoding_crockford_value(b);
+                if value < 0 {
+                    dec.finished = true;
+                    return Option::None;
+                }
+                dec.symbols = dec.symbols + 1;
+                dec.acc = (dec.acc << 5) | value;
+                dec.bits = dec.bits + 5;
+                if dec.bits >= 8 {
+                    dec.bits = dec.bits - 8;
+                    out.push((dec.acc >> dec.bits) & 255);
+                    dec.acc = dec.acc & ((1 << dec.bits) - 1);
+                }
+            }
+            i = i + 1;
+        }
+        return Option::Some(out);
+    }
+    if dec.kind == ENCODING_STREAM_QUOTED_PRINTABLE {
+        // Closure23-e: "=XX", soft breaks "=\n" / "=\r\n", any
+        // of them split across chunks; an incomplete escape is
+        // held in pending, a bad one kills the stream.
+        dec.pending = dec.pending + chunk;
+        var out: List<Int> = [];
+        var i = 0;
+        var held_from = dec.pending.len();
+        while i < dec.pending.len() {
+            let b = dec.pending.byte_at(i);
+            if b != 61 {
+                out.push(b);
+                i = i + 1;
+            } else if i + 1 >= dec.pending.len() {
+                held_from = i;
+                i = dec.pending.len();
+            } else if dec.pending.byte_at(i + 1) == 10 {
+                i = i + 2;
+            } else if dec.pending.byte_at(i + 1) == 13 {
+                if i + 2 >= dec.pending.len() {
+                    held_from = i;
+                    i = dec.pending.len();
+                } else if dec.pending.byte_at(i + 2) == 10 {
+                    i = i + 3;
+                } else {
+                    dec.finished = true;
+                    return Option::None;
+                }
+            } else if i + 2 >= dec.pending.len() {
+                held_from = i;
+                i = dec.pending.len();
+            } else {
+                let hi = encoding_hex_value(
+                    dec.pending.byte_at(i + 1));
+                let lo = encoding_hex_value(
+                    dec.pending.byte_at(i + 2));
+                if hi < 0 || lo < 0 {
+                    dec.finished = true;
+                    return Option::None;
+                }
+                out.push(hi * 16 + lo);
+                i = i + 3;
+            }
+        }
+        dec.pending = dec.pending.slice(
+            held_from, dec.pending.len());
+        return Option::Some(out);
+    }
+    if dec.kind == ENCODING_STREAM_ASCII85 {
+        // Closure23-e: "z" is a whole zero group and is only
+        // valid at a group boundary, as in the one-shot form.
+        var out: List<Int> = [];
+        var i = 0;
+        while i < chunk.len() {
+            let b = chunk.byte_at(i);
+            if b == 122 {
+                if dec.pending.len() > 0 {
+                    dec.finished = true;
+                    return Option::None;
+                }
+                out.push(0);
+                out.push(0);
+                out.push(0);
+                out.push(0);
+            } else if b < 33 || b > 117 {
+                dec.finished = true;
+                return Option::None;
+            } else {
+                dec.pending = dec.pending
+                    + chunk.slice(i, i + 1);
+                if dec.pending.len() == 5 {
+                    match ascii85_decode_bytes(&dec.pending) {
+                        Some(bytes) => {
+                            var j = 0;
+                            while j < bytes.len() {
+                                out.push(bytes[j]);
+                                j = j + 1;
+                            }
+                        },
+                        None => {
+                            dec.finished = true;
+                            return Option::None;
+                        }
+                    };
+                    dec.pending = "";
+                }
+            }
+            i = i + 1;
+        }
+        return Option::Some(out);
+    }
+    if dec.kind == ENCODING_STREAM_BASE85 {
+        // Closure23-e: full 5-char groups decode as they fill;
+        // "=" is an alphabet character here, not padding, so
+        // this bypasses the padded-group rule below.
+        dec.pending = dec.pending + chunk;
+        var out: List<Int> = [];
+        while dec.pending.len() >= 5 {
+            let block = dec.pending.slice(0, 5);
+            match base85_decode_bytes(&block) {
+                Some(bytes) => {
+                    var j = 0;
+                    while j < bytes.len() {
+                        out.push(bytes[j]);
+                        j = j + 1;
+                    }
+                },
+                None => {
+                    dec.finished = true;
+                    return Option::None;
+                }
+            };
+            dec.pending = dec.pending.slice(
+                5, dec.pending.len());
+        }
+        return Option::Some(out);
+    }
+    dec.pending = dec.pending + chunk;
+    let group = encoding_stream_text_group(dec.kind);
+    var out: List<Int> = [];
+    while dec.pending.len() >= group {
+        let block = dec.pending.slice(0, group);
+        // A padded group must be the last thing in the stream.
+        var has_pad = false;
+        var k = 0;
+        while k < block.len() {
+            if block.byte_at(k) == 61 {
+                has_pad = true;
+            }
+            k = k + 1;
+        }
+        match encoding_stream_decode_group(dec.kind, &block) {
+            Some(bytes) => {
+                var j = 0;
+                while j < bytes.len() {
+                    out.push(bytes[j]);
+                    j = j + 1;
+                }
+            },
+            None => {
+                dec.finished = true;
+                return Option::None;
+            }
+        };
+        dec.pending = dec.pending.slice(group, dec.pending.len());
+        if has_pad {
+            dec.saw_pad = true;
+            if dec.pending.len() > 0 {
+                dec.finished = true;
+                return Option::None;
+            }
+        }
+    }
+    return Option::Some(out);
+}
+fn encoding_decoder_finish(dec: &mut EncodingDecoder)
+        -> Option<List<Int> > {
+    if dec.finished {
+        return Option::None;
+    }
+    dec.finished = true;
+    if dec.kind == ENCODING_STREAM_CROCKFORD {
+        let rem = dec.symbols % 8;
+        if rem == 1 || rem == 3 || rem == 6 {
+            return Option::None;
+        }
+        if dec.acc != 0 {
+            return Option::None;
+        }
+        let empty: List<Int> = [];
+        return Option::Some(empty);
+    }
+    if dec.pending.len() == 0 {
+        let empty: List<Int> = [];
+        return Option::Some(empty);
+    }
+    if dec.kind == ENCODING_STREAM_BASE85
+        || dec.kind == ENCODING_STREAM_ASCII85 {
+        // A final partial group of 2-4 chars is the one-shot
+        // tail form; a single char is refused, as one-shot.
+        if dec.pending.len() == 1 {
+            return Option::None;
+        }
+        return encoding_stream_decode_group(
+            dec.kind, &dec.pending);
+    }
+    // A non-empty tail is an incomplete group (padded forms
+    // included, and a dangling quoted-printable escape): the
+    // one-shot decoder rejects it too.
+    return Option::None;
+}

@@ -782,3 +782,213 @@ fn bio_policies_decode(text: &String) -> Option<BioPolicyStore> {
     }
     return Option::Some(store);
 }
+
+// ---------- closure21-d stage 9: next-action decision ----------
+// Availability alone does not tell the UI what to offer next.
+// This maps the verdict (plus whether the operation's policy
+// permits a device-credential fallback) to one named action:
+// prompt now, send the user to enrol, wait out the lockout,
+// offer the credential fallback, retry later (hardware busy),
+// or declare biometrics unavailable for this operation. It is
+// decision logic only: enrolment, the prompt and the fallback
+// are OS screens the adapter opens; nothing here opens them.
+const BIO_ACTION_PROMPT: Int = 0;
+const BIO_ACTION_ENROLL: Int = 1;
+const BIO_ACTION_WAIT: Int = 2;
+const BIO_ACTION_FALLBACK: Int = 3;
+const BIO_ACTION_RETRY_LATER: Int = 4;
+const BIO_ACTION_UNAVAILABLE: Int = 5;
+fn bio_next_action(engine: &BioEngine, required_strength: Int,
+                   allow_credential_fallback: Bool,
+                   now: Int) -> Int {
+    let verdict = bio_availability(engine, required_strength,
+                                   now);
+    if verdict == BIO_AVAILABLE {
+        return BIO_ACTION_PROMPT;
+    }
+    if verdict == BIO_ERR_NONE_ENROLLED {
+        // Hardware exists and is usable; enrolment is the one
+        // step that changes the verdict, so it outranks the
+        // fallback even when a fallback is permitted.
+        return BIO_ACTION_ENROLL;
+    }
+    if verdict == BIO_ERR_LOCKED_OUT {
+        if allow_credential_fallback {
+            return BIO_ACTION_FALLBACK;
+        }
+        return BIO_ACTION_WAIT;
+    }
+    if verdict == BIO_ERR_HW_UNAVAILABLE {
+        if allow_credential_fallback {
+            return BIO_ACTION_FALLBACK;
+        }
+        return BIO_ACTION_RETRY_LATER;
+    }
+    if verdict == BIO_ERR_NO_HARDWARE
+        || verdict == BIO_ERR_TOO_WEAK {
+        if allow_credential_fallback {
+            return BIO_ACTION_FALLBACK;
+        }
+        return BIO_ACTION_UNAVAILABLE;
+    }
+    return BIO_ACTION_UNAVAILABLE;
+}
+fn bio_action_name(action: Int) -> String {
+    if action == BIO_ACTION_PROMPT {
+        return "prompt";
+    }
+    if action == BIO_ACTION_ENROLL {
+        return "enroll";
+    }
+    if action == BIO_ACTION_WAIT {
+        return "wait";
+    }
+    if action == BIO_ACTION_FALLBACK {
+        return "fallback";
+    }
+    if action == BIO_ACTION_RETRY_LATER {
+        return "retry-later";
+    }
+    if action == BIO_ACTION_UNAVAILABLE {
+        return "unavailable";
+    }
+    return "unknown";
+}
+// The authenticator mask a stored policy presents to the OS
+// prompt builder, or -1 when there is no such policy or the
+// policy cannot be presented: WEAK combined with the device
+// credential is a combination AndroidX refuses to build, so a
+// weak+fallback policy is surfaced here as unpresentable
+// instead of failing at prompt-build time on the device.
+fn bio_policy_authenticator_mask(store: &BioPolicyStore,
+                                 operation: &String) -> Int {
+    var mask = 0 - 1;
+    match bio_policy_get(store, operation) {
+        Some(policy) => {
+            if policy.required_strength == BIO_STRENGTH_STRONG {
+                mask = BIO_AUTH_STRONG;
+            } else {
+                mask = BIO_AUTH_WEAK;
+            }
+            if policy.allow_credential_fallback {
+                mask = mask | BIO_AUTH_DEVICE_CREDENTIAL;
+            }
+        },
+        None => { return 0 - 1; }
+    };
+    if !bio_authenticator_set_valid(mask) {
+        return 0 - 1;
+    }
+    return mask;
+}
+// Passive modalities (face, iris) can match without a
+// deliberate gesture, so the prompt should ask for an explicit
+// confirmation tap before a success is acted on (AndroidX
+// setConfirmationRequired); a fingerprint touch is already the
+// deliberate act. Unknown/none kinds recommend nothing.
+fn bio_confirmation_recommended(kind: Int) -> Bool {
+    return kind == BIO_KIND_FACE || kind == BIO_KIND_IRIS;
+}
+// Milliseconds the UI should wait before offering another
+// prompt: the authoritative lockout remainder and the advisory
+// failure backoff, whichever is longer. The two never stack --
+// starting a lockout resets the failure count, so at most one
+// of them is non-zero in practice.
+fn bio_cooldown_remaining_ms(engine: &BioEngine,
+                             now: Int) -> Int {
+    let lockout_ms = bio_lockout_remaining(engine, now) * 1000;
+    let backoff_ms = bio_backoff_ms(engine.failed_attempts);
+    if lockout_ms > backoff_ms {
+        return lockout_ms;
+    }
+    return backoff_ms;
+}
+// Deadline of the running prompt (-1 when none is running) and
+// whether a verdict arriving at `now` would be stale. The
+// boundary matches bio_prompt_result exactly: a verdict at the
+// deadline is honoured, one after it (or from a regressed
+// clock) is not.
+fn bio_prompt_deadline(engine: &BioEngine) -> Int {
+    if !engine.prompting {
+        return 0 - 1;
+    }
+    return engine.prompt_started_at + BIO_PROMPT_TIMEOUT_SECONDS;
+}
+fn bio_prompt_expired(engine: &BioEngine, now: Int) -> Bool {
+    if !engine.prompting {
+        return false;
+    }
+    return now < engine.prompt_started_at
+        || now > bio_prompt_deadline(engine);
+}
+
+// ---- closure22: prompt-configuration validation ----
+// The AndroidX PromptInfo rules, decided here so an
+// unpresentable prompt is refused before the OS prompt
+// builder ever sees it: a non-blank title is required;
+// the negative-button text is required exactly when the
+// device credential is NOT allowed (it is the only way
+// out of the prompt) and forbidden when it is (the OS
+// shows its own credential affordance instead). Subtitle
+// and description are optional, but a blank-but-present
+// one is a caller bug, not an omission. Decision logic
+// only: rendering the prompt is the adapter's job.
+const BIO_PROMPT_CONFIG_OK: Int = 0;
+const BIO_PROMPT_CONFIG_NO_TITLE: Int = 1;
+const BIO_PROMPT_CONFIG_NEGATIVE_REQUIRED: Int = 2;
+const BIO_PROMPT_CONFIG_NEGATIVE_FORBIDDEN: Int = 3;
+const BIO_PROMPT_CONFIG_BLANK_OPTIONAL: Int = 4;
+fn bio_prompt_config_error(title: &String,
+                           subtitle: &String,
+                           description: &String,
+                           negative_text: &String,
+                           allow_credential_fallback: Bool) -> Int {
+    if bio_is_blank(title) {
+        return BIO_PROMPT_CONFIG_NO_TITLE;
+    }
+    if allow_credential_fallback {
+        if !bio_is_blank(negative_text) {
+            return BIO_PROMPT_CONFIG_NEGATIVE_FORBIDDEN;
+        }
+    } else {
+        if bio_is_blank(negative_text) {
+            return BIO_PROMPT_CONFIG_NEGATIVE_REQUIRED;
+        }
+    }
+    // Optional text: empty means omitted; whitespace-only
+    // means the caller built it wrong.
+    if subtitle.len() > 0 && bio_is_blank(subtitle) {
+        return BIO_PROMPT_CONFIG_BLANK_OPTIONAL;
+    }
+    if description.len() > 0 && bio_is_blank(description) {
+        return BIO_PROMPT_CONFIG_BLANK_OPTIONAL;
+    }
+    return BIO_PROMPT_CONFIG_OK;
+}
+fn bio_prompt_config_valid(title: &String,
+                           subtitle: &String,
+                           description: &String,
+                           negative_text: &String,
+                           allow_credential_fallback: Bool) -> Bool {
+    return bio_prompt_config_error(title, subtitle,
+        description, negative_text,
+        allow_credential_fallback) == BIO_PROMPT_CONFIG_OK;
+}
+fn bio_prompt_config_error_name(code: Int) -> String {
+    if code == BIO_PROMPT_CONFIG_OK {
+        return "ok";
+    }
+    if code == BIO_PROMPT_CONFIG_NO_TITLE {
+        return "no-title";
+    }
+    if code == BIO_PROMPT_CONFIG_NEGATIVE_REQUIRED {
+        return "negative-required";
+    }
+    if code == BIO_PROMPT_CONFIG_NEGATIVE_FORBIDDEN {
+        return "negative-forbidden";
+    }
+    if code == BIO_PROMPT_CONFIG_BLANK_OPTIONAL {
+        return "blank-optional";
+    }
+    return "unknown";
+}
