@@ -5891,12 +5891,28 @@ fn xml_r2_validate_element(node: &XmlNode,
                     + "' is missing required attribute '"
                     + sub.atts[d].attr + "'");
             }
-            if sub.atts[d].default_kind == "fixed" && has
-                && present != sub.atts[d].default_value {
-                errors.push("attribute '" + sub.atts[d].attr
-                    + "' of element '" + node.name
-                    + "' must have the fixed value '"
-                    + sub.atts[d].default_value + "'");
+            if sub.atts[d].default_kind == "fixed" && has {
+                // Closure26: an unresolved deferred
+                // #FIXED default was compared by
+                // streaming; only a value that
+                // compare proved unequal errors.
+                let fixed_state = xml_c24_deferred_fixed_state(
+                    sub, &node.name, &sub.atts[d].attr,
+                    &present);
+                if fixed_state == 2 {
+                    errors.push("attribute '"
+                        + sub.atts[d].attr
+                        + "' of element '" + node.name
+                        + "' must have the fixed value "
+                        + "declared in the DTD");
+                } else if fixed_state == 0
+                    && present != sub.atts[d].default_value {
+                    errors.push("attribute '"
+                        + sub.atts[d].attr
+                        + "' of element '" + node.name
+                        + "' must have the fixed value '"
+                        + sub.atts[d].default_value + "'");
+                }
             }
         }
         d = d + 1;
@@ -6570,9 +6586,19 @@ fn xml_is_dtd_valid(src: &String) -> Bool {
 //    any default, and its default-value legality is
 //    decided from its exact size where that decides it
 //    (CDATA has no constraint; an enumeration/ENTITY
-//    default longer than every candidate cannot match),
-//    otherwise reported as not establishable past the cap
-//    instead of materialising it. A tokenized default
+//    default longer than every candidate cannot match)
+//    and, since closure26, from its summarised token
+//    shape for NMTOKEN(S)/IDREF(S); a #FIXED instance
+//    carrying the attribute is compared by streaming
+//    expansion against the instance value, so neither
+//    legality nor the fixed compare materialises the
+//    default. Since closure28-c exact-match legality
+//    (enumeration/NOTATION/ENTITY/ENTITIES) past the
+//    cap is decided by streaming compare against the
+//    candidates (ENTITIES in token mode, entity
+//    walks memoised), so no deferred legality is
+//    left unestablishable. A
+//    tokenized default
 //    whose collapsed form fits is resolved by streaming
 //    expansion with summary pruning, so a huge run of
 //    entity-supplied spaces never materialises either.
@@ -6589,7 +6615,26 @@ struct XmlC24Deferred {
     raw: String,
     type_name: String,
     size: Int,
-    resolved: Bool
+    resolved: Bool,
+    // Closure26: shape of the expanded default,
+    // summarised without materialising it, so
+    // NMTOKEN(S)/IDREF(S) legality past the cap is
+    // decided exactly; fixed_bad_values records
+    // instance values a streaming #FIXED compare
+    // proved unequal to the deferred default.
+    has: Bool,
+    name_char_all: Bool,
+    first_start: Bool,
+    rest_starts_ok: Bool,
+    core_spaces: Int,
+    fixed_bad_values: List<String>,
+    // Closure28-c: exact-match legality verdict
+    // (-1 uncomputed, 0 illegal, 1 legal) for
+    // ENUM/NOTATION/ENTITY/ENTITIES, decided by
+    // streaming compare against the candidates in
+    // xml_c24_resolve_deferred, where the entity
+    // state is available; never materialised.
+    legal: Int
 }
 fn xml_declaration_info(src: &String)
         -> XmlDeclarationInfo {
@@ -7223,7 +7268,16 @@ struct XmlC24Summary {
     lead_space: Bool,
     trail_space: Bool,
     core: Int,
-    len: Int
+    len: Int,
+    // Closure26 shape flags over the collapsed
+    // form: every non-space byte is a name char,
+    // the first token starts with a name-start
+    // byte, every later token does too, and the
+    // collapsed internal space count (capped 2).
+    name_char_all: Bool,
+    first_start: Bool,
+    rest_starts_ok: Bool,
+    core_spaces: Int
 }
 struct XmlC24DefaultState {
     names: List<String>,
@@ -7234,24 +7288,62 @@ struct XmlC24DefaultState {
     failed: Bool,
     error: String,
     out: String,
-    pending: Bool
+    pending: Bool,
+    // Closure26 streaming compare (a #FIXED
+    // default past the cap against an instance
+    // value): fed bytes compare against
+    // cmp_target at cmp_pos instead of building
+    // out; cmp_raw compares the uncollapsed
+    // (CDATA) expansion, otherwise the collapsed
+    // tokenized form. A mismatch sets cmp_bad
+    // and stops the walk.
+    cmp_on: Bool,
+    cmp_raw: Bool,
+    cmp_bad: Bool,
+    cmp_target: String,
+    cmp_pos: Int,
+    // Closure28-c ENTITIES token mode: fed collapsed
+    // bytes are split into tokens, each token must
+    // exactly name a candidate; tok_alive tracks the
+    // candidates still matching the current token
+    // prefix. Entity walks are memoised by
+    // (name, alive set, token position, flags) so a
+    // nested-entity token bomb is decided over the
+    // entity graph, not its expanded size.
+    tok_on: Bool,
+    tok_candidates: List<String>,
+    tok_alive: List<Bool>,
+    tok_pos: Int,
+    tok_any: Bool,
+    tok_bad: Bool,
+    memo_keys: List<String>,
+    memo_alive: List<String>,
+    memo_pos: List<Int>,
+    memo_flags: List<Int>
 }
 fn xml_c24_summary_empty() -> XmlC24Summary {
     return XmlC24Summary {
         empty: true, has: false, lead_space: false,
-        trail_space: false, core: 0, len: 0
+        trail_space: false, core: 0, len: 0,
+        name_char_all: true, first_start: false,
+        rest_starts_ok: true, core_spaces: 0
     };
 }
 fn xml_c24_summary_byte(b: Int) -> XmlC24Summary {
     if b == 32 {
         return XmlC24Summary {
             empty: false, has: false, lead_space: true,
-            trail_space: true, core: 0, len: 1
+            trail_space: true, core: 0, len: 1,
+            name_char_all: true, first_start: false,
+            rest_starts_ok: true, core_spaces: 0
         };
     }
     return XmlC24Summary {
         empty: false, has: true, lead_space: false,
-        trail_space: false, core: 1, len: 1
+        trail_space: false, core: 1, len: 1,
+        name_char_all: xml_is_name_char(b),
+        first_start: xml_is_name_start(b),
+        rest_starts_ok: true, core_spaces: 0
     };
 }
 fn xml_c24_summary_compose(a: &XmlC24Summary,
@@ -7275,10 +7367,34 @@ fn xml_c24_summary_compose(a: &XmlC24Summary,
     if b.empty {
         trail = a.trail_space;
     }
+    var first_start = b.first_start;
+    if a.has {
+        first_start = a.first_start;
+    }
+    var rest_ok = a.rest_starts_ok
+        && b.rest_starts_ok;
+    if a.has && b.has
+        && (a.trail_space || b.lead_space)
+        && !b.first_start {
+        rest_ok = false;
+    }
+    var spaces = a.core_spaces + b.core_spaces;
+    if a.has && b.has
+        && (a.trail_space || b.lead_space) {
+        spaces = spaces + 1;
+    }
+    if spaces > 2 {
+        spaces = 2;
+    }
     return XmlC24Summary {
         empty: a.empty && b.empty, has: a.has || b.has,
         lead_space: lead, trail_space: trail,
-        core: core, len: len
+        core: core, len: len,
+        name_char_all: a.name_char_all
+            && b.name_char_all,
+        first_start: first_start,
+        rest_starts_ok: rest_ok,
+        core_spaces: spaces
     };
 }
 fn xml_c24_summary_text(text: &String, cap: Int)
@@ -7489,20 +7605,115 @@ fn xml_c24_default_summary(st: &mut XmlC24DefaultState,
     }
     return out;
 }
+fn xml_c24_emitted(st: &XmlC24DefaultState) -> Int {
+    if st.cmp_on {
+        return st.cmp_pos;
+    }
+    return st.out.len();
+}
+fn xml_c24_tok_alive_bits(st: &XmlC24DefaultState)
+        -> String {
+    var out = "";
+    var i = 0;
+    while i < st.tok_alive.len() {
+        if st.tok_alive[i] {
+            out = out + "1";
+        } else {
+            out = out + "0";
+        }
+        i = i + 1;
+    }
+    return out.slice(0, out.len());
+}
+fn xml_c24_cmp_byte(st: &mut XmlC24DefaultState,
+        b: Int) -> Unit {
+    if st.tok_on {
+        st.cmp_pos = st.cmp_pos + 1;
+        if b == 32 {
+            // Token boundary: the finished token must
+            // exactly equal a live candidate.
+            var ok = false;
+            var i = 0;
+            while i < st.tok_candidates.len() {
+                if st.tok_alive[i]
+                    && st.tok_candidates[i].len()
+                        == st.tok_pos {
+                    ok = true;
+                }
+                st.tok_alive[i] = true;
+                i = i + 1;
+            }
+            if !ok || st.tok_pos == 0 {
+                st.tok_bad = true;
+                st.cmp_bad = true;
+                xml_c24_default_fail(
+                    st, &"entities mismatch");
+                return;
+            }
+            st.tok_any = true;
+            st.tok_pos = 0;
+            return;
+        }
+        var any_alive = false;
+        var j = 0;
+        while j < st.tok_candidates.len() {
+            if st.tok_alive[j]
+                && (st.tok_pos
+                        >= st.tok_candidates[j].len()
+                    || st.tok_candidates[j]
+                            .byte_at(st.tok_pos) != b) {
+                st.tok_alive[j] = false;
+            }
+            if st.tok_alive[j] {
+                any_alive = true;
+            }
+            j = j + 1;
+        }
+        st.tok_pos = st.tok_pos + 1;
+        if !any_alive {
+            st.tok_bad = true;
+            st.cmp_bad = true;
+            xml_c24_default_fail(st, &"entities mismatch");
+        }
+        return;
+    }
+    if st.cmp_pos >= st.cmp_target.len()
+        || st.cmp_target.byte_at(st.cmp_pos) != b {
+        st.cmp_bad = true;
+        xml_c24_default_fail(st, &"fixed mismatch");
+        return;
+    }
+    st.cmp_pos = st.cmp_pos + 1;
+}
 fn xml_c24_feed_byte(st: &mut XmlC24DefaultState,
         b: Int) -> Unit {
     if st.failed {
         return;
     }
+    if st.cmp_on && st.cmp_raw {
+        xml_c24_cmp_byte(st, b);
+        return;
+    }
     if b == 32 {
-        if st.out.len() > 0 {
+        if xml_c24_emitted(st) > 0 {
             st.pending = true;
         }
         return;
     }
     if st.pending {
-        st.out = st.out + " ";
+        if st.cmp_on {
+            xml_c24_cmp_byte(st, 32);
+            if st.failed {
+                return;
+            }
+        } else {
+            st.out = st.out + " ";
+        }
         st.pending = false;
+    }
+    if st.cmp_on {
+        xml_c24_cmp_byte(st, b);
+        return;
     }
     st.out = st.out + byte_string(b);
     if st.out.len() > st.cap {
@@ -7534,18 +7745,57 @@ fn xml_c24_feed_entity(st: &mut XmlC24DefaultState,
         return;
     }
     if !summary.has {
-        if summary.len > 0 && st.out.len() > 0 {
-            st.pending = true;
+        if summary.len > 0
+            && xml_c24_emitted(st) > 0 {
+            if st.cmp_on && st.cmp_raw {
+                // Raw compare: a space-only entity
+                // contributes exactly summary.len
+                // spaces; check them in bulk.
+                var k = 0;
+                while k < summary.len && !st.failed {
+                    xml_c24_cmp_byte(st, 32);
+                    k = k + 1;
+                }
+            } else {
+                st.pending = true;
+            }
+        } else if st.cmp_on && st.cmp_raw
+            && summary.len > 0 {
+            var k2 = 0;
+            while k2 < summary.len && !st.failed {
+                xml_c24_cmp_byte(st, 32);
+                k2 = k2 + 1;
+            }
         }
         return;
     }
     var extra = summary.core;
-    if st.pending && st.out.len() > 0 {
+    if st.cmp_on && st.cmp_raw {
+        extra = summary.len;
+    }
+    if st.pending && xml_c24_emitted(st) > 0
+        && !st.cmp_raw {
         extra = extra + 1;
     }
-    if st.out.len() + extra > st.cap {
-        xml_c24_default_fail(
-            st, &"entity expansion limit exceeded");
+    var limit = st.cap;
+    if st.cmp_on {
+        limit = st.cmp_target.len();
+    }
+    if st.tok_on {
+        // Token mode prunes by candidate mismatch
+        // and memoises entity walks (below); the
+        // expanded token count itself is the thing
+        // being decided, so no size limit applies.
+        limit = 4611686018427387903;
+    }
+    if xml_c24_emitted(st) + extra > limit {
+        if st.cmp_on {
+            st.cmp_bad = true;
+            xml_c24_default_fail(st, &"fixed mismatch");
+        } else {
+            xml_c24_default_fail(
+                st, &"entity expansion limit exceeded");
+        }
         return;
     }
     var at = 0 - 1;
@@ -7564,6 +7814,59 @@ fn xml_c24_feed_entity(st: &mut XmlC24DefaultState,
         i = i + 1;
     }
     deeper.push(name.slice(0, name.len()));
+    // Closure28-c: ENTITIES token-mode memo. The
+    // verdict of walking this entity depends only
+    // on the token state on entry, so a repeated
+    // (nested) entity applies its recorded end
+    // state instead of re-walking its expansion.
+    var memo_key = "";
+    if st.tok_on {
+        var flags = 0;
+        if st.tok_any {
+            flags = flags + 1;
+        }
+        if st.pending {
+            flags = flags + 2;
+        }
+        if xml_c24_emitted(st) > 0 {
+            flags = flags + 4;
+        }
+        memo_key = name + "|" + xml_c24_tok_alive_bits(st)
+            + "|" + to_string(st.tok_pos)
+            + "|" + to_string(flags);
+        var mi = 0;
+        while mi < st.memo_keys.len() {
+            if st.memo_keys[mi] == memo_key {
+                let bits = st.memo_alive[mi].slice(
+                    0, st.memo_alive[mi].len());
+                var bi = 0;
+                while bi < st.tok_alive.len()
+                        && bi < bits.len() {
+                    st.tok_alive[bi] =
+                        bits.byte_at(bi) == 49;
+                    bi = bi + 1;
+                }
+                st.tok_pos = st.memo_pos[mi];
+                let mf = st.memo_flags[mi];
+                if mf % 2 == 1 {
+                    st.tok_any = true;
+                }
+                st.pending = (mf / 2) % 2 == 1;
+                if (mf / 4) % 2 == 1
+                    && st.cmp_pos == 0 {
+                    st.cmp_pos = 1;
+                }
+                if mf >= 8 {
+                    st.tok_bad = true;
+                    st.cmp_bad = true;
+                    xml_c24_default_fail(
+                        st, &"entities mismatch");
+                }
+                return;
+            }
+            mi = mi + 1;
+        }
+    }
     i = 0;
     while i < value.len() && !st.failed {
         let b = value.byte_at(i);
@@ -7629,6 +7932,26 @@ fn xml_c24_feed_entity(st: &mut XmlC24DefaultState,
             i = i + 1;
         }
     }
+    if st.tok_on && memo_key.len() > 0 {
+        var mf2 = 0;
+        if st.tok_any {
+            mf2 = mf2 + 1;
+        }
+        if st.pending {
+            mf2 = mf2 + 2;
+        }
+        if xml_c24_emitted(st) > 0 {
+            mf2 = mf2 + 4;
+        }
+        if st.failed {
+            mf2 = mf2 + 8;
+        }
+        st.memo_keys.push(memo_key.slice(
+            0, memo_key.len()));
+        st.memo_alive.push(xml_c24_tok_alive_bits(st));
+        st.memo_pos.push(st.tok_pos);
+        st.memo_flags.push(mf2);
+    }
 }
 fn xml_c24_feed_raw(st: &mut XmlC24DefaultState,
         raw: &String) -> Unit {
@@ -7681,7 +8004,12 @@ fn xml_c24_default_state(st: &XmlMarkupState,
     var out = XmlC24DefaultState {
         names: [], values: [], summaries: [], done: [],
         cap: cap, failed: false, error: "", out: "",
-        pending: false
+        pending: false, cmp_on: false, cmp_raw: false,
+        cmp_bad: false, cmp_target: "", cmp_pos: 0,
+        tok_on: false, tok_candidates: [],
+        tok_alive: [], tok_pos: 0, tok_any: false,
+        tok_bad: false, memo_keys: [], memo_alive: [],
+        memo_pos: [], memo_flags: []
     };
     var i = 0;
     while i < st.names.len() {
@@ -7722,7 +8050,13 @@ fn xml_c24_default_value(st: &mut XmlMarkupState,
                 raw: raw.slice(0, raw.len()),
                 type_name: type_name.slice(
                     0, type_name.len()),
-                size: size, resolved: false
+                size: size, resolved: false,
+                has: summary.has,
+                name_char_all: summary.name_char_all,
+                first_start: summary.first_start,
+                rest_starts_ok: summary.rest_starts_ok,
+                core_spaces: summary.core_spaces,
+                fixed_bad_values: [], legal: 0 - 1
             });
             return "";
         }
@@ -7773,6 +8107,217 @@ fn xml_c24_default_needed(node: &XmlNode,
     }
     return false;
 }
+
+// Closure26: an instance that would take the
+// deferred default as an applied value (as opposed
+// to a #FIXED instance carrying the attribute,
+// which only needs a compare).
+fn xml_c24_apply_needed(node: &XmlNode,
+        deferred: &XmlC24Deferred) -> Bool {
+    if node.kind == XML_ELEMENT
+        && node.name == deferred.element {
+        let has = match xml_attr(node, &deferred.attr) {
+            Some(v) => true,
+            None => false
+        };
+        if !has {
+            return true;
+        }
+    }
+    var i = 0;
+    while i < node.children.len() {
+        if xml_c24_apply_needed(
+                &node.children[i], deferred) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+fn xml_c24_fixed_values(node: &XmlNode,
+        deferred: &XmlC24Deferred,
+        out: &mut List<String>) -> Unit {
+    if node.kind == XML_ELEMENT
+        && node.name == deferred.element {
+        match xml_attr(node, &deferred.attr) {
+            Some(v) => {
+                out.push(v.slice(0, v.len()));
+            },
+            None => {}
+        }
+    }
+    var i = 0;
+    while i < node.children.len() {
+        xml_c24_fixed_values(
+            &node.children[i], deferred, out);
+        i = i + 1;
+    }
+}
+// Tokenized collapse of an instance value (the tree
+// is not yet tokenized-normalised when deferred
+// defaults resolve).
+fn xml_c24_collapse(value: &String) -> String {
+    var out = "";
+    var pending = false;
+    var i = 0;
+    while i < value.len() {
+        let b = value.byte_at(i);
+        if b == 32 {
+            if out.len() > 0 {
+                pending = true;
+            }
+        } else {
+            if pending {
+                out = out + " ";
+                pending = false;
+            }
+            out = out + byte_string(b);
+        }
+        i = i + 1;
+    }
+    return out.slice(0, out.len());
+}
+// Streaming equality of a deferred #FIXED default
+// against one instance value, without
+// materialising the default: fed expansion bytes
+// compare in place, space-only entities prune by
+// summary, and an entity whose core would pass the
+// target length mismatches without being walked.
+// Work is bounded by the instance length plus the
+// entity graph, never the expanded size.
+fn xml_c24_fixed_equal(st: &XmlMarkupState,
+        deferred: &XmlC24Deferred,
+        instance: &String) -> Bool {
+    var target = instance.slice(0, instance.len());
+    var raw = deferred.type_name == "CDATA";
+    if !raw {
+        target = xml_c24_collapse(&target);
+    }
+    var state = xml_c24_default_state(
+        st, target.len() + 1);
+    state.cmp_on = true;
+    state.cmp_raw = raw;
+    state.cmp_target = target.slice(0, target.len());
+    xml_c24_feed_raw(&mut state, &deferred.raw);
+    if state.cmp_bad {
+        return false;
+    }
+    if state.failed {
+        return false;
+    }
+    return state.cmp_pos == target.len();
+}
+// 0: no unresolved deferred default for this
+// attribute; 1: deferred and this value compared
+// equal (or was never compared); 2: deferred and
+// this value proved unequal by streaming compare.
+fn xml_c24_deferred_fixed_state(sub: &XmlR2Subset,
+        element: &String, attr: &String,
+        present: &String) -> Int {
+    var i = 0;
+    while i < sub.deferred.len() {
+        if sub.deferred[i].element == element
+            && sub.deferred[i].attr == attr
+            && !sub.deferred[i].resolved {
+            var j = 0;
+            while j
+                    < sub.deferred[i].fixed_bad_values.len() {
+                if sub.deferred[i].fixed_bad_values[j]
+                        == present {
+                    return 2;
+                }
+                j = j + 1;
+            }
+            return 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+// Closure28-c: exact-match legality of a deferred
+// default past the cap, decided without
+// materialising it. ENUM/NOTATION/ENTITY compare
+// by streaming against each candidate (work
+// bounded by the candidate lengths plus the entity
+// graph); ENTITIES streams in token mode against
+// the unparsed-entity names, entity walks
+// memoised. Returns 1 legal, 0 illegal, -1 not an
+// exact-match type.
+fn xml_c24_deferred_legal(st: &XmlMarkupState,
+        sub: &XmlR2Subset,
+        deferred: &XmlC24Deferred) -> Int {
+    let type_name = deferred.type_name.slice(
+        0, deferred.type_name.len());
+    var candidates: List<String> = [];
+    if type_name == "ENUM" || type_name == "NOTATION" {
+        let at = xml_r2_att_decl_index(
+            sub, &deferred.element, &deferred.attr);
+        if at < 0 {
+            return 0;
+        }
+        var i = 0;
+        while i < sub.atts[at].values.len() {
+            candidates.push(sub.atts[at].values[i].slice(
+                0, sub.atts[at].values[i].len()));
+            i = i + 1;
+        }
+    } else if type_name == "ENTITY"
+            || type_name == "ENTITIES" {
+        var i = 0;
+        while i < sub.unparsed_names.len() {
+            candidates.push(sub.unparsed_names[i].slice(
+                0, sub.unparsed_names[i].len()));
+            i = i + 1;
+        }
+    } else {
+        return 0 - 1;
+    }
+    if type_name == "ENTITIES" {
+        var state = xml_c24_default_state(st, 0);
+        state.cmp_on = true;
+        state.cmp_raw = false;
+        state.tok_on = true;
+        var i = 0;
+        while i < candidates.len() {
+            state.tok_candidates.push(
+                candidates[i].slice(
+                    0, candidates[i].len()));
+            state.tok_alive.push(true);
+            i = i + 1;
+        }
+        xml_c24_feed_raw(&mut state, &deferred.raw);
+        if state.failed || state.tok_bad {
+            return 0;
+        }
+        // Final token must exactly name a candidate
+        // (a trailing collapsed space is pending and
+        // does not create an empty token).
+        if state.tok_pos == 0 {
+            return 0;
+        }
+        var j = 0;
+        while j < candidates.len() {
+            if state.tok_alive[j]
+                && candidates[j].len() == state.tok_pos {
+                return 1;
+            }
+            j = j + 1;
+        }
+        return 0;
+    }
+    var i = 0;
+    while i < candidates.len() {
+        // deferred.size is capped at limit+1, so
+        // equality with a candidate length cannot
+        // gate the streaming compare.
+        if xml_c24_fixed_equal(
+                st, deferred, &candidates[i]) {
+            return 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
 // Resolve deferred defaults the tree actually needs;
 // the rest stay deferred (never materialised, never
 // charged). A needed default past the cap fails st.
@@ -7780,14 +8325,102 @@ fn xml_c24_resolve_deferred(st: &mut XmlMarkupState,
         sub: &mut XmlR2Subset, root: &XmlNode) -> Unit {
     var i = 0;
     while i < sub.deferred.len() && !st.failed {
+        // Closure28-c: decide exact-match legality
+        // for every unresolved deferred default,
+        // needed or not, while the entity state is
+        // at hand; the validity pass reads the
+        // verdict instead of reporting the legality
+        // unestablishable past the cap.
+        if !sub.deferred[i].resolved
+            && sub.deferred[i].legal < 0 {
+            let snapshot2 = XmlC24Deferred {
+                element: sub.deferred[i].element.slice(
+                    0, sub.deferred[i].element.len()),
+                attr: sub.deferred[i].attr.slice(
+                    0, sub.deferred[i].attr.len()),
+                raw: sub.deferred[i].raw.slice(
+                    0, sub.deferred[i].raw.len()),
+                type_name: sub.deferred[i].type_name
+                    .slice(0,
+                        sub.deferred[i].type_name.len()),
+                size: sub.deferred[i].size,
+                resolved: false,
+                has: sub.deferred[i].has,
+                name_char_all:
+                    sub.deferred[i].name_char_all,
+                first_start: sub.deferred[i].first_start,
+                rest_starts_ok:
+                    sub.deferred[i].rest_starts_ok,
+                core_spaces: sub.deferred[i].core_spaces,
+                fixed_bad_values: [], legal: 0 - 1
+            };
+            sub.deferred[i].legal =
+                xml_c24_deferred_legal(st, sub, &snapshot2);
+        }
         let probe = XmlC24Deferred {
             element: sub.deferred[i].element.slice(
                 0, sub.deferred[i].element.len()),
             attr: sub.deferred[i].attr.slice(
                 0, sub.deferred[i].attr.len()),
             raw: "", type_name: "", size: 0,
-            resolved: sub.deferred[i].resolved
+            resolved: sub.deferred[i].resolved,
+            has: false, name_char_all: true,
+            first_start: false, rest_starts_ok: true,
+            core_spaces: 0, fixed_bad_values: [], legal: 0 - 1
         };
+        if !probe.resolved
+            && xml_c24_default_needed(root, sub, &probe)
+            && !xml_c24_apply_needed(root, &probe) {
+            // Closure26: needed only to compare a
+            // #FIXED instance value. Compare by
+            // streaming; the default stays deferred
+            // (never materialised, never charged)
+            // and unequal instance values are
+            // recorded for the validity pass.
+            let at = xml_r2_att_decl_index(
+                sub, &probe.element, &probe.attr);
+            if at >= 0
+                && sub.atts[at].default_kind == "fixed" {
+                var values: List<String> = [];
+                xml_c24_fixed_values(
+                    root, &probe, &mut values);
+                let snapshot = XmlC24Deferred {
+                    element: probe.element.slice(
+                        0, probe.element.len()),
+                    attr: probe.attr.slice(
+                        0, probe.attr.len()),
+                    raw: sub.deferred[i].raw.slice(
+                        0, sub.deferred[i].raw.len()),
+                    type_name: sub.deferred[i].type_name
+                        .slice(0,
+                            sub.deferred[i].type_name.len()),
+                    size: sub.deferred[i].size,
+                    resolved: false,
+                    has: sub.deferred[i].has,
+                    name_char_all:
+                        sub.deferred[i].name_char_all,
+                    first_start:
+                        sub.deferred[i].first_start,
+                    rest_starts_ok:
+                        sub.deferred[i].rest_starts_ok,
+                    core_spaces:
+                        sub.deferred[i].core_spaces,
+                    fixed_bad_values: [], legal: 0 - 1
+                };
+                var vi = 0;
+                while vi < values.len() {
+                    if !xml_c24_fixed_equal(
+                            st, &snapshot, &values[vi]) {
+                        sub.deferred[i].fixed_bad_values
+                            .push(values[vi].slice(
+                                0, values[vi].len()));
+                    }
+                    vi = vi + 1;
+                }
+            }
+            i = i + 1;
+            continue;
+        }
         if !probe.resolved
             && xml_c24_default_needed(root, sub, &probe) {
             let element = sub.deferred[i].element.slice(
@@ -7842,39 +8475,75 @@ fn xml_c24_deferred_legality(sub: &XmlR2Subset,
             if type_name == "CDATA" {
                 return true;
             }
+            // Closure28-c: exact-match legality was
+            // decided by streaming compare against
+            // the candidates (see
+            // xml_c24_deferred_legal); size alone is
+            // no longer the only decidable case.
             if type_name == "ENUM"
-                || type_name == "NOTATION" {
-                var longest = 0 - 1;
-                var j = 0;
-                while j < values.len() {
-                    if values[j].len() > longest {
-                        longest = values[j].len();
+                || type_name == "NOTATION"
+                || type_name == "ENTITY"
+                || type_name == "ENTITIES" {
+                if sub.deferred[i].legal == 0 {
+                    if type_name == "ENUM"
+                        || type_name == "NOTATION" {
+                        errors.push(
+                            "default value of attribute '"
+                            + attr + "' of element '"
+                            + element
+                            + "' is not in the enumeration");
+                    } else {
+                        errors.push(
+                            "default value of attribute '"
+                            + attr + "' of element '"
+                            + element
+                            + "' does not name a declared "
+                            + "unparsed entity");
                     }
-                    j = j + 1;
                 }
-                if size > longest {
-                    errors.push("default value of attribute '"
-                        + attr + "' of element '" + element
-                        + "' is not in the enumeration");
-                    return true;
-                }
+                return true;
             }
-            if type_name == "ENTITY" {
-                var longest = 0 - 1;
-                var j = 0;
-                while j < sub.unparsed_names.len() {
-                    if sub.unparsed_names[j].len() > longest {
-                        longest = sub.unparsed_names[j].len();
+            // Closure26: token shape is decided
+            // from the summarised expansion, past
+            // the cap, without materialising it.
+            if type_name == "NMTOKEN"
+                || type_name == "NMTOKENS"
+                || type_name == "IDREF"
+                || type_name == "IDREFS"
+                || type_name == "ID" {
+                let d = sub.deferred[i];
+                var ok = d.has && d.name_char_all;
+                if type_name == "NMTOKEN"
+                    && d.core_spaces > 0 {
+                    ok = false;
+                }
+                if (type_name == "IDREF"
+                        || type_name == "ID")
+                    && (d.core_spaces > 0
+                        || !d.first_start) {
+                    ok = false;
+                }
+                if type_name == "IDREFS"
+                    && (!d.first_start
+                        || !d.rest_starts_ok) {
+                    ok = false;
+                }
+                if !ok {
+                    var what = "is not a name token";
+                    if type_name == "IDREF"
+                        || type_name == "IDREFS"
+                        || type_name == "ID" {
+                        what = "is not a name";
                     }
-                    j = j + 1;
+                    if !d.has {
+                        what = "is empty";
+                    }
+                    errors.push("default value of "
+                        + "attribute '" + attr
+                        + "' of element '" + element
+                        + "' " + what);
                 }
-                if size > longest {
-                    errors.push("default value of attribute '"
-                        + attr + "' of element '" + element
-                        + "' does not name a declared "
-                        + "unparsed entity");
-                    return true;
-                }
+                return true;
             }
             errors.push("default value of attribute '" + attr
                 + "' of element '" + element
