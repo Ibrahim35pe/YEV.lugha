@@ -2324,3 +2324,801 @@ fn net_uts46_to_ascii_mode(host: &String,
     }
     return out;
 }
+
+// ---- closure27-c: Stage 11 runtime tails ----
+//
+// NSS dispatch, RFC 6724 getaddrinfo sorting, unbound
+// sockets, batched receive with senders, and per-attempt
+// connect-error aggregation. The runtime resolver walks
+// the hosts: line of /etc/nsswitch.conf (files, dns,
+// myhostname, mdns* implemented; other modules are
+// UNAVAIL, so their [UNAVAIL=...] action decides) and
+// sorts every result set by the RFC 6724 policy table
+// with /etc/gai.conf label/precedence/scopev4 overrides
+// and a source-address probe.
+
+// The normalized hosts: line the runtime resolver walks,
+// e.g. "files dns" or "mdns4_minimal [NOTFOUND=return]
+// dns". The glibc default when no line is configured.
+fn net_nss_hosts_text() -> String {
+    return net_nss_hosts();
+}
+
+fn net_split_ws(text: &String) -> List<String> {
+    var out: List<String> = [];
+    var start = 0 - 1;
+    var i = 0;
+    while i <= text.len() {
+        var is_ws = i == text.len();
+        if i < text.len() {
+            let b = text.byte_at(i);
+            is_ws = b == 32 || b == 9 || b == 10 || b == 13;
+        }
+        if is_ws {
+            if start >= 0 {
+                out.push(text.slice(start, i));
+                start = 0 - 1;
+            }
+        } else if start < 0 {
+            start = i;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// Module/action tokens of the hosts: line, in order.
+fn net_nss_modules() -> List<String> {
+    return net_split_ws(&net_nss_hosts());
+}
+
+// Resolve through the NSS dispatch (the runtime resolver
+// itself; named here so callers can say what they mean).
+fn net_resolve_nss(host: &String) -> List<String> {
+    return net_resolve_host(host);
+}
+
+// Addresses in getaddrinfo (RFC 6724) order. Every entry
+// must be an IP literal; an invalid entry yields [].
+fn net_sort_address_list(addresses: &List<String>) -> List<String> {
+    var joined = "";
+    var i = 0;
+    while i < addresses.len() {
+        if i > 0 {
+            joined += " ";
+        }
+        joined += addresses[i];
+        i = i + 1;
+    }
+    let sorted = net_sort_addresses(&joined);
+    if sorted.len() == 0 && addresses.len() > 0 {
+        return [];
+    }
+    return net_split_ws(&sorted);
+}
+
+struct NetGaiRule {
+    kind: String,
+    prefix: String,
+    prefix_len: Int,
+    value: Int,
+}
+
+fn net_parse_signed(text: &String) -> Int {
+    if text.len() == 0 {
+        return 0 - 1;
+    }
+    var i = 0;
+    var sign = 1;
+    if text.byte_at(0) == 45 {
+        sign = 0 - 1;
+        i = 1;
+    }
+    if i >= text.len() {
+        return 0 - 1;
+    }
+    var value = 0;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if b < 48 || b > 57 {
+            return 0 - 1;
+        }
+        value = value * 10 + b - 48;
+        i = i + 1;
+    }
+    return sign * value;
+}
+
+// Parse gai.conf label/precedence/scopev4 rules from
+// text (comments and unknown keywords are skipped, as
+// the runtime loader does).
+fn net_parse_gai_conf(text: &String) -> List<NetGaiRule> {
+    var out: List<NetGaiRule> = [];
+    var lines = net_split_ws(&net_strip_comments(text));
+    var i = 0;
+    while i + 2 < lines.len() + 1 && i < lines.len() {
+        let kind = lines[i];
+        if (kind == "label" || kind == "precedence"
+            || kind == "scopev4") && i + 2 < lines.len() {
+            let spec = lines[i + 1];
+            var slash = 0 - 1;
+            var j = 0;
+            while j < spec.len() {
+                if spec.byte_at(j) == 47 {
+                    slash = j;
+                }
+                j = j + 1;
+            }
+            if slash > 0 {
+                let prefix = spec.slice(0, slash);
+                let plen = net_parse_signed(
+                    &spec.slice(slash + 1, spec.len()));
+                let value = net_parse_signed(&lines[i + 2]);
+                if plen >= 0 && plen <= 128
+                    && net_parse_ip(&prefix).len() > 0 {
+                    out.push(NetGaiRule {
+                        kind: kind.slice(0, kind.len()),
+                        prefix: prefix,
+                        prefix_len: plen,
+                        value: value,
+                    });
+                }
+            }
+            i = i + 3;
+        } else {
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+fn net_strip_comments(text: &String) -> String {
+    var out = "";
+    var i = 0;
+    var in_comment = false;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if in_comment {
+            if b == 10 {
+                in_comment = false;
+                out += "\n";
+            }
+        } else if b == 35 {
+            in_comment = true;
+        } else {
+            out += text.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// The gai.conf rules in force on this system ([] when
+// the file is absent).
+fn net_gai_rules() -> List<NetGaiRule> {
+    match read_file(&"/etc/gai.conf") {
+        Ok(content) => {
+            return net_parse_gai_conf(&content);
+        },
+        Err(e) => {
+            return [];
+        },
+    };
+    return [];
+}
+
+// 16 address bytes of an IP literal (IPv4 normalized to
+// ::ffff:a.b.c.d), [] when not a literal.
+fn net_ip_bytes(ip: &String) -> List<Int> {
+    let canonical = net_parse_ip(ip);
+    if canonical.len() == 0 {
+        return [];
+    }
+    var out: List<Int> = [];
+    if net_is_ipv4(&canonical) {
+        var i = 0;
+        while i < 10 {
+            out.push(0);
+            i = i + 1;
+        }
+        out.push(255);
+        out.push(255);
+        let octets = net_ipv4_octets(&canonical);
+        i = 0;
+        while i < 4 {
+            out.push(octets[i]);
+            i = i + 1;
+        }
+        return out;
+    }
+    // IPv6: strip any %scope, expand "::".
+    var text = canonical;
+    var i = 0;
+    while i < text.len() {
+        if text.byte_at(i) == 37 {
+            text = text.slice(0, i);
+            i = text.len();
+        } else {
+            i = i + 1;
+        }
+    }
+    // Embedded IPv4 tail (e.g. ::ffff:0.0.0.0): parse
+    // the head groups, append the two octet-pair groups.
+    var embedded: List<Int> = [];
+    var last_colon = 0 - 1;
+    var has_dot = false;
+    i = 0;
+    while i < text.len() {
+        if text.byte_at(i) == 58 {
+            last_colon = i;
+        }
+        if text.byte_at(i) == 46 {
+            has_dot = true;
+        }
+        i = i + 1;
+    }
+    if has_dot && last_colon >= 0 {
+        embedded = net_ipv4_octets(
+            &text.slice(last_colon + 1, text.len()));
+        if embedded.len() != 4 {
+            return [];
+        }
+        text = text.slice(0, last_colon);
+    }
+    var head: List<Int> = [];
+    var tail: List<Int> = [];
+    var in_tail = false;
+    var group = 0;
+    var digits = 0;
+    i = 0;
+    while i <= text.len() {
+        if i < text.len() && text.byte_at(i) == 58
+            && i + 1 < text.len()
+            && text.byte_at(i + 1) == 58 {
+            if digits > 0 {
+                if in_tail {
+                    tail.push(group);
+                } else {
+                    head.push(group);
+                }
+                group = 0;
+                digits = 0;
+            }
+            in_tail = true;
+            i = i + 2;
+        } else if i == text.len() || text.byte_at(i) == 58 {
+            if digits > 0 {
+                if in_tail {
+                    tail.push(group);
+                } else {
+                    head.push(group);
+                }
+                group = 0;
+                digits = 0;
+            }
+            i = i + 1;
+        } else {
+            let b = text.byte_at(i);
+            var digit = 0 - 1;
+            if b >= 48 && b <= 57 {
+                digit = b - 48;
+            } else if b >= 97 && b <= 102 {
+                digit = b - 87;
+            } else if b >= 65 && b <= 70 {
+                digit = b - 55;
+            }
+            if digit < 0 {
+                return [];
+            }
+            group = group * 16 + digit;
+            digits = digits + 1;
+            i = i + 1;
+        }
+    }
+    var groups: List<Int> = [];
+    i = 0;
+    while i < head.len() {
+        groups.push(head[i]);
+        i = i + 1;
+    }
+    var want_groups = 8;
+    if embedded.len() == 4 {
+        want_groups = 6;
+    }
+    var zeros = want_groups - head.len() - tail.len();
+    if zeros < 0 {
+        return [];
+    }
+    i = 0;
+    while i < zeros {
+        groups.push(0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < tail.len() {
+        groups.push(tail[i]);
+        i = i + 1;
+    }
+    if embedded.len() == 4 {
+        groups.push(embedded[0] * 256 + embedded[1]);
+        groups.push(embedded[2] * 256 + embedded[3]);
+    }
+    if groups.len() != 8 {
+        return [];
+    }
+    var bytes_out: List<Int> = [];
+    i = 0;
+    while i < 8 {
+        bytes_out.push(groups[i] / 256);
+        bytes_out.push(groups[i] % 256);
+        i = i + 1;
+    }
+    return bytes_out;
+}
+
+struct NetAddrClass {
+    precedence: Int,
+    label: Int,
+    scope: Int,
+    usable: Bool,
+}
+
+// RFC 6724 default policy classification of one literal
+// (the same table the runtime sorter uses, before any
+// gai.conf override).
+fn net_address_class(ip: &String) -> NetAddrClass {
+    let bytes = net_ip_bytes(ip);
+    if bytes.len() != 16 {
+        return NetAddrClass {
+            precedence: 0, label: 0, scope: 14,
+            usable: false,
+        };
+    }
+    var all_zero = true;
+    var i = 0;
+    while i < 15 {
+        if bytes[i] != 0 {
+            all_zero = false;
+        }
+        i = i + 1;
+    }
+    if all_zero && bytes[15] == 0 {
+        return NetAddrClass {
+            precedence: 1, label: 3, scope: 1,
+            usable: false,
+        };
+    }
+    if all_zero && bytes[15] == 1 {
+        return NetAddrClass {
+            precedence: 50, label: 0, scope: 1,
+            usable: true,
+        };
+    }
+    var mapped = bytes[10] == 255 && bytes[11] == 255;
+    i = 0;
+    while i < 10 {
+        if bytes[i] != 0 {
+            mapped = false;
+        }
+        i = i + 1;
+    }
+    if mapped {
+        var scope = 14;
+        if bytes[12] == 127
+            || (bytes[12] == 169 && bytes[13] == 254) {
+            scope = 2;
+        }
+        var usable = true;
+        if bytes[12] == 0 && bytes[13] == 0
+            && bytes[14] == 0 && bytes[15] == 0 {
+            usable = false;
+            scope = 1;
+        }
+        return NetAddrClass {
+            precedence: 35, label: 4, scope: scope,
+            usable: usable,
+        };
+    }
+    var compat = true;
+    i = 0;
+    while i < 12 {
+        if bytes[i] != 0 {
+            compat = false;
+        }
+        i = i + 1;
+    }
+    if compat {
+        return NetAddrClass {
+            precedence: 1, label: 3, scope: 14,
+            usable: true,
+        };
+    }
+    if bytes[0] == 32 && bytes[1] == 2 {
+        return NetAddrClass {
+            precedence: 30, label: 2, scope: 14,
+            usable: true,
+        };
+    }
+    if bytes[0] == 32 && bytes[1] == 1 && bytes[2] == 0
+        && bytes[3] == 0 {
+        return NetAddrClass {
+            precedence: 5, label: 7, scope: 14,
+            usable: true,
+        };
+    }
+    if bytes[0] == 252 || bytes[0] == 253 {
+        return NetAddrClass {
+            precedence: 3, label: 6, scope: 14,
+            usable: true,
+        };
+    }
+    if bytes[0] == 254 && bytes[1] >= 128
+        && bytes[1] <= 191 {
+        return NetAddrClass {
+            precedence: 40, label: 1, scope: 2,
+            usable: true,
+        };
+    }
+    if bytes[0] == 254 && bytes[1] >= 192 {
+        return NetAddrClass {
+            precedence: 1, label: 5, scope: 5,
+            usable: true,
+        };
+    }
+    if bytes[0] == 255 {
+        return NetAddrClass {
+            precedence: 40, label: 1,
+            scope: bytes[1] % 16, usable: true,
+        };
+    }
+    return NetAddrClass {
+        precedence: 40, label: 1, scope: 14,
+        usable: true,
+    };
+}
+
+fn net_prefix_matches(bytes: &List<Int>,
+                      rule: &NetGaiRule) -> Bool {
+    let prefix = net_ip_bytes(&rule.prefix);
+    if prefix.len() != 16 || bytes.len() != 16 {
+        return false;
+    }
+    var plen = rule.prefix_len;
+    if net_is_ipv4(&rule.prefix) && plen <= 32 {
+        plen = plen + 96;
+    }
+    var bit = 0;
+    while bit < plen {
+        let byte_index = bit / 8;
+        var mask = 128;
+        var shift = bit % 8;
+        while shift > 0 {
+            mask = mask / 2;
+            shift = shift - 1;
+        }
+        if (bytes[byte_index] & mask)
+            != (prefix[byte_index] & mask) {
+            return false;
+        }
+        bit = bit + 1;
+    }
+    return true;
+}
+
+// Classification with gai.conf rules applied (longest
+// prefix match per kind, as in the runtime).
+fn net_address_class_with_rules(
+        ip: &String,
+        rules: &List<NetGaiRule>) -> NetAddrClass {
+    var cls = net_address_class(ip);
+    let bytes = net_ip_bytes(ip);
+    if bytes.len() != 16 {
+        return cls;
+    }
+    var best_label = 0 - 1;
+    var best_prec = 0 - 1;
+    var best_scope = 0 - 1;
+    var i = 0;
+    while i < rules.len() {
+        let rule = rules[i];
+        var plen = rule.prefix_len;
+        if net_is_ipv4(&rule.prefix) && plen <= 32 {
+            plen = plen + 96;
+        }
+        if net_prefix_matches(&bytes, &rule) {
+            if rule.kind == "label" && plen >= best_label {
+                best_label = plen;
+                cls.label = rule.value;
+            } else if rule.kind == "precedence"
+                && plen >= best_prec {
+                best_prec = plen;
+                cls.precedence = rule.value;
+            } else if rule.kind == "scopev4"
+                && plen >= best_scope {
+                best_scope = plen;
+                cls.scope = rule.value;
+            }
+        }
+        i = i + 1;
+    }
+    return cls;
+}
+
+// Pure-policy sorting with explicit gai.conf text: the
+// RFC 6724 table + overrides, stable, without the
+// runtime's source-address probe (usable, precedence,
+// scope, original order). net_sort_address_list is the
+// full runtime form.
+fn net_sort_addresses_policy(
+        addresses: &List<String>,
+        gai_text: &String) -> List<String> {
+    let rules = net_parse_gai_conf(gai_text);
+    var out: List<String> = [];
+    var classes: List<NetAddrClass> = [];
+    var i = 0;
+    while i < addresses.len() {
+        if net_parse_ip(&addresses[i]).len() == 0 {
+            return [];
+        }
+        out.push(addresses[i].slice(0, addresses[i].len()));
+        classes.push(net_address_class_with_rules(
+            &addresses[i], &rules));
+        i = i + 1;
+    }
+    i = 1;
+    while i < out.len() {
+        let addr = out[i];
+        let cls = classes[i];
+        var j = i;
+        var shifting = true;
+        while shifting && j > 0 {
+            let prev = classes[j - 1];
+            var before = false;
+            if cls.usable && !prev.usable {
+                before = true;
+            } else if cls.usable == prev.usable {
+                if cls.precedence > prev.precedence {
+                    before = true;
+                } else if cls.precedence == prev.precedence
+                    && cls.scope < prev.scope {
+                    before = true;
+                }
+            }
+            if !before {
+                shifting = false;
+            } else {
+                out[j] = out[j - 1];
+                classes[j] = classes[j - 1];
+                j = j - 1;
+            }
+        }
+        out[j] = addr;
+        classes[j] = cls;
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- unbound sockets ----
+
+struct NetSocket {
+    fd: Int,
+}
+
+// family 4/6 (or 2/10), kind 1 stream / 2 datagram.
+// The socket is unbound: set IPV6_V6ONLY, reuseport,
+// buffers etc. before net_sock_bind / net_sock_connect.
+fn net_sock_open(family: Int, kind: Int) -> NetSocket {
+    return NetSocket { fd: sock_open(family, kind) };
+}
+
+fn net_sock_bind(sock: &NetSocket, host: &String,
+                 port: Int) -> Bool {
+    return sock_bind(sock.fd, host, port);
+}
+
+fn net_sock_listen(sock: &NetSocket,
+                   backlog: Int) -> Bool {
+    return sock_listen(sock.fd, backlog);
+}
+
+fn net_sock_connect(sock: &NetSocket, host: &String,
+                    port: Int) -> Bool {
+    return sock_connect(sock.fd, host, port);
+}
+
+fn net_sock_close(sock: &NetSocket) -> Bool {
+    return tcp_close(sock.fd);
+}
+
+fn net_sock_set_v6only(sock: &NetSocket,
+                       on: Bool) -> Bool {
+    return sock_set_v6only(sock.fd, on);
+}
+
+// Dual-stack (v6only=false) or IPv6-only TCP listener
+// on the any address, chosen before bind.
+fn tcp_listen_v6only(port: Int, v6only: Bool,
+                     reuse: Bool) -> TcpListener {
+    let sock = net_sock_open(6, 1);
+    if sock.fd < 0 {
+        return TcpListener { fd: 0 - 1 };
+    }
+    if reuse {
+        sock_set_reuseaddr(sock.fd, true);
+    }
+    if !net_sock_set_v6only(&sock, v6only) {
+        net_sock_close(&sock);
+        return TcpListener { fd: 0 - 1 };
+    }
+    if !net_sock_bind(&sock, &"", port) {
+        net_sock_close(&sock);
+        return TcpListener { fd: 0 - 1 };
+    }
+    if !net_sock_listen(&sock, 128) {
+        net_sock_close(&sock);
+        return TcpListener { fd: 0 - 1 };
+    }
+    return TcpListener { fd: sock.fd };
+}
+
+fn udp_bind_v6only(port: Int, v6only: Bool,
+                   reuse: Bool) -> UdpConn {
+    let sock = net_sock_open(6, 2);
+    if sock.fd < 0 {
+        return UdpConn { fd: 0 - 1 };
+    }
+    if reuse {
+        sock_set_reuseaddr(sock.fd, true);
+        sock_set_reuseport(sock.fd, true);
+    }
+    if !net_sock_set_v6only(&sock, v6only) {
+        net_sock_close(&sock);
+        return UdpConn { fd: 0 - 1 };
+    }
+    if !net_sock_bind(&sock, &"", port) {
+        net_sock_close(&sock);
+        return UdpConn { fd: 0 - 1 };
+    }
+    return UdpConn { fd: sock.fd };
+}
+
+// ---- batched receive with senders ----
+
+fn net_decode_batch_from(encoded: &String)
+        -> List<UdpPacket> {
+    var out: List<UdpPacket> = [];
+    var i = 0;
+    var valid = true;
+    while valid && i < encoded.len() {
+        var host_len = 0;
+        var digits = 0;
+        while i < encoded.len()
+            && encoded.byte_at(i) != 58 {
+            let b = encoded.byte_at(i);
+            if b < 48 || b > 57 {
+                valid = false;
+            } else {
+                host_len = host_len * 10 + b - 48;
+                digits = digits + 1;
+            }
+            i = i + 1;
+        }
+        if digits == 0 || i >= encoded.len() {
+            valid = false;
+        } else {
+            i = i + 1;
+            if i + host_len > encoded.len() {
+                valid = false;
+            } else {
+                let host = encoded.slice(i, i + host_len);
+                i = i + host_len;
+                var port = 0;
+                var port_digits = 0;
+                if i < encoded.len()
+                    && encoded.byte_at(i) == 32 {
+                    i = i + 1;
+                }
+                while i < encoded.len()
+                    && encoded.byte_at(i) != 32 {
+                    let b = encoded.byte_at(i);
+                    if b < 48 || b > 57 {
+                        valid = false;
+                    } else {
+                        port = port * 10 + b - 48;
+                        port_digits = port_digits + 1;
+                    }
+                    i = i + 1;
+                }
+                if i < encoded.len()
+                    && encoded.byte_at(i) == 32 {
+                    i = i + 1;
+                }
+                var length = 0;
+                var len_digits = 0;
+                while i < encoded.len()
+                    && encoded.byte_at(i) != 58 {
+                    let b = encoded.byte_at(i);
+                    if b < 48 || b > 57 {
+                        valid = false;
+                    } else {
+                        length = length * 10 + b - 48;
+                        len_digits = len_digits + 1;
+                    }
+                    i = i + 1;
+                }
+                if port_digits == 0 || len_digits == 0
+                    || i >= encoded.len() {
+                    valid = false;
+                } else {
+                    i = i + 1;
+                    if i + length > encoded.len() {
+                        valid = false;
+                    } else {
+                        out.push(UdpPacket {
+                            data: encoded.slice(
+                                i, i + length),
+                            host: host,
+                            port: port,
+                        });
+                        i = i + length;
+                        if i < encoded.len()
+                            && encoded.byte_at(i) == 59 {
+                            i = i + 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !valid {
+        return [];
+    }
+    return out;
+}
+
+fn udp_conn_recv_batch_from(conn: &UdpConn, count: Int,
+                            max_bytes: Int)
+        -> List<UdpPacket> {
+    return net_decode_batch_from(
+        &udp_recv_batch_from(conn.fd, count, max_bytes));
+}
+
+// ---- connect-error aggregation ----
+
+struct NetConnectAttempt {
+    host: String,
+    port: Int,
+    code: Int,
+    message: String,
+}
+
+// Every failed attempt of the most recent dial (Happy
+// Eyeballs, sequential dial, sock_connect), in the order
+// they failed. A successful dial keeps the attempts that
+// failed before the winner; net_clear_error clears them.
+fn net_connect_attempts() -> List<NetConnectAttempt> {
+    var out: List<NetConnectAttempt> = [];
+    let encoded = net_connect_errors();
+    var i = 0;
+    while i < encoded.len() {
+        var end = i;
+        while end < encoded.len()
+            && encoded.byte_at(end) != 59 {
+            end = end + 1;
+        }
+        let fields = net_split_ws(
+            &encoded.slice(i, end));
+        if fields.len() == 3 {
+            let code = net_parse_signed(&fields[2]);
+            out.push(NetConnectAttempt {
+                host: fields[0].slice(0, fields[0].len()),
+                port: net_parse_signed(&fields[1]),
+                code: code,
+                message: net_error_string(code),
+            });
+        }
+        i = end + 1;
+    }
+    return out;
+}

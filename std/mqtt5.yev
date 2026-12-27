@@ -3256,6 +3256,86 @@ fn mqtt5_connect_tls_full(host: &String, port: Int,
 }
 // Full client over TLS with an enhanced-authentication
 // callback (AUTH challenge during CONNECT over mqtts).
+// Like mqtt5_connect_tls_with_auth, but the callback
+// also receives the tls-server-end-point channel
+// binding data derived from the server certificate
+// actually presented (closure batch 28), so
+// SCRAM-SHA-256-PLUS needs no operator-supplied
+// binding. The binding is "" when the peer presented
+// no certificate.
+fn mqtt5_connect_tls_with_auth_binding(
+        host: &String, port: Int,
+        server_name: &String, config: &TlsClientConfig,
+        options: &Mqtt5ConnectOptions,
+        callback: fn(String, String, String) -> String)
+    -> Mqtt5ConnectResult {
+    if mqtt5_connect_packet(options).len() == 0 {
+        return Mqtt5ConnectResult {
+            ok: false, error: "invalid connect options",
+            reason: 0 - 1, conn: mqtt5_dead_conn()
+        };
+    }
+    var effective = tls_client_config(
+        &config.ca_pem, &config.alpn);
+    effective.alpn_list = tls_clone_strings(
+        &config.alpn_list);
+    effective.client_cert_pem = config.client_cert_pem
+        .slice(0, config.client_cert_pem.len());
+    effective.client_key_pem = config.client_key_pem
+        .slice(0, config.client_key_pem.len());
+    effective.min_version = config.min_version;
+    effective.max_version = config.max_version;
+    effective.session = config.session.slice(
+        0, config.session.len());
+    effective.psk_identity = config.psk_identity.slice(
+        0, config.psk_identity.len());
+    effective.psk_key_hex = config.psk_key_hex.slice(
+        0, config.psk_key_hex.len());
+    effective.cipher_suites = tls_clone_ints(
+        &config.cipher_suites);
+    effective.crl_pem = config.crl_pem.slice(
+        0, config.crl_pem.len());
+    effective.require_crl = config.require_crl;
+    effective.key_passphrase = config.key_passphrase
+        .slice(0, config.key_passphrase.len());
+    effective.groups = tls_clone_ints(&config.groups);
+    effective.request_ocsp_staple =
+        config.request_ocsp_staple;
+    effective.fetch_aia = config.fetch_aia;
+    effective.request_ocsp = config.request_ocsp;
+    effective.require_ocsp = config.require_ocsp;
+    if effective.alpn.len() == 0
+            && effective.alpn_list.len() == 0 {
+        effective.alpn = "mqtt";
+    }
+    match tls_connect_config(host, port, server_name,
+            &effective) {
+        Ok(client) => {
+            let binding =
+                tls_channel_binding_end_point(&client);
+            var conn = mqtt5_dead_conn();
+            conn.fd = client.fd;
+            conn.tls.push(client);
+            return mqtt5_connect_handshake(
+                conn, options, true,
+                |method: String,
+                 challenge: String| -> String {
+                    return callback(method, challenge,
+                        binding.slice(0, binding.len()));
+                });
+        },
+        Err(message) => {
+            return Mqtt5ConnectResult {
+                ok: false, error: "TLS: " + message,
+                reason: 0 - 1, conn: mqtt5_dead_conn()
+            };
+        },
+    };
+    return Mqtt5ConnectResult {
+        ok: false, error: "TLS connect failed",
+        reason: 0 - 1, conn: mqtt5_dead_conn()
+    };
+}
 fn mqtt5_connect_tls_with_auth(host: &String, port: Int,
         server_name: &String, config: &TlsClientConfig,
         options: &Mqtt5ConnectOptions,

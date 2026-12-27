@@ -19,8 +19,11 @@
 // the reason. The source is fingerprinted (SHA-256) so the host
 // can pin exactly what was loaded.
 //
-// Honest boundary: YEV has no runtime compiler or sandbox yet, so
-// plugin source is not executed by this engine. The host declares
+// Runtime isolation (closure batch 27): `yevc plugin-run`
+// compiles and executes plugin source in an OS-sandboxed
+// child process (see plugin_isolation_plan at the end of
+// this file); this engine itself still does not execute
+// plugin source in-process. The host declares
 // a handler binding per capability (plugin_register_handler) and
 // passes the handler function to plugin_call, which enforces
 // enabled state, binding presence and the plugin's call quota
@@ -29,8 +32,9 @@
 // value is extracted from a list element more than once
 // (verified with a minimal program); storing handlers in the
 // registry waits on that compiler fix. Manifest / capability /
-// permission / quota enforcement is real; code isolation is not
-// claimed.
+// permission / quota enforcement is real; in-process code
+// isolation is not claimed (isolation is the child-process
+// runner above).
 
 import "hash.yev";
 
@@ -2402,4 +2406,79 @@ fn plugin_load_sandboxed(reg: &mut PluginRegistry, source: &String) -> PluginRes
     let result = plugin_load(reg, source);
     reg.sandbox = was;
     return result;
+}
+
+// ---- Closure batch 27: runtime isolation plan ----
+//
+// `yevc plugin-run <plugin.yev> --capability <cap>
+// [--input <s>] [--permissions a,b] [--timeout-ms n]`
+// executes plugin source for real, isolated: the
+// manifest and capability are validated, every
+// declared permission must be host-granted, the
+// lexical sandbox audit runs over the source, the
+// entry `fn <entry>(argument: String) -> String` is
+// compiled into its own binary and run as a child
+// process in the OS sandbox (Linux Landlock/seccomp/
+// namespaces where probed, cleared environment,
+// confined writable output directory, network only
+// with the `network` permission, wall-clock timeout
+// killing the whole process group, capped output).
+// A plugin crash, timeout or sandbox denial is a
+// named error to the host, never a host crash.
+//
+// This plan is the host-side half a YEV application
+// checks before invoking that runner (or an
+// equivalent isolated host): capability owned by an
+// enabled plugin, quota not exhausted, and every
+// permission the plugin declared inside the granted
+// set. It does not execute anything itself.
+struct PluginIsolationPlan {
+    ok: Bool,
+    plugin_name: String,
+    entry: String,
+    capability: String,
+    permissions: List<String>,
+    error: String
+}
+
+fn plugin_isolation_plan(reg: &PluginRegistry,
+                         capability: &String,
+                         granted: &List<String>) -> PluginIsolationPlan {
+    let owner = plugin_capability_owner(reg, capability);
+    if owner < 0 {
+        var msg = "unknown capability: ";
+        msg += capability;
+        return PluginIsolationPlan { ok: false, plugin_name: "", entry: "", capability: plugin_copy(capability), permissions: [], error: msg };
+    }
+    let name = plugin_copy(&reg.plugins[owner].manifest.name);
+    let entry = plugin_copy(&reg.plugins[owner].manifest.entry);
+    if !reg.plugins[owner].enabled {
+        var msg = "plugin disabled: ";
+        msg += &name;
+        return PluginIsolationPlan { ok: false, plugin_name: plugin_copy(&name), entry: plugin_copy(&entry), capability: plugin_copy(capability), permissions: [], error: msg };
+    }
+    let limit = reg.plugins[owner].call_limit;
+    if limit > 0 && reg.plugins[owner].calls >= limit {
+        var msg = "call quota exhausted for plugin: ";
+        msg += &name;
+        return PluginIsolationPlan { ok: false, plugin_name: plugin_copy(&name), entry: plugin_copy(&entry), capability: plugin_copy(capability), permissions: [], error: msg };
+    }
+    if entry.len() == 0 {
+        var msg = "plugin declares no @entry for isolated run: ";
+        msg += &name;
+        return PluginIsolationPlan { ok: false, plugin_name: plugin_copy(&name), entry: plugin_copy(&entry), capability: plugin_copy(capability), permissions: [], error: msg };
+    }
+    var permissions: List<String> = [];
+    var i = 0;
+    while i < reg.plugins[owner].manifest.permissions.len() {
+        let permission = &reg.plugins[owner].manifest.permissions[i];
+        if !plugin_contains(granted, permission) {
+            var msg = "permission not granted for isolated run: ";
+            msg += permission;
+            return PluginIsolationPlan { ok: false, plugin_name: plugin_copy(&name), entry: plugin_copy(&entry), capability: plugin_copy(capability), permissions: [], error: msg };
+        }
+        permissions.push(plugin_copy(permission));
+        i = i + 1;
+    }
+    return PluginIsolationPlan { ok: true, plugin_name: plugin_copy(&name), entry: plugin_copy(&entry), capability: plugin_copy(capability), permissions: permissions, error: "" };
 }

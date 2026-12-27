@@ -58,8 +58,20 @@
 // than stalling the core). Optional mTLS is the passed
 // config's client_ca_pem / require_client_cert.
 //
-// Honest limits: clustering is a named remainder
-// (bridging is below); static enhanced-authentication
+// Clustering (closure batch 28): nodes link as MQTT
+// clients of each other (cluster_node_id/cluster_peers);
+// local publishes and retained messages replicate to
+// every peer, sessions (subscriptions + offline queue)
+// sync to peers so a client can resume on another
+// node, and a connect on one node takes over the same
+// client id on the others. Origin-only forwarding (a
+// node forwards only messages that originated on it)
+// prevents loops in a full mesh; there is no relay
+// through a third node when a direct link is down,
+// shared-subscription groups are per-node, and No
+// Local does not see through a cluster hop.
+//
+// Honest limits: static enhanced-authentication
 // methods carry a fixed challenge/expected response,
 // and SCRAM-SHA-256 verifier records are built in
 // (closure batch 15, no channel binding, no SASLprep),
@@ -163,7 +175,18 @@ struct MqttBrokerConfig {
     // bytes). Non-empty additionally offers
     // "SCRAM-SHA-256-PLUS"; set it only on a TLS
     // broker whose certificate hash this is.
-    scram_channel_binding_data: String
+    scram_channel_binding_data: String,
+    // Closure batch 28: clustering. cluster_node_id
+    // names this node ("" = clustering off);
+    // cluster_peers are "host:port" plain-TCP broker
+    // endpoints of the other nodes (full mesh: every
+    // node lists every other). cluster_username /
+    // cluster_password authenticate the link client to
+    // peers that require user name/password.
+    cluster_node_id: String,
+    cluster_peers: List<String>,
+    cluster_username: String,
+    cluster_password: String
 }
 fn mqtt_broker_config() -> MqttBrokerConfig {
     return MqttBrokerConfig {
@@ -186,7 +209,9 @@ fn mqtt_broker_config() -> MqttBrokerConfig {
         offline_queue_max: 0,
         auth_methods: [],
         scram_verifiers: [],
-        scram_channel_binding_data: ""
+        scram_channel_binding_data: "",
+        cluster_node_id: "", cluster_peers: [],
+        cluster_username: "", cluster_password: ""
     };
 }
 fn mqtt_broker_clone_config(
@@ -228,7 +253,15 @@ fn mqtt_broker_clone_config(
         scram_channel_binding_data: config
             .scram_channel_binding_data.slice(
                 0, config
-                    .scram_channel_binding_data.len())
+                    .scram_channel_binding_data.len()),
+        cluster_node_id: config.cluster_node_id.slice(
+            0, config.cluster_node_id.len()),
+        cluster_peers: mqtt_broker_clone_strings(
+            &config.cluster_peers),
+        cluster_username: config.cluster_username.slice(
+            0, config.cluster_username.len()),
+        cluster_password: config.cluster_password.slice(
+            0, config.cluster_password.len())
     };
 }
 // Every enhanced-authentication method on offer: the
@@ -1348,7 +1381,13 @@ struct MqttBrokerClient {
     disconnected: Bool,
     session_deadline_ms: Int,
     will_pending: Bool,
-    will_deadline_ms: Int
+    will_deadline_ms: Int,
+    // Closure batch 28: for a session record synced
+    // from a cluster peer, the node that owns the
+    // session ("" = this node). Only the owner queues
+    // offline deliveries for it, so a forwarded
+    // message is not queued twice.
+    cluster_home: String
 }
 struct MqttBrokerSharedCounter {
     key: String,
@@ -1364,7 +1403,10 @@ struct MqttBrokerState {
     last_sys_ms: Int,
     messages_received: Int,
     messages_sent: Int,
-    last_persisted: String
+    last_persisted: String,
+    // Closure batch 28: one outbound channel per
+    // cluster peer link actor (empty = no clustering).
+    cluster_out: List<Channel<MqttBrokerQueued>>
 }
 struct MqttBrokerEvent {
     gen: Int,
@@ -1399,7 +1441,7 @@ fn mqtt_broker_new_client(gen: Int, fd: Int, is_tls: Bool,
         inflight: [], pending: [], offline: [],
         inbound_qos2: [], disconnected: false,
         session_deadline_ms: 0, will_pending: false,
-        will_deadline_ms: 0
+        will_deadline_ms: 0, cluster_home: ""
     };
 }
 fn mqtt_broker_clone_queued(
@@ -1548,6 +1590,13 @@ fn mqtt_broker_deliver_to(state: &mut MqttBrokerState,
         || !state.clients[idx].established {
         if message.qos > 0 {
             mqtt_broker_offline_push(state, idx, message);
+            // Keep peer session copies current: a
+            // client resuming on another node must
+            // see messages queued here after its
+            // teardown sync. Sync is a no-op for
+            // peer-owned records and when clustering
+            // is off.
+            mqtt_broker_cluster_sync_session(state, idx);
         }
         return;
     }
@@ -1680,8 +1729,22 @@ fn mqtt_broker_deliver(state: &mut MqttBrokerState,
     var candidates: List<MqttBrokerCandidate> = [];
     var i = 0;
     while i < state.clients.len() {
-        if state.clients[i].established
-            || state.clients[i].disconnected {
+        // Cluster link clients are excluded from live
+        // delivery: core forwards each local publish
+        // to peers itself, so also delivering to the
+        // link's "#" subscription would duplicate
+        // (and relay around a mesh). Retained
+        // messages still reach a link through the
+        // subscribe-time retained path.
+        if !mqtt_broker_is_cluster_client(
+                &state.clients[i].client_id)
+            && (state.clients[i].established
+            || (state.clients[i].disconnected
+                && (state.clients[i].cluster_home.len()
+                        == 0
+                    || &state.clients[i].cluster_home
+                        == &state.config
+                            .cluster_node_id))) {
             var best_qos = 0 - 1;
             var retain_flag = false;
             var sub_ids: List<Int> = [];
@@ -1776,8 +1839,16 @@ fn mqtt_broker_deliver(state: &mut MqttBrokerState,
         var members: List<MqttBrokerCandidate> = [];
         i = 0;
         while i < state.clients.len() {
-            if state.clients[i].established
-                || state.clients[i].disconnected {
+            if !mqtt_broker_is_cluster_client(
+                    &state.clients[i].client_id)
+                && (state.clients[i].established
+                || (state.clients[i].disconnected
+                    && (state.clients[i].cluster_home
+                            .len() == 0
+                        || &state.clients[i]
+                                .cluster_home
+                            == &state.config
+                                .cluster_node_id))) {
                 var j = 0;
                 while j
                     < state.clients[i].subscriptions.len() {
@@ -1897,6 +1968,7 @@ fn mqtt_broker_publish_will(state: &mut MqttBrokerState,
         mqtt_broker_store_retained(state, &message);
     }
     mqtt_broker_deliver(state, &message);
+    mqtt_broker_cluster_forward(state, &message);
 }
 fn mqtt_broker_store_retained(state: &mut MqttBrokerState,
                               message: &MqttBrokerQueued)
@@ -2036,14 +2108,37 @@ fn mqtt_broker_teardown(state: &mut MqttBrokerState,
         state.clients[idx].has_will = false;
         state.clients[idx].will_pending = false;
     }
+    let teardown_home = state.clients[idx].cluster_home
+        .slice(0, state.clients[idx].cluster_home.len());
+    var kept_session = false;
     if was_established && session_expiry > 0 {
         state.clients[idx].disconnected = true;
         state.clients[idx].established = false;
         state.clients[idx].auth_pending = false;
         state.clients[idx].session_deadline_ms =
             now + session_expiry * 1000;
+        kept_session = true;
     } else {
         state.clients.remove(idx);
+    }
+    // Clustering: replicate the kept session (with its
+    // offline queue), or delete the peer copies when
+    // the session ends here. A session owned by a peer
+    // (takeover) syncs nothing back.
+    if was_established && from_id.len() > 0
+            && teardown_home.len() == 0
+            && !mqtt_broker_is_cluster_client(&from_id) {
+        if kept_session {
+            let kept_idx = mqtt_broker_session_index(
+                state, &from_id, 0 - 2);
+            if kept_idx >= 0 {
+                mqtt_broker_cluster_sync_session(
+                    state, kept_idx);
+            }
+        } else if session_expiry <= 0 {
+            mqtt_broker_cluster_control(state,
+                &"$SYS/cluster/session-delete", &from_id);
+        }
     }
     if fire_now {
         mqtt_broker_publish_will(state, &will_topic,
@@ -2193,6 +2288,7 @@ fn mqtt_broker_establish(state: &mut MqttBrokerState,
             state.config.server_keep_alive;
     }
     state.clients[idx].established = true;
+    state.clients[idx].cluster_home = "";
     state.clients[idx].auth_pending = false;
     state.clients[idx].disconnected = false;
     state.clients[idx].last_seen_ms = time_ms();
@@ -2273,6 +2369,19 @@ fn mqtt_broker_establish(state: &mut MqttBrokerState,
             mqtt_broker_deliver_to(state, idx, &queued[j]);
             j = j + 1;
         }
+    }
+    // Clustering: peers disconnect any live connection
+    // with this client id and take our session record.
+    idx = mqtt_broker_client_index(state, gen);
+    if idx >= 0
+            && state.clients[idx].client_id.len() > 0
+            && !mqtt_broker_is_cluster_client(
+                &state.clients[idx].client_id) {
+        let takeover_id = state.clients[idx].client_id
+            .slice(0, state.clients[idx].client_id.len());
+        mqtt_broker_cluster_control(state,
+            &"$SYS/cluster/takeover", &takeover_id);
+        mqtt_broker_cluster_sync_session(state, idx);
     }
 }
 fn mqtt_broker_refuse_connect(state: &mut MqttBrokerState,
@@ -2693,6 +2802,28 @@ fn mqtt_broker_handle_publish(state: &mut MqttBrokerState,
         retain = parsed.message.retain;
         packet_id = parsed.message.packet_id;
     }
+    // Cluster control publishes from a peer link are
+    // intercepted here, never delivered or forwarded.
+    if mqtt_broker_is_cluster_client(
+            &state.clients[idx].client_id)
+            && mqtt_broker_has_prefix(
+                &topic, &"$SYS/cluster/") {
+        let origin = mqtt5_user_property(&props,
+            &"yev-cluster-origin");
+        mqtt_broker_cluster_handle_control(
+            state, &topic, &payload, &origin);
+        idx = mqtt_broker_client_index(state, gen);
+        if idx >= 0 && qos == 1 {
+            mqtt_broker_send(state, idx,
+                &mqtt5_ack_packet(MQTT_PUBACK, packet_id,
+                    0, &mqtt5_properties()));
+        } else if idx >= 0 && qos == 2 {
+            mqtt_broker_send(state, idx,
+                &mqtt5_ack_packet(MQTT_PUBREC, packet_id,
+                    0, &mqtt5_properties()));
+        }
+        return;
+    }
     if qos > state.config.maximum_qos {
         mqtt_broker_disconnect_client(state, idx,
             MQTT5_REASON_QOS_NOT_SUPPORTED, 1);
@@ -2765,6 +2896,32 @@ fn mqtt_broker_handle_publish(state: &mut MqttBrokerState,
     var forward_props = mqtt5_clone_properties(&props);
     forward_props.topic_alias = 0;
     forward_props.subscription_identifiers = [];
+    if mqtt_broker_is_cluster_client(
+            &state.clients[idx].client_id) {
+        // Do not leak the cluster origin marker to
+        // local subscribers.
+        var kept_props: List<Mqtt5UserProperty> = [];
+        var kp = 0;
+        while kp < forward_props.user_properties.len() {
+            if &forward_props.user_properties[kp].key
+                    != &"yev-cluster-origin" {
+                kept_props.push(Mqtt5UserProperty {
+                    key: forward_props
+                        .user_properties[kp].key.slice(0,
+                            forward_props
+                                .user_properties[kp]
+                                .key.len()),
+                    value: forward_props
+                        .user_properties[kp].value
+                        .slice(0, forward_props
+                            .user_properties[kp]
+                            .value.len())
+                });
+            }
+            kp = kp + 1;
+        }
+        forward_props.user_properties = kept_props;
+    }
     var deadline = 0;
     if props.message_expiry >= 0 {
         deadline = time_ms() + props.message_expiry * 1000;
@@ -2782,6 +2939,7 @@ fn mqtt_broker_handle_publish(state: &mut MqttBrokerState,
         mqtt_broker_store_retained(state, &message);
     }
     let matched = mqtt_broker_deliver(state, &message);
+    mqtt_broker_cluster_forward(state, &message);
     idx = mqtt_broker_client_index(state, gen);
     if idx < 0 {
         return;
@@ -3035,6 +3193,7 @@ fn mqtt_broker_handle_subscribe(state: &mut MqttBrokerState,
         }
         i = i + 1;
     }
+    mqtt_broker_cluster_sync_session(state, idx);
 }
 
 fn mqtt_broker_handle_unsubscribe(state: &mut MqttBrokerState,
@@ -3117,6 +3276,7 @@ fn mqtt_broker_handle_unsubscribe(state: &mut MqttBrokerState,
         mqtt_broker_send(state, idx, &mqtt_ack_packet(
             MQTT_UNSUBACK, packet_id));
     }
+    mqtt_broker_cluster_sync_session(state, idx);
 }
 
 fn mqtt_broker_handle_ack(state: &mut MqttBrokerState,
@@ -3706,15 +3866,648 @@ fn mqtt_broker_handle_event(state: &mut MqttBrokerState,
     }
     mqtt_broker_process_broken(state);
 }
+
+// ---- clustering (closure batch 28) ----
+//
+// Nodes link as MQTT clients of each other: this node's
+// link actor connects to each peer, subscribes "#" with
+// No Local, and feeds what it receives into the core
+// (cluster_in). The core forwards locally-originated
+// publishes (and wills) to every link actor
+// (cluster_out), which publishes them to the peer; the
+// peer delivers them to its local subscribers and
+// stores retained copies. A publish arriving from a
+// cluster link is never forwarded again (origin-only
+// forwarding), so a full mesh has no loops and no
+// duplicates; there is no relay through a third node
+// when a direct link is down.
+//
+// Sessions sync over $SYS/cluster/ control publishes
+// on the same links (intercepted by the receiving
+// core, never delivered to subscribers): session
+// records (subscriptions + offline queue) replicate
+// to peers, a connect takes over the same client id
+// on peers (DISCONNECT 0x8E there), and a client can
+// resume its session on another node. Only the
+// session's home node queues offline deliveries.
+// Shared-subscription groups remain per-node, and No
+// Local does not see through a cluster hop (the
+// forwarded publish's sender is the link client).
+
+fn mqtt_broker_cluster_enabled(
+        state: &MqttBrokerState) -> Bool {
+    return state.config.cluster_node_id.len() > 0
+        && state.cluster_out.len() > 0;
+}
+fn mqtt_broker_has_prefix(text: &String,
+                          prefix: &String) -> Bool {
+    if text.len() < prefix.len() {
+        return false;
+    }
+    return &text.slice(0, prefix.len()) == prefix;
+}
+fn mqtt_broker_is_cluster_client(
+        client_id: &String) -> Bool {
+    return mqtt_broker_has_prefix(
+        client_id, &"yev-cluster-");
+}
+// Forward a locally-originated publish to every peer.
+fn mqtt_broker_cluster_forward(
+        state: &mut MqttBrokerState,
+        message: &MqttBrokerQueued) -> Unit {
+    if !mqtt_broker_cluster_enabled(state) {
+        return;
+    }
+    if mqtt_broker_has_prefix(&message.topic, &"$SYS/") {
+        return;
+    }
+    if mqtt_broker_is_cluster_client(
+            &message.from_client_id) {
+        return;
+    }
+    if mqtt5_user_property(&message.properties,
+            &"yev-cluster-origin").len() > 0 {
+        return;
+    }
+    var i = 0;
+    while i < state.cluster_out.len() {
+        state.cluster_out[i].try_send(
+            mqtt_broker_clone_queued(message));
+        i = i + 1;
+    }
+}
+fn mqtt_broker_cluster_control(
+        state: &mut MqttBrokerState, topic: &String,
+        payload: &String) -> Unit {
+    if !mqtt_broker_cluster_enabled(state) {
+        return;
+    }
+    var props = mqtt5_properties();
+    props.user_properties.push(Mqtt5UserProperty {
+        key: "yev-cluster-origin",
+        value: state.config.cluster_node_id.slice(
+            0, state.config.cluster_node_id.len())
+    });
+    let message = MqttBrokerQueued {
+        topic: topic.slice(0, topic.len()),
+        payload: payload.slice(0, payload.len()),
+        qos: 1, retain: false, properties: props,
+        expiry_deadline_ms: 0,
+        from_client_id: "yev-cluster-local"
+    };
+    var i = 0;
+    while i < state.cluster_out.len() {
+        state.cluster_out[i].try_send(
+            mqtt_broker_clone_queued(&message));
+        i = i + 1;
+    }
+}
+// Length-prefixed field encoding for session records
+// (binary-safe: payloads and ids may hold any bytes
+// except that client ids/usernames are UTF-8 text).
+fn mqtt_cluster_enc_str(out: &String,
+                        value: &String) -> String {
+    return out.slice(0, out.len())
+        + to_string(value.len()) + ":"
+        + value.slice(0, value.len());
+}
+fn mqtt_cluster_enc_int(out: &String,
+                        value: Int) -> String {
+    return out.slice(0, out.len())
+        + to_string(value) + ";";
+}
+struct MqttClusterCursor {
+    text: String,
+    pos: Int,
+    ok: Bool
+}
+fn mqtt_cluster_dec_str(
+        cursor: &mut MqttClusterCursor) -> String {
+    var len = 0;
+    var digits = 0;
+    while cursor.pos < cursor.text.len() {
+        let b = cursor.text.byte_at(cursor.pos);
+        if b >= 48 && b <= 57 {
+            len = len * 10 + (b - 48);
+            digits = digits + 1;
+            cursor.pos = cursor.pos + 1;
+        } else {
+            break;
+        }
+    }
+    if digits == 0 || cursor.pos >= cursor.text.len()
+            || cursor.text.byte_at(cursor.pos) != 58
+            || cursor.pos + 1 + len
+                > cursor.text.len() {
+        cursor.ok = false;
+        return "";
+    }
+    let value = cursor.text.slice(
+        cursor.pos + 1, cursor.pos + 1 + len);
+    cursor.pos = cursor.pos + 1 + len;
+    return value;
+}
+fn mqtt_cluster_dec_int(
+        cursor: &mut MqttClusterCursor) -> Int {
+    var value = 0;
+    var digits = 0;
+    var negative = false;
+    if cursor.pos < cursor.text.len()
+            && cursor.text.byte_at(cursor.pos) == 45 {
+        negative = true;
+        cursor.pos = cursor.pos + 1;
+    }
+    while cursor.pos < cursor.text.len() {
+        let b = cursor.text.byte_at(cursor.pos);
+        if b >= 48 && b <= 57 {
+            value = value * 10 + (b - 48);
+            digits = digits + 1;
+            cursor.pos = cursor.pos + 1;
+        } else {
+            break;
+        }
+    }
+    if digits == 0 || cursor.pos >= cursor.text.len()
+            || cursor.text.byte_at(cursor.pos) != 59 {
+        cursor.ok = false;
+        return 0;
+    }
+    cursor.pos = cursor.pos + 1;
+    if negative {
+        return 0 - value;
+    }
+    return value;
+}
+// Replicate one client's session record to peers.
+// Only sessions owned here sync; a record synced from
+// a peer (cluster_home set) is never re-synced.
+fn mqtt_broker_cluster_sync_session(
+        state: &mut MqttBrokerState, idx: Int) -> Unit {
+    if !mqtt_broker_cluster_enabled(state)
+            || idx < 0 || idx >= state.clients.len() {
+        return;
+    }
+    if state.clients[idx].client_id.len() == 0
+            || mqtt_broker_is_cluster_client(
+                &state.clients[idx].client_id)
+            || state.clients[idx].cluster_home.len() > 0 {
+        return;
+    }
+    if state.clients[idx].session_expiry <= 0
+            && !state.clients[idx].established {
+        return;
+    }
+    var out = "";
+    out = mqtt_cluster_enc_str(
+        &out, &state.clients[idx].client_id);
+    out = mqtt_cluster_enc_str(
+        &out, &state.clients[idx].username);
+    out = mqtt_cluster_enc_int(
+        &out, state.clients[idx].session_expiry);
+    out = mqtt_cluster_enc_int(
+        &out, state.clients[idx].subscriptions.len());
+    var i = 0;
+    while i < state.clients[idx].subscriptions.len() {
+        let sub = mqtt_broker_clone_subscription(
+            &state.clients[idx].subscriptions[i]);
+        out = mqtt_cluster_enc_str(&out, &sub.filter);
+        out = mqtt_cluster_enc_str(
+            &out, &sub.full_filter);
+        out = mqtt_cluster_enc_str(&out, &sub.group);
+        out = mqtt_cluster_enc_int(
+            &out, if sub.is_shared { 1 } else { 0 });
+        out = mqtt_cluster_enc_int(&out, sub.qos);
+        out = mqtt_cluster_enc_int(
+            &out, if sub.no_local { 1 } else { 0 });
+        out = mqtt_cluster_enc_int(&out,
+            if sub.retain_as_published { 1 } else { 0 });
+        out = mqtt_cluster_enc_int(
+            &out, sub.retain_handling);
+        out = mqtt_cluster_enc_int(
+            &out, sub.subscription_id);
+        i = i + 1;
+    }
+    out = mqtt_cluster_enc_int(
+        &out, state.clients[idx].offline.len());
+    i = 0;
+    while i < state.clients[idx].offline.len() {
+        let queued = mqtt_broker_clone_queued(
+            &state.clients[idx].offline[i]);
+        out = mqtt_cluster_enc_str(&out, &queued.topic);
+        out = mqtt_cluster_enc_str(
+            &out, &queued.payload);
+        out = mqtt_cluster_enc_int(&out, queued.qos);
+        out = mqtt_cluster_enc_int(
+            &out, if queued.retain { 1 } else { 0 });
+        i = i + 1;
+    }
+    mqtt_broker_cluster_control(
+        state, &"$SYS/cluster/session", &out);
+}
+fn mqtt_broker_cluster_apply_session(
+        state: &mut MqttBrokerState, payload: &String,
+        origin: &String) -> Unit {
+    var cursor = MqttClusterCursor {
+        text: payload.slice(0, payload.len()),
+        pos: 0, ok: true
+    };
+    let client_id = mqtt_cluster_dec_str(&mut cursor);
+    let username = mqtt_cluster_dec_str(&mut cursor);
+    let session_expiry = mqtt_cluster_dec_int(&mut cursor);
+    let sub_count = mqtt_cluster_dec_int(&mut cursor);
+    var subs: List<MqttBrokerSubscription> = [];
+    var i = 0;
+    while cursor.ok && i < sub_count {
+        let filter = mqtt_cluster_dec_str(&mut cursor);
+        let full_filter =
+            mqtt_cluster_dec_str(&mut cursor);
+        let group = mqtt_cluster_dec_str(&mut cursor);
+        let is_shared =
+            mqtt_cluster_dec_int(&mut cursor) != 0;
+        let qos = mqtt_cluster_dec_int(&mut cursor);
+        let no_local =
+            mqtt_cluster_dec_int(&mut cursor) != 0;
+        let retain_as_published =
+            mqtt_cluster_dec_int(&mut cursor) != 0;
+        let retain_handling =
+            mqtt_cluster_dec_int(&mut cursor);
+        let subscription_id =
+            mqtt_cluster_dec_int(&mut cursor);
+        subs.push(MqttBrokerSubscription {
+            filter: filter, full_filter: full_filter,
+            group: group, is_shared: is_shared, qos: qos,
+            no_local: no_local,
+            retain_as_published: retain_as_published,
+            retain_handling: retain_handling,
+            subscription_id: subscription_id
+        });
+        i = i + 1;
+    }
+    let offline_count =
+        mqtt_cluster_dec_int(&mut cursor);
+    var offline: List<MqttBrokerQueued> = [];
+    i = 0;
+    while cursor.ok && i < offline_count {
+        let topic = mqtt_cluster_dec_str(&mut cursor);
+        let body = mqtt_cluster_dec_str(&mut cursor);
+        let qos = mqtt_cluster_dec_int(&mut cursor);
+        let retain =
+            mqtt_cluster_dec_int(&mut cursor) != 0;
+        offline.push(MqttBrokerQueued {
+            topic: topic, payload: body, qos: qos,
+            retain: retain,
+            properties: mqtt5_properties(),
+            expiry_deadline_ms: 0, from_client_id: ""
+        });
+        i = i + 1;
+    }
+    if !cursor.ok || client_id.len() == 0
+            || session_expiry <= 0 {
+        return;
+    }
+    // A live local connection wins; the takeover
+    // control message settles ownership.
+    i = 0;
+    while i < state.clients.len() {
+        if state.clients[i].established
+                && &state.clients[i].client_id
+                    == &client_id {
+            return;
+        }
+        i = i + 1;
+    }
+    var cloned_subs: List<MqttBrokerSubscription> = [];
+    i = 0;
+    while i < subs.len() {
+        cloned_subs.push(
+            mqtt_broker_clone_subscription(&subs[i]));
+        i = i + 1;
+    }
+    var cloned_offline: List<MqttBrokerQueued> = [];
+    i = 0;
+    while i < offline.len() {
+        cloned_offline.push(
+            mqtt_broker_clone_queued(&offline[i]));
+        i = i + 1;
+    }
+    let existing = mqtt_broker_session_index(
+        state, &client_id, 0 - 2);
+    if existing >= 0 {
+        state.clients[existing].subscriptions =
+            cloned_subs;
+        state.clients[existing].offline = cloned_offline;
+        state.clients[existing].username =
+            username.slice(0, username.len());
+        state.clients[existing].session_expiry =
+            session_expiry;
+        state.clients[existing].cluster_home =
+            origin.slice(0, origin.len());
+        state.clients[existing].session_deadline_ms =
+            time_ms() + session_expiry * 1000;
+        return;
+    }
+    let dummy: Channel<MqttBrokerOutbound> = channel(1);
+    var record = mqtt_broker_new_client(
+        0 - 1000 - state.clients.len(), 0 - 1,
+        false, dummy);
+    record.client_id =
+        client_id.slice(0, client_id.len());
+    record.username = username.slice(0, username.len());
+    record.clean_start = false;
+    record.session_expiry = session_expiry;
+    record.disconnected = true;
+    record.subscriptions = subs;
+    record.offline = offline;
+    record.cluster_home = origin.slice(0, origin.len());
+    record.session_deadline_ms =
+        time_ms() + session_expiry * 1000;
+    state.clients.push(record);
+}
+// Handle a $SYS/cluster/ control publish received
+// from a peer link (intercepted in handle_publish).
+fn mqtt_broker_cluster_handle_control(
+        state: &mut MqttBrokerState, topic: &String,
+        payload: &String, origin: &String) -> Unit {
+    if &topic.slice(0, topic.len())
+            == &"$SYS/cluster/session" {
+        mqtt_broker_cluster_apply_session(
+            state, payload, origin);
+        return;
+    }
+    if &topic.slice(0, topic.len())
+            == &"$SYS/cluster/takeover" {
+        // Payload: client id. Disconnect a live local
+        // connection with that id (it reconnected on
+        // the origin node); mark its home first so the
+        // teardown does not sync/delete the session
+        // back over the origin's record.
+        var i = 0;
+        while i < state.clients.len() {
+            if state.clients[i].established
+                    && &state.clients[i].client_id
+                        == payload
+                    && !mqtt_broker_is_cluster_client(
+                        &state.clients[i].client_id) {
+                state.clients[i].cluster_home =
+                    origin.slice(0, origin.len());
+                mqtt_broker_disconnect_client(state, i,
+                    MQTT5_REASON_SESSION_TAKEN_OVER, 0);
+                return;
+            }
+            i = i + 1;
+        }
+        return;
+    }
+    if &topic.slice(0, topic.len())
+            == &"$SYS/cluster/session-delete" {
+        let existing = mqtt_broker_session_index(
+            state, payload, 0 - 2);
+        if existing >= 0
+                && state.clients[existing].cluster_home
+                    .len() > 0 {
+            state.clients.remove(existing);
+        }
+        return;
+    }
+}
+// A publish received by a link actor from a peer:
+// store retained, deliver locally, never re-forward.
+fn mqtt_broker_cluster_handle_inbound(
+        state: &mut MqttBrokerState,
+        message_in: &MqttBrokerQueued) -> Unit {
+    var message = mqtt_broker_clone_queued(message_in);
+    var kept: List<Mqtt5UserProperty> = [];
+    var i = 0;
+    while i < message.properties.user_properties.len() {
+        if &message.properties.user_properties[i].key
+                != &"yev-cluster-origin" {
+            kept.push(Mqtt5UserProperty {
+                key: message.properties
+                    .user_properties[i].key.slice(0,
+                        message.properties
+                            .user_properties[i]
+                            .key.len()),
+                value: message.properties
+                    .user_properties[i].value.slice(0,
+                        message.properties
+                            .user_properties[i]
+                            .value.len())
+            });
+        }
+        i = i + 1;
+    }
+    message.properties.user_properties = kept;
+    if message.retain {
+        mqtt_broker_store_retained(state, &message);
+    }
+    mqtt_broker_deliver(state, &message);
+}
+// One peer link actor: owns its MQTT client connection
+// to the peer. Reconnects with a pause; outbound
+// messages wait in the channel while the link is down
+// (bounded 1024; overflow drops, as with TLS actors).
+fn mqtt_broker_cluster_link(
+        node_id: String, peer: String,
+        username: String, password: String,
+        inbound: Channel<MqttBrokerQueued>,
+        outbound: Channel<MqttBrokerQueued>) -> Int {
+    // Parse "host:port" (last colon wins).
+    var colon = 0 - 1;
+    var i = 0;
+    while i < peer.len() {
+        if peer.byte_at(i) == 58 {
+            colon = i;
+        }
+        i = i + 1;
+    }
+    if colon <= 0 || colon + 1 >= peer.len() {
+        return 1;
+    }
+    let host = peer.slice(0, colon);
+    var port = 0;
+    i = colon + 1;
+    while i < peer.len() {
+        let b = peer.byte_at(i);
+        if b < 48 || b > 57 {
+            return 1;
+        }
+        port = port * 10 + (b - 48);
+        i = i + 1;
+    }
+    loop {
+        var options = mqtt5_connect_options(
+            &("yev-cluster-" + node_id));
+        options.clean_start = false;
+        options.session_expiry = 86400;
+        options.keep_alive = 30;
+        if username.len() > 0 {
+            options.username =
+                username.slice(0, username.len());
+            options.password =
+                password.slice(0, password.len());
+            options.has_password = password.len() > 0;
+        }
+        let result = mqtt5_connect(&host, port, &options);
+        if !result.ok {
+            sleep_ms(500);
+            continue;
+        }
+        var conn = mqtt5_clone_conn(&result.conn);
+        var sub = mqtt5_subscription(&"#", 2);
+        sub.no_local = true;
+        // Retained only for a new subscription: on a
+        // resumed link session the peer queues QoS>0
+        // publishes offline instead of re-sending
+        // retained copies.
+        sub.retain_handling = 1;
+        let granted = mqtt5_subscribe_options(
+            &mut conn, &sub, &mqtt5_properties());
+        if granted < 0 || granted >= 128 {
+            mqtt5_disconnect(&mut conn);
+            sleep_ms(500);
+            continue;
+        }
+        var last_ping = time_ms();
+        var up = true;
+        while up {
+            var progressed = false;
+            var draining = true;
+            while draining {
+                match outbound.try_recv() {
+                    Some(message) => {
+                        progressed = true;
+                        var props =
+                            mqtt5_clone_properties(
+                                &message.properties);
+                        props.topic_alias = 0;
+                        props.subscription_identifiers
+                            = [];
+                        if message
+                                .expiry_deadline_ms > 0 {
+                            let remaining =
+                                (message
+                                    .expiry_deadline_ms
+                                    - time_ms()
+                                    + 999) / 1000;
+                            props.message_expiry =
+                                if remaining < 1 {
+                                    1
+                                } else {
+                                    remaining
+                                };
+                        }
+                        var kept:
+                            List<Mqtt5UserProperty> = [];
+                        var k = 0;
+                        while k < props
+                                .user_properties
+                                .len() {
+                            if &props.user_properties[k]
+                                    .key
+                                    != &"yev-cluster-origin" {
+                                kept.push(
+                                    Mqtt5UserProperty {
+                                        key: props
+                                            .user_properties[k]
+                                            .key.slice(0,
+                                                props
+                                                .user_properties[k]
+                                                .key.len()),
+                                        value: props
+                                            .user_properties[k]
+                                            .value.slice(0,
+                                                props
+                                                .user_properties[k]
+                                                .value.len())
+                                    });
+                            }
+                            k = k + 1;
+                        }
+                        kept.push(Mqtt5UserProperty {
+                            key: "yev-cluster-origin",
+                            value: node_id.slice(
+                                0, node_id.len())
+                        });
+                        props.user_properties = kept;
+                        var publish_options =
+                            mqtt5_publish_options(
+                                message.qos);
+                        publish_options.retain =
+                            message.retain;
+                        publish_options.properties = props;
+                        if !mqtt5_publish(&mut conn,
+                                &message.topic,
+                                &message.payload,
+                                &publish_options) {
+                            up = false;
+                            draining = false;
+                        }
+                    },
+                    None => {
+                        draining = false;
+                    }
+                };
+            }
+            if up && (mqtt5_conn_buffered(&conn)
+                    || sock_poll(conn.fd, 1, 2) != 0) {
+                progressed = true;
+                let received =
+                    mqtt5_recv_message(&mut conn);
+                if !received.ok {
+                    up = false;
+                } else {
+                    let message = mqtt5_clone_message(
+                        &received.message);
+                    var deadline = 0;
+                    if message.properties.message_expiry
+                            >= 0 {
+                        deadline = time_ms()
+                            + message.properties
+                                .message_expiry * 1000;
+                    }
+                    inbound.try_send(MqttBrokerQueued {
+                        topic: message.topic.slice(
+                            0, message.topic.len()),
+                        payload: message.payload.slice(
+                            0, message.payload.len()),
+                        qos: message.qos,
+                        retain: message.retain,
+                        properties:
+                            mqtt5_clone_properties(
+                                &message.properties),
+                        expiry_deadline_ms: deadline,
+                        from_client_id:
+                            "yev-cluster-peer"
+                    });
+                }
+            }
+            if up && time_ms() - last_ping >= 15000 {
+                last_ping = time_ms();
+                if !mqtt5_ping(&mut conn) {
+                    up = false;
+                }
+            }
+            if up && !progressed {
+                sleep_ms(2);
+            }
+        }
+        sleep_ms(500);
+    }
+    return 0;
+}
+
 fn mqtt_broker_core(events: Channel<MqttBrokerEvent>,
-                    config: MqttBrokerConfig) -> Int {
+                    config: MqttBrokerConfig,
+                    cluster_in: Channel<MqttBrokerQueued>,
+                    cluster_out: List<
+                        Channel<MqttBrokerQueued>>) -> Int {
     var state = MqttBrokerState {
         config: mqtt_broker_clone_config(&config),
         clients: [], retained: [], shared_counters: [],
         broken_gens: [],
         started_ms: time_ms(), last_sys_ms: 0,
         messages_received: 0, messages_sent: 0,
-        last_persisted: ""
+        last_persisted: "", cluster_out: cluster_out
     };
     mqtt_broker_load_persistence(&mut state);
     loop {
@@ -3730,9 +4523,21 @@ fn mqtt_broker_core(events: Channel<MqttBrokerEvent>,
                     },
                 };
             },
-            timeout(50) => {
+            timeout(10) => {
                 mqtt_broker_tick(&mut state);
             },
+        }
+        var draining = true;
+        while draining {
+            match cluster_in.try_recv() {
+                Some(message) => {
+                    mqtt_broker_cluster_handle_inbound(
+                        &mut state, &message);
+                },
+                None => {
+                    draining = false;
+                }
+            };
         }
     }
     return 0;
@@ -3832,6 +4637,52 @@ fn mqtt_broker_tls_actor(gen: Int, fd: Int,
 // disables plain; has_tls enables the TLS listener).
 // Both share one core. Prints ready lines once listening.
 // Returns non-zero only when a listen fails.
+
+// tls-server-end-point binding derived from a
+// certificate chain PEM's leaf (closure batch 28):
+// the broker side of PLUS auto-derivation. "" when
+// the PEM does not parse.
+fn mqtt_broker_binding_from_cert_pem(pem: &String)
+        -> String {
+    let certs = match x509_parse_pem_all(pem) {
+        Some(parsed) => parsed,
+        None => {
+            return "";
+        },
+    };
+    if certs.len() == 0 {
+        return "";
+    }
+    let sig_alg = certs[0].sig_alg;
+    var der: List<Int> = [];
+    var di = 0;
+    while di < certs[0].raw.len() {
+        der.push(certs[0].raw[di]);
+        di = di + 1;
+    }
+    var text = "";
+    var i = 0;
+    while i < der.len() {
+        text += byte_string(der[i] & 255);
+        i = i + 1;
+    }
+    let hash_id = x509_sig_hash_id(sig_alg);
+    var digest: List<Int> = [];
+    if hash_id == 384 {
+        digest = sha384_digest(&text);
+    } else if hash_id == 512 {
+        digest = sha512_digest(&text);
+    } else {
+        digest = sha256_digest(&text);
+    }
+    var out = "";
+    i = 0;
+    while i < digest.len() {
+        out += byte_string(digest[i] & 255);
+        i = i + 1;
+    }
+    return out;
+}
 fn mqtt_broker_serve_listeners(plain_port: Int,
                                tls_port: Int,
                                config: &MqttBrokerConfig,
@@ -3865,9 +4716,64 @@ fn mqtt_broker_serve_listeners(plain_port: Int,
     }
     let events: Channel<MqttBrokerEvent> = channel(1024);
     let core_events: Channel<MqttBrokerEvent> = events;
-    let core_config = mqtt_broker_clone_config(config);
+    var core_config = mqtt_broker_clone_config(config);
+    // Closure batch 28: PLUS binding auto-derivation
+    // on the broker side -- when SCRAM verifiers are
+    // configured, a TLS listener is up, no SNI
+    // certificate selection is in play (the presented
+    // certificate would vary), and the operator left
+    // the binding empty, derive it from the serving
+    // certificate so SCRAM-SHA-256-PLUS is offered
+    // without operator-computed hash bytes.
+    if has_tls
+            && core_config.scram_verifiers.len() > 0
+            && core_config.scram_channel_binding_data
+                .len() == 0
+            && effective_tls.sni_certs.len() == 0 {
+        core_config.scram_channel_binding_data =
+            mqtt_broker_binding_from_cert_pem(
+                &effective_tls.cert_chain_pem);
+    }
+    let cluster_in: Channel<MqttBrokerQueued> =
+        channel(1024);
+    var cluster_out: List<Channel<MqttBrokerQueued>> = [];
+    if core_config.cluster_node_id.len() > 0 {
+        var peer_index = 0;
+        while peer_index
+                < core_config.cluster_peers.len() {
+            let outbound: Channel<MqttBrokerQueued> =
+                channel(1024);
+            cluster_out.push(outbound);
+            let link_in: Channel<MqttBrokerQueued> =
+                cluster_in;
+            let link_out: Channel<MqttBrokerQueued> =
+                outbound;
+            let link_node = core_config.cluster_node_id
+                .slice(0, core_config.cluster_node_id
+                    .len());
+            let link_peer = core_config
+                .cluster_peers[peer_index].slice(0,
+                    core_config.cluster_peers[peer_index]
+                        .len());
+            let link_user = core_config.cluster_username
+                .slice(0, core_config.cluster_username
+                    .len());
+            let link_pass = core_config.cluster_password
+                .slice(0, core_config.cluster_password
+                    .len());
+            spawn(|| -> Int {
+                return mqtt_broker_cluster_link(
+                    link_node, link_peer, link_user,
+                    link_pass, link_in, link_out);
+            });
+            peer_index = peer_index + 1;
+        }
+    }
+    let core_cluster_in: Channel<MqttBrokerQueued> =
+        cluster_in;
     spawn(|| -> Int {
-        return mqtt_broker_core(core_events, core_config);
+        return mqtt_broker_core(core_events, core_config,
+            core_cluster_in, cluster_out);
     });
     if plain_port > 0 {
         println("MQTT BROKER READY "
@@ -4497,8 +5403,9 @@ fn mqtt_broker_load_persistence(
 // resubscribes, publishes retained bridge-state
 // notifications with a will, and pings for keep-alive.
 // Clustering (shared session/retained state between
-// broker nodes) remains a named remainder; a bridge is
-// not a cluster.
+// broker nodes) is separate from bridging and landed
+// in closure batch 28 (see the cluster section);
+// a bridge is not a cluster.
 
 const MQTT_BRIDGE_IN: Int = 1;
 const MQTT_BRIDGE_OUT: Int = 2;
@@ -4612,12 +5519,12 @@ struct MqttBridgeConfig {
     remote_auth_challenge_response: String,
     // Closure batch 17: per-side SCRAM-SHA-256-PLUS
     // channel-binding data (raw tls-server-end-point
-    // hash bytes of that side's server certificate,
-    // computed by the operator who owns the
-    // certificate, exactly as the broker side takes
-    // it). Required non-empty when that side's auth
-    // method is SCRAM-SHA-256-PLUS, refused otherwise,
-    // and PLUS itself requires that side's TLS.
+    // hash bytes of that side's server certificate).
+    // Closure batch 28: empty auto-derives the binding
+    // from the certificate actually presented on that
+    // side's TLS connection; a configured value wins.
+    // Binding data without PLUS is refused, and PLUS
+    // itself requires that side's TLS.
     local_scram_channel_binding_data: String,
     remote_scram_channel_binding_data: String
 }
@@ -4933,17 +5840,21 @@ fn mqtt_bridge_validate(config: &MqttBridgeConfig)
             && config.remote_tls_ca_pem.len() == 0 {
         return "bridge remote SCRAM-PLUS needs TLS on that side";
     }
-    if (config.local_auth_method
-                == MQTT_SCRAM_PLUS_METHOD)
-            != (config.local_scram_channel_binding_data
-                .len() > 0) {
-        return "bridge local SCRAM-PLUS needs channel binding data";
+    // Closure batch 28: empty binding data on a PLUS
+    // side means auto-derive it from the certificate
+    // the server presents; binding data without PLUS
+    // is still refused (no silent downgrade).
+    if config.local_auth_method
+            != MQTT_SCRAM_PLUS_METHOD
+            && config.local_scram_channel_binding_data
+                .len() > 0 {
+        return "bridge local channel binding data needs SCRAM-PLUS";
     }
-    if (config.remote_auth_method
-                == MQTT_SCRAM_PLUS_METHOD)
-            != (config.remote_scram_channel_binding_data
-                .len() > 0) {
-        return "bridge remote SCRAM-PLUS needs channel binding data";
+    if config.remote_auth_method
+            != MQTT_SCRAM_PLUS_METHOD
+            && config.remote_scram_channel_binding_data
+                .len() > 0 {
+        return "bridge remote channel binding data needs SCRAM-PLUS";
     }
     if config.rules.len() == 0 {
         return "bridge has no rules";
@@ -5385,16 +6296,34 @@ fn mqtt_bridge_connect_once(config: &MqttBridgeConfig,
                 0, scram_bare.len());
             let tls_scram_binding = scram_binding
                 .slice(0, scram_binding.len());
-            return mqtt5_connect_tls_with_auth(
+            return mqtt5_connect_tls_with_auth_binding(
                 host, port, &server_name, &tls_config,
                 options,
-                |method: String,
-                 challenge: String| -> String {
+                |method: String, challenge: String,
+                 derived: String| -> String {
+                    // Operator-supplied binding wins;
+                    // empty means the derived
+                    // tls-server-end-point value.
+                    var binding = "";
+                    if method == MQTT_SCRAM_PLUS_METHOD {
+                        if tls_scram_binding.len() > 0 {
+                            binding = tls_scram_binding
+                                .slice(0, tls_scram_binding
+                                    .len());
+                        } else {
+                            binding = derived.slice(
+                                0, derived.len());
+                        }
+                    }
+                    if method == MQTT_SCRAM_PLUS_METHOD
+                            && binding.len() == 0 {
+                        return "";
+                    }
                     let answer =
                         mqtt_scram_client_final_cb(
                             &tls_scram_password,
                             &tls_scram_bare, &challenge,
-                            &tls_scram_binding);
+                            &binding);
                     if answer.ok {
                         return answer.client_final;
                     }
