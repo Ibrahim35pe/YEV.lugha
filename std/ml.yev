@@ -3780,7 +3780,12 @@ struct MlOnnxTensor {
     // Batch 19 string tensors (data_type 8): elements in
     // string_data order; data stays empty then.
     strings: List<String>,
-    is_string: Bool
+    is_string: Bool,
+    // Closure27: ONNX TensorProto data_type (1 float,
+    // 6 int32, 7 int64, 9 bool, 11 double, ...), 0 when
+    // unknown. Tracked so Cast-to-string formats bool
+    // as true/false and floats at their own precision.
+    data_type: Int
 }
 
 struct MlOnnxNode {
@@ -3810,6 +3815,8 @@ struct MlOnnxNode {
     const_data: List<Float>,
     const_strings: List<String>,
     const_is_string: Bool,
+    // Closure27: data_type of the Constant tensor.
+    const_data_type: Int,
     // Batch 19 control flow: subgraph attributes kept as
     // raw GraphProto bytes, parsed at execution time.
     sub_names: List<String>,
@@ -3831,7 +3838,10 @@ struct MlOnnxModel {
     // at execution; training_info entries counted.
     ext_names: List<String>,
     ext_contents: List<String>,
-    training_info_count: Int
+    training_info_count: Int,
+    // Closure27: raw TrainingInfoProto bytes, executed
+    // by ml_onnx_training_run.
+    training_infos: List<String>
 }
 
 struct MlOnnxResult {
@@ -3858,7 +3868,7 @@ fn ml_onnx_bad_model(error: Int) -> MlOnnxModel {
         graph_name: "", nodes: nodes, initializers: inits,
         inputs: inputs, outputs: outputs,
         ext_names: [], ext_contents: [],
-        training_info_count: 0 };
+        training_info_count: 0, training_infos: [] };
 }
 
 fn ml_onnx_bad_result(error: Int,
@@ -4341,7 +4351,8 @@ fn ml_onnx_parse_tensor(r: &mut MlProtoReader,
     }
     return MlOnnxTensor {
         name: name, shape: shape, data: data,
-        strings: strings, is_string: data_type == 8 };
+        strings: strings, is_string: data_type == 8,
+        data_type: data_type };
 }
 
 // Batch 20: SparseTensorProto (values=1, indices=2,
@@ -4359,10 +4370,10 @@ fn ml_onnx_parse_sparse_tensor(
         ext_contents: &List<String>) -> MlOnnxTensor {
     var values = MlOnnxTensor {
         name: "", shape: [], data: [],
-        strings: [], is_string: false };
+        strings: [], is_string: false, data_type: 0 };
     var indices = MlOnnxTensor {
         name: "", shape: [], data: [],
-        strings: [], is_string: false };
+        strings: [], is_string: false, data_type: 0 };
     var have_values = false;
     var have_indices = false;
     var dims: List<Int> = [];
@@ -4466,7 +4477,8 @@ fn ml_onnx_parse_sparse_tensor(
     return MlOnnxTensor {
         name: values.name.slice(0, values.name.len()),
         shape: dims, data: dense,
-        strings: no_strings, is_string: false };
+        strings: no_strings, is_string: false,
+        data_type: values.data_type };
 }
 
 fn ml_onnx_parse_attribute(r: &mut MlProtoReader,
@@ -4511,6 +4523,7 @@ fn ml_onnx_parse_attribute(r: &mut MlProtoReader,
             node.const_strings = ml_onnx_copy_strings(
                 &tensor.strings);
             node.const_is_string = tensor.is_string;
+            node.const_data_type = tensor.data_type;
             kind = 4;
             string_value = name.slice(0, name.len());
         } else if field == 7 && wire == 5 {
@@ -4577,6 +4590,7 @@ fn ml_onnx_parse_attribute(r: &mut MlProtoReader,
             node.const_strings = ml_onnx_copy_strings(
                 &tensor.strings);
             node.const_is_string = tensor.is_string;
+            node.const_data_type = tensor.data_type;
             kind = 4;
             string_value = name.slice(0, name.len());
         } else if field == 23 && wire == 2 {
@@ -4666,7 +4680,7 @@ fn ml_onnx_empty_node() -> MlOnnxNode {
         has_const: false,
         const_shape: const_shape, const_data: const_data,
         const_strings: const_strings,
-        const_is_string: false,
+        const_is_string: false, const_data_type: 0,
         sub_names: sub_names, sub_bytes: sub_bytes };
 }
 
@@ -4757,11 +4771,17 @@ fn ml_onnx_parse_with_external(
             // nested field skippable); training itself
             // is not executed, inference runs the graph.
             var sub = ml_proto_sub(&mut r);
+            let raw_start = sub.pos;
+            let raw_end = sub.end;
             while sub.ok && sub.pos < sub.end {
                 let t2 = ml_proto_varint(&mut sub);
                 ml_proto_skip(&mut sub, t2 & 7);
             }
             if !sub.ok { r.ok = false; }
+            if sub.ok {
+                model.training_infos.push(
+                    sub.data.slice(raw_start, raw_end));
+            }
             model.training_info_count =
                 model.training_info_count + 1;
         } else if field == 8 && wire == 2 {
@@ -4867,6 +4887,9 @@ struct MlOnnxStore {
     names: List<String>,
     shapes: List<List<Int>>,
     datas: List<List<Float>>,
+    // Closure27: ONNX data_type per numeric tensor
+    // (0 unknown/float), parallel to names.
+    types: List<Int>,
     // Sequence tensors (batch 18): per sequence, the
     // element shapes and datas in order.
     seq_names: List<String>,
@@ -4896,6 +4919,13 @@ fn ml_onnx_store_index(store: &MlOnnxStore,
 fn ml_onnx_store_put(store: &mut MlOnnxStore,
                      name: &String, shape: &List<Int>,
                      data: &List<Float>) -> Unit {
+    ml_onnx_store_put_typed(store, name, shape, data, 0);
+}
+
+fn ml_onnx_store_put_typed(store: &mut MlOnnxStore,
+                     name: &String, shape: &List<Int>,
+                     data: &List<Float>,
+                     data_type: Int) -> Unit {
     var shape_copy: List<Int> = [];
     var i = 0;
     while i < shape.len() {
@@ -4912,11 +4942,22 @@ fn ml_onnx_store_put(store: &mut MlOnnxStore,
     if at >= 0 {
         store.shapes[at] = shape_copy;
         store.datas[at] = data_copy;
+        store.types[at] = data_type;
     } else {
         store.names.push(name.slice(0, name.len()));
         store.shapes.push(shape_copy);
         store.datas.push(data_copy);
+        store.types.push(data_type);
     }
+}
+
+fn ml_onnx_store_type(store: &MlOnnxStore,
+                      name: &String) -> Int {
+    let at = ml_onnx_store_index(store, name);
+    if at < 0 {
+        return 0;
+    }
+    return store.types[at];
 }
 
 fn ml_onnx_numel(shape: &List<Int>) -> Int {
@@ -5703,7 +5744,7 @@ fn ml_onnx_str_put(store: &mut MlOnnxStore,
 
 fn ml_onnx_empty_store() -> MlOnnxStore {
     return MlOnnxStore {
-        names: [], shapes: [], datas: [],
+        names: [], shapes: [], datas: [], types: [],
         seq_names: [], seq_shapes: [], seq_datas: [],
         str_names: [], str_shapes: [], str_datas: [],
         ext_names: [], ext_contents: [] };
@@ -5714,8 +5755,9 @@ fn ml_onnx_clone_store(parent: &MlOnnxStore)
     var store = ml_onnx_empty_store();
     var i = 0;
     while i < parent.names.len() {
-        ml_onnx_store_put(&mut store, &parent.names[i],
-            &parent.shapes[i], &parent.datas[i]);
+        ml_onnx_store_put_typed(&mut store,
+            &parent.names[i], &parent.shapes[i],
+            &parent.datas[i], parent.types[i]);
         i = i + 1;
     }
     i = 0;
@@ -5821,8 +5863,8 @@ fn ml_onnx_run_graph(store: &mut MlOnnxStore,
             ml_onnx_str_put(store, &init.name,
                 &init.shape, &init.strings);
         } else {
-            ml_onnx_store_put(store, &init.name,
-                &init.shape, &init.data);
+            ml_onnx_store_put_typed(store, &init.name,
+                &init.shape, &init.data, init.data_type);
         }
         i = i + 1;
     }
@@ -5846,8 +5888,9 @@ fn ml_onnx_copy_value(child: &MlOnnxStore,
                       detail: &mut List<String>) -> Int {
     let at = ml_onnx_store_index(child, from);
     if at >= 0 {
-        ml_onnx_store_put(parent, to,
-            &child.shapes[at], &child.datas[at]);
+        ml_onnx_store_put_typed(parent, to,
+            &child.shapes[at], &child.datas[at],
+            child.types[at]);
         return 0;
     }
     let sat = ml_onnx_str_index(child, from);
@@ -5898,52 +5941,488 @@ fn ml_onnx_int_to_string(n: Int) -> String {
     return sign + digits;
 }
 
-// Decimal formatting for Cast-to-string: integers exact,
-// fractions to 10 decimal places with trailing zeros
-// trimmed (a runtime's exact float formatting may
-// differ in the last digits; named remainder).
-fn ml_onnx_float_to_string(x: Float) -> String {
+// ---- closure27: exact Cast-to-string formatting ----
+//
+// The numeric store now tracks each tensor's ONNX
+// data_type (initializers, Constant, Cast target,
+// comparison/logical bool, Identity/shape-op
+// preservation), so Cast-to-string formats a bool
+// tensor as true/false, an integer tensor as an exact
+// integer, and a float tensor at its own precision:
+// the shortest decimal that round-trips to the same
+// float16/float32/float64 value (NumPy astype(str) /
+// ONNX reference-evaluator semantics), found from the
+// exact decimal expansion of the binary value and
+// verified against the exact midpoints to the
+// neighbouring floats with big-integer arithmetic.
+// No last-digit guessing remains for values the store
+// holds exactly; int64 magnitudes past 2^53 were
+// already rounded when the tensor entered the float
+// store, and infinities enter as the 1e30 sentinel
+// (both pre-existing store limits, named in the doc).
+
+fn ml27_big_from_int(v: Int) -> List<Int> {
+    var limbs: List<Int> = [];
+    var rest = v;
+    if rest == 0 {
+        limbs.push(0);
+    }
+    while rest > 0 {
+        limbs.push(rest % 1000000);
+        rest = rest / 1000000;
+    }
+    return limbs;
+}
+
+fn ml27_big_mul_small(b: &mut List<Int>,
+                      m: Int) -> Unit {
+    var carry = 0;
+    var i = 0;
+    while i < b.len() {
+        let cur = b[i] * m + carry;
+        b[i] = cur % 1000000;
+        carry = cur / 1000000;
+        i = i + 1;
+    }
+    while carry > 0 {
+        b.push(carry % 1000000);
+        carry = carry / 1000000;
+    }
+}
+
+fn ml27_big_len(b: &List<Int>) -> Int {
+    var n = b.len();
+    while n > 1 && b[n - 1] == 0 {
+        n = n - 1;
+    }
+    return n;
+}
+
+fn ml27_big_cmp(a: &List<Int>, b: &List<Int>) -> Int {
+    let la = ml27_big_len(a);
+    let lb = ml27_big_len(b);
+    if la != lb {
+        if la > lb { return 1; }
+        return 0 - 1;
+    }
+    var i = la - 1;
+    while i >= 0 {
+        if a[i] != b[i] {
+            if a[i] > b[i] { return 1; }
+            return 0 - 1;
+        }
+        i = i - 1;
+    }
+    return 0;
+}
+
+fn ml27_big_digits(b: &List<Int>) -> String {
+    let n = ml27_big_len(b);
+    var out = ml_onnx_int_to_string(b[n - 1]);
+    var i = n - 2;
+    while i >= 0 {
+        var limb = ml_onnx_int_to_string(b[i]);
+        while limb.len() < 6 {
+            limb = "0" + limb;
+        }
+        out = out + limb;
+        i = i - 1;
+    }
+    return out;
+}
+
+// Compare a * 10^pow10 against b * 2^pow2 exactly.
+fn ml27_cmp_scaled(a: Int, pow10: Int,
+                   b: Int, pow2: Int) -> Int {
+    var left = ml27_big_from_int(a);
+    var right = ml27_big_from_int(b);
+    var i = 0;
+    if pow10 >= 0 {
+        while i < pow10 {
+            ml27_big_mul_small(&mut left, 10);
+            i = i + 1;
+        }
+    } else {
+        while i < 0 - pow10 {
+            ml27_big_mul_small(&mut right, 10);
+            i = i + 1;
+        }
+    }
+    i = 0;
+    if pow2 >= 0 {
+        while i < pow2 {
+            ml27_big_mul_small(&mut right, 2);
+            i = i + 1;
+        }
+    } else {
+        while i < 0 - pow2 {
+            ml27_big_mul_small(&mut left, 2);
+            i = i + 1;
+        }
+    }
+    return ml27_big_cmp(&left, &right);
+}
+
+fn ml27_round_half_even(y: Float) -> Int {
+    let fl = toInt(y);
+    let frac = y - toFloat(fl);
+    if frac > 0.5 {
+        return fl + 1;
+    }
+    if frac == 0.5 && fl % 2 != 0 {
+        return fl + 1;
+    }
+    return fl;
+}
+
+// Round x to a binary float with `bits` significand
+// bits and normal exponent range emin..emax (Cast to
+// float16/float32), round-to-nearest-even, subnormals
+// included. Overflow yields the store's 1e30
+// infinity sentinel.
+fn ml27_round_to_precision(x: Float, bits: Int,
+                           emin: Int,
+                           emax: Int) -> Float {
+    if x == 0.0 || x != x {
+        return x;
+    }
+    var sign = 1.0;
+    var ax = x;
+    if ax < 0.0 {
+        sign = 0.0 - 1.0;
+        ax = 0.0 - ax;
+    }
+    var f = ax;
+    var e = 0;
+    while f >= 2.0 {
+        f = f / 2.0;
+        e = e + 1;
+    }
+    while f < 1.0 {
+        f = f * 2.0;
+        e = e - 1;
+    }
+    if e > emax {
+        return sign * 1.0e30;
+    }
+    var scale = 1.0;
+    var i = 0;
+    while i < bits - 1 {
+        scale = scale * 2.0;
+        i = i + 1;
+    }
+    var m = 0;
+    var k = 0;
+    if e >= emin {
+        m = ml27_round_half_even(f * scale);
+        k = e - (bits - 1);
+        var limit = 1;
+        i = 0;
+        while i < bits {
+            limit = limit * 2;
+            i = i + 1;
+        }
+        if m >= limit {
+            m = m / 2;
+            k = k + 1;
+            e = e + 1;
+            if e > emax {
+                return sign * 1.0e30;
+            }
+        }
+    } else {
+        // Subnormal: quantum 2^(emin - (bits - 1)).
+        k = emin - (bits - 1);
+        var q = ax;
+        i = 0;
+        if k >= 0 {
+            while i < k {
+                q = q / 2.0;
+                i = i + 1;
+            }
+        } else {
+            while i < 0 - k {
+                q = q * 2.0;
+                i = i + 1;
+            }
+        }
+        m = ml27_round_half_even(q);
+    }
+    var value = toFloat(m);
+    i = 0;
+    if k >= 0 {
+        while i < k {
+            value = value * 2.0;
+            i = i + 1;
+        }
+    } else {
+        while i < 0 - k {
+            value = value / 2.0;
+            i = i + 1;
+        }
+    }
+    return sign * value;
+}
+
+// Shortest round-trip decimal for a float whose
+// significand has `bits` bits (11/24/53).
+fn ml27_shortest_float(x: Float, bits: Int) -> String {
     if x != x {
         return "nan";
     }
-    if x > 1.0e308 {
-        return "inf";
-    }
-    if x < 0.0 - 1.0e308 {
+    if x != 0.0 && x * 2.0 == x {
+        if x > 0.0 {
+            return "inf";
+        }
         return "-inf";
     }
-    let whole = toInt(x);
-    if toFloat(whole) == x
-            && x < 9007199254740992.0
-            && x > 0.0 - 9007199254740992.0 {
-        return ml_onnx_int_to_string(whole);
+    if x == 0.0 {
+        return "0.0";
     }
     var sign = "";
-    var v = x;
-    if v < 0.0 {
+    var ax = x;
+    if ax < 0.0 {
         sign = "-";
-        v = 0.0 - v;
+        ax = 0.0 - ax;
     }
-    let int_part = toInt(v);
-    var frac = v - toFloat(int_part);
-    var digits = "";
+    var emin = 0 - 1022;
+    var max_p = 17;
+    if bits == 24 {
+        emin = 0 - 126;
+        max_p = 9;
+    }
+    if bits == 11 {
+        emin = 0 - 14;
+        max_p = 8;
+    }
+    // Decompose ax = m * 2^k with f in [1, 2).
+    var f = ax;
+    var e = 0;
+    while f >= 2.0 {
+        f = f / 2.0;
+        e = e + 1;
+    }
+    while f < 1.0 {
+        f = f * 2.0;
+        e = e - 1;
+    }
+    var scale = 1.0;
     var i = 0;
-    while i < 10 {
-        frac = frac * 10.0;
-        let d = toInt(frac);
-        digits = digits + byte_string(48 + d);
-        frac = frac - toFloat(d);
+    while i < bits - 1 {
+        scale = scale * 2.0;
         i = i + 1;
     }
-    while digits.len() > 0
+    var m = toInt(f * scale);
+    var k = e - (bits - 1);
+    if e < emin {
+        // Subnormal at this precision: m counts quanta.
+        k = emin - (bits - 1);
+        var q = ax;
+        i = 0;
+        if k >= 0 {
+            while i < k {
+                q = q / 2.0;
+                i = i + 1;
+            }
+        } else {
+            while i < 0 - k {
+                q = q * 2.0;
+                i = i + 1;
+            }
+        }
+        m = toInt(q + 0.5);
+    }
+    // Exact decimal digits of m * 2^k.
+    var big = ml27_big_from_int(m);
+    i = 0;
+    if k >= 0 {
+        while i < k {
+            ml27_big_mul_small(&mut big, 2);
+            i = i + 1;
+        }
+    } else {
+        while i < 0 - k {
+            ml27_big_mul_small(&mut big, 5);
+            i = i + 1;
+        }
+    }
+    var digits = ml27_big_digits(&big);
+    var dec_exp = digits.len() - 1;
+    if k < 0 {
+        dec_exp = digits.len() + k - 1;
+    }
+    while digits.len() > 1
             && digits.byte_at(digits.len() - 1) == 48 {
         digits = digits.slice(0, digits.len() - 1);
     }
-    if digits.len() == 0 {
-        return sign + ml_onnx_int_to_string(int_part);
+    // Midpoint bounds to the neighbouring floats.
+    var lo_b = 2 * m - 1;
+    var lo_v = k - 1;
+    var min_m = 1;
+    i = 0;
+    while i < bits - 1 {
+        min_m = min_m * 2;
+        i = i + 1;
     }
-    return sign + ml_onnx_int_to_string(int_part)
-        + "." + digits;
+    if m == min_m && e > emin {
+        lo_b = 4 * m - 1;
+        lo_v = k - 2;
+    }
+    let hi_b = 2 * m + 1;
+    let hi_v = k - 1;
+    var chosen = digits.slice(0, digits.len());
+    var chosen_exp = dec_exp;
+    var p = 1;
+    var found = false;
+    while p <= max_p && !found {
+        var cand = digits.slice(0, digits.len());
+        var cand_exp = dec_exp;
+        if digits.len() > p {
+            cand = digits.slice(0, p);
+            let next = digits.byte_at(p) - 48;
+            var rest_nonzero = false;
+            i = p + 1;
+            while i < digits.len() {
+                if digits.byte_at(i) != 48 {
+                    rest_nonzero = true;
+                }
+                i = i + 1;
+            }
+            var round_up = false;
+            if next > 5 {
+                round_up = true;
+            } else if next == 5 && rest_nonzero {
+                round_up = true;
+            } else if next == 5
+                    && (cand.byte_at(p - 1) - 48) % 2
+                        == 1 {
+                round_up = true;
+            }
+            if round_up {
+                var carry = 1;
+                var pos = p - 1;
+                var rebuilt = "";
+                while pos >= 0 {
+                    var d = cand.byte_at(pos) - 48
+                        + carry;
+                    if d == 10 {
+                        d = 0;
+                        carry = 1;
+                    } else {
+                        carry = 0;
+                    }
+                    rebuilt = byte_string(48 + d)
+                        + rebuilt;
+                    pos = pos - 1;
+                }
+                if carry == 1 {
+                    cand = "1";
+                    cand_exp = dec_exp + 1;
+                } else {
+                    cand = rebuilt;
+                }
+            }
+            while cand.len() > 1
+                    && cand.byte_at(cand.len() - 1)
+                        == 48 {
+                cand = cand.slice(0, cand.len() - 1);
+            }
+        }
+        var d_int = 0;
+        i = 0;
+        while i < cand.len() {
+            d_int = d_int * 10
+                + (cand.byte_at(i) - 48);
+            i = i + 1;
+        }
+        let u = cand_exp - cand.len() + 1;
+        let cmp_lo = ml27_cmp_scaled(
+            d_int, u, lo_b, lo_v);
+        let cmp_hi = ml27_cmp_scaled(
+            d_int, u, hi_b, hi_v);
+        let m_even = m % 2 == 0;
+        if (cmp_lo > 0 || (cmp_lo == 0 && m_even))
+                && (cmp_hi < 0
+                    || (cmp_hi == 0 && m_even)) {
+            chosen = cand;
+            chosen_exp = cand_exp;
+            found = true;
+        }
+        p = p + 1;
+    }
+    // NumPy-style placement: scientific outside
+    // -4 <= dec_exp < 16.
+    if chosen_exp < 0 - 4 || chosen_exp >= 16 {
+        var mant = chosen.slice(0, 1);
+        if chosen.len() > 1 {
+            mant = mant + "."
+                + chosen.slice(1, chosen.len());
+        }
+        var exp_sign = "+";
+        var exp_val = chosen_exp;
+        if exp_val < 0 {
+            exp_sign = "-";
+            exp_val = 0 - exp_val;
+        }
+        var exp_digits = ml_onnx_int_to_string(exp_val);
+        while exp_digits.len() < 2 {
+            exp_digits = "0" + exp_digits;
+        }
+        return sign + mant + "e" + exp_sign + exp_digits;
+    }
+    if chosen_exp >= chosen.len() - 1 {
+        var out = sign + chosen;
+        i = chosen.len() - 1;
+        while i < chosen_exp {
+            out = out + "0";
+            i = i + 1;
+        }
+        return out + ".0";
+    }
+    if chosen_exp >= 0 {
+        return sign
+            + chosen.slice(0, chosen_exp + 1) + "."
+            + chosen.slice(chosen_exp + 1,
+                           chosen.len());
+    }
+    var zeros = "";
+    i = 0;
+    while i < 0 - chosen_exp - 1 {
+        zeros = zeros + "0";
+        i = i + 1;
+    }
+    return sign + "0." + zeros + chosen;
+}
+
+fn ml_onnx_float_to_string_typed(x: Float,
+                                 data_type: Int)
+        -> String {
+    if data_type == 9 {
+        if x != 0.0 {
+            return "true";
+        }
+        return "false";
+    }
+    if data_type == 2 || data_type == 3
+            || data_type == 4 || data_type == 5
+            || data_type == 6 || data_type == 7
+            || data_type == 12 || data_type == 13 {
+        return ml_onnx_int_to_string(toInt(x));
+    }
+    if data_type == 10 {
+        return ml27_shortest_float(x, 11);
+    }
+    if data_type == 1 {
+        return ml27_shortest_float(x, 24);
+    }
+    return ml27_shortest_float(x, 53);
+}
+
+// Decimal formatting for Cast-to-string (closure27:
+// shortest round-trip at float64 precision; the typed
+// form above is what Cast uses).
+fn ml_onnx_float_to_string(x: Float) -> String {
+    return ml27_shortest_float(x, 53);
 }
 
 // Parse a decimal float/int string for Cast-from-string.
@@ -6210,8 +6689,9 @@ fn ml_onnx_exec_string(store: &mut MlOnnxStore,
             var out: List<String> = [];
             var i = 0;
             while i < store.datas[at].len() {
-                out.push(ml_onnx_float_to_string(
-                    store.datas[at][i]));
+                out.push(ml_onnx_float_to_string_typed(
+                    store.datas[at][i],
+                    store.types[at]));
                 i = i + 1;
             }
             let cast_shape = ml_onnx_copy_shape(
@@ -7232,8 +7712,9 @@ fn ml_onnx_exec_node(store: &mut MlOnnxStore,
             ml_onnx_str_put(store, &node.outputs[0],
                 &node.const_shape, &node.const_strings);
         } else {
-            ml_onnx_store_put(store, &node.outputs[0],
-                &node.const_shape, &node.const_data);
+            ml_onnx_store_put_typed(store,
+                &node.outputs[0], &node.const_shape,
+                &node.const_data, node.const_data_type);
         }
         return 0;
     }
@@ -7283,6 +7764,25 @@ fn ml_onnx_exec_node(store: &mut MlOnnxStore,
     // saved_inv_std here, in node-output order).
     var extra_shapes: List<List<Int>> = [];
     var extra_datas: List<List<Float>> = [];
+    // Closure27: element type of the first output
+    // (Cast target, bool for comparisons/logical,
+    // preserved by Identity; 0 otherwise).
+    var out_type = 0;
+    if op == "Identity" || op == "Reshape"
+        || op == "Transpose" || op == "Flatten"
+        || op == "Squeeze" || op == "Unsqueeze"
+        || op == "Concat" || op == "Gather"
+        || op == "Slice" || op == "Expand"
+        || op == "Tile" || op == "Split"
+        || op == "GatherElements" {
+        out_type = store.types[in_idx[0]];
+    }
+    if op == "Less" || op == "Greater" || op == "Equal"
+        || op == "LessOrEqual" || op == "GreaterOrEqual"
+        || op == "And" || op == "Or" || op == "Xor"
+        || op == "Not" {
+        out_type = 9;
+    }
 
     if op == "Identity" || op == "Relu" || op == "Sigmoid"
         || op == "Tanh" || op == "Exp" || op == "Log"
@@ -10019,12 +10519,19 @@ fn ml_onnx_exec_node(store: &mut MlOnnxStore,
             detail[0] = op.slice(0, op.len());
             return 5;
         }
+        out_type = to;
         out_shape = ml_onnx_copy_shape(&a_shape);
         i = 0;
         while i < a_data.len() {
             var v = a_data[i];
             if kind == 2 {
                 v = toFloat(toInt(v));
+            } else if to == 1 {
+                v = ml27_round_to_precision(
+                    v, 24, 0 - 126, 127);
+            } else if to == 10 {
+                v = ml27_round_to_precision(
+                    v, 11, 0 - 14, 15);
             } else if kind == 3 {
                 if v != 0.0 {
                     v = 1.0;
@@ -10944,8 +11451,8 @@ fn ml_onnx_exec_node(store: &mut MlOnnxStore,
         detail[0] = op.slice(0, op.len());
         return 4;
     }
-    ml_onnx_store_put(store, &node.outputs[0],
-        &out_shape, &out_data);
+    ml_onnx_store_put_typed(store, &node.outputs[0],
+        &out_shape, &out_data, out_type);
     var extra_i = 0;
     while extra_i < extra_datas.len()
         && extra_i + 1 < node.outputs.len() {
@@ -11042,10 +11549,11 @@ fn ml_onnx_run_full(model: &MlOnnxModel,
                 &model.initializers[i].shape,
                 &model.initializers[i].strings);
         } else {
-            ml_onnx_store_put(&mut store,
+            ml_onnx_store_put_typed(&mut store,
                 &model.initializers[i].name,
                 &model.initializers[i].shape,
-                &model.initializers[i].data);
+                &model.initializers[i].data,
+                model.initializers[i].data_type);
         }
         i = i + 1;
     }
@@ -12284,4 +12792,977 @@ fn ml_tt_backward(tape: &mut MlTensorTape, output: Int)
         i = i + 1;
     }
     return ml_tt_backward_seed(tape, output, &seed);
+}
+
+// ---- closure27: higher derivatives (double backward) ----
+//
+// Both tapes gain a differentiable backward pass: the
+// adjoint (gradient) of every node is built as new
+// tape nodes using the same operations, so running
+// backward on a gradient node yields second
+// derivatives, and repeating the construction yields
+// third and higher orders. ml_tape_gradient_nodes /
+// ml_tt_gradient_nodes return the adjoint node id per
+// original node (-1 when the output does not depend
+// on it); the hessian-vector helpers contract the
+// gradient with a vector and differentiate again,
+// returning H*v per requested variable (Hessian rows
+// for unit vectors; ml_tape_hessian builds the full
+// matrix). Scalar tape: every op. Tensor tape: every
+// op except conv2d/maxpool2d, whose adjoint graph is
+// not constructed (gradient_nodes returns [] rather
+// than a wrong graph when the output depends on
+// them). Relu's second derivative is 0 away from the
+// kink, matching the first-derivative subgradient
+// convention. Division/log/sqrt keep the tapes'
+// existing domain conventions.
+
+fn ml27_tape_accum(tape: &mut MlTape,
+                   adj: &mut List<Int>, at: Int,
+                   contrib: Int) -> Unit {
+    if contrib < 0 {
+        return;
+    }
+    if adj[at] < 0 {
+        adj[at] = contrib;
+    } else {
+        adj[at] = ml_tape_add(tape, adj[at], contrib);
+    }
+}
+
+fn ml27_tape_gradient_nodes_limit(
+        tape: &mut MlTape, output: Int,
+        limit: Int) -> List<Int> {
+    var adj: List<Int> = [];
+    var i = 0;
+    while i < limit {
+        adj.push(0 - 1);
+        i = i + 1;
+    }
+    if output < 0 || output >= limit {
+        var empty: List<Int> = [];
+        return empty;
+    }
+    adj[output] = ml_tape_const(tape, 1.0);
+    i = limit - 1;
+    while i >= 0 {
+        let g = adj[i];
+        let op = tape.op[i];
+        let a = tape.a[i];
+        let b = tape.b[i];
+        if g >= 0 && op != 0 {
+            if op == 1 {
+                ml27_tape_accum(tape, &mut adj, a, g);
+                ml27_tape_accum(tape, &mut adj, b, g);
+            } else if op == 2 {
+                ml27_tape_accum(tape, &mut adj, a, g);
+                let neg = ml_tape_neg(tape, g);
+                ml27_tape_accum(tape, &mut adj, b, neg);
+            } else if op == 3 {
+                let ca = ml_tape_mul(tape, g, b);
+                ml27_tape_accum(tape, &mut adj, a, ca);
+                let cb = ml_tape_mul(tape, g, a);
+                ml27_tape_accum(tape, &mut adj, b, cb);
+            } else if op == 4 {
+                let ca = ml_tape_div(tape, g, b);
+                ml27_tape_accum(tape, &mut adj, a, ca);
+                let num = ml_tape_mul(tape, g, a);
+                let den = ml_tape_mul(tape, b, b);
+                let frac = ml_tape_div(tape, num, den);
+                let cb = ml_tape_neg(tape, frac);
+                ml27_tape_accum(tape, &mut adj, b, cb);
+            } else if op == 5 {
+                let ca = ml_tape_neg(tape, g);
+                ml27_tape_accum(tape, &mut adj, a, ca);
+            } else if op == 6 {
+                let ca = ml_tape_mul(tape, g, i);
+                ml27_tape_accum(tape, &mut adj, a, ca);
+            } else if op == 7 {
+                let ca = ml_tape_div(tape, g, a);
+                ml27_tape_accum(tape, &mut adj, a, ca);
+            } else if op == 8 {
+                let one = ml_tape_const(tape, 1.0);
+                let rest = ml_tape_sub(tape, one, i);
+                let factor = ml_tape_mul(tape, i, rest);
+                let ca = ml_tape_mul(tape, g, factor);
+                ml27_tape_accum(tape, &mut adj, a, ca);
+            } else if op == 9 {
+                let one = ml_tape_const(tape, 1.0);
+                let sq = ml_tape_mul(tape, i, i);
+                let factor = ml_tape_sub(tape, one, sq);
+                let ca = ml_tape_mul(tape, g, factor);
+                ml27_tape_accum(tape, &mut adj, a, ca);
+            } else if op == 10 {
+                var factor = 0.0;
+                if tape.value[a] > 0.0 {
+                    factor = 1.0;
+                }
+                let ca = ml_tape_scale(tape, g, factor);
+                ml27_tape_accum(tape, &mut adj, a, ca);
+            } else if op == 11 {
+                let two = ml_tape_const(tape, 2.0);
+                let den = ml_tape_mul(tape, two, i);
+                let ca = ml_tape_div(tape, g, den);
+                ml27_tape_accum(tape, &mut adj, a, ca);
+            } else if op == 12 {
+                let e = tape.aux[i];
+                if e != 0.0 {
+                    let p = ml_tape_pow(
+                        tape, a, e - 1.0);
+                    let scaled = ml_tape_scale(
+                        tape, p, e);
+                    let ca = ml_tape_mul(
+                        tape, g, scaled);
+                    ml27_tape_accum(
+                        tape, &mut adj, a, ca);
+                }
+            } else if op == 13 {
+                let c = ml_tape_cos(tape, a);
+                let ca = ml_tape_mul(tape, g, c);
+                ml27_tape_accum(tape, &mut adj, a, ca);
+            } else if op == 14 {
+                let s = ml_tape_sin(tape, a);
+                let prod = ml_tape_mul(tape, g, s);
+                let ca = ml_tape_neg(tape, prod);
+                ml27_tape_accum(tape, &mut adj, a, ca);
+            }
+        }
+        i = i - 1;
+    }
+    return adj;
+}
+
+// Adjoint node per original node (see header).
+fn ml_tape_gradient_nodes(tape: &mut MlTape,
+                          output: Int) -> List<Int> {
+    return ml27_tape_gradient_nodes_limit(
+        tape, output, tape.op.len());
+}
+
+fn ml27_tape_hessian_vector_limit(
+        tape: &mut MlTape, output: Int,
+        wrts: &List<Int>, vector: &List<Float>,
+        limit: Int) -> List<Float> {
+    var out: List<Float> = [];
+    var j = 0;
+    while j < wrts.len() {
+        out.push(0.0);
+        j = j + 1;
+    }
+    if wrts.len() != vector.len() {
+        return ml_onnx_copy_data(&out);
+    }
+    let adj = ml27_tape_gradient_nodes_limit(
+        tape, output, limit);
+    if adj.len() == 0 {
+        return ml_onnx_copy_data(&out);
+    }
+    var total = 0 - 1;
+    j = 0;
+    while j < wrts.len() {
+        if wrts[j] >= 0 && wrts[j] < limit
+                && adj[wrts[j]] >= 0
+                && vector[j] != 0.0 {
+            let term = ml_tape_scale(
+                tape, adj[wrts[j]], vector[j]);
+            if total < 0 {
+                total = term;
+            } else {
+                total = ml_tape_add(tape, total, term);
+            }
+        }
+        j = j + 1;
+    }
+    if total < 0 {
+        return ml_onnx_copy_data(&out);
+    }
+    if !ml_tape_backward(tape, total) {
+        return ml_onnx_copy_data(&out);
+    }
+    j = 0;
+    while j < wrts.len() {
+        if wrts[j] >= 0 && wrts[j] < limit {
+            out[j] = tape.grad[wrts[j]];
+        }
+        j = j + 1;
+    }
+    return out;
+}
+
+// H * vector for the scalar output's Hessian over
+// `wrts`, by double backward.
+fn ml_tape_hessian_vector(tape: &mut MlTape,
+                          output: Int,
+                          wrts: &List<Int>,
+                          vector: &List<Float>)
+        -> List<Float> {
+    return ml27_tape_hessian_vector_limit(
+        tape, output, wrts, vector, tape.op.len());
+}
+
+// Full Hessian matrix over `wrts` (row per variable).
+fn ml_tape_hessian(tape: &mut MlTape, output: Int,
+                   wrts: &List<Int>)
+        -> List<List<Float>> {
+    let limit = tape.op.len();
+    var rows: List<List<Float>> = [];
+    var j = 0;
+    while j < wrts.len() {
+        var unit: List<Float> = [];
+        var t = 0;
+        while t < wrts.len() {
+            if t == j {
+                unit.push(1.0);
+            } else {
+                unit.push(0.0);
+            }
+            t = t + 1;
+        }
+        rows.push(ml27_tape_hessian_vector_limit(
+            tape, output, wrts, &unit, limit));
+        j = j + 1;
+    }
+    return rows;
+}
+
+// ---- tensor tape double backward ----
+
+fn ml27_tt_const_scalar(tape: &mut MlTensorTape,
+                        value: Float) -> Int {
+    let shape: List<Int> = [1];
+    let data: List<Float> = [value];
+    return ml_tt_const(tape, &shape, &data);
+}
+
+fn ml27_tt_ones(tape: &mut MlTensorTape,
+                shape: &List<Int>,
+                value: Float) -> Int {
+    var data: List<Float> = [];
+    var i = 0;
+    while i < ml_onnx_numel(shape) {
+        data.push(value);
+        i = i + 1;
+    }
+    return ml_tt_const(tape, shape, &data);
+}
+
+// Sum a broadcast adjoint back down to `target` shape.
+fn ml27_tt_unbroadcast(tape: &mut MlTensorTape,
+                       g: Int,
+                       target: &List<Int>) -> Int {
+    var node = g;
+    var shape = ml_onnx_copy_shape(&tape.shapes[node]);
+    if shape.len() == target.len() {
+        var same = true;
+        var i = 0;
+        while i < shape.len() {
+            if shape[i] != target[i] {
+                same = false;
+            }
+            i = i + 1;
+        }
+        if same {
+            return node;
+        }
+    }
+    // Sum leading extra axes (keepdims), then axes
+    // where the target dimension is 1.
+    var axis = 0;
+    while shape.len() - axis > target.len() {
+        node = ml_tt_sum_axis(tape, node, axis);
+        shape = ml_onnx_copy_shape(&tape.shapes[node]);
+        axis = axis + 1;
+    }
+    var t = 0;
+    while t < target.len() {
+        let at = axis + t;
+        if target[t] == 1 && shape[at] > 1 {
+            node = ml_tt_sum_axis(tape, node, at);
+            shape = ml_onnx_copy_shape(
+                &tape.shapes[node]);
+        }
+        t = t + 1;
+    }
+    if shape.len() != target.len() {
+        node = ml_tt_reshape(tape, node, target);
+    }
+    return node;
+}
+
+fn ml27_tt_accum(tape: &mut MlTensorTape,
+                 adj: &mut List<Int>, at: Int,
+                 contrib: Int) -> Unit {
+    if contrib < 0 {
+        return;
+    }
+    if adj[at] < 0 {
+        adj[at] = contrib;
+    } else {
+        adj[at] = ml_tt_add(tape, adj[at], contrib);
+    }
+}
+
+fn ml27_tt_gradient_nodes_limit(
+        tape: &mut MlTensorTape, output: Int,
+        limit: Int) -> List<Int> {
+    var adj: List<Int> = [];
+    var i = 0;
+    while i < limit {
+        adj.push(0 - 1);
+        i = i + 1;
+    }
+    if output < 0 || output >= limit {
+        var empty: List<Int> = [];
+        return empty;
+    }
+    // Seed with ones of the output shape (the usual
+    // scalar-loss case is shape [1]).
+    let output_shape = ml_onnx_copy_shape(
+        &tape.shapes[output]);
+    adj[output] = ml27_tt_ones(
+        tape, &output_shape, 1.0);
+    i = limit - 1;
+    while i >= 0 {
+        let g = adj[i];
+        let op = tape.op[i];
+        let a = tape.a[i];
+        let b = tape.b[i];
+        if g >= 0 && op != 0 {
+            if op == 22 || op == 23 {
+                // Conv/pool adjoint graph not built.
+                var empty: List<Int> = [];
+                return empty;
+            }
+            let a_shape = ml_onnx_copy_shape(
+                &tape.shapes[a]);
+            if op == 1 {
+                let ca = ml27_tt_unbroadcast(
+                    tape, g, &a_shape);
+                ml27_tt_accum(tape, &mut adj, a, ca);
+                let b_shape = ml_onnx_copy_shape(
+                    &tape.shapes[b]);
+                let cb = ml27_tt_unbroadcast(
+                    tape, g, &b_shape);
+                ml27_tt_accum(tape, &mut adj, b, cb);
+            } else if op == 2 {
+                let ca = ml27_tt_unbroadcast(
+                    tape, g, &a_shape);
+                ml27_tt_accum(tape, &mut adj, a, ca);
+                let neg = ml_tt_neg(tape, g);
+                let b_shape = ml_onnx_copy_shape(
+                    &tape.shapes[b]);
+                let cb = ml27_tt_unbroadcast(
+                    tape, neg, &b_shape);
+                ml27_tt_accum(tape, &mut adj, b, cb);
+            } else if op == 3 {
+                let prod_a = ml_tt_mul(tape, g, b);
+                let ca = ml27_tt_unbroadcast(
+                    tape, prod_a, &a_shape);
+                ml27_tt_accum(tape, &mut adj, a, ca);
+                let prod_b = ml_tt_mul(tape, g, a);
+                let b_shape = ml_onnx_copy_shape(
+                    &tape.shapes[b]);
+                let cb = ml27_tt_unbroadcast(
+                    tape, prod_b, &b_shape);
+                ml27_tt_accum(tape, &mut adj, b, cb);
+            } else if op == 4 {
+                let frac_a = ml_tt_div(tape, g, b);
+                let ca = ml27_tt_unbroadcast(
+                    tape, frac_a, &a_shape);
+                ml27_tt_accum(tape, &mut adj, a, ca);
+                let num = ml_tt_mul(tape, g, a);
+                let den = ml_tt_mul(tape, b, b);
+                let frac = ml_tt_div(tape, num, den);
+                let neg = ml_tt_neg(tape, frac);
+                let b_shape = ml_onnx_copy_shape(
+                    &tape.shapes[b]);
+                let cb = ml27_tt_unbroadcast(
+                    tape, neg, &b_shape);
+                ml27_tt_accum(tape, &mut adj, b, cb);
+            } else if op == 5 {
+                let ca = ml_tt_neg(tape, g);
+                ml27_tt_accum(tape, &mut adj, a, ca);
+            } else if op == 6 {
+                let ca = ml_tt_mul(tape, g, i);
+                ml27_tt_accum(tape, &mut adj, a, ca);
+            } else if op == 7 {
+                let ca = ml_tt_div(tape, g, a);
+                ml27_tt_accum(tape, &mut adj, a, ca);
+            } else if op == 8 {
+                let one = ml27_tt_const_scalar(
+                    tape, 1.0);
+                let rest = ml_tt_sub(tape, one, i);
+                let factor = ml_tt_mul(tape, i, rest);
+                let ca = ml_tt_mul(tape, g, factor);
+                ml27_tt_accum(tape, &mut adj, a, ca);
+            } else if op == 9 {
+                let one = ml27_tt_const_scalar(
+                    tape, 1.0);
+                let sq = ml_tt_mul(tape, i, i);
+                let factor = ml_tt_sub(tape, one, sq);
+                let ca = ml_tt_mul(tape, g, factor);
+                ml27_tt_accum(tape, &mut adj, a, ca);
+            } else if op == 10 {
+                var mask: List<Float> = [];
+                var t = 0;
+                while t < tape.datas[a].len() {
+                    if tape.datas[a][t] > 0.0 {
+                        mask.push(1.0);
+                    } else {
+                        mask.push(0.0);
+                    }
+                    t = t + 1;
+                }
+                let mask_node = ml_tt_const(
+                    tape, &a_shape, &mask);
+                let ca = ml_tt_mul(
+                    tape, g, mask_node);
+                ml27_tt_accum(tape, &mut adj, a, ca);
+            } else if op == 11 {
+                let two = ml27_tt_const_scalar(
+                    tape, 2.0);
+                let den = ml_tt_mul(tape, two, i);
+                let ca = ml_tt_div(tape, g, den);
+                ml27_tt_accum(tape, &mut adj, a, ca);
+            } else if op == 12 {
+                let c = ml_tt_cos(tape, a);
+                let ca = ml_tt_mul(tape, g, c);
+                ml27_tt_accum(tape, &mut adj, a, ca);
+            } else if op == 13 {
+                let s = ml_tt_sin(tape, a);
+                let prod = ml_tt_mul(tape, g, s);
+                let ca = ml_tt_neg(tape, prod);
+                ml27_tt_accum(tape, &mut adj, a, ca);
+            } else if op == 14 {
+                let bt = ml_tt_transpose(tape, b);
+                let ca = ml_tt_matmul(tape, g, bt);
+                ml27_tt_accum(tape, &mut adj, a, ca);
+                let at = ml_tt_transpose(tape, a);
+                let cb = ml_tt_matmul(tape, at, g);
+                ml27_tt_accum(tape, &mut adj, b, cb);
+            } else if op == 15 {
+                let ca = ml_tt_transpose(tape, g);
+                ml27_tt_accum(tape, &mut adj, a, ca);
+            } else if op == 16 {
+                let ones = ml27_tt_ones(
+                    tape, &a_shape, 1.0);
+                let ca = ml_tt_mul(tape, g, ones);
+                ml27_tt_accum(tape, &mut adj, a, ca);
+            } else if op == 17 {
+                let n = tape.datas[a].len();
+                var factor = 0.0;
+                if n > 0 {
+                    factor = 1.0 / toFloat(n);
+                }
+                let ones = ml27_tt_ones(
+                    tape, &a_shape, factor);
+                let ca = ml_tt_mul(tape, g, ones);
+                ml27_tt_accum(tape, &mut adj, a, ca);
+            } else if op == 18 {
+                let ca = ml_tt_reshape(
+                    tape, g, &a_shape);
+                ml27_tt_accum(tape, &mut adj, a, ca);
+            } else if op == 19 {
+                let ones = ml27_tt_ones(
+                    tape, &a_shape, 1.0);
+                let ca = ml_tt_mul(tape, g, ones);
+                ml27_tt_accum(tape, &mut adj, a, ca);
+            } else if op == 20 {
+                let gs = ml_tt_mul(tape, g, i);
+                let summed = ml_tt_sum_axis(
+                    tape, gs, tape.aux_int[i]);
+                let diff = ml_tt_sub(tape, g, summed);
+                let ca = ml_tt_mul(tape, i, diff);
+                ml27_tt_accum(tape, &mut adj, a, ca);
+            } else if op == 21 {
+                let e = tape.aux[i];
+                if e != 0.0 {
+                    let p = ml_tt_pow(
+                        tape, a, e - 1.0);
+                    let e_node = ml27_tt_const_scalar(
+                        tape, e);
+                    let scaled = ml_tt_mul(
+                        tape, e_node, p);
+                    let ca = ml_tt_mul(
+                        tape, g, scaled);
+                    ml27_tt_accum(
+                        tape, &mut adj, a, ca);
+                }
+            }
+        }
+        i = i - 1;
+    }
+    return adj;
+}
+
+// Adjoint node per original node (see header); []
+// when the output depends on conv/pool nodes.
+fn ml_tt_gradient_nodes(tape: &mut MlTensorTape,
+                        output: Int) -> List<Int> {
+    return ml27_tt_gradient_nodes_limit(
+        tape, output, tape.op.len());
+}
+
+// H * vectors for a scalar ([1]) tensor output over
+// tensor variables `wrts`, by double backward.
+// Returns one gradient-shaped list per variable;
+// empty outer list when unsupported (conv/pool).
+fn ml_tt_hessian_vector(
+        tape: &mut MlTensorTape, output: Int,
+        wrts: &List<Int>,
+        vectors: &List<List<Float>>)
+        -> List<List<Float>> {
+    let limit = tape.op.len();
+    var out: List<List<Float>> = [];
+    if wrts.len() != vectors.len() {
+        var empty: List<List<Float>> = [];
+        return empty;
+    }
+    let adj = ml27_tt_gradient_nodes_limit(
+        tape, output, limit);
+    if adj.len() == 0 {
+        var empty: List<List<Float>> = [];
+        return empty;
+    }
+    var total = 0 - 1;
+    var j = 0;
+    while j < wrts.len() {
+        if wrts[j] >= 0 && wrts[j] < limit
+                && adj[wrts[j]] >= 0
+                && vectors[j].len()
+                    == tape.datas[wrts[j]].len() {
+            let shape = ml_onnx_copy_shape(
+                &tape.shapes[wrts[j]]);
+            let vec_node = ml_tt_const(
+                tape, &shape, &vectors[j]);
+            let prod = ml_tt_mul(
+                tape, adj[wrts[j]], vec_node);
+            let summed = ml_tt_sum(tape, prod);
+            if total < 0 {
+                total = summed;
+            } else {
+                total = ml_tt_add(tape, total, summed);
+            }
+        }
+        j = j + 1;
+    }
+    if total >= 0 {
+        let ok = ml_tt_backward(tape, total);
+        if !ok {
+            var empty: List<List<Float>> = [];
+            return empty;
+        }
+    }
+    j = 0;
+    while j < wrts.len() {
+        if wrts[j] >= 0 && wrts[j] < limit
+                && total >= 0 {
+            out.push(ml_onnx_copy_data(
+                &tape.grads[wrts[j]]));
+        } else {
+            var zeros: List<Float> = [];
+            var t = 0;
+            while t < vectors[j].len() {
+                zeros.push(0.0);
+                t = t + 1;
+            }
+            out.push(zeros);
+        }
+        j = j + 1;
+    }
+    return out;
+}
+
+// ---- closure27: ONNX training execution ----
+//
+// training_info is no longer only counted: the raw
+// TrainingInfoProto bytes are kept on the model and
+// executed here. The initialization graph runs once
+// (its outputs bound to parameter names through
+// initialization_binding), then the algorithm graph
+// runs for `steps` steps over the caller's inputs,
+// applying update_binding after every step (parameter
+// name -> algorithm tensor that replaces it; all
+// update values are snapshotted before any is
+// applied). Parameters and intermediates persist in
+// one store across steps, so an explicit SGD/Adam
+// update written as ordinary graph ops genuinely
+// trains. Named tail: the ai.onnx.preview.training
+// Gradient/Adagrad/Adam/Momentum ops themselves are
+// not implemented; an algorithm graph using them
+// fails closed with the op named, as unknown ops do.
+
+struct Ml27TrainingInfo {
+    ok: Bool,
+    has_init: Bool,
+    init_bytes: String,
+    has_algo: Bool,
+    algo_bytes: String,
+    update_keys: List<String>,
+    update_values: List<String>,
+    init_keys: List<String>,
+    init_values: List<String>
+}
+
+fn ml27_parse_string_entry(
+        bytes: &String) -> List<String> {
+    var key = "";
+    var value = "";
+    var r = MlProtoReader {
+        data: bytes.slice(0, bytes.len()), pos: 0,
+        end: bytes.len(), ok: true };
+    while r.ok && r.pos < r.end {
+        let tag = ml_proto_varint(&mut r);
+        let field = tag >> 3;
+        let wire = tag & 7;
+        if field == 1 && wire == 2 {
+            key = ml_proto_string(&mut r);
+        } else if field == 2 && wire == 2 {
+            value = ml_proto_string(&mut r);
+        } else {
+            ml_proto_skip(&mut r, wire);
+        }
+    }
+    if !r.ok {
+        var empty: List<String> = [];
+        return empty;
+    }
+    var pair: List<String> = [];
+    pair.push(key.slice(0, key.len()));
+    pair.push(value.slice(0, value.len()));
+    return pair;
+}
+
+fn ml27_parse_training_info(bytes: &String)
+        -> Ml27TrainingInfo {
+    var info = Ml27TrainingInfo {
+        ok: true, has_init: false, init_bytes: "",
+        has_algo: false, algo_bytes: "",
+        update_keys: [], update_values: [],
+        init_keys: [], init_values: [] };
+    var r = MlProtoReader {
+        data: bytes.slice(0, bytes.len()), pos: 0,
+        end: bytes.len(), ok: true };
+    while r.ok && r.pos < r.end {
+        let tag = ml_proto_varint(&mut r);
+        let field = tag >> 3;
+        let wire = tag & 7;
+        if field == 1 && wire == 2 {
+            info.init_bytes = ml_proto_string(&mut r);
+            info.has_init = true;
+        } else if field == 2 && wire == 2 {
+            info.algo_bytes = ml_proto_string(&mut r);
+            info.has_algo = true;
+        } else if field == 3 && wire == 2 {
+            let entry = ml_proto_string(&mut r);
+            let pair = ml27_parse_string_entry(&entry);
+            if pair.len() != 2 {
+                r.ok = false;
+            } else {
+                info.update_keys.push(
+                    pair[0].slice(0, pair[0].len()));
+                info.update_values.push(
+                    pair[1].slice(0, pair[1].len()));
+            }
+        } else if field == 4 && wire == 2 {
+            let entry = ml_proto_string(&mut r);
+            let pair = ml27_parse_string_entry(&entry);
+            if pair.len() != 2 {
+                r.ok = false;
+            } else {
+                info.init_keys.push(
+                    pair[0].slice(0, pair[0].len()));
+                info.init_values.push(
+                    pair[1].slice(0, pair[1].len()));
+            }
+        } else {
+            ml_proto_skip(&mut r, wire);
+        }
+    }
+    info.ok = r.ok;
+    return info;
+}
+
+struct MlOnnxTrainResult {
+    ok: Bool,
+    error: Int,
+    detail: String,
+    steps_done: Int,
+    // Updated parameters (update_binding keys), in
+    // binding order, after the last step.
+    names: List<String>,
+    shapes: List<List<Int>>,
+    datas: List<List<Float>>,
+    // The wanted tensor after the last step.
+    output_name: String,
+    shape: List<Int>,
+    data: List<Float>,
+    strings: List<String>,
+    is_string: Bool
+}
+
+fn ml27_bad_train(error: Int,
+                  detail: &String) -> MlOnnxTrainResult {
+    return MlOnnxTrainResult {
+        ok: false, error: error,
+        detail: detail.slice(0, detail.len()),
+        steps_done: 0, names: [], shapes: [],
+        datas: [], output_name: "", shape: [],
+        data: [], strings: [], is_string: false };
+}
+
+// Execute training_info[index] for `steps` steps over
+// the named numeric inputs; `wanted` names the tensor
+// reported in the result ("" = first update-bound
+// parameter, else the algorithm graph's first output).
+fn ml_onnx_training_run_at(
+        model: &MlOnnxModel, index: Int,
+        names: &List<String>,
+        shapes: &List<List<Int>>,
+        datas: &List<List<Float>>, steps: Int,
+        wanted: &String) -> MlOnnxTrainResult {
+    if !model.ok {
+        return ml27_bad_train(1, &"model");
+    }
+    if index < 0 || index >= model.training_infos.len() {
+        return ml27_bad_train(3, &"training_info");
+    }
+    if names.len() != shapes.len()
+            || names.len() != datas.len() {
+        return ml27_bad_train(4, &"inputs");
+    }
+    let info = ml27_parse_training_info(
+        &model.training_infos[index]);
+    if !info.ok {
+        return ml27_bad_train(1, &"training_info");
+    }
+    if steps > 0 && !info.has_algo {
+        return ml27_bad_train(3, &"algorithm");
+    }
+    var store = ml_onnx_empty_store();
+    var ei = 0;
+    while ei < model.ext_names.len() {
+        store.ext_names.push(model.ext_names[ei].slice(
+            0, model.ext_names[ei].len()));
+        ei = ei + 1;
+    }
+    ei = 0;
+    while ei < model.ext_contents.len() {
+        store.ext_contents.push(
+            model.ext_contents[ei].slice(
+                0, model.ext_contents[ei].len()));
+        ei = ei + 1;
+    }
+    var i = 0;
+    while i < model.initializers.len() {
+        if model.initializers[i].is_string {
+            ml_onnx_str_put(&mut store,
+                &model.initializers[i].name,
+                &model.initializers[i].shape,
+                &model.initializers[i].strings);
+        } else {
+            ml_onnx_store_put_typed(&mut store,
+                &model.initializers[i].name,
+                &model.initializers[i].shape,
+                &model.initializers[i].data,
+                model.initializers[i].data_type);
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < names.len() {
+        if datas[i].len() != ml_onnx_numel(&shapes[i]) {
+            return ml27_bad_train(4, &names[i]);
+        }
+        ml_onnx_store_put(&mut store, &names[i],
+            &shapes[i], &datas[i]);
+        i = i + 1;
+    }
+    var detail: List<String> = [""];
+    // Initialization graph, once, in a child store.
+    if info.has_init {
+        let init_graph = ml_onnx_parse_graph(
+            &info.init_bytes, &model.ext_names,
+            &model.ext_contents);
+        if !init_graph.ok {
+            return ml27_bad_train(
+                3, &"initialization");
+        }
+        var child = ml_onnx_clone_store(&store);
+        let code = ml_onnx_run_graph(
+            &mut child, &init_graph, &mut detail);
+        if code != 0 {
+            return ml27_bad_train(code, &detail[0]);
+        }
+        if info.init_keys.len() > 0 {
+            i = 0;
+            while i < info.init_keys.len() {
+                let copied = ml_onnx_copy_value(
+                    &child, &mut store,
+                    &info.init_values[i],
+                    &info.init_keys[i], &mut detail);
+                if copied != 0 {
+                    return ml27_bad_train(
+                        copied, &detail[0]);
+                }
+                i = i + 1;
+            }
+        } else {
+            i = 0;
+            while i < init_graph.outputs.len() {
+                let copied = ml_onnx_copy_value(
+                    &child, &mut store,
+                    &init_graph.outputs[i],
+                    &init_graph.outputs[i],
+                    &mut detail);
+                if copied != 0 {
+                    return ml27_bad_train(
+                        copied, &detail[0]);
+                }
+                i = i + 1;
+            }
+        }
+    }
+    var algo_outputs: List<String> = [];
+    var step = 0;
+    while step < steps {
+        let algo_graph = ml_onnx_parse_graph(
+            &info.algo_bytes, &model.ext_names,
+            &model.ext_contents);
+        if !algo_graph.ok {
+            return ml27_bad_train(3, &"algorithm");
+        }
+        algo_outputs = [];
+        var oi = 0;
+        while oi < algo_graph.outputs.len() {
+            algo_outputs.push(algo_graph.outputs[oi]
+                .slice(0,
+                    algo_graph.outputs[oi].len()));
+            oi = oi + 1;
+        }
+        // Refresh the batch inputs for this step.
+        i = 0;
+        while i < names.len() {
+            ml_onnx_store_put(&mut store, &names[i],
+                &shapes[i], &datas[i]);
+            i = i + 1;
+        }
+        let code = ml_onnx_run_graph(
+            &mut store, &algo_graph, &mut detail);
+        if code != 0 {
+            return ml27_bad_train(code, &detail[0]);
+        }
+        // Snapshot every update value, then apply.
+        var snap_shapes: List<List<Int>> = [];
+        var snap_datas: List<List<Float>> = [];
+        var snap_types: List<Int> = [];
+        var snap_str_shapes: List<List<Int>> = [];
+        var snap_str_datas: List<List<String>> = [];
+        var snap_is_string: List<Bool> = [];
+        i = 0;
+        while i < info.update_keys.len() {
+            let from = info.update_values[i];
+            let at = ml_onnx_store_index(&store, &from);
+            let sat = ml_onnx_str_index(&store, &from);
+            if at >= 0 {
+                snap_shapes.push(ml_onnx_copy_shape(
+                    &store.shapes[at]));
+                snap_datas.push(ml_onnx_copy_data(
+                    &store.datas[at]));
+                snap_types.push(store.types[at]);
+                snap_str_shapes.push([]);
+                snap_str_datas.push([]);
+                snap_is_string.push(false);
+            } else if sat >= 0 {
+                snap_shapes.push([]);
+                snap_datas.push([]);
+                snap_types.push(8);
+                snap_str_shapes.push(
+                    ml_onnx_copy_shape(
+                        &store.str_shapes[sat]));
+                snap_str_datas.push(
+                    ml_onnx_copy_strings(
+                        &store.str_datas[sat]));
+                snap_is_string.push(true);
+            } else {
+                return ml27_bad_train(2, &from);
+            }
+            i = i + 1;
+        }
+        i = 0;
+        while i < info.update_keys.len() {
+            if snap_is_string[i] {
+                ml_onnx_str_put(&mut store,
+                    &info.update_keys[i],
+                    &snap_str_shapes[i],
+                    &snap_str_datas[i]);
+            } else {
+                ml_onnx_store_put_typed(&mut store,
+                    &info.update_keys[i],
+                    &snap_shapes[i], &snap_datas[i],
+                    snap_types[i]);
+            }
+            i = i + 1;
+        }
+        step = step + 1;
+    }
+    var result = ml27_bad_train(0, &"");
+    result.ok = true;
+    result.error = 0;
+    result.steps_done = steps;
+    i = 0;
+    while i < info.update_keys.len() {
+        let at = ml_onnx_store_index(
+            &store, &info.update_keys[i]);
+        if at >= 0 {
+            result.names.push(info.update_keys[i].slice(
+                0, info.update_keys[i].len()));
+            result.shapes.push(ml_onnx_copy_shape(
+                &store.shapes[at]));
+            result.datas.push(ml_onnx_copy_data(
+                &store.datas[at]));
+        }
+        i = i + 1;
+    }
+    var output_name = wanted.slice(0, wanted.len());
+    if output_name.len() == 0
+            && info.update_keys.len() > 0 {
+        output_name = info.update_keys[0].slice(
+            0, info.update_keys[0].len());
+    }
+    if output_name.len() == 0
+            && algo_outputs.len() > 0 {
+        output_name = algo_outputs[0].slice(
+            0, algo_outputs[0].len());
+    }
+    result.output_name = output_name.slice(
+        0, output_name.len());
+    let at = ml_onnx_store_index(&store, &output_name);
+    let sat = ml_onnx_str_index(&store, &output_name);
+    if at >= 0 {
+        result.shape = ml_onnx_copy_shape(
+            &store.shapes[at]);
+        result.data = ml_onnx_copy_data(
+            &store.datas[at]);
+    } else if sat >= 0 {
+        result.shape = ml_onnx_copy_shape(
+            &store.str_shapes[sat]);
+        result.strings = ml_onnx_copy_strings(
+            &store.str_datas[sat]);
+        result.is_string = true;
+    } else if output_name.len() > 0 {
+        return ml27_bad_train(2, &output_name);
+    }
+    return result;
+}
+
+// Execute the first training_info entry.
+fn ml_onnx_training_run(
+        model: &MlOnnxModel,
+        names: &List<String>,
+        shapes: &List<List<Int>>,
+        datas: &List<List<Float>>, steps: Int,
+        wanted: &String) -> MlOnnxTrainResult {
+    return ml_onnx_training_run_at(
+        model, 0, names, shapes, datas, steps, wanted);
 }

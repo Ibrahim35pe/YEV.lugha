@@ -9719,3 +9719,1432 @@ fn media_jpeg_encode_hierarchical_dct(canvas: &GfxCanvas, quality: Int, arithmet
     }
     return media_jpeg_encode_hierarchical_dct_planes(canvas.w, canvas.h, 3, 8, arithmetic, quality, &samples);
 }
+
+// ---- Closure batch 27 stage 7: JPEG remainders ----
+//
+// The headline SOF11 / hierarchical / progressive-
+// arithmetic surfaces closed in batches 10-11; the
+// named tails were: SOF11 single-scan 1x1 with one
+// DAC table, hierarchical two-level 4:4:4 with no
+// progressive differential or subsampled encoder, and
+// progressive arithmetic 4:4:4 / 1-or-3 components /
+// fixed scan script / default DAC conditioning. The
+// functions below close those tails:
+//
+// - media_jpeg_encode_lossless_arith_sampled: SOF11
+//   with per-component sampling factors, one
+//   interleaved scan or per-component scans, each
+//   component its own predictor / point transform
+//   (per-component scans) and DAC conditioning table,
+//   restart intervals in both geometries.
+// - media_jpeg_encode_progressive_arithmetic_sampled:
+//   SOF10 with sampling factors, 1..4 components, a
+//   caller scan script (validated stage progression),
+//   restart intervals and per-component DAC DC/AC
+//   conditioning.
+// - media_jpeg_encode_progressive_huffman_sampled:
+//   the Huffman progressive (SOF2) counterpart the
+//   hierarchical SOF6 encoder needs.
+// - media_jpeg_encode_hierarchical_lossless_levels:
+//   exact hierarchical lossless with any level count.
+// - media_jpeg_encode_hierarchical_dct_sampled:
+//   hierarchical DCT with sampling factors and a
+//   progressive differential frame (SOF6 Huffman /
+//   SOF14 arithmetic); the 4:4:4 progressive form is
+//   media_jpeg_encode_hierarchical_progressive_dct_planes.
+//
+// Plane layout for the sampled encoders: component
+// planes concatenated, each ceil(w*H/Hmax) by
+// ceil(h*V/Vmax) samples, as the decoder reports in
+// plane_widths/plane_heights.
+
+fn media_jpeg_sampled_geometry(width: Int, height: Int, components: Int, hs: &List<Int>, vs: &List<Int>) -> (List<Int>, List<Int>, List<Int>, Int, Int) {
+    // (plane widths, plane heights, plane offsets,
+    // Hmax, Vmax); empty widths when invalid.
+    var empty: List<Int> = [];
+    if width < 1 || height < 1 || width > 65535 || height > 65535 {
+        return ([], [], [], 0, 0);
+    }
+    if components < 1 || components > 4 || hs.len() != components || vs.len() != components {
+        return ([], [], [], 0, 0);
+    }
+    var hmax = 1;
+    var vmax = 1;
+    var sum = 0;
+    var c = 0;
+    while c < components {
+        if hs[c] < 1 || hs[c] > 4 || vs[c] < 1 || vs[c] > 4 {
+            return ([], [], [], 0, 0);
+        }
+        sum = sum + hs[c] * vs[c];
+        if hs[c] > hmax {
+            hmax = hs[c];
+        }
+        if vs[c] > vmax {
+            vmax = vs[c];
+        }
+        c = c + 1;
+    }
+    if sum > 10 {
+        return ([], [], [], 0, 0);
+    }
+    var widths: List<Int> = [];
+    var heights: List<Int> = [];
+    var offsets: List<Int> = [];
+    var offset = 0;
+    c = 0;
+    while c < components {
+        let cw = media_jpeg_ceil_div(width * hs[c], hmax);
+        let ch = media_jpeg_ceil_div(height * vs[c], vmax);
+        widths.push(cw);
+        heights.push(ch);
+        offsets.push(offset);
+        offset = offset + cw * ch;
+        c = c + 1;
+    }
+    return (widths, heights, offsets, hmax, vmax);
+}
+
+fn media_jpeg_samples_in_range(samples: &List<Int>, count: Int, precision: Int) -> Bool {
+    if samples.len() != count {
+        return false;
+    }
+    let max_sample = (1 << precision) - 1;
+    var i = 0;
+    while i < samples.len() {
+        if samples[i] < 0 || samples[i] > max_sample {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// One SOF11 scan's entropy data over sampled planes,
+// mirroring the decoder geometry (padded MCU grid,
+// edge replication, restart reset row).
+fn media_jpeg_lossless_arith_sampled_scan(width: Int, height: Int, hs: &List<Int>, vs: &List<Int>, widths: &List<Int>, heights: &List<Int>, offsets: &List<Int>, hmax: Int, vmax: Int, precision: Int, scan_comps: &List<Int>, predictor: Int, point_transform: Int, bounds_l: &List<Int>, bounds_u: &List<Int>, restart_interval: Int, samples: &List<Int>) -> String {
+    let interleaved = scan_comps.len() > 1;
+    var units_x = 0;
+    var units_y = 0;
+    if interleaved {
+        units_x = media_jpeg_ceil_div(width, hmax);
+        units_y = media_jpeg_ceil_div(height, vmax);
+    } else {
+        units_x = widths[scan_comps[0]];
+        units_y = heights[scan_comps[0]];
+    }
+    // Per-component padded diffs.
+    var diffs: List<Int> = [];
+    var diff_offsets: List<Int> = [];
+    var c = 0;
+    while c < widths.len() {
+        diff_offsets.push(diffs.len());
+        let pw = media_jpeg_ceil_div(width, hmax) * hs[c];
+        let ph = media_jpeg_ceil_div(height, vmax) * vs[c];
+        var i = 0;
+        while i < pw * ph {
+            diffs.push(0);
+            i = i + 1;
+        }
+        c = c + 1;
+    }
+    var pieces: List<String> = [];
+    var enc = media_jpeg_arith_enc_new();
+    let initial = 1 << precision - point_transform - 1;
+    let modulus = 1 << precision - point_transform;
+    var unit = 0;
+    var rst = 0;
+    var reset = true;
+    var reset_row = 0 - 1;
+    var reset_first = true;
+    var uy = 0;
+    while uy < units_y {
+        var ux = 0;
+        while ux < units_x {
+            if restart_interval > 0 && unit > 0 && unit % restart_interval == 0 {
+                pieces.push(media_jpeg_arith_enc_finish(&mut enc));
+                pieces.push(byte_string(255) + byte_string(208 + rst));
+                rst = (rst + 1) % 8;
+                enc = media_jpeg_arith_enc_new();
+                reset = true;
+                reset_row = uy;
+                reset_first = true;
+            }
+            var ci = 0;
+            while ci < scan_comps.len() {
+                let comp = scan_comps[ci];
+                let pw = media_jpeg_ceil_div(width, hmax) * hs[comp];
+                let sub_h = if interleaved { vs[comp] } else { 1 };
+                let sub_w = if interleaved { hs[comp] } else { 1 };
+                var sub_y = 0;
+                while sub_y < sub_h {
+                    var sub_x = 0;
+                    while sub_x < sub_w {
+                        let x = if interleaved { ux * hs[comp] + sub_x } else { ux };
+                        let y = if interleaved { uy * vs[comp] + sub_y } else { uy };
+                        // Edge-replicated sample read.
+                        var sx = x;
+                        var sy = y;
+                        if sx >= widths[comp] {
+                            sx = widths[comp] - 1;
+                        }
+                        if sy >= heights[comp] {
+                            sy = heights[comp] - 1;
+                        }
+                        let value = samples[offsets[comp] + sy * widths[comp] + sx] >> point_transform;
+                        var px = initial;
+                        if predictor == 0 {
+                            px = 0;
+                        } else if reset_first && sub_x == 0 && sub_y == 0 {
+                            px = initial;
+                        } else if y == 0 || reset && uy == reset_row {
+                            if x == 0 {
+                                px = initial;
+                            } else {
+                                var ax = x - 1;
+                                if ax >= widths[comp] {
+                                    ax = widths[comp] - 1;
+                                }
+                                px = samples[offsets[comp] + sy * widths[comp] + ax] >> point_transform;
+                            }
+                        } else if x == 0 {
+                            var ay = y - 1;
+                            if ay >= heights[comp] {
+                                ay = heights[comp] - 1;
+                            }
+                            px = samples[offsets[comp] + ay * widths[comp] + sx] >> point_transform;
+                        } else {
+                            var ax = x - 1;
+                            if ax >= widths[comp] {
+                                ax = widths[comp] - 1;
+                            }
+                            var ay = y - 1;
+                            if ay >= heights[comp] {
+                                ay = heights[comp] - 1;
+                            }
+                            let ra = samples[offsets[comp] + sy * widths[comp] + ax] >> point_transform;
+                            let rb = samples[offsets[comp] + ay * widths[comp] + sx] >> point_transform;
+                            let rc = samples[offsets[comp] + ay * widths[comp] + ax] >> point_transform;
+                            px = media_jpeg_predict(predictor, ra, rb, rc);
+                        }
+                        var diff = value - px;
+                        diff = diff % modulus;
+                        if diff < 0 {
+                            diff = diff + modulus;
+                        }
+                        if diff >= modulus >> 1 {
+                            diff = diff - modulus;
+                        }
+                        var da = 0;
+                        var db = 0;
+                        if x > 0 {
+                            da = diffs[diff_offsets[comp] + y * pw + x - 1];
+                        }
+                        if y > 0 && !(reset && uy == reset_row) {
+                            db = diffs[diff_offsets[comp] + (y - 1) * pw + x];
+                        }
+                        media_jpeg_lossless_arith_diff_encode_dac(&mut enc, comp, da, db, diff, bounds_l[comp], bounds_u[comp]);
+                        diffs[diff_offsets[comp] + y * pw + x] = diff;
+                        sub_x = sub_x + 1;
+                    }
+                    sub_y = sub_y + 1;
+                }
+                ci = ci + 1;
+            }
+            if reset && uy != reset_row {
+                reset = false;
+            }
+            reset_first = false;
+            unit = unit + 1;
+            ux = ux + 1;
+        }
+        if reset && uy == reset_row {
+            reset = false;
+        }
+        uy = uy + 1;
+    }
+    pieces.push(media_jpeg_arith_enc_finish(&mut enc));
+    return media_join_pieces(pieces);
+}
+
+// SOF11 encoder with sampling factors and per-component
+// DAC tables (closure batch 27). `interleaved` writes
+// one scan (predictors/point transforms must agree);
+// otherwise one scan per component, each with its own
+// predictor and point transform. Restart interval is
+// in scan units; interleaved it must be a multiple of
+// the MCU-row length, per Annex H.
+fn media_jpeg_encode_lossless_arith_sampled(width: Int, height: Int, components: Int, precision: Int, hs: &List<Int>, vs: &List<Int>, predictors: &List<Int>, points: &List<Int>, bounds_l: &List<Int>, bounds_u: &List<Int>, restart_interval: Int, interleaved: Bool, samples: &List<Int>) -> String {
+    if precision < 2 || precision > 16 {
+        return "";
+    }
+    let (widths, heights, offsets, hmax, vmax) = media_jpeg_sampled_geometry(width, height, components, hs, vs);
+    if widths.len() == 0 {
+        return "";
+    }
+    if predictors.len() != components || points.len() != components || bounds_l.len() != components || bounds_u.len() != components {
+        return "";
+    }
+    var total = 0;
+    var c = 0;
+    while c < components {
+        if predictors[c] < 0 || predictors[c] > 7 || points[c] < 0 || points[c] >= precision {
+            return "";
+        }
+        if bounds_l[c] < 0 || bounds_u[c] > 15 || bounds_l[c] > bounds_u[c] {
+            return "";
+        }
+        if interleaved && (predictors[c] != predictors[0] || points[c] != points[0]) {
+            return "";
+        }
+        total = total + widths[c] * heights[c];
+        c = c + 1;
+    }
+    if !media_jpeg_samples_in_range(samples, total, precision) {
+        return "";
+    }
+    if restart_interval < 0 || restart_interval > 65535 {
+        return "";
+    }
+    if interleaved && restart_interval > 0 && restart_interval % media_jpeg_ceil_div(width, hmax) != 0 {
+        return "";
+    }
+    var pieces: List<String> = [];
+    pieces.push(byte_string(255) + byte_string(216));
+    var sof: List<String> = [];
+    sof.push(byte_string(precision));
+    sof.push(byte_string(height >> 8 & 255));
+    sof.push(byte_string(height & 255));
+    sof.push(byte_string(width >> 8 & 255));
+    sof.push(byte_string(width & 255));
+    sof.push(byte_string(components));
+    c = 0;
+    while c < components {
+        sof.push(byte_string(c + 1) + byte_string(hs[c] << 4 | vs[c]) + byte_string(0));
+        c = c + 1;
+    }
+    pieces.push(media_jpeg_segment(203, &media_join_pieces(sof)));
+    // DAC tables for non-default bounds, table = comp.
+    var dac: List<String> = [];
+    c = 0;
+    while c < components {
+        if bounds_l[c] != 0 || bounds_u[c] != 1 {
+            dac.push(byte_string(c) + byte_string(bounds_l[c] | bounds_u[c] << 4));
+        }
+        c = c + 1;
+    }
+    if dac.len() > 0 {
+        pieces.push(media_jpeg_segment(204, &media_join_pieces(dac)));
+    }
+    if restart_interval > 0 {
+        pieces.push(media_jpeg_segment(221, &(byte_string(restart_interval >> 8 & 255) + byte_string(restart_interval & 255))));
+    }
+    if interleaved {
+        var scan_comps: List<Int> = [];
+        var sos: List<String> = [];
+        sos.push(byte_string(components));
+        c = 0;
+        while c < components {
+            scan_comps.push(c);
+            sos.push(byte_string(c + 1) + byte_string(c << 4));
+            c = c + 1;
+        }
+        sos.push(byte_string(predictors[0]) + byte_string(0) + byte_string(points[0]));
+        pieces.push(media_jpeg_segment(218, &media_join_pieces(sos)));
+        pieces.push(media_jpeg_lossless_arith_sampled_scan(width, height, hs, vs, &widths, &heights, &offsets, hmax, vmax, precision, &scan_comps, predictors[0], points[0], bounds_l, bounds_u, restart_interval, samples));
+    } else {
+        c = 0;
+        while c < components {
+            var scan_comps: List<Int> = [c];
+            var sos: List<String> = [];
+            sos.push(byte_string(1));
+            sos.push(byte_string(c + 1) + byte_string(c << 4));
+            sos.push(byte_string(predictors[c]) + byte_string(0) + byte_string(points[c]));
+            pieces.push(media_jpeg_segment(218, &media_join_pieces(sos)));
+            pieces.push(media_jpeg_lossless_arith_sampled_scan(width, height, hs, vs, &widths, &heights, &offsets, hmax, vmax, precision, &scan_comps, predictors[c], points[c], bounds_l, bounds_u, restart_interval, samples));
+            c = c + 1;
+        }
+    }
+    pieces.push(byte_string(255) + byte_string(217));
+    return media_join_pieces(pieces);
+}
+
+// DAC-aware DC difference encode: the conditioning
+// context thresholds follow the written L/U bounds,
+// exactly as the decoder reads them (the formula text
+// matches media_jpeg_arith_dc_diff).
+fn media_jpeg_arith_encode_dc_diff_dac(enc: &mut MediaJpegArithEnc, tbl: Int, context: Int, diff: Int, bound_l: Int, bound_u: Int) -> Int {
+    let base = tbl * 64;
+    if diff == 0 {
+        media_jpeg_arith_encode(enc, 0, base + context, 0);
+        return 0;
+    }
+    media_jpeg_arith_encode(enc, 0, base + context, 1);
+    var sign = 0;
+    if diff < 0 {
+        sign = 1;
+    }
+    media_jpeg_arith_encode(enc, 0, base + context + 1, sign);
+    var bin = base + context + 2 + sign;
+    var v = diff;
+    if v < 0 {
+        v = 0 - v;
+    }
+    v = v - 1;
+    var m = 0;
+    if v != 0 {
+        media_jpeg_arith_encode(enc, 0, bin, 1);
+        m = 1;
+        var v2 = v;
+        bin = base + 20;
+        while v2 >> 1 != 0 {
+            media_jpeg_arith_encode(enc, 0, bin, 1);
+            m = m << 1;
+            bin = bin + 1;
+            v2 = v2 >> 1;
+        }
+    }
+    media_jpeg_arith_encode(enc, 0, bin, 0);
+    var new_context = 0;
+    if m < 1 << bound_l >> 1 {
+        new_context = 0;
+    } else if m > 1 << bound_u >> 1 {
+        new_context = 12 + sign * 4;
+    } else {
+        new_context = 4 + sign * 4;
+    }
+    bin = bin + 14;
+    while m >> 1 != 0 {
+        m = m >> 1;
+        var bit = 0;
+        if (m & v) != 0 {
+            bit = 1;
+        }
+        media_jpeg_arith_encode(enc, 0, bin, bit);
+    }
+    return new_context;
+}
+
+// DAC-aware AC value encode: Kx selects the
+// magnitude-category bin area, as the decoder does.
+fn media_jpeg_arith_encode_ac_value_dac(enc: &mut MediaJpegArithEnc, tbl: Int, bin_in: Int, k: Int, value: Int, kx: Int) -> Unit {
+    let base = tbl * 256;
+    var bin = bin_in;
+    var v = value;
+    if v < 0 {
+        v = 0 - v;
+    }
+    v = v - 1;
+    var m = 0;
+    if v != 0 {
+        media_jpeg_arith_encode(enc, 1, bin, 1);
+        m = 1;
+        var v2 = v;
+        if v2 >> 1 != 0 {
+            media_jpeg_arith_encode(enc, 1, bin, 1);
+            m = m << 1;
+            if k <= kx {
+                bin = base + 189;
+            } else {
+                bin = base + 217;
+            }
+            v2 = v2 >> 1;
+            while v2 >> 1 != 0 {
+                media_jpeg_arith_encode(enc, 1, bin, 1);
+                m = m << 1;
+                bin = bin + 1;
+                v2 = v2 >> 1;
+            }
+        }
+    }
+    media_jpeg_arith_encode(enc, 1, bin, 0);
+    bin = bin + 14;
+    while m >> 1 != 0 {
+        m = m >> 1;
+        var bit = 0;
+        if (m & v) != 0 {
+            bit = 1;
+        }
+        media_jpeg_arith_encode(enc, 1, bin, bit);
+    }
+}
+
+fn media_jpeg_arith_encode_ac_first_dac(enc: &mut MediaJpegArithEnc, coeffs: &List<Int>, tbl: Int, ss: Int, se: Int, al: Int, kx: Int) -> Unit {
+    let base = tbl * 256;
+    let zigzag = media_jpeg_zigzag();
+    var ke = se;
+    while ke >= ss && media_jpeg_trunc_shift(coeffs[zigzag[ke]], al) == 0 {
+        ke = ke - 1;
+    }
+    var k = ss;
+    while k <= ke {
+        var bin = base + 3 * (k - 1);
+        media_jpeg_arith_encode(enc, 1, bin, 0);
+        var placed = false;
+        while !placed {
+            let value = media_jpeg_trunc_shift(coeffs[zigzag[k]], al);
+            if value != 0 {
+                media_jpeg_arith_encode(enc, 1, bin + 1, 1);
+                var sign = 0;
+                if value < 0 {
+                    sign = 1;
+                }
+                media_jpeg_arith_encode(enc, 2, 0, sign);
+                media_jpeg_arith_encode_ac_value_dac(enc, tbl, bin + 2, k, value, kx);
+                placed = true;
+            } else {
+                media_jpeg_arith_encode(enc, 1, bin + 1, 0);
+                bin = bin + 3;
+                k = k + 1;
+            }
+        }
+        k = k + 1;
+    }
+    if k <= se {
+        media_jpeg_arith_encode(enc, 1, base + 3 * (k - 1), 1);
+    }
+}
+
+// Default progressive scan script: DC Al=1 +
+// refinement (interleaved), then per component AC
+// bands 1-5 / 6-20 with Al=1 + refinement and band
+// 21-63 at Al=0. Quintuples (comp or -1, Ss, Se, Ah,
+// Al).
+fn media_jpeg_progressive_default_script(components: Int) -> List<Int> {
+    var script: List<Int> = [0 - 1, 0, 0, 0, 1, 0 - 1, 0, 0, 1, 0];
+    var c = 0;
+    while c < components {
+        script.push(c);
+        script.push(1);
+        script.push(5);
+        script.push(0);
+        script.push(1);
+        script.push(c);
+        script.push(1);
+        script.push(5);
+        script.push(1);
+        script.push(0);
+        script.push(c);
+        script.push(6);
+        script.push(20);
+        script.push(0);
+        script.push(1);
+        script.push(c);
+        script.push(6);
+        script.push(20);
+        script.push(1);
+        script.push(0);
+        script.push(c);
+        script.push(21);
+        script.push(63);
+        script.push(0);
+        script.push(0);
+        c = c + 1;
+    }
+    return script;
+}
+
+// Validate a progressive scan script: every
+// coefficient starts with an Ah=0 scan, refinement
+// scans continue Ah = previous Al with Al = Ah-1,
+// AC scans are single-component, interleaved scans
+// are DC-only, and every coefficient ends at Al=0.
+fn media_jpeg_progressive_script_valid(components: Int, script: &List<Int>) -> Bool {
+    if script.len() == 0 || script.len() % 5 != 0 {
+        return false;
+    }
+    var stage: List<Int> = [];
+    var i = 0;
+    while i < components * 64 {
+        stage.push(0 - 1);
+        i = i + 1;
+    }
+    var scan = 0;
+    while scan * 5 < script.len() {
+        let comp = script[scan * 5];
+        let ss = script[scan * 5 + 1];
+        let se = script[scan * 5 + 2];
+        let ah = script[scan * 5 + 3];
+        let al = script[scan * 5 + 4];
+        if ss < 0 || se > 63 || ss > se || ah < 0 || ah > 13 || al < 0 || al > 13 {
+            return false;
+        }
+        if comp < 0 - 1 || comp >= components {
+            return false;
+        }
+        if comp < 0 && ss != 0 {
+            return false;
+        }
+        if ss == 0 && se != 0 {
+            return false;
+        }
+        if ss > 0 && comp < 0 {
+            return false;
+        }
+        var first_comp = comp;
+        var last_comp = comp;
+        if comp < 0 {
+            first_comp = 0;
+            last_comp = components - 1;
+        }
+        var c = first_comp;
+        while c <= last_comp {
+            var k = ss;
+            while k <= se {
+                let at = c * 64 + k;
+                if stage[at] < 0 {
+                    if ah != 0 {
+                        return false;
+                    }
+                } else {
+                    if ah != stage[at] || al != ah - 1 {
+                        return false;
+                    }
+                }
+                stage[at] = al;
+                k = k + 1;
+            }
+            c = c + 1;
+        }
+        scan = scan + 1;
+    }
+    i = 0;
+    while i < stage.len() {
+        if stage[i] != 0 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Quantized coefficients for sampled planes:
+// coeffs[comp][block_y][block_x][64] on the decoder
+// block grid (MCU-padded), edge-replicated samples.
+fn media_jpeg_sampled_coeffs(width: Int, height: Int, components: Int, precision: Int, hs: &List<Int>, vs: &List<Int>, widths: &List<Int>, heights: &List<Int>, offsets: &List<Int>, hmax: Int, vmax: Int, quality: Int, samples: &List<Int>) -> (List<Int>, List<Int>, List<Int>, List<Int>) {
+    // (coeffs, blocks_x per comp, blocks_y, coeff offsets)
+    let scale = if precision == 12 { 16 } else { 1 };
+    var quant_y = media_jpeg_quant_table(false, quality);
+    var quant_c = media_jpeg_quant_table(true, quality);
+    var i = 0;
+    while i < 64 {
+        quant_y[i] = quant_y[i] * scale;
+        quant_c[i] = quant_c[i] * scale;
+        i = i + 1;
+    }
+    let cos_table = media_jpeg_cos_table();
+    var blocks_x: List<Int> = [];
+    var blocks_y: List<Int> = [];
+    var coeff_offsets: List<Int> = [];
+    var all_coeffs: List<Int> = [];
+    var c = 0;
+    while c < components {
+        var bx_count = media_jpeg_ceil_div(widths[c], 8);
+        var by_count = media_jpeg_ceil_div(heights[c], 8);
+        let mcu_bx = media_jpeg_ceil_div(width, 8 * hmax) * hs[c];
+        let mcu_by = media_jpeg_ceil_div(height, 8 * vmax) * vs[c];
+        if mcu_bx > bx_count {
+            bx_count = mcu_bx;
+        }
+        if mcu_by > by_count {
+            by_count = mcu_by;
+        }
+        blocks_x.push(bx_count);
+        blocks_y.push(by_count);
+        coeff_offsets.push(all_coeffs.len());
+        var by = 0;
+        while by < by_count {
+            var bx = 0;
+            while bx < bx_count {
+                var block: List<Int> = [];
+                var y = 0;
+                while y < 8 {
+                    var x = 0;
+                    while x < 8 {
+                        var sx = bx * 8 + x;
+                        var sy = by * 8 + y;
+                        if sx >= widths[c] {
+                            sx = widths[c] - 1;
+                        }
+                        if sy >= heights[c] {
+                            sy = heights[c] - 1;
+                        }
+                        block.push(samples[offsets[c] + sy * widths[c] + sx]);
+                        x = x + 1;
+                    }
+                    y = y + 1;
+                }
+                var coeffs: List<Int> = [];
+                if c == 0 {
+                    coeffs = media_jpeg_dct_quantize_prec(&block, &quant_y, &cos_table, precision);
+                } else {
+                    coeffs = media_jpeg_dct_quantize_prec(&block, &quant_c, &cos_table, precision);
+                }
+                i = 0;
+                while i < 64 {
+                    all_coeffs.push(coeffs[i]);
+                    i = i + 1;
+                }
+                bx = bx + 1;
+            }
+            by = by + 1;
+        }
+        c = c + 1;
+    }
+    return (all_coeffs, blocks_x, blocks_y, coeff_offsets);
+}
+
+fn media_jpeg_block_coeffs(all_coeffs: &List<Int>, coeff_offsets: &List<Int>, blocks_x: &List<Int>, comp: Int, bx: Int, by: Int) -> List<Int> {
+    var coeffs: List<Int> = [];
+    let base = coeff_offsets[comp] + (by * blocks_x[comp] + bx) * 64;
+    var i = 0;
+    while i < 64 {
+        coeffs.push(all_coeffs[base + i]);
+        i = i + 1;
+    }
+    return coeffs;
+}
+
+// One progressive frame (no SOI/EOI): DQT, DAC when
+// arithmetic conditioning is non-default, SOF
+// `marker`, DRI, then the script's scans. Arithmetic
+// (SOF10/SOF14) or Huffman (SOF2/SOF6; Huffman scans
+// must be DC or AC-first at Al=0 apart from DC
+// refinement, which the default script satisfies --
+// a Huffman script with AC refinement or AC Al>0 is
+// refused by name of the empty return). Differential
+// frames code DC directly, not as a difference.
+fn media_jpeg_progressive_frame(width: Int, height: Int, components: Int, precision: Int, hs: &List<Int>, vs: &List<Int>, quality: Int, samples: &List<Int>, script: &List<Int>, restart_interval: Int, arithmetic: Bool, differential: Bool, marker: Int, dc_l: &List<Int>, dc_u: &List<Int>, ac_k: &List<Int>) -> String {
+    if precision != 8 && precision != 12 {
+        return "";
+    }
+    let (widths, heights, offsets, hmax, vmax) = media_jpeg_sampled_geometry(width, height, components, hs, vs);
+    if widths.len() == 0 {
+        return "";
+    }
+    if !media_jpeg_progressive_script_valid(components, script) {
+        return "";
+    }
+    if restart_interval < 0 || restart_interval > 65535 {
+        return "";
+    }
+    if arithmetic && (dc_l.len() != components || dc_u.len() != components || ac_k.len() != components) {
+        return "";
+    }
+    var total = 0;
+    var c = 0;
+    while c < components {
+        total = total + widths[c] * heights[c];
+        if arithmetic && (dc_l[c] < 0 || dc_u[c] > 15 || dc_l[c] > dc_u[c] || ac_k[c] < 1 || ac_k[c] > 63) {
+            return "";
+        }
+        c = c + 1;
+    }
+    if !media_jpeg_samples_in_range(samples, total, precision) {
+        return "";
+    }
+    if !arithmetic {
+        var scan = 0;
+        while scan * 5 < script.len() {
+            let ss = script[scan * 5 + 1];
+            let ah = script[scan * 5 + 3];
+            let al = script[scan * 5 + 4];
+            if ss > 0 && (ah != 0 || al != 0) {
+                return "";
+            }
+            scan = scan + 1;
+        }
+    }
+    let (all_coeffs, blocks_x, blocks_y, coeff_offsets) = media_jpeg_sampled_coeffs(width, height, components, precision, hs, vs, &widths, &heights, &offsets, hmax, vmax, quality, samples);
+    let scale = if precision == 12 { 16 } else { 1 };
+    var quant_y = media_jpeg_quant_table(false, quality);
+    var quant_c = media_jpeg_quant_table(true, quality);
+    var i = 0;
+    while i < 64 {
+        quant_y[i] = quant_y[i] * scale;
+        quant_c[i] = quant_c[i] * scale;
+        i = i + 1;
+    }
+    var pieces: List<String> = [];
+    if precision == 12 {
+        pieces.push(media_jpeg_dqt16_segment(0, &quant_y));
+        if components > 1 {
+            pieces.push(media_jpeg_dqt16_segment(1, &quant_c));
+        }
+    } else {
+        pieces.push(media_jpeg_dqt_segment(0, &quant_y));
+        if components > 1 {
+            pieces.push(media_jpeg_dqt_segment(1, &quant_c));
+        }
+    }
+    if arithmetic {
+        var dac: List<String> = [];
+        c = 0;
+        while c < components {
+            if dc_l[c] != 0 || dc_u[c] != 1 {
+                dac.push(byte_string(c) + byte_string(dc_l[c] | dc_u[c] << 4));
+            }
+            if ac_k[c] != 5 {
+                dac.push(byte_string(16 | c) + byte_string(ac_k[c]));
+            }
+            c = c + 1;
+        }
+        if dac.len() > 0 {
+            pieces.push(media_jpeg_segment(204, &media_join_pieces(dac)));
+        }
+    }
+    var sof: List<String> = [];
+    sof.push(byte_string(precision));
+    sof.push(byte_string(height >> 8 & 255));
+    sof.push(byte_string(height & 255));
+    sof.push(byte_string(width >> 8 & 255));
+    sof.push(byte_string(width & 255));
+    sof.push(byte_string(components));
+    c = 0;
+    while c < components {
+        var tq = 1;
+        if c == 0 {
+            tq = 0;
+        }
+        sof.push(byte_string(c + 1) + byte_string(hs[c] << 4 | vs[c]) + byte_string(tq));
+        c = c + 1;
+    }
+    pieces.push(media_jpeg_segment(marker, &media_join_pieces(sof)));
+    if !arithmetic {
+        pieces.push(media_jpeg_dht_segment(0, 0));
+        pieces.push(media_jpeg_dht_segment(16, 1));
+        if components > 1 {
+            pieces.push(media_jpeg_dht_segment(1, 2));
+            pieces.push(media_jpeg_dht_segment(17, 3));
+        }
+    }
+    if restart_interval > 0 {
+        pieces.push(media_jpeg_segment(221, &(byte_string(restart_interval >> 8 & 255) + byte_string(restart_interval & 255))));
+    }
+    let zigzag = media_jpeg_zigzag();
+    var scan = 0;
+    while scan * 5 < script.len() {
+        let scan_comp = script[scan * 5];
+        let ss = script[scan * 5 + 1];
+        let se = script[scan * 5 + 2];
+        let ah = script[scan * 5 + 3];
+        let al = script[scan * 5 + 4];
+        var scan_comps: List<Int> = [];
+        if scan_comp < 0 {
+            c = 0;
+            while c < components {
+                scan_comps.push(c);
+                c = c + 1;
+            }
+        } else {
+            scan_comps.push(scan_comp);
+        }
+        let interleaved = scan_comps.len() > 1;
+        var sos: List<String> = [];
+        sos.push(byte_string(scan_comps.len()));
+        var ci = 0;
+        while ci < scan_comps.len() {
+            let comp = scan_comps[ci];
+            var tt = 0;
+            if arithmetic {
+                tt = comp << 4 | comp;
+            } else if comp > 0 {
+                tt = 17;
+            }
+            sos.push(byte_string(comp + 1) + byte_string(tt));
+            ci = ci + 1;
+        }
+        sos.push(byte_string(ss) + byte_string(se) + byte_string(ah << 4 | al));
+        pieces.push(media_jpeg_segment(218, &media_join_pieces(sos)));
+        var mcus_x = 0;
+        var mcus_y = 0;
+        if interleaved {
+            mcus_x = media_jpeg_ceil_div(width, 8 * hmax);
+            mcus_y = media_jpeg_ceil_div(height, 8 * vmax);
+        } else {
+            // Single-component scans cover the plane
+            // block grid, not the MCU-padded grid the
+            // interleaved DC scan uses.
+            mcus_x = media_jpeg_ceil_div(widths[scan_comps[0]], 8);
+            mcus_y = media_jpeg_ceil_div(heights[scan_comps[0]], 8);
+        }
+        var enc = media_jpeg_arith_enc_new();
+        var writer = media_jpeg_bw_new();
+        var dc_pred: List<Int> = [0, 0, 0, 0];
+        var context: List<Int> = [0, 0, 0, 0];
+        var mcu = 0;
+        var rst = 0;
+        let total_mcus = mcus_x * mcus_y;
+        while mcu < total_mcus {
+            if restart_interval > 0 && mcu > 0 && mcu % restart_interval == 0 {
+                if arithmetic {
+                    pieces.push(media_jpeg_arith_enc_finish(&mut enc));
+                    enc = media_jpeg_arith_enc_new();
+                } else {
+                    pieces.push(media_jpeg_bw_finish(&mut writer));
+                    writer = media_jpeg_bw_new();
+                }
+                pieces.push(byte_string(255) + byte_string(208 + rst));
+                rst = (rst + 1) % 8;
+                dc_pred = [0, 0, 0, 0];
+                context = [0, 0, 0, 0];
+            }
+            let mcu_x = mcu % mcus_x;
+            let mcu_y = mcu / mcus_x;
+            ci = 0;
+            while ci < scan_comps.len() {
+                let comp = scan_comps[ci];
+                let blocks_h = if interleaved { hs[comp] } else { 1 };
+                let blocks_v = if interleaved { vs[comp] } else { 1 };
+                var by = 0;
+                while by < blocks_v {
+                    var bx = 0;
+                    while bx < blocks_h {
+                        let block_x = if interleaved { mcu_x * blocks_h + bx } else { mcu_x };
+                        let block_y = if interleaved { mcu_y * blocks_v + by } else { mcu_y };
+                        var coeffs = media_jpeg_block_coeffs(&all_coeffs, &coeff_offsets, &blocks_x, comp, block_x, block_y);
+                        if !arithmetic {
+                            // Annex K table range.
+                            if coeffs[0] > 2047 {
+                                coeffs[0] = 2047;
+                            }
+                            if coeffs[0] < 0 - 2047 {
+                                coeffs[0] = 0 - 2047;
+                            }
+                            i = 1;
+                            while i < 64 {
+                                if coeffs[i] > 1023 {
+                                    coeffs[i] = 1023;
+                                }
+                                if coeffs[i] < 0 - 1023 {
+                                    coeffs[i] = 0 - 1023;
+                                }
+                                i = i + 1;
+                            }
+                        }
+                        if ss == 0 && ah == 0 {
+                            let shifted = coeffs[0] >> al;
+                            var pred = dc_pred[comp];
+                            if differential {
+                                pred = 0;
+                            }
+                            if arithmetic {
+                                context[comp] = media_jpeg_arith_encode_dc_diff_dac(&mut enc, comp, context[comp], shifted - pred, dc_l[comp], dc_u[comp]);
+                            } else {
+                                let which = if comp == 0 { 0 } else { 2 };
+                                let (codes, lengths) = media_jpeg_huff_codes(which);
+                                let diff = shifted - pred;
+                                let category = media_jpeg_category(diff);
+                                media_jpeg_bw_bits(&mut writer, codes[category], lengths[category]);
+                                media_jpeg_bw_value(&mut writer, diff, category);
+                            }
+                            dc_pred[comp] = shifted;
+                        } else if ss == 0 {
+                            var bit = coeffs[0] - ((coeffs[0] >> al + 1) << al + 1) >> al;
+                            if bit < 0 {
+                                bit = 0;
+                            }
+                            if bit > 1 {
+                                bit = 1;
+                            }
+                            if arithmetic {
+                                media_jpeg_arith_encode(&mut enc, 2, 0, bit);
+                            } else {
+                                media_jpeg_bw_bits(&mut writer, bit, 1);
+                            }
+                        } else if arithmetic && ah == 0 {
+                            media_jpeg_arith_encode_ac_first_dac(&mut enc, &coeffs, comp, ss, se, al, ac_k[comp]);
+                        } else if arithmetic {
+                            media_jpeg_arith_encode_ac_refine(&mut enc, &coeffs, comp, ss, se, al);
+                        } else {
+                            // Huffman AC first, Al=0, EOB
+                            // run of one block.
+                            let which = if comp == 0 { 1 } else { 3 };
+                            let (codes, lengths) = media_jpeg_huff_codes(which);
+                            var run = 0;
+                            var k = ss;
+                            var done = false;
+                            while k <= se && !done {
+                                let value = coeffs[zigzag[k]];
+                                if value == 0 {
+                                    run = run + 1;
+                                    k = k + 1;
+                                } else {
+                                    while run >= 16 {
+                                        media_jpeg_bw_bits(&mut writer, codes[240], lengths[240]);
+                                        run = run - 16;
+                                    }
+                                    let size = media_jpeg_category(value);
+                                    let rs = run << 4 | size;
+                                    media_jpeg_bw_bits(&mut writer, codes[rs], lengths[rs]);
+                                    media_jpeg_bw_value(&mut writer, value, size);
+                                    run = 0;
+                                    k = k + 1;
+                                }
+                                if k > se {
+                                    done = true;
+                                }
+                            }
+                            if run > 0 {
+                                media_jpeg_bw_bits(&mut writer, codes[0], lengths[0]);
+                            }
+                        }
+                        bx = bx + 1;
+                    }
+                    by = by + 1;
+                }
+                ci = ci + 1;
+            }
+            mcu = mcu + 1;
+        }
+        if arithmetic {
+            pieces.push(media_jpeg_arith_enc_finish(&mut enc));
+        } else {
+            pieces.push(media_jpeg_bw_finish(&mut writer));
+        }
+        scan = scan + 1;
+    }
+    return media_join_pieces(pieces);
+}
+
+// SOF10 progressive arithmetic encoder with sampling
+// factors, 1..4 components, a validated caller scan
+// script (empty = default), restart intervals and
+// per-component DAC conditioning (closure batch 27).
+fn media_jpeg_encode_progressive_arithmetic_sampled(width: Int, height: Int, components: Int, precision: Int, hs: &List<Int>, vs: &List<Int>, quality: Int, samples: &List<Int>, script_in: &List<Int>, restart_interval: Int, dc_l: &List<Int>, dc_u: &List<Int>, ac_k: &List<Int>) -> String {
+    var script = media_jpeg_clone_ints(script_in);
+    if script.len() == 0 {
+        script = media_jpeg_progressive_default_script(components);
+    }
+    var use_dc_l = media_jpeg_clone_ints(dc_l);
+    var use_dc_u = media_jpeg_clone_ints(dc_u);
+    var use_ac_k = media_jpeg_clone_ints(ac_k);
+    if use_dc_l.len() == 0 {
+        var c = 0;
+        while c < components {
+            use_dc_l.push(0);
+            use_dc_u.push(1);
+            use_ac_k.push(5);
+            c = c + 1;
+        }
+    }
+    let frame = media_jpeg_progressive_frame(width, height, components, precision, hs, vs, quality, samples, &script, restart_interval, true, false, 202, &use_dc_l, &use_dc_u, &use_ac_k);
+    if frame.len() == 0 {
+        return "";
+    }
+    return byte_string(255) + byte_string(216) + frame + byte_string(255) + byte_string(217);
+}
+
+// SOF2 progressive Huffman encoder, sampled
+// (closure batch 27). AC scans are first scans at
+// Al=0 (DC may refine); other scripts are refused.
+fn media_jpeg_encode_progressive_huffman_sampled(width: Int, height: Int, components: Int, precision: Int, hs: &List<Int>, vs: &List<Int>, quality: Int, samples: &List<Int>, script_in: &List<Int>, restart_interval: Int) -> String {
+    var script = media_jpeg_clone_ints(script_in);
+    if script.len() == 0 {
+        // DC Al=1 + refinement, AC bands at Al=0.
+        script = [0 - 1, 0, 0, 0, 1, 0 - 1, 0, 0, 1, 0];
+        var c = 0;
+        while c < components {
+            script.push(c);
+            script.push(1);
+            script.push(5);
+            script.push(0);
+            script.push(0);
+            script.push(c);
+            script.push(6);
+            script.push(20);
+            script.push(0);
+            script.push(0);
+            script.push(c);
+            script.push(21);
+            script.push(63);
+            script.push(0);
+            script.push(0);
+            c = c + 1;
+        }
+    }
+    var empty: List<Int> = [];
+    var empty2: List<Int> = [];
+    var empty3: List<Int> = [];
+    let frame = media_jpeg_progressive_frame(width, height, components, precision, hs, vs, quality, samples, &script, restart_interval, false, false, 194, &empty, &empty2, &empty3);
+    if frame.len() == 0 {
+        return "";
+    }
+    return byte_string(255) + byte_string(216) + frame + byte_string(255) + byte_string(217);
+}
+
+// Exact hierarchical lossless with `levels` frames
+// (closure batch 27): smallest level first (SOF3 /
+// SOF11), then EXP + differential frame (SOF7 /
+// SOF15) per level up to full resolution. Each level
+// is the even-coordinate downsample of the next, so
+// decoding is lossless at any level count.
+fn media_jpeg_encode_hierarchical_lossless_levels(width: Int, height: Int, components: Int, precision: Int, arithmetic: Bool, levels: Int, samples: &List<Int>) -> String {
+    if width < 2 || height < 2 || width > 65535 || height > 65535 {
+        return "";
+    }
+    if components != 1 && components != 3 && components != 4 {
+        return "";
+    }
+    if precision < 2 || precision > 16 || levels < 2 || levels > 16 {
+        return "";
+    }
+    if !media_jpeg_samples_in_range(samples, width * height * components, precision) {
+        return "";
+    }
+    // Level dimensions, smallest first.
+    var level_w: List<Int> = [width];
+    var level_h: List<Int> = [height];
+    var l = 1;
+    while l < levels {
+        level_w.push(media_jpeg_ceil_div(level_w[l - 1], 2));
+        level_h.push(media_jpeg_ceil_div(level_h[l - 1], 2));
+        if level_w[l] < 1 || level_h[l] < 1 {
+            return "";
+        }
+        l = l + 1;
+    }
+    // Level planes, smallest first: level_planes[l]
+    // starts at level_offsets[l] in the flat list.
+    // Build from full resolution down, then reverse
+    // the indexing by walking l from levels-1 to 0
+    // for encoding; store per downsample step.
+    var planes_by_step: List<Int> = [];
+    var offsets_by_step: List<Int> = [];
+    var cur = media_jpeg_clone_ints(samples);
+    var cur_w = width;
+    var cur_h = height;
+    offsets_by_step.push(0);
+    var i = 0;
+    while i < cur.len() {
+        planes_by_step.push(cur[i]);
+        i = i + 1;
+    }
+    l = 1;
+    while l < levels {
+        let low_w = level_w[l];
+        let low_h = level_h[l];
+        var low: List<Int> = [];
+        var c = 0;
+        while c < components {
+            var y = 0;
+            while y < low_h {
+                var x = 0;
+                while x < low_w {
+                    var sx = x * 2;
+                    var sy = y * 2;
+                    if sx >= cur_w {
+                        sx = cur_w - 1;
+                    }
+                    if sy >= cur_h {
+                        sy = cur_h - 1;
+                    }
+                    low.push(cur[c * cur_w * cur_h + sy * cur_w + sx]);
+                    x = x + 1;
+                }
+                y = y + 1;
+            }
+            c = c + 1;
+        }
+        offsets_by_step.push(planes_by_step.len());
+        i = 0;
+        while i < low.len() {
+            planes_by_step.push(low[i]);
+            i = i + 1;
+        }
+        cur = low;
+        cur_w = low_w;
+        cur_h = low_h;
+        l = l + 1;
+    }
+    var pieces: List<String> = [];
+    pieces.push(byte_string(255) + byte_string(216));
+    var dhp: List<String> = [];
+    dhp.push(byte_string(precision));
+    dhp.push(byte_string(height >> 8 & 255));
+    dhp.push(byte_string(height & 255));
+    dhp.push(byte_string(width >> 8 & 255));
+    dhp.push(byte_string(width & 255));
+    dhp.push(byte_string(components));
+    var c = 0;
+    while c < components {
+        dhp.push(byte_string(c + 1) + byte_string(17) + byte_string(0));
+        c = c + 1;
+    }
+    pieces.push(media_jpeg_segment(222, &media_join_pieces(dhp)));
+    if !arithmetic {
+        pieces.push(media_jpeg_lossless_dht_segment());
+    }
+    // Encode smallest (step levels-1) to full (step 0).
+    var step = levels - 1;
+    while step >= 0 {
+        let w = level_w[step];
+        let h = level_h[step];
+        var plane: List<Int> = [];
+        i = 0;
+        while i < w * h * components {
+            plane.push(planes_by_step[offsets_by_step[step] + i]);
+            i = i + 1;
+        }
+        if step < levels - 1 {
+            pieces.push(media_jpeg_segment(223, &byte_string(17)));
+        }
+        var sof: List<String> = [];
+        sof.push(byte_string(precision));
+        sof.push(byte_string(h >> 8 & 255));
+        sof.push(byte_string(h & 255));
+        sof.push(byte_string(w >> 8 & 255));
+        sof.push(byte_string(w & 255));
+        sof.push(byte_string(components));
+        c = 0;
+        while c < components {
+            sof.push(byte_string(c + 1) + byte_string(17) + byte_string(0));
+            c = c + 1;
+        }
+        var marker = 195;
+        if arithmetic {
+            marker = 203;
+        }
+        if step < levels - 1 {
+            marker = 199;
+            if arithmetic {
+                marker = 207;
+            }
+        }
+        pieces.push(media_jpeg_segment(marker, &media_join_pieces(sof)));
+        var sos: List<String> = [];
+        sos.push(byte_string(components));
+        c = 0;
+        while c < components {
+            sos.push(byte_string(c + 1) + byte_string(0));
+            c = c + 1;
+        }
+        if step == levels - 1 {
+            sos.push(byte_string(1) + byte_string(0) + byte_string(0));
+            pieces.push(media_jpeg_segment(218, &media_join_pieces(sos)));
+            pieces.push(media_jpeg_lossless_scan_encode(w, h, components, precision, 1, &plane, arithmetic));
+        } else {
+            sos.push(byte_string(0) + byte_string(0) + byte_string(0));
+            pieces.push(media_jpeg_segment(218, &media_join_pieces(sos)));
+            // Reference: EXP upsampling of the previous
+            // (smaller) level, cropped to this size.
+            var prev: List<Int> = [];
+            let pw = level_w[step + 1];
+            let ph = level_h[step + 1];
+            i = 0;
+            while i < pw * ph * components {
+                prev.push(planes_by_step[offsets_by_step[step + 1] + i]);
+                i = i + 1;
+            }
+            let (up, up_w, up_h) = media_jpeg_upsample_planes(&prev, components, pw, ph, true, true);
+            var diffs: List<Int> = [];
+            c = 0;
+            while c < components {
+                var y = 0;
+                while y < h {
+                    var x = 0;
+                    while x < w {
+                        diffs.push(plane[c * w * h + y * w + x] - up[c * up_w * up_h + y * up_w + x]);
+                        x = x + 1;
+                    }
+                    y = y + 1;
+                }
+                c = c + 1;
+            }
+            pieces.push(media_jpeg_differential_scan_encode(w, h, components, &diffs, arithmetic));
+        }
+        step = step - 1;
+    }
+    pieces.push(byte_string(255) + byte_string(217));
+    return media_join_pieces(pieces);
+}
+
+// Hierarchical DCT with sampling factors and a
+// progressive differential frame (closure batch 27):
+// DHP + half-resolution progressive base frame
+// (SOF2 / SOF10, sampled) + EXP + progressive
+// differential frame (SOF6 Huffman / SOF14
+// arithmetic). Differential samples are the original
+// minus the bilinear upsampling of the decoded base
+// planes, per component plane.
+fn media_jpeg_encode_hierarchical_dct_sampled(width: Int, height: Int, components: Int, precision: Int, arithmetic: Bool, quality: Int, hs: &List<Int>, vs: &List<Int>, samples: &List<Int>) -> String {
+    if width < 2 || height < 2 {
+        return "";
+    }
+    let (widths, heights, offsets, hmax, vmax) = media_jpeg_sampled_geometry(width, height, components, hs, vs);
+    if widths.len() == 0 {
+        return "";
+    }
+    var total = 0;
+    var c = 0;
+    while c < components {
+        total = total + widths[c] * heights[c];
+        c = c + 1;
+    }
+    if !media_jpeg_samples_in_range(samples, total, precision) {
+        return "";
+    }
+    let low_w = media_jpeg_ceil_div(width, 2);
+    let low_h = media_jpeg_ceil_div(height, 2);
+    let (low_widths, low_heights, low_offsets, lhmax, lvmax) = media_jpeg_sampled_geometry(low_w, low_h, components, hs, vs);
+    if low_widths.len() == 0 {
+        return "";
+    }
+    // Low planes: 2x2 box downsample of each plane,
+    // mapped onto the low plane geometry.
+    var low: List<Int> = [];
+    c = 0;
+    while c < components {
+        var y = 0;
+        while y < low_heights[c] {
+            var x = 0;
+            while x < low_widths[c] {
+                var sum = 0;
+                var count = 0;
+                var dy = 0;
+                while dy < 2 {
+                    var dx = 0;
+                    while dx < 2 {
+                        let sx = x * 2 + dx;
+                        let sy = y * 2 + dy;
+                        if sx < widths[c] && sy < heights[c] {
+                            sum = sum + samples[offsets[c] + sy * widths[c] + sx];
+                            count = count + 1;
+                        }
+                        dx = dx + 1;
+                    }
+                    dy = dy + 1;
+                }
+                if count == 0 {
+                    // Low plane wider than half the full
+                    // plane (odd geometry): edge sample.
+                    var sx = widths[c] - 1;
+                    var sy = heights[c] - 1;
+                    low.push(samples[offsets[c] + sy * widths[c] + sx]);
+                } else {
+                    low.push((sum + count / 2) / count);
+                }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        c = c + 1;
+    }
+    var script = media_jpeg_progressive_default_script(components);
+    var dc_l: List<Int> = [];
+    var dc_u: List<Int> = [];
+    var ac_k: List<Int> = [];
+    c = 0;
+    while c < components {
+        dc_l.push(0);
+        dc_u.push(1);
+        ac_k.push(5);
+        c = c + 1;
+    }
+    if !arithmetic {
+        // Huffman script: AC bands at Al=0.
+        script = [0 - 1, 0, 0, 0, 1, 0 - 1, 0, 0, 1, 0];
+        c = 0;
+        while c < components {
+            script.push(c);
+            script.push(1);
+            script.push(63);
+            script.push(0);
+            script.push(0);
+            c = c + 1;
+        }
+    }
+    let base_marker = if arithmetic { 202 } else { 194 };
+    let base_frame = media_jpeg_progressive_frame(low_w, low_h, components, precision, hs, vs, quality, &low, &script, 0, arithmetic, false, base_marker, &dc_l, &dc_u, &ac_k);
+    if base_frame.len() == 0 {
+        return "";
+    }
+    let base_stream = byte_string(255) + byte_string(216) + base_frame + byte_string(255) + byte_string(217);
+    var decoded = match media_jpeg_decode_result_inner(&base_stream, false) {
+        Ok(img) => img,
+        Err(e) => {
+            return "";
+        },
+    };
+    // Differential samples per plane: original minus
+    // EXP upsampling of the decoded base plane,
+    // shifted by the level for the DCT frame.
+    let level = 1 << precision - 1;
+    var diff_samples: List<Int> = [];
+    c = 0;
+    while c < components {
+        var base_plane: List<Int> = [];
+        var y = 0;
+        while y < decoded.plane_heights[c] {
+            var x = 0;
+            while x < decoded.plane_widths[c] {
+                base_plane.push(decoded.plane_samples[decoded.plane_offsets[c] + y * decoded.plane_strides[c] + x]);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        let (up, up_w, up_h) = media_jpeg_upsample_planes(&base_plane, 1, decoded.plane_widths[c], decoded.plane_heights[c], true, true);
+        y = 0;
+        while y < heights[c] {
+            var x = 0;
+            while x < widths[c] {
+                var reference = up[y * up_w + x];
+                var value = samples[offsets[c] + y * widths[c] + x] - reference + level;
+                if value < 0 {
+                    value = 0;
+                }
+                if value > (1 << precision) - 1 {
+                    value = (1 << precision) - 1;
+                }
+                diff_samples.push(value);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        c = c + 1;
+    }
+    let diff_marker = if arithmetic { 206 } else { 198 };
+    let diff_frame = media_jpeg_progressive_frame(width, height, components, precision, hs, vs, quality, &diff_samples, &script, 0, arithmetic, true, diff_marker, &dc_l, &dc_u, &ac_k);
+    if diff_frame.len() == 0 {
+        return "";
+    }
+    var pieces: List<String> = [];
+    pieces.push(byte_string(255) + byte_string(216));
+    var dhp: List<String> = [];
+    dhp.push(byte_string(precision));
+    dhp.push(byte_string(height >> 8 & 255));
+    dhp.push(byte_string(height & 255));
+    dhp.push(byte_string(width >> 8 & 255));
+    dhp.push(byte_string(width & 255));
+    dhp.push(byte_string(components));
+    c = 0;
+    while c < components {
+        var tq = 1;
+        if c == 0 {
+            tq = 0;
+        }
+        dhp.push(byte_string(c + 1) + byte_string(hs[c] << 4 | vs[c]) + byte_string(tq));
+        c = c + 1;
+    }
+    pieces.push(media_jpeg_segment(222, &media_join_pieces(dhp)));
+    pieces.push(base_frame);
+    pieces.push(media_jpeg_segment(223, &byte_string(17)));
+    pieces.push(diff_frame);
+    pieces.push(byte_string(255) + byte_string(217));
+    return media_join_pieces(pieces);
+}
+
+// 4:4:4 progressive differential hierarchical DCT
+// (SOF6 / SOF14 differential frame).
+fn media_jpeg_encode_hierarchical_progressive_dct_planes(width: Int, height: Int, components: Int, precision: Int, arithmetic: Bool, quality: Int, samples: &List<Int>) -> String {
+    var hs: List<Int> = [];
+    var vs: List<Int> = [];
+    var c = 0;
+    while c < components {
+        hs.push(1);
+        vs.push(1);
+        c = c + 1;
+    }
+    return media_jpeg_encode_hierarchical_dct_sampled(width, height, components, precision, arithmetic, quality, &hs, &vs, samples);
+}
