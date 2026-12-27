@@ -4109,20 +4109,25 @@ fn http2_clone_response(response: &Http2Response)
     };
 }
 // Closure27-e: open one request stream on an open
-// connection (headers + body) without waiting for the
-// response, returning the stream id. Opening several
-// streams before collecting any response is concurrent
+// connection without waiting for the response,
+// returning the stream id. Opening several streams
+// before collecting any response is concurrent
 // multiplexing: the peer sees every request and may
 // answer in any order; events for other streams stay
 // queued on the connection. Collect each stream with
-// http2_client_collect_response. A body larger than the
-// flow-control window still blocks in send_data while
-// pumping (other streams' events queue), so very large
-// bodies are not interleaved chunk-by-chunk.
-fn http2_client_open_request(conn: &mut Http2Conn,
+// http2_client_collect_response.
+// Closure33-b: the head/body split below
+// (http2_client_open_request_head +
+// http2_client_try_send_body + http2_client_pump) lets
+// a caller interleave DATA frames of several large
+// bodies chunk-by-chunk instead of one body blocking
+// in send_data while its flow-control window is
+// closed. http2_client_open_request keeps its exact
+// earlier behaviour (head, then the whole body).
+fn http2_client_open_request_head(conn: &mut Http2Conn,
         method: &String, scheme: &String, path: &String,
         authority: &String, headers: &List<Http2Header>,
-        body: &String) -> Result<Int, String> {
+        body_len: Int) -> Result<Int, String> {
     var request_headers: List<Http2Header> = [];
     request_headers.push(http2_header(&":method", method));
     if &method == &"CONNECT"
@@ -4148,21 +4153,141 @@ fn http2_client_open_request(conn: &mut Http2Conn,
     if declared == 0 - 2 {
         return Result::Err("invalid content-length header");
     }
-    if declared >= 0 && declared != body.len() {
+    if body_len < 0 {
+        return Result::Err("negative body length");
+    }
+    if declared >= 0 && declared != body_len {
         return Result::Err(
             "content-length header does not match body");
     }
-    if declared < 0 && body.len() > 0 {
+    if declared < 0 && body_len > 0 {
         request_headers.push(http2_header(
-            &"content-length", &to_string(body.len())));
+            &"content-length", &to_string(body_len)));
     }
     let opened = http2_conn_open_stream(conn,
-        &request_headers, body.len() == 0);
+        &request_headers, body_len == 0);
     if !opened.ok {
         return Result::Err(http2_clone_string(
             &opened.error));
     }
-    let stream_id = opened.stream_id;
+    return Result::Ok(opened.stream_id);
+}
+// Send at most one DATA frame of `data` on an open
+// request stream and return how many bytes went out
+// (0 when either flow-control window is closed: the
+// caller pumps with http2_client_pump and retries, so
+// other streams' frames interleave meanwhile).
+// END_STREAM is sent only when end_stream is true and
+// every byte of `data` went out in this frame; an
+// empty `data` with end_stream sends the empty final
+// DATA frame, which is legal with a closed window.
+fn http2_client_try_send_body(conn: &mut Http2Conn,
+        stream_id: Int, data: &String,
+        end_stream: Bool) -> Result<Int, String> {
+    if conn.closed {
+        return Result::Err(
+            "connection closed: " + conn.error);
+    }
+    let at = http2_conn_stream_index(conn, stream_id);
+    if at < 0 {
+        return Result::Err(
+            "unknown stream " + to_string(stream_id));
+    }
+    if !conn.streams[at].sent_headers {
+        return Result::Err("DATA before headers on stream "
+            + to_string(stream_id));
+    }
+    let state = conn.streams[at].state;
+    if state != HTTP2_STATE_OPEN
+        && state != HTTP2_STATE_HALF_CLOSED_REMOTE {
+        return Result::Err(
+            "cannot send DATA on stream in state "
+            + to_string(state));
+    }
+    if data.len() == 0 {
+        if !end_stream {
+            return Result::Ok(0);
+        }
+        if !http2_conn_send_frame(conn, HTTP2_FRAME_DATA,
+                HTTP2_FLAG_END_STREAM, stream_id, &"") {
+            return Result::Err(
+                http2_clone_string(&conn.error));
+        }
+        let after = http2_conn_stream_index(conn,
+            stream_id);
+        if after >= 0 {
+            if conn.streams[after].state
+                    == HTTP2_STATE_OPEN {
+                conn.streams[after].state =
+                    HTTP2_STATE_HALF_CLOSED_LOCAL;
+            } else {
+                conn.streams[after].state =
+                    HTTP2_STATE_CLOSED;
+            }
+        }
+        return Result::Ok(0);
+    }
+    var take = data.len();
+    if take > conn.peer_max_frame {
+        take = conn.peer_max_frame;
+    }
+    if take > conn.conn_send_window {
+        take = conn.conn_send_window;
+    }
+    if take > conn.streams[at].send_window {
+        take = conn.streams[at].send_window;
+    }
+    if take <= 0 {
+        return Result::Ok(0);
+    }
+    let finishes = end_stream && take >= data.len();
+    var flags = 0;
+    if finishes {
+        flags = HTTP2_FLAG_END_STREAM;
+    }
+    if !http2_conn_send_frame(conn, HTTP2_FRAME_DATA,
+            flags, stream_id, &data.slice(0, take)) {
+        return Result::Err(
+            http2_clone_string(&conn.error));
+    }
+    conn.conn_send_window = conn.conn_send_window - take;
+    let after = http2_conn_stream_index(conn, stream_id);
+    if after >= 0 {
+        conn.streams[after].send_window =
+            conn.streams[after].send_window - take;
+        if finishes {
+            if conn.streams[after].state
+                    == HTTP2_STATE_OPEN {
+                conn.streams[after].state =
+                    HTTP2_STATE_HALF_CLOSED_LOCAL;
+            } else {
+                conn.streams[after].state =
+                    HTTP2_STATE_CLOSED;
+            }
+        }
+    }
+    return Result::Ok(take);
+}
+// Process one inbound frame (WINDOW_UPDATE, response
+// HEADERS/DATA, RST, GOAWAY, PING, SETTINGS), queueing
+// events for http2_client_collect_response. False when
+// the connection is finished. This is the pump a
+// chunk-interleaving sender runs when every stream it
+// is feeding is window-blocked.
+fn http2_client_pump(conn: &mut Http2Conn) -> Bool {
+    return http2_conn_pump(conn);
+}
+fn http2_client_open_request(conn: &mut Http2Conn,
+        method: &String, scheme: &String, path: &String,
+        authority: &String, headers: &List<Http2Header>,
+        body: &String) -> Result<Int, String> {
+    let opened = http2_client_open_request_head(conn,
+        method, scheme, path, authority, headers,
+        body.len());
+    let stream_id = match opened {
+        Ok(id) => id,
+        Err(reason) => { return Result::Err(reason); }
+    };
     if body.len() > 0 {
         let failure = http2_conn_send_data(conn, stream_id,
             body, true);
