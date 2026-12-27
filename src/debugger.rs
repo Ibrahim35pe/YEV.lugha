@@ -167,30 +167,6 @@ fn named(name: &str, span: Span) -> TypeExpr {
     TypeExpr::Named(name.to_string(), span)
 }
 
-fn type_name(ty: &TypeExpr) -> String {
-    match ty {
-        TypeExpr::Named(n, _) => n.clone(),
-        TypeExpr::Option(t, _) => format!("Option<{}>", type_name(t)),
-        TypeExpr::Result(a, b, _) => {
-            format!("Result<{}, {}>", type_name(a), type_name(b))
-        }
-        TypeExpr::List(t, _) => format!("List<{}>", type_name(t)),
-        TypeExpr::Tuple(ts, _) => format!(
-            "({})",
-            ts.iter().map(type_name).collect::<Vec<_>>().join(", ")
-        ),
-        TypeExpr::Generic(n, args, _) => format!(
-            "{}<{}>",
-            n,
-            args.iter().map(type_name).collect::<Vec<_>>().join(", ")
-        ),
-        TypeExpr::Fn(_, _, _) => "fn".to_string(),
-        TypeExpr::Ref(m, t, _) => {
-            format!("&{}{}", if *m { "mut " } else { "" }, type_name(t))
-        }
-    }
-}
-
 const INT_TYPES: [&str; 9] = [
     "Int", "Int8", "Int16", "Int32", "Byte", "UInt16", "UInt32", "UInt64", "Char",
 ];
@@ -3432,7 +3408,7 @@ pub fn instrument(
                         file_idx,
                         &param_vars,
                     ));
-                    let settable = ctx.settable_vars(&[param_vars.clone()]);
+                    let settable = ctx.settable_vars(std::slice::from_ref(&param_vars));
                     if !settable.is_empty() {
                         let entry = ctx
                             .settable
@@ -3645,7 +3621,7 @@ pub fn instrument(
                     file_idx,
                     &param_vars,
                 ));
-                let settable = ctx.settable_vars(&[param_vars.clone()]);
+                let settable = ctx.settable_vars(std::slice::from_ref(&param_vars));
                 if !settable.is_empty() {
                     let entry = ctx
                         .settable
@@ -3671,7 +3647,7 @@ pub fn instrument(
                 body.stmts = stmts;
                 covered.body = body;
             } else {
-                let mut stmts: Vec<Stmt> = producer_head.iter().cloned().collect();
+                let mut stmts: Vec<Stmt> = producer_head.to_vec();
                 stmts.push(ctx.lock_stmt(span));
                 stmts.push(ctx.marker_stmt(
                     span,
@@ -3809,7 +3785,7 @@ pub fn instrument(
             &param_vars,
         ));
         if debug {
-            let settable = ctx.settable_vars(&[param_vars.clone()]);
+            let settable = ctx.settable_vars(std::slice::from_ref(&param_vars));
             if !settable.is_empty() {
                 let entry = ctx
                     .settable
@@ -4128,6 +4104,9 @@ struct Frame {
     thread_id: i64,
     name: String,
     file_idx: usize,
+    // Definition line from the enter marker, kept on
+    // the frame record for stack rendering.
+    #[allow(dead_code)]
     def_line: usize,
     cur_line: usize,
     args: Vec<(String, String)>,

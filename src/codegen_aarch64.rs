@@ -632,6 +632,7 @@ struct Gen<'a> {
     strings: Vec<(String, String)>,
     string_counter: usize,
     div_counter: usize,
+    sp_adjust: usize,
 }
 
 pub fn emit_asm_aarch64(module: &YirModule) -> String {
@@ -646,6 +647,7 @@ pub fn emit_asm_aarch64(module: &YirModule) -> String {
             strings: Vec::new(),
             string_counter: all_strings.len(),
             div_counter: 0,
+            sp_adjust: 0,
         };
         g.gen_fn();
         out.push_str(&g.out);
@@ -732,6 +734,74 @@ pub fn emit_asm_aarch64(module: &YirModule) -> String {
         );
     }
     out.push_str("\n    .section .bss\nyev_bss_end:\n    .text\n");
+    widen_rt_cond_branches(&out)
+}
+
+/// Conditional branches reach only +-1 MiB; in a large module
+/// (e.g. the Android app with embedded font data, .text > 1 MiB)
+/// `b.<cond> yev_rt_*` to the runtime helpers at the end of the
+/// file is out of range for the system linker. Rewrite each as
+/// inverted-cond skip over an unconditional `b` (+-128 MiB).
+fn widen_rt_cond_branches(asm: &str) -> String {
+    fn invert(cond: &str) -> Option<&'static str> {
+        Some(match cond {
+            "eq" => "ne",
+            "ne" => "eq",
+            "lt" => "ge",
+            "ge" => "lt",
+            "le" => "gt",
+            "gt" => "le",
+            "lo" => "hs",
+            "hs" => "lo",
+            "ls" => "hi",
+            "hi" => "ls",
+            "vs" => "vc",
+            "vc" => "vs",
+            "mi" => "pl",
+            "pl" => "mi",
+            "cs" => "cc",
+            "cc" => "cs",
+            _ => return None,
+        })
+    }
+    let mut out = String::with_capacity(asm.len());
+    let mut n = 0usize;
+    for line in asm.lines() {
+        let t = line.trim();
+        let widened = (|| {
+            if let Some(rest) = t.strip_prefix("b.") {
+                let (cond, target) = rest.split_once(' ')?;
+                let target = target.trim();
+                if target.starts_with("yev_rt_") {
+                    return Some(format!(
+                        "    b.{} .Lrt_wide_{n}\n    b {target}\n.Lrt_wide_{n}:",
+                        invert(cond)?
+                    ));
+                }
+            }
+            for (op, inv) in [("cbz", "cbnz"), ("cbnz", "cbz")] {
+                if let Some(rest) = t.strip_prefix(op).and_then(|r| r.strip_prefix(' ')) {
+                    let (reg, target) = rest.split_once(',')?;
+                    let target = target.trim();
+                    if target.starts_with("yev_rt_") {
+                        return Some(format!(
+                            "    {inv} {}, .Lrt_wide_{n}\n    b {target}\n.Lrt_wide_{n}:",
+                            reg.trim()
+                        ));
+                    }
+                }
+            }
+            None
+        })();
+        match widened {
+            Some(w) => {
+                out.push_str(&w);
+                n += 1;
+            }
+            None => out.push_str(line),
+        }
+        out.push('\n');
+    }
     out
 }
 
@@ -742,7 +812,10 @@ impl<'a> Gen<'a> {
     }
     /// Byte offset of a slot from sp (positive, scaled-imm friendly).
     fn slot_pos(&self, index: usize) -> usize {
-        self.frame() - 16 - index * 8
+        // sp_adjust compensates the temporary stack-arg area
+        // pushed in gen_call (>8 args): slots are addressed
+        // from the original sp (closure35 fix).
+        self.frame() - 16 - index * 8 + self.sp_adjust
     }
     fn load_slot(&mut self, index: usize, reg: &str) {
         let pos = self.slot_pos(index);
@@ -898,6 +971,7 @@ impl<'a> Gen<'a> {
         let stack_bytes = (stack_args.len() * 8).div_ceil(16) * 16;
         if stack_bytes > 0 {
             self.line(format!("sub sp, sp, {stack_bytes}"));
+            self.sp_adjust = stack_bytes;
             for (i, arg) in stack_args.iter().enumerate() {
                 self.load_temp(*arg, "x9");
                 self.line(format!("str x9, [sp, {}]", i * 8));
@@ -916,6 +990,7 @@ impl<'a> Gen<'a> {
             self.line(format!("bl {target}"));
         }
         if stack_bytes > 0 {
+            self.sp_adjust = 0;
             self.line(format!("add sp, sp, {stack_bytes}"));
         }
         if *ret == Type::Float {

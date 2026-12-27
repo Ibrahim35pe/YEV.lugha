@@ -7,7 +7,6 @@
 use crate::ast::BinOp;
 use crate::checker::Type;
 use crate::yir::{Inst, Local, Temp, YirFn, YirModule};
-use std::collections::HashMap;
 
 const RUNTIME_ASM_LIBC: &str = include_str!("../runtime/yev_rt.s");
 const RUNTIME_ASM_SYSCALL: &str = include_str!("../runtime/yev_rt_syscall.s");
@@ -1712,7 +1711,3 @@ impl<'a> Gen<'a> {
         self.store_temp(t, "rax");
     }
 }
-
-// keep HashMap import used if temp_types iteration changes
-#[allow(dead_code)]
-fn _unused(_: &HashMap<Temp, Type>) {}

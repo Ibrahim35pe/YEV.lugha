@@ -126,17 +126,8 @@ impl Frac {
             d: self.d,
         })
     }
-    fn sub(self, o: Self) -> Option<Self> {
-        self.add(o.neg()?)
-    }
     fn mul(self, o: Self) -> Option<Self> {
         Frac::new(self.n.checked_mul(o.n)?, self.d.checked_mul(o.d)?)
-    }
-    fn div(self, o: Self) -> Option<Self> {
-        if o.n == 0 {
-            return None;
-        }
-        Frac::new(self.n.checked_mul(o.d)?, self.d.checked_mul(o.n)?)
     }
     fn is_zero(self) -> bool {
         self.n == 0
@@ -764,9 +755,9 @@ impl Prover {
                             // applies (`x *= x`, `x /= 2`).
                             let env = path.env.clone();
                             let synthetic = bin(*op, name_expr(&name), value.clone());
-                            match self.lin(&synthetic, &env, initial, &mut path) {
-                                Some(value) => Some(value),
-                                None => return None,
+                            {
+                                let value = self.lin(&synthetic, &env, initial, &mut path)?;
+                                Some(value)
                             }
                         }
                         _ => return self.fail("compound assignment outside the linear model"),
@@ -972,10 +963,9 @@ impl Prover {
         if let Some(variant) = variant {
             let env = entry.env.clone();
             let mut probe = entry.clone();
-            if let Some(v) = self.lin(variant, &env, initial, &mut probe) {
+            {
+                let v = self.lin(variant, &env, initial, &mut probe)?;
                 self.obligation("variant", 0, initial, &probe, ObligationGoal::Ge0(v));
-            } else {
-                return None;
             }
         }
         // Preservation: one iteration from an arbitrary
