@@ -12,6 +12,287 @@ pub enum TypeExpr {
     Ref(bool, Box<TypeExpr>, Span), // & / &mut
 }
 
+/// Closure30-a: bound associated-type constraints
+/// (`T: Iter<Item = Int>`) ride in the bound string
+/// after the encoded trait use:
+/// `Iter#Item=<type>;Other=<type>`, multiple bounds
+/// still joined with `+`. The binding type uses a
+/// self-delimiting encoding (length-prefixed names)
+/// because the `$`-encoding of trait arguments is
+/// lossy for `Result`/tuple/fn types and cannot carry
+/// a renamed (`alias$Type`) name unambiguously. The
+/// associated-type name itself is stored plainly and
+/// is never import-renamed; the binding type is.
+pub fn encode_bound_type(t: &TypeExpr) -> String {
+    match t {
+        TypeExpr::Named(name, _) => format!("n{}:{}", name.len(), name),
+        TypeExpr::Generic(name, args, _) => format!(
+            "g{}:{}({})",
+            name.len(),
+            name,
+            args.iter()
+                .map(encode_bound_type)
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        TypeExpr::Option(inner, _) => format!("o({})", encode_bound_type(inner)),
+        TypeExpr::List(inner, _) => format!("l({})", encode_bound_type(inner)),
+        TypeExpr::Result(a, b, _) => {
+            format!("r({},{})", encode_bound_type(a), encode_bound_type(b))
+        }
+        TypeExpr::Tuple(items, _) => format!(
+            "t({})",
+            items
+                .iter()
+                .map(encode_bound_type)
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        TypeExpr::Fn(params, ret, _) => format!(
+            "f({}>{})",
+            params
+                .iter()
+                .map(encode_bound_type)
+                .collect::<Vec<_>>()
+                .join(","),
+            encode_bound_type(ret)
+        ),
+        TypeExpr::Ref(mutable, inner, _) => format!(
+            "{}({})",
+            if *mutable { "m" } else { "b" },
+            encode_bound_type(inner)
+        ),
+    }
+}
+
+fn decode_bound_type_at(s: &str, pos: &mut usize) -> Option<TypeExpr> {
+    let bytes = s.as_bytes();
+    let tag = *bytes.get(*pos)? as char;
+    *pos += 1;
+    let span = Span::default();
+    let name = |pos: &mut usize| -> Option<String> {
+        let start = *pos;
+        while bytes.get(*pos).is_some_and(|b| b.is_ascii_digit()) {
+            *pos += 1;
+        }
+        if start == *pos || bytes.get(*pos) != Some(&b':') {
+            return None;
+        }
+        let len: usize = s[start..*pos].parse().ok()?;
+        *pos += 1;
+        let end = pos.checked_add(len)?;
+        let name = s.get(*pos..end)?.to_string();
+        *pos = end;
+        Some(name)
+    };
+    let expect = |pos: &mut usize, c: u8| -> Option<()> {
+        if bytes.get(*pos) == Some(&c) {
+            *pos += 1;
+            Some(())
+        } else {
+            None
+        }
+    };
+    let list = |pos: &mut usize, end: u8| -> Option<Vec<TypeExpr>> {
+        let mut out = Vec::new();
+        if bytes.get(*pos) == Some(&end) {
+            *pos += 1;
+            return Some(out);
+        }
+        loop {
+            out.push(decode_bound_type_at(s, pos)?);
+            if bytes.get(*pos) == Some(&b',') {
+                *pos += 1;
+            } else {
+                expect(pos, end)?;
+                return Some(out);
+            }
+        }
+    };
+    match tag {
+        'n' => Some(TypeExpr::Named(name(pos)?, span)),
+        'g' => {
+            let name = name(pos)?;
+            expect(pos, b'(')?;
+            let args = list(pos, b')')?;
+            Some(TypeExpr::Generic(name, args, span))
+        }
+        'o' => {
+            expect(pos, b'(')?;
+            let inner = decode_bound_type_at(s, pos)?;
+            expect(pos, b')')?;
+            Some(TypeExpr::Option(Box::new(inner), span))
+        }
+        'l' => {
+            expect(pos, b'(')?;
+            let inner = decode_bound_type_at(s, pos)?;
+            expect(pos, b')')?;
+            Some(TypeExpr::List(Box::new(inner), span))
+        }
+        'r' => {
+            expect(pos, b'(')?;
+            let a = decode_bound_type_at(s, pos)?;
+            expect(pos, b',')?;
+            let b = decode_bound_type_at(s, pos)?;
+            expect(pos, b')')?;
+            Some(TypeExpr::Result(Box::new(a), Box::new(b), span))
+        }
+        't' => {
+            expect(pos, b'(')?;
+            Some(TypeExpr::Tuple(list(pos, b')')?, span))
+        }
+        'f' => {
+            expect(pos, b'(')?;
+            let params = list(pos, b'>')?;
+            let ret = decode_bound_type_at(s, pos)?;
+            expect(pos, b')')?;
+            Some(TypeExpr::Fn(params, Box::new(ret), span))
+        }
+        'b' | 'm' => {
+            expect(pos, b'(')?;
+            let inner = decode_bound_type_at(s, pos)?;
+            expect(pos, b')')?;
+            Some(TypeExpr::Ref(tag == 'm', Box::new(inner), span))
+        }
+        _ => None,
+    }
+}
+
+/// Decode one encoded binding type; the whole string
+/// must be consumed.
+pub fn decode_bound_type(s: &str) -> Option<TypeExpr> {
+    let mut pos = 0;
+    let ty = decode_bound_type_at(s, &mut pos)?;
+    (pos == s.len()).then_some(ty)
+}
+
+/// The associated-type bindings of one bound part
+/// (`Iter#Item=<type>` -> `[("Item", Int)]`); empty
+/// for a plain bound. A part that does not decode
+/// yields no bindings (it cannot be produced by the
+/// parser; validation reports the trait as unknown).
+pub fn bound_assoc_bindings(part: &str) -> Vec<(String, TypeExpr)> {
+    let Some((_, rest)) = part.split_once('#') else {
+        return Vec::new();
+    };
+    rest.split(';')
+        .filter_map(|one| {
+            let (aname, enc) = one.split_once('=')?;
+            Some((aname.to_string(), decode_bound_type(enc)?))
+        })
+        .collect()
+}
+
+/// The trait use of one bound part, without its
+/// associated-type bindings.
+pub fn bound_part_trait(part: &str) -> &str {
+    part.split('#').next().unwrap_or(part)
+}
+
+/// Rewrite the binding types of one bound part in
+/// place (import renaming); the associated-type
+/// names are not references and stay untouched.
+pub fn map_bound_assoc_types(part: &str, f: &mut dyn FnMut(&mut TypeExpr)) -> String {
+    let Some((trait_use, _)) = part.split_once('#') else {
+        return part.to_string();
+    };
+    let binds = bound_assoc_bindings(part);
+    if binds.is_empty() {
+        return part.to_string();
+    }
+    let rendered: Vec<String> = binds
+        .into_iter()
+        .map(|(aname, mut ty)| {
+            f(&mut ty);
+            format!("{aname}={}", encode_bound_type(&ty))
+        })
+        .collect();
+    format!("{trait_use}#{}", rendered.join(";"))
+}
+
+/// Display form of a bound (`Iter<Item = Int> +
+/// Named`) for signatures in tools/LSP; a preserving
+/// parse already stores the display form.
+pub fn display_bound(bound: &str) -> String {
+    fn ty(t: &TypeExpr) -> String {
+        match t {
+            TypeExpr::Named(name, _) => name.clone(),
+            TypeExpr::Generic(name, args, _) if name == "$dyn" => match args.first() {
+                Some(TypeExpr::Named(trait_name, _)) => {
+                    let binds: Vec<String> = args[1..]
+                        .iter()
+                        .filter_map(|a| match a {
+                            TypeExpr::Generic(bname, bargs, _)
+                                if bname == "$assoc_bind" && bargs.len() == 2 =>
+                            {
+                                match &bargs[0] {
+                                    TypeExpr::Named(aname, _) => {
+                                        Some(format!("{aname} = {}", ty(&bargs[1])))
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if binds.is_empty() {
+                        format!("dyn {trait_name}")
+                    } else {
+                        format!("dyn {trait_name}<{}>", binds.join(", "))
+                    }
+                }
+                _ => "dyn ?".to_string(),
+            },
+            TypeExpr::Generic(name, args, _) if name == "$assoc" && args.len() >= 2 => {
+                format!("{}::{}", ty(&args[0]), ty(&args[1]))
+            }
+            TypeExpr::Generic(name, args, _) => format!(
+                "{name}<{}>",
+                args.iter().map(ty).collect::<Vec<_>>().join(", ")
+            ),
+            TypeExpr::Option(inner, _) => format!("Option<{}>", ty(inner)),
+            TypeExpr::List(inner, _) => format!("List<{}>", ty(inner)),
+            TypeExpr::Result(a, b, _) => format!("Result<{}, {}>", ty(a), ty(b)),
+            TypeExpr::Tuple(items, _) => {
+                format!("({})", items.iter().map(ty).collect::<Vec<_>>().join(", "))
+            }
+            TypeExpr::Fn(params, ret, _) => format!(
+                "fn({}) -> {}",
+                params.iter().map(ty).collect::<Vec<_>>().join(", "),
+                ty(ret)
+            ),
+            TypeExpr::Ref(mutable, inner, _) => {
+                format!("&{}{}", if *mutable { "mut " } else { "" }, ty(inner))
+            }
+        }
+    }
+    bound
+        .split('+')
+        .map(|part| {
+            let trait_use = bound_part_trait(part);
+            let binds = bound_assoc_bindings(part);
+            if binds.is_empty() {
+                trait_use.to_string()
+            } else {
+                // `Conv$Int` + bindings displays as
+                // `Conv<Int, Out = String>`; the encoded
+                // argument split is the pre-existing
+                // display approximation for trait uses.
+                let mut segs = trait_use.split('$');
+                let base = segs.next().unwrap_or(trait_use);
+                let mut inside: Vec<String> = segs.map(str::to_string).collect();
+                inside.extend(
+                    binds
+                        .iter()
+                        .map(|(aname, aty)| format!("{aname} = {}", ty(aty))),
+                );
+                format!("{base}<{}>", inside.join(", "))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" + ")
+}
+
 #[derive(Clone, Debug)]
 pub struct Program {
     pub items: Vec<Item>,

@@ -1,0 +1,48 @@
+// Closure batch 30 track A outside trial: bound
+// associated-type constraints. The bound fixes
+// `T::Item` to Int inside each generic body, and a
+// call only accepts an impl whose `Item` is Int.
+// Stage 0 only; no self-host content.
+trait Iter {
+    type Item;
+    fn next(self: &mut Self) -> Option<Self::Item>;
+}
+
+struct Counter {
+    n: Int,
+}
+
+impl Iter for Counter {
+    type Item = Int;
+    fn next(self: &mut Self) -> Option<Int> {
+        self.n += 1;
+        return Option::Some(self.n);
+    }
+}
+
+class Holder<T: Iter<Item = Int>> {
+    pub v: T,
+    pub fn new(v: T) -> Holder<T> {
+        return Holder { v: v };
+    }
+    pub fn first(self: &mut Self) -> Int {
+        return match self.v.next() { Some(v) => v, None => 0 };
+    }
+}
+
+fn first<T: Iter<Item = Int>>(it: &mut T) -> T::Item {
+    return match it.next() { Some(v) => v, None => 0 };
+}
+
+fn second<T>(it: &mut T) -> Int where T: Iter<Item = Int> {
+    return match it.next() { Some(v) => v, None => 0 };
+}
+
+fn main() -> Int {
+    var c = Counter { n: 0 };
+    println(first(&mut c));
+    println(second(&mut c));
+    var h: Holder<Counter> = Holder::new(Counter { n: 40 });
+    println(h.first());
+    return 0;
+}

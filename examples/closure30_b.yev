@@ -1,0 +1,92 @@
+// Closure batch 30 track B outside trial: `dyn B`
+// upcast to `dyn A` where `trait B: A`, at let,
+// argument, and return positions, plus an
+// associated-type binding carried across the upcast
+// and a `&dyn B` passed where `&dyn A` is expected.
+// Supertrait methods dispatch through the rebuilt
+// `dyn A` vtable. Stage 0 only; no self-host content.
+trait Named {
+    fn name(self: &Self) -> String;
+    fn size(self: &Self) -> Int;
+}
+
+trait SizedNamed: Named {
+    fn describe(self: &Self) -> String;
+}
+
+trait Iter {
+    type Item;
+    fn next(self: &mut Self) -> Option<Self::Item>;
+    fn label(self: &Self) -> String;
+}
+
+trait NamedIter: Iter<Item = Int> {
+    fn iter_name(self: &Self) -> String;
+}
+
+struct Counter {
+    n: Int,
+}
+
+impl Named for Counter {
+    fn name(self: &Self) -> String {
+        return "counter";
+    }
+    fn size(self: &Self) -> Int {
+        return self.n;
+    }
+}
+
+impl SizedNamed for Counter {
+    fn describe(self: &Self) -> String {
+        return "a counter";
+    }
+}
+
+impl Iter for Counter {
+    type Item = Int;
+    fn next(self: &mut Self) -> Option<Int> {
+        self.n += 1;
+        return Option::Some(self.n);
+    }
+    fn label(self: &Self) -> String {
+        return "counter-iter";
+    }
+}
+
+impl NamedIter for Counter {
+    fn iter_name(self: &Self) -> String {
+        return "named-counter-iter";
+    }
+}
+
+fn show(x: dyn Named) -> String {
+    return x.name();
+}
+
+fn show_ref(x: &dyn Named) -> Int {
+    return x.size();
+}
+
+fn make() -> dyn Named {
+    let d: dyn SizedNamed = Counter { n: 42 };
+    return d;
+}
+
+fn main() -> Int {
+    let d: dyn SizedNamed = Counter { n: 7 };
+    println(d.describe());
+    let a: dyn Named = d;
+    println(a.name());
+    println(a.size());
+    let d2: dyn SizedNamed = Counter { n: 9 };
+    println(show(d2));
+    let d3: dyn SizedNamed = Counter { n: 11 };
+    println(show_ref(&d3));
+    println(make().size());
+    var it: dyn NamedIter = Counter { n: 100 };
+    var plain: dyn Iter<Item = Int> = it;
+    println(match plain.next() { Some(v) => v, None => 0 });
+    println(plain.label());
+    return 0;
+}
