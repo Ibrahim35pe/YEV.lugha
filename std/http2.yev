@@ -2000,6 +2000,7 @@ fn http2_dead_tls() -> TlsClient {
         version: 772,
         resumed: false,
         peer_identity: "",
+        peer_certificate_hex: "",
         session_ticket: [],
         session_secret: [],
         session_nonce: [],
@@ -4107,15 +4108,21 @@ fn http2_clone_response(response: &Http2Response)
         stream_id: response.stream_id
     };
 }
-// One request on an open connection: send headers + body,
-// then collect the response. Events for other streams
-// stay queued on the connection, so concurrent streams
-// opened with http2_conn_open_stream keep working.
-// The body is capped at config.max_body_size.
-fn http2_client_request(conn: &mut Http2Conn,
+// Closure27-e: open one request stream on an open
+// connection (headers + body) without waiting for the
+// response, returning the stream id. Opening several
+// streams before collecting any response is concurrent
+// multiplexing: the peer sees every request and may
+// answer in any order; events for other streams stay
+// queued on the connection. Collect each stream with
+// http2_client_collect_response. A body larger than the
+// flow-control window still blocks in send_data while
+// pumping (other streams' events queue), so very large
+// bodies are not interleaved chunk-by-chunk.
+fn http2_client_open_request(conn: &mut Http2Conn,
         method: &String, scheme: &String, path: &String,
         authority: &String, headers: &List<Http2Header>,
-        body: &String) -> Result<Http2Response, String> {
+        body: &String) -> Result<Int, String> {
     var request_headers: List<Http2Header> = [];
     request_headers.push(http2_header(&":method", method));
     if &method == &"CONNECT"
@@ -4163,6 +4170,14 @@ fn http2_client_request(conn: &mut Http2Conn,
             return Result::Err(failure);
         }
     }
+    return Result::Ok(stream_id);
+}
+// Collect the response for a stream opened with
+// http2_client_open_request, leaving other streams'
+// events queued in order. The body is capped at
+// config.max_body_size.
+fn http2_client_collect_response(conn: &mut Http2Conn,
+        stream_id: Int) -> Result<Http2Response, String> {
     var response = Http2Response {
         status: 0, headers: [], body: "", trailers: [],
         informational: [], stream_id: stream_id
@@ -4272,6 +4287,21 @@ fn http2_client_request(conn: &mut Http2Conn,
         }
     }
     return Result::Err("unreachable");
+}
+// One request on an open connection: open the stream,
+// then collect its response (the sequential form of
+// http2_client_open_request + collect).
+fn http2_client_request(conn: &mut Http2Conn,
+        method: &String, scheme: &String, path: &String,
+        authority: &String, headers: &List<Http2Header>,
+        body: &String) -> Result<Http2Response, String> {
+    let opened = http2_client_open_request(conn, method,
+        scheme, path, authority, headers, body);
+    let stream_id = match opened {
+        Ok(id) => id,
+        Err(reason) => { return Result::Err(reason); }
+    };
+    return http2_client_collect_response(conn, stream_id);
 }
 fn http2_client_get(conn: &mut Http2Conn, path: &String,
         authority: &String)
