@@ -841,26 +841,32 @@ def main() -> int:
         conn.execute("BEGIN")
         before = conn.execute(
             "SELECT count(*) FROM t").fetchone()[0]
-        # YEV does not maintain the -shm wal-index, so while
-        # a SQLite connection is live it refuses WAL writes
-        # by name rather than risk losing frames when that
-        # connection checkpoints on close.
+        # YEV maintains the -shm wal-index live (closure
+        # batch 25), so it commits beside the live SQLite
+        # reader: the reader's snapshot is undisturbed and
+        # a fresh read sees the YEV row.
         out = run_scenario(exe, "wal_try_write", live)
-        check("yev wal write refused while sqlite connected",
-              "-shm present" in out, out)
+        check("yev wal write beside live sqlite reader",
+              "wal_try_write ok" in out, out)
         during = conn.execute(
             "SELECT count(*) FROM t").fetchone()[0]
         check("sqlite reader snapshot not disturbed",
               during == before, f"{before} -> {during}")
         conn.execute("COMMIT")
+        conn.execute("BEGIN")
+        fresh = conn.execute(
+            "SELECT count(*) FROM t").fetchone()[0]
+        check("sqlite fresh read sees yev wal commit",
+              fresh == before + 1, f"{before} -> {fresh}")
+        conn.execute("COMMIT")
         conn.close()
-        # Once the SQLite connection is gone, YEV writes and
-        # SQLite replays on reconnect.
+        # A further YEV write, then SQLite replays on
+        # reconnect.
         run_scenario(exe, "wal_no_close", live)
         conn = sqlite3.connect(live)
         check("sqlite reconnect sees YEV wal commit",
               conn.execute("SELECT count(*) FROM t").fetchone()
-              == (before + 1,))
+              == (before + 2,))
         integrity(conn, "wal_live")
         conn.close()
 
