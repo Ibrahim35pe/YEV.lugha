@@ -85,6 +85,22 @@
 // byte with a real replacement character -- this engine
 // does not.)
 //
+// Search shape (closure25): regex_search and friends find
+// the leftmost start in one left-to-right pass simulating
+// all candidate starts together (smallest start kept per
+// state and position), then run the anchored simulation at
+// that start -- O(text x states), not the historical
+// simulate-from-every-start O(text^2 x states). Spans and
+// captures are exactly the anchored engine's.
+// Mixed byte/Unicode patterns (closure25):
+// regex_compile_mixed compiles (?-u) scopes to byte atoms
+// ('.' one raw byte, ASCII \d\w\s\b, byte classes,
+// raw-byte literals) inside the same NFA as the Unicode
+// atoms around them, (?u) switching back; the dispatcher
+// in std/regex_closure11.yev routes mixed patterns there
+// and searches every byte offset. Plain regex_compile
+// keeps (?-u) as ASCII definitions over codepoints.
+//
 // Match semantics: by default leftmost-longest (POSIX-like):
 // regex_search finds the earliest start, and for that start
 // the longest end; lazy quantifiers (*?, +?, ??, {m,n}?)
@@ -129,6 +145,15 @@ const REGEX_EPSILON: Int = 7;
 const REGEX_SAVE: Int = 8;
 const REGEX_ASSERT_WORD: Int = 9;
 const REGEX_GRAPHEME: Int = 10;
+// Closure25: a byte-class state in a mixed byte/Unicode
+// NFA (regex_compile_mixed). chars is an index into
+// classes, whose entry is a 32-byte bitmap over raw
+// bytes 0..255 (the regex_bytes_* encoding); the state
+// consumes exactly one byte. It only appears in patterns
+// compiled with mixed mode enabled, where (?-u) scopes
+// switch atoms to byte semantics inside the same NFA as
+// the Unicode atoms around them.
+const REGEX_BYTE_CLASS: Int = 11;
 // Bounds so a hostile pattern cannot allocate without limit:
 // {m,n} counts are capped, total NFA states are capped, group
 // nesting depth is capped. Exceeding any cap = invalid pattern.
@@ -193,7 +218,14 @@ struct RegexParser {
     group_indices: List<Int>,
     // True when the last parsed atom was a bare assertion
     // (quantifying one is invalid, like Python/Rust).
-    last_atom_assertion: Bool
+    last_atom_assertion: Bool,
+    // Closure25 mixed mode: when mixed is true, (?-u)
+    // switches byte_mode on (atoms consume raw bytes)
+    // and (?u) switches it back, in one NFA. When mixed
+    // is false, (?-u) keeps its historical meaning in
+    // this engine (ASCII definitions over codepoints).
+    byte_mode: Bool,
+    mixed: Bool
 }
 
 fn regex_new_state(p: &mut RegexParser, kind: Int, ch: Int) -> Int {
@@ -7037,7 +7069,7 @@ fn regex_literal_fragment(p: &mut RegexParser, cp: Int)
 // part of the sequence), and in ASCII mode.
 fn regex_full_fold_sequence(p: &mut RegexParser)
         -> (Int, List<Int>) {
-    if !p.ci || p.ascii || p.verbose {
+    if !p.ci || p.ascii || p.verbose || p.byte_mode {
         return (0 - 1, []);
     }
     var cps: List<Int> = [];
@@ -7357,8 +7389,16 @@ fn regex_apply_flag(p: &mut RegexParser, flag: Int,
         return true;
     }
     if flag == 117 {
-        // (?u) Unicode mode; (?-u) is ASCII mode here (this
-        // engine has no byte mode; see docs).
+        if p.mixed {
+            // Closure25: (?-u) enters byte mode and (?u)
+            // returns to Unicode mode, atom by atom, in
+            // the same NFA (regex_compile_mixed).
+            p.byte_mode = !enable;
+            return true;
+        }
+        // (?u) Unicode mode; (?-u) is ASCII mode here
+        // (the historical regex_compile meaning; true
+        // byte atoms need regex_compile_mixed).
         p.ascii = !enable;
         return true;
     }
@@ -7646,6 +7686,7 @@ fn regex_parse_group(p: &mut RegexParser) -> (Int, List<Int>) {
     let saved_verbose = p.verbose;
     let saved_ascii = p.ascii;
     let saved_crlf = p.crlf;
+    let saved_byte_mode = p.byte_mode;
     p.pos = p.pos + 1;
     var capture_index = 0 - 1;
     if regex_peek(p) == 63 {
@@ -7792,6 +7833,7 @@ fn regex_parse_group(p: &mut RegexParser) -> (Int, List<Int>) {
     p.verbose = saved_verbose;
     p.ascii = saved_ascii;
     p.crlf = saved_crlf;
+    p.byte_mode = saved_byte_mode;
     if capture_index < 0 {
         return (start, regex_copy_ints(&outs));
     }
@@ -7838,7 +7880,13 @@ fn regex_parse_atom(p: &mut RegexParser) -> (Int, List<Int>) {
         return regex_epsilon_fragment(p);
     }
     if b == 40 {
+        // Groups are shared between modes: a flag group
+        // inside byte mode can switch back with (?u),
+        // and a capturing group can span both modes.
         return regex_parse_group(p);
+    }
+    if p.byte_mode {
+        return regex_parse_byte_atom(p);
     }
     if b == 91 {
         return regex_parse_class(p);
@@ -8045,9 +8093,15 @@ fn regex_parse_atom(p: &mut RegexParser) -> (Int, List<Int>) {
         p.ok = false;
         return regex_epsilon_fragment(p);
     }
-    // Literal codepoint (the pattern is valid UTF-8; compile
-    // rejects it otherwise, so this never sees a pseudo unit).
+    // Literal codepoint. In mixed mode the pattern as a
+    // whole need not be valid UTF-8 (raw bytes are legal
+    // inside (?-u) scopes), so a pseudo-codepoint here
+    // is an invalid pattern, never a literal.
     let (cp, step) = regex_decode_cp(&p.pat, p.pos);
+    if cp >= 1114112 {
+        p.ok = false;
+        return regex_epsilon_fragment(p);
+    }
     p.pos = p.pos + step;
     return regex_literal_fragment(p, cp);
 }
@@ -8314,6 +8368,13 @@ fn regex_parse_class_ranges_ex(p: &mut RegexParser,
             }
         } else {
             let (cp, step) = regex_decode_cp(&p.pat, p.pos);
+            if cp >= 1114112 {
+                // Invalid UTF-8 in a Unicode class (only
+                // reachable in mixed mode, where raw bytes
+                // belong in (?-u) scopes).
+                p.ok = false;
+                break;
+            }
             lo = cp;
             p.pos = p.pos + step;
         }
@@ -8339,6 +8400,10 @@ fn regex_parse_class_ranges_ex(p: &mut RegexParser,
                 }
             } else {
                 let (cp, step) = regex_decode_cp(&p.pat, p.pos);
+                if cp >= 1114112 {
+                    p.ok = false;
+                    break;
+                }
                 hi = cp;
                 p.pos = p.pos + step;
             }
@@ -8369,6 +8434,474 @@ fn regex_parse_class(p: &mut RegexParser) -> (Int, List<Int>) {
     let class_at = regex_class_encode(p, &ranges);
     let state = regex_new_state(p, REGEX_CLASS, class_at);
     return (state, [state * 2]);
+}
+
+// ---------- Closure25: mixed byte/Unicode atoms ----------
+// Inside a (?-u) scope of a mixed pattern, atoms have
+// the byte engine's semantics (std/regex.yev
+// regex_bytes_* / Rust regex::bytes): '.' is one raw
+// byte, classes are 256-bit byte sets, \d\w\s\b are the
+// ASCII Perl classes, literals are raw bytes (a pattern
+// byte >= 128 is itself, never a codepoint), and $
+// matches before a final newline as in the byte engine.
+// Groups, alternation, quantifiers, captures and flag
+// scoping are the shared Unicode-parser machinery, so a
+// capturing group can span a mode switch and (?u)
+// inside byte mode returns to codepoint atoms. \p{...},
+// \X and \u escapes are Unicode notions and are invalid
+// in byte mode, never silently reinterpreted. Two
+// deliberate differences from the pure byte engine,
+// matching the Unicode side of the same pattern: []
+// is the empty class and [^] any byte, nested classes
+// and && intersection work, and (?i) folds a class
+// before negation, so (?i)(?-u:[^a]) excludes 'A' too.
+fn regex_byte_bits_fold(bits: &mut List<Int>) -> Unit {
+    var b = 0;
+    while b < 256 {
+        if (bits[b / 8] & (1 << (b % 8))) != 0 {
+            if b >= 97 && b <= 122 {
+                regex_bytes_set_bit(bits, b - 32);
+            }
+            if b >= 65 && b <= 90 {
+                regex_bytes_set_bit(bits, b + 32);
+            }
+        }
+        b = b + 1;
+    }
+}
+fn regex_byte_class_state(p: &mut RegexParser,
+                          bits: &List<Int>)
+        -> (Int, List<Int>) {
+    p.classes.push(regex_bytes_bitmap_string(bits));
+    let state = regex_new_state(p, REGEX_BYTE_CLASS,
+                                p.classes.len() - 1);
+    return (state, [state * 2]);
+}
+// One byte escape; p.pos is just past the backslash.
+// Returns the byte value, -2 for a Perl class escape
+// (\d\D\w\W\s\S, p.pos rewound onto the letter), or
+// -1 with p.ok=false. \xHH takes one or two hex digits
+// as in the byte engine; \x{...} takes a braced value
+// up to 255.
+fn regex_parse_byte_escape(p: &mut RegexParser) -> Int {
+    let b = regex_peek(p);
+    if b < 0 {
+        p.ok = false;
+        return 0 - 1;
+    }
+    p.pos = p.pos + 1;
+    if b == 110 { return 10; }
+    if b == 116 { return 9; }
+    if b == 114 { return 13; }
+    if b == 102 { return 12; }
+    if b == 118 { return 11; }
+    if b == 97 { return 7; }
+    if b == 101 { return 27; }
+    if b == 48 { return 0; }
+    if b == 120 {
+        if regex_peek(p) == 123 {
+            p.pos = p.pos + 1;
+            var value = 0;
+            var digits = 0;
+            while regex_hex_value(regex_peek(p)) >= 0 {
+                value = value * 16
+                    + regex_hex_value(regex_peek(p));
+                if value > 255 {
+                    p.ok = false;
+                    return 0 - 1;
+                }
+                digits = digits + 1;
+                p.pos = p.pos + 1;
+            }
+            if digits == 0 || regex_peek(p) != 125 {
+                p.ok = false;
+                return 0 - 1;
+            }
+            p.pos = p.pos + 1;
+            return value;
+        }
+        var value = 0;
+        var digits = 0;
+        while digits < 2
+            && regex_hex_value(regex_peek(p)) >= 0 {
+            value = value * 16
+                + regex_hex_value(regex_peek(p));
+            digits = digits + 1;
+            p.pos = p.pos + 1;
+        }
+        if digits == 0 {
+            p.ok = false;
+            return 0 - 1;
+        }
+        return value;
+    }
+    if b == 100 || b == 68 || b == 119 || b == 87
+        || b == 115 || b == 83 {
+        p.pos = p.pos - 1;
+        return 0 - 2;
+    }
+    if regex_is_word_byte(b) || b >= 128 {
+        // Unknown alphanumeric escape (\u, \p, \X, \1):
+        // invalid in byte mode, never a literal.
+        p.ok = false;
+        return 0 - 1;
+    }
+    return b;
+}
+// Parse a byte class body into a 256-bit set; '[' is at
+// p.pos. Negation, ranges, Perl/POSIX classes, nested
+// union classes and && intersection, as on the Unicode
+// side but over raw bytes.
+fn regex_parse_byte_class_bits(p: &mut RegexParser,
+                               allow_empty: Bool)
+        -> List<Int> {
+    p.pos = p.pos + 1;
+    var negate = false;
+    if regex_peek(p) == 94 {
+        negate = true;
+        p.pos = p.pos + 1;
+    }
+    var bits = regex_bytes_bitmap();
+    var empty_class = false;
+    if allow_empty && regex_peek(p) == 93 {
+        p.pos = p.pos + 1;
+        empty_class = true;
+        if negate {
+            var v = 0;
+            while v < 256 {
+                regex_bytes_set_bit(&mut bits, v);
+                v = v + 1;
+            }
+            negate = false;
+        }
+    }
+    var first = true;
+    var closed = empty_class;
+    while p.ok && !closed {
+        let b = regex_peek(p);
+        if b < 0 {
+            p.ok = false;
+            break;
+        }
+        if b == 93 && !first {
+            p.pos = p.pos + 1;
+            closed = true;
+            break;
+        }
+        if b == 38 && !first && p.pos + 1 < p.pat.len()
+            && p.pat.byte_at(p.pos + 1) == 38 {
+            // Intersection: [\x00-\xff&&[^\n]]
+            p.pos = p.pos + 2;
+            if regex_peek(p) != 91 {
+                p.ok = false;
+                break;
+            }
+            let other = regex_parse_byte_class_bits(p, true);
+            if !p.ok {
+                break;
+            }
+            var i = 0;
+            while i < 32 {
+                bits[i] = bits[i] & other[i];
+                i = i + 1;
+            }
+            continue;
+        }
+        first = false;
+        if b == 91 {
+            if p.pos + 1 < p.pat.len()
+                && p.pat.byte_at(p.pos + 1) == 58 {
+                // POSIX [:name:] / [:^name:]
+                var end = p.pos + 2;
+                var posix_negate = false;
+                if end < p.pat.len()
+                    && p.pat.byte_at(end) == 94 {
+                    posix_negate = true;
+                    end = end + 1;
+                }
+                let name_start = end;
+                while end + 1 < p.pat.len()
+                    && !(p.pat.byte_at(end) == 58
+                        && p.pat.byte_at(end + 1) == 93) {
+                    end = end + 1;
+                }
+                if end + 1 >= p.pat.len()
+                    || p.pat.byte_at(end) != 58 {
+                    p.ok = false;
+                    break;
+                }
+                let name = p.pat.slice(name_start, end);
+                let posix = regex_bytes_posix_bits(&name);
+                var any = false;
+                var i = 0;
+                while i < 32 {
+                    if posix[i] != 0 {
+                        any = true;
+                    }
+                    if posix_negate {
+                        bits[i] = bits[i] | (255 ^ posix[i]);
+                    } else {
+                        bits[i] = bits[i] | posix[i];
+                    }
+                    i = i + 1;
+                }
+                if !any {
+                    // [:unknown:] is an error, not literals.
+                    p.ok = false;
+                    break;
+                }
+                p.pos = end + 2;
+                continue;
+            }
+            // Nested union class, with fallback to a
+            // literal '[' when it does not parse ([[]).
+            let saved_pos = p.pos;
+            let nested = regex_parse_byte_class_bits(
+                p, false);
+            if p.ok {
+                var i = 0;
+                while i < 32 {
+                    bits[i] = bits[i] | nested[i];
+                    i = i + 1;
+                }
+                continue;
+            }
+            p.pos = saved_pos + 1;
+            p.ok = true;
+            regex_bytes_set_bit(&mut bits, 91);
+            continue;
+        }
+        var lo = 0 - 1;
+        if b == 92 {
+            p.pos = p.pos + 1;
+            let esc = regex_peek(p);
+            if esc == 100 || esc == 68 || esc == 119
+                || esc == 87 || esc == 115 || esc == 83 {
+                p.pos = p.pos + 1;
+                let perl = regex_bytes_perl_bits(esc);
+                var i = 0;
+                while i < 32 {
+                    bits[i] = bits[i] | perl[i];
+                    i = i + 1;
+                }
+                // [\d-z] is invalid, not \d plus '-' plus z.
+                if regex_peek(p) == 45
+                    && p.pos + 1 < p.pat.len()
+                    && p.pat.byte_at(p.pos + 1) != 93 {
+                    p.ok = false;
+                }
+                continue;
+            }
+            if esc == 98 {
+                // [\b] is backspace, like Python/Rust.
+                p.pos = p.pos + 1;
+                lo = 8;
+            } else {
+                lo = regex_parse_byte_escape(p);
+                if !p.ok || lo < 0 {
+                    p.ok = false;
+                    break;
+                }
+            }
+        } else {
+            lo = b;
+            p.pos = p.pos + 1;
+        }
+        if regex_peek(p) == 45 && p.pos + 1 < p.pat.len()
+            && p.pat.byte_at(p.pos + 1) != 93 {
+            p.pos = p.pos + 1;
+            var hi = 0 - 1;
+            if regex_peek(p) == 92 {
+                p.pos = p.pos + 1;
+                if regex_peek(p) == 98 {
+                    p.pos = p.pos + 1;
+                    hi = 8;
+                } else {
+                    hi = regex_parse_byte_escape(p);
+                }
+            } else {
+                hi = regex_peek(p);
+                p.pos = p.pos + 1;
+            }
+            if !p.ok || hi < lo {
+                p.ok = false;
+                break;
+            }
+            var v = lo;
+            while v <= hi {
+                regex_bytes_set_bit(&mut bits, v);
+                v = v + 1;
+            }
+        } else {
+            regex_bytes_set_bit(&mut bits, lo);
+        }
+    }
+    if !closed {
+        p.ok = false;
+    }
+    if p.ci {
+        // Fold before negation, so (?i)[^a] excludes
+        // 'A' too (Unicode-side rule).
+        regex_byte_bits_fold(&mut bits);
+    }
+    if negate {
+        var i = 0;
+        while i < 32 {
+            bits[i] = 255 ^ bits[i];
+            i = i + 1;
+        }
+    }
+    return bits;
+}
+fn regex_parse_byte_atom(p: &mut RegexParser)
+        -> (Int, List<Int>) {
+    let b = regex_peek(p);
+    if b == 46 {
+        p.pos = p.pos + 1;
+        var bits = regex_bytes_bitmap();
+        var v = 0;
+        while v < 256 {
+            if p.dotall || (v != 10
+                    && !(p.crlf && v == 13)) {
+                regex_bytes_set_bit(&mut bits, v);
+            }
+            v = v + 1;
+        }
+        return regex_byte_class_state(p, &bits);
+    }
+    if b == 94 {
+        p.pos = p.pos + 1;
+        p.last_atom_assertion = true;
+        var start_code = 0;
+        if p.crlf {
+            start_code = 3;
+        } else if p.multiline {
+            start_code = 1;
+        }
+        let state = regex_new_state(p, REGEX_ASSERT_START,
+                                    start_code);
+        return (state, [state * 2]);
+    }
+    if b == 36 {
+        p.pos = p.pos + 1;
+        p.last_atom_assertion = true;
+        // Byte-engine $: end, or before a final newline
+        // (chars 3); (?m) line end, (?R) CRLF line end.
+        var end_code = 3;
+        if p.crlf {
+            end_code = 4;
+        } else if p.multiline {
+            end_code = 1;
+        }
+        let state = regex_new_state(p, REGEX_ASSERT_END,
+                                    end_code);
+        return (state, [state * 2]);
+    }
+    if b == 91 {
+        let bits = regex_parse_byte_class_bits(p, true);
+        if !p.ok {
+            return regex_epsilon_fragment(p);
+        }
+        return regex_byte_class_state(p, &bits);
+    }
+    if b == 92 {
+        p.pos = p.pos + 1;
+        let e = regex_peek(p);
+        if e < 0 {
+            p.ok = false;
+            return regex_epsilon_fragment(p);
+        }
+        if e == 98 && p.pos + 1 < p.pat.len()
+            && p.pat.byte_at(p.pos + 1) == 123 {
+            // UTS #18 boundary forms over ASCII word
+            // bytes: chars 30 + kind (the Unicode
+            // parser's ASCII encoding).
+            p.last_atom_assertion = true;
+            p.pos = p.pos + 2;
+            var word_name = "";
+            var closed = false;
+            while p.pos < p.pat.len() {
+                let nb = p.pat.byte_at(p.pos);
+                if nb == 125 {
+                    closed = true;
+                    p.pos = p.pos + 1;
+                    break;
+                }
+                word_name += p.pat.slice(p.pos, p.pos + 1);
+                p.pos = p.pos + 1;
+            }
+            var kind_code = 0 - 1;
+            if closed && word_name == "start" {
+                kind_code = 0;
+            } else if closed && word_name == "end" {
+                kind_code = 1;
+            } else if closed
+                && word_name == "start-half" {
+                kind_code = 2;
+            } else if closed
+                && word_name == "end-half" {
+                kind_code = 3;
+            }
+            if kind_code < 0 {
+                p.ok = false;
+                return regex_epsilon_fragment(p);
+            }
+            let bstate = regex_new_state(p,
+                REGEX_ASSERT_WORD, 30 + kind_code);
+            return (bstate, [bstate * 2]);
+        }
+        if e == 98 || e == 66 {
+            p.pos = p.pos + 1;
+            p.last_atom_assertion = true;
+            var code = if e == 98 { 3 } else { 2 };
+            let state = regex_new_state(p,
+                REGEX_ASSERT_WORD, code);
+            return (state, [state * 2]);
+        }
+        if e == 65 {
+            p.pos = p.pos + 1;
+            p.last_atom_assertion = true;
+            let state = regex_new_state(p,
+                REGEX_ASSERT_START, 2);
+            return (state, [state * 2]);
+        }
+        if e == 122 || e == 90 {
+            p.pos = p.pos + 1;
+            p.last_atom_assertion = true;
+            let state = regex_new_state(p,
+                REGEX_ASSERT_END, 2);
+            return (state, [state * 2]);
+        }
+        if e == 100 || e == 68 || e == 119 || e == 87
+            || e == 115 || e == 83 {
+            p.pos = p.pos + 1;
+            let bits = regex_bytes_perl_bits(e);
+            return regex_byte_class_state(p, &bits);
+        }
+        let value = regex_parse_byte_escape(p);
+        if !p.ok || value < 0 {
+            p.ok = false;
+            return regex_epsilon_fragment(p);
+        }
+        var bits = regex_bytes_bitmap();
+        regex_bytes_set_bit(&mut bits, value);
+        if p.ci {
+            regex_byte_bits_fold(&mut bits);
+        }
+        return regex_byte_class_state(p, &bits);
+    }
+    if b == 42 || b == 43 || b == 63 {
+        p.ok = false;
+        return regex_epsilon_fragment(p);
+    }
+    // Literal raw byte (any value 0..255).
+    p.pos = p.pos + 1;
+    var bits = regex_bytes_bitmap();
+    regex_bytes_set_bit(&mut bits, b);
+    if p.ci {
+        regex_byte_bits_fold(&mut bits);
+    }
+    return regex_byte_class_state(p, &bits);
 }
 
 // Compile a pattern; None when invalid or not valid UTF-8.
@@ -8462,7 +8995,46 @@ fn regex_compile_locale_inner(pattern: &String,
                               dollar_trailing_newline: Bool,
                               turkic: Bool)
         -> Option<Regex> {
-    if !regex_is_valid_utf8(pattern) {
+    return regex_compile_inner_ex(pattern, ci,
+        leftmost_first, dollar_trailing_newline, turkic,
+        false);
+}
+// Closure25: compile a mixed byte/Unicode pattern in
+// one NFA. (?-u) scopes (bare (?-u) to the end of the
+// enclosing group, or scoped (?-u:...)) switch atoms to
+// byte semantics -- '.' one raw byte, ASCII \d\w\s\b,
+// byte classes, raw-byte literals -- and (?u) switches
+// back to codepoint atoms; captures, alternation and
+// quantifiers span the switch. The pattern need not be
+// valid UTF-8 as a whole: raw bytes are legal inside
+// byte scopes, while a Unicode atom or class holding
+// invalid UTF-8 is an invalid pattern. Without any
+// (?-u) this is regex_compile; a pattern that is byte
+// mode throughout also works here (search then starts
+// at codepoint boundaries unless the caller uses
+// regex_search_any_start / regex_captures_any_start,
+// which try every byte offset -- the dispatcher in
+// std/regex_closure11.yev does that for mixed patterns).
+fn regex_compile_mixed(pattern: &String)
+        -> Option<Regex> {
+    return regex_compile_mixed_options(pattern, false,
+                                       false);
+}
+fn regex_compile_mixed_options(pattern: &String,
+                               ci: Bool,
+                               leftmost_first: Bool)
+        -> Option<Regex> {
+    return regex_compile_inner_ex(pattern, ci,
+        leftmost_first, false, false, true);
+}
+fn regex_compile_inner_ex(pattern: &String,
+                          ci: Bool,
+                          leftmost_first: Bool,
+                          dollar_trailing_newline: Bool,
+                          turkic: Bool,
+                          mixed: Bool)
+        -> Option<Regex> {
+    if !mixed && !regex_is_valid_utf8(pattern) {
         return Option::None;
     }
     var p = RegexParser {
@@ -8488,7 +9060,9 @@ fn regex_compile_locale_inner(pattern: &String,
         group_names: [],
         group_positions: [],
         group_indices: [],
-        last_atom_assertion: false
+        last_atom_assertion: false,
+        byte_mode: false,
+        mixed: mixed
     };
     let (start, outs) = regex_parse_alt(&mut p);
     if !p.ok || p.pos != p.pat.len() {
@@ -8763,6 +9337,15 @@ fn regex_simulate_from(re: &Regex, text: &String,
                 if re.kinds[state] == REGEX_GRAPHEME {
                     step = regex_grapheme_len_at(text, pos);
                     consumes = step > 0;
+                } else if re.kinds[state]
+                        == REGEX_BYTE_CLASS {
+                    // Mixed-mode byte atom: one raw byte.
+                    step = 1;
+                    let bitmap =
+                        re.classes[re.chars[state]];
+                    let byte = text.byte_at(pos);
+                    consumes = (bitmap.byte_at(byte / 8)
+                        & (1 << (byte % 8))) != 0;
                 } else {
                     let (cp, cp_step) = regex_decode_cp(
                         text, pos);
@@ -8792,25 +9375,278 @@ fn regex_simulate_from(re: &Regex, text: &String,
     }
     return longest;
 }
+// Consuming step of a state at pos: the byte length it
+// consumes there, or -1 when it does not consume at pos
+// (wrong codepoint/byte, or pos at end of text).
+// Grapheme states consume a whole cluster, mixed-mode
+// byte-class states one raw byte, other consuming
+// states one codepoint (one byte for an invalid unit).
+fn regex_consume_step(re: &Regex, state: Int,
+                      text: &String, pos: Int) -> Int {
+    if pos >= text.len() {
+        return 0 - 1;
+    }
+    let kind = re.kinds[state];
+    if kind == REGEX_GRAPHEME {
+        let step = regex_grapheme_len_at(text, pos);
+        if step > 0 {
+            return step;
+        }
+        return 0 - 1;
+    }
+    if kind == REGEX_BYTE_CLASS {
+        let bitmap = re.classes[re.chars[state]];
+        let byte = text.byte_at(pos);
+        if (bitmap.byte_at(byte / 8)
+                & (1 << (byte % 8))) != 0 {
+            return 1;
+        }
+        return 0 - 1;
+    }
+    let (cp, step) = regex_decode_cp(text, pos);
+    if regex_state_matches(re, state, cp) {
+        return step;
+    }
+    return 0 - 1;
+}
+// Closure25: single-pass leftmost-start search. The
+// historical search simulated the NFA separately from
+// every candidate start, O(text^2 x states) worst case.
+// This scan injects a new start thread at each candidate
+// position and simulates all starts together in one
+// left-to-right pass over byte positions: threads are
+// bucketed by the position they have reached, and at
+// each position only the smallest start reaching a state
+// is kept (a larger start at the same state and position
+// has the identical future, so it can never give the
+// leftmost match). Once a match is recorded, injection
+// stops and only threads with a smaller start are
+// followed, since only they can still win. Returns
+// (leftmost start with a match or -1, steps), where
+// steps counts closure/thread work. Cost is
+// O(text x states) thread steps plus O(text) bucket
+// memory; the caller then runs the anchored simulation
+// (regex_simulate_from / regex_captures_at) at that one
+// start, so span and capture semantics -- longest or
+// leftmost-first, priority order, \X layering -- are
+// exactly the anchored engine's, unchanged.
+// Candidate starts: with any_start false they are the
+// positions regex_search_from has always tried (from,
+// then successive codepoint-unit boundaries); with
+// any_start true every byte offset from `from` is a
+// candidate, for mixed byte/Unicode patterns whose
+// first atom can match inside a UTF-8 sequence.
+fn regex_leftmost_start_from(re: &Regex, text: &String,
+                             from: Int, any_start: Bool)
+        -> (Int, Int) {
+    if re.kinds.len() == 0 || re.start < 0
+        || re.start >= re.kinds.len() {
+        return (0 - 1, 0);
+    }
+    var first = from;
+    if first < 0 {
+        first = 0;
+    }
+    if first > text.len() {
+        return (0 - 1, 0);
+    }
+    var candidate: List<Bool> = [];
+    var i = 0;
+    while i <= text.len() {
+        candidate.push(false);
+        i = i + 1;
+    }
+    if any_start {
+        i = first;
+        while i <= text.len() {
+            candidate[i] = true;
+            i = i + 1;
+        }
+    } else {
+        i = first;
+        while i <= text.len() {
+            candidate[i] = true;
+            i = i + regex_unit_len(text, i);
+        }
+    }
+    var bucket_states: List<List<Int>> = [];
+    var bucket_starts: List<List<Int>> = [];
+    i = 0;
+    while i <= text.len() {
+        var empty_states: List<Int> = [];
+        var empty_starts: List<Int> = [];
+        bucket_states.push(empty_states);
+        bucket_starts.push(empty_starts);
+        i = i + 1;
+    }
+    var seen: List<Int> = [];
+    var dedup_gen: List<Int> = [];
+    var dedup_start: List<Int> = [];
+    i = 0;
+    while i < re.kinds.len() {
+        seen.push(0);
+        dedup_gen.push(0);
+        dedup_start.push(0);
+        i = i + 1;
+    }
+    var best = 0 - 1;
+    var steps = 0;
+    var pending = 0;
+    var pos = first;
+    while pos <= text.len() {
+        let arrivals = bucket_states[pos].len();
+        pending = pending - arrivals;
+        // Sources at this position, deduplicated by state
+        // keeping the smallest start.
+        var sources: List<Int> = [];
+        var k = 0;
+        while k < arrivals {
+            let state = bucket_states[pos][k];
+            let start = bucket_starts[pos][k];
+            if best < 0 || start < best {
+                if dedup_gen[state] != pos + 1 {
+                    dedup_gen[state] = pos + 1;
+                    dedup_start[state] = start;
+                    sources.push(state);
+                } else if start < dedup_start[state] {
+                    dedup_start[state] = start;
+                }
+            }
+            k = k + 1;
+        }
+        if best < 0 && candidate[pos] {
+            let state = re.start;
+            if dedup_gen[state] != pos + 1 {
+                dedup_gen[state] = pos + 1;
+                dedup_start[state] = pos;
+                sources.push(state);
+            } else if pos < dedup_start[state] {
+                dedup_start[state] = pos;
+            }
+        }
+        // Insertion sort sources by start ascending, so
+        // the closure's first visit to a state carries
+        // the smallest start reaching it.
+        var a = 1;
+        while a < sources.len() {
+            var b = a;
+            while b > 0
+                && dedup_start[sources[b]]
+                    < dedup_start[sources[b - 1]] {
+                let tmp = sources[b];
+                sources[b] = sources[b - 1];
+                sources[b - 1] = tmp;
+                b = b - 1;
+            }
+            a = a + 1;
+        }
+        var thread_states: List<Int> = [];
+        var thread_starts: List<Int> = [];
+        var si = 0;
+        while si < sources.len() {
+            let source_start = dedup_start[sources[si]];
+            var stack: List<Int> = [sources[si]];
+            while stack.len() > 0 {
+                let at = match stack.pop() {
+                    Some(v) => v,
+                    None => 0 - 1,
+                };
+                if at < 0 || seen[at] == pos + 1 {
+                    continue;
+                }
+                seen[at] = pos + 1;
+                steps = steps + 1;
+                let kind = re.kinds[at];
+                if kind == REGEX_SPLIT {
+                    stack.push(re.out1[at]);
+                    stack.push(re.out2[at]);
+                } else if kind == REGEX_EPSILON
+                    || kind == REGEX_SAVE {
+                    stack.push(re.out1[at]);
+                } else if kind == REGEX_ASSERT_START
+                    || kind == REGEX_ASSERT_END
+                    || kind == REGEX_ASSERT_WORD {
+                    if regex_assertion_passes(re, at, text,
+                                              pos) {
+                        stack.push(re.out1[at]);
+                    }
+                } else {
+                    thread_states.push(at);
+                    thread_starts.push(source_start);
+                }
+            }
+            si = si + 1;
+        }
+        k = 0;
+        while k < thread_states.len() {
+            if re.kinds[thread_states[k]] == REGEX_MATCH {
+                let start = thread_starts[k];
+                if best < 0 || start < best {
+                    best = start;
+                }
+            }
+            k = k + 1;
+        }
+        if best == first {
+            // No candidate start can beat the first one.
+            return (best, steps);
+        }
+        k = 0;
+        while k < thread_states.len() {
+            let state = thread_states[k];
+            let start = thread_starts[k];
+            if re.kinds[state] != REGEX_MATCH
+                && (best < 0 || start < best) {
+                let step = regex_consume_step(re, state,
+                                              text, pos);
+                steps = steps + 1;
+                if step > 0 {
+                    bucket_states[pos + step].push(
+                        re.out1[state]);
+                    bucket_starts[pos + step].push(start);
+                    pending = pending + 1;
+                }
+            }
+            k = k + 1;
+        }
+        if best >= 0 && pending <= 0 {
+            break;
+        }
+        pos = pos + 1;
+    }
+    return (best, steps);
+}
+
 // True when the pattern matches the ENTIRE text.
 fn regex_full_match(re: &Regex, text: &String) -> Bool {
     return regex_simulate_from(re, text, 0) == text.len();
 }
 // Search: (start, end) byte span, end exclusive, or None.
-// Starts are tried at codepoint boundaries only. Worst case
-// O(text^2 x states) because each start position simulates
-// separately; fine for typical inputs, stated plainly for
-// very large texts.
+// Starts are tried at codepoint boundaries only. Closure25:
+// the leftmost start is found by the single-pass scan
+// (regex_leftmost_start_from, O(text x states)), then the
+// anchored simulation at that start gives the end, so the
+// span is exactly the historical per-start search's span
+// without its O(text^2 x states) worst case.
 fn regex_search(re: &Regex, text: &String) -> Option<(Int, Int)> {
-    var start = 0;
-    while start <= text.len() {
-        let end = regex_simulate_from(re, text, start);
-        if end >= 0 {
-            return Option::Some((start, end));
-        }
-        start = start + regex_unit_len(text, start);
+    return regex_search_from(re, text, 0);
+}
+// Search trying every byte offset as a candidate start,
+// for mixed byte/Unicode patterns (regex_compile_mixed)
+// whose first atom can match inside a UTF-8 sequence.
+// Same leftmost/longest (or leftmost-first) span rule.
+fn regex_search_any_start(re: &Regex, text: &String)
+        -> Option<(Int, Int)> {
+    let (start, steps) = regex_leftmost_start_from(
+        re, text, 0, true);
+    if start < 0 {
+        return Option::None;
     }
-    return Option::None;
+    let end = regex_simulate_from(re, text, start);
+    if end < 0 {
+        return Option::None;
+    }
+    return Option::Some((start, end));
 }
 // All non-overlapping matches as flattened [s0, e0, s1, e1, ...]
 // byte spans. An empty match advances the scan by one
@@ -8821,26 +9657,50 @@ fn regex_find_all(re: &Regex, text: &String) -> List<Int> {
     var pos = 0;
     var done = false;
     while !done && pos <= text.len() {
-        var found_start = 0 - 1;
-        var found_end = 0 - 1;
-        var start = pos;
-        while start <= text.len() && found_start < 0 {
-            let end = regex_simulate_from(re, text, start);
-            if end >= 0 {
-                found_start = start;
-                found_end = end;
+        match regex_search_from(re, text, pos) {
+            Some(span) => {
+                let (found_start, found_end) = span;
+                spans.push(found_start);
+                spans.push(found_end);
+                if found_end > found_start {
+                    pos = found_end;
+                } else {
+                    pos = found_end
+                        + regex_unit_len(text, found_end);
+                }
+            },
+            None => {
+                done = true;
             }
-            start = start + regex_unit_len(text, start);
-        }
-        if found_start < 0 {
+        };
+    }
+    return spans;
+}
+// Find-all trying every byte offset as a candidate
+// start (mixed byte/Unicode patterns); an empty match
+// advances by one byte.
+fn regex_find_all_any_start(re: &Regex, text: &String)
+        -> List<Int> {
+    var spans: List<Int> = [];
+    var pos = 0;
+    var done = false;
+    while !done && pos <= text.len() {
+        let (start, steps) = regex_leftmost_start_from(
+            re, text, pos, true);
+        if start < 0 {
             done = true;
         } else {
-            spans.push(found_start);
-            spans.push(found_end);
-            if found_end > found_start {
-                pos = found_end;
+            let end = regex_simulate_from(re, text, start);
+            if end < 0 {
+                done = true;
             } else {
-                pos = found_end + regex_unit_len(text, found_end);
+                spans.push(start);
+                spans.push(end);
+                if end > start {
+                    pos = end;
+                } else {
+                    pos = end + 1;
+                }
             }
         }
     }
@@ -8923,18 +9783,16 @@ fn regex_search_str(pattern: &String,
 // matches at position 0 even when start > 0.
 fn regex_search_from(re: &Regex, text: &String,
                      start: Int) -> Option<(Int, Int)> {
-    var pos = start;
-    if pos < 0 {
-        pos = 0;
+    let (found, steps) = regex_leftmost_start_from(
+        re, text, start, false);
+    if found < 0 {
+        return Option::None;
     }
-    while pos <= text.len() {
-        let end = regex_simulate_from(re, text, pos);
-        if end >= 0 {
-            return Option::Some((pos, end));
-        }
-        pos = pos + regex_unit_len(text, pos);
+    let end = regex_simulate_from(re, text, found);
+    if end < 0 {
+        return Option::None;
     }
-    return Option::None;
+    return Option::Some((found, end));
 }
 // Match anchored exactly at `pos`: Some(end) or None. pos outside
 // 0..len gives None.
@@ -9352,6 +10210,15 @@ fn regex_captures_at(re: &Regex, text: &String,
                 if re.kinds[state] == REGEX_GRAPHEME {
                     step = regex_grapheme_len_at(text, pos);
                     consumes = step > 0;
+                } else if re.kinds[state]
+                        == REGEX_BYTE_CLASS {
+                    // Mixed-mode byte atom: one raw byte.
+                    step = 1;
+                    let bitmap =
+                        re.classes[re.chars[state]];
+                    let byte = text.byte_at(pos);
+                    consumes = (bitmap.byte_at(byte / 8)
+                        & (1 << (byte % 8))) != 0;
                 } else {
                     let (cp, cp_step) = regex_decode_cp(
                         text, pos);
@@ -9396,20 +10263,26 @@ fn regex_captures_at(re: &Regex, text: &String,
 // Same span as regex_search_from.
 fn regex_captures_from(re: &Regex, text: &String,
                        start: Int) -> Option<List<Int>> {
-    var pos = start;
-    if pos < 0 {
-        pos = 0;
+    // Single-pass leftmost start (closure25), then the
+    // anchored Pike VM at that start: captures are
+    // exactly the historical per-start search's.
+    let (found, steps) = regex_leftmost_start_from(
+        re, text, start, false);
+    if found < 0 {
+        return Option::None;
     }
-    while pos <= text.len() {
-        match regex_captures_at(re, text, pos) {
-            Some(caps) => {
-                return Option::Some(caps);
-            },
-            None => {}
-        };
-        pos = pos + regex_unit_len(text, pos);
+    return regex_captures_at(re, text, found);
+}
+// Captures trying every byte offset as a candidate
+// start (mixed byte/Unicode patterns).
+fn regex_captures_any_start(re: &Regex, text: &String)
+        -> Option<List<Int>> {
+    let (found, steps) = regex_leftmost_start_from(
+        re, text, 0, true);
+    if found < 0 {
+        return Option::None;
     }
-    return Option::None;
+    return regex_captures_at(re, text, found);
 }
 fn regex_captures(re: &Regex,
                    text: &String) -> Option<List<Int>> {
@@ -11191,17 +12064,192 @@ fn regex_bytes_simulate_from(re: &RegexBytes,
     }
     return longest;
 }
+// Closure25: single-pass leftmost-start search for the
+// byte engine, the same shape as
+// regex_leftmost_start_from: inject a start thread at
+// every byte offset, keep only the smallest start
+// reaching each state at each position, stop injecting
+// once a match is recorded and follow only smaller
+// starts. O(text x states) instead of simulating from
+// every start. Returns (leftmost start or -1, steps).
+fn regex_bytes_leftmost_start_from(re: &RegexBytes,
+                                   text: &String,
+                                   from: Int)
+        -> (Int, Int) {
+    if re.kinds.len() == 0 || re.start < 0
+        || re.start >= re.kinds.len() {
+        return (0 - 1, 0);
+    }
+    var first = from;
+    if first < 0 {
+        first = 0;
+    }
+    if first > text.len() {
+        return (0 - 1, 0);
+    }
+    var seen: List<Int> = [];
+    var dedup_gen: List<Int> = [];
+    var dedup_start: List<Int> = [];
+    var i = 0;
+    while i < re.kinds.len() {
+        seen.push(0);
+        dedup_gen.push(0);
+        dedup_start.push(0);
+        i = i + 1;
+    }
+    var arrival_states: List<Int> = [];
+    var arrival_starts: List<Int> = [];
+    var best = 0 - 1;
+    var steps = 0;
+    var pos = first;
+    while pos <= text.len() {
+        var sources: List<Int> = [];
+        var k = 0;
+        while k < arrival_states.len() {
+            let state = arrival_states[k];
+            let start = arrival_starts[k];
+            if best < 0 || start < best {
+                if dedup_gen[state] != pos + 1 {
+                    dedup_gen[state] = pos + 1;
+                    dedup_start[state] = start;
+                    sources.push(state);
+                } else if start < dedup_start[state] {
+                    dedup_start[state] = start;
+                }
+            }
+            k = k + 1;
+        }
+        if best < 0 {
+            let state = re.start;
+            if dedup_gen[state] != pos + 1 {
+                dedup_gen[state] = pos + 1;
+                dedup_start[state] = pos;
+                sources.push(state);
+            } else if pos < dedup_start[state] {
+                dedup_start[state] = pos;
+            }
+        }
+        var a = 1;
+        while a < sources.len() {
+            var b = a;
+            while b > 0
+                && dedup_start[sources[b]]
+                    < dedup_start[sources[b - 1]] {
+                let tmp = sources[b];
+                sources[b] = sources[b - 1];
+                sources[b - 1] = tmp;
+                b = b - 1;
+            }
+            a = a + 1;
+        }
+        var thread_states: List<Int> = [];
+        var thread_starts: List<Int> = [];
+        var si = 0;
+        while si < sources.len() {
+            let source_start = dedup_start[sources[si]];
+            var stack: List<Int> = [sources[si]];
+            while stack.len() > 0 {
+                let at = match stack.pop() {
+                    Some(v) => v,
+                    None => 0 - 1
+                };
+                if at < 0 || seen[at] == pos + 1 {
+                    continue;
+                }
+                seen[at] = pos + 1;
+                steps = steps + 1;
+                let kind = re.kinds[at];
+                if kind == REGEX_SPLIT {
+                    stack.push(re.out1[at]);
+                    stack.push(re.out2[at]);
+                } else if kind == REGEX_EPSILON
+                    || kind == REGEX_SAVE {
+                    stack.push(re.out1[at]);
+                } else if kind == REGEX_ASSERT_START
+                    || kind == REGEX_ASSERT_END
+                    || kind == REGEX_ASSERT_WORD {
+                    if regex_bytes_assertion_passes(
+                            re, at, text, pos) {
+                        stack.push(re.out1[at]);
+                    }
+                } else {
+                    thread_states.push(at);
+                    thread_starts.push(source_start);
+                }
+            }
+            si = si + 1;
+        }
+        k = 0;
+        while k < thread_states.len() {
+            if re.kinds[thread_states[k]] == REGEX_MATCH {
+                let start = thread_starts[k];
+                if best < 0 || start < best {
+                    best = start;
+                }
+            }
+            k = k + 1;
+        }
+        if best == first {
+            return (best, steps);
+        }
+        var next_states: List<Int> = [];
+        var next_starts: List<Int> = [];
+        if pos < text.len() {
+            let byte = text.byte_at(pos);
+            k = 0;
+            while k < thread_states.len() {
+                let state = thread_states[k];
+                let start = thread_starts[k];
+                if re.kinds[state] == REGEX_CLASS
+                    && (best < 0 || start < best) {
+                    steps = steps + 1;
+                    let bitmap = re.classes[re.chars[state]];
+                    if (bitmap.byte_at(byte / 8)
+                            & (1 << (byte % 8))) != 0 {
+                        next_states.push(re.out1[state]);
+                        next_starts.push(start);
+                    }
+                }
+                k = k + 1;
+            }
+        }
+        arrival_states = next_states;
+        arrival_starts = next_starts;
+        if best >= 0 && arrival_states.len() == 0 {
+            break;
+        }
+        pos = pos + 1;
+    }
+    return (best, steps);
+}
+fn regex_bytes_search_from(re: &RegexBytes,
+                           text: &String, from: Int)
+        -> Option<(Int, Int)> {
+    let (found, steps) = regex_bytes_leftmost_start_from(
+        re, text, from);
+    if found < 0 {
+        return Option::None;
+    }
+    let end = regex_bytes_simulate_from(re, text, found);
+    if end < 0 {
+        return Option::None;
+    }
+    return Option::Some((found, end));
+}
+fn regex_bytes_captures_from(re: &RegexBytes,
+                             text: &String, from: Int)
+        -> Option<List<Int>> {
+    let (found, steps) = regex_bytes_leftmost_start_from(
+        re, text, from);
+    if found < 0 {
+        return Option::None;
+    }
+    return regex_bytes_captures_at(re, text, found);
+}
+
 fn regex_bytes_search(re: &RegexBytes, text: &String)
         -> Option<(Int, Int)> {
-    var start = 0;
-    while start <= text.len() {
-        let end = regex_bytes_simulate_from(re, text, start);
-        if end >= 0 {
-            return Option::Some((start, end));
-        }
-        start = start + 1;
-    }
-    return Option::None;
+    return regex_bytes_search_from(re, text, 0);
 }
 fn regex_bytes_full_match(re: &RegexBytes, text: &String)
         -> Bool {
@@ -11212,30 +12260,23 @@ fn regex_bytes_find_all(re: &RegexBytes, text: &String)
         -> List<Int> {
     var spans: List<Int> = [];
     var pos = 0;
-    while pos <= text.len() {
-        var found_start = 0 - 1;
-        var found_end = 0 - 1;
-        var start = pos;
-        while start <= text.len() {
-            let end = regex_bytes_simulate_from(
-                re, text, start);
-            if end >= 0 {
-                found_start = start;
-                found_end = end;
-                break;
+    var done = false;
+    while !done && pos <= text.len() {
+        match regex_bytes_search_from(re, text, pos) {
+            Some(span) => {
+                let (found_start, found_end) = span;
+                spans.push(found_start);
+                spans.push(found_end);
+                if found_end > found_start {
+                    pos = found_end;
+                } else {
+                    pos = found_end + 1;
+                }
+            },
+            None => {
+                done = true;
             }
-            start = start + 1;
-        }
-        if found_start < 0 {
-            break;
-        }
-        spans.push(found_start);
-        spans.push(found_end);
-        if found_end > found_start {
-            pos = found_end;
-        } else {
-            pos = found_end + 1;
-        }
+        };
     }
     return spans;
 }
@@ -11375,17 +12416,7 @@ fn regex_bytes_captures_at(re: &RegexBytes,
 }
 fn regex_bytes_captures(re: &RegexBytes,
         text: &String) -> Option<List<Int>> {
-    var start = 0;
-    while start <= text.len() {
-        match regex_bytes_captures_at(re, text, start) {
-            Some(caps) => {
-                return Option::Some(caps);
-            },
-            None => {}
-        };
-        start = start + 1;
-    }
-    return Option::None;
+    return regex_bytes_captures_from(re, text, 0);
 }
 
 // Closure17 stage 10: named-group lookup in byte mode,

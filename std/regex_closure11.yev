@@ -14,11 +14,13 @@
 //    (regex_bytes_*): pattern and text are raw bytes
 //    0..255, '.' is one byte, \d\w\s\b are ASCII, invalid
 //    UTF-8 is ordinary data. (?u) / no flag routes to the
-//    Unicode engine. A scoped (?-u:...) that does not wrap
-//    the whole pattern, or a bare (?-u) after pattern
-//    atoms, is refused by name (error field), never
-//    silently treated as Unicode: mixing byte and Unicode
-//    atoms in one NFA is the named remainder. Byte-mode
+//    Unicode engine. Closure25 closes the mixed-mode
+//    remainder: a scoped (?-u:...) among Unicode atoms, a
+//    bare (?-u) after pattern atoms, or (?u) re-enabling
+//    Unicode inside byte mode now compiles to one mixed
+//    byte/Unicode NFA (regex_compile_mixed in
+//    std/regex.yev; Regex11.mixed, search over every byte
+//    offset) instead of being refused. Byte-mode
 //    captures are reported by regex11_captures since
 //    closure16 (the byte NFA emits SAVE states);
 //    std/regex_bytes.yev (rb_*) remains a separate byte
@@ -57,14 +59,17 @@
 //    subject to the whole match, a null submatch counting
 //    longer than no submatch. (This is the standard's
 //    rule; glibc is known to differ on some patterns.)
-//    Implementation is an exhaustive NFA walk with a
-//    visited set on (state, position, captures) and a
-//    step budget: `complete` is false when the budget
-//    was exhausted, so a truncated answer is never
-//    presented as the POSIX answer. Worst case is
-//    exponential in pathological patterns -- that is the
-//    honest price of exact submatch-longest without a
-//    tag DFA, and the budget makes it explicit.
+//    Closure25 replaces the exhaustive walk with a tag
+//    DFA: determinized simulation keeping, per NFA state
+//    and position, the Pareto frontier of tag-register
+//    (capture) vectors, pruning only vectors another
+//    vector dominates for every group -- exact, and
+//    polynomial in text x states for the frontier sizes
+//    ambiguous patterns actually produce. The walk
+//    remains as regex11_posix_walk_at_budget, an oracle.
+//    The step budget still applies: `complete` is false
+//    when it was exhausted, so a truncated answer is
+//    never presented as the POSIX answer.
 
 import "regex.yev";
 
@@ -74,6 +79,10 @@ struct Regex11 {
     ok: Bool,
     error: String,
     byte_mode: Bool,
+    // Closure25: true when the pattern mixes byte and
+    // Unicode atoms in one NFA (re holds the mixed
+    // program; search tries every byte offset).
+    mixed: Bool,
     pattern: String,
     re: Regex,
     bre: RegexBytes
@@ -98,7 +107,7 @@ fn regex11_error(message: &String) -> Regex11 {
     return Regex11 {
         ok: false,
         error: message.slice(0, message.len()),
-        byte_mode: false, pattern: "",
+        byte_mode: false, mixed: false, pattern: "",
         re: regex11_dummy_re(),
         bre: regex11_dummy_bre()
     };
@@ -192,7 +201,9 @@ fn regex11_flags_without_u(flags: &String) -> String {
     return cleaned;
 }
 // True when `pattern` contains a scoped (?-u:...) or bare
-// (?-u) anywhere (used to refuse mixed mode by name).
+// (?-u) anywhere. Historical helper (it used to refuse
+// mixed mode by name); routing now uses
+// regex11_mode_switches, which also skips classes.
 fn regex11_contains_byte_flag(pattern: &String) -> Bool {
     var i = 0;
     while i + 2 < pattern.len() {
@@ -236,8 +247,127 @@ fn regex11_contains_byte_flag(pattern: &String) -> Bool {
     }
     return false;
 }
-// Compile with (?-u) byte-mode routing. The whole pattern
-// is either byte mode or Unicode mode.
+// Lexical scan for mode switches: (has_byte, has_unicode)
+// when a flag group anywhere in the pattern turns
+// Unicode off ((?-u), (?i-u:...)) or on ((?u)).
+// Escapes, character classes and (?#...) comments are
+// skipped, so [(?-u)] and \(\?-u\) do not count. This
+// only routes compilation; the mixed parser itself
+// validates the pattern.
+fn regex11_mode_switches(pattern: &String)
+        -> (Bool, Bool) {
+    var has_byte = false;
+    var has_unicode = false;
+    var i = 0;
+    while i < pattern.len() {
+        let b = pattern.byte_at(i);
+        if b == 92 {
+            i = i + 2;
+            continue;
+        }
+        if b == 91 {
+            // Skip a class, honouring nesting and escapes.
+            var depth = 1;
+            i = i + 1;
+            if i < pattern.len()
+                && pattern.byte_at(i) == 94 {
+                i = i + 1;
+            }
+            if i < pattern.len()
+                && pattern.byte_at(i) == 93 {
+                i = i + 1;
+            }
+            while i < pattern.len() && depth > 0 {
+                let cb = pattern.byte_at(i);
+                if cb == 92 {
+                    i = i + 2;
+                    continue;
+                }
+                if cb == 91 {
+                    depth = depth + 1;
+                } else if cb == 93 {
+                    depth = depth - 1;
+                }
+                i = i + 1;
+            }
+            continue;
+        }
+        if b == 40 && i + 2 < pattern.len()
+            && pattern.byte_at(i + 1) == 63
+            && pattern.byte_at(i + 2) == 35 {
+            // Comment group: skip to its closing paren.
+            i = i + 3;
+            while i < pattern.len()
+                && pattern.byte_at(i) != 41 {
+                i = i + 1;
+            }
+            i = i + 1;
+            continue;
+        }
+        if b == 40 && i + 1 < pattern.len()
+            && pattern.byte_at(i + 1) == 63 {
+            var j = i + 2;
+            var negated = false;
+            var saw_flag = false;
+            var is_flag_group = false;
+            while j < pattern.len() {
+                let fb = pattern.byte_at(j);
+                if fb == 41 || fb == 58 {
+                    is_flag_group = saw_flag;
+                    break;
+                }
+                let is_flag = fb == 105 || fb == 109
+                    || fb == 115 || fb == 120 || fb == 97
+                    || fb == 117 || fb == 82 || fb == 45;
+                if !is_flag {
+                    break;
+                }
+                saw_flag = true;
+                if fb == 45 {
+                    negated = true;
+                } else if fb == 117 {
+                    if negated {
+                        has_byte = true;
+                    } else {
+                        has_unicode = true;
+                    }
+                }
+                j = j + 1;
+            }
+            if is_flag_group {
+                i = j + 1;
+                continue;
+            }
+        }
+        i = i + 1;
+    }
+    return (has_byte, has_unicode);
+}
+// Compile a mixed byte/Unicode pattern (closure25):
+// (?-u) scopes are byte atoms, the rest Unicode atoms,
+// in one NFA; search tries every byte offset.
+fn regex11_compile_mixed(pattern: &String) -> Regex11 {
+    let compiled = regex_compile_mixed(pattern);
+    return match compiled {
+        Some(re) => Regex11 {
+            ok: true, error: "",
+            byte_mode: false, mixed: true,
+            pattern: regex11_copy(pattern),
+            re: re, bre: regex11_dummy_bre()
+        },
+        None => regex11_error(
+            &"invalid mixed byte/Unicode pattern")
+    };
+}
+// Compile with (?-u) routing. A pattern that is byte
+// mode throughout (leading (?-u) or a wrapping
+// (?-u:...), with no further mode switch inside) keeps
+// the historical pure byte engine; a pattern with no
+// (?-u) keeps the Unicode engine; anything that mixes
+// the two -- a scoped (?-u:...) among Unicode atoms, a
+// bare (?-u) later in the pattern, (?u) re-enabling
+// Unicode inside byte mode -- compiles to the mixed
+// NFA (closure25) instead of being refused.
 fn regex11_compile(pattern: &String) -> Regex11 {
     let (kind, flags, rest_at) =
         regex11_leading_flags(pattern);
@@ -245,26 +375,26 @@ fn regex11_compile(pattern: &String) -> Regex11 {
         return regex11_error(
             &"malformed leading flag group");
     }
-    if kind == 1 || kind == 2 {
-        if regex11_flags_byte_mode(&flags) {
-            var inner = "";
-            if kind == 1 {
-                inner = pattern.slice(rest_at,
-                                      pattern.len());
+    let (has_byte, has_unicode) =
+        regex11_mode_switches(pattern);
+    if has_byte && (kind == 1 || kind == 2)
+        && regex11_flags_byte_mode(&flags) {
+        var inner = "";
+        var wraps = true;
+        if kind == 1 {
+            inner = pattern.slice(rest_at,
+                                  pattern.len());
+        } else {
+            // Scoped group wraps the whole pattern when
+            // its closing paren is the last byte and
+            // parens balance only there.
+            if pattern.len() == 0
+                || pattern.byte_at(pattern.len() - 1)
+                    != 41 {
+                wraps = false;
             } else {
-                // Scoped group must wrap the whole pattern:
-                // its closing paren is the last byte and
-                // parens balance only there.
-                if pattern.len() == 0
-                    || pattern.byte_at(pattern.len() - 1)
-                        != 41 {
-                    return regex11_error(&(
-                        "scoped (?-u:...) must wrap the "
-                        + "whole pattern"));
-                }
                 inner = pattern.slice(rest_at,
                                       pattern.len() - 1);
-                // Reject when the group closes early.
                 var depth = 1;
                 var i = 0;
                 var early = false;
@@ -275,7 +405,6 @@ fn regex11_compile(pattern: &String) -> Regex11 {
                         continue;
                     }
                     if b == 91 {
-                        // Skip a class.
                         i = i + 1;
                         if i < inner.len()
                             && inner.byte_at(i) == 94 {
@@ -303,55 +432,51 @@ fn regex11_compile(pattern: &String) -> Regex11 {
                     i = i + 1;
                 }
                 if early || depth != 1 {
-                    return regex11_error(&(
-                        "scoped (?-u:...) must wrap the "
-                        + "whole pattern"));
+                    wraps = false;
                 }
             }
-            if regex11_contains_byte_flag(&inner) {
-                return regex11_error(&(
-                    "nested (?-u) inside byte mode is "
-                    + "not supported"));
-            }
-            let kept = regex11_flags_without_u(&flags);
-            var byte_pattern = regex11_copy(&inner);
-            if kept.len() > 0 {
-                byte_pattern = "(?" + kept + ")" + inner;
-            }
-            let compiled = regex_bytes_compile(
-                &byte_pattern);
-            return match compiled {
-                Some(bre) => Regex11 {
-                    ok: true, error: "",
-                    byte_mode: true,
-                    pattern: regex11_copy(pattern),
-                    re: regex11_dummy_re(), bre: bre
-                },
-                None => regex11_error(
-                    &"invalid byte-mode pattern")
-            };
         }
-        // Leading flags without -u: Unicode mode, but a
-        // later (?-u) would mix modes.
-        if regex11_contains_byte_flag(pattern) {
-            return regex11_error(&(
-                "mixed Unicode and (?-u) byte atoms in "
-                + "one pattern are not supported"));
+        if wraps {
+            let (inner_byte, inner_unicode) =
+                regex11_mode_switches(&inner);
+            if !inner_byte && !inner_unicode {
+                let kept = regex11_flags_without_u(&flags);
+                var byte_pattern = regex11_copy(&inner);
+                if kept.len() > 0 {
+                    byte_pattern = "(?" + kept + ")" + inner;
+                }
+                let compiled = regex_bytes_compile(
+                    &byte_pattern);
+                return match compiled {
+                    Some(bre) => Regex11 {
+                        ok: true, error: "",
+                        byte_mode: true, mixed: false,
+                        pattern: regex11_copy(pattern),
+                        re: regex11_dummy_re(), bre: bre
+                    },
+                    None => regex11_error(
+                        &"invalid byte-mode pattern")
+                };
+            }
         }
-    } else if regex11_contains_byte_flag(pattern) {
-        return regex11_error(&(
-            "mixed Unicode and (?-u) byte atoms in "
-            + "one pattern are not supported"));
+        return regex11_compile_mixed(pattern);
+    }
+    if has_byte {
+        return regex11_compile_mixed(pattern);
     }
     let compiled = regex_compile(pattern);
     return match compiled {
         Some(re) => Regex11 {
             ok: true, error: "", byte_mode: false,
+            mixed: false,
             pattern: regex11_copy(pattern),
             re: re, bre: regex11_dummy_bre()
         },
         None => regex11_error(&"invalid pattern")
     };
+}
+fn regex11_is_mixed(re: &Regex11) -> Bool {
+    return re.ok && re.mixed;
 }
 // Leftmost match span (start, end) byte offsets, or
 // (-1, -1). Byte mode: longest at the leftmost start.
@@ -363,6 +488,12 @@ fn regex11_search(re: &Regex11, text: &String)
     }
     if re.byte_mode {
         return match regex_bytes_search(&re.bre, text) {
+            Some(span) => span,
+            None => (0 - 1, 0 - 1)
+        };
+    }
+    if re.mixed {
+        return match regex_search_any_start(&re.re, text) {
             Some(span) => span,
             None => (0 - 1, 0 - 1)
         };
@@ -392,6 +523,9 @@ fn regex11_find_all(re: &Regex11, text: &String)
     if re.byte_mode {
         return regex_bytes_find_all(&re.bre, text);
     }
+    if re.mixed {
+        return regex_find_all_any_start(&re.re, text);
+    }
     return regex_find_all(&re.re, text);
 }
 fn regex11_group_count(re: &Regex11) -> Int {
@@ -413,6 +547,9 @@ fn regex11_captures(re: &Regex11, text: &String)
     }
     if re.byte_mode {
         return regex_bytes_captures(&re.bre, text);
+    }
+    if re.mixed {
+        return regex_captures_any_start(&re.re, text);
     }
     return regex_captures(&re.re, text);
 }
@@ -1158,14 +1295,29 @@ fn regex11_walk(w: &mut Regex11Walk, state: Int,
         }
         return;
     }
+    if kind == REGEX_BYTE_CLASS {
+        // Mixed-mode byte atom: one raw byte.
+        let bitmap = w.re.classes[w.re.chars[state]];
+        let byte = w.text.byte_at(pos);
+        if (bitmap.byte_at(byte / 8)
+                & (1 << (byte % 8))) != 0 {
+            regex11_walk(w, w.re.out1[state],
+                         pos + 1, caps);
+        }
+        return;
+    }
     let (cp, step) = regex_decode_cp(&w.text, pos);
     if regex_state_matches(&w.re, state, cp) {
         regex11_walk(w, w.re.out1[state], pos + step, caps);
     }
 }
+// The historical exhaustive walk, kept as an oracle:
 // POSIX captures anchored at start_pos with an explicit
-// step budget (<= 0 selects the default 2000000).
-fn regex11_posix_captures_at_budget(re: &Regex,
+// step budget (<= 0 selects the default 2000000). Its
+// worst case is exponential in ambiguous patterns;
+// regex11_posix_captures_at_budget below is the tag-DFA
+// simulation that replaced it as the default.
+fn regex11_posix_walk_at_budget(re: &Regex,
                                     text: &String,
                                     start_pos: Int,
                                     budget: Int)
@@ -1224,54 +1376,318 @@ fn regex11_posix_captures_at_budget(re: &Regex,
         captures: walk.best_caps
     };
 }
-fn regex11_posix_captures_at(re: &Regex, text: &String,
-                             start_pos: Int)
-        -> Regex11Posix {
-    return regex11_posix_captures_at_budget(
-        re, text, start_pos, 0);
-}
-// Leftmost POSIX match: earliest start with any match,
-// longest overall there, submatches longest left to
-// right.
-fn regex11_posix_captures(re: &Regex, text: &String)
-        -> Regex11Posix {
-    var start = 0;
-    var total_steps = 0;
-    while start <= text.len() {
-        let result = regex11_posix_captures_at(
-            re, text, start);
-        total_steps = total_steps + result.steps;
-        if result.found {
-            return Regex11Posix {
-                found: true,
-                complete: result.complete,
-                steps: total_steps,
-                start: result.start, end: result.end,
-                captures: regex_copy_ints(&result.captures)
-            };
+// ---------- Closure25: POSIX tag DFA ----------
+// Determinized simulation with tag registers: threads
+// are bucketed by text position, and at each position
+// the epsilon closure keeps, per NFA state, the Pareto
+// frontier of capture vectors reaching it. A capture
+// vector A dominates B when A is at least as good as B
+// for every group: a participated group beats an
+// unparticipated one; when either thread is inside the
+// group (start set, end not yet set for this entry) the
+// earlier start wins, since both threads will take the
+// same future save events from the same state and
+// position; when both are outside, the longer span
+// wins, then the earlier start. A dominated thread can
+// never lead to a better POSIX result than its
+// dominator following the identical future path, so
+// pruning it is exact -- unlike keeping only the single
+// lexicographically best vector per state, which is
+// unsound when a later group entry overwrites the
+// group that made a vector look best (the check script
+// carries such counterexamples against the walk).
+// Cost is O(text x states x frontier x groups); the
+// frontier is one vector for unambiguous patterns and
+// stayed in single digits across the randomised
+// oracle checks. The step budget still applies: if it
+// runs out, complete is false and the captures are the
+// best found so far, never presented as proven POSIX.
+fn regex11_caps_dominates(a: &List<Int>, b: &List<Int>,
+                          group_count: Int) -> Bool {
+    var g = 1;
+    while g <= group_count {
+        let a_start = a[2 * g];
+        let a_end = a[2 * g + 1];
+        let b_start = b[2 * g];
+        let b_end = b[2 * g + 1];
+        if b_start >= 0 {
+            if a_start < 0 {
+                return false;
+            }
+            let a_open = a_end < a_start;
+            let b_open = b_end < b_start;
+            if a_open || b_open {
+                if a_start > b_start {
+                    return false;
+                }
+            } else {
+                let a_len = a_end - a_start;
+                let b_len = b_end - b_start;
+                if a_len < b_len {
+                    return false;
+                }
+                if a_len == b_len && a_start > b_start {
+                    return false;
+                }
+            }
         }
-        if !result.complete {
-            return Regex11Posix {
-                found: false, complete: false,
-                steps: total_steps,
-                start: 0 - 1, end: 0 - 1,
-                captures: regex_copy_ints(&result.captures)
-            };
-        }
-        start = start + regex_unit_len(text, start);
+        g = g + 1;
     }
+    return true;
+}
+fn regex11_posix_tdfa_at_budget(re: &Regex,
+                                text: &String,
+                                start_pos: Int,
+                                budget: Int)
+        -> Regex11Posix {
     var caps0: List<Int> = [];
     var i = 0;
     while i < 2 * (re.group_count + 1) {
         caps0.push(0 - 1);
         i = i + 1;
     }
-    return Regex11Posix {
-        found: false, complete: true,
-        steps: total_steps,
-        start: 0 - 1, end: 0 - 1,
+    if start_pos < 0 || start_pos > text.len()
+        || re.kinds.len() == 0 {
+        return Regex11Posix {
+            found: false, complete: true, steps: 0,
+            start: 0 - 1, end: 0 - 1,
             captures: regex_copy_ints(&caps0)
+        };
+    }
+    caps0[0] = start_pos;
+    let limit = if budget > 0 { budget } else { 2000000 };
+    var bucket_states: List<List<Int>> = [];
+    var bucket_caps: List<List<List<Int>>> = [];
+    i = 0;
+    while i <= text.len() {
+        var empty_states: List<Int> = [];
+        var empty_caps: List<List<Int>> = [];
+        bucket_states.push(empty_states);
+        bucket_caps.push(empty_caps);
+        i = i + 1;
+    }
+    bucket_states[start_pos].push(re.start);
+    bucket_caps[start_pos].push(regex_copy_ints(&caps0));
+    var pending = 1;
+    var steps = 0;
+    var exhausted = false;
+    var best_end = 0 - 1;
+    var best_caps = regex_copy_ints(&caps0);
+    var pos = start_pos;
+    while pos <= text.len() && !exhausted {
+        pending = pending - bucket_states[pos].len();
+        // Pareto frontier of capture vectors per state
+        // at this position.
+        var frontier: List<List<List<Int>>> = [];
+        i = 0;
+        while i < re.kinds.len() {
+            var empty_frontier: List<List<Int>> = [];
+            frontier.push(empty_frontier);
+            i = i + 1;
+        }
+        var stack_states: List<Int> = [];
+        var stack_caps: List<List<Int>> = [];
+        var k = 0;
+        while k < bucket_states[pos].len() {
+            stack_states.push(bucket_states[pos][k]);
+            stack_caps.push(regex_copy_ints(
+                &bucket_caps[pos][k]));
+            k = k + 1;
+        }
+        while stack_states.len() > 0 && !exhausted {
+            let at = match stack_states.pop() {
+                Some(v) => v,
+                None => 0 - 1,
+            };
+            var empty_caps: List<Int> = [];
+            let caps = match stack_caps.pop() {
+                Some(v) => v,
+                None => empty_caps,
+            };
+            if at < 0 {
+                continue;
+            }
+            steps = steps + 1;
+            if steps > limit {
+                exhausted = true;
+                break;
+            }
+            var dominated = false;
+            var f = 0;
+            while f < frontier[at].len() {
+                if regex11_caps_dominates(
+                        &frontier[at][f], &caps,
+                        re.group_count) {
+                    dominated = true;
+                }
+                f = f + 1;
+            }
+            if dominated {
+                continue;
+            }
+            var kept: List<List<Int>> = [];
+            f = 0;
+            while f < frontier[at].len() {
+                if !regex11_caps_dominates(
+                        &caps, &frontier[at][f],
+                        re.group_count) {
+                    kept.push(regex_copy_ints(
+                        &frontier[at][f]));
+                }
+                f = f + 1;
+            }
+            kept.push(regex_copy_ints(&caps));
+            frontier[at] = kept;
+            let kind = re.kinds[at];
+            if kind == REGEX_SPLIT {
+                stack_states.push(re.out1[at]);
+                stack_caps.push(regex_copy_ints(&caps));
+                stack_states.push(re.out2[at]);
+                stack_caps.push(regex_copy_ints(&caps));
+            } else if kind == REGEX_EPSILON {
+                stack_states.push(re.out1[at]);
+                stack_caps.push(regex_copy_ints(&caps));
+            } else if kind == REGEX_SAVE {
+                var next_caps = regex_copy_ints(&caps);
+                next_caps[re.chars[at]] = pos;
+                stack_states.push(re.out1[at]);
+                stack_caps.push(next_caps);
+            } else if kind == REGEX_ASSERT_START
+                || kind == REGEX_ASSERT_END
+                || kind == REGEX_ASSERT_WORD {
+                if regex_assertion_passes(re, at, text,
+                                          pos) {
+                    stack_states.push(re.out1[at]);
+                    stack_caps.push(
+                        regex_copy_ints(&caps));
+                }
+            }
+        }
+        if exhausted {
+            break;
+        }
+        // Record matches at this position, then consume.
+        var state = 0;
+        while state < re.kinds.len() && !exhausted {
+            var f = 0;
+            while f < frontier[state].len() {
+                steps = steps + 1;
+                if steps > limit {
+                    exhausted = true;
+                    break;
+                }
+                if re.kinds[state] == REGEX_MATCH {
+                    var final_caps = regex_copy_ints(
+                        &frontier[state][f]);
+                    final_caps[0] = start_pos;
+                    final_caps[1] = pos;
+                    if pos > best_end
+                        || (pos == best_end
+                            && regex11_caps_better(
+                                &final_caps, &best_caps)) {
+                        best_end = pos;
+                        best_caps = final_caps;
+                    }
+                } else {
+                    let step = regex_consume_step(
+                        re, state, text, pos);
+                    if step > 0 {
+                        bucket_states[pos + step].push(
+                            re.out1[state]);
+                        bucket_caps[pos + step].push(
+                            regex_copy_ints(
+                                &frontier[state][f]));
+                        pending = pending + 1;
+                    }
+                }
+                f = f + 1;
+            }
+            state = state + 1;
+        }
+        if pending <= 0 {
+            break;
+        }
+        pos = pos + 1;
+    }
+    if best_end < 0 {
+        return Regex11Posix {
+            found: false,
+            complete: !exhausted,
+            steps: steps,
+            start: 0 - 1, end: 0 - 1,
+            captures: regex_copy_ints(&caps0)
+        };
+    }
+    return Regex11Posix {
+        found: true,
+        complete: !exhausted,
+        steps: steps,
+        start: start_pos, end: best_end,
+        captures: best_caps
     };
+}
+// POSIX captures anchored at start_pos with an explicit
+// step budget (<= 0 selects the default 2000000).
+// Closure25: this is the tag-DFA simulation above; the
+// exhaustive walk remains available as
+// regex11_posix_walk_at_budget.
+fn regex11_posix_captures_at_budget(re: &Regex,
+                                    text: &String,
+                                    start_pos: Int,
+                                    budget: Int)
+        -> Regex11Posix {
+    return regex11_posix_tdfa_at_budget(re, text,
+                                        start_pos, budget);
+}
+fn regex11_posix_captures_at(re: &Regex, text: &String,
+                             start_pos: Int)
+        -> Regex11Posix {
+    return regex11_posix_captures_at_budget(
+        re, text, start_pos, 0);
+}
+// Leftmost POSIX match: earliest start with any match
+// (single-pass scan, closure25), longest overall there,
+// submatches longest left to right (tag DFA).
+fn regex11_posix_captures_from(re: &Regex,
+                               text: &String,
+                               any_start: Bool)
+        -> Regex11Posix {
+    let (found, scan_steps) = regex_leftmost_start_from(
+        re, text, 0, any_start);
+    if found < 0 {
+        var caps0: List<Int> = [];
+        var i = 0;
+        while i < 2 * (re.group_count + 1) {
+            caps0.push(0 - 1);
+            i = i + 1;
+        }
+        return Regex11Posix {
+            found: false, complete: true,
+            steps: scan_steps,
+            start: 0 - 1, end: 0 - 1,
+            captures: caps0
+        };
+    }
+    let result = regex11_posix_captures_at(re, text,
+                                           found);
+    return Regex11Posix {
+        found: result.found,
+        complete: result.complete,
+        steps: scan_steps + result.steps,
+        start: result.start, end: result.end,
+        captures: regex_copy_ints(&result.captures)
+    };
+}
+fn regex11_posix_captures(re: &Regex, text: &String)
+        -> Regex11Posix {
+    return regex11_posix_captures_from(re, text, false);
+}
+// Leftmost POSIX match trying every byte offset as a
+// candidate start, for mixed byte/Unicode patterns.
+fn regex11_posix_captures_any_start(re: &Regex,
+                                    text: &String)
+        -> Regex11Posix {
+    return regex11_posix_captures_from(re, text, true);
 }
 // Convenience: compile (Unicode, leftmost-longest) and
 // take POSIX captures. found=false with complete=true
@@ -1282,6 +1698,21 @@ fn regex11_posix_search(pattern: &String, text: &String)
     let compiled = regex_compile(pattern);
     return match compiled {
         Some(re) => regex11_posix_captures(&re, text),
+        None => Regex11Posix {
+            found: false, complete: true, steps: 0,
+            start: 0 - 1, end: 0 - 1, captures: []
+        }
+    };
+}
+// Convenience: compile mixed byte/Unicode and take
+// POSIX captures over every byte offset.
+fn regex11_posix_search_mixed(pattern: &String,
+                              text: &String)
+        -> Regex11Posix {
+    let compiled = regex_compile_mixed(pattern);
+    return match compiled {
+        Some(re) => regex11_posix_captures_any_start(
+            &re, text),
         None => Regex11Posix {
             found: false, complete: true, steps: 0,
             start: 0 - 1, end: 0 - 1, captures: []
