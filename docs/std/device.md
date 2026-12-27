@@ -12,9 +12,13 @@ are no sensors (battery, GPS, accelerometer), no display or
 input devices, and no non-Linux backend yet; on a system
 without /proc every reading reports unknown.
 
+## Status
+
+**(3) not yet complete in the documents' full sense** — component `device`; audit basis: not in (1)/(2) audit lists; named remainders remain (closure33-audit counter). See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/device.yev";
@@ -58,8 +62,8 @@ mem_known=true
 - `struct DeviceBattery`
 - `struct DeviceNetCounters`
 - `struct DeviceMount`
-- `struct DeviceDiskUsage`
 - `struct DeviceProcess`
+- `struct DeviceDiskUsage`
 
 ## Functions
 

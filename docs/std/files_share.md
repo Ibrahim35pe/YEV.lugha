@@ -27,9 +27,13 @@ that MIME type and size; eligibility is listable first.
 * URI grants expire, are revocable, and write grants are
 only ever issued into inbox/temp -- never documents.
 
+## Status
+
+**(2) complete except deferred device/platform proof** — component `files_share`; audit basis: closure16-d (2) list #7. See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/files_share.yev";

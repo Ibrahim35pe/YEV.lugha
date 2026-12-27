@@ -64,13 +64,35 @@ h2c both directions, socket timeouts (config.timeout_ms),
 RFC 9218 priority fields + PRIORITY_UPDATE and a
 prioritised DATA batch scheduler, Alt-Svc parsing and a
 connection-coalescing decision, extended CONNECT helper.
-Honest limits: no background reader thread (the caller
-drives the event pump; a timeout bounds each read/write),
-no 0-RTT, one connection object is single-threaded.
+Closure batch 11: extended CONNECT (RFC 8441) completed --
+SETTINGS_ENABLE_CONNECT_PROTOCOL advertised by an opted-in
+server (config.enable_connect_protocol), required by the
+client before opening a tunnel, :protocol validated
+(exactly once, CONNECT only, :authority required), and a
+server tunnel handler (http2_serve_connection_with_connect)
+that accepts/rejects the tunnel and echoes DATA until
+END_STREAM instead of buffering it as a request body.
+Closure batch 12: a stream-callback tunnel handler
+(http2_serve_connection_with_tunnel: on_data consumes
+each DATA chunk and returns the reply bytes / close
+decision) beside the echo/greeting decision API, and a
+background reader (http2_background_start: a reader
+thread pumps frames into an event channel while the
+caller sends through the shared, mutex-guarded
+connection).
+Honest limits: no 0-RTT; one bare Http2Conn object is
+single-threaded (share it only through
+Http2Background); a background send that blocks on flow
+control pumps inline under the lock, queueing events
+for the reader to deliver afterwards.
+
+## Status
+
+**(3) not yet complete in the documents' full sense** — component `http2`; audit basis: not in (1)/(2) audit lists; named remainders remain (closure33-audit counter). See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
 
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/http2.yev";
@@ -134,17 +156,21 @@ u16=4660
 - `struct Http2Request`
 - `struct Http2ServerResponse`
 - `struct Http2Assembly`
+- `struct Http2ConnectDecision`
+- `struct Http2TunnelReply`
+- `struct Http2TunnelDecision`
 - `struct Http2DataChunk`
 - `struct Http2AltSvc`
 - `struct Http2Http1Head`
+- `struct Http2Background`
 
 ## Constants
 
-`HTTP2_FRAME_DATA`, `HTTP2_FRAME_HEADERS`, `HTTP2_FRAME_PRIORITY`, `HTTP2_FRAME_RST_STREAM`, `HTTP2_FRAME_SETTINGS`, `HTTP2_FRAME_PUSH_PROMISE`, `HTTP2_FRAME_PING`, `HTTP2_FRAME_GOAWAY`, `HTTP2_FRAME_WINDOW_UPDATE`, `HTTP2_FRAME_CONTINUATION`, `HTTP2_FRAME_PRIORITY_UPDATE`, `HTTP2_FLAG_END_STREAM`, `HTTP2_FLAG_ACK`, `HTTP2_FLAG_END_HEADERS`, `HTTP2_FLAG_PADDED`, `HTTP2_FLAG_PRIORITY`, `HTTP2_NO_ERROR`, `HTTP2_PROTOCOL_ERROR`, `HTTP2_INTERNAL_ERROR`, `HTTP2_FLOW_CONTROL_ERROR`, `HTTP2_SETTINGS_TIMEOUT`, `HTTP2_STREAM_CLOSED`, `HTTP2_FRAME_SIZE_ERROR`, `HTTP2_REFUSED_STREAM`, `HTTP2_CANCEL`, `HTTP2_COMPRESSION_ERROR`, `HTTP2_CONNECT_ERROR`, `HTTP2_ENHANCE_YOUR_CALM`, `HTTP2_INADEQUATE_SECURITY`, `HTTP2_HTTP_1_1_REQUIRED`, `HTTP2_SETTINGS_HEADER_TABLE_SIZE`, `HTTP2_SETTINGS_ENABLE_PUSH`, `HTTP2_SETTINGS_MAX_CONCURRENT_STREAMS`, `HTTP2_SETTINGS_INITIAL_WINDOW_SIZE`, `HTTP2_SETTINGS_MAX_FRAME_SIZE`, `HTTP2_SETTINGS_MAX_HEADER_LIST_SIZE`, `HTTP2_PREFACE`, `HTTP2_DEFAULT_WINDOW`, `HTTP2_MAX_WINDOW`, `HTTP2_MIN_MAX_FRAME`, `HTTP2_MAX_MAX_FRAME`, `HTTP2_STATE_IDLE`, `HTTP2_STATE_OPEN`, `HTTP2_STATE_HALF_CLOSED_LOCAL`, `HTTP2_STATE_HALF_CLOSED_REMOTE`, `HTTP2_STATE_CLOSED`, `HTTP2_EVENT_HEADERS`, `HTTP2_EVENT_DATA`, `HTTP2_EVENT_TRAILERS`, `HTTP2_EVENT_RST_RECEIVED`, `HTTP2_EVENT_GOAWAY_RECEIVED`, `HTTP2_EVENT_PING_ACK`, `HTTP2_EVENT_SETTINGS`, `HTTP2_EVENT_SETTINGS_ACK`, `HTTP2_EVENT_WINDOW_UPDATE`, `HTTP2_EVENT_PRIORITY`, `HTTP2_EVENT_CLOSED`, `HTTP2_EVENT_ERROR`, `HTTP2_EVENT_STREAM_ERROR`, `HTTP2_EVENT_INFORMATIONAL`, `HTTP2_EVENT_PUSH_PROMISE`, `HTTP2_EVENT_PRIORITY_UPDATE`
+`HTTP2_FRAME_DATA`, `HTTP2_FRAME_HEADERS`, `HTTP2_FRAME_PRIORITY`, `HTTP2_FRAME_RST_STREAM`, `HTTP2_FRAME_SETTINGS`, `HTTP2_FRAME_PUSH_PROMISE`, `HTTP2_FRAME_PING`, `HTTP2_FRAME_GOAWAY`, `HTTP2_FRAME_WINDOW_UPDATE`, `HTTP2_FRAME_CONTINUATION`, `HTTP2_FRAME_PRIORITY_UPDATE`, `HTTP2_FLAG_END_STREAM`, `HTTP2_FLAG_ACK`, `HTTP2_FLAG_END_HEADERS`, `HTTP2_FLAG_PADDED`, `HTTP2_FLAG_PRIORITY`, `HTTP2_NO_ERROR`, `HTTP2_PROTOCOL_ERROR`, `HTTP2_INTERNAL_ERROR`, `HTTP2_FLOW_CONTROL_ERROR`, `HTTP2_SETTINGS_TIMEOUT`, `HTTP2_STREAM_CLOSED`, `HTTP2_FRAME_SIZE_ERROR`, `HTTP2_REFUSED_STREAM`, `HTTP2_CANCEL`, `HTTP2_COMPRESSION_ERROR`, `HTTP2_CONNECT_ERROR`, `HTTP2_ENHANCE_YOUR_CALM`, `HTTP2_INADEQUATE_SECURITY`, `HTTP2_HTTP_1_1_REQUIRED`, `HTTP2_SETTINGS_HEADER_TABLE_SIZE`, `HTTP2_SETTINGS_ENABLE_PUSH`, `HTTP2_SETTINGS_MAX_CONCURRENT_STREAMS`, `HTTP2_SETTINGS_INITIAL_WINDOW_SIZE`, `HTTP2_SETTINGS_MAX_FRAME_SIZE`, `HTTP2_SETTINGS_MAX_HEADER_LIST_SIZE`, `HTTP2_SETTINGS_ENABLE_CONNECT_PROTOCOL`, `HTTP2_PREFACE`, `HTTP2_DEFAULT_WINDOW`, `HTTP2_MAX_WINDOW`, `HTTP2_MIN_MAX_FRAME`, `HTTP2_MAX_MAX_FRAME`, `HTTP2_STATE_IDLE`, `HTTP2_STATE_OPEN`, `HTTP2_STATE_HALF_CLOSED_LOCAL`, `HTTP2_STATE_HALF_CLOSED_REMOTE`, `HTTP2_STATE_CLOSED`, `HTTP2_EVENT_HEADERS`, `HTTP2_EVENT_DATA`, `HTTP2_EVENT_TRAILERS`, `HTTP2_EVENT_RST_RECEIVED`, `HTTP2_EVENT_GOAWAY_RECEIVED`, `HTTP2_EVENT_PING_ACK`, `HTTP2_EVENT_SETTINGS`, `HTTP2_EVENT_SETTINGS_ACK`, `HTTP2_EVENT_WINDOW_UPDATE`, `HTTP2_EVENT_PRIORITY`, `HTTP2_EVENT_CLOSED`, `HTTP2_EVENT_ERROR`, `HTTP2_EVENT_STREAM_ERROR`, `HTTP2_EVENT_INFORMATIONAL`, `HTTP2_EVENT_PUSH_PROMISE`, `HTTP2_EVENT_PRIORITY_UPDATE`
 
 ## Functions
 
-153 top-level functions. Methods on the types above are documented by their declarations in `std/http2.yev` and by `yevc doc std/http2.yev`.
+194 top-level functions. Methods on the types above are documented by their declarations in `std/http2.yev` and by `yevc doc std/http2.yev`.
 
 ```text
 fn http2_error_name(code: Int) -> String
@@ -247,6 +273,7 @@ fn http2_conn_process_header_block(conn: &mut Http2Conn, stream_id: Int, block: 
 fn http2_conn_process_data(conn: &mut Http2Conn, frame: &Http2Frame) -> Bool
 fn http2_conn_process_settings(conn: &mut Http2Conn, frame: &Http2Frame) -> Bool
 fn http2_conn_pump(conn: &mut Http2Conn) -> Bool
+fn http2_conn_pump_mode(conn: &mut Http2Conn, allow_timeout: Bool) -> Int
 fn http2_conn_next_event(conn: &mut Http2Conn) -> Http2Event
 fn http2_conn_wait_settings(conn: &mut Http2Conn) -> String
 fn http2_client_connect(host: &String, port: Int, config: Http2Config) -> Result<Http2Conn, String>
@@ -257,6 +284,11 @@ fn http2_server_accept_tls(fd: Int, cert_chain_pem: &String, private_key_pem: &S
 fn http2_server_listen_accept(port: Int, config: Http2Config) -> Result<Http2Conn, String>
 fn http2_server_listen_accept_tls(port: Int, cert_chain_pem: &String, private_key_pem: &String, config: Http2Config) -> Result<Http2Conn, String>
 fn http2_clone_response(response: &Http2Response) -> Http2Response
+fn http2_client_open_request_head(conn: &mut Http2Conn, method: &String, scheme: &String, path: &String, authority: &String, headers: &List<Http2Header>, body_len: Int) -> Result<Int, String>
+fn http2_client_try_send_body(conn: &mut Http2Conn, stream_id: Int, data: &String, end_stream: Bool) -> Result<Int, String>
+fn http2_client_pump(conn: &mut Http2Conn) -> Bool
+fn http2_client_open_request(conn: &mut Http2Conn, method: &String, scheme: &String, path: &String, authority: &String, headers: &List<Http2Header>, body: &String) -> Result<Int, String>
+fn http2_client_collect_response(conn: &mut Http2Conn, stream_id: Int) -> Result<Http2Response, String>
 fn http2_client_request(conn: &mut Http2Conn, method: &String, scheme: &String, path: &String, authority: &String, headers: &List<Http2Header>, body: &String) -> Result<Http2Response, String>
 fn http2_client_get(conn: &mut Http2Conn, path: &String, authority: &String) -> Result<Http2Response, String>
 fn http2_client_fetch(host: &String, port: Int, path: &String, authority: &String) -> Result<Http2Response, String>
@@ -264,10 +296,25 @@ fn http2_client_fetch_tls(host: &String, port: Int, server_name: &String, ca_pem
 fn http2_server_response(status: Int, body: &String) -> Http2ServerResponse
 fn http2_text_response(status: Int, body: &String) -> Http2ServerResponse
 fn http2_serve_send_response(conn: &mut Http2Conn, request: &Http2Request, response: &Http2ServerResponse) -> String
+fn http2_connect_accept(echo: Bool, greeting: &String) -> Http2ConnectDecision
+fn http2_connect_reject(status: Int) -> Http2ConnectDecision
+fn http2_tunnel_reply(data: &String) -> Http2TunnelReply
+fn http2_tunnel_reply_close(data: &String) -> Http2TunnelReply
+fn http2_tunnel_discard(request: Http2Request, data: String, end_stream: Bool) -> Http2TunnelReply
+fn http2_tunnel_echo(request: Http2Request, data: String, end_stream: Bool) -> Http2TunnelReply
+fn http2_tunnel_accept(greeting: &String, on_data: fn(Http2Request, String, Bool) -> Http2TunnelReply) -> Http2TunnelDecision
+fn http2_tunnel_accept_with_headers(status: Int, headers: &List<Http2Header>, greeting: &String, on_data: fn(Http2Request, String, Bool) -> Http2TunnelReply) -> Http2TunnelDecision
+fn http2_tunnel_reject(status: Int) -> Http2TunnelDecision
 fn http2_clone_request(request: &Http2Request) -> Http2Request
-fn http2_serve_connection_inner(conn: &mut Http2Conn, handlers: &List<fn(Http2Request) -> Http2ServerResponse>) -> String
+fn http2_serve_connection_inner(conn: &mut Http2Conn, handlers: &List<fn(Http2Request) -> Http2ServerResponse>, connect_handlers: &List<fn(Http2Request) -> Http2ConnectDecision>) -> String
+fn http2_serve_connection_inner_tunnel( conn: &mut Http2Conn, handlers: &List<fn(Http2Request) -> Http2ServerResponse>, connect_handlers: &List<fn(Http2Request) -> Http2ConnectDecision>, tunnel_handlers: &List<fn(Http2Request) -> Http2TunnelDecision>) -> String
 fn http2_serve_connection(conn: &mut Http2Conn, handler: fn(Http2Request) -> Http2ServerResponse) -> String
+fn http2_serve_connection_with_connect( conn: &mut Http2Conn, handler: fn(Http2Request) -> Http2ServerResponse, connect_handler: fn(Http2Request) -> Http2ConnectDecision) -> String
 fn http2_serve_once(port: Int, config: Http2Config, handler: fn(Http2Request) -> Http2ServerResponse) -> String
+fn http2_serve_once_with_connect(port: Int, config: Http2Config, handler: fn(Http2Request) -> Http2ServerResponse, connect_handler: fn(Http2Request) -> Http2ConnectDecision) -> String
+fn http2_serve_connection_with_tunnel( conn: &mut Http2Conn, handler: fn(Http2Request) -> Http2ServerResponse, tunnel_handler: fn(Http2Request) -> Http2TunnelDecision) -> String
+fn http2_serve_once_with_tunnel(port: Int, config: Http2Config, handler: fn(Http2Request) -> Http2ServerResponse, tunnel_handler: fn(Http2Request) -> Http2TunnelDecision) -> String
+fn http2_serve_once_tls_with_tunnel(port: Int, cert_chain_pem: &String, private_key_pem: &String, config: Http2Config, handler: fn(Http2Request) -> Http2ServerResponse, tunnel_handler: fn(Http2Request) -> Http2TunnelDecision) -> String
 fn http2_serve(port: Int, config: Http2Config, handler: fn(Http2Request) -> Http2ServerResponse) -> String
 fn http2_serve_once_tls(port: Int, cert_chain_pem: &String, private_key_pem: &String, config: Http2Config, handler: fn(Http2Request) -> Http2ServerResponse) -> String
 fn http2_serve_tls(port: Int, cert_chain_pem: &String, private_key_pem: &String, config: Http2Config, handler: fn(Http2Request) -> Http2ServerResponse) -> String
@@ -282,6 +329,8 @@ fn http2_conn_process_push_promise(conn: &mut Http2Conn, parent_id: Int, promise
 fn http2_conn_send_push_promise(conn: &mut Http2Conn, parent_id: Int, headers: &List<Http2Header>) -> Http2OpenResult
 fn http2_conn_push_resource(conn: &mut Http2Conn, parent_id: Int, path: &String, authority: &String, content_type: &String, body: &String) -> String
 fn http2_serve_connection_with_pushes( conn: &mut Http2Conn, handler: fn(Http2Request) -> Http2ServerResponse, pushes: &List<Http2PushResource>) -> String
+fn http2_conn_set_push_provider(conn: &mut Http2Conn, provider: fn(&Http2Request, &Http2ServerResponse) -> List<Http2PushResource>) -> Unit
+fn http2_serve_connection_with_push_provider( conn: &mut Http2Conn, handler: fn(Http2Request) -> Http2ServerResponse, provider: fn(&Http2Request, &Http2ServerResponse) -> List<Http2PushResource>) -> String
 fn http2_conn_open_extended_connect(conn: &mut Http2Conn, protocol: &String, scheme: &String, path: &String, authority: &String, headers: &List<Http2Header>) -> Http2OpenResult
 fn http2_lower_ascii(s: &String) -> String
 fn http2_trim(s: &String) -> String
@@ -300,4 +349,22 @@ fn http2_header_has_token(value: &String, token: &String) -> Bool
 fn http2_read_http1_head(fd: Int) -> Result<Http2Http1Head, String>
 fn http2_client_connect_upgrade(host: &String, port: Int, path: &String, authority: &String, config: Http2Config) -> Result<Http2Conn, String>
 fn http2_server_accept_upgrade(fd: Int, config: Http2Config) -> Result<Http2Conn, String>
+fn http2_background_drain(conn: &mut Http2Conn) -> List<Http2Event>
+fn http2_background_reader( shared: Mutex<Http2Conn>, events: Channel<Http2Event>, stop: Channel<Int>, poll_ms: Int) -> Int
+fn http2_background_start(conn: Http2Conn, poll_ms: Int, event_capacity: Int) -> Http2Background
+fn http2_background_next(bg: &Http2Background) -> Http2Event
+fn http2_background_try_next(bg: &Http2Background) -> Option<Http2Event>
+fn http2_background_is_closed(bg: &Http2Background) -> Bool
+fn http2_background_stream_state(bg: &Http2Background, stream_id: Int) -> Int
+fn http2_background_error(bg: &Http2Background) -> String
+fn http2_background_wait_settings(bg: &Http2Background, timeout_ms: Int) -> String
+fn http2_background_open_stream(bg: &Http2Background, headers: &List<Http2Header>, end_stream: Bool) -> Http2OpenResult
+fn http2_background_open_extended_connect( bg: &Http2Background, protocol: &String, scheme: &String, path: &String, authority: &String, headers: &List<Http2Header>) -> Http2OpenResult
+fn http2_background_send_headers(bg: &Http2Background, stream_id: Int, headers: &List<Http2Header>, end_stream: Bool) -> String
+fn http2_background_send_data(bg: &Http2Background, stream_id: Int, data: &String, end_stream: Bool) -> String
+fn http2_background_send_ping(bg: &Http2Background, data: &String) -> String
+fn http2_background_reset(bg: &Http2Background, stream_id: Int, error_code: Int) -> Bool
+fn http2_background_send_goaway(bg: &Http2Background, error_code: Int, debug: &String) -> String
+fn http2_background_send_window_update( bg: &Http2Background, stream_id: Int, increment: Int) -> String
+fn http2_background_close(bg: Http2Background) -> Int
 ```

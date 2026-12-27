@@ -11,9 +11,13 @@ Building output by concatenating one character at a time is O(n^2)
 copied bytes and OOMs on large inputs with the current runtime
 allocator, so encoders collect pieces and join them pairwise.
 
+## Status
+
+**(3) not yet complete in the documents' full sense** — component `encoding`; audit basis: not in (1)/(2) audit lists; named remainders remain (closure33-audit counter). See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/encoding.yev";
@@ -51,9 +55,18 @@ base64=WUVW
 decoded=YEV
 ```
 
+## Types
+
+- `struct EncodingEncoder`
+- `struct EncodingDecoder`
+
+## Constants
+
+`ENCODING_STREAM_BASE64`, `ENCODING_STREAM_BASE64URL`, `ENCODING_STREAM_BASE32`, `ENCODING_STREAM_BASE32HEX`, `ENCODING_STREAM_HEX`, `ENCODING_STREAM_Z85`, `ENCODING_STREAM_CROCKFORD`, `ENCODING_STREAM_BASE85`, `ENCODING_STREAM_ASCII85`, `ENCODING_STREAM_QUOTED_PRINTABLE`
+
 ## Functions
 
-68 top-level functions. Methods on the types above are documented by their declarations in `std/encoding.yev` and by `yevc doc std/encoding.yev`.
+92 top-level functions. Methods on the types above are documented by their declarations in `std/encoding.yev` and by `yevc doc std/encoding.yev`.
 
 ```text
 fn encoding_join_pieces(parts: List<String>) -> String
@@ -124,4 +137,28 @@ fn ascii85_decode_bytes(s: &String) -> Option<List<Int> >
 fn ascii85_decode(s: &String) -> Option<String>
 fn quoted_printable_encode(s: &String) -> String
 fn quoted_printable_decode(s: &String) -> Option<String>
+fn encoding_z85_alphabet() -> String
+fn encoding_z85_value(b: Int) -> Int
+fn z85_encode_bytes(bytes: &List<Int>) -> Option<String>
+fn z85_encode(s: &String) -> Option<String>
+fn z85_decode_bytes(s: &String) -> Option<List<Int> >
+fn z85_decode(s: &String) -> Option<String>
+fn encoding_crockford_alphabet() -> String
+fn crockford_encode_bytes(bytes: &List<Int>) -> Option<String>
+fn crockford_encode(s: &String) -> Option<String>
+fn encoding_crockford_value(b: Int) -> Int
+fn crockford_decode_bytes(s: &String) -> Option<List<Int> >
+fn crockford_decode(s: &String) -> Option<String>
+fn encoding_stream_group(kind: Int) -> Int
+fn encoding_stream_text_group(kind: Int) -> Int
+fn encoding_encoder_new(kind: Int) -> Option<EncodingEncoder>
+fn encoding_decoder_new(kind: Int) -> Option<EncodingDecoder>
+fn encoding_stream_encode_group(kind: Int, bytes: &List<Int>) -> Option<String>
+fn encoding_qp_token(b: Int, literal_ws: Bool) -> String
+fn encoding_qp_emit(enc: &mut EncodingEncoder, pieces: &mut List<String>, token: &String) -> Unit
+fn encoding_encoder_update(enc: &mut EncodingEncoder, chunk: &List<Int>) -> Option<String>
+fn encoding_encoder_finish(enc: &mut EncodingEncoder) -> Option<String>
+fn encoding_stream_decode_group(kind: Int, text: &String) -> Option<List<Int> >
+fn encoding_decoder_update(dec: &mut EncodingDecoder, chunk: &String) -> Option<List<Int> >
+fn encoding_decoder_finish(dec: &mut EncodingDecoder) -> Option<List<Int> >
 ```

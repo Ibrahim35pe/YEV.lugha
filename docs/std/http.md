@@ -8,14 +8,19 @@ Reading a request: tcp_recv returns at most one TCP segment
 complete AND Content-Length body bytes have arrived, however the
 request was fragmented. Limits are explicit: a header block over
 64 KiB gets 431, a body over 16 MiB gets 413, a malformed request
-line / Content-Length gets 400, and Transfer-Encoding (chunked
-request bodies are not decoded) gets 501 -- never a silently
+line / Content-Length gets 400, and a non-chunked final
+Transfer-Encoding gets 501 (chunked bodies are decoded by
+the *_full and persistent buffered readers) -- never a silently
 truncated request handed to the handler. "Expect: 100-continue"
 is answered so clients that wait before sending the body proceed.
 
+## Status
+
+**(3) not yet complete in the documents' full sense** — component `http`; audit basis: not in (1)/(2) audit lists; named remainders remain (closure33-audit counter). See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/http.yev";

@@ -31,9 +31,35 @@ removed), every outstanding token is invalidated -- the
 classic "new finger added by whoever held the unlocked
 phone" hole is closed by construction.
 
+Adapter status (closure36-c): DECISION/POLICY LAYER ONLY
+in std. A real BiometricPrompt flow exists in
+android/java/com/yev/tasks/YevHardwareSessions.java
+(startBiometric, compile-verified, verdict only) but
+nothing instantiates or calls it, the Tasks manifest
+declares no USE_BIOMETRIC permission, and there is no
+generic YEV-facing biometric channel yet; the C bridge
+only probes fingerprint/face hardware facts. iOS
+LocalAuthentication has no adapter.
+
+## Adapter status
+
+Adapter status (closure36-c): DECISION/POLICY LAYER ONLY
+in std. A real BiometricPrompt flow exists in
+android/java/com/yev/tasks/YevHardwareSessions.java
+(startBiometric, compile-verified, verdict only) but
+nothing instantiates or calls it, the Tasks manifest
+declares no USE_BIOMETRIC permission, and there is no
+generic YEV-facing biometric channel yet; the C bridge
+only probes fingerprint/face hardware facts. iOS
+LocalAuthentication has no adapter.
+
+## Status
+
+**(3) not yet complete in the documents' full sense** — component `biometric`; audit basis: not in (1)/(2) audit lists; named remainders remain (closure33-audit counter). See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/biometric.yev";
@@ -83,11 +109,11 @@ blank=true
 
 ## Constants
 
-`BIO_KIND_NONE`, `BIO_KIND_FINGERPRINT`, `BIO_KIND_FACE`, `BIO_KIND_IRIS`, `BIO_STRENGTH_NONE`, `BIO_STRENGTH_WEAK`, `BIO_STRENGTH_STRONG`, `BIO_AVAILABLE`, `BIO_ERR_NO_HARDWARE`, `BIO_ERR_HW_UNAVAILABLE`, `BIO_ERR_NONE_ENROLLED`, `BIO_ERR_TOO_WEAK`, `BIO_ERR_LOCKED_OUT`, `BIO_ERR_BAD_STATE`, `BIO_ERR_BAD_INPUT`, `BIO_OUTCOME_SUCCESS`, `BIO_OUTCOME_NOT_RECOGNIZED`, `BIO_OUTCOME_USER_CANCEL`, `BIO_OUTCOME_SYSTEM_CANCEL`, `BIO_OUTCOME_TIMEOUT`, `BIO_OUTCOME_LOCKOUT`, `BIO_OUTCOME_FALLBACK_CHOSEN`, `BIO_MAX_ATTEMPTS`, `BIO_LOCKOUT_BASE_SECONDS`, `BIO_LOCKOUT_MAX_SECONDS`, `BIO_TOKEN_TTL_SECONDS`, `BIO_PROMPT_TIMEOUT_SECONDS`, `BIO_AUTH_WEAK`, `BIO_AUTH_STRONG`, `BIO_AUTH_DEVICE_CREDENTIAL`
+`BIO_KIND_NONE`, `BIO_KIND_FINGERPRINT`, `BIO_KIND_FACE`, `BIO_KIND_IRIS`, `BIO_STRENGTH_NONE`, `BIO_STRENGTH_WEAK`, `BIO_STRENGTH_STRONG`, `BIO_AVAILABLE`, `BIO_ERR_NO_HARDWARE`, `BIO_ERR_HW_UNAVAILABLE`, `BIO_ERR_NONE_ENROLLED`, `BIO_ERR_TOO_WEAK`, `BIO_ERR_LOCKED_OUT`, `BIO_ERR_BAD_STATE`, `BIO_ERR_BAD_INPUT`, `BIO_OUTCOME_SUCCESS`, `BIO_OUTCOME_NOT_RECOGNIZED`, `BIO_OUTCOME_USER_CANCEL`, `BIO_OUTCOME_SYSTEM_CANCEL`, `BIO_OUTCOME_TIMEOUT`, `BIO_OUTCOME_LOCKOUT`, `BIO_OUTCOME_FALLBACK_CHOSEN`, `BIO_MAX_ATTEMPTS`, `BIO_LOCKOUT_BASE_SECONDS`, `BIO_LOCKOUT_MAX_SECONDS`, `BIO_TOKEN_TTL_SECONDS`, `BIO_PROMPT_TIMEOUT_SECONDS`, `BIO_AUTH_WEAK`, `BIO_AUTH_STRONG`, `BIO_AUTH_DEVICE_CREDENTIAL`, `BIO_ACTION_PROMPT`, `BIO_ACTION_ENROLL`, `BIO_ACTION_WAIT`, `BIO_ACTION_FALLBACK`, `BIO_ACTION_RETRY_LATER`, `BIO_ACTION_UNAVAILABLE`, `BIO_PROMPT_CONFIG_OK`, `BIO_PROMPT_CONFIG_NO_TITLE`, `BIO_PROMPT_CONFIG_NEGATIVE_REQUIRED`, `BIO_PROMPT_CONFIG_NEGATIVE_FORBIDDEN`, `BIO_PROMPT_CONFIG_BLANK_OPTIONAL`
 
 ## Functions
 
-35 top-level functions. Methods on the types above are documented by their declarations in `std/biometric.yev` and by `yevc doc std/biometric.yev`.
+45 top-level functions. Methods on the types above are documented by their declarations in `std/biometric.yev` and by `yevc doc std/biometric.yev`.
 
 ```text
 fn bio_copy(s: &String) -> String
@@ -125,4 +151,14 @@ fn bio_policy_decision(engine: &BioEngine, store: &BioPolicyStore, operation: &S
 fn bio_policies_encode(store: &BioPolicyStore) -> String
 fn bio_parse_uint(text: &String) -> Int
 fn bio_policies_decode(text: &String) -> Option<BioPolicyStore>
+fn bio_next_action(engine: &BioEngine, required_strength: Int, allow_credential_fallback: Bool, now: Int) -> Int
+fn bio_action_name(action: Int) -> String
+fn bio_policy_authenticator_mask(store: &BioPolicyStore, operation: &String) -> Int
+fn bio_confirmation_recommended(kind: Int) -> Bool
+fn bio_cooldown_remaining_ms(engine: &BioEngine, now: Int) -> Int
+fn bio_prompt_deadline(engine: &BioEngine) -> Int
+fn bio_prompt_expired(engine: &BioEngine, now: Int) -> Bool
+fn bio_prompt_config_error(title: &String, subtitle: &String, description: &String, negative_text: &String, allow_credential_fallback: Bool) -> Int
+fn bio_prompt_config_valid(title: &String, subtitle: &String, description: &String, negative_text: &String, allow_credential_fallback: Bool) -> Bool
+fn bio_prompt_config_error_name(code: Int) -> String
 ```

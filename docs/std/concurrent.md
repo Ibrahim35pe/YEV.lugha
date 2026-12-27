@@ -29,6 +29,13 @@ Mutex<T>      mutual exclusion over a value: the value itself
 travels through a capacity-1 channel, so holding
 the lock *is* holding the value. `mutex_lock`
 blocks until the previous holder unlocks.
+Fair: channel send/recv queue FIFO by ticket
+(closure batch 13), so waiters acquire in the
+order they blocked and a holder unlocking and
+immediately re-locking queues behind them --
+no barging, no starvation. `mutex_try_lock`
+likewise fails while waiters are queued, even
+if the value is momentarily back in the slot.
 AtomicInt     sequentially-consistent integer cell
 (load/store/fetch_add/fetch_sub/compare_exchange).
 AtomicBool    the same for Bool.
@@ -44,6 +51,9 @@ results and errors (bottom of this file;
 supervision trees are std/supervision.yev).
 
 Honest limits: AtomicInt/AtomicBool/Semaphore are mutex/channel
+(Semaphore acquire queues FIFO on per-waiter channels; see its
+section. RwLock is phase-fair FIFO since closure batch 14: a
+queued writer blocks later readers, so neither side starves.)
 backed, not lock-free hardware atomics — they give the same
 observable semantics (each operation is indivisible and
 sequentially consistent) at blocking cost. Cancellation is
@@ -58,9 +68,13 @@ each task at the call site (each closure literal captures its own
 inputs) and collect them with TaskGroup.
 ---------- Mutex<T> ----------
 
+## Status
+
+**(2) complete except deferred device/platform proof** — component `concurrent`; audit basis: closure16-d (2) list #24. See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/concurrent.yev";
@@ -106,9 +120,12 @@ mutex=7
 - `struct TaskGroup`
 - `struct Stream`
 - `struct Once`
+- `struct RwWaiter`
 - `struct RwLock`
 - `struct CountdownLatch`
 - `struct Barrier`
+- `struct ExecJob`
+- `struct Executor`
 - `enum TaskExit`
 - `enum ScopeMode`
 - `struct TaskScope`
@@ -120,7 +137,7 @@ mutex=7
 
 ## Functions
 
-109 top-level functions. Methods on the types above are documented by their declarations in `std/concurrent.yev` and by `yevc doc std/concurrent.yev`.
+130 top-level functions. Methods on the types above are documented by their declarations in `std/concurrent.yev` and by `yevc doc std/concurrent.yev`.
 
 ```text
 fn mutex_new<T>(value: T) -> Mutex<T>
@@ -169,24 +186,43 @@ fn once_new() -> Once
 fn once_run(once: Once, f: fn() -> Int) -> Bool
 fn once_is_done(once: Once) -> Bool
 fn rwlock_new() -> RwLock
+fn rw_admit(readers_in: Int, writer_in: Bool, queue_in: List<RwWaiter>) -> (Int, Bool, List<RwWaiter>, List<Channel<Int>>)
+fn rw_wake_all(wake: List<Channel<Int>>) -> Unit
 fn rwlock_read_acquire(lock: RwLock) -> Unit
-fn rwlock_read_release(lock: RwLock) -> Bool
 fn rwlock_write_acquire(lock: RwLock) -> Unit
+fn rwlock_read_release(lock: RwLock) -> Bool
 fn rwlock_write_release(lock: RwLock) -> Bool
+fn rwlock_try_read(lock: RwLock) -> Bool
+fn rwlock_try_write(lock: RwLock) -> Bool
 fn rwlock_reader_count(lock: RwLock) -> Int
+fn rwlock_is_write_locked(lock: RwLock) -> Bool
+fn rwlock_writers_waiting(lock: RwLock) -> Int
+fn rwlock_readers_waiting(lock: RwLock) -> Int
 fn latch_new(count: Int) -> CountdownLatch
 fn latch_count_down(latch: CountdownLatch) -> Bool
 fn latch_remaining(latch: CountdownLatch) -> Int
 fn latch_is_open(latch: CountdownLatch) -> Bool
 fn latch_wait(latch: CountdownLatch) -> Unit
+fn latch_wait_timeout(latch: CountdownLatch, timeout_ms: Int) -> Bool
 fn barrier_new(parties: Int) -> Barrier
+fn barrier_wait_generation(barrier: Barrier) -> Int
 fn barrier_wait(barrier: Barrier) -> Unit
+fn barrier_generation(barrier: Barrier) -> Int
+fn barrier_arrived(barrier: Barrier) -> Int
 fn stream_take<T>(s: Stream<T>, n: Int) -> List<T>
 fn stream_any<T>(s: Stream<T>, pred: fn(&T) -> Bool) -> Bool
 fn stream_count<T>(s: Stream<T>) -> Int
 fn stream_zip_ints(a: Stream<Int>, b: Stream<Int>) -> List<(Int, Int)>
 fn stream_sum_ints(s: Stream<Int>) -> Int
 fn stream_skip<T>(s: Stream<T>, n: Int) -> Int
+fn executor_new(worker_count: Int, queue_capacity: Int) -> Executor
+fn executor_submit(ex: Executor, work: fn() -> Int) -> Option<Channel<Int>>
+fn executor_try_submit(ex: Executor, work: fn() -> Int) -> Option<Channel<Int>>
+fn executor_submit_wait(ex: Executor, work: fn() -> Int) -> Option<Int>
+fn executor_queued(ex: Executor) -> Int
+fn executor_submitted(ex: Executor) -> Int
+fn executor_shutdown(ex: Executor) -> Bool
+fn executor_join(ex: Executor) -> Int
 fn scope_new<T>(mode: ScopeMode) -> TaskScope<T>
 fn scope_token<T>(scope: TaskScope<T>) -> CancelToken
 fn scope_cancel<T>(scope: TaskScope<T>) -> Bool
@@ -195,6 +231,8 @@ fn scope_spawn<T>(scope: TaskScope<T>, f: fn(CancelToken) -> TaskExit<T>) -> Int
 fn scope_join<T>(scope: TaskScope<T>) -> ScopeOutcome<T>
 fn scope_run<T>(mode: ScopeMode, body: fn(TaskScope<T>) -> TaskExit<Int>) -> ScopeOutcome<T>
 fn scope_timed_cancelled<T>(timed: &ScopeTimedOutcome<T>) -> Int
+fn scope_timed_results<T>(timed: &ScopeTimedOutcome<T>) -> Int
+fn scope_timed_errors<T>(timed: &ScopeTimedOutcome<T>) -> Int
 fn scope_join_timeout<T>(scope: TaskScope<T>, timeout_ms: Int) -> ScopeTimedOutcome<T>
 fn scope_run_timeout<T>(mode: ScopeMode, timeout_ms: Int, body: fn(TaskScope<T>) -> TaskExit<Int>) -> ScopeTimedOutcome<T>
 fn join<T>(task: Task<T>) -> T

@@ -34,16 +34,25 @@ guessing. Int is a signed 64-bit integer whose arithmetic
 aborts on overflow, so every intermediate below is kept well
 inside 2^63 by construction (the bounds are noted per part).
 
-Side channels: the X25519 ladder and the tag comparison are
-written without secret-dependent branches, but the Stage-0
-compiler and runtime have not been audited for constant-time
-code generation, and the bignum division is variable-time.
-Treat this as a correct, interoperable implementation, not a
-hardened one.
+Side channels: secret bignum/scalar operations (RSA private
+exponentiation incl. CRT, ECDSA/ECDH on P-256/384/521,
+Ed25519/Ed448 signing, X25519/X448 ladders) run on the
+constant-time paths at the end of this file (closure 25-b):
+fixed limb counts, mask selection, Montgomery multiplication,
+complete addition formulas. The variable-time bignum remains
+for public inputs (verification). But the Stage-0 compiler
+and runtime have not been audited for constant-time code
+generation, so treat this as a correct, interoperable
+implementation with source-level constant-time secret
+arithmetic, not a hardened one.
+
+## Status
+
+**(2) complete except deferred device/platform proof** — component `security/crypto`; audit basis: closure16-d (2) list #23. See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
 
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/crypto.yev";
@@ -90,10 +99,14 @@ equal=true
 - `struct P256Point`
 - `struct EcdsaSignature`
 - `struct EdPoint`
+- `struct Ed448Point`
+- `struct Ed448Decoded`
+- `struct CryptoCtMont`
+- `struct CryptoEcCt`
 
 ## Functions
 
-165 top-level functions. Methods on the types above are documented by their declarations in `std/crypto.yev` and by `yevc doc std/crypto.yev`.
+236 top-level functions. Methods on the types above are documented by their declarations in `std/crypto.yev` and by `yevc doc std/crypto.yev`.
 
 ```text
 fn crypto_bytes_of(s: &String) -> List<Int>
@@ -175,6 +188,8 @@ fn ecdsa_p256_sha256_verify(qx: &List<Int>, qy: &List<Int>, message: &List<Int>,
 fn crypto_gf_xtime(a: Int) -> Int
 fn crypto_gf_mul(a: Int, b: Int) -> Int
 fn crypto_aes_sbox() -> List<Int>
+fn crypto_aes_sbox_byte(value: Int) -> Int
+fn crypto_aes_inv_sbox_byte(value: Int) -> Int
 fn crypto_aes_expand_key(key: &List<Int>, sbox: &List<Int>) -> List<Int>
 fn crypto_aes_add_round_key(state: &mut List<Int>, expanded: &List<Int>, round: Int) -> Unit
 fn crypto_aes_encrypt_expanded(expanded: &List<Int>, rounds: Int, sbox: &List<Int>, block: &List<Int>) -> List<Int>
@@ -261,4 +276,73 @@ fn aes_cbc_decrypt(key: &List<Int>, iv: &List<Int>, ciphertext: &List<Int>) -> O
 fn aes_cbc_decrypt_pkcs7(key: &List<Int>, iv: &List<Int>, ciphertext: &List<Int>) -> Option<List<Int>>
 fn crypto_hmac_hash(hash_id: Int, key: &List<Int>, message: &List<Int>) -> List<Int>
 fn crypto_pbkdf2(hash_id: Int, password: &List<Int>, salt: &List<Int>, iterations: Int, dklen: Int) -> Option<List<Int>>
+fn crypto_p521_p() -> List<Int>
+fn crypto_p521_n() -> List<Int>
+fn crypto_p521_b() -> List<Int>
+fn crypto_p521_generator() -> P256Point
+fn p521_point_on_curve(x: &List<Int>, y: &List<Int>) -> Bool
+fn p521_private_from_bytes(bytes: &List<Int>) -> Option<List<Int>>
+fn p521_public_key(private_key: &List<Int>) -> Option<List<Int>>
+fn p521_shared(private_key: &List<Int>, peer_public: &List<Int>) -> Option<List<Int>>
+fn ecdsa_p521_verify_hash(qx: &List<Int>, qy: &List<Int>, message: &List<Int>, r: &List<Int>, s: &List<Int>, hash_id: Int) -> Bool
+fn crypto_rfc6979_k521(private_key: &List<Int>, digest: &List<Int>, attempt: Int) -> List<Int>
+fn ecdsa_p521_sign_hash(private_key: &List<Int>, message: &List<Int>, hash_id: Int) -> Option<EcdsaSignature>
+fn crypto_ed448_p() -> List<Int>
+fn crypto_ed448_order() -> List<Int>
+fn crypto_ed448_d() -> List<Int>
+fn crypto_ed448_fe_mul(a: &List<Int>, b: &List<Int>) -> List<Int>
+fn crypto_ed448_fe_pow(base: &List<Int>, exponent: &List<Int>) -> List<Int>
+fn crypto_ed448_identity() -> Ed448Point
+fn crypto_ed448_clone(point: &Ed448Point) -> Ed448Point
+fn crypto_ed448_add(a: &Ed448Point, b: &Ed448Point) -> Ed448Point
+fn crypto_ed448_scalar_mul(scalar: &List<Int>, point: &Ed448Point) -> Ed448Point
+fn crypto_ed448_decode(encoded: &List<Int>) -> Ed448Decoded
+fn crypto_ed448_encode(point: &Ed448Point) -> Option<List<Int>>
+fn crypto_ed448_base() -> Ed448Decoded
+fn crypto_ed448_is_identity(point: &Ed448Point) -> Bool
+fn crypto_ed448_small_order(point: &Ed448Point) -> Bool
+fn crypto_ed448_hash114(data: &List<Int>) -> Option<List<Int>>
+fn crypto_ed448_expand(seed: &List<Int>) -> Option<List<Int>>
+fn crypto_ed448_scalar_of(expanded: &List<Int>) -> List<Int>
+fn ed448_public_key(seed: &List<Int>) -> Option<List<Int>>
+fn ed448_sign(seed: &List<Int>, message: &List<Int>) -> Option<List<Int>>
+fn ed448_verify(public_key: &List<Int>, message: &List<Int>, signature: &List<Int>) -> Bool
+fn crypto_ct_pad(x: &List<Int>, n: Int) -> List<Int>
+fn crypto_ct_select(bit: Int, a: &List<Int>, b: &List<Int>) -> List<Int>
+fn crypto_ct_is_zero_bit(x: &List<Int>) -> Int
+fn crypto_ct_ge_bit(a: &List<Int>, b: &List<Int>) -> Int
+fn crypto_ct_eq_bit(a: &List<Int>, b: &List<Int>) -> Int
+fn crypto_ct_in_range(x: &List<Int>, bound: &List<Int>) -> Bool
+fn crypto_ct_limbs_from_bytes_be(bytes: &List<Int>, limbs: Int) -> List<Int>
+fn crypto_ct_limbs_from_bytes_le(bytes: &List<Int>, limbs: Int) -> List<Int>
+fn crypto_ct_to_bytes_be(x: &List<Int>, length: Int) -> List<Int>
+fn crypto_ct_to_bytes_le(x: &List<Int>, length: Int) -> List<Int>
+fn crypto_ct_mul_fixed(a: &List<Int>, b: &List<Int>, out_limbs: Int) -> List<Int>
+fn crypto_ct_add_fixed(a: &List<Int>, b: &List<Int>, out_limbs: Int) -> List<Int>
+fn crypto_ct_mont_new(modulus: &List<Int>) -> Option<CryptoCtMont>
+fn crypto_ct_mont_mul(ctx: &CryptoCtMont, a: &List<Int>, b: &List<Int>) -> List<Int>
+fn crypto_ct_add_mod(ctx: &CryptoCtMont, a: &List<Int>, b: &List<Int>) -> List<Int>
+fn crypto_ct_sub_mod(ctx: &CryptoCtMont, a: &List<Int>, b: &List<Int>) -> List<Int>
+fn crypto_ct_reduce(ctx: &CryptoCtMont, x: &List<Int>, input_bits: Int) -> List<Int>
+fn crypto_bn_reduce_ct(x: &List<Int>, modulus: &List<Int>, input_bits: Int) -> Option<List<Int>>
+fn crypto_bn_modmul_ct(a: &List<Int>, b: &List<Int>, modulus: &List<Int>) -> Option<List<Int>>
+fn crypto_bn_modadd_ct(a: &List<Int>, b: &List<Int>, modulus: &List<Int>) -> Option<List<Int>>
+fn crypto_bn_modsub_ct(a: &List<Int>, b: &List<Int>, modulus: &List<Int>) -> Option<List<Int>>
+fn crypto_bn_modexp_ct(base: &List<Int>, base_bits: Int, exponent: &List<Int>, modulus: &List<Int>, exponent_bits: Int) -> Option<List<Int>>
+fn crypto_bn_modinv_prime_ct(a: &List<Int>, prime: &List<Int>, bits: Int) -> Option<List<Int>>
+fn crypto_ct_unwrap(value: Option<List<Int>>, limbs: Int) -> List<Int>
+fn crypto_ec_ct_new(p: &List<Int>, b: &List<Int>, bits: Int) -> Option<CryptoEcCt>
+fn crypto_ec_ct_neg_triple(ec: &CryptoEcCt, x: &List<Int>) -> List<Int>
+fn crypto_ec_ct_add(ec: &CryptoEcCt, p1: &P256Point, p2: &P256Point) -> P256Point
+fn crypto_ec_scalar_mul_ct(scalar: &List<Int>, point: &P256Point, p: &List<Int>, b: &List<Int>, bits: Int) -> Option<P256Point>
+fn crypto_ec_affine_ct(point: &P256Point, p: &List<Int>, bits: Int) -> Option<P256Point>
+fn crypto_ec_scalar_mul_affine_ct(scalar: &List<Int>, point: &P256Point, p: &List<Int>, b: &List<Int>, bits: Int) -> P256Point
+fn crypto_ed_scalar_mul_ct(scalar: &List<Int>, point: &EdPoint) -> EdPoint
+fn crypto_ed_scalar_reduce_ct(bytes64: &List<Int>) -> List<Int>
+fn crypto_ed448_add_ct(ctx: &CryptoCtMont, d_mont: &List<Int>, a: &Ed448Point, b: &Ed448Point) -> Ed448Point
+fn crypto_ed448_scalar_mul_ct(scalar: &List<Int>, point: &Ed448Point) -> Ed448Point
+fn crypto_ed448_encode_ct(point: &Ed448Point) -> Option<List<Int>>
+fn crypto_ed448_scalar_reduce_ct(bytes114: &List<Int>) -> List<Int>
+fn crypto_ct_shr_bits_fixed(x: &List<Int>, bits: Int) -> List<Int>
+fn crypto_ecdsa_sign_attempt_ct(private_key: &List<Int>, k: &List<Int>, e: &List<Int>, generator: &P256Point, p: &List<Int>, b: &List<Int>, n: &List<Int>, bits: Int) -> Option<EcdsaSignature>
 ```

@@ -16,9 +16,13 @@ whether a violation is fatal (contract_guard refuses to run
 the body when a precondition fails, which is the one place
 this layer enforces rather than reports).
 
+## Status
+
+**(3) not yet complete in the documents' full sense** — component `contracts`; audit basis: not in (1)/(2) audit lists; named remainders remain (closure33-audit counter). See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/contracts.yev";
@@ -62,14 +66,24 @@ blank=true
 - `struct ContractRange`
 - `struct ContractGuardResult`
 - `struct ContractOld`
+- `struct ContractProof`
+- `struct ContractLinClause`
+- `struct ContractLinParser`
+- `struct ContractLinDef`
+- `struct ContractLinExpr`
+- `struct ContractLinParsed`
+- `struct ContractLinLiteral`
+- `struct ContractLinFormula`
+- `struct ContractLinFormulaParser`
+- `struct ContractLinProveState`
 
 ## Constants
 
-`CONTRACT_PRE`, `CONTRACT_POST`, `CONTRACT_INVARIANT`, `CONTRACT_RANGE`
+`CONTRACT_PRE`, `CONTRACT_POST`, `CONTRACT_INVARIANT`, `CONTRACT_RANGE`, `CONTRACT_PROOF_PROVEN`, `CONTRACT_PROOF_NOT_PROVEN`, `CONTRACT_PROOF_INVALID`
 
 ## Functions
 
-55 top-level functions. Methods on the types above are documented by their declarations in `std/contracts.yev` and by `yevc doc std/contracts.yev`.
+104 top-level functions. Methods on the types above are documented by their declarations in `std/contracts.yev` and by `yevc doc std/contracts.yev`.
 
 ```text
 fn contract_kind_name(kind: Int) -> String
@@ -127,4 +141,53 @@ fn contract_ensure_decreased(c: &mut Contract, name: &String, old: &ContractOld,
 fn contract_ensure_frame_ints(c: &mut Contract, name: &String, before: &List<Int>, after: &List<Int>, allowed_index: Int) -> Bool
 fn contract_require_one_of_ints(c: &mut Contract, name: &String, value: Int, allowed: &List<Int>) -> Bool
 fn contract_require_one_of_strings(c: &mut Contract, name: &String, value: &String, allowed: &List<String>) -> Bool
+fn contract_lin_abs(n: Int) -> Int
+fn contract_lin_gcd(a: Int, b: Int) -> Int
+fn contract_lin_skip(p: &mut ContractLinParser) -> Unit
+fn contract_lin_fail(p: &mut ContractLinParser, error: &String) -> Unit
+fn contract_lin_var(p: &mut ContractLinParser, name: &String) -> Int
+fn contract_lin_add(p: &mut ContractLinParser, at: Int, delta: Int) -> Unit
+fn contract_lin_number(p: &mut ContractLinParser) -> Int
+fn contract_lin_clone_defs( defs: &List<ContractLinDef>) -> List<ContractLinDef>
+fn contract_lin_padded_coeffs(coeffs: &List<Int>, n: Int) -> List<Int>
+fn contract_lin_subexpr(p: &mut ContractLinParser) -> ContractLinExpr
+fn contract_lin_aux_var(p: &mut ContractLinParser, kind_name: &String) -> Int
+fn contract_lin_eq_clauses(p: &ContractLinParser, aux_at: Int, expr: &ContractLinExpr, sign: Int) -> List<ContractLinClause>
+fn contract_lin_diff_clause(p: &ContractLinParser, x: &ContractLinExpr, y: &ContractLinExpr) -> ContractLinClause
+fn contract_lin_expect(p: &mut ContractLinParser, byte: Int, what: &String) -> Bool
+fn contract_lin_minmax_def(p: &mut ContractLinParser, name: &String, a: &ContractLinExpr, b: &ContractLinExpr) -> Int
+fn contract_lin_function_term(p: &mut ContractLinParser, name: &String, scale: Int) -> Unit
+fn contract_lin_term(p: &mut ContractLinParser, scale: Int) -> Unit
+fn contract_lin_expr(p: &mut ContractLinParser, scale: Int) -> Unit
+fn contract_lin_parse(text: &String, vars_in: &List<String>) -> ContractLinParsed
+fn contract_lin_clone_clause(clause: &ContractLinClause) -> ContractLinClause
+fn contract_lin_negated(clause: &ContractLinClause, adjust: Int) -> ContractLinClause
+fn contract_lin_padded(clause: &ContractLinClause, nvars: Int) -> ContractLinClause
+fn contract_lin_normalise(clause: &ContractLinClause) -> ContractLinClause
+fn contract_lin_same(a: &ContractLinClause, b: &ContractLinClause) -> Bool
+fn contract_lin_feasible(constraints_in: &List<ContractLinClause>, nvars: Int) -> Int
+fn contract_lin_refute(hypotheses: &List<ContractLinClause>, at: Int, fixed: &List<ContractLinClause>, nvars: Int) -> Int
+fn contract_lin_refute_defs( defs: &List<ContractLinDef>, at: Int, hypotheses: &List<ContractLinClause>, fixed: &List<ContractLinClause>, nvars: Int) -> Int
+fn contract_lin_formula_error( message: &String) -> ContractLinFormula
+fn contract_lin_clone_literal( lit: &ContractLinLiteral) -> ContractLinLiteral
+fn contract_lin_clone_branch( branch: &List<ContractLinLiteral>) -> List<ContractLinLiteral>
+fn contract_lin_clone_branches( branches: &List<List<ContractLinLiteral>>) -> List<List<ContractLinLiteral>>
+fn contract_lin_formula_caps( branches: &List<List<ContractLinLiteral>>) -> String
+fn contract_lin_formula_or( a: &ContractLinFormula, b: &ContractLinFormula) -> ContractLinFormula
+fn contract_lin_formula_and( a: &ContractLinFormula, b: &ContractLinFormula) -> ContractLinFormula
+fn contract_lin_formula_not( a: &ContractLinFormula) -> ContractLinFormula
+fn contract_lin_formula_skip( p: &mut ContractLinFormulaParser) -> Unit
+fn contract_lin_formula_fail( p: &mut ContractLinFormulaParser, message: &String) -> Unit
+fn contract_lin_formula_op( p: &mut ContractLinFormulaParser, first: Int, second: Int) -> Bool
+fn contract_lin_formula_clause( p: &mut ContractLinFormulaParser) -> ContractLinFormula
+fn contract_lin_formula_paren_is_formula( p: &mut ContractLinFormulaParser) -> Bool
+fn contract_lin_formula_unary( p: &mut ContractLinFormulaParser) -> ContractLinFormula
+fn contract_lin_formula_and_parse( p: &mut ContractLinFormulaParser) -> ContractLinFormula
+fn contract_lin_formula_or_parse( p: &mut ContractLinFormulaParser) -> ContractLinFormula
+fn contract_lin_formula_impl( p: &mut ContractLinFormulaParser) -> ContractLinFormula
+fn contract_lin_parse_formula( text: &String) -> ContractLinFormula
+fn contract_lin_literal_clause( clause: &ContractLinClause, negated: Bool) -> ContractLinClause
+fn contract_lin_resolve_literal( state: &mut ContractLinProveState, lit: &ContractLinLiteral) -> ContractLinClause
+fn contract_prove_linear(hypotheses: &List<String>, goal: &String) -> ContractProof
+fn contract_prove_and_record(c: &mut Contract, name: &String, kind: Int, hypotheses: &List<String>, goal: &String) -> ContractProof
 ```

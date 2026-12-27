@@ -81,9 +81,13 @@ Permissions are none throughout: pure computation, no I/O,
 no system access, except `assert`/`assert_opt` on failure,
 which panic (stderr diagnostic + exit 101) by design.
 
+## Status
+
+**(2) complete except deferred device/platform proof** — component `core`; audit basis: closure16-d (2) list #2. See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/core.yev";

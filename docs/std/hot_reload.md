@@ -28,9 +28,13 @@ health not proven by window end, rolls back to the
 last-good generation and quarantines the bad one so it
 is not retried in a loop.
 
+## Status
+
+**(3) not yet complete in the documents' full sense** — component `hot_reload`; audit basis: not in (1)/(2) audit lists; named remainders remain (closure33-audit counter). See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/hot_reload.yev";

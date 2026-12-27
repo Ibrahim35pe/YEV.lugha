@@ -27,9 +27,31 @@ the hardware will do, not a pretend gradient.
 * plays are rate-limited (minimum interval + per-minute
 cap) so a buggy loop cannot vibrate the phone to death.
 
+Adapter status (closure36-c): DECISION/MODEL LAYER in
+std, with one real wired path: the Tasks app bridge
+(android/yev_android_bridge.c haptic_tick) plays preset
+patterns on the real Vibrator, honouring user settings
+and silent mode, for that app only. There is no generic
+std API that drives a motor; the Java vibrate() in
+YevHardwareSessions.java is compile-verified but uncalled.
+
+## Adapter status
+
+Adapter status (closure36-c): DECISION/MODEL LAYER in
+std, with one real wired path: the Tasks app bridge
+(android/yev_android_bridge.c haptic_tick) plays preset
+patterns on the real Vibrator, honouring user settings
+and silent mode, for that app only. There is no generic
+std API that drives a motor; the Java vibrate() in
+YevHardwareSessions.java is compile-verified but uncalled.
+
+## Status
+
+**(2) complete except deferred device/platform proof** — component `haptics`; audit basis: closure16-d (2) list #5. See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/haptics.yev";

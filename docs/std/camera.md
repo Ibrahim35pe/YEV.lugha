@@ -26,9 +26,24 @@ clamped (cam_clamp_zoom exists for UIs that want clamping).
 positive byte count; denial/cancellation/busy are recorded
 as last_outcome and never increment the capture counter.
 
+## Adapter status
+
+Adapter status (closure36-c): DECISION LAYER ONLY in std.
+A real Camera2 preview session exists in
+android/java/com/yev/tasks/YevHardwareSessions.java
+(startCameraPreview, compile-verified against android.jar)
+but nothing instantiates or calls it, the Tasks manifest
+declares no CAMERA permission, and there is no generic
+YEV-facing camera channel yet; the C bridge only probes
+camera hardware/permission facts. No capture path is wired.
+
+## Status
+
+**(2) complete except deferred device/platform proof** — component `camera`; audit basis: closure16-d (2) list #3. See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/camera.yev";
@@ -51,7 +66,18 @@ Runnable as `yevc run examples/std/camera.yev` (verified by `scripts/check_closu
 import "../../std/camera.yev";
 
 fn main() -> Int {
-    let dev = cam_device_new(&"back", CAM_LENS_BACK, 4032, 3024, 60, true, 1000, 10000, 0 - 2000, 2000);
+    let dev = cam_device_new(
+        &"back",
+        CAM_LENS_BACK,
+        4032,
+        3024,
+        60,
+        true,
+        1000,
+        10000,
+        0 - 2000,
+        2000
+    );
     println("valid=" + to_string(cam_device_is_valid(&dev)));
     println("supports=" + to_string(cam_supports_resolution(&dev, 1920, 1080, 30)));
     println("zoom=" + to_string(cam_clamp_zoom(&dev, 99999)));

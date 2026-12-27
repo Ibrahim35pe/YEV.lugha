@@ -18,9 +18,13 @@ the front (outside) face; the renderer culls back faces by
 screen-space signed area, so inward-wound triangles disappear
 (pass wireframe=true to see every edge regardless).
 
+## Status
+
+**(2) complete except deferred device/platform proof** — component `graphics3d`; audit basis: closure31-audit: promoted (3)->(2). See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/graphics3d.yev";

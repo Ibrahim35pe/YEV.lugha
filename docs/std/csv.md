@@ -19,9 +19,13 @@ must be valid UTF-8 text with no NUL byte (Python csv raises
 Ragged rows still parse/format like Python csv -- rejecting
 them is a schema decision (std/data.yev data_validate_csv).
 
+## Status
+
+**(3) not yet complete in the documents' full sense** — component `csv`; audit basis: not in (1)/(2) audit lists; named remainders remain (closure33-audit counter). See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/csv.yev";

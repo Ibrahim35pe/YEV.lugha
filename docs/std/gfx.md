@@ -20,9 +20,13 @@ is capped (see gfx_canvas_new) so a bogus size cannot try to
 allocate unbounded memory: invalid sizes give an empty 0x0 canvas
 on which everything is a no-op and PPM export returns false / "".
 
+## Status
+
+**(2) complete except deferred device/platform proof** — component `graphics`; audit basis: closure16-d (2) list #16. See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/gfx.yev";
@@ -81,11 +85,11 @@ canvas=4x3
 
 ## Constants
 
-`GFX_BLACK`, `GFX_WHITE`, `GFX_RED`, `GFX_GREEN`, `GFX_BLUE`, `GFX_YELLOW`, `GFX_CYAN`, `GFX_MAGENTA`, `GFX_GRAY`, `GFX_DARK_GRAY`, `GFX_LIGHT_GRAY`, `GFX_ORANGE`, `GFX_PURPLE`, `GFX_TRANSPARENT`, `GFX_MAX_SIDE`, `GFX_MAX_PIXELS`, `GFX_FONT_W`, `GFX_FONT_H`, `GFX_FONT_ADVANCE`, `GFX_FONT_LINE`, `GFX_AR_ISO`, `GFX_AR_FINAL`, `GFX_AR_INITIAL`, `GFX_AR_MEDIAL`, `GFX_AR_JOIN_NONE`, `GFX_AR_JOIN_RIGHT`, `GFX_AR_JOIN_DUAL`, `GFX_AR_JOIN_TRANSPARENT`, `GFX_PATH_MOVE`, `GFX_PATH_LINE`, `GFX_PATH_QUAD`, `GFX_PATH_CUBIC`, `GFX_PATH_CLOSE`, `GFX_FILL_NONZERO`, `GFX_FILL_EVEN_ODD`, `GFX_CAP_BUTT`, `GFX_CAP_SQUARE`, `GFX_CAP_ROUND`, `GFX_JOIN_MITER`, `GFX_JOIN_BEVEL`, `GFX_JOIN_ROUND`, `GFX_PAINT_FILL`, `GFX_PAINT_STROKE`, `GFX_PAINT_FILL_STROKE`, `GFX_GRADIENT_LINEAR`, `GFX_GRADIENT_RADIAL`, `GFX_BRUSH_SOLID`, `GFX_BRUSH_GRADIENT`, `GFX_SHADER_SOLID`, `GFX_SHADER_LINEAR`, `GFX_SHADER_RADIAL`, `GFX_SHADER_CHECKER`, `GFX_SHADER_STRIPES`, `GFX_WRAP_CLAMP`, `GFX_WRAP_REPEAT`, `GFX_WRAP_MIRROR`, `GFX_FILTER_NEAREST`, `GFX_FILTER_BILINEAR`, `GFX_BLEND_NORMAL`, `GFX_BLEND_MULTIPLY`, `GFX_BLEND_SCREEN`, `GFX_BLEND_ADD`
+`GFX_BLACK`, `GFX_WHITE`, `GFX_RED`, `GFX_GREEN`, `GFX_BLUE`, `GFX_YELLOW`, `GFX_CYAN`, `GFX_MAGENTA`, `GFX_GRAY`, `GFX_DARK_GRAY`, `GFX_LIGHT_GRAY`, `GFX_ORANGE`, `GFX_PURPLE`, `GFX_TRANSPARENT`, `GFX_MAX_SIDE`, `GFX_MAX_PIXELS`, `GFX_FONT_W`, `GFX_FONT_H`, `GFX_FONT_ADVANCE`, `GFX_FONT_LINE`, `GFX_AR_ISO`, `GFX_AR_FINAL`, `GFX_AR_INITIAL`, `GFX_AR_MEDIAL`, `GFX_AR_JOIN_NONE`, `GFX_AR_JOIN_RIGHT`, `GFX_AR_JOIN_DUAL`, `GFX_AR_JOIN_TRANSPARENT`, `GFX_PATH_MOVE`, `GFX_PATH_LINE`, `GFX_PATH_QUAD`, `GFX_PATH_CUBIC`, `GFX_PATH_CLOSE`, `GFX_FILL_NONZERO`, `GFX_FILL_EVEN_ODD`, `GFX_CAP_BUTT`, `GFX_CAP_SQUARE`, `GFX_CAP_ROUND`, `GFX_JOIN_MITER`, `GFX_JOIN_BEVEL`, `GFX_JOIN_ROUND`, `GFX_PAINT_FILL`, `GFX_PAINT_STROKE`, `GFX_PAINT_FILL_STROKE`, `GFX_GRADIENT_LINEAR`, `GFX_GRADIENT_RADIAL`, `GFX_BRUSH_SOLID`, `GFX_BRUSH_GRADIENT`, `GFX_SHADER_SOLID`, `GFX_SHADER_LINEAR`, `GFX_SHADER_RADIAL`, `GFX_SHADER_CHECKER`, `GFX_SHADER_STRIPES`, `GFX_WRAP_CLAMP`, `GFX_WRAP_REPEAT`, `GFX_WRAP_MIRROR`, `GFX_FILTER_NEAREST`, `GFX_FILTER_BILINEAR`, `GFX_BLEND_NORMAL`, `GFX_BLEND_MULTIPLY`, `GFX_BLEND_SCREEN`, `GFX_BLEND_ADD`, `GFX_BD_L`, `GFX_BD_R`, `GFX_BD_AL`, `GFX_BD_EN`, `GFX_BD_AN`, `GFX_BD_NSM`, `GFX_BD_WS`, `GFX_BD_ON`, `GFX_BD_ET`, `GFX_BD_ES`, `GFX_BD_CS`, `GFX_BD_BN`
 
 ## Functions
 
-154 top-level functions. Methods on the types above are documented by their declarations in `std/gfx.yev` and by `yevc doc std/gfx.yev`.
+182 top-level functions. Methods on the types above are documented by their declarations in `std/gfx.yev` and by `yevc doc std/gfx.yev`.
 
 ```text
 fn gfx_clamp_byte(v: Int) -> Int
@@ -124,6 +128,7 @@ fn gfx_arabic_shape(text: &String) -> String
 fn gfx_arabic_visual(text: &String) -> String
 fn gfx_arabic_text_width(text: &String, scale: Int) -> Int
 fn gfx_ar_line(canvas: &mut GfxCanvas, x0: Int, y0: Int, x1: Int, y1: Int, color: Int, scale: Int) -> Unit
+fn gfx_ar_circle(canvas: &mut GfxCanvas, cx: Int, cy: Int, r: Int, color: Int, scale: Int) -> Unit
 fn gfx_ar_dot(canvas: &mut GfxCanvas, x: Int, y: Int, color: Int, scale: Int) -> Unit
 fn gfx_ar_dots(canvas: &mut GfxCanvas, cx: Int, y: Int, count: Int, color: Int, scale: Int) -> Unit
 fn gfx_ar_draw_glyph(canvas: &mut GfxCanvas, x: Int, y: Int, cp: Int, form: Int, color: Int, scale: Int) -> Unit
@@ -235,9 +240,36 @@ fn drawLine(ctx: &mut GfxContext, x0: Int, y0: Int, x1: Int, y1: Int) -> Unit
 fn drawRect(ctx: &mut GfxContext, x: Int, y: Int, w: Int, h: Int) -> Unit
 fn drawCircle(ctx: &mut GfxContext, cx: Int, cy: Int, r: Int) -> Unit
 fn drawPath(ctx: &mut GfxContext, path: &GfxPath) -> Unit
+fn gfx_font_data_0() -> String
+fn gfx_font_data_1() -> String
+fn gfx_font_data_2() -> String
+fn gfx_font_data_3() -> String
+fn gfx_font_data_4() -> String
+fn gfx_font_data() -> String
+fn gfx_font_meta(cp: Int) -> List<Int>
 fn gfx_text_is_arabic(cp: Int) -> Bool
 fn gfx_arabic_scale_for(scale: Int) -> Int
+fn gfx_bidi_class(cp: Int) -> Int
+fn gfx_text_base_rtl_cps(cps: &List<Int>) -> Bool
+fn gfx_text_base_rtl(text: &String) -> Bool
+fn gfx_bidi_levels(cps: &List<Int>, base_rtl: Bool) -> List<Int>
+fn gfx_bidi_visual_order(cps: &List<Int>, base_rtl: Bool) -> List<Int>
+fn gfx_bidi_mirror(cp: Int) -> Int
+fn gfx_bidi_visual_text(text: &String) -> String
+fn gfx_font_read_uint(data: &String, pos: Int) -> List<Int>
+fn gfx_font_read_int(data: &String, pos: Int) -> List<Int>
+fn gfx_font_outline(cp: Int) -> List<Int>
+fn gfx_font_advance_milli(cp: Int, scale_milli: Int) -> Int
+fn gfx_text_cp_advance_milli(cp: Int, scale_milli: Int) -> Int
+fn gfx_text_line_width_milli(cps: &List<Int>, scale_milli: Int) -> Int
+fn gfx_measure_text_milli(text: &String, scale_milli: Int) -> Int
 fn gfx_measure_text_unicode(text: &String, scale: Int) -> Int
+fn gfx_text_height_milli(text: &String, scale_milli: Int) -> Int
+fn gfx_text_height_unicode(text: &String, scale: Int) -> Int
+fn gfx_ceil_div1000(v: Int) -> Int
+fn gfx_font_draw_glyph(canvas: &mut GfxCanvas, origin_milli_x: Int, baseline_milli_y: Int, cp: Int, color: Int, scale_milli: Int) -> Unit
+fn gfx_draw_text_direct(canvas: &mut GfxCanvas, x: Int, y: Int, text: &String, color: Int, scale_milli: Int) -> Int
+fn gfx_draw_text_milli(canvas: &mut GfxCanvas, x: Int, y: Int, text: &String, color: Int, scale_milli: Int) -> Int
 fn gfx_draw_text_unicode(canvas: &mut GfxCanvas, x: Int, y: Int, text: &String, color: Int, scale: Int) -> Int
 fn drawText(ctx: &mut GfxContext, x: Int, y: Int, text: &String, scale: Int) -> Unit
 fn gfx_canvas_diff_rect(a: &GfxCanvas, b: &GfxCanvas) -> GfxRect

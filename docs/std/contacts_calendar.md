@@ -19,9 +19,13 @@ Times are epoch minutes (UTC) as Int; each event also carries
 its timezone offset in minutes so local wall-clock intent is
 preserved and convertible, never silently reinterpreted.
 
+## Status
+
+**(2) complete except deferred device/platform proof** — component `contacts_calendar`; audit basis: closure16-d (2) list #9. See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/contacts_calendar.yev";
@@ -88,7 +92,7 @@ contains=true
 
 ## Functions
 
-112 top-level functions. Methods on the types above are documented by their declarations in `std/contacts_calendar.yev` and by `yevc doc std/contacts_calendar.yev`.
+123 top-level functions. Methods on the types above are documented by their declarations in `std/contacts_calendar.yev` and by `yevc doc std/contacts_calendar.yev`.
 
 ```text
 fn cc_copy(s: &String) -> String
@@ -203,4 +207,15 @@ fn cc_ical_parse(text: &String) -> CcIcalResult
 fn cc_busy_periods(events: &List<CcEvent>, window_start_min: Int, window_end_min: Int) -> List<CcBusyPeriod>
 fn cc_vfreebusy_export(events: &List<CcEvent>, window_start_min: Int, window_end_min: Int, stamp_min: Int) -> String
 fn cc_vfreebusy_parse(text: &String) -> List<CcBusyPeriod>
+fn cc16_occurrences_merge(occurrences: &List<Int>, rdates: &List<Int>, exdates: &List<Int>) -> List<Int>
+fn cc17_bysetpos_valid(positions: &List<Int>) -> Bool
+fn cc17_bysetpos_apply(candidates: &List<Int>, positions: &List<Int>) -> List<Int>
+fn cc17_bysetpos_parse(text: &String) -> List<Int>
+fn cc18_time_list_parse(text: &String, max: Int) -> List<Int>
+fn cc18_expand_day_seconds(day_start_sec: Int, hours: &List<Int>, minutes: &List<Int>, seconds: &List<Int>) -> List<Int>
+fn cc19_duration_seconds(text: &String) -> CcParseInt
+fn cc19_duration_format(seconds: Int) -> String
+fn cc20_iso_week(year: Int, month: Int, day: Int) -> List<Int>
+fn cc20_iso_weeks_in_year(year: Int) -> Int
+fn cc20_date_from_iso_week(iso_year: Int, week: Int, weekday: Int) -> CcDate
 ```

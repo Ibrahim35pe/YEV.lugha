@@ -28,9 +28,13 @@ policy (Mobile Extensions 5.4), a keyframe player and a
 frame-paced scheduler. GPU/window presentation and the
 device's own reduced-motion setting are device proof, last.
 
+## Status
+
+**(2) complete except deferred device/platform proof** — component `animation`; audit basis: closure16-d (2) list #14. See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/animation.yev";

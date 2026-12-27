@@ -26,9 +26,13 @@ decision logic with explicit inputs, so it is testable
 here; executing the passes/environments on a device is
 the phone stage, named in docs/closure-engines1.md.
 
+## Status
+
+**(3) not yet complete in the documents' full sense** — component `compiler_runtime`; audit basis: not in (1)/(2) audit lists; named remainders remain (closure33-audit counter). See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/compiler_runtime.yev";

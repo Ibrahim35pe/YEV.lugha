@@ -26,9 +26,13 @@ not a WAL: db_save rewrites the file, there are no transactions
 and no concurrent writers. Loading a malformed file returns
 None rather than a half-built database.
 
+## Status
+
+**(2) complete except deferred device/platform proof** — component `storage/db`; audit basis: closure16-d (2) list #22. See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/db.yev";
@@ -84,6 +88,9 @@ rows=2
 - `struct SqliteCell`
 - `struct SqliteWalReplay`
 - `struct SqliteWalChecksum`
+- `struct SqliteLazyDb`
+- `struct SqliteLazyPageInfo`
+- `struct SqliteLazyPayload`
 
 ## Constants
 
@@ -91,7 +98,7 @@ rows=2
 
 ## Functions
 
-98 top-level functions. Methods on the types above are documented by their declarations in `std/db.yev` and by `yevc doc std/db.yev`.
+140 top-level functions. Methods on the types above are documented by their declarations in `std/db.yev` and by `yevc doc std/db.yev`.
 
 ```text
 fn db_null() -> DbValue
@@ -168,6 +175,12 @@ fn sqlite_is_sqlite(data: &String) -> Bool
 fn sqlite_parse_header(data: &String) -> SqliteHeader
 fn sqlite_read_header_file(path: &String) -> SqliteHeader
 fn sqlite_encoding_name(encoding: Int) -> String
+fn sqlite_utf8_push(out: &mut List<String>, cp: Int) -> Unit
+fn sqlite_join_pieces(pieces: &List<String>) -> String
+fn sqlite_utf16_to_utf8(data: &String, encoding: Int) -> String
+fn sqlite_utf8_to_utf16(data: &String, encoding: Int) -> String
+fn sqlite_text_decode(data: &String, encoding: Int) -> String
+fn sqlite_text_encode(data: &String, encoding: Int) -> String
 fn sqlite_page_error(page_number: Int, message: &String) -> SqlitePage
 fn sqlite_parse_page(data: &String, page_number: Int) -> SqlitePage
 fn sqlite_cell_pointers(data: &String, page_number: Int) -> List<Int>
@@ -176,6 +189,7 @@ fn sqlite_signed_be(data: &String, offset: Int, width: Int) -> Int
 fn sqlite_float64be(data: &String, offset: Int) -> Float
 fn sqlite_record_error(message: &String) -> SqliteRecord
 fn sqlite_parse_record(data: &String, offset: Int, length: Int) -> SqliteRecord
+fn sqlite_parse_record_encoding(data: &String, offset: Int, length: Int, encoding: Int) -> SqliteRecord
 fn sqlite_cell_error(message: &String) -> SqliteCell
 fn sqlite_table_leaf_cell_at(data: &String, cell_offset: Int) -> SqliteCell
 fn sqlite_table_leaf_cells(data: &String, page_number: Int) -> List<SqliteCell>
@@ -183,6 +197,9 @@ fn sqlite_interior_children(data: &String, page_number: Int) -> List<Int>
 fn sqlite_collect_leaf_pages(data: &String, page_number: Int, depth: Int, pages: &mut List<Int>) -> Unit
 fn sqlite_clone_cell(cell: &SqliteCell) -> SqliteCell
 fn sqlite_table_rows(data: &String, root_page: Int) -> List<SqliteCell>
+fn sqlite_index_cell_at(data: &String, cell_offset: Int) -> SqliteCell
+fn sqlite_index_rows_rec(data: &String, page_number: Int, depth: Int, out: &mut List<SqliteCell>) -> Unit
+fn sqlite_index_rows(data: &String, root_page: Int) -> List<SqliteCell>
 fn sqlite_schema_entries(data: &String) -> List<SqliteCell>
 fn sqlite_root_page(data: &String, name: &String) -> Int
 fn sqlite_wal_replay_error(message: &String) -> SqliteWalReplay
@@ -192,4 +209,36 @@ fn sqlite_wal_checksum(data: &String, start: Int, length: Int, big_endian: Bool,
 fn sqlite_wal_zeros(n: Int) -> String
 fn sqlite_wal_replay(db_image: &String, wal: &String) -> SqliteWalReplay
 fn sqlite_read_wal_image(path: &String) -> SqliteWalReplay
+fn sqlite_lazy_error(path: &String, message: &String) -> SqliteLazyDb
+fn sqlite_lazy_u32be_bytes(v: Int) -> String
+fn sqlite_lazy_read(db: &mut SqliteLazyDb, wal: Bool, offset: Int, length: Int) -> String
+fn sqlite_lazy_rebuild_index(db: &mut SqliteLazyDb, upto: Int) -> Unit
+fn sqlite_lazy_wal_offset(db: &SqliteLazyDb, pgno: Int) -> Int
+fn sqlite_lazy_open_cache(path: &String, cache_capacity: Int) -> SqliteLazyDb
+fn sqlite_lazy_open(path: &String) -> SqliteLazyDb
+fn sqlite_lazy_cached_pages(db: &SqliteLazyDb) -> Int
+fn sqlite_lazy_cached_bytes(db: &SqliteLazyDb) -> Int
+fn sqlite_lazy_close(db: &mut SqliteLazyDb) -> Bool
+fn sqlite_lazy_verify_wal(db: &mut SqliteLazyDb) -> Bool
+fn sqlite_lazy_page(db: &mut SqliteLazyDb, pgno: Int) -> String
+fn sqlite_lazy_page_info_error(message: &String) -> SqliteLazyPageInfo
+fn sqlite_lazy_page_info(db: &mut SqliteLazyDb, pgno: Int, page: &String) -> SqliteLazyPageInfo
+fn sqlite_lazy_payload_error(message: &String) -> SqliteLazyPayload
+fn sqlite_lazy_payload(db: &mut SqliteLazyDb, page: &String, payload_at: Int, total: Int, index_cell: Bool) -> SqliteLazyPayload
+fn sqlite_lazy_table_cell(db: &mut SqliteLazyDb, page: &String, cell_offset: Int) -> SqliteCell
+fn sqlite_lazy_index_cell(db: &mut SqliteLazyDb, page: &String, cell_offset: Int) -> SqliteCell
+fn sqlite_lazy_table_rows_rec(db: &mut SqliteLazyDb, pgno: Int, depth: Int, limit: Int, out: &mut List<SqliteCell>) -> Unit
+fn sqlite_lazy_table_rows_limit(db: &mut SqliteLazyDb, root_page: Int, limit: Int) -> List<SqliteCell>
+fn sqlite_lazy_table_rows(db: &mut SqliteLazyDb, root_page: Int) -> List<SqliteCell>
+fn sqlite_lazy_table_row(db: &mut SqliteLazyDb, root_page: Int, rowid: Int) -> SqliteCell
+fn sqlite_lazy_table_count_rec(db: &mut SqliteLazyDb, pgno: Int, depth: Int) -> Int
+fn sqlite_lazy_table_count(db: &mut SqliteLazyDb, root_page: Int) -> Int
+fn sqlite_lazy_index_rows_rec(db: &mut SqliteLazyDb, pgno: Int, depth: Int, limit: Int, out: &mut List<SqliteCell>) -> Unit
+fn sqlite_lazy_index_rows_limit(db: &mut SqliteLazyDb, root_page: Int, limit: Int) -> List<SqliteCell>
+fn sqlite_lazy_index_rows(db: &mut SqliteLazyDb, root_page: Int) -> List<SqliteCell>
+fn sqlite_lazy_schema_entries(db: &mut SqliteLazyDb) -> List<SqliteCell>
+fn sqlite_lazy_root_page(db: &mut SqliteLazyDb, name: &String) -> Int
+fn sqlite_lazy_rows_by_name(db: &mut SqliteLazyDb, name: &String, limit: Int) -> List<SqliteCell>
+fn sqlite_lazy_row_by_name(db: &mut SqliteLazyDb, name: &String, rowid: Int) -> SqliteCell
+fn sqlite_lazy_count_by_name(db: &mut SqliteLazyDb, name: &String) -> Int
 ```
