@@ -426,6 +426,30 @@ pub struct Manifest {
     /// recorded with requirement `*` and no path, so a
     /// test importing it fell through to the registry.
     pub inherited_dev_dependencies: Vec<String>,
+    /// Closure21 stage 9: dev-dependencies declared
+    /// `optional = true` (plain or host-matching target
+    /// dev-dependencies). They join the full (lock/test)
+    /// graph only when an enabled root feature names
+    /// them, like optional normal dependencies.
+    pub dev_optional_names: Vec<String>,
+    /// Closure22 stage 9: `[build-dependencies]` (plain
+    /// plus host-matching `[target.*.build-dependencies]`).
+    /// They resolve and pin like dev-dependencies but are
+    /// build-only: neither a normal build nor a test build
+    /// may import them (yev has no build script for them
+    /// to serve yet, so visibility is pin/vendor/SBOM/
+    /// audit only, never program code).
+    pub build_dependencies: Vec<(String, String)>,
+    pub build_path_dependencies: Vec<(String, String)>,
+    pub inherited_build_dependencies: Vec<String>,
+    pub build_optional_names: Vec<String>,
+    /// Closure22: feature/default-features/optional
+    /// requests declared on `[workspace.dependencies]`
+    /// at a workspace root: (name, features,
+    /// default-features allowed, optional). Members
+    /// inheriting the dependency union the features and
+    /// AND the default-features choice with their own.
+    pub workspace_dep_features: Vec<(String, Vec<String>, bool, bool)>,
     /// Optional dependencies (`optional = true`) not enabled by
     /// the default feature set; excluded from resolution.
     pub optional_dependencies: Vec<(String, String)>,
@@ -444,6 +468,75 @@ pub struct Manifest {
     /// predicates). An `optional = true` target dependency
     /// additionally needs an enabled feature naming it.
     pub target_dependencies: Vec<(String, String, String, bool)>,
+    /// Closure23 stage 9: `[target.<name>.dev-dependencies]`
+    /// declarations for *every* target, host-matching or
+    /// not: (target, alias, requirement, optional). The
+    /// host-matching ones also join `dev_dependencies`
+    /// (test visibility); the non-host ones pin in the
+    /// canonical lock graph for other platforms
+    /// (`SCOPE_TARGET_DEV`) and are never importable here.
+    pub target_dev_dependencies: Vec<(String, String, String, bool)>,
+    /// Closure23: the same for
+    /// `[target.<name>.build-dependencies]`
+    /// (`SCOPE_TARGET_BUILD` when non-host).
+    pub target_build_dependencies: Vec<(String, String, String, bool)>,
+    /// Closure23: path sources declared under a target
+    /// section, keyed by (target, alias, path) so two
+    /// targets naming different trees for one alias do
+    /// not collide in the alias-keyed path lists.
+    pub target_path_dependencies: Vec<(String, String, String)>,
+    pub target_dev_path_dependencies: Vec<(String, String, String)>,
+    pub target_build_path_dependencies: Vec<(String, String, String)>,
+    /// Closure23: `{ workspace = true }` declarations
+    /// under a target section: (target, alias), resolved
+    /// against `[workspace.dependencies]` in
+    /// `load_workspace` like the plain inherited lists.
+    pub inherited_target_dependencies: Vec<(String, String)>,
+    pub inherited_target_dev_dependencies: Vec<(String, String)>,
+    pub inherited_target_build_dependencies: Vec<(String, String)>,
+    /// Closure23 stage 9 (spec §15.2 `scripts/plugins`,
+    /// §14.2 build plugin, §15.3 plugin safety): the
+    /// build script declared by `[package] build =
+    /// "build.yev"`, `[build] script = "..."` or
+    /// `[scripts] build = "..."`. It is a YEV program
+    /// that may import `[build-dependencies]`; it runs
+    /// only with explicit approval
+    /// (`--allow-build-scripts` /
+    /// `YEV_ALLOW_BUILD_SCRIPTS=1`), with a cleared
+    /// environment, in its output directory, under a
+    /// timeout, and with the permissions below.
+    pub build_script: Option<String>,
+    /// Declared build-script permissions beyond the
+    /// default `log` + `storage-write` (its output
+    /// directory): any of `network`, `storage-read`,
+    /// `env`, `clock`. Unknown names are refused at
+    /// parse time.
+    pub build_permissions: Vec<String>,
+    /// Closure23 round 2: generated files the build
+    /// script writes into its output directory
+    /// (`build/build-out/<name>-<version>/`) that are
+    /// wired into the package entry automatically,
+    /// declared as `[build] include = ["generated.yev"]`.
+    /// The loader appends an `import "generated:<file>";`
+    /// to the entry in memory (line numbers of the
+    /// entry itself do not move), so the entry uses the
+    /// generated declarations without a file-path import
+    /// into `build/`. The same `generated:` import form
+    /// is available explicitly in any file of the
+    /// package. Paths are relative to the output
+    /// directory and may not escape it.
+    pub build_includes: Vec<String>,
+    /// Closure23: optional names this manifest itself
+    /// declared `optional = true` (plain or
+    /// host-matching target), per section. Parse-time
+    /// seeding adds inherited names to the optional
+    /// lists so `[features]` may name them;
+    /// `load_workspace` uses these to tell a
+    /// member-declared optional from a seeded one when
+    /// the root did not declare it optional.
+    pub declared_optional_names: Vec<String>,
+    pub declared_dev_optional_names: Vec<String>,
+    pub declared_build_optional_names: Vec<String>,
     /// Per-dependency feature requests from dependency
     /// declarations: (name, requested features,
     /// default-features allowed, target when declared under
@@ -454,6 +547,19 @@ pub struct Manifest {
     /// not participate). Feature unification across
     /// dependents happens in `resolve_graph`.
     pub dep_features: Vec<(String, Vec<String>, bool, Option<String>)>,
+    /// Closure21 stage 9: the same per-declaration
+    /// feature requests for `[dev-dependencies]` /
+    /// `[target.*.dev-dependencies]`, kept apart so a
+    /// dev declaration's `default-features` choice
+    /// cannot leak into a normal build's unification
+    /// for an alias declared both ways. The full
+    /// (lock/test) graph unions both lists.
+    pub dev_dep_features: Vec<(String, Vec<String>, bool, Option<String>)>,
+    /// Closure22: the same for `[build-dependencies]`,
+    /// kept apart so a build declaration's features
+    /// cannot leak into normal/dev unification
+    /// (resolver-v2 style separation).
+    pub build_dep_features: Vec<(String, Vec<String>, bool, Option<String>)>,
     /// Every dependency declared `optional = true`, whether or
     /// not the default feature set enabled it.
     pub optional_names: Vec<String>,
@@ -487,15 +593,81 @@ impl Manifest {
     /// declarations; closure12 stage 9). The default feature
     /// is allowed when any participating declaration allows it.
     pub fn dep_feature_request(&self, name: &str) -> (Vec<String>, bool) {
+        self.dep_feature_request_dev(name, false)
+    }
+
+    /// As `dep_feature_request`; with `include_dev`
+    /// the dev-dependency declarations union in too
+    /// (the full lock/test graph, closure21).
+    pub fn dep_feature_request_dev(&self, name: &str, include_dev: bool) -> (Vec<String>, bool) {
+        // Historical union form; the resolver itself
+        // uses the per-scope form below so dev/build
+        // requests cannot leak into a normal build.
+        let (mut features, mut allow_default, declared) =
+            self.dep_feature_request_scope_declared(name, SCOPE_NORMAL);
+        let mut any_declared = declared;
+        if include_dev {
+            let (dev_features, dev_default, dev_declared) =
+                self.dep_feature_request_scope_declared(name, SCOPE_DEV);
+            if dev_declared {
+                any_declared = true;
+                for feature in dev_features {
+                    if !features.contains(&feature) {
+                        features.push(feature);
+                    }
+                }
+                allow_default |= dev_default;
+            }
+        }
+        if any_declared {
+            (features, allow_default)
+        } else {
+            (Vec::new(), true)
+        }
+    }
+
+    /// Closure22 resolver-v2 separation: the feature
+    /// request declared for dependency `name` in one
+    /// scope only (`SCOPE_NORMAL` reads
+    /// `[dependencies]`/target declarations,
+    /// `SCOPE_DEV` dev declarations, `SCOPE_BUILD`
+    /// build declarations, `SCOPE_OPTIONAL` the normal
+    /// declaration that pins an unenabled optional).
+    pub fn dep_feature_request_scope(&self, name: &str, scope: u8) -> (Vec<String>, bool) {
+        let (features, allow_default, declared) =
+            self.dep_feature_request_scope_declared(name, scope);
+        if declared {
+            (features, allow_default)
+        } else {
+            (Vec::new(), true)
+        }
+    }
+
+    /// Closure23: the feature request for one target
+    /// declaration: the plain declaration's request
+    /// unioned with the named target's (both apply on
+    /// that platform), whether or not the target
+    /// matches this host.
+    pub fn dep_feature_request_target(
+        &self,
+        name: &str,
+        scope: u8,
+        target: &str,
+    ) -> (Vec<String>, bool) {
+        let declarations: &[(String, Vec<String>, bool, Option<String>)] = match scope {
+            SCOPE_DEV => &self.dev_dep_features,
+            SCOPE_BUILD => &self.build_dep_features,
+            _ => &self.dep_features,
+        };
         let mut features: Vec<String> = Vec::new();
         let mut allow_default = false;
         let mut declared = false;
-        for (n, f, d, target) in &self.dep_features {
+        for (n, f, d, decl_target) in declarations {
             if n != name {
                 continue;
             }
-            if let Some(target) = target {
-                if !host_target_matches(target) {
+            if let Some(decl_target) = decl_target {
+                if decl_target != target {
                     continue;
                 }
             }
@@ -512,6 +684,40 @@ impl Manifest {
         } else {
             (Vec::new(), true)
         }
+    }
+
+    fn dep_feature_request_scope_declared(
+        &self,
+        name: &str,
+        scope: u8,
+    ) -> (Vec<String>, bool, bool) {
+        let mut features: Vec<String> = Vec::new();
+        let mut allow_default = false;
+        let mut declared = false;
+        let declarations: &[(String, Vec<String>, bool, Option<String>)] = match scope {
+            SCOPE_DEV => &self.dev_dep_features,
+            SCOPE_BUILD => &self.build_dep_features,
+            _ => &self.dep_features,
+        };
+        let declarations = declarations.iter();
+        for (n, f, d, target) in declarations {
+            if n != name {
+                continue;
+            }
+            if let Some(target) = target {
+                if !host_target_matches(target) {
+                    continue;
+                }
+            }
+            declared = true;
+            for feature in f {
+                if !features.contains(feature) {
+                    features.push(feature.clone());
+                }
+            }
+            allow_default |= *d;
+        }
+        (features, allow_default, declared)
     }
 
     /// Real package name behind a dependency alias
@@ -539,7 +745,64 @@ impl Manifest {
             .find(|(n, _)| n == name)
             .map(|(_, p)| p.as_str())
     }
+
+    /// Closure22: path of a build-dependency declared
+    /// with `path = "..."`, by alias.
+    pub fn build_path_dependency(&self, name: &str) -> Option<&str> {
+        self.build_path_dependencies
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, p)| p.as_str())
+    }
+
+    /// Closure23: path source declared for `alias`
+    /// under `[target.<target>.*-dependencies]` in the
+    /// given declaration scope, when one was declared.
+    pub fn target_path_dependency(&self, scope: u8, target: &str, name: &str) -> Option<&str> {
+        let list = match scope {
+            SCOPE_DEV => &self.target_dev_path_dependencies,
+            SCOPE_BUILD => &self.target_build_path_dependencies,
+            _ => &self.target_path_dependencies,
+        };
+        list.iter()
+            .find(|(t, n, _)| t == target && n == name)
+            .map(|(_, _, p)| p.as_str())
+    }
 }
+
+/// Closure22 stage 9: dependency-graph scopes. A
+/// resolved package carries the set of scopes it is
+/// reachable in; feature unification is per scope
+/// (resolver-v2 style), so a feature requested only
+/// through a dev (or build) edge cannot enable an
+/// optional dependency in the normal graph.
+pub const SCOPE_NORMAL: u8 = 1;
+pub const SCOPE_DEV: u8 = 2;
+pub const SCOPE_BUILD: u8 = 4;
+/// Pinned in `yev.lock` because it is an optional
+/// dependency (or reachable only through one) that no
+/// enabled feature turned on: cargo pins all
+/// optionals, so a later feature build is still
+/// `--locked`-clean. Never importable as-is.
+pub const SCOPE_OPTIONAL: u8 = 8;
+/// Closure23 stage 9: dependencies declared for a
+/// target that does not match this host. Cargo's lock
+/// pins every platform's graph; these scopes do the
+/// same (normal/dev/build/optional, for other
+/// platforms) while staying invisible to every build
+/// on this host — no subset mask a build uses
+/// (`SCOPE_NORMAL`, `SCOPE_NORMAL | SCOPE_DEV`,
+/// `SCOPE_BUILD`) contains them. Their pin kind is
+/// the underlying kind, so the lock lines are the
+/// ordinary `dependency` / `dev-dependency` /
+/// `build-dependency` / `optional-dependency` lines.
+pub const SCOPE_TARGET_NORMAL: u8 = 16;
+pub const SCOPE_TARGET_DEV: u8 = 32;
+pub const SCOPE_TARGET_BUILD: u8 = 64;
+pub const SCOPE_TARGET_OPTIONAL: u8 = 128;
+/// Every non-host target scope bit.
+pub const SCOPE_TARGET_ANY: u8 =
+    SCOPE_TARGET_NORMAL | SCOPE_TARGET_DEV | SCOPE_TARGET_BUILD | SCOPE_TARGET_OPTIONAL;
 
 /// Does a `[target.<name>.dependencies]` target match this
 /// build host? Same names as `cfg(...)` in source, or a
@@ -825,6 +1088,34 @@ pub fn expand_features(
                 .iter()
                 .map(|(n, _)| n.as_str()),
         )
+        // Closure21: an optional dev-dependency answers
+        // to features / `dep/feature` the same way; it
+        // only ever participates in the full graph.
+        .chain(manifest.dev_optional_names.iter().map(|n| n.as_str()))
+        // Closure22: optional build-dependencies answer
+        // to features the same way; they only ever
+        // participate in the build/pinned graph.
+        .chain(manifest.build_optional_names.iter().map(|n| n.as_str()))
+        // Closure23: optional target dev/build
+        // dependencies declared only for another
+        // platform answer to features too (their tuple
+        // carries the flag; the host optional-name
+        // lists stay host-only so a plain declaration
+        // of the same alias is not made optional).
+        .chain(
+            manifest
+                .target_dev_dependencies
+                .iter()
+                .filter(|(_, _, _, optional)| *optional)
+                .map(|(_, n, _, _)| n.as_str()),
+        )
+        .chain(
+            manifest
+                .target_build_dependencies
+                .iter()
+                .filter(|(_, _, _, optional)| *optional)
+                .map(|(_, n, _, _)| n.as_str()),
+        )
         .collect();
     // Every dependency name a `dep/feature` member may name:
     // normal, optional and target declarations.
@@ -836,6 +1127,31 @@ pub fn expand_features(
         .chain(
             manifest
                 .target_dependencies
+                .iter()
+                .map(|(_, n, _, _)| n.as_str()),
+        )
+        // Closure21: a `dep/feature` request may name a
+        // dev-dependency (CLI `--features devdep/feat`
+        // in a test build, or a feature member); the
+        // request is recorded and only applied when
+        // that dependency participates (full graph).
+        .chain(manifest.dev_dependencies.iter().map(|(n, _)| n.as_str()))
+        // Closure22: `dep/feature` may also name a
+        // build-dependency.
+        .chain(manifest.build_dependencies.iter().map(|(n, _)| n.as_str()))
+        // Closure23: a `dep/feature` member may name a
+        // target dev/build dependency declared only
+        // for another platform; the request is
+        // recorded and applies in that target scope.
+        .chain(
+            manifest
+                .target_dev_dependencies
+                .iter()
+                .map(|(_, n, _, _)| n.as_str()),
+        )
+        .chain(
+            manifest
+                .target_build_dependencies
                 .iter()
                 .map(|(_, n, _, _)| n.as_str()),
         )
@@ -1126,6 +1442,68 @@ fn toml_string_array(v: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
+/// Closure23: (re)validate `[features]` against the
+/// manifest's current optional sets and (re)place
+/// normal dependencies between `dependencies`
+/// (enabled by the default feature, or not optional)
+/// and `optional_dependencies` (optional, not
+/// default-enabled). Run at parse time and again in
+/// `load_workspace` after inheritance resolves which
+/// inherited dependencies the root actually declared
+/// optional.
+pub fn finalize_manifest_optionals(m: &mut Manifest) -> Result<(), String> {
+    // Closure23: `optional_names` is authoritative.
+    // A seeded inherited dependency the root did not
+    // declare optional may still sit in
+    // `optional_dependencies` from parse time; move it
+    // back to the always-on set before validation, or
+    // `expand_features` (which unions both lists)
+    // would still treat it as optional.
+    let mut i = 0;
+    while i < m.optional_dependencies.len() {
+        if m.optional_names.contains(&m.optional_dependencies[i].0) {
+            i += 1;
+        } else {
+            let dep = m.optional_dependencies.remove(i);
+            if !m.dependencies.iter().any(|(n, _)| n == &dep.0) {
+                m.dependencies.push(dep);
+            }
+        }
+    }
+    // Closure23: validate every feature, not only the
+    // default set — a member feature naming a
+    // workspace-inherited dependency is seeded optional
+    // at parse time and re-validated here after
+    // inheritance, so naming a root-non-optional
+    // inherited dependency refuses even when the
+    // feature is not in `default` (cargo validates the
+    // whole [features] table at load).
+    for (feature, _) in m.features.clone() {
+        expand_features(m, &[feature], false)?;
+    }
+    let expansion = expand_features(m, &[], true)?;
+    m.default_optionals = expansion.optionals.iter().cloned().collect();
+    m.default_optionals.sort();
+    let mut all: Vec<(String, String)> = Vec::new();
+    for dep in m
+        .dependencies
+        .drain(..)
+        .chain(m.optional_dependencies.drain(..))
+    {
+        if !all.iter().any(|(n, _)| n == &dep.0) {
+            all.push(dep);
+        }
+    }
+    for dep in all {
+        if m.optional_names.contains(&dep.0) && !expansion.optionals.contains(&dep.0) {
+            m.optional_dependencies.push(dep);
+        } else {
+            m.dependencies.push(dep);
+        }
+    }
+    Ok(())
+}
+
 pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
     let mut m = Manifest {
         name: "app".into(),
@@ -1142,10 +1520,32 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
         dev_dependencies: Vec::new(),
         dev_path_dependencies: Vec::new(),
         inherited_dev_dependencies: Vec::new(),
+        dev_optional_names: Vec::new(),
+        build_dependencies: Vec::new(),
+        build_path_dependencies: Vec::new(),
+        inherited_build_dependencies: Vec::new(),
+        build_optional_names: Vec::new(),
+        workspace_dep_features: Vec::new(),
         optional_dependencies: Vec::new(),
         features: Vec::new(),
         target_dependencies: Vec::new(),
+        target_dev_dependencies: Vec::new(),
+        target_build_dependencies: Vec::new(),
+        target_path_dependencies: Vec::new(),
+        target_dev_path_dependencies: Vec::new(),
+        target_build_path_dependencies: Vec::new(),
+        inherited_target_dependencies: Vec::new(),
+        inherited_target_dev_dependencies: Vec::new(),
+        inherited_target_build_dependencies: Vec::new(),
+        build_script: None,
+        build_permissions: Vec::new(),
+        build_includes: Vec::new(),
+        declared_optional_names: Vec::new(),
+        declared_dev_optional_names: Vec::new(),
+        declared_build_optional_names: Vec::new(),
         dep_features: Vec::new(),
+        dev_dep_features: Vec::new(),
+        build_dep_features: Vec::new(),
         optional_names: Vec::new(),
         renamed_dependencies: Vec::new(),
         default_optionals: Vec::new(),
@@ -1235,21 +1635,84 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
             optional_names.push(name.clone());
         }
     }
+    // Closure23: a workspace-inherited dependency may
+    // be optional at the root (`[workspace.dependencies]
+    // x = { ..., optional = true }`), but that is only
+    // known after inheritance in `load_workspace`.
+    // Seed inherited names as optional here so a member
+    // `[features]` entry may name one (`feat = ["x"]`,
+    // `dep:x`, `x/feat`) without also declaring it
+    // optional itself; `load_workspace` re-validates
+    // and re-places every inherited dependency once
+    // the root's real `optional` choice is known (a
+    // feature naming a root-non-optional inherited
+    // dependency is then refused, as cargo refuses it).
+    for name in m
+        .inherited_dependencies
+        .iter()
+        .chain(m.inherited_target_dependencies.iter().map(|(_, n)| n))
+    {
+        if !optional_names.contains(name) {
+            optional_names.push(name.clone());
+        }
+    }
+    for name in m
+        .inherited_dev_dependencies
+        .iter()
+        .chain(m.inherited_target_dev_dependencies.iter().map(|(_, n)| n))
+    {
+        if !m.dev_optional_names.contains(name) {
+            m.dev_optional_names.push(name.clone());
+        }
+    }
+    for name in m
+        .inherited_build_dependencies
+        .iter()
+        .chain(m.inherited_target_build_dependencies.iter().map(|(_, n)| n))
+    {
+        if !m.build_optional_names.contains(name) {
+            m.build_optional_names.push(name.clone());
+        }
+    }
     if !optional_names.is_empty() || !m.features.is_empty() {
         m.optional_names = optional_names;
-        let expansion = expand_features(&m, &[], true).map_err(|e| format!("yev.toml: {e}"))?;
-        m.default_optionals = expansion.optionals.iter().cloned().collect();
-        m.default_optionals.sort();
-        m.optional_dependencies.clear();
-        let mut kept = Vec::new();
-        for dep in m.dependencies.drain(..) {
-            if m.optional_names.contains(&dep.0) && !expansion.optionals.contains(&dep.0) {
-                m.optional_dependencies.push(dep);
-            } else {
-                kept.push(dep);
-            }
+        finalize_manifest_optionals(&mut m).map_err(|e| format!("yev.toml: {e}"))?;
+    }
+    // Closure23 round 2 (audit P5): incompatible
+    // requirements declared for two host-matching
+    // targets refuse here, as a manifest error naming
+    // the alias and both sections, instead of
+    // resolving as two versions and failing later as
+    // an ambiguous import. A `{ workspace = true }`
+    // declaration still carries `*` at parse time;
+    // `load_workspace` re-checks after inheritance.
+    check_host_target_conflicts(&m).map_err(|e| format!("yev.toml: {e}"))?;
+    // Closure23 round 2: `[build] include` names
+    // generated files inside the build script's
+    // output directory and needs a script to
+    // generate them; refused at parse time so every
+    // command (lock included) sees the same error.
+    for include in &m.build_includes {
+        let path = std::path::Path::new(include);
+        if include.is_empty()
+            || path.is_absolute()
+            || path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(format!(
+                "yev.toml: [build] include `{include}` must be a relative path inside \
+                 the build script output directory (build/build-out/{}-{})",
+                m.name, m.version
+            ));
         }
-        m.dependencies = kept;
+    }
+    if !m.build_includes.is_empty() && m.build_script.is_none() {
+        return Err(
+            "yev.toml: [build] include declares generated files but no build script \
+             ([package] build / [build] script / [scripts] build) generates them"
+                .to_string(),
+        );
     }
     Ok(m)
 }
@@ -1261,6 +1724,74 @@ fn apply_manifest_value(
     raw_value: &str,
     lineno: usize,
 ) -> Result<(), String> {
+    // Closure23 stage 9: build script declaration
+    // (spec §15.2 `scripts/plugins`). `[build] script`
+    // / `[build] permissions`, `[scripts] build`, and
+    // `[package] build` (below) all name the same
+    // script; two different declarations refuse.
+    if section == "build" || section == "scripts" {
+        match (section, key) {
+            ("build", "script") | ("scripts", "build") => {
+                let script = toml_string(raw_value);
+                match &m.build_script {
+                    Some(existing) if *existing != script => {
+                        return Err(format!(
+                            "yev.toml:{lineno}: build script declared as both `{existing}` and `{script}`"
+                        ));
+                    }
+                    _ => m.build_script = Some(script),
+                }
+            }
+            ("build", "permissions") => {
+                let permissions = toml_string_array(raw_value).ok_or_else(|| {
+                    format!("yev.toml:{lineno}: [build] permissions must be an array of names")
+                })?;
+                for permission in permissions {
+                    if !matches!(
+                        permission.as_str(),
+                        "network" | "storage-read" | "storage-write" | "env" | "clock" | "log"
+                    ) {
+                        return Err(format!(
+                            "yev.toml:{lineno}: unknown build-script permission `{permission}` \
+                             (known: network, storage-read, storage-write, env, clock, log)"
+                        ));
+                    }
+                    if !m.build_permissions.contains(&permission) {
+                        m.build_permissions.push(permission);
+                    }
+                }
+            }
+            // Closure23 round 2: `[build] include =
+            // ["generated.yev"]` wires generated output
+            // into the entry automatically (see
+            // `Manifest::build_includes`).
+            ("build", "include") => {
+                let includes = toml_string_array(raw_value).ok_or_else(|| {
+                    format!("yev.toml:{lineno}: [build] include must be an array of file names")
+                })?;
+                for include in includes {
+                    if m.build_includes.contains(&include) {
+                        return Err(format!(
+                            "yev.toml:{lineno}: [build] include lists `{include}` twice"
+                        ));
+                    }
+                    m.build_includes.push(include);
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "yev.toml:{lineno}: unknown key `{key}` in [{section}] \
+                     (supported: {})",
+                    if section == "build" {
+                        "script, permissions, include"
+                    } else {
+                        "build"
+                    }
+                ));
+            }
+        }
+        return Ok(());
+    }
     if section == "features" {
         let members = toml_string_array(raw_value).ok_or_else(|| {
             format!("yev.toml:{lineno}: [features] {key} must be an array of names")
@@ -1282,11 +1813,21 @@ fn apply_manifest_value(
         .strip_prefix("target.")
         .and_then(|rest| rest.strip_suffix(".dev-dependencies"))
         .map(|t| t.trim().to_string());
+    // Closure22 stage 9: `[target.<name>.build-dependencies]`
+    // likewise; a host-matching target joins
+    // `build_dependencies`, a non-matching one is
+    // validated and excluded (like dev).
+    let target_build_section: Option<String> = section
+        .strip_prefix("target.")
+        .and_then(|rest| rest.strip_suffix(".build-dependencies"))
+        .map(|t| t.trim().to_string());
     if section == "dependencies"
         || section == "dev-dependencies"
+        || section == "build-dependencies"
         || section == "workspace.dependencies"
         || target_section.is_some()
         || target_dev_section.is_some()
+        || target_build_section.is_some()
     {
         // Normalize/validate the target once (plain name or
         // cfg(...) expression, closure12 stage 9); the stored
@@ -1303,6 +1844,12 @@ fn apply_manifest_value(
             }
             None => None,
         };
+        let target_build_section: Option<String> = match &target_build_section {
+            Some(target) => {
+                Some(validate_target(target).map_err(|e| format!("yev.toml:{lineno}: {e}"))?)
+            }
+            None => None,
+        };
         if let Some(target) = &target_section {
             if m.target_dependencies
                 .iter()
@@ -1313,13 +1860,73 @@ fn apply_manifest_value(
                 ));
             }
         }
+        // Closure23: the same target+alias twice in a
+        // target dev/build section is a duplicate, like
+        // target normal declarations.
+        for (target, list, label) in [
+            (
+                &target_dev_section,
+                &m.target_dev_dependencies,
+                "dev-dependency",
+            ),
+            (
+                &target_build_section,
+                &m.target_build_dependencies,
+                "build-dependency",
+            ),
+        ] {
+            if let Some(target) = target {
+                if list.iter().any(|(t, n, _, _)| t == target && n == key) {
+                    return Err(format!(
+                        "yev.toml:{lineno}: duplicate {label} `{key}` for target `{target}`"
+                    ));
+                }
+            }
+        }
         let existing = match section {
             "dev-dependencies" => &m.dev_dependencies,
+            "build-dependencies" => &m.build_dependencies,
             "workspace.dependencies" => &m.workspace_dependencies,
             _ if target_dev_section.is_some() => &m.dev_dependencies,
+            _ if target_build_section.is_some() => &m.build_dependencies,
             _ => &m.dependencies,
         };
-        if target_section.is_none() && existing.iter().any(|(n, _)| n == key) {
+        // Closure23: a non-host target dev/build
+        // declaration may share its alias with a plain
+        // (or another target's) declaration — each
+        // platform's graph pins its own requirement.
+        // A host-matching target dev/build declaration
+        // still duplicates a plain one, as before.
+        let nonhost_target = target_dev_section
+            .as_ref()
+            .is_some_and(|t| !host_target_matches(t))
+            || target_build_section
+                .as_ref()
+                .is_some_and(|t| !host_target_matches(t));
+        if target_section.is_none() && !nonhost_target && existing.iter().any(|(n, _)| n == key) {
+            // Closure23 round 2: name the host-matching
+            // target when that is what duplicates an
+            // earlier declaration, so the error points
+            // at the two sections that both apply here
+            // rather than reading as a plain duplicate.
+            let host_target = target_dev_section
+                .as_ref()
+                .filter(|t| host_target_matches(t))
+                .map(|t| (t, "dev-dependencies"))
+                .or_else(|| {
+                    target_build_section
+                        .as_ref()
+                        .filter(|t| host_target_matches(t))
+                        .map(|t| (t, "build-dependencies"))
+                });
+            if let Some((target, section_name)) = host_target {
+                return Err(format!(
+                    "yev.toml:{lineno}: duplicate dependency `{key}` for host-matching \
+                     target `{target}` ([target.{target}.{section_name}]): `{key}` is \
+                     already declared for this host (plainly or for another \
+                     host-matching target); declare it once for this host"
+                ));
+            }
             return Err(format!(
                 "yev.toml:{lineno}: duplicate dependency `{key}` (declare it once)"
             ));
@@ -1374,12 +1981,20 @@ fn apply_manifest_value(
                         "yev.toml:{lineno}: dependency `{key}` renames to invalid package name `{real}`"
                     ));
                 }
-                if m.renamed_dependencies.iter().any(|(a, _)| a == key) {
-                    return Err(format!(
-                        "yev.toml:{lineno}: duplicate dependency `{key}` (declare it once)"
-                    ));
+                // Closure22: the same alias may be
+                // declared in several sections (normal +
+                // dev + build) renaming to the same real
+                // package; renaming one alias to two
+                // packages is still refused.
+                match m.renamed_dependencies.iter().find(|(a, _)| a == key) {
+                    Some((_, existing)) if existing != real => {
+                        return Err(format!(
+                            "yev.toml:{lineno}: dependency `{key}` renames to both `{existing}` and `{real}`"
+                        ));
+                    }
+                    Some(_) => {}
+                    None => m.renamed_dependencies.push((key.to_string(), real.clone())),
                 }
-                m.renamed_dependencies.push((key.to_string(), real.clone()));
             }
             if workspace && (req.is_some() || path.is_some()) {
                 return Err(format!(
@@ -1403,24 +2018,137 @@ fn apply_manifest_value(
                     default_features,
                     target_section.clone(),
                 ));
+            } else if section == "dev-dependencies" || target_dev_section.is_some() {
+                // Closure21: a dev-dependency's feature
+                // request is recorded like a normal
+                // declaration's (target-scoped for a
+                // target dev-dependency), so the full
+                // graph unifies it; a normal build never
+                // creates a constraint for it.
+                m.dev_dep_features.push((
+                    key.to_string(),
+                    features,
+                    default_features,
+                    target_dev_section.clone(),
+                ));
+            } else if section == "build-dependencies" || target_build_section.is_some() {
+                // Closure22: build declarations record
+                // their own feature requests, apart from
+                // normal/dev (resolver-v2 separation).
+                m.build_dep_features.push((
+                    key.to_string(),
+                    features,
+                    default_features,
+                    target_build_section.clone(),
+                ));
+            } else if section == "workspace.dependencies" {
+                // Closure22: root feature/default-features
+                // (and optional) requests are inherited by
+                // members declaring `{ workspace = true }`.
+                m.workspace_dep_features.push((
+                    key.to_string(),
+                    features,
+                    default_features,
+                    optional,
+                ));
             }
             if let Some(target) = &target_section {
                 m.target_dependencies
                     .push((target.clone(), key.to_string(), req_text, optional));
                 if let Some(path) = path {
-                    m.path_dependencies.push((key.to_string(), path));
+                    // Closure23: keyed by target too, so
+                    // two targets may name different
+                    // trees; the alias-keyed list keeps
+                    // the host/plain source for the loader.
+                    m.target_path_dependencies.push((
+                        target.clone(),
+                        key.to_string(),
+                        path.clone(),
+                    ));
+                    if host_target_matches(target)
+                        && !m.path_dependencies.iter().any(|(n, _)| n == key)
+                    {
+                        m.path_dependencies.push((key.to_string(), path));
+                    }
+                }
+                if workspace {
+                    m.inherited_target_dependencies
+                        .push((target.clone(), key.to_string()));
                 }
                 return Ok(());
             }
             if let Some(target) = &target_dev_section {
-                if host_target_matches(target) {
-                    m.dev_dependencies.push((key.to_string(), req_text));
-                    if let Some(path) = path {
+                // Closure23: every target dev declaration
+                // is stored; host-matching joins the test
+                // graph, non-host pins for its platform.
+                m.target_dev_dependencies.push((
+                    target.clone(),
+                    key.to_string(),
+                    req_text.clone(),
+                    optional,
+                ));
+                if let Some(path) = path {
+                    m.target_dev_path_dependencies.push((
+                        target.clone(),
+                        key.to_string(),
+                        path.clone(),
+                    ));
+                    if host_target_matches(target)
+                        && !m.dev_path_dependencies.iter().any(|(n, _)| n == key)
+                    {
                         m.dev_path_dependencies.push((key.to_string(), path));
                     }
-                    if workspace {
-                        m.inherited_dev_dependencies.push(key.to_string());
+                }
+                if workspace {
+                    m.inherited_target_dev_dependencies
+                        .push((target.clone(), key.to_string()));
+                }
+                if host_target_matches(target) {
+                    if optional {
+                        if !m.dev_optional_names.iter().any(|n| n == key) {
+                            m.dev_optional_names.push(key.to_string());
+                        }
+                        if !m.declared_dev_optional_names.iter().any(|n| n == key) {
+                            m.declared_dev_optional_names.push(key.to_string());
+                        }
                     }
+                    m.dev_dependencies.push((key.to_string(), req_text));
+                }
+                return Ok(());
+            }
+            if let Some(target) = &target_build_section {
+                m.target_build_dependencies.push((
+                    target.clone(),
+                    key.to_string(),
+                    req_text.clone(),
+                    optional,
+                ));
+                if let Some(path) = path {
+                    m.target_build_path_dependencies.push((
+                        target.clone(),
+                        key.to_string(),
+                        path.clone(),
+                    ));
+                    if host_target_matches(target)
+                        && !m.build_path_dependencies.iter().any(|(n, _)| n == key)
+                    {
+                        m.build_path_dependencies.push((key.to_string(), path));
+                    }
+                }
+                if workspace {
+                    m.inherited_target_build_dependencies
+                        .push((target.clone(), key.to_string()));
+                }
+                if host_target_matches(target) {
+                    if optional {
+                        if !m.build_optional_names.iter().any(|n| n == key) {
+                            m.build_optional_names.push(key.to_string());
+                        }
+                        if !m.declared_build_optional_names.iter().any(|n| n == key) {
+                            m.declared_build_optional_names.push(key.to_string());
+                        }
+                    }
+                    m.build_dependencies.push((key.to_string(), req_text));
                 }
                 return Ok(());
             }
@@ -1432,6 +2160,31 @@ fn apply_manifest_value(
                     }
                     if workspace {
                         m.inherited_dev_dependencies.push(key.to_string());
+                    }
+                    if optional {
+                        if !m.dev_optional_names.iter().any(|n| n == key) {
+                            m.dev_optional_names.push(key.to_string());
+                        }
+                        if !m.declared_dev_optional_names.iter().any(|n| n == key) {
+                            m.declared_dev_optional_names.push(key.to_string());
+                        }
+                    }
+                }
+                "build-dependencies" => {
+                    m.build_dependencies.push((key.to_string(), req_text));
+                    if let Some(path) = path {
+                        m.build_path_dependencies.push((key.to_string(), path));
+                    }
+                    if workspace {
+                        m.inherited_build_dependencies.push(key.to_string());
+                    }
+                    if optional {
+                        if !m.build_optional_names.iter().any(|n| n == key) {
+                            m.build_optional_names.push(key.to_string());
+                        }
+                        if !m.declared_build_optional_names.iter().any(|n| n == key) {
+                            m.declared_build_optional_names.push(key.to_string());
+                        }
                     }
                 }
                 "workspace.dependencies" => {
@@ -1451,6 +2204,9 @@ fn apply_manifest_value(
                     if optional {
                         m.optional_dependencies
                             .push((key.to_string(), String::new()));
+                        if !m.declared_optional_names.iter().any(|n| n == key) {
+                            m.declared_optional_names.push(key.to_string());
+                        }
                     }
                 }
             }
@@ -1459,6 +2215,23 @@ fn apply_manifest_value(
             if section == "dependencies" || target_section.is_some() {
                 m.dep_features
                     .push((key.to_string(), Vec::new(), true, target_section.clone()));
+            } else if section == "dev-dependencies" || target_dev_section.is_some() {
+                m.dev_dep_features.push((
+                    key.to_string(),
+                    Vec::new(),
+                    true,
+                    target_dev_section.clone(),
+                ));
+            } else if section == "build-dependencies" || target_build_section.is_some() {
+                m.build_dep_features.push((
+                    key.to_string(),
+                    Vec::new(),
+                    true,
+                    target_build_section.clone(),
+                ));
+            } else if section == "workspace.dependencies" {
+                m.workspace_dep_features
+                    .push((key.to_string(), Vec::new(), true, false));
             }
             if let Some(target) = &target_section {
                 m.target_dependencies
@@ -1466,14 +2239,35 @@ fn apply_manifest_value(
                 return Ok(());
             }
             if let Some(target) = &target_dev_section {
+                m.target_dev_dependencies.push((
+                    target.clone(),
+                    key.to_string(),
+                    req_text.clone(),
+                    false,
+                ));
                 if host_target_matches(target) {
                     m.dev_dependencies.push((key.to_string(), req_text));
+                }
+                return Ok(());
+            }
+            if let Some(target) = &target_build_section {
+                m.target_build_dependencies.push((
+                    target.clone(),
+                    key.to_string(),
+                    req_text.clone(),
+                    false,
+                ));
+                if host_target_matches(target) {
+                    m.build_dependencies.push((key.to_string(), req_text));
                 }
                 return Ok(());
             }
             match section {
                 "dev-dependencies" => {
                     m.dev_dependencies.push((key.to_string(), req_text));
+                }
+                "build-dependencies" => {
+                    m.build_dependencies.push((key.to_string(), req_text));
                 }
                 "workspace.dependencies" => {
                     m.workspace_dependencies.push((key.to_string(), req_text));
@@ -1509,6 +2303,17 @@ fn apply_manifest_value(
             }
             "license" => m.license = Some(value),
             "repository" => m.repository = Some(value),
+            // Closure23: `[package] build = "build.yev"`
+            // names the build script, like `[build]
+            // script` / `[scripts] build`.
+            "build" => match &m.build_script {
+                Some(existing) if *existing != value => {
+                    return Err(format!(
+                        "yev.toml:{lineno}: build script declared as both `{existing}` and `{value}`"
+                    ));
+                }
+                _ => m.build_script = Some(value),
+            },
             _ => {}
         }
     }
@@ -2118,6 +2923,210 @@ pub fn requirement_matches(req: &str, version: &str) -> bool {
     match parse_requirement(req) {
         Ok(parsed) => parsed.matches(version),
         Err(_) => false,
+    }
+}
+
+/// Closure23 round 2 (stage-9 audit P5): can one
+/// version satisfy both requirements at once, in the
+/// abstract (no registry consulted)? Interval
+/// intersection over semver order, alternative by
+/// alternative (`||`). A dist-tag (`latest`, …)
+/// resolves through a registry channel, so it is
+/// never provably incompatible here and reports
+/// compatible; an exact requirement is compatible
+/// exactly when the other requirement matches it.
+/// Prerelease admission (the npm rule in
+/// `VersionReq::matches_semver`) is not modelled:
+/// this answers "provably no version", and only a
+/// provable `false` becomes a manifest error, so an
+/// unmodelled prerelease corner can at worst keep
+/// the old resolution behaviour, never refuse a
+/// manifest that could resolve.
+pub fn requirements_compatible(a: &str, b: &str) -> bool {
+    if requirement_dist_tag(a).is_some() || requirement_dist_tag(b).is_some() {
+        return true;
+    }
+    if let Some(exact) = requirement_exact(a) {
+        return requirement_matches(b, &exact);
+    }
+    if let Some(exact) = requirement_exact(b) {
+        return requirement_matches(a, &exact);
+    }
+    let (Ok(req_a), Ok(req_b)) = (parse_requirement(a), parse_requirement(b)) else {
+        // A malformed requirement is refused by
+        // manifest validation on its own; it is not
+        // also a compatibility conflict.
+        return true;
+    };
+    req_a.alternatives.iter().any(|alt_a| {
+        req_b
+            .alternatives
+            .iter()
+            .any(|alt_b| requirement_alternatives_compatible(alt_a, alt_b))
+    })
+}
+
+/// One conjunction of comparators as an interval:
+/// (pin, lower bound, upper bound), bounds carrying
+/// inclusivity. `None` when the conjunction is
+/// empty by itself (`>=2.0.0 <1.0.0`, two pins).
+fn requirement_interval(
+    alt: &VersionReqAlt,
+) -> Option<(
+    Option<SemVer>,
+    Option<(SemVer, bool)>,
+    Option<(SemVer, bool)>,
+)> {
+    use std::cmp::Ordering;
+    let mut pin: Option<SemVer> = None;
+    let mut lower: Option<(SemVer, bool)> = None;
+    let mut upper: Option<(SemVer, bool)> = None;
+    if alt.any {
+        return Some((None, None, None));
+    }
+    for comparator in &alt.comparators {
+        match comparator.op {
+            CmpOp::Eq => match &pin {
+                Some(existing)
+                    if compare_semver(existing, &comparator.version) != Ordering::Equal =>
+                {
+                    return None;
+                }
+                _ => pin = Some(comparator.version.clone()),
+            },
+            CmpOp::Gt | CmpOp::Ge => {
+                let bound = (comparator.version.clone(), comparator.op == CmpOp::Ge);
+                let stronger = match &lower {
+                    None => true,
+                    Some((version, inclusive)) => match compare_semver(&bound.0, version) {
+                        Ordering::Greater => true,
+                        Ordering::Equal => *inclusive && !bound.1,
+                        Ordering::Less => false,
+                    },
+                };
+                if stronger {
+                    lower = Some(bound);
+                }
+            }
+            CmpOp::Lt | CmpOp::Le => {
+                let bound = (comparator.version.clone(), comparator.op == CmpOp::Le);
+                let stronger = match &upper {
+                    None => true,
+                    Some((version, inclusive)) => match compare_semver(&bound.0, version) {
+                        Ordering::Less => true,
+                        Ordering::Equal => *inclusive && !bound.1,
+                        Ordering::Greater => false,
+                    },
+                };
+                if stronger {
+                    upper = Some(bound);
+                }
+            }
+        }
+    }
+    if let (Some((low, low_inclusive)), Some((high, high_inclusive))) = (&lower, &upper) {
+        match compare_semver(low, high) {
+            Ordering::Greater => return None,
+            Ordering::Equal if !(*low_inclusive && *high_inclusive) => return None,
+            _ => {}
+        }
+    }
+    if let Some(pinned) = &pin {
+        if let Some((low, inclusive)) = &lower {
+            match compare_semver(pinned, low) {
+                Ordering::Less => return None,
+                Ordering::Equal if !inclusive => return None,
+                _ => {}
+            }
+        }
+        if let Some((high, inclusive)) = &upper {
+            match compare_semver(pinned, high) {
+                Ordering::Greater => return None,
+                Ordering::Equal if !inclusive => return None,
+                _ => {}
+            }
+        }
+    }
+    Some((pin, lower, upper))
+}
+
+fn requirement_alternatives_compatible(a: &VersionReqAlt, b: &VersionReqAlt) -> bool {
+    use std::cmp::Ordering;
+    let (Some((pin_a, lower_a, upper_a)), Some((pin_b, lower_b, upper_b))) =
+        (requirement_interval(a), requirement_interval(b))
+    else {
+        return false;
+    };
+    if let (Some(pin_a), Some(pin_b)) = (&pin_a, &pin_b) {
+        return compare_semver(pin_a, pin_b) == Ordering::Equal;
+    }
+    // A pin on one side must lie inside the other
+    // side's interval (its own interval already
+    // contains it, checked above).
+    for (pin, lower, upper) in [(&pin_a, &lower_b, &upper_b), (&pin_b, &lower_a, &upper_a)] {
+        if let Some(pin) = pin {
+            if let Some((low, inclusive)) = lower {
+                match compare_semver(pin, low) {
+                    Ordering::Less => return false,
+                    Ordering::Equal if !inclusive => return false,
+                    _ => {}
+                }
+            }
+            if let Some((high, inclusive)) = upper {
+                match compare_semver(pin, high) {
+                    Ordering::Greater => return false,
+                    Ordering::Equal if !inclusive => return false,
+                    _ => {}
+                }
+            }
+        }
+    }
+    if pin_a.is_some() || pin_b.is_some() {
+        return true;
+    }
+    // Interval overlap: the stronger lower bound
+    // must not pass the stronger upper bound.
+    let lower = match (&lower_a, &lower_b) {
+        (Some(x), Some(y)) => Some(match compare_semver(&x.0, &y.0) {
+            Ordering::Greater => x,
+            Ordering::Less => y,
+            Ordering::Equal => {
+                if x.1 {
+                    y
+                } else {
+                    x
+                }
+            }
+        }),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    };
+    let upper = match (&upper_a, &upper_b) {
+        (Some(x), Some(y)) => Some(match compare_semver(&x.0, &y.0) {
+            Ordering::Less => x,
+            Ordering::Greater => y,
+            Ordering::Equal => {
+                if x.1 {
+                    y
+                } else {
+                    x
+                }
+            }
+        }),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    };
+    match (lower, upper) {
+        (Some((low, low_inclusive)), Some((high, high_inclusive))) => {
+            match compare_semver(low, high) {
+                Ordering::Less => true,
+                Ordering::Equal => *low_inclusive && *high_inclusive,
+                Ordering::Greater => false,
+            }
+        }
+        _ => true,
     }
 }
 
@@ -6594,6 +7603,86 @@ pub struct LockedDep {
     pub entry_hash: Option<String>,
     pub sha256: Option<String>,
     pub signer: Option<String>,
+    /// Closure21 stage 9: pinned only for the
+    /// dev-dependency graph (`dev-dependency = ...`
+    /// lines). A package also in the normal graph is
+    /// pinned once with `dev = false`. Normal builds
+    /// neither honour nor require dev pins; the full
+    /// (lock/test) graph does both.
+    pub dev: bool,
+    /// Closure22: pinned only for the build-dependency
+    /// graph (`build-dependency = ...` lines).
+    pub build: bool,
+    /// Closure22: pinned only because it is an
+    /// optional dependency no enabled feature turned
+    /// on (`optional-dependency = ...` lines; cargo
+    /// pins all optionals).
+    pub optional: bool,
+}
+
+/// Closure22 stage 9: which graph a lock pin belongs
+/// to, by scope precedence normal > dev > build >
+/// optional (a package reachable in several scopes
+/// pins once, in the most visible one).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PinKind {
+    Normal,
+    Dev,
+    Build,
+    Optional,
+}
+
+impl PinKind {
+    pub fn from_scopes(scopes: u8) -> PinKind {
+        // Closure23: a non-host target scope pins in
+        // its underlying kind (cargo's lock has one
+        // line per package whatever platform needs
+        // it); precedence normal > dev > build >
+        // optional across host and target scopes.
+        if scopes & (SCOPE_NORMAL | SCOPE_TARGET_NORMAL) != 0 {
+            PinKind::Normal
+        } else if scopes & (SCOPE_DEV | SCOPE_TARGET_DEV) != 0 {
+            PinKind::Dev
+        } else if scopes & (SCOPE_BUILD | SCOPE_TARGET_BUILD) != 0 {
+            PinKind::Build
+        } else {
+            PinKind::Optional
+        }
+    }
+
+    /// Lockfile line prefix for this kind.
+    pub fn prefix(&self) -> &'static str {
+        match self {
+            PinKind::Normal => "dependency",
+            PinKind::Dev => "dev-dependency",
+            PinKind::Build => "build-dependency",
+            PinKind::Optional => "optional-dependency",
+        }
+    }
+
+    /// Short scope label (SBOM/audit/outdated).
+    pub fn label(&self) -> &'static str {
+        match self {
+            PinKind::Normal => "normal",
+            PinKind::Dev => "dev",
+            PinKind::Build => "build",
+            PinKind::Optional => "optional",
+        }
+    }
+}
+
+impl LockedDep {
+    pub fn kind(&self) -> PinKind {
+        if self.dev {
+            PinKind::Dev
+        } else if self.build {
+            PinKind::Build
+        } else if self.optional {
+            PinKind::Optional
+        } else {
+            PinKind::Normal
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -6630,8 +7719,8 @@ pub fn parse_lockfile(text: &str) -> Result<Lockfile, String> {
         lock_version: 1,
         ..Default::default()
     };
-    let mut sha256s: Vec<(String, String)> = Vec::new();
-    let mut signers: Vec<(String, String)> = Vec::new();
+    let mut sha256s: Vec<(String, String, PinKind)> = Vec::new();
+    let mut signers: Vec<(String, String, PinKind)> = Vec::new();
     for (lineno, raw) in text.lines().enumerate() {
         let line = strip_comment(raw).trim();
         if line.is_empty() {
@@ -6661,17 +7750,26 @@ pub fn parse_lockfile(text: &str) -> Result<Lockfile, String> {
                 if parts.len() != 2 || !valid_package_name(parts[0]) || !valid_version(parts[1]) {
                     return Err(format!("yev.lock:{}: malformed member pin", lineno + 1));
                 }
-                if lock.members.iter().any(|(n, _)| n == parts[0]) {
-                    return Err(format!(
-                        "yev.lock:{}: duplicate member pin `{}`",
-                        lineno + 1,
-                        parts[0]
-                    ));
-                }
+                // Closure23: two workspace members may
+                // declare one package name (even at one
+                // version, disambiguated by path), so
+                // member pins may repeat a name; lock
+                // staleness compares the member
+                // multiset against the workspace.
                 lock.members
                     .push((parts[0].to_string(), parts[1].to_string()));
             }
-            "dependency" => {
+            "dependency" | "dev-dependency" | "build-dependency" | "optional-dependency" => {
+                // Closure21/22: dev/build/optional pins
+                // share the pin shape; the key marks the
+                // pin's graph. The same name+version may
+                // not be pinned twice across keys.
+                let kind = match key {
+                    "dev-dependency" => PinKind::Dev,
+                    "build-dependency" => PinKind::Build,
+                    "optional-dependency" => PinKind::Optional,
+                    _ => PinKind::Normal,
+                };
                 let parts: Vec<&str> = value.split_whitespace().collect();
                 if parts.len() != 3 || !valid_package_name(parts[0]) || !valid_version(parts[1]) {
                     return Err(format!("yev.lock:{}: malformed dependency pin", lineno + 1));
@@ -6694,9 +7792,15 @@ pub fn parse_lockfile(text: &str) -> Result<Lockfile, String> {
                     entry_hash: Some(parts[2].to_string()),
                     sha256: None,
                     signer: None,
+                    dev: kind == PinKind::Dev,
+                    build: kind == PinKind::Build,
+                    optional: kind == PinKind::Optional,
                 });
             }
-            "dependency-sha256" => {
+            "dependency-sha256"
+            | "dev-dependency-sha256"
+            | "build-dependency-sha256"
+            | "optional-dependency-sha256" => {
                 let parts: Vec<&str> = value.split_whitespace().collect();
                 if parts.len() != 2
                     || parts[1].len() != 64
@@ -6707,9 +7811,21 @@ pub fn parse_lockfile(text: &str) -> Result<Lockfile, String> {
                         lineno + 1
                     ));
                 }
-                sha256s.push((parts[0].to_string(), parts[1].to_ascii_lowercase()));
+                sha256s.push((
+                    parts[0].to_string(),
+                    parts[1].to_ascii_lowercase(),
+                    match key {
+                        "dev-dependency-sha256" => PinKind::Dev,
+                        "build-dependency-sha256" => PinKind::Build,
+                        "optional-dependency-sha256" => PinKind::Optional,
+                        _ => PinKind::Normal,
+                    },
+                ));
             }
-            "dependency-signer" => {
+            "dependency-signer"
+            | "dev-dependency-signer"
+            | "build-dependency-signer"
+            | "optional-dependency-signer" => {
                 let parts: Vec<&str> = value.split_whitespace().collect();
                 if parts.len() != 2 {
                     return Err(format!(
@@ -6717,7 +7833,16 @@ pub fn parse_lockfile(text: &str) -> Result<Lockfile, String> {
                         lineno + 1
                     ));
                 }
-                signers.push((parts[0].to_string(), parts[1].to_string()));
+                signers.push((
+                    parts[0].to_string(),
+                    parts[1].to_string(),
+                    match key {
+                        "dev-dependency-signer" => PinKind::Dev,
+                        "build-dependency-signer" => PinKind::Build,
+                        "optional-dependency-signer" => PinKind::Optional,
+                        _ => PinKind::Normal,
+                    },
+                ));
             }
             _ => {} // forward compatibility: ignore unknown keys
         }
@@ -6728,22 +7853,26 @@ pub fn parse_lockfile(text: &str) -> Result<Lockfile, String> {
     fn find_pin<'a>(
         deps: &'a mut [LockedDep],
         key: &str,
+        kind: PinKind,
     ) -> Result<Option<&'a mut LockedDep>, String> {
         if let Some((name, version)) = key.split_once('@') {
             return Ok(deps
                 .iter_mut()
-                .find(|d| d.name == name && d.version == version));
+                .find(|d| d.name == name && d.version == version && d.kind() == kind));
         }
-        let count = deps.iter().filter(|d| d.name == key).count();
+        let count = deps
+            .iter()
+            .filter(|d| d.name == key && d.kind() == kind)
+            .count();
         if count > 1 {
             return Err(format!(
                 "yev.lock: pin key `{key}` is ambiguous (pinned at {count} versions; write `{key}@<version>`)"
             ));
         }
-        Ok(deps.iter_mut().find(|d| d.name == key))
+        Ok(deps.iter_mut().find(|d| d.name == key && d.kind() == kind))
     }
-    for (name, sha) in sha256s {
-        match find_pin(&mut lock.deps, &name)? {
+    for (name, sha, kind) in sha256s {
+        match find_pin(&mut lock.deps, &name, kind)? {
             Some(dep) => {
                 if dep.sha256.is_some() {
                     return Err(format!(
@@ -6759,8 +7888,8 @@ pub fn parse_lockfile(text: &str) -> Result<Lockfile, String> {
             }
         }
     }
-    for (name, signer) in signers {
-        match find_pin(&mut lock.deps, &name)? {
+    for (name, signer, kind) in signers {
+        match find_pin(&mut lock.deps, &name, kind)? {
             Some(dep) => dep.signer = Some(signer),
             None => {
                 return Err(format!(
@@ -6852,6 +7981,399 @@ pub struct Workspace {
     pub members: Vec<(std::path::PathBuf, Manifest)>,
 }
 
+/// Closure22 stage 9: resolve one section's
+/// `{ workspace = true }` declarations of a workspace
+/// member against the root `[workspace.dependencies]`:
+/// requirement, root-relative path, rename, and the
+/// root's `features` / `default-features` / `optional`
+/// requests. Member-side features union with the
+/// root's; `default-features = false` on either side
+/// wins (cargo's rule that a member cannot re-enable
+/// defaults the workspace turned off, and vice versa
+/// a member may still turn them off itself).
+fn inherit_workspace_deps(
+    manifest: &mut Manifest,
+    root_manifest: &Manifest,
+    root: &std::path::Path,
+    section: &str,
+) -> Result<(), String> {
+    let names: Vec<String> = match section {
+        "dev-dependencies" => manifest.inherited_dev_dependencies.clone(),
+        "build-dependencies" => manifest.inherited_build_dependencies.clone(),
+        _ => manifest.inherited_dependencies.clone(),
+    };
+    let label = match section {
+        "dev-dependencies" => "dev-dependency",
+        "build-dependencies" => "build-dependency",
+        _ => "dependency",
+    };
+    for name in &names {
+        let Some((_, req)) = root_manifest
+            .workspace_dependencies
+            .iter()
+            .find(|(n, _)| n == name)
+        else {
+            return Err(format!(
+                "workspace member `{}` inherits {label} `{name}` but the root [workspace.dependencies] does not declare it",
+                manifest.name
+            ));
+        };
+        let req = req.clone();
+        let deps = match section {
+            "dev-dependencies" => &mut manifest.dev_dependencies,
+            "build-dependencies" => &mut manifest.build_dependencies,
+            _ => &mut manifest.dependencies,
+        };
+        for dep in deps.iter_mut() {
+            if &dep.0 == name {
+                dep.1 = req.clone();
+            }
+        }
+        // A normal optional inherited dependency may
+        // already sit in `optional_dependencies` (moved
+        // at parse time when the default feature does
+        // not enable it); its requirement lives there.
+        if section == "dependencies" {
+            for dep in manifest.optional_dependencies.iter_mut() {
+                if &dep.0 == name {
+                    dep.1 = req.clone();
+                }
+            }
+        }
+        if let Some((_, real)) = root_manifest
+            .renamed_dependencies
+            .iter()
+            .find(|(a, _)| a == name)
+        {
+            match manifest
+                .renamed_dependencies
+                .iter()
+                .find(|(a, _)| a == name)
+            {
+                Some((_, member_real)) if member_real != real => {
+                    return Err(format!(
+                        "workspace member `{}` renames {label} `{name}` to `{member_real}` but the root renames it to `{real}`",
+                        manifest.name
+                    ));
+                }
+                Some(_) => {}
+                None => manifest
+                    .renamed_dependencies
+                    .push((name.clone(), real.clone())),
+            }
+        }
+        if let Some((_, path)) = root_manifest
+            .workspace_path_dependencies
+            .iter()
+            .find(|(n, _)| n == name)
+        {
+            let absolute = root.join(path);
+            let paths = match section {
+                "dev-dependencies" => &mut manifest.dev_path_dependencies,
+                "build-dependencies" => &mut manifest.build_path_dependencies,
+                _ => &mut manifest.path_dependencies,
+            };
+            if !paths.iter().any(|(n, _)| n == name) {
+                paths.push((name.clone(), absolute.to_string_lossy().to_string()));
+            }
+        }
+        // Feature / default-features / optional
+        // inheritance (closure22).
+        // A plain root declaration (`helper = "^1.0.0"`)
+        // has no workspace_dep_features entry: root
+        // optional is then false, and the parse-time
+        // seed must still drop below.
+        let (_, root_features, root_default, root_optional) = root_manifest
+            .workspace_dep_features
+            .iter()
+            .find(|(n, _, _, _)| n == name)
+            .cloned()
+            .unwrap_or_else(|| (name.clone(), Vec::new(), true, false));
+        {
+            let requests = match section {
+                "dev-dependencies" => &mut manifest.dev_dep_features,
+                "build-dependencies" => &mut manifest.build_dep_features,
+                _ => &mut manifest.dep_features,
+            };
+            let request_pos = requests
+                .iter()
+                .position(|(n, _, _, target)| n == name && target.is_none())
+                .or_else(|| requests.iter().position(|(n, _, _, _)| n == name));
+            match request_pos.map(|pos| &mut requests[pos]) {
+                Some((_, features, default_features, _)) => {
+                    for feature in &root_features {
+                        if !features.contains(feature) {
+                            features.push(feature.clone());
+                        }
+                    }
+                    *default_features &= root_default;
+                }
+                None => requests.push((name.clone(), root_features, root_default, None)),
+            }
+            if root_optional {
+                match section {
+                    "dev-dependencies" => {
+                        if !manifest.dev_optional_names.iter().any(|n| n == name) {
+                            manifest.dev_optional_names.push(name.clone());
+                        }
+                    }
+                    "build-dependencies" => {
+                        if !manifest.build_optional_names.iter().any(|n| n == name) {
+                            manifest.build_optional_names.push(name.clone());
+                        }
+                    }
+                    _ => {
+                        if !manifest.optional_names.iter().any(|n| n == name) {
+                            manifest.optional_names.push(name.clone());
+                        }
+                        // Not enabled by the member's
+                        // default feature (it could not
+                        // name it at parse time unless the
+                        // member also declared it optional):
+                        // move it out of the always-on set.
+                        if !manifest.default_optionals.iter().any(|n| n == name) {
+                            if let Some(pos) =
+                                manifest.dependencies.iter().position(|(n, _)| n == name)
+                            {
+                                let dep = manifest.dependencies.remove(pos);
+                                if !manifest
+                                    .optional_dependencies
+                                    .iter()
+                                    .any(|(n, _)| n == name)
+                                {
+                                    manifest.optional_dependencies.push(dep);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Closure23: the root did not declare it
+                // optional. Unless the member declared
+                // `optional = true` itself, drop the
+                // parse-time seed so the dependency is
+                // always-on again — and a member
+                // `[features]` entry naming it is then
+                // refused by the re-validation in
+                // `load_workspace`, as cargo refuses a
+                // feature naming a non-optional dep.
+                let declared = match section {
+                    "dev-dependencies" => &manifest.declared_dev_optional_names,
+                    "build-dependencies" => &manifest.declared_build_optional_names,
+                    _ => &manifest.declared_optional_names,
+                };
+                if !declared.iter().any(|n| n == name) {
+                    match section {
+                        "dev-dependencies" => manifest.dev_optional_names.retain(|n| n != name),
+                        "build-dependencies" => manifest.build_optional_names.retain(|n| n != name),
+                        _ => manifest.optional_names.retain(|n| n != name),
+                    }
+                }
+            }
+        }
+    }
+    match section {
+        "dev-dependencies" => manifest.inherited_dev_dependencies.clear(),
+        "build-dependencies" => manifest.inherited_build_dependencies.clear(),
+        _ => manifest.inherited_dependencies.clear(),
+    }
+    Ok(())
+}
+
+/// Closure23 stage 9: `inherit_workspace_deps` for
+/// `{ workspace = true }` declarations under a
+/// `[target.<name>.*-dependencies]` section (normal,
+/// dev or build): requirement, rename, root-relative
+/// path (keyed by target), feature/default-features
+/// union into the target-scoped request, and the
+/// root's `optional` choice (unioned with a
+/// member-declared `optional = true`).
+fn inherit_workspace_target_deps(
+    manifest: &mut Manifest,
+    root_manifest: &Manifest,
+    root: &std::path::Path,
+    section: &str,
+) -> Result<(), String> {
+    let decls: Vec<(String, String)> = match section {
+        "dev-dependencies" => manifest.inherited_target_dev_dependencies.clone(),
+        "build-dependencies" => manifest.inherited_target_build_dependencies.clone(),
+        _ => manifest.inherited_target_dependencies.clone(),
+    };
+    let label = match section {
+        "dev-dependencies" => "dev-dependency",
+        "build-dependencies" => "build-dependency",
+        _ => "dependency",
+    };
+    for (target, name) in &decls {
+        let Some((_, req)) = root_manifest
+            .workspace_dependencies
+            .iter()
+            .find(|(n, _)| n == name)
+        else {
+            return Err(format!(
+                "workspace member `{}` inherits {label} `{name}` for target `{target}` but the root [workspace.dependencies] does not declare it",
+                manifest.name
+            ));
+        };
+        let req = req.clone();
+        let (root_features, root_default, root_optional) = root_manifest
+            .workspace_dep_features
+            .iter()
+            .find(|(n, _, _, _)| n == name)
+            .map(|(_, f, d, o)| (f.clone(), *d, *o))
+            .unwrap_or_else(|| (Vec::new(), true, false));
+        // Requirement + effective optional on the
+        // target declaration itself, and on the
+        // host-visible list when the target matches.
+        let target_list = match section {
+            "dev-dependencies" => &mut manifest.target_dev_dependencies,
+            "build-dependencies" => &mut manifest.target_build_dependencies,
+            _ => &mut manifest.target_dependencies,
+        };
+        let mut member_optional = false;
+        for (t, n, r, optional) in target_list.iter_mut() {
+            if t == target && n == name {
+                *r = req.clone();
+                member_optional = *optional;
+                *optional = *optional || root_optional;
+            }
+        }
+        let effective_optional = member_optional || root_optional;
+        if host_target_matches(target) {
+            let host_list = match section {
+                "dev-dependencies" => Some(&mut manifest.dev_dependencies),
+                "build-dependencies" => Some(&mut manifest.build_dependencies),
+                _ => None,
+            };
+            if let Some(host_list) = host_list {
+                for dep in host_list.iter_mut() {
+                    if &dep.0 == name {
+                        dep.1 = req.clone();
+                    }
+                }
+            }
+            match section {
+                "dev-dependencies" => {
+                    if effective_optional {
+                        if !manifest.dev_optional_names.iter().any(|n| n == name) {
+                            manifest.dev_optional_names.push(name.clone());
+                        }
+                    } else if !manifest
+                        .declared_dev_optional_names
+                        .iter()
+                        .any(|n| n == name)
+                    {
+                        manifest.dev_optional_names.retain(|n| n != name);
+                    }
+                }
+                "build-dependencies" => {
+                    if effective_optional {
+                        if !manifest.build_optional_names.iter().any(|n| n == name) {
+                            manifest.build_optional_names.push(name.clone());
+                        }
+                    } else if !manifest
+                        .declared_build_optional_names
+                        .iter()
+                        .any(|n| n == name)
+                    {
+                        manifest.build_optional_names.retain(|n| n != name);
+                    }
+                }
+                _ => {
+                    if effective_optional {
+                        if !manifest.optional_names.iter().any(|n| n == name) {
+                            manifest.optional_names.push(name.clone());
+                        }
+                    } else if !manifest.declared_optional_names.iter().any(|n| n == name) {
+                        manifest.optional_names.retain(|n| n != name);
+                    }
+                }
+            }
+        }
+        if let Some((_, real)) = root_manifest
+            .renamed_dependencies
+            .iter()
+            .find(|(a, _)| a == name)
+        {
+            match manifest
+                .renamed_dependencies
+                .iter()
+                .find(|(a, _)| a == name)
+            {
+                Some((_, member_real)) if member_real != real => {
+                    return Err(format!(
+                        "workspace member `{}` renames {label} `{name}` to `{member_real}` but the root renames it to `{real}`",
+                        manifest.name
+                    ));
+                }
+                Some(_) => {}
+                None => manifest
+                    .renamed_dependencies
+                    .push((name.clone(), real.clone())),
+            }
+        }
+        if let Some((_, path)) = root_manifest
+            .workspace_path_dependencies
+            .iter()
+            .find(|(n, _)| n == name)
+        {
+            let absolute = root.join(path).to_string_lossy().to_string();
+            let target_paths = match section {
+                "dev-dependencies" => &mut manifest.target_dev_path_dependencies,
+                "build-dependencies" => &mut manifest.target_build_path_dependencies,
+                _ => &mut manifest.target_path_dependencies,
+            };
+            if !target_paths
+                .iter()
+                .any(|(t, n, _)| t == target && n == name)
+            {
+                target_paths.push((target.clone(), name.clone(), absolute.clone()));
+            }
+            if host_target_matches(target) {
+                let paths = match section {
+                    "dev-dependencies" => &mut manifest.dev_path_dependencies,
+                    "build-dependencies" => &mut manifest.build_path_dependencies,
+                    _ => &mut manifest.path_dependencies,
+                };
+                if !paths.iter().any(|(n, _)| n == name) {
+                    paths.push((name.clone(), absolute));
+                }
+            }
+        }
+        // Feature union into the target-scoped request.
+        let requests = match section {
+            "dev-dependencies" => &mut manifest.dev_dep_features,
+            "build-dependencies" => &mut manifest.build_dep_features,
+            _ => &mut manifest.dep_features,
+        };
+        let request_pos = requests
+            .iter()
+            .position(|(n, _, _, t)| n == name && t.as_deref() == Some(target.as_str()));
+        match request_pos.map(|pos| &mut requests[pos]) {
+            Some((_, features, default_features, _)) => {
+                for feature in &root_features {
+                    if !features.contains(feature) {
+                        features.push(feature.clone());
+                    }
+                }
+                *default_features &= root_default;
+            }
+            None => requests.push((
+                name.clone(),
+                root_features,
+                root_default,
+                Some(target.clone()),
+            )),
+        }
+    }
+    match section {
+        "dev-dependencies" => manifest.inherited_target_dev_dependencies.clear(),
+        "build-dependencies" => manifest.inherited_target_build_dependencies.clear(),
+        _ => manifest.inherited_target_dependencies.clear(),
+    }
+    Ok(())
+}
+
 /// Load and validate the workspace rooted at `root` (whose manifest
 /// declares `[workspace] members`).
 pub fn load_workspace(root: &std::path::Path) -> Result<Workspace, String> {
@@ -6902,12 +8424,13 @@ pub fn load_workspace(root: &std::path::Path) -> Result<Workspace, String> {
                 "workspace member `{member}` declares its own [workspace]; nested workspaces are not supported"
             ));
         }
-        if members.iter().any(|(_, m)| m.name == manifest.name) {
-            return Err(format!(
-                "workspace has two members named `{}`",
-                manifest.name
-            ));
-        }
+        // Closure23: two members may declare one
+        // package name (like two path sources of one
+        // package, closure22): they are distinct
+        // graph entries, and a requirement naming
+        // the package binds the member whose version
+        // satisfies it (refused by name when several
+        // do; a path dependency disambiguates).
         if members
             .iter()
             .any(|(d, _)| d.canonicalize().ok().as_ref() == Some(&canon))
@@ -6917,122 +8440,35 @@ pub fn load_workspace(root: &std::path::Path) -> Result<Workspace, String> {
         members.push((dir, manifest));
     }
     // [workspace.dependencies] inheritance: a member's
-    // `{ workspace = true }` takes the root requirement (and
-    // root-relative path, made absolute) verbatim.
-    for (dir, manifest) in members.iter_mut() {
-        for name in manifest.inherited_dependencies.clone() {
-            let Some((_, req)) = root_manifest
-                .workspace_dependencies
-                .iter()
-                .find(|(n, _)| n == &name)
-            else {
-                return Err(format!(
-                    "workspace member `{}` inherits dependency `{name}` but the root [workspace.dependencies] does not declare it",
-                    manifest.name
-                ));
-            };
-            let req = req.clone();
-            for dep in manifest.dependencies.iter_mut() {
-                if dep.0 == name {
-                    dep.1 = req.clone();
-                }
-            }
-            // Closure17: a rename declared at the root
-            // (`alias = { package = "real", ... }` in
-            // [workspace.dependencies]) is inherited with
-            // the requirement; a member-side rename of the
-            // same alias to a different package conflicts.
-            if let Some((_, real)) = root_manifest
-                .renamed_dependencies
-                .iter()
-                .find(|(a, _)| a == &name)
-            {
-                match manifest
-                    .renamed_dependencies
-                    .iter()
-                    .find(|(a, _)| a == &name)
-                {
-                    Some((_, member_real)) if member_real != real => {
-                        return Err(format!(
-                            "workspace member `{}` renames dependency `{name}` to `{member_real}` but the root renames it to `{real}`",
-                            manifest.name
-                        ));
-                    }
-                    Some(_) => {}
-                    None => manifest
-                        .renamed_dependencies
-                        .push((name.clone(), real.clone())),
-                }
-            }
-            if let Some((_, path)) = root_manifest
-                .workspace_path_dependencies
-                .iter()
-                .find(|(n, _)| n == &name)
-            {
-                let absolute = root.join(path);
-                manifest
-                    .path_dependencies
-                    .push((name.clone(), absolute.to_string_lossy().to_string()));
-            }
-            let _ = dir;
-        }
-        manifest.inherited_dependencies.clear();
-        // Closure19: workspace-inherited dev-dependencies
-        // resolve the same way, into the dev lists, so
-        // `yevc test` builds see the root requirement /
-        // root-relative path / root rename and normal
-        // builds and the lockfile still never see them.
-        for name in manifest.inherited_dev_dependencies.clone() {
-            let Some((_, req)) = root_manifest
-                .workspace_dependencies
-                .iter()
-                .find(|(n, _)| n == &name)
-            else {
-                return Err(format!(
-                    "workspace member `{}` inherits dev-dependency `{name}` but the root [workspace.dependencies] does not declare it",
-                    manifest.name
-                ));
-            };
-            let req = req.clone();
-            for dep in manifest.dev_dependencies.iter_mut() {
-                if dep.0 == name {
-                    dep.1 = req.clone();
-                }
-            }
-            if let Some((_, real)) = root_manifest
-                .renamed_dependencies
-                .iter()
-                .find(|(a, _)| a == &name)
-            {
-                match manifest
-                    .renamed_dependencies
-                    .iter()
-                    .find(|(a, _)| a == &name)
-                {
-                    Some((_, member_real)) if member_real != real => {
-                        return Err(format!(
-                            "workspace member `{}` renames dev-dependency `{name}` to `{member_real}` but the root renames it to `{real}`",
-                            manifest.name
-                        ));
-                    }
-                    Some(_) => {}
-                    None => manifest
-                        .renamed_dependencies
-                        .push((name.clone(), real.clone())),
-                }
-            }
-            if let Some((_, path)) = root_manifest
-                .workspace_path_dependencies
-                .iter()
-                .find(|(n, _)| n == &name)
-            {
-                let absolute = root.join(path);
-                manifest
-                    .dev_path_dependencies
-                    .push((name.clone(), absolute.to_string_lossy().to_string()));
-            }
-        }
-        manifest.inherited_dev_dependencies.clear();
+    // `{ workspace = true }` takes the root requirement
+    // (and root-relative path, made absolute) verbatim,
+    // for normal (closure17), dev (closure19) and build
+    // (closure22) declarations alike; closure22 also
+    // inherits the root's feature/default-features
+    // (and optional) requests.
+    for (_dir, manifest) in members.iter_mut() {
+        inherit_workspace_deps(manifest, &root_manifest, root, "dependencies")?;
+        inherit_workspace_deps(manifest, &root_manifest, root, "dev-dependencies")?;
+        inherit_workspace_deps(manifest, &root_manifest, root, "build-dependencies")?;
+        // Closure23: target-section inheritance, then
+        // re-validate `[features]` and re-place
+        // optional dependencies now that the root's
+        // real `optional` choices are known — this is
+        // what lets a member feature name a
+        // workspace-inherited optional dependency
+        // without declaring it optional itself.
+        inherit_workspace_target_deps(manifest, &root_manifest, root, "dependencies")?;
+        inherit_workspace_target_deps(manifest, &root_manifest, root, "dev-dependencies")?;
+        inherit_workspace_target_deps(manifest, &root_manifest, root, "build-dependencies")?;
+        finalize_manifest_optionals(manifest)
+            .map_err(|e| format!("workspace member `{}`: yev.toml: {e}", manifest.name))?;
+        // Closure23 round 2 (audit P5): inheritance
+        // replaces the parse-time `*` of a target
+        // declaration with the root requirement, which
+        // can only now be seen to conflict with another
+        // host-matching declaration of the same alias.
+        check_host_target_conflicts(manifest)
+            .map_err(|e| format!("workspace member `{}`: yev.toml: {e}", manifest.name))?;
     }
     Ok(Workspace {
         root: root.to_path_buf(),
@@ -7143,6 +8579,38 @@ pub fn project_context(dir: &std::path::Path) -> Result<ProjectContext, String> 
             }
         }
     }
+    // Closure23: `{ workspace = true }` with no
+    // workspace to inherit from is refused by name
+    // instead of resolving as requirement `*`.
+    if workspace.is_none() {
+        let inherited: Vec<&str> = manifest
+            .inherited_dependencies
+            .iter()
+            .chain(manifest.inherited_dev_dependencies.iter())
+            .chain(manifest.inherited_build_dependencies.iter())
+            .map(|n| n.as_str())
+            .chain(
+                manifest
+                    .inherited_target_dependencies
+                    .iter()
+                    .chain(manifest.inherited_target_dev_dependencies.iter())
+                    .chain(manifest.inherited_target_build_dependencies.iter())
+                    .map(|(_, n)| n.as_str()),
+            )
+            .collect();
+        if !inherited.is_empty() {
+            return Err(format!(
+                "{} declares `{{ workspace = true }}` for {} but is not a workspace member; \
+                 declare the dependency directly or add the project to a workspace",
+                dir.join("yev.toml").display(),
+                inherited
+                    .iter()
+                    .map(|n| format!("`{n}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    }
     let lock_dir = match &workspace {
         Some(ws) => ws.root.clone(),
         None => dir.to_path_buf(),
@@ -7192,32 +8660,243 @@ pub fn resolve_project_graph_with_features(
     root_features: &[String],
     allow_default: bool,
 ) -> Result<(ProjectContext, Vec<ResolvedPackage>), String> {
+    let (ctx, resolved, _) = resolve_project_graph_full(dir, root_features, allow_default, false)?;
+    Ok((ctx, resolved))
+}
+
+/// Closure22 stage 9: which parts of the graph a
+/// resolution includes. The pinned graph (what
+/// `yev.lock` records, cargo-style) includes dev and
+/// build dependencies and pins every optional
+/// dependency whether or not an enabled feature
+/// turned it on; a normal build graph includes none
+/// of those beyond what its features enable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GraphOptions {
+    pub include_dev: bool,
+    pub include_build: bool,
+    pub pin_all_optionals: bool,
+    /// Closure23 stage 9: pin dependencies declared
+    /// for non-host targets too (normal/dev/build,
+    /// optional or not), cargo-lock style, so one
+    /// `yev.lock` serves every platform. They resolve
+    /// and pin in `SCOPE_TARGET_*` scopes and are
+    /// never importable on this host.
+    pub pin_all_targets: bool,
+}
+
+impl GraphOptions {
+    /// Historical normal graph only.
+    pub fn normal() -> GraphOptions {
+        GraphOptions {
+            include_dev: false,
+            include_build: false,
+            pin_all_optionals: false,
+            pin_all_targets: false,
+        }
+    }
+
+    /// The full pinned graph: dev + build + every
+    /// optional dependency.
+    pub fn pinned() -> GraphOptions {
+        GraphOptions {
+            include_dev: true,
+            include_build: true,
+            pin_all_optionals: true,
+            pin_all_targets: true,
+        }
+    }
+}
+
+/// Closure22 stage 9: a resolved graph with the scope
+/// set of every package (`SCOPE_*` bits). Feature
+/// unification was per scope, so e.g. a package
+/// reachable normally and as a dev-dependency carries
+/// both bits, and an optional dependency enabled only
+/// through a dev-requested feature carries `SCOPE_DEV`
+/// (plus `SCOPE_OPTIONAL` for its pin) but not
+/// `SCOPE_NORMAL` — resolver-v2 separation.
+#[derive(Clone, Debug, Default)]
+pub struct GraphResolution {
+    pub packages: Vec<ResolvedPackage>,
+    /// (name, version, dir, scopes) per package; dir is
+    /// part of identity so two local sources of one
+    /// package at one version keep separate scopes
+    /// (closure22 tracks B+C union).
+    pub scopes: Vec<(String, String, std::path::PathBuf, u8)>,
+}
+
+impl GraphResolution {
+    pub fn scopes_of(&self, pkg: &ResolvedPackage) -> u8 {
+        self.scopes
+            .iter()
+            .find(|(n, v, d, _)| n == &pkg.name && v == &pkg.version && d == &pkg.dir)
+            .map(|(_, _, _, scopes)| *scopes)
+            .unwrap_or(SCOPE_NORMAL)
+    }
+
+    pub fn kind_of(&self, pkg: &ResolvedPackage) -> PinKind {
+        PinKind::from_scopes(self.scopes_of(pkg))
+    }
+
+    /// Closure23: SBOM/audit scope label. A package
+    /// reachable only through non-host target
+    /// declarations is marked `target-normal` /
+    /// `target-dev` / `target-build` /
+    /// `target-optional`; one also reachable on this
+    /// host keeps its host label.
+    pub fn scope_label(&self, pkg: &ResolvedPackage) -> &'static str {
+        let scopes = self.scopes_of(pkg);
+        if scopes & !SCOPE_TARGET_ANY == 0 && scopes != 0 {
+            match PinKind::from_scopes(scopes) {
+                PinKind::Normal => "target-normal",
+                PinKind::Dev => "target-dev",
+                PinKind::Build => "target-build",
+                PinKind::Optional => "target-optional",
+            }
+        } else {
+            self.kind_of(pkg).label()
+        }
+    }
+
+    /// Packages pinned only for non-host targets.
+    pub fn target_only(&self) -> Vec<(String, String, std::path::PathBuf)> {
+        self.packages
+            .iter()
+            .filter(|pkg| {
+                let scopes = self.scopes_of(pkg);
+                scopes != 0 && scopes & !SCOPE_TARGET_ANY == 0
+            })
+            .map(|pkg| (pkg.name.clone(), pkg.version.clone(), pkg.dir.clone()))
+            .collect()
+    }
+
+    /// (name, version, dir) triples pinned in the given kind.
+    pub fn only_kind(&self, kind: PinKind) -> Vec<(String, String, std::path::PathBuf)> {
+        self.packages
+            .iter()
+            .filter(|pkg| self.kind_of(pkg) == kind)
+            .map(|pkg| (pkg.name.clone(), pkg.version.clone(), pkg.dir.clone()))
+            .collect()
+    }
+
+    pub fn dev_only(&self) -> Vec<(String, String, std::path::PathBuf)> {
+        self.only_kind(PinKind::Dev)
+    }
+
+    /// Packages visible in a scope mask (normal build:
+    /// `SCOPE_NORMAL`; test build:
+    /// `SCOPE_NORMAL | SCOPE_DEV`).
+    pub fn subset(&self, mask: u8) -> Vec<ResolvedPackage> {
+        self.packages
+            .iter()
+            .filter(|pkg| self.scopes_of(pkg) & mask != 0)
+            .cloned()
+            .collect()
+    }
+}
+
+/// Closure21 stage 9: as
+/// `resolve_project_graph_with_features`, optionally
+/// including the roots' dev-dependencies. Closure22:
+/// with `include_dev` this is the full pinned graph
+/// (dev + build + all optionals); the second return
+/// value names the dev-only (name, version) pairs.
+/// With `include_dev` false it is exactly the
+/// historical normal graph.
+pub fn resolve_project_graph_full(
+    dir: &std::path::Path,
+    root_features: &[String],
+    allow_default: bool,
+    include_dev: bool,
+) -> Result<
+    (
+        ProjectContext,
+        Vec<ResolvedPackage>,
+        Vec<(String, String, std::path::PathBuf)>,
+    ),
+    String,
+> {
+    let options = if include_dev {
+        GraphOptions::pinned()
+    } else {
+        GraphOptions::normal()
+    };
+    let (ctx, graph) = resolve_project_graph_scoped(dir, root_features, allow_default, options)?;
+    let dev_only = graph.dev_only();
+    Ok((ctx, graph.packages, dev_only))
+}
+
+/// Closure22 stage 9: resolve a project's graph with
+/// explicit scope options (see `GraphOptions`),
+/// honouring lock pins and verifying lock integrity.
+pub fn resolve_project_graph_scoped(
+    dir: &std::path::Path,
+    root_features: &[String],
+    allow_default: bool,
+    options: GraphOptions,
+) -> Result<(ProjectContext, GraphResolution), String> {
     let ctx = project_context(dir)?;
-    let resolved = resolve_graph_with_root_features(
+    let graph = resolve_graph_scoped(
         &ctx.roots(),
         &ctx.extra,
         &ctx.locals(),
         &ctx.pins(),
         root_features,
         allow_default,
+        options,
     )?;
     if let Some(lock) = &ctx.lock {
-        verify_lock_integrity(lock, &resolved)?;
+        verify_lock_integrity(lock, &graph.packages)?;
     }
-    Ok((ctx, resolved))
+    Ok((ctx, graph))
+}
+
+/// Closure22 stage 9: the canonical pinned graph for
+/// `yev.lock` — default root features, dev + build +
+/// every optional dependency. Lock writing, `--locked`
+/// staleness, vendor, SBOM and audit all compare
+/// against this graph, so a build with CLI features
+/// (or `--no-default-features`) neither rewrites the
+/// lock's pin kinds nor finds it stale: the optionals
+/// a feature would enable are already pinned.
+pub fn resolve_project_graph_pinned(
+    dir: &std::path::Path,
+) -> Result<(ProjectContext, GraphResolution), String> {
+    resolve_project_graph_scoped(dir, &[], true, GraphOptions::pinned())
 }
 
 struct Constraint {
     req: String,
     required_by: String,
+    /// Closure24: the manifest key this requirement
+    /// was declared under. Constraints are keyed by
+    /// the real package name, so without the alias
+    /// two renamed declarations of one package
+    /// (intended as two versions) are
+    /// indistinguishable from one alias declared
+    /// twice for this host (a manifest mistake).
+    alias: String,
     /// Local directory when this requirement is a path dependency
     /// or names a workspace member.
     local_dir: Option<std::path::PathBuf>,
+    /// Closure23: workspace members declaring this
+    /// package name whose versions all satisfy the
+    /// requirement, when more than one does: the
+    /// constraint is refused by name rather than
+    /// silently picking a member.
+    ambiguous_locals: Vec<std::path::PathBuf>,
     /// Features the dependent requests on this package, and
     /// whether the package's `default` feature is allowed
-    /// (feature unification unions these across dependents).
+    /// (feature unification unions these across dependents
+    /// within one scope).
     features: Vec<String>,
     default_features: bool,
+    /// Closure22: the single scope this requirement is
+    /// reachable in (`SCOPE_*`). One constraint per
+    /// scope, so feature requests cannot leak across
+    /// scopes (resolver-v2 separation).
+    scope: u8,
 }
 
 /// Semver compatibility class of a requirement, for multiple
@@ -7254,6 +8933,58 @@ fn requirement_compat_class(req: &str) -> Option<(u64, u64, u64)> {
     }
 }
 
+/// Closure22: every optional normal declaration of a
+/// manifest as (alias, requirement, target): plain
+/// optional dependencies (enabled or not) and
+/// optional target dependencies. These pin in the
+/// lock whether or not a feature enables them.
+/// Closure23: with `include_nonhost`, optional target
+/// dependencies for other platforms pin too (in
+/// `SCOPE_TARGET_OPTIONAL`).
+fn optional_declarations(
+    manifest: &Manifest,
+    include_nonhost: bool,
+) -> Vec<(String, String, Option<String>)> {
+    let mut out: Vec<(String, String, Option<String>)> = Vec::new();
+    let mut push = |alias: &str, req: &str, target: Option<String>| {
+        if manifest.optional_names.iter().any(|n| n == alias)
+            && !out
+                .iter()
+                .any(|(n, r, t)| n == alias && r == req && t == &target)
+        {
+            out.push((alias.to_string(), req.to_string(), target));
+        }
+    };
+    for (alias, req) in manifest
+        .dependencies
+        .iter()
+        .chain(manifest.optional_dependencies.iter())
+    {
+        push(alias, req, None);
+    }
+    for (target, alias, req, optional) in &manifest.target_dependencies {
+        if *optional && (host_target_matches(target) || include_nonhost) {
+            push(alias, req, Some(target.clone()));
+        }
+    }
+    out
+}
+
+/// Closure23: the non-host target scope corresponding
+/// to a parent scope: a windows-only dependency of a
+/// normal package pins `target-normal`, of a
+/// dev-only package `target-dev`, and so on; a
+/// target-scoped parent keeps its own scope.
+fn target_scope_for(parent_scope: u8) -> u8 {
+    match parent_scope {
+        SCOPE_DEV => SCOPE_TARGET_DEV,
+        SCOPE_BUILD => SCOPE_TARGET_BUILD,
+        SCOPE_OPTIONAL | SCOPE_TARGET_OPTIONAL => SCOPE_TARGET_OPTIONAL,
+        SCOPE_TARGET_NORMAL | SCOPE_TARGET_DEV | SCOPE_TARGET_BUILD => parent_scope,
+        _ => SCOPE_TARGET_NORMAL,
+    }
+}
+
 /// Resolve the dependency graph of `roots` (manifest + its
 /// directory). One version per package is preferred: the chosen
 /// version satisfies every requirement, preferring a lock pin
@@ -7263,19 +8994,39 @@ fn requirement_compat_class(req: &str) -> Option<(u64, u64, u64)> {
 /// compatibility classes (different majors, or different
 /// minors under 0.x), one version per class resolves instead
 /// (closure10 stage 9, multiple versions); a conflict inside
-/// one class stays an error, as do conflicting local sources.
-/// Workspace members (`locals`) and path dependencies resolve
-/// from the local tree and stay single-version.
+/// one class stays an error. Workspace members (`locals`)
+/// and path dependencies resolve from the local tree;
+/// closure22: two local sources of one package (two path
+/// dependencies, or a path dependency beside a workspace
+/// member) coexist as distinct graph entries, each
+/// constraint binding the source it declared.
 ///
-/// Features unify across dependents: the enabled feature set
-/// of a package is the union of every dependent's requested
-/// features, plus `default` when any dependent allows it;
-/// optional dependencies enabled by that set join the graph.
-/// `[target.<name>.dependencies]` join only when the target
-/// matches the build host. Transitive requirements come from
-/// each resolved package's own yev.toml; path dependencies of
-/// registry packages are ignored in favour of their version
-/// requirement (as cargo strips `path` on publish).
+/// Features unify across dependents within a scope
+/// (closure22 resolver-v2 separation): the enabled
+/// feature set of a package in the normal scope is the
+/// union of normal dependents' requested features plus
+/// `default` when any allows it; the dev scope unions
+/// normal + dev (a test build sees both); build and
+/// optional scopes union only their own. Optional
+/// dependencies enabled by a scope's set join that
+/// scope; with `pin_all_optionals` every optional
+/// dependency also joins the optional scope so the
+/// lock pins it (cargo-style). Root dev-dependencies
+/// join only with `include_dev`, root and transitive
+/// build-dependencies only with `include_build` (or
+/// the pinned graph); dev-dependencies of non-root
+/// packages never participate. A registry
+/// dev/build-dependency on a root package itself is
+/// allowed (closure22, as cargo allows it): it
+/// resolves the published package as a dev/build-only
+/// copy, distinct from the root. A normal or optional
+/// dependency on a root itself stays an error.
+/// `[target.<name>.dependencies]` join only when the
+/// target matches the build host. Transitive
+/// requirements come from each resolved package's own
+/// yev.toml; path dependencies of registry packages
+/// are ignored in favour of their version requirement
+/// (as cargo strips `path` on publish).
 pub fn resolve_graph(
     roots: &[(Manifest, std::path::PathBuf)],
     extra: &[std::path::PathBuf],
@@ -7295,6 +9046,70 @@ pub fn resolve_graph_with_root_features(
     root_features: &[String],
     allow_default: bool,
 ) -> Result<Vec<ResolvedPackage>, String> {
+    resolve_graph_full(
+        roots,
+        extra,
+        locals,
+        pins,
+        root_features,
+        allow_default,
+        false,
+    )
+    .map(|(resolved, _)| resolved)
+}
+
+/// Closure21 stage 9: `resolve_graph_with_root_features`
+/// with the roots' dev-dependencies included when
+/// `include_dev`. Closure22: that is the full pinned
+/// graph (dev + build + all optionals); the second
+/// return value names the dev-only (name, version)
+/// pairs.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_graph_full(
+    roots: &[(Manifest, std::path::PathBuf)],
+    extra: &[std::path::PathBuf],
+    locals: &[(String, std::path::PathBuf)],
+    pins: &[LockedDep],
+    root_features: &[String],
+    allow_default: bool,
+    include_dev: bool,
+) -> Result<
+    (
+        Vec<ResolvedPackage>,
+        Vec<(String, String, std::path::PathBuf)>,
+    ),
+    String,
+> {
+    let options = if include_dev {
+        GraphOptions::pinned()
+    } else {
+        GraphOptions::normal()
+    };
+    let graph = resolve_graph_scoped(
+        roots,
+        extra,
+        locals,
+        pins,
+        root_features,
+        allow_default,
+        options,
+    )?;
+    let dev_only = graph.dev_only();
+    Ok((graph.packages, dev_only))
+}
+
+/// Closure22 stage 9: the scoped resolver behind
+/// `resolve_graph_full` (see its documentation).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_graph_scoped(
+    roots: &[(Manifest, std::path::PathBuf)],
+    extra: &[std::path::PathBuf],
+    locals: &[(String, std::path::PathBuf)],
+    pins: &[LockedDep],
+    root_features: &[String],
+    allow_default: bool,
+    options: GraphOptions,
+) -> Result<GraphResolution, String> {
     // Enabled optional dependencies per root, from the
     // requested features. A feature no root declares is an
     // error; a root that does not declare a feature another
@@ -7303,7 +9118,7 @@ pub fn resolve_graph_with_root_features(
     // command-line features): the root's `default` feature
     // may carry `dep/feature` requests that must reach the
     // graph (closure12 stage 9).
-    let mut root_enabled: Vec<Option<FeatureExpansion>> = Vec::new();
+    let mut root_enabled: Vec<FeatureExpansion> = Vec::new();
     {
         let mut any_declared = vec![false; root_features.len()];
         for (manifest, _) in roots {
@@ -7325,9 +9140,34 @@ pub fn resolve_graph_with_root_features(
                                     .target_dependencies
                                     .iter()
                                     .any(|(_, n, _, _)| n == dep)
+                                // Closure21/22: `--features
+                                // devdep/feat` / `builddep/feat`
+                                // name dev/build dependencies;
+                                // they take effect in their
+                                // own scope only.
+                                || manifest.dev_dependencies.iter().any(|(n, _)| n == dep)
+                                || manifest.build_dependencies.iter().any(|(n, _)| n == dep)
+                                || manifest
+                                    .target_dev_dependencies
+                                    .iter()
+                                    .any(|(_, n, _, _)| n == dep)
+                                || manifest
+                                    .target_build_dependencies
+                                    .iter()
+                                    .any(|(_, n, _, _)| n == dep)
                         });
                     let has = manifest.features.iter().any(|(n, _)| n == *feature)
                         || manifest.optional_names.iter().any(|n| n == *feature)
+                        || manifest.dev_optional_names.iter().any(|n| n == *feature)
+                        || manifest.build_optional_names.iter().any(|n| n == *feature)
+                        || manifest
+                            .target_dev_dependencies
+                            .iter()
+                            .any(|(_, n, _, optional)| *optional && n == *feature)
+                        || manifest
+                            .target_build_dependencies
+                            .iter()
+                            .any(|(_, n, _, optional)| *optional && n == *feature)
                         || dep_feature_declared;
                     if has {
                         any_declared[*i] = true;
@@ -7338,7 +9178,7 @@ pub fn resolve_graph_with_root_features(
                 .collect();
             let enabled = expand_features(manifest, &declared, allow_default)
                 .map_err(|e| format!("yev.toml: {e}"))?;
-            root_enabled.push(Some(enabled));
+            root_enabled.push(enabled);
         }
         for (i, feature) in root_features.iter().enumerate() {
             if !any_declared[i] {
@@ -7356,89 +9196,584 @@ pub fn resolve_graph_with_root_features(
     let root_names: Vec<&str> = roots.iter().map(|(m, _)| m.name.as_str()).collect();
     // Fixpoint: collect constraints from roots + currently
     // chosen packages, re-pick every version and enabled
-    // feature set, repeat until stable. Constraints are
-    // rebuilt from scratch each round; a package's enabled
-    // optional dependencies (from the previous round's feature
-    // unification) decide which of its optional dependencies
-    // contribute constraints.
-    let mut chosen: Vec<(ResolvedPackage, FeatureExpansion)> = Vec::new();
+    // feature set per scope, repeat until stable.
+    // Constraints are rebuilt from scratch each round; a
+    // package's enabled optional dependencies (from the
+    // previous round's per-scope feature unification)
+    // decide which of its optional dependencies
+    // contribute constraints in each scope.
+    type Chosen = (ResolvedPackage, Vec<(u8, FeatureExpansion)>, u8);
+    let mut chosen: Vec<Chosen> = Vec::new();
     let mut resolve_cache: std::collections::HashMap<(String, String, bool), ResolvedPackage> =
         std::collections::HashMap::new();
     for _round in 0..64 {
         let mut constraints: Vec<(String, Constraint)> = Vec::new();
-        let add_constraints =
+        // One scoped constraint. `decl_scope` selects
+        // which declaration's feature request applies
+        // (an optional-scope pin of a dev/build
+        // declaration still reads that declaration);
+        // `extra_dep_features` are the dependent's
+        // enabled `dep/feature` requests.
+        #[allow(clippy::too_many_arguments)]
+        let push_constraint =
             |manifest: &Manifest,
              manifest_dir: &std::path::Path,
              local_source: bool,
-             enabled: Option<&FeatureExpansion>,
-             required_by: String,
+             alias: &str,
+             req: &str,
+             scope: u8,
+             decl_scope: u8,
+             required_by: &str,
+             extra_dep_features: &[(String, String)],
+             target: Option<&str>,
              constraints: &mut Vec<(String, Constraint)>| {
-                for (alias, req) in effective_dependencies(manifest, enabled.map(|e| &e.optionals))
-                {
-                    // Closure17: constraints are keyed by the
-                    // real package name; the alias stays the
-                    // feature/import name. Path dependencies
-                    // are declared under the alias, workspace
-                    // members carry the real name.
-                    let name = manifest.real_dependency_name(&alias).to_string();
-                    let local_dir = if local_source {
-                        if let Some(path) = manifest.path_dependency(&alias) {
-                            Some(manifest_dir.join(path))
-                        } else {
-                            locals
-                                .iter()
-                                .find(|(n, _)| n == &name)
-                                .map(|(_, d)| d.clone())
-                        }
+                // Closure17: constraints are keyed by the
+                // real package name; the alias stays the
+                // feature/import name. Path dependencies
+                // are declared under the alias, workspace
+                // members carry the real name.
+                let name = manifest.real_dependency_name(alias).to_string();
+                let mut ambiguous_locals: Vec<std::path::PathBuf> = Vec::new();
+                let local_dir = if local_source {
+                    // Closure23: a target declaration's own
+                    // path source wins for its platform.
+                    let declared_path = target
+                        .and_then(|t| manifest.target_path_dependency(decl_scope, t, alias))
+                        .or_else(|| match decl_scope {
+                            SCOPE_DEV => manifest
+                                .dev_path_dependency(alias)
+                                .or_else(|| manifest.path_dependency(alias)),
+                            SCOPE_BUILD => manifest
+                                .build_path_dependency(alias)
+                                .or_else(|| manifest.path_dependency(alias)),
+                            _ => manifest.path_dependency(alias),
+                        });
+                    if let Some(path) = declared_path {
+                        Some(manifest_dir.join(path))
                     } else {
-                        None
-                    };
-                    let (mut features, default_features) = manifest.dep_feature_request(&alias);
-                    // Features this package's enabled feature set
-                    // requests on the dependency (`dep/feature`
-                    // and weak `dep?/feature` members). A weak
-                    // request lands here only when the dependency
-                    // participates, which is its semantics.
-                    if let Some(enabled) = enabled {
-                        for (dep, feature) in &enabled.dep_features {
-                            if dep == &alias && !features.contains(feature) {
-                                features.push(feature.clone());
+                        // Closure23: several workspace
+                        // members may declare this name;
+                        // the requirement binds the one
+                        // whose version satisfies it.
+                        let candidates: Vec<std::path::PathBuf> = locals
+                            .iter()
+                            .filter(|(n, _)| n == &name)
+                            .map(|(_, d)| d.clone())
+                            .collect();
+                        if candidates.len() <= 1 {
+                            candidates.into_iter().next()
+                        } else {
+                            let satisfying: Vec<std::path::PathBuf> = candidates
+                                .iter()
+                                .filter(|dir| {
+                                    read_manifest(dir).is_ok_and(|m| {
+                                        requirement_dist_tag(req).is_some()
+                                            || requirement_matches(req, &m.version)
+                                    })
+                                })
+                                .cloned()
+                                .collect();
+                            match satisfying.len() {
+                                1 => satisfying.into_iter().next(),
+                                0 => candidates.into_iter().next(),
+                                _ => {
+                                    ambiguous_locals = satisfying;
+                                    None
+                                }
                             }
                         }
                     }
-                    constraints.push((
-                        name,
-                        Constraint {
-                            req,
-                            required_by: required_by.clone(),
-                            local_dir,
-                            features,
-                            default_features,
-                        },
-                    ));
+                } else {
+                    None
+                };
+                let (mut features, default_features) = match target {
+                    Some(target) => manifest.dep_feature_request_target(alias, decl_scope, target),
+                    None => manifest.dep_feature_request_scope(alias, decl_scope),
+                };
+                for (dep, feature) in extra_dep_features {
+                    if dep == alias && !features.contains(feature) {
+                        features.push(feature.clone());
+                    }
+                }
+                let constraint = Constraint {
+                    req: req.to_string(),
+                    required_by: required_by.to_string(),
+                    alias: alias.to_string(),
+                    local_dir,
+                    ambiguous_locals,
+                    features,
+                    default_features,
+                    scope,
+                };
+                let duplicate = constraints.iter().any(|(n, c)| {
+                    n == &name
+                        && c.req == constraint.req
+                        && c.alias == constraint.alias
+                        && c.scope == constraint.scope
+                        && c.features == constraint.features
+                        && c.default_features == constraint.default_features
+                        && c.local_dir == constraint.local_dir
+                        && c.ambiguous_locals == constraint.ambiguous_locals
+                        && c.required_by == constraint.required_by
+                });
+                if !duplicate {
+                    constraints.push((name, constraint));
                 }
             };
         for (index, (manifest, dir)) in roots.iter().enumerate() {
-            add_constraints(
-                manifest,
-                dir,
-                true,
-                root_enabled[index].as_ref(),
-                format!("`{}`", manifest.name),
-                &mut constraints,
-            );
+            let enabled = &root_enabled[index];
+            let required_by = format!("`{}`", manifest.name);
+            for (alias, req) in effective_dependencies(manifest, Some(&enabled.optionals)) {
+                push_constraint(
+                    manifest,
+                    dir,
+                    true,
+                    &alias,
+                    &req,
+                    SCOPE_NORMAL,
+                    SCOPE_NORMAL,
+                    &required_by,
+                    &enabled.dep_features,
+                    None,
+                    &mut constraints,
+                );
+            }
+            if options.pin_all_optionals {
+                // Cargo-style: every optional dependency
+                // pins, enabled or not. Closure23: an
+                // optional dependency declared only for
+                // a non-host target pins target-optional.
+                for (alias, req, target) in optional_declarations(manifest, options.pin_all_targets)
+                {
+                    let scope = match &target {
+                        Some(t) if !host_target_matches(t) => SCOPE_TARGET_OPTIONAL,
+                        _ => SCOPE_OPTIONAL,
+                    };
+                    push_constraint(
+                        manifest,
+                        dir,
+                        true,
+                        &alias,
+                        &req,
+                        scope,
+                        SCOPE_NORMAL,
+                        &required_by,
+                        &[],
+                        target.as_deref(),
+                        &mut constraints,
+                    );
+                }
+            }
+            // Root dev/build edges. An optional dev/build
+            // dependency joins its scope only when an
+            // enabled root feature names it, and pins in
+            // the optional scope regardless.
+            for (deps, optional_names, scope, label, include) in [
+                (
+                    &manifest.dev_dependencies,
+                    &manifest.dev_optional_names,
+                    SCOPE_DEV,
+                    "dev-dependency",
+                    options.include_dev,
+                ),
+                (
+                    &manifest.build_dependencies,
+                    &manifest.build_optional_names,
+                    SCOPE_BUILD,
+                    "build-dependency",
+                    options.include_build || options.pin_all_optionals,
+                ),
+            ] {
+                for (alias, req) in deps {
+                    let optional = optional_names.contains(alias);
+                    if include && (!optional || enabled.optionals.contains(alias)) {
+                        push_constraint(
+                            manifest,
+                            dir,
+                            true,
+                            alias,
+                            req,
+                            scope,
+                            scope,
+                            &format!("`{}` ({label})", manifest.name),
+                            &enabled.dep_features,
+                            None,
+                            &mut constraints,
+                        );
+                    }
+                    if options.pin_all_optionals && optional {
+                        push_constraint(
+                            manifest,
+                            dir,
+                            true,
+                            alias,
+                            req,
+                            SCOPE_OPTIONAL,
+                            scope,
+                            &required_by,
+                            &[],
+                            None,
+                            &mut constraints,
+                        );
+                    }
+                }
+            }
+            // Closure23 stage 9: root dependencies
+            // declared for non-host targets pin for
+            // their platforms (normal/dev/build,
+            // optional or not), cargo-lock style. They
+            // resolve and pin here and are never
+            // importable on this host.
+            if options.pin_all_targets {
+                for (target, alias, req, optional) in &manifest.target_dependencies {
+                    if host_target_matches(target) {
+                        continue;
+                    }
+                    if *optional && !enabled.optionals.contains(alias) {
+                        if options.pin_all_optionals {
+                            push_constraint(
+                                manifest,
+                                dir,
+                                true,
+                                alias,
+                                req,
+                                SCOPE_TARGET_OPTIONAL,
+                                SCOPE_NORMAL,
+                                &required_by,
+                                &[],
+                                Some(target),
+                                &mut constraints,
+                            );
+                        }
+                    } else {
+                        push_constraint(
+                            manifest,
+                            dir,
+                            true,
+                            alias,
+                            req,
+                            SCOPE_TARGET_NORMAL,
+                            SCOPE_NORMAL,
+                            &format!("`{}` (target {target})", manifest.name),
+                            &enabled.dep_features,
+                            Some(target),
+                            &mut constraints,
+                        );
+                    }
+                }
+                for (decls, scope, decl_scope, label) in [
+                    (
+                        &manifest.target_dev_dependencies,
+                        SCOPE_TARGET_DEV,
+                        SCOPE_DEV,
+                        "dev-dependency",
+                    ),
+                    (
+                        &manifest.target_build_dependencies,
+                        SCOPE_TARGET_BUILD,
+                        SCOPE_BUILD,
+                        "build-dependency",
+                    ),
+                ] {
+                    for (target, alias, req, optional) in decls {
+                        if host_target_matches(target) {
+                            continue;
+                        }
+                        if *optional && !enabled.optionals.contains(alias) {
+                            if options.pin_all_optionals {
+                                push_constraint(
+                                    manifest,
+                                    dir,
+                                    true,
+                                    alias,
+                                    req,
+                                    SCOPE_TARGET_OPTIONAL,
+                                    decl_scope,
+                                    &required_by,
+                                    &[],
+                                    Some(target),
+                                    &mut constraints,
+                                );
+                            }
+                        } else {
+                            push_constraint(
+                                manifest,
+                                dir,
+                                true,
+                                alias,
+                                req,
+                                scope,
+                                decl_scope,
+                                &format!("`{}` ({label}, target {target})", manifest.name),
+                                &enabled.dep_features,
+                                Some(target),
+                                &mut constraints,
+                            );
+                        }
+                    }
+                }
+            }
         }
-        for (pkg, enabled) in &chosen {
-            if pkg.dir.join("yev.toml").is_file() {
-                if let Ok(dep_manifest) = read_manifest(&pkg.dir) {
-                    add_constraints(
+        for (pkg, expansions, _scopes) in &chosen {
+            if !pkg.dir.join("yev.toml").is_file() {
+                continue;
+            }
+            let Ok(dep_manifest) = read_manifest(&pkg.dir) else {
+                continue;
+            };
+            let required_by = format!("`{}` {}", pkg.name, pkg.version);
+            for (scope, enabled) in expansions {
+                if *scope == SCOPE_OPTIONAL || *scope == SCOPE_TARGET_OPTIONAL {
+                    // Reachable only through an unenabled
+                    // optional: its whole graph pins in
+                    // the optional scope, nothing more.
+                    // Closure23: the target-optional form
+                    // pins the same graph for its
+                    // platform, non-host target
+                    // declarations included.
+                    let pin_scope = *scope;
+                    let all_optionals: std::collections::HashSet<String> =
+                        dep_manifest.optional_names.iter().cloned().collect();
+                    for (alias, req) in effective_dependencies(&dep_manifest, Some(&all_optionals))
+                    {
+                        push_constraint(
+                            &dep_manifest,
+                            &pkg.dir,
+                            pkg.local,
+                            &alias,
+                            &req,
+                            pin_scope,
+                            SCOPE_NORMAL,
+                            &required_by,
+                            &[],
+                            None,
+                            &mut constraints,
+                        );
+                    }
+                    if options.pin_all_targets {
+                        for (target, alias, req, _optional) in &dep_manifest.target_dependencies {
+                            if host_target_matches(target) {
+                                continue;
+                            }
+                            push_constraint(
+                                &dep_manifest,
+                                &pkg.dir,
+                                pkg.local,
+                                alias,
+                                req,
+                                SCOPE_TARGET_OPTIONAL,
+                                SCOPE_NORMAL,
+                                &required_by,
+                                &[],
+                                Some(target),
+                                &mut constraints,
+                            );
+                        }
+                    }
+                    continue;
+                }
+                for (alias, req) in effective_dependencies(&dep_manifest, Some(&enabled.optionals))
+                {
+                    push_constraint(
                         &dep_manifest,
                         &pkg.dir,
                         pkg.local,
-                        Some(enabled),
-                        format!("`{}` {}", pkg.name, pkg.version),
+                        &alias,
+                        &req,
+                        *scope,
+                        SCOPE_NORMAL,
+                        &required_by,
+                        &enabled.dep_features,
+                        None,
                         &mut constraints,
                     );
+                }
+                if options.pin_all_optionals {
+                    for (alias, req, target) in
+                        optional_declarations(&dep_manifest, options.pin_all_targets)
+                    {
+                        let pin_scope = match &target {
+                            Some(t) if !host_target_matches(t) => SCOPE_TARGET_OPTIONAL,
+                            _ if *scope & SCOPE_TARGET_ANY != 0 => SCOPE_TARGET_OPTIONAL,
+                            _ => SCOPE_OPTIONAL,
+                        };
+                        push_constraint(
+                            &dep_manifest,
+                            &pkg.dir,
+                            pkg.local,
+                            &alias,
+                            &req,
+                            pin_scope,
+                            SCOPE_NORMAL,
+                            &required_by,
+                            &[],
+                            target.as_deref(),
+                            &mut constraints,
+                        );
+                    }
+                }
+                // Closure23: this package's non-host
+                // target dependencies pin in the target
+                // scope matching the scope it is
+                // reachable in here.
+                if options.pin_all_targets {
+                    for (target, alias, req, optional) in &dep_manifest.target_dependencies {
+                        if host_target_matches(target) {
+                            continue;
+                        }
+                        if *optional && !enabled.optionals.contains(alias) {
+                            if options.pin_all_optionals {
+                                push_constraint(
+                                    &dep_manifest,
+                                    &pkg.dir,
+                                    pkg.local,
+                                    alias,
+                                    req,
+                                    SCOPE_TARGET_OPTIONAL,
+                                    SCOPE_NORMAL,
+                                    &required_by,
+                                    &[],
+                                    Some(target),
+                                    &mut constraints,
+                                );
+                            }
+                        } else {
+                            push_constraint(
+                                &dep_manifest,
+                                &pkg.dir,
+                                pkg.local,
+                                alias,
+                                req,
+                                target_scope_for(*scope),
+                                SCOPE_NORMAL,
+                                &format!("{required_by} (target {target})"),
+                                &enabled.dep_features,
+                                Some(target),
+                                &mut constraints,
+                            );
+                        }
+                    }
+                }
+            }
+            // Transitive build-dependencies (closure22):
+            // needed to build this package, so they pin
+            // in the build scope whatever scope the
+            // package itself is in. An optional build
+            // dependency joins when any enabled feature
+            // set of this package names it. Closure23:
+            // a package reachable only for non-host
+            // targets pins its build-dependencies
+            // target-build, and non-host target
+            // build-dependencies pin for their
+            // platforms. (Dev-dependencies of non-root
+            // packages never participate — cargo's
+            // rule, declared in docs/closure23-b.md.)
+            if options.include_build || options.pin_all_optionals || options.pin_all_targets {
+                let all_dep_features: Vec<(String, String)> = expansions
+                    .iter()
+                    .flat_map(|(_, e)| e.dep_features.iter().cloned())
+                    .collect();
+                let parent_host = expansions
+                    .iter()
+                    .any(|(scope, _)| *scope & !SCOPE_TARGET_ANY != 0);
+                let parent_target = expansions
+                    .iter()
+                    .any(|(scope, _)| *scope & SCOPE_TARGET_ANY != 0);
+                for (alias, req) in &dep_manifest.build_dependencies {
+                    let optional = dep_manifest.build_optional_names.contains(alias);
+                    let enabled_by_feature =
+                        expansions.iter().any(|(_, e)| e.optionals.contains(alias));
+                    if !optional || enabled_by_feature {
+                        if parent_host {
+                            push_constraint(
+                                &dep_manifest,
+                                &pkg.dir,
+                                pkg.local,
+                                alias,
+                                req,
+                                SCOPE_BUILD,
+                                SCOPE_BUILD,
+                                &required_by,
+                                &all_dep_features,
+                                None,
+                                &mut constraints,
+                            );
+                        }
+                        if parent_target && options.pin_all_targets {
+                            push_constraint(
+                                &dep_manifest,
+                                &pkg.dir,
+                                pkg.local,
+                                alias,
+                                req,
+                                SCOPE_TARGET_BUILD,
+                                SCOPE_BUILD,
+                                &required_by,
+                                &all_dep_features,
+                                None,
+                                &mut constraints,
+                            );
+                        }
+                    }
+                    if options.pin_all_optionals && optional {
+                        push_constraint(
+                            &dep_manifest,
+                            &pkg.dir,
+                            pkg.local,
+                            alias,
+                            req,
+                            if parent_host {
+                                SCOPE_OPTIONAL
+                            } else {
+                                SCOPE_TARGET_OPTIONAL
+                            },
+                            SCOPE_BUILD,
+                            &required_by,
+                            &[],
+                            None,
+                            &mut constraints,
+                        );
+                    }
+                }
+                if options.pin_all_targets {
+                    for (target, alias, req, optional) in &dep_manifest.target_build_dependencies {
+                        if host_target_matches(target) {
+                            continue;
+                        }
+                        let enabled_by_feature =
+                            expansions.iter().any(|(_, e)| e.optionals.contains(alias));
+                        if *optional && !enabled_by_feature {
+                            if options.pin_all_optionals {
+                                push_constraint(
+                                    &dep_manifest,
+                                    &pkg.dir,
+                                    pkg.local,
+                                    alias,
+                                    req,
+                                    SCOPE_TARGET_OPTIONAL,
+                                    SCOPE_BUILD,
+                                    &required_by,
+                                    &[],
+                                    Some(target),
+                                    &mut constraints,
+                                );
+                            }
+                        } else {
+                            push_constraint(
+                                &dep_manifest,
+                                &pkg.dir,
+                                pkg.local,
+                                alias,
+                                req,
+                                SCOPE_TARGET_BUILD,
+                                SCOPE_BUILD,
+                                &format!("{required_by} (target {target})"),
+                                &all_dep_features,
+                                Some(target),
+                                &mut constraints,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -7448,7 +9783,7 @@ pub fn resolve_graph_with_root_features(
                 names.push(name.clone());
             }
         }
-        let mut next: Vec<(ResolvedPackage, FeatureExpansion)> = Vec::new();
+        let mut next: Vec<Chosen> = Vec::new();
         for name in &names {
             let cons: Vec<&Constraint> = constraints
                 .iter()
@@ -7461,94 +9796,332 @@ pub fn resolve_graph_with_root_features(
                     .collect::<Vec<_>>()
                     .join(", ")
             };
-            // Feature unification for this package, per
-            // resolved version (closure12 stage 9): the union
-            // of features requested by dependents whose
-            // requirement this version satisfies; default
-            // allowed if any of those dependents allows it.
-            // When several versions resolve side by side, a
-            // feature requested only on the 2.x line must not
-            // be demanded of the 1.x manifest (or enable its
-            // optional dependencies).
-            let enabled_for = |pkg: &ResolvedPackage,
-                               cons: &[&Constraint]|
-             -> Result<FeatureExpansion, String> {
-                let mut requested: Vec<String> = Vec::new();
-                let mut allow_default = false;
-                for c in cons {
-                    for f in &c.features {
-                        if !requested.contains(f) {
-                            requested.push(f.clone());
+            // Closure24: a dist-tag beside a
+            // host-matching target requirement (or any
+            // second declaration of one alias by one
+            // manifest in one host scope) is provably
+            // incompatible when the registry channel
+            // resolves to a version the sibling
+            // requirement rejects. Before this, the
+            // multi-version partition could mask it:
+            // `latest` plain + `^1.0.0` for linux in
+            // one manifest, beside another dependent's
+            // `^2.0.0`, resolved two versions and the
+            // import was ambiguous, blaming the import
+            // site for a manifest mistake (the
+            // closure23r2 P5 remainder). The channel
+            // version comes from the registry
+            // (`resolve_package` on the tag, cached);
+            // a lock pin satisfying every sibling
+            // requirement is honoured instead, exactly
+            // as resolution honours it, so a locked
+            // graph stays reproducible when the
+            // channel later moves. Renamed aliases are
+            // distinct declarations and never grouped;
+            // optional/target-only scopes are not
+            // host-visible and keep pinning as before;
+            // a tag that cannot resolve at all is left
+            // to the normal resolution error.
+            {
+                let mut groups: Vec<(&str, &str, u8, Vec<&Constraint>)> = Vec::new();
+                for c in cons.iter().copied().filter(|c| {
+                    c.local_dir.is_none()
+                        && matches!(c.scope, SCOPE_NORMAL | SCOPE_DEV | SCOPE_BUILD)
+                }) {
+                    match groups.iter_mut().find(|(by, alias, scope, _)| {
+                        *by == c.required_by && *alias == c.alias && *scope == c.scope
+                    }) {
+                        Some((_, _, _, group)) => group.push(c),
+                        None => groups.push((
+                            c.required_by.as_str(),
+                            c.alias.as_str(),
+                            c.scope,
+                            vec![c],
+                        )),
+                    }
+                }
+                for (required_by, alias, _scope, group) in &groups {
+                    let tags: Vec<&str> = group
+                        .iter()
+                        .filter_map(|c| requirement_dist_tag(&c.req))
+                        .collect();
+                    let ranged: Vec<&Constraint> = group
+                        .iter()
+                        .copied()
+                        .filter(|c| requirement_dist_tag(&c.req).is_none())
+                        .collect();
+                    if tags.is_empty() || (ranged.is_empty() && tags.len() < 2) {
+                        continue;
+                    }
+                    // Lock proof first: a pin satisfying
+                    // every ranged sibling requirement
+                    // is the version resolution picks.
+                    if pins.iter().filter(|pin| pin.name == *name).any(|pin| {
+                        ranged
+                            .iter()
+                            .all(|c| requirement_matches(&c.req, &pin.version))
+                    }) {
+                        continue;
+                    }
+                    let mut channel: Vec<(&str, String)> = Vec::new();
+                    for tag in &tags {
+                        if channel.iter().any(|(t, _)| t == tag) {
+                            continue;
+                        }
+                        let cache_key = (name.clone(), format!("@{tag}"), false);
+                        let pkg = match resolve_cache.get(&cache_key) {
+                            Some(pkg) => pkg.clone(),
+                            None => match resolve_package(name, Some(tag), extra) {
+                                Ok(pkg) => {
+                                    resolve_cache.insert(cache_key, pkg.clone());
+                                    pkg
+                                }
+                                Err(_) => continue,
+                            },
+                        };
+                        channel.push((tag, pkg.version.clone()));
+                    }
+                    for (tag, version) in &channel {
+                        for sibling in &ranged {
+                            if !requirement_matches(&sibling.req, version) {
+                                return Err(format!(
+                                    "dependency `{alias}` of {required_by} is declared \
+                                     more than once for this host with incompatible \
+                                     requirements: `{tag}` and `{}` both apply on \
+                                     this host, and channel `{tag}` currently \
+                                     resolves to {version} in the registry, which \
+                                     does not satisfy `{}`; align the requirements, \
+                                     or rename one declaration (`<alias> = \
+                                     {{ package = \"{name}\", version = \"...\" }}`) \
+                                     if two versions are intended",
+                                    sibling.req, sibling.req
+                                ));
+                            }
+                        }
+                        for (other_tag, other_version) in &channel {
+                            if other_tag != tag && other_version != version {
+                                return Err(format!(
+                                    "dependency `{alias}` of {required_by} is declared \
+                                     more than once for this host with incompatible \
+                                     requirements: channels `{tag}` ({version}) and \
+                                     `{other_tag}` ({other_version}) both apply on \
+                                     this host and resolve to different versions in \
+                                     the registry; align the requirements, or rename \
+                                     one declaration if two versions are intended"
+                                ));
+                            }
                         }
                     }
-                    allow_default |= c.default_features;
-                }
-                if pkg.dir.join("yev.toml").is_file() {
-                    if let Ok(m) = read_manifest(&pkg.dir) {
-                        return expand_features(&m, &requested, allow_default)
-                            .map_err(|e| format!("dependency `{name}` {}: {e}", pkg.version));
-                    }
-                }
-                if requested.is_empty() {
-                    Ok(FeatureExpansion::default())
-                } else {
-                    Err(format!(
-                        "dependency `{name}` {} has no manifest, so feature(s) {} cannot be enabled",
-                        pkg.version,
-                        requested.join(", ")
-                    ))
-                }
-            };
-            // Local sources stay single-version.
-            let mut local_dirs: Vec<std::path::PathBuf> = Vec::new();
-            for c in &cons {
-                if let Some(dir) = &c.local_dir {
-                    let canon = dir.canonicalize().unwrap_or_else(|_| dir.clone());
-                    if !local_dirs
-                        .iter()
-                        .any(|d| d.canonicalize().unwrap_or_else(|_| d.clone()) == canon)
-                    {
-                        local_dirs.push(dir.clone());
-                    }
                 }
             }
-            if local_dirs.len() > 1 {
-                return Err(format!(
-                    "conflicting local sources for `{name}`: {}",
-                    local_dirs
-                        .iter()
-                        .map(|d| d.display().to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ));
-            }
-            if let Some(dir) = local_dirs.first() {
-                let cache_key = (name.clone(), dir.display().to_string(), true);
-                let pkg = match resolve_cache.get(&cache_key) {
-                    Some(pkg) => pkg.clone(),
-                    None => {
-                        let pkg = resolve_local_package(dir, name)?;
-                        resolve_cache.insert(cache_key, pkg.clone());
-                        pkg
+            // Per-scope feature unification for this
+            // package, per resolved version (closure12
+            // stage 9, closure22 scopes): within a
+            // scope, the union of features requested by
+            // dependents whose requirement this version
+            // satisfies; default allowed if any of those
+            // dependents allows it. The dev scope also
+            // unions the normal requests (a test build
+            // sees normal + dev); no other scope leaks
+            // into another, so a dev-requested feature
+            // cannot enable an optional dependency in
+            // the normal graph (resolver-v2).
+            let expansions_for = |pkg: &ResolvedPackage,
+                                  cons: &[&Constraint]|
+             -> Result<Vec<(u8, FeatureExpansion)>, String> {
+                let mut scopes_present: Vec<u8> = Vec::new();
+                for c in cons {
+                    if !scopes_present.contains(&c.scope) {
+                        scopes_present.push(c.scope);
                     }
-                };
-                for c in &cons {
-                    if !requirement_matches(&c.req, &pkg.version) {
+                }
+                scopes_present.sort_unstable();
+                let mut expansions = Vec::new();
+                for scope in scopes_present {
+                    let mut requested: Vec<String> = Vec::new();
+                    let mut allow_default = false;
+                    // Closure23: a target scope also
+                    // unions the same kind's host
+                    // requests (and target-dev unions
+                    // target-normal + normal + dev, like
+                    // dev unions normal on this host).
+                    let related: &[u8] = match scope {
+                        SCOPE_DEV => &[SCOPE_DEV, SCOPE_NORMAL],
+                        SCOPE_TARGET_NORMAL => &[SCOPE_TARGET_NORMAL, SCOPE_NORMAL],
+                        SCOPE_TARGET_DEV => &[
+                            SCOPE_TARGET_DEV,
+                            SCOPE_TARGET_NORMAL,
+                            SCOPE_DEV,
+                            SCOPE_NORMAL,
+                        ],
+                        SCOPE_TARGET_BUILD => &[SCOPE_TARGET_BUILD, SCOPE_BUILD],
+                        SCOPE_TARGET_OPTIONAL => &[SCOPE_TARGET_OPTIONAL, SCOPE_OPTIONAL],
+                        _ => &[scope],
+                    };
+                    for c in cons.iter().filter(|c| related.contains(&c.scope)) {
+                        for f in &c.features {
+                            if !requested.contains(f) {
+                                requested.push(f.clone());
+                            }
+                        }
+                        allow_default |= c.default_features;
+                    }
+                    let expansion = if pkg.dir.join("yev.toml").is_file() {
+                        match read_manifest(&pkg.dir) {
+                            Ok(m) => expand_features(&m, &requested, allow_default)
+                                .map_err(|e| format!("dependency `{name}` {}: {e}", pkg.version))?,
+                            Err(_) if requested.is_empty() => FeatureExpansion::default(),
+                            Err(e) => return Err(e),
+                        }
+                    } else if requested.is_empty() {
+                        FeatureExpansion::default()
+                    } else {
                         return Err(format!(
-                            "local package `{name}` {} at {} does not satisfy \
-                             requirement `{}` (required by {})",
+                            "dependency `{name}` {} has no manifest, so feature(s) {} cannot be enabled",
                             pkg.version,
-                            dir.display(),
-                            c.req,
-                            c.required_by
+                            requested.join(", ")
                         ));
+                    };
+                    expansions.push((scope, expansion));
+                }
+                Ok(expansions)
+            };
+            let scopes_of =
+                |cons: &[&Constraint]| -> u8 { cons.iter().fold(0u8, |acc, c| acc | c.scope) };
+            let mut registry_only: Option<Vec<&Constraint>> = None;
+            // Closure22: local sources are distinct
+            // graph entries. Constraints partition by
+            // the local directory they declared (a path
+            // dependency's tree, or the workspace
+            // member); two sources of one package —
+            // even at one version — resolve side by
+            // side, and the loader's plain-import
+            // assignment keeps their declarations
+            // apart. A constraint with no local source
+            // (a registry requirement from a published
+            // dependent) joins the one local source
+            // whose version satisfies it; when none
+            // does, it resolves from the registry as
+            // its own entry below, and when several
+            // do, the ambiguity is refused by name
+            // rather than silently picking a tree.
+            // Closure23: a requirement several
+            // same-name workspace members satisfy is
+            // refused by name.
+            for c in &cons {
+                if c.ambiguous_locals.len() > 1 {
+                    return Err(format!(
+                        "requirement `{}` for `{name}` (required by {}) is \
+                         satisfied by {} workspace members declaring `{name}` ({}); \
+                         declare a path dependency naming the intended member",
+                        c.req,
+                        c.required_by,
+                        c.ambiguous_locals.len(),
+                        c.ambiguous_locals
+                            .iter()
+                            .map(|dir| dir.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+            }
+            let mut local_groups: Vec<(std::path::PathBuf, Vec<&Constraint>)> = Vec::new();
+            let mut registry_cons: Vec<&Constraint> = Vec::new();
+            for c in &cons {
+                match &c.local_dir {
+                    Some(dir) => {
+                        let canon = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+                        match local_groups
+                            .iter_mut()
+                            .find(|(d, _)| d.canonicalize().unwrap_or_else(|_| d.clone()) == canon)
+                        {
+                            Some((_, group)) => group.push(c),
+                            None => local_groups.push((dir.clone(), vec![c])),
+                        }
+                    }
+                    None => registry_cons.push(c),
+                }
+            }
+            if !local_groups.is_empty() {
+                let mut local_pkgs: Vec<(ResolvedPackage, Vec<&Constraint>)> = Vec::new();
+                for (dir, group) in &local_groups {
+                    let cache_key = (name.clone(), dir.display().to_string(), true);
+                    let pkg = match resolve_cache.get(&cache_key) {
+                        Some(pkg) => pkg.clone(),
+                        None => {
+                            let pkg = resolve_local_package(dir, name)?;
+                            resolve_cache.insert(cache_key, pkg.clone());
+                            pkg
+                        }
+                    };
+                    for c in group {
+                        if !requirement_matches(&c.req, &pkg.version) {
+                            return Err(format!(
+                                "local package `{name}` {} at {} does not satisfy \
+                                 requirement `{}` (required by {})",
+                                pkg.version,
+                                dir.display(),
+                                c.req,
+                                c.required_by
+                            ));
+                        }
+                    }
+                    local_pkgs.push((pkg, group.clone()));
+                }
+                let mut remaining: Vec<&Constraint> = Vec::new();
+                for c in registry_cons {
+                    let satisfying: Vec<usize> = local_pkgs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (pkg, _))| requirement_matches(&c.req, &pkg.version))
+                        .map(|(index, _)| index)
+                        .collect();
+                    match satisfying.len() {
+                        1 => local_pkgs[satisfying[0]].1.push(c),
+                        0 => remaining.push(c),
+                        _ => {
+                            return Err(format!(
+                                "requirement `{}` for `{name}` (required by {}) is \
+                                 satisfied by {} local sources ({}); declare a path \
+                                 dependency naming the intended source",
+                                c.req,
+                                c.required_by,
+                                satisfying.len(),
+                                satisfying
+                                    .iter()
+                                    .map(|index| { local_pkgs[*index].0.dir.display().to_string() })
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ));
+                        }
                     }
                 }
-                let enabled = enabled_for(&pkg, &cons)?;
-                next.push((pkg, enabled));
-                continue;
+                for (pkg, group) in &local_pkgs {
+                    let expansions = expansions_for(pkg, group)?;
+                    next.push((pkg.clone(), expansions, scopes_of(group)));
+                }
+                if remaining.is_empty() {
+                    continue;
+                }
+                // Fall through to registry resolution
+                // for the constraints no local source
+                // satisfies, as a further distinct
+                // entry of the same package.
+                registry_only = Some(remaining);
             }
-            if root_names.contains(&name.as_str()) {
+            let cons = registry_only.unwrap_or(cons);
+            if root_names.contains(&name.as_str())
+                && cons.iter().any(|c| {
+                    matches!(
+                        c.scope,
+                        SCOPE_NORMAL | SCOPE_OPTIONAL | SCOPE_TARGET_NORMAL | SCOPE_TARGET_OPTIONAL
+                    )
+                })
+            {
+                // Closure22: a registry dev/build
+                // dependency on the root itself is
+                // allowed (below); a normal/optional one
+                // is still a self-dependency.
                 return Err(format!(
                     "package `{name}` depends on itself (requirements: {})",
                     describe(&cons)
@@ -7574,7 +10147,12 @@ pub fn resolve_graph_with_root_features(
                         }
                     }
                 }
-                // A lock pin satisfying this group wins.
+                // A lock pin satisfying this group wins,
+                // whatever graph it was pinned for: the
+                // lock is one unified resolution
+                // (closure22; loader visibility, not pin
+                // honoring, keeps dev/build/optional
+                // packages out of a normal build).
                 for pin in pins.iter().filter(|p| &p.name == name) {
                     if reqs.iter().all(|r| {
                         requirement_dist_tag(r).is_some() || requirement_matches(r, &pin.version)
@@ -7663,7 +10241,17 @@ pub fn resolve_graph_with_root_features(
                         }
                     }
                     let classed = groups.iter().filter(|(k, _)| k.is_some()).count();
-                    if classed < 2 {
+                    // Closure24: one classed group plus
+                    // a dist-tag group also partitions
+                    // (renamed aliases `^1.0.0` beside
+                    // `latest` are two intended
+                    // versions); the same-alias
+                    // same-manifest form was already
+                    // refused above when the channel
+                    // proves it incompatible, so this
+                    // cannot mask that manifest mistake.
+                    let has_tag = cons.iter().any(|c| requirement_dist_tag(&c.req).is_some());
+                    if classed == 0 || (classed < 2 && !has_tag) {
                         return Err(single_err);
                     }
                     if let Some(pos) = groups.iter().position(|(k, _)| k.is_none()) {
@@ -7709,28 +10297,47 @@ pub fn resolve_graph_with_root_features(
                             || requirement_matches(&c.req, &pkg.version)
                     })
                     .collect();
-                let enabled = enabled_for(
-                    &pkg,
-                    if version_cons.is_empty() {
-                        &cons
-                    } else {
-                        &version_cons
-                    },
-                )?;
-                next.push((pkg, enabled));
+                let effective_cons = if version_cons.is_empty() {
+                    &cons
+                } else {
+                    &version_cons
+                };
+                let expansions = expansions_for(&pkg, effective_cons)?;
+                next.push((pkg, expansions, scopes_of(effective_cons)));
             }
         }
-        next.sort_by(|a, b| a.0.name.cmp(&b.0.name).then(a.0.version.cmp(&b.0.version)));
+        next.sort_by(|a, b| {
+            a.0.name
+                .cmp(&b.0.name)
+                .then(a.0.version.cmp(&b.0.version))
+                .then(a.0.dir.cmp(&b.0.dir))
+        });
         let stable = next.len() == chosen.len()
             && next.iter().zip(chosen.iter()).all(|(a, b)| {
                 a.0.name == b.0.name
                     && a.0.version == b.0.version
+                    && a.0.dir == b.0.dir
                     && a.0.local == b.0.local
                     && a.1 == b.1
+                    && a.2 == b.2
             });
         chosen = next;
         if stable {
-            return Ok(chosen.into_iter().map(|(pkg, _)| pkg).collect());
+            let scopes = chosen
+                .iter()
+                .map(|(pkg, _, scopes)| {
+                    (
+                        pkg.name.clone(),
+                        pkg.version.clone(),
+                        pkg.dir.clone(),
+                        *scopes,
+                    )
+                })
+                .collect();
+            return Ok(GraphResolution {
+                packages: chosen.into_iter().map(|(pkg, _, _)| pkg).collect(),
+                scopes,
+            });
         }
     }
     Err("dependency resolution did not converge (conflicting requirements?)".to_string())
@@ -7751,6 +10358,26 @@ pub fn resolve_dependency_graph(
     )
 }
 
+/// Closure22: `resolve_dependency_graph` with scope
+/// options and an explicit root directory (path
+/// dependencies resolve against it).
+pub fn resolve_dependency_graph_scoped(
+    root: &Manifest,
+    root_dir: &std::path::Path,
+    extra: &[std::path::PathBuf],
+    options: GraphOptions,
+) -> Result<GraphResolution, String> {
+    resolve_graph_scoped(
+        &[(root.clone(), root_dir.to_path_buf())],
+        extra,
+        &[],
+        &[],
+        &[],
+        true,
+        options,
+    )
+}
+
 // ---- SBOM ----
 
 pub struct SbomComponent {
@@ -7762,18 +10389,199 @@ pub struct SbomComponent {
     pub package_digest: String,
     pub entry_sha256: String,
     pub signer: Option<String>,
-    pub dependencies: Vec<String>,
+    /// Closure23 stage 9: dependency edges keyed by
+    /// (name, version, scope) of the resolved
+    /// component they point at — not by name alone,
+    /// so with several versions (or scopes) of one
+    /// package an edge points at the version its
+    /// declaration's requirement actually resolved to.
+    pub dependencies: Vec<(String, String, String)>,
+    /// Closure22 stage 9: which graph this component
+    /// belongs to — "root", "normal", "dev", "build"
+    /// or "optional" (pinned but not enabled);
+    /// closure23 adds "target-normal" / "target-dev" /
+    /// "target-build" / "target-optional" for packages
+    /// pinned only for non-host targets. The SBOM
+    /// covers the full pinned graph, marked.
+    pub scope: String,
 }
 
-fn component_for_package(pkg: &ResolvedPackage) -> SbomComponent {
+impl SbomComponent {
+    /// CycloneDX bom-ref; non-normal components carry
+    /// their scope so a dev copy of the root package
+    /// itself does not collide with the root ref.
+    fn bom_ref(&self) -> String {
+        if self.scope == "normal" || self.scope == "root" {
+            format!("pkg:yev/{}@{}", self.name, self.version)
+        } else {
+            format!(
+                "pkg:yev/{}@{}?scope={}",
+                self.name, self.version, self.scope
+            )
+        }
+    }
+}
+
+/// Closure23: resolve one declared dependency to the
+/// SBOM edge (name, version, scope) it resolved to in
+/// `graph`: candidates are the resolved packages of
+/// the real name whose version satisfies the
+/// declaration's requirement; ties break toward the
+/// declaration's class (a build declaration points at
+/// the build-scoped copy, a target declaration at the
+/// target-scoped copy, and so on), then by version.
+fn sbom_edge(
+    manifest: &Manifest,
+    alias: &str,
+    req: &str,
+    class: &str,
+    graph: &GraphResolution,
+) -> Option<(String, String, String)> {
+    let real = manifest.real_dependency_name(alias);
+    let mut candidates: Vec<&ResolvedPackage> = graph
+        .packages
+        .iter()
+        .filter(|pkg| {
+            pkg.name == real
+                && (requirement_dist_tag(req).is_some() || requirement_matches(req, &pkg.version))
+        })
+        .collect();
+    if candidates.is_empty() {
+        // A local/path source may resolve outside the
+        // requirement text (`*`); fall back to any
+        // resolved copy of the name.
+        candidates = graph
+            .packages
+            .iter()
+            .filter(|pkg| pkg.name == real)
+            .collect();
+    }
+    let class_rank = |pkg: &ResolvedPackage| -> usize {
+        let scopes = graph.scopes_of(pkg);
+        let hit = match class {
+            "dev" => scopes & (SCOPE_DEV | SCOPE_TARGET_DEV) != 0,
+            "build" => scopes & (SCOPE_BUILD | SCOPE_TARGET_BUILD) != 0,
+            "optional" => scopes & (SCOPE_OPTIONAL | SCOPE_TARGET_OPTIONAL) != 0,
+            "target" => scopes & SCOPE_TARGET_ANY != 0,
+            "target-dev" => scopes & SCOPE_TARGET_DEV != 0,
+            "target-build" => scopes & SCOPE_TARGET_BUILD != 0,
+            "target-optional" => scopes & SCOPE_TARGET_OPTIONAL != 0,
+            _ => scopes & SCOPE_NORMAL != 0,
+        };
+        if hit {
+            0
+        } else {
+            1
+        }
+    };
+    candidates.sort_by(|a, b| {
+        class_rank(a)
+            .cmp(&class_rank(b))
+            .then_with(|| compare_versions(&b.version, &a.version))
+            .then_with(|| a.dir.cmp(&b.dir))
+    });
+    candidates.first().map(|pkg| {
+        (
+            pkg.name.clone(),
+            pkg.version.clone(),
+            graph.scope_label(pkg).to_string(),
+        )
+    })
+}
+
+/// Closure23: every SBOM edge a manifest declares.
+/// The root declares normal, optional, dev, build
+/// and every target declaration; a non-root package
+/// declares normal, optional, build and target
+/// normal/build (its dev-dependencies never
+/// participate — cargo's rule).
+fn sbom_edges(
+    manifest: &Manifest,
+    is_root: bool,
+    graph: &GraphResolution,
+) -> Vec<(String, String, String)> {
+    let mut edges: Vec<(String, String, String)> = Vec::new();
+    let mut push = |alias: &str, req: &str, class: &str| {
+        if let Some(edge) = sbom_edge(manifest, alias, req, class, graph) {
+            if !edges.contains(&edge) {
+                edges.push(edge);
+            }
+        }
+    };
+    for (alias, req) in &manifest.dependencies {
+        let class = if manifest.optional_names.contains(alias) {
+            "optional"
+        } else {
+            "normal"
+        };
+        push(alias, req, class);
+    }
+    for (alias, req) in &manifest.optional_dependencies {
+        push(alias, req, "optional");
+    }
+    if is_root {
+        for (alias, req) in &manifest.dev_dependencies {
+            push(alias, req, "dev");
+        }
+    }
+    for (alias, req) in &manifest.build_dependencies {
+        push(alias, req, "build");
+    }
+    for (target, alias, req, optional) in &manifest.target_dependencies {
+        let class = if *optional {
+            if host_target_matches(target) {
+                "optional"
+            } else {
+                "target-optional"
+            }
+        } else if host_target_matches(target) {
+            "normal"
+        } else {
+            "target"
+        };
+        push(alias, req, class);
+    }
+    if is_root {
+        for (target, alias, req, optional) in &manifest.target_dev_dependencies {
+            if host_target_matches(target) {
+                continue; // already a dev edge above
+            }
+            push(
+                alias,
+                req,
+                if *optional {
+                    "target-optional"
+                } else {
+                    "target-dev"
+                },
+            );
+        }
+    }
+    for (target, alias, req, optional) in &manifest.target_build_dependencies {
+        if host_target_matches(target) {
+            continue; // already a build edge above
+        }
+        push(
+            alias,
+            req,
+            if *optional {
+                "target-optional"
+            } else {
+                "target-build"
+            },
+        );
+    }
+    edges.sort();
+    edges
+}
+
+fn component_for_package(
+    pkg: &ResolvedPackage,
+    scope: &str,
+    graph: &GraphResolution,
+) -> SbomComponent {
     let (license, dependencies) = match read_manifest(&pkg.dir) {
-        Ok(m) => (
-            m.license.clone(),
-            m.dependencies
-                .iter()
-                .map(|(n, _)| m.real_dependency_name(n).to_string())
-                .collect(),
-        ),
+        Ok(m) => (m.license.clone(), sbom_edges(&m, false, graph)),
         Err(_) => (None, Vec::new()),
     };
     let entry_rel = pkg
@@ -7796,6 +10604,7 @@ fn component_for_package(pkg: &ResolvedPackage) -> SbomComponent {
         entry_sha256: pkg.entry_sha256.clone(),
         signer: pkg.signer.clone(),
         dependencies,
+        scope: scope.to_string(),
     }
 }
 
@@ -7806,6 +10615,34 @@ pub fn sbom_components(
     root: &Manifest,
     root_dir: &std::path::Path,
     deps: &[ResolvedPackage],
+) -> Result<(SbomComponent, Vec<SbomComponent>), String> {
+    let graph = GraphResolution {
+        packages: deps.to_vec(),
+        scopes: deps
+            .iter()
+            .map(|pkg| {
+                (
+                    pkg.name.clone(),
+                    pkg.version.clone(),
+                    pkg.dir.clone(),
+                    SCOPE_NORMAL,
+                )
+            })
+            .collect(),
+    };
+    sbom_components_scoped(root, root_dir, &graph)
+}
+
+/// Closure22 stage 9: `sbom_components` over the full
+/// pinned graph — dev, build and optional components
+/// included and marked with their scope. Closure23:
+/// non-host target components included and marked
+/// `target-*`, and every dependency edge is keyed by
+/// the resolved (name, version, scope).
+pub fn sbom_components_scoped(
+    root: &Manifest,
+    root_dir: &std::path::Path,
+    graph: &GraphResolution,
 ) -> Result<(SbomComponent, Vec<SbomComponent>), String> {
     let root_files = collect_package_files(root_dir, false)?;
     let entry_bytes = std::fs::read(root_dir.join(&root.entry)).unwrap_or_default();
@@ -7823,15 +10660,20 @@ pub fn sbom_components(
         package_digest: sha256_hex(&payload),
         entry_sha256: sha256_hex(&entry_bytes),
         signer: None,
-        dependencies: root.dependencies.iter().map(|(n, _)| n.clone()).collect(),
+        dependencies: sbom_edges(root, true, graph),
+        scope: "root".to_string(),
     };
     Ok((
         root_component,
-        deps.iter().map(component_for_package).collect(),
+        graph
+            .packages
+            .iter()
+            .map(|pkg| component_for_package(pkg, graph.scope_label(pkg), graph))
+            .collect(),
     ))
 }
 
-fn sbom_component_json(c: &SbomComponent) -> String {
+fn sbom_component_json(c: &SbomComponent, bom_ref: &str) -> String {
     let license = match &c.license {
         Some(l) => format!(
             ",\"licenses\":[{{\"license\":{{\"name\":\"{}\"}}}}]",
@@ -7839,51 +10681,90 @@ fn sbom_component_json(c: &SbomComponent) -> String {
         ),
         None => String::new(),
     };
-    let signer = match &c.signer {
+    let signer_props = match &c.signer {
         Some(key) => format!(
-            ",\"properties\":[{{\"name\":\"yev:signer-public-key\",\"value\":\"{key}\"}},\
-             {{\"name\":\"yev:signer-fingerprint\",\"value\":\"{}\"}}]",
+            "{{\"name\":\"yev:signer-public-key\",\"value\":\"{key}\"}},\
+             {{\"name\":\"yev:signer-fingerprint\",\"value\":\"{}\"}}",
             key_fingerprint(key)
         ),
-        None => ",\"properties\":[{\"name\":\"yev:signed\",\"value\":\"false\"}]".to_string(),
+        None => "{\"name\":\"yev:signed\",\"value\":\"false\"}".to_string(),
     };
     format!(
-        "{{\"type\":\"library\",\"bom-ref\":\"pkg:yev/{}@{}\",\"name\":\"{}\",\"version\":\"{}\",\
+        "{{\"type\":\"library\",\"bom-ref\":\"{}\",\"name\":\"{}\",\"version\":\"{}\",\
          \"purl\":\"pkg:yev/{}@{}\",\"hashes\":[{{\"alg\":\"SHA-256\",\"content\":\"{}\"}},\
-         {{\"alg\":\"SHA-256\",\"content\":\"{}\"}}]{license}{signer}}}",
-        json_escape(&c.name),
-        json_escape(&c.version),
+         {{\"alg\":\"SHA-256\",\"content\":\"{}\"}}]{license},\"properties\":[{signer_props},\
+         {{\"name\":\"yev:scope\",\"value\":\"{}\"}}]}}",
+        json_escape(bom_ref),
         json_escape(&c.name),
         json_escape(&c.version),
         json_escape(&c.name),
         json_escape(&c.version),
         c.package_digest,
-        c.entry_sha256
+        c.entry_sha256,
+        json_escape(&c.scope)
     )
 }
 
+/// Closure23: bom-refs for every component, with a
+/// digest suffix when two components would otherwise
+/// share a ref (same name+version+scope from two
+/// local sources).
+fn sbom_bom_refs<'a>(
+    root: &'a SbomComponent,
+    deps: &'a [SbomComponent],
+) -> Vec<(&'a SbomComponent, String)> {
+    let all: Vec<&SbomComponent> = std::iter::once(root).chain(deps.iter()).collect();
+    all.iter()
+        .map(|c| {
+            let base = c.bom_ref();
+            let dup = all.iter().filter(|other| other.bom_ref() == base).count() > 1;
+            let bom_ref = if dup {
+                let sep = if base.contains('?') { "&" } else { "?" };
+                format!("{base}{sep}digest={}", &c.package_digest[..16])
+            } else {
+                base
+            };
+            (*c, bom_ref)
+        })
+        .collect()
+}
+
 /// CycloneDX 1.5 JSON SBOM (deterministic: no timestamp/serial).
+/// Closure23: dependency edges resolve by
+/// (name, version, scope), so an edge to one of
+/// several versions of a package points at that
+/// version's bom-ref.
 pub fn sbom_cyclonedx(root: &SbomComponent, deps: &[SbomComponent], tool_version: &str) -> String {
-    let components: Vec<String> = deps.iter().map(sbom_component_json).collect();
+    let refs = sbom_bom_refs(root, deps);
+    let ref_of = |c: &SbomComponent| -> String {
+        refs.iter()
+            .find(|(other, _)| std::ptr::eq(*other, c))
+            .map(|(_, r)| r.clone())
+            .unwrap_or_else(|| c.bom_ref())
+    };
+    let components: Vec<String> = deps
+        .iter()
+        .map(|c| sbom_component_json(c, &ref_of(c)))
+        .collect();
     let mut dependency_entries = Vec::new();
     let mut entry_for = |c: &SbomComponent| {
-        let refs: Vec<String> = c
+        let dep_refs: Vec<String> = c
             .dependencies
             .iter()
-            .filter_map(|name| deps.iter().find(|d| &d.name == name))
-            .map(|d| {
-                format!(
-                    "\"pkg:yev/{}@{}\"",
-                    json_escape(&d.name),
-                    json_escape(&d.version)
-                )
+            .filter_map(|(name, version, scope)| {
+                deps.iter()
+                    .find(|d| &d.name == name && &d.version == version && &d.scope == scope)
+                    .or_else(|| {
+                        deps.iter()
+                            .find(|d| &d.name == name && &d.version == version)
+                    })
             })
+            .map(|d| format!("\"{}\"", json_escape(&ref_of(d))))
             .collect();
         dependency_entries.push(format!(
-            "{{\"ref\":\"pkg:yev/{}@{}\",\"dependsOn\":[{}]}}",
-            json_escape(&c.name),
-            json_escape(&c.version),
-            refs.join(",")
+            "{{\"ref\":\"{}\",\"dependsOn\":[{}]}}",
+            json_escape(&ref_of(c)),
+            dep_refs.join(",")
         ));
     };
     entry_for(root);
@@ -7891,11 +10772,11 @@ pub fn sbom_cyclonedx(root: &SbomComponent, deps: &[SbomComponent], tool_version
         entry_for(dep);
     }
     format!(
-        "{{\n  \"bomFormat\": \"CycloneDX\",\n  \"specVersion\": \"1.5\",\n  \"version\": 1,\n\
+        "{{\n  \"bomFormat\": \"CycloneDX\",\n  \"specVersion\": \"1.5\",\n  \"version\": 1,\
          \x20 \"metadata\": {{\"tools\": [{{\"vendor\": \"YEV\", \"name\": \"yevc\", \"version\": \"{}\"}}], \
          \"component\": {}}},\n  \"components\": [{}],\n  \"dependencies\": [{}]\n}}\n",
         json_escape(tool_version),
-        sbom_component_json(root),
+        sbom_component_json(root, &ref_of(root)),
         components.join(","),
         dependency_entries.join(",")
     )
@@ -7903,52 +10784,91 @@ pub fn sbom_cyclonedx(root: &SbomComponent, deps: &[SbomComponent], tool_version
 
 /// SPDX 2.3 JSON SBOM (deterministic: fixed creation time is the
 /// epoch, documented here rather than pretending a real timestamp).
+/// Closure22: each package carries a `yev:scope=...`
+/// comment (root/normal/dev/build/optional); SPDXIDs
+/// stay name-only unless a name repeats (multiple
+/// versions, or a dev copy of the root), when version
+/// and scope disambiguate. Closure23: relationships
+/// resolve by (name, version, scope), and an ID that
+/// still collides (same name+version+scope, two
+/// sources) gains a digest suffix.
 pub fn sbom_spdx(root: &SbomComponent, deps: &[SbomComponent], tool_version: &str) -> String {
+    let all: Vec<&SbomComponent> = std::iter::once(root).chain(deps.iter()).collect();
+    let spdx_id = |c: &SbomComponent| -> String {
+        if all.iter().filter(|other| other.name == c.name).count() > 1 {
+            let base = format!(
+                "SPDXRef-Package-{}-{}-{}",
+                c.name,
+                c.version.replace('.', "-"),
+                c.scope
+            );
+            let dup = all
+                .iter()
+                .filter(|other| {
+                    other.name == c.name && other.version == c.version && other.scope == c.scope
+                })
+                .count()
+                > 1;
+            if dup {
+                format!("{base}-{}", &c.package_digest[..16])
+            } else {
+                base
+            }
+        } else {
+            format!("SPDXRef-Package-{}", c.name)
+        }
+    };
     let package_json = |c: &SbomComponent| {
         format!(
-            "{{\"name\":\"{}\",\"SPDXID\":\"SPDXRef-Package-{}\",\"versionInfo\":\"{}\",\
+            "{{\"name\":\"{}\",\"SPDXID\":\"{}\",\"versionInfo\":\"{}\",\
              \"downloadLocation\":\"NOASSERTION\",\"filesAnalyzed\":false,\
-             \"licenseConcluded\":\"{}\",\"checksums\":[{{\"algorithm\":\"SHA256\",\
+             \"licenseConcluded\":\"{}\",\"comment\":\"yev:scope={}\",\
+             \"checksums\":[{{\"algorithm\":\"SHA256\",\
              \"checksumValue\":\"{}\"}}],\"externalRefs\":[{{\"referenceCategory\":\"PACKAGE-MANAGER\",\
              \"referenceType\":\"purl\",\"referenceLocator\":\"pkg:yev/{}@{}\"}}]}}",
             json_escape(&c.name),
-            json_escape(&c.name),
+            json_escape(&spdx_id(c)),
             json_escape(&c.version),
             json_escape(c.license.as_deref().unwrap_or("NOASSERTION")),
+            json_escape(&c.scope),
             c.package_digest,
             json_escape(&c.name),
             json_escape(&c.version)
         )
     };
-    let mut packages = vec![package_json(root)];
-    packages.extend(deps.iter().map(package_json));
+    let packages: Vec<String> = all.iter().map(|c| package_json(c)).collect();
     let mut relationships = vec![format!(
         "{{\"spdxElementId\":\"SPDXRef-DOCUMENT\",\"relationshipType\":\"DESCRIBES\",\
-         \"relatedSpdxElement\":\"SPDXRef-Package-{}\"}}",
-        json_escape(&root.name)
+         \"relatedSpdxElement\":\"{}\"}}",
+        json_escape(&spdx_id(root))
     )];
-    let mut add_deps = |c: &SbomComponent| {
-        for name in &c.dependencies {
-            if deps.iter().any(|d| &d.name == name) {
+    for c in &all {
+        for (name, version, scope) in &c.dependencies {
+            if let Some(dep) = deps
+                .iter()
+                .find(|d| &d.name == name && &d.version == version && &d.scope == scope)
+                .or_else(|| {
+                    deps.iter()
+                        .find(|d| &d.name == name && &d.version == version)
+                })
+            {
                 relationships.push(format!(
-                    "{{\"spdxElementId\":\"SPDXRef-Package-{}\",\"relationshipType\":\"DEPENDS_ON\",\
-                     \"relatedSpdxElement\":\"SPDXRef-Package-{}\"}}",
-                    json_escape(&c.name),
-                    json_escape(name)
+                    "{{\"spdxElementId\":\"{}\",\"relationshipType\":\"DEPENDS_ON\",\
+                     \"relatedSpdxElement\":\"{}\"}}",
+                    json_escape(&spdx_id(c)),
+                    json_escape(&spdx_id(dep))
                 ));
             }
         }
-    };
-    add_deps(root);
-    for dep in deps {
-        add_deps(dep);
     }
     format!(
-        "{{\n  \"spdxVersion\": \"SPDX-2.3\",\n  \"dataLicense\": \"CC0-1.0\",\n  \
-         \"SPDXID\": \"SPDXRef-DOCUMENT\",\n  \"name\": \"{}-{}\",\n  \
-         \"documentNamespace\": \"https://yev.example/sbom/{}-{}-{}\",\n  \
-         \"creationInfo\": {{\"created\": \"1970-01-01T00:00:00Z\", \"creators\": [\"Tool: yevc-{}\"]}},\n  \
-         \"packages\": [{}],\n  \"relationships\": [{}]\n}}\n",
+        "{{\n  \"spdxVersion\": \"SPDX-2.3\",\n  \"dataLicense\": \"CC0-1.0\",\
+         \"SPDXID\": \"SPDXRef-DOCUMENT\",\
+         \"name\": \"{}-{}\",\
+         \"documentNamespace\": \"https://yev.example/sbom/{}-{}-{}\",\
+         \"creationInfo\": {{\"created\": \"1970-01-01T00:00:00Z\", \"creators\": [\"Tool: yevc-{}\"]}},\
+         \"packages\": [{}],\
+         \"relationships\": [{}]\n}}\n",
         json_escape(&root.name),
         json_escape(&root.version),
         json_escape(&root.name),
@@ -7972,12 +10892,28 @@ pub struct AuditFinding {
 /// Audit a project: manifest sanity, secret files in the tree,
 /// dependency resolution + integrity + signature status (resolution
 /// itself verifies hashes/signatures/policy), and lockfile drift.
-/// This is a local integrity/policy audit — it has no vulnerability
-/// database and does not claim to check for known CVEs.
+/// Closure22: the audited graph is the full pinned
+/// graph — dev, build and optional dependencies are
+/// audited and marked with their scope, and dev/build/
+/// optional lock pins count for drift instead of being
+/// ignored. This is a local integrity/policy audit —
+/// it has no vulnerability database and does not claim
+/// to check for known CVEs.
 pub fn audit_project(
     dir: &std::path::Path,
     extra: &[std::path::PathBuf],
 ) -> Result<(Manifest, Vec<ResolvedPackage>, Vec<AuditFinding>), String> {
+    let (manifest, graph, findings) = audit_project_scoped(dir, extra)?;
+    Ok((manifest, graph.packages, findings))
+}
+
+/// Closure22: `audit_project` returning the scoped
+/// pinned graph, so callers can report per-scope
+/// counts.
+pub fn audit_project_scoped(
+    dir: &std::path::Path,
+    extra: &[std::path::PathBuf],
+) -> Result<(Manifest, GraphResolution, Vec<AuditFinding>), String> {
     let manifest = read_manifest(dir)?;
     let mut findings: Vec<AuditFinding> = Vec::new();
     let mut push = |severity, code, message: String| {
@@ -8014,6 +10950,41 @@ pub fn audit_project(
             "no-license",
             "yev.toml declares no license; SBOM will report NOASSERTION".into(),
         );
+    }
+    // Closure23 (spec §15.2/§15.3): a declared build
+    // script and its permissions surface in the
+    // security analysis before any build runs it.
+    if let Some(script) = &manifest.build_script {
+        push(
+            "warning",
+            "build-script",
+            format!(
+                "build script `{script}` runs code at build time only with explicit \
+                 approval (--allow-build-scripts); OS sandbox: {}; \
+                 permissions: {}{}",
+                build_sandbox_decision(),
+                if manifest.build_permissions.is_empty() {
+                    "log, storage-write (default)".to_string()
+                } else {
+                    manifest.build_permissions.join(", ")
+                },
+                if manifest.build_includes.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "; generated output included into the entry: {}",
+                        manifest.build_includes.join(", ")
+                    )
+                }
+            ),
+        );
+        if !dir.join(script).is_file() {
+            push(
+                "error",
+                "build-script-missing",
+                format!("build script {script} does not exist"),
+            );
+        }
     }
     let entry_path = dir.join(&manifest.entry);
     if !entry_path.is_file() {
@@ -8069,20 +11040,22 @@ pub fn audit_project(
         );
     }
     let _ = extra; // resolution sources come from the project context
-    let (audit_ctx, deps) = match resolve_project_graph(dir) {
-        Ok((ctx, deps)) => (Some(ctx), deps),
+    let (audit_ctx, graph) = match resolve_project_graph_pinned(dir) {
+        Ok((ctx, graph)) => (Some(ctx), graph),
         Err(e) => {
             push("error", "dependency", e);
-            (None, Vec::new())
+            (None, GraphResolution::default())
         }
     };
-    for dep in &deps {
+    let deps = &graph.packages;
+    for dep in deps {
+        let scope = graph.scope_label(dep);
         if dep.local {
             push(
                 "info",
                 "local",
                 format!(
-                    "dependency `{} {}` is a local workspace/path package ({})",
+                    "{scope} dependency `{} {}` is a local workspace/path package ({})",
                     dep.name,
                     dep.version,
                     dep.dir.display()
@@ -8095,7 +11068,7 @@ pub fn audit_project(
                 "info",
                 "signed",
                 format!(
-                    "dependency `{} {}` signed by {} (verified)",
+                    "{scope} dependency `{} {}` signed by {} (verified)",
                     dep.name,
                     dep.version,
                     key_fingerprint(key)
@@ -8105,7 +11078,7 @@ pub fn audit_project(
                 "warning",
                 "unsigned",
                 format!(
-                    "dependency `{} {}` is unsigned (hashes verified, publisher not authenticated)",
+                    "{scope} dependency `{} {}` is unsigned (hashes verified, publisher not authenticated)",
                     dep.name, dep.version
                 ),
             ),
@@ -8115,7 +11088,14 @@ pub fn audit_project(
     if let Some(ctx) = &audit_ctx {
         match &ctx.lock {
             None => {
-                if !manifest.dependencies.is_empty() {
+                if !manifest.dependencies.is_empty()
+                    || !manifest.optional_dependencies.is_empty()
+                    || !manifest.dev_dependencies.is_empty()
+                    || !manifest.build_dependencies.is_empty()
+                    || !manifest.target_dependencies.is_empty()
+                    || !manifest.target_dev_dependencies.is_empty()
+                    || !manifest.target_build_dependencies.is_empty()
+                {
                     push(
                         "warning",
                         "no-lockfile",
@@ -8124,9 +11104,9 @@ pub fn audit_project(
                 }
             }
             Some(lock) => {
-                if let Err(e) = verify_lock_integrity(lock, &deps) {
+                if let Err(e) = verify_lock_integrity(lock, deps) {
                     push("error", "lockfile-integrity", e);
-                } else if let Some(reason) = lock_staleness(ctx, lock, &deps) {
+                } else if let Some(reason) = lock_staleness_scoped(ctx, lock, &graph) {
                     push(
                         "error",
                         "lockfile-drift",
@@ -8136,7 +11116,7 @@ pub fn audit_project(
             }
         }
     }
-    Ok((manifest, deps, findings))
+    Ok((manifest, graph, findings))
 }
 
 // ---- bench statistics ----
@@ -8360,6 +11340,184 @@ impl std::fmt::Display for ToolError {
 
 type ToolResult<T> = Result<T, ToolError>;
 
+/// Closure23 round 2 (stage-9 audit P5): one alias
+/// declared more than once for this host — under two
+/// host-matching targets (`[target.linux.dependencies]`
+/// and `[target.unix.dependencies]` on a Linux host),
+/// or plainly and under a host-matching target — with
+/// requirements no single version can satisfy is a
+/// manifest error naming the alias, both sections and
+/// both requirements. Before this it resolved as two
+/// versions of the package and the import was
+/// ambiguous, which blamed the import site for a
+/// manifest mistake. Compatible overlapping
+/// declarations (`^1.0.0` plain, `>=1.2.0 <1.5.0` for
+/// linux) still unify to one version, as cargo
+/// unifies them; declarations for targets that do
+/// not match this host are untouched (each pins for
+/// its own platform). The same check covers the
+/// dev/build declaration classes (where a second
+/// host-matching declaration was already a duplicate
+/// error at parse time, so this is the inherited /
+/// constructed-manifest form of that rule) and two
+/// host-matching target declarations naming different
+/// path sources for one alias, which likewise cannot
+/// both be the source an import loads.
+pub fn check_host_target_conflicts(m: &Manifest) -> Result<(), String> {
+    // (section label, alias, requirement) per
+    // declaration class; normal, dev and build are
+    // separate classes because resolver-v2 separation
+    // lets one alias resolve at different versions in
+    // different classes.
+    let mut classes: Vec<(&str, Vec<(String, String, String)>)> = Vec::new();
+    let mut normal: Vec<(String, String, String)> = Vec::new();
+    for (alias, req) in m.dependencies.iter().chain(m.optional_dependencies.iter()) {
+        // The empty requirement is the parse-time
+        // placeholder of a plain optional declaration
+        // whose real requirement sits in
+        // `dependencies`; it declares nothing itself.
+        if req.is_empty() {
+            continue;
+        }
+        if !normal
+            .iter()
+            .any(|(label, a, r)| label == "[dependencies]" && a == alias && r == req)
+        {
+            normal.push(("[dependencies]".to_string(), alias.clone(), req.clone()));
+        }
+    }
+    for (target, alias, req, _optional) in &m.target_dependencies {
+        if host_target_matches(target) {
+            normal.push((
+                format!("[target.{target}.dependencies]"),
+                alias.clone(),
+                req.clone(),
+            ));
+        }
+    }
+    classes.push(("dependency", normal));
+    for (label, section, decls) in [
+        (
+            "dev-dependency",
+            "dev-dependencies",
+            &m.target_dev_dependencies,
+        ),
+        (
+            "build-dependency",
+            "build-dependencies",
+            &m.target_build_dependencies,
+        ),
+    ] {
+        let host_decls = decls
+            .iter()
+            .filter(|(target, _, _, _)| host_target_matches(target))
+            .map(|(target, alias, req, _)| {
+                (
+                    format!("[target.{target}.{section}]"),
+                    alias.clone(),
+                    req.clone(),
+                )
+            })
+            .collect();
+        classes.push((label, host_decls));
+    }
+    for (label, decls) in &classes {
+        for (index, (section_a, alias, req_a)) in decls.iter().enumerate() {
+            for (section_b, alias_b, req_b) in &decls[index + 1..] {
+                if alias != alias_b {
+                    continue;
+                }
+                if !requirements_compatible(req_a, req_b) {
+                    return Err(format!(
+                        "{} {label} `{alias}` is declared more than once for this host \
+                         with incompatible requirements: {section_a} `{req_a}` and \
+                         {section_b} `{req_b}` both apply on this host, so no single \
+                         version of `{alias}` can satisfy both; align the requirements, \
+                         or rename one declaration (`<alias> = {{ package = \"{alias}\", \
+                         version = \"...\" }}`) if two versions are intended",
+                        if m.has_name {
+                            format!("package `{}`:", m.name)
+                        } else {
+                            "yev.toml:".to_string()
+                        }
+                    ));
+                }
+            }
+        }
+    }
+    // Two host-matching target declarations naming
+    // different path trees for one alias: the loader
+    // can only load one of them, so this is the same
+    // manifest mistake in source form. Paths are
+    // compared lexically; an absolute (workspace-
+    // inherited) path is never compared against a
+    // relative one, since they may name the same tree.
+    let normalize = |path: &str| -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        for part in path.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => match parts.last() {
+                    Some(&"..") | None => parts.push(".."),
+                    Some(_) => {
+                        parts.pop();
+                    }
+                },
+                other => parts.push(other),
+            }
+        }
+        let joined = parts.join("/");
+        if path.starts_with('/') {
+            format!("/{joined}")
+        } else {
+            joined
+        }
+    };
+    for (label, section, paths) in [
+        ("dependency", "dependencies", &m.target_path_dependencies),
+        (
+            "dev-dependency",
+            "dev-dependencies",
+            &m.target_dev_path_dependencies,
+        ),
+        (
+            "build-dependency",
+            "build-dependencies",
+            &m.target_build_path_dependencies,
+        ),
+    ] {
+        let host_paths: Vec<(&String, &String, &String)> = paths
+            .iter()
+            .filter(|(target, _, _)| host_target_matches(target))
+            .map(|(target, alias, path)| (target, alias, path))
+            .collect();
+        for (index, (target_a, alias, path_a)) in host_paths.iter().enumerate() {
+            for (target_b, alias_b, path_b) in &host_paths[index + 1..] {
+                if alias != alias_b
+                    || path_a.starts_with('/') != path_b.starts_with('/')
+                    || normalize(path_a) == normalize(path_b)
+                {
+                    continue;
+                }
+                return Err(format!(
+                    "{} {label} `{alias}` is declared for two host-matching targets \
+                     with different path sources: [target.{target_a}.{section}] \
+                     `path = \"{path_a}\"` and [target.{target_b}.{section}] \
+                     `path = \"{path_b}\"` both apply on this host, so an import of \
+                     `{alias}` cannot load both trees; point both declarations at \
+                     one tree, or rename one declaration",
+                    if m.has_name {
+                        format!("package `{}`:", m.name)
+                    } else {
+                        "yev.toml:".to_string()
+                    }
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The same manifest validation build/publish apply, for tools that
 /// only have tools.rs in scope.
 pub fn validate_manifest_basic(m: &Manifest, require_declared: bool) -> Result<(), String> {
@@ -8393,7 +11551,16 @@ pub fn validate_manifest_basic(m: &Manifest, require_declared: bool) -> Result<(
             ));
         }
     }
-    for (dep_name, dep_req) in &m.dependencies {
+    // Closure22: dev/build/optional/workspace
+    // declarations validate like normal ones.
+    for (dep_name, dep_req) in m
+        .dependencies
+        .iter()
+        .chain(m.optional_dependencies.iter())
+        .chain(m.dev_dependencies.iter())
+        .chain(m.build_dependencies.iter())
+        .chain(m.workspace_dependencies.iter())
+    {
         if !valid_package_name(dep_name) {
             return Err(format!(
                 "invalid dependency name `{dep_name}` in yev.toml (letters, digits, `-`, `_` only)"
@@ -8405,6 +11572,46 @@ pub fn validate_manifest_basic(m: &Manifest, require_declared: bool) -> Result<(
             })?;
         }
     }
+    // Closure23: target declarations validate like
+    // plain ones, host-matching or not (a non-host
+    // requirement now pins, so a malformed one must
+    // refuse here, not at another platform's build).
+    for (target, dep_name, dep_req, _optional) in m
+        .target_dependencies
+        .iter()
+        .chain(m.target_dev_dependencies.iter())
+        .chain(m.target_build_dependencies.iter())
+    {
+        validate_target(target)?;
+        if !valid_package_name(dep_name) {
+            return Err(format!(
+                "invalid dependency name `{dep_name}` in yev.toml (letters, digits, `-`, `_` only)"
+            ));
+        }
+        if requirement_exact(dep_req).is_none() && requirement_dist_tag(dep_req).is_none() {
+            parse_requirement(dep_req).map_err(|e| {
+                format!(
+                    "invalid dependency `{dep_name} = \"{dep_req}\"` for target `{target}` in yev.toml: {e}"
+                )
+            })?;
+        }
+    }
+    // Closure23: the build script must be a relative
+    // path inside the project (it runs with approval;
+    // it may not point outside the tree it ships in).
+    if let Some(script) = &m.build_script {
+        let path = std::path::Path::new(script);
+        if script.is_empty()
+            || path.is_absolute()
+            || path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(format!(
+                "build script `{script}` in yev.toml must be a relative path inside the project"
+            ));
+        }
+    }
     for (alias, real) in &m.renamed_dependencies {
         if !valid_package_name(real) {
             return Err(format!(
@@ -8412,7 +11619,20 @@ pub fn validate_manifest_basic(m: &Manifest, require_declared: bool) -> Result<(
             ));
         }
     }
-    for (dep_name, path) in &m.path_dependencies {
+    for (dep_name, path) in m
+        .path_dependencies
+        .iter()
+        .chain(m.dev_path_dependencies.iter())
+        .chain(m.build_path_dependencies.iter())
+        .map(|(n, p)| (n, p))
+        .chain(
+            m.target_path_dependencies
+                .iter()
+                .chain(m.target_dev_path_dependencies.iter())
+                .chain(m.target_build_path_dependencies.iter())
+                .map(|(_, n, p)| (n, p)),
+        )
+    {
         if path.is_empty() {
             return Err(format!(
                 "path dependency `{dep_name}` in yev.toml has an empty path"
@@ -8432,6 +11652,38 @@ pub fn validate_manifest_basic(m: &Manifest, require_declared: bool) -> Result<(
             ));
         }
     }
+    // Closure23 round 2: a `[build] include` name is
+    // a generated file inside the build script's
+    // output directory; it may not escape it (the
+    // loader enforces the same on the canonical path,
+    // so a symlink out of the output directory also
+    // refuses).
+    for include in &m.build_includes {
+        let path = std::path::Path::new(include);
+        if include.is_empty()
+            || path.is_absolute()
+            || path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(format!(
+                "[build] include `{include}` in yev.toml must be a relative path inside \
+                 the build script output directory (build/build-out/{}-{})",
+                m.name, m.version
+            ));
+        }
+    }
+    if !m.build_includes.is_empty() && m.build_script.is_none() {
+        return Err(
+            "yev.toml declares [build] include but no build script ([package] build / \
+             [build] script / [scripts] build) to generate the included files"
+                .to_string(),
+        );
+    }
+    // Closure23 round 2 (audit P5), as at parse time:
+    // a manifest assembled or inherited after parsing
+    // is checked on the same terms.
+    check_host_target_conflicts(m)?;
     Ok(())
 }
 
@@ -8447,7 +11699,22 @@ pub fn validate_publishable(m: &Manifest) -> Result<(), String> {
                 .to_string(),
         );
     }
-    for (name, req) in &m.dependencies {
+    // Closure23: a workspace-inherited declaration
+    // has no requirement of its own to publish.
+    if !m.inherited_dependencies.is_empty()
+        || !m.inherited_dev_dependencies.is_empty()
+        || !m.inherited_build_dependencies.is_empty()
+        || !m.inherited_target_dependencies.is_empty()
+        || !m.inherited_target_dev_dependencies.is_empty()
+        || !m.inherited_target_build_dependencies.is_empty()
+    {
+        return Err(
+            "yev.toml declares `{ workspace = true }` dependencies; publish from the \
+             workspace member after inheritance, with explicit version requirements"
+                .to_string(),
+        );
+    }
+    for (name, req) in m.dependencies.iter().chain(m.optional_dependencies.iter()) {
         if req.trim() == "*" && m.path_dependency(name).is_some() {
             return Err(format!(
                 "dependency `{name}` is path-only; add a version requirement \
@@ -8455,13 +11722,201 @@ pub fn validate_publishable(m: &Manifest) -> Result<(), String> {
             ));
         }
     }
+    // Closure22: build-dependencies ship with the
+    // package (consumers resolve them), so a path-only
+    // build-dependency is unpublishable like a normal
+    // one. Dev-dependencies are stripped on publish
+    // and may stay path-only.
+    for (name, req) in &m.build_dependencies {
+        if req.trim() == "*" && m.build_path_dependency(name).is_some() {
+            return Err(format!(
+                "build-dependency `{name}` is path-only; add a version requirement \
+                 (`{name} = {{ version = \"...\", path = \"...\" }}`) before publishing"
+            ));
+        }
+    }
+    // Closure23: target normal/build declarations
+    // ship and pin on their platforms, so a path-only
+    // one is unpublishable like a plain one. (Target
+    // dev-dependencies are stripped, like dev.)
+    for (target, name, req, _optional) in m
+        .target_dependencies
+        .iter()
+        .chain(m.target_build_dependencies.iter())
+    {
+        if req.trim() == "*"
+            && (m
+                .target_path_dependency(SCOPE_NORMAL, target, name)
+                .is_some()
+                || m.target_path_dependency(SCOPE_BUILD, target, name)
+                    .is_some())
+        {
+            return Err(format!(
+                "dependency `{name}` for target `{target}` is path-only; add a version \
+                 requirement before publishing"
+            ));
+        }
+    }
     Ok(())
+}
+
+/// Closure23 stage 9: the `yev.toml` text to publish
+/// for the project at `dir`. A workspace member's
+/// `{ workspace = true }` declarations are rewritten
+/// explicit (inherited requirement, features,
+/// default-features, optional, rename; path stripped)
+/// in the published copy, as cargo rewrites them, so
+/// consumers never see inheritance they cannot
+/// resolve. A plain project's text is unchanged.
+pub fn publish_manifest_text(dir: &std::path::Path) -> Result<String, String> {
+    let text = std::fs::read_to_string(dir.join("yev.toml"))
+        .map_err(|e| format!("cannot read {}: {e}", dir.join("yev.toml").display()))?;
+    let manifest = parse_manifest(&text)?;
+    let inherited: Vec<(String, &'static str, Option<String>)> = manifest
+        .inherited_dependencies
+        .iter()
+        .map(|n| (n.clone(), "dependencies", None))
+        .chain(
+            manifest
+                .inherited_dev_dependencies
+                .iter()
+                .map(|n| (n.clone(), "dev-dependencies", None)),
+        )
+        .chain(
+            manifest
+                .inherited_build_dependencies
+                .iter()
+                .map(|n| (n.clone(), "build-dependencies", None)),
+        )
+        .chain(
+            manifest
+                .inherited_target_dependencies
+                .iter()
+                .map(|(t, n)| (n.clone(), "dependencies", Some(t.clone()))),
+        )
+        .chain(
+            manifest
+                .inherited_target_dev_dependencies
+                .iter()
+                .map(|(t, n)| (n.clone(), "dev-dependencies", Some(t.clone()))),
+        )
+        .chain(
+            manifest
+                .inherited_target_build_dependencies
+                .iter()
+                .map(|(t, n)| (n.clone(), "build-dependencies", Some(t.clone()))),
+        )
+        .collect();
+    if inherited.is_empty() {
+        return Ok(text);
+    }
+    let ctx = project_context(dir)?;
+    let resolved = &ctx.manifest;
+    let mut out = text;
+    for (alias, class, target) in inherited {
+        let req = declared_dependencies(resolved)
+            .into_iter()
+            .find(|(n, _, _, t)| n == &alias && t == &target)
+            .map(|(_, req, _, _)| req)
+            .ok_or_else(|| {
+                format!("inherited dependency `{alias}` did not resolve for publishing")
+            })?;
+        let decl_scope = match class {
+            "dev-dependencies" => SCOPE_DEV,
+            "build-dependencies" => SCOPE_BUILD,
+            _ => SCOPE_NORMAL,
+        };
+        let (features, allow_default) = match &target {
+            Some(target) => resolved.dep_feature_request_target(&alias, decl_scope, target),
+            None => resolved.dep_feature_request_scope(&alias, decl_scope),
+        };
+        let optional = match class {
+            "dev-dependencies" => resolved.dev_optional_names.contains(&alias),
+            "build-dependencies" => resolved.build_optional_names.contains(&alias),
+            _ => resolved.optional_names.contains(&alias),
+        };
+        let section = match &target {
+            Some(target) if target.starts_with("cfg(") => {
+                format!("target.'{target}'.{class}")
+            }
+            Some(target) => format!("target.{target}.{class}"),
+            None => class.to_string(),
+        };
+        let real = resolved.real_dependency_name(&alias);
+        out = set_dependency_text_v2(
+            &out,
+            &alias,
+            &req,
+            &section,
+            Some(&features),
+            Some(optional),
+            Some(allow_default),
+            Some(if real != alias { Some(real) } else { None }),
+            Some(None),
+        );
+    }
+    Ok(out)
 }
 
 /// Insert or replace `name = "version"` inside the real
 /// `[dependencies]` section of a yev.toml text (comments and other
 /// sections are preserved). Shared by `add` semantics and `update`.
 pub fn set_dependency_text(text: &str, name: &str, version: &str) -> String {
+    set_dependency_text_full(text, name, version, "dependencies", None, None, None)
+}
+
+/// Closure21 stage 9: `set_dependency_text` for a named
+/// section (`dependencies` or `dev-dependencies`), with
+/// optional feature/optional/default-features requests
+/// (`yevc add --features a,b [--dev] [--optional]
+/// [--no-default-features]`). `None` leaves an existing
+/// inline-table key untouched; `Some` sets/replaces it
+/// (an empty feature list removes `features`, `Some(false)`
+/// removes `optional`, `Some(true)` removes
+/// `default-features`). Other inline keys (`package`,
+/// `path`, `workspace`) are preserved.
+#[allow(clippy::too_many_arguments)]
+pub fn set_dependency_text_full(
+    text: &str,
+    name: &str,
+    version: &str,
+    section_name: &str,
+    features: Option<&[String]>,
+    optional: Option<bool>,
+    default_features: Option<bool>,
+) -> String {
+    set_dependency_text_v2(
+        text,
+        name,
+        version,
+        section_name,
+        features,
+        optional,
+        default_features,
+        None,
+        None,
+    )
+}
+
+/// Closure22 stage 9: `set_dependency_text_full` with
+/// rename (`package`) and `path` requests for
+/// `yevc add --path/--rename`: `None` leaves an
+/// existing key untouched, `Some(None)` removes it,
+/// `Some(Some(value))` sets it. A `version` of `"*"`
+/// with a path writes the path-only form
+/// (`name = { path = "..." }`, no version key).
+#[allow(clippy::too_many_arguments)]
+pub fn set_dependency_text_v2(
+    text: &str,
+    name: &str,
+    version: &str,
+    section_name: &str,
+    features: Option<&[String]>,
+    optional: Option<bool>,
+    default_features: Option<bool>,
+    package: Option<Option<&str>>,
+    path: Option<Option<&str>>,
+) -> String {
     let mut lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
     let mut section = String::new();
     let mut deps_header: Option<usize> = None;
@@ -8470,12 +11925,12 @@ pub fn set_dependency_text(text: &str, name: &str, version: &str) -> String {
         let code = strip_comment(line).trim();
         if code.starts_with('[') && code.ends_with(']') {
             section = code[1..code.len() - 1].trim().to_string();
-            if section == "dependencies" {
+            if section == section_name {
                 deps_header = Some(i);
             }
             continue;
         }
-        if section == "dependencies" {
+        if section == section_name {
             if let Some((k, _)) = code.split_once('=') {
                 if toml_key(k) == name {
                     existing_line = Some(i);
@@ -8483,25 +11938,78 @@ pub fn set_dependency_text(text: &str, name: &str, version: &str) -> String {
             }
         }
     }
-    let entry_line = format!("{name} = \"{version}\"");
-    match (existing_line, deps_header) {
-        (Some(i), _) => {
-            // Closure17: a renamed dependency keeps its
-            // inline table (package/features/optional);
-            // only the version value moves.
-            let line = lines[i].clone();
-            if line.contains('{') && line.contains("package") {
-                lines[i] = replace_inline_version(&line, version).unwrap_or(entry_line);
-            } else {
-                lines[i] = entry_line;
+    // Build the entry, preserving unknown-to-us inline
+    // keys of an existing declaration.
+    let mut parts: Vec<String> = Vec::new();
+    if version != "*" {
+        parts.push(format!("version = \"{version}\""));
+    }
+    if let Some(i) = existing_line {
+        let line = &lines[i];
+        if let (Some(open), Some(close)) = (line.find('{'), line.rfind('}')) {
+            if open < close {
+                for part in split_top_level(&line[open + 1..close]) {
+                    let part = part.trim();
+                    if part.is_empty() {
+                        continue;
+                    }
+                    let key = part.split_once('=').map(|(k, _)| toml_key(k));
+                    match key.as_deref() {
+                        Some("version") => {}
+                        // Closure23: an explicit rewrite
+                        // replaces `{ workspace = true }`
+                        // inheritance; the key must not
+                        // survive beside the version.
+                        Some("workspace") => {}
+                        Some("features") if features.is_some() => {}
+                        Some("optional") if optional.is_some() => {}
+                        Some("default-features") if default_features.is_some() => {}
+                        Some("package") if package.is_some() => {}
+                        Some("path") if path.is_some() => {}
+                        _ => parts.push(part.to_string()),
+                    }
+                }
             }
         }
+    }
+    if let Some(Some(package)) = package {
+        parts.push(format!("package = \"{package}\""));
+    }
+    if let Some(Some(path)) = path {
+        parts.push(format!("path = \"{path}\""));
+    }
+    if let Some(features) = features {
+        if !features.is_empty() {
+            let list = features
+                .iter()
+                .map(|f| format!("\"{f}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            parts.push(format!("features = [{list}]"));
+        }
+    }
+    if optional == Some(true) {
+        parts.push("optional = true".to_string());
+    }
+    if default_features == Some(false) {
+        parts.push("default-features = false".to_string());
+    }
+    let plain = parts.len() == 1 && version != "*";
+    let entry_line = if plain {
+        format!("{name} = \"{version}\"")
+    } else if parts.is_empty() {
+        format!("{name} = \"*\"")
+    } else {
+        format!("{name} = {{ {} }}", parts.join(", "))
+    };
+    match (existing_line, deps_header) {
+        (Some(i), _) => lines[i] = entry_line,
         (None, Some(i)) => lines.insert(i + 1, entry_line),
         (None, None) => {
             if !lines.is_empty() && !lines.last().unwrap().is_empty() {
                 lines.push(String::new());
             }
-            lines.push("[dependencies]".to_string());
+            lines.push(format!("[{section_name}]"));
             lines.push(entry_line);
         }
     }
@@ -8544,6 +12052,16 @@ fn replace_inline_version(line: &str, version: &str) -> Option<String> {
 /// Remove `name` from the `[dependencies]` section. `Ok(None)` when
 /// the dependency is not declared.
 pub fn remove_dependency_text(text: &str, name: &str) -> Option<String> {
+    remove_dependency_text_section(text, name, "dependencies")
+}
+
+/// Closure21: remove `name` from a named dependency
+/// section (`dependencies` or `dev-dependencies`).
+pub fn remove_dependency_text_section(
+    text: &str,
+    name: &str,
+    section_name: &str,
+) -> Option<String> {
     let mut section = String::new();
     let mut kept: Vec<String> = Vec::new();
     let mut removed = false;
@@ -8551,7 +12069,7 @@ pub fn remove_dependency_text(text: &str, name: &str) -> Option<String> {
         let code = strip_comment(line).trim();
         if code.starts_with('[') && code.ends_with(']') {
             section = code[1..code.len() - 1].trim().to_string();
-        } else if section == "dependencies" && !removed {
+        } else if section == section_name && !removed {
             if let Some((k, _)) = code.split_once('=') {
                 if toml_key(k) == name {
                     removed = true;
@@ -8569,20 +12087,83 @@ pub fn remove_dependency_text(text: &str, name: &str) -> Option<String> {
     Some(out)
 }
 
-fn dependency_lock_lines(resolved: &[ResolvedPackage]) -> String {
+fn dependency_lock_lines(
+    resolved: &[ResolvedPackage],
+    dev_only: &[(String, String, std::path::PathBuf)],
+) -> String {
+    let kinds: Vec<(String, String, std::path::PathBuf, PinKind)> = resolved
+        .iter()
+        .map(|pkg| {
+            let kind = if dev_only
+                .iter()
+                .any(|(n, v, d)| n == &pkg.name && v == &pkg.version && d == &pkg.dir)
+            {
+                PinKind::Dev
+            } else {
+                PinKind::Normal
+            };
+            (pkg.name.clone(), pkg.version.clone(), pkg.dir.clone(), kind)
+        })
+        .collect();
+    dependency_lock_lines_kinds(resolved, &kinds)
+}
+
+/// Closure22: lock pin lines for the scoped pinned
+/// graph: normal `dependency`, dev-only
+/// `dev-dependency`, build-only `build-dependency`,
+/// and optional-but-unenabled `optional-dependency`
+/// (cargo pins all optionals).
+fn dependency_lock_lines_scoped(graph: &GraphResolution) -> String {
+    let kinds: Vec<(String, String, std::path::PathBuf, PinKind)> = graph
+        .packages
+        .iter()
+        .map(|pkg| {
+            (
+                pkg.name.clone(),
+                pkg.version.clone(),
+                pkg.dir.clone(),
+                graph.kind_of(pkg),
+            )
+        })
+        .collect();
+    dependency_lock_lines_kinds(&graph.packages, &kinds)
+}
+
+fn dependency_lock_lines_kinds(
+    resolved: &[ResolvedPackage],
+    kinds: &[(String, String, std::path::PathBuf, PinKind)],
+) -> String {
     let mut sorted: Vec<&ResolvedPackage> = resolved.iter().filter(|p| !p.local).collect();
     sorted.sort_by(|a, b| a.name.cmp(&b.name).then(a.version.cmp(&b.version)));
+    let kind_of = |pkg: &ResolvedPackage| {
+        kinds
+            .iter()
+            .find(|(n, v, d, _)| n == &pkg.name && v == &pkg.version && d == &pkg.dir)
+            .map(|(_, _, _, kind)| *kind)
+            .unwrap_or(PinKind::Normal)
+    };
     let mut lock = String::new();
     for pkg in &sorted {
-        // A name resolved at several versions keys its
-        // sha256/signer pins as `name@version`.
-        let key = if sorted.iter().filter(|p| p.name == pkg.name).count() > 1 {
+        // A package reachable in several scopes pins
+        // once, in the most visible kind (normal > dev
+        // > build > optional).
+        let kind = kind_of(pkg);
+        let prefix = kind.prefix();
+        // A name resolved at several versions within
+        // the same kind keys its sha256/signer pins as
+        // `name@version`.
+        let key = if sorted
+            .iter()
+            .filter(|p| p.name == pkg.name && kind_of(p) == kind)
+            .count()
+            > 1
+        {
             format!("{}@{}", pkg.name, pkg.version)
         } else {
             pkg.name.clone()
         };
         lock.push_str(&format!(
-            "dependency = \"{} {} {}\"\ndependency-sha256 = \"{} {}\"\n",
+            "{prefix} = \"{} {} {}\"\n{prefix}-sha256 = \"{} {}\"\n",
             pkg.name,
             pkg.version,
             pkg.entry_hash,
@@ -8590,7 +12171,7 @@ fn dependency_lock_lines(resolved: &[ResolvedPackage]) -> String {
             pkg.package_digest()
         ));
         if let Some(signer) = &pkg.signer {
-            lock.push_str(&format!("dependency-signer = \"{key} {signer}\"\n"));
+            lock.push_str(&format!("{prefix}-signer = \"{key} {signer}\"\n"));
         }
     }
     lock
@@ -8603,6 +12184,17 @@ pub fn lockfile_text(
     entry_bytes: &[u8],
     resolved: &[ResolvedPackage],
 ) -> String {
+    lockfile_text_dev(manifest, entry_bytes, resolved, &[])
+}
+
+/// Closure21: `lockfile_text` with dev-only packages
+/// pinned as `dev-dependency` lines.
+pub fn lockfile_text_dev(
+    manifest: &Manifest,
+    entry_bytes: &[u8],
+    resolved: &[ResolvedPackage],
+    dev_only: &[(String, String, std::path::PathBuf)],
+) -> String {
     let mut lock = format!(
         "# yev.lock - generated by yevc\nlock-version = \"2\"\nname = \"{}\"\nversion = \"{}\"\nentry-hash = \"{}\"\nentry-sha256 = \"{}\"\n",
         manifest.name,
@@ -8610,13 +12202,51 @@ pub fn lockfile_text(
         fnv_hash(entry_bytes),
         sha256_hex(entry_bytes)
     );
-    lock.push_str(&dependency_lock_lines(resolved));
+    lock.push_str(&dependency_lock_lines(resolved, dev_only));
+    lock
+}
+
+/// Closure22: `lockfile_text` for the scoped pinned
+/// graph (dev/build/optional pins marked).
+pub fn lockfile_text_scoped(
+    manifest: &Manifest,
+    entry_bytes: &[u8],
+    graph: &GraphResolution,
+) -> String {
+    let mut lock = format!(
+        "# yev.lock - generated by yevc\nlock-version = \"2\"\nname = \"{}\"\nversion = \"{}\"\nentry-hash = \"{}\"\nentry-sha256 = \"{}\"\n",
+        manifest.name,
+        manifest.version,
+        fnv_hash(entry_bytes),
+        sha256_hex(entry_bytes)
+    );
+    lock.push_str(&dependency_lock_lines_scoped(graph));
     lock
 }
 
 /// The shared workspace yev.lock text: members by name/version plus
 /// the union of external dependency pins.
 pub fn workspace_lockfile_text(workspace: &Workspace, resolved: &[ResolvedPackage]) -> String {
+    workspace_lockfile_text_dev(workspace, resolved, &[])
+}
+
+/// Closure21: `workspace_lockfile_text` with dev-only
+/// packages pinned as `dev-dependency` lines.
+pub fn workspace_lockfile_text_dev(
+    workspace: &Workspace,
+    resolved: &[ResolvedPackage],
+    dev_only: &[(String, String, std::path::PathBuf)],
+) -> String {
+    workspace_lockfile_text_lines(workspace, &dependency_lock_lines(resolved, dev_only))
+}
+
+/// Closure22: `workspace_lockfile_text` for the
+/// scoped pinned graph.
+pub fn workspace_lockfile_text_scoped(workspace: &Workspace, graph: &GraphResolution) -> String {
+    workspace_lockfile_text_lines(workspace, &dependency_lock_lines_scoped(graph))
+}
+
+fn workspace_lockfile_text_lines(workspace: &Workspace, pin_lines: &str) -> String {
     let (name, version) = if workspace.root_manifest.has_name {
         (
             workspace.root_manifest.name.clone(),
@@ -8629,23 +12259,45 @@ pub fn workspace_lockfile_text(workspace: &Workspace, resolved: &[ResolvedPackag
         "# yev.lock - generated by yevc\nlock-version = \"2\"\nname = \"{name}\"\nversion = \"{version}\"\n"
     );
     let mut members: Vec<&(std::path::PathBuf, Manifest)> = workspace.members.iter().collect();
-    members.sort_by(|a, b| a.1.name.cmp(&b.1.name));
+    members.sort_by(|a, b| {
+        a.1.name
+            .cmp(&b.1.name)
+            .then_with(|| a.1.version.cmp(&b.1.version))
+    });
     for (_, member) in members {
         lock.push_str(&format!(
             "member = \"{} {}\"\n",
             member.name, member.version
         ));
     }
-    lock.push_str(&dependency_lock_lines(resolved));
+    lock.push_str(pin_lines);
     lock
 }
 
-/// Resolve the full dependency graph and compute the lockfile text
+/// Resolve the pinned dependency graph and compute the lockfile text
 /// for a project (or workspace) without building it. Existing lock
 /// pins that still satisfy every requirement are kept, and a
 /// tampered lock fails here instead of being silently rewritten.
 pub fn expected_lockfile(
     dir: &std::path::Path,
+) -> ToolResult<(Manifest, Vec<ResolvedPackage>, String)> {
+    expected_lockfile_features(dir, &[], true)
+}
+
+/// Closure22 stage 9: `expected_lockfile` with root
+/// features requested (`yevc lock --features a,dep/feat
+/// [--no-default-features]`). The features are
+/// validated against the graph (an unknown feature or
+/// dependency refuses), but the lock text itself is
+/// the canonical pinned graph: every optional
+/// dependency is already pinned, so the feature choice
+/// does not change the lock — which is exactly why a
+/// later `--locked` build without those features (or
+/// with them) finds it current.
+pub fn expected_lockfile_features(
+    dir: &std::path::Path,
+    root_features: &[String],
+    allow_default: bool,
 ) -> ToolResult<(Manifest, Vec<ResolvedPackage>, String)> {
     if !dir.is_dir() {
         return Err(ToolError::io(format!(
@@ -8653,7 +12305,7 @@ pub fn expected_lockfile(
             dir.display()
         )));
     }
-    let (ctx, resolved) = resolve_project_graph(dir).map_err(|e| {
+    let map_err = |e: String| {
         // Manifest/IO problems keep exit code 2, resolution and
         // integrity failures are refusals (1), matching `build`.
         if e.contains("integrity failure") || e.contains("conflicting") {
@@ -8661,9 +12313,17 @@ pub fn expected_lockfile(
         } else {
             ToolError::io(e)
         }
-    })?;
+    };
+    if !root_features.is_empty() || !allow_default {
+        // Validate the requested feature set resolves.
+        resolve_project_graph_scoped(dir, root_features, allow_default, GraphOptions::pinned())
+            .map_err(map_err)?;
+    }
+    // The lock pins the canonical pinned graph: dev,
+    // build and every optional dependency, marked.
+    let (ctx, graph) = resolve_project_graph_pinned(dir).map_err(map_err)?;
     let text = match &ctx.workspace {
-        Some(ws) => workspace_lockfile_text(ws, &resolved),
+        Some(ws) => workspace_lockfile_text_scoped(ws, &graph),
         None => {
             let entry_bytes = std::fs::read(dir.join(&ctx.manifest.entry)).map_err(|e| {
                 ToolError::io(format!(
@@ -8671,7 +12331,7 @@ pub fn expected_lockfile(
                     dir.join(&ctx.manifest.entry).display()
                 ))
             })?;
-            lockfile_text(&ctx.manifest, &entry_bytes, &resolved)
+            lockfile_text_scoped(&ctx.manifest, &entry_bytes, &graph)
         }
     };
     let manifest = match &ctx.workspace {
@@ -8685,13 +12345,23 @@ pub fn expected_lockfile(
         }
         None => ctx.manifest.clone(),
     };
-    Ok((manifest, resolved, text))
+    Ok((manifest, graph.packages, text))
 }
 
 /// `yevc lock`: write yev.lock (the shared workspace lock when run
 /// in a workspace member) from the resolved graph.
 pub fn write_lockfile(dir: &std::path::Path) -> ToolResult<(Manifest, Vec<ResolvedPackage>)> {
-    let (manifest, resolved, text) = expected_lockfile(dir)?;
+    write_lockfile_features(dir, &[], true)
+}
+
+/// Closure22: `yevc lock --features ...` (see
+/// `expected_lockfile_features`).
+pub fn write_lockfile_features(
+    dir: &std::path::Path,
+    root_features: &[String],
+    allow_default: bool,
+) -> ToolResult<(Manifest, Vec<ResolvedPackage>)> {
+    let (manifest, resolved, text) = expected_lockfile_features(dir, root_features, allow_default)?;
     let ctx = project_context(dir).map_err(ToolError::io)?;
     let lock_path = ctx.lock_dir.join("yev.lock");
     std::fs::write(&lock_path, text)
@@ -8707,6 +12377,71 @@ pub fn lock_staleness(
     ctx: &ProjectContext,
     lock: &Lockfile,
     resolved: &[ResolvedPackage],
+) -> Option<String> {
+    lock_staleness_full(ctx, lock, resolved, None)
+}
+
+/// Closure21: `lock_staleness` against the full
+/// graph. With `dev_only` given, dev pins must match
+/// the dev-only set exactly. With `None` (a
+/// normal-graph caller), non-normal pins are ignored
+/// rather than reported as drift.
+pub fn lock_staleness_full(
+    ctx: &ProjectContext,
+    lock: &Lockfile,
+    resolved: &[ResolvedPackage],
+    dev_only: Option<&[(String, String, std::path::PathBuf)]>,
+) -> Option<String> {
+    let kinds: Option<Vec<(String, String, std::path::PathBuf, PinKind)>> =
+        dev_only.map(|dev_only| {
+            resolved
+                .iter()
+                .map(|pkg| {
+                    let kind = if dev_only
+                        .iter()
+                        .any(|(n, v, d)| n == &pkg.name && v == &pkg.version && d == &pkg.dir)
+                    {
+                        PinKind::Dev
+                    } else {
+                        PinKind::Normal
+                    };
+                    (pkg.name.clone(), pkg.version.clone(), pkg.dir.clone(), kind)
+                })
+                .collect()
+        });
+    lock_staleness_kinds(ctx, lock, resolved, kinds.as_deref())
+}
+
+/// Closure22 stage 9: `lock_staleness` against the
+/// canonical pinned graph. Every pin kind must match
+/// exactly: a dev/build/optional dependency added,
+/// removed, moved or reclassified (normal ↔ dev ↔
+/// build ↔ optional) makes the lock stale.
+pub fn lock_staleness_scoped(
+    ctx: &ProjectContext,
+    lock: &Lockfile,
+    graph: &GraphResolution,
+) -> Option<String> {
+    let kinds: Vec<(String, String, std::path::PathBuf, PinKind)> = graph
+        .packages
+        .iter()
+        .map(|pkg| {
+            (
+                pkg.name.clone(),
+                pkg.version.clone(),
+                pkg.dir.clone(),
+                graph.kind_of(pkg),
+            )
+        })
+        .collect();
+    lock_staleness_kinds(ctx, lock, &graph.packages, Some(&kinds))
+}
+
+fn lock_staleness_kinds(
+    ctx: &ProjectContext,
+    lock: &Lockfile,
+    resolved: &[ResolvedPackage],
+    kinds: Option<&[(String, String, std::path::PathBuf, PinKind)]>,
 ) -> Option<String> {
     if lock.lock_version < 2 {
         return Some("yev.lock is a v1 lockfile without SHA-256 pins".to_string());
@@ -8758,10 +12493,30 @@ pub fn lock_staleness(
                     pkg.name
                 ));
             }
-            _ => {}
+            Some(pin) => {
+                if let Some(kinds) = kinds {
+                    let kind = kinds
+                        .iter()
+                        .find(|(n, v, d, _)| n == &pkg.name && v == &pkg.version && d == &pkg.dir)
+                        .map(|(_, _, _, kind)| *kind)
+                        .unwrap_or(PinKind::Normal);
+                    if pin.kind() != kind {
+                        return Some(format!(
+                            "dependency `{} {}` is pinned as a {} dependency in yev.lock but is now {}",
+                            pkg.name,
+                            pkg.version,
+                            pin.kind().label(),
+                            kind.label()
+                        ));
+                    }
+                }
+            }
         }
     }
     for pin in &lock.deps {
+        if pin.kind() != PinKind::Normal && kinds.is_none() {
+            continue;
+        }
         if !external
             .iter()
             .any(|p| p.name == pin.name && p.version == pin.version)
@@ -8857,36 +12612,279 @@ pub fn init_project(dir: &std::path::Path, name_override: Option<&str>) -> ToolR
 /// `yevc remove`: drop a dependency from yev.toml and from yev.lock
 /// (the shared workspace lock when run in a member). The registry
 /// copy is untouched.
+/// Closure23: the section header as actually written
+/// in `text` for a target declaration (`target` is
+/// the normalized form; a `cfg(...)` target may be
+/// quoted in the file), e.g.
+/// `target.'cfg(unix)'.dev-dependencies`.
+fn target_section_header(text: &str, target: &str, class: &str) -> Option<String> {
+    for line in text.lines() {
+        let code = strip_comment(line).trim();
+        if code.starts_with('[') && code.ends_with(']') {
+            let section = code[1..code.len() - 1].trim();
+            let suffix = format!(".{class}");
+            if let Some(decl_target) = section
+                .strip_prefix("target.")
+                .and_then(|rest| rest.strip_suffix(&suffix))
+            {
+                if validate_target(decl_target.trim()).ok().as_deref() == Some(target) {
+                    return Some(section.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Closure23: every dependency declaration of a
+/// manifest as (alias, requirement, class, target):
+/// plain normal/optional/dev/build plus every target
+/// declaration (host-matching target dev/build are
+/// already in the plain lists and are not repeated).
+/// Shared by `update` and `outdated` so a
+/// target-only declaration is no longer invisible.
+fn declared_dependencies(
+    manifest: &Manifest,
+) -> Vec<(String, String, &'static str, Option<String>)> {
+    let mut out: Vec<(String, String, &'static str, Option<String>)> = Vec::new();
+    for (alias, req) in &manifest.dependencies {
+        let class = if manifest.optional_names.contains(alias) {
+            "optional"
+        } else {
+            "normal"
+        };
+        out.push((alias.clone(), req.clone(), class, None));
+    }
+    for (alias, req) in &manifest.optional_dependencies {
+        out.push((alias.clone(), req.clone(), "optional", None));
+    }
+    for (alias, req) in &manifest.dev_dependencies {
+        out.push((alias.clone(), req.clone(), "dev", None));
+    }
+    for (alias, req) in &manifest.build_dependencies {
+        out.push((alias.clone(), req.clone(), "build", None));
+    }
+    for (target, alias, req, optional) in &manifest.target_dependencies {
+        let class = if *optional {
+            if host_target_matches(target) {
+                "optional"
+            } else {
+                "target-optional"
+            }
+        } else if host_target_matches(target) {
+            "normal"
+        } else {
+            "target"
+        };
+        out.push((alias.clone(), req.clone(), class, Some(target.clone())));
+    }
+    for (target, alias, req, optional) in &manifest.target_dev_dependencies {
+        if host_target_matches(target) {
+            continue;
+        }
+        out.push((
+            alias.clone(),
+            req.clone(),
+            if *optional {
+                "target-optional"
+            } else {
+                "target-dev"
+            },
+            Some(target.clone()),
+        ));
+    }
+    for (target, alias, req, optional) in &manifest.target_build_dependencies {
+        if host_target_matches(target) {
+            continue;
+        }
+        out.push((
+            alias.clone(),
+            req.clone(),
+            if *optional {
+                "target-optional"
+            } else {
+                "target-build"
+            },
+            Some(target.clone()),
+        ));
+    }
+    out
+}
+
 pub fn remove_dependency(dir: &std::path::Path, name: &str) -> ToolResult<String> {
+    remove_dependency_dev(dir, name, None)
+}
+
+/// Closure21: `yevc remove [--dev]`. With `dev` unset
+/// a normal declaration is removed when present,
+/// otherwise a dev-dependency declaration; `Some(true)`
+/// removes only the dev declaration, `Some(false)`
+/// only the normal one.
+pub fn remove_dependency_dev(
+    dir: &std::path::Path,
+    name: &str,
+    dev: Option<bool>,
+) -> ToolResult<String> {
+    remove_dependency_section(
+        dir,
+        name,
+        match dev {
+            Some(true) => Some("dev-dependencies"),
+            Some(false) => Some("dependencies"),
+            None => None,
+        },
+    )
+}
+
+/// Closure22 stage 9: `yevc remove [--dev|--build]`.
+/// With `section` unset a normal declaration is
+/// removed when present, otherwise a dev, otherwise a
+/// build declaration.
+pub fn remove_dependency_section(
+    dir: &std::path::Path,
+    name: &str,
+    section: Option<&str>,
+) -> ToolResult<String> {
     if !valid_package_name(name) {
         return Err(ToolError::io(format!("invalid package name `{name}`")));
     }
     let toml_path = dir.join("yev.toml");
     let text = std::fs::read_to_string(&toml_path)
         .map_err(|e| ToolError::io(format!("cannot read {}: {e}", toml_path.display())))?;
-    let Some(new_text) = remove_dependency_text(&text, name) else {
+    let sections: &[&str] = match section {
+        Some("dev-dependencies") => &["dev-dependencies"],
+        Some("build-dependencies") => &["build-dependencies"],
+        Some(_) => &["dependencies"],
+        None => &["dependencies", "dev-dependencies", "build-dependencies"],
+    };
+    let removed = sections
+        .iter()
+        .find_map(|section| {
+            remove_dependency_text_section(&text, name, section)
+                .map(|new_text| (new_text, section.to_string()))
+        })
+        .or_else(|| {
+            // Closure23: a declaration that exists only
+            // under `[target.<name>.*-dependencies]`
+            // is removable too (its pin leaves the
+            // refreshed lock with it).
+            let classes: &[&str] = match section {
+                Some("dev-dependencies") => &["dev-dependencies"],
+                Some("build-dependencies") => &["build-dependencies"],
+                Some(_) => &["dependencies"],
+                None => &["dependencies", "dev-dependencies", "build-dependencies"],
+            };
+            let manifest = parse_manifest(&text).ok()?;
+            let decls: Vec<(&String, &String)> = manifest
+                .target_dependencies
+                .iter()
+                .map(|(t, n, _, _)| (t, n))
+                .chain(
+                    manifest
+                        .target_dev_dependencies
+                        .iter()
+                        .map(|(t, n, _, _)| (t, n)),
+                )
+                .chain(
+                    manifest
+                        .target_build_dependencies
+                        .iter()
+                        .map(|(t, n, _, _)| (t, n)),
+                )
+                .collect();
+            for class in classes {
+                for (target, decl_name) in &decls {
+                    if decl_name.as_str() != name {
+                        continue;
+                    }
+                    // The declaration must be of this
+                    // class, not merely share the alias.
+                    let in_class = match *class {
+                        "dev-dependencies" => manifest
+                            .target_dev_dependencies
+                            .iter()
+                            .any(|(t, n, _, _)| t == *target && n == name),
+                        "build-dependencies" => manifest
+                            .target_build_dependencies
+                            .iter()
+                            .any(|(t, n, _, _)| t == *target && n == name),
+                        _ => manifest
+                            .target_dependencies
+                            .iter()
+                            .any(|(t, n, _, _)| t == *target && n == name),
+                    };
+                    if !in_class {
+                        continue;
+                    }
+                    if let Some(header) = target_section_header(&text, target, class) {
+                        if let Some(new_text) = remove_dependency_text_section(&text, name, &header)
+                        {
+                            return Some((new_text, header));
+                        }
+                    }
+                }
+            }
+            None
+        });
+    let Some((new_text, removed_section)) = removed else {
         return Err(ToolError::refused(format!(
-            "`{name}` is not a dependency of {}",
+            "`{name}` is not a {}dependency of {}",
+            match section {
+                Some("dev-dependencies") => "dev-",
+                Some("build-dependencies") => "build-",
+                _ => "",
+            },
             dir.display()
         )));
     };
     // Closure17: removing a renamed alias drops the
     // real package's lock lines, unless another alias
     // still depends on the same real package.
-    let (real_name, still_needed) = match parse_manifest(&text) {
+    // Closure22: the remaining need is classified by
+    // scope precedence (normal > dev > build >
+    // optional) across every section.
+    let (real_name, remaining_kind) = match parse_manifest(&text) {
         Ok(before) => {
             let real = before.real_dependency_name(name).to_string();
-            let still = parse_manifest(&new_text)
+            let kind = parse_manifest(&new_text)
                 .map(|after| {
-                    after
-                        .dependencies
-                        .iter()
-                        .any(|(n, _)| after.real_dependency_name(n) == real)
+                    let declares = |deps: &[(String, String)]| {
+                        deps.iter()
+                            .any(|(n, _)| after.real_dependency_name(n) == real)
+                    };
+                    let declares_target =
+                        |decls: &[(String, String, String, bool)], optional: Option<bool>| {
+                            decls.iter().any(|(_, n, _, o)| {
+                                after.real_dependency_name(n) == real
+                                    && optional.is_none_or(|want| *o == want)
+                            })
+                        };
+                    if declares(&after.dependencies)
+                        || declares_target(&after.target_dependencies, Some(false))
+                    {
+                        Some(PinKind::Normal)
+                    } else if declares(&after.dev_dependencies)
+                        || declares_target(&after.target_dev_dependencies, Some(false))
+                    {
+                        Some(PinKind::Dev)
+                    } else if declares(&after.build_dependencies)
+                        || declares_target(&after.target_build_dependencies, Some(false))
+                    {
+                        Some(PinKind::Build)
+                    } else if declares(&after.optional_dependencies)
+                        || declares_target(&after.target_dependencies, Some(true))
+                        || declares_target(&after.target_dev_dependencies, Some(true))
+                        || declares_target(&after.target_build_dependencies, Some(true))
+                    {
+                        Some(PinKind::Optional)
+                    } else {
+                        None
+                    }
                 })
-                .unwrap_or(false);
-            (real, still)
+                .unwrap_or(None);
+            (real, kind)
         }
-        Err(_) => (name.to_string(), false),
+        Err(_) => (name.to_string(), None),
     };
     std::fs::write(&toml_path, new_text)
         .map_err(|e| ToolError::io(format!("cannot write {}: {e}", toml_path.display())))?;
@@ -8894,22 +12892,72 @@ pub fn remove_dependency(dir: &std::path::Path, name: &str) -> ToolResult<String
         .map(|ctx| ctx.lock_dir)
         .unwrap_or_else(|_| dir.to_path_buf());
     let lock_path = lock_dir.join("yev.lock");
+    // Closure22: when a lock existed, refresh it from
+    // the canonical pinned graph so transitive pins of
+    // the removed dependency (including optional pins,
+    // which are now always present) do not linger as
+    // stale. If the remaining graph cannot resolve
+    // (e.g. offline with no pins), fall back to the
+    // line-edit below and let `--locked` report it.
+    if lock_path.is_file() && write_lockfile(dir).is_ok() {
+        return Ok(format!(
+            "removed {}dependency {name}",
+            match removed_section.as_str() {
+                "dev-dependencies" => "dev-",
+                "build-dependencies" => "build-",
+                _ if removed_section.ends_with(".dev-dependencies") => "dev-",
+                _ if removed_section.ends_with(".build-dependencies") => "build-",
+                _ => "",
+            }
+        ));
+    }
     if let Ok(lock) = std::fs::read_to_string(&lock_path) {
-        let kept: Vec<&str> = lock
+        // Keep the real package's pins in the kind it
+        // is still needed in (re-marking the prefix);
+        // one no longer needed at all loses every kind.
+        // Transitive pins are left for the next lock
+        // refresh, as before.
+        let prefixes = [
+            "dependency",
+            "dev-dependency",
+            "build-dependency",
+            "optional-dependency",
+        ];
+        let kept: Vec<String> = lock
             .lines()
-            .filter(|line| {
-                let line = line.trim();
-                still_needed
-                    || (!line.starts_with(&format!("dependency = \"{real_name} "))
-                        && !line.starts_with(&format!("dependency-sha256 = \"{real_name} "))
-                        && !line.starts_with(&format!("dependency-signer = \"{real_name} ")))
+            .filter_map(|line| {
+                let trimmed = line.trim();
+                let pin_prefix = prefixes.iter().find(|prefix| {
+                    ["", "-sha256", "-signer"].iter().any(|suffix| {
+                        let head = format!("{prefix}{suffix} = \"{real_name}");
+                        trimmed
+                            .strip_prefix(&head)
+                            .is_some_and(|rest| rest.starts_with([' ', '@']))
+                    })
+                });
+                match (pin_prefix, remaining_kind) {
+                    (Some(prefix), Some(kind)) if *prefix != kind.prefix() => {
+                        Some(line.replacen(prefix, kind.prefix(), 1))
+                    }
+                    (Some(_), None) => None,
+                    _ => Some(line.to_string()),
+                }
             })
             .collect();
         let mut out = kept.join("\n");
         out.push('\n');
         let _ = std::fs::write(&lock_path, out);
     }
-    Ok(format!("removed dependency {name}"))
+    Ok(format!(
+        "removed {}dependency {name}",
+        match removed_section.as_str() {
+            "dev-dependencies" => "dev-",
+            "build-dependencies" => "build-",
+            _ if removed_section.ends_with(".dev-dependencies") => "dev-",
+            _ if removed_section.ends_with(".build-dependencies") => "build-",
+            _ => "",
+        }
+    ))
 }
 
 /// `yevc update`: exact dependencies move to the latest stable
@@ -8930,26 +12978,50 @@ pub fn update_dependencies(
     let locals = ctx.locals();
     let is_local_dep = |manifest: &Manifest, name: &str| {
         manifest.path_dependency(name).is_some()
+            || manifest.dev_path_dependency(name).is_some()
+            || manifest.build_path_dependency(name).is_some()
+            || manifest
+                .target_path_dependencies
+                .iter()
+                .chain(manifest.target_dev_path_dependencies.iter())
+                .chain(manifest.target_build_path_dependencies.iter())
+                .any(|(_, n, _)| n == name)
             || locals
                 .iter()
                 .any(|(n, _)| n == manifest.real_dependency_name(name))
     };
     if let Some(name) = only {
-        if !roots
-            .iter()
-            .any(|(m, _)| m.dependencies.iter().any(|(n, _)| n == name))
-        {
+        // Closure21/22: `update <name>` may name a
+        // dev, build or optional dependency too.
+        if !roots.iter().any(|(m, _)| {
+            declared_dependencies(m)
+                .iter()
+                .any(|(n, _, _, _)| n == name)
+        }) {
             return Err(ToolError::refused(format!(
                 "`{name}` is not a dependency of {}",
                 dir.display()
             )));
         }
     }
-    // Plan manifest rewrites for exact dependencies.
-    let mut rewrites: Vec<(std::path::PathBuf, String, String)> = Vec::new(); // (dir, name, new)
+    // Plan manifest rewrites for exact dependencies
+    // (normal, optional, dev and build).
+    // (dir, alias, new version, section header as
+    // written, class, target)
+    let mut rewrites: Vec<(
+        std::path::PathBuf,
+        String,
+        String,
+        String,
+        &'static str,
+        Option<String>,
+    )> = Vec::new();
     let mut targeted: Vec<String> = Vec::new();
     for (manifest, manifest_dir) in &roots {
-        for (name, req) in &manifest.dependencies {
+        let manifest_text =
+            std::fs::read_to_string(manifest_dir.join("yev.toml")).unwrap_or_default();
+        for (name, req, class, target) in declared_dependencies(manifest) {
+            let (name, req) = (&name, &req);
             if only.is_some_and(|o| o != name) || is_local_dep(manifest, name) {
                 continue;
             }
@@ -8961,7 +13033,32 @@ pub fn update_dependencies(
                     .map_err(|e| ToolError::refused(format!("cannot update `{name}`: {e}")))?;
                 if let Some(latest) = latest_version(&versions) {
                     if compare_versions(latest, &exact) == std::cmp::Ordering::Greater {
-                        rewrites.push((manifest_dir.clone(), name.clone(), latest.clone()));
+                        let section = match &target {
+                            Some(target) => {
+                                let section_class = match class {
+                                    "dev" | "target-dev" => "dev-dependencies",
+                                    "build" | "target-build" => "build-dependencies",
+                                    _ => "dependencies",
+                                };
+                                match target_section_header(&manifest_text, target, section_class) {
+                                    Some(header) => header,
+                                    None => continue,
+                                }
+                            }
+                            None => match class {
+                                "dev" => "dev-dependencies".to_string(),
+                                "build" => "build-dependencies".to_string(),
+                                _ => "dependencies".to_string(),
+                            },
+                        };
+                        rewrites.push((
+                            manifest_dir.clone(),
+                            name.clone(),
+                            latest.clone(),
+                            section,
+                            class,
+                            target.clone(),
+                        ));
                     }
                 }
             }
@@ -8971,11 +13068,55 @@ pub fn update_dependencies(
     // touching any file.
     let mut new_roots = roots.clone();
     for (manifest, manifest_dir) in &mut new_roots {
-        for (rewrite_dir, name, new_version) in &rewrites {
-            if rewrite_dir == manifest_dir {
-                for (dep_name, dep_req) in &mut manifest.dependencies {
-                    if dep_name == name && requirement_exact(dep_req).is_some() {
-                        *dep_req = new_version.clone();
+        for (rewrite_dir, name, new_version, _section, class, target) in &rewrites {
+            if rewrite_dir != manifest_dir {
+                continue;
+            }
+            match target {
+                Some(target) => {
+                    let list = match *class {
+                        "dev" | "target-dev" => &mut manifest.target_dev_dependencies,
+                        "build" | "target-build" => &mut manifest.target_build_dependencies,
+                        _ => &mut manifest.target_dependencies,
+                    };
+                    for (t, dep_name, dep_req, _optional) in list.iter_mut() {
+                        if t == target && dep_name == name && requirement_exact(dep_req).is_some() {
+                            *dep_req = new_version.clone();
+                        }
+                    }
+                    // A host-matching target dev/build
+                    // declaration also lives in the plain
+                    // list the graph reads.
+                    if host_target_matches(target) {
+                        let host_list = match *class {
+                            "dev" | "target-dev" => Some(&mut manifest.dev_dependencies),
+                            "build" | "target-build" => Some(&mut manifest.build_dependencies),
+                            _ => None,
+                        };
+                        if let Some(host_list) = host_list {
+                            for (dep_name, dep_req) in host_list.iter_mut() {
+                                if dep_name == name && requirement_exact(dep_req).is_some() {
+                                    *dep_req = new_version.clone();
+                                }
+                            }
+                        }
+                    }
+                }
+                None => {
+                    let lists: Vec<&mut Vec<(String, String)>> = match *class {
+                        "dev" => vec![&mut manifest.dev_dependencies],
+                        "build" => vec![&mut manifest.build_dependencies],
+                        _ => vec![
+                            &mut manifest.dependencies,
+                            &mut manifest.optional_dependencies,
+                        ],
+                    };
+                    for deps in lists {
+                        for (dep_name, dep_req) in deps.iter_mut() {
+                            if dep_name == name && requirement_exact(dep_req).is_some() {
+                                *dep_req = new_version.clone();
+                            }
+                        }
                     }
                 }
             }
@@ -8987,7 +13128,11 @@ pub fn update_dependencies(
             // alias when renamed); pins carry real names.
             let reals: Vec<String> = roots
                 .iter()
-                .filter(|(m, _)| m.dependencies.iter().any(|(n, _)| n == name))
+                .filter(|(m, _)| {
+                    declared_dependencies(m)
+                        .iter()
+                        .any(|(n, _, _, _)| n == name)
+                })
                 .map(|(m, _)| m.real_dependency_name(name).to_string())
                 .collect();
             ctx.pins()
@@ -8997,21 +13142,33 @@ pub fn update_dependencies(
         }
         None => Vec::new(),
     };
-    let resolved = resolve_graph(&new_roots, &ctx.extra, &locals, &pins)
-        .map_err(|e| ToolError::refused(format!("cannot update: {e}")))?;
+    // Closure21/22: update resolves (and re-pins) the
+    // full pinned graph: dev, build and every
+    // optional dependency.
+    let graph = resolve_graph_scoped(
+        &new_roots,
+        &ctx.extra,
+        &locals,
+        &pins,
+        &[],
+        true,
+        GraphOptions::pinned(),
+    )
+    .map_err(|e| ToolError::refused(format!("cannot update: {e}")))?;
+    let resolved = &graph.packages;
     if let Some(lock) = &ctx.lock {
-        verify_lock_integrity(lock, &resolved).map_err(ToolError::refused)?;
+        verify_lock_integrity(lock, resolved).map_err(ToolError::refused)?;
     }
     // All resolution succeeded: write manifests, then the lock.
     let mut toml_edits: Vec<(std::path::PathBuf, String)> = Vec::new();
-    for (rewrite_dir, name, new_version) in &rewrites {
+    for (rewrite_dir, name, new_version, section, _class, _target) in &rewrites {
         let toml_path = rewrite_dir.join("yev.toml");
         let text = match toml_edits.iter().find(|(p, _)| p == &toml_path) {
             Some((_, text)) => text.clone(),
             None => std::fs::read_to_string(&toml_path)
                 .map_err(|e| ToolError::io(format!("cannot read {}: {e}", toml_path.display())))?,
         };
-        let text = set_dependency_text(&text, name, new_version);
+        let text = set_dependency_text_full(&text, name, new_version, section, None, None, None);
         match toml_edits.iter_mut().find(|(p, _)| p == &toml_path) {
             Some(entry) => entry.1 = text,
             None => toml_edits.push((toml_path, text)),
@@ -9022,7 +13179,7 @@ pub fn update_dependencies(
             .map_err(|e| ToolError::io(format!("cannot write {}: {e}", toml_path.display())))?;
     }
     let lock_text = match &ctx.workspace {
-        Some(ws) => workspace_lockfile_text(ws, &resolved),
+        Some(ws) => workspace_lockfile_text_scoped(ws, &graph),
         None => {
             let entry_bytes = std::fs::read(dir.join(&ctx.manifest.entry)).map_err(|e| {
                 ToolError::io(format!(
@@ -9030,7 +13187,7 @@ pub fn update_dependencies(
                     dir.join(&ctx.manifest.entry).display()
                 ))
             })?;
-            lockfile_text(&ctx.manifest, &entry_bytes, &resolved)
+            lockfile_text_scoped(&ctx.manifest, &entry_bytes, &graph)
         }
     };
     let lock_path = ctx.lock_dir.join("yev.lock");
@@ -9043,14 +13200,24 @@ pub fn update_dependencies(
         let old = ctx
             .lock
             .as_ref()
-            .and_then(|l| l.pin(&pkg.name))
+            .and_then(|l| {
+                // Closure23: with several versions of
+                // one package pinned, the old version
+                // is the pin of this package's kind,
+                // not the first pin of that name.
+                let kind = graph.kind_of(pkg);
+                l.deps
+                    .iter()
+                    .find(|pin| pin.name == pkg.name && pin.kind() == kind)
+                    .or_else(|| l.pin(&pkg.name))
+            })
             .map(|pin| pin.version.clone())
             .or_else(|| {
                 roots.iter().find_map(|(m, _)| {
-                    m.dependencies
-                        .iter()
-                        .find(|(n, _)| m.real_dependency_name(n) == pkg.name)
-                        .and_then(|(_, req)| requirement_exact(req))
+                    declared_dependencies(m)
+                        .into_iter()
+                        .find(|(n, _, _, _)| m.real_dependency_name(n) == pkg.name)
+                        .and_then(|(_, req, _, _)| requirement_exact(&req))
                 })
             });
         if let Some(old) = old {
@@ -9073,6 +13240,16 @@ pub struct OutdatedRow {
     pub latest: Option<String>,
     /// Workspace/path dependency (no registry versions).
     pub local: bool,
+    /// Closure21: declared only as a dev-dependency.
+    pub dev: bool,
+    /// Closure22: declared only as a build-dependency.
+    pub build: bool,
+    /// Closure22: declared only as an optional
+    /// dependency (normal, dev or build).
+    pub optional: bool,
+    /// Closure23: declared only for non-host targets
+    /// (pinned in the lock for those platforms).
+    pub target: bool,
 }
 
 impl OutdatedRow {
@@ -9090,14 +13267,23 @@ impl OutdatedRow {
 /// locked/current version, the highest version the requirement
 /// allows (wanted), and the latest stable published version.
 pub fn outdated_dependencies(dir: &std::path::Path) -> ToolResult<Vec<OutdatedRow>> {
-    let (ctx, resolved) = resolve_project_graph(dir).map_err(ToolError::refused)?;
+    // Closure21/22: dev, build and optional
+    // dependencies get rows too, from the pinned
+    // graph (so an unenabled optional shows its
+    // pinned current version). Closure23: target-only
+    // declarations get rows marked `target`, and the
+    // current version is the resolved copy the
+    // declaration's requirement picks, not the first
+    // resolved copy of that name.
+    let (ctx, graph) = resolve_project_graph_pinned(dir).map_err(ToolError::refused)?;
+    let resolved = &graph.packages;
     let roots = ctx.roots();
     let locals = ctx.locals();
     let mut names: Vec<String> = Vec::new();
     for (manifest, _) in &roots {
-        for (name, _) in &manifest.dependencies {
-            if !names.contains(name) {
-                names.push(name.clone());
+        for (name, _, _, _) in declared_dependencies(manifest) {
+            if !names.contains(&name) {
+                names.push(name);
             }
         }
     }
@@ -9109,25 +13295,98 @@ pub fn outdated_dependencies(dir: &std::path::Path) -> ToolResult<Vec<OutdatedRo
         // Closure17: the row names the declared alias;
         // resolution/registry use the real package name.
         let mut real_name = name.clone();
+        // Declaration-class presence; the row flags
+        // are "only in" tests.
+        let (mut has_normal, mut has_dev, mut has_build, mut has_optional, mut has_required) =
+            (false, false, false, false, false);
+        let mut has_host = false;
+        let mut has_target = false;
         for (manifest, _) in &roots {
-            for (dep_name, req) in &manifest.dependencies {
-                if dep_name == &name {
-                    real_name = manifest.real_dependency_name(&name).to_string();
-                    if !reqs.contains(req) {
-                        reqs.push(req.clone());
+            for (dep_name, req, class, target) in declared_dependencies(manifest) {
+                if dep_name != name {
+                    continue;
+                }
+                match class {
+                    "normal" => {
+                        has_normal = true;
+                        has_required = true;
                     }
-                    if manifest.path_dependency(&name).is_some()
-                        || locals.iter().any(|(n, _)| n == &real_name)
-                    {
-                        local = true;
+                    "optional" => has_optional = true,
+                    "dev" => {
+                        has_dev = true;
+                        if manifest.dev_optional_names.iter().any(|n| n == &name) {
+                            has_optional = true;
+                        } else {
+                            has_required = true;
+                        }
                     }
+                    "build" => {
+                        has_build = true;
+                        if manifest.build_optional_names.iter().any(|n| n == &name) {
+                            has_optional = true;
+                        } else {
+                            has_required = true;
+                        }
+                    }
+                    "target" => {
+                        has_normal = true;
+                        has_required = true;
+                    }
+                    "target-dev" => {
+                        has_dev = true;
+                        has_required = true;
+                    }
+                    "target-build" => {
+                        has_build = true;
+                        has_required = true;
+                    }
+                    _ => has_optional = true, // target-optional
+                }
+                match &target {
+                    Some(t) if !host_target_matches(t) => has_target = true,
+                    _ => has_host = true,
+                }
+                real_name = manifest.real_dependency_name(&name).to_string();
+                if !reqs.contains(&req) {
+                    reqs.push(req);
+                }
+                if manifest.path_dependency(&name).is_some()
+                    || manifest.dev_path_dependency(&name).is_some()
+                    || manifest.build_path_dependency(&name).is_some()
+                    || manifest
+                        .target_path_dependencies
+                        .iter()
+                        .chain(manifest.target_dev_path_dependencies.iter())
+                        .chain(manifest.target_build_path_dependencies.iter())
+                        .any(|(_, n, _)| n == &name)
+                    || locals.iter().any(|(n, _)| n == &real_name)
+                {
+                    local = true;
                 }
             }
         }
-        let current = resolved
+        let dev = has_dev && !has_normal && !has_build;
+        let build = has_build && !has_normal && !has_dev;
+        let optional = has_optional && !has_required;
+        let target = has_target && !has_host;
+        // Closure23: current = the resolved copy
+        // satisfying every declared requirement when
+        // one does (several versions may be pinned),
+        // else the highest resolved copy.
+        let mut copies: Vec<&ResolvedPackage> = resolved
             .iter()
-            .find(|p| p.name == real_name)
-            .map(|p| p.version.clone());
+            .filter(|pkg| pkg.name == real_name)
+            .collect();
+        copies.sort_by(|a, b| compare_versions(&b.version, &a.version));
+        let current = copies
+            .iter()
+            .find(|pkg| {
+                reqs.iter().all(|req| {
+                    requirement_dist_tag(req).is_some() || requirement_matches(req, &pkg.version)
+                })
+            })
+            .or_else(|| copies.first())
+            .map(|pkg| pkg.version.clone());
         if local {
             rows.push(OutdatedRow {
                 name,
@@ -9136,6 +13395,10 @@ pub fn outdated_dependencies(dir: &std::path::Path) -> ToolResult<Vec<OutdatedRo
                 wanted: current.clone(),
                 latest: current,
                 local: true,
+                dev,
+                build,
+                optional,
+                target,
             });
             continue;
         }
@@ -9157,6 +13420,10 @@ pub fn outdated_dependencies(dir: &std::path::Path) -> ToolResult<Vec<OutdatedRo
             requirement: reqs.join(", "),
             current,
             local: false,
+            dev,
+            build,
+            optional,
+            target,
         });
     }
     Ok(rows)
@@ -9179,7 +13446,11 @@ pub fn vendor_project(
     dir: &std::path::Path,
     out: Option<&std::path::Path>,
 ) -> ToolResult<VendorReport> {
-    let (ctx, resolved) = resolve_project_graph(dir).map_err(ToolError::refused)?;
+    // Closure21/22: vendor the full pinned graph so
+    // offline builds/tests find dev, build and
+    // optional dependencies too.
+    let (ctx, graph) = resolve_project_graph_pinned(dir).map_err(ToolError::refused)?;
+    let resolved = graph.packages;
     let out_dir = out
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| ctx.lock_dir.join("vendor"));
@@ -9432,6 +13703,33 @@ fn on_path(program: &str) -> bool {
 
 /// `yevc doctor`: environment + (optionally) project health checks.
 /// Honest scope: local checks only, no network probes.
+/// Closure24: the build-script OS-sandbox decision
+/// for this platform, as audit/doctor report it.
+/// Linux/Android probe and apply
+/// Landlock/seccomp/namespaces at build time;
+/// macOS (Seatbelt profile) and Windows (Job Object
+/// with restricted token/AppContainer) have a decided
+/// design and reporting layer but no applied layer
+/// until device-tested there, and audit must say
+/// that plainly instead of implying a sandbox.
+pub fn build_sandbox_decision() -> &'static str {
+    match std::env::consts::OS {
+        "linux" | "android" => {
+            "Linux Landlock/seccomp/namespaces, probed and applied at build time"
+        }
+        "macos" => {
+            "no OS sandbox applied on macOS yet (Seatbelt profile decided, \
+             generated and reported, not applied until macOS device-tested)"
+        }
+        "windows" => {
+            "no OS sandbox applied on Windows yet (Job Object + restricted \
+             token/AppContainer decided and reported, not applied until \
+             Windows device-tested)"
+        }
+        _ => "no OS sandbox on this platform",
+    }
+}
+
 pub fn doctor_checks(project: Option<&std::path::Path>, version: &str) -> Vec<DoctorCheck> {
     let mut checks = Vec::new();
     let mut push = |name: &str, status: &'static str, detail: String| {
@@ -9446,6 +13744,19 @@ pub fn doctor_checks(project: Option<&std::path::Path>, version: &str) -> Vec<Do
         "platform",
         "ok",
         format!("{} / {}", std::env::consts::OS, std::env::consts::ARCH),
+    );
+    // Closure24: name the build-script sandbox
+    // decision for this platform; warn where no
+    // layer is applied yet (macOS/Windows), so a
+    // clean doctor never implies confinement that
+    // does not exist.
+    push(
+        "build-sandbox",
+        match std::env::consts::OS {
+            "linux" | "android" => "ok",
+            _ => "warn",
+        },
+        build_sandbox_decision().to_string(),
     );
     if on_path("cc") {
         push("cc", "ok", "cc found (only needed for --linker=cc)".into());
@@ -18555,8 +22866,11 @@ mod closure12_stage9_tests {
         assert!(expand_features(&manifest, &["nope/extra".into()], true).is_err());
         assert!(expand_features(&manifest, &["optlib/".into()], true).is_err());
         // Closure19: workspace-inherited dev-dependencies
-        // are recorded (plain and host-matching target),
-        // never as normal dependencies.
+        // are recorded, never as normal dependencies.
+        // Closure23: a target-section inheritance is
+        // recorded target-keyed for every platform (it
+        // inherits and pins for its target), not in the
+        // plain inherited list.
         let manifest = parse_manifest(
             "[package]\nname = \"app\"\nversion = \"1.0.0\"\n\
              [dev-dependencies]\nhelper = { workspace = true }\n\
@@ -18566,12 +22880,12 @@ mod closure12_stage9_tests {
         assert!(manifest
             .inherited_dev_dependencies
             .contains(&"helper".to_string()));
-        assert_eq!(
-            manifest
-                .inherited_dev_dependencies
-                .contains(&"unixdev".to_string()),
-            cfg!(unix)
-        );
+        assert!(manifest
+            .inherited_target_dev_dependencies
+            .contains(&("unix".to_string(), "unixdev".to_string())));
+        assert!(!manifest
+            .inherited_dev_dependencies
+            .contains(&"unixdev".to_string()));
         assert!(manifest.inherited_dependencies.is_empty());
         assert!(manifest.dependencies.is_empty());
         assert!(manifest.dev_path_dependency("helper").is_none());
@@ -18610,11 +22924,377 @@ mod closure12_stage9_tests {
     }
 
     #[test]
+    fn closure21_dev_lock_and_cli_features() {
+        // Dev-dependency feature requests are recorded
+        // apart from normal declarations, so a dev
+        // declaration cannot change a normal build's
+        // default-features unification.
+        let manifest = parse_manifest(
+            "[package]\nname = \"app\"\nversion = \"1.0.0\"\n\
+             [dependencies]\n\
+             lib = { version = \"^1.0.0\", default-features = false }\n\
+             [dev-dependencies]\n\
+             lib = { version = \"^1.0.0\", features = [\"extra\"] }\n\
+             helper = { version = \"^2.0.0\", optional = true, features = [\"fast\"] }\n",
+        )
+        .unwrap();
+        let (features, allow_default) = manifest.dep_feature_request("lib");
+        assert!(features.is_empty() && !allow_default);
+        let (features, allow_default) = manifest.dep_feature_request_dev("lib", true);
+        assert_eq!(features, vec!["extra".to_string()]);
+        assert!(allow_default);
+        assert_eq!(manifest.dev_optional_names, vec!["helper".to_string()]);
+        // CLI dep/feature may name a dev-dependency;
+        // weak form requires it to be optional.
+        let strong = expand_features(&manifest, &["helper/fast".into()], true).unwrap();
+        assert!(strong.optionals.contains("helper"));
+        assert_eq!(
+            strong.dep_features,
+            vec![("helper".to_string(), "fast".to_string())]
+        );
+        let weak = expand_features(&manifest, &["helper?/fast".into()], true).unwrap();
+        assert!(weak.optionals.is_empty());
+        assert!(expand_features(&manifest, &["lib?/extra".into()], true).is_err());
+        // Dev lock pins parse marked dev, share the
+        // duplicate rule with normal pins, and their
+        // sha256 lines address the dev pin even when
+        // the same name is pinned normally too.
+        let sha = "a".repeat(64);
+        let lock = parse_lockfile(&format!(
+            "lock-version = \"2\"\nname = \"app\"\nversion = \"1.0.0\"\n\
+             dependency = \"lib 1.0.0 abc\"\n\
+             dependency-sha256 = \"lib {sha}\"\n\
+             dev-dependency = \"helper 2.0.0 def\"\n\
+             dev-dependency-sha256 = \"helper {sha}\"\n\
+             dev-dependency = \"lib 2.0.0 ghi\"\n\
+             dev-dependency-sha256 = \"lib {sha}\"\n"
+        ))
+        .unwrap();
+        assert_eq!(lock.deps.len(), 3);
+        assert!(!lock.pin_version("lib", "1.0.0").unwrap().dev);
+        assert!(lock.pin_version("helper", "2.0.0").unwrap().dev);
+        assert!(lock.pin_version("lib", "2.0.0").unwrap().dev);
+        assert!(lock
+            .deps
+            .iter()
+            .all(|pin| pin.sha256.as_deref() == Some(sha.as_str())));
+        assert!(parse_lockfile(
+            "dependency = \"lib 1.0.0 abc\"\ndev-dependency = \"lib 1.0.0 abc\"\n"
+        )
+        .is_err());
+        assert!(parse_lockfile(&format!("dev-dependency-sha256 = \"ghost {sha}\"\n")).is_err());
+        // add --dev --features text editing, and
+        // removing from the dev section only.
+        let text = "[package]\nname = \"app\"\n\n[dependencies]\nlib = \"^1.0.0\"\n";
+        let text = set_dependency_text_full(
+            text,
+            "helper",
+            "^2.0.0",
+            "dev-dependencies",
+            Some(&["fast".to_string(), "extra".to_string()]),
+            Some(true),
+            Some(false),
+        );
+        assert!(text.contains("[dev-dependencies]"), "{text}");
+        assert!(
+            text.contains(
+                "helper = { version = \"^2.0.0\", features = [\"fast\", \"extra\"], optional = true, default-features = false }"
+            ),
+            "{text}"
+        );
+        let manifest = parse_manifest(&text).unwrap();
+        assert_eq!(manifest.dev_optional_names, vec!["helper".to_string()]);
+        let (features, allow_default) = manifest.dep_feature_request_dev("helper", true);
+        assert_eq!(features, vec!["fast".to_string(), "extra".to_string()]);
+        assert!(!allow_default);
+        let removed = remove_dependency_text_section(&text, "helper", "dev-dependencies").unwrap();
+        assert!(!removed.contains("helper"), "{removed}");
+        assert!(removed.contains("lib"), "{removed}");
+        assert!(remove_dependency_text_section(&text, "lib", "dev-dependencies").is_none());
+    }
+
+    #[test]
+    fn closure22_build_optional_workspace_and_scopes() {
+        // Build-dependencies parse apart from normal/dev,
+        // target build-deps join when host-matching, and
+        // feature requests stay per scope.
+        let manifest = parse_manifest(
+            "[package]\nname = \"app\"\nversion = \"1.0.0\"\n\
+             [dependencies]\n\
+             lib = { version = \"^1.0.0\", default-features = false }\n\
+             opt = { version = \"^1.0.0\", optional = true }\n\
+             [build-dependencies]\n\
+             lib = { version = \"^1.0.0\", features = [\"extra\"] }\n\
+             tool = { version = \"^2.0.0\", optional = true, path = \"../tool\" }\n\
+             [target.unix.build-dependencies]\n\
+             unixtool = \"^3.0.0\"\n\
+             [target.windows.build-dependencies]\n\
+             wintool = \"^3.0.0\"\n",
+        )
+        .unwrap();
+        let (features, allow_default) = manifest.dep_feature_request_scope("lib", SCOPE_NORMAL);
+        assert!(features.is_empty() && !allow_default);
+        let (features, allow_default) = manifest.dep_feature_request_scope("lib", SCOPE_BUILD);
+        assert_eq!(features, vec!["extra".to_string()]);
+        assert!(allow_default);
+        assert_eq!(manifest.build_optional_names, vec!["tool".to_string()]);
+        assert_eq!(manifest.build_path_dependency("tool"), Some("../tool"));
+        assert!(manifest
+            .build_dependencies
+            .iter()
+            .any(|(n, _)| n == "unixtool"));
+        assert!(!manifest
+            .build_dependencies
+            .iter()
+            .any(|(n, _)| n == "wintool"));
+        assert_eq!(
+            optional_declarations(&manifest, true),
+            vec![("opt".to_string(), "^1.0.0".to_string(), None)]
+        );
+        // Closure23: the non-host target build
+        // declaration is stored for pinning, not dropped.
+        assert!(manifest
+            .target_build_dependencies
+            .iter()
+            .any(|(t, n, _, _)| t == "windows" && n == "wintool"));
+        // CLI dep/feature may name a build-dependency.
+        let strong = expand_features(&manifest, &["tool/fast".into()], true).unwrap();
+        assert!(strong.optionals.contains("tool"));
+        // Workspace root feature/default/optional
+        // requests are recorded for inheritance.
+        let root = parse_manifest(
+            "[workspace]\nmembers = [\"member\"]\n\
+             [workspace.dependencies]\n\
+             lib = { version = \"^1.0.0\", features = [\"extra\"], \
+             default-features = false, optional = true }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            root.workspace_dep_features,
+            vec![("lib".to_string(), vec!["extra".to_string()], false, true)]
+        );
+        // Build/optional lock pins parse marked, share
+        // the duplicate rule, and kind precedence is
+        // normal > dev > build > optional.
+        let sha = "b".repeat(64);
+        let lock = parse_lockfile(&format!(
+            "lock-version = \"2\"\nname = \"app\"\nversion = \"1.0.0\"\n\
+             build-dependency = \"tool 2.0.0 abc\"\n\
+             build-dependency-sha256 = \"tool {sha}\"\n\
+             optional-dependency = \"opt 1.0.0 def\"\n\
+             optional-dependency-sha256 = \"opt {sha}\"\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            lock.pin_version("tool", "2.0.0").unwrap().kind(),
+            PinKind::Build
+        );
+        assert_eq!(
+            lock.pin_version("opt", "1.0.0").unwrap().kind(),
+            PinKind::Optional
+        );
+        assert!(parse_lockfile(
+            "dependency = \"lib 1.0.0 abc\"\noptional-dependency = \"lib 1.0.0 abc\"\n"
+        )
+        .is_err());
+        assert_eq!(
+            PinKind::from_scopes(SCOPE_DEV | SCOPE_OPTIONAL),
+            PinKind::Dev
+        );
+        assert_eq!(
+            PinKind::from_scopes(SCOPE_BUILD | SCOPE_OPTIONAL),
+            PinKind::Build
+        );
+        assert_eq!(PinKind::from_scopes(SCOPE_OPTIONAL), PinKind::Optional);
+        // add --path/--rename text forms.
+        let text = "[package]\nname = \"app\"\n\n[dependencies]\n";
+        let text = set_dependency_text_v2(
+            text,
+            "alias",
+            "*",
+            "dependencies",
+            None,
+            None,
+            None,
+            Some(Some("real")),
+            Some(Some("../real")),
+        );
+        assert!(
+            text.contains("alias = { package = \"real\", path = \"../real\" }"),
+            "{text}"
+        );
+        let manifest = parse_manifest(&text).unwrap();
+        assert_eq!(manifest.real_dependency_name("alias"), "real");
+        assert_eq!(manifest.path_dependency("alias"), Some("../real"));
+    }
+
+    #[test]
     fn compat_classes_split_0_0_x_patches() {
         assert_eq!(requirement_compat_class("^0.0.3"), Some((0, 0, 3)));
         assert_eq!(requirement_compat_class("^0.0.4"), Some((0, 0, 4)));
         assert_eq!(requirement_compat_class("^0.2.1"), Some((0, 2, 0)));
         assert_eq!(requirement_compat_class("^1.2.3"), Some((1, 0, 0)));
         assert_eq!(requirement_compat_class("*"), None);
+    }
+    #[test]
+    fn closure23_target_declarations_and_build_script_parse() {
+        let m = parse_manifest(
+            "[package]\nname = \"app\"\nversion = \"1.0.0\"\n\
+             build = \"build.yev\"\n\
+             [dependencies]\ncore = \"^1.0.0\"\n\
+             [target.windows.dependencies]\n\
+             winlib = { version = \"^1.0.0\", optional = true, \
+             features = [\"extra\"] }\n\
+             [target.windows.dev-dependencies]\n\
+             windev = { workspace = true }\n\
+             [target.windows.build-dependencies]\n\
+             winbuild = { path = \"../winbuild\" }\n\
+             [build]\npermissions = [\"env\", \"network\"]\n\
+             [features]\ndefault = []\nusewin = [\"dep:winlib\"]\n",
+        )
+        .unwrap();
+        assert_eq!(m.build_script.as_deref(), Some("build.yev"));
+        assert_eq!(m.build_permissions, vec!["env", "network"]);
+        assert!(m
+            .target_dev_dependencies
+            .iter()
+            .any(|(t, n, _, _)| t == "windows" && n == "windev"));
+        assert_eq!(
+            m.inherited_target_dev_dependencies,
+            vec![("windows".to_string(), "windev".to_string())]
+        );
+        assert_eq!(
+            m.target_path_dependency(SCOPE_BUILD, "windows", "winbuild"),
+            Some("../winbuild")
+        );
+        // The non-host optional target declaration is
+        // feature-nameable and pins target-optional.
+        let expansion = expand_features(&m, &["usewin".into()], true).unwrap();
+        assert!(expansion.optionals.contains("winlib"));
+        let (features, _) = m.dep_feature_request_target("winlib", SCOPE_NORMAL, "windows");
+        assert_eq!(features, vec!["extra".to_string()]);
+        // Pin kinds for target scopes are the
+        // underlying kinds, precedence preserved.
+        assert_eq!(PinKind::from_scopes(SCOPE_TARGET_NORMAL), PinKind::Normal);
+        assert_eq!(
+            PinKind::from_scopes(SCOPE_TARGET_DEV | SCOPE_TARGET_NORMAL),
+            PinKind::Normal
+        );
+        assert_eq!(PinKind::from_scopes(SCOPE_TARGET_BUILD), PinKind::Build);
+        assert_eq!(
+            PinKind::from_scopes(SCOPE_TARGET_OPTIONAL),
+            PinKind::Optional
+        );
+        // Unknown permission / conflicting script refuse.
+        assert!(parse_manifest("[build]\npermissions = [\"teleport\"]\n").is_err());
+        assert!(
+            parse_manifest("[package]\nbuild = \"a.yev\"\n[scripts]\nbuild = \"b.yev\"\n").is_err()
+        );
+        assert_eq!(
+            parse_manifest("[scripts]\nbuild = \"build.yev\"\n")
+                .unwrap()
+                .build_script
+                .as_deref(),
+            Some("build.yev")
+        );
+        // A member feature may name a workspace-
+        // inherited dependency at parse time (seeded
+        // optional; load_workspace re-validates).
+        let member = parse_manifest(
+            "[package]\nname = \"member\"\nversion = \"0.1.0\"\n\
+             [dependencies]\noptlib = { workspace = true }\n\
+             [features]\ndefault = []\nuseopt = [\"dep:optlib\"]\n",
+        )
+        .unwrap();
+        assert!(member.optional_names.iter().any(|n| n == "optlib"));
+        assert!(member
+            .optional_dependencies
+            .iter()
+            .any(|(n, _)| n == "optlib"));
+    }
+
+    #[test]
+    fn closure23r2_host_target_conflicts_and_build_include() {
+        // Requirement compatibility is interval
+        // intersection, not string equality.
+        assert!(requirements_compatible("^1.0.0", ">=1.2.0 <1.5.0"));
+        assert!(requirements_compatible("^1.0.0 || ^2.0.0", "^2.1.0"));
+        assert!(requirements_compatible("*", "^2.0.0"));
+        assert!(requirements_compatible("latest", "^2.0.0"));
+        assert!(requirements_compatible("1.2.3", "^1.0.0"));
+        assert!(!requirements_compatible("^1.0.0", "^2.0.0"));
+        assert!(!requirements_compatible(">=2.0.0", "<2.0.0"));
+        assert!(!requirements_compatible("1.2.3", "^2.0.0"));
+        assert!(!requirements_compatible("^0.2.0", "^0.3.0"));
+        // Two host-matching targets (linux + unix on a
+        // Linux host; the pair is host-relative, so
+        // this assertion is too) with incompatible
+        // requirements refuse at parse time, by name.
+        if cfg!(target_os = "linux") {
+            let err = match parse_manifest(
+                "[package]\nname = \"app\"\n\
+                 [target.linux.dependencies]\ncore = \"^1.0.0\"\n\
+                 [target.unix.dependencies]\ncore = \"^2.0.0\"\n",
+            ) {
+                Ok(_) => panic!("incompatible host targets must refuse"),
+                Err(err) => err,
+            };
+            assert!(err.contains("`core`"), "{err}");
+            assert!(err.contains("[target.linux.dependencies]"), "{err}");
+            assert!(err.contains("[target.unix.dependencies]"), "{err}");
+            assert!(err.contains("incompatible requirements"), "{err}");
+            // Compatible overlapping declarations parse.
+            assert!(parse_manifest(
+                "[package]\nname = \"app\"\n\
+                 [dependencies]\ncore = \"^1.0.0\"\n\
+                 [target.linux.dependencies]\ncore = \">=1.2.0 <1.5.0\"\n",
+            )
+            .is_ok());
+            // A non-host target may require another
+            // major: it pins for its own platform.
+            assert!(parse_manifest(
+                "[package]\nname = \"app\"\n\
+                 [target.linux.dependencies]\ncore = \"^1.0.0\"\n\
+                 [target.windows.dependencies]\ncore = \"^2.0.0\"\n",
+            )
+            .is_ok());
+            // Two host-matching targets naming
+            // different path trees refuse by name.
+            let err = match parse_manifest(
+                "[package]\nname = \"app\"\n\
+                 [target.linux.dependencies]\ncore = { path = \"../core-a\" }\n\
+                 [target.unix.dependencies]\ncore = { path = \"../core-b\" }\n",
+            ) {
+                Ok(_) => panic!("different host path sources must refuse"),
+                Err(err) => err,
+            };
+            assert!(err.contains("different path sources"), "{err}");
+        }
+        // `[build] include` parses, duplicates refuse,
+        // and validation requires a build script and
+        // an in-output-directory path.
+        let m = parse_manifest(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\
+             entry = \"src/main.yev\"\nbuild = \"build.yev\"\n\
+             [build]\ninclude = [\"generated.yev\", \"sub/more.yev\"]\n",
+        )
+        .unwrap();
+        assert_eq!(m.build_includes, vec!["generated.yev", "sub/more.yev"]);
+        assert!(validate_manifest_basic(&m, true).is_ok());
+        assert!(
+            parse_manifest("[build]\ninclude = [\"generated.yev\", \"generated.yev\"]\n").is_err()
+        );
+        assert!(parse_manifest(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\
+             entry = \"src/main.yev\"\n\
+             [build]\ninclude = [\"generated.yev\"]\n",
+        )
+        .is_err());
+        assert!(parse_manifest(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\
+             entry = \"src/main.yev\"\nbuild = \"build.yev\"\n\
+             [build]\ninclude = [\"../generated.yev\"]\n",
+        )
+        .is_err());
     }
 }

@@ -311,6 +311,14 @@ impl YirModule {
             "yev_rt_io_watch_next",
             "yev_rt_io_watch_close",
             "yev_rt_io_chmod",
+            "yev_rt_io_open_rw",
+            "yev_rt_io_pread",
+            "yev_rt_io_pwrite",
+            "yev_rt_io_lock_range",
+            "yev_rt_io_unlock_range",
+            "yev_rt_io_close_fd",
+            "yev_rt_io_fsync_fd",
+            "yev_rt_io_ftruncate",
             "yev_rt_fsync_file",
             "yev_rt_fsync_dir",
             "yev_rt_list_dir",
@@ -863,6 +871,40 @@ pub fn lower(prog: &Program, checker: &mut Checker) -> YirModule {
                     // user `impl CancelToken` lowers here like any
                     // other impl; only the generic builtin owners
                     // above are instantiated on demand.
+                    // Closure23r2 audit: an associated
+                    // function of a generic type whose
+                    // signature mentions no type parameter
+                    // (`companion Box { fn tag() -> Int }`,
+                    // reached as `Box::tag()`) has no
+                    // concrete owner to instantiate from,
+                    // so it lowers once under its
+                    // declaration key.
+                    for m in &im.methods {
+                        let key = checker.method_decl_key(&im.type_name, m);
+                        let concrete_assoc = m.type_params.is_empty()
+                            && !checker
+                                .method_key_has_self
+                                .get(&key)
+                                .copied()
+                                .unwrap_or(false)
+                            && checker.fns.get(&key).is_some_and(|sig| {
+                                !crate::checker::type_contains_param(&sig.ret)
+                                    && !sig.params.iter().any(crate::checker::type_contains_param)
+                            });
+                        if concrete_assoc && !fns.iter().any(|f| f.name == key) {
+                            let (f, lifted) = lower_fn(
+                                m,
+                                &key,
+                                Some(im.type_name.clone()),
+                                checker,
+                                &const_exprs,
+                                HashMap::new(),
+                                Vec::new(),
+                            );
+                            fns.push(f);
+                            fns.extend(lifted);
+                        }
+                    }
                     continue;
                 }
                 for m in &im.methods {
@@ -4724,6 +4766,7 @@ impl<'a> Lower<'a> {
             }
             ExprKind::SafeNav(..)
             | ExprKind::Coalesce(..)
+            | ExprKind::Pipeline(..)
             | ExprKind::When(..)
             | ExprKind::IfLet(..)
             | ExprKind::Interp(_)
@@ -6563,6 +6606,12 @@ impl<'a> Lower<'a> {
             .get(&(span.line, span.col, name.to_string()))
             .cloned()
             .unwrap_or_else(|| (name.to_string(), Vec::new()));
+        if name == "$reflect$typecheck" {
+            // Closure24: the wrapper only carried
+            // reflection type arguments for the
+            // checker; lower the reflection result.
+            return self.expr(&args[0], None);
+        }
         if template == "$spread_concat" {
             // Concatenate two lists preserving order and
             // ownership: pop each into a reverse buffer,
@@ -8953,7 +9002,9 @@ impl<'a> Lower<'a> {
                     return (t, *ret);
                 }
             }
-            if self.checker.generic_fns.contains_key(name)
+            // Closure23r2: the generic overload may be
+            // pinned under the plain set name.
+            if self.checker.generic_key_for(name).is_some()
                 && !self
                     .checker
                     .overload_call_keys
@@ -9640,7 +9691,15 @@ impl<'a> Lower<'a> {
                     };
                     return Some(self.dynamic_type_matches(scrut_t, &source, vname));
                 }
-                let tag_idx = variants.iter().position(|(n, _)| n == vname).unwrap_or(0);
+                // Closure23: a qualified variant pattern
+                // (`v2$Mood::Wild`) matches by its bare
+                // variant segment (the checker validated
+                // the owner).
+                let variant_name = vname.rsplit("::").next().unwrap_or(vname);
+                let tag_idx = variants
+                    .iter()
+                    .position(|(n, _)| n == variant_name)
+                    .unwrap_or(0);
                 let tag = self.temp(Type::Int);
                 self.emit(Inst::FieldLoad(tag, scrut_t, 0, Type::Int));
                 let want = self.temp(Type::Int);
@@ -9874,7 +9933,10 @@ impl<'a> Lower<'a> {
                             out.push((b.clone(), Type::Named(vname.clone())));
                         }
                     }
-                } else if let Some((_, payload)) = variants.iter().find(|(n, _)| n == vname) {
+                } else if let Some((_, payload)) = variants
+                    .iter()
+                    .find(|(n, _)| n == vname.rsplit("::").next().unwrap_or(vname))
+                {
                     for (b, pty) in bindings.iter().zip(payload.iter()) {
                         if b != "_" {
                             out.push((b.clone(), pty.clone()));
@@ -9950,8 +10012,10 @@ impl<'a> Lower<'a> {
                             }
                         }
                     }
-                } else if let Some((_, payload)) =
-                    variants.iter().find(|(n, _)| n == vname).cloned()
+                } else if let Some((_, payload)) = variants
+                    .iter()
+                    .find(|(n, _)| n == vname.rsplit("::").next().unwrap_or(vname))
+                    .cloned()
                 {
                     for (j, (b, pty)) in bindings.iter().zip(payload.iter()).enumerate() {
                         if b != "_" {
