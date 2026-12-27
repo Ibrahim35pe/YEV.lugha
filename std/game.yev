@@ -18,6 +18,8 @@
 // for worlds where leaving the bounds is allowed (the caller
 // then despawns or wraps entities itself).
 
+import "hash.yev";
+
 const GAME_KIND_PLAYER: Int = 0;
 const GAME_KIND_ENEMY: Int = 1;
 const GAME_KIND_PICKUP: Int = 2;
@@ -5556,10 +5558,10 @@ fn game_net_udp_close(transport: &mut GameNetUdp)
 // addresses 192.0.2.1:32853 and the IPv6 example) and a
 // live Python STUN server on loopback.
 //
-// Still application work, named: TURN relay allocation,
-// hole-punch orchestration between two peers, and
-// matchmaking. STUN tells a peer its mapped address;
-// what the game does with it is the game's.
+// TURN relay allocation and hole-punch orchestration
+// close in closure batch 28 (below). Matchmaking stays
+// application work. STUN tells a peer its mapped
+// address; what the game does with it is the game's.
 
 struct GameStunResult {
     ok: Bool,
@@ -5963,4 +5965,950 @@ fn game_stun_query(transport: &GameNetUdp,
         let _ = udp_disconnect(transport.fd);
     }
     return result;
+}
+
+// ---- closure batch 28: TURN relay client (RFC 5766) ----
+//
+// Allocate / Refresh / CreatePermission / ChannelBind /
+// Send+Data indications / ChannelData over the peer's
+// UDP transport, with long-term credentials
+// (401 + REALM/NONCE challenge, USERNAME/REALM/NONCE,
+// MESSAGE-INTEGRITY HMAC-SHA1 over the MD5
+// username:realm:password key, FINGERPRINT last).
+// Responses are transaction-matched and, when a key is
+// known, MESSAGE-INTEGRITY-verified. Verified against
+// a from-spec Python TURN server on loopback in
+// scripts/check_closure28_d.py.
+
+struct GameTurnAllocation {
+    ok: Bool,
+    error: String,
+    error_code: Int,
+    relayed_host: String,
+    relayed_port: Int,
+    mapped_host: String,
+    mapped_port: Int,
+    lifetime: Int,
+    server_host: String,
+    server_port: Int,
+    username: String,
+    realm: String,
+    nonce: String
+}
+struct GameTurnResponse {
+    ok: Bool,
+    error: String,
+    msg_type: Int,
+    error_code: Int,
+    reason: String,
+    relayed_host: String,
+    relayed_port: Int,
+    mapped_host: String,
+    mapped_port: Int,
+    peer_host: String,
+    peer_port: Int,
+    lifetime: Int,
+    realm: String,
+    nonce: String,
+    data: String,
+    channel: Int
+}
+fn game_turn_error(message: &String)
+        -> GameTurnAllocation {
+    return GameTurnAllocation {
+        ok: false,
+        error: message.slice(0, message.len()),
+        error_code: 0, relayed_host: "", relayed_port: 0,
+        mapped_host: "", mapped_port: 0, lifetime: 0,
+        server_host: "", server_port: 0, username: "",
+        realm: "", nonce: ""
+    };
+}
+fn game_turn_response_error(message: &String)
+        -> GameTurnResponse {
+    return GameTurnResponse {
+        ok: false,
+        error: message.slice(0, message.len()),
+        msg_type: 0, error_code: 0, reason: "",
+        relayed_host: "", relayed_port: 0,
+        mapped_host: "", mapped_port: 0,
+        peer_host: "", peer_port: 0, lifetime: 0 - 1,
+        realm: "", nonce: "", data: "", channel: 0
+    };
+}
+fn game_copy_turn_response(r: &GameTurnResponse)
+        -> GameTurnResponse {
+    return GameTurnResponse {
+        ok: r.ok, error: r.error.slice(0, r.error.len()),
+        msg_type: r.msg_type, error_code: r.error_code,
+        reason: r.reason.slice(0, r.reason.len()),
+        relayed_host: r.relayed_host.slice(
+            0, r.relayed_host.len()),
+        relayed_port: r.relayed_port,
+        mapped_host: r.mapped_host.slice(
+            0, r.mapped_host.len()),
+        mapped_port: r.mapped_port,
+        peer_host: r.peer_host.slice(
+            0, r.peer_host.len()),
+        peer_port: r.peer_port, lifetime: r.lifetime,
+        realm: r.realm.slice(0, r.realm.len()),
+        nonce: r.nonce.slice(0, r.nonce.len()),
+        data: r.data.slice(0, r.data.len()),
+        channel: r.channel
+    };
+}
+// STUN message type from method + class (RFC 5389 6).
+fn game_turn_msg_type(method: Int, msg_class: Int) -> Int {
+    return (method & 15) + ((msg_class & 1) << 4)
+        + ((method & 112) << 1) + ((msg_class & 2) << 7)
+        + ((method & 3968) << 2);
+}
+fn game_turn_attr(attr_type: Int, value: &String)
+        -> String {
+    var out = game_stun_u16be(attr_type);
+    out += game_stun_u16be(value.len());
+    out += value.slice(0, value.len());
+    var pad = (4 - value.len() % 4) % 4;
+    while pad > 0 {
+        out += byte_string(0);
+        pad = pad - 1;
+    }
+    return out;
+}
+fn game_turn_u32be(value: Int) -> String {
+    return byte_string((value >> 24) & 255)
+        + byte_string((value >> 16) & 255)
+        + byte_string((value >> 8) & 255)
+        + byte_string(value & 255);
+}
+fn game_bytes_to_string(bytes: &List<Int>) -> String {
+    var out = "";
+    var i = 0;
+    while i < bytes.len() {
+        out += byte_string(bytes[i] & 255);
+        i = i + 1;
+    }
+    return out;
+}
+// HMAC-SHA1 (RFC 2104) over byte strings.
+fn game_hmac_sha1(key: &String,
+                  message: &String) -> String {
+    var k = key.slice(0, key.len());
+    if k.len() > 64 {
+        k = game_bytes_to_string(&sha1_digest(&k));
+    }
+    while k.len() < 64 {
+        k += byte_string(0);
+    }
+    var inner_pad = "";
+    var outer_pad = "";
+    var i = 0;
+    while i < 64 {
+        inner_pad += byte_string(k.byte_at(i) ^ 54);
+        outer_pad += byte_string(k.byte_at(i) ^ 92);
+        i = i + 1;
+    }
+    let inner = game_bytes_to_string(
+        &sha1_digest(&(inner_pad + message)));
+    return game_bytes_to_string(
+        &sha1_digest(&(outer_pad + inner)));
+}
+fn game_turn_key(username: &String, realm: &String,
+                 password: &String) -> String {
+    let joined = username.slice(0, username.len())
+        + ":" + realm + ":" + password;
+    return game_bytes_to_string(&md5_digest(&joined));
+}
+// Build a TURN request/indication. When key is
+// non-empty, USERNAME/REALM/NONCE (when given) and
+// MESSAGE-INTEGRITY + FINGERPRINT are appended in
+// RFC order; the integrity length adjustment covers
+// the MESSAGE-INTEGRITY attribute itself.
+fn game_turn_build(method: Int, msg_class: Int,
+                   transaction_id: &String,
+                   attrs: &String, username: &String,
+                   realm: &String, nonce: &String,
+                   key: &String) -> String {
+    if transaction_id.len() != 12 {
+        return "";
+    }
+    var body = attrs.slice(0, attrs.len());
+    if key.len() > 0 {
+        if username.len() > 0 {
+            body += game_turn_attr(6, username);
+        }
+        if realm.len() > 0 {
+            body += game_turn_attr(20, realm);
+        }
+        if nonce.len() > 0 {
+            body += game_turn_attr(21, nonce);
+        }
+    }
+    var out = game_stun_u16be(
+        game_turn_msg_type(method, msg_class));
+    var length = body.len();
+    if key.len() > 0 {
+        length = length + 24 + 8;
+    }
+    out += game_stun_u16be(length);
+    out += game_turn_u32be(554869826);
+    out += transaction_id.slice(0, 12);
+    out += body.slice(0, body.len());
+    if key.len() > 0 {
+        // Integrity is computed with the length field
+        // covering everything up to and including the
+        // MESSAGE-INTEGRITY attribute (not FINGERPRINT).
+        var mi_input = out.slice(0, 2);
+        mi_input += game_stun_u16be(body.len() + 24);
+        mi_input += out.slice(4, out.len());
+        let mac = game_hmac_sha1(key, &mi_input);
+        out += game_turn_attr(8, &mac);
+        let crc = game_crc32(&out) ^ 1398035790;
+        out += game_turn_attr(32808,
+            &game_turn_u32be(crc));
+    }
+    return out;
+}
+// XOR address attribute value for an IPv4 peer.
+fn game_turn_xor_ipv4(host: &String, port: Int)
+        -> String {
+    var parts: List<Int> = [];
+    var current = 0;
+    var digits = 0;
+    var i = 0;
+    while i <= host.len() {
+        if i == host.len() || host.byte_at(i) == 46 {
+            if digits == 0 || current > 255 {
+                return "";
+            }
+            parts.push(current);
+            current = 0;
+            digits = 0;
+        } else if host.byte_at(i) >= 48
+                && host.byte_at(i) <= 57 {
+            current = current * 10
+                + host.byte_at(i) - 48;
+            digits = digits + 1;
+        } else {
+            return "";
+        }
+        i = i + 1;
+    }
+    if parts.len() != 4 {
+        return "";
+    }
+    var out = byte_string(0);
+    out += byte_string(1);
+    out += game_stun_u16be(port ^ 8466);
+    out += byte_string(parts[0] ^ 33);
+    out += byte_string(parts[1] ^ 18);
+    out += byte_string(parts[2] ^ 164);
+    out += byte_string(parts[3] ^ 66);
+    return out;
+}
+fn game_turn_parse_xor_address(data: &String, at: Int,
+                               attr_len: Int,
+                               transaction_id: &String)
+        -> GameTurnResponse {
+    var out = game_turn_response_error(&"");
+    out.ok = true;
+    out.error = "";
+    if attr_len < 4 {
+        return game_turn_response_error(
+            &"TURN address attribute too short");
+    }
+    let family = data.byte_at(at + 1);
+    out.peer_port = game_stun_read_u16be(data, at + 2)
+        ^ 8466;
+    if family == 1 {
+        if attr_len != 8 {
+            return game_turn_response_error(
+                &"TURN IPv4 address attribute must be 8 bytes");
+        }
+        out.peer_host = game_stun_ipv4_text(
+            data.byte_at(at + 4) ^ 33,
+            data.byte_at(at + 5) ^ 18,
+            data.byte_at(at + 6) ^ 164,
+            data.byte_at(at + 7) ^ 66);
+        return game_copy_turn_response(&out);
+    }
+    if family == 2 {
+        if attr_len != 20 {
+            return game_turn_response_error(
+                &"TURN IPv6 address attribute must be 20 bytes");
+        }
+        var groups: List<Int> = [];
+        var g = 0;
+        while g < 8 {
+            var value = game_stun_read_u16be(
+                data, at + 4 + g * 2);
+            var mask = 0;
+            if g == 0 {
+                mask = 8466;
+            } else if g == 1 {
+                mask = 42050;
+            } else {
+                let t = (g - 2) * 2;
+                mask = transaction_id.byte_at(t) * 256
+                    + transaction_id.byte_at(t + 1);
+            }
+            groups.push(value ^ mask);
+            g = g + 1;
+        }
+        out.peer_host = game_stun_ipv6_text(&groups);
+        return game_copy_turn_response(&out);
+    }
+    return game_turn_response_error(
+        &"TURN address family is not IPv4 or IPv6");
+}
+// Parse a TURN response/indication. key ("" = none)
+// verifies MESSAGE-INTEGRITY when present.
+fn game_turn_parse_response(data: &String,
+                            transaction_id: &String,
+                            key: &String)
+        -> GameTurnResponse {
+    if transaction_id.len() != 12 {
+        return game_turn_response_error(
+            &"STUN transaction id must be 12 bytes");
+    }
+    if data.len() < 20 {
+        return game_turn_response_error(
+            &"TURN message shorter than the 20-byte header");
+    }
+    let msg_type = game_stun_read_u16be(data, 0);
+    let length = game_stun_read_u16be(data, 2);
+    if length % 4 != 0 || 20 + length > data.len() {
+        return game_turn_response_error(
+            &"TURN message length is not a multiple of 4 within the datagram");
+    }
+    if game_stun_read_u32be(data, 4) != 554869826 {
+        return game_turn_response_error(
+            &"STUN magic cookie mismatch");
+    }
+    var i = 0;
+    while i < 12 {
+        if data.byte_at(8 + i)
+                != transaction_id.byte_at(i) {
+            return game_turn_response_error(
+                &"STUN transaction id mismatch");
+        }
+        i = i + 1;
+    }
+    var out = game_turn_response_error(&"");
+    out.msg_type = msg_type;
+    var pos = 20;
+    let end = 20 + length;
+    while pos + 4 <= end {
+        let attr_type = game_stun_read_u16be(data, pos);
+        let attr_len = game_stun_read_u16be(
+            data, pos + 2);
+        let value_at = pos + 4;
+        if value_at + attr_len > end {
+            return game_turn_response_error(
+                &"TURN attribute overruns the message");
+        }
+        if attr_type == 22 || attr_type == 32
+                || attr_type == 18 {
+            let parsed = game_turn_parse_xor_address(
+                data, value_at, attr_len,
+                transaction_id);
+            if !parsed.ok {
+                return game_copy_turn_response(&parsed);
+            }
+            if attr_type == 22 {
+                out.relayed_host = parsed.peer_host
+                    .slice(0, parsed.peer_host.len());
+                out.relayed_port = parsed.peer_port;
+            } else if attr_type == 32 {
+                out.mapped_host = parsed.peer_host
+                    .slice(0, parsed.peer_host.len());
+                out.mapped_port = parsed.peer_port;
+            } else {
+                out.peer_host = parsed.peer_host
+                    .slice(0, parsed.peer_host.len());
+                out.peer_port = parsed.peer_port;
+            }
+        } else if attr_type == 13 {
+            if attr_len != 4 {
+                return game_turn_response_error(
+                    &"TURN LIFETIME must be 4 bytes");
+            }
+            out.lifetime = game_stun_read_u32be(
+                data, value_at);
+        } else if attr_type == 20 {
+            out.realm = data.slice(
+                value_at, value_at + attr_len);
+        } else if attr_type == 21 {
+            out.nonce = data.slice(
+                value_at, value_at + attr_len);
+        } else if attr_type == 19 {
+            out.data = data.slice(
+                value_at, value_at + attr_len);
+        } else if attr_type == 12 {
+            if attr_len >= 2 {
+                out.channel = game_stun_read_u16be(
+                    data, value_at);
+            }
+        } else if attr_type == 9 {
+            if attr_len < 4 {
+                return game_turn_response_error(
+                    &"TURN ERROR-CODE attribute too short");
+            }
+            out.error_code =
+                (data.byte_at(value_at + 2) & 7) * 100
+                + data.byte_at(value_at + 3);
+            out.reason = data.slice(
+                value_at + 4, value_at + attr_len);
+        } else if attr_type == 8 {
+            if key.len() > 0 {
+                if attr_len != 20 {
+                    return game_turn_response_error(
+                        &"TURN MESSAGE-INTEGRITY must be 20 bytes");
+                }
+                var mi_input = data.slice(0, 2);
+                mi_input += game_stun_u16be(
+                    pos - 20 + 24);
+                mi_input += data.slice(4, pos);
+                let mac = game_hmac_sha1(key, &mi_input);
+                if mac != data.slice(
+                        value_at, value_at + 20) {
+                    return game_turn_response_error(
+                        &"TURN MESSAGE-INTEGRITY mismatch");
+                }
+            }
+        } else if attr_type == 32808 {
+            if attr_len != 4 {
+                return game_turn_response_error(
+                    &"STUN FINGERPRINT must be 4 bytes");
+            }
+            let want = game_stun_read_u32be(
+                data, value_at);
+            let crc = game_crc32(
+                &data.slice(0, pos)) ^ 1398035790;
+            if crc != want {
+                return game_turn_response_error(
+                    &"STUN FINGERPRINT mismatch");
+            }
+        }
+        pos = value_at + ((attr_len + 3) / 4) * 4;
+    }
+    if pos != end {
+        return game_turn_response_error(
+            &"TURN attributes do not fill the message");
+    }
+    out.ok = true;
+    out.error = "";
+    if out.error_code > 0 {
+        out.ok = false;
+        out.error = "TURN error "
+            + to_string(out.error_code) + ": "
+            + out.reason;
+    }
+    return game_copy_turn_response(&out);
+}
+// One request/response exchange with retransmission.
+// The transport must already be connected to the
+// server (game_turn_allocate connects it).
+fn game_turn_exchange(transport: &GameNetUdp,
+                      request: &String,
+                      transaction_id: &String,
+                      key: &String, timeout_ms: Int,
+                      attempts: Int)
+        -> GameTurnResponse {
+    var wait = timeout_ms;
+    if wait < 1 {
+        wait = 1;
+    }
+    var tries = attempts;
+    if tries < 1 {
+        tries = 1;
+    }
+    var attempt = 0;
+    while attempt < tries {
+        if !udp_send(transport.fd, request) {
+            return game_turn_response_error(
+                &"TURN request send failed");
+        }
+        let _ = udp_set_timeout(transport.fd, wait);
+        let data = udp_recv(transport.fd);
+        if data.len() > 0 {
+            let parsed = game_turn_parse_response(
+                &data, transaction_id, key);
+            if parsed.msg_type != 0 {
+                return game_copy_turn_response(&parsed);
+            }
+        }
+        attempt = attempt + 1;
+    }
+    return game_turn_response_error(
+        &"TURN request timed out");
+}
+// Allocate a relayed address. Connects the transport
+// to the TURN server (the allocation is bound to this
+// socket) and records it as the peer. lifetime 0 asks
+// for the server default. Empty username/password
+// sends an unauthenticated Allocate (some servers
+// allow it); a 401 challenge with credentials given
+// is answered with long-term credentials.
+fn game_turn_allocate(transport: &mut GameNetUdp,
+                      host: &String, port: Int,
+                      username: &String,
+                      password: &String,
+                      lifetime: Int,
+                      transaction_id: &String,
+                      timeout_ms: Int, attempts: Int)
+        -> GameTurnAllocation {
+    if transport.fd < 0 {
+        return game_turn_error(
+            &"game net udp socket is closed");
+    }
+    if transaction_id.len() != 12 {
+        return game_turn_error(
+            &"STUN transaction id must be 12 bytes");
+    }
+    if !transport.connected {
+        if !udp_connect(transport.fd, host, port) {
+            return game_turn_error(
+                &"TURN server connect failed");
+        }
+        transport.connected = true;
+        transport.peer_host = host.slice(0, host.len());
+        transport.peer_port = port;
+    }
+    var attrs = game_turn_attr(25,
+        &(byte_string(17) + byte_string(0)
+            + byte_string(0) + byte_string(0)));
+    if lifetime > 0 {
+        attrs += game_turn_attr(13,
+            &game_turn_u32be(lifetime));
+    }
+    let first = game_turn_build(3, 0, transaction_id,
+        &attrs, &"", &"", &"", &"");
+    var response = game_turn_exchange(transport,
+        &first, transaction_id, &"", timeout_ms,
+        attempts);
+    var realm = "";
+    var nonce = "";
+    if response.error_code == 401
+            && username.len() > 0 {
+        realm = response.realm.slice(
+            0, response.realm.len());
+        nonce = response.nonce.slice(
+            0, response.nonce.len());
+        let key = game_turn_key(
+            username, &realm, password);
+        let second = game_turn_build(3, 0,
+            transaction_id, &attrs, username, &realm,
+            &nonce, &key);
+        response = game_turn_exchange(transport,
+            &second, transaction_id, &key, timeout_ms,
+            attempts);
+    }
+    if !response.ok {
+        var out = game_turn_error(&response.error);
+        out.error_code = response.error_code;
+        return out;
+    }
+    if response.relayed_port == 0 {
+        return game_turn_error(
+            &"TURN Allocate success has no XOR-RELAYED-ADDRESS");
+    }
+    return GameTurnAllocation {
+        ok: true, error: "", error_code: 0,
+        relayed_host: response.relayed_host.slice(
+            0, response.relayed_host.len()),
+        relayed_port: response.relayed_port,
+        mapped_host: response.mapped_host.slice(
+            0, response.mapped_host.len()),
+        mapped_port: response.mapped_port,
+        lifetime: response.lifetime,
+        server_host: host.slice(0, host.len()),
+        server_port: port,
+        username: username.slice(0, username.len()),
+        realm: realm.slice(0, realm.len()),
+        nonce: nonce.slice(0, nonce.len())
+    };
+}
+// Refresh (lifetime 0 deletes the allocation).
+fn game_turn_refresh(transport: &GameNetUdp,
+                     allocation: &GameTurnAllocation,
+                     password: &String, lifetime: Int,
+                     transaction_id: &String,
+                     timeout_ms: Int, attempts: Int)
+        -> GameTurnResponse {
+    let attrs = game_turn_attr(13,
+        &game_turn_u32be(lifetime));
+    var key = "";
+    if allocation.username.len() > 0 {
+        key = game_turn_key(&allocation.username,
+            &allocation.realm, password);
+    }
+    let request = game_turn_build(4, 0,
+        transaction_id, &attrs, &allocation.username,
+        &allocation.realm, &allocation.nonce, &key);
+    return game_turn_exchange(transport, &request,
+        transaction_id, &key, timeout_ms, attempts);
+}
+// Install a permission for an IPv4 peer address.
+fn game_turn_create_permission(
+        transport: &GameNetUdp,
+        allocation: &GameTurnAllocation,
+        password: &String, peer_host: &String,
+        peer_port: Int, transaction_id: &String,
+        timeout_ms: Int, attempts: Int)
+        -> GameTurnResponse {
+    let peer = game_turn_xor_ipv4(peer_host, peer_port);
+    if peer.len() == 0 {
+        return game_turn_response_error(
+            &"TURN peer must be an IPv4 address here");
+    }
+    let attrs = game_turn_attr(18, &peer);
+    var key = "";
+    if allocation.username.len() > 0 {
+        key = game_turn_key(&allocation.username,
+            &allocation.realm, password);
+    }
+    let request = game_turn_build(8, 0,
+        transaction_id, &attrs, &allocation.username,
+        &allocation.realm, &allocation.nonce, &key);
+    return game_turn_exchange(transport, &request,
+        transaction_id, &key, timeout_ms, attempts);
+}
+// Bind a channel number (0x4000..0x7fff) to a peer.
+fn game_turn_channel_bind(
+        transport: &GameNetUdp,
+        allocation: &GameTurnAllocation,
+        password: &String, channel: Int,
+        peer_host: &String, peer_port: Int,
+        transaction_id: &String, timeout_ms: Int,
+        attempts: Int) -> GameTurnResponse {
+    if channel < 16384 || channel > 32767 {
+        return game_turn_response_error(
+            &"TURN channel number must be 0x4000..0x7fff");
+    }
+    let peer = game_turn_xor_ipv4(peer_host, peer_port);
+    if peer.len() == 0 {
+        return game_turn_response_error(
+            &"TURN peer must be an IPv4 address here");
+    }
+    var attrs = game_turn_attr(12,
+        &(game_stun_u16be(channel)
+            + byte_string(0) + byte_string(0)));
+    attrs += game_turn_attr(18, &peer);
+    var key = "";
+    if allocation.username.len() > 0 {
+        key = game_turn_key(&allocation.username,
+            &allocation.realm, password);
+    }
+    let request = game_turn_build(9, 0,
+        transaction_id, &attrs, &allocation.username,
+        &allocation.realm, &allocation.nonce, &key);
+    return game_turn_exchange(transport, &request,
+        transaction_id, &key, timeout_ms, attempts);
+}
+// Send data to a peer via a Send indication (a
+// permission for the peer must exist).
+fn game_turn_send_indication(
+        transport: &GameNetUdp, peer_host: &String,
+        peer_port: Int, data: &String,
+        transaction_id: &String) -> Bool {
+    let peer = game_turn_xor_ipv4(peer_host, peer_port);
+    if peer.len() == 0 || transport.fd < 0 {
+        return false;
+    }
+    var attrs = game_turn_attr(18, &peer);
+    attrs += game_turn_attr(19, data);
+    let packet = game_turn_build(6, 1,
+        transaction_id, &attrs, &"", &"", &"", &"");
+    if packet.len() == 0 {
+        return false;
+    }
+    return udp_send(transport.fd, &packet);
+}
+// ChannelData framing (RFC 5766 section 11.4).
+fn game_turn_channel_data(channel: Int,
+                          data: &String) -> String {
+    if channel < 16384 || channel > 32767 {
+        return "";
+    }
+    var out = game_stun_u16be(channel);
+    out += game_stun_u16be(data.len());
+    out += data.slice(0, data.len());
+    return out;
+}
+fn game_turn_send_channel(transport: &GameNetUdp,
+                          channel: Int,
+                          data: &String) -> Bool {
+    let packet = game_turn_channel_data(channel, data);
+    if packet.len() == 0 || transport.fd < 0 {
+        return false;
+    }
+    return udp_send(transport.fd, &packet);
+}
+// Receive one relayed datagram: a Data indication
+// (peer + data) or ChannelData (channel + data).
+// transaction_id is only used to decode indications
+// (pass the id the peer used, or any 12 bytes to
+// accept the next indication unchecked by id -- the
+// id check is then against that value, so callers
+// that do not know it should pass the allocation's
+// last id and treat a mismatch error as "not data").
+fn game_turn_recv(transport: &GameNetUdp,
+                  timeout_ms: Int) -> GameTurnResponse {
+    if transport.fd < 0 {
+        return game_turn_response_error(
+            &"game net udp socket is closed");
+    }
+    var wait = timeout_ms;
+    if wait < 1 {
+        wait = 1;
+    }
+    let _ = udp_set_timeout(transport.fd, wait);
+    let data = udp_recv(transport.fd);
+    if data.len() == 0 {
+        return game_turn_response_error(&"timeout");
+    }
+    if data.len() >= 4 {
+        let channel = game_stun_read_u16be(&data, 0);
+        if channel >= 16384 && channel <= 32767 {
+            let length = game_stun_read_u16be(
+                &data, 2);
+            if 4 + length > data.len() {
+                return game_turn_response_error(
+                    &"TURN ChannelData length overruns the datagram");
+            }
+            var out = game_turn_response_error(&"");
+            out.ok = true;
+            out.error = "";
+            out.channel = channel;
+            out.data = data.slice(4, 4 + length);
+            return game_copy_turn_response(&out);
+        }
+    }
+    // Data indication: decode with its own transaction
+    // id (bytes 8..20) so the id check passes by
+    // construction; the cookie/type are still checked.
+    if data.len() < 20 {
+        return game_turn_response_error(
+            &"TURN datagram is neither ChannelData nor a Data indication");
+    }
+    let tid = data.slice(8, 20);
+    let parsed = game_turn_parse_response(
+        &data, &tid, &"");
+    if parsed.ok
+            && parsed.msg_type
+                != game_turn_msg_type(7, 1) {
+        return game_turn_response_error(
+            &"TURN datagram is not a Data indication");
+    }
+    return game_copy_turn_response(&parsed);
+}
+
+// ---- closure batch 28: UDP hole punching ----
+//
+// Simultaneous-open orchestration between two peers
+// that have exchanged candidate addresses out of band
+// (signaling is the game's; the punch itself is the
+// wire protocol here). Both peers call
+// game_hole_punch (or the candidates form) with the
+// same token: each sends probes to the other's
+// candidate(s), answers probes with acks, and reports
+// success on the first ack -- or on a probe received
+// after its own probes went out, which proves the
+// path both ways once the ack it sends lands. The
+// winning candidate is reported and recorded as the
+// transport peer. Probes carry the token so stray
+// datagrams and other sessions are ignored.
+
+struct GamePunchResult {
+    ok: Bool,
+    error: String,
+    peer_host: String,
+    peer_port: Int,
+    rounds: Int,
+    probes_sent: Int
+}
+fn game_punch_error(message: &String)
+        -> GamePunchResult {
+    return GamePunchResult {
+        ok: false,
+        error: message.slice(0, message.len()),
+        peer_host: "", peer_port: 0, rounds: 0,
+        probes_sent: 0
+    };
+}
+fn game_punch_token_ok(token: &String) -> Bool {
+    if token.len() < 4 || token.len() > 64 {
+        return false;
+    }
+    var i = 0;
+    while i < token.len() {
+        let b = token.byte_at(i);
+        if !((b >= 48 && b <= 57)
+                || (b >= 65 && b <= 90)
+                || (b >= 97 && b <= 122)
+                || b == 45 || b == 95) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn game_punch_probe(token: &String, seq: Int)
+        -> String {
+    return "YEVPUNCH1 " + token + " "
+        + to_string(seq);
+}
+fn game_punch_ack(token: &String, seq: Int) -> String {
+    return "YEVPUNCH1-ACK " + token + " "
+        + to_string(seq);
+}
+// 1 = probe, 2 = ack, 0 = not ours.
+fn game_punch_classify(data: &String,
+                       token: &String) -> Int {
+    let probe = "YEVPUNCH1 " + token + " ";
+    if data.len() > probe.len()
+            && data.slice(0, probe.len()) == probe {
+        return 1;
+    }
+    let ack = "YEVPUNCH1-ACK " + token + " ";
+    if data.len() > ack.len()
+            && data.slice(0, ack.len()) == ack {
+        return 2;
+    }
+    return 0;
+}
+// Punch to one of several candidates (host, reflexive
+// and relayed addresses, say). Each round probes every
+// candidate, then listens round_ms for a probe/ack.
+// rounds bounds the whole attempt.
+fn game_hole_punch_candidates(
+        transport: &mut GameNetUdp,
+        hosts: &List<String>, ports: &List<Int>,
+        token: &String, round_ms: Int, rounds: Int)
+        -> GamePunchResult {
+    if transport.fd < 0 {
+        return game_punch_error(
+            &"game net udp socket is closed");
+    }
+    if !game_punch_token_ok(token) {
+        return game_punch_error(
+            &"hole-punch token must be 4..64 chars of [A-Za-z0-9_-]");
+    }
+    if hosts.len() == 0 || hosts.len() != ports.len() {
+        return game_punch_error(
+            &"hole-punch candidates must be non-empty host/port lists of equal length");
+    }
+    var wait = round_ms;
+    if wait < 10 {
+        wait = 10;
+    }
+    var max_rounds = rounds;
+    if max_rounds < 1 {
+        max_rounds = 1;
+    }
+    // One candidate at a time over a connected socket:
+    // connecting creates the NAT mapping for that
+    // candidate and filters replies to it, and it works
+    // where explicit-destination sendto is refused.
+    // Rounds cycle the candidate list, so a peer that
+    // is itself cycling still meets this side on the
+    // live candidate within a few rounds.
+    var probes_sent = 0;
+    var round = 0;
+    while round < max_rounds {
+        var c = 0;
+        while c < hosts.len() {
+            if transport.connected {
+                let _ = udp_disconnect(transport.fd);
+                transport.connected = false;
+            }
+            if udp_connect(transport.fd, &hosts[c],
+                    ports[c]) {
+                transport.connected = true;
+                transport.peer_host = hosts[c].slice(
+                    0, hosts[c].len());
+                transport.peer_port = ports[c];
+                if udp_send(transport.fd,
+                        &game_punch_probe(token, round)) {
+                    probes_sent = probes_sent + 1;
+                }
+                let deadline = time_ms() + wait;
+                while time_ms() < deadline {
+                    let remaining =
+                        deadline - time_ms();
+                    let _ = udp_set_timeout(
+                        transport.fd,
+                        if remaining > 0 {
+                            remaining
+                        } else {
+                            1
+                        });
+                    let data = udp_recv(transport.fd);
+                    if data.len() == 0 {
+                        break;
+                    }
+                    let kind = game_punch_classify(
+                        &data, token);
+                    if kind == 0 {
+                        continue;
+                    }
+                    if kind == 1 {
+                        let _ = udp_send(
+                            transport.fd,
+                            &game_punch_ack(
+                                token, round));
+                    }
+                    return GamePunchResult {
+                        ok: true, error: "",
+                        peer_host: hosts[c].slice(
+                            0, hosts[c].len()),
+                        peer_port: ports[c],
+                        rounds: round + 1,
+                        probes_sent: probes_sent
+                    };
+                }
+            }
+            c = c + 1;
+        }
+        round = round + 1;
+    }
+    if transport.connected {
+        let _ = udp_disconnect(transport.fd);
+        transport.connected = false;
+    }
+    var out = game_punch_error(
+        &"hole punch timed out: no probe or ack from any candidate");
+    out.rounds = max_rounds;
+    out.probes_sent = probes_sent;
+    return out;
+}
+fn game_hole_punch(transport: &mut GameNetUdp,
+                   peer_host: &String, peer_port: Int,
+                   token: &String, round_ms: Int,
+                   rounds: Int) -> GamePunchResult {
+    var hosts: List<String> = [];
+    hosts.push(peer_host.slice(0, peer_host.len()));
+    var ports: List<Int> = [];
+    ports.push(peer_port);
+    return game_hole_punch_candidates(transport,
+        &hosts, &ports, token, round_ms, rounds);
+}
+// Keep a punched mapping alive with one probe (the
+// peer's punch/ack handling answers it; a game loop
+// calls this on its keepalive tick).
+fn game_hole_punch_keepalive(
+        transport: &GameNetUdp, token: &String)
+        -> Bool {
+    if transport.fd < 0 || transport.peer_port <= 0
+            || !game_punch_token_ok(token) {
+        return false;
+    }
+    if transport.connected {
+        return udp_send(transport.fd,
+            &game_punch_probe(token, 0));
+    }
+    return udp_send_to(transport.fd,
+        &transport.peer_host, transport.peer_port,
+        &game_punch_probe(token, 0));
 }

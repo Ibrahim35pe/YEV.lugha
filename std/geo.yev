@@ -4047,10 +4047,11 @@ fn geo_geocode(name: &String,
 // `geometries` (each a GeoGeometry of the part kind);
 // nested sets (collection members, a Feature's geometry,
 // a FeatureCollection's features) live in `sets`, so
-// nesting is preserved, not flattened. A Feature's
-// properties are NOT preserved (geometry only; the
-// serializer emits an empty properties object) -- named
-// here rather than silently implied. Positions must be
+// nesting is preserved, not flattened. Closure batch
+// 28: a Feature's properties, id and foreign members
+// are preserved verbatim (properties_json / id_json /
+// foreign_json) and re-emitted by the serializer.
+// Positions must be
 // exactly [lon, lat]: altitude elements are refused by
 // name, consistent with geo_geojson_parse (the altitude
 // entry points above remain the way to read those).
@@ -4060,14 +4061,25 @@ struct GeoGeometrySet {
     error: String,
     kind: String,
     geometries: List<GeoGeometry>,
-    sets: List<GeoGeometrySet>
+    sets: List<GeoGeometrySet>,
+    // Closure batch 28: a Feature's properties member,
+    // preserved verbatim as JSON text ("{}" when absent
+    // or not a Feature, "null" when explicitly null),
+    // its id member verbatim ("" when absent), and any
+    // foreign members (RFC 7946 section 6.1) as a
+    // comma-joined raw member list ("" when none).
+    properties_json: String,
+    id_json: String,
+    foreign_json: String
 }
 fn geo_geometry_set_error(message: &String)
         -> GeoGeometrySet {
     return GeoGeometrySet {
         ok: false,
         error: message.slice(0, message.len()),
-        kind: "", geometries: [], sets: []
+        kind: "", geometries: [], sets: [],
+        properties_json: "{}", id_json: "",
+        foreign_json: ""
     };
 }
 fn geo_copy_geometry(g: &GeoGeometry) -> GeoGeometry {
@@ -4109,7 +4121,12 @@ fn geo_copy_geometry_set(s: &GeoGeometrySet)
     return GeoGeometrySet {
         ok: s.ok, error: s.error.slice(0, s.error.len()),
         kind: s.kind.slice(0, s.kind.len()),
-        geometries: geometries, sets: sets
+        geometries: geometries, sets: sets,
+        properties_json: s.properties_json.slice(
+            0, s.properties_json.len()),
+        id_json: s.id_json.slice(0, s.id_json.len()),
+        foreign_json: s.foreign_json.slice(
+            0, s.foreign_json.len())
     };
 }
 
@@ -4365,6 +4382,74 @@ fn geo_json_type_of(text: &String) -> String {
     return geo_json_string_value(text, span.start);
 }
 
+// Closure batch 28: raw foreign members of a GeoJSON
+// object (RFC 7946 section 6.1): every top-level member
+// whose name is not in `known`, verbatim and
+// comma-joined, ready to splice into a serialized
+// object. "" when there are none.
+fn geo_json_foreign_json(text: &String,
+                         known: &List<String>) -> String {
+    var out = "";
+    var i = geo_json_skip_ws(text, 0);
+    if i >= text.len() || text.byte_at(i) != 123 {
+        return "";
+    }
+    i = i + 1;
+    while true {
+        i = geo_json_skip_ws(text, i);
+        if i >= text.len() || text.byte_at(i) == 125 {
+            return out.slice(0, out.len());
+        }
+        if text.byte_at(i) != 34 {
+            return out.slice(0, out.len());
+        }
+        let member_start = i;
+        let name = geo_json_string_value(text, i);
+        let name_end = geo_json_string_end(text, i);
+        if name_end < 0 {
+            return out.slice(0, out.len());
+        }
+        i = geo_json_skip_ws(text, name_end);
+        if i >= text.len() || text.byte_at(i) != 58 {
+            return out.slice(0, out.len());
+        }
+        i = geo_json_skip_ws(text, i + 1);
+        let value_end = geo_json_value_end(text, i);
+        if value_end < 0 {
+            return out.slice(0, out.len());
+        }
+        var is_known = false;
+        var k = 0;
+        while k < known.len() {
+            if &known[k] == &name {
+                is_known = true;
+            }
+            k = k + 1;
+        }
+        if !is_known {
+            if out.len() > 0 {
+                out += ",";
+            }
+            out += text.slice(member_start, value_end);
+        }
+        i = geo_json_skip_ws(text, value_end);
+        if i < text.len() && text.byte_at(i) == 44 {
+            i = i + 1;
+        } else {
+            return out.slice(0, out.len());
+        }
+    }
+    return out.slice(0, out.len());
+}
+fn geo_json_member_text(text: &String,
+                        key: &String) -> String {
+    let span = geo_json_top_member(text, key);
+    if !span.ok {
+        return "";
+    }
+    return text.slice(span.start, span.end);
+}
+
 // Coordinate-array scan shared by the Multi* GeoJSON
 // types: flat points in order, part_starts = point index
 // where each depth-2 array begins, ring_starts = point
@@ -4499,7 +4584,8 @@ fn geo_slice_points(points: &List<GeoPoint>, from: Int,
 // GeometryCollection, Feature (geometry may be null),
 // FeatureCollection. Empty coordinates arrays for the
 // Multi* types and empty collections parse as empty sets.
-fn geo_geojson_parse_any(text: &String) -> GeoGeometrySet {
+fn geo_geojson_parse_any_inner(text: &String)
+        -> GeoGeometrySet {
     let kind = geo_json_type_of(text);
     if kind.len() == 0 {
         return geo_geometry_set_error(
@@ -4516,7 +4602,9 @@ fn geo_geojson_parse_any(text: &String) -> GeoGeometrySet {
         return GeoGeometrySet {
             ok: true, error: "",
             kind: kind.slice(0, kind.len()),
-            geometries: geometries, sets: []
+            geometries: geometries, sets: [],
+            properties_json: "{}", id_json: "",
+            foreign_json: ""
         };
     }
     if kind == "MultiPoint" || kind == "MultiLineString"
@@ -4543,7 +4631,9 @@ fn geo_geojson_parse_any(text: &String) -> GeoGeometrySet {
             return GeoGeometrySet {
                 ok: true, error: "",
                 kind: kind.slice(0, kind.len()),
-                geometries: [], sets: []
+                geometries: [], sets: [],
+                properties_json: "{}", id_json: "",
+                foreign_json: ""
             };
         }
         var p = 0;
@@ -4615,7 +4705,9 @@ fn geo_geojson_parse_any(text: &String) -> GeoGeometrySet {
         return GeoGeometrySet {
             ok: true, error: "",
             kind: kind.slice(0, kind.len()),
-            geometries: geometries, sets: []
+            geometries: geometries, sets: [],
+            properties_json: "{}", id_json: "",
+            foreign_json: ""
         };
     }
     if kind == "GeometryCollection" {
@@ -4644,7 +4736,9 @@ fn geo_geojson_parse_any(text: &String) -> GeoGeometrySet {
         }
         return GeoGeometrySet {
             ok: true, error: "", kind: "GeometryCollection",
-            geometries: [], sets: sets
+            geometries: [], sets: sets,
+            properties_json: "{}", id_json: "",
+            foreign_json: ""
         };
     }
     if kind == "Feature" {
@@ -4660,7 +4754,9 @@ fn geo_geojson_parse_any(text: &String) -> GeoGeometrySet {
                 member.len()) == "null" {
             return GeoGeometrySet {
                 ok: true, error: "", kind: "Feature",
-                geometries: [], sets: []
+                geometries: [], sets: [],
+                properties_json: "{}", id_json: "",
+                foreign_json: ""
             };
         }
         let inner = geo_geojson_parse_any(&member);
@@ -4671,7 +4767,9 @@ fn geo_geojson_parse_any(text: &String) -> GeoGeometrySet {
         sets.push(geo_copy_geometry_set(&inner));
         return GeoGeometrySet {
             ok: true, error: "", kind: "Feature",
-            geometries: [], sets: sets
+            geometries: [], sets: sets,
+            properties_json: "{}", id_json: "",
+            foreign_json: ""
         };
     }
     if kind == "FeatureCollection" {
@@ -4699,11 +4797,70 @@ fn geo_geojson_parse_any(text: &String) -> GeoGeometrySet {
         }
         return GeoGeometrySet {
             ok: true, error: "", kind: "FeatureCollection",
-            geometries: [], sets: sets
+            geometries: [], sets: sets,
+            properties_json: "{}", id_json: "",
+            foreign_json: ""
         };
     }
     return geo_geometry_set_error(
         &"GeoJSON type is not a geometry, Feature or FeatureCollection");
+}
+
+// Parse any RFC 7946 GeoJSON object, preserving a
+// Feature's properties / id and every object's foreign
+// members verbatim (closure batch 28).
+fn geo_geojson_parse_any(text: &String) -> GeoGeometrySet {
+    var out = geo_geojson_parse_any_inner(text);
+    if !out.ok {
+        return geo_copy_geometry_set(&out);
+    }
+    var known: List<String> = ["type", "bbox"];
+    if out.kind == "Feature" {
+        known.push("geometry");
+        known.push("properties");
+        known.push("id");
+        let props = geo_json_member_text(
+            text, &"properties");
+        if props.len() > 0 {
+            if props.byte_at(0) != 123
+                    && props != "null" {
+                return geo_geometry_set_error(
+                    &"GeoJSON Feature properties must be an object or null");
+            }
+            out.properties_json = props.slice(
+                0, props.len());
+        }
+        let id = geo_json_member_text(text, &"id");
+        if id.len() > 0 {
+            let b = id.byte_at(0);
+            if b != 34 && !(b >= 48 && b <= 57)
+                    && b != 45 {
+                return geo_geometry_set_error(
+                    &"GeoJSON Feature id must be a string or number");
+            }
+            out.id_json = id.slice(0, id.len());
+        }
+    } else if out.kind == "FeatureCollection" {
+        known.push("features");
+    } else if out.kind == "GeometryCollection" {
+        known.push("geometries");
+    } else {
+        known.push("coordinates");
+    }
+    // bbox is a standard member this representation does
+    // not model; preserve it with the foreign members.
+    var foreign_known: List<String> = [];
+    var ki = 0;
+    while ki < known.len() {
+        if known[ki] != "bbox" {
+            foreign_known.push(known[ki].slice(
+                0, known[ki].len()));
+        }
+        ki = ki + 1;
+    }
+    out.foreign_json = geo_json_foreign_json(
+        text, &foreign_known);
+    return geo_copy_geometry_set(&out);
 }
 // Rings of a Polygon geometry as point lists.
 fn geo_geometry_rings(g: &GeoGeometry)
@@ -4754,9 +4911,10 @@ fn geo_geojson_positions(points: &List<GeoPoint>)
     out += "]";
     return out;
 }
-// Serialize a set back to GeoJSON ("" when !ok). Feature
-// properties serialize as {} (not preserved on parse).
-fn geo_geojson_geometry_set(s: &GeoGeometrySet) -> String {
+// Serialize a set back to GeoJSON ("" when !ok), with
+// preserved Feature properties/id (closure batch 28).
+fn geo_geojson_geometry_set_inner(
+        s: &GeoGeometrySet) -> String {
     if !s.ok {
         return "";
     }
@@ -4839,8 +4997,20 @@ fn geo_geojson_geometry_set(s: &GeoGeometrySet) -> String {
         if s.sets.len() > 0 {
             geometry = geo_geojson_geometry_set(&s.sets[0]);
         }
-        return "{\"type\":\"Feature\",\"geometry\":"
-            + geometry + ",\"properties\":{}}";
+        var out = "{\"type\":\"Feature\",\"geometry\":"
+            + geometry + ",\"properties\":"
+            + (if s.properties_json.len() > 0 {
+                s.properties_json.slice(
+                    0, s.properties_json.len())
+            } else {
+                "{}"
+            });
+        if s.id_json.len() > 0 {
+            out += ",\"id\":" + s.id_json.slice(
+                0, s.id_json.len());
+        }
+        out += "}";
+        return out;
     }
     if s.kind == "FeatureCollection" {
         var out = "{\"type\":\"FeatureCollection\",\"features\":[";
@@ -4856,6 +5026,22 @@ fn geo_geojson_geometry_set(s: &GeoGeometrySet) -> String {
         return out;
     }
     return "";
+}
+
+
+// Serialize a GeoGeometrySet, re-emitting preserved
+// foreign members (and bbox) verbatim.
+fn geo_geojson_geometry_set(s: &GeoGeometrySet) -> String {
+    let out = geo_geojson_geometry_set_inner(s);
+    if out.len() == 0 || s.foreign_json.len() == 0 {
+        return out.slice(0, out.len());
+    }
+    if out.byte_at(out.len() - 1) != 125 {
+        return out.slice(0, out.len());
+    }
+    return out.slice(0, out.len() - 1) + ","
+        + s.foreign_json.slice(0, s.foreign_json.len())
+        + "}";
 }
 
 // ---- WKT multi / collection types ----
@@ -5048,7 +5234,9 @@ fn geo_wkt_parse_any(text: &String) -> GeoGeometrySet {
         return GeoGeometrySet {
             ok: true, error: "",
             kind: g.kind.slice(0, g.kind.len()),
-            geometries: geometries, sets: []
+            geometries: geometries, sets: [],
+            properties_json: "{}", id_json: "",
+            foreign_json: ""
         };
     }
     let rest = geo_trim_ws(
@@ -5058,7 +5246,9 @@ fn geo_wkt_parse_any(text: &String) -> GeoGeometrySet {
         return GeoGeometrySet {
             ok: true, error: "",
             kind: kind.slice(0, kind.len()),
-            geometries: [], sets: []
+            geometries: [], sets: [],
+            properties_json: "{}", id_json: "",
+            foreign_json: ""
         };
     }
     if rest.len() == 0 || rest.byte_at(0) != 40 {
@@ -5084,7 +5274,9 @@ fn geo_wkt_parse_any(text: &String) -> GeoGeometrySet {
         }
         return GeoGeometrySet {
             ok: true, error: "", kind: "GeometryCollection",
-            geometries: [], sets: sets
+            geometries: [], sets: sets,
+            properties_json: "{}", id_json: "",
+            foreign_json: ""
         };
     }
     var want_depth = 2;
@@ -5115,7 +5307,9 @@ fn geo_wkt_parse_any(text: &String) -> GeoGeometrySet {
         return GeoGeometrySet {
             ok: true, error: "", kind: "MultiPoint",
             geometries: geo_copy_geometries(&geometries),
-            sets: []
+            sets: [],
+            properties_json: "{}", id_json: "",
+            foreign_json: ""
         };
     }
     if scan.part_starts.len() == 0 {
@@ -5189,7 +5383,9 @@ fn geo_wkt_parse_any(text: &String) -> GeoGeometrySet {
     return GeoGeometrySet {
         ok: true, error: "",
         kind: kind.slice(0, kind.len()),
-        geometries: geometries, sets: []
+        geometries: geometries, sets: [],
+        properties_json: "{}", id_json: "",
+        foreign_json: ""
     };
 }
 fn geo_wkt_positions(points: &List<GeoPoint>) -> String {
