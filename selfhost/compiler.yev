@@ -299,6 +299,16 @@
 // programs do not inherit it.
 import "../std/https.yev";
 
+// The imported file currently being expanded/checked, for
+// error prefixes (closure25): an error inside an imported
+// file names that file, as Stage 0 does, instead of a bare
+// line:col the reader cannot place. Empty for the entry
+// file, whose error format is unchanged.
+class YevCurFile {
+    pub static path: String = "",
+    pub static seq: Int = 0,
+}
+
 struct Res {
     text: String,
     pos: Int,
@@ -665,6 +675,41 @@ fn print_error(src: &String, pos: Int, msg: &String) -> Unit {
             col = col + 1;
         }
         i = i + 1;
+    }
+    if YevCurFile::path.len() > 0 {
+        eprint(&YevCurFile::path);
+        eprint(": ");
+    } else {
+        // Merged-program file marker (closure25): name
+        // the imported file this error came from.
+        let upto: String = src.slice(0, limit);
+        var marker_at: Int = 0 - 1;
+        var scan: Int = 0;
+        while scan + 14 <= upto.len() {
+            if str_eq(&upto.slice(scan, scan + 14),
+                      &"__yev_lt_file_") {
+                marker_at = scan;
+            }
+            scan = scan + 1;
+        }
+        if marker_at >= 0 {
+            var q: Int = marker_at + 14;
+            while q < upto.len()
+                && upto.byte_at(q) != 34 {
+                q = q + 1;
+            }
+            if q < upto.len() {
+                var r: Int = q + 1;
+                while r < upto.len()
+                    && upto.byte_at(r) != 34 {
+                    r = r + 1;
+                }
+                if r > q + 1 {
+                    eprint(&upto.slice(q + 1, r));
+                    eprint(": ");
+                }
+            }
+        }
     }
     eprint("error: ");
     eprint(line);
@@ -2711,7 +2756,7 @@ fn meta_clear_pending(ctx: &mut Ctx) -> Unit {
 // "name:ARGS>RET;..." with I Int, S &String, B Bool,
 // L List<String>. Returns "ARGS>RET" or "".
 fn net_builtin_sig(name: &String) -> String {
-    let table: String = "tcp_connect:SI>I;tcp_listen:I>I;tcp_accept:I>I;tcp_send:IS>B;tcp_recv:I>S;tcp_close:I>B;udp_bind:I>I;udp_connect:ISI>B;udp_send:IS>B;udp_send_to:ISIS>B;udp_recv:I>S;udp_recv_from:I>S;udp_peer_host:I>S;udp_peer_port:I>I;udp_local_port:I>I;udp_close:I>B;tcp_set_timeout:II>B;udp_set_timeout:II>B;net_resolve:S>S;net_parse_ip:S>S;net_last_error:>I;net_error_string:I>S;net_hostname:>S;tcp_connect_timeout:SII>I;tcp_listen_addr:SI>I;tcp_listen6:I>I;tcp_accept_timeout:II>I;tcp_peer_host:I>S;tcp_peer_port:I>I;tcp_local_host:I>S;tcp_local_port:I>I;tcp_recv_n:II>S;tcp_shutdown:II>B;tcp_set_read_timeout:II>B;tcp_set_write_timeout:II>B;udp_set_read_timeout:II>B;udp_set_write_timeout:II>B;tcp_set_nodelay:IB>B;tcp_get_nodelay:I>I;tcp_set_keepalive:IB>B;tcp_get_keepalive:I>I;tcp_set_keepalive_params:IIII>B;udp_bind_addr:SI>I;udp_bind6:I>I;udp_bind_reuse_addr:SI>I;udp_local_host:I>S;udp_disconnect:I>B;udp_peek:I>S;udp_set_broadcast:IB>B;udp_get_broadcast:I>I;udp_set_ttl:II>B;udp_get_ttl:I>I;udp_set_multicast_ttl:II>B;udp_set_multicast_loop:IB>B;udp_join_multicast:IS>B;udp_leave_multicast:IS>B;sock_set_recv_buffer:II>B;sock_set_send_buffer:II>B;sock_get_recv_buffer:I>I;sock_get_send_buffer:I>I;sock_set_reuseaddr:IB>B;sock_get_reuseaddr:I>I;net_clear_error:>I;net_idna_to_ascii:S>S;net_search_domains:>S;tcp_connect_happy:SIII>I;tcp_connect_start:SI>I;sock_connect_result:I>I;tcp_connect_deadline:SII>I;tcp_accept_deadline:II>I;sock_poll:III>I;sock_poll_cancel:IIII>I;net_cancel_new:>I;net_cancel_signal:I>B;sock_set_nonblocking:IB>B;sock_get_nonblocking:I>I;sock_set_read_deadline:II>B;sock_set_write_deadline:II>B;udp_shutdown:II>B;udp_recv_trunc:II>S;udp_last_datagram_len:>I;tcp_send_parts:IL>I;udp_send_parts:IL>B;udp_send_batch:IL>I;udp_recv_batch:III>S;sock_set_reuseport:IB>B;sock_get_reuseport:I>I;sock_set_v6only:IB>B;sock_get_v6only:I>I;sock_set_linger:IBI>B;sock_get_linger:I>I;tcp_info:I>S;tcp_set_quickack:IB>B;tcp_get_quickack:I>I;tcp_set_cork:IB>B;udp_join_multicast_if:ISS>B;udp_leave_multicast_if:ISS>B;udp_join_source_multicast:ISSS>B;udp_leave_source_multicast:ISSS>B;udp_set_multicast_if:IS>B;udp_join_multicast6:ISI>B;udp_leave_multicast6:ISI>B;sock_family:I>I;io_read_file:S>R;io_read_range:SII>R;io_write_file:SS>I;io_append_file:SS>I;io_copy_file:SS>I;io_rename:SS>I;io_remove:S>I;io_mkdir:S>I;io_rmdir:S>I;io_list_dir:S>D;io_stat:SB>N;io_statvfs:S>N;io_watch_open:S>I;io_watch_next:II>S;io_watch_close:I>B;io_chmod:SI>I";
+    let table: String = "tcp_connect:SI>I;tcp_listen:I>I;tcp_accept:I>I;tcp_send:IS>B;tcp_recv:I>S;tcp_close:I>B;udp_bind:I>I;udp_connect:ISI>B;udp_send:IS>B;udp_send_to:ISIS>B;udp_recv:I>S;udp_recv_from:I>S;udp_peer_host:I>S;udp_peer_port:I>I;udp_local_port:I>I;udp_close:I>B;tcp_set_timeout:II>B;udp_set_timeout:II>B;net_resolve:S>S;net_parse_ip:S>S;net_last_error:>I;net_error_string:I>S;net_hostname:>S;tcp_connect_timeout:SII>I;tcp_listen_addr:SI>I;tcp_listen6:I>I;tcp_accept_timeout:II>I;tcp_peer_host:I>S;tcp_peer_port:I>I;tcp_local_host:I>S;tcp_local_port:I>I;tcp_recv_n:II>S;tcp_shutdown:II>B;tcp_set_read_timeout:II>B;tcp_set_write_timeout:II>B;udp_set_read_timeout:II>B;udp_set_write_timeout:II>B;tcp_set_nodelay:IB>B;tcp_get_nodelay:I>I;tcp_set_keepalive:IB>B;tcp_get_keepalive:I>I;tcp_set_keepalive_params:IIII>B;udp_bind_addr:SI>I;udp_bind6:I>I;udp_bind_reuse_addr:SI>I;udp_local_host:I>S;udp_disconnect:I>B;udp_peek:I>S;udp_set_broadcast:IB>B;udp_get_broadcast:I>I;udp_set_ttl:II>B;udp_get_ttl:I>I;udp_set_multicast_ttl:II>B;udp_set_multicast_loop:IB>B;udp_join_multicast:IS>B;udp_leave_multicast:IS>B;sock_set_recv_buffer:II>B;sock_set_send_buffer:II>B;sock_get_recv_buffer:I>I;sock_get_send_buffer:I>I;sock_set_reuseaddr:IB>B;sock_get_reuseaddr:I>I;net_clear_error:>I;net_idna_to_ascii:S>S;net_search_domains:>S;tcp_connect_happy:SIII>I;tcp_connect_start:SI>I;sock_connect_result:I>I;tcp_connect_deadline:SII>I;tcp_accept_deadline:II>I;sock_poll:III>I;sock_poll_cancel:IIII>I;net_cancel_new:>I;net_cancel_signal:I>B;sock_set_nonblocking:IB>B;sock_get_nonblocking:I>I;sock_set_read_deadline:II>B;sock_set_write_deadline:II>B;udp_shutdown:II>B;udp_recv_trunc:II>S;udp_last_datagram_len:>I;tcp_send_parts:IL>I;udp_send_parts:IL>B;udp_send_batch:IL>I;udp_recv_batch:III>S;sock_set_reuseport:IB>B;sock_get_reuseport:I>I;sock_set_v6only:IB>B;sock_get_v6only:I>I;sock_set_linger:IBI>B;sock_get_linger:I>I;tcp_info:I>S;tcp_set_quickack:IB>B;tcp_get_quickack:I>I;tcp_set_cork:IB>B;udp_join_multicast_if:ISS>B;udp_leave_multicast_if:ISS>B;udp_join_source_multicast:ISSS>B;udp_leave_source_multicast:ISSS>B;udp_set_multicast_if:IS>B;udp_join_multicast6:ISI>B;udp_leave_multicast6:ISI>B;sock_family:I>I;io_read_file:S>R;io_read_range:SII>R;io_write_file:SS>I;io_append_file:SS>I;io_copy_file:SS>I;io_rename:SS>I;io_remove:S>I;io_mkdir:S>I;io_rmdir:S>I;io_list_dir:S>D;io_stat:SB>N;io_statvfs:S>N;io_watch_open:S>I;io_watch_next:II>S;io_watch_close:I>B;io_chmod:SI>I;io_open_rw:SB>I;io_pread:III>R;io_pwrite:IIS>I;io_lock_range:IIIB>I;io_unlock_range:III>I;io_close_fd:I>I;io_fsync_fd:I>I;io_ftruncate:II>I";
     var i: Int = 0;
     while i < table.len() {
         var end: Int = i;
@@ -3790,6 +3835,13 @@ fn instantiate_ty(ctx: &mut Ctx, gt: Int,
 
 fn check_ty(ctx: &mut Ctx, src: &String, pos: Int, got: Int,
             want: Int, what: &String) -> Unit {
+    // Associated-type placeholder (closure25): gradual,
+    // as in the checker.
+    if lt_contains(&type_name(ctx, got), &"YevAssoc")
+        || lt_contains(&type_name(ctx, want),
+                       &"YevAssoc") {
+        return;
+    }
     if got != want && !is_subtype(ctx, got, want)
         && !(lt_contains(&ctx.cur_fn_name, &"__yev_lt_")
              && is_subtype(ctx, want, got)) {
@@ -5182,6 +5234,7 @@ fn runtime_asm() -> String {
     parts.push("# (\"\" = kernel default). IPv6 socket: iface is a decimal\n# interface index (\"\" = 0, kernel default).\n    .globl yev_rt_udp_set_multicast_if\nyev_rt_udp_set_multicast_if:\n    push rbx\n    push r12\n    sub rsp, 40\n    mov rbx, rdi\n    mov r12, rsi\n    cmp rbx, 0\n    jl .Lw13_smi_fail\n    mov rdi, rbx\n    call yev_w12_sock_family\n    cmp rax, 10\n    je .Lw13_smi_v6\n    cmp rax, 2\n    jne .Lw13_smi_fail\n    mov rdi, r12\n    lea rsi, [rsp + 8]\n    call yev_w13_iface_addr4\n    test rax, rax\n    jz .Lw13_smi_fail\n    mov rax, 54\n    mov rdi, rbx\n    xor esi, esi\n    mov rdx, 32\n    lea r10, [rsp + 8]\n    mov r8, 4\n    syscall\n    jmp .Lw13_smi_result\n.Lw13_smi_v6:\n    mov rdi, r12\n    call yev_w13_str\n    xor ecx, ecx\n    xor r8d, r8d\n.Lw13_smi_digits:\n    cmp rcx, rdx\n    jae .Lw13_smi_v6_set\n    movzx r9, byte ptr [rax + rcx]\n    cmp r9, 48\n    jb .Lw13_smi_fail\n    cmp r9, 57\n    ja .Lw13_smi_fail\n    sub r9, 48\n    mov r10, 10\n    imul r8, r10\n    add r8, r9\n    inc rcx\n    jmp .Lw13_smi_digits\n.Lw13_smi_v6_set:\n    mov [rsp + 8], r8d\n    mov rax, 54\n    mov rdi, rbx\n    mov rsi, 41\n    mov rdx, 17\n    lea r10, [rsp + 8]\n    mov r8, 4\n    syscall\n.Lw13_smi_result:\n    test rax, rax\n    jnz .Lw13_smi_err\n    mov rax, 1\n    jmp .Lw13_smi_ret\n.Lw13_smi_err:\n    call yev_w12_set_err\n.Lw13_smi_fail:\n    xor eax, eax\n.Lw13_smi_ret:\n    add rsp, 40\n    pop r12\n    pop rbx\n    ret\n\n# mcast6: rdi = fd, rsi = &String group, rdx = ifindex,\n# rcx = join -> Bool.\nyev_w13_mcast6:\n    push rbx\n    push r12\n    push r13\n    sub rsp, 88\n    mov rbx, rdi\n    mov r12, rdx\n    mov r13, rcx\n    cmp rbx, 0\n    jl .Lw13_m6_fail\n    cmp r12, 0\n    jl .Lw13_m6_fail\n    mov rdi, rsi\n    call yev_w13_str\n    mov rsi, rdx\n    mov rdi, rax\n    lea rdx, [rsp + 8]\n    call yev_w12_parse_ip\n    cmp rax, 10\n    jne .Lw13_m6_fail\n    cmp byte ptr [rsp + 16], 255\n    jne .Lw13_m6_fail\n    lea rdi, [rsp + 48]\n    lea rsi, [rsp + 16]\n    mov rdx, 16\n    call yev_w12_memcpy\n    mov [rsp + 64], r12d\n    mov rdi, rbx\n    mov rsi, 41\n    mov rdx, 20\n    test r13, r13\n    jnz .Lw13_m6_call\n    mov rdx, 21\n.Lw13_m6_call:\n    mov rax, 54\n    lea r10, [rsp + 48]\n    mov r8, 20\n    syscall\n    test rax, rax\n    jnz .Lw13_m6_err\n    mov rax, 1\n    jmp .Lw13_m6_ret\n.Lw13_m6_err:\n    call yev_w12_set_err\n.Lw13_m6_fail:\n    xor eax, eax\n.Lw13_m6_ret:\n    add rsp, 88\n    pop r13\n    pop r12\n    pop rbx\n    ret\n\n    .globl yev_rt_udp_join_multicast6\nyev_rt_udp_join_multicast6:\n    mov rcx, 1\n    jmp yev_w13_mcast6\n    .globl yev_rt_udp_leave_multicast6\nyev_rt_udp_leave_multicast6:\n    xor ecx, ecx\n    jmp yev_w13_mcast6\n\n    .section .bss\nyev_w13_last_dgram: .zero 8\n    .text\n\nyev_rt_rename_file:\n    push rbx\n    push r12\n    mov r12, rsi\n    call yev_str_cstr\n    mov rbx, rax\n    mov rdi, r12\n    call yev_str_cstr\n    mov rsi, rax\n    mov rdi, rbx\n    mov rax, 82\n    syscall\n    test rax, rax\n    sete al\n    movzx eax, al\n    pop r12\n    pop rbx\n    ret\nyev_fsync_common:\n    push rbx\n    push r12\n    mov r12, rsi\n    call yev_str_cstr\n    mov rdi, rax\n    mov rsi, r12\n    xor edx, edx\n    mov rax, 2\n    syscall\n    test rax, rax\n    js .Lyev_fs_no\n    mov rbx, rax\n    mov rax, 74\n    mov rdi, rbx\n    syscall\n    mov r12, rax\n    mov rax, 3\n    mov rdi, rbx\n    syscall\n    test r12, r12\n    sete al\n    movzx eax, al\n    jmp .Lyev_fs_ret\n.Lyev_fs_no:\n    xor eax, eax\n.Lyev_fs_ret:\n    pop r12\n    pop rbx\n    ret\nyev_rt_fsync_file:\n    xor esi, esi\n    jmp yev_fsync_common\nyev_rt_fsync_dir:\n    mov rsi, 65536\n    jmp yev_fsync_common\nyev_rt_file_try_lock:\n    push rbx\n    call yev_str_cstr\n    mov rdi, rax\n    mov rsi, 66\n    mov rdx, 420\n    mov rax, 2\n    syscall\n    test rax, rax\n    js .Lyev_ftl_fail\n    mov rbx, rax\n    mov rax, 73\n    mov rdi, rbx\n    mov rsi, 6\n    syscall\n    test rax, rax\n    jnz .Lyev_ftl_close_fail\n    mov rax, rbx\n    pop rbx\n    ret\n.Lyev_ftl_close_fail:\n    mov rax, 3\n    mov rdi, rbx\n    syscall\n.Lyev_ftl_fail:\n    mov rax, -1\n    pop rbx\n    ret\nyev_rt_file_unlock:\n    push rbx\n    push r12\n    mov rbx, rdi\n    mov rax, 73\n    mov rsi, 8\n    syscall\n    mov r12, rax\n    mov rax, 3\n    mov rdi, rbx\n    syscall\n    test r12, r12\n    jnz .Lyev_fu_no\n    test rax, rax\n    jnz .Lyev_fu_no\n    mov rax, 1\n    pop r12\n    pop rbx\n    ret\n.Lyev_fu_no:\n    xor eax, eax\n    pop r12\n    pop rbx\n    ret\n    .section .rodata\n.Lyev_newline: .byte 10\n.Lyev_msg_overflow: .asciz \"yev: integer overflow\\n\"\n.Lyev_msg_div_zero: .asciz \"yev: division by zero\\n\"\n.Lyev_msg_bounds: .asciz \"yev: list index out of bounds\\n\"\n.Lyev_msg_conversion: .asciz \"yev: conversion overflow\\n\"\n.Lyev_msg_shift: .asciz \"yev: shift amount out of range\\n\"\n.Lyev_msg_match: .asciz \"yev: match: no arm matched\\n\"\n.Lyev_msg_oom: .asciz \"yev: out of memory\\n\"\n.Lyev_msg_mbox_cap: .asciz \"yev: channel capacity must be between 1 and 1048576\\n\"\n.Lyev_msg_no_value: .asciz \"yev: missing value\\n\"\n.Lyev_msg_panic: .asciz \"yev panic: \"\n.Lyev_true_str: .quad 4\n    .byte 116, 114, 117, 101\n.Lyev_false_str: .quad 5\n    .byte 102, 97, 108, 115, 101\n.Lyev_empty_str: .quad 0\n    .byte 0\n.Lyev_localhost: .ascii \"localhost\"\n.Lyev_read_err: .quad 16\n    .byte 99, 97, 110, 110, 111, 116, 32, 114, 101, 97, 100, 32, 102, 105, 108, 101\n    .section .bss\n# Allocator internals are excluded from the GC root scan.\nyev_gc_internal_start:\nyev_heap_cur: .zero 8\nyev_heap_end: .zero 8\nyev_heap_all: .zero 8\nyev_gc_cur_chunk: .zero 8\nyev_gc_nchunks: .zero 8\nyev_gc_since: .zero 8\nyev_gc_live: .zero 8\nyev_gc_disabled: .zero 8\nyev_stack_base: .zero 8\nyev_gc_heap_lo: .zero 8\nyev_gc_heap_hi: .zero 8\nyev_gc_mark_stack: .zero 8\nyev_gc_mark_cap: .zero 8\nyev_gc_mark_len: .zero 8\nyev_gc_overflow: .zero 8\nyev_alloc_lock: .zero 8\nyev_gc_mutex: .zero 8\nyev_gc_mutex_serving: .zero 8\nyev_gc_starting: .zero 8\nyev_gc_collecting: .zero 8\nyev_gc_collect_gen: .zero 8\nyev_gc_collector_tid: .zero 8\nyev_gc_pid: .zero 8\nyev_gc_handler_ok: .zero 8\nyev_gc_bins: .zero 1024\nyev_gc_chunks: .zero 2048\nyev_gc_threads: .zero 40960\nyev_gc_internal_end:\nyev_argc: .zero 8\nyev_argv: .zero 8\nyev_envp: .zero 8\nyev_udp_peer_ip: .skip 32768\nyev_udp_peer_port: .skip 32768\nyev_udp_peer_valid: .skip 32768\n    .text\nyev_rt_list_dir:\n    push rbx\n    push r12\n    push r13\n    sub rsp, 32\n    call yev_str_cstr\n    mov rdi, rax\n    mov rax, 2\n    mov rsi, 65536\n    xor edx, edx\n    syscall\n    test rax, rax\n    js .Lyev_ld_err\n    mov rbx, rax\n    mov rdi, 16\n    call yev_alloc\n    mov qword ptr [rax], 0\n    mov qword ptr [rax + 8], 0\n    mov r12, rax\n    mov rdi, 8\n    call yev_alloc\n    mov [rax], r12\n    mov r12, rax\n    mov rdi, 32768\n    call yev_alloc\n    mov r13, rax\n.Lyev_ld_read:\n");
     parts.push("    mov rax, 217\n    mov rdi, rbx\n    mov rsi, r13\n    mov rdx, 32768\n    syscall\n    cmp rax, -4\n    je .Lyev_ld_read\n    test rax, rax\n    js .Lyev_ld_close_err\n    jz .Lyev_ld_done\n    mov [rsp], rax\n    mov qword ptr [rsp + 8], 0\n.Lyev_ld_entry:\n    mov rax, [rsp + 8]\n    cmp rax, [rsp]\n    jae .Lyev_ld_read\n    lea rax, [r13 + rax]\n    movzx ecx, byte ptr [rax + 16]\n    movzx edx, byte ptr [rax + 17]\n    shl edx, 8\n    or ecx, edx\n    test ecx, ecx\n    jz .Lyev_ld_close_err\n    add [rsp + 8], rcx\n    lea rdi, [rax + 19]\n    cmp byte ptr [rdi], 46\n    jne .Lyev_ld_name\n    cmp byte ptr [rdi + 1], 0\n    je .Lyev_ld_entry\n    cmp byte ptr [rdi + 1], 46\n    jne .Lyev_ld_name\n    cmp byte ptr [rdi + 2], 0\n    je .Lyev_ld_entry\n.Lyev_ld_name:\n    call yev_cstr_to_string\n    mov rsi, rax\n    mov rdi, r12\n    call yev_list_push\n    jmp .Lyev_ld_entry\n.Lyev_ld_done:\n    mov rax, 3\n    mov rdi, rbx\n    syscall\n    xor edi, edi\n    mov rsi, r12\n    call yev_enum_make\n    jmp .Lyev_ld_ret\n.Lyev_ld_close_err:\n    mov rax, 3\n    mov rdi, rbx\n    syscall\n.Lyev_ld_err:\n    mov rdi, 1\n    lea rsi, [rip + .Lyev_list_dir_err]\n    call yev_enum_make\n.Lyev_ld_ret:\n    add rsp, 32\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_rt_is_dir:\n    mov rsi, 16384\n    mov rdx, 4\n    jmp yev_path_kind\nyev_rt_is_symlink:\n    mov rsi, 40960\n    mov rdx, 6\n    jmp yev_path_kind\nyev_path_kind:\n    push rbx\n    push r12\n    sub rsp, 144\n    mov rbx, rsi\n    mov r12, rdx\n    call yev_str_cstr\n    mov rdi, rax\n    mov rax, r12\n    mov rsi, rsp\n    syscall\n    test rax, rax\n    jnz .Lyev_pk_no\n    mov eax, [rsp + 24]\n    and eax, 61440\n    cmp rax, rbx\n    jne .Lyev_pk_no\n    mov rax, 1\n    jmp .Lyev_pk_ret\n.Lyev_pk_no:\n    xor eax, eax\n.Lyev_pk_ret:\n    add rsp, 144\n    pop r12\n    pop rbx\n    ret\n    .section .rodata\n.Lyev_list_dir_err: .quad 21\n    .byte 99, 97, 110, 110, 111, 116, 32, 114, 101, 97, 100, 32, 100, 105, 114, 101, 99, 116, 111, 114, 121\n    .text\nyev_rt_make_dir:\n    push rbx\n    mov rbx, rdi\n    call yev_str_cstr\n    mov rdi, rax\n    mov rax, 83\n    mov rsi, 511\n    syscall\n    test rax, rax\n    jz .Lyev_md_yes\n    cmp rax, -17\n    jne .Lyev_md_no\n    mov rdi, rbx\n    call yev_rt_is_dir\n    pop rbx\n    ret\n.Lyev_md_yes:\n    mov rax, 1\n    pop rbx\n    ret\n.Lyev_md_no:\n    xor eax, eax\n    pop rbx\n    ret\nyev_rt_remove_dir:\n    call yev_str_cstr\n    mov rdi, rax\n    mov rax, 84\n    syscall\n    test rax, rax\n    sete al\n    movzx eax, al\n    ret\n\n\n\n\n\n");
     parts.push("# ---- yev.io (spec 20.6) errno-typed file operations ----\n# Same surface and semantics as the Stage 0 runtimes\n# (docs/closure-io.md), adapted to self-host String\n# ({len, inline bytes}) and List layouts.\nyev_rt_io_read_file:\n    push rbx\n    push r12\n    push r13\n    push r14\n    push r15\n    call yev_str_cstr\n    mov rdi, rax\n    mov rax, 2\n    mov rsi, 524288\n    xor edx, edx\n    syscall\n    test rax, rax\n    js .Lyev_io_rf_err\n    mov rbx, rax\n    mov r12, 65536\n    xor r13d, r13d\n    lea rdi, [r12 + 8]\n    call yev_alloc\n    mov r14, rax\n.Lyev_io_rf_loop:\n    cmp r13, r12\n    jb .Lyev_io_rf_read\n    add r12, r12\n    lea rdi, [r12 + 8]\n    call yev_alloc\n    mov r15, rax\n    lea rdi, [rax + 8]\n    lea rsi, [r14 + 8]\n    mov rcx, r13\n    rep movsb\n    mov r14, r15\n.Lyev_io_rf_read:\n    mov rax, 0\n    mov rdi, rbx\n    lea rsi, [r14 + r13 + 8]\n    mov rdx, r12\n    sub rdx, r13\n    syscall\n    cmp rax, -4\n    je .Lyev_io_rf_read\n    test rax, rax\n    js .Lyev_io_rf_close_err\n    jz .Lyev_io_rf_done\n    add r13, rax\n    jmp .Lyev_io_rf_loop\n.Lyev_io_rf_done:\n    mov rax, 3\n    mov rdi, rbx\n    syscall\n    mov [r14], r13\n    xor edi, edi\n    mov rsi, r14\n    call yev_enum_make\n    jmp .Lyev_io_rf_ret\n.Lyev_io_rf_close_err:\n    mov r15, rax\n    mov rax, 3\n    mov rdi, rbx\n    syscall\n    mov rax, r15\n.Lyev_io_rf_err:\n    neg rax\n    mov rsi, rax\n    mov rdi, 1\n    call yev_enum_make\n.Lyev_io_rf_ret:\n    pop r15\n    pop r14\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_rt_io_read_range:\n    push rbx\n    push r12\n    push r13\n    push r14\n    push r15\n    test rsi, rsi\n    js .Lyev_io_rr_einval\n    test rdx, rdx\n    js .Lyev_io_rr_einval\n    mov r14, rsi\n    mov r15, rdx\n    call yev_str_cstr\n    mov rdi, rax\n    mov rax, 2\n    mov rsi, 524288\n    xor edx, edx\n    syscall\n    test rax, rax\n    js .Lyev_io_rr_err\n    mov rbx, rax\n    mov rax, 8\n    mov rdi, rbx\n    mov rsi, r14\n    xor edx, edx\n    syscall\n    test rax, rax\n    js .Lyev_io_rr_close_err\n    lea rdi, [r15 + 8]\n    call yev_alloc\n    mov r13, rax\n    xor r14d, r14d\n.Lyev_io_rr_loop:\n    cmp r14, r15\n    jae .Lyev_io_rr_done\n    mov rax, 0\n    mov rdi, rbx\n    lea rsi, [r13 + r14 + 8]\n    mov rdx, r15\n    sub rdx, r14\n    syscall\n    cmp rax, -4\n    je .Lyev_io_rr_loop\n    test rax, rax\n    js .Lyev_io_rr_close_err\n    jz .Lyev_io_rr_done\n    add r14, rax\n    jmp .Lyev_io_rr_loop\n.Lyev_io_rr_done:\n    mov rax, 3\n    mov rdi, rbx\n    syscall\n    mov [r13], r14\n    xor edi, edi\n    mov rsi, r13\n    call yev_enum_make\n    jmp .Lyev_io_rr_ret\n.Lyev_io_rr_close_err:\n    mov r15, rax\n    mov rax, 3\n    mov rdi, rbx\n    syscall\n    mov rax, r15\n    jmp .Lyev_io_rr_err\n.Lyev_io_rr_einval:\n    mov rax, -22\n.Lyev_io_rr_err:\n    neg rax\n    mov rsi, rax\n    mov rdi, 1\n    call yev_enum_make\n.Lyev_io_rr_ret:\n    pop r15\n    pop r14\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_rt_io_write_file:\n    mov edx, 577\n    jmp yev_io_write_common\nyev_rt_io_append_file:\n    mov edx, 1089\n    jmp yev_io_write_common\nyev_io_write_common:\n    push rbx\n    push r12\n    push r13\n    push r14\n    push r15\n    mov rbx, rsi\n    mov r15, rdx\n    call yev_str_cstr\n    mov rdi, rax\n    mov rax, 2\n    mov rsi, r15\n    or rsi, 524288\n    mov rdx, 420\n    syscall\n    test rax, rax\n    js .Lyev_io_wf_open_err\n    mov r12, rax\n    lea r14, [rbx + 8]\n    mov r15, [rbx]\n    xor r13d, r13d\n.Lyev_io_wf_loop:\n    test r15, r15\n    jz .Lyev_io_wf_close\n    mov rax, 1\n    mov rdi, r12\n    mov rsi, r14\n    mov rdx, r15\n    syscall\n    cmp rax, -4\n    je .Lyev_io_wf_loop\n    test rax, rax\n    jg .Lyev_io_wf_advance\n    test rax, rax\n    jz .Lyev_io_wf_eio\n    neg rax\n    mov r13, rax\n    jmp .Lyev_io_wf_close\n.Lyev_io_wf_eio:\n    mov r13, 5\n    jmp .Lyev_io_wf_close\n.Lyev_io_wf_advance:\n    add r14, rax\n    sub r15, rax\n    jmp .Lyev_io_wf_loop\n.Lyev_io_wf_close:\n    mov rax, 3\n    mov rdi, r12\n    syscall\n    test r13, r13\n    jnz .Lyev_io_wf_ret_errno\n    test rax, rax\n    jz .Lyev_io_wf_ret_errno\n    neg rax\n    mov r13, rax\n.Lyev_io_wf_ret_errno:\n    mov rax, r13\n    jmp .Lyev_io_wf_ret\n.Lyev_io_wf_open_err:\n    neg rax\n.Lyev_io_wf_ret:\n    pop r15\n    pop r14\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_rt_io_copy_file:\n    push rbx\n    push r12\n    push r13\n    push r14\n    push r15\n    sub rsp, 320\n    mov r12, rsi\n    xor r15d, r15d\n    call yev_str_cstr\n    mov rbx, rax\n    mov rdi, r12\n    call yev_str_cstr\n    mov r12, rax\n    mov rax, 4\n    mov rdi, rbx\n    mov rsi, rsp\n    syscall\n    test rax, rax\n    js .Lyev_io_cp_err_ret\n    mov eax, [rsp + 24]\n    and eax, 61440\n    cmp eax, 16384\n    je .Lyev_io_cp_eisdir\n    mov rax, 2\n    mov rdi, rbx\n    mov rsi, 524288\n    xor edx, edx\n    syscall\n    test rax, rax\n    js .Lyev_io_cp_err_ret\n    mov r13, rax\n    mov rax, 5\n    mov rdi, r13\n    mov rsi, rsp\n    syscall\n    test rax, rax\n    js .Lyev_io_cp_src_err\n    mov eax, [rsp + 24]\n    and eax, 4095\n    mov [rsp + 296], rax\n    mov rax, 2\n    mov rdi, r12\n    mov rsi, 524353\n    mov rdx, 438\n    syscall\n    test rax, rax\n    js .Lyev_io_cp_src_err\n    mov r14, rax\n    mov rax, 5\n    mov rdi, r14\n    lea rsi, [rsp + 144]\n    syscall\n    test rax, rax\n    js .Lyev_io_cp_both_err\n    mov rax, [rsp]\n    cmp rax, [rsp + 144]\n    jne .Lyev_io_cp_truncate\n    mov rax, [rsp + 8]\n    cmp rax, [rsp + 152]\n    je .Lyev_io_cp_same\n.Lyev_io_cp_truncate:\n    mov rax, 77\n    mov rdi, r14\n    xor esi, esi\n    syscall\n    test rax, rax\n    js .Lyev_io_cp_both_err\n    mov rdi, 32768\n    call yev_alloc\n    mov [rsp + 288], rax\n.Lyev_io_cp_loop:\n    mov rax, 0\n    mov rdi, r13\n    mov rsi, [rsp + 288]\n    mov rdx, 32768\n    syscall\n    cmp rax, -4\n    je .Lyev_io_cp_loop\n    test rax, rax\n    js .Lyev_io_cp_loop_err\n    jz .Lyev_io_cp_chmod\n    mov [rsp + 304], rax\n    mov qword ptr [rsp + 312], 0\n.Lyev_io_cp_write:\n    mov rax, [rsp + 312]\n    cmp rax, [rsp + 304]\n    jae .Lyev_io_cp_loop\n    mov rax, 1\n    mov rdi, r14\n    mov rsi, [rsp + 288]\n    add rsi, [rsp + 312]\n    mov rdx, [rsp + 304]\n    sub rdx, [rsp + 312]\n    syscall\n    cmp rax, -4\n    je .Lyev_io_cp_write\n    test rax, rax\n    jg .Lyev_io_cp_wrote\n    test rax, rax\n    jz .Lyev_io_cp_weio\n    neg rax\n    mov r15, rax\n    jmp .Lyev_io_cp_close\n.Lyev_io_cp_weio:\n    mov r15, 5\n    jmp .Lyev_io_cp_close\n.Lyev_io_cp_wrote:\n    add [rsp + 312], rax\n    jmp .Lyev_io_cp_write\n.Lyev_io_cp_loop_err:\n    neg rax\n    mov r15, rax\n    jmp .Lyev_io_cp_close\n.Lyev_io_cp_chmod:\n    mov rax, 91\n    mov rdi, r14\n    mov rsi, [rsp + 296]\n    syscall\n    test rax, rax\n    jz .Lyev_io_cp_close\n    neg rax\n    mov r15, rax\n.Lyev_io_cp_close:\n    mov rax, 3\n    mov rdi, r14\n    syscall\n    test r15, r15\n    jnz .Lyev_io_cp_close_src\n    test rax, rax\n    jz .Lyev_io_cp_close_src\n    neg rax\n    mov r15, rax\n.Lyev_io_cp_close_src:\n    mov rax, 3\n    mov rdi, r13\n    syscall\n    mov rax, r15\n    jmp .Lyev_io_cp_ret\n.Lyev_io_cp_same:\n    mov r15, 22\n    jmp .Lyev_io_cp_close\n.Lyev_io_cp_both_err:\n    neg rax\n    mov r15, rax\n    jmp .Lyev_io_cp_close\n.Lyev_io_cp_src_err:\n    neg rax\n    mov r15, rax\n    mov rax, 3\n    mov rdi, r13\n    syscall\n    mov rax, r15\n    jmp .Lyev_io_cp_ret\n.Lyev_io_cp_eisdir:\n    mov rax, 21\n    jmp .Lyev_io_cp_ret\n.Lyev_io_cp_err_ret:\n    neg rax\n.Lyev_io_cp_ret:\n    add rsp, 320\n    pop r15\n    pop r14\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_rt_io_rename:\n    push rbx\n    push r12\n    mov r12, rsi\n    call yev_str_cstr\n    mov rbx, rax\n    mov rdi, r12\n    call yev_str_cstr\n    mov rsi, rax\n    mov rdi, rbx\n    mov rax, 82\n    syscall\n    test rax, rax\n    jz .Lyev_io_zero2\n    neg rax\n    jmp .Lyev_io_rn_ret\n.Lyev_io_zero2:\n    xor eax, eax\n.Lyev_io_rn_ret:\n    pop r12\n    pop rbx\n    ret\nyev_rt_io_chmod:\n    push rbx\n    mov rbx, rsi\n    call yev_str_cstr\n    mov rdi, rax\n    mov rsi, rbx\n    mov rax, 90\n    syscall\n    test rax, rax\n    jz .Lyev_io_chmod_zero\n    neg rax\n    pop rbx\n    ret\n.Lyev_io_chmod_zero:\n    xor eax, eax\n    pop rbx\n    ret\nyev_rt_io_remove:\n    call yev_str_cstr\n    mov rdi, rax\n    mov rax, 87\n    syscall\n    test rax, rax\n    jz .Lyev_io_zero\n    neg rax\n    ret\nyev_rt_io_mkdir:\n    call yev_str_cstr\n    mov rdi, rax\n    mov rax, 83\n    mov rsi, 511\n    syscall\n    test rax, rax\n    jz .Lyev_io_zero\n    neg rax\n    ret\nyev_rt_io_rmdir:\n    call yev_str_cstr\n    mov rdi, rax\n    mov rax, 84\n    syscall\n    test rax, rax\n    jz .Lyev_io_zero\n    neg rax\n    ret\n.Lyev_io_zero:\n    xor eax, eax\n    ret\nyev_rt_io_list_dir:\n    push rbx\n    push r12\n    push r13\n    sub rsp, 32\n    call yev_str_cstr\n    mov rdi, rax\n    mov rax, 2\n    mov rsi, 589824\n    xor edx, edx\n    syscall\n    test rax, rax\n    js .Lyev_io_ld_err\n    mov rbx, rax\n    mov rdi, 16\n    call yev_alloc\n    mov qword ptr [rax], 0\n    mov qword ptr [rax + 8], 0\n    mov r12, rax\n    mov rdi, 8\n    call yev_alloc\n    mov [rax], r12\n    mov r12, rax\n    mov rdi, 32768\n    call yev_alloc\n    mov r13, rax\n.Lyev_io_ld_read:\n    mov rax, 217\n    mov rdi, rbx\n    mov rsi, r13\n    mov rdx, 32768\n    syscall\n    cmp rax, -4\n    je .Lyev_io_ld_read\n    test rax, rax\n    js .Lyev_io_ld_close_err\n    jz .Lyev_io_ld_done\n    mov [rsp], rax\n    mov qword ptr [rsp + 8], 0\n.Lyev_io_ld_entry:\n    mov rax, [rsp + 8]\n    cmp rax, [rsp]\n    jae .Lyev_io_ld_read\n    lea rax, [r13 + rax]\n    movzx ecx, byte ptr [rax + 16]\n    movzx edx, byte ptr [rax + 17]\n    shl edx, 8\n    or ecx, edx\n    test ecx, ecx\n    jz .Lyev_io_ld_close_eio\n    add [rsp + 8], rcx\n    lea rdi, [rax + 19]\n    cmp byte ptr [rdi], 46\n    jne .Lyev_io_ld_name\n    cmp byte ptr [rdi + 1], 0\n    je .Lyev_io_ld_entry\n    cmp byte ptr [rdi + 1], 46\n    jne .Lyev_io_ld_name\n    cmp byte ptr [rdi + 2], 0\n    je .Lyev_io_ld_entry\n.Lyev_io_ld_name:\n    call yev_cstr_to_string\n    mov rsi, rax\n    mov rdi, r12\n    call yev_list_push\n    jmp .Lyev_io_ld_entry\n.Lyev_io_ld_done:\n    mov rax, 3\n    mov rdi, rbx\n    syscall\n    xor edi, edi\n    mov rsi, r12\n    call yev_enum_make\n    jmp .Lyev_io_ld_ret\n.Lyev_io_ld_close_eio:\n    mov rax, -5\n.Lyev_io_ld_close_err:\n    mov r12, rax\n    mov rax, 3\n    mov rdi, rbx\n    syscall\n    mov rax, r12\n.Lyev_io_ld_err:\n    neg rax\n    mov rsi, rax\n    mov rdi, 1\n    call yev_enum_make\n.Lyev_io_ld_ret:\n    add rsp, 32\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_rt_io_stat:\n    push rbx\n    push r12\n    push r13\n    sub rsp, 160\n    mov r12, rsi\n    call yev_str_cstr\n    mov rbx, rax\n    mov rdi, 16\n    call yev_alloc\n    mov qword ptr [rax], 0\n    mov qword ptr [rax + 8], 0\n    mov r13, rax\n    mov rdi, 8\n    call yev_alloc\n    mov [rax], r13\n    mov [rsp + 144], rax\n    test r12, r12\n    jz .Lyev_io_st_lstat\n    mov rax, 4\n    mov rdi, rbx\n    mov rsi, rsp\n    syscall\n    jmp .Lyev_io_st_done\n.Lyev_io_st_lstat:\n    mov rax, 6\n    mov rdi, rbx\n    mov rsi, rsp\n    syscall\n.Lyev_io_st_done:\n    test rax, rax\n    js .Lyev_io_st_err\n    mov rdi, [rsp + 144]\n    xor esi, esi\n    call yev_list_push\n    mov eax, [rsp + 24]\n    and eax, 61440\n    cmp eax, 32768\n    je .Lyev_io_st_file\n    cmp eax, 16384\n    je .Lyev_io_st_dir\n    cmp eax, 40960\n    je .Lyev_io_st_link\n    mov r13, 3\n    jmp .Lyev_io_st_kind\n.Lyev_io_st_file:\n    xor r13d, r13d\n    jmp .Lyev_io_st_kind\n.Lyev_io_st_dir:\n    mov r13, 1\n    jmp .Lyev_io_st_kind\n.Lyev_io_st_link:\n    mov r13, 2\n.Lyev_io_st_kind:\n    mov rdi, [rsp + 144]\n    mov rsi, r13\n    call yev_list_push\n    mov rdi, [rsp + 144]\n    mov rsi, [rsp + 48]\n    call yev_list_push\n    mov rax, [rsp + 88]\n    mov rcx, 1000\n    imul rax, rcx\n    mov r13, rax\n    mov rax, [rsp + 96]\n    xor edx, edx\n    mov rcx, 1000000\n    div rcx\n    add r13, rax\n    mov rdi, [rsp + 144]\n    mov rsi, r13\n    call yev_list_push\n    mov eax, [rsp + 24]\n    and eax, 4095\n    mov r13, rax\n    mov rdi, [rsp + 144]\n    mov rsi, r13\n    call yev_list_push\n    mov rdi, [rsp + 144]\n    mov rsi, [rsp]\n    call yev_list_push\n    mov rdi, [rsp + 144]\n    mov rsi, [rsp + 8]\n    call yev_list_push\n    jmp .Lyev_io_st_ret\n.Lyev_io_st_err:\n    neg rax\n    mov r13, rax\n    mov rdi, [rsp + 144]\n    mov rsi, r13\n    call yev_list_push\n    mov r13, 6\n.Lyev_io_st_zeros:\n    mov rdi, [rsp + 144]\n    xor esi, esi\n    call yev_list_push\n    dec r13\n    jnz .Lyev_io_st_zeros\n.Lyev_io_st_ret:\n    mov rax, [rsp + 144]\n    add rsp, 160\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_rt_io_statvfs:\n    push rbx\n    push r12\n    push r13\n    sub rsp, 160\n    call yev_str_cstr\n    mov rbx, rax\n    mov rdi, 16\n    call yev_alloc\n    mov qword ptr [rax], 0\n    mov qword ptr [rax + 8], 0\n    mov r13, rax\n    mov rdi, 8\n    call yev_alloc\n    mov [rax], r13\n    mov [rsp + 144], rax\n    mov rax, 137\n    mov rdi, rbx\n    mov rsi, rsp\n    syscall\n    test rax, rax\n    js .Lyev_io_sv_err\n    mov rdi, [rsp + 144]\n    xor esi, esi\n    call yev_list_push\n    mov rdi, [rsp + 144]\n    mov rsi, [rsp + 8]\n    call yev_list_push\n    mov rdi, [rsp + 144]\n    mov rsi, [rsp + 72]\n    call yev_list_push\n    mov rdi, [rsp + 144]\n    mov rsi, [rsp + 16]\n    call yev_list_push\n    mov rdi, [rsp + 144]\n    mov rsi, [rsp + 24]\n    call yev_list_push\n    mov rdi, [rsp + 144]\n    mov rsi, [rsp + 32]\n    call yev_list_push\n    mov rdi, [rsp + 144]\n    mov rsi, [rsp + 40]\n    call yev_list_push\n    mov rdi, [rsp + 144]\n    mov rsi, [rsp + 48]\n    call yev_list_push\n    mov rdi, [rsp + 144]\n    mov rsi, [rsp + 48]\n    call yev_list_push\n    mov rdi, [rsp + 144]\n    mov rsi, [rsp + 56]\n    call yev_list_push\n    mov rdi, [rsp + 144]\n    mov rsi, [rsp + 80]\n    call yev_list_push\n    mov rdi, [rsp + 144]\n    mov rsi, [rsp + 64]\n    call yev_list_push\n    jmp .Lyev_io_sv_ret\n.Lyev_io_sv_err:\n    neg rax\n    mov r12, rax\n    mov rdi, [rsp + 144]\n    mov rsi, r12\n    call yev_list_push\n    mov r12, 11\n.Lyev_io_sv_zeros:\n    mov rdi, [rsp + 144]\n    xor esi, esi\n    call yev_list_push\n    dec r12\n    jnz .Lyev_io_sv_zeros\n.Lyev_io_sv_ret:\n    mov rax, [rsp + 144]\n    add rsp, 160\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_rt_io_watch_open:\n    push rbx\n    push r12\n    call yev_str_cstr\n    mov rbx, rax\n    mov rax, 294\n    mov rdi, 526336\n    syscall\n    test rax, rax\n    js .Lyev_io_wo_ret\n    mov r12, rax\n    mov rax, 254\n    mov rdi, r12\n    mov rsi, rbx\n    mov rdx, 4046\n    syscall\n    test rax, rax\n    jns .Lyev_io_wo_ok\n    mov rbx, rax\n    mov rax, 3\n    mov rdi, r12\n    syscall\n    mov rax, rbx\n    jmp .Lyev_io_wo_ret\n.Lyev_io_wo_ok:\n    mov rax, r12\n.Lyev_io_wo_ret:\n    pop r12\n    pop rbx\n    ret\nyev_rt_io_watch_close:\n    cmp rdi, 0\n    jl .Lyev_io_wc_no\n    mov rax, 3\n    syscall\n    test rax, rax\n    jnz .Lyev_io_wc_no\n    mov rax, 1\n    ret\n.Lyev_io_wc_no:\n    xor eax, eax\n    ret\nyev_rt_io_watch_next:\n    push rbx\n    push r12\n    push r13\n    push r14\n    push r15\n    sub rsp, 64\n    mov rbx, rdi\n    mov r12, rsi\n    cmp rbx, 0\n    jl .Lyev_io_wn_einval\n    mov [rsp + 32], ebx\n    mov dword ptr [rsp + 36], 1\n    mov rax, 7\n    lea rdi, [rsp + 32]\n    mov rsi, 1\n    mov rdx, r12\n    syscall\n    cmp rax, -4\n    je .Lyev_io_wn_empty\n    test rax, rax\n    jz .Lyev_io_wn_empty\n    js .Lyev_io_wn_err\n    mov rdi, 65536\n    call yev_alloc\n    mov r13, rax\n.Lyev_io_wn_read:\n    mov rax, 0\n    mov rdi, rbx\n    mov rsi, r13\n    mov rdx, 65536\n    syscall\n    cmp rax, -4\n    je .Lyev_io_wn_read\n    cmp rax, -11\n    je .Lyev_io_wn_empty\n    test rax, rax\n    jz .Lyev_io_wn_empty\n    js .Lyev_io_wn_err\n    mov r14, rax\n    xor r15d, r15d\n    lea rax, [rip + .Lyev_empty_str]\n    mov [rsp], rax\n.Lyev_io_wn_event:\n    lea rax, [r15 + 16]\n    cmp rax, r14\n    ja .Lyev_io_wn_done\n    lea rax, [r13 + r15]\n    mov ecx, [rax + 4]\n    mov [rsp + 8], rcx\n    mov ecx, [rax + 12]\n    lea rdx, [rax + 16]\n    mov [rsp + 24], rdx\n    xor esi, esi\n.Lyev_io_wn_namelen:\n    cmp rsi, rcx\n    jae .Lyev_io_wn_have_len\n    cmp byte ptr [rdx + rsi], 0\n    je .Lyev_io_wn_have_len\n    inc rsi\n    jmp .Lyev_io_wn_namelen\n.Lyev_io_wn_have_len:\n    mov [rsp + 16], rsi\n    lea rax, [rcx + 16]\n    add r15, rax\n    mov rdi, [rsp + 8]\n    call yev_int_to_string\n    mov rsi, rax\n    mov rdi, [rsp]\n    call yev_str_concat\n    mov [rsp], rax\n    lea rdi, [rip + .Lyev_io_space]\n    mov rsi, 1\n    call yev_rt_string_from\n    mov rsi, rax\n    mov rdi, [rsp]\n    call yev_str_concat\n    mov [rsp], rax\n    mov rdi, [rsp + 16]\n    call yev_int_to_string\n    mov rsi, rax\n    mov rdi, [rsp]\n    call yev_str_concat\n    mov [rsp], rax\n    lea rdi, [rip + .Lyev_io_space]\n    mov rsi, 1\n    call yev_rt_string_from\n    mov rsi, rax\n    mov rdi, [rsp]\n    call yev_str_concat\n    mov [rsp], rax\n    mov rdi, [rsp + 24]\n    mov rsi, [rsp + 16]\n    call yev_rt_string_from\n    mov rsi, rax\n    mov rdi, [rsp]\n    call yev_str_concat\n    mov [rsp], rax\n    lea rdi, [rip + .Lyev_io_nl]\n    mov rsi, 1\n    call yev_rt_string_from\n    mov rsi, rax\n    mov rdi, [rsp]\n    call yev_str_concat\n    mov [rsp], rax\n    jmp .Lyev_io_wn_event\n.Lyev_io_wn_done:\n    mov rax, [rsp]\n    jmp .Lyev_io_wn_ret\n.Lyev_io_wn_empty:\n    lea rax, [rip + .Lyev_empty_str]\n    jmp .Lyev_io_wn_ret\n.Lyev_io_wn_einval:\n    mov rax, -22\n.Lyev_io_wn_err:\n    neg rax\n    mov rbx, rax\n    lea rdi, [rip + .Lyev_io_e]\n    mov rsi, 1\n    call yev_rt_string_from\n    mov r12, rax\n    mov rdi, rbx\n    call yev_int_to_string\n    mov rsi, rax\n    mov rdi, r12\n    call yev_str_concat\n.Lyev_io_wn_ret:\n    add rsp, 64\n    pop r15\n    pop r14\n    pop r13\n    pop r12\n    pop rbx\n    ret\n    .section .rodata\n.Lyev_io_space: .asciz \" \"\n.Lyev_io_nl: .asciz \"\\n\"\n.Lyev_io_e: .asciz \"E\"\n    .text\n");
+    parts.push("# closure25-a fd positioned I/O + POSIX locks (self-host\n# String layout {len, inline bytes}); same semantics as\n# the Stage 0 runtimes.\nyev_rt_io_open_rw:\n    push rbx\n    mov rbx, rsi\n    call yev_str_cstr\n    mov rdi, rax\n    mov rsi, 524290\n    test rbx, rbx\n    jz .Lyev_io_orw_flags\n    mov rsi, 524354\n.Lyev_io_orw_flags:\n    mov rdx, 420\n    mov rax, 2\n    syscall\n    pop rbx\n    ret\nyev_rt_io_pread:\n    push rbx\n    push r12\n    push r13\n    push r14\n    push r15\n    cmp rdi, 0\n    jl .Lyev_io_pr_einval\n    test rsi, rsi\n    js .Lyev_io_pr_einval\n    test rdx, rdx\n    js .Lyev_io_pr_einval\n    mov r12, rdi\n    mov r14, rsi\n    mov r15, rdx\n    lea rdi, [r15 + 8]\n    call yev_alloc\n    mov r13, rax\n    xor ebx, ebx\n.Lyev_io_pr_loop:\n    cmp rbx, r15\n    jae .Lyev_io_pr_done\n    mov rax, 17\n    mov rdi, r12\n    lea rsi, [r13 + rbx + 8]\n    mov rdx, r15\n    sub rdx, rbx\n    lea r10, [r14 + rbx]\n    syscall\n    cmp rax, -4\n    je .Lyev_io_pr_loop\n    test rax, rax\n    js .Lyev_io_pr_err\n    jz .Lyev_io_pr_done\n    add rbx, rax\n    jmp .Lyev_io_pr_loop\n.Lyev_io_pr_done:\n    mov [r13], rbx\n    xor edi, edi\n    mov rsi, r13\n    call yev_enum_make\n    jmp .Lyev_io_pr_ret\n.Lyev_io_pr_einval:\n    mov rax, -22\n.Lyev_io_pr_err:\n    neg rax\n    mov rsi, rax\n    mov rdi, 1\n    call yev_enum_make\n.Lyev_io_pr_ret:\n    pop r15\n    pop r14\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_rt_io_pwrite:\n    push rbx\n    push r12\n    push r13\n    push r14\n    push r15\n    cmp rdi, 0\n    jl .Lyev_io_pw_einval\n    test rsi, rsi\n    js .Lyev_io_pw_einval\n    mov r12, rdi\n    mov r14, rsi\n    lea r13, [rdx + 8]\n    mov r15, [rdx]\n    xor ebx, ebx\n.Lyev_io_pw_loop:\n    cmp rbx, r15\n    jae .Lyev_io_pw_ok\n    mov rax, 18\n    mov rdi, r12\n    lea rsi, [r13 + rbx]\n    mov rdx, r15\n    sub rdx, rbx\n    lea r10, [r14 + rbx]\n    syscall\n    cmp rax, -4\n    je .Lyev_io_pw_loop\n    test rax, rax\n    jg .Lyev_io_pw_advance\n    test rax, rax\n    jz .Lyev_io_pw_eio\n    neg rax\n    jmp .Lyev_io_pw_ret\n.Lyev_io_pw_advance:\n    add rbx, rax\n    jmp .Lyev_io_pw_loop\n.Lyev_io_pw_eio:\n    mov rax, 5\n    jmp .Lyev_io_pw_ret\n.Lyev_io_pw_einval:\n    mov rax, 22\n    jmp .Lyev_io_pw_ret\n.Lyev_io_pw_ok:\n    xor eax, eax\n.Lyev_io_pw_ret:\n    pop r15\n    pop r14\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_rt_io_lock_range:\n    mov r8, rcx\n    test r8, r8\n    jz .Lyev_io_lk_shared\n    mov r8, 1\n    jmp yev_io_lock_common\n.Lyev_io_lk_shared:\n    xor r8d, r8d\n    jmp yev_io_lock_common\nyev_rt_io_unlock_range:\n    mov r8, 2\nyev_io_lock_common:\n    cmp rdi, 0\n    jl .Lyev_io_lk_einval\n    test rsi, rsi\n    js .Lyev_io_lk_einval\n    cmp rdx, 0\n    jle .Lyev_io_lk_einval\n    sub rsp, 40\n    mov dword ptr [rsp], r8d\n    mov dword ptr [rsp + 4], 0\n    mov [rsp + 8], rsi\n    mov [rsp + 16], rdx\n    mov dword ptr [rsp + 24], 0\n    mov dword ptr [rsp + 28], 0\n    mov rdx, rsp\n    mov rsi, 6\n    mov rax, 72\n    syscall\n    add rsp, 40\n    test rax, rax\n    jz .Lyev_io_lk_ok\n    neg rax\n    ret\n.Lyev_io_lk_ok:\n    xor eax, eax\n    ret\n.Lyev_io_lk_einval:\n    mov rax, 22\n    ret\nyev_rt_io_close_fd:\n    cmp rdi, 0\n    jl .Lyev_io_cf_einval\n    mov rax, 3\n    syscall\n    test rax, rax\n    jz .Lyev_io_cf_ok\n    neg rax\n    ret\n.Lyev_io_cf_ok:\n    xor eax, eax\n    ret\n.Lyev_io_cf_einval:\n    mov rax, 22\n    ret\nyev_rt_io_fsync_fd:\n    cmp rdi, 0\n    jl .Lyev_io_ff_einval\n.Lyev_io_ff_loop:\n    mov rax, 74\n    syscall\n    cmp rax, -4\n    je .Lyev_io_ff_loop\n    test rax, rax\n    jz .Lyev_io_ff_ok\n    neg rax\n    ret\n.Lyev_io_ff_ok:\n    xor eax, eax\n    ret\n.Lyev_io_ff_einval:\n    mov rax, 22\n    ret\nyev_rt_io_ftruncate:\n    cmp rdi, 0\n    jl .Lyev_io_ft_einval\n    test rsi, rsi\n    js .Lyev_io_ft_einval\n    mov rax, 77\n    syscall\n    test rax, rax\n    jz .Lyev_io_ft_ok\n    neg rax\n    ret\n.Lyev_io_ft_ok:\n    xor eax, eax\n    ret\n.Lyev_io_ft_einval:\n    mov rax, 22\n    ret\n");
     return join_texts(parts);
 }
 fn skip_balanced(ctx: &mut Ctx, src: &String, pos: Int, open: &String,
@@ -15575,7 +15628,7 @@ fn compile_class_literal(ctx: &mut Ctx, src: &String, pos: Int,
             // Imported lazy field: hidden cache starts
             // empty, as the declaring file's desugar
             // would have written in the literal.
-            let empty_cache: String = "[[]]";
+            let empty_cache: String = "[]";
             ctx.cache_pos = 0 - 1;
             ctx.cache2_pos = 0 - 1;
             value_r = compile_expr(ctx, &empty_cache, 0);
@@ -15860,7 +15913,7 @@ fn compile_struct_literal(ctx: &mut Ctx, src: &String, pos: Int,
         if seen[i] == 0 {
             // Imported lazy field: empty cache.
             ctx.want = ctx.fld_ty[ctx.tys_off[ty] + i];
-            let empty_cache: String = "[[]]";
+            let empty_cache: String = "[]";
             ctx.cache_pos = 0 - 1;
             ctx.cache2_pos = 0 - 1;
             var cache_r: Res =
@@ -19022,7 +19075,13 @@ fn bound_satisfied(ctx: &mut Ctx, ty: Int, trait_idx: Int) -> Bool {
     while cur >= 0 && steps <= ctx.tys_kind.len() {
         var i: Int = 0;
         while i < ctx.imp_trait.len() {
-            if ctx.imp_trait[i] == trait_idx
+            if (ctx.imp_trait[i] == trait_idx
+                || (ctx.imp_trait[i] >= 0
+                    && str_eq(
+                       &ctx.tr_name[ctx.imp_trait[i]],
+                       &("YevAssocTrait"
+                         + &ctx.tr_name[trait_idx]
+                         + &type_name(ctx, cur)))))
                 && (ctx.imp_owner[i] == cur
                     || (ctx.tys_tmpl[cur] >= 0
                         && ctx.imp_owner[i]
@@ -20349,6 +20408,10 @@ struct Meta {
 
 fn meta_die_at(line: Int, col: Int, code: &String,
                msg: &String) -> Int {
+    if YevCurFile::path.len() > 0 {
+        eprint(&YevCurFile::path);
+        eprint(": ");
+    }
     eprint("error[");
     eprint(code);
     eprint("]: ");
@@ -21838,6 +21901,15 @@ fn meta_derive_struct_src(m: &Meta, pos: Int,
                         out = out + " + \", \"";
                     }
                     var label: String = dup(&field_names[i]);
+                    // A lazy field's hidden cache prints
+                    // under Stage 0's `$lazy$<name>`
+                    // label (closure25).
+                    if meta_starts(&label,
+                                   &"__yev_lazy_") {
+                        label = "$lazy$"
+                            + &label.slice(11,
+                                           label.len());
+                    }
                     label = label + ": ";
                     out = out + " + ";
                     out = out + meta_escape_string(&label);
@@ -33271,6 +33343,10 @@ fn lt_type_end(toks: &List<MTok>, i: Int) -> Int {
         return j;
     }
     if mt_kind(toks, j) == 0 {
+        if lt_is(toks, j, &"dyn")
+            && mt_kind(toks, j + 1) == 0 {
+            j = j + 1;
+        }
         j = j + 1;
         // Qualified type names A::B (rare in types).
         while lt_is(toks, j, &"::")
@@ -40132,6 +40208,35 @@ fn lt_op_rhs_end(toks: &List<MTok>, start: Int,
     return j;
 }
 
+// Does this type (or an ancestor) derive Eq? The
+// derive-generated `eq` method only appears after the
+// meta derive expansion, which runs after this pass, so
+// `a == b` on a derive-Eq type found no operator method
+// and fell through to the cores' equality rejection
+// (closure25). The rewrite below targets the generated
+// `eq(&other)` directly.
+fn lt_type_derives_eq(d: &LtDecls, head: &String) -> Bool {
+    var cur: String = dup(head);
+    var steps: Int = 0;
+    while cur.len() > 0 && steps < 64 {
+        let ti: Int = lt_find_type(d, &cur);
+        if ti < 0 {
+            return false;
+        }
+        let derives: List<String> = lt_split(
+            &d.ty_derive[ti], 44);
+        if lt_in_list(&derives, &"Eq") {
+            return true;
+        }
+        if d.ty_parent[ti].len() == 0 {
+            return false;
+        }
+        cur = lt_type_head(&d.ty_parent[ti]);
+        steps = steps + 1;
+    }
+    return false;
+}
+
 fn lt_pass_operators(toks: &List<MTok>) -> LtOut {
     let d: LtDecls = lt_scan_decls(toks);
     let vars: LtVars = lt_var_types(toks, &d);
@@ -40163,7 +40268,10 @@ fn lt_pass_operators(toks: &List<MTok>) -> LtOut {
                     || (str_eq(&t, &"!=")
                         && lt_op_method_for(&d, &scopes,
                                             i, &head,
-                                            &"eq") >= 0) {
+                                            &"eq") >= 0)
+                    || ((str_eq(&t, &"==")
+                         || str_eq(&t, &"!="))
+                        && lt_type_derives_eq(&d, &head)) {
                     if prec > max_prec {
                         max_prec = prec;
                     }
@@ -40324,10 +40432,17 @@ fn lt_pass_operators(toks: &List<MTok>) -> LtOut {
                         negate = true;
                     }
                 }
+                var derive_eq: Bool = false;
                 if mi >= 0 {
                     mname = dup(&d.fn_name[mi]);
+                } else if (str_eq(&t, &"==")
+                           || str_eq(&t, &"!="))
+                    && lt_type_derives_eq(&d, &head) {
+                    derive_eq = true;
+                    mname = "eq";
+                    negate = str_eq(&t, &"!=");
                 }
-                if mi >= 0 {
+                if mi >= 0 || derive_eq {
                     if prec == 4 {
                         // Ordering needs the full set.
                         if lt_op_method_for(&d, &scopes,
@@ -40350,18 +40465,20 @@ fn lt_pass_operators(toks: &List<MTok>) -> LtOut {
                     let rhs_a: Int = i + 1;
                     let rhs_b: Int = lt_op_rhs_end(
                         toks, rhs_a, prec);
-                    let params: List<Int> =
-                        lt_fn_params(&d, mi);
-                    var borrow: Bool = false;
-                    var k: Int = 0;
-                    while k < params.len() {
-                        if d.par_self[params[k]] == 0
-                            && lt_starts(
-                                &d.par_ty[params[k]],
-                                &"&") {
-                            borrow = true;
+                    var borrow: Bool = derive_eq;
+                    if mi >= 0 {
+                        let params: List<Int> =
+                            lt_fn_params(&d, mi);
+                        var k: Int = 0;
+                        while k < params.len() {
+                            if d.par_self[params[k]] == 0
+                                && lt_starts(
+                                    &d.par_ty[params[k]],
+                                    &"&") {
+                                borrow = true;
+                            }
+                            k = k + 1;
                         }
-                        k = k + 1;
                     }
                     let lhs_text: String = lt_join_sp(
                         toks, lhs_a, i);
@@ -42483,7 +42600,17 @@ fn lt_derive_class(toks: &List<MTok>, d: &LtDecls,
                     methods = methods + ", ";
                 }
                 methods = methods + "\" + \"";
-                methods = methods + &fields.name[fi];
+                // A lazy field's hidden cache prints
+                // under Stage 0's `$lazy$<name>` label.
+                if lt_starts(&fields.name[fi],
+                             &"__yev_lazy_") {
+                    methods = methods + "$lazy$";
+                    methods = methods
+                        + &fields.name[fi].slice(
+                              11, fields.name[fi].len());
+                } else {
+                    methods = methods + &fields.name[fi];
+                }
                 methods = methods + ": \" + ";
                 var value: String = "self.";
                 value = value + &fields.name[fi];
@@ -44304,8 +44431,11 @@ fn lt_pass_derive_super(toks: &List<MTok>) -> LtOut {
 //   before main (declaration order). `Owner::count`
 //   rewrites to the cell name.
 // - `lazy v: T = init` becomes a hidden
-//   `__yev_lazy_v: List<List<T>>` field (literals gain
-//   `[[]]`) plus a property getter that computes once
+//   `__yev_lazy_v: List<T>` field (literals gain `[]`;
+//   empty is uncomputed, `[value]` is computed --
+//   Stage 0's own `$lazy$v` representation, so derive
+//   Debug/Eq observe the same cache state) plus a
+//   property getter that computes once
 //   and caches; assignment stays read-only, as Stage 0.
 // - `companion S { ... }` becomes `impl S { ... }` with
 //   its static/lazy members handled as above.
@@ -44325,6 +44455,95 @@ struct LtSL {
 fn lt_sl_new() -> LtSL {
     return LtSL { owners: [], names: [], kinds: [],
                   append: "", init_text: "" };
+}
+
+// ---- closure25: Array<T, N> ----
+//
+// `Array<T, N>` rewrites to `List<T>` (indexing, len,
+// iteration and element assignment already match), with
+// the length checked at every literal the desugar can
+// see in a typed position: annotated declarations and
+// defaults, returns, call arguments against a declared
+// parameter, assignments to an Array-typed place, and
+// struct-literal fields. A length that flows through a
+// variable or an untyped position is not checked here
+// (the cores then see a plain List), and Array equality
+// / printing keep the cores' List behaviour except for
+// the direct println guard in the pass -- both named
+// remainders, never a silent length change.
+
+fn lt_parse_nonneg_int(s: &String) -> Int {
+    if s.len() == 0 {
+        return 0 - 1;
+    }
+    var value: Int = 0;
+    var i: Int = 0;
+    while i < s.len() {
+        let b: Int = s.byte_at(i);
+        if b < 48 || b > 57 {
+            return 0 - 1;
+        }
+        value = value * 10 + (b - 48);
+        i = i + 1;
+    }
+    return value;
+}
+
+fn lt_array_check_literal(toks: &List<MTok>, lit_i: Int,
+                          ty_in: &String) -> Unit {
+    var ty: String = dup(ty_in);
+    while lt_starts(&ty, &"&") {
+        ty = ty.slice(1, ty.len());
+        if lt_starts(&ty, &"mut") {
+            ty = ty.slice(3, ty.len());
+        }
+    }
+    if lt_starts(&ty, &"?") {
+        ty = ty.slice(1, ty.len());
+    }
+    let head: String = lt_type_head(&ty);
+    let args: List<String> = lt_type_args(&ty);
+    let is_array: Bool = str_eq(&head, &"Array")
+        && args.len() == 2;
+    let is_list: Bool = str_eq(&head, &"List")
+        && args.len() == 1;
+    if !is_array && !is_list {
+        return;
+    }
+    let close: Int = lt_match(toks, lit_i);
+    if close <= lit_i {
+        return;
+    }
+    let pieces: LtRanges = lt_split_top(
+        toks, lit_i + 1, close - 1, &",");
+    var count: Int = 0;
+    var k: Int = 0;
+    while k < pieces.starts.len() {
+        if pieces.starts[k] < pieces.ends[k] {
+            count = count + 1;
+        }
+        k = k + 1;
+    }
+    if is_array {
+        let want: Int = lt_parse_nonneg_int(&args[1]);
+        if want >= 0 && count != want {
+            var msg: String = "array literal has ";
+            msg = msg + &int_to_string(count)
+                + " element(s), expected Array<_, "
+                + &args[1] + ">";
+            lt_die(toks, lit_i, &"E102", &msg);
+        }
+    }
+    k = 0;
+    while k < pieces.starts.len() {
+        let pa: Int = pieces.starts[k];
+        let pb: Int = pieces.ends[k];
+        if pa < pb && lt_is(toks, pa, &"[")
+            && lt_match(toks, pa) == pb {
+            lt_array_check_literal(toks, pa, &args[0]);
+        }
+        k = k + 1;
+    }
 }
 
 // Scan members in [a, b) of owner for static/lazy fields,
@@ -44361,14 +44580,17 @@ fn lt_scan_static_lazy(toks: &List<MTok>, d: &LtDecls,
         }
         if (is_static || is_lazy) && mt_kind(toks, j) == 0
             && lt_is(toks, j + 1, &":") {
-            if generic_owner {
-                var msg: String =
-                    "static/lazy fields on generic owner `";
-                msg = msg + owner;
-                msg = msg
-                    + "` are not supported by the self-hosted tools yet";
-                lt_die(toks, start, &"E205", &msg);
-            }
+            // Generic owners (closure25): a static field
+            // is one cell per owner, shared across
+            // instantiations exactly as Stage 0 (its type
+            // cannot mention the owner's parameters --
+            // Stage 0 rejects that as an unknown type,
+            // and the generated cell const rejects it the
+            // same way). A lazy field on a generic owner
+            // cannot use a property getter (the compiler
+            // core does not monomorphise properties on a
+            // generic type), so it becomes a getter
+            // method plus an access rewrite below.
             let fname: String = lt_txt(toks, j);
             let ta: Int = j + 2;
             let te: Int = lt_type_end(toks, ta);
@@ -44438,23 +44660,34 @@ fn lt_scan_static_lazy(toks: &List<MTok>, d: &LtDecls,
                 }
                 sl.owners.push(dup(owner));
                 sl.names.push(dup(&fname));
-                sl.kinds.push("lazy");
+                if generic_owner {
+                    sl.kinds.push("lazy_generic");
+                } else {
+                    sl.kinds.push("lazy");
+                }
                 var hidden: String = "";
                 if vis.len() > 0 {
                     hidden = hidden + &vis + " ";
                 }
                 hidden = hidden + "__yev_lazy_" + &fname
-                    + ": List<List<" + &fty + ">>,";
+                    + ": List<" + &fty + ">,";
                 lt_edit(e, start, member_end, &hidden,
                         lt_line(toks, start));
                 var getter: String = "impl ";
-                getter = getter + owner + " { get "
-                    + &fname + " -> " + &fty
+                if generic_owner {
+                    getter = getter + owner
+                        + " { fn __yev_lazy_get_" + &fname
+                        + "(self: &Self) -> " + &fty;
+                } else {
+                    getter = getter + owner + " { get "
+                        + &fname + " -> " + &fty;
+                }
+                getter = getter
                     + " { if self.__yev_lazy_" + &fname
-                    + "[0].len() == 0 { self.__yev_lazy_"
-                    + &fname + "[0] = [" + &init_text
+                    + ".len() == 0 { self.__yev_lazy_"
+                    + &fname + " = [" + &init_text
                     + "]; } return self.__yev_lazy_"
-                    + &fname + "[0][0]; } }\n";
+                    + &fname + "[0]; } }\n";
                 sl.append = sl.append + &getter;
             }
             i = member_end;
@@ -44483,6 +44716,1635 @@ fn lt_scan_static_lazy(toks: &List<MTok>, d: &LtDecls,
             i = i + 1;
         }
     }
+}
+
+// ---- closure25: associated types ----
+//
+// `trait Iter { type Item; fn next(...) ->
+// Option<Self::Item>; }` plus `impl Iter for Counter
+// { type Item = Int; ... }` desugars to:
+// - the type declarations are removed;
+// - `Self::Item` in the trait becomes a placeholder
+//   struct type, so a bound `T: Iter` template checks
+//   against `Option<YevAssocIterItem>` and `T::Item`
+//   in that template rewrites to the same placeholder;
+// - each impl is retargeted at a generated concrete
+//   trait whose signatures carry the impl's associated
+//   types, so a wrong signature is still a trait
+//   mismatch and a missing associated type (no default)
+//   is Stage 0's E102;
+// - `Counter::Item` rewrites to the assigned type,
+//   including in instantiations the generic pass
+//   creates later (the assignment is recorded in a
+//   marker const the next iteration reads back).
+// An impl of a trait declared in another file resolves
+// through the extern summary / merged program, where
+// the trait declaration is visible to this pass.
+
+fn lt_assoc_marker_parse(name: &String,
+                         parts: &mut List<String>) -> Bool {
+    // __yev_lt_assoc_<olen>_<owner>_<ilen>_<item> or
+    // __yev_lt_assoc_trait_<tlen>_<trait>_<ilen>_<item>
+    var rest: String = dup(name);
+    var is_trait: Bool = false;
+    if lt_starts(&rest, &"__yev_lt_assoc_trait_") {
+        is_trait = true;
+        rest = rest.slice(21, rest.len());
+    } else if lt_starts(&rest, &"__yev_lt_assoc_") {
+        rest = rest.slice(15, rest.len());
+    } else {
+        return false;
+    }
+    var i: Int = 0;
+    var olen: Int = 0;
+    while i < rest.len()
+        && rest.byte_at(i) >= 48
+        && rest.byte_at(i) <= 57 {
+        olen = olen * 10 + (rest.byte_at(i) - 48);
+        i = i + 1;
+    }
+    if i + 1 + olen >= rest.len() {
+        return false;
+    }
+    let owner: String = rest.slice(i + 1, i + 1 + olen);
+    rest = rest.slice(i + 2 + olen, rest.len());
+    i = 0;
+    var ilen: Int = 0;
+    while i < rest.len()
+        && rest.byte_at(i) >= 48
+        && rest.byte_at(i) <= 57 {
+        ilen = ilen * 10 + (rest.byte_at(i) - 48);
+        i = i + 1;
+    }
+    if i + 1 + ilen > rest.len() {
+        return false;
+    }
+    let item: String = rest.slice(i + 1, i + 1 + ilen);
+    parts.push(if is_trait { "trait" } else { "owner" });
+    parts.push(owner);
+    parts.push(item);
+    return true;
+}
+
+fn lt_pass_assoc(toks: &List<MTok>) -> LtOut {
+    // Cheap trigger scan.
+    var triggered: Bool = false;
+    var depth: Int = 0;
+    var i: Int = 0;
+    while i < toks.len() && !triggered {
+        if lt_is(toks, i, &"{") {
+            depth = depth + 1;
+        } else if lt_is(toks, i, &"}") {
+            depth = depth - 1;
+        }
+        if mt_kind(toks, i) == 0 {
+            let t: String = lt_txt(toks, i);
+            if depth >= 1 && str_eq(&t, &"type")
+                && mt_kind(toks, i + 1) == 0
+                && (lt_is(toks, i + 2, &";")
+                    || lt_is(toks, i + 2, &"=")) {
+                triggered = true;
+            } else if lt_starts(&t, &"__yev_lt_assoc_") {
+                triggered = true;
+            } else if str_eq(&t, &"Self")
+                && lt_is(toks, i + 1, &"::") {
+                triggered = true;
+            } else if lt_is(toks, i + 1, &"::")
+                && mt_kind(toks, i + 2) == 0
+                && lt_txt(toks, i + 2).len() > 0
+                && lt_txt(toks, i + 2).byte_at(0) >= 65
+                && lt_txt(toks, i + 2).byte_at(0) <= 90
+                && (lt_is(toks, i - 1, &":")
+                    || lt_is(toks, i - 1, &"<")
+                    || lt_is(toks, i - 1, &",")
+                    || lt_is(toks, i - 1, &"->")
+                    || lt_is(toks, i - 1, &"(")
+                    || lt_is(toks, i - 1, &"=")
+                    || lt_is(toks, i - 1, &"return")) {
+                triggered = true;
+            }
+        }
+        i = i + 1;
+    }
+    if !triggered {
+        return LtOut { toks: [], changed: 0 };
+    }
+    let d: LtDecls = lt_scan_decls(toks);
+    var e: LtEdits = lt_edits_new();
+    var append: String = "";
+    var tr_names: List<String> = [];
+    var tr_items: List<String> = [];
+    var tr_defaults: List<String> = [];
+    var ow_names: List<String> = [];
+    var ow_items: List<String> = [];
+    var ow_tys: List<String> = [];
+    var rem_a: List<Int> = [];
+    var rem_b: List<Int> = [];
+    // Markers recorded by an earlier iteration.
+    i = 0;
+    while i + 4 < toks.len() {
+        if lt_is(toks, i, &"const")
+            && mt_kind(toks, i + 1) == 0
+            && lt_starts(&lt_txt(toks, i + 1),
+                         &"__yev_lt_assoc_") {
+            var parts: List<String> = [];
+            if lt_assoc_marker_parse(
+                   &lt_txt(toks, i + 1), &mut parts) {
+                var j: Int = i + 2;
+                while j < toks.len()
+                    && !lt_is(toks, j, &";") {
+                    if mt_kind(toks, j) == 2 {
+                        let value: String =
+                            meta_unescape_string(
+                                &lt_txt(toks, j));
+                        if str_eq(&parts[0], &"trait") {
+                            tr_names.push(
+                                dup(&parts[1]));
+                            tr_items.push(
+                                dup(&parts[2]));
+                            tr_defaults.push(value);
+                        } else {
+                            ow_names.push(
+                                dup(&parts[1]));
+                            ow_items.push(
+                                dup(&parts[2]));
+                            ow_tys.push(value);
+                        }
+                    }
+                    j = j + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    // Trait associated-type declarations.
+    var ti: Int = 0;
+    while ti < d.ty_name.len() {
+        if (str_eq(&d.ty_kind[ti], &"trait")
+            || str_eq(&d.ty_kind[ti], &"interface"))
+            && d.ty_body_a[ti] >= 0 {
+            var j: Int = d.ty_body_a[ti];
+            var mdepth: Int = 0;
+            while j < d.ty_body_b[ti] {
+                if lt_is(toks, j, &"{") {
+                    mdepth = mdepth + 1;
+                } else if lt_is(toks, j, &"}") {
+                    mdepth = mdepth - 1;
+                }
+                if mdepth == 0 && lt_is(toks, j, &"type")
+                    && mt_kind(toks, j + 1) == 0
+                    && (lt_is(toks, j + 2, &";")
+                        || lt_is(toks, j + 2, &"=")) {
+                    let item: String = lt_txt(toks, j + 1);
+                    var def: String = "";
+                    var semi: Int = j + 2;
+                    if lt_is(toks, j + 2, &"=") {
+                        let te: Int =
+                            lt_type_end(toks, j + 3);
+                        def = lt_join(toks, j + 3, te);
+                        semi = te;
+                    }
+                    if lt_is(toks, semi, &";") {
+                        semi = semi + 1;
+                    }
+                    var known: Bool = false;
+                    var k: Int = 0;
+                    while k < tr_names.len() {
+                        if str_eq(&tr_names[k],
+                                  &d.ty_name[ti])
+                            && str_eq(&tr_items[k],
+                                      &item) {
+                            known = true;
+                        }
+                        k = k + 1;
+                    }
+                    if !known {
+                        tr_names.push(dup(&d.ty_name[ti]));
+                        tr_items.push(dup(&item));
+                        tr_defaults.push(dup(&def));
+                        var marker: String =
+                            "const __yev_lt_assoc_trait_";
+                        marker = marker
+                            + &int_to_string(
+                                  d.ty_name[ti].len())
+                            + "_" + &d.ty_name[ti]
+                            + "_"
+                            + &int_to_string(item.len())
+                            + "_" + &item
+                            + ": String = "
+                            + &meta_escape_string(&def)
+                            + ";\n";
+                        append = append + &marker;
+                    }
+                    var placeholder: String = "YevAssoc";
+                    placeholder = placeholder
+                        + &d.ty_name[ti] + &item;
+                    if lt_find_type(&d, &placeholder) < 0 {
+                        append = append + "struct "
+                            + &placeholder + " { }\n";
+                    }
+                    rem_a.push(j);
+                    rem_b.push(semi);
+                    lt_edit(&mut e, j, semi, &"",
+                            lt_line(toks, j));
+                    j = semi - 1;
+                }
+                j = j + 1;
+            }
+        }
+        ti = ti + 1;
+    }
+    // Impl associated-type assignments.
+    var ii: Int = 0;
+    while ii < d.imp_trait.len() {
+        if d.imp_trait[ii].len() > 0
+            && d.imp_body_a[ii] >= 0 {
+            let trait_name: String =
+                dup(&d.imp_trait[ii]);
+            let owner: String = dup(&d.imp_owner[ii]);
+            var j: Int = d.imp_body_a[ii];
+            var mdepth: Int = 0;
+            while j < d.imp_body_b[ii] {
+                if lt_is(toks, j, &"{") {
+                    mdepth = mdepth + 1;
+                } else if lt_is(toks, j, &"}") {
+                    mdepth = mdepth - 1;
+                }
+                if mdepth == 0 && lt_is(toks, j, &"type")
+                    && mt_kind(toks, j + 1) == 0
+                    && lt_is(toks, j + 2, &"=") {
+                    let item: String = lt_txt(toks, j + 1);
+                    let te: Int = lt_type_end(toks, j + 3);
+                    let ty: String =
+                        lt_join(toks, j + 3, te);
+                    var semi: Int = te;
+                    if lt_is(toks, semi, &";") {
+                        semi = semi + 1;
+                    }
+                    // Declared by the trait?
+                    var trait_known: Bool = false;
+                    var item_known: Bool = false;
+                    var tdecl: Int = 0;
+                    while tdecl < d.ty_name.len() {
+                        if str_eq(&d.ty_name[tdecl],
+                                  &trait_name)
+                            && (str_eq(&d.ty_kind[tdecl],
+                                       &"trait")
+                                || str_eq(
+                                       &d.ty_kind[tdecl],
+                                       &"interface")) {
+                            trait_known = true;
+                        }
+                        tdecl = tdecl + 1;
+                    }
+                    var k: Int = 0;
+                    while k < tr_names.len() {
+                        if str_eq(&tr_names[k],
+                                  &trait_name) {
+                            trait_known = true;
+                            if str_eq(&tr_items[k],
+                                      &item) {
+                                item_known = true;
+                            }
+                        }
+                        k = k + 1;
+                    }
+                    if trait_known && !item_known {
+                        var msg: String = "trait `";
+                        msg = msg + &trait_name
+                            + "` has no associated type `"
+                            + &item + "`";
+                        lt_die(toks, j, &"E101", &msg);
+                    }
+                    var known: Bool = false;
+                    k = 0;
+                    while k < ow_names.len() {
+                        if str_eq(&ow_names[k], &owner)
+                            && str_eq(&ow_items[k],
+                                      &item) {
+                            known = true;
+                        }
+                        k = k + 1;
+                    }
+                    if !known {
+                        ow_names.push(dup(&owner));
+                        ow_items.push(dup(&item));
+                        ow_tys.push(dup(&ty));
+                        var marker: String =
+                            "const __yev_lt_assoc_";
+                        marker = marker
+                            + &int_to_string(owner.len())
+                            + "_" + &owner + "_"
+                            + &int_to_string(item.len())
+                            + "_" + &item
+                            + ": String = "
+                            + &meta_escape_string(&ty)
+                            + ";\n";
+                        append = append + &marker;
+                    }
+                    rem_a.push(j);
+                    rem_b.push(semi);
+                    lt_edit(&mut e, j, semi, &"",
+                            lt_line(toks, j));
+                    j = semi - 1;
+                }
+                j = j + 1;
+            }
+            // Retarget at a generated concrete trait
+            // when the trait declares associated types.
+            var trait_ti: Int = 0 - 1;
+            ti = 0;
+            while ti < d.ty_name.len() {
+                if str_eq(&d.ty_name[ti], &trait_name)
+                    && (str_eq(&d.ty_kind[ti], &"trait")
+                        || str_eq(&d.ty_kind[ti],
+                                  &"interface")) {
+                    trait_ti = ti;
+                }
+                ti = ti + 1;
+            }
+            var has_assoc: Bool = false;
+            var k: Int = 0;
+            while k < tr_names.len() {
+                if str_eq(&tr_names[k], &trait_name) {
+                    has_assoc = true;
+                }
+                k = k + 1;
+            }
+            if trait_ti >= 0 && has_assoc {
+                // Defaults register as the owner's
+                // associated type, so Owner::Item
+                // resolves without an explicit assignment.
+                var dk: Int = 0;
+                while dk < tr_names.len() {
+                    if str_eq(&tr_names[dk], &trait_name)
+                        && tr_defaults[dk].len() > 0 {
+                        var found: Bool = false;
+                        var oj: Int = 0;
+                        while oj < ow_names.len() {
+                            if str_eq(&ow_names[oj],
+                                      &owner)
+                                && str_eq(&ow_items[oj],
+                                          &tr_items[dk]) {
+                                found = true;
+                            }
+                            oj = oj + 1;
+                        }
+                        if !found {
+                            ow_names.push(dup(&owner));
+                            ow_items.push(
+                                dup(&tr_items[dk]));
+                            ow_tys.push(
+                                dup(&tr_defaults[dk]));
+                            var marker: String =
+                                "const __yev_lt_assoc_";
+                            marker = marker
+                                + &int_to_string(
+                                      owner.len())
+                                + "_" + &owner + "_"
+                                + &int_to_string(
+                                      tr_items[dk].len())
+                                + "_" + &tr_items[dk]
+                                + ": String = "
+                                + &meta_escape_string(
+                                      &tr_defaults[dk])
+                                + ";\n";
+                            append = append + &marker;
+                        }
+                    }
+                    dk = dk + 1;
+                }
+                // Missing associated types.
+                k = 0;
+                while k < tr_names.len() {
+                    if str_eq(&tr_names[k], &trait_name)
+                        && tr_defaults[k].len() == 0 {
+                        var found: Bool = false;
+                        var oj: Int = 0;
+                        while oj < ow_names.len() {
+                            if str_eq(&ow_names[oj],
+                                      &owner)
+                                && str_eq(&ow_items[oj],
+                                          &tr_items[k]) {
+                                found = true;
+                            }
+                            oj = oj + 1;
+                        }
+                        if !found {
+                            var msg: String = "impl ";
+                            msg = msg + &trait_name
+                                + " for " + &owner
+                                + " is missing associated type `"
+                                + &tr_items[k]
+                                + "`; add `type "
+                                + &tr_items[k]
+                                + " = ...;`";
+                            lt_die(toks, d.imp_start[ii],
+                                   &"E102", &msg);
+                        }
+                    }
+                    k = k + 1;
+                }
+                var gen: String = "YevAssocTrait";
+                gen = gen + &trait_name + &owner;
+                if lt_find_type(&d, &gen) < 0 {
+                    var text: String = "trait ";
+                    text = text + &gen + " {\n";
+                    var j2: Int = d.ty_body_a[trait_ti];
+                    while j2 < d.ty_body_b[trait_ti] {
+                        var removed: Bool = false;
+                        var rk: Int = 0;
+                        while rk < rem_a.len() {
+                            if j2 >= rem_a[rk]
+                                && j2 < rem_b[rk] {
+                                removed = true;
+                            }
+                            rk = rk + 1;
+                        }
+                        if removed {
+                            j2 = j2 + 1;
+                        } else if lt_is(toks, j2, &"Self")
+                            && lt_is(toks, j2 + 1, &"::")
+                            && mt_kind(toks, j2 + 2)
+                                == 0 {
+                            let item: String =
+                                lt_txt(toks, j2 + 2);
+                            var repl: String = "";
+                            var oj: Int = 0;
+                            while oj < ow_names.len() {
+                                if str_eq(&ow_names[oj],
+                                          &owner)
+                                    && str_eq(
+                                           &ow_items[oj],
+                                           &item) {
+                                    repl =
+                                        dup(&ow_tys[oj]);
+                                }
+                                oj = oj + 1;
+                            }
+                            if repl.len() == 0 {
+                                oj = 0;
+                                while oj
+                                    < tr_names.len() {
+                                    if str_eq(
+                                           &tr_names[oj],
+                                           &trait_name)
+                                        && str_eq(
+                                               &tr_items[
+                                                   oj],
+                                               &item) {
+                                        repl = dup(
+                                            &tr_defaults[
+                                                oj]);
+                                    }
+                                    oj = oj + 1;
+                                }
+                            }
+                            if repl.len() == 0 {
+                                repl = "YevAssoc"
+                                    + &trait_name
+                                    + &item;
+                            }
+                            text = text + &repl + " ";
+                            j2 = j2 + 3;
+                        } else {
+                            text = text
+                                + &lt_txt(toks, j2)
+                                + " ";
+                            j2 = j2 + 1;
+                        }
+                    }
+                    text = text + "}\n";
+                    append = append + &text;
+                }
+                var hj: Int = d.imp_start[ii];
+                while hj < d.imp_body_a[ii] {
+                    if mt_kind(toks, hj) == 0
+                        && str_eq(&lt_txt(toks, hj),
+                                  &trait_name) {
+                        lt_edit(&mut e, hj, hj + 1, &gen,
+                                lt_line(toks, hj));
+                        hj = d.imp_body_a[ii];
+                    } else {
+                        hj = hj + 1;
+                    }
+                }
+            }
+        }
+        ii = ii + 1;
+    }
+    if tr_names.len() == 0 && ow_names.len() == 0 {
+        return lt_apply_edits(toks, &e, &append, 1);
+    }
+    // References: Self::Item, Owner::Item, T::Item.
+    i = 0;
+    while i + 2 < toks.len() {
+        if mt_kind(toks, i) == 0
+            && lt_is(toks, i + 1, &"::")
+            && mt_kind(toks, i + 2) == 0
+            && !lt_is(toks, i - 1, &".") {
+            var removed: Bool = false;
+            var rk: Int = 0;
+            while rk < rem_a.len() {
+                if i >= rem_a[rk] && i < rem_b[rk] {
+                    removed = true;
+                }
+                rk = rk + 1;
+            }
+            if !removed {
+                let head: String = lt_txt(toks, i);
+                let item: String = lt_txt(toks, i + 2);
+                var repl: String = "";
+                if str_eq(&head, &"Self") {
+                    // Inside a trait: placeholder.
+                    ti = 0;
+                    while ti < d.ty_name.len() {
+                        if (str_eq(&d.ty_kind[ti],
+                                   &"trait")
+                            || str_eq(&d.ty_kind[ti],
+                                      &"interface"))
+                            && d.ty_body_a[ti] >= 0
+                            && i >= d.ty_body_a[ti]
+                            && i < d.ty_body_b[ti] {
+                            var k: Int = 0;
+                            while k < tr_names.len() {
+                                if str_eq(
+                                       &tr_names[k],
+                                       &d.ty_name[ti])
+                                    && str_eq(
+                                           &tr_items[k],
+                                           &item) {
+                                    repl = "YevAssoc"
+                                        + &d.ty_name[ti]
+                                        + &item;
+                                }
+                                k = k + 1;
+                            }
+                        }
+                        ti = ti + 1;
+                    }
+                    // Inside an impl: assigned type.
+                    ii = 0;
+                    while ii < d.imp_trait.len() {
+                        if d.imp_body_a[ii] >= 0
+                            && i >= d.imp_body_a[ii]
+                            && i < d.imp_body_b[ii] {
+                            var k: Int = 0;
+                            while k < ow_names.len() {
+                                if str_eq(&ow_names[k],
+                                          &d.imp_owner[
+                                              ii])
+                                    && str_eq(
+                                           &ow_items[k],
+                                           &item) {
+                                    repl =
+                                        dup(&ow_tys[k]);
+                                }
+                                k = k + 1;
+                            }
+                        }
+                        ii = ii + 1;
+                    }
+                } else {
+                    var k: Int = 0;
+                    while k < ow_names.len() {
+                        if str_eq(&ow_names[k], &head)
+                            && str_eq(&ow_items[k],
+                                      &item) {
+                            repl = dup(&ow_tys[k]);
+                        }
+                        k = k + 1;
+                    }
+                    if repl.len() == 0 {
+                        // T::Item through a bound.
+                        var fi: Int = 0;
+                        while fi < d.fn_name.len() {
+                            if d.fn_params[fi].len() > 0
+                                && i >= d.fn_start[fi]
+                                && i < d.fn_end[fi] {
+                                let params:
+                                    List<String> =
+                                    lt_split(
+                                        &d.fn_params[fi],
+                                        44);
+                                let bounds:
+                                    List<String> =
+                                    lt_split(
+                                        &d.fn_bounds[fi],
+                                        59);
+                                var pi: Int = 0;
+                                while pi < params.len() {
+                                    if str_eq(
+                                           &params[pi],
+                                           &head)
+                                        && pi
+                                            < bounds.len() {
+                                        let traits:
+                                            List<String> =
+                                            lt_split(
+                                                &bounds[pi],
+                                                43);
+                                        var tj: Int = 0;
+                                        while tj
+                                            < traits
+                                                  .len() {
+                                            let th: String =
+                                                lt_type_head(
+                                                    &traits[
+                                                        tj]);
+                                            var k2: Int =
+                                                0;
+                                            while k2
+                                                < tr_names
+                                                      .len() {
+                                                if str_eq(
+                                                       &tr_names[
+                                                           k2],
+                                                       &th)
+                                                    && str_eq(
+                                                           &tr_items[
+                                                               k2],
+                                                           &item) {
+                                                    repl =
+                                                        "YevAssoc"
+                                                        + &th
+                                                        + &item;
+                                                }
+                                                k2 = k2
+                                                    + 1;
+                                            }
+                                            tj = tj + 1;
+                                        }
+                                    }
+                                    pi = pi + 1;
+                                }
+                            }
+                            fi = fi + 1;
+                        }
+                    }
+                }
+                if repl.len() > 0 {
+                    lt_edit(&mut e, i, i + 3, &repl,
+                            lt_line(toks, i));
+                    i = i + 2;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    // Placeholder in a concrete instantiation: a
+    // generic template's `T::Item` became the
+    // placeholder, and the generic pass copied it into
+    // the instantiated signature. When the enclosing
+    // concrete function's parameter names an owner with
+    // that associated type, the placeholder is that
+    // owner's assigned type.
+    i = 0;
+    while i < toks.len() {
+        if mt_kind(toks, i) == 0
+            && lt_starts(&lt_txt(toks, i), &"YevAssoc")
+            && !lt_is(toks, i - 1, &"struct") {
+            let pname: String = lt_txt(toks, i);
+            var trait_name: String = "";
+            var item_name: String = "";
+            var k: Int = 0;
+            while k < tr_names.len() {
+                var want: String = "YevAssoc";
+                want = want + &tr_names[k] + &tr_items[k];
+                if str_eq(&want, &pname) {
+                    trait_name = dup(&tr_names[k]);
+                    item_name = dup(&tr_items[k]);
+                }
+                k = k + 1;
+            }
+            if trait_name.len() > 0 {
+                var best: Int = 0 - 1;
+                var fi: Int = 0;
+                while fi < d.fn_name.len() {
+                    if d.fn_params[fi].len() == 0
+                        && i >= d.fn_start[fi]
+                        && i < d.fn_end[fi]
+                        && (best < 0
+                            || d.fn_start[fi]
+                                > d.fn_start[best]) {
+                        best = fi;
+                    }
+                    fi = fi + 1;
+                }
+                if best >= 0 {
+                    let params: List<Int> =
+                        lt_fn_params(&d, best);
+                    var repl: String = "";
+                    var pi: Int = 0;
+                    while pi < params.len() {
+                        let phead: String =
+                            lt_type_head(
+                                &d.par_ty[params[pi]]);
+                        var oj: Int = 0;
+                        while oj < ow_names.len() {
+                            if str_eq(&ow_names[oj],
+                                      &phead)
+                                && str_eq(&ow_items[oj],
+                                          &item_name) {
+                                repl = dup(&ow_tys[oj]);
+                            }
+                            oj = oj + 1;
+                        }
+                        pi = pi + 1;
+                    }
+                    if repl.len() > 0 {
+                        lt_edit(&mut e, i, i + 1, &repl,
+                                lt_line(toks, i));
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    // Call-site return annotation: a generic call whose
+    // declared return carries the placeholder gets
+    // wrapped in a typed let with the concrete owner's
+    // assigned type substituted, so the call's type is
+    // the real associated type (printing, matching and
+    // further calls see Int/String, not the placeholder).
+    i = 0;
+    while i + 1 < toks.len() {
+        if mt_kind(toks, i) == 0
+            && lt_is(toks, i + 1, &"(")
+            && !lt_is(toks, i - 1, &".")
+            && !lt_is(toks, i - 1, &"::")
+            && !lt_is(toks, i - 1, &"fn") {
+            let cname: String = lt_txt(toks, i);
+            var cand: Int = 0 - 1;
+            var ncand: Int = 0;
+            var fj: Int = 0;
+            while fj < d.fn_name.len() {
+                if str_eq(&d.fn_name[fj], &cname)
+                    && d.fn_owner[fj].len() == 0 {
+                    cand = fj;
+                    ncand = ncand + 1;
+                }
+                fj = fj + 1;
+            }
+            if ncand == 1 && cand >= 0
+                && d.fn_params[cand].len() > 0
+                && lt_contains(&d.fn_ret[cand],
+                               &"YevAssoc") {
+                // Already wrapped by an earlier pass?
+                var wrapped: Bool = false;
+                var back: Int = i - 1;
+                var steps: Int = 0;
+                while back >= 0 && steps < 8 {
+                    if lt_starts(&lt_txt(toks, back),
+                                 &"__yev_assoc_ret_") {
+                        wrapped = true;
+                    }
+                    back = back - 1;
+                    steps = steps + 1;
+                }
+                if !wrapped {
+                    let params: List<Int> =
+                        lt_fn_params(&d, cand);
+                    let close: Int =
+                        lt_match(toks, i + 1);
+                    let pieces: LtRanges =
+                        lt_split_top(toks, i + 2,
+                                     close - 1, &",");
+                    let vars: LtVars =
+                        lt_var_types(toks, &d);
+                    var ret_text: String =
+                        dup(&d.fn_ret[cand]);
+                    var substituted: Bool = false;
+                    var pi: Int = 0;
+                    var arg_idx: Int = 0;
+                    while pi < params.len() {
+                        if d.par_self[params[pi]] == 0 {
+                            var pty: String = dup(
+                                &d.par_ty[params[pi]]);
+                            while lt_starts(&pty, &"&") {
+                                pty = pty.slice(
+                                    1, pty.len());
+                                if lt_starts(&pty,
+                                             &"mut") {
+                                    pty = pty.slice(
+                                        3, pty.len());
+                                }
+                            }
+                            if arg_idx
+                                < pieces.starts.len() {
+                                let pa: Int =
+                                    pieces.starts[
+                                        arg_idx];
+                                let pb: Int =
+                                    pieces.ends[arg_idx];
+                                var aa: Int = pa;
+                                if lt_is(toks, aa, &"&") {
+                                    aa = aa + 1;
+                                    if lt_is(toks, aa,
+                                             &"mut") {
+                                        aa = aa + 1;
+                                    }
+                                }
+                                let aty: String =
+                                    lt_infer_type(
+                                        toks, &d, &vars,
+                                        aa, pb);
+                                let ahead: String =
+                                    lt_type_head(&aty);
+                                var oj: Int = 0;
+                                while oj
+                                    < ow_names.len() {
+                                    if str_eq(
+                                           &ow_names[oj],
+                                           &ahead) {
+                                        var want: String =
+                                            "YevAssoc";
+                                        var k: Int = 0;
+                                        while k
+                                            < tr_names
+                                                  .len() {
+                                            if str_eq(
+                                                   &tr_items[
+                                                       k],
+                                                   &ow_items[
+                                                       oj]) {
+                                                want =
+                                                    "YevAssoc"
+                                                    + &tr_names[
+                                                          k]
+                                                    + &tr_items[
+                                                          k];
+                                            }
+                                            k = k + 1;
+                                        }
+                                        if lt_contains(
+                                               &ret_text,
+                                               &want) {
+                                            ret_text =
+                                                lt_replace_all(
+                                                    &ret_text,
+                                                    &want,
+                                                    &ow_tys[
+                                                        oj]);
+                                            substituted =
+                                                true;
+                                        }
+                                    }
+                                    oj = oj + 1;
+                                }
+                            }
+                            arg_idx = arg_idx + 1;
+                        }
+                        pi = pi + 1;
+                    }
+                    if substituted
+                        && !lt_contains(&ret_text,
+                                        &"YevAssoc") {
+                        var tname: String =
+                            "__yev_assoc_ret_";
+                        tname = tname
+                            + &int_to_string(
+                                  lt_line(toks, i));
+                        var text: String = "({ let ";
+                        text = text + &tname + ": "
+                            + &ret_text + " = "
+                            + &lt_join_sp(toks, i, close)
+                            + "; " + &tname + " })";
+                        lt_edit(&mut e, i, close, &text,
+                                lt_line(toks, i));
+                        i = close - 1;
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return lt_apply_edits(
+        toks, &e, &append,
+        lt_line(toks, toks.len() - 1));
+}
+
+// ---------- closure25: boxed dyn Trait ----------
+// `dyn Trait` becomes a generated wrapper struct
+// YevDyn<Trait> whose fields are closures capturing the
+// concrete value by reference (one bound local, so
+// &mut Self methods mutate the same object the other
+// methods read). Coercion sites (annotated binding,
+// return, call argument, struct field, assignment,
+// List<dyn Trait> elements and push) wrap a concrete
+// value whose type implements the trait. The wrapper
+// is copyable where Stage 0's dyn is move-only; that
+// is a gradual superset, named in docs/closure25-c.md.
+
+fn lt_dyn_list_contains(list: &List<String>,
+                        value: &String) -> Bool {
+    var i: Int = 0;
+    while i < list.len() {
+        if str_eq(&list[i], value) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn lt_dyn_ends(s: &String, suffix: &String) -> Bool {
+    if s.len() < suffix.len() {
+        return false;
+    }
+    return str_eq(
+        &s.slice(s.len() - suffix.len(), s.len()), suffix);
+}
+
+fn lt_dyn_match_back(toks: &List<MTok>,
+                     close: Int) -> Int {
+    var depth: Int = 0;
+    var i: Int = close;
+    while i >= 0 {
+        if lt_is(toks, i, &"]") {
+            depth = depth + 1;
+        } else if lt_is(toks, i, &"[") {
+            depth = depth - 1;
+            if depth == 0 {
+                return i;
+            }
+        }
+        i = i - 1;
+    }
+    return 0;
+}
+
+fn lt_dyn_trait_of(ty: &String) -> String {
+    var s: String = dup(ty);
+    while lt_starts(&s, &"&") {
+        s = s.slice(1, s.len());
+        if lt_starts(&s, &"mut") {
+            s = s.slice(3, s.len());
+        }
+    }
+    if !lt_starts(&s, &"dyn") {
+        return "";
+    }
+    s = s.slice(3, s.len());
+    var i: Int = 0;
+    while i < s.len() {
+        let b: Int = s.byte_at(i);
+        if !(b == 95 || (b >= 48 && b <= 57)
+            || (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122)) {
+            return s.slice(0, i);
+        }
+        i = i + 1;
+    }
+    return s;
+}
+
+fn lt_dyn_is_trait(d: &LtDecls, name: &String) -> Bool {
+    var i: Int = 0;
+    while i < d.ty_name.len() {
+        if str_eq(&d.ty_name[i], name)
+            && str_eq(&d.ty_kind[i], &"trait") {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn lt_dyn_implements(d: &LtDecls, owner: &String,
+                     trait_name: &String) -> Bool {
+    var cur: String = dup(owner);
+    var steps: Int = 0;
+    while cur.len() > 0 && steps < 32 {
+        var i: Int = 0;
+        while i < d.imp_trait.len() {
+            if str_eq(&d.imp_trait[i], trait_name)
+                && str_eq(&d.imp_owner[i], &cur) {
+                return true;
+            }
+            i = i + 1;
+        }
+        var parent: String = "";
+        i = 0;
+        while i < d.ty_name.len() {
+            if str_eq(&d.ty_name[i], &cur) {
+                parent = dup(&d.ty_parent[i]);
+            }
+            i = i + 1;
+        }
+        cur = lt_type_head(&parent);
+        steps = steps + 1;
+    }
+    return false;
+}
+
+fn lt_dyn_methods(d: &LtDecls,
+                  trait_name: &String) -> List<Int> {
+    var out: List<Int> = [];
+    var ti: Int = 0 - 1;
+    var i: Int = 0;
+    while i < d.ty_name.len() {
+        if str_eq(&d.ty_name[i], trait_name) {
+            ti = i;
+        }
+        i = i + 1;
+    }
+    if ti < 0 {
+        return [];
+    }
+    i = 0;
+    while i < d.fn_name.len() {
+        if str_eq(&d.fn_owner[i], trait_name)
+            && d.fn_start[i] >= d.ty_body_a[ti]
+            && d.fn_start[i] < d.ty_body_b[ti] {
+            out.push(i);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn lt_dyn_param_text(d: &LtDecls, fi: Int,
+                     with_names: Bool) -> String {
+    let params: List<Int> = lt_fn_params(d, fi);
+    var out: String = "";
+    var first: Bool = true;
+    var i: Int = 0;
+    while i < params.len() {
+        if d.par_self[params[i]] == 0 {
+            if !first {
+                out = out + ", ";
+            }
+            first = false;
+            if with_names {
+                var pname: String =
+                    dup(&d.par_name[params[i]]);
+                if pname.len() == 0 {
+                    pname = "__yev_dyn_a"
+                        + &int_to_string(i);
+                }
+                out = out + &pname + ": ";
+            }
+            out = out + &d.par_ty[params[i]];
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn lt_dyn_arg_text(d: &LtDecls, fi: Int) -> String {
+    let params: List<Int> = lt_fn_params(d, fi);
+    var out: String = "";
+    var first: Bool = true;
+    var i: Int = 0;
+    while i < params.len() {
+        if d.par_self[params[i]] == 0 {
+            if !first {
+                out = out + ", ";
+            }
+            first = false;
+            var pname: String =
+                dup(&d.par_name[params[i]]);
+            if pname.len() == 0 {
+                pname = "__yev_dyn_a"
+                    + &int_to_string(i);
+            }
+            out = out + &pname;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn lt_dyn_wrapper_text(d: &LtDecls,
+                       trait_name: &String) -> String {
+    let methods: List<Int> =
+        lt_dyn_methods(d, trait_name);
+    var out: String = " struct YevDyn";
+    out = out + trait_name + " { ";
+    var i: Int = 0;
+    while i < methods.len() {
+        out = out + "__dyn_" + &d.fn_name[methods[i]]
+            + ": fn("
+            + &lt_dyn_param_text(d, methods[i], false)
+            + ") -> " + &d.fn_ret[methods[i]] + ", ";
+        i = i + 1;
+    }
+    out = out + "} impl YevDyn" + trait_name + " { ";
+    i = 0;
+    while i < methods.len() {
+        let fi: Int = methods[i];
+        out = out + "fn " + &d.fn_name[fi]
+            + "(self: &Self";
+        let ptext: String =
+            lt_dyn_param_text(d, fi, true);
+        if ptext.len() > 0 {
+            out = out + ", " + &ptext;
+        }
+        out = out + ") -> " + &d.fn_ret[fi] + " { ";
+        if str_eq(&d.fn_ret[fi], &"Unit") {
+            out = out + "(self.__dyn_"
+                + &d.fn_name[fi] + ")("
+                + &lt_dyn_arg_text(d, fi) + "); } ";
+        } else {
+            out = out + "return (self.__dyn_"
+                + &d.fn_name[fi] + ")("
+                + &lt_dyn_arg_text(d, fi) + "); } ";
+        }
+        i = i + 1;
+    }
+    out = out + "}";
+    return out;
+}
+
+fn lt_dyn_wrap_text(toks: &List<MTok>, d: &LtDecls,
+                    trait_name: &String, a: Int,
+                    b: Int, concrete: &String) -> String {
+    let methods: List<Int> =
+        lt_dyn_methods(d, trait_name);
+    var vname: String = "__yev_dyn_v_";
+    vname = vname + &int_to_string(lt_line(toks, a))
+        + "_" + &int_to_string(a);
+    var out: String = "({ var ";
+    out = out + &vname + ": " + concrete + " = "
+        + &lt_join_sp(toks, a, b) + "; YevDyn"
+        + trait_name + " { ";
+    var i: Int = 0;
+    while i < methods.len() {
+        let fi: Int = methods[i];
+        out = out + "__dyn_" + &d.fn_name[fi] + ": |"
+            + &lt_dyn_param_text(d, fi, true)
+            + "| -> " + &d.fn_ret[fi] + " { ";
+        if str_eq(&d.fn_ret[fi], &"Unit") {
+            out = out + &vname + "." + &d.fn_name[fi]
+                + "(" + &lt_dyn_arg_text(d, fi)
+                + "); }, ";
+        } else {
+            out = out + "return " + &vname + "."
+                + &d.fn_name[fi] + "("
+                + &lt_dyn_arg_text(d, fi) + "); }, ";
+        }
+        i = i + 1;
+    }
+    out = out + "} })";
+    return out;
+}
+
+fn lt_dyn_edit_free(e: &LtEdits, a: Int, b: Int) -> Bool {
+    var i: Int = 0;
+    while i < e.a.len() {
+        if a < e.b[i] && e.a[i] < b {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn lt_dyn_coerce(toks: &List<MTok>, d: &LtDecls,
+                 vars: &LtVars, e: &mut LtEdits,
+                 ty: &String, a: Int, b: Int) -> Unit {
+    if a >= b {
+        return;
+    }
+    var s: String = dup(ty);
+    var is_ref: Bool = false;
+    while lt_starts(&s, &"&") {
+        is_ref = true;
+        s = s.slice(1, s.len());
+        if lt_starts(&s, &"mut") {
+            s = s.slice(3, s.len());
+        }
+    }
+    if lt_starts(&s, &"List<") && lt_dyn_ends(&s, &">") {
+        if lt_is(toks, a, &"[") {
+            let close: Int = lt_match(toks, a);
+            if close == b {
+                let inner: String =
+                    s.slice(5, s.len() - 1);
+                let pieces: LtRanges =
+                    lt_split_top(toks, a + 1, b - 1, &",");
+                var i: Int = 0;
+                while i < pieces.starts.len() {
+                    lt_dyn_coerce(
+                        toks, d, vars, e, &inner,
+                        pieces.starts[i], pieces.ends[i]);
+                    i = i + 1;
+                }
+            }
+        }
+        return;
+    }
+    let trait_name: String = lt_dyn_trait_of(&s);
+    if trait_name.len() == 0
+        || !lt_dyn_is_trait(d, &trait_name) {
+        return;
+    }
+    var va: Int = a;
+    var prefix: String = "";
+    if is_ref && lt_is(toks, va, &"&") {
+        prefix = "&";
+        va = va + 1;
+        if lt_is(toks, va, &"mut") {
+            prefix = "&mut ";
+            va = va + 1;
+        }
+    }
+    if !lt_dyn_edit_free(e, a, b) {
+        return;
+    }
+    let concrete: String =
+        lt_infer_type(toks, d, vars, va, b);
+    let head: String = lt_type_head(&concrete);
+    var want_wrapper: String = "YevDyn";
+    want_wrapper = want_wrapper + &trait_name;
+    if head.len() == 0 || str_eq(&head, &"dyn")
+        || str_eq(&head, &want_wrapper)
+        || !lt_dyn_implements(d, &head, &trait_name) {
+        return;
+    }
+    var text: String = dup(&prefix);
+    text = text + &lt_dyn_wrap_text(
+        toks, d, &trait_name, va, b, &concrete);
+    lt_edit(e, a, b, &text, lt_line(toks, a));
+}
+
+fn lt_pass_dyn(toks: &List<MTok>) -> LtOut {
+    var e: LtEdits = lt_edits_new();
+    var append: String = "";
+    var has_dyn: Bool = false;
+    var i: Int = 0;
+    while i + 1 < toks.len() {
+        if lt_is(toks, i, &"dyn")
+            && mt_kind(toks, i + 1) == 0 {
+            has_dyn = true;
+        }
+        i = i + 1;
+    }
+    if !has_dyn {
+        return lt_apply_edits(toks, &e, &append, 1);
+    }
+    let d: LtDecls = lt_scan_decls(toks);
+    // Traits used in dyn position with a local decl.
+    // An imported trait is left for the whole-program
+    // pass, where the summary carries its declaration.
+    var traits: List<String> = [];
+    i = 0;
+    while i + 1 < toks.len() {
+        if lt_is(toks, i, &"dyn")
+            && mt_kind(toks, i + 1) == 0
+            && !lt_is(toks, i - 1, &".")
+            && !lt_is(toks, i - 1, &"::") {
+            let tname: String = lt_txt(toks, i + 1);
+            if lt_dyn_is_trait(&d, &tname)
+                && !lt_dyn_list_contains(&traits, &tname) {
+                traits.push(dup(&tname));
+            }
+        }
+        i = i + 1;
+    }
+    if traits.len() == 0 {
+        return lt_apply_edits(toks, &e, &append, 1);
+    }
+    let vars: LtVars = lt_var_types(toks, &d);
+    // Validate + append wrappers.
+    var ti: Int = 0;
+    while ti < traits.len() {
+        let tname: String = dup(&traits[ti]);
+        var tdecl: Int = 0 - 1;
+        i = 0;
+        while i < d.ty_name.len() {
+            if str_eq(&d.ty_name[i], &tname) {
+                tdecl = i;
+            }
+            i = i + 1;
+        }
+        if tdecl >= 0
+            && d.ty_params[tdecl].len() > 0 {
+            meta_die_at(lt_line(toks, 0), 1, &"E205",
+                &"dyn Trait with type arguments is not supported in the self-host tools yet");
+        }
+        let methods: List<Int> =
+            lt_dyn_methods(&d, &tname);
+        i = 0;
+        while i < methods.len() {
+            let fi: Int = methods[i];
+            if d.fn_params[fi].len() > 0 {
+                meta_die_at(
+                    lt_line(toks, d.fn_start[fi]), 1,
+                    &"E205",
+                    &"dyn Trait with a generic method is not supported in the self-host tools yet");
+            }
+            if lt_contains(&d.fn_ret[fi], &"Self") {
+                meta_die_at(
+                    lt_line(toks, d.fn_start[fi]), 1,
+                    &"E205",
+                    &"dyn Trait method returning Self is not supported in the self-host tools yet");
+            }
+            let params: List<Int> =
+                lt_fn_params(&d, fi);
+            var pi: Int = 0;
+            while pi < params.len() {
+                if d.par_self[params[pi]] == 0
+                    && lt_contains(
+                           &d.par_ty[params[pi]],
+                           &"Self") {
+                    meta_die_at(
+                        lt_line(toks, d.fn_start[fi]),
+                        1, &"E205",
+                        &"dyn Trait method taking Self is not supported in the self-host tools yet");
+                }
+                pi = pi + 1;
+            }
+            i = i + 1;
+        }
+        var wrapper: String = "YevDyn";
+        wrapper = wrapper + &tname;
+        if !lt_dyn_list_contains(&d.ty_name, &wrapper) {
+            append = append
+                + &lt_dyn_wrapper_text(&d, &tname);
+        }
+        ti = ti + 1;
+    }
+    // A. Annotated binding / field / parameter default:
+    // `: Type = value` where Type mentions dyn.
+    i = 0;
+    while i < toks.len() {
+        if lt_is(toks, i, &":")
+            && !lt_is(toks, i - 1, &":") {
+            let tend: Int = lt_type_end(toks, i + 1);
+            if lt_is(toks, tend, &"=") {
+                let ty: String =
+                    lt_join(toks, i + 1, tend);
+                if lt_contains(&ty, &"dyn") {
+                    let vend: Int =
+                        lt_expr_end(toks, tend + 1);
+                    lt_dyn_coerce(
+                        toks, &d, &vars, &mut e, &ty,
+                        tend + 1, vend);
+                }
+            }
+        }
+        i = i + 1;
+    }
+    // B. Return against the enclosing fn's return type.
+    i = 0;
+    while i < toks.len() {
+        if lt_is(toks, i, &"return") {
+            var best: Int = 0 - 1;
+            var fi: Int = 0;
+            while fi < d.fn_name.len() {
+                if i >= d.fn_start[fi]
+                    && i < d.fn_end[fi]
+                    && (best < 0
+                        || d.fn_start[fi]
+                            > d.fn_start[best]) {
+                    best = fi;
+                }
+                fi = fi + 1;
+            }
+            if best >= 0
+                && lt_contains(&d.fn_ret[best], &"dyn")
+                && !lt_is(toks, i + 1, &";") {
+                let vend: Int =
+                    lt_expr_end(toks, i + 1);
+                lt_dyn_coerce(
+                    toks, &d, &vars, &mut e,
+                    &d.fn_ret[best], i + 1, vend);
+            }
+        }
+        i = i + 1;
+    }
+    // C. Call arguments (free fn, method, push/insert).
+    i = 0;
+    while i + 1 < toks.len() {
+        if mt_kind(toks, i) == 0
+            && lt_is(toks, i + 1, &"(")
+            && !lt_is(toks, i - 1, &"fn") {
+            let cname: String = lt_txt(toks, i);
+            let close: Int = lt_match(toks, i + 1);
+            let pieces: LtRanges =
+                lt_split_top(toks, i + 2, close - 1, &",");
+            if lt_is(toks, i - 1, &".")
+                && (str_eq(&cname, &"push")
+                    || str_eq(&cname, &"insert"))
+                && pieces.starts.len() >= 1 {
+                let rstart: Int =
+                    lt_primary_start(toks, i - 1);
+                let rty: String = lt_infer_type(
+                    toks, &d, &vars, rstart, i - 1);
+                if lt_contains(&rty, &"dyn") {
+                    let ai: Int =
+                        if str_eq(&cname, &"insert")
+                            && pieces.starts.len() >= 2 {
+                            1
+                        } else {
+                            0
+                        };
+                    var inner: String = dup(&rty);
+                    if lt_starts(&inner, &"List<")
+                        && lt_dyn_ends(&inner, &">") {
+                        inner = inner.slice(
+                            5, inner.len() - 1);
+                    }
+                    lt_dyn_coerce(
+                        toks, &d, &vars, &mut e, &inner,
+                        pieces.starts[ai],
+                        pieces.ends[ai]);
+                }
+            }
+            var cand: Int = 0 - 1;
+            var ncand: Int = 0;
+            var fi: Int = 0;
+            if lt_is(toks, i - 1, &".") {
+                let rstart: Int =
+                    lt_primary_start(toks, i - 1);
+                let rty: String = lt_infer_type(
+                    toks, &d, &vars, rstart, i - 1);
+                let rhead: String = lt_type_head(&rty);
+                while fi < d.fn_name.len() {
+                    if str_eq(&d.fn_name[fi], &cname)
+                        && str_eq(&d.fn_owner[fi],
+                                  &rhead) {
+                        cand = fi;
+                        ncand = ncand + 1;
+                    }
+                    fi = fi + 1;
+                }
+            } else if !lt_is(toks, i - 1, &"::") {
+                while fi < d.fn_name.len() {
+                    if str_eq(&d.fn_name[fi], &cname)
+                        && d.fn_owner[fi].len() == 0 {
+                        cand = fi;
+                        ncand = ncand + 1;
+                    }
+                    fi = fi + 1;
+                }
+            }
+            if ncand == 1 && cand >= 0 {
+                let params: List<Int> =
+                    lt_fn_params(&d, cand);
+                var arg_idx: Int = 0;
+                var pi: Int = 0;
+                while pi < params.len() {
+                    if d.par_self[params[pi]] == 0
+                        && lt_contains(
+                               &d.par_ty[params[pi]],
+                               &"dyn") {
+                        var piece: Int = 0 - 1;
+                        var pj: Int = 0;
+                        while pj < pieces.starts.len() {
+                            let pa: Int =
+                                pieces.starts[pj];
+                            if mt_kind(toks, pa) == 0
+                                && lt_is(toks, pa + 1,
+                                         &":")
+                                && str_eq(
+                                       &lt_txt(toks, pa),
+                                       &d.par_name[
+                                           params[pi]]) {
+                                piece = pj;
+                            }
+                            pj = pj + 1;
+                        }
+                        if piece < 0
+                            && arg_idx
+                                < pieces.starts.len() {
+                            piece = arg_idx;
+                        }
+                        if piece >= 0 {
+                            var va: Int =
+                                pieces.starts[piece];
+                            if mt_kind(toks, va) == 0
+                                && lt_is(toks, va + 1,
+                                         &":") {
+                                va = va + 2;
+                            }
+                            lt_dyn_coerce(
+                                toks, &d, &vars, &mut e,
+                                &d.par_ty[params[pi]],
+                                va, pieces.ends[piece]);
+                        }
+                    }
+                    if d.par_self[params[pi]] == 0 {
+                        arg_idx = arg_idx + 1;
+                    }
+                    pi = pi + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    // D. Struct literal fields typed dyn / List<dyn>.
+    i = 0;
+    while i + 1 < toks.len() {
+        if mt_kind(toks, i) == 0
+            && lt_is(toks, i + 1, &"{")
+            && !lt_is(toks, i - 1, &".") {
+            let head: String = lt_txt(toks, i);
+            let close: Int = lt_match(toks, i + 1);
+            let pieces: LtRanges =
+                lt_split_top(toks, i + 2, close - 1, &",");
+            var pj: Int = 0;
+            while pj < pieces.starts.len() {
+                let pa: Int = pieces.starts[pj];
+                if mt_kind(toks, pa) == 0
+                    && lt_is(toks, pa + 1, &":") {
+                    let fname: String =
+                        lt_txt(toks, pa);
+                    var fj: Int = 0;
+                    while fj < d.fld_name.len() {
+                        if str_eq(&d.fld_owner[fj],
+                                  &head)
+                            && str_eq(&d.fld_name[fj],
+                                      &fname)
+                            && lt_contains(
+                                   &d.fld_ty[fj],
+                                   &"dyn") {
+                            lt_dyn_coerce(
+                                toks, &d, &vars, &mut e,
+                                &d.fld_ty[fj], pa + 2,
+                                pieces.ends[pj]);
+                        }
+                        fj = fj + 1;
+                    }
+                }
+                pj = pj + 1;
+            }
+        }
+        i = i + 1;
+    }
+    // E. Assignment to a dyn-typed place.
+    i = 0;
+    while i < toks.len() {
+        if lt_is(toks, i, &"=")
+            && !lt_is(toks, i - 1, &":") {
+            var ty: String = "";
+            if mt_kind(toks, i - 1) == 0
+                && lt_is(toks, i - 2, &".") {
+                let fname: String = lt_txt(toks, i - 1);
+                let rstart: Int =
+                    lt_primary_start(toks, i - 2);
+                let rty: String = lt_infer_type(
+                    toks, &d, &vars, rstart, i - 2);
+                let rhead: String = lt_type_head(&rty);
+                var fj: Int = 0;
+                while fj < d.fld_name.len() {
+                    if str_eq(&d.fld_owner[fj], &rhead)
+                        && str_eq(&d.fld_name[fj],
+                                  &fname) {
+                        ty = dup(&d.fld_ty[fj]);
+                    }
+                    fj = fj + 1;
+                }
+            } else if lt_is(toks, i - 1, &"]") {
+                let open: Int = lt_dyn_match_back(toks, i - 1);
+                let rstart: Int =
+                    lt_primary_start(toks, open);
+                let rty: String = lt_infer_type(
+                    toks, &d, &vars, rstart, open);
+                if lt_starts(&rty, &"List<")
+                    && lt_dyn_ends(&rty, &">") {
+                    ty = rty.slice(5, rty.len() - 1);
+                }
+            } else if mt_kind(toks, i - 1) == 0 {
+                let vname: String = lt_txt(toks, i - 1);
+                var vj: Int = 0;
+                while vj < vars.names.len() {
+                    if str_eq(&vars.names[vj], &vname) {
+                        ty = dup(&vars.tys[vj]);
+                    }
+                    vj = vj + 1;
+                }
+            }
+            if lt_contains(&ty, &"dyn") {
+                let vend: Int = lt_expr_end(toks, i + 1);
+                lt_dyn_coerce(
+                    toks, &d, &vars, &mut e, &ty,
+                    i + 1, vend);
+            }
+        }
+        i = i + 1;
+    }
+    // Type rewrite: dyn Trait -> YevDynTrait.
+    i = 0;
+    while i + 1 < toks.len() {
+        if lt_is(toks, i, &"dyn")
+            && mt_kind(toks, i + 1) == 0
+            && lt_dyn_list_contains(
+                   &traits, &lt_txt(toks, i + 1))
+            && lt_dyn_edit_free(&e, i, i + 2) {
+            var wrapper: String = "YevDyn";
+            wrapper = wrapper + &lt_txt(toks, i + 1);
+            lt_edit(&mut e, i, i + 2, &wrapper,
+                    lt_line(toks, i));
+            i = i + 1;
+        }
+        i = i + 1;
+    }
+    return lt_apply_edits(
+        toks, &e, &append,
+        lt_line(toks, toks.len() - 1));
 }
 
 fn lt_pass_langtools2(toks: &List<MTok>) -> LtOut {
@@ -44528,6 +46390,13 @@ fn lt_pass_langtools2(toks: &List<MTok>) -> LtOut {
                 && (lt_is(toks, ti0 - 1, &".")
                     || lt_is(toks, ti0 - 1, &"::")) {
                 triggered = true;
+            } else if lt_is(toks, ti0, &"Array")
+                && lt_is(toks, ti0 + 1, &"<") {
+                triggered = true;
+            } else if lt_is(toks, ti0, &"fn")
+                && mt_kind(toks, ti0 + 1) == 0
+                && lt_is(toks, ti0 + 2, &"<") {
+                triggered = true;
             }
         }
         ti0 = ti0 + 1;
@@ -44544,6 +46413,708 @@ fn lt_pass_langtools2(toks: &List<MTok>) -> LtOut {
     var sl: LtSL = lt_sl_new();
     var append: String = "";
     let suffix: String = lt_hash_suffix(toks);
+    // Array<T, N> (closure25): length-check literals
+    // in typed positions, then rewrite to List<T>.
+    // A locally declared type named Array shadows the
+    // builtin and is left alone.
+    var i: Int = 0;
+    if lt_find_type(&d, &"Array") < 0 {
+        var has_array: Bool = false;
+        i = 0;
+        while i + 1 < toks.len() && !has_array {
+            if lt_is(toks, i, &"Array")
+                && lt_is(toks, i + 1, &"<")
+                && !lt_is(toks, i - 1, &".") {
+                has_array = true;
+            }
+            i = i + 1;
+        }
+        if has_array {
+            let avars: LtVars = lt_var_types(toks, &d);
+            // Annotated declaration / default:
+            // `: Type = [ ... ]`.
+            i = 0;
+            while i + 1 < toks.len() {
+                if lt_is(toks, i, &":") {
+                    let te: Int = lt_type_end(toks, i + 1);
+                    if te > i + 1
+                        && lt_is(toks, te, &"=")
+                        && lt_is(toks, te + 1, &"[") {
+                        let ty: String = lt_join(
+                            toks, i + 1, te);
+                        if lt_contains(&ty, &"Array<") {
+                            lt_array_check_literal(
+                                toks, te + 1, &ty);
+                        }
+                    }
+                }
+                i = i + 1;
+            }
+            // Return literal against the enclosing
+            // function's declared return type.
+            i = 0;
+            while i + 1 < toks.len() {
+                if lt_is(toks, i, &"return")
+                    && lt_is(toks, i + 1, &"[") {
+                    var best: Int = 0 - 1;
+                    var fi3: Int = 0;
+                    while fi3 < d.fn_name.len() {
+                        if d.fn_body_a[fi3] >= 0
+                            && i >= d.fn_body_a[fi3]
+                            && i <= d.fn_body_b[fi3]
+                            && (best < 0
+                                || d.fn_body_a[fi3]
+                                    > d.fn_body_a[best]) {
+                            best = fi3;
+                        }
+                        fi3 = fi3 + 1;
+                    }
+                    if best >= 0
+                        && lt_contains(&d.fn_ret[best],
+                                       &"Array<") {
+                        lt_array_check_literal(
+                            toks, i + 1, &d.fn_ret[best]);
+                    }
+                }
+                i = i + 1;
+            }
+            // Call arguments and struct-literal fields.
+            i = 0;
+            while i + 1 < toks.len() {
+                if mt_kind(toks, i) == 0
+                    && lt_is(toks, i + 1, &"(")
+                    && !lt_is(toks, i - 1, &"fn") {
+                    let cname: String = lt_txt(toks, i);
+                    var cand: Int = 0 - 1;
+                    var ncand: Int = 0;
+                    if lt_is(toks, i - 1, &".") {
+                        let recv_a: Int =
+                            lt_primary_start(toks, i - 1);
+                        let rhead: String =
+                            lt_type_head(&lt_infer_type(
+                                toks, &d, &avars,
+                                recv_a, i - 1));
+                        var fi4: Int = 0;
+                        while fi4 < d.fn_name.len() {
+                            if str_eq(&d.fn_name[fi4],
+                                      &cname)
+                                && rhead.len() > 0
+                                && lt_owner_matches(
+                                       &d,
+                                       &d.fn_owner[fi4],
+                                       &rhead) {
+                                cand = fi4;
+                                ncand = ncand + 1;
+                            }
+                            fi4 = fi4 + 1;
+                        }
+                    } else if !lt_is(toks, i - 1, &"::") {
+                        var fi4: Int = 0;
+                        while fi4 < d.fn_name.len() {
+                            if str_eq(&d.fn_name[fi4],
+                                      &cname)
+                                && d.fn_owner[fi4].len()
+                                    == 0 {
+                                cand = fi4;
+                                ncand = ncand + 1;
+                            }
+                            fi4 = fi4 + 1;
+                        }
+                    }
+                    if ncand == 1 && cand >= 0 {
+                        let close: Int =
+                            lt_match(toks, i + 1);
+                        let pieces: LtRanges =
+                            lt_split_top(toks, i + 2,
+                                         close - 1, &",");
+                        let params: List<Int> =
+                            lt_fn_params(&d, cand);
+                        var arg_idx: Int = 0;
+                        var k: Int = 0;
+                        while k < pieces.starts.len() {
+                            let pa: Int =
+                                pieces.starts[k];
+                            let pb: Int =
+                                pieces.ends[k];
+                            if pa < pb {
+                                var lit_i: Int = pa;
+                                var par_i: Int = 0 - 1;
+                                if mt_kind(toks, pa) == 0
+                                    && lt_is(toks,
+                                             pa + 1,
+                                             &":") {
+                                    lit_i = pa + 2;
+                                    var pi: Int = 0;
+                                    while pi
+                                        < params.len() {
+                                        if str_eq(
+                                            &d.par_name[
+                                                params[pi]],
+                                            &lt_txt(
+                                                toks,
+                                                pa)) {
+                                            par_i =
+                                                params[pi];
+                                        }
+                                        pi = pi + 1;
+                                    }
+                                } else {
+                                    var seen: Int = 0;
+                                    var pi: Int = 0;
+                                    while pi
+                                        < params.len() {
+                                        if d.par_self[
+                                               params[pi]]
+                                            == 0 {
+                                            if seen
+                                                == arg_idx {
+                                                par_i =
+                                                    params[
+                                                        pi];
+                                            }
+                                            seen = seen + 1;
+                                        }
+                                        pi = pi + 1;
+                                    }
+                                    arg_idx = arg_idx + 1;
+                                }
+                                if par_i >= 0
+                                    && d.par_variadic[
+                                           par_i] == 0
+                                    && lt_contains(
+                                           &d.par_ty[par_i],
+                                           &"Array<") {
+                                    if lt_is(toks, lit_i,
+                                             &"&") {
+                                        lit_i = lit_i + 1;
+                                    }
+                                    if lit_i < pb
+                                        && lt_is(toks,
+                                                 lit_i,
+                                                 &"[")
+                                        && lt_match(
+                                               toks,
+                                               lit_i)
+                                            == pb {
+                                        lt_array_check_literal(
+                                            toks, lit_i,
+                                            &d.par_ty[
+                                                par_i]);
+                                    }
+                                }
+                            }
+                            k = k + 1;
+                        }
+                    }
+                }
+                if mt_kind(toks, i) == 0
+                    && lt_is(toks, i + 1, &"{")
+                    && lt_find_type(&d, &lt_txt(toks, i))
+                        >= 0
+                    && !lt_is(toks, i - 1, &"struct")
+                    && !lt_is(toks, i - 1, &"class")
+                    && !lt_is(toks, i - 1, &"record")
+                    && !lt_is(toks, i - 1, &"enum")
+                    && !lt_is(toks, i - 1, &"impl")
+                    && !lt_is(toks, i - 1, &"trait")
+                    && !lt_is(toks, i - 1, &".")
+                    && !lt_is(toks, i - 1, &"::") {
+                    let owner: String = lt_txt(toks, i);
+                    let close: Int =
+                        lt_match(toks, i + 1);
+                    if !lt_is(toks, close, &"=>") {
+                        let pieces: LtRanges =
+                            lt_split_top(toks, i + 2,
+                                         close - 1, &",");
+                        var k: Int = 0;
+                        while k < pieces.starts.len() {
+                            let pa: Int =
+                                pieces.starts[k];
+                            let pb: Int =
+                                pieces.ends[k];
+                            if pa + 2 < pb
+                                && mt_kind(toks, pa) == 0
+                                && lt_is(toks, pa + 1,
+                                         &":")
+                                && lt_is(toks, pa + 2,
+                                         &"[")
+                                && lt_match(toks, pa + 2)
+                                    == pb {
+                                let fname: String =
+                                    lt_txt(toks, pa);
+                                var fj: Int = 0;
+                                while fj
+                                    < d.fld_name.len() {
+                                    if str_eq(
+                                           &d.fld_owner[fj],
+                                           &owner)
+                                        && str_eq(
+                                               &d.fld_name[
+                                                   fj],
+                                               &fname)
+                                        && lt_contains(
+                                               &d.fld_ty[fj],
+                                               &"Array<") {
+                                        lt_array_check_literal(
+                                            toks, pa + 2,
+                                            &d.fld_ty[fj]);
+                                    }
+                                    fj = fj + 1;
+                                }
+                            }
+                            k = k + 1;
+                        }
+                    }
+                }
+                // Assignment to an Array-typed place.
+                if mt_kind(toks, i) == 0
+                    && lt_is(toks, i + 1, &"=")
+                    && lt_is(toks, i + 2, &"[")
+                    && !lt_is(toks, i - 1, &".")
+                    && !lt_is(toks, i - 1, &"let")
+                    && !lt_is(toks, i - 1, &"var")
+                    && !lt_is(toks, i - 1, &"const") {
+                    let vty: String = lt_var_type(
+                        &avars, &lt_txt(toks, i), i);
+                    if lt_contains(&vty, &"Array<") {
+                        lt_array_check_literal(
+                            toks, i + 2, &vty);
+                    }
+                }
+                i = i + 1;
+            }
+            // Direct println of an Array-typed variable
+            // stays rejected, as Stage 0.
+            i = 0;
+            while i + 3 < toks.len() {
+                if (lt_is(toks, i, &"println")
+                    || lt_is(toks, i, &"print"))
+                    && lt_is(toks, i + 1, &"(")
+                    && mt_kind(toks, i + 2) == 0
+                    && lt_is(toks, i + 3, &")")
+                    && !lt_is(toks, i - 1, &".") {
+                    let vty: String = lt_var_type(
+                        &avars, &lt_txt(toks, i + 2), i);
+                    if lt_contains(&vty, &"Array<") {
+                        var msg: String = "`";
+                        msg = msg + &lt_txt(toks, i)
+                            + "` cannot print " + &vty;
+                        lt_die(toks, i, &"E102", &msg);
+                    }
+                }
+                i = i + 1;
+            }
+            // Rewrite Array<T, N> to List<T>, validating
+            // the length form exactly as Stage 0.
+            i = 0;
+            while i + 1 < toks.len() {
+                if lt_is(toks, i, &"Array")
+                    && lt_is(toks, i + 1, &"<")
+                    && !lt_is(toks, i - 1, &".") {
+                    let close: Int =
+                        lt_angle_close(toks, i + 1);
+                    if close > i + 1 {
+                        let pieces: LtRanges =
+                            lt_split_top(toks, i + 2,
+                                         close, &",");
+                        var valid: Bool =
+                            pieces.starts.len() == 2;
+                        if valid {
+                            let na: Int =
+                                pieces.starts[1];
+                            let nb: Int =
+                                pieces.ends[1];
+                            if nb != na + 1
+                                || mt_kind(toks, na) != 1
+                                || lt_parse_nonneg_int(
+                                       &lt_txt(toks, na))
+                                    < 0 {
+                                valid = false;
+                            }
+                        }
+                        if !valid {
+                            lt_die(
+                                toks, i, &"E002",
+                                &"`Array<T, N>` needs a non-negative integer literal length, e.g. `Array<Int, 3>`");
+                        }
+                        lt_edit(&mut e, i, i + 1, &"List",
+                                lt_line(toks, i));
+                        lt_edit(&mut e,
+                                pieces.ends[0], close,
+                                &"", lt_line(toks, i));
+                        i = close;
+                    }
+                }
+                i = i + 1;
+            }
+        }
+    }
+    // Nested generic bound validation (closure25): a
+    // generic template calling another generic function
+    // with its own type parameter must declare the bound
+    // that callee requires. The checker core already
+    // rejects this; the compiler core only validates
+    // instantiated templates, so an unused template was
+    // accepted there. This pass rejects the same shape
+    // in every tool, with the checker's message. Only a
+    // uniquely-declared free callee and a direct
+    // type-parameter argument are judged; anything else
+    // stays with the cores.
+    i = 0;
+    while i < d.fn_name.len() {
+        if d.fn_params[i].len() > 0
+            && d.fn_body_a[i] >= 0 {
+            let my_params: List<String> = lt_split(
+                &d.fn_params[i], 44);
+            let my_bounds: List<String> = lt_split(
+                &d.fn_bounds[i], 59);
+            var bi: Int = d.fn_body_a[i];
+            while bi < d.fn_body_b[i] {
+                if mt_kind(toks, bi) == 0
+                    && (lt_is(toks, bi + 1, &"(")
+                        || (lt_is(toks, bi + 1, &"::")
+                            && lt_is(toks, bi + 2,
+                                     &"<")))
+                    && !lt_is(toks, bi - 1, &".")
+                    && !lt_is(toks, bi - 1, &"::")
+                    && !lt_is(toks, bi - 1, &"fn") {
+                    let cname: String = lt_txt(toks, bi);
+                    var cand: Int = 0 - 1;
+                    var ncand: Int = 0;
+                    var fj: Int = 0;
+                    while fj < d.fn_name.len() {
+                        if str_eq(&d.fn_name[fj], &cname)
+                            && d.fn_owner[fj].len() == 0 {
+                            cand = fj;
+                            ncand = ncand + 1;
+                        }
+                        fj = fj + 1;
+                    }
+                    if ncand == 1 && cand != i
+                        && d.fn_params[cand].len() > 0 {
+                        let c_params: List<String> =
+                            lt_split(&d.fn_params[cand],
+                                     44);
+                        let c_bounds: List<String> =
+                            lt_split(&d.fn_bounds[cand],
+                                     59);
+                        // Explicit turbofish type
+                        // arguments, when present.
+                        var targs: List<String> = [];
+                        var call_open: Int = bi + 1;
+                        if lt_is(toks, bi + 1, &"::") {
+                            let aclose: Int =
+                                lt_angle_close(
+                                    toks, bi + 2);
+                            if aclose > bi + 2
+                                && lt_is(toks,
+                                         aclose + 1,
+                                         &"(") {
+                                let pieces: LtRanges =
+                                    lt_split_top(
+                                        toks, bi + 3,
+                                        aclose, &",");
+                                var pk: Int = 0;
+                                while pk
+                                    < pieces.starts
+                                          .len() {
+                                    if pieces.starts[pk]
+                                        < pieces.ends[pk] {
+                                        targs.push(
+                                            lt_join(
+                                                toks,
+                                                pieces
+                                                    .starts[
+                                                        pk],
+                                                pieces
+                                                    .ends[
+                                                        pk]));
+                                    }
+                                    pk = pk + 1;
+                                }
+                                call_open = aclose + 1;
+                            }
+                        }
+                        var ci: Int = 0;
+                        while ci < c_params.len() {
+                            let bound: String =
+                                if ci < c_bounds.len() {
+                                    dup(&c_bounds[ci])
+                                } else {
+                                    ""
+                                };
+                            if bound.len() > 0 {
+                                // Which of my type
+                                // parameters is passed
+                                // for c_params[ci]?
+                                var passed: String = "";
+                                if ci < targs.len() {
+                                    passed = lt_type_head(
+                                        &targs[ci]);
+                                } else if lt_is(
+                                              toks,
+                                              call_open,
+                                              &"(") {
+                                    // Argument in the
+                                    // parameter position
+                                    // typed by this type
+                                    // parameter.
+                                    let params:
+                                        List<Int> =
+                                        lt_fn_params(
+                                            &d, cand);
+                                    var want_arg: Int =
+                                        0 - 1;
+                                    var seen: Int = 0;
+                                    var pi: Int = 0;
+                                    while pi
+                                        < params.len() {
+                                        if d.par_self[
+                                               params[pi]]
+                                            == 0 {
+                                            var pty:
+                                                String =
+                                                dup(&d
+                                                    .par_ty[
+                                                        params[
+                                                            pi]]);
+                                            while lt_starts(
+                                                      &pty,
+                                                      &"&") {
+                                                pty = pty
+                                                    .slice(
+                                                        1,
+                                                        pty
+                                                            .len());
+                                                if lt_starts(
+                                                       &pty,
+                                                       &"mut") {
+                                                    pty =
+                                                        pty
+                                                            .slice(
+                                                                3,
+                                                                pty
+                                                                    .len());
+                                                }
+                                            }
+                                            if str_eq(
+                                                   &pty,
+                                                   &c_params[
+                                                       ci]) {
+                                                want_arg =
+                                                    seen;
+                                            }
+                                            seen = seen + 1;
+                                        }
+                                        pi = pi + 1;
+                                    }
+                                    if want_arg >= 0 {
+                                        let close: Int =
+                                            lt_match(
+                                                toks,
+                                                call_open);
+                                        let pieces:
+                                            LtRanges =
+                                            lt_split_top(
+                                                toks,
+                                                call_open
+                                                    + 1,
+                                                close - 1,
+                                                &",");
+                                        if want_arg
+                                            < pieces
+                                                  .starts
+                                                  .len() {
+                                            var pa: Int =
+                                                pieces
+                                                    .starts[
+                                                        want_arg];
+                                            let pb: Int =
+                                                pieces
+                                                    .ends[
+                                                        want_arg];
+                                            if lt_is(
+                                                   toks, pa,
+                                                   &"&") {
+                                                pa = pa + 1;
+                                                if lt_is(
+                                                       toks,
+                                                       pa,
+                                                       &"mut") {
+                                                    pa = pa
+                                                        + 1;
+                                                }
+                                            }
+                                            if pa + 1 == pb
+                                                && mt_kind(
+                                                       toks,
+                                                       pa)
+                                                    == 0 {
+                                                // A local
+                                                // binding
+                                                // shadows
+                                                // the
+                                                // parameter.
+                                                let aname:
+                                                    String =
+                                                    lt_txt(
+                                                        toks,
+                                                        pa);
+                                                var shadowed:
+                                                    Bool =
+                                                    false;
+                                                var si3: Int =
+                                                    d.fn_body_a[
+                                                        i];
+                                                while si3
+                                                    < bi {
+                                                    if (lt_is(
+                                                            toks,
+                                                            si3,
+                                                            &"let")
+                                                        || lt_is(
+                                                               toks,
+                                                               si3,
+                                                               &"var"))
+                                                        && lt_is(
+                                                               toks,
+                                                               si3
+                                                                   + 1,
+                                                               &aname) {
+                                                        shadowed =
+                                                            true;
+                                                    }
+                                                    si3 = si3
+                                                        + 1;
+                                                }
+                                                if !shadowed {
+                                                    // Enclosing
+                                                    // parameter
+                                                    // typed by
+                                                    // a type
+                                                    // parameter?
+                                                    let my_par:
+                                                        List<Int> =
+                                                        lt_fn_params(
+                                                            &d,
+                                                            i);
+                                                    var pi2:
+                                                        Int =
+                                                        0;
+                                                    while pi2
+                                                        < my_par
+                                                              .len() {
+                                                        if str_eq(
+                                                               &d.par_name[
+                                                                   my_par[
+                                                                       pi2]],
+                                                               &aname) {
+                                                            var pty2:
+                                                                String =
+                                                                dup(&d.par_ty[my_par[pi2]]);
+                                                            while lt_starts(&pty2, &"&") {
+                                                                pty2 = pty2.slice(1, pty2.len());
+                                                                if lt_starts(&pty2, &"mut") {
+                                                                    pty2 = pty2.slice(3, pty2.len());
+                                                                }
+                                                            }
+                                                            passed = dup(&pty2);
+                                                        }
+                                                        pi2 = pi2 + 1;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                var mi2: Int = 0;
+                                while mi2
+                                    < my_params.len() {
+                                    if str_eq(
+                                           &my_params[mi2],
+                                           &passed) {
+                                        let my_bound:
+                                            String =
+                                            if mi2
+                                                < my_bounds
+                                                      .len() {
+                                                dup(&my_bounds[
+                                                    mi2])
+                                            } else {
+                                                ""
+                                            };
+                                        let need:
+                                            List<String> =
+                                            lt_split(
+                                                &bound, 43);
+                                        var nk: Int = 0;
+                                        while nk
+                                            < need.len() {
+                                            let need_head:
+                                                String =
+                                                lt_type_head(
+                                                    &need[
+                                                        nk]);
+                                            let have:
+                                                List<String> =
+                                                lt_split(
+                                                    &my_bound,
+                                                    43);
+                                            var has:
+                                                Bool =
+                                                false;
+                                            var hk: Int =
+                                                0;
+                                            while hk
+                                                < have
+                                                      .len() {
+                                                if str_eq(
+                                                       &lt_type_head(
+                                                           &have[
+                                                               hk]),
+                                                       &need_head) {
+                                                    has =
+                                                        true;
+                                                }
+                                                hk = hk
+                                                    + 1;
+                                            }
+                                            if !has
+                                                && need_head
+                                                       .len()
+                                                    > 0 {
+                                                var msg:
+                                                    String =
+                                                    "type parameter `";
+                                                msg = msg
+                                                    + &passed
+                                                    + "` does not declare bound `"
+                                                    + &need_head
+                                                    + "` (required by bound on `"
+                                                    + &c_params[
+                                                          ci]
+                                                    + "`)";
+                                                lt_die(
+                                                    toks,
+                                                    bi,
+                                                    &"E102",
+                                                    &msg);
+                                            }
+                                            nk = nk + 1;
+                                        }
+                                    }
+                                    mi2 = mi2 + 1;
+                                }
+                            }
+                            ci = ci + 1;
+                        }
+                    }
+                }
+                bi = bi + 1;
+            }
+        }
+        i = i + 1;
+    }
     // Static/lazy members of declared types.
     var ti: Int = 0;
     while ti < d.ty_name.len() {
@@ -44559,7 +47130,7 @@ fn lt_pass_langtools2(toks: &List<MTok>) -> LtOut {
     }
     // Companion objects at top level.
     var depth: Int = 0;
-    var i: Int = 0;
+    i = 0;
     while i < toks.len() {
         if lt_is(toks, i, &"{") {
             depth = depth + 1;
@@ -44802,12 +47373,22 @@ fn lt_pass_langtools2(toks: &List<MTok>) -> LtOut {
                             scanning_steps = false;
                         }
                     }
-                    if lt_is(toks, j, &"=")
+                    // Not in a type position: `let x:
+                    // Owner::Item = ...` is an
+                    // associated type, not a static
+                    // assignment (closure25).
+                    if (lt_is(toks, j, &"=")
                         || lt_is(toks, j, &"+=")
                         || lt_is(toks, j, &"-=")
                         || lt_is(toks, j, &"*=")
                         || lt_is(toks, j, &"/=")
-                        || lt_is(toks, j, &"%=") {
+                        || lt_is(toks, j, &"%="))
+                        && !lt_is(toks, i - 1, &":")
+                        && !lt_is(toks, i - 1, &"<")
+                        && !lt_is(toks, i - 1, &",")
+                        && !lt_is(toks, i - 1, &"->")
+                        && !lt_is(toks, i - 1, &"(")
+                        && !lt_is(toks, i - 1, &"return") {
                         var cell2: String =
                             "__yev_static_";
                         cell2 = cell2 + &head + "_"
@@ -44869,7 +47450,8 @@ fn lt_pass_langtools2(toks: &List<MTok>) -> LtOut {
     var has_lazy: Bool = false;
     var si2: Int = 0;
     while si2 < sl.names.len() {
-        if str_eq(&sl.kinds[si2], &"lazy") {
+        if str_eq(&sl.kinds[si2], &"lazy")
+            || str_eq(&sl.kinds[si2], &"lazy_generic") {
             has_lazy = true;
         }
         si2 = si2 + 1;
@@ -44897,7 +47479,9 @@ fn lt_pass_langtools2(toks: &List<MTok>) -> LtOut {
                 while cur.len() > 0 && steps < 64 {
                     var sj: Int = 0;
                     while sj < sl.names.len() {
-                        if str_eq(&sl.kinds[sj], &"lazy")
+                        if (str_eq(&sl.kinds[sj], &"lazy")
+                            || str_eq(&sl.kinds[sj],
+                                      &"lazy_generic"))
                             && str_eq(&sl.owners[sj],
                                       &cur)
                             && !lt_in_list(
@@ -44983,7 +47567,7 @@ fn lt_pass_langtools2(toks: &List<MTok>) -> LtOut {
                             insert = insert
                                 + "__yev_lazy_"
                                 + &hidden_names[hj]
-                                + ": [[]], ";
+                                + ": [], ";
                             hj = hj + 1;
                         }
                         lt_edit(&mut e, close - 1,
@@ -44995,8 +47579,108 @@ fn lt_pass_langtools2(toks: &List<MTok>) -> LtOut {
             i = i + 1;
         }
     }
-    // Generic-method turbofish.
+    // Generic-owner lazy access rewrite (closure25):
+    // `.name` on a generic lazy owner becomes the
+    // generated getter-method call. Sources: this
+    // file's lazy_generic fields, plus a declared
+    // `__yev_lazy_get_<name>` method (an imported or
+    // merged generic lazy owner). Assignment stays
+    // read-only, as Stage 0.
     let vars: LtVars = lt_var_types(toks, &d);
+    var gl_owners: List<String> = [];
+    var gl_names: List<String> = [];
+    var gi: Int = 0;
+    while gi < sl.names.len() {
+        if str_eq(&sl.kinds[gi], &"lazy_generic") {
+            gl_owners.push(dup(&sl.owners[gi]));
+            gl_names.push(dup(&sl.names[gi]));
+        }
+        gi = gi + 1;
+    }
+    gi = 0;
+    while gi < d.fn_name.len() {
+        if d.fn_owner[gi].len() > 0
+            && lt_starts(&d.fn_name[gi],
+                         &"__yev_lazy_get_") {
+            let gname: String = d.fn_name[gi].slice(
+                15, d.fn_name[gi].len());
+            var known: Bool = false;
+            var gj: Int = 0;
+            while gj < gl_names.len() {
+                if str_eq(&gl_owners[gj],
+                          &d.fn_owner[gi])
+                    && str_eq(&gl_names[gj], &gname) {
+                    known = true;
+                }
+                gj = gj + 1;
+            }
+            if !known {
+                gl_owners.push(dup(&d.fn_owner[gi]));
+                gl_names.push(gname);
+            }
+        }
+        gi = gi + 1;
+    }
+    if gl_names.len() > 0 {
+        i = 0;
+        while i + 1 < toks.len() {
+            if lt_is(toks, i, &".")
+                && mt_kind(toks, i + 1) == 0
+                && lt_in_list(&gl_names,
+                              &lt_txt(toks, i + 1))
+                && !lt_is(toks, i + 2, &"(") {
+                let gname: String = lt_txt(toks, i + 1);
+                let recv_a: Int =
+                    lt_primary_start(toks, i);
+                var head: String = "";
+                if recv_a < i
+                    && lt_is(toks, recv_a, &"self")
+                    && recv_a + 1 == i {
+                    var fi2: Int = 0;
+                    while fi2 < d.fn_name.len() {
+                        if d.fn_body_a[fi2] >= 0
+                            && i >= d.fn_body_a[fi2]
+                            && i <= d.fn_body_b[fi2]
+                            && d.fn_owner[fi2].len() > 0 {
+                            head = dup(&d.fn_owner[fi2]);
+                        }
+                        fi2 = fi2 + 1;
+                    }
+                } else if recv_a < i {
+                    head = lt_type_head(&lt_infer_type(
+                        toks, &d, &vars, recv_a, i));
+                }
+                var matched: Bool = false;
+                var gj: Int = 0;
+                while gj < gl_names.len() {
+                    if str_eq(&gl_names[gj], &gname)
+                        && str_eq(&gl_owners[gj], &head) {
+                        matched = true;
+                    }
+                    gj = gj + 1;
+                }
+                if matched {
+                    if lt_is(toks, i + 2, &"=")
+                        || lt_is_compound(
+                               &lt_txt(toks, i + 2)) {
+                        var msg: String =
+                            "cannot assign to read-only lazy field `";
+                        msg = msg + &gname + "`";
+                        lt_die(toks, i + 1, &"E104",
+                               &msg);
+                    }
+                    var repl: String =
+                        ".__yev_lazy_get_";
+                    repl = repl + &gname + "()";
+                    lt_edit(&mut e, i, i + 2, &repl,
+                            lt_line(toks, i));
+                    i = i + 1;
+                }
+            }
+            i = i + 1;
+        }
+    }
+    // Generic-method turbofish.
     i = 0;
     while i + 3 < toks.len() {
         if mt_kind(toks, i) == 0
@@ -45131,6 +47815,12 @@ fn lt_needs_desugar(toks: &List<MTok>) -> Bool {
     var method_owners: List<String> = [];
     var method_names_seen: List<String> = [];
     while i < toks.len() {
+        // Boxed dyn Trait (closure25).
+        if lt_is(toks, i, &"dyn")
+            && mt_kind(toks, i + 1) == 0
+            && !lt_is(toks, i - 1, &".") {
+            return true;
+        }
         if lt_is(toks, i, &"{") {
             depth = depth + 1;
             if depth == 1 && pending_owner.len() > 0 {
@@ -45294,6 +47984,25 @@ fn lt_needs_desugar(toks: &List<MTok>) -> Bool {
             if lt_is(toks, i, &"deserialize")
                 && lt_is(toks, i + 1, &"::")
                 && lt_is(toks, i + 2, &"<") {
+                return true;
+            }
+            if lt_is(toks, i, &"Array")
+                && lt_is(toks, i + 1, &"<")
+                && !lt_is(toks, i - 1, &".") {
+                return true;
+            }
+            if depth >= 1 && lt_is(toks, i, &"type")
+                && mt_kind(toks, i + 1) == 0
+                && (lt_is(toks, i + 2, &";")
+                    || lt_is(toks, i + 2, &"=")) {
+                return true;
+            }
+            if lt_is(toks, i, &"Self")
+                && lt_is(toks, i + 1, &"::") {
+                return true;
+            }
+            if lt_starts(&lt_txt(toks, i),
+                         &"__yev_lt_assoc_") {
                 return true;
             }
             if lt_is(toks, i, &"where")
@@ -45465,6 +48174,16 @@ fn lt_desugar(src: &String) -> String {
     var langtools2_done: Bool = false;
     while iter < 40 {
         var changed: Int = 0;
+        var outa: LtOut = lt_pass_assoc(&toks);
+        if outa.changed == 1 {
+            changed = 1;
+            toks = outa.toks;
+        }
+        var outdyn: LtOut = lt_pass_dyn(&toks);
+        if outdyn.changed == 1 {
+            changed = 1;
+            toks = outdyn.toks;
+        }
         if !langtools2_done {
             var out0: LtOut = lt_pass_langtools2(&toks);
             if out0.changed == 1 {
@@ -45729,6 +48448,7 @@ fn lt_resolve_whole(src: &String) -> String {
         eprintln(src);
     }
     var has_super: Bool = false;
+    var has_dyn: Bool = false;
     // Tokenize once: the scan below and the passes
     // further down work on the same token list.
     // Tokenizing the merged program twice (the old
@@ -45741,13 +48461,19 @@ fn lt_resolve_whole(src: &String) -> String {
             && lt_is(&toks, si + 1, &"(") {
             has_super = true;
         }
+        if lt_is(&toks, si, &"dyn")
+            && mt_kind(&toks, si + 1) == 0 {
+            has_dyn = true;
+        }
         si = si + 1;
     }
     let needs_whole: Bool =
-        lt_contains(src, &"__yev_lt_deferred_derive_")
+        lt_contains(src, &"__yev_lt_assoc_")
+        || lt_contains(src, &"__yev_lt_deferred_derive_")
         || lt_contains(src, &"__yev_lt_pure_check_")
         || lt_contains(src, &"__yev_lt_pure_decl_")
         || has_super
+        || has_dyn
         || lt_has_generic_template(src)
         || lt_contains(src, &"YevLt")
         || lt_contains(src, &"__yev_lt_extern_begin")
@@ -45763,6 +48489,16 @@ fn lt_resolve_whole(src: &String) -> String {
             if outp.changed == 1 {
                 changed = 1;
                 toks = outp.toks;
+            }
+            var outa: LtOut = lt_pass_assoc(&toks);
+            if outa.changed == 1 {
+                changed = 1;
+                toks = outa.toks;
+            }
+            var outdyn: LtOut = lt_pass_dyn(&toks);
+            if outdyn.changed == 1 {
+                changed = 1;
+                toks = outdyn.toks;
             }
             var outg: LtOut = lt_pass_generic(&toks);
             if outg.changed == 1 {
@@ -46318,7 +49054,29 @@ fn lt_extern_summary(src: &String, mode: Int,
                 &d, &d.cn_ty[ci]);
             out = out + "const " + &d.cn_name[ci] + ": "
                 + &d.cn_ty[ci] + " = ";
-            if def.len() > 0 {
+            if lt_starts(&d.cn_name[ci],
+                         &"__yev_lt_assoc_") {
+                // Associated-type marker: the value is
+                // the assigned type text; preserve it.
+                var kept: String = "\"\"";
+                var ti2: Int = 0;
+                while ti2 + 1 < toks.len() {
+                    if lt_is(&toks, ti2, &"const")
+                        && lt_is(&toks, ti2 + 1,
+                                 &d.cn_name[ci]) {
+                        var tj: Int = ti2 + 2;
+                        while tj < toks.len()
+                            && !lt_is(&toks, tj, &";") {
+                            if mt_kind(&toks, tj) == 2 {
+                                kept = lt_txt(&toks, tj);
+                            }
+                            tj = tj + 1;
+                        }
+                    }
+                    ti2 = ti2 + 1;
+                }
+                out = out + &kept;
+            } else if def.len() > 0 {
                 out = out + &def;
             } else {
                 out = out + "0";
@@ -46349,6 +49107,404 @@ fn lt_extern_summary(src: &String, mode: Int,
 // that cannot resolve dies E101 at the import, as in
 // Stage 0 and the core tools. The Meta carries pins and
 // seen registry state across the transitive walk.
+// ---- closure25: rich-import visibility ----
+//
+// A grouped import brings only the selected names (a
+// renamed selection only under its new name) and an
+// alias import brings no plain names at all; the
+// desugar rewrites both to a plain import, which used
+// to make every imported name visible plainly (the
+// gradual superset named since closure10). This check
+// runs per file before expansion, in the checker and
+// compiler only: it collects the transitive top-level
+// names behind each rich import, subtracts what the
+// file legitimately sees (selected/renamed names, names
+// a plain import in the same file also provides, local
+// declarations and bindings), and rejects a plain
+// reference to the rest with Stage 0's E101 message.
+// Macros are already enforced by the meta seed and are
+// not re-checked here. The reference scan is
+// conservative: fields, named arguments, declaration
+// positions, derive lists and pattern bindings never
+// count as references, so a missed shape stays gradual
+// rather than a false rejection.
+
+fn lt_decl_names_of(src: &String,
+                    names: &mut List<String>,
+                    kinds: &mut List<String>) -> Unit {
+    let toks: List<MTok> = meta_tokenize(src);
+    let d: LtDecls = lt_scan_decls(&toks);
+    var i: Int = 0;
+    while i < d.ty_name.len() {
+        names.push(dup(&d.ty_name[i]));
+        kinds.push("type");
+        i = i + 1;
+    }
+    i = 0;
+    while i < d.fn_name.len() {
+        if d.fn_owner[i].len() == 0 {
+            names.push(dup(&d.fn_name[i]));
+            kinds.push("function");
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < d.cn_name.len() {
+        names.push(dup(&d.cn_name[i]));
+        kinds.push("name");
+        i = i + 1;
+    }
+    i = 0;
+    while i < d.al_name.len() {
+        names.push(dup(&d.al_name[i]));
+        kinds.push("type");
+        i = i + 1;
+    }
+}
+
+fn lt_transitive_names(m: &mut Meta, resolved: &String,
+                       names: &mut List<String>,
+                       kinds: &mut List<String>) -> Unit {
+    let imported: String = match read_file(resolved) {
+        Ok(text) => text,
+        Err(message) => ""
+    };
+    if imported.len() == 0 {
+        return;
+    }
+    lt_decl_names_of(&imported, names, kinds);
+    var visited: List<String> = [];
+    visited.push(meta_normalize_path(resolved));
+    var paths: List<String> = [];
+    var srcs: List<String> = [];
+    lt_collect_imports(m, &imported, resolved,
+                       &mut visited, &mut paths, &mut srcs);
+    var i: Int = 0;
+    while i < srcs.len() {
+        lt_decl_names_of(&srcs[i], names, kinds);
+        i = i + 1;
+    }
+}
+
+fn lt_import_cond_holds(cond: &String) -> Int {
+    // 1 holds, 0 does not, -1 unknown condition.
+    if str_eq(cond, &"linux") || str_eq(cond, &"unix")
+        || str_eq(cond, &"debug") {
+        return 1;
+    }
+    if str_eq(cond, &"macos") || str_eq(cond, &"windows")
+        || str_eq(cond, &"android") || str_eq(cond, &"ios")
+        || str_eq(cond, &"release") {
+        return 0;
+    }
+    return 0 - 1;
+}
+
+fn lt_check_rich_visibility(src: &String,
+                            path: &String) -> Unit {
+    let toks: List<MTok> = meta_tokenize(src);
+    // First pass: is there a held rich import at all?
+    var has_rich: Bool = false;
+    var depth: Int = 0;
+    var i: Int = 0;
+    while i < toks.len() && !has_rich {
+        if lt_is(&toks, i, &"{") {
+            depth = depth + 1;
+        } else if lt_is(&toks, i, &"}") {
+            depth = depth - 1;
+        }
+        if depth == 0 && lt_is(&toks, i, &"import")
+            && mt_kind(&toks, i + 1) == 2
+            && (lt_is(&toks, i + 2, &"as")
+                || lt_is(&toks, i + 2, &"{")) {
+            has_rich = true;
+        }
+        i = i + 1;
+    }
+    if !has_rich {
+        return;
+    }
+    var m: Meta = meta_new(src, 1, 1, 0);
+    var forbidden: List<String> = [];
+    var forb_kinds: List<String> = [];
+    var provided: List<String> = [];
+    var imp_ranges_a: List<Int> = [];
+    var imp_ranges_b: List<Int> = [];
+    depth = 0;
+    i = 0;
+    while i < toks.len() {
+        if lt_is(&toks, i, &"{") {
+            depth = depth + 1;
+        } else if lt_is(&toks, i, &"}") {
+            depth = depth - 1;
+        }
+        var imp_i: Int = 0 - 1;
+        if depth == 0 && lt_is(&toks, i, &"import")
+            && mt_kind(&toks, i + 1) == 2 {
+            imp_i = i;
+        } else if depth == 0 && lt_is(&toks, i, &"pub")
+            && lt_is(&toks, i + 1, &"import")
+            && mt_kind(&toks, i + 2) == 2 {
+            imp_i = i + 1;
+        }
+        if imp_i >= 0 {
+            let target: String = meta_unescape_string(
+                &lt_txt(&toks, imp_i + 1));
+            var semi: Int = imp_i + 2;
+            while semi < toks.len()
+                && !lt_is(&toks, semi, &";") {
+                if lt_is(&toks, semi, &"{") {
+                    semi = lt_match(&toks, semi);
+                } else {
+                    semi = semi + 1;
+                }
+            }
+            imp_ranges_a.push(i);
+            imp_ranges_b.push(semi + 1);
+            // Form + optional trailing condition.
+            var rich: Bool = false;
+            var selected: List<String> = [];
+            var renamed_orig: List<String> = [];
+            var j: Int = imp_i + 2;
+            if lt_is(&toks, j, &"as")
+                && mt_kind(&toks, j + 1) == 0 {
+                rich = true;
+                provided.push(lt_txt(&toks, j + 1));
+                j = j + 2;
+            } else if lt_is(&toks, j, &"{") {
+                rich = true;
+                let close: Int = lt_match(&toks, j);
+                let pieces: LtRanges = lt_split_top(
+                    &toks, j + 1, close - 1, &",");
+                var k: Int = 0;
+                while k < pieces.starts.len() {
+                    let pa: Int = pieces.starts[k];
+                    if pa < pieces.ends[k]
+                        && mt_kind(&toks, pa) == 0 {
+                        if lt_is(&toks, pa + 1, &"as")
+                            && mt_kind(&toks, pa + 2)
+                                == 0 {
+                            renamed_orig.push(
+                                lt_txt(&toks, pa));
+                            provided.push(
+                                lt_txt(&toks, pa + 2));
+                        } else {
+                            selected.push(
+                                lt_txt(&toks, pa));
+                            provided.push(
+                                lt_txt(&toks, pa));
+                        }
+                    }
+                    k = k + 1;
+                }
+                j = close;
+            }
+            var holds: Int = 1;
+            if lt_is(&toks, j, &"if") {
+                var cj: Int = j + 1;
+                var negated: Bool = false;
+                if lt_is(&toks, cj, &"!") {
+                    negated = true;
+                    cj = cj + 1;
+                }
+                holds = lt_import_cond_holds(
+                    &lt_txt(&toks, cj));
+                if holds >= 0 && negated {
+                    holds = 1 - holds;
+                }
+            }
+            if holds == 1 {
+                var resolved: String = "";
+                if meta_starts(&target, &"pkg:") {
+                    m.pkg_line = toks[imp_i].line;
+                    m.pkg_col = toks[imp_i].col;
+                    resolved = pkg_resolve_import(
+                        &mut m,
+                        &target.slice(4, target.len()),
+                        path);
+                    resolved = meta_normalize_path(
+                        &resolved);
+                } else {
+                    resolved = dup(&target);
+                    if !meta_starts(&target, &"/") {
+                        resolved = meta_dir_of(path)
+                            + &target;
+                    }
+                    resolved = meta_normalize_path(
+                        &resolved);
+                }
+                var names: List<String> = [];
+                var kinds: List<String> = [];
+                lt_transitive_names(&mut m, &resolved,
+                                    &mut names,
+                                    &mut kinds);
+                var k: Int = 0;
+                while k < names.len() {
+                    if rich {
+                        if !lt_in_list(&selected,
+                                       &names[k])
+                            && !lt_in_list(
+                                   &forbidden,
+                                   &names[k]) {
+                            forbidden.push(
+                                dup(&names[k]));
+                            forb_kinds.push(
+                                dup(&kinds[k]));
+                        }
+                    } else if !lt_in_list(&provided,
+                                           &names[k]) {
+                        provided.push(dup(&names[k]));
+                    }
+                    k = k + 1;
+                }
+            }
+            i = semi;
+        }
+        i = i + 1;
+    }
+    if forbidden.len() == 0 {
+        return;
+    }
+    // Local declarations and bindings shadow the rest.
+    var shadow: List<String> = [];
+    var shadow_kinds: List<String> = [];
+    lt_decl_names_of(src, &mut shadow,
+                     &mut shadow_kinds);
+    let d: LtDecls = lt_scan_decls(&toks);
+    i = 0;
+    while i < d.par_name.len() {
+        shadow.push(dup(&d.par_name[i]));
+        i = i + 1;
+    }
+    i = 0;
+    while i < d.ty_params.len() {
+        let parts: List<String> = lt_split(
+            &d.ty_params[i], 44);
+        var k: Int = 0;
+        while k < parts.len() {
+            shadow.push(dup(&parts[k]));
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < d.fn_params.len() {
+        let parts: List<String> = lt_split(
+            &d.fn_params[i], 44);
+        var k: Int = 0;
+        while k < parts.len() {
+            shadow.push(dup(&parts[k]));
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < toks.len() {
+        let t: String = lt_txt(&toks, i);
+        if (str_eq(&t, &"let") || str_eq(&t, &"var")
+            || str_eq(&t, &"for"))
+            && mt_kind(&toks, i + 1) == 0 {
+            shadow.push(lt_txt(&toks, i + 1));
+        }
+        if str_eq(&t, &"=>") {
+            // Pattern bindings before the arrow.
+            var back: Int = i - 1;
+            var steps: Int = 0;
+            while back >= 0 && steps < 64 {
+                let bt: String = lt_txt(&toks, back);
+                if str_eq(&bt, &"{")
+                    || str_eq(&bt, &";") {
+                    back = 0 - 1;
+                } else {
+                    if mt_kind(&toks, back) == 0
+                        && bt.len() > 0
+                        && bt.byte_at(0) >= 97
+                        && bt.byte_at(0) <= 122
+                        && !lt_is(&toks, back + 1, &":")
+                        && !lt_is(&toks, back + 1, &"(")
+                        && !lt_is(&toks, back - 1, &"::")
+                        && !meta_is_keyword(&bt) {
+                        shadow.push(dup(&bt));
+                    }
+                    back = back - 1;
+                    steps = steps + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    // Reference scan.
+    i = 0;
+    var derive_depth: Int = 0;
+    while i < toks.len() {
+        if lt_is(&toks, i, &"@")
+            && lt_is(&toks, i + 1, &"derive")
+            && lt_is(&toks, i + 2, &"(") {
+            derive_depth = lt_match(&toks, i + 2);
+        }
+        if mt_kind(&toks, i) == 0 && i >= derive_depth {
+            let name: String = lt_txt(&toks, i);
+            var fi: Int = 0 - 1;
+            var k: Int = 0;
+            while k < forbidden.len() {
+                if str_eq(&forbidden[k], &name) {
+                    fi = k;
+                }
+                k = k + 1;
+            }
+            if fi >= 0
+                && !lt_in_list(&provided, &name)
+                && !lt_in_list(&shadow, &name) {
+                var in_import: Bool = false;
+                k = 0;
+                while k < imp_ranges_a.len() {
+                    if i >= imp_ranges_a[k]
+                        && i < imp_ranges_b[k] {
+                        in_import = true;
+                    }
+                    k = k + 1;
+                }
+                let prev: String = if i > 0 {
+                    lt_txt(&toks, i - 1)
+                } else {
+                    ""
+                };
+                var skip: Bool = in_import
+                    || str_eq(&prev, &".")
+                    || str_eq(&prev, &"::")
+                    || str_eq(&prev, &"@")
+                    || str_eq(&prev, &"fn")
+                    || str_eq(&prev, &"struct")
+                    || str_eq(&prev, &"class")
+                    || str_eq(&prev, &"enum")
+                    || str_eq(&prev, &"trait")
+                    || str_eq(&prev, &"interface")
+                    || str_eq(&prev, &"record")
+                    || str_eq(&prev, &"union")
+                    || str_eq(&prev, &"const")
+                    || str_eq(&prev, &"type")
+                    || str_eq(&prev, &"macro")
+                    || str_eq(&prev, &"let")
+                    || str_eq(&prev, &"var")
+                    || str_eq(&prev, &"for")
+                    || str_eq(&prev, &"as")
+                    || str_eq(&prev, &"companion")
+                    || str_eq(&prev, &"extension")
+                    || lt_is(&toks, i + 1, &":")
+                    || (lt_is(&toks, i + 1, &"!")
+                        && lt_is(&toks, i + 2, &"("));
+                if !skip {
+                    var msg: String = "unknown ";
+                    msg = msg + &forb_kinds[fi]
+                        + " `" + &name + "`";
+                    lt_die(&toks, i, &"E101", &msg);
+                }
+            }
+        }
+        i = i + 1;
+    }
+}
+
 fn lt_collect_imports(m: &mut Meta, src: &String,
                       path: &String,
                       visited: &mut List<String>,
@@ -46540,6 +49696,46 @@ fn lt_collect_extern(src: &String, path: &String) -> String {
     let toks: List<MTok> = meta_tokenize(src);
     let d: LtDecls = lt_scan_decls(&toks);
     var needed: Bool = false;
+    // Boxed dyn Trait (closure25): the summary must
+    // carry the trait declaration for the wrapper.
+    var dyn_i: Int = 0;
+    while dyn_i + 1 < toks.len() {
+        if lt_is(&toks, dyn_i, &"dyn")
+            && mt_kind(&toks, dyn_i + 1) == 0 {
+            needed = true;
+        }
+        dyn_i = dyn_i + 1;
+    }
+    // Associated types (closure25): an imported trait
+    // with associated types plus a `::` reference here
+    // needs the summary (markers, placeholder and
+    // generated trait) for the assoc pass to resolve
+    // T::Item / Owner::Item in this file.
+    if lt_contains(src, &"::") {
+        var asi: Int = 0;
+        while asi < srcs.len() && !needed {
+            let atoks: List<MTok> =
+                meta_tokenize(&srcs[asi]);
+            var adepth: Int = 0;
+            var ai: Int = 0;
+            while ai < atoks.len() && !needed {
+                if lt_is(&atoks, ai, &"{") {
+                    adepth = adepth + 1;
+                } else if lt_is(&atoks, ai, &"}") {
+                    adepth = adepth - 1;
+                }
+                if adepth >= 1
+                    && lt_is(&atoks, ai, &"type")
+                    && mt_kind(&atoks, ai + 1) == 0
+                    && (lt_is(&atoks, ai + 2, &";")
+                        || lt_is(&atoks, ai + 2, &"=")) {
+                    needed = true;
+                }
+                ai = ai + 1;
+            }
+            asi = asi + 1;
+        }
+    }
     var ti: Int = 0;
     while ti < d.ty_name.len() {
         if d.ty_parent[ti].len() > 0
@@ -46674,6 +49870,9 @@ fn lt_collect_extern(src: &String, path: &String) -> String {
 fn lt_expand_file_with_extern(src: &String, path: &String,
                               emit_meta: Int,
                               tag: Int) -> String {
+    if emit_meta == 1 {
+        lt_check_rich_visibility(src, path);
+    }
     let summary: String = lt_collect_extern(src, path);
     if summary.len() == 0 {
         return meta_expand_source(src, emit_meta, tag,
@@ -47001,6 +50200,63 @@ fn meta_expand_program(src: &String, path: &String) -> String {
     return lt_strip_extern(&resolved);
 }
 
+// Imported-file delimiter balance (closure25): a
+// single source file with unbalanced (), [] or {} is
+// always a syntax error, but in the compiler's merged
+// program the parser only notices at end of file, in
+// the entry file's segment, with no imported filename.
+// Checking each imported file here reports the error
+// against that file. Balanced-but-invalid imported
+// syntax still reaches the merged parser.
+fn lt_check_delimiter_balance(toks: &List<MTok>) -> Unit {
+    var stack: List<String> = [];
+    var lines: List<Int> = [];
+    var i: Int = 0;
+    while i < toks.len() {
+        let t: String = mt_text(toks, i);
+        if mt_kind(toks, i) == 5 {
+            if str_eq(&t, &"(") || str_eq(&t, &"[")
+                || str_eq(&t, &"{") {
+                stack.push(dup(&t));
+                lines.push(lt_line(toks, i));
+            } else if str_eq(&t, &")")
+                || str_eq(&t, &"]")
+                || str_eq(&t, &"}") {
+                var want: String = "(";
+                if str_eq(&t, &"]") {
+                    want = "[";
+                } else if str_eq(&t, &"}") {
+                    want = "{";
+                }
+                if stack.len() == 0
+                    || !str_eq(&stack[stack.len() - 1],
+                               &want) {
+                    var msg: String =
+                        "unmatched closing delimiter `";
+                    msg = msg + &t + "`";
+                    meta_die_at(lt_line(toks, i), 1,
+                                &"E002", &msg);
+                }
+                stack.pop();
+                lines.pop();
+            }
+        }
+        i = i + 1;
+    }
+    if stack.len() > 0 {
+        var closer: String = ")";
+        if str_eq(&stack[stack.len() - 1], &"[") {
+            closer = "]";
+        } else if str_eq(&stack[stack.len() - 1], &"{") {
+            closer = "}";
+        }
+        var msg: String = "expected `";
+        msg = msg + &closer + "`, found end of file";
+        meta_die_at(lines[lines.len() - 1], 1,
+                    &"E002", &msg);
+    }
+}
+
 fn meta_expand_file(m: &mut Meta, src: &String,
                     path: &String,
                     out: &mut List<MTok>) -> Unit {
@@ -47009,8 +50265,19 @@ fn meta_expand_file(m: &mut Meta, src: &String,
     // import items. Each file expands separately, so macros
     // and reflection stay same-file. The langtools desugar
     // runs per file (idempotent on the entry file).
+    if m.emit_meta == 1 {
+        lt_check_rich_visibility(src, path);
+    }
+    let saved_cur_file: String = dup(&YevCurFile::path);
+    if m.emit_meta == 1
+        && !str_eq(path, &m.path) {
+        YevCurFile::path = dup(path);
+    }
     let dsrc: String = lt_desugar(src);
     let toks: List<MTok> = meta_tokenize(&dsrc);
+    if m.emit_meta == 1 && !str_eq(path, &m.path) {
+        lt_check_delimiter_balance(&toks);
+    }
     var rest: List<MTok> = [];
     var pos: Int = 0;
     var depth: Int = 0;
@@ -47092,7 +50359,27 @@ fn meta_expand_file(m: &mut Meta, src: &String,
     // stripped, so seeded positions record index 0).
     meta_seed_imported_macros(m, src, path, 0);
     meta_prescan(m, &rest);
+    if m.emit_meta == 1 && m.inline_imports == 1 {
+        // File marker in the merged program (closure25):
+        // the compiler's error printer scans back to the
+        // nearest marker to name the imported file an
+        // error came from. The entry file's marker is
+        // empty, keeping its error format unchanged.
+        YevCurFile::seq = YevCurFile::seq + 1;
+        var marker: String = "const __yev_lt_file_";
+        marker = marker
+            + &int_to_string(YevCurFile::seq)
+            + ": String = ";
+        if str_eq(path, &m.path) {
+            marker = marker + "\"\";\n";
+        } else {
+            marker = marker
+                + &meta_escape_string(path) + ";\n";
+        }
+        meta_push_src(out, &marker, 1);
+    }
     meta_process_program(m, &rest, out);
+    YevCurFile::path = saved_cur_file;
 }
 
 
