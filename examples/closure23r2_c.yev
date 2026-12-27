@@ -1,0 +1,36 @@
+// Closure batch 23 round 2 track C example
+// (plain-import remainders). The behaviour needs
+// colliding imports and package fixtures, so it is
+// verified end to end by
+// scripts/check_closure23r2_c.py; this program
+// prints the user-facing forms that batch adds.
+//
+// A qualified overload reference pins its file's
+// overload, while the plain name stays the set:
+//
+//   import "a/lib.yev";  // fn pick<T>(x: T) -> Int
+//   import "b/lib.yev";  // fn pick(x: Int) -> Int
+//   pick(1)       // concrete overload, by argument
+//   a::pick(1)    // a's generic, pinned
+//   b::pick(1)    // b's concrete, pinned
+//
+// A names-import rename may be hyphenated, written
+// without spaces at every use:
+//
+//   import "lib.yev" { foo as my-foo, Box as My-Box };
+//   my-foo(1)
+//   let b: My-Box<Int> = make();
+//
+// Reflection takes a generic instantiation,
+// arity-checked against the declaration:
+//
+//   field_count!(Box<Int>)
+//   variant_names!(v2::Mood<Int>)
+//   type_name!(core-lib::Box<Int>)
+
+fn main() -> Int {
+    println("a::pick(1) = qualified overload, pinned to its file");
+    println("my-foo = hyphenated names-import rename");
+    println("field_count!(Box<Int>) = reflection generic instantiation");
+    return 0;
+}

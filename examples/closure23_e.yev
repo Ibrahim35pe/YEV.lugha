@@ -1,0 +1,116 @@
+// Closure23 track E outside-developer trial: the stage-9
+// format-unit tails used the way an app developer would.
+import "../std/url.yev";
+
+import "../std/ini.yev";
+
+import "../std/encoding.yev";
+
+import "../std/random.yev";
+
+fn show(label: &String, value: Option<String>) -> Unit {
+    match value {
+        Some(v) => {
+            println(label + "=" + v);
+        },
+        None => {
+            println(label + "=none");
+        },
+    };
+}
+
+fn main() -> Int {
+    // Browser-form URLs: IPv6 hosts compress canonically, and a
+    // relative reference resolves against a base like a browser.
+    show(&"ipv6", url_whatwg_parse_string(&"http://[2001:0db8:0000:0000:0000:ff00:0042:8329]/x"));
+    show(
+        &"resolved",
+        url_whatwg_resolve_string(&"https://example.com/app/page?old=1", &"../assets/logo.png")
+    );
+    show(
+        &"query-only",
+        url_whatwg_resolve_string(&"https://example.com/app/page?old=1", &"?new=2")
+    );
+    show(&"opaque-base", url_whatwg_resolve_string(&"data:text/plain,hi", &"other"));
+
+    // INI: a bare key followed by indented lines takes those
+    // lines as its value; the old options surface parses the
+    // same document the same way.
+    let ini_src = "[server]\nnotes\n    first line\n"
+        + "    second line\nhost = example.com\ndebug\n";
+    match ini_parse_with_options_doc(&ini_src, 61, 35, 0 - 1, true) {
+        Some(doc) => {
+            show(&"notes", ini_options_doc_get(&doc, &"server", &"notes"));
+            print(ini_format_with_options_doc(&doc, 61, true));
+        },
+        None => {
+            println("ini=none");
+        },
+    };
+
+    // Streaming codecs: feed a payload in odd-sized chunks.
+    var enc = match encoding_encoder_new(ENCODING_STREAM_ASCII85) {
+        Some(e) => e,
+        None => {
+            return 1;
+        },
+    };
+    var armoured = "";
+    match encoding_encoder_update(&mut enc, &[89, 69, 86]) {
+        Some(t) => {
+            armoured = armoured + t;
+        },
+        None => {
+            return 1;
+        },
+    };
+    match encoding_encoder_update(&mut enc, &[33, 0, 0, 0, 0, 33]) {
+        Some(t) => {
+            armoured = armoured + t;
+        },
+        None => {
+            return 1;
+        },
+    };
+    match encoding_encoder_finish(&mut enc) {
+        Some(t) => {
+            armoured = armoured + t;
+        },
+        None => {
+            return 1;
+        },
+    };
+    println("ascii85=" + armoured);
+
+    var qp = match encoding_encoder_new(ENCODING_STREAM_QUOTED_PRINTABLE) {
+        Some(e) => e,
+        None => {
+            return 1;
+        },
+    };
+    var mailed = "";
+    match encoding_encoder_update(&mut qp, &[104, 105, 32, 61, 32, 98, 121, 101, 32]) {
+        Some(t) => {
+            mailed = mailed + t;
+        },
+        None => {
+            return 1;
+        },
+    };
+    match encoding_encoder_finish(&mut qp) {
+        Some(t) => {
+            mailed = mailed + t;
+        },
+        None => {
+            return 1;
+        },
+    };
+    println("quoted-printable=" + mailed);
+
+    // The original secure shuffle is rollback-safe now: on OS
+    // failure it returns false with the list untouched.
+    var deck: List<String> = ["ace", "king", "queen", "jack"];
+    println("shuffled=" + to_string(rng_secure_shuffle_strings(&mut deck)));
+    println("deck-size=" + to_string(deck.len()));
+    return 0;
+}

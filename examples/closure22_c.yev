@@ -1,0 +1,48 @@
+// Closure batch 22 track C example (stage 9,
+// plain-import / loader tails). The behaviour needs
+// colliding imports, so it is verified end to end by
+// scripts/check_closure22_c.py; this program prints
+// the user-facing forms that batch adds.
+//
+// Colliding plain file imports mangle like package
+// copies — first copy plain, later copy qualified
+// by its directory:
+//
+//   import "v1/util.yev";
+//   import "v2/util.yev";
+//   util_value()      // v1
+//   v2::util_value()  // v2
+//   v2::util_macro!(x)
+//
+// Macros and contracts of a second package version
+// are separately reachable:
+//
+//   import "pkg:core1";
+//   import "pkg:core2";
+//   core_macro!(x)        // core 1.x
+//   core2::core_macro!(x) // core 2.x
+//   class Fast extends core2::CoreBase { ... }
+//
+// A re-exported second version is plainly
+// re-exported, and qualified by the re-exporter
+// when an earlier copy already binds the plain name:
+//
+//   import "pkg:core";   // core 1.x, plain
+//   import "pkg:reexp";  // pub-imports core 2.x
+//   core_value()         // 1.x
+//   reexp::core_value()  // 2.x
+//
+// Two path/workspace sources of one package coexist
+// as distinct entries:
+//
+//   core1 = { package = "core", version = "^1.0.0", path = "../pa" }
+//   core2 = { package = "core", version = "^2.0.0", path = "../pb" }
+
+fn main() -> Int {
+    println("util_value() = first plain file copy");
+    println("v2::util_value() = second plain file copy, qualified");
+    println("core2::core_macro!(x) = second-version macro");
+    println("extends core2::CoreBase = second-version contract");
+    println("reexp::core_value() = re-exported second version");
+    return 0;
+}

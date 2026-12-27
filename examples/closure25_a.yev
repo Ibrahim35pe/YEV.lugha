@@ -1,0 +1,77 @@
+// Closure batch 25 track A outside-developer trial: live
+// -shm wal-index maintenance beside a foreign SQLite
+// connection. The check script (scripts/check_closure25_a.py)
+// runs this beside a real Python sqlite3 connection holding
+// a WAL read snapshot: YEV commits and checkpoints while
+// that connection is live, and the connection's snapshot
+// and fresh reads stay correct.
+//
+//   closure25_a <db> insert <value>      insert, no close
+//   closure25_a <db> checkpoint <MODE>   wal_checkpoint(MODE)
+//   closure25_a <db> info                -shm classification
+import "../std/sqlite_write.yev";
+
+fn main() -> Int {
+    let path = arg(1);
+    let mode = arg(2);
+    if &mode == &"info" {
+        let info = sqlitew_wal_shm_info(&path);
+        println("classification=" + info.classification);
+        println("mx_frame=" + to_string(info.mx_frame));
+        var marks = "";
+        var i = 0;
+        while i < info.read_marks.len() {
+            if i > 0 {
+                marks += ",";
+            }
+            marks += to_string(info.read_marks[i]);
+            i = i + 1;
+        }
+        println("read_marks=" + marks);
+        return 0;
+    }
+    var db = sqlitew_open(&path);
+    if !db.ok {
+        println("open_ok=false");
+        println("error=" + db.error);
+        return 1;
+    }
+    println("open_ok=true");
+    if &mode == &"insert" {
+        let value = arg(3);
+        let inserted = sqlitew_insert_cols(&mut db, &"t",
+            ["v"], [sqlitew_text(&value)]);
+        println("insert_ok=" + to_string(inserted.ok));
+        println("error=" + inserted.error);
+        println("frames=" + to_string(
+            sqlitew_wal_frame_count(&db)));
+        // No close: closing checkpoints, which is a
+        // separate step the check drives explicitly.
+        return if inserted.ok { 0 } else { 1 };
+    }
+    if &mode == &"checkpoint" {
+        let result = sqlitew_wal_checkpoint_mode(&mut db,
+            &arg(3));
+        println("busy=" + to_string(result.busy));
+        println("log_frames=" + to_string(result.log_frames));
+        println("checkpointed="
+            + to_string(result.checkpointed));
+        println("error=" + result.error);
+        println("frames=" + to_string(
+            sqlitew_wal_frame_count(&db)));
+        return 0;
+    }
+    if &mode == &"journal" {
+        println("journal_ok=" + to_string(
+            sqlitew_set_journal_mode(&mut db, &arg(3))));
+        println("error=" + db.error);
+        return 0;
+    }
+    if &mode == &"close" {
+        println("close_ok=" + to_string(sqlitew_close(&mut db)));
+        println("error=" + db.error);
+        return 0;
+    }
+    println("error=unknown mode");
+    return 1;
+}

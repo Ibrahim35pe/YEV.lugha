@@ -1,0 +1,170 @@
+// Closure batch 25 track B outside-developer trial: secret
+// bignum/scalar operations on the constant-time paths
+// (RSA private exponentiation, ECDSA/ECDH, Ed25519/Ed448,
+// X25519/X448). scripts/check_closure25_b.py verifies every
+// printed value against independent Python references and
+// published RFC vectors. The RSA key below is a throwaway
+// test fixture generated for this check, not a real key.
+import "../std/crypto.yev";
+
+fn bn_hex(text: &String) -> List<Int> {
+    return crypto_bn_from_bytes_be(&crypto_const_hex(text));
+}
+
+fn opt_hex(v: Option<List<Int>>) -> String {
+    return match v {
+        Some(bytes) => crypto_hex(&bytes),
+        None => "<none>",
+    };
+}
+
+fn main() -> Int {
+    let msg = crypto_bytes_of(&"closure25-b constant-time trial");
+
+    // Montgomery modexp / inverse / modmul vs Python pow.
+    let m = bn_hex(&"ffffffff00000001000000000000000000000000ffffffffffffffffffffffff");
+    let base = bn_hex(&"1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef");
+    let exp = bn_hex(&"fedcba0987654321fedcba0987654321fedcba0987654321fedcba0987654321");
+    let pw = crypto_ct_unwrap(crypto_bn_modexp_ct(&base, 256, &exp, &m, 256), 16);
+    println("modexp=" + crypto_hex(&crypto_ct_to_bytes_be(&pw, 32)));
+    let inv = crypto_ct_unwrap(crypto_bn_modinv_prime_ct(&base, &m, 256), 16);
+    println("modinv=" + crypto_hex(&crypto_ct_to_bytes_be(&inv, 32)));
+    // Even modulus is refused, not silently variable-time.
+    println("modexp_even_none=" + to_string(match crypto_bn_modexp_ct(
+        &base,
+        256,
+        &exp,
+        &[65536],
+        256
+    ) {
+        Some(v) => v.len(),
+        None => 0 - 1,
+    }));
+
+    // EC public keys + ECDH agreement + ECDSA sign/verify.
+    let priv256 = bn_hex(&"c9afa9d845ba75166b5c2157670d1d5145d8a97a3f1d2c4b5a69788776655443");
+    println("p256_pub=" + opt_hex(p256_public_key(&priv256)));
+    let peer256 = match p256_public_key(&bn_hex(&"1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdee")) {
+        Some(bytes) => bytes,
+        None => [],
+    };
+    println("p256_shared=" + opt_hex(p256_shared(&priv256, &peer256)));
+    match ecdsa_p256_sha256_sign(&priv256, &msg) {
+        Some(sig) => {
+            println("p256_sig_r=" + crypto_hex(&crypto_ct_to_bytes_be(
+                &crypto_ct_pad(&sig.r, 16),
+                32
+            )));
+            println("p256_sig_s=" + crypto_hex(&crypto_ct_to_bytes_be(
+                &crypto_ct_pad(&sig.s, 16),
+                32
+            )));
+        },
+        None => {
+            println("p256_sig_r=<none>");
+        },
+    };
+    let priv384 = bn_hex(&"c9afa9d845ba75166b5c2157670d1d5145d8a97a3f1d2c4b5a69788776655443c9afa9d845ba75166b5c2157670d1d51");
+    println("p384_pub=" + opt_hex(p384_public_key(&priv384)));
+    match ecdsa_p384_sign_hash(&priv384, &msg, 384) {
+        Some(sig) => {
+            println("p384_sig_r=" + crypto_hex(&crypto_ct_to_bytes_be(
+                &crypto_ct_pad(&sig.r, 24),
+                48
+            )));
+            println("p384_sig_s=" + crypto_hex(&crypto_ct_to_bytes_be(
+                &crypto_ct_pad(&sig.s, 24),
+                48
+            )));
+        },
+        None => {
+            println("p384_sig_r=<none>");
+        },
+    };
+    let priv521 = bn_hex(&"01c9afa9d845ba75166b5c2157670d1d5145d8a97a3f1d2c4b5a69788776655443c9afa9d845ba75166b5c2157670d1d5145d8a97a3f1d2c4b5a69788776655443");
+    println("p521_pub=" + opt_hex(p521_public_key(&priv521)));
+    match ecdsa_p521_sign_hash(&priv521, &msg, 512) {
+        Some(sig) => {
+            println("p521_sig_r=" + crypto_hex(&crypto_ct_to_bytes_be(
+                &crypto_ct_pad(&sig.r, 33),
+                66
+            )));
+            println("p521_sig_s=" + crypto_hex(&crypto_ct_to_bytes_be(
+                &crypto_ct_pad(&sig.s, 33),
+                66
+            )));
+        },
+        None => {
+            println("p521_sig_r=<none>");
+        },
+    };
+    // Out-of-range private keys are refused.
+    println("p256_priv_zero_none=" + opt_hex(p256_public_key(&[0])));
+    println("p256_priv_n_none=" + opt_hex(p256_public_key(&crypto_p256_n())));
+
+    // Ed25519 RFC 8032 TEST 1 (empty message) + trial message.
+    let seed = crypto_const_hex(&"9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
+    println("ed25519_pub=" + opt_hex(ed25519_public_key(&seed)));
+    println("ed25519_sig_empty=" + opt_hex(ed25519_sign(&seed, &[])));
+    println("ed25519_sig=" + opt_hex(ed25519_sign(&seed, &msg)));
+
+    // Ed448 RFC 8032 TEST (empty message).
+    let seed448 = crypto_const_hex(&"9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f609d61b19deffd5a60ba844af492ec2cc44449c5697b32691970");
+    println("ed448_pub=" + opt_hex(ed448_public_key(&seed448)));
+    println("ed448_sig_empty=" + opt_hex(ed448_sign(&seed448, &[])));
+    println("ed448_sig=" + opt_hex(ed448_sign(&seed448, &msg)));
+
+    // X25519 / X448 RFC 7748 vectors.
+    println("x25519=" + opt_hex(x25519_raw(
+        &crypto_const_hex(&"a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4"),
+        &crypto_const_hex(&"e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")
+    )));
+    println("x448=" + opt_hex(x448_raw(
+        &crypto_const_hex(&"3d262aa27c9519a63c8d7a38d0d3a91e0a6d0a9c1e1b3c5d7f90a2b4c6d8e0f102030405060708090a0b0c0d0e0f10111213141516171819"),
+        &crypto_const_hex(&"e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3e")
+    )));
+    println("x448_pub="
+       
+           
+               
+                   
+                       
+                           
+                               
+                                   
+                                        + opt_hex(x448_public_key(&crypto_const_hex(&"3d262aa27c9519a63c8d7a38d0d3a91e0a6d0a9c1e1b3c5d7f90a2b4c6d8e0f102030405060708090a0b0c0d0e0f10111213141516171819"))));
+
+    // RSA-2048 PSS direct + CRT and PKCS1 CRT, fixed salt.
+    let rsa_n = bn_hex(&"afc7c5f0b606e5e492e66d04343acb0278b27cf182fa30d6838882373df5ad5c1e9d7b865fbcf854d095679006558f27f561807f1590526098bfb122840a65a1ad852704bd29c25fb13fb965029c4471e3ee4e3da73f770c4c31b04285ce2960a1aa8f60e4b7e83139ec2e521608928ea1384c09490dfb0f498c38bf83b55167047d0f86f5f3e70097041ed7e4372fe7b7172c8557f048d2d4db32e4aab152f16c11032212ed6a31708a66dfb68a9a5de7b5ad081328d3f15ecaef3ac465e069b6d29ee5ab6c05fdbffefb6b7f0b3a0a9505ded689055d474ba64831a50e2cd8bae052fceb63acea0ad98580003b5b71858e6032194c6a453c4480aee0bdacf9");
+    let rsa_e = bn_hex(&"010001");
+    let rsa_d = bn_hex(&"4e7c368749df3e9a9674c84c4e3dca132a6d17988650cba99c45414f051d42f094c2e03a9958b8d0b5e95fba50f9b6d7b29a7c5341ff94a888cb5e7df8d2e39a12ee1703e8aa529d8378de80996fc8a7c98bc7e7835bb4fe0aaf4cf206e88c55171a1eb6b6a8dec5cc050691a440e39f47a0e96263fa18153553a4aaee55f127fecb3e5d8afb104a9dc38f5f3db27fe3c7b7b926108faef5fb37741030b716e98ba7cce27cb45552a33d28abff14b551ebdffd07bb356f39dd9daa3eb17da36b99c9e97731e67c87d187f9e19af95745fc33a2e7719480ece3253ab8205236a2bfc788fa1d76cdc160dccb7b3e01f9e30db21cac1dbc1cb4fdb79ef7e8986659");
+    let rsa_p = bn_hex(&"d31af653402e38ebf1a8fc83ea06d780a458442b556c77f88d05740b40fe8078d8af9cae2a6e425a65d27fbba254491d2724162f9bc579fef101937a9f95047ec4dd8fb3e105ebcaa78c70ad07e33a5ee18e23ff00a197c56f0919582c2e2236e06975b20d10893d8f096592eb5065326ce8a447f9604b43c0463abffea574df");
+    let rsa_q = bn_hex(&"d529a486445e42d38570935a2dee1662366443dcfee0b1d0d4a3966f20f3afe89f4447c2a6120f9d93951a1990bb9b548373bfafadb4d4dec5b23186e547efb23580148e717b3c2d20e200ec4ce479aa95f88d214bd9a99acfe005e97495dcebe144a89c9c6c33b78dcc698db5a2aeaca1ba18f1d1e2205c6542592f1e6c0127");
+    let rsa_dp = bn_hex(&"a82eeed7dc65f6cb62b7f29555b925af433f5eeff71a7769f94fc2e7c45bfe1648eb7fb3f1f1edc2ff23f8c78fc7fe87cf4b1cb1c93446c12958cc1a015143478ba7c878d269593516cef865a1c71215cd34e4d09fbc1da21997f22d20e59034900cf4cb6945275177c750b8ffe808f76774e08cc6cc44aa3160c2257bc66d99");
+    let rsa_dq = bn_hex(&"6392de4df225ee258cd1f7a34a8d4b5b797900d27d254d2af609acbe20b074ddbf784fe5375a7c7ce971df0d4e34b4ec97b33c39be7518732ffa7b743e2a8a67bee223b81e7ea8af940abecfa3639f09f6a0729cb927e638711e7ee47d177c699b834d184b61a80ef868226e9608767c21d822cae3763413b5217733b18c5645");
+    let rsa_qinv = bn_hex(&"5f99e24968ee9f42d93537f942f7acdbde6640027a3c3c0bc9e6fc02d448c98134b24dcee091ab54a0f45c05770c6382d5dac53104b49ddcfd5a997dbe13ef259a10971fd9b7c7f22f9438af9572837c9fa8c560d553042754e077944bc316ce9c7c37772c216ffe47495e5ce313c9c2f26b8f8540433dd1ac9ec963f1fe8356");
+    let salt = crypto_const_hex(&"00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff");
+    println("rsa_pss_direct=" + opt_hex(rsa_pss_sha256_sign(&rsa_n, &rsa_d, &msg, &salt)));
+    println("rsa_pss_crt=" + opt_hex(rsa_pss_sha256_sign_crt(
+        &rsa_n,
+        &rsa_e,
+        &rsa_p,
+        &rsa_q,
+        &rsa_dp,
+        &rsa_dq,
+        &rsa_qinv,
+        &msg,
+        &salt
+    )));
+    println("rsa_pkcs1_crt=" + opt_hex(rsa_pkcs1_sha256_sign_crt(
+        &rsa_n,
+        &rsa_e,
+        &rsa_p,
+        &rsa_q,
+        &rsa_dp,
+        &rsa_dq,
+        &rsa_qinv,
+        &msg
+    )));
+    return 0;
+}

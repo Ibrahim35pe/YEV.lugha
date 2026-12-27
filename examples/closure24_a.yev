@@ -1,0 +1,59 @@
+// Closure batch 24 track A example (plain
+// imports/loader). The multi-file behaviour — a
+// plain reference binding its own file's providers,
+// macro bodies expanding in their defining scope,
+// renamed re-exports — is verified end to end by
+// scripts/check_closure24_a.py; this program runs
+// the single-file forms that batch makes exact:
+//
+//   import "a/lib.yev";  // fn pick<T>(x: T) -> Int, helper() = pick(1)
+//   import "b/lib.yev";  // fn pick(x: Int) -> Int
+//   helper()  // a's generic: the plain reference
+//             // binds a's providers, not the merged set
+//   pick(1)   // b's concrete: main sees both files
+//
+//   pub import "lib.yev" { foo as bar, twice as dbl };
+//   // importers of this file see `bar` and `dbl!`
+//   // under the renamed names, plain and qualified.
+
+struct Box<T> {
+    v: T,
+    w: Int,
+}
+
+@deprecated("use the String overload")
+fn pick(x: Int) -> Int {
+    return 1;
+}
+
+fn pick(x: String) -> Int {
+    return 2;
+}
+
+pure fn size<T>(x: T) -> Int {
+    return 1;
+}
+
+fn size(x: Int) -> Int {
+    println(9);
+    return 2;
+}
+
+pure fn caller() -> Int {
+    // Purity follows the selected overload: the
+    // generic `size` is pure, the concrete one is
+    // not, and this call selects the generic.
+    return size("s");
+}
+
+fn main() -> Int {
+    // Annotations follow the selected overload too:
+    // the deprecated Int overload does not govern
+    // this String call.
+    println(pick("s"));
+    println(caller());
+    // Reflection type arguments are type-checked.
+    println(field_count!(Box<Int>));
+    println(type_name!(Box<List<String>>));
+    return 0;
+}

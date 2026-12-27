@@ -1,0 +1,108 @@
+// Closure24 track D outside-developer trial: a money
+// context that traps on overflow but only flags inexact
+// results, a wide-precision division, and streaming
+// checksums with a non-consuming ParallelHash final.
+import "../std/decimal.yev";
+import "../std/hash.yev";
+
+fn dx(s: &String) -> DecimalX {
+    return match decimalx_parse_wide(s, 100000000) {
+        Some(v) => v,
+        None => decimalx_nan(false)
+    };
+}
+fn show(label: &String, value: &String) -> Unit {
+    println(label + "=" + value);
+}
+
+fn main() -> Int {
+    // Default traps: overflow and division by zero answer
+    // None, inexact results come back with flags set.
+    var money = decimal_signal_context_default();
+    match decimalx_ctx_div_sig(&mut money, &dx(&"10"),
+            &dx(&"3")) {
+        Some(price) => {
+            show(&"price",
+                &decimalx_to_string_python(&price));
+            show(&"price-flags",
+                &decimal_signal_names(money.flags));
+        },
+        None => { return 1; }
+    };
+    decimal_signal_clear_flags(&mut money);
+    match decimalx_ctx_mul_sig(&mut money,
+            &dx(&"1E+999999"), &dx(&"10")) {
+        Some(v) => {
+            show(&"overflow", &decimalx_to_string_python(&v));
+        },
+        None => {
+            show(&"overflow", &("trapped: "
+                + decimal_signal_names(money.flags)));
+        }
+    };
+    // A subnormal literal parses directly under the wide
+    // exponent cap.
+    show(&"subnormal-literal",
+        &decimalx_to_string_python(&dx(&"1E-1000026")));
+    // exp at 50-digit precision, correctly rounded.
+    var wide = match decimal_signal_context_new(50, 0,
+            0 - 999999, 999999, false, 0) {
+        Some(c) => c,
+        None => decimal_signal_context_default()
+    };
+    match decimalx_ctx_exp_sig(&mut wide, &dx(&"1")) {
+        Some(e) => {
+            show(&"e-50", &decimalx_to_string_python(&e));
+        },
+        None => { return 1; }
+    };
+
+    // Stream a file through CRC-32 in chunks, checking the
+    // running value midway without consuming the stream,
+    // then combine with the next chunk's checksum.
+    var crc = crc32_stream_new();
+    let ok1 = checksum_stream_update(&mut crc, &"hello ");
+    show(&"crc-midway", &checksum_stream_final_hex(&crc));
+    let ok2 = checksum_stream_update(&mut crc, &"world");
+    show(&"crc-final", &checksum_stream_final_hex(&crc));
+    match crc32_combine(crc32(&"hello "), crc32(&"world"),
+            5) {
+        Some(combined) => {
+            show(&"crc-combined", &to_string(combined));
+        },
+        None => { return 1; }
+    };
+    // ParallelHash: finalise midway, keep absorbing,
+    // finalise again.
+    let empty: List<Int> = [];
+    var par = match parallelhash128_stream_new_wide(
+            8, 32, &empty) {
+        Some(s) => s,
+        None => { return 1; }
+    };
+    let ok3 = parallelhash_stream_update(&mut par,
+        &"hello world, ");
+    match parallelhash_stream_final_hex_ext(&par, 32) {
+        Some(mid) => show(&"parallel-midway", &mid),
+        None => { return 1; }
+    };
+    let ok4 = parallelhash_stream_update(&mut par,
+        &"parallel hash!");
+    match parallelhash_stream_final_hex_ext(&par, 32) {
+        Some(done) => show(&"parallel-final", &done),
+        None => { return 1; }
+    };
+    // SipHash with non-standard round counts.
+    var key: List<Int> = [];
+    var i = 0;
+    while i < 16 {
+        key.push(i);
+        i = i + 1;
+    }
+    match siphash_hex_wide(&hash_bytes_to_string(&key),
+            &"hello world", 17, 33) {
+        Some(tag) => show(&"siphash-17-33", &tag),
+        None => { return 1; }
+    };
+    return 0;
+}

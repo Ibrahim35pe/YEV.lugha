@@ -1,0 +1,109 @@
+// Closure batch 25 track C: Stage 5 self-host parity
+// forms in one program — generic-owner static/lazy,
+// Array<T, N>, associated types, boxed dyn Trait and
+// derive-Eq operators. Runs identically under Stage 0
+// and the self-host compiler.
+trait Iter {
+    type Item;
+    fn next(self: &mut Self) -> Option<Self::Item>;
+}
+
+struct Counter {
+    n: Int,
+}
+
+impl Iter for Counter {
+    type Item = Int;
+    fn next(self: &mut Self) -> Option<Int> {
+        if self.n >= 3 {
+            return Option::None;
+        }
+        self.n += 1;
+        return Option::Some(self.n);
+    }
+}
+
+fn first<T: Iter>(it: &mut T) -> Option<T::Item> {
+    return it.next();
+}
+
+trait Shape {
+    fn area(self: &Self) -> Int;
+}
+
+struct Sq {
+    side: Int,
+}
+
+impl Shape for Sq {
+    fn area(self: &Self) -> Int {
+        return self.side * self.side;
+    }
+}
+
+struct Rect {
+    w: Int,
+    h: Int,
+}
+
+impl Shape for Rect {
+    fn area(self: &Self) -> Int {
+        return self.w * self.h;
+    }
+}
+
+fn compute() -> Int {
+    println("computing");
+    return 40;
+}
+
+class Box<T> {
+    pub static count: Int = 10,
+    pub lazy val: Int = compute() + 2,
+    pub v: T,
+}
+
+@derive(Debug, Eq)
+struct Point {
+    x: Int,
+    y: Int,
+}
+
+fn main() -> Int {
+    var c = Counter { n: 0 };
+    println(match first(&mut c) {
+        Some(v) => v,
+        None => 0,
+    });
+    let x: Counter::Item = 42;
+    println(x);
+
+    var shapes: List<dyn Shape> = [
+        Sq { side: 3 },
+        Rect { w: 2, h: 5 },
+    ];
+    shapes.push(Sq { side: 1 });
+    var total: Int = 0;
+    var i: Int = 0;
+    while i < shapes.len() {
+        total += shapes[i].area();
+        i += 1;
+    }
+    println(total);
+
+    let a: Array<Int, 3> = [10, 20, 12];
+    println(a[0] + a[1] + a[2]);
+
+    println(Box::count);
+    Box::count = 11;
+    var b = Box { v: 1 };
+    println(b.val);
+    println(b.val);
+    println(Box::count);
+
+    let p = Point { x: 1, y: 2 };
+    let q = Point { x: 1, y: 2 };
+    println(p == q);
+    println(p.debug());
+    return 0;
+}

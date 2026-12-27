@@ -1,0 +1,121 @@
+// Closure22 track D outside-developer trial: the stage-9
+// format-unit tails used the way an app developer would.
+import "../std/encoding.yev";
+import "../std/hash.yev";
+import "../std/random.yev";
+import "../std/decimal.yev";
+import "../std/url.yev";
+import "../std/toml.yev";
+import "../std/xml.yev";
+import "../std/ini.yev";
+
+fn show(label: &String, value: &String) -> Unit {
+    println(label + "=" + value);
+}
+fn opt_text(value: Option<String>) -> String {
+    return match value {
+        Some(v) => v,
+        None => "none"
+    };
+}
+
+fn main() -> Int {
+    // Stream a payload through base64 in odd-sized chunks.
+    var enc = match encoding_encoder_new(
+            ENCODING_STREAM_BASE64) {
+        Some(e) => e,
+        None => { return 1; }
+    };
+    var armoured = "";
+    match encoding_encoder_update(&mut enc, &[89, 69]) {
+        Some(t) => { armoured = armoured + t; },
+        None => { return 1; }
+    };
+    match encoding_encoder_update(&mut enc, &[86, 33, 33]) {
+        Some(t) => { armoured = armoured + t; },
+        None => { return 1; }
+    };
+    match encoding_encoder_finish(&mut enc) {
+        Some(t) => { armoured = armoured + t; },
+        None => { return 1; }
+    };
+    show(&"streamed-base64", &armoured);
+
+    // Keyed BLAKE2 and SHAKE through the registry.
+    show(&"blake2b-keyed", &opt_text(hash_keyed_hex_by_name(
+        &"blake2b", &"abc", &"key", 16)));
+    show(&"shake128", &opt_text(hash_xof_hex_by_name(
+        &"shake128", &"abc", 16)));
+
+    // Atomic shuffle: failure would leave the list untouched.
+    var deck: List<Int> = [1, 2, 3, 4, 5];
+    println(rng_secure_shuffle_ints_atomic(&mut deck));
+    println(deck.len());
+
+    // Extended decimal: quantize, fma, logb, signalling NaN.
+    match decimalx_parse_extended(&"-0.001") {
+        Some(x) => {
+            match decimalx_quantize(
+                    &x, 0 - 2, DECIMAL_ROUND_HALF_EVEN) {
+                Some(q) => {
+                    show(&"quantized",
+                        &decimalx_to_string_ext(&q));
+                },
+                None => { println("none"); }
+            };
+            show(&"logb", &decimalx_to_string_ext(
+                &decimalx_logb(&x)));
+        },
+        None => { println("none"); }
+    };
+    match decimalx_parse_extended(&"sNaN7") {
+        Some(x) => {
+            show(&"snan", &decimalx_to_string_ext(&x));
+            show(&"quietened", &decimalx_to_string_ext(
+                &decimalx_quieten(&x)));
+        },
+        None => { println("none"); }
+    };
+
+    // Browser-form URL with credentials and an opaque host.
+    show(&"url", &opt_text(url_whatwg_parse_string(
+        &"HTTP://User:Pass@EXAMPLE.com:80/a/../b")));
+    show(&"opaque-host", &opt_text(url_whatwg_parse_string(
+        &"custom://EXAMPLE.com/Path")));
+    show(&"file-url", &opt_text(url_whatwg_parse_string(
+        &"file://localhost/etc/hosts")));
+
+    // Big-integer arithmetic on a parsed TOML value.
+    match toml_bigint(&"12345678901234567890") {
+        Some(big) => {
+            match toml_bigint_mul(&big, &big) {
+                Some(square) => {
+                    show(&"bigint-square", &opt_text(
+                        toml_as_bigint_string(&square)));
+                },
+                None => { println("none"); }
+            };
+        },
+        None => { println("none"); }
+    };
+
+    // Markup-bearing entity becomes real content.
+    match xml_parse_dtd_markup(
+            &"<!DOCTYPE r [<!ENTITY card \"<b>hi</b>\">]><r>&card;</r>") {
+        Ok(root) => {
+            show(&"xml", &xml_serialize(&root));
+        },
+        Err(e) => { println(e); }
+    };
+
+    // INI options: continuation lines and a bare key written
+    // back as a bare key.
+    match ini_parse_with_options_full(
+            &"[s]\nbare\nk: v\n    cont\n", 58, 35, 0 - 1, true) {
+        Some(doc) => {
+            print(ini_format_options_doc(&doc, 58, true));
+        },
+        None => { println("none"); }
+    };
+    return 0;
+}

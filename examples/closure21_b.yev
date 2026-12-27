@@ -1,0 +1,47 @@
+// Closure batch 21 track B example (stage 9,
+// package manager). The behaviour itself needs a
+// registry project, so it is verified end to end by
+// scripts/check_closure21_b.py against a local
+// registry; this program prints the user-facing
+// forms that batch adds, so they stay visible.
+//
+// Dev-dependencies pin in yev.lock, marked dev-only:
+//
+//   [dev-dependencies]
+//   helper = "^1.0.0"
+//
+//   dev-dependency = "helper 1.1.0 <entry-hash>"
+//   dev-dependency-sha256 = "helper <sha256>"
+//
+// `build --locked` and `test --locked` both honour
+// those pins; a normal build still cannot import a
+// dev-only package.
+//
+// Two versions of one package, plain-imported: the
+// first copy keeps the plain names, the renamed
+// second copy is reached qualified:
+//
+//   core1 = { package = "core", version = "^1.0.0" }
+//   core2 = { package = "core", version = "^2.0.0" }
+//
+//   import "pkg:core1";
+//   import "pkg:core2";
+//   core_value()        // core 1.x
+//   core2::core_value() // core 2.x
+//
+// Features on a dependency from the CLI:
+//
+//   yevc build <project> --features featlib/extra
+//   yevc test  <project> --features featlib/extra
+//   yevc run   <project> --features featlib/extra
+//   yevc add   <project> featlib --features extra
+//   yevc add   <project> optlib --dev --features extra
+
+fn main() -> Int {
+    println("dev-dependency pins in yev.lock (build/test --locked)");
+    println("core_value() = first plain copy");
+    println("core2::core_value() = second plain copy, qualified");
+    println("yevc build/test/run --features dep/feature");
+    println("yevc add <project> featlib --features extra [--dev]");
+    return 0;
+}

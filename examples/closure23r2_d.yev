@@ -1,0 +1,115 @@
+// Closure23 round2 track D outside-developer trial: toml
+// bigint byte conversion / bit_count / caller caps, and xml
+// validity, parameter entities and exact charging, used the
+// way an app developer would.
+import "../std/toml.yev";
+import "../std/xml.yev";
+
+fn bv(s: &String) -> TomlValue {
+    return match toml_bigint(s) {
+        Some(v) => v,
+        None => toml_integer(0)
+    };
+}
+fn show_big(label: &String, v: Option<TomlValue>) -> Unit {
+    println(label + "=" + match v {
+        Some(x) => match toml_as_bigint_string(&x) {
+            Some(t) => t,
+            None => "?"
+        },
+        None => "none"
+    });
+}
+fn show_bytes(label: &String, v: Option<List<Int>>) -> Unit {
+    match v {
+        Some(bytes) => {
+            var line = label + "=";
+            var i = 0;
+            while i < bytes.len() {
+                if i > 0 {
+                    line = line + ",";
+                }
+                line = line + to_string(bytes[i]);
+                i = i + 1;
+            }
+            println(line);
+        },
+        None => { println(label + "=none"); }
+    };
+}
+
+fn main() -> Int {
+    // Byte conversion and bit counting, Python semantics.
+    let value = bv(&"-12345678901234567890");
+    println("bit-count=" + to_string(
+        match toml_bigint_bit_count(&value) {
+            Some(n) => n,
+            None => 0 - 1
+        }));
+    show_bytes(&"to-bytes",
+        toml_bigint_to_bytes(&value, 9, &"big", true));
+    show_bytes(&"to-bytes-minimal",
+        toml_bigint_to_bytes_minimal(&bv(&"128"), &"big", true));
+    let round_trip = match toml_bigint_to_bytes(
+            &value, 9, &"little", true) {
+        Some(bytes) => toml_bigint_from_bytes(
+            &bytes, &"little", true),
+        None => Option::None
+    };
+    show_big(&"from-bytes", round_trip);
+    // A caller-chosen materialisation cap past the old
+    // *_ext ceiling, and modular power past the old
+    // exponent-digit cap.
+    show_big(&"pow-capped", toml_bigint_pow_capped(
+        &bv(&"2"), 64, 20000000));
+    show_big(&"pow-mod-ext", toml_bigint_pow_mod_ext(
+        &bv(&"2"), &bv(&"-3"), &bv(&"5"), 40000));
+    show_big(&"factorial", toml_bigint_factorial(20));
+
+    // A parameter entity supplies the declarations; validity
+    // (content model, ID/IDREF, enumeration, required) is
+    // enforced and reported.
+    let good = "<!DOCTYPE r ["
+        + "<!ENTITY % decls \"<!ELEMENT r (a,b*)>"
+        + "<!ATTLIST r id ID #REQUIRED ref IDREF #IMPLIED "
+        + "kind (x|y) 'x'>\"> %decls;"
+        + "<!ELEMENT a EMPTY><!ELEMENT b (#PCDATA)>]>"
+        + "<r id=\"i1\" ref=\"i1\"><a/><b>hi</b></r>";
+    match xml_parse_dtd_validate(&good) {
+        Ok(doc) => {
+            println("valid=" + to_string(doc.valid));
+            println("xml=" + xml_serialize(&doc.root));
+            println("expanded-bytes="
+                + to_string(doc.expanded_bytes));
+        },
+        Err(e) => { println(e); }
+    };
+    let bad = "<!DOCTYPE r [<!ELEMENT r (a)>"
+        + "<!ELEMENT a EMPTY>"
+        + "<!ATTLIST r id ID #REQUIRED ref IDREF #IMPLIED>]>"
+        + "<r ref=\"missing\"/>";
+    match xml_parse_dtd_validate(&bad) {
+        Ok(doc) => {
+            println("bad-valid=" + to_string(doc.valid));
+            var i = 0;
+            while i < doc.errors.len() {
+                println("validity-error=" + doc.errors[i]);
+                i = i + 1;
+            }
+        },
+        Err(e) => { println(e); }
+    };
+    // The older text-entity parser with exact charging:
+    // nested references are charged once, for final bytes.
+    let exact_src = "<!DOCTYPE r [<!ENTITY e \"12345\">"
+        + "<!ENTITY f \"&e;&e;&e;\">]><r>&f;</r>";
+    match xml_parse_dtd_exact(&exact_src) {
+        Ok(doc) => {
+            println("exact-xml=" + xml_serialize(&doc.root));
+            println("exact-expanded="
+                + to_string(doc.expanded_bytes));
+        },
+        Err(e) => { println(e); }
+    };
+    return 0;
+}

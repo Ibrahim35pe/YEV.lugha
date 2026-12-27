@@ -1,0 +1,74 @@
+// Closure batch 24 track E outside-developer trial: inspect
+// a WAL database's -shm wal-index before writing, recover a
+// provably stale one, and check HTTP credentials in constant
+// time. It reports on closure24_e.db in the working
+// directory (the check script runs it beside a real
+// sqlite3 WAL fixture); absent that, classification=absent.
+import "../std/sqlite_write.yev";
+import "../std/server.yev";
+
+fn main() -> Int {
+    let path = "closure24_e.db";
+    let info = sqlitew_wal_shm_info(&path);
+    println("present=" + to_string(info.present));
+    println("classification=" + info.classification);
+    println("header_valid=" + to_string(info.header_valid));
+    println("little_endian=" + to_string(info.little_endian));
+    println("mx_frame=" + to_string(info.mx_frame));
+    println("n_page=" + to_string(info.n_page));
+    println("page_size=" + to_string(info.page_size));
+    println("wal_valid_frames="
+        + to_string(info.wal_valid_frames));
+    println("wal_salt_match="
+        + to_string(info.wal_salt_match));
+    var marks = "";
+    var i = 0;
+    while i < info.read_marks.len() {
+        if i > 0 {
+            marks += ",";
+        }
+        marks += to_string(info.read_marks[i]);
+        i = i + 1;
+    }
+    println("read_marks=" + marks);
+    // Recovery only ever removes a provably stale index.
+    println("recover=" + sqlitew_wal_shm_recover_stale(&path));
+    let after = sqlitew_wal_shm_info(&path);
+    println("after=" + after.classification);
+
+    // Constant-time credential checks: "alice:s3cret" and a
+    // bearer token, right and wrong.
+    let req = ServerRequest {
+        method: "GET",
+        path: "/",
+        query: "",
+        body: "",
+        headers_raw: "Authorization: Basic YWxpY2U6czNjcmV0\r\n",
+        param_names: [],
+        param_values: []
+    };
+    println("basic_ok=" + to_string(
+        server_basic_auth_check(&req, &"alice", &"s3cret")));
+    println("basic_bad_pass=" + to_string(
+        server_basic_auth_check(&req, &"alice", &"s3creu")));
+    println("basic_bad_user=" + to_string(
+        server_basic_auth_check(&req, &"alicf", &"s3cret")));
+    println("basic_empty_expected=" + to_string(
+        server_basic_auth_check(&req, &"alice", &"")));
+    let bearer = ServerRequest {
+        method: "GET",
+        path: "/",
+        query: "",
+        body: "",
+        headers_raw: "Authorization: Bearer tok-123\r\n",
+        param_names: [],
+        param_values: []
+    };
+    println("bearer_ok=" + to_string(
+        server_bearer_token_check(&bearer, &"tok-123")));
+    println("bearer_bad=" + to_string(
+        server_bearer_token_check(&bearer, &"tok-124")));
+    println("bearer_empty_expected=" + to_string(
+        server_bearer_token_check(&bearer, &"")));
+    return 0;
+}

@@ -1,0 +1,54 @@
+// Closure batch 23 track C example (plain-import /
+// loader tails). The behaviour needs colliding
+// imports and workspace fixtures, so it is verified
+// end to end by scripts/check_closure23_c.py; this
+// program prints the user-facing forms that batch
+// adds.
+//
+// An own declaration colliding with a plain import
+// keeps the plain name; the import is qualified:
+//
+//   import "v1/util.yev";
+//   fn util_value() -> Int { return 99; }
+//   util_value()      // own, 99
+//   v1::util_value()  // imported, 1
+//
+// A generic and a non-generic overload across plain
+// file imports are one overload set:
+//
+//   import "a.yev";  // fn pick<T>(x: T) -> Int
+//   import "b.yev";  // fn pick(x: Int) -> Int
+//   pick(1)              // concrete
+//   pick("s")            // generic
+//   a::pick::<Int>(1)    // explicit generic, qualified
+//
+// Two workspace members may declare one package
+// name; a requirement binds the satisfying member:
+//
+//   core1 = { package = "core", version = "^1.0.0" }
+//   core2 = { package = "core", version = "^2.0.0" }
+//
+// A hyphenated qualifier is written as-is, beside
+// its sanitized form:
+//
+//   import "pkg:core-lib";
+//   core-lib::lib_value()
+//   core-lib::lib_macro!(x)
+//   let b: core-lib::Box = core-lib::make();
+//   class Fast extends core-lib::LibBase { ... }
+//
+// Reflection and patterns take qualified types:
+//
+//   field_count!(v2::Box)
+//   variant_names!(core-lib::Mood)
+//   match v2::mood() { v2::Mood::Wild(n) => n, _ => 0 }
+
+fn main() -> Int {
+    println("util_value() = own declaration, plain");
+    println("v1::util_value() = colliding import, qualified");
+    println("a::pick::<Int>(1) = qualified explicit generic");
+    println("core-lib::lib_value() = hyphenated qualifier");
+    println("field_count!(v2::Box) = qualified reflection");
+    println("v2::Mood::Wild(n) = qualified variant pattern");
+    return 0;
+}

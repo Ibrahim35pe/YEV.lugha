@@ -1,0 +1,44 @@
+struct Point {
+    x: Int,
+    y: Int,
+}
+
+class Base<T> {
+    value: Int,
+}
+
+class Derived<T /* tp */> extends Base<Int /* arg */> {
+    extra: Int,
+}
+
+fn main() -> Int {
+    let p = Point { x: 1, y: 2 };
+    match p {
+        Point { /* before-x */ x, y /* after-y */ } => {
+            println(x + y);
+        },
+    };
+    match "a\tb" {
+        "a\tb" /* tab */ | "z" => {
+            println(1);
+        },
+        _ => {
+            println(0);
+        },
+    };
+    match 16 {
+        16 /* hex */ => {
+            println(16);
+        },
+        _ => {
+            println(0);
+        },
+    };
+    let (only /* one */,) = (7,);
+    println(only);
+    let total = (1 + 2 /* sum */) + (/* lead */ 10 + 20);
+    println(total);
+    let scaled = (10 + 20 /* tail */) * 2;
+    println(scaled);
+    return 0;
+}

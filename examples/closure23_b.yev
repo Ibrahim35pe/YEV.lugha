@@ -1,0 +1,68 @@
+// Closure batch 23 track B example (stage 9,
+// package manager). The behaviour itself needs a
+// registry project, so it is verified end to end by
+// scripts/check_closure23_b.py against a local
+// registry; this program prints the user-facing
+// forms that batch adds, so they stay visible.
+//
+// Non-host target dependencies pin in yev.lock for
+// all platforms (cargo-style), marked by kind, and
+// stay invisible to builds on this host:
+//
+//   [target.windows.dependencies]
+//   winlib = "1.0.0"
+//   [target.windows.dev-dependencies]
+//   windev = "^1.0.0"
+//   [target.windows.build-dependencies]
+//   winbuild = "^1.0.0"
+//
+//   dependency = "winlib 1.0.0 <entry-hash>"
+//   dev-dependency = "windev 1.0.0 <entry-hash>"
+//   build-dependency = "winbuild 1.0.0 <entry-hash>"
+//
+//   yevc add <project> ghost --target windows
+//   yevc add <project> winbuild --dev --target cfg(windows)
+//
+// Build scripts (spec scripts/plugins): a YEV
+// program importing [build-dependencies], run only
+// with explicit approval, cleared environment,
+// output in build/build-out/<name>-<version>:
+//
+//   [package]
+//   build = "build.yev"
+//   [build-dependencies]
+//   buildtool = "^1.0.0"
+//   [build]
+//   permissions = ["env"]
+//
+//   // build.yev
+//   import "pkg:buildtool";
+//   fn main() -> Int { ... io_write_file(
+//       &(out + "/generated.yev"), &code) ... }
+//
+//   yevc build <project> --allow-build-scripts
+//
+// A workspace-inherited optional dependency can be
+// named by a member [features] entry:
+//
+//   [workspace.dependencies]
+//   optlib = { version = "^1.0.0", optional = true }
+//   // member:
+//   [dependencies]
+//   optlib = { workspace = true }
+//   [features]
+//   useopt = ["dep:optlib"]
+//
+// SBOM dependency edges are keyed by the resolved
+// (name, version, scope), so an edge to one of
+// several versions of a package points at that
+// version. Dev-dependencies of non-root packages
+// never participate (cargo's rule, declared).
+
+fn main() -> Int {
+    println("target dependencies pin in yev.lock (all platforms)");
+    println("build scripts run only with --allow-build-scripts");
+    println("member features may name inherited optionals");
+    println("sbom edges keyed by name+version+scope");
+    return 0;
+}

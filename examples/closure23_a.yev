@@ -1,0 +1,55 @@
+trait Named {
+    fn name(self: &Self) -> String;
+}
+
+trait Sized<T> {
+    fn size(self: &Self) -> Int;
+}
+
+struct /* point */ Point {
+    x: Int,
+    y: Int,
+}
+
+class Crate implements Named, Sized<Int /* impl-arg */> {
+    pub n: Int,
+}
+
+impl Named for Crate {
+    fn name(self: &Self) -> String {
+        return "crate";
+    }
+}
+
+impl Sized<Int> for Crate {
+    fn size(self: &Self) -> Int {
+        return self.n;
+    }
+}
+
+class Wrap<T: /* where-before */ Named> {
+    value: T,
+}
+
+fn pick<T: /* inline-before */ Named>(v: T) -> Int {
+    return 1;
+}
+
+fn main() -> Int {
+    let /* lead */ p = Point { x: 3, y: 4 };
+    match p {
+        Point { x /* sx */, y /* sc */ } => {
+            println(x + y);
+        },
+    };
+    let (a /* ta */, b /* tc */) = (10, 20);
+    println(a /* before-op */ + b);
+    let crate = Crate { n: 5 };
+    println(crate.size() + pick(crate));
+    if a > b {
+        println(1);
+    } else /* else-c */ {
+        println(0);
+    }
+    return 0;
+}

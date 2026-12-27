@@ -1,0 +1,78 @@
+// Closure batch 23 round 2 track B example (stage
+// 9, package manager). The behaviour itself needs
+// a registry project, so it is verified end to end
+// by scripts/check_closure23r2_b.py against a local
+// registry; this program prints the user-facing
+// forms this round adds, so they stay visible.
+//
+// A dependency declared for two host-matching
+// targets with incompatible requirements is a
+// manifest error naming the alias and both
+// sections (on a Linux host, linux and unix both
+// apply), not two resolved versions and an
+// ambiguous import:
+//
+//   [target.linux.dependencies]
+//   core = "^1.0.0"
+//   [target.unix.dependencies]
+//   core = "^2.0.0"
+//   // yevc: package `app`: dependency `core` is
+//   // declared more than once for this host with
+//   // incompatible requirements:
+//   // [target.linux.dependencies] `^1.0.0` and
+//   // [target.unix.dependencies] `^2.0.0` ...
+//
+// Compatible overlapping declarations still unify
+// to one version in the intersection, and a
+// non-host target still pins its own major for its
+// platform.
+//
+// Generated build output is wired into the entry
+// automatically, and can also be named explicitly:
+//
+//   [package]
+//   build = "build.yev"
+//   [build]
+//   permissions = ["env"]
+//   include = ["generated.yev"]
+//
+//   // src/main.yev — generated_val() is in scope
+//   // with no import of a build/ path:
+//   fn main() -> Int {
+//       println(generated_val());
+//       return 0;
+//   }
+//
+//   // or, in any file of the package:
+//   import "generated:generated.yev";
+//   import "generated:generated.yev" as gen;
+//
+// The build-script permission scan covers plain
+// file imports of a build package (and of the
+// script itself), not only package entries, and
+// the script runs in an OS sandbox where the
+// platform provides one — on Linux, Landlock
+// (writes confined to the output directory,
+// execute confined to the script binary, reads
+// confined unless storage-read grants the package
+// trees, network denied unless declared), a
+// seccomp filter, and user/mount/IPC/UTS (plus
+// network, unless declared) namespaces, probed
+// and reported by name:
+//
+//   yevc: sandbox: OS sandbox
+//   landlock8+seccomp+namespaces (writes confined
+//   to the output directory, ...)
+//
+// Approval (--allow-build-scripts) stays explicit
+// either way; the sandbox confines the script, it
+// does not make untrusted code safe to approve.
+
+fn main() -> Int {
+    println("two host-matching targets, incompatible: manifest error by name");
+    println("[build] include wires generated output into the entry");
+    println("import \"generated:generated.yev\"; names it anywhere");
+    println("permission scan covers plain imports of build packages");
+    println("build scripts run in an OS sandbox where available");
+    return 0;
+}

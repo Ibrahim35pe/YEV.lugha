@@ -1,0 +1,108 @@
+@derive(/* derive-lead */ Clone, /* derive-mid */ Eq /* derive-tail */)
+struct Point {
+    x: Int,
+    y: Int /* last-field */,
+}
+
+@deprecated("old")
+/* ann-struct */ struct Old {
+    x: Int,
+}
+
+@deprecated("old trait")
+/* ann-trait */ trait OldTrait {
+    fn old_value(self: &Self) -> Int;
+}
+
+@deprecated("old alias")
+/* ann-alias */ type OldInt = Int;
+
+abstract /* abstract-class */ class Shape {
+    pub /* pub-abstract */ abstract /* abstract-fn */ fn area(self: &Self) -> Int;
+    abstract /* abstract-get */ get total /* get-arrow */ -> Int;
+}
+
+class Square extends Shape {
+    pub /* pub-field */ side: Int,
+    override /* override-fn */ fn area(self: &Self) -> Int {
+        return self /* field-before */.side * self. /* field-after */ side;
+    }
+    override /* override-get */ get total -> Int {
+        return self.side;
+    }
+}
+
+struct Holder {
+    lazy /* struct-lazy */ value: Int = 4,
+    static /* struct-static */ shared: Int = 5,
+    x: Int,
+}
+
+companion Holder {
+    static /* companion-static */ made: Int /* static-after-ty */ = 0;
+}
+
+enum Kind {
+    Circle /* variant-paren */(Int),
+    Rect(Int, Int) /* variant-tail */,
+    Unit,
+}
+
+macro twice(/* macro-lead */ x /* macro-tail */) /* macro-arrow */ => x + x;
+
+pure /* pure-fn */ fn inc(x: Int) -> Int {
+    return x + 1;
+}
+
+pure /* pur */ inline /* inl */ fn add_ten(x: Int) -> Int {
+    return x + 10;
+}
+
+fn pick<T>(v: T) -> T {
+    return v;
+}
+
+fn maybe_inc(x: Int) -> Result<Int, String> {
+    return Result::Ok(x + 1);
+}
+
+fn compute() -> Result<Int, String> {
+    let v = maybe_inc(1) /* try-before */?;
+    return Result::Ok(v);
+}
+
+fn opt() -> Option /* type-angle */ <Int> {
+    return Option::Some(3);
+}
+
+fn main() -> Int {
+    let square = Square { side: 3 };
+    let point = Point { x: 1, y: 2 };
+    let holder = Holder { x: 7 };
+    let x = 5 /* pipe-before */ |> inc() /* pipe-after */;
+    let y = x |> /* pipe-after-op */ inc;
+    let z /* let-name */ = (/* grouped */ 5 |> inc()) + 1;
+    let xs = [10, 20, 30];
+    let called = inc /* call-paren */(1);
+    let generic = pick /* generic-before */ ::<Int>(3) + pick:: /* generic-after */ <Int>(4)
+        + pick::<Int /* generic-tail */> /* generic-paren */(5);
+    guard /* guard-kw */ let v = opt() else {
+        return 1;
+    }
+    if /* if-kw */ let Some(w) = opt() {
+        println(w);
+    }
+    println(square.area() + square.total + point.x + holder.x);
+    println(x + y + z + xs /* index-before */[0] + xs[/* index-inside */ 1]);
+    println(called + generic + v + twice!(2));
+    match compute() {
+        Ok(n) => {
+            println(n);
+        },
+        Err(_) => {
+            println(0);
+        },
+    };
+    println(1) /* after-call */;
+    return 0;
+}

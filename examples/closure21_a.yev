@@ -1,0 +1,94 @@
+// Closure batch 21 track A example: stage 9 formatter
+// comment placement and long-line wrapping, as written.
+import "../std/collections.yev";
+
+struct Point {
+    x: Int,
+    y: Int,
+}
+
+enum Shape {
+    Circle(Int),
+    Rect(Int, Int),
+    Unit,
+}
+
+struct Config {
+    alpha_value: Int,
+    beta_value: Int,
+    gamma_value: Int,
+    delta_value: Int,
+    epsilon_value: Int,
+}
+
+struct Builder {
+    total: Int,
+}
+
+impl Builder {
+    fn add(self: &Self, amount: Int) -> Builder {
+        return Builder { total: self.total + amount };
+    }
+}
+
+fn classify(shape: Shape) -> Int {
+    match shape {
+        Circle(/* radius */ r) => {
+            return r;
+        },
+        Rect(w /* width */, h) => {
+            return w + h;
+        },
+        Unit => {
+            return 0;
+        },
+    };
+    return 0;
+}
+
+fn main() -> Int {
+    let point = Point { x: 3, y: 4 };
+    match point {
+        Point { x: /* px */ px, y: py } => {
+            println(px + py);
+        },
+    };
+    let pair = (10, 20);
+    let (first /* first */, second) = pair;
+    var nested: Map<String, List<Int /* inner */>> = gmap_new();
+    gmap_put(&mut nested, "key", [5]);
+    if let Some(/* value */ value) = gmap_get(&nested, &"key") {
+        println(value[0] + first + second);
+    }
+    let numbers: List<Int /* element */> = [1, 2, 3];
+    let add = |x: Int| -> Int /* after pipe */ x + numbers[0];
+    let block_add = |x: Int| -> Int /* before block */ {
+        return x + 2;
+    };
+    println(add(40) + block_add(1));
+    let total = first + second /* sum */;
+    if total > 0 /* positive */ {
+        println(total);
+    }
+    println(classify(Shape::Rect(6, 7)));
+    let config = Config {
+        alpha_value: 100000,
+        beta_value: 200000,
+        gamma_value: 300000,
+        delta_value: 400000,
+        epsilon_value: 500000
+    };
+    println(config.alpha_value + config.epsilon_value);
+    let built = Builder { total: 0 }.add(1000).add(2000).add(3000).add(4000).add(5000).add(6000)
+        .add(7000).add(8000);
+    println(built.total);
+    let handler = |
+        alpha_parameter: Int,
+        beta_parameter: Int,
+        gamma_parameter: Int,
+        delta_parameter: Int
+    | -> Int alpha_parameter
+        + beta_parameter + gamma_parameter + delta_parameter;
+    println(handler(1, 2, 3, 4));
+    return 0;
+}

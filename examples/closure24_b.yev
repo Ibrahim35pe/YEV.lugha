@@ -1,0 +1,51 @@
+// Closure batch 24 track B example (stage 9,
+// packages/build sandbox). The behaviour needs a
+// registry project, so it is verified end to end by
+// scripts/check_closure24_b.py against a local
+// registry; this program prints the user-facing
+// forms this round adds, so they stay visible.
+//
+// A dist-tag beside a host-matching target
+// requirement is proven incompatible through the
+// registry channel, not masked by multi-version
+// resolution:
+//
+//   [dependencies]
+//   core = "latest"
+//   [target.linux.dependencies]
+//   core = "^1.0.0"
+//   // yevc: dependency `core` of `app` is declared
+//   // more than once for this host ... channel
+//   // `latest` currently resolves to 2.0.0 in the
+//   // registry, which does not satisfy `^1.0.0` ...
+//
+// A lock pin satisfying the sibling requirement is
+// honoured instead, so a locked graph stays
+// reproducible when the channel moves.
+//
+// Checking an entry before its build script ran:
+//
+//   yevc check src/main.yev
+//   // yevc: cannot check ... [build] include
+//   // `generated.yev` ... re-run as
+//   // `yevc check src/main.yev --allow-build-scripts`
+//   yevc check src/main.yev --allow-build-scripts
+//   // runs the script first (sandboxed), then checks
+//
+// Landlock rights are handled through ABI 10
+// (logging flags, TSYNC, RESOLVE_UNIX, quiet
+// attribute); a newer kernel is reported as e.g.
+// landlock11~10, never silently claimed. On
+// macOS/Windows the sandbox decision (Seatbelt
+// profile / Job Object + restricted token) is
+// generated and reported but named not-applied
+// until device-tested there.
+
+fn main() -> Int {
+    println("dist-tag + host target: proven incompatible via the registry channel");
+    println("lock pin satisfying the sibling requirement is honoured");
+    println("yevc check <entry> --allow-build-scripts runs the script first");
+    println("Landlock handled through ABI 10; newer kernels reported, not claimed");
+    println("macOS/Windows sandbox: decided and reported, named not-applied");
+    return 0;
+}

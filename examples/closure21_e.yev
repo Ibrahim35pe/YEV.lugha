@@ -1,0 +1,31 @@
+// Closure batch 21 track E example: stage-9 units
+// (encoding/hash, class (1) in the stage-9 audit) with
+// discoverable unit tests beside main, the shape
+// `yevc test` discovers. Run it directly, or copy it
+// into a project's src/ and run
+// `yevc test <project> --exact --filter test_base64_roundtrip`.
+import "../std/encoding.yev";
+import "../std/hash.yev";
+
+fn test_base64_roundtrip() -> Bool {
+    let payload = "yev stage9";
+    match base64_decode(&base64_encode(&payload)) {
+        Some(back) => { return &back == &payload; },
+        None => { return false; }
+    };
+}
+
+fn test_hash_stable() -> Bool {
+    let payload = "yev stage9";
+    return &sha512_256_hex(&payload) == &sha512_256_hex(&payload)
+        && sha512_256_hex(&payload).len() == 64;
+}
+
+fn main() -> Int {
+    let payload = "yev stage9";
+    println(base64_encode(&payload));
+    println(sha512_256_hex(&payload));
+    println(test_base64_roundtrip());
+    println(test_hash_stable());
+    return 0;
+}

@@ -17,6 +17,28 @@ accounts, and an audit chain with signed transparency
 checkpoints (`docs/REGISTRY.md`). There is no public hosted registry instance
 yet; that needs hosting, a domain and a public certificate.
 
+The lockfile pins the whole graph for every platform:
+normal, dev, build and optional dependencies, including
+`[target.<name>.dependencies]` (and the dev/build forms)
+declared for other operating systems, so one `yev.lock`
+serves every target while a build only sees its own
+platform's packages. Workspace members inherit
+`[workspace.dependencies]` with `{ workspace = true }`
+(requirement, features, `default-features`, `optional`),
+and a member feature may name an inherited optional
+dependency. A package may declare a build script —
+`[package] build = "build.yev"`, `[build] script`, or
+`[scripts] build` — a YEV program that imports
+`[build-dependencies]` and writes generated files to
+`build/build-out/<name>-<version>` (`$YEV_BUILD_OUT_DIR`).
+Build scripts run only with explicit approval
+(`yevc build --allow-build-scripts`), with a cleared
+environment and the `[build] permissions` the manifest
+declares. `yevc sbom` (CycloneDX/SPDX) and `yevc audit`
+cover the full pinned graph, marked by scope, with
+dependency edges keyed by resolved name, version and
+scope.
+
 The `yevc` toolset is one binary:
 
 ```text
