@@ -592,6 +592,7 @@ impl Manifest {
     /// participates here (normal plus host-matching target
     /// declarations; closure12 stage 9). The default feature
     /// is allowed when any participating declaration allows it.
+    #[cfg(test)]
     pub fn dep_feature_request(&self, name: &str) -> (Vec<String>, bool) {
         self.dep_feature_request_dev(name, false)
     }
@@ -599,6 +600,7 @@ impl Manifest {
     /// As `dep_feature_request`; with `include_dev`
     /// the dev-dependency declarations union in too
     /// (the full lock/test graph, closure21).
+    #[cfg(test)]
     pub fn dep_feature_request_dev(&self, name: &str, include_dev: bool) -> (Vec<String>, bool) {
         // Historical union form; the resolver itself
         // uses the per-scope form below so dev/build
@@ -2874,10 +2876,6 @@ pub fn requirement_dist_tag(text: &str) -> Option<&str> {
     }
 }
 
-pub fn valid_requirement(text: &str) -> bool {
-    requirement_dist_tag(text).is_some() || parse_requirement(text).is_ok()
-}
-
 /// When a requirement names exactly one version (bare/`=` full
 /// version), that version. Legacy non-semver exact strings (a
 /// published version like `1.0` used as a dependency value before
@@ -3681,48 +3679,6 @@ fn version_key(v: &str) -> Vec<u64> {
         .filter(|p| !p.is_empty())
         .map(|p| p.parse().unwrap_or(0))
         .collect()
-}
-
-/// Extract a JSON string field (handles escapes incl. surrogate pairs).
-fn json_field(text: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let start = text.find(&needle)? + needle.len();
-    let rest = text[start..].trim_start().strip_prefix(':')?.trim_start();
-    let mut chars = rest.strip_prefix('"')?.chars();
-    let mut out = String::new();
-    loop {
-        match chars.next()? {
-            '"' => return Some(out),
-            '\\' => match chars.next()? {
-                'n' => out.push('\n'),
-                't' => out.push('\t'),
-                'r' => out.push('\r'),
-                'b' => out.push('\u{08}'),
-                'f' => out.push('\u{0c}'),
-                'u' => {
-                    let hex: String = chars.by_ref().take(4).collect();
-                    let code = u32::from_str_radix(&hex, 16).ok()?;
-                    if (0xD800..0xDC00).contains(&code) {
-                        // high surrogate: expect \uXXXX low surrogate
-                        let it = chars.by_ref();
-                        if it.next() == Some('\\') && it.next() == Some('u') {
-                            let hex2: String = it.take(4).collect();
-                            let low = u32::from_str_radix(&hex2, 16).ok()?;
-                            let combined =
-                                0x10000 + ((code - 0xD800) << 10) + low.wrapping_sub(0xDC00);
-                            out.push(char::from_u32(combined).unwrap_or('\u{FFFD}'));
-                        } else {
-                            out.push('\u{FFFD}');
-                        }
-                    } else {
-                        out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
-                    }
-                }
-                other => out.push(other),
-            },
-            c => out.push(c),
-        }
-    }
 }
 
 /// Resolve one package inside one registry. `version` is a version
@@ -8985,119 +8941,6 @@ fn target_scope_for(parent_scope: u8) -> u8 {
     }
 }
 
-/// Resolve the dependency graph of `roots` (manifest + its
-/// directory). One version per package is preferred: the chosen
-/// version satisfies every requirement, preferring a lock pin
-/// that still satisfies them, otherwise the highest satisfying
-/// published version. When no single version satisfies every
-/// requirement but the requirements fall into distinct semver
-/// compatibility classes (different majors, or different
-/// minors under 0.x), one version per class resolves instead
-/// (closure10 stage 9, multiple versions); a conflict inside
-/// one class stays an error. Workspace members (`locals`)
-/// and path dependencies resolve from the local tree;
-/// closure22: two local sources of one package (two path
-/// dependencies, or a path dependency beside a workspace
-/// member) coexist as distinct graph entries, each
-/// constraint binding the source it declared.
-///
-/// Features unify across dependents within a scope
-/// (closure22 resolver-v2 separation): the enabled
-/// feature set of a package in the normal scope is the
-/// union of normal dependents' requested features plus
-/// `default` when any allows it; the dev scope unions
-/// normal + dev (a test build sees both); build and
-/// optional scopes union only their own. Optional
-/// dependencies enabled by a scope's set join that
-/// scope; with `pin_all_optionals` every optional
-/// dependency also joins the optional scope so the
-/// lock pins it (cargo-style). Root dev-dependencies
-/// join only with `include_dev`, root and transitive
-/// build-dependencies only with `include_build` (or
-/// the pinned graph); dev-dependencies of non-root
-/// packages never participate. A registry
-/// dev/build-dependency on a root package itself is
-/// allowed (closure22, as cargo allows it): it
-/// resolves the published package as a dev/build-only
-/// copy, distinct from the root. A normal or optional
-/// dependency on a root itself stays an error.
-/// `[target.<name>.dependencies]` join only when the
-/// target matches the build host. Transitive
-/// requirements come from each resolved package's own
-/// yev.toml; path dependencies of registry packages
-/// are ignored in favour of their version requirement
-/// (as cargo strips `path` on publish).
-pub fn resolve_graph(
-    roots: &[(Manifest, std::path::PathBuf)],
-    extra: &[std::path::PathBuf],
-    locals: &[(String, std::path::PathBuf)],
-    pins: &[LockedDep],
-) -> Result<Vec<ResolvedPackage>, String> {
-    resolve_graph_with_root_features(roots, extra, locals, pins, &[], true)
-}
-
-/// `resolve_graph` with command-line root features (see
-/// `resolve_project_graph_with_features`).
-pub fn resolve_graph_with_root_features(
-    roots: &[(Manifest, std::path::PathBuf)],
-    extra: &[std::path::PathBuf],
-    locals: &[(String, std::path::PathBuf)],
-    pins: &[LockedDep],
-    root_features: &[String],
-    allow_default: bool,
-) -> Result<Vec<ResolvedPackage>, String> {
-    resolve_graph_full(
-        roots,
-        extra,
-        locals,
-        pins,
-        root_features,
-        allow_default,
-        false,
-    )
-    .map(|(resolved, _)| resolved)
-}
-
-/// Closure21 stage 9: `resolve_graph_with_root_features`
-/// with the roots' dev-dependencies included when
-/// `include_dev`. Closure22: that is the full pinned
-/// graph (dev + build + all optionals); the second
-/// return value names the dev-only (name, version)
-/// pairs.
-#[allow(clippy::too_many_arguments)]
-pub fn resolve_graph_full(
-    roots: &[(Manifest, std::path::PathBuf)],
-    extra: &[std::path::PathBuf],
-    locals: &[(String, std::path::PathBuf)],
-    pins: &[LockedDep],
-    root_features: &[String],
-    allow_default: bool,
-    include_dev: bool,
-) -> Result<
-    (
-        Vec<ResolvedPackage>,
-        Vec<(String, String, std::path::PathBuf)>,
-    ),
-    String,
-> {
-    let options = if include_dev {
-        GraphOptions::pinned()
-    } else {
-        GraphOptions::normal()
-    };
-    let graph = resolve_graph_scoped(
-        roots,
-        extra,
-        locals,
-        pins,
-        root_features,
-        allow_default,
-        options,
-    )?;
-    let dev_only = graph.dev_only();
-    Ok((graph.packages, dev_only))
-}
-
 /// Closure22 stage 9: the scoped resolver behind
 /// `resolve_graph_full` (see its documentation).
 #[allow(clippy::too_many_arguments)]
@@ -10343,21 +10186,6 @@ pub fn resolve_graph_scoped(
     Err("dependency resolution did not converge (conflicting requirements?)".to_string())
 }
 
-/// Resolve the full dependency graph (direct + transitive) of a
-/// manifest. Prefer `resolve_project_graph` when the project
-/// directory is known (lock pins, vendor, workspace, path deps).
-pub fn resolve_dependency_graph(
-    root: &Manifest,
-    extra: &[std::path::PathBuf],
-) -> Result<Vec<ResolvedPackage>, String> {
-    resolve_graph(
-        &[(root.clone(), std::path::PathBuf::from("."))],
-        extra,
-        &[],
-        &[],
-    )
-}
-
 /// Closure22: `resolve_dependency_graph` with scope
 /// options and an explicit root directory (path
 /// dependencies resolve against it).
@@ -10606,31 +10434,6 @@ fn component_for_package(
         dependencies,
         scope: scope.to_string(),
     }
-}
-
-/// Root component + dependency components for an SBOM. The root
-/// digest covers its publishable files, so the SBOM is reproducible
-/// for identical inputs (no timestamps are emitted).
-pub fn sbom_components(
-    root: &Manifest,
-    root_dir: &std::path::Path,
-    deps: &[ResolvedPackage],
-) -> Result<(SbomComponent, Vec<SbomComponent>), String> {
-    let graph = GraphResolution {
-        packages: deps.to_vec(),
-        scopes: deps
-            .iter()
-            .map(|pkg| {
-                (
-                    pkg.name.clone(),
-                    pkg.version.clone(),
-                    pkg.dir.clone(),
-                    SCOPE_NORMAL,
-                )
-            })
-            .collect(),
-    };
-    sbom_components_scoped(root, root_dir, &graph)
 }
 
 /// Closure22 stage 9: `sbom_components` over the full
@@ -10889,24 +10692,6 @@ pub struct AuditFinding {
     pub message: String,
 }
 
-/// Audit a project: manifest sanity, secret files in the tree,
-/// dependency resolution + integrity + signature status (resolution
-/// itself verifies hashes/signatures/policy), and lockfile drift.
-/// Closure22: the audited graph is the full pinned
-/// graph — dev, build and optional dependencies are
-/// audited and marked with their scope, and dev/build/
-/// optional lock pins count for drift instead of being
-/// ignored. This is a local integrity/policy audit —
-/// it has no vulnerability database and does not claim
-/// to check for known CVEs.
-pub fn audit_project(
-    dir: &std::path::Path,
-    extra: &[std::path::PathBuf],
-) -> Result<(Manifest, Vec<ResolvedPackage>, Vec<AuditFinding>), String> {
-    let (manifest, graph, findings) = audit_project_scoped(dir, extra)?;
-    Ok((manifest, graph.packages, findings))
-}
-
 /// Closure22: `audit_project` returning the scoped
 /// pinned graph, so callers can report per-scope
 /// counts.
@@ -11159,148 +10944,6 @@ pub fn bench_stats(samples_ms: &[f64]) -> Option<BenchStats> {
 }
 
 // ---- trace / debugger instrumentation ----
-
-/// Marker prefix printed by instrumented wrappers. The host
-/// (yevc trace/debug) intercepts these lines; a program printing
-/// this exact prefix itself would confuse the trace (documented).
-pub const TRACE_MARKER: &str = "@@YEVTRACE@@";
-
-pub struct Instrumented {
-    pub prog: Program,
-    pub traced: Vec<String>,
-    pub skipped: Vec<String>,
-}
-
-/// Wrap free functions with entry/exit markers for `yevc trace`
-/// and `yevc debug`: the original is renamed and a wrapper with
-/// the original signature prints `enter`, optionally waits for one
-/// line of host input (`pause`, the debugger breakpoint), calls
-/// the original, prints `exit`, and returns its result — so every
-/// return path is traced. Generic functions and reference-returning
-/// functions are skipped (reported in `skipped`); methods are not
-/// wrapped. With `root_only`, only functions whose span line is
-/// below `line_offset` (the root file) are wrapped.
-pub fn instrument_program(
-    prog: &Program,
-    pause: bool,
-    root_only: bool,
-    line_offset: usize,
-    only: Option<&HashSet<String>>,
-) -> Instrumented {
-    let existing: HashSet<String> = prog
-        .items
-        .iter()
-        .filter_map(|item| match item {
-            Item::Fn(f) => Some(f.name.clone()),
-            _ => None,
-        })
-        .collect();
-    let mut items = Vec::new();
-    let mut traced = Vec::new();
-    let mut skipped = Vec::new();
-    for item in &prog.items {
-        let Item::Fn(f) = item else {
-            items.push(item.clone());
-            continue;
-        };
-        let wanted = only.is_none_or(|set| set.contains(&f.name));
-        let in_root = !root_only || f.span.line < line_offset;
-        if !wanted || !in_root {
-            items.push(item.clone());
-            continue;
-        }
-        let orig_name = format!("__yev_trace_orig_{}", f.name);
-        if !f.type_params.is_empty()
-            || f.is_async
-            || matches!(f.ret, TypeExpr::Ref(..))
-            || f.name.starts_with("__yev")
-            || existing.contains(&orig_name)
-        {
-            skipped.push(f.name.clone());
-            items.push(item.clone());
-            continue;
-        }
-        let span = f.span;
-        let expr = |kind: ExprKind| Expr { kind, span };
-        let call = |name: &str, args: Vec<Expr>| {
-            expr(ExprKind::Call(
-                Box::new(expr(ExprKind::Name(name.to_string()))),
-                args,
-            ))
-        };
-        let marker = |kind: &str| {
-            Stmt::Expr(call(
-                "println",
-                vec![expr(ExprKind::Str(format!(
-                    "{TRACE_MARKER} {kind} {} {}",
-                    f.name,
-                    span.line % line_offset.max(1)
-                )))],
-            ))
-        };
-        let mut stmts = vec![marker("enter")];
-        if pause {
-            stmts.push(Stmt::Let {
-                name: "__yev_debug_go".to_string(),
-                span,
-                mutable: false,
-                ty: Some(TypeExpr::Named("String".to_string(), span)),
-                value: call("input", Vec::new()),
-            });
-        }
-        let args: Vec<Expr> = f
-            .params
-            .iter()
-            .map(|(name, _, _)| expr(ExprKind::Name(name.clone())))
-            .collect();
-        stmts.push(Stmt::Let {
-            name: "__yev_trace_result".to_string(),
-            span,
-            mutable: false,
-            ty: None,
-            value: call(&orig_name, args),
-        });
-        stmts.push(marker("exit"));
-        stmts.push(Stmt::Return(
-            Some(expr(ExprKind::Name("__yev_trace_result".to_string()))),
-            span,
-        ));
-        let mut orig = f.clone();
-        orig.name = orig_name;
-        items.push(Item::Fn(orig));
-        items.push(Item::Fn(FnDecl {
-            annotations: Vec::new(),
-            defaults: Vec::new(),
-            variadic: false,
-            is_pure: false,
-            is_inline: false,
-            is_noinline: false,
-            is_tailrec: false,
-            is_static: false,
-            requires: Vec::new(),
-            ensures: Vec::new(),
-            generator: GeneratorKind::None,
-            vis: None,
-            is_final: false,
-            is_override: false,
-            body: Block {
-                stmts,
-                tail: None,
-                span,
-            },
-            ..f.clone()
-        }));
-        traced.push(f.name.clone());
-    }
-    Instrumented {
-        prog: Program {
-            items,
-            meta_expanded: false,
-        },
-        traced,
-        skipped,
-    }
-}
 
 // ---------------------------------------------------------------------
 // CLI completion commands (spec chapter 22): init / remove / update /
@@ -11861,6 +11504,7 @@ pub fn publish_manifest_text(dir: &std::path::Path) -> Result<String, String> {
 /// Insert or replace `name = "version"` inside the real
 /// `[dependencies]` section of a yev.toml text (comments and other
 /// sections are preserved). Shared by `add` semantics and `update`.
+#[cfg(test)]
 pub fn set_dependency_text(text: &str, name: &str, version: &str) -> String {
     set_dependency_text_full(text, name, version, "dependencies", None, None, None)
 }
@@ -12018,43 +11662,6 @@ pub fn set_dependency_text_v2(
     out
 }
 
-/// Replace (or insert) `version = "..."` inside an inline
-/// dependency table on one line, preserving every other
-/// key (closure17 renamed dependencies).
-fn replace_inline_version(line: &str, version: &str) -> Option<String> {
-    let open = line.find('{')?;
-    let close = line.rfind('}')?;
-    let inner = &line[open + 1..close];
-    let mut parts: Vec<String> = Vec::new();
-    let mut replaced = false;
-    for part in split_top_level(inner) {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
-        if part.split_once('=').map(|(k, _)| toml_key(k)).as_deref() == Some("version") {
-            parts.push(format!("version = \"{version}\""));
-            replaced = true;
-        } else {
-            parts.push(part.to_string());
-        }
-    }
-    if !replaced {
-        parts.push(format!("version = \"{version}\""));
-    }
-    Some(format!(
-        "{} {{ {} }}",
-        line[..open].trim_end(),
-        parts.join(", ")
-    ))
-}
-
-/// Remove `name` from the `[dependencies]` section. `Ok(None)` when
-/// the dependency is not declared.
-pub fn remove_dependency_text(text: &str, name: &str) -> Option<String> {
-    remove_dependency_text_section(text, name, "dependencies")
-}
-
 /// Closure21: remove `name` from a named dependency
 /// section (`dependencies` or `dev-dependencies`).
 pub fn remove_dependency_text_section(
@@ -12085,27 +11692,6 @@ pub fn remove_dependency_text_section(
     let mut out = kept.join("\n");
     out.push('\n');
     Some(out)
-}
-
-fn dependency_lock_lines(
-    resolved: &[ResolvedPackage],
-    dev_only: &[(String, String, std::path::PathBuf)],
-) -> String {
-    let kinds: Vec<(String, String, std::path::PathBuf, PinKind)> = resolved
-        .iter()
-        .map(|pkg| {
-            let kind = if dev_only
-                .iter()
-                .any(|(n, v, d)| n == &pkg.name && v == &pkg.version && d == &pkg.dir)
-            {
-                PinKind::Dev
-            } else {
-                PinKind::Normal
-            };
-            (pkg.name.clone(), pkg.version.clone(), pkg.dir.clone(), kind)
-        })
-        .collect();
-    dependency_lock_lines_kinds(resolved, &kinds)
 }
 
 /// Closure22: lock pin lines for the scoped pinned
@@ -12177,35 +11763,6 @@ fn dependency_lock_lines_kinds(
     lock
 }
 
-/// The exact yev.lock (v2) text for a single project, so `lock`,
-/// `update`, `build` and `doctor` agree byte for byte.
-pub fn lockfile_text(
-    manifest: &Manifest,
-    entry_bytes: &[u8],
-    resolved: &[ResolvedPackage],
-) -> String {
-    lockfile_text_dev(manifest, entry_bytes, resolved, &[])
-}
-
-/// Closure21: `lockfile_text` with dev-only packages
-/// pinned as `dev-dependency` lines.
-pub fn lockfile_text_dev(
-    manifest: &Manifest,
-    entry_bytes: &[u8],
-    resolved: &[ResolvedPackage],
-    dev_only: &[(String, String, std::path::PathBuf)],
-) -> String {
-    let mut lock = format!(
-        "# yev.lock - generated by yevc\nlock-version = \"2\"\nname = \"{}\"\nversion = \"{}\"\nentry-hash = \"{}\"\nentry-sha256 = \"{}\"\n",
-        manifest.name,
-        manifest.version,
-        fnv_hash(entry_bytes),
-        sha256_hex(entry_bytes)
-    );
-    lock.push_str(&dependency_lock_lines(resolved, dev_only));
-    lock
-}
-
 /// Closure22: `lockfile_text` for the scoped pinned
 /// graph (dev/build/optional pins marked).
 pub fn lockfile_text_scoped(
@@ -12222,22 +11779,6 @@ pub fn lockfile_text_scoped(
     );
     lock.push_str(&dependency_lock_lines_scoped(graph));
     lock
-}
-
-/// The shared workspace yev.lock text: members by name/version plus
-/// the union of external dependency pins.
-pub fn workspace_lockfile_text(workspace: &Workspace, resolved: &[ResolvedPackage]) -> String {
-    workspace_lockfile_text_dev(workspace, resolved, &[])
-}
-
-/// Closure21: `workspace_lockfile_text` with dev-only
-/// packages pinned as `dev-dependency` lines.
-pub fn workspace_lockfile_text_dev(
-    workspace: &Workspace,
-    resolved: &[ResolvedPackage],
-    dev_only: &[(String, String, std::path::PathBuf)],
-) -> String {
-    workspace_lockfile_text_lines(workspace, &dependency_lock_lines(resolved, dev_only))
 }
 
 /// Closure22: `workspace_lockfile_text` for the
@@ -12367,49 +11908,6 @@ pub fn write_lockfile_features(
     std::fs::write(&lock_path, text)
         .map_err(|e| ToolError::io(format!("cannot write {}: {e}", lock_path.display())))?;
     Ok((manifest, resolved))
-}
-
-/// Is `lock` exactly current for this resolved graph (the
-/// `--locked` / `lock --check` question)? Returns the reason when
-/// stale. Integrity (tampering) is checked separately by
-/// `verify_lock_integrity` and reported first by callers.
-pub fn lock_staleness(
-    ctx: &ProjectContext,
-    lock: &Lockfile,
-    resolved: &[ResolvedPackage],
-) -> Option<String> {
-    lock_staleness_full(ctx, lock, resolved, None)
-}
-
-/// Closure21: `lock_staleness` against the full
-/// graph. With `dev_only` given, dev pins must match
-/// the dev-only set exactly. With `None` (a
-/// normal-graph caller), non-normal pins are ignored
-/// rather than reported as drift.
-pub fn lock_staleness_full(
-    ctx: &ProjectContext,
-    lock: &Lockfile,
-    resolved: &[ResolvedPackage],
-    dev_only: Option<&[(String, String, std::path::PathBuf)]>,
-) -> Option<String> {
-    let kinds: Option<Vec<(String, String, std::path::PathBuf, PinKind)>> =
-        dev_only.map(|dev_only| {
-            resolved
-                .iter()
-                .map(|pkg| {
-                    let kind = if dev_only
-                        .iter()
-                        .any(|(n, v, d)| n == &pkg.name && v == &pkg.version && d == &pkg.dir)
-                    {
-                        PinKind::Dev
-                    } else {
-                        PinKind::Normal
-                    };
-                    (pkg.name.clone(), pkg.version.clone(), pkg.dir.clone(), kind)
-                })
-                .collect()
-        });
-    lock_staleness_kinds(ctx, lock, resolved, kinds.as_deref())
 }
 
 /// Closure22 stage 9: `lock_staleness` against the
@@ -12709,31 +12207,6 @@ fn declared_dependencies(
         ));
     }
     out
-}
-
-pub fn remove_dependency(dir: &std::path::Path, name: &str) -> ToolResult<String> {
-    remove_dependency_dev(dir, name, None)
-}
-
-/// Closure21: `yevc remove [--dev]`. With `dev` unset
-/// a normal declaration is removed when present,
-/// otherwise a dev-dependency declaration; `Some(true)`
-/// removes only the dev declaration, `Some(false)`
-/// only the normal one.
-pub fn remove_dependency_dev(
-    dir: &std::path::Path,
-    name: &str,
-    dev: Option<bool>,
-) -> ToolResult<String> {
-    remove_dependency_section(
-        dir,
-        name,
-        match dev {
-            Some(true) => Some("dev-dependencies"),
-            Some(false) => Some("dependencies"),
-            None => None,
-        },
-    )
 }
 
 /// Closure22 stage 9: `yevc remove [--dev|--build]`.
@@ -14463,63 +13936,6 @@ fn main() -> Int {
 }
 "#;
 
-const HTTPS_SERVE_MAIN: &str = r#"
-// yevc registry serve helper (generated; the TLS/HTTP
-// implementation is std/https.yev above).
-// Args: <port> <docroot> <cert-chain-pem-file> <key-pem-file>
-//       <max-requests>
-fn helper_parse_port(text: &String) -> Int {
-    var value = 0;
-    var i = 0;
-    while i < text.len() {
-        let digit = text.byte_at(i) - 48;
-        if digit < 0 || digit > 9 {
-            return 0 - 1;
-        }
-        value = value * 10 + digit;
-        i = i + 1;
-    }
-    return value;
-}
-fn main() -> Int {
-    if arg_count() < 6 {
-        eprintln("usage: https-serve <port> <docroot> <chain> <key> <max>");
-        return 2;
-    }
-    let port = helper_parse_port(&arg(1));
-    let max_requests = helper_parse_port(&arg(5));
-    let chain_pem = match read_file(&arg(3)) {
-        Ok(content) => content,
-        Err(e) => ""
-    };
-    let key_pem = match read_file(&arg(4)) {
-        Ok(content) => content,
-        Err(e) => ""
-    };
-    if port <= 0 || max_requests < 0 || chain_pem.len() == 0
-        || key_pem.len() == 0 {
-        eprintln("https-serve: bad arguments or unreadable PEM files");
-        return 1;
-    }
-    println("yev registry serving https://127.0.0.1:"
-        + to_string(port) + "/ (TLS 1.3, std/https.yev)");
-    var result = https_serve_files(port, &arg(2), &chain_pem,
-        &key_pem, max_requests);
-    match result {
-        Ok(served) => {
-            println("yev registry served " + to_string(served)
-                + " connection(s)");
-            return 0;
-        },
-        Err(reason) => {
-            eprintln("https-serve: " + reason);
-            return 1;
-        }
-    };
-    return 1;
-}
-"#;
-
 const HTTPS_SERVE_DYNAMIC_MAIN: &str = r#"
 // yevc registry serve helper (generated; the TLS/HTTP
 // implementation is std/https.yev above). Dynamic mode:
@@ -16220,7 +15636,10 @@ struct RegistryRequest {
     method: String,
     /// HTTP version from the request line ("1.1", "1.0", or
     /// "" for the h2-translated form, which the helper frames
-    /// as HTTP/1.1). Drives keep-alive disposition.
+    /// as HTTP/1.1). Keep-alive disposition is computed
+    /// from the raw head separately (ResponseContext);
+    /// this is the parsed request-line record.
+    #[allow(dead_code)]
     version: String,
     /// Percent-decoded path segments (no leading empty segment).
     segments: Vec<String>,

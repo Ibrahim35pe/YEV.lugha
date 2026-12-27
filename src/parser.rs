@@ -465,16 +465,6 @@ impl ContractSeed {
                 .collect(),
         }
     }
-
-    pub fn is_empty(&self) -> bool {
-        self.registry.is_empty()
-            && self.classes_with_invariant.is_empty()
-            && self.class_parents.is_empty()
-            && self.reflection_structs.is_empty()
-            && self.reflection_enums.is_empty()
-            && self.reflection_class_fields.is_empty()
-            && self.reflection_arities.is_empty()
-    }
 }
 
 #[derive(Clone)]
@@ -513,15 +503,6 @@ pub fn parse_contract_level(s: &str) -> Option<u8> {
         "invariant" | "invariants" => Some(CONTRACT_INVARIANT),
         "all" => Some(CONTRACT_ALL),
         _ => None,
-    }
-}
-pub fn contract_level_name(level: u8) -> &'static str {
-    match level {
-        CONTRACT_OFF => "off",
-        CONTRACT_PRE => "pre",
-        CONTRACT_ENSURE => "ensure",
-        CONTRACT_INVARIANT => "invariant",
-        _ => "all",
     }
 }
 
@@ -13043,12 +13024,6 @@ fn data_err_ex(value: Expr, span: Span) -> Expr {
         data_synth_span(span),
     )
 }
-fn data_err_ty_ex(value: Expr, ty: &TypeExpr, span: Span) -> Expr {
-    ex(
-        ExprKind::GenericCall("data_err".to_string(), vec![ty.clone()], vec![value]),
-        data_synth_span(span),
-    )
-}
 fn data_try_ex(value: Expr, span: Span) -> Expr {
     ex(ExprKind::Try(Box::new(value)), span)
 }
@@ -17317,6 +17292,7 @@ fn shift_stmt_spans(stmt: &mut Stmt, base: Span) {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
     use crate::lexer::lex;
