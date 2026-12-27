@@ -692,6 +692,7 @@ const BUILTINS: &[&str] = &[
     "toFloat32",
     "toChar",
     "to_string",
+    "debug_render",
     "char_string",
     "tcp_connect",
     "tcp_listen",
@@ -744,6 +745,11 @@ const BUILTINS: &[&str] = &[
     "udp_set_broadcast",
     "udp_get_broadcast",
     "udp_set_ttl",
+    "udp_set_ecn",
+    "udp_get_ecn",
+    "udp_set_recv_ecn",
+    "udp_recv_from_ecn",
+    "udp_last_recv_ecn",
     "udp_get_ttl",
     "udp_set_multicast_ttl",
     "udp_set_multicast_loop",
@@ -796,6 +802,14 @@ const BUILTINS: &[&str] = &[
     "udp_join_multicast6",
     "udp_leave_multicast6",
     "sock_family",
+    "net_nss_hosts",
+    "net_sort_addresses",
+    "net_connect_errors",
+    "sock_open",
+    "sock_bind",
+    "sock_listen",
+    "sock_connect",
+    "udp_recv_batch_from",
     "rename_file",
     "io_read_file",
     "io_read_range",
@@ -821,6 +835,7 @@ const BUILTINS: &[&str] = &[
     "io_close_fd",
     "io_fsync_fd",
     "io_ftruncate",
+    "io_thread_id",
     "fsync_file",
     "fsync_dir",
     "list_dir",
@@ -845,6 +860,7 @@ const BUILTINS: &[&str] = &[
     "class_parent_name",
     "class_ancestors",
     "class_depth",
+    "class_id",
     "class_is_abstract",
     "class_is_final",
     "class_is_sealed",
@@ -2208,10 +2224,14 @@ fn parse_doc_fmt(source: &str, uri: &str) -> Option<Program> {
     // types from the document's imports on disk,
     // exactly as `yevc fmt` does.
     let path = uri_to_path(uri);
-    let (seeded_macros, seed) = crate::fmt_import_seeds(std::path::Path::new(&path), &toks);
+    let (seeded_macros, seed, unresolved) =
+        crate::fmt_import_seeds(std::path::Path::new(&path), &toks);
     let mut parser = crate::parser::Parser::new(toks).for_formatting();
     parser.seed_macros(seeded_macros);
     parser.seed_contracts(&seed);
+    if unresolved {
+        parser.tolerate_unknown_meta();
+    }
     parser.parse_program().ok()
 }
 
@@ -5579,6 +5599,7 @@ const BUILTIN_SIGS: &[(&str, &str)] = &[
     ("arg_count", "fn arg_count() -> Int"),
     ("exit", "fn exit(code: Int) -> Never"),
     ("to_string", "fn to_string(value) -> String"),
+    ("debug_render", "fn debug_render(value) -> String"),
     ("char_string", "fn char_string(c: Char) -> String"),
     ("byte_string", "fn byte_string(b: Byte) -> String"),
     ("os_random", "fn os_random(count: Int) -> String"),
@@ -5696,6 +5717,7 @@ const BUILTIN_SIGS: &[(&str, &str)] = &[
         "io_ftruncate",
         "fn io_ftruncate(fd: Int, size: Int) -> Int",
     ),
+    ("io_thread_id", "fn io_thread_id() -> Int"),
     ("fsync_file", "fn fsync_file(path: String) -> Bool"),
     ("fsync_dir", "fn fsync_dir(path: String) -> Bool"),
     (
@@ -5786,6 +5808,11 @@ const BUILTIN_SIGS: &[(&str, &str)] = &[
     ),
     ("udp_get_broadcast", "fn udp_get_broadcast(fd: Int) -> Int"),
     ("udp_set_ttl", "fn udp_set_ttl(fd: Int, ttl: Int) -> Bool"),
+    ("udp_set_ecn", "fn udp_set_ecn(fd: Int, tos: Int) -> Bool"),
+    ("udp_get_ecn", "fn udp_get_ecn(fd: Int) -> Int"),
+    ("udp_set_recv_ecn", "fn udp_set_recv_ecn(fd: Int, enable: Bool) -> Bool"),
+    ("udp_recv_from_ecn", "fn udp_recv_from_ecn(fd: Int) -> String"),
+    ("udp_last_recv_ecn", "fn udp_last_recv_ecn() -> Int"),
     ("udp_get_ttl", "fn udp_get_ttl(fd: Int) -> Int"),
     (
         "udp_set_multicast_ttl",
@@ -5868,6 +5895,35 @@ const BUILTIN_SIGS: &[(&str, &str)] = &[
     ("udp_join_multicast6", "fn udp_join_multicast6(fd: Int, group: String, ifindex: Int) -> Bool"),
     ("udp_leave_multicast6", "fn udp_leave_multicast6(fd: Int, group: String, ifindex: Int) -> Bool"),
     ("sock_family", "fn sock_family(fd: Int) -> Int"),
+    ("net_nss_hosts", "fn net_nss_hosts() -> String"),
+    (
+        "net_sort_addresses",
+        "fn net_sort_addresses(addresses: String) -> String",
+    ),
+    (
+        "net_connect_errors",
+        "fn net_connect_errors() -> String",
+    ),
+    (
+        "sock_open",
+        "fn sock_open(family: Int, kind: Int) -> Int",
+    ),
+    (
+        "sock_bind",
+        "fn sock_bind(fd: Int, host: String, port: Int) -> Bool",
+    ),
+    (
+        "sock_listen",
+        "fn sock_listen(fd: Int, backlog: Int) -> Bool",
+    ),
+    (
+        "sock_connect",
+        "fn sock_connect(fd: Int, host: String, port: Int) -> Bool",
+    ),
+    (
+        "udp_recv_batch_from",
+        "fn udp_recv_batch_from(fd: Int, count: Int, max_bytes: Int) -> String",
+    ),
 ];
 
 fn builtin_sig(name: &str) -> Option<&'static str> {

@@ -3199,7 +3199,7 @@ impl Formatter {
                 // against the source tokens up to the trait
                 // use's end (the type span ends at its last
                 // token).
-                let rendered = format!("dyn {}", trait_use_display(&ty(&args[0])));
+                let rendered = dyn_display(args);
                 let boundary = if span.end_line == 0 {
                     None
                 } else if rendered.contains('<') {
@@ -3246,7 +3246,7 @@ impl Formatter {
                     len.strip_prefix("$const").unwrap_or(&len)
                 )
             }
-            TypeExpr::Generic(n, args, _) if n == "$assoc" => {
+            TypeExpr::Generic(n, args, _) if n == "$assoc" || n == "$assoc_owner" => {
                 // `T /* c */ :: Out` and `T:: /* c */ Out`:
                 // both sides carry the head's span, so claim
                 // by the code up to the associated name.
@@ -3271,6 +3271,9 @@ impl Formatter {
                 } else {
                     head
                 }
+            }
+            TypeExpr::Generic(n, args, _) if n == "$pure_fn" => {
+                format!("pure {}", self.ty_c(&args[0], indent))
             }
             TypeExpr::Generic(n, args, _) if n == "$async_fn" => {
                 // Closure23 round 2: `async /* c */ fn(...)`.
@@ -3460,6 +3463,28 @@ fn ty_span(t: &TypeExpr) -> Span {
     }
 }
 
+/// `dyn Trait` display including associated-type
+/// bindings (`dyn Iter<Item = Int>`, closure29-d).
+fn dyn_display(args: &[TypeExpr]) -> String {
+    let base = trait_use_display(&ty(&args[0]));
+    let binds: Vec<String> = args[1..]
+        .iter()
+        .filter_map(|a| match a {
+            TypeExpr::Generic(n, bargs, _) if n == "$assoc_bind" && bargs.len() == 2 => {
+                Some(format!("{} = {}", ty(&bargs[0]), ty(&bargs[1])))
+            }
+            _ => None,
+        })
+        .collect();
+    if binds.is_empty() {
+        format!("dyn {base}")
+    } else if let Some(stripped) = base.strip_suffix('>') {
+        format!("dyn {stripped}, {}>", binds.join(", "))
+    } else {
+        format!("dyn {base}<{}>", binds.join(", "))
+    }
+}
+
 pub(crate) fn ty(t: &TypeExpr) -> String {
     match t {
         TypeExpr::Named(n, _) => n.clone(),
@@ -3473,9 +3498,7 @@ pub(crate) fn ty(t: &TypeExpr) -> String {
                 format!("({})", ts.iter().map(ty).collect::<Vec<_>>().join(", "))
             }
         }
-        TypeExpr::Generic(n, args, _) if n == "$dyn" => {
-            format!("dyn {}", trait_use_display(&ty(&args[0])))
-        }
+        TypeExpr::Generic(n, args, _) if n == "$dyn" => dyn_display(args),
         TypeExpr::Generic(n, args, _) if n == "Array" && args.len() == 2 => {
             let len = ty(&args[1]);
             format!(
@@ -3484,7 +3507,7 @@ pub(crate) fn ty(t: &TypeExpr) -> String {
                 len.strip_prefix("$const").unwrap_or(&len)
             )
         }
-        TypeExpr::Generic(n, args, _) if n == "$assoc" => {
+        TypeExpr::Generic(n, args, _) if n == "$assoc" || n == "$assoc_owner" => {
             // Closure23: `alias::Box<Int>` carries its
             // type arguments after owner/member.
             if args.len() > 2 {
@@ -3497,6 +3520,9 @@ pub(crate) fn ty(t: &TypeExpr) -> String {
             } else {
                 format!("{}::{}", ty(&args[0]), ty(&args[1]))
             }
+        }
+        TypeExpr::Generic(n, args, _) if n == "$pure_fn" => {
+            format!("pure {}", ty(&args[0]))
         }
         TypeExpr::Generic(n, args, _) if n == "$async_fn" => {
             // `async fn(A) -> R` (parser encoding)
@@ -4080,6 +4106,9 @@ impl Formatter {
                     ImportKind::Reexport => format!("pub import \"{}\"", escape(path)),
                     ImportKind::All => format!("import \"{}\"", escape(path)),
                     ImportKind::Alias(a) => format!("import \"{}\" as {a}", escape(path)),
+                    ImportKind::ReexportAlias(a) => {
+                        format!("pub import \"{}\" as {a}", escape(path))
+                    }
                     ImportKind::Names(names) => format!(
                         "import \"{}\" {{{}}}",
                         escape(path),
@@ -4516,7 +4545,12 @@ impl Formatter {
                     .assoc_types
                     .iter()
                     .map(|(_, _, span)| (span.line, span.col))
-                    .chain(t.methods.iter().map(|m| (m.span.line, m.span.col)))
+                    .chain(t.methods.iter().map(|m| {
+                        m.annotations
+                            .first()
+                            .map(|a| (a.span.line, a.span.col))
+                            .unwrap_or((m.span.line, m.span.col))
+                    }))
                     .collect();
                 // Closure20: header comments stay with
                 // the trait name / type parameters.
@@ -4543,6 +4577,30 @@ impl Formatter {
                     indent,
                 );
                 let header_comment = self.take_decl_comment(header_boundary, &["{"], indent);
+                // Closure29-d: supertraits as written
+                // (`trait B: A + Conv<Int, Out = String>`).
+                let supers = if t.supertraits.is_empty() {
+                    String::new()
+                } else {
+                    let parts: Vec<String> = t
+                        .supertraits
+                        .iter()
+                        .map(|sup| {
+                            let mut inner: Vec<String> = sup.args.iter().map(ty).collect();
+                            inner.extend(
+                                sup.assoc
+                                    .iter()
+                                    .map(|(n, aty, _)| format!("{n} = {}", ty(aty))),
+                            );
+                            if inner.is_empty() {
+                                sup.name.clone()
+                            } else {
+                                format!("{}<{}>", sup.name, inner.join(", "))
+                            }
+                        })
+                        .collect();
+                    format!(": {}", parts.join(" + "))
+                };
                 // Associated types and methods interleaved
                 // as written (closure20): rendering all
                 // associated types first relocated comments
@@ -4556,7 +4614,12 @@ impl Formatter {
                     tmembers.push((a.2.line, a.2.col, TMember::Assoc(a)));
                 }
                 for m in &t.methods {
-                    tmembers.push((m.span.line, m.span.col, TMember::Method(m)));
+                    let start = m
+                        .annotations
+                        .first()
+                        .map(|a| (a.span.line, a.span.col))
+                        .unwrap_or((m.span.line, m.span.col));
+                    tmembers.push((start.0, start.1, TMember::Method(m)));
                 }
                 tmembers.sort_by_key(|(line, col, _)| (*line, *col));
                 for (_, _, member) in tmembers {
@@ -4627,13 +4690,19 @@ impl Formatter {
                             prev_end = Some(aspan.end_pos().0);
                         }
                         TMember::Method(m) => {
-                            let last = self.take_leading(
-                                (m.span.line, m.span.col),
-                                indent + 1,
-                                &mut members,
-                                prev_end,
-                            );
-                            Self::blank_before(&mut members, prev_end, last, m.span.line);
+                            let mstart = m
+                                .annotations
+                                .first()
+                                .map(|a| (a.span.line, a.span.col))
+                                .unwrap_or((m.span.line, m.span.col));
+                            let last =
+                                self.take_leading(mstart, indent + 1, &mut members, prev_end);
+                            Self::blank_before(&mut members, prev_end, last, mstart.0);
+                            // Closure28-c: trait-method
+                            // annotations as written.
+                            let mut mann_out = String::new();
+                            self.annotations(&m.annotations, indent + 1, &mut mann_out);
+                            members.push_str(&mann_out);
                             // Closure20: `fn m /* c */ (a: Int)`.
                             let name_boundary = m
                                 .params
@@ -4643,10 +4712,11 @@ impl Formatter {
                             // Closure23 round 2: `async
                             // /* c */ fn` keeps its slot.
                             let mhead = self.claim_modifier_head(
-                                if m.async_postfix || !m.is_async {
-                                    "fn"
-                                } else {
-                                    "async fn"
+                                match (m.is_pure, m.async_postfix || !m.is_async) {
+                                    (true, true) => "pure fn",
+                                    (true, false) => "pure async fn",
+                                    (false, true) => "fn",
+                                    (false, false) => "async fn",
                                 },
                                 (m.span.line, m.span.col),
                                 name_boundary,
@@ -4656,6 +4726,15 @@ impl Formatter {
                                 (m.span.line, m.span.col),
                                 &m.name,
                                 name_boundary,
+                                indent + 1,
+                            );
+                            // Closure29-d: generic trait
+                            // method parameters.
+                            let mtp = self.type_params_text_c(
+                                &m.type_params,
+                                (m.span.line, m.span.col),
+                                name_boundary,
+                                &[],
                                 indent + 1,
                             );
                             let name_comment =
@@ -4693,12 +4772,12 @@ impl Formatter {
                             let ret = self.ty_c(&m.ret, indent + 1);
                             let mut line = if m.async_postfix {
                                 format!(
-                                    "{pad}    {mhead} {lead}{}{name_comment}({params}){arrow} async -> {}",
+                                    "{pad}    {mhead} {lead}{}{mtp}{name_comment}({params}){arrow} async -> {}",
                                     m.name, ret
                                 )
                             } else {
                                 format!(
-                                    "{pad}    {mhead} {lead}{}{name_comment}({}){arrow} -> {}",
+                                    "{pad}    {mhead} {lead}{}{mtp}{name_comment}({}){arrow} -> {}",
                                     m.name, params, ret
                                 )
                             };
@@ -4730,12 +4809,12 @@ impl Formatter {
                 self.take_leading(t.span.end_pos(), indent + 1, &mut members, prev_end);
                 if members.is_empty() {
                     format!(
-                        "{ann_out}{head} {}{name_comment}{tp}{header_comment} {{}}",
+                        "{ann_out}{head} {}{name_comment}{tp}{supers}{header_comment} {{}}",
                         t.name
                     )
                 } else {
                     format!(
-                        "{ann_out}{head} {}{name_comment}{tp}{header_comment} {{\n{members}{pad}}}",
+                        "{ann_out}{head} {}{name_comment}{tp}{supers}{header_comment} {{\n{members}{pad}}}",
                         t.name
                     )
                 }
