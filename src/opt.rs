@@ -111,17 +111,19 @@ const MAX_CALLER_INSTS: usize = 3000;
 const MAX_INLINES: usize = 256;
 
 /// `tailrec` self tail calls become a loop (constant
-/// stack). Only for scalar parameters and bodies with no
-/// drops to run per iteration; other tailrec functions
-/// keep real calls (the checker still enforces tail
-/// position). Runs with or without `--opt`.
+/// stack). Every YIR value is one word, so parameters of
+/// any type (String, List, struct, dyn, ...) rebind by
+/// storing the already-computed argument temps. A site
+/// only qualifies when `Ret` immediately follows the
+/// call, which guarantees no frame cleanup (drops of
+/// locals live across the call would sit between them)
+/// is skipped by looping; drops on other paths still run
+/// per iteration / at the final return. Runs with or
+/// without `--opt`.
 pub fn eliminate_tail_calls(module: &mut YirModule) -> usize {
     let mut done = 0;
     for f in &mut module.fns {
-        if !f.tailrec
-            || f.params.iter().any(|(_, t)| !is_scalar(t))
-            || f.insts.iter().any(|i| matches!(i, Inst::DropLocal(..)))
-        {
+        if !f.tailrec {
             continue;
         }
         let mut sites: Vec<usize> = Vec::new();
@@ -549,6 +551,10 @@ fn inline_module(module: &mut YirModule, stats: &mut OptStats, opts: &OptOptions
                     }
                 }
                 if callee.inline_hint < 0
+                    // A tailrec body is a loop after
+                    // tail-call elimination; inlining it
+                    // produced invalid YIR (and no win).
+                    || callee.tailrec
                     || callee.insts.len() > limit
                     || callee.params.len() != args.len()
                     || matches!(callee.ret, Type::Never)

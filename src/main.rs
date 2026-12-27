@@ -578,11 +578,29 @@ fn rename_type(t: &mut ast::TypeExpr, map: &RenameMap) {
             // renaming it here would hide it from the
             // alias rewrite that follows. The owner and
             // the type arguments rename normally.
-            if name == "$assoc" && args.len() >= 2 {
+            if name == "$assoc_bind" && args.len() >= 2 {
+                // `dyn Iter<Item = T>`: the associated
+                // name is not a plain reference.
+                rename_type(&mut args[1], map);
+            } else if name == "$dyn" && !args.is_empty() {
+                if let ast::TypeExpr::Named(trait_name, _) = &mut args[0] {
+                    if let Some(new) = rename_bound_name(trait_name, map) {
+                        *trait_name = new;
+                    }
+                }
+                for a in &mut args[1..] {
+                    rename_type(a, map);
+                }
+            } else if name == "$assoc" && args.len() >= 2 {
                 rename_type(&mut args[0], map);
                 for a in &mut args[2..] {
                     rename_type(a, map);
                 }
+            } else if name == "$assoc_owner" && args.len() >= 2 {
+                // `Box<Int>::Item`: only the owner type
+                // renames; the member name is not a
+                // plain reference.
+                rename_type(&mut args[0], map);
             } else {
                 for a in args {
                     rename_type(a, map);
@@ -1148,12 +1166,24 @@ fn rename_item(item: &mut ast::Item, map: &RenameMap) {
             if let Some(new) = map.get(&t.name) {
                 t.name = new.clone();
             }
+            for sup in &mut t.supertraits {
+                if let Some(new) = rename_bound_name(&sup.name, map) {
+                    sup.name = new;
+                }
+                for a in &mut sup.args {
+                    rename_type(a, map);
+                }
+                for (_, aty, _) in &mut sup.assoc {
+                    rename_type(aty, map);
+                }
+            }
             for (_, default, _) in &mut t.assoc_types {
                 if let Some(d) = default {
                     rename_type(d, map);
                 }
             }
             for m in &mut t.methods {
+                rename_bounds(&mut m.type_params, map);
                 for (_, ty, _) in &mut m.params {
                     rename_type(ty, map);
                 }
@@ -1242,8 +1272,20 @@ fn rewrite_alias_refs(items: &mut [ast::Item], alias: &str, map: &RenameMap) {
                 Some((member, suffix)) => (member.to_string(), format!("${suffix}")),
                 None => (rest, String::new()),
             };
-            if let Some(target) = map.get(&member) {
-                *name = format!("{target}{suffix}");
+            // Closure28-c: longest chained key
+            // (`m::lib::Thing`, `m::lib::Box$Int`).
+            let segments: Vec<&str> = member.split("::").collect();
+            for take in (1..=segments.len()).rev() {
+                let key = segments[..take].join("::");
+                if let Some(target) = map.get(&key) {
+                    let rest = if take < segments.len() {
+                        format!("::{}", segments[take..].join("::"))
+                    } else {
+                        String::new()
+                    };
+                    *name = format!("{target}{rest}{suffix}");
+                    return;
+                }
             }
         }
     }
@@ -1265,15 +1307,23 @@ fn rewrite_alias_refs(items: &mut [ast::Item], alias: &str, map: &RenameMap) {
     fn expr(e: &mut ast::Expr, alias: &str, map: &RenameMap) {
         if let ast::ExprKind::Qualified(parts) = &e.kind {
             if parts.len() >= 2 && parts[0] == alias {
-                if let Some(target) = map.get(&parts[1]) {
-                    if parts.len() == 2 {
-                        e.kind = ast::ExprKind::Name(target.clone());
-                    } else {
-                        let mut rest = vec![target.clone()];
-                        rest.extend(parts[2..].iter().cloned());
-                        e.kind = ast::ExprKind::Qualified(rest);
+                // Closure28-c: longest chained key
+                // first (`m::lib::helper` binds the
+                // `lib::helper` entry of m's map, the
+                // alias re-export), then the plain
+                // member (`m::Enum::Variant`).
+                for take in (1..parts.len()).rev() {
+                    let key = parts[1..=take].join("::");
+                    if let Some(target) = map.get(&key) {
+                        if take == parts.len() - 1 {
+                            e.kind = ast::ExprKind::Name(target.clone());
+                        } else {
+                            let mut rest = vec![target.clone()];
+                            rest.extend(parts[take + 1..].iter().cloned());
+                            e.kind = ast::ExprKind::Qualified(rest);
+                        }
+                        return;
                     }
-                    return;
                 }
             }
         }
@@ -1405,30 +1455,12 @@ fn rewrite_alias_refs(items: &mut [ast::Item], alias: &str, map: &RenameMap) {
     fn pattern(p: &mut ast::Pattern, alias: &str, map: &RenameMap) {
         match p {
             ast::Pattern::Variant(name, _) => {
-                if let Some(rest) = name
-                    .strip_prefix(&format!("{alias}::"))
-                    .map(|rest| rest.to_string())
-                {
-                    if let Some((member, variant)) = rest.split_once("::") {
-                        if let Some(target) = map.get(member) {
-                            *name = format!("{target}::{variant}");
-                        }
-                    } else if let Some(target) = map.get(&rest) {
-                        // Closure23: a qualified class
-                        // pattern (`alias::Dog(d)`).
-                        *name = target.clone();
-                    }
-                }
+                // Longest chained key, variant remainder
+                // preserved (`m::lib::Enum::Var`).
+                trait_name(name, alias, map);
             }
             ast::Pattern::Struct { name, fields, .. } => {
-                if let Some(member) = name
-                    .strip_prefix(&format!("{alias}::"))
-                    .map(|member| member.to_string())
-                {
-                    if let Some(target) = map.get(&member) {
-                        *name = target.clone();
-                    }
-                }
+                trait_name(name, alias, map);
                 for (_, sub) in fields {
                     pattern(sub, alias, map);
                 }
@@ -1593,6 +1625,15 @@ fn rewrite_alias_refs(items: &mut [ast::Item], alias: &str, map: &RenameMap) {
                 if let Some(ast::TypeExpr::Named(trait_name_text, _)) = args.first_mut() {
                     trait_name(trait_name_text, alias, map);
                 }
+                for a in args.iter_mut().skip(1) {
+                    if let ast::TypeExpr::Generic(bname, bargs, _) = a {
+                        if bname == "$assoc_bind" && bargs.len() >= 2 {
+                            ty(&mut bargs[1], alias, map);
+                            continue;
+                        }
+                    }
+                    ty(a, alias, map);
+                }
             }
             ast::TypeExpr::Option(inner, _) | ast::TypeExpr::List(inner, _) => {
                 ty(inner, alias, map)
@@ -1741,12 +1782,22 @@ fn rewrite_alias_refs(items: &mut [ast::Item], alias: &str, map: &RenameMap) {
                 ty(&mut a.ty, alias, map);
             }
             ast::Item::Trait(t) => {
+                for sup in &mut t.supertraits {
+                    trait_name(&mut sup.name, alias, map);
+                    for a in &mut sup.args {
+                        ty(a, alias, map);
+                    }
+                    for (_, aty, _) in &mut sup.assoc {
+                        ty(aty, alias, map);
+                    }
+                }
                 for (_, default, _) in &mut t.assoc_types {
                     if let Some(d) = default {
                         ty(d, alias, map);
                     }
                 }
                 for m in &mut t.methods {
+                    bounds(&mut m.type_params, alias, map);
                     for (_, mt, _) in &mut m.params {
                         ty(mt, alias, map);
                     }
@@ -1827,6 +1878,8 @@ enum ScannedKind {
     Names(Vec<(String, Option<String>)>),
     /// Closure24: `pub import "x" { foo as bar };`
     ReexportNames(Vec<(String, Option<String>)>),
+    /// Closure26: `pub import "x" as alias;`
+    ReexportAlias(String),
 }
 
 struct ScannedImport {
@@ -1884,7 +1937,11 @@ fn scan_imports(toks: &[lexer::Token]) -> Vec<ScannedImport> {
                     alias.push_str(&ident_at(j + 1).unwrap_or_default());
                     j += 2;
                 }
-                kind = ScannedKind::Alias(alias);
+                kind = if reexport {
+                    ScannedKind::ReexportAlias(alias)
+                } else {
+                    ScannedKind::Alias(alias)
+                };
             } else {
                 j += 2;
             }
@@ -2145,6 +2202,13 @@ struct ExportInfo {
     macros_plain: Vec<parser::MacroDecl>,
     macros_reexport: Vec<parser::MacroDecl>,
     seed: parser::ContractSeed,
+    /// Closure26: alias re-exports this entry
+    /// exposes to its importers: (qualifier,
+    /// original -> final `alias$original` target,
+    /// macros with bodies already renamed to those
+    /// targets, seeded by importers as
+    /// `qualifier::name`).
+    alias_reexports: Vec<(String, Vec<(String, String)>, Vec<parser::MacroDecl>)>,
 }
 
 impl ExportInfo {
@@ -2211,6 +2275,14 @@ struct FileBindings {
     /// imports make plainly visible, (visible name,
     /// final declaration name), in import order.
     fn_providers: Vec<(String, String, String)>,
+    /// Closure28-c: a cfg-matching import of this
+    /// file does not resolve on disk (formatter
+    /// tolerance for its macros/reflection types).
+    unresolved_import: bool,
+    /// Closure28-c: plain macro names exported by
+    /// two different plain imports of this file;
+    /// invoking one plainly is ambiguous.
+    ambiguous_macros: Vec<String>,
 }
 
 /// Span-free type key for overload-collision
@@ -3541,6 +3613,13 @@ struct Loader {
     /// to a registry "latest" load.
     graph_resolved: bool,
     rich_import_counter: usize,
+    /// Closure26: (entry, sanitized alias) rich
+    /// alias copies already emitted under their
+    /// final `alias$` names, so two files alias-
+    /// importing (or alias-re-exporting) one entry
+    /// under one alias share the copy instead of
+    /// emitting duplicate declarations.
+    alias_copies_loaded: std::collections::HashSet<(std::path::PathBuf, String)>,
     /// Harvested own-declaration info per entry file.
     raw_cache: std::collections::HashMap<std::path::PathBuf, Option<std::rc::Rc<RawFile>>>,
     raw_stack: Vec<std::path::PathBuf>,
@@ -3609,6 +3688,7 @@ struct RegistrySnapshot {
     pin_prefix_owners: std::collections::HashMap<String, std::path::PathBuf>,
     mangled_packages: std::collections::HashMap<(std::path::PathBuf, String), RenameMap>,
     discovered_mangle: std::collections::HashSet<std::path::PathBuf>,
+    alias_copies_loaded: std::collections::HashSet<(std::path::PathBuf, String)>,
 }
 
 impl Loader {
@@ -3625,6 +3705,7 @@ impl Loader {
             preferred: std::collections::HashMap::new(),
             graph_resolved: false,
             rich_import_counter: 0,
+            alias_copies_loaded: std::collections::HashSet::new(),
             raw_cache: std::collections::HashMap::new(),
             raw_stack: Vec::new(),
             plain_assignments: std::collections::HashMap::new(),
@@ -4017,6 +4098,7 @@ impl Loader {
             pin_prefix_owners: self.pin_prefix_owners.clone(),
             mangled_packages: self.mangled_packages.clone(),
             discovered_mangle: self.discovered_mangle.clone(),
+            alias_copies_loaded: self.alias_copies_loaded.clone(),
         }
     }
 
@@ -4032,6 +4114,11 @@ impl Loader {
         // plain assignments are discarded, the
         // collision is not).
         self.discovered_mangle.extend(snapshot.discovered_mangle);
+        // Closure26: alias copies emitted inside a
+        // rich subtree are renamed again by the
+        // outer copy, so they do not count as
+        // emitted under their final names.
+        self.alias_copies_loaded = snapshot.alias_copies_loaded;
     }
 
     /// Resolve one import statement to its entry and
@@ -4653,7 +4740,8 @@ impl Loader {
             // or contract clause written here may use
             // `alias::name`, a renamed names import,
             // or invoke an imported macro.
-            if let ScannedKind::Alias(alias) = &import.kind {
+            if let ScannedKind::Alias(alias) | ScannedKind::ReexportAlias(alias) = &import.kind {
+                let reexport_alias = matches!(import.kind, ScannedKind::ReexportAlias(_));
                 let Ok(inner_identity) = self.import_identity(&import.rel, &parent) else {
                     continue;
                 };
@@ -4686,6 +4774,58 @@ impl Loader {
                             let mut bound = m.params.clone();
                             rename_expr(&mut m.body, &map, &mut bound);
                             macro_scope.push((invocation, m));
+                        }
+                    }
+                }
+                if reexport_alias {
+                    // Closure26: expose the qualifier
+                    // itself to importers of this
+                    // file. The copy loads under
+                    // `prefix$original` (the rich
+                    // alias copy this file loads), so
+                    // the map names those final
+                    // targets; macros carry bodies
+                    // renamed to them, and the
+                    // contract seed merges under the
+                    // same owners. Plain names are
+                    // not exposed.
+                    let mut seed_map = map.clone();
+                    for owner in inner_export.seed.owner_names() {
+                        let original = owner.rsplit('$').next().unwrap_or(&owner).to_string();
+                        seed_map
+                            .entry(owner)
+                            .or_insert_with(|| format!("{prefix}${original}"));
+                    }
+                    export
+                        .seed
+                        .merge_first(inner_export.seed.renamed(&seed_map, true));
+                    let macros: Vec<parser::MacroDecl> = inner_export
+                        .macros_plain
+                        .iter()
+                        .map(|m| {
+                            let mut m = m.clone();
+                            let mut bound = m.params.clone();
+                            rename_expr(&mut m.body, &map, &mut bound);
+                            m
+                        })
+                        .collect();
+                    for qualifier in &qualifiers {
+                        if !export
+                            .alias_reexports
+                            .iter()
+                            .any(|(q, _, _)| q == qualifier)
+                        {
+                            export.alias_reexports.push((
+                                qualifier.clone(),
+                                inner_export
+                                    .decls_all
+                                    .iter()
+                                    .map(|(original, _)| {
+                                        (original.clone(), format!("{prefix}${original}"))
+                                    })
+                                    .collect(),
+                                macros.clone(),
+                            ));
                         }
                     }
                 }
@@ -4875,6 +5015,20 @@ impl Loader {
                 if !macro_provided.contains(&m.name) {
                     macro_provided.push(m.name.clone());
                     export.macros_plain.push(m.clone());
+                }
+            }
+            if import.kind == ScannedKind::Reexport {
+                // Closure26: a plain re-export also
+                // re-exports the inner file's alias
+                // re-exports (first qualifier wins).
+                for alias_reexport in &inner_export.alias_reexports {
+                    if !export
+                        .alias_reexports
+                        .iter()
+                        .any(|(q, _, _)| q == &alias_reexport.0)
+                    {
+                        export.alias_reexports.push(alias_reexport.clone());
+                    }
                 }
             }
             if import.kind == ScannedKind::Reexport {
@@ -5159,12 +5313,15 @@ impl Loader {
             plain_imports: Vec::new(),
             alias_maps: Vec::new(),
             fn_providers: Vec::new(),
+            unresolved_import: false,
+            ambiguous_macros: Vec::new(),
         };
         // Closure23: this file's own top-level names
         // win the plain macro name over an imported
         // macro (which stays qualified).
         let own_names = scan_own_decl_names(toks);
         let mut provided_macros: Vec<String> = own_names.clone();
+        let mut provided_macro_origins: Vec<(String, String)> = Vec::new();
         let mut seeded_macro_names: Vec<String> = Vec::new();
         let mut seed_macro = |bindings: &mut FileBindings, m: parser::MacroDecl| {
             // Closure24: seed the macro's hidden
@@ -5188,6 +5345,7 @@ impl Loader {
                 continue;
             }
             let Ok(identity) = self.import_identity(&import.rel, &parent) else {
+                bindings.unresolved_import = true;
                 continue;
             };
             match &import.kind {
@@ -5261,7 +5419,14 @@ impl Loader {
                     for m in &export.macros_plain {
                         if !provided_macros.contains(&m.name) {
                             provided_macros.push(m.name.clone());
+                            provided_macro_origins.push((m.name.clone(), m.origin.clone()));
                             seed_macro(&mut bindings, m.clone());
+                        } else if provided_macro_origins
+                            .iter()
+                            .any(|(name, origin)| name == &m.name && origin != &m.origin)
+                            && !bindings.ambiguous_macros.contains(&m.name)
+                        {
+                            bindings.ambiguous_macros.push(m.name.clone());
                         }
                     }
                     for qualifier in &qualifiers {
@@ -5295,6 +5460,35 @@ impl Loader {
                             bindings.fn_providers.push(provider.clone());
                         }
                     }
+                    // Closure26: alias re-exports of
+                    // this import are reachable here
+                    // under their qualifier (macros
+                    // seeded `qualifier::name` with
+                    // sibling invocations qualified
+                    // the same way); plain names are
+                    // not brought in. The contract
+                    // seed already merged above under
+                    // the `alias$` owners.
+                    for (alias, decls, macros) in &export.alias_reexports {
+                        let sibling_names: Vec<String> =
+                            macros.iter().map(|m| m.name.clone()).collect();
+                        for m in macros {
+                            let mut m = m.clone();
+                            let sibling_map: RenameMap = sibling_names
+                                .iter()
+                                .map(|name| {
+                                    (format!("$macro${name}"), format!("$macro${alias}::{name}"))
+                                })
+                                .collect();
+                            let mut bound = m.params.clone();
+                            rename_expr(&mut m.body, &sibling_map, &mut bound);
+                            m.name = format!("{alias}::{}", m.name);
+                            seed_macro(&mut bindings, m);
+                        }
+                        bindings
+                            .alias_maps
+                            .push((alias.clone(), decls.iter().cloned().collect()));
+                    }
                     bindings.plain_imports.push((
                         export
                             .decls
@@ -5317,7 +5511,7 @@ impl Loader {
                             .collect(),
                     ));
                 }
-                ScannedKind::Alias(alias) => {
+                ScannedKind::Alias(alias) | ScannedKind::ReexportAlias(alias) => {
                     // Closure23: a hyphenated alias
                     // (`as core-lib`) mangles under its
                     // sanitized form; both spellings
@@ -5375,16 +5569,47 @@ impl Loader {
                             m.name = format!("{qualifier}::{}", m.name);
                             seed_macro(&mut bindings, m);
                         }
-                        bindings.alias_maps.push((
-                            qualifier.clone(),
-                            export
-                                .decls_all
-                                .iter()
-                                .map(|(original, _)| {
-                                    (original.clone(), format!("{prefix}${original}"))
-                                })
-                                .collect(),
-                        ));
+                        // Closure28-c: chained qualifier
+                        // through this rich import into
+                        // its alias re-exports
+                        // (`m::lib::helper`, type, const
+                        // and macro): the rich copy
+                        // renamed `lib$helper` to
+                        // `m$lib$helper`, so the chained
+                        // key names exactly that.
+                        let mut alias_map: RenameMap = export
+                            .decls_all
+                            .iter()
+                            .map(|(original, _)| (original.clone(), format!("{prefix}${original}")))
+                            .collect();
+                        for (alias2, decls2, macros2) in &export.alias_reexports {
+                            for (original, target) in decls2 {
+                                alias_map.insert(
+                                    format!("{alias2}::{original}"),
+                                    format!("{prefix}${target}"),
+                                );
+                            }
+                            let sibling2: Vec<String> =
+                                macros2.iter().map(|m| m.name.clone()).collect();
+                            for m in macros2 {
+                                let mut m = m.clone();
+                                let mut body_map = map.clone();
+                                for (_, target) in decls2 {
+                                    body_map.insert(target.clone(), format!("{prefix}${target}"));
+                                }
+                                for name in &sibling2 {
+                                    body_map.insert(
+                                        format!("$macro${name}"),
+                                        format!("$macro${qualifier}::{alias2}::{name}"),
+                                    );
+                                }
+                                let mut bound = m.params.clone();
+                                rename_expr(&mut m.body, &body_map, &mut bound);
+                                m.name = format!("{qualifier}::{alias2}::{}", m.name);
+                                seed_macro(&mut bindings, m);
+                            }
+                        }
+                        bindings.alias_maps.push((qualifier.clone(), alias_map));
                     }
                 }
                 ScannedKind::Names(names) | ScannedKind::ReexportNames(names) => {
@@ -5603,6 +5828,78 @@ impl Loader {
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| std::path::PathBuf::from("."));
         self.stack.push(canonical.to_path_buf());
+        // Closure28-c: two different entries imported
+        // under one alias whose members collide are
+        // refused by name at the second import
+        // (alias, colliding members, both imports,
+        // remedy) instead of surfacing later as a
+        // duplicate overload of the mangled
+        // `lib$helper`. Same entry twice, and
+        // disjoint members under one alias, keep
+        // working as before.
+        {
+            let mut seen_alias: Vec<(String, std::path::PathBuf, String, Vec<String>)> = Vec::new();
+            for item in &prog.items {
+                let ast::Item::Import(rel, span, kind, cfg) = item else {
+                    continue;
+                };
+                if cfg.as_deref().is_some_and(|cfg| !cfg_matches(cfg)) {
+                    continue;
+                }
+                let alias = match kind {
+                    ast::ImportKind::Alias(alias) | ast::ImportKind::ReexportAlias(alias) => {
+                        alias.clone()
+                    }
+                    _ => continue,
+                };
+                let Ok(identity) = self.import_identity(rel, &parent) else {
+                    continue;
+                };
+                let export = self.rich_export(&identity);
+                let mut members: Vec<String> = export
+                    .decls_all
+                    .iter()
+                    .map(|(original, _)| original.clone())
+                    .collect();
+                for m in &export.macros_plain {
+                    if !members.contains(&m.name) {
+                        members.push(m.name.clone());
+                    }
+                }
+                if let Some((_, prev_entry, prev_rel, prev_members)) =
+                    seen_alias.iter().find(|(a, _, _, _)| *a == alias)
+                {
+                    if *prev_entry != identity.entry {
+                        let colliding: Vec<String> = members
+                            .iter()
+                            .filter(|m| prev_members.contains(m))
+                            .cloned()
+                            .collect();
+                        if !colliding.is_empty() {
+                            self.stack.pop();
+                            return Err(vec![FileDiag::new(
+                                display,
+                                diag::Diagnostic::new(
+                                    *span,
+                                    "E101",
+                                    format!(
+                                        "alias `{alias}` imports two different files (`{prev_rel}` and `{rel}`) that both declare {}; `{alias}::{}` is ambiguous — rename one alias, as in `import \"{rel}\" as {alias}2;`",
+                                        colliding
+                                            .iter()
+                                            .map(|m| format!("`{m}`"))
+                                            .collect::<Vec<_>>()
+                                            .join(", "),
+                                        colliding[0]
+                                    ),
+                                ),
+                            )]);
+                        }
+                    }
+                } else {
+                    seen_alias.push((alias, identity.entry, rel.clone(), members));
+                }
+            }
+        }
         // Own items are collected apart from imported
         // ones (order preserved by slots) so this
         // file's plain-binding renames and qualified
@@ -5637,6 +5934,130 @@ impl Loader {
         }
         self.stack.pop();
         result?;
+        // Closure28-c: plain type/const/macro name
+        // collisions no longer silently bind the
+        // first provider. A plain reference in this
+        // file to a name two plain imports provide
+        // as different declarations (and this file
+        // does not itself declare) is ambiguous and
+        // refused by name, with the qualified /
+        // renamed-import remedy. Free functions keep
+        // overload-set semantics; an unreferenced
+        // collision and a qualified reference are
+        // untouched, as is a file importing only one
+        // of the providers (its plain scope was
+        // already exact).
+        {
+            let own_names: Vec<String> = slots
+                .iter()
+                .filter_map(|slot| match slot {
+                    Slot::Own(item) => decl_name(item).or_else(|| match &**item {
+                        ast::Item::Trait(t) => Some(t.name.clone()),
+                        _ => None,
+                    }),
+                    Slot::Imported(_) => None,
+                })
+                .collect();
+            let fn_names: std::collections::HashSet<&str> = bindings
+                .fn_providers
+                .iter()
+                .map(|(name, _, _)| name.as_str())
+                .collect();
+            let mut providers_of: Vec<(String, Vec<String>)> = Vec::new();
+            for (rename, decls) in &bindings.plain_imports {
+                for decl in decls {
+                    let target = rename.get(decl).cloned().unwrap_or_else(|| decl.clone());
+                    match providers_of.iter_mut().find(|(name, _)| name == decl) {
+                        Some((_, targets)) => {
+                            if !targets.contains(&target) {
+                                targets.push(target);
+                            }
+                        }
+                        None => providers_of.push((decl.clone(), vec![target])),
+                    }
+                }
+            }
+            let mut ambiguous: Vec<String> = providers_of
+                .into_iter()
+                .filter(|(name, targets)| {
+                    targets.len() > 1
+                        && !own_names.contains(name)
+                        && !fn_names.contains(name.as_str())
+                })
+                .map(|(name, _)| name)
+                .collect();
+            for name in &bindings.ambiguous_macros {
+                if !own_names.contains(name) && !ambiguous.contains(name) {
+                    ambiguous.push(name.clone());
+                }
+            }
+            if !ambiguous.is_empty() {
+                let own_items: Vec<ast::Item> = slots
+                    .iter()
+                    .filter_map(|slot| match slot {
+                        Slot::Own(item) => Some((**item).clone()),
+                        Slot::Imported(_) => None,
+                    })
+                    .collect();
+                for name in &ambiguous {
+                    let is_macro = bindings.ambiguous_macros.contains(name);
+                    let referenced = if is_macro {
+                        // Plain invocation `name!(` not
+                        // preceded by `::`.
+                        let needle = format!("{name}!(");
+                        src.match_indices(&needle)
+                            .any(|(at, _)| !src[..at].ends_with("::"))
+                    } else {
+                        // Probe rename: any written
+                        // reference (type, const, struct
+                        // literal, pattern) renames.
+                        let mut probe = own_items.clone();
+                        let map: RenameMap = [(name.clone(), "$ambiguous$probe".to_string())]
+                            .into_iter()
+                            .collect();
+                        for item in &mut probe {
+                            rename_item(item, &map);
+                        }
+                        format!("{probe:?}").contains("$ambiguous$probe")
+                    };
+                    if referenced {
+                        // Span of the first written
+                        // occurrence in this file.
+                        let mut span = diag::Span::new(1, 1);
+                        for (at, _) in src.match_indices(name.as_str()) {
+                            let before_ok = at == 0
+                                || !src[..at]
+                                    .chars()
+                                    .next_back()
+                                    .is_some_and(|c| c.is_alphanumeric() || c == '_');
+                            let after = at + name.len();
+                            let after_ok = after >= src.len()
+                                || !src[after..]
+                                    .chars()
+                                    .next()
+                                    .is_some_and(|c| c.is_alphanumeric() || c == '_');
+                            if before_ok && after_ok {
+                                let line = src[..at].matches('\n').count() + 1;
+                                let col =
+                                    at - src[..at].rfind('\n').map(|n| n + 1).unwrap_or(0) + 1;
+                                span = diag::Span::new(line, col);
+                                break;
+                            }
+                        }
+                        return Err(vec![FileDiag::new(
+                            display,
+                            diag::Diagnostic::new(
+                                span,
+                                "E101",
+                                format!(
+                                    "plain name `{name}` is ambiguous: more than one plain import of this file declares it, and the first provider no longer silently wins — use a qualified reference (`qualifier::{name}`), an alias import, or a names import with a rename (`import \"...\" {{ {name} as other }};`)"
+                                ),
+                            ),
+                        )]);
+                    }
+                }
+            }
+        }
         // Closure23r2: record qualified function
         // references to a plain target in this file's
         // own items (and macro templates), for pin
@@ -5885,10 +6306,18 @@ impl Loader {
         let rich = matches!(
             kind,
             ast::ImportKind::Alias(_)
+                | ast::ImportKind::ReexportAlias(_)
                 | ast::ImportKind::Names(_)
                 | ast::ImportKind::ReexportNames(_)
         );
         if rich {
+            if let ast::ImportKind::Alias(alias) | ast::ImportKind::ReexportAlias(alias) = kind {
+                let key = (identity.entry.clone(), sanitize_ident(alias));
+                if self.alias_copies_loaded.contains(&key) {
+                    return Ok(Vec::new());
+                }
+                self.alias_copies_loaded.insert(key);
+            }
             // A rich subtree's declarations are all
             // renamed; neither its plain assignments
             // nor its files mark anything plain-loaded
@@ -5905,7 +6334,7 @@ impl Loader {
             let counter = self.rich_import_counter;
             let mut map: RenameMap = RenameMap::new();
             match kind {
-                ast::ImportKind::Alias(alias) => {
+                ast::ImportKind::Alias(alias) | ast::ImportKind::ReexportAlias(alias) => {
                     // Closure23: a hyphenated alias
                     // mangles under its sanitized form.
                     let alias = &sanitize_ident(alias);
@@ -6316,9 +6745,14 @@ fn frontend_opts_preferred(
             }
             Err(_) => Vec::new(),
         };
-        if (newly_discovered.is_empty() && newly_pinned.is_empty())
-            || forced_mangle.len() + pin_names.len() >= 256
-        {
+        // Closure28-c: no restart cap. Every restart
+        // strictly grows forced_mangle/pin_names (the
+        // newly sets are differences / not-yet-pinned
+        // filters), and both are bounded by the finite
+        // entries and referenced names of the program,
+        // so the loop terminates without a cap that
+        // left late-learned names unpinned.
+        if newly_discovered.is_empty() && newly_pinned.is_empty() {
             break (loader, loaded?);
         }
         forced_mangle.extend(newly_discovered);
@@ -6451,6 +6885,7 @@ fn usage_text() -> String {
          \x20 yevc verify <package-dir>\n\
          \x20 yevc sbom <project-dir> [--format cyclonedx|spdx] [-o <file>]\n\
          \x20 yevc audit <project-dir> [--json]\n\
+         \x20 yevc plugin-run <plugin.yev> --capability <cap> [--input <s>] [--permissions a,b] [--timeout-ms <ms>] [--work-dir <dir>]\n\
          \x20 yevc bench <file.yev|project-dir> [--runs N] [--warmup N] [--opt] [--json] [-- args...]\n\
          \x20 yevc trace <file.yev> [--fn <name>] [--all] [--json] [-- args...]\n\
          \x20 yevc profile <file.yev> [--fn <name>] [--all] [--json] [-- args...]\n\
@@ -6666,6 +7101,7 @@ fn main() -> ExitCode {
         "sbom" => return cmd_sbom(rest),
         "audit" => return cmd_audit(rest),
         "bench" => return cmd_bench(rest),
+        "plugin-run" => return cmd_plugin_run(rest),
         "trace" => return cmd_trace(rest, false),
         "profile" => return cmd_trace(rest, true),
         "debug" => return cmd_debug(rest),
@@ -6870,15 +7306,18 @@ fn cmd_prove_contracts(path: &str, src: &str, files: &[String]) -> ExitCode {
         match &v.verdict {
             contract_prove::Verdict::Proven => {
                 proven += 1;
-                println!("prove: {} ensures[{}] proven", v.owner, v.clause);
+                println!("prove: {} {}[{}] proven", v.owner, v.kind, v.clause);
             }
             contract_prove::Verdict::Refuted => {
                 refuted += 1;
-                println!("prove: {} ensures[{}] refuted", v.owner, v.clause);
+                println!("prove: {} {}[{}] refuted", v.owner, v.kind, v.clause);
             }
             contract_prove::Verdict::Unproven(why) => {
                 unproven += 1;
-                println!("prove: {} ensures[{}] unproven ({why})", v.owner, v.clause);
+                println!(
+                    "prove: {} {}[{}] unproven ({why})",
+                    v.owner, v.kind, v.clause
+                );
             }
         }
     }
@@ -6888,6 +7327,395 @@ fn cmd_prove_contracts(path: &str, src: &str, files: &[String]) -> ExitCode {
     }
     println!("ok: {path}");
     ExitCode::SUCCESS
+}
+
+/// `yevc plugin-run <plugin.yev> --capability <cap>
+/// [--input <s>] [--permissions a,b] [--timeout-ms n]
+/// [--work-dir <dir>]` (closure batch 27, stage 7
+/// plugin runtime isolation): execute plugin source
+/// isolated from the host. The manifest comments
+/// (`@plugin`, `@capability`, `@permission`, `@entry`,
+/// the std/plugin.yev format) are validated, the
+/// capability must be declared, every declared
+/// permission must be host-granted via
+/// `--permissions`, and the lexical sandbox audit
+/// (identifier permission scan; imports, `main`,
+/// spawn/panic/assert/async/extern/unsafe/macro and
+/// ungranted builtin families refused) runs over the
+/// source. The entry `fn <entry>(argument: String) ->
+/// String` is then compiled into its own binary and
+/// run as a child process in the same OS sandbox as
+/// build scripts (Linux Landlock/seccomp/namespaces
+/// where probed and reported, cleared environment,
+/// writes confined to a fresh output directory,
+/// reads confined there too unless `storage-read`
+/// was granted for the plugin's directory, network
+/// only with the `network` permission), with a
+/// wall-clock timeout that kills the whole process
+/// group and a 1 MiB output cap. Plugin stdout is
+/// the command stdout; a crash, timeout or refusal
+/// is a named error and exit 1, never a host crash.
+/// On platforms without probed sandbox layers the
+/// run is process isolation + audit + cleared env +
+/// timeout, reported as exactly that on stderr.
+fn cmd_plugin_run(args: &[String]) -> ExitCode {
+    let mut path: Option<String> = None;
+    let mut capability: Option<String> = None;
+    let mut input = String::new();
+    let mut granted: Vec<String> = Vec::new();
+    let mut timeout_ms: u64 = 10_000;
+    let mut work_dir: Option<std::path::PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        let take = |i: &mut usize, flag: &str| -> Option<String> {
+            if let Some(v) = arg.strip_prefix(&format!("{flag}=")) {
+                return Some(v.to_string());
+            }
+            if arg == flag {
+                *i += 1;
+                return args.get(*i).cloned();
+            }
+            None
+        };
+        if arg.starts_with("--capability") {
+            match take(&mut i, "--capability") {
+                Some(v) => capability = Some(v),
+                None => return usage_error("`plugin-run --capability` needs a capability name"),
+            }
+        } else if arg.starts_with("--input") {
+            match take(&mut i, "--input") {
+                Some(v) => input = v,
+                None => return usage_error("`plugin-run --input` needs a value"),
+            }
+        } else if arg.starts_with("--permissions") {
+            match take(&mut i, "--permissions") {
+                Some(v) => {
+                    granted = v
+                        .split(',')
+                        .map(|p| p.trim().to_string())
+                        .filter(|p| !p.is_empty())
+                        .collect()
+                }
+                None => return usage_error("`plugin-run --permissions` needs a comma list"),
+            }
+        } else if arg.starts_with("--timeout-ms") {
+            match take(&mut i, "--timeout-ms").and_then(|v| v.parse::<u64>().ok()) {
+                Some(v) if v > 0 && v <= 600_000 => timeout_ms = v,
+                _ => return usage_error("`plugin-run --timeout-ms` needs 1..600000"),
+            }
+        } else if arg.starts_with("--work-dir") {
+            match take(&mut i, "--work-dir") {
+                Some(v) => work_dir = Some(std::path::PathBuf::from(v)),
+                None => return usage_error("`plugin-run --work-dir` needs a directory"),
+            }
+        } else if arg.starts_with('-') {
+            return usage_error(&format!("unknown flag `{arg}` for `plugin-run`"));
+        } else if path.is_none() {
+            path = Some(arg.clone());
+        } else {
+            return usage_error("`plugin-run` takes exactly one plugin file");
+        }
+        i += 1;
+    }
+    let (Some(path), Some(capability)) = (path, capability) else {
+        return usage_error(
+            "`plugin-run` takes <plugin.yev> --capability <cap> [--input <s>] \
+             [--permissions a,b] [--timeout-ms <ms>] [--work-dir <dir>]",
+        );
+    };
+    let known = [
+        "log",
+        "storage-read",
+        "storage-write",
+        "network",
+        "env",
+        "clock",
+        "device",
+    ];
+    for permission in &granted {
+        if !known.contains(&permission.as_str()) {
+            eprintln!("yevc: plugin-run: unknown permission `{permission}`");
+            return ExitCode::from(2);
+        }
+    }
+    let src = match read_source(&path) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    // Manifest from header comments (std/plugin.yev
+    // format).
+    let mut name = String::new();
+    let mut capabilities: Vec<String> = Vec::new();
+    let mut declared: Vec<String> = Vec::new();
+    let mut entry = String::new();
+    for line in src.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("//") else {
+            continue;
+        };
+        let rest = rest.trim();
+        if let Some(fields) = rest.strip_prefix("@plugin") {
+            for field in fields.split_whitespace() {
+                if let Some(v) = field.strip_prefix("name=") {
+                    name = v.to_string();
+                }
+            }
+        } else if let Some(v) = rest.strip_prefix("@capability") {
+            capabilities.push(v.trim().to_string());
+        } else if let Some(v) = rest.strip_prefix("@permission") {
+            declared.push(v.trim().to_string());
+        } else if let Some(v) = rest.strip_prefix("@entry") {
+            entry = v.trim().to_string();
+        }
+    }
+    let refuse = |msg: String| -> ExitCode {
+        eprintln!("yevc: plugin-run: {msg}");
+        ExitCode::from(1)
+    };
+    if name.is_empty() {
+        return refuse(format!("{path} declares no @plugin name"));
+    }
+    if entry.is_empty() {
+        return refuse(format!("plugin `{name}` declares no @entry"));
+    }
+    if !capabilities.iter().any(|c| c == &capability) {
+        return refuse(format!(
+            "plugin `{name}` does not declare capability `{capability}` (declared: {})",
+            capabilities.join(", ")
+        ));
+    }
+    for permission in &declared {
+        if !known.contains(&permission.as_str()) {
+            return refuse(format!(
+                "plugin `{name}` declares unknown permission `{permission}`"
+            ));
+        }
+        if !granted.contains(permission) {
+            return refuse(format!(
+                "plugin `{name}` declares permission `{permission}` which the host \
+                 did not grant (pass --permissions {permission} to grant it)"
+            ));
+        }
+    }
+    // Lexical sandbox audit over the plugin source.
+    for line in src.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("import ") || trimmed.starts_with("import\"") {
+            return refuse(format!(
+                "sandbox: import refused (isolated plugins are self-contained): {}",
+                trimmed.trim()
+            ));
+        }
+    }
+    let idents = source_identifiers(&src);
+    if idents.iter().any(|id| id == "main") {
+        return refuse(
+            "sandbox: plugin must not define `main` (the isolated runner owns it)".to_string(),
+        );
+    }
+    if !idents.iter().any(|id| id == &entry) {
+        return refuse(format!(
+            "plugin `{name}` entry `{entry}` is not declared in the source"
+        ));
+    }
+    for ident in &idents {
+        if matches!(
+            ident.as_str(),
+            "spawn"
+                | "spawn_cancellable"
+                | "exit"
+                | "panic"
+                | "assert"
+                | "assert_eq"
+                | "assert_ne"
+                | "async"
+                | "actor"
+                | "await"
+                | "macro"
+        ) {
+            return refuse(format!(
+                "sandbox: `{ident}` is refused in isolated plugin source"
+            ));
+        }
+        let needed = build_script_permission_for(ident);
+        if needed == "!" {
+            return refuse(format!(
+                "sandbox: `{ident}` is refused in isolated plugin source"
+            ));
+        }
+        if !needed.is_empty() && !granted.iter().any(|g| g == needed) {
+            return refuse(format!(
+                "sandbox: `{ident}` needs permission `{needed}` which was not granted"
+            ));
+        }
+    }
+    // Compile the plugin plus a host-owned wrapper.
+    let work = work_dir.unwrap_or_else(|| {
+        std::env::temp_dir().join(format!(
+            "yev-plugin-run-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ))
+    });
+    let out_dir = work.join("out");
+    if let Err(e) = std::fs::create_dir_all(&out_dir) {
+        eprintln!("yevc: plugin-run: cannot create {}: {e}", out_dir.display());
+        return ExitCode::from(2);
+    }
+    let wrapper_path = work.join("plugin_main.yev");
+    let wrapper =
+        format!("{src}\nfn main() -> Int {{\n    println({entry}(arg(2)));\n    return 0;\n}}\n");
+    if let Err(e) = std::fs::write(&wrapper_path, &wrapper) {
+        eprintln!("yevc: plugin-run: cannot write wrapper: {e}");
+        return ExitCode::from(2);
+    }
+    let wrapper_display = wrapper_path.to_string_lossy().to_string();
+    let mut front = match frontend(&wrapper_display, &wrapper) {
+        Ok(f) => f,
+        Err(errors) => {
+            print_errors(&errors);
+            return refuse(format!("plugin `{name}` does not compile"));
+        }
+    };
+    let module = yir::lower(&front.prog, &mut front.checker);
+    if let Err(e) = module.verify() {
+        eprintln!("yevc: internal error: invalid YIR: {e}");
+        return ExitCode::from(2);
+    }
+    let bin = work.join("plugin-bin");
+    let code = build(&module, &bin.to_string_lossy(), false, true);
+    if code != ExitCode::SUCCESS {
+        return code;
+    }
+    // Run isolated.
+    let out_abs = out_dir.canonicalize().unwrap_or_else(|_| out_dir.clone());
+    let bin_abs = bin.canonicalize().unwrap_or_else(|_| bin.clone());
+    let caps = build_sandbox_caps();
+    let network_granted = granted.iter().any(|g| g == "network");
+    let read_dirs: Vec<std::path::PathBuf> = if granted.iter().any(|g| g == "storage-read") {
+        std::path::Path::new(&path)
+            .canonicalize()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .into_iter()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let sandbox = match build_sandbox_linux::prepare(
+        caps,
+        network_granted,
+        &out_abs,
+        &bin_abs,
+        &read_dirs,
+        timeout_ms,
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("yevc: plugin-run: cannot prepare the sandbox: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let stdout_path = work.join("plugin.out");
+    let stderr_path = work.join("plugin.err");
+    let (Ok(stdout_file), Ok(stderr_file)) = (
+        std::fs::File::create(&stdout_path),
+        std::fs::File::create(&stderr_path),
+    ) else {
+        eprintln!("yevc: plugin-run: cannot create output files");
+        return ExitCode::from(2);
+    };
+    let mut command = std::process::Command::new(&bin_abs);
+    command
+        .arg(&capability)
+        .arg(&input)
+        .current_dir(&out_abs)
+        .env_clear()
+        .env("YEV_PLUGIN_NAME", &name)
+        .env("YEV_PLUGIN_CAPABILITY", &capability)
+        .env("YEV_PLUGIN_SANDBOX", caps.short())
+        .stdin(std::process::Stdio::null())
+        .stdout(stdout_file)
+        .stderr(stderr_file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: the closure only calls the sandbox
+        // installer on data prepared before the fork.
+        unsafe {
+            command.pre_exec(move || sandbox.install());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = &sandbox;
+    eprintln!(
+        "plugin-run: {name} capability={capability} sandbox={} permissions={}",
+        caps.short(),
+        if granted.is_empty() {
+            "none".to_string()
+        } else {
+            granted.join(",")
+        }
+    );
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            eprintln!("yevc: plugin-run: cannot run isolated plugin: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    build_sandbox_linux::kill_process_group(child.id());
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(e) => {
+                eprintln!("yevc: plugin-run: wait failed: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    };
+    build_sandbox_linux::kill_process_group(child.id());
+    let stdout = std::fs::read(&stdout_path).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+    match status {
+        None => refuse(format!(
+            "plugin `{name}` timed out after {timeout_ms}ms and was killed"
+        )),
+        Some(status) if status.success() => {
+            if stdout.len() > 1024 * 1024 {
+                return refuse(format!("plugin `{name}` output exceeds the 1 MiB cap"));
+            }
+            print!("{}", String::from_utf8_lossy(&stdout));
+            if !stderr.is_empty() {
+                eprint!("{stderr}");
+            }
+            ExitCode::SUCCESS
+        }
+        Some(status) => {
+            let excerpt: String = stderr.lines().take(5).collect::<Vec<_>>().join("\n");
+            refuse(format!(
+                "plugin `{name}` failed in isolation ({status}){}",
+                if excerpt.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {excerpt}")
+                }
+            ))
+        }
+    }
 }
 
 /// `yevc disasm <executable> [--check]`: disassemble a YEV-built
@@ -7467,14 +8295,17 @@ fn cmd_new(name: &str) -> ExitCode {
 pub(crate) fn fmt_import_seeds(
     path: &std::path::Path,
     toks: &[lexer::Token],
-) -> (Vec<parser::MacroDecl>, parser::ContractSeed) {
+) -> (Vec<parser::MacroDecl>, parser::ContractSeed, bool) {
     let canonical = path
         .canonicalize()
         .unwrap_or_else(|_| absolute_normalized(path));
     let mut loader = Loader::new();
     loader.root_entry = Some(canonical.clone());
     let bindings = loader.file_bindings(&canonical, toks);
-    (bindings.macros, bindings.seed)
+    // Closure28-c: unresolved import flag lets the
+    // formatter preserve a macro/reflection type
+    // from that import instead of refusing.
+    (bindings.macros, bindings.seed, bindings.unresolved_import)
 }
 
 fn cmd_fmt(args: &[String]) -> ExitCode {
@@ -7523,11 +8354,14 @@ fn cmd_fmt(args: &[String]) -> ExitCode {
     // Source-preserving parse: metaprogramming forms are kept
     // as written so they format instead of being refused or
     // printed as their expansion.
-    let (seeded_macros, seed) = fmt_import_seeds(std::path::Path::new(&path), &toks);
+    let (seeded_macros, seed, unresolved) = fmt_import_seeds(std::path::Path::new(&path), &toks);
     let mut file_parser = parser::Parser::new(toks).for_formatting();
     file_parser.set_source_name(&path);
     file_parser.seed_macros(seeded_macros);
     file_parser.seed_contracts(&seed);
+    if unresolved {
+        file_parser.tolerate_unknown_meta();
+    }
     let prog = match file_parser.parse_program() {
         Ok(p) => p,
         Err(d) => {
@@ -7591,13 +8425,15 @@ fn cmd_fmt(args: &[String]) -> ExitCode {
 ///   instead of a loader error at a synthetic
 ///   appended-import line.
 ///
-/// A file that is not a package entry, a package
-/// without a build script, and output that already
-/// exists are all untouched: checking stays
-/// side-effect-free unless approval was given and
-/// generated output was actually missing. Existing
-/// (possibly stale) generated output is checked as
-/// it stands, as before; `yevc build` regenerates.
+/// A file that is not a package entry and a package
+/// without a build script are untouched. Closure28-c:
+/// existing generated output is checked for
+/// staleness (manifest, build script or package
+/// sources newer than the oldest generated file):
+/// stale output is regenerated first under the same
+/// explicit approval, and without approval the
+/// error names it stale instead of silently
+/// checking the old generated declarations.
 fn prepare_entry_generated(path: &str, cmd: &str) -> Result<(), ExitCode> {
     let file = std::path::Path::new(path);
     let Ok(canonical) = file.canonicalize() else {
@@ -7670,31 +8506,111 @@ fn prepare_entry_generated(path: &str, cmd: &str) -> Result<(), ExitCode> {
         package_sources = std::fs::read_to_string(&canonical).unwrap_or_default();
     }
     let names_generated = package_sources.contains("generated:");
-    if missing.is_empty() && !names_generated {
+    if missing.is_empty() && !names_generated && !is_entry {
         return Ok(());
     }
-    // An explicit `generated:` import whose file
-    // already exists needs no script run either.
-    if missing.is_empty() && names_generated {
-        let mut any_missing = false;
-        for part in package_sources.split("generated:").skip(1) {
-            let name: String = part
-                .chars()
-                .take_while(|c| !matches!(c, '"' | '\'' | ';' | ' ' | '\t' | '\n'))
-                .collect();
-            if !name.is_empty() && !out_dir.join(&name).is_file() {
+    // Generated files this check depends on:
+    // declared includes plus explicit `generated:`
+    // imports, with missing ones noted.
+    let mut generated_files: Vec<std::path::PathBuf> = Vec::new();
+    let mut any_missing = !missing.is_empty();
+    if is_entry {
+        for include in &manifest.build_includes {
+            generated_files.push(out_dir.join(include));
+        }
+    }
+    for part in package_sources.split("generated:").skip(1) {
+        let name: String = part
+            .chars()
+            .take_while(|c| !matches!(c, '"' | '\'' | ';' | ' ' | '\t' | '\n'))
+            .collect();
+        if !name.is_empty() {
+            let generated = out_dir.join(&name);
+            if !generated.is_file() {
                 any_missing = true;
             }
+            if !generated_files.contains(&generated) {
+                generated_files.push(generated);
+            }
         }
-        if !any_missing {
-            return Ok(());
+    }
+    if generated_files.is_empty() {
+        return Ok(());
+    }
+    // Closure28-c staleness: the oldest existing
+    // generated file against the newest input
+    // (manifest, build script, package sources).
+    fn mtime(path: &std::path::Path) -> Option<std::time::SystemTime> {
+        std::fs::metadata(path).and_then(|m| m.modified()).ok()
+    }
+    fn newest_source(dir: &std::path::Path, depth: usize) -> Option<std::time::SystemTime> {
+        if depth == 0 {
+            return None;
         }
+        let mut newest: Option<std::time::SystemTime> = None;
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let found = if path.is_dir() {
+                    newest_source(&path, depth - 1)
+                } else if path.extension().is_some_and(|e| e == "yev") {
+                    mtime(&path)
+                } else {
+                    None
+                };
+                if let Some(found) = found {
+                    if newest.is_none_or(|n| found > n) {
+                        newest = Some(found);
+                    }
+                }
+            }
+        }
+        newest
+    }
+    let oldest_generated = generated_files
+        .iter()
+        .filter_map(|generated| mtime(generated))
+        .min();
+    let mut newest_input = mtime(&ctx.dir.join("yev.toml"));
+    for input in [
+        Some(ctx.dir.join(script)),
+        newest_source(&ctx.dir.join("src"), 6).map(|_| ctx.dir.join("src")),
+        newest_source(&ctx.dir.join("lib"), 6).map(|_| ctx.dir.join("lib")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let found = if input.is_dir() {
+            newest_source(&input, 6)
+        } else {
+            mtime(&input)
+        };
+        if let Some(found) = found {
+            if newest_input.is_none_or(|n| found > n) {
+                newest_input = Some(found);
+            }
+        }
+    }
+    let stale = !any_missing
+        && match (oldest_generated, newest_input) {
+            (Some(generated), Some(input)) => input > generated,
+            _ => false,
+        };
+    if !any_missing && !stale {
+        return Ok(());
     }
     if !build_scripts_allowed() {
         eprintln!(
             "yevc: cannot {cmd} {} yet: package `{}` {} declares build script \
-             `{script}` and generated output that does not exist:",
-            path, manifest.name, manifest.version
+             `{script}` and generated output that {}:",
+            path,
+            manifest.name,
+            manifest.version,
+            if stale {
+                "is stale (the manifest, build script or package sources are newer than it)"
+            } else {
+                "does not exist"
+            }
         );
         if missing.is_empty() {
             eprintln!(
@@ -11987,8 +12903,8 @@ fn split_coverage(stdout: &str) -> (String, std::collections::HashSet<(usize, us
         let trimmed = line.trim_end_matches(['\n', '\r']);
         if let Some(rest) = trimmed.strip_prefix(debugger::COV_MARKER) {
             let parts: Vec<&str> = rest.split('\t').collect();
-            // "\tline\t<fn>\t<line>\t<file_idx>"
-            if parts.len() == 5 {
+            // "\tline\t<fn>\t<line>\t<file_idx>\ttid=<id>"
+            if parts.len() >= 5 {
                 if let (Ok(l), Ok(f)) = (parts[3].parse::<usize>(), parts[4].parse::<usize>()) {
                     covered.insert((f, l));
                 }
@@ -14881,7 +15797,10 @@ fn cmd_trace(args: &[String], summary_only: bool) -> ExitCode {
     };
     use std::io::BufRead;
     let stdout = child.stdout.take().expect("piped stdout");
-    let mut stack: Vec<(String, std::time::Instant)> = Vec::new();
+    // Closure27-e: per-thread stacks (keyed by OS thread
+    // id), so depth and inclusive time are per-thread.
+    let mut stacks: std::collections::HashMap<i64, Vec<(String, std::time::Instant)>> =
+        std::collections::HashMap::new();
     let mut calls: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
     let mut total_ms: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
     let mut max_depth = 0usize;
@@ -14892,6 +15811,7 @@ fn cmd_trace(args: &[String], summary_only: bool) -> ExitCode {
         match debugger::parse_event(&line) {
             Some(ev) if ev.kind == debugger::EventKind::Enter => {
                 let name = &ev.fn_name;
+                let stack = stacks.entry(ev.thread_id).or_default();
                 *calls.entry(name.clone()).or_insert(0) += 1;
                 let args_text = ev
                     .vars
@@ -14913,17 +15833,19 @@ fn cmd_trace(args: &[String], summary_only: bool) -> ExitCode {
                         .collect::<Vec<_>>()
                         .join(",");
                     events_json.push(format!(
-                        "{{\"event\":\"enter\",\"fn\":\"{}\",\"line\":{},\"depth\":{},\"args\":{{{}}}}}",
+                        "{{\"event\":\"enter\",\"fn\":\"{}\",\"line\":{},\"depth\":{},\"thread_id\":{},\"args\":{{{}}}}}",
                         tools::json_escape(name),
                         ev.line,
                         stack.len() + 1,
+                        ev.thread_id,
                         args_json
                     ));
                 } else if !summary_only {
                     println!(
-                        "{}> {name}({args_text}) (line {})",
+                        "{}> {name}({args_text}) (line {}, thread {})",
                         "  ".repeat(stack.len()),
-                        ev.line
+                        ev.line,
+                        ev.thread_id
                     );
                 }
                 stack.push((name.clone(), std::time::Instant::now()));
@@ -14931,6 +15853,7 @@ fn cmd_trace(args: &[String], summary_only: bool) -> ExitCode {
             }
             Some(ev) if ev.kind == debugger::EventKind::Exit => {
                 let name = &ev.fn_name;
+                let stack = stacks.entry(ev.thread_id).or_default();
                 let elapsed = match stack.iter().rposition(|(n, _)| n == name) {
                     Some(pos) => {
                         let (_, start) = stack.remove(pos);
@@ -14946,9 +15869,10 @@ fn cmd_trace(args: &[String], summary_only: bool) -> ExitCode {
                     .map(|(_, v)| v.clone());
                 if opts.json {
                     events_json.push(format!(
-                        "{{\"event\":\"exit\",\"fn\":\"{}\",\"depth\":{},\"elapsed_ms\":{:.3},\"return\":{}}}",
+                        "{{\"event\":\"exit\",\"fn\":\"{}\",\"depth\":{},\"thread_id\":{},\"elapsed_ms\":{:.3},\"return\":{}}}",
                         tools::json_escape(name),
                         stack.len() + 1,
+                        ev.thread_id,
                         elapsed,
                         match &ret {
                             Some(v) => format!("\"{}\"", tools::json_escape(v)),
@@ -14957,12 +15881,13 @@ fn cmd_trace(args: &[String], summary_only: bool) -> ExitCode {
                     ));
                 } else if !summary_only {
                     println!(
-                        "{}< {name}{} ({elapsed:.2} ms)",
+                        "{}< {name}{} ({elapsed:.2} ms, thread {})",
                         "  ".repeat(stack.len()),
                         match &ret {
                             Some(v) => format!(" = {v}"),
                             None => String::new(),
-                        }
+                        },
+                        ev.thread_id
                     );
                 }
             }
@@ -14973,7 +15898,8 @@ fn cmd_trace(args: &[String], summary_only: bool) -> ExitCode {
                         tools::json_escape(&line)
                     ));
                 } else {
-                    println!("{}{line}", "  ".repeat(stack.len()));
+                    let depth: usize = stacks.values().map(|stack| stack.len()).sum();
+                    println!("{}{line}", "  ".repeat(depth));
                 }
             }
         }
@@ -15039,13 +15965,13 @@ fn cmd_trace(args: &[String], summary_only: bool) -> ExitCode {
         }
         if !skipped.is_empty() {
             println!(
-                "  not traced (reference-returning/generator/variadic, generic/async methods, return-only type parameters): {}",
+                "  not traced (reference-returning/variadic free functions): {}",
                 skipped.join(", ")
             );
         }
         println!(
             "  note: times are inclusive wall time of instrumented wrappers; \
-             method exits carry no return value (deferred exit)"
+             depths and thread ids are per OS thread"
         );
     }
     if exit_ok {
