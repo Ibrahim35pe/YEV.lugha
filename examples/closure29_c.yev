@@ -1,0 +1,70 @@
+// Closure batch 29 track C outside-developer trial:
+// paged/lazy SQLite reader. A 20,000-row database is
+// written with the writer, then reopened lazily: open
+// reads only the 101 header bytes, a rowid lookup fetches
+// only the search-path pages through a bounded cache,
+// and the counters prove it.
+//
+//   yevc build examples/closure29_c.yev -o /tmp/c29c
+//   /tmp/c29c /tmp/c29c.db
+import "../std/sqlite_write.yev";
+
+fn main() -> Int {
+    var path = "/tmp/c29c.db";
+    if arg_count() > 1 {
+        path = arg(1);
+    }
+    var db = sqlitew_create(&path, 4096);
+    if !db.ok {
+        println("create_ok=false");
+        println("error=" + db.error);
+        return 1;
+    }
+    var cols: List<SqliteWColumn> = [];
+    cols.push(sqlitew_column(&"id", &"INTEGER"));
+    cols.push(sqlitew_column(&"v", &"TEXT"));
+    var pk: List<String> = ["id"];
+    var ok = sqlitew_create_table(&mut db, &"t", cols, pk);
+    var rows: List<List<SqliteValue>> = [];
+    var i = 1;
+    while i <= 20000 {
+        rows.push([sqlitew_int(i),
+            sqlitew_text(&("row-" + to_string(i)))]);
+        i = i + 1;
+    }
+    let inserted = sqlitew_insert_many(&mut db, &"t", rows);
+    ok = ok && inserted.ok && sqlitew_close(&mut db);
+    println("setup_ok=" + to_string(ok));
+    if !ok {
+        println("error=" + db.error);
+        return 1;
+    }
+    // Lazy reopen: headers only at open, then a lookup
+    // that touches a handful of pages, not the file.
+    var lazy = sqlitew_open_lazy(&path, 8);
+    println("lazy_ok=" + to_string(lazy.ok));
+    println("page_count=" + to_string(lazy.page_count));
+    println("open_main_at_open="
+        + to_string(lazy.main_bytes_read_at_open));
+    println("open_wal_at_open="
+        + to_string(lazy.wal_bytes_read_at_open));
+    println("open_cached_pages="
+        + to_string(sqlite_lazy_cached_pages(&lazy)));
+    let cell = sqlite_lazy_row_by_name(
+        &mut lazy, &"t", 20000);
+    println("lookup_ok=" + to_string(cell.ok));
+    if cell.ok {
+        println("lookup_v=" + cell.record.values[1].s);
+    }
+    println("lookup_page_reads="
+        + to_string(lazy.page_reads));
+    println("count=" + to_string(
+        sqlite_lazy_count_by_name(&mut lazy, &"t")));
+    println("cached_pages="
+        + to_string(sqlite_lazy_cached_pages(&lazy)));
+    println("cached_bytes="
+        + to_string(sqlite_lazy_cached_bytes(&lazy)));
+    println("close_ok="
+        + to_string(sqlite_lazy_close(&mut lazy)));
+    return if cell.ok { 0 } else { 1 };
+}

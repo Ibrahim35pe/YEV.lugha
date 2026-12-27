@@ -349,9 +349,34 @@ partial, 3 documentary) — the counts do not change.
   Async/by-value virtual dispatch is supported in the
   Stage 0 compiler (closure batch 15); self-host parity for
   it remains a named gap.
-- Dispatch is closed-world class-id branching, not a
-  separately-compiled vtable ABI; separately compiled class
-  hierarchies are not supported.
+- Dispatch is class-id branching over the stable
+  separately-compiled vtable ABI v1 below; there is no
+  dynamic loading of class hierarchies at runtime.
 - Self-hosted checker/compiler do not execute inheritance
   (parser awareness + subset rejection only).
 - Multiple class inheritance: absent by design (spec chapter 9).
+
+## Separately-compiled vtable ABI v1 (closure batch 28)
+
+The object layout and dispatch identity are stable across
+separate compilations, so a hierarchy compiled in one unit
+dispatches correctly when linked with another:
+
+- A class in a hierarchy stores its class id in slot 0
+  (the hidden `$vtable` slot), followed by fields flattened
+  root-to-leaf in declaration order. A parent layout is a
+  prefix of every subclass layout.
+- The class id is deterministic: FNV-1a 64-bit over
+  `yev-class-v1\0<name>`, folded to a positive 63-bit
+  integer, never 0 (0 marks a standalone class). It does
+  not depend on declaration or import order. Two classes
+  in one program whose ids collide are rejected (E102).
+  `class_id(x)` returns the dynamic class's id.
+- A `dyn Trait` box is `[value, method slots...]` with
+  method slots in the trait's declaration order (self
+  methods only), each slot a function pointer taking the
+  concrete value as its first argument.
+- Virtual dispatch compares slot 0 against the stable ids
+  of the concrete subclasses; because the ids are stable,
+  the comparison table compiled in one unit matches objects
+  constructed in another.

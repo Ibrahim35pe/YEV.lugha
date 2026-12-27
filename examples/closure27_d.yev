@@ -1,0 +1,83 @@
+// Closure27 track D outside-developer trial: stage 3.
+// Canonical SIFT spacing, FLAC libFLAC search, ML
+// higher derivatives, ONNX Cast-to-string typing.
+// (ONNX training_info execution and MP3/AAC frame
+// indexing are exercised by scripts/check_closure27_d.py
+// against hand-encoded models and ffmpeg fixtures.)
+import "../std/vision.yev";
+import "../std/audio.yev";
+import "../std/ml.yev";
+
+fn main() -> Int {
+    // 1. Cast-to-string at each element type.
+    println("bool true -> "
+        + ml_onnx_float_to_string_typed(1.0, 9));
+    println("bool false -> "
+        + ml_onnx_float_to_string_typed(0.0, 9));
+    println("float32 0.1 -> "
+        + ml_onnx_float_to_string_typed(
+            ml27_round_to_precision(
+                0.1, 24, 0 - 126, 127), 1));
+    println("float64 1/3 -> "
+        + ml_onnx_float_to_string_typed(
+            1.0 / 3.0, 11));
+    println("int64 42 -> "
+        + ml_onnx_float_to_string_typed(42.0, 7));
+
+    // 2. Higher derivatives: f(x) = x^3 + exp(x),
+    // f''(2) = 12 + e^2.
+    var tape = ml_tape_new();
+    let x = ml_tape_var(&mut tape, 2.0);
+    let cube = ml_tape_pow(&mut tape, x, 3.0);
+    let ex = ml_tape_exp(&mut tape, x);
+    let f = ml_tape_add(&mut tape, cube, ex);
+    var wrts: List<Int> = [x];
+    let hess = ml_tape_hessian(&mut tape, f, &wrts);
+    println("f''(2) x1000 = "
+        + to_string(toInt(hess[0][0] * 1000.0 + 0.5)));
+
+    // 3. Canonical (Lowe-spacing) SIFT keypoints.
+    var img = vision_new(64, 64, 30);
+    var y = 12;
+    while y < 52 {
+        var xx = 12;
+        while xx < 52 {
+            let dx = xx - 32;
+            let dy = y - 32;
+            if dx * dx + dy * dy < 400 {
+                let ok = vision_set(&mut img, xx, y,
+                    230 - (dx * dx + dy * dy) / 4);
+            }
+            xx = xx + 1;
+        }
+        y = y + 1;
+    }
+    let points = vision_sift_keypoints_canonical(
+        &img, 50);
+    println("canonical keypoints = "
+        + to_string(points.len()));
+    println("descriptor spacing at sigma 1.6 (milli-px) = "
+        + to_string(
+            vision_sift_descriptor_spacing_milli(1600)));
+
+    // 4. FLAC libFLAC search on a short tone.
+    let tone = audio_tone(440.0, 100, 44100, 800, 0);
+    let exhaustive =
+        audio_flac_encode_lpc_apodization(&tone);
+    let search = audio_flac_encode_libflac_search(&tone);
+    println("flac apodization bytes = "
+        + to_string(exhaustive.len()));
+    println("flac libflac-search bytes = "
+        + to_string(search.len()));
+    match audio_flac_decode(&search) {
+        Some(decoded) => {
+            println("flac roundtrip frames = "
+                + to_string(audio_frames(&decoded)));
+        },
+        None => {
+            println("flac roundtrip failed");
+            return 1;
+        }
+    };
+    return 0;
+}

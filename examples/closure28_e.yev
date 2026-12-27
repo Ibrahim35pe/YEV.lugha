@@ -1,0 +1,92 @@
+// Closure batch 28 track E outside trial: Stage 5
+// Stage 0 tails in one program — RAII drop on
+// break/continue, nested-list derive Eq/Debug/Clone,
+// Array indexing/equality, associated types through
+// generic owners and dyn defaults, tailrec with
+// non-scalar parameters, negative-float wide
+// conversions. No self-host content.
+trait Iter {
+    type Item = Int;
+    fn next(self: &mut Self) -> Option<Self::Item>;
+}
+
+struct Counter {
+    n: Int,
+}
+
+impl Iter for Counter {
+    fn next(self: &mut Self) -> Option<Int> {
+        self.n += 1;
+        return Option::Some(self.n);
+    }
+}
+
+struct Box<T> {
+    v: T,
+}
+
+impl Iter for Box<T> {
+    type Item = T;
+    fn next(self: &mut Self) -> Option<T> {
+        return Option::Some(self.v);
+    }
+}
+
+struct Res {
+    n: Int,
+}
+
+impl Res {
+    fn drop(self: &mut Self) -> Unit {
+        println(self.n);
+    }
+}
+
+@derive(Eq, Debug, Clone)
+struct Grid {
+    rows: List<List<Int>>,
+}
+
+fn first_of_array(a: &Array<Int, 3>) -> Int {
+    return a[0];
+}
+
+tailrec fn count_down(n: Int, label: String) -> Int {
+    if n == 0 {
+        return label.len();
+    }
+    return count_down(n - 1, label);
+}
+
+fn main() -> Int {
+    var i: Int = 0;
+    while i < 3 {
+        let r = Res { n: i };
+        i += 1;
+        if i == 2 {
+            continue;
+        }
+        println(100 + i);
+    }
+    let g = Grid { rows: [[1, 2], [3]] };
+    let h = g.clone();
+    println(g == h);
+    println(g.debug());
+    let a: Array<Int, 3> = [7, 8, 9];
+    let b: Array<Int, 3> = [7, 8, 9];
+    println(first_of_array(&a));
+    println(a == b);
+    let c: Array<Int, 3> = [7, 8, 10];
+    println(a != c);
+    let x: Box<Int>::Item = 42;
+    println(x);
+    var d: dyn Iter = Counter { n: 0 };
+    println(match d.next() {
+        Some(v) => v,
+        None => 0,
+    });
+    println(count_down(100000, "hello"));
+    println(toInt128(0.0 - 2.9));
+    println(toUInt128(0.0 - 1.0));
+    return 0;
+}

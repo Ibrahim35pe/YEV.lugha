@@ -17,21 +17,30 @@ actually runs.
 These are stated up front because they shape every semantic
 choice:
 
-- A YEV `panic` exits the whole process (exit 101). There is no
-  exception unwinding to catch in a supervisor. A supervised
-  child therefore reports its own failure as a value
-  (`ChildExit::Failed(reason)`), exactly as an Erlang child
-  exits with a non-`normal` reason — except the child must
-  return it, not throw it. A panicking handler/child still
-  kills the process; that is a named gap, not hidden.
-- There is no thread preemption or kill. Shutdown is
-  cooperative: the supervisor cancels the child's
-  `CancelToken` and waits a per-child grace period
-  (`shutdown_ms`). A child that ignores its token past the
-  grace period is reported as timed out and abandoned (its
-  late exit is ignored by generation), never silently waited
-  on forever and never claimed dead. Erlang's `brutal_kill`
-  has no equivalent here.
+- A YEV `panic` exits the whole process (exit 101) when it
+  is uncaught in main or a plain spawned thread. Since
+  closure batch 27-a, a panic (or runtime failure) inside an
+  actor handler or a supervised child is recovered: the
+  actor stops with `failure_message()` set, and a child
+  reports `ChildExit::Failed("panic: <message>")` and
+  restarts under the usual rules. Children may still report
+  failure as a value (`ChildExit::Failed(reason)`), exactly
+  as an Erlang child exits with a non-`normal` reason.
+- Shutdown is cooperative by default: the supervisor
+  cancels the child's `CancelToken` and waits a per-child
+  grace period (`shutdown_ms`). A child that ignores its
+  token past the grace period is reported as timed out and
+  abandoned (its late exit is ignored by generation), never
+  silently waited on forever and never claimed dead. Since
+  closure batch 27-a, `child_spec_brutal_kill` gives
+  Erlang's `brutal_kill`: the child thread is terminated at
+  its next safepoint (loop iteration, function entry,
+  interrupted sleep) and reported as
+  `Failed("brutal_kill")`; a child blocked in a
+  channel/socket/file call is killed when that call returns,
+  and the supervisor waits at most 5000 ms before counting
+  it timed out. Actors expose the same operation as
+  `handle.brutal_kill()`.
 - Fn values are move-only and not `Copy`. A restartable child
   factory is therefore held in a capacity-1 channel (the same
   idiom as `Mutex<T>` in `std/concurrent.yev`): the running
@@ -201,10 +210,11 @@ choice:
   generic structs). Not blocked by generic classes: actors
   desugar to generic structs/enums, which already existed.
 - **Supervision trees: complete against criteria 7–12** as
-  declared, which already exclude what the language cannot
-  do: a panicking child exits the process (failure must be
-  returned as `ChildExit::Failed`), shutdown is cooperative
-  with a grace timeout instead of `brutal_kill`, and after a
+  declared. Since closure batch 27-a a panicking child is
+  recovered as `ChildExit::Failed("panic: ...")` and
+  `child_spec_brutal_kill` terminates at the next safepoint;
+  cooperative shutdown with a grace timeout remains the
+  default, and after a
   shutdown timeout the next incarnation waits for the
   abandoned one to return the factory. No `simple_one_for_one`
   template children (dynamic add of full specs covers the use

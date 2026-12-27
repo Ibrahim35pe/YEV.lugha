@@ -1,0 +1,176 @@
+// Closure batch 28 track D outside-developer trial:
+// Stage 4 remainders. GeoJSON Feature properties/id and
+// foreign members round-trip, stable class ids dispatch,
+// SQLite FTS5 DML maintains an index Python sqlite3 can
+// MATCH, recursive CTEs are unlimited by default with an
+// opt-in cap, and changed-page persists report their
+// size. MQTT clustering / bridge PLUS auto-derivation,
+// TURN and hole punching need peers; they are proven
+// live on loopback by scripts/check_closure28_d.py.
+//
+//   yevc build examples/closure28_d.yev -o /tmp/c28d
+//   /tmp/c28d /tmp/c28d.db
+import "../std/geo.yev";
+import "../std/game.yev";
+import "../std/mqtt_broker.yev";
+import "../std/sqlite_write.yev";
+
+abstract class Animal {
+    pub name: String,
+    pub abstract fn speak(self: &Self) -> String;
+}
+class Dog extends Animal {
+    pub init(name: String) {
+        return Dog { name: name };
+    }
+    pub override fn speak(self: &Self) -> String {
+        return "woof";
+    }
+}
+final class Cat extends Animal {
+    pub init(name: String) {
+        return Cat { name: name };
+    }
+    pub override fn speak(self: &Self) -> String {
+        return "meow";
+    }
+}
+
+fn main() -> Int {
+    // Geo: properties, id, bbox and a foreign member all
+    // survive parse -> serialize, per Feature in a
+    // collection too.
+    let feature_json = "{\"type\":\"Feature\",\"id\":\"cairo-1\","
+        + "\"bbox\":[31,30,32,31],\"source\":\"survey\","
+        + "\"geometry\":{\"type\":\"Point\","
+        + "\"coordinates\":[31.2357,30.0444]},"
+        + "\"properties\":{\"name\":\"Cairo\","
+        + "\"type\":\"city\",\"tags\":[\"nile\",7]}}";
+    let feature = geo_geojson_parse_any(&feature_json);
+    println("feature_ok=" + to_string(feature.ok));
+    println("feature_properties="
+        + feature.properties_json);
+    println("feature_id=" + feature.id_json);
+    println("feature_geojson="
+        + geo_geojson_geometry_set(&feature));
+    let collection_json = "{\"type\":\"FeatureCollection\",\"features\":["
+        + "{\"type\":\"Feature\",\"geometry\":null,"
+        + "\"properties\":null},"
+        + "{\"type\":\"Feature\",\"id\":42,"
+        + "\"geometry\":{\"type\":\"Point\","
+        + "\"coordinates\":[1,2],\"crs-note\":\"wgs84\"},"
+        + "\"properties\":{\"n\":2}}]}";
+    let collection = geo_geojson_parse_any(
+        &collection_json);
+    println("collection_geojson="
+        + geo_geojson_geometry_set(&collection));
+
+    // Inheritance: dispatch by stable class id (the same
+    // ids in every separately compiled unit).
+    let rex: Animal = Dog::new("rex");
+    let tom: Animal = Cat::new("tom");
+    println("speak=" + rex.speak() + "/" + tom.speak());
+    println("dog_class_id=" + to_string(class_id(&rex)));
+    println("cat_class_id=" + to_string(class_id(&tom)));
+    println("class_ids_differ="
+        + to_string(class_id(&rex) != class_id(&tom)
+            && class_id(&rex) > 0));
+
+    // Bridge PLUS: empty binding data now means
+    // auto-derive from the presented certificate; TLS
+    // is still required and binding data without PLUS
+    // is still refused.
+    var bridge = mqtt_bridge_config(&"trial28",
+        &"127.0.0.1", 1883, &"127.0.0.1", 8883);
+    bridge.rules.push(mqtt_bridge_rule(
+        MQTT_BRIDGE_BOTH, &"#", &"local", &"remote"));
+    bridge.has_remote_credentials = true;
+    bridge.remote_username = "bridge-user";
+    bridge.remote_password = "bridge-pass";
+    bridge.remote_auth_method = "SCRAM-SHA-256-PLUS";
+    println("plus_no_tls=["
+        + mqtt_bridge_validate(&bridge) + "]");
+    bridge.remote_tls_ca_pem = "ca-pem";
+    println("plus_auto_binding=["
+        + mqtt_bridge_validate(&bridge) + "]");
+    bridge.remote_auth_method = "SCRAM-SHA-256";
+    bridge.remote_scram_channel_binding_data = "hash";
+    println("binding_without_plus=["
+        + mqtt_bridge_validate(&bridge) + "]");
+
+    // Game: TURN ChannelData framing and the hole-punch
+    // probe shape (live exchange in the check script).
+    let framed = game_turn_channel_data(16384, &"ping");
+    println("channel_data_len=" + to_string(framed.len()));
+    println("punch_probe=" + game_punch_probe(&"tok-1", 3));
+
+    // SQLite: FTS5 DML through the writer, recursive
+    // CTE limit, changed-page persist accounting.
+    var path = "/tmp/closure28_d.db";
+    if arg_count() > 1 {
+        path = arg(1);
+    }
+    var db = sqlitew_create(&path, 4096);
+    if !db.ok {
+        println("open_ok=false");
+        println("error=" + db.error);
+        return 1;
+    }
+    println("open_ok=true");
+    println("cte_limit_default="
+        + to_string(sqlitew_recursive_cte_limit(&db)));
+    var ok = sqlitew_create_virtual_table(&mut db,
+        &"docs", &"fts5", &"title, body");
+    var rows: List<List<SqliteValue>> = [];
+    rows.push([sqlitew_text(&"cat care"),
+        sqlitew_text(&"the cat sleeps")]);
+    rows.push([sqlitew_text(&"dog care"),
+        sqlitew_text(&"the dog runs")]);
+    let inserted = sqlitew_insert_many(
+        &mut db, &"docs", rows);
+    ok = ok && inserted.ok;
+    let updated = sqlitew_update_where(&mut db, &"docs",
+        &"rowid", DB_OP_EQ, sqlitew_int(2),
+        ["body"], [sqlitew_text(&"the wolf runs")]);
+    ok = ok && updated.ok;
+    println("fts_ok=" + to_string(ok));
+    println("fts_error=" + db.error);
+    println("persist_pages="
+        + to_string(sqlitew_last_persist_pages(&db)));
+    println("persist_bytes="
+        + to_string(sqlitew_last_persist_bytes(&db)));
+    // A recursive CTE in a view: unlimited by default,
+    // refused by name once a small cap is configured
+    // and the view is read through a trigger subquery.
+    var cols: List<SqliteWColumn> = [];
+    cols.push(sqlitew_column(&"id", &"INTEGER"));
+    cols.push(sqlitew_column(&"msg", &"TEXT"));
+    var pk: List<String> = ["id"];
+    var trig_cols: List<SqliteWColumn> = [];
+    trig_cols.push(sqlitew_column(&"id", &"INTEGER"));
+    var trig_pk: List<String> = ["id"];
+    ok = sqlitew_create_table(&mut db, &"out", cols, pk)
+        && sqlitew_create_table(&mut db, &"trig",
+            trig_cols, trig_pk)
+        && sqlitew_create_view(&mut db,
+            &"CREATE VIEW rec AS WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 2000) SELECT max(n) AS m FROM t")
+        && sqlitew_create_trigger(&mut db,
+            &"CREATE TRIGGER go AFTER INSERT ON trig BEGIN INSERT INTO out VALUES (1, (SELECT m FROM rec)); END");
+    println("cte_setup_ok=" + to_string(ok));
+    println("cte_setup_error=" + db.error);
+    let fired = sqlitew_insert_cols(&mut db, &"trig",
+        ["id"], [sqlitew_int(1)]);
+    println("cte_fire_ok=" + to_string(fired.ok));
+    println("cte_fire_error=" + fired.error);
+    let out_rows = sqlitew_rows(&mut db, &"out");
+    if out_rows.len() > 0
+            && out_rows[0].record.values.len() > 1 {
+        println("cte_max="
+            + out_rows[0].record.values[1].s);
+    } else {
+        println("cte_max=");
+    }
+    println("close_ok="
+        + to_string(sqlitew_close(&mut db)));
+    return if ok && fired.ok { 0 } else { 1 };
+}

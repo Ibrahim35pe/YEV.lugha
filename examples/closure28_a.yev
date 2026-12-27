@@ -1,0 +1,51 @@
+// Closure batch 28-a trial: CommonMark rendering at
+// official-suite level (651/652 examples of CommonMark
+// 0.31.2; the one difference is the GFM bare-autolink
+// extension shown last) and MP4/M4A gapless trimming
+// info when given an .m4a file.
+//
+//   yevc run examples/closure28_a.yev
+//   yevc run examples/closure28_a.yev -- song.m4a
+
+import "../std/markdown.yev";
+import "../std/audio.yev";
+
+fn read_all(path: String) -> String {
+    match read_file(&path) {
+        Ok(v) => { return v; },
+        Err(e) => { return ""; }
+    };
+}
+
+fn main() -> Int {
+    // Blocks and inlines the official suite exercises:
+    // setext heading, nested loose list, reference link
+    // with a multiline title, code span spacing.
+    println(md_to_html(
+        &"Title *one*\n===\n\n- foo\n\n      bar\n\n[foo]: /url '\ntitle\nline'\n\n[foo] and `code  \nspan`\n"));
+    // Blockquote lazy continuation, thematic break
+    // interrupting a list, Unicode reference labels.
+    println(md_to_html(
+        &"> foo\nbar\n===\n\n* Foo\n* * *\n* Bar\n\n[ΑΓΩ]: /φου\n\n[αγω]\n"));
+    // The documented extension: a bare URL linkifies
+    // (plain CommonMark example 611 leaves it as text).
+    println(md_to_html(&"https://example.com\n"));
+
+    if arg_count() > 1 {
+        let data = read_all(arg(1));
+        let g = audio_mp4_gapless(&data);
+        print("gapless found=");
+        println(g.found);
+        print("source (1 iTunSMPB, 2 edit list)=");
+        println(g.source);
+        print("delay_samples=");
+        println(g.delay_samples);
+        print("padding_samples=");
+        println(g.padding_samples);
+        print("total_samples=");
+        println(g.total_samples);
+        print("raw_samples=");
+        println(g.raw_samples);
+    }
+    return 0;
+}

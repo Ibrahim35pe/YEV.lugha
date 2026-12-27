@@ -1,0 +1,138 @@
+// Outside-developer trial for closure batch 27 track B
+// (stage 7): SOF11 sampled/multi-scan, hierarchical
+// multi-level + progressive differential, progressive
+// arithmetic sampled/custom-script/DAC, plugin
+// isolation plan, and a loop invariant the prover
+// checks with `yevc check --prove-contracts`.
+import "../std/media.yev";
+import "../std/plugin.yev";
+
+fn count_to(n: Int) -> Int
+    requires n >= 0
+    ensures result == n
+{
+    var i = 0;
+    while i < n
+        invariant i >= 0 && i <= n
+        variant n - i
+    {
+        i = i + 1;
+    }
+    return i;
+}
+
+fn plane(w: Int, h: Int, base: Int) -> List<Int> {
+    var samples: List<Int> = [];
+    var y = 0;
+    while y < h {
+        var x = 0;
+        while x < w {
+            samples.push(base + x * 2 + y * 3);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return samples;
+}
+
+fn join(a: &List<Int>, b: &List<Int>, c: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < a.len() {
+        out.push(a[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < b.len() {
+        out.push(b[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < c.len() {
+        out.push(c[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn report(label: &String, data: &String, expect: &List<Int>) -> Unit {
+    match media_jpeg_decode_result(data) {
+        Ok(img) => {
+            var bad = 0;
+            var max_diff = 0;
+            var i = 0;
+            while i < expect.len() && i < img.plane_samples.len() {
+                var d = img.plane_samples[i] - expect[i];
+                if d < 0 {
+                    d = 0 - d;
+                }
+                if d > max_diff {
+                    max_diff = d;
+                }
+                if d != 0 {
+                    bad = bad + 1;
+                }
+                i = i + 1;
+            }
+            println(label + " bytes " + to_string(data.len())
+                + " planes " + to_string(img.plane_samples.len())
+                + " mismatches " + to_string(bad)
+                + " maxdiff " + to_string(max_diff));
+        },
+        Err(e) => { println(label + " error " + e); },
+    };
+}
+
+fn main() -> Int {
+    println("count_to " + to_string(count_to(7)));
+    // 32x24, Y 2x2 + chroma 1x1 sampled planes.
+    let y_plane = plane(32, 24, 40);
+    let cb_plane = plane(16, 12, 90);
+    let cr_plane = plane(16, 12, 120);
+    let sampled = join(&y_plane, &cb_plane, &cr_plane);
+    var hs: List<Int> = [2, 1, 1];
+    var vs: List<Int> = [2, 1, 1];
+    // SOF11 per-component scans, own predictor/DAC each.
+    var predictors: List<Int> = [1, 2, 4];
+    var points: List<Int> = [0, 0, 0];
+    var bounds_l: List<Int> = [0, 2, 1];
+    var bounds_u: List<Int> = [1, 5, 3];
+    let sof11 = media_jpeg_encode_lossless_arith_sampled(
+        32, 24, 3, 8, &hs, &vs, &predictors, &points,
+        &bounds_l, &bounds_u, 0, false, &sampled);
+    report(&"sof11-sampled", &sof11, &sampled);
+    // Progressive arithmetic sampled, custom script, DAC.
+    var script: List<Int> = [0 - 1, 0, 0, 0, 0,
+        0, 1, 63, 0, 0, 1, 1, 63, 0, 0, 2, 1, 63, 0, 0];
+    var dc_l: List<Int> = [1, 0, 2];
+    var dc_u: List<Int> = [3, 1, 4];
+    var ac_k: List<Int> = [3, 5, 9];
+    let prog = media_jpeg_encode_progressive_arithmetic_sampled(
+        32, 24, 3, 8, &hs, &vs, 90, &sampled, &script, 2,
+        &dc_l, &dc_u, &ac_k);
+    report(&"prog-arith-sampled", &prog, &sampled);
+    // Hierarchical lossless, three levels, exact.
+    let gray = plane(37, 29, 30);
+    let hier = media_jpeg_encode_hierarchical_lossless_levels(
+        37, 29, 1, 8, true, 3, &gray);
+    report(&"hier-lossless-3level", &hier, &gray);
+    // Hierarchical progressive differential (SOF14).
+    let hier_dct = media_jpeg_encode_hierarchical_dct_sampled(
+        32, 24, 3, 8, true, 90, &hs, &vs, &sampled);
+    report(&"hier-prog-diff", &hier_dct, &sampled);
+    // Plugin isolation plan (host side).
+    var allowed: List<String> = ["log"];
+    var reg = plugin_registry_new_sandboxed(&allowed, 10);
+    let source = "// @plugin name=greeter version=1.0.0\n"
+        + "// @capability greet\n// @permission log\n"
+        + "// @entry greet_main\n"
+        + "fn greet_main(argument: String) -> String {\n"
+        + "    return \"hello \" + argument;\n}\n";
+    let loaded = plugin_load_sandboxed(&mut reg, &source);
+    println("plugin loaded " + to_string(loaded.ok) + " " + loaded.error);
+    var granted: List<String> = ["log"];
+    let plan = plugin_isolation_plan(&reg, &"greet", &granted);
+    println("isolation plan ok " + to_string(plan.ok)
+        + " entry " + plan.entry);
+    return 0;
+}

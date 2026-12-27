@@ -1,0 +1,61 @@
+// Closure batch 28 track C example (stage 9
+// remainders). Multi-file behaviour — pinning past
+// the old 256 restart cap, plain type/const/macro
+// ambiguity, chained alias qualifiers, formatter
+// tolerance for unresolved imports, generated-output
+// staleness, xml deferred exact-match legality and
+// the decimal bounded renderer — is verified end to
+// end by scripts/check_closure28_c.py; this program
+// runs the single-file forms: trait-method
+// annotations and `pure fn` trait methods, a
+// `pure fn(...)` closure parameter, and reflection
+// over a written generic instantiation.
+
+struct Box<T> {
+    v: T,
+    w: Int,
+}
+
+trait Measure {
+    @must_use
+    pure fn measure(self: &Self) -> Int;
+    @deprecated("use measure")
+    fn old_measure(self: &Self) -> Int;
+}
+
+struct Item {
+    n: Int,
+}
+
+impl Measure for Item {
+    pure fn measure(self: &Self) -> Int {
+        return self.n;
+    }
+    fn old_measure(self: &Self) -> Int {
+        return self.n;
+    }
+}
+
+pure fn twice_of(f: pure fn(Int) -> Int, x: Int) -> Int {
+    return f(x) + f(x);
+}
+
+pure fn double(x: Int) -> Int {
+    return x * 2;
+}
+
+pure fn via_dyn(m: dyn Measure) -> Int {
+    return m.measure();
+}
+
+fn main() -> Int {
+    let item = Item { n: 21 };
+    println(item.measure());
+    let boxed: Box<Int> = Box { v: 1, w: 2 };
+    println(boxed.w);
+    println(field_count!(Box<Int>));
+    println(twice_of(double, 10));
+    println(twice_of(|x: Int| -> Int x + 1, 10));
+    println(via_dyn(item));
+    return 0;
+}

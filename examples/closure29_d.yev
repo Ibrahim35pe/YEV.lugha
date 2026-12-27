@@ -1,0 +1,66 @@
+// Closure batch 29 track D outside trial: the four
+// Stage 5 tails from closure28-e in one program —
+// dyn with an associated-type binding, a generic
+// trait method called concretely and through a bound,
+// trait inheritance with an associated-type
+// constraint, and float-to-wide beyond Int magnitude.
+// Stage 0 only; no self-host content.
+trait Iter {
+    type Item;
+    fn next(self: &mut Self) -> Option<Self::Item>;
+}
+
+trait NamedIter: Iter<Item = Int> {
+    fn name(self: &Self) -> String;
+}
+
+trait Conv {
+    fn conv<U>(self: &Self, x: U) -> U;
+}
+
+struct Counter {
+    n: Int,
+}
+
+impl Iter for Counter {
+    type Item = Int;
+    fn next(self: &mut Self) -> Option<Int> {
+        self.n += 1;
+        return Option::Some(self.n);
+    }
+}
+
+impl NamedIter for Counter {
+    fn name(self: &Self) -> String {
+        return "counter";
+    }
+}
+
+impl Conv for Counter {
+    fn conv<V>(self: &Self, x: V) -> V {
+        return x;
+    }
+}
+
+fn first<T: NamedIter>(it: &mut T) -> Int {
+    return match it.next() { Some(v) => v, None => 0 };
+}
+
+fn via_bound<T: Conv>(x: &T) -> String {
+    return x.conv::<String>("bound");
+}
+
+fn main() -> Int {
+    var it: dyn Iter<Item = Int> = Counter { n: 0 };
+    println(match it.next() { Some(v) => v, None => 0 });
+    var c = Counter { n: 10 };
+    println(first(&mut c));
+    println(c.name());
+    let d: dyn NamedIter = Counter { n: 20 };
+    println(d.name());
+    println(c.conv(42));
+    println(via_bound(&c));
+    println(toInt128(1.0e30));
+    println(toUInt128(0.0 - 1.0));
+    return 0;
+}

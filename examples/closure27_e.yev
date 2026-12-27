@@ -1,0 +1,120 @@
+// Closure27 track E (Stage 8): concrete generic
+// rendering, per-thread identity, generator methods,
+// return-only type parameters, and the cloud batch
+// request shape. Run it plain, or under the debugger:
+//
+//   yevc run examples/closure27_e.yev
+//   yevc trace examples/closure27_e.yev
+//   yevc debug examples/closure27_e.yev --break Gen::count
+//
+// The multiplexed cloud batch itself needs a peer; it is
+// proven live (mTLS + h2, three streams opened before
+// any response) by scripts/check_closure27_e.py.
+
+import "../std/cloud.yev";
+
+struct Point {
+    x: Int,
+    label: String
+}
+
+enum Shape {
+    Dot,
+    Box(Int, String)
+}
+
+struct Gen {
+    start: Int
+}
+
+impl Gen {
+    // Lazy generator method: the debugger/tracer
+    // instruments its producer under `Gen::count`.
+    lazy generator fn count(self: Gen, n: Int) -> Int {
+        var i = 0;
+        while i < n {
+            yield self.start + i;
+            i = i + 1;
+        }
+        return;
+    }
+
+    // Eager generator method: runs synchronously,
+    // returns the accumulated list.
+    generator fn doubled(self: &Gen, n: Int) -> Int {
+        var i = 0;
+        while i < n {
+            yield (self.start + i) * 2;
+            i = i + 1;
+        }
+        return;
+    }
+
+    fn describe(self: &Gen, extra: Int) -> String {
+        if extra > 100 {
+            return "big";
+        }
+        return "gen:" + to_string(self.start + extra);
+    }
+}
+
+// Generic value rendering is concrete, not `<T>`.
+fn show<T>(v: T) -> String {
+    return debug_render(v);
+}
+
+// Return-only type parameter: supplied by the call site.
+fn make<T>() -> List<T> {
+    return [];
+}
+
+fn empty<T>() -> Option<T> {
+    return Option::None;
+}
+
+fn worker(n: Int) -> Int {
+    // Per-thread identity: main thread id equals the pid;
+    // spawned threads differ.
+    println("worker_thread=" + to_string(io_thread_id()));
+    return n * n;
+}
+
+fn main() -> Int {
+    println("main_thread=" + to_string(io_thread_id()));
+    println("show_int=" + show(42));
+    println("show_string=" + show("hi"));
+    println("show_point=" + show(Point { x: 3, label: "a" }));
+    println("show_list=" + show([1, 2, 3]));
+    println("show_option=" + show(Option::Some(7)));
+    println("show_shape=" + show(Shape::Box(9, "z")));
+
+    let xs: List<Int> = make();
+    let ys = make::<String>();
+    let none: Option<Int> = empty();
+    println("make_len=" + to_string(xs.len() + ys.len()));
+    println("empty_none=" + match none {
+        Some(v) => "some",
+        None => "none"
+    });
+
+    let gen = Gen { start: 10 };
+    var total = 0;
+    for v in gen.count(3) {
+        total = total + v;
+    }
+    println("lazy_total=" + to_string(total));
+    println("eager=" + debug_render(gen.doubled(3)));
+    println("describe=" + gen.describe(5));
+
+    let task = spawn(|| -> Int { return worker(6); });
+    println("worker_result=" + to_string(task.join()));
+
+    // Cloud batch request shape (sent concurrently
+    // multiplexed on the pooled h2/h2c connection by
+    // cloud_request_batch when a peer is configured).
+    var requests: List<CloudBatchRequest> = [];
+    requests.push(cloud_batch_request(&"GET", &"/one", &""));
+    requests.push(cloud_batch_request(&"POST", &"/two", &"body"));
+    println("batch_requests=" + to_string(requests.len()));
+    return 0;
+}

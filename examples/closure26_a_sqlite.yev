@@ -1,0 +1,63 @@
+// Closure batch 26 track A SQLite trial: busy_timeout
+// retry and WAL reader registration beside a foreign
+// SQLite connection (scripts/check_closure26_a.py).
+//
+//   closure26_a_sqlite <db> insert <value> <busy_ms>
+//   closure26_a_sqlite <db> reader_hold <ms>
+import "../std/sqlite_write.yev";
+
+fn parse_ms(s: &String) -> Int {
+    var v = 0;
+    var i = 0;
+    while i < s.len() {
+        v = v * 10 + (s.byte_at(i) - 48);
+        i += 1;
+    }
+    return v;
+}
+
+fn main() -> Int {
+    let path = arg(1);
+    let mode = arg(2);
+    if &mode == &"reader_hold" {
+        // No writer open: it could checkpoint the WAL
+        // before the reader mark is published.
+        var reader = sqlitew_wal_reader_register_path(
+            &path, 5000);
+        println("reader_ok=" + to_string(reader.ok));
+        println("reader_error=" + reader.error);
+        println("reader_slot=" + to_string(reader.slot));
+        println("reader_mark=" + to_string(reader.mark));
+        if !reader.ok {
+            return 1;
+        }
+        sleep_ms(parse_ms(&arg(3)));
+        sqlitew_wal_reader_release(&mut reader);
+        println("released=true");
+        return 0;
+    }
+    var db = sqlitew_open(&path);
+    if !db.ok {
+        println("open_ok=false");
+        println("error=" + db.error);
+        return 1;
+    }
+    println("open_ok=true");
+    if &mode == &"insert" {
+        let busy_ms = parse_ms(&arg(4));
+        println("busy_set=" + to_string(
+            sqlitew_set_busy_timeout(&mut db, busy_ms)));
+        println("busy_ms=" + to_string(
+            sqlitew_busy_timeout(&db)));
+        let started = time_ms();
+        let inserted = sqlitew_insert_cols(&mut db, &"t",
+            ["v"], [sqlitew_text(&arg(3))]);
+        println("insert_ok=" + to_string(inserted.ok));
+        println("error=" + inserted.error);
+        println("elapsed_ms=" + to_string(
+            time_ms() - started));
+        return if inserted.ok { 0 } else { 1 };
+    }
+    println("error=unknown mode");
+    return 1;
+}
