@@ -77,11 +77,16 @@ rad=true
 - `struct G3Scene`
 - `struct G3ObjResult`
 - `struct G3TexturedMesh`
+- `struct G3ClipVert`
 - `struct G3Node`
 - `struct G3Graph`
 - `struct G3Keyframe`
 - `struct G3Animation`
 - `struct G3ShadowMap`
+- `struct G3Light`
+- `struct G3Unproject`
+- `struct G3Ray`
+- `struct G3ObjFull`
 
 ## Constants
 
@@ -89,7 +94,7 @@ rad=true
 
 ## Functions
 
-153 top-level functions. Methods on the types above are documented by their declarations in `std/graphics3d.yev` and by `yevc doc std/graphics3d.yev`.
+184 top-level functions. Methods on the types above are documented by their declarations in `std/graphics3d.yev` and by `yevc doc std/graphics3d.yev`.
 
 ```text
 fn g3_sin(x: Float) -> Float
@@ -233,6 +238,7 @@ fn g3_obj_parse(text: &String, color: Int) -> G3ObjResult
 fn g3_float_text(value: Float) -> String
 fn g3_obj_export(mesh: &G3Mesh) -> String
 fn g3_texture_sample(texture: &GfxCanvas, u: Float, v: Float, bilinear: Bool, wrap: Bool) -> Int
+fn g3_clip_textured_polygon(poly: &List<G3ClipVert>, plane_id: Int, near: Float, far: Float) -> List<G3ClipVert>
 fn g3_render_textured(canvas: &mut GfxCanvas, textured: &G3TexturedMesh, camera: &G3Camera, bilinear: Bool, wrap: Bool) -> Int
 fn g3_graph_new() -> G3Graph
 fn g3_graph_add_node(graph: &mut G3Graph, name: &String, parent: Int, translation: Vec3, euler_deg: Vec3, scale: Vec3) -> Int
@@ -245,4 +251,34 @@ fn g3_shade_blinn_phong(material: &G3Material, normal: &Vec3, light_dir: &Vec3, 
 fn g3_shadow_map_build(mesh: &G3Mesh, light_dir: &Vec3, center: &Vec3, radius: Float, size: Int) -> G3ShadowMap
 fn g3_shadow_factor(map: &G3ShadowMap, point: &Vec3, bias: Float) -> Float
 fn g3_scene_render_aa(canvas: &mut GfxCanvas, scene: &G3Scene, wireframe: Bool) -> Int
+fn g3_depth_buffer_new(w: Int, h: Int) -> List<Int>
+fn g3_rasterize_triangle_alpha(canvas: &mut GfxCanvas, depth_buf: &mut List<Int>, w: Int, h: Int, a: &G3ScreenVert, b: &G3ScreenVert, c: &G3ScreenVert, color: Int, cull_backfaces: Bool, opacity: Int, write_depth: Bool) -> Int
+fn g3_render_depth_core(canvas: &mut GfxCanvas, depth_buf: &mut List<Int>, mesh: &G3Mesh, material: &G3Material, use_material: Bool, camera: &G3Camera, light_dir: &Vec3, cull_backfaces: Bool, opacity: Int) -> Int
+fn g3_render_depth_into(canvas: &mut GfxCanvas, depth_buf: &mut List<Int>, mesh: &G3Mesh, camera: &G3Camera, light_dir: &Vec3, cull_backfaces: Bool) -> Int
+fn g3_render_material_depth_into(canvas: &mut GfxCanvas, depth_buf: &mut List<Int>, mesh: &G3Mesh, material: &G3Material, camera: &G3Camera, light_dir: &Vec3, cull_backfaces: Bool) -> Int
+fn g3_mesh_eye_distance_sq(mesh: &G3Mesh, eye: &Vec3) -> Float
+fn g3_scene_render_depth(canvas: &mut GfxCanvas, scene: &G3Scene) -> Int
+fn g3_graph_render_depth(canvas: &mut GfxCanvas, graph: &G3Graph, camera: &G3Camera, light_dir: &Vec3, background: Int) -> Int
+fn g3_scene_render_depth_aa(canvas: &mut GfxCanvas, scene: &G3Scene) -> Int
+fn g3_light_directional(to_light: Vec3, color: Int, intensity_mille: Int) -> G3Light
+fn g3_light_point(position: Vec3, color: Int, intensity_mille: Int, range: Float) -> G3Light
+fn g3_light_spot(position: Vec3, direction: Vec3, color: Int, intensity_mille: Int, range: Float, inner_deg: Float, outer_deg: Float) -> G3Light
+fn g3_clamp01(v: Float) -> Float
+fn g3_shade_lights(material: &G3Material, normal: &Vec3, point: &Vec3, view_dir: &Vec3, lights: &List<G3Light>, ambient_mille: Int, shadow_factor: Float) -> Int
+fn g3_render_lights_core(canvas: &mut GfxCanvas, depth_buf: &mut List<Int>, mesh: &G3Mesh, material: &G3Material, camera: &G3Camera, lights: &List<G3Light>, ambient_mille: Int, ortho_half_height: Float, shadow: &G3ShadowMap, use_shadow: Bool, shadow_bias: Float) -> Int
+fn g3_no_shadow() -> G3ShadowMap
+fn g3_render_lights_into(canvas: &mut GfxCanvas, depth_buf: &mut List<Int>, mesh: &G3Mesh, material: &G3Material, camera: &G3Camera, lights: &List<G3Light>, ambient_mille: Int) -> Int
+fn g3_scene_render_lights_impl(canvas: &mut GfxCanvas, scene: &G3Scene, lights: &List<G3Light>, ambient_mille: Int, ortho_half_height: Float, shadow: &G3ShadowMap, use_shadow: Bool, shadow_bias: Float) -> Int
+fn g3_scene_render_lights(canvas: &mut GfxCanvas, scene: &G3Scene, lights: &List<G3Light>, ambient_mille: Int) -> Int
+fn g3_scene_render_ortho(canvas: &mut GfxCanvas, scene: &G3Scene, half_height: Float) -> Int
+fn g3_scene_render_shadowed(canvas: &mut GfxCanvas, scene: &G3Scene, lights: &List<G3Light>, ambient_mille: Int, shadow_size: Int, shadow_bias: Float) -> Int
+fn g3_unproject(camera: &G3Camera, canvas_w: Int, canvas_h: Int, px: Int, py: Int, ndc_z: Float) -> G3Unproject
+fn g3_screen_ray(camera: &G3Camera, canvas_w: Int, canvas_h: Int, px: Int, py: Int) -> G3Ray
+fn g3_scene_remove(scene: &mut G3Scene, index: Int) -> Bool
+fn g3_scene_clear(scene: &mut G3Scene) -> Unit
+fn g3_graph_find_node(graph: &G3Graph, name: &String) -> Int
+fn g3_obj_full_error(message: String) -> G3ObjFull
+fn g3_obj_resolve(index: Int, count: Int) -> Int
+fn g3_obj_parse_full(text: &String, color: Int) -> G3ObjFull
+fn g3_obj_export_uv(mesh: &G3Mesh, uvs: &List<Float>) -> String
 ```

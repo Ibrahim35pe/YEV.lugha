@@ -5691,3 +5691,1264 @@ fn geo_geometry_set_perimeter_km(s: &GeoGeometrySet)
     }
     return total;
 }
+
+// ---- closure batch 31: altitude / dimension completeness
+// and antimeridian bounding boxes ----
+//
+// Enumeration audit (docs/closure31-b.md) found three
+// closable-here gaps inside formats this unit already
+// claims, each verified failing before this section:
+//   * GeoJSON altitude worked only for a bare Point /
+//     LineString / Polygon (geo_geojson_parse_alt);
+//     geo_geojson_parse_any refused a third position
+//     element for Multi* / Feature / FeatureCollection /
+//     GeometryCollection (RFC 7946 section 3.1.1 allows
+//     it on every position).
+//   * WKT Z / M / ZM dimension markers and the EWKT
+//     SRID=n; prefix (ISO 19125 / PostGIS) were refused.
+//   * geo_bbox_of / geo_bbox_union took longitudes
+//     literally, so a set spanning the antimeridian got
+//     a ~340-degree box and the union of a crossing box
+//     silently dropped its wrapped part.
+// Additions only: every parser above keeps its documented
+// refusals; these are the wider entry points, exactly as
+// geo_wkt_parse_empty was. Altitudes / measures are
+// parallel to the set's positions flattened in document
+// order (geo_geometry_set_all_points); a position without
+// a third element gets NaN, never an invented 0.
+
+// A geometry set plus per-position altitude / measure.
+// dimension is "XY", "Z", "M" or "ZM" ("" on error);
+// srid is the EWKT SRID (0 when absent / GeoJSON).
+struct GeoGeometrySetAlt {
+    set: GeoGeometrySet,
+    altitudes_m: List<Float>,
+    measures: List<Float>,
+    srid: Int,
+    dimension: String
+}
+fn geo_set_alt_error(message: &String)
+        -> GeoGeometrySetAlt {
+    return GeoGeometrySetAlt {
+        set: geo_geometry_set_error(message),
+        altitudes_m: [], measures: [], srid: 0,
+        dimension: ""
+    };
+}
+fn geo_geometry_set_points_into(
+        s: &GeoGeometrySet, out: &mut List<GeoPoint>)
+        -> Unit {
+    var i = 0;
+    while i < s.geometries.len() {
+        var k = 0;
+        while k < s.geometries[i].points.len() {
+            out.push(GeoPoint {
+                lat: s.geometries[i].points[k].lat,
+                lon: s.geometries[i].points[k].lon
+            });
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < s.sets.len() {
+        geo_geometry_set_points_into(&s.sets[i], out);
+        i = i + 1;
+    }
+}
+// Every position of a set, flattened in document order:
+// the order altitudes_m / measures align with.
+fn geo_geometry_set_all_points(s: &GeoGeometrySet)
+        -> List<GeoPoint> {
+    var out: List<GeoPoint> = [];
+    geo_geometry_set_points_into(s, &mut out);
+    return out;
+}
+fn geo_nan_list(count: Int) -> List<Float> {
+    var out: List<Float> = [];
+    var i = 0;
+    while i < count {
+        out.push(0.0 / 0.0);
+        i = i + 1;
+    }
+    return out;
+}
+// End index (exclusive) of the number token starting at
+// `from`, or -1 when no number starts there. Grammar:
+// [+-]? (digits [.digits*] | .digits) ([eE][+-]?digits)?
+fn geo_number_token_end(text: &String, from: Int) -> Int {
+    var i = from;
+    if i < text.len()
+        && (text.byte_at(i) == 43
+            || text.byte_at(i) == 45) {
+        i = i + 1;
+    }
+    var digits = 0;
+    while i < text.len() && text.byte_at(i) >= 48
+        && text.byte_at(i) <= 57 {
+        digits = digits + 1;
+        i = i + 1;
+    }
+    if i < text.len() && text.byte_at(i) == 46 {
+        var j = i + 1;
+        var frac = 0;
+        while j < text.len() && text.byte_at(j) >= 48
+            && text.byte_at(j) <= 57 {
+            frac = frac + 1;
+            j = j + 1;
+        }
+        if digits > 0 || frac > 0 {
+            digits = digits + frac;
+            i = j;
+        }
+    }
+    if digits == 0 {
+        return 0 - 1;
+    }
+    if i < text.len()
+        && (text.byte_at(i) == 101
+            || text.byte_at(i) == 69) {
+        var j = i + 1;
+        if j < text.len()
+            && (text.byte_at(j) == 43
+                || text.byte_at(j) == 45) {
+            j = j + 1;
+        }
+        var exp_digits = 0;
+        while j < text.len() && text.byte_at(j) >= 48
+            && text.byte_at(j) <= 57 {
+            exp_digits = exp_digits + 1;
+            j = j + 1;
+        }
+        if exp_digits > 0 {
+            i = j;
+        }
+    }
+    return i;
+}
+fn geo_number_token_value(text: &String, from: Int,
+                          to: Int) -> Float {
+    let token = text.slice(from, to);
+    var start = 0;
+    var sign = 1.0;
+    if token.len() > 0 && token.byte_at(0) == 43 {
+        start = 1;
+    }
+    if token.len() > 0 && token.byte_at(0) == 45 {
+        sign = 0.0 - 1.0;
+        start = 1;
+    }
+    // ".5" needs a leading zero for geo_scan_numbers.
+    var body = token.slice(start, token.len());
+    if body.len() > 0 && body.byte_at(0) == 46 {
+        body = "0" + body;
+    }
+    let values = geo_scan_numbers(&body, 0);
+    if values.len() == 0 {
+        return 0.0 / 0.0;
+    }
+    return sign * values[0];
+}
+
+struct GeoAltStrip {
+    ok: Bool,
+    error: String,
+    text: String
+}
+fn geo_alt_strip_error(message: &String) -> GeoAltStrip {
+    return GeoAltStrip {
+        ok: false,
+        error: message.slice(0, message.len()),
+        text: ""
+    };
+}
+// Strip third elements from the coordinates array at
+// `span`, recording them (NaN where a position has only
+// two elements) into `altitudes`. Nesting / counts are
+// validated here for the altitude dimension and again by
+// geo_geojson_parse_any on the stripped text.
+fn geo_strip_coordinates(text: &String,
+                         span: &GeoJsonSpan,
+                         want_depth: Int,
+                         altitudes: &mut List<Float>)
+        -> GeoAltStrip {
+    var out = "";
+    var depth = 0;
+    var pos_count = 0;
+    var i = span.start;
+    while i < span.end {
+        let b = text.byte_at(i);
+        if b == 91 {
+            depth = depth + 1;
+            if depth > want_depth {
+                return geo_alt_strip_error(
+                    &"GeoJSON coordinates nesting does not match type");
+            }
+            if depth == want_depth {
+                pos_count = 0;
+            }
+            out += "[";
+            i = i + 1;
+        } else if b == 93 {
+            if depth == want_depth {
+                if pos_count == 1 {
+                    return geo_alt_strip_error(
+                        &"GeoJSON position must have 2 or 3 elements");
+                }
+                if pos_count == 2 {
+                    altitudes.push(0.0 / 0.0);
+                }
+            }
+            depth = depth - 1;
+            if depth < 0 {
+                return geo_alt_strip_error(
+                    &"GeoJSON coordinates array is unbalanced");
+            }
+            out += "]";
+            i = i + 1;
+        } else if (b >= 48 && b <= 57) || b == 45
+            || b == 43 || b == 46 {
+            let end = geo_number_token_end(text, i);
+            if end < 0 {
+                // Not a number start (a bare '.' or sign):
+                // copy it; the delegate parser refuses it.
+                out += text.slice(i, i + 1);
+                i = i + 1;
+            } else {
+                if depth != want_depth {
+                    return geo_alt_strip_error(
+                        &"GeoJSON coordinates nesting does not match type");
+                }
+                pos_count = pos_count + 1;
+                if pos_count > 3 {
+                    return geo_alt_strip_error(
+                        &"GeoJSON position has more than 3 elements (extra elements refused here)");
+                }
+                if pos_count == 3 {
+                    altitudes.push(geo_number_token_value(
+                        text, i, end));
+                    // Drop the comma before the altitude
+                    // (and whitespace around it) already
+                    // copied to `out`.
+                    var cut = out.len();
+                    while cut > 0
+                        && (out.byte_at(cut - 1) == 32
+                            || out.byte_at(cut - 1) == 9
+                            || out.byte_at(cut - 1) == 10
+                            || out.byte_at(cut - 1) == 13) {
+                        cut = cut - 1;
+                    }
+                    if cut > 0
+                        && out.byte_at(cut - 1) == 44 {
+                        cut = cut - 1;
+                    }
+                    out = out.slice(0, cut);
+                } else {
+                    out += text.slice(i, end);
+                }
+                i = end;
+            }
+        } else {
+            out += text.slice(i, i + 1);
+            i = i + 1;
+        }
+    }
+    if depth != 0 {
+        return geo_alt_strip_error(
+            &"GeoJSON coordinates array is unbalanced");
+    }
+    return GeoAltStrip {
+        ok: true, error: "",
+        text: out.slice(0, out.len())
+    };
+}
+// Recursively strip altitudes from a GeoJSON object,
+// splicing only coordinates / geometry / geometries /
+// features members so properties, id and foreign members
+// stay verbatim for geo_geojson_parse_any to preserve.
+fn geo_geojson_strip_alt(text: &String,
+                         altitudes: &mut List<Float>)
+        -> GeoAltStrip {
+    let kind = geo_json_type_of(text);
+    if kind == "Point" || kind == "LineString"
+        || kind == "Polygon" || kind == "MultiPoint"
+        || kind == "MultiLineString"
+        || kind == "MultiPolygon" {
+        let span = geo_json_top_member(
+            text, &"coordinates");
+        if !span.ok {
+            // Delegate reports the missing member.
+            return GeoAltStrip {
+                ok: true, error: "",
+                text: text.slice(0, text.len())
+            };
+        }
+        var want_depth = 1;
+        if kind == "LineString" || kind == "MultiPoint" {
+            want_depth = 2;
+        } else if kind == "Polygon"
+            || kind == "MultiLineString" {
+            want_depth = 3;
+        } else if kind == "MultiPolygon" {
+            want_depth = 4;
+        }
+        let stripped = geo_strip_coordinates(
+            text, &span, want_depth, altitudes);
+        if !stripped.ok {
+            return geo_alt_strip_error(&stripped.error);
+        }
+        return GeoAltStrip {
+            ok: true, error: "",
+            text: text.slice(0, span.start)
+                + stripped.text
+                + text.slice(span.end, text.len())
+        };
+    }
+    if kind == "GeometryCollection"
+        || kind == "FeatureCollection" {
+        var key = "geometries";
+        if kind == "FeatureCollection" {
+            key = "features";
+        }
+        let span = geo_json_top_member(text, &key);
+        if !span.ok {
+            return GeoAltStrip {
+                ok: true, error: "",
+                text: text.slice(0, text.len())
+            };
+        }
+        let elements = geo_json_array_elements(
+            text, &span);
+        if elements.len() == 0 {
+            return GeoAltStrip {
+                ok: true, error: "",
+                text: text.slice(0, text.len())
+            };
+        }
+        var out = text.slice(0, elements[0].start);
+        var i = 0;
+        while i < elements.len() {
+            if i > 0 {
+                out += ",";
+            }
+            let member = text.slice(
+                elements[i].start, elements[i].end);
+            let inner = geo_geojson_strip_alt(
+                &member, altitudes);
+            if !inner.ok {
+                return geo_alt_strip_error(&inner.error);
+            }
+            out += inner.text;
+            i = i + 1;
+        }
+        out += text.slice(
+            elements[elements.len() - 1].end,
+            text.len());
+        return GeoAltStrip {
+            ok: true, error: "",
+            text: out.slice(0, out.len())
+        };
+    }
+    if kind == "Feature" {
+        let span = geo_json_top_member(
+            text, &"geometry");
+        if !span.ok {
+            return GeoAltStrip {
+                ok: true, error: "",
+                text: text.slice(0, text.len())
+            };
+        }
+        let member = text.slice(span.start, span.end);
+        let first = geo_json_skip_ws(&member, 0);
+        if first < member.len()
+            && member.slice(first, member.len())
+                == "null" {
+            return GeoAltStrip {
+                ok: true, error: "",
+                text: text.slice(0, text.len())
+            };
+        }
+        let inner = geo_geojson_strip_alt(
+            &member, altitudes);
+        if !inner.ok {
+            return geo_alt_strip_error(&inner.error);
+        }
+        return GeoAltStrip {
+            ok: true, error: "",
+            text: text.slice(0, span.start)
+                + inner.text
+                + text.slice(span.end, text.len())
+        };
+    }
+    return GeoAltStrip {
+        ok: true, error: "",
+        text: text.slice(0, text.len())
+    };
+}
+// Parse any GeoJSON object with altitude: every type
+// geo_geojson_parse_any accepts, positions of 2 or 3
+// elements, properties/id/foreign preserved as there.
+fn geo_geojson_parse_any_alt(text: &String)
+        -> GeoGeometrySetAlt {
+    var altitudes: List<Float> = [];
+    let stripped = geo_geojson_strip_alt(
+        text, &mut altitudes);
+    if !stripped.ok {
+        return geo_set_alt_error(&stripped.error);
+    }
+    let set = geo_geojson_parse_any(&stripped.text);
+    if !set.ok {
+        return geo_set_alt_error(&set.error);
+    }
+    let points = geo_geometry_set_all_points(&set);
+    if altitudes.len() != points.len() {
+        return geo_set_alt_error(
+            &"GeoJSON altitude count does not match position count");
+    }
+    var dimension = "XY";
+    var i = 0;
+    while i < altitudes.len() {
+        if !geo_is_nan(altitudes[i]) {
+            dimension = "Z";
+        }
+        i = i + 1;
+    }
+    return GeoGeometrySetAlt {
+        set: geo_copy_geometry_set(&set),
+        altitudes_m: altitudes,
+        measures: geo_nan_list(points.len()),
+        srid: 0,
+        dimension: dimension.slice(0, dimension.len())
+    };
+}
+fn geo_geojson_position_alt(
+        p: &GeoPoint, altitudes: &List<Float>,
+        cursor: &mut List<Int>) -> String {
+    let at = cursor[0];
+    cursor[0] = at + 1;
+    var out = "[" + geo_format_coord(p.lon) + ","
+        + geo_format_coord(p.lat);
+    if at < altitudes.len()
+        && !geo_is_nan(altitudes[at]) {
+        out += "," + geo_format_coord(altitudes[at]);
+    }
+    out += "]";
+    return out;
+}
+fn geo_geojson_positions_alt(
+        points: &List<GeoPoint>,
+        altitudes: &List<Float>,
+        cursor: &mut List<Int>) -> String {
+    var out = "[";
+    var i = 0;
+    while i < points.len() {
+        if i > 0 {
+            out += ",";
+        }
+        out += geo_geojson_position_alt(
+            &points[i], altitudes, cursor);
+        i = i + 1;
+    }
+    out += "]";
+    return out;
+}
+// Altitudes are consumed in document order; a missing or
+// NaN altitude serializes as a 2-element position. The
+// simple-Polygon ring closure (as geo_geojson_polygon)
+// reuses the ring's first altitude, consuming nothing.
+fn geo_geojson_geometry_set_alt_inner(
+        s: &GeoGeometrySet, altitudes: &List<Float>,
+        cursor: &mut List<Int>) -> String {
+    if !s.ok {
+        return "";
+    }
+    if s.kind == "Point" || s.kind == "LineString"
+        || s.kind == "Polygon" {
+        if s.geometries.len() == 0 {
+            return "";
+        }
+        let g = &s.geometries[0];
+        if g.kind == "Point" {
+            if g.points.len() == 0 {
+                return "";
+            }
+            return "{\"type\":\"Point\",\"coordinates\":"
+                + geo_geojson_position_alt(
+                    &g.points[0], altitudes, cursor)
+                + "}";
+        }
+        if g.kind == "LineString" {
+            return "{\"type\":\"LineString\",\"coordinates\":"
+                + geo_geojson_positions_alt(
+                    &g.points, altitudes, cursor)
+                + "}";
+        }
+        var out = "{\"type\":\"Polygon\",\"coordinates\":[";
+        let rings = geo_geometry_rings(g);
+        var r = 0;
+        while r < rings.len() {
+            if r > 0 {
+                out += ",";
+            }
+            let ring_start = cursor[0];
+            out += "[";
+            var i = 0;
+            while i < rings[r].len() {
+                if i > 0 {
+                    out += ",";
+                }
+                out += geo_geojson_position_alt(
+                    &rings[r][i], altitudes, cursor);
+                i = i + 1;
+            }
+            if rings[r].len() > 0 {
+                let first = &rings[r][0];
+                let last = &rings[r][rings[r].len() - 1];
+                if first.lat != last.lat
+                    || first.lon != last.lon {
+                    var close_cursor: List<Int> = [
+                        ring_start
+                    ];
+                    out += ","
+                        + geo_geojson_position_alt(
+                            first, altitudes,
+                            &mut close_cursor);
+                }
+            }
+            out += "]";
+            r = r + 1;
+        }
+        out += "]}";
+        return out;
+    }
+    if s.kind == "MultiPoint" {
+        var out = "{\"type\":\"MultiPoint\",\"coordinates\":[";
+        var i = 0;
+        while i < s.geometries.len() {
+            if i > 0 {
+                out += ",";
+            }
+            if s.geometries[i].points.len() > 0 {
+                out += geo_geojson_position_alt(
+                    &s.geometries[i].points[0],
+                    altitudes, cursor);
+            }
+            i = i + 1;
+        }
+        out += "]}";
+        return out;
+    }
+    if s.kind == "MultiLineString" {
+        var out = "{\"type\":\"MultiLineString\",\"coordinates\":[";
+        var i = 0;
+        while i < s.geometries.len() {
+            if i > 0 {
+                out += ",";
+            }
+            out += geo_geojson_positions_alt(
+                &s.geometries[i].points,
+                altitudes, cursor);
+            i = i + 1;
+        }
+        out += "]}";
+        return out;
+    }
+    if s.kind == "MultiPolygon" {
+        var out = "{\"type\":\"MultiPolygon\",\"coordinates\":[";
+        var i = 0;
+        while i < s.geometries.len() {
+            if i > 0 {
+                out += ",";
+            }
+            out += "[";
+            let rings = geo_geometry_rings(
+                &s.geometries[i]);
+            var r = 0;
+            while r < rings.len() {
+                if r > 0 {
+                    out += ",";
+                }
+                out += geo_geojson_positions_alt(
+                    &rings[r], altitudes, cursor);
+                r = r + 1;
+            }
+            out += "]";
+            i = i + 1;
+        }
+        out += "]}";
+        return out;
+    }
+    if s.kind == "GeometryCollection" {
+        var out = "{\"type\":\"GeometryCollection\",\"geometries\":[";
+        var i = 0;
+        while i < s.sets.len() {
+            if i > 0 {
+                out += ",";
+            }
+            out += geo_geojson_geometry_set_alt_inner(
+                &s.sets[i], altitudes, cursor);
+            i = i + 1;
+        }
+        out += "]}";
+        return out;
+    }
+    if s.kind == "Feature" {
+        var geometry = "null";
+        if s.sets.len() > 0 {
+            geometry = geo_geojson_geometry_set_alt_inner(
+                &s.sets[0], altitudes, cursor);
+        }
+        var out = "{\"type\":\"Feature\",\"geometry\":"
+            + geometry + ",\"properties\":"
+            + (if s.properties_json.len() > 0 {
+                s.properties_json.slice(
+                    0, s.properties_json.len())
+            } else {
+                "{}"
+            });
+        if s.id_json.len() > 0 {
+            out += ",\"id\":" + s.id_json.slice(
+                0, s.id_json.len());
+        }
+        out += "}";
+        return out;
+    }
+    if s.kind == "FeatureCollection" {
+        var out = "{\"type\":\"FeatureCollection\",\"features\":[";
+        var i = 0;
+        while i < s.sets.len() {
+            if i > 0 {
+                out += ",";
+            }
+            out += geo_geojson_geometry_set_alt_inner(
+                &s.sets[i], altitudes, cursor);
+            i = i + 1;
+        }
+        out += "]}";
+        return out;
+    }
+    return "";
+}
+fn geo_geojson_geometry_set_alt(
+        s: &GeoGeometrySet,
+        altitudes: &List<Float>) -> String {
+    var cursor: List<Int> = [0];
+    let out = geo_geojson_geometry_set_alt_inner(
+        s, altitudes, &mut cursor);
+    if out.len() == 0 || s.foreign_json.len() == 0 {
+        return out.slice(0, out.len());
+    }
+    if out.byte_at(out.len() - 1) != 125 {
+        return out.slice(0, out.len());
+    }
+    return out.slice(0, out.len() - 1) + ","
+        + s.foreign_json.slice(0, s.foreign_json.len())
+        + "}";
+}
+
+// ---- WKT Z / M / ZM and EWKT SRID ----
+
+fn geo_is_letter(b: Int) -> Bool {
+    return (b >= 65 && b <= 90)
+        || (b >= 97 && b <= 122);
+}
+fn geo_is_space(b: Int) -> Bool {
+    return b == 32 || b == 9 || b == 10 || b == 13;
+}
+// Parse WKT with an optional EWKT SRID=n; prefix and
+// Z / M / ZM dimension markers (separated "POINT Z (...)"
+// or attached "POINTZ (...)", on the outer type and/or
+// collection members; markers must agree). Positions
+// must carry exactly the dimension's ordinate count.
+// SRID is reported, not applied: coordinates are still
+// read as lon/lat degrees, so a non-4326 SRID is the
+// caller's to transform, never silently assumed away.
+fn geo_wkt_parse_any_dim(text: &String)
+        -> GeoGeometrySetAlt {
+    var rest = geo_trim_ws(text);
+    var srid = 0;
+    var upper = geo_ascii_upper(&rest);
+    if geo_find_substring(&upper, &"SRID") == 0 {
+        var i = 4;
+        while i < rest.len()
+            && geo_is_space(rest.byte_at(i)) {
+            i = i + 1;
+        }
+        if i >= rest.len() || rest.byte_at(i) != 61 {
+            return geo_set_alt_error(
+                &"EWKT SRID prefix must be SRID=<digits>;");
+        }
+        i = i + 1;
+        while i < rest.len()
+            && geo_is_space(rest.byte_at(i)) {
+            i = i + 1;
+        }
+        var digits = 0;
+        var value = 0;
+        while i < rest.len() && rest.byte_at(i) >= 48
+            && rest.byte_at(i) <= 57 {
+            value = value * 10 + (rest.byte_at(i) - 48);
+            if value > 999999999 {
+                return geo_set_alt_error(
+                    &"EWKT SRID is too large");
+            }
+            digits = digits + 1;
+            i = i + 1;
+        }
+        while i < rest.len()
+            && geo_is_space(rest.byte_at(i)) {
+            i = i + 1;
+        }
+        if digits == 0 || i >= rest.len()
+            || rest.byte_at(i) != 59 {
+            return geo_set_alt_error(
+                &"EWKT SRID prefix must be SRID=<digits>;");
+        }
+        srid = value;
+        rest = geo_trim_ws(
+            &rest.slice(i + 1, rest.len()));
+        upper = geo_ascii_upper(&rest);
+    }
+    // Find dimension markers after type names and remove
+    // them, recording the agreed dimension.
+    let types: List<String> = [
+        "GEOMETRYCOLLECTION", "MULTILINESTRING",
+        "MULTIPOLYGON", "MULTIPOINT", "LINESTRING",
+        "POLYGON", "POINT"
+    ];
+    var dimension = "";
+    var cleaned = "";
+    var i = 0;
+    while i < rest.len() {
+        var matched = false;
+        if geo_is_letter(rest.byte_at(i))
+            && (i == 0
+                || !geo_is_letter(rest.byte_at(i - 1))) {
+            var t = 0;
+            while t < types.len() && !matched {
+                let name = &types[t];
+                if i + name.len() <= rest.len()
+                    && upper.slice(i, i + name.len())
+                        == name {
+                    var j = i + name.len();
+                    // Marker may be attached or follow
+                    // whitespace; a following letter that
+                    // is not a marker means this is a
+                    // longer word, not a type name.
+                    var k = j;
+                    while k < rest.len()
+                        && geo_is_space(rest.byte_at(k)) {
+                        k = k + 1;
+                    }
+                    var marker = "";
+                    var marker_end = k;
+                    if k + 1 < rest.len()
+                        && upper.byte_at(k) == 90
+                        && upper.byte_at(k + 1) == 77
+                        && (k + 2 >= rest.len()
+                            || !geo_is_letter(
+                                rest.byte_at(k + 2))) {
+                        marker = "ZM";
+                        marker_end = k + 2;
+                    } else if k < rest.len()
+                        && (upper.byte_at(k) == 90
+                            || upper.byte_at(k) == 77)
+                        && (k + 1 >= rest.len()
+                            || !geo_is_letter(
+                                rest.byte_at(k + 1))) {
+                        marker = upper.slice(k, k + 1);
+                        marker_end = k + 1;
+                    }
+                    if marker.len() > 0 {
+                        if dimension.len() > 0
+                            && dimension != marker {
+                            return geo_set_alt_error(
+                                &"WKT dimension markers conflict");
+                        }
+                        dimension = marker.slice(
+                            0, marker.len());
+                        cleaned += rest.slice(i, j);
+                        cleaned += " ";
+                        i = marker_end;
+                        matched = true;
+                    } else if j >= rest.len()
+                        || !geo_is_letter(
+                            rest.byte_at(j)) {
+                        cleaned += rest.slice(i, j);
+                        i = j;
+                        matched = true;
+                    }
+                }
+                t = t + 1;
+            }
+        }
+        if !matched {
+            cleaned += rest.slice(i, i + 1);
+            i = i + 1;
+        }
+    }
+    if dimension.len() == 0 {
+        dimension = "XY";
+    }
+    var ordinates = 2;
+    if dimension == "Z" || dimension == "M" {
+        ordinates = 3;
+    } else if dimension == "ZM" {
+        ordinates = 4;
+    }
+    // Strip ordinates past the second from each position
+    // (a run of number tokens separated by whitespace,
+    // ended by a comma or parenthesis).
+    var altitudes: List<Float> = [];
+    var measures: List<Float> = [];
+    var stripped = "";
+    var group_count = 0;
+    var group_third = 0.0 / 0.0;
+    var group_fourth = 0.0 / 0.0;
+    i = 0;
+    while i < cleaned.len() {
+        let b = cleaned.byte_at(i);
+        let end = geo_number_token_end(&cleaned, i);
+        if end > i
+            && (i == 0
+                || (!geo_is_letter(cleaned.byte_at(i - 1))
+                    && cleaned.byte_at(i - 1) != 46)) {
+            group_count = group_count + 1;
+            if group_count == 3 {
+                group_third = geo_number_token_value(
+                    &cleaned, i, end);
+            }
+            if group_count == 4 {
+                group_fourth = geo_number_token_value(
+                    &cleaned, i, end);
+            }
+            if group_count <= 2 {
+                stripped += cleaned.slice(i, end);
+            }
+            i = end;
+        } else {
+            if b == 44 || b == 40 || b == 41 {
+                if group_count > 0 {
+                    if group_count != ordinates {
+                        return geo_set_alt_error(
+                            &"WKT position ordinate count does not match its dimension marker");
+                    }
+                    if dimension == "Z" {
+                        altitudes.push(group_third);
+                        measures.push(0.0 / 0.0);
+                    } else if dimension == "M" {
+                        altitudes.push(0.0 / 0.0);
+                        measures.push(group_third);
+                    } else if dimension == "ZM" {
+                        altitudes.push(group_third);
+                        measures.push(group_fourth);
+                    } else {
+                        altitudes.push(0.0 / 0.0);
+                        measures.push(0.0 / 0.0);
+                    }
+                    group_count = 0;
+                    group_third = 0.0 / 0.0;
+                    group_fourth = 0.0 / 0.0;
+                }
+            }
+            stripped += cleaned.slice(i, i + 1);
+            i = i + 1;
+        }
+    }
+    if group_count > 0 {
+        return geo_set_alt_error(
+            &"WKT position ordinate count does not match its dimension marker");
+    }
+    let set = geo_wkt_parse_any(&stripped);
+    if !set.ok {
+        return geo_set_alt_error(&set.error);
+    }
+    let points = geo_geometry_set_all_points(&set);
+    if altitudes.len() != points.len() {
+        return geo_set_alt_error(
+            &"WKT ordinate count does not match position count");
+    }
+    return GeoGeometrySetAlt {
+        set: geo_copy_geometry_set(&set),
+        altitudes_m: altitudes,
+        measures: measures,
+        srid: srid,
+        dimension: dimension.slice(0, dimension.len())
+    };
+}
+fn geo_wkt_position_dim(
+        p: &GeoPoint, altitudes: &List<Float>,
+        measures: &List<Float>, dimension: &String,
+        cursor: &mut List<Int>) -> String {
+    let at = cursor[0];
+    cursor[0] = at + 1;
+    var out = geo_format_coord(p.lon) + " "
+        + geo_format_coord(p.lat);
+    if dimension == "Z" || dimension == "ZM" {
+        out += " " + geo_format_coord(altitudes[at]);
+    }
+    if dimension == "M" || dimension == "ZM" {
+        out += " " + geo_format_coord(measures[at]);
+    }
+    return out;
+}
+fn geo_wkt_positions_dim(
+        points: &List<GeoPoint>,
+        altitudes: &List<Float>,
+        measures: &List<Float>, dimension: &String,
+        cursor: &mut List<Int>) -> String {
+    var out = "";
+    var i = 0;
+    while i < points.len() {
+        if i > 0 {
+            out += ", ";
+        }
+        out += geo_wkt_position_dim(
+            &points[i], altitudes, measures,
+            dimension, cursor);
+        i = i + 1;
+    }
+    return out;
+}
+fn geo_wkt_marker(dimension: &String) -> String {
+    if dimension == "XY" {
+        return "";
+    }
+    return " " + dimension.slice(0, dimension.len());
+}
+// Serialize with dimension markers on every geometry
+// (collection members included, as PostGIS EWKT does)
+// and an SRID prefix when srid > 0. Returns "" for
+// Feature kinds, an unknown dimension, srid < 0, or a
+// NaN/missing altitude or measure the dimension needs:
+// a required ordinate is never invented.
+fn geo_wkt_geometry_set_dim_inner(
+        s: &GeoGeometrySet, altitudes: &List<Float>,
+        measures: &List<Float>, dimension: &String,
+        cursor: &mut List<Int>) -> String {
+    if !s.ok {
+        return "";
+    }
+    let marker = geo_wkt_marker(dimension);
+    if s.kind == "Point" || s.kind == "LineString"
+        || s.kind == "Polygon" {
+        if s.geometries.len() == 0 {
+            return "";
+        }
+        let g = &s.geometries[0];
+        if g.points.len() == 0 {
+            return geo_ascii_upper(&g.kind)
+                + marker + " EMPTY";
+        }
+        if g.kind == "Point" {
+            return "POINT" + marker + "("
+                + geo_wkt_position_dim(
+                    &g.points[0], altitudes, measures,
+                    dimension, cursor)
+                + ")";
+        }
+        if g.kind == "LineString" {
+            return "LINESTRING" + marker + "("
+                + geo_wkt_positions_dim(
+                    &g.points, altitudes, measures,
+                    dimension, cursor)
+                + ")";
+        }
+        var out = "POLYGON" + marker + "(";
+        let rings = geo_geometry_rings(g);
+        var r = 0;
+        while r < rings.len() {
+            if r > 0 {
+                out += ", ";
+            }
+            let ring_start = cursor[0];
+            out += "(" + geo_wkt_positions_dim(
+                &rings[r], altitudes, measures,
+                dimension, cursor);
+            if rings[r].len() > 0 {
+                let first = &rings[r][0];
+                let last = &rings[r][rings[r].len() - 1];
+                if first.lat != last.lat
+                    || first.lon != last.lon {
+                    var close_cursor: List<Int> = [
+                        ring_start
+                    ];
+                    out += ", "
+                        + geo_wkt_position_dim(
+                            first, altitudes, measures,
+                            dimension, &mut close_cursor);
+                }
+            }
+            out += ")";
+            r = r + 1;
+        }
+        out += ")";
+        return out;
+    }
+    if s.kind == "MultiPoint"
+        || s.kind == "MultiLineString" {
+        var name = "MULTIPOINT";
+        if s.kind == "MultiLineString" {
+            name = "MULTILINESTRING";
+        }
+        if s.geometries.len() == 0 {
+            return name + marker + " EMPTY";
+        }
+        var out = name + marker + "(";
+        var i = 0;
+        while i < s.geometries.len() {
+            if i > 0 {
+                out += ", ";
+            }
+            out += "(" + geo_wkt_positions_dim(
+                &s.geometries[i].points, altitudes,
+                measures, dimension, cursor) + ")";
+            i = i + 1;
+        }
+        out += ")";
+        return out;
+    }
+    if s.kind == "MultiPolygon" {
+        if s.geometries.len() == 0 {
+            return "MULTIPOLYGON" + marker + " EMPTY";
+        }
+        var out = "MULTIPOLYGON" + marker + "(";
+        var i = 0;
+        while i < s.geometries.len() {
+            if i > 0 {
+                out += ", ";
+            }
+            out += "(";
+            let rings = geo_geometry_rings(
+                &s.geometries[i]);
+            var r = 0;
+            while r < rings.len() {
+                if r > 0 {
+                    out += ", ";
+                }
+                out += "(" + geo_wkt_positions_dim(
+                    &rings[r], altitudes, measures,
+                    dimension, cursor) + ")";
+                r = r + 1;
+            }
+            out += ")";
+            i = i + 1;
+        }
+        out += ")";
+        return out;
+    }
+    if s.kind == "GeometryCollection" {
+        if s.sets.len() == 0 {
+            return "GEOMETRYCOLLECTION" + marker
+                + " EMPTY";
+        }
+        var out = "GEOMETRYCOLLECTION" + marker + "(";
+        var i = 0;
+        while i < s.sets.len() {
+            if i > 0 {
+                out += ", ";
+            }
+            out += geo_wkt_geometry_set_dim_inner(
+                &s.sets[i], altitudes, measures,
+                dimension, cursor);
+            i = i + 1;
+        }
+        out += ")";
+        return out;
+    }
+    return "";
+}
+fn geo_wkt_geometry_set_dim(
+        s: &GeoGeometrySet, altitudes: &List<Float>,
+        measures: &List<Float>, dimension: &String,
+        srid: Int) -> String {
+    if dimension != "XY" && dimension != "Z"
+        && dimension != "M" && dimension != "ZM" {
+        return "";
+    }
+    if srid < 0 {
+        return "";
+    }
+    let points = geo_geometry_set_all_points(s);
+    if dimension == "Z" || dimension == "ZM" {
+        if altitudes.len() < points.len() {
+            return "";
+        }
+        var i = 0;
+        while i < points.len() {
+            if geo_is_nan(altitudes[i]) {
+                return "";
+            }
+            i = i + 1;
+        }
+    }
+    if dimension == "M" || dimension == "ZM" {
+        if measures.len() < points.len() {
+            return "";
+        }
+        var i = 0;
+        while i < points.len() {
+            if geo_is_nan(measures[i]) {
+                return "";
+            }
+            i = i + 1;
+        }
+    }
+    var cursor: List<Int> = [0];
+    let body = geo_wkt_geometry_set_dim_inner(
+        s, altitudes, measures, dimension, &mut cursor);
+    if body.len() == 0 {
+        return "";
+    }
+    if srid > 0 {
+        return "SRID=" + to_string(srid) + ";" + body;
+    }
+    return body.slice(0, body.len());
+}
+
+// ---- antimeridian bounding boxes ----
+
+// Smallest bounding box of a point set, longitude arc
+// chosen the short way round: points at 170 and -170
+// give the 20-degree crossing box min_lon=170,
+// max_lon=-170 (geo_bbox_contains reads min>max as
+// crossing), where geo_bbox_of gives 340 degrees.
+// Empty / all-NaN input gives the zero box, as
+// geo_bbox_of; NaN points are ignored.
+fn geo_bbox_of_wrapped(points: &List<GeoPoint>)
+        -> GeoBBox {
+    var lons: List<Float> = [];
+    var min_lat = 0.0;
+    var max_lat = 0.0;
+    var seen = false;
+    var i = 0;
+    while i < points.len() {
+        if !geo_is_nan(points[i].lat)
+            && !geo_is_nan(points[i].lon) {
+            if !seen || points[i].lat < min_lat {
+                min_lat = points[i].lat;
+            }
+            if !seen || points[i].lat > max_lat {
+                max_lat = points[i].lat;
+            }
+            seen = true;
+            lons.push(geo_normalize_lon(points[i].lon));
+        }
+        i = i + 1;
+    }
+    if !seen {
+        return GeoBBox {
+            min_lat: 0.0, max_lat: 0.0,
+            min_lon: 0.0, max_lon: 0.0
+        };
+    }
+    // Insertion sort (point sets here are app-sized).
+    i = 1;
+    while i < lons.len() {
+        let value = lons[i];
+        var j = i - 1;
+        while j >= 0 && lons[j] > value {
+            lons[j + 1] = lons[j];
+            j = j - 1;
+        }
+        lons[j + 1] = value;
+        i = i + 1;
+    }
+    // The covering arc starts just after the largest
+    // empty gap between consecutive longitudes.
+    var best_gap = 0.0 - 1.0;
+    var arc_start = lons[0];
+    var arc_end = lons[lons.len() - 1];
+    i = 0;
+    while i < lons.len() {
+        let next = lons[(i + 1) % lons.len()];
+        var gap = next - lons[i];
+        if i == lons.len() - 1 {
+            gap = next + 360.0 - lons[i];
+        }
+        if gap > best_gap {
+            best_gap = gap;
+            arc_start = next;
+            arc_end = lons[i];
+        }
+        i = i + 1;
+    }
+    return GeoBBox {
+        min_lat: min_lat, max_lat: max_lat,
+        min_lon: arc_start, max_lon: arc_end
+    };
+}
+fn geo_bbox_lon_width(box: &GeoBBox) -> Float {
+    if box.min_lon <= box.max_lon {
+        return box.max_lon - box.min_lon;
+    }
+    return 360.0 - (box.min_lon - box.max_lon);
+}
+// Smallest box containing both inputs, longitude arcs
+// taken the short way round: union of a crossing box
+// with anything keeps the wrapped part geo_bbox_union
+// dropped. A union covering every longitude is
+// min_lon=-180, max_lon=180.
+fn geo_bbox_union_wrapped(a: &GeoBBox, b: &GeoBBox)
+        -> GeoBBox {
+    var min_lat = a.min_lat;
+    if b.min_lat < min_lat {
+        min_lat = b.min_lat;
+    }
+    var max_lat = a.max_lat;
+    if b.max_lat > max_lat {
+        max_lat = b.max_lat;
+    }
+    let width_a = geo_bbox_lon_width(a);
+    let width_b = geo_bbox_lon_width(b);
+    if width_a >= 360.0 || width_b >= 360.0 {
+        return GeoBBox {
+            min_lat: min_lat, max_lat: max_lat,
+            min_lon: 0.0 - 180.0, max_lon: 180.0
+        };
+    }
+    // Candidate arcs starting at a.min_lon / b.min_lon;
+    // covering the other arc needs its start offset plus
+    // its width. Keep the narrower candidate.
+    let offset_b = geo_normalize_lon(
+        b.min_lon - a.min_lon);
+    var offset_b_pos = offset_b;
+    if offset_b_pos < 0.0 {
+        offset_b_pos = offset_b_pos + 360.0;
+    }
+    var need_from_a = width_a;
+    if offset_b_pos + width_b > need_from_a {
+        need_from_a = offset_b_pos + width_b;
+    }
+    let offset_a = geo_normalize_lon(
+        a.min_lon - b.min_lon);
+    var offset_a_pos = offset_a;
+    if offset_a_pos < 0.0 {
+        offset_a_pos = offset_a_pos + 360.0;
+    }
+    var need_from_b = width_b;
+    if offset_a_pos + width_a > need_from_b {
+        need_from_b = offset_a_pos + width_a;
+    }
+    var start = a.min_lon;
+    var need = need_from_a;
+    if need_from_b < need_from_a {
+        start = b.min_lon;
+        need = need_from_b;
+    }
+    if need >= 360.0 {
+        return GeoBBox {
+            min_lat: min_lat, max_lat: max_lat,
+            min_lon: 0.0 - 180.0, max_lon: 180.0
+        };
+    }
+    var end = start + need;
+    if end > 180.0 {
+        end = end - 360.0;
+    }
+    return GeoBBox {
+        min_lat: min_lat, max_lat: max_lat,
+        min_lon: geo_normalize_lon(start),
+        max_lon: end
+    };
+}
