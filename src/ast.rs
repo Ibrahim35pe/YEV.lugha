@@ -69,6 +69,11 @@ pub enum ImportKind {
     Alias(String),
     Names(Vec<(String, Option<String>)>),
     Reexport,
+    /// Closure24: `pub import "x" { foo as bar };` —
+    /// a names import whose renamed declarations,
+    /// macros and contract/reflection seed are
+    /// re-exported under the renamed names.
+    ReexportNames(Vec<(String, Option<String>)>),
 }
 
 #[derive(Clone, Debug)]
@@ -374,6 +379,10 @@ pub struct TraitDecl {
     /// Written as `interface` rather than `trait`
     /// (formatter only; the two are synonyms).
     pub is_interface: bool,
+    /// Annotations as written (`@deprecated(...)`);
+    /// formatter only (closure23 round 2: formatting
+    /// used to drop them).
+    pub annotations: Vec<Annotation>,
 }
 
 #[derive(Clone, Debug)]
@@ -396,6 +405,9 @@ pub struct TypeAliasDecl {
     pub name: String,
     pub span: Span,
     pub ty: TypeExpr,
+    /// Annotations as written (`@deprecated(...)`);
+    /// formatter only (closure23 round 2).
+    pub annotations: Vec<Annotation>,
 }
 
 #[derive(Clone, Debug)]
@@ -409,7 +421,10 @@ pub struct Block {
 /// written (formatter only).
 #[derive(Clone, Debug)]
 pub enum LetChainSeg {
-    Pattern(Pattern, Expr),
+    /// Pattern segment; the span is the `let` keyword, so
+    /// the formatter can place comments inside the pattern
+    /// exactly (closure21 stage 9).
+    Pattern(Pattern, Expr, Span),
     Cond(Expr),
 }
 
@@ -946,6 +961,12 @@ pub enum ExprKind {
     SafeNav(Box<Expr>, String, Option<Vec<Expr>>),
     /// `a ?? b` as written; formatter only.
     Coalesce(Box<Expr>, Box<Expr>),
+    /// `x |> f(a)` as written; formatter only (a normal
+    /// parse inserts `x` as the first argument of the
+    /// right-hand call, closure23 round 2: desugaring in
+    /// the formatter left a comment before `|>` with no
+    /// exact slot to print in).
+    Pipeline(Box<Expr>, Box<Expr>),
     /// `when x { ... }` as written; formatter only.
     When(Box<Expr>, Vec<Arm>),
     /// `[a, ...list, b]` as written (spread elements are
