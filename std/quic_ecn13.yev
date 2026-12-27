@@ -274,3 +274,53 @@ fn quic13_ecn_cmsg_for_gate(gate_mark: Int, dscp: Int,
     }
     return quic13_ecn_cmsg_ipv4(dscp, gate_mark);
 }
+
+// ---------- closure26-d: live socket ECN ----------
+//
+// The runtime surface named above now exists
+// (udp_set_ecn / udp_get_ecn / udp_set_recv_ecn /
+// udp_recv_from_ecn / udp_last_recv_ecn, added across
+// checker/YIR/LSP/selfhost and all three runtimes), so
+// marking is a live socket operation, not only an
+// encoding: IP_TOS / IPV6_TCLASS on send, IP_RECVTOS /
+// IPV6_RECVTCLASS control messages on receive. CE is
+// still never originated.
+fn quic26_ecn_mark_socket(fd: Int, dscp: Int,
+                          mark: Int) -> Bool {
+    let tos = quic13_ecn_tos_byte(dscp, mark);
+    if tos < 0 || fd < 0 {
+        return false;
+    }
+    return udp_set_ecn(fd, tos);
+}
+fn quic26_ecn_socket_mark(fd: Int) -> Int {
+    // ECN codepoint currently marked on the socket, -1
+    // when unreadable.
+    return quic13_ecn_of_tos_byte(udp_get_ecn(fd));
+}
+fn quic26_ecn_socket_dscp(fd: Int) -> Int {
+    return quic13_dscp_of_tos_byte(udp_get_ecn(fd));
+}
+fn quic26_ecn_recv_enable(fd: Int) -> Bool {
+    if fd < 0 {
+        return false;
+    }
+    return udp_set_recv_ecn(fd, true);
+}
+struct Quic26EcnDatagram {
+    data: String,
+    ecn: Int,
+    peer_host: String,
+    peer_port: Int
+}
+// Receive one datagram with its ECN codepoint (-1 when
+// the kernel supplied none). Empty data on timeout.
+fn quic26_ecn_recv(fd: Int) -> Quic26EcnDatagram {
+    let data = udp_recv_from_ecn(fd);
+    return Quic26EcnDatagram {
+        data: data.slice(0, data.len()),
+        ecn: udp_last_recv_ecn(),
+        peer_host: udp_peer_host(fd),
+        peer_port: udp_peer_port(fd)
+    };
+}

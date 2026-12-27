@@ -633,6 +633,10 @@ fn quic11_multi_listen(port: Int,
             quic11_copy(&credentials.error));
     }
     let fd = udp_bind_reuse_addr(&"0.0.0.0", port);
+    if fd >= 0 {
+        udp_set_recv_ecn(fd, true);
+        udp_set_ecn(fd, 2);
+    }
     if fd < 0 {
         return Result::Err("UDP bind failed: "
             + net_error_string(net_last_error()));
@@ -761,6 +765,7 @@ fn quic11_multi_create(
     var conn = quic_new_conn(
         conn_fd, true, &local_params,
         server.max_datagram, server.timeout_ms);
+    quic_ecn_enable(&mut conn);
     conn.send_connected = connected;
     conn.local_cid = quic11_clone_ints(&local_cid);
     conn.cfg_alpn = quic11_copy(&server.alpn);
@@ -864,7 +869,8 @@ fn quic11_multi_sync_slot(
 fn quic11_multi_pump(server: &mut Quic11MultiServer,
                      wait_ms: Int) -> Int {
     udp_set_timeout(server.fd, wait_ms);
-    let datagram_text = udp_recv_from(server.fd);
+    let datagram_text = udp_recv_from_ecn(server.fd);
+    let datagram_ecn = udp_last_recv_ecn();
     var processed = 0;
     if datagram_text.len() > 0 {
         let peer_host = udp_peer_host(server.fd);
@@ -894,6 +900,8 @@ fn quic11_multi_pump(server: &mut Quic11MultiServer,
             server.conns[slot].peer_host =
                 quic11_copy(&peer_host);
             server.conns[slot].peer_port = peer_port;
+            server.conns[slot].pending_recv_ecn =
+                datagram_ecn;
             quic_process_datagram(
                 &mut server.conns[slot], &datagram);
             processed = 1;
@@ -902,6 +910,8 @@ fn quic11_multi_pump(server: &mut Quic11MultiServer,
             let slot = quic11_multi_create(
                 server, &datagram, &peer_host, peer_port);
             if slot >= 0 {
+                server.conns[slot].pending_recv_ecn =
+                    datagram_ecn;
                 quic_process_datagram(
                     &mut server.conns[slot], &datagram);
                 processed = 1;
@@ -946,8 +956,10 @@ fn quic11_multi_pump(server: &mut Quic11MultiServer,
             && server.conns[c].state
                 != QUIC_STATE_CLOSED {
             udp_set_timeout(server.conns[c].fd, 0);
-            let data = udp_recv_from(
+            let data = udp_recv_from_ecn(
                 server.conns[c].fd);
+            server.conns[c].pending_recv_ecn =
+                udp_last_recv_ecn();
             if data.len() > 0 {
                 server.slots[c].last_seen_ms = time_ms();
                 quic_process_datagram(

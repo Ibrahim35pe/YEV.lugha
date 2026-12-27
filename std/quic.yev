@@ -26,14 +26,21 @@
 // messages are captured and exposed, not yet usable), no
 // QUIC v2 negotiation, x25519 key share only (the TLS
 // stack's groups), one connection per UDP socket on the
-// server side, ECN counts always zero (no socket surface),
-// and migration needs an unconnected socket: where the
+// server side, and migration needs an unconnected socket: where the
 // environment refuses explicit-address sendto (EPERM, as in
 // this sandbox) the connection falls back to a connected
 // UDP socket and migration is reported unavailable by name
 // rather than faked. Congestion control is NewReno without
-// pacing or HyStart; persistent-congestion collapse is
-// approximated. Everything else above is exercised against
+// pacing or HyStart. Closure batch 26 adopted the
+// RFC 9002 decisions in this live loop: packet/time-
+// threshold loss with a loss timer in the pump, one
+// congestion response per recovery period, persistent-
+// congestion collapse over the exact lost span, and ECN
+// marking/counting on the live socket (ECT(0) out via
+// IP_TOS/IPV6_TCLASS, received codepoints counted per
+// packet-number space into ACK_ECN, CE increase as a
+// congestion event). Everything else above is exercised
+// against
 // an independent Python QUIC peer in
 // scripts/check_deepen13_quic.py.
 
@@ -1951,7 +1958,11 @@ struct QuicCongestion {
     cwnd: Int,
     ssthresh: Int,
     bytes_in_flight: Int,
-    max_datagram: Int
+    max_datagram: Int,
+    // Start of the current recovery period (RFC 9002
+    // 7.3.2), -1 when none. Only a packet sent after
+    // this time can trigger another congestion response.
+    recovery_start_ms: Int
 }
 fn quic_congestion_new(max_datagram: Int) -> QuicCongestion {
     // RFC 9002 7.2 initial window.
@@ -1967,7 +1978,8 @@ fn quic_congestion_new(max_datagram: Int) -> QuicCongestion {
         cwnd: initial,
         ssthresh: 4611686018427387903,
         bytes_in_flight: 0,
-        max_datagram: max_datagram
+        max_datagram: max_datagram,
+        recovery_start_ms: 0 - 1
     };
 }
 // NewReno growth on newly acknowledged bytes
@@ -2002,6 +2014,65 @@ fn quic_cc_on_loss(cc: &mut QuicCongestion,
     if persistent {
         cc.cwnd = minimum;
     }
+}
+// One congestion response per recovery period (RFC 9002
+// 7.3.2): a loss/CE event for a packet sent at or before
+// recovery_start_ms does not halve the window again.
+// Returns true when a response was applied.
+fn quic_congestion_event(conn: &mut QuicConn,
+        sent_ms: Int, persistent: Bool) -> Bool {
+    if conn.cc.recovery_start_ms >= 0
+        && sent_ms <= conn.cc.recovery_start_ms {
+        return false;
+    }
+    var cc = conn.cc;
+    quic_cc_on_loss(&mut cc, persistent);
+    cc.recovery_start_ms = time_ms();
+    conn.cc = cc;
+    return true;
+}
+// Persistent congestion (RFC 9002 7.6): the lost
+// ack-eliciting span strictly exceeds 3 * PTO, and every
+// ack-eliciting packet sent inside the span was lost --
+// none was acknowledged and none is still in flight in
+// any packet-number space.
+fn quic_is_persistent_congestion(conn: &QuicConn,
+        first_loss_ms: Int, last_loss_ms: Int) -> Bool {
+    if first_loss_ms < 0 || last_loss_ms <= first_loss_ms {
+        return false;
+    }
+    var max_ack_delay = 25;
+    if conn.has_peer_params {
+        max_ack_delay = conn.peer_params.max_ack_delay;
+    }
+    let duration = 3 * quic_pto_ms(&conn.rtt,
+                                   max_ack_delay);
+    if last_loss_ms - first_loss_ms <= duration {
+        return false;
+    }
+    var i = 0;
+    while i < conn.acked_sent_ms.len() {
+        if conn.acked_sent_ms[i] >= first_loss_ms
+            && conn.acked_sent_ms[i] <= last_loss_ms {
+            return false;
+        }
+        i = i + 1;
+    }
+    var level = 0;
+    while level < 3 {
+        i = 0;
+        while i < conn.spaces[level].sent.len() {
+            let packet = conn.spaces[level].sent[i];
+            if packet.ack_eliciting
+                && packet.sent_ms >= first_loss_ms
+                && packet.sent_ms <= last_loss_ms {
+                return false;
+            }
+            i = i + 1;
+        }
+        level = level + 1;
+    }
+    return true;
 }
 
 // ---------- migration decision layer (RFC 9000 9) ----------
@@ -2695,13 +2766,39 @@ struct QuicConn {
     cfg_require_retry: Bool,
     cfg_retry_secret: String,
     cfg_extra_cids: Int,
-    server_first_packet_seen: Bool
+    server_first_packet_seen: Bool,
+    // closure26-d live ECN + loss/CC adoption state.
+    // ecn_recv_counts / ecn_peer_counts: 9 entries,
+    // [space][ECT(0), ECT(1), CE] cumulative counts.
+    ecn_recv_counts: List<Int>,
+    ecn_peer_counts: List<Int>,
+    ecn_enabled: Bool,
+    ecn_socket_mark: Int,
+    pending_recv_ecn: Int,
+    acked_sent_ms: List<Int>
 }
 fn quic_random_bytes(count: Int) -> List<Int> {
     return match crypto_os_random(count) {
         Some(bytes) => bytes,
         None => crypto_zeros(count)
     };
+}
+// Enable ECN on the connection socket (closure26-d):
+// mark outgoing datagrams ECT(0) and ask the kernel for
+// the received TOS/Traffic-Class per datagram. Failure
+// leaves ECN disabled, never faked.
+fn quic_ecn_enable(conn: &mut QuicConn) -> Bool {
+    if conn.fd < 0 {
+        conn.ecn_enabled = false;
+        return false;
+    }
+    let recv_ok = udp_set_recv_ecn(conn.fd, true);
+    let mark_ok = udp_set_ecn(conn.fd, 2);
+    conn.ecn_enabled = recv_ok && mark_ok;
+    if conn.ecn_enabled {
+        conn.ecn_socket_mark = 2;
+    }
+    return conn.ecn_enabled;
 }
 fn quic_new_conn(fd: Int, is_server: Bool,
         local_params: &QuicTransportParams,
@@ -2789,7 +2886,13 @@ fn quic_new_conn(fd: Int, is_server: Bool,
         hs_peer_hello_done: false,
         cfg_alpn: "", cfg_require_retry: false,
         cfg_retry_secret: "", cfg_extra_cids: 0,
-        server_first_packet_seen: false
+        server_first_packet_seen: false,
+        ecn_recv_counts: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+        ecn_peer_counts: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+        ecn_enabled: false,
+        ecn_socket_mark: 0 - 1,
+        pending_recv_ecn: 0 - 1,
+        acked_sent_ms: []
     };
 }
 fn quic_conn_failed(conn: &QuicConn) -> Bool {
@@ -2862,6 +2965,13 @@ fn quic_send_raw(conn: &mut QuicConn, packet: &List<Int>)
             > 3 * conn.bytes_received {
         conn.amplification_blocked = true;
         return false;
+    }
+    if conn.ecn_enabled && conn.ecn_socket_mark != 2 {
+        if udp_set_ecn(conn.fd, 2) {
+            conn.ecn_socket_mark = 2;
+        } else {
+            conn.ecn_enabled = false;
+        }
     }
     let data = crypto_string_of(packet);
     var sent = false;
@@ -3030,6 +3140,16 @@ fn quic_ack_frame(conn: &QuicConn, level: Int) -> QuicFrame {
     frame.ack_delay = delay_ms * 1000 / divisor;
     frame.ack_ranges = quic_clone_ints(
         &conn.spaces[level].recv_ranges);
+    let base = level * 3;
+    if conn.ecn_recv_counts[base] > 0
+        || conn.ecn_recv_counts[base + 1] > 0
+        || conn.ecn_recv_counts[base + 2] > 0 {
+        frame.kind = QUIC_FRAME_ACK_ECN;
+        frame.has_ecn = true;
+        frame.ecn0 = conn.ecn_recv_counts[base];
+        frame.ecn1 = conn.ecn_recv_counts[base + 1];
+        frame.ecn_ce = conn.ecn_recv_counts[base + 2];
+    }
     return frame;
 }
 fn quic_flush_ack(conn: &mut QuicConn, level: Int) -> Bool {
@@ -3361,6 +3481,8 @@ fn quic_detect_loss(conn: &mut QuicConn, level: Int)
     let now = time_ms();
     var remaining: List<QuicSentPacket> = [];
     var lost_any = false;
+    var first_loss_ms = 0 - 1;
+    var last_loss_ms = 0 - 1;
     var i = 0;
     while i < conn.spaces[level].sent.len() {
         let packet = conn.spaces[level].sent[i];
@@ -3375,16 +3497,26 @@ fn quic_detect_loss(conn: &mut QuicConn, level: Int)
         if lost {
             quic_declare_lost(conn, level, &packet);
             lost_any = true;
+            if packet.ack_eliciting {
+                if first_loss_ms < 0
+                    || packet.sent_ms < first_loss_ms {
+                    first_loss_ms = packet.sent_ms;
+                }
+                if packet.sent_ms > last_loss_ms {
+                    last_loss_ms = packet.sent_ms;
+                }
+            }
         } else {
             remaining.push(packet);
         }
         i = i + 1;
     }
     conn.spaces[level].sent = remaining;
-    if lost_any {
-        var cc = conn.cc;
-        quic_cc_on_loss(&mut cc, false);
-        conn.cc = cc;
+    if lost_any && last_loss_ms >= 0 {
+        let persistent = quic_is_persistent_congestion(
+            conn, first_loss_ms, last_loss_ms);
+        quic_congestion_event(conn, last_loss_ms,
+                              persistent);
     }
     return lost_any;
 }
@@ -3403,6 +3535,18 @@ fn quic_process_ack(conn: &mut QuicConn, level: Int,
         if quic_interval_contains(&frame.ack_ranges,
                 packet.pn) {
             acked_bytes = acked_bytes + packet.size;
+            if packet.ack_eliciting {
+                conn.acked_sent_ms.push(packet.sent_ms);
+                if conn.acked_sent_ms.len() > 4096 {
+                    var kept: List<Int> = [];
+                    var k = conn.acked_sent_ms.len() - 2048;
+                    while k < conn.acked_sent_ms.len() {
+                        kept.push(conn.acked_sent_ms[k]);
+                        k = k + 1;
+                    }
+                    conn.acked_sent_ms = kept;
+                }
+            }
             conn.cc.bytes_in_flight =
                 conn.cc.bytes_in_flight - packet.size;
             if packet.pn > largest_newly_acked {
@@ -3511,6 +3655,31 @@ fn quic_process_ack(conn: &mut QuicConn, level: Int,
         var cc = conn.cc;
         quic_cc_on_ack(&mut cc, acked_bytes);
         conn.cc = cc;
+    }
+    if frame.has_ecn {
+        let base = level * 3;
+        if frame.ecn0 < conn.ecn_peer_counts[base]
+            || frame.ecn1 < conn.ecn_peer_counts[base + 1]
+            || frame.ecn_ce
+                < conn.ecn_peer_counts[base + 2] {
+            // ECN counts must never decrease (RFC 9000
+            // 13.4.2.2): stop marking.
+            conn.ecn_enabled = false;
+            if conn.fd >= 0
+                && udp_set_ecn(conn.fd, 0) {
+                conn.ecn_socket_mark = 0;
+            }
+        } else {
+            if frame.ecn_ce
+                    > conn.ecn_peer_counts[base + 2]
+                && largest_newly_acked >= 0 {
+                quic_congestion_event(conn,
+                    largest_sent_ms, false);
+            }
+            conn.ecn_peer_counts[base] = frame.ecn0;
+            conn.ecn_peer_counts[base + 1] = frame.ecn1;
+            conn.ecn_peer_counts[base + 2] = frame.ecn_ce;
+        }
     }
     quic_detect_loss(conn, level);
     return "";
@@ -4858,6 +5027,18 @@ fn quic_process_packet(conn: &mut QuicConn,
             &conn.spaces[level].recv_ranges, pn) {
         return false;
     }
+    if conn.pending_recv_ecn >= 1
+        && conn.pending_recv_ecn <= 3 {
+        var slot = 2;
+        if conn.pending_recv_ecn == 2 {
+            slot = 0;
+        }
+        if conn.pending_recv_ecn == 1 {
+            slot = 1;
+        }
+        conn.ecn_recv_counts[level * 3 + slot] =
+            conn.ecn_recv_counts[level * 3 + slot] + 1;
+    }
     var ranges = quic_clone_ints(
         &conn.spaces[level].recv_ranges);
     quic_interval_add(&mut ranges, pn, pn + 1);
@@ -5098,6 +5279,32 @@ fn quic_pto_deadline(conn: &QuicConn) -> Int {
     }
     return conn.last_ack_eliciting_send_ms + pto * backoff;
 }
+// Earliest time-threshold loss deadline across spaces
+// (RFC 9002 6.1.2 loss timer), 0 when none is armed.
+fn quic_loss_deadline(conn: &QuicConn) -> Int {
+    let loss_delay = quic_loss_delay_ms(&conn.rtt);
+    var deadline = 0;
+    var level = 0;
+    while level < 3 {
+        let largest_acked =
+            conn.spaces[level].largest_acked;
+        if largest_acked >= 0 {
+            var i = 0;
+            while i < conn.spaces[level].sent.len() {
+                let packet = conn.spaces[level].sent[i];
+                if packet.pn < largest_acked {
+                    let at = packet.sent_ms + loss_delay + 1;
+                    if deadline == 0 || at < deadline {
+                        deadline = at;
+                    }
+                }
+                i = i + 1;
+            }
+        }
+        level = level + 1;
+    }
+    return deadline;
+}
 // One pump iteration: wait up to wait_ms for a datagram,
 // process it, run timers (PTO probe, loss detection, idle
 // timeout), flush ACKs / CRYPTO / streams / pending
@@ -5118,6 +5325,16 @@ fn quic_pump(conn: &mut QuicConn, wait_ms: Int) -> Bool {
         return true;
     }
     var slice = wait_ms;
+    let loss_deadline = quic_loss_deadline(conn);
+    if loss_deadline > 0 {
+        var until_loss = loss_deadline - now;
+        if until_loss < 0 {
+            until_loss = 0;
+        }
+        if until_loss < slice {
+            slice = until_loss;
+        }
+    }
     let pto_deadline = quic_pto_deadline(conn);
     if pto_deadline > 0 {
         var until_pto = pto_deadline - now;
@@ -5132,7 +5349,8 @@ fn quic_pump(conn: &mut QuicConn, wait_ms: Int) -> Bool {
         slice = 0;
     }
     udp_set_timeout(conn.fd, slice);
-    let datagram = udp_recv_from(conn.fd);
+    let datagram = udp_recv_from_ecn(conn.fd);
+    conn.pending_recv_ecn = udp_last_recv_ecn();
     if datagram.len() > 0 {
         let peer_host = udp_peer_host(conn.fd);
         let peer_port = udp_peer_port(conn.fd);
@@ -5310,6 +5528,7 @@ fn quic_client_connect(host: &String, port: Int,
     local_params.other_versions = [QUIC_VERSION_1];
     var conn = quic_new_conn(fd, false, &local_params,
         config.max_datagram, config.timeout_ms);
+    quic_ecn_enable(&mut conn);
     conn.peer_host = quic_clone_string(host);
     conn.peer_port = port;
     conn.local_cid = quic_clone_ints(&local_cid);
@@ -5466,6 +5685,7 @@ fn quic_server_accept(port: Int, config: &QuicServerConfig)
     local_params.other_versions = [QUIC_VERSION_1];
     var conn = quic_new_conn(fd, true, &local_params,
         config.max_datagram, config.timeout_ms);
+    quic_ecn_enable(&mut conn);
     conn.local_cid = quic_clone_ints(&local_cid);
     conn.cfg_alpn = quic_clone_string(&config.alpn);
     conn.cfg_require_retry = config.require_retry;
@@ -5488,7 +5708,8 @@ fn quic_server_accept(port: Int, config: &QuicServerConfig)
             // negotiation, Retry and Initial key derivation
             // all depend on it.
             udp_set_timeout(fd, 50);
-            let datagram = udp_recv_from(fd);
+            let datagram = udp_recv_from_ecn(fd);
+            conn.pending_recv_ecn = udp_last_recv_ecn();
             if datagram.len() == 0 {
                 continue;
             }
