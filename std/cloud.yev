@@ -40,6 +40,22 @@
 // cloud_request_batch multiplexes a batch of requests
 // concurrently on the pooled h2/h2c connection (every
 // stream opened before any response is collected).
+// Closure33-b: batch DATA frames interleave
+// chunk-by-chunk across streams (a large body no
+// longer blocks the streams behind it while its
+// flow-control window is closed);
+// cloud_request_batch_full adds the retry/redirect
+// rounds of cloud_request_full to a whole batch; and
+// cloud_set_batch_parallel makes the HTTP/1.1 form of
+// a batch run over several connections at once
+// instead of sequentially on the pooled one. The
+// end of the unit carries the ch.18 decision/state
+// layer: content-addressed build-cache keys and
+// verified cache get/put over this client, a
+// distributed-build job state machine, and CI status
+// aggregation. No hosted cloud, worker fleet, or CI
+// service is claimed: those are external (see
+// docs/closure33-b.md).
 
 import "hash.yev";
 import "http.yev";
@@ -98,7 +114,12 @@ struct CloudClient {
     // yet (the ALPN-fallback connection), so its first
     // use is not counted as a reuse.
     h2_declined: Bool,
-    pooled_fresh: Bool
+    pooled_fresh: Bool,
+    // Closure33-b: how many connections the HTTP/1.1
+    // form of cloud_request_batch may use at once
+    // (cloud_set_batch_parallel; 1 = the original
+    // sequential pooled form, preserved by default).
+    batch_parallel: Int
 }
 struct CloudResponse {
     ok: Bool,
@@ -162,7 +183,8 @@ fn cloud_client_new(host: &String, port: Int) -> CloudClient {
         pooled_tls: cloud_empty_tls(), pooled_has_tls: false,
         pooled_buffer: "", pool_opened: 0, pool_reused: 0,
         pooled_h2: cloud_empty_h2(), pooled_has_h2: false,
-        h2_declined: false, pooled_fresh: false
+        h2_declined: false, pooled_fresh: false,
+        batch_parallel: 1
     };
 }
 // Configure credentials and retry policy. max_retries is clamped
@@ -2396,6 +2418,48 @@ fn cloud_set_keep_alive(client: &mut CloudClient,
     client.keep_alive = enabled;
     if !enabled { cloud_close_pool(client); }
 }
+// Closure33-b: connections the HTTP/1.1 form of a
+// batch may open at once, clamped to 1..32. 1 (the
+// default) is the original sequential form on the
+// pooled connection. Above 1, each batch entry runs
+// on its own short-lived connection (same host,
+// credentials, TLS/mTLS identity and timeout) in
+// waves of at most this many, so an HTTP/1.1 peer --
+// which has no multiplexing -- still sees the batch
+// concurrently; the pooled connection is left as it
+// was for later single requests. The h2/h2c form
+// ignores this: one connection already multiplexes.
+fn cloud_set_batch_parallel(client: &mut CloudClient,
+                            connections: Int) -> Unit {
+    var n = connections;
+    if n < 1 { n = 1; }
+    if n > 32 { n = 32; }
+    client.batch_parallel = n;
+}
+// A fresh client carrying this client's configuration
+// (credentials, TLS/mTLS identity, timeout, retry
+// policy) and none of its connection state: the
+// per-entry worker of a parallel HTTP/1.1 batch.
+// base_path is cleared because the caller passes the
+// already-resolved full path.
+fn cloud_clone_config(client: &CloudClient)
+    -> CloudClient {
+    var copy = cloud_client_new(&client.host,
+                                client.port);
+    copy.api_key = cloud_copy(&client.api_key);
+    copy.secret = cloud_copy(&client.secret);
+    copy.max_retries = client.max_retries;
+    copy.backoff_ms = client.backoff_ms;
+    copy.timeout_ms = client.timeout_ms;
+    copy.use_tls = client.use_tls;
+    copy.ca_pem = cloud_copy(&client.ca_pem);
+    copy.server_name = cloud_copy(&client.server_name);
+    copy.client_cert_pem =
+        cloud_copy(&client.client_cert_pem);
+    copy.client_key_pem =
+        cloud_copy(&client.client_key_pem);
+    return copy;
+}
 // Close and forget any pooled connection (plain or TLS).
 fn cloud_close_pool(client: &mut CloudClient) -> Unit {
     if client.pooled_has_h2 {
@@ -2872,24 +2936,143 @@ fn cloud_batch_request(method: &String, path: &String,
 // is opened before any response is collected, so the
 // peer sees all requests at once and may answer in any
 // order; responses come back in request order. This is
-// one attempt round: no retries and no redirects (use
-// cloud_request_full per request for those), and a
-// stream the peer resets fails only its own entry.
-// Requires cloud_set_http2(client, true) and
+// one attempt round: no retries and no redirects
+// (cloud_request_batch_full adds those rounds to a
+// whole batch), and a stream the peer resets fails
+// only its own entry. DATA frames interleave
+// chunk-by-chunk across streams, so a body larger
+// than the flow-control window does not block the
+// streams behind it (closure33-b). Requires
+// cloud_set_http2(client, true) and
 // cloud_set_keep_alive(client, true); without them, or
 // when the peer declines h2 (ALPN fallback), the batch
-// still runs -- sequentially through the pooled
-// HTTP/1.1 path, one request at a time, because
-// HTTP/1.1 has no multiplexing. An invalid entry
+// still runs over HTTP/1.1, which has no
+// multiplexing: sequentially on the pooled connection
+// by default, or concurrently over several
+// connections with cloud_set_batch_parallel. An
+// invalid entry
 // (method/path/headers) fails by name in its own slot
 // and is never sent; the valid entries still go out
 // together. client.requests counts the valid entries;
 // last_alpn records what carried the batch.
+struct CloudBatchWorkerResult {
+    hop: CloudAttemptEx,
+    opened: Int
+}
+// Closure33-b: the HTTP/1.1 form of a batch over
+// several connections at once (cloud_set_batch_
+// parallel above 1). Entries run in waves of at most
+// batch_parallel workers, each on its own short-lived
+// connection carrying the client's configuration;
+// results come back in request order and invalid
+// entries fail in their own slot unsent, exactly as
+// the sequential form. pool_opened counts the worker
+// connections actually opened.
+fn cloud_batch_parallel(client: &mut CloudClient,
+        requests: &List<CloudBatchRequest>,
+        valid: &List<Bool>,
+        problems: &List<String>)
+    -> List<CloudFullResponse> {
+    let no_names: List<String> = [];
+    let no_values: List<String> = [];
+    var out: List<CloudFullResponse> = [];
+    var i = 0;
+    while i < requests.len() {
+        if valid[i] {
+            out.push(cloud_full_make(false, 0, &"",
+                &"pending", 0, 0, &requests[i].path,
+                &no_names, &no_values));
+        } else {
+            out.push(cloud_full_make(false, 0, &"",
+                &problems[i], 0, 0, &requests[i].path,
+                &no_names, &no_values));
+        }
+        i = i + 1;
+    }
+    var next = 0;
+    while next < requests.len() {
+        var tasks: List<Task<CloudBatchWorkerResult>> =
+            [];
+        var slots: List<Int> = [];
+        while next < requests.len()
+            && tasks.len() < client.batch_parallel {
+            if valid[next] {
+                let req = &requests[next];
+                let worker = cloud_clone_config(client);
+                let method = cloud_copy(&req.method);
+                let full_path = cloud_full_path(client,
+                    &req.path);
+                var headers: List<CloudHeader> = [];
+                var h = 0;
+                while h < req.headers.len() {
+                    headers.push(cloud_header(
+                        &req.headers[h].name,
+                        &req.headers[h].value));
+                    h = h + 1;
+                }
+                let content_type =
+                    cloud_copy(&req.content_type);
+                let body = cloud_copy(&req.body);
+                tasks.push(spawn(||
+                    -> CloudBatchWorkerResult {
+                    var owned = worker;
+                    let hop = cloud_attempt_mut(
+                        &mut owned, &method, &full_path,
+                        &body, &headers, &content_type);
+                    let opened = owned.pool_opened;
+                    cloud_close_pool(&mut owned);
+                    return CloudBatchWorkerResult {
+                        hop: hop, opened: opened
+                    };
+                }));
+                slots.push(next);
+            }
+            next = next + 1;
+        }
+        let wave = tasks.len();
+        var t = 0;
+        while t < wave {
+            let task = match tasks.remove(0) {
+                Some(value) => value,
+                None => spawn(||
+                    -> CloudBatchWorkerResult {
+                    return CloudBatchWorkerResult {
+                        hop: CloudAttemptEx {
+                            status: 0, body: "",
+                            error: "worker lost",
+                            header_names: [],
+                            header_values: [], alpn: ""
+                        },
+                        opened: 0
+                    };
+                })
+            };
+            let done = task.join();
+            let slot = slots[t];
+            client.pool_opened =
+                client.pool_opened + done.opened;
+            let full_path = cloud_full_path(client,
+                &requests[slot].path);
+            out[slot] = cloud_full_make(
+                cloud_status_is_success(done.hop.status),
+                done.hop.status, &done.hop.body,
+                &done.hop.error, 1, 0, &full_path,
+                &done.hop.header_names,
+                &done.hop.header_values);
+            t = t + 1;
+        }
+    }
+    return out;
+}
 fn cloud_batch_sequential(client: &mut CloudClient,
         requests: &List<CloudBatchRequest>,
         valid: &List<Bool>,
         problems: &List<String>)
     -> List<CloudFullResponse> {
+    if client.batch_parallel > 1 {
+        return cloud_batch_parallel(client, requests,
+            valid, problems);
+    }
     var out: List<CloudFullResponse> = [];
     let no_names: List<String> = [];
     let no_values: List<String> = [];
@@ -3007,10 +3190,10 @@ fn cloud_request_batch(client: &mut CloudClient,
         let h2_headers = cloud_h2_headers(client,
             &req.method, &full_path, &req.body,
             &req.headers, &req.content_type);
-        let opened = http2_client_open_request(
+        let opened = http2_client_open_request_head(
             &mut client.pooled_h2, &req.method, &scheme,
             &full_path, &authority, &h2_headers,
-            &req.body);
+            req.body.len());
         match opened {
             Ok(stream_id) => {
                 stream_ids.push(stream_id);
@@ -3023,6 +3206,162 @@ fn cloud_request_batch(client: &mut CloudClient,
             }
         };
         i = i + 1;
+    }
+    // Closure33-b: feed every body chunk-by-chunk,
+    // round-robin across streams, one DATA frame per
+    // stream per round. A stream whose flow-control
+    // window is closed sends 0 this round and the
+    // others keep moving; only when a whole round
+    // makes no progress does the client pump one
+    // inbound frame (a WINDOW_UPDATE, a response, a
+    // reset) and retry. A send failure fails only its
+    // own entry; the stream is still collected below
+    // so its reset/error is what the caller sees.
+    var body_offsets: List<Int> = [];
+    i = 0;
+    while i < requests.len() {
+        body_offsets.push(0);
+        i = i + 1;
+    }
+    var feeding = true;
+    var feed_round = 0;
+    while feeding {
+        feeding = false;
+        var progress = false;
+        var starved = false;
+        // Fair share of a scarce connection window:
+        // when the window cannot give every waiting
+        // stream a full frame, each stream's chunk
+        // this round is its share, so the first stream
+        // cannot consume a whole replenishment while
+        // the rest send nothing.
+        var waiting_now = 0;
+        var wnow = 0;
+        while wnow < requests.len() {
+            if valid[wnow] && stream_ids[wnow] >= 0
+                && open_errors[wnow].len() == 0
+                && body_offsets[wnow]
+                    < requests[wnow].body.len() {
+                waiting_now = waiting_now + 1;
+            }
+            wnow = wnow + 1;
+        }
+        var chunk_cap = 16384;
+        if waiting_now > 1
+            && client.pooled_h2.conn_send_window > 0
+            && client.pooled_h2.conn_send_window
+                < 16384 * waiting_now {
+            chunk_cap =
+                client.pooled_h2.conn_send_window
+                / waiting_now;
+            if chunk_cap < 1 { chunk_cap = 1; }
+        }
+        // Rotate the round's starting stream so the
+        // first stream does not keep the first-mover
+        // advantage on a scarce window every round.
+        var step = 0;
+        while step < requests.len() {
+            i = (feed_round + step) % requests.len();
+            step = step + 1;
+            if valid[i] && stream_ids[i] >= 0
+                && open_errors[i].len() == 0
+                && body_offsets[i]
+                    < requests[i].body.len() {
+                feeding = true;
+                let body = &requests[i].body;
+                var end = body_offsets[i] + chunk_cap;
+                if end > body.len() {
+                    end = body.len();
+                }
+                let chunk = body.slice(
+                    body_offsets[i], end);
+                let sent = http2_client_try_send_body(
+                    &mut client.pooled_h2, stream_ids[i],
+                    &chunk, end >= body.len());
+                match sent {
+                    Ok(count) => {
+                        if count > 0 {
+                            progress = true;
+                            body_offsets[i] =
+                                body_offsets[i] + count;
+                        } else {
+                            starved = true;
+                        }
+                    },
+                    Err(reason) => {
+                        open_errors[i] =
+                            "http/2 request failed: "
+                            + reason;
+                        progress = true;
+                    }
+                };
+            }
+        }
+        feed_round = feed_round + 1;
+        if feeding && progress && starved
+            && sock_poll(client.pooled_h2.fd, 1, 20)
+                > 0 {
+            // A stream was window-starved while another
+            // progressed: process the replenishment the
+            // peer already sent before the next round,
+            // so the starved stream is not left behind
+            // round after round. The short poll bounds
+            // the wait when no grant is coming.
+            var drained_starved = 0;
+            while drained_starved < 32
+                && sock_poll(client.pooled_h2.fd, 1, 0)
+                    > 0 {
+                if !http2_client_pump(
+                        &mut client.pooled_h2) {
+                    feeding = false;
+                    break;
+                }
+                drained_starved = drained_starved + 1;
+            }
+        }
+        if feeding && !progress {
+            if !http2_client_pump(
+                    &mut client.pooled_h2) {
+                // Connection finished while bodies were
+                // still feeding: stop sending and let
+                // collection report each stream.
+                feeding = false;
+            } else {
+                // Drain further already-arrived frames
+                // (WINDOW_UPDATEs the peer sent for data
+                // already received) while the connection
+                // window cannot yet feed every waiting
+                // stream a frame: pumping exactly one
+                // frame per round would let the first
+                // stream consume each replenishment and
+                // starve the rest. Polling first means
+                // this never blocks waiting for a grant
+                // that only more DATA would earn.
+                var waiting = 0;
+                var w = 0;
+                while w < requests.len() {
+                    if valid[w] && stream_ids[w] >= 0
+                        && open_errors[w].len() == 0
+                        && body_offsets[w]
+                            < requests[w].body.len() {
+                        waiting = waiting + 1;
+                    }
+                    w = w + 1;
+                }
+                var drained = 0;
+                while feeding && drained < 64
+                    && client.pooled_h2.conn_send_window
+                        < 16384 * waiting
+                    && sock_poll(client.pooled_h2.fd,
+                        1, 0) > 0 {
+                    if !http2_client_pump(
+                            &mut client.pooled_h2) {
+                        feeding = false;
+                    }
+                    drained = drained + 1;
+                }
+            }
+        }
     }
     // Collect in request order; the peer may have
     // answered in any order, other streams' events stay
@@ -3062,6 +3401,220 @@ fn cloud_request_batch(client: &mut CloudClient,
         client.pooled_h2 = cloud_empty_h2();
     } else {
         cloud_h2_drop_if_done(client);
+    }
+    return out;
+}
+// Closure33-b: a whole batch with the retry and
+// redirect policy of cloud_request_full, round by
+// round. Each round sends every still-pending entry
+// together (multiplexed on h2/h2c, parallel or
+// sequential HTTP/1.1 per cloud_set_batch_parallel);
+// an entry answering 429/5xx (or no response) is
+// retried in the next round up to client.max_retries
+// per redirect hop, waiting the longest backoff /
+// Retry-After of the round once (capped at 5s, as
+// cloud_request_full); a same-host redirect is
+// followed in the next round up to max_redirects
+// (0..10) with cloud_request_full's method/body
+// rules (301/302 POST->GET, 303 any-but-HEAD->GET,
+// 307/308 preserve), and a cross-host or invalid
+// Location is refused by name so credentials never
+// leave the configured host. Finished entries are
+// never resent. attempts/redirects/final_path report
+// the totals per entry; client.requests counts each
+// valid entry once, client.retries counts retries.
+fn cloud_request_batch_full(client: &mut CloudClient,
+        requests: &List<CloudBatchRequest>,
+        max_redirects: Int)
+    -> List<CloudFullResponse> {
+    let no_names: List<String> = [];
+    let no_values: List<String> = [];
+    var redirect_cap = max_redirects;
+    if redirect_cap < 0 { redirect_cap = 0; }
+    if redirect_cap > 10 { redirect_cap = 10; }
+    // Per-entry state, carried across rounds.
+    var methods: List<String> = [];
+    var paths: List<String> = [];
+    var bodies: List<String> = [];
+    var attempts: List<Int> = [];
+    var redirects: List<Int> = [];
+    var retries_used: List<Int> = [];
+    var pending: List<Bool> = [];
+    var out: List<CloudFullResponse> = [];
+    var i = 0;
+    while i < requests.len() {
+        methods.push(cloud_copy(&requests[i].method));
+        paths.push(cloud_copy(&requests[i].path));
+        bodies.push(cloud_copy(&requests[i].body));
+        attempts.push(0);
+        redirects.push(0);
+        retries_used.push(0);
+        pending.push(true);
+        out.push(cloud_full_make(false, 0, &"",
+            &"pending", 0, 0, &requests[i].path,
+            &no_names, &no_values));
+        i = i + 1;
+    }
+    var counted = false;
+    var rounds_left = true;
+    while rounds_left {
+        rounds_left = false;
+        // Build this round's batch from pending entries
+        // only; finished entries are not resent.
+        var round: List<CloudBatchRequest> = [];
+        var slots: List<Int> = [];
+        i = 0;
+        while i < requests.len() {
+            if pending[i] {
+                var headers: List<CloudHeader> = [];
+                var h = 0;
+                while h < requests[i].headers.len() {
+                    headers.push(cloud_header(
+                        &requests[i].headers[h].name,
+                        &requests[i].headers[h].value));
+                    h = h + 1;
+                }
+                round.push(CloudBatchRequest {
+                    method: cloud_copy(&methods[i]),
+                    path: cloud_copy(&paths[i]),
+                    body: cloud_copy(&bodies[i]),
+                    headers: headers,
+                    content_type: cloud_copy(
+                        &requests[i].content_type)
+                });
+                slots.push(i);
+            }
+            i = i + 1;
+        }
+        if round.len() == 0 {
+            break;
+        }
+        // cloud_request_batch counts valid entries in
+        // client.requests per round; the batch as a
+        // whole counts each valid entry once, so only
+        // the first round's count stands.
+        let requests_before = client.requests;
+        let responses = cloud_request_batch(client,
+            &round);
+        if counted {
+            client.requests = requests_before;
+        } else {
+            counted = true;
+        }
+        var wait = 0;
+        var r = 0;
+        while r < responses.len() {
+            let slot = slots[r];
+            let hop = &responses[r];
+            if hop.attempts > 0 {
+                attempts[slot] = attempts[slot] + 1;
+            }
+            let full_path = cloud_full_path(client,
+                &paths[slot]);
+            if hop.attempts == 0 {
+                // Invalid entry: fails by name in its
+                // own slot, never sent, never retried.
+                pending[slot] = false;
+                out[slot] = cloud_full_make(false, 0,
+                    &"", &hop.error, 0, redirects[slot],
+                    &paths[slot], &no_names, &no_values);
+            } else if cloud_should_retry(hop.status)
+                && retries_used[slot]
+                    < client.max_retries {
+                retries_used[slot] =
+                    retries_used[slot] + 1;
+                client.retries = client.retries + 1;
+                var entry_wait = cloud_backoff_ms(
+                    client.backoff_ms, 5000,
+                    retries_used[slot] - 1);
+                let retry_after = cloud_retry_after_ms_at(
+                    &cloud_full_header(hop,
+                        &"Retry-After"),
+                    time_ms() / 1000);
+                if retry_after > entry_wait {
+                    entry_wait = retry_after;
+                }
+                if entry_wait > wait {
+                    wait = entry_wait;
+                }
+                rounds_left = true;
+            } else if cloud_status_is_redirect(hop.status)
+                && redirects[slot] < redirect_cap {
+                let location = cloud_full_header(hop,
+                    &"Location");
+                if location.len() == 0 {
+                    pending[slot] = false;
+                    out[slot] = cloud_full_make(
+                        cloud_status_is_success(
+                            hop.status),
+                        hop.status, &hop.body, &hop.error,
+                        attempts[slot], redirects[slot],
+                        &full_path, &hop.header_names,
+                        &hop.header_values);
+                } else {
+                    // The Location resolves against the
+                    // configured host; the next round's
+                    // path must not re-apply base_path,
+                    // so a base_path prefix is stripped
+                    // back off when present.
+                    var next_path = cloud_redirect_path(
+                        client, &location);
+                    if next_path.len() == 0 {
+                        pending[slot] = false;
+                        out[slot] = cloud_full_make(
+                            false, hop.status, &hop.body,
+                            &"redirect refused (cross-host or invalid Location)",
+                            attempts[slot],
+                            redirects[slot], &full_path,
+                            &hop.header_names,
+                            &hop.header_values);
+                    } else {
+                        if client.base_path.len() > 0 {
+                            var base = cloud_copy(
+                                &client.base_path);
+                            if base.ends_with(&"/") {
+                                base = base.slice(0,
+                                    base.len() - 1);
+                            }
+                            if next_path.starts_with(
+                                    &(base + "/")) {
+                                next_path = next_path
+                                    .slice(base.len(),
+                                        next_path.len());
+                            }
+                        }
+                        if hop.status == 303
+                            && methods[slot] != "HEAD" {
+                            methods[slot] = "GET";
+                            bodies[slot] = "";
+                        } else if (hop.status == 301
+                                || hop.status == 302)
+                            && methods[slot] == "POST" {
+                            methods[slot] = "GET";
+                            bodies[slot] = "";
+                        }
+                        paths[slot] = next_path;
+                        redirects[slot] =
+                            redirects[slot] + 1;
+                        retries_used[slot] = 0;
+                        rounds_left = true;
+                    }
+                }
+            } else {
+                pending[slot] = false;
+                out[slot] = cloud_full_make(
+                    cloud_status_is_success(hop.status),
+                    hop.status, &hop.body, &hop.error,
+                    attempts[slot], redirects[slot],
+                    &full_path, &hop.header_names,
+                    &hop.header_values);
+            }
+            r = r + 1;
+        }
+        if wait > 5000 { wait = 5000; }
+        if rounds_left && wait > 0 {
+            sleep_ms(wait);
+        }
     }
     return out;
 }
@@ -4210,4 +4763,364 @@ fn cloud_s3_multipart_upload(client: &mut CloudClient,
         ok: true, upload_id: cloud_copy(&upload_id),
         etags: etags, parts: count, error: ""
     };
+}
+
+// ---- closure33-b: ch.18 decision/state layer ----
+// The documents name the Cloud Engine's work as
+// distributed build, enterprise caches/stores and CI
+// integration (ch. 18, P3) and yev.cloud as a future
+// package behind the section 20.17 gates. What can
+// exist and be tested in this repository is the
+// decision/state layer over the client above:
+// content-addressed build-cache keys, verified cache
+// get/put against a caller-configured endpoint, a
+// distributed-build job state machine, and CI status
+// aggregation. No hosted worker fleet, enterprise
+// cache service, or CI service is provided or
+// claimed; running jobs and hosting the cache are
+// external (docs/closure33-b.md).
+
+// A SHA-256 digest in the form this unit emits:
+// exactly 64 lowercase hex characters.
+fn cloud_digest_valid(digest: &String) -> Bool {
+    if digest.len() != 64 { return false; }
+    var i = 0;
+    while i < digest.len() {
+        let b = digest.byte_at(i);
+        let ok = (b >= 48 && b <= 57)
+            || (b >= 97 && b <= 102);
+        if !ok { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+// Names that enter a canonical cache/job string:
+// printable, bounded, and free of the separators the
+// canonical form uses, so two different inputs can
+// never canonicalise to the same string.
+fn cloud_canonical_name_valid(name: &String) -> Bool {
+    if name.len() == 0 || name.len() > 256 {
+        return false;
+    }
+    var i = 0;
+    while i < name.len() {
+        let b = name.byte_at(i);
+        if b < 33 || b > 126 || b == 61 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// Content-addressed build-cache key: SHA-256 over a
+// versioned canonical form of the tool identity, the
+// target, and the input digests sorted by input
+// name, so input order does not change the key and
+// any input, tool, or target change does. "" when
+// the inputs are malformed (mismatched lists, a bad
+// name or digest, a duplicate input name): a wrong
+// key would serve a wrong artifact, so it is refused
+// rather than guessed.
+fn cloud_cache_key(tool: &String, target: &String,
+        input_names: &List<String>,
+        input_digests: &List<String>) -> String {
+    if !cloud_canonical_name_valid(tool)
+        || !cloud_canonical_name_valid(target) {
+        return "";
+    }
+    if input_names.len() != input_digests.len() {
+        return "";
+    }
+    var lines: List<String> = [];
+    var i = 0;
+    while i < input_names.len() {
+        if !cloud_canonical_name_valid(
+                &input_names[i])
+            || !cloud_digest_valid(
+                &input_digests[i]) {
+            return "";
+        }
+        var j = 0;
+        while j < i {
+            if input_names[j] == input_names[i] {
+                return "";
+            }
+            j = j + 1;
+        }
+        lines.push(cloud_copy(&input_names[i]) + "="
+            + cloud_copy(&input_digests[i]));
+        i = i + 1;
+    }
+    i = 1;
+    while i < lines.len() {
+        var j = i;
+        while j > 0 && lines[j] < lines[j - 1] {
+            let tmp = cloud_copy(&lines[j - 1]);
+            lines[j - 1] = cloud_copy(&lines[j]);
+            lines[j] = tmp;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+    var canonical = "yev-cloud-cache-v1\n";
+    canonical += tool;
+    canonical += "\n";
+    canonical += target;
+    canonical += "\n";
+    i = 0;
+    while i < lines.len() {
+        canonical += &lines[i];
+        canonical += "\n";
+        i = i + 1;
+    }
+    return sha256_hex(&canonical);
+}
+// Sharded object path for a cache key under a caller
+// prefix ("/cache" -> "/cache/ab/ab..."), so a store
+// never holds every object in one directory. ""
+// when the prefix is not a safe absolute path or the
+// key is not a digest.
+fn cloud_cache_object_path(prefix: &String,
+        key: &String) -> String {
+    if !cloud_digest_valid(key) { return ""; }
+    if prefix.len() == 0
+        || !prefix.starts_with(&"/")
+        || !cloud_header_safe(prefix)
+        || prefix.contains(&"..")
+        || prefix.contains(&"//") {
+        return "";
+    }
+    var base = cloud_copy(prefix);
+    if base.ends_with(&"/") && base.len() > 1 {
+        base = base.slice(0, base.len() - 1);
+    }
+    if base == "/" {
+        return "/" + key.slice(0, 2) + "/" + key;
+    }
+    return base + "/" + key.slice(0, 2) + "/" + key;
+}
+struct CloudCacheResult {
+    ok: Bool,
+    hit: Bool,
+    status: Int,
+    body: String,
+    digest: String,
+    error: String
+}
+fn cloud_cache_fail(status: Int, error: &String)
+    -> CloudCacheResult {
+    return CloudCacheResult {
+        ok: false, hit: false, status: status,
+        body: "", digest: "", error: cloud_copy(error)
+    };
+}
+// Fetch a cache object from the configured endpoint.
+// A 404 is a clean miss (ok, hit=false), not an
+// error. A hit is returned only when its SHA-256
+// matches expected_digest (when given): a corrupted
+// or substituted object is refused by name and its
+// body is never handed back.
+fn cloud_cache_get(client: &mut CloudClient,
+        prefix: &String, key: &String,
+        expected_digest: &String)
+    -> CloudCacheResult {
+    let path = cloud_cache_object_path(prefix, key);
+    if path.len() == 0 {
+        return cloud_cache_fail(0,
+            &"invalid cache prefix or key");
+    }
+    if expected_digest.len() > 0
+        && !cloud_digest_valid(expected_digest) {
+        return cloud_cache_fail(0,
+            &"invalid expected digest");
+    }
+    let no_headers: List<CloudHeader> = [];
+    let response = cloud_request_full(client, &"GET",
+        &path, &"", &no_headers, &"", 0);
+    if response.status == 404 {
+        return CloudCacheResult {
+            ok: true, hit: false, status: 404,
+            body: "", digest: "", error: ""
+        };
+    }
+    if !response.ok {
+        return cloud_cache_fail(response.status,
+            &("cache get failed: status "
+                + to_string(response.status) + " "
+                + response.error));
+    }
+    let digest = sha256_hex(&response.body);
+    if expected_digest.len() > 0
+        && digest != expected_digest {
+        return cloud_cache_fail(response.status,
+            &"cache object digest mismatch: refusing corrupted object");
+    }
+    return CloudCacheResult {
+        ok: true, hit: true, status: response.status,
+        body: cloud_copy(&response.body),
+        digest: digest, error: ""
+    };
+}
+// Store a cache object, sending its SHA-256 as
+// X-Yev-Content-Sha256 so the store (and a later
+// reader) can verify what was written. The result
+// carries the digest to record beside the key.
+fn cloud_cache_put(client: &mut CloudClient,
+        prefix: &String, key: &String,
+        body: &String) -> CloudCacheResult {
+    let path = cloud_cache_object_path(prefix, key);
+    if path.len() == 0 {
+        return cloud_cache_fail(0,
+            &"invalid cache prefix or key");
+    }
+    let digest = sha256_hex(body);
+    var headers: List<CloudHeader> = [];
+    headers.push(cloud_header(
+        &"X-Yev-Content-Sha256", &digest));
+    let response = cloud_request_full(client, &"PUT",
+        &path, body, &headers,
+        &"application/octet-stream", 0);
+    if !response.ok {
+        return cloud_cache_fail(response.status,
+            &("cache put failed: status "
+                + to_string(response.status) + " "
+                + response.error));
+    }
+    return CloudCacheResult {
+        ok: true, hit: false, status: response.status,
+        body: "", digest: digest, error: ""
+    };
+}
+// Distributed-build job states. A job is identified
+// by the hash of its target and cache key, so the
+// same build submitted twice is the same job
+// (idempotent submission); where it runs is the
+// caller's fleet, not this unit.
+const CLOUD_JOB_QUEUED: Int = 0;
+const CLOUD_JOB_RUNNING: Int = 1;
+const CLOUD_JOB_SUCCEEDED: Int = 2;
+const CLOUD_JOB_FAILED: Int = 3;
+const CLOUD_JOB_CANCELLED: Int = 4;
+struct CloudBuildJob {
+    id: String,
+    target: String,
+    cache_key: String,
+    state: Int,
+    attempt: Int,
+    max_attempts: Int
+}
+fn cloud_build_job_new(target: &String,
+        cache_key: &String, max_attempts: Int)
+    -> CloudBuildJob {
+    var cap = max_attempts;
+    if cap < 1 { cap = 1; }
+    if cap > 10 { cap = 10; }
+    if !cloud_canonical_name_valid(target)
+        || !cloud_digest_valid(cache_key) {
+        return CloudBuildJob {
+            id: "", target: cloud_copy(target),
+            cache_key: cloud_copy(cache_key),
+            state: CLOUD_JOB_CANCELLED, attempt: 0,
+            max_attempts: cap
+        };
+    }
+    let canonical = "yev-cloud-job-v1\n" + target
+        + "\n" + cache_key + "\n";
+    return CloudBuildJob {
+        id: sha256_hex(&canonical).slice(0, 32),
+        target: cloud_copy(target),
+        cache_key: cloud_copy(cache_key),
+        state: CLOUD_JOB_QUEUED, attempt: 0,
+        max_attempts: cap
+    };
+}
+fn cloud_build_job_valid(job: &CloudBuildJob)
+    -> Bool {
+    return job.id.len() == 32
+        && cloud_canonical_name_valid(&job.target)
+        && cloud_digest_valid(&job.cache_key)
+        && job.state >= CLOUD_JOB_QUEUED
+        && job.state <= CLOUD_JOB_CANCELLED
+        && job.attempt >= 0
+        && job.max_attempts >= 1;
+}
+fn cloud_build_job_terminal(state: Int) -> Bool {
+    return state == CLOUD_JOB_SUCCEEDED
+        || state == CLOUD_JOB_CANCELLED;
+}
+fn cloud_build_job_retryable(job: &CloudBuildJob)
+    -> Bool {
+    return cloud_build_job_valid(job)
+        && job.state == CLOUD_JOB_FAILED
+        && job.attempt < job.max_attempts;
+}
+// Move a job to a new state when the transition is
+// legal, returning whether it happened; an illegal
+// transition changes nothing. queued->running counts
+// the attempt; failed->queued is the retry and is
+// legal only while attempts remain; succeeded and
+// cancelled are terminal.
+fn cloud_build_job_transition(
+        job: &mut CloudBuildJob, next: Int) -> Bool {
+    if !cloud_build_job_valid(job) { return false; }
+    let legal =
+        (job.state == CLOUD_JOB_QUEUED
+            && (next == CLOUD_JOB_RUNNING
+                || next == CLOUD_JOB_CANCELLED))
+        || (job.state == CLOUD_JOB_RUNNING
+            && (next == CLOUD_JOB_SUCCEEDED
+                || next == CLOUD_JOB_FAILED
+                || next == CLOUD_JOB_CANCELLED))
+        || (next == CLOUD_JOB_QUEUED
+            && cloud_build_job_retryable(job));
+    if !legal { return false; }
+    if next == CLOUD_JOB_RUNNING {
+        job.attempt = job.attempt + 1;
+    }
+    job.state = next;
+    return true;
+}
+// CI aggregation over job states: "failed" when any
+// required job failed, else "cancelled" when any
+// required job was cancelled, else "pending" while
+// any required job is queued/running, else "passed"
+// (every required job succeeded; a non-required job's
+// failure does not fail the run). "invalid" for
+// mismatched/empty lists or an unknown state: a
+// verdict is never guessed from malformed input.
+fn cloud_ci_verdict(states: &List<Int>,
+        required: &List<Bool>) -> String {
+    if states.len() == 0
+        || states.len() != required.len() {
+        return "invalid";
+    }
+    var any_required = false;
+    var failed = false;
+    var cancelled = false;
+    var pending = false;
+    var i = 0;
+    while i < states.len() {
+        if states[i] < CLOUD_JOB_QUEUED
+            || states[i] > CLOUD_JOB_CANCELLED {
+            return "invalid";
+        }
+        if required[i] {
+            any_required = true;
+            if states[i] == CLOUD_JOB_FAILED {
+                failed = true;
+            } else if states[i]
+                    == CLOUD_JOB_CANCELLED {
+                cancelled = true;
+            } else if states[i] == CLOUD_JOB_QUEUED
+                || states[i] == CLOUD_JOB_RUNNING {
+                pending = true;
+            }
+        }
+        i = i + 1;
+    }
+    if !any_required { return "invalid"; }
+    if failed { return "failed"; }
+    if cancelled { return "cancelled"; }
+    if pending { return "pending"; }
+    return "passed";
 }

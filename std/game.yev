@@ -17,6 +17,23 @@
 // 1 = perfectly elastic; default 1). Set world.bounce = false
 // for worlds where leaving the bounds is allowed (the caller
 // then despawns or wraps entities itself).
+//
+// Effects, errors, cost, permissions (spec ch. 20 intro):
+// the simulation/physics/pathfinding/ECS/replay/input
+// surfaces are pure computation over caller-owned values
+// and need no permission; only the UDP transport, STUN,
+// TURN and hole-punch functions open or use a network
+// socket, and nothing here touches files, devices,
+// camera, microphone or location. Parsers and decoders
+// fail closed (ok=false / "" / empty list with a named
+// error where the type carries one) and never panic on
+// malformed input. Costs: entity queries and ECS store
+// lookups are linear in the entity/store count, the
+// brute-force pair queries and body step are quadratic
+// (the spatial-grid broadphase is the near-linear path
+// for spread-out worlds), A*/flow/flood are linearithmic
+// to linear in grid cells, and serialization/checksum
+// are linear in the serialized size.
 
 import "hash.yev";
 
@@ -6549,7 +6566,7 @@ fn game_turn_refresh(transport: &GameNetUdp,
     return game_turn_exchange(transport, &request,
         transaction_id, &key, timeout_ms, attempts);
 }
-// Install a permission for an IPv4 peer address.
+// Install a permission for an IPv4 or IPv6 peer address.
 fn game_turn_create_permission(
         transport: &GameNetUdp,
         allocation: &GameTurnAllocation,
@@ -6557,10 +6574,11 @@ fn game_turn_create_permission(
         peer_port: Int, transaction_id: &String,
         timeout_ms: Int, attempts: Int)
         -> GameTurnResponse {
-    let peer = game_turn_xor_ipv4(peer_host, peer_port);
+    let peer = game_turn_xor_address(peer_host,
+        peer_port, transaction_id);
     if peer.len() == 0 {
         return game_turn_response_error(
-            &"TURN peer must be an IPv4 address here");
+            &"TURN peer must be an IPv4 or IPv6 address");
     }
     let attrs = game_turn_attr(18, &peer);
     var key = "";
@@ -6586,10 +6604,11 @@ fn game_turn_channel_bind(
         return game_turn_response_error(
             &"TURN channel number must be 0x4000..0x7fff");
     }
-    let peer = game_turn_xor_ipv4(peer_host, peer_port);
+    let peer = game_turn_xor_address(peer_host,
+        peer_port, transaction_id);
     if peer.len() == 0 {
         return game_turn_response_error(
-            &"TURN peer must be an IPv4 address here");
+            &"TURN peer must be an IPv4 or IPv6 address");
     }
     var attrs = game_turn_attr(12,
         &(game_stun_u16be(channel)
@@ -6612,7 +6631,8 @@ fn game_turn_send_indication(
         transport: &GameNetUdp, peer_host: &String,
         peer_port: Int, data: &String,
         transaction_id: &String) -> Bool {
-    let peer = game_turn_xor_ipv4(peer_host, peer_port);
+    let peer = game_turn_xor_address(peer_host,
+        peer_port, transaction_id);
     if peer.len() == 0 || transport.fd < 0 {
         return false;
     }
@@ -6911,4 +6931,466 @@ fn game_hole_punch_keepalive(
     return udp_send_to(transport.fd,
         &transport.peer_host, transport.peer_port,
         &game_punch_probe(token, 0));
+}
+
+// ---- closure batch 33: enumeration-audit gaps ----
+//
+// Found by re-enumerating this component against the two
+// documents (docs/closure33-c.md). Each item below was a
+// named or asymmetric sub-surface, not a new unit:
+// TURN peers were IPv4-only on encode (closure28-d named
+// limit) while responses already parsed IPv6; the ECS
+// header promised game_ecs_despawn_from, which did not
+// exist, and stores had no value access or 3-way /
+// exclusion query; binary replay merge existed for v2
+// only, not the multi-track v3 log; the loop helpers had
+// no fixed-timestep accumulator decoupling simulation
+// from frame rate; net play checksummed inputs only, not
+// the simulated state (the gap game_net_frame_checksum's
+// own comment names); input had just-pressed but no
+// just-released or axis deadzone.
+
+// -- TURN IPv6 peer addresses (RFC 5766 / 5389 XOR) --
+// Parse a dotted IPv4 address into 4 parts ([] invalid).
+fn game_parse_ipv4_parts(host: &String) -> List<Int> {
+    var parts: List<Int> = [];
+    var current = 0;
+    var digits = 0;
+    var i = 0;
+    while i <= host.len() {
+        if i == host.len() || host.byte_at(i) == 46 {
+            if digits == 0 || digits > 3
+                    || current > 255 {
+                return [];
+            }
+            parts.push(current);
+            current = 0;
+            digits = 0;
+        } else if host.byte_at(i) >= 48
+                && host.byte_at(i) <= 57 {
+            current = current * 10
+                + host.byte_at(i) - 48;
+            digits = digits + 1;
+        } else {
+            return [];
+        }
+        i = i + 1;
+    }
+    if parts.len() != 4 {
+        return [];
+    }
+    return parts;
+}
+// One colon-separated side of an IPv6 address into
+// 16-bit groups. An embedded dotted IPv4 tail counts as
+// two groups and is accepted only as the last token of
+// the whole address (allow_ipv4_tail). [] on any defect;
+// an empty side is [] too, so callers distinguish "no
+// groups" by the side text, not by this result alone.
+fn game_parse_ipv6_side(side: &String,
+                        allow_ipv4_tail: Bool)
+        -> List<Int> {
+    var groups: List<Int> = [];
+    if side.len() == 0 {
+        return [];
+    }
+    var start = 0;
+    var i = 0;
+    while i <= side.len() {
+        if i == side.len() || side.byte_at(i) == 58 {
+            if i == start {
+                return [];
+            }
+            let token = side.slice(start, i);
+            var has_dot = false;
+            var j = 0;
+            while j < token.len() {
+                if token.byte_at(j) == 46 {
+                    has_dot = true;
+                }
+                j = j + 1;
+            }
+            if has_dot {
+                if !allow_ipv4_tail
+                        || i != side.len() {
+                    return [];
+                }
+                let parts = game_parse_ipv4_parts(
+                    &token);
+                if parts.len() != 4 {
+                    return [];
+                }
+                groups.push(parts[0] * 256 + parts[1]);
+                groups.push(parts[2] * 256 + parts[3]);
+            } else {
+                if token.len() > 4 {
+                    return [];
+                }
+                var value = 0;
+                var k = 0;
+                while k < token.len() {
+                    let b = token.byte_at(k);
+                    var digit = 0 - 1;
+                    if b >= 48 && b <= 57 {
+                        digit = b - 48;
+                    } else if b >= 65 && b <= 70 {
+                        digit = b - 55;
+                    } else if b >= 97 && b <= 102 {
+                        digit = b - 87;
+                    }
+                    if digit < 0 {
+                        return [];
+                    }
+                    value = value * 16 + digit;
+                    k = k + 1;
+                }
+                groups.push(value);
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return groups;
+}
+// Parse an IPv6 address into its 8 groups ([] invalid):
+// "::" compression at most once, 1-4 hex digits per
+// group, an embedded IPv4 tail, no zone id ("%eth0" is
+// refused: a TURN peer address has no zone).
+fn game_parse_ipv6_groups(host: &String) -> List<Int> {
+    if host.len() == 0 {
+        return [];
+    }
+    var double_at = 0 - 1;
+    var i = 0;
+    while i < host.len() {
+        let b = host.byte_at(i);
+        if b == 37 {
+            return [];
+        }
+        if b == 58 && i + 1 < host.len()
+                && host.byte_at(i + 1) == 58 {
+            if double_at >= 0 {
+                return [];
+            }
+            double_at = i;
+            i = i + 1;
+        }
+        i = i + 1;
+    }
+    if double_at < 0 {
+        let groups = game_parse_ipv6_side(host, true);
+        if groups.len() != 8 {
+            return [];
+        }
+        return groups;
+    }
+    let left_text = host.slice(0, double_at);
+    let right_text = host.slice(double_at + 2,
+        host.len());
+    let left = game_parse_ipv6_side(&left_text, false);
+    if left_text.len() > 0 && left.len() == 0 {
+        return [];
+    }
+    let right = game_parse_ipv6_side(&right_text, true);
+    if right_text.len() > 0 && right.len() == 0 {
+        return [];
+    }
+    let explicit = left.len() + right.len();
+    if explicit >= 8 {
+        return [];
+    }
+    var groups: List<Int> = [];
+    var a = 0;
+    while a < left.len() {
+        groups.push(left[a]);
+        a = a + 1;
+    }
+    var z = 0;
+    while z < 8 - explicit {
+        groups.push(0);
+        z = z + 1;
+    }
+    var c = 0;
+    while c < right.len() {
+        groups.push(right[c]);
+        c = c + 1;
+    }
+    return groups;
+}
+// XOR address attribute value for an IPv6 peer: family
+// 2, port XOR the cookie's top half, address XOR the
+// magic cookie concatenated with the transaction id
+// (RFC 5389 section 15.2). "" on a bad address or a
+// transaction id that is not 12 bytes.
+fn game_turn_xor_ipv6(host: &String, port: Int,
+                      transaction_id: &String)
+        -> String {
+    if transaction_id.len() != 12 {
+        return "";
+    }
+    let groups = game_parse_ipv6_groups(host);
+    if groups.len() != 8 {
+        return "";
+    }
+    var out = byte_string(0);
+    out += byte_string(2);
+    out += game_stun_u16be(port ^ 8466);
+    var g = 0;
+    while g < 8 {
+        var mask = 0;
+        if g == 0 {
+            mask = 8466;
+        } else if g == 1 {
+            mask = 42050;
+        } else {
+            let t = (g - 2) * 2;
+            mask = transaction_id.byte_at(t) * 256
+                + transaction_id.byte_at(t + 1);
+        }
+        out += game_stun_u16be(groups[g] ^ mask);
+        g = g + 1;
+    }
+    return out;
+}
+// XOR address attribute value for an IPv4 or IPv6 peer
+// (a ":" in the host selects IPv6). "" when invalid.
+fn game_turn_xor_address(host: &String, port: Int,
+                         transaction_id: &String)
+        -> String {
+    var i = 0;
+    while i < host.len() {
+        if host.byte_at(i) == 58 {
+            return game_turn_xor_ipv6(host, port,
+                transaction_id);
+        }
+        i = i + 1;
+    }
+    return game_turn_xor_ipv4(host, port);
+}
+
+// -- ECS value access, despawn, wider queries --
+// The component value for an entity, or None. (Before
+// this, callers indexed the parallel lists by hand.)
+fn game_ecs_get<T>(store: &GameEcsStore<T>,
+                   entity: Int) -> Option<T> {
+    let at = game_ecs_store_index(store, entity);
+    if at < 0 {
+        return Option::None;
+    }
+    return Option::Some(store.values[at]);
+}
+// Despawn an entity and remove it from one store; call
+// once per store the entity may be in. The first call
+// despawns in the world, later calls still clean their
+// store. True when the entity was alive or was present
+// in this store.
+fn game_ecs_despawn_from<T>(world: &mut GameEcsWorld,
+                            store: &mut GameEcsStore<T>,
+                            entity: Int) -> Bool {
+    let was_alive = game_ecs_alive(world, entity);
+    let removed = game_ecs_remove(store, entity);
+    if was_alive {
+        game_ecs_despawn(world, entity);
+    }
+    return was_alive || removed;
+}
+// Entities present in all three stores, in the first
+// store's insertion order.
+fn game_ecs_join3<A, B, C>(a: &GameEcsStore<A>,
+                           b: &GameEcsStore<B>,
+                           c: &GameEcsStore<C>)
+        -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < a.entities.len() {
+        if game_ecs_has(b, a.entities[i])
+                && game_ecs_has(c, a.entities[i]) {
+            out.push(a.entities[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Entities in the first store but not the second (the
+// "without" half of a system query), insertion order.
+fn game_ecs_without<A, B>(a: &GameEcsStore<A>,
+                          b: &GameEcsStore<B>)
+        -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < a.entities.len() {
+        if !game_ecs_has(b, a.entities[i]) {
+            out.push(a.entities[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// -- multi-track replay merge (v3, as v2 already had) --
+// Concatenate two YEVREPLAY3 logs with the same seed
+// and player count ("" on any mismatch or corruption).
+fn game_replay_binary_merge_multi(a: &String,
+                                  b: &String) -> String {
+    let first = game_replay_decode_multi(a);
+    let second = game_replay_decode_multi(b);
+    if !first.ok || !second.ok
+            || first.seed != second.seed
+            || first.tracks.len() != second.tracks.len() {
+        return "";
+    }
+    var tracks: List<List<GameInput>> = [];
+    var p = 0;
+    while p < first.tracks.len() {
+        var frames: List<GameInput> = [];
+        var i = 0;
+        while i < first.tracks[p].len() {
+            frames.push(GameInput {
+                buttons: first.tracks[p][i].buttons,
+                axis_x: first.tracks[p][i].axis_x,
+                axis_y: first.tracks[p][i].axis_y
+            });
+            i = i + 1;
+        }
+        var j = 0;
+        while j < second.tracks[p].len() {
+            frames.push(GameInput {
+                buttons: second.tracks[p][j].buttons,
+                axis_x: second.tracks[p][j].axis_x,
+                axis_y: second.tracks[p][j].axis_y
+            });
+            j = j + 1;
+        }
+        tracks.push(frames);
+        p = p + 1;
+    }
+    return game_replay_encode_multi(&tracks,
+        first.seed);
+}
+
+// -- fixed-timestep accumulator --
+// Decouples simulation from frame rate: feed each
+// frame's elapsed seconds, run `steps` fixed updates,
+// render with interpolation alpha in [0, 1). At most
+// max_steps run per frame; time beyond that is dropped
+// (and counted) instead of spiralling, the sub-step
+// remainder is kept so alpha stays honest.
+struct GameFixedStep {
+    accumulator: Float,
+    step_dt: Float,
+    max_steps: Int,
+    total_steps: Int,
+    dropped_time: Float
+}
+struct GameFixedAdvance {
+    steps: Int,
+    alpha: Float,
+    dropped: Float
+}
+fn game_fixed_step_new(step_dt: Float,
+                       max_steps: Int)
+        -> GameFixedStep {
+    var dt = step_dt;
+    if game_is_nan(dt) || dt <= 0.0 {
+        dt = 1.0 / 60.0;
+    }
+    var cap = max_steps;
+    if cap < 1 {
+        cap = 1;
+    }
+    return GameFixedStep {
+        accumulator: 0.0, step_dt: dt, max_steps: cap,
+        total_steps: 0, dropped_time: 0.0
+    };
+}
+fn game_fixed_step_advance(state: &mut GameFixedStep,
+                           frame_dt: Float)
+        -> GameFixedAdvance {
+    var frame = frame_dt;
+    if game_is_nan(frame) || frame < 0.0 {
+        frame = 0.0;
+    }
+    state.accumulator = state.accumulator + frame;
+    var steps = toInt(state.accumulator / state.step_dt
+        + 0.000000001);
+    var dropped = 0.0;
+    if steps > state.max_steps {
+        dropped = toFloat(steps - state.max_steps)
+            * state.step_dt;
+        state.accumulator = state.accumulator
+            - toFloat(steps) * state.step_dt;
+        steps = state.max_steps;
+        state.dropped_time = state.dropped_time
+            + dropped;
+    } else {
+        state.accumulator = state.accumulator
+            - toFloat(steps) * state.step_dt;
+    }
+    if state.accumulator < 0.0 {
+        state.accumulator = 0.0;
+    }
+    state.total_steps = state.total_steps + steps;
+    return GameFixedAdvance {
+        steps: steps,
+        alpha: state.accumulator / state.step_dt,
+        dropped: dropped
+    };
+}
+
+// -- simulated-state checksum for desync detection --
+// FNV-1a 32 over the world's serialized state (every
+// world field and entity, in list order; floats at the
+// serializer's 9-decimal quantization, so two peers
+// whose states agree to 1e-9 checksum alike and any
+// larger divergence flips the value with overwhelming
+// probability). This is the state checksum a lockstep
+// game supplies through game_net_local_input_
+// checksummed; it is not cryptographic.
+fn game_world_checksum(world: &GameWorld) -> Int {
+    return fnv1a_32(&game_world_serialize(world));
+}
+
+// -- input release edge and axis deadzone --
+fn game_input_just_released(now: &GameInput,
+                            before: &GameInput,
+                            button: Int) -> Bool {
+    return !game_input_pressed(now, button)
+        && game_input_pressed(before, button);
+}
+// Axial deadzone with rescaling: |axis| <= deadzone
+// reads 0, full deflection still reads 1. Axis is
+// clamped to [-1, 1], deadzone to [0, 1); NaN reads 0.
+fn game_input_axis_deadzone(axis: Float,
+                            deadzone: Float) -> Float {
+    if game_is_nan(axis) || game_is_nan(deadzone) {
+        return 0.0;
+    }
+    var dz = deadzone;
+    if dz < 0.0 {
+        dz = 0.0;
+    }
+    if dz >= 1.0 {
+        return 0.0;
+    }
+    let clamped = game_clamp(axis, 0.0 - 1.0, 1.0);
+    let magnitude = game_abs(clamped);
+    if magnitude <= dz {
+        return 0.0;
+    }
+    let scaled = (magnitude - dz) / (1.0 - dz);
+    if clamped < 0.0 {
+        return 0.0 - scaled;
+    }
+    return scaled;
+}
+fn game_input_apply_deadzone(input: &GameInput,
+                             deadzone: Float)
+        -> GameInput {
+    return GameInput {
+        buttons: input.buttons,
+        axis_x: game_input_axis_deadzone(input.axis_x,
+            deadzone),
+        axis_y: game_input_axis_deadzone(input.axis_y,
+            deadzone)
+    };
 }
