@@ -1726,3 +1726,282 @@ fn dns26_rrsig_verify(rrset: &List<DnsRawRecord>,
     }
     return false;
 }
+
+// ------------------------------------------------------------
+// Stable aliases (closure36-a): this unit's public names
+// historically carry the closure-batch number that added
+// them (e.g. the `11` in `dns11_...`). The names below are
+// the stable, batch-free spellings; each is a pure alias
+// (type alias, constant alias, or one-line forwarding
+// function) for the original, which keeps working
+// unchanged (additions only). Prefer the stable spelling
+// in new code. Note: a type alias names the type (usable
+// in signatures) but struct literals still use the
+// original struct name. 67 aliases in this unit.
+const DNS_ALG_ED25519: Int = DNS14_ALG_ED25519;
+const DNS_FLAGS_ZSK: Int = DNS14_FLAGS_ZSK;
+const DNS_FLAGS_KSK: Int = DNS14_FLAGS_KSK;
+const DNS_FLAG_REVOKED: Int = DNS14_FLAG_REVOKED;
+const DNS_DIGEST_SHA256: Int = DNS14_DIGEST_SHA256;
+const DNS_DIGEST_SHA384: Int = DNS14_DIGEST_SHA384;
+type DnsKey = Dns14Key;
+fn dns_empty_record() -> DnsRawRecord {
+    return dns14_empty_record();
+}
+fn dns_bad_key(error: &String) -> Dns14Key {
+    return dns14_bad_key(error);
+}
+fn dns_dnskey_rdata(flags: Int, public_key: &String) -> String {
+    return dns14_dnskey_rdata(flags, public_key);
+}
+fn dns_dnskey_rdata_alg(
+    flags: Int,
+    algorithm: Int,
+    public_key: &String
+) -> String {
+    return dns26_dnskey_rdata_alg(flags, algorithm, public_key);
+}
+fn dns_key_from_seed(
+    zone: &String,
+    seed: &String,
+    is_ksk: Bool,
+    ttl: Int
+) -> Dns14Key {
+    return dns14_key_from_seed(zone, seed, is_ksk, ttl);
+}
+fn dns_key_revoked(key: &Dns14Key) -> Dns14Key {
+    return dns14_key_revoked(key);
+}
+fn dns_key_is_revoked(key: &Dns14Key) -> Bool {
+    return dns14_key_is_revoked(key);
+}
+fn dns_key_public_view(key: &Dns14Key) -> String {
+    return dns14_key_public_view(key);
+}
+fn dns_ds_record(
+    key: &Dns14Key,
+    digest_type: Int,
+    ttl: Int
+) -> DnsRawRecord {
+    return dns14_ds_record(key, digest_type, ttl);
+}
+fn dns_cds_record(
+    key: &Dns14Key,
+    digest_type: Int,
+    ttl: Int
+) -> DnsRawRecord {
+    return dns14_cds_record(key, digest_type, ttl);
+}
+fn dns_cdnskey_record(key: &Dns14Key) -> DnsRawRecord {
+    return dns14_cdnskey_record(key);
+}
+fn dns_cds_delete_record(zone: &String, ttl: Int) -> DnsRawRecord {
+    return dns14_cds_delete_record(zone, ttl);
+}
+fn dns_cdnskey_delete_record(zone: &String, ttl: Int) -> DnsRawRecord {
+    return dns14_cdnskey_delete_record(zone, ttl);
+}
+fn dns_rrsig_labels(owner_wire: &String) -> Int {
+    return dns14_rrsig_labels(owner_wire);
+}
+fn dns_rrsig_sign(
+    rrset: &List<DnsRawRecord>,
+    key: &Dns14Key,
+    inception: Int,
+    expiration: Int
+) -> DnsRawRecord {
+    return dns14_rrsig_sign(rrset, key, inception, expiration);
+}
+type DnsSignedZone = Dns14SignedZone;
+fn dns_bad_signed(error: &String) -> Dns14SignedZone {
+    return dns14_bad_signed(error);
+}
+fn dns_is_dnssec_type(rtype: Int) -> Bool {
+    return dns14_is_dnssec_type(rtype);
+}
+fn dns_contains_wire(wires: &List<String>, wire: &String) -> Bool {
+    return dns14_contains_wire(wires, wire);
+}
+fn dns_contains_int(values: &List<Int>, value: Int) -> Bool {
+    return dns14_contains_int(values, value);
+}
+fn dns_strictly_below(child: &String, parent: &String) -> Bool {
+    return dns14_strictly_below(child, parent);
+}
+fn dns_soa_minimum(soa: &DnsRawRecord) -> Int {
+    return dns14_soa_minimum(soa);
+}
+fn dns_sign_zone(
+    zone: &Dns12Zone,
+    ksk: &Dns14Key,
+    zsk: &Dns14Key,
+    inception: Int,
+    expiration: Int
+) -> Dns14SignedZone {
+    return dns14_sign_zone(zone, ksk, zsk, inception, expiration);
+}
+fn dns_signature_seconds_left(expiration: Int, now: Int) -> Int {
+    return dns14_signature_seconds_left(expiration, now);
+}
+fn dns_resign_due(expiration: Int, now: Int, margin_s: Int) -> Bool {
+    return dns14_resign_due(expiration, now, margin_s);
+}
+fn dns_inception_for(now: Int, skew_s: Int) -> Int {
+    return dns14_inception_for(now, skew_s);
+}
+type DnsRollover = Dns14Rollover;
+fn dns_bad_rollover(error: &String) -> Dns14Rollover {
+    return dns14_bad_rollover(error);
+}
+fn dns_zsk_rollover(
+    published_at: Int,
+    dnskey_ttl: Int,
+    max_signed_ttl: Int
+) -> Dns14Rollover {
+    return dns14_zsk_rollover(published_at, dnskey_ttl, max_signed_ttl);
+}
+fn dns_ksk_rollover(
+    published_at: Int,
+    dnskey_ttl: Int,
+    parent_ds_ttl: Int
+) -> Dns14Rollover {
+    return dns14_ksk_rollover(published_at, dnskey_ttl, parent_ds_ttl);
+}
+fn dns_chr(b: Int) -> String {
+    return dns16_chr(b);
+}
+fn dns_nsec3param_rdata(
+    salt: &String,
+    iterations: Int,
+    opt_out: Bool
+) -> String {
+    return dns16_nsec3param_rdata(salt, iterations, opt_out);
+}
+fn dns_nsec3_rdata(
+    next_hash: &String,
+    bitmap: &String,
+    salt: &String,
+    iterations: Int,
+    opt_out: Bool
+) -> String {
+    return dns16_nsec3_rdata(next_hash, bitmap, salt, iterations, opt_out);
+}
+const DNS_ALG_RSASHA256: Int = DNS17_ALG_RSASHA256;
+const DNS_ALG_ECDSAP256SHA256: Int = DNS17_ALG_ECDSAP256SHA256;
+type DnsSignedData = Dns17SignedData;
+fn dns_signed_bad() -> Dns17SignedData {
+    return dns17_signed_bad();
+}
+fn dns_rrsig_record(
+    rrset: &List<DnsRawRecord>,
+    zone_wire: &String,
+    data: &Dns17SignedData,
+    signature: &String
+) -> DnsRawRecord {
+    return dns17_rrsig_record(rrset, zone_wire, data, signature);
+}
+type DnsEcdsaKey = Dns17EcdsaKey;
+fn dns_ecdsa_bad(error: &String) -> Dns17EcdsaKey {
+    return dns17_ecdsa_bad(error);
+}
+fn dns_ecdsa_key_from_private(
+    zone: &String,
+    private_key: &String,
+    is_ksk: Bool,
+    ttl: Int
+) -> Dns17EcdsaKey {
+    return dns17_ecdsa_key_from_private(zone, private_key, is_ksk, ttl);
+}
+fn dns_ecdsa_rrsig_sign(
+    rrset: &List<DnsRawRecord>,
+    key: &Dns17EcdsaKey,
+    inception: Int,
+    expiration: Int
+) -> DnsRawRecord {
+    return dns17_ecdsa_rrsig_sign(rrset, key, inception, expiration);
+}
+type DnsRsaKey = Dns17RsaKey;
+fn dns_rsa_bad(error: &String) -> Dns17RsaKey {
+    return dns17_rsa_bad(error);
+}
+fn dns_rsa_public_key(exponent: &String, modulus: &String) -> String {
+    return dns17_rsa_public_key(exponent, modulus);
+}
+fn dns_rsa_key_from_crt(
+    zone: &String,
+    modulus: &String,
+    public_exponent: &String,
+    p: &String,
+    q: &String,
+    dp: &String,
+    dq: &String,
+    qinv: &String,
+    is_ksk: Bool,
+    ttl: Int
+) -> Dns17RsaKey {
+    return dns17_rsa_key_from_crt(zone, modulus, public_exponent, p, q, dp, dq, qinv, is_ksk, ttl);
+}
+fn dns_rsa_rrsig_sign(
+    rrset: &List<DnsRawRecord>,
+    key: &Dns17RsaKey,
+    inception: Int,
+    expiration: Int
+) -> DnsRawRecord {
+    return dns17_rsa_rrsig_sign(rrset, key, inception, expiration);
+}
+const DNS_ALG_ECDSAP384SHA384: Int = DNS18_ALG_ECDSAP384SHA384;
+type DnsP384Key = Dns18P384Key;
+fn dns_p384_bad(error: &String) -> Dns18P384Key {
+    return dns18_p384_bad(error);
+}
+fn dns_p384_key_from_private(
+    zone: &String,
+    private_key: &String,
+    is_ksk: Bool,
+    ttl: Int
+) -> Dns18P384Key {
+    return dns18_p384_key_from_private(zone, private_key, is_ksk, ttl);
+}
+fn dns_p384_rrsig_sign(
+    rrset: &List<DnsRawRecord>,
+    key: &Dns18P384Key,
+    inception: Int,
+    expiration: Int
+) -> DnsRawRecord {
+    return dns18_p384_rrsig_sign(rrset, key, inception, expiration);
+}
+fn dns_p384_ds_record(
+    key: &Dns18P384Key,
+    digest_type: Int,
+    ttl: Int
+) -> DnsRawRecord {
+    return dns18_p384_ds_record(key, digest_type, ttl);
+}
+fn dns_signature_window_seconds(inception: Int, expiration: Int) -> Int {
+    return dns19_signature_window_seconds(inception, expiration);
+}
+fn dns_rrsig_time_state(now: Int, inception: Int, expiration: Int) -> Int {
+    return dns19_rrsig_time_state(now, inception, expiration);
+}
+fn dns_rrsig_wildcard_state(owner_wire: &String, labels_field: Int) -> Int {
+    return dns20_rrsig_wildcard_state(owner_wire, labels_field);
+}
+fn dns_wildcard_owner(owner_wire: &String, labels_field: Int) -> String {
+    return dns20_wildcard_owner(owner_wire, labels_field);
+}
+const DNS_ALG_ED448: Int = DNS26_ALG_ED448;
+fn dns_ed448_key_from_seed(
+    zone: &String,
+    seed: &String,
+    is_ksk: Bool,
+    ttl: Int
+) -> Dns14Key {
+    return dns26_ed448_key_from_seed(zone, seed, is_ksk, ttl);
+}
+fn dns_rrsig_verify(
+    rrset: &List<DnsRawRecord>,
+    rrsig: &DnsRawRecord,
+    key: &Dns14Key
+) -> Bool {
+    return dns26_rrsig_verify(rrset, rrsig, key);
+}

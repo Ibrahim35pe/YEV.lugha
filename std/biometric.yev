@@ -28,6 +28,16 @@
 //     removed), every outstanding token is invalidated -- the
 //     classic "new finger added by whoever held the unlocked
 //     phone" hole is closed by construction.
+//
+// Adapter status (closure36-c): DECISION/POLICY LAYER ONLY
+// in std. A real BiometricPrompt flow exists in
+// android/java/com/yev/tasks/YevHardwareSessions.java
+// (startBiometric, compile-verified, verdict only) but
+// nothing instantiates or calls it, the Tasks manifest
+// declares no USE_BIOMETRIC permission, and there is no
+// generic YEV-facing biometric channel yet; the C bridge
+// only probes fingerprint/face hardware facts. iOS
+// LocalAuthentication has no adapter.
 
 const BIO_KIND_NONE: Int = 0;
 const BIO_KIND_FINGERPRINT: Int = 1;

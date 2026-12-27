@@ -25,6 +25,15 @@
 //     as last_outcome and never increment the capture counter.
 
 // ---- outcomes ----
+//
+// Adapter status (closure36-c): DECISION LAYER ONLY in std.
+// A real Camera2 preview session exists in
+// android/java/com/yev/tasks/YevHardwareSessions.java
+// (startCameraPreview, compile-verified against android.jar)
+// but nothing instantiates or calls it, the Tasks manifest
+// declares no CAMERA permission, and there is no generic
+// YEV-facing camera channel yet; the C bridge only probes
+// camera hardware/permission facts. No capture path is wired.
 const CAM_OK: Int = 1;
 const CAM_DENIED: Int = 2;
 const CAM_CANCELLED: Int = 3;

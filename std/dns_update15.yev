@@ -1001,3 +1001,188 @@ fn dns17_gss_token_unwrap(data: &String)
         error: ""
     };
 }
+
+// ------------------------------------------------------------
+// Stable aliases (closure36-a): this unit's public names
+// historically carry the closure-batch number that added
+// them (e.g. the `11` in `dns11_...`). The names below are
+// the stable, batch-free spellings; each is a pure alias
+// (type alias, constant alias, or one-line forwarding
+// function) for the original, which keeps working
+// unchanged (additions only). Prefer the stable spelling
+// in new code. Note: a type alias names the type (usable
+// in signatures) but struct literals still use the
+// original struct name. 36 aliases in this unit.
+const DNS_KEY_STATIC: Int = DNS15_KEY_STATIC;
+const DNS_KEY_TKEY: Int = DNS15_KEY_TKEY;
+type DnsUpdateKey = Dns15UpdateKey;
+type DnsUpdatePolicy = Dns15UpdatePolicy;
+fn dns_policy_new(
+    require_tsig: Bool,
+    allow_weak_algorithms: Bool
+) -> Dns15UpdatePolicy {
+    return dns15_policy_new(require_tsig, allow_weak_algorithms);
+}
+fn dns_algorithm_weak(algorithm: &String) -> Bool {
+    return dns15_algorithm_weak(algorithm);
+}
+fn dns_name_in_zone(name: &String, zone: &String) -> Bool {
+    return dns15_name_in_zone(name, zone);
+}
+fn dns_clone_key(key: &Dns15UpdateKey) -> Dns15UpdateKey {
+    return dns15_clone_key(key);
+}
+fn dns_policy_add_key(
+    policy: &mut Dns15UpdatePolicy,
+    key: &Dns15UpdateKey
+) -> String {
+    return dns15_policy_add_key(policy, key);
+}
+fn dns_policy_find(policy: &Dns15UpdatePolicy, key_name: &String) -> Int {
+    return dns15_policy_find(policy, key_name);
+}
+fn dns_policy_revoke(
+    policy: &mut Dns15UpdatePolicy,
+    key_name: &String
+) -> Bool {
+    return dns15_policy_revoke(policy, key_name);
+}
+fn dns_policy_prune(policy: &mut Dns15UpdatePolicy, now: Int) -> Int {
+    return dns15_policy_prune(policy, now);
+}
+fn dns_type_is_sensitive(rtype: Int) -> Bool {
+    return dns15_type_is_sensitive(rtype);
+}
+fn dns_key_may_write(
+    key: &Dns15UpdateKey,
+    zone_name: &String,
+    record_name: &String,
+    rtype: Int,
+    is_delete: Bool
+) -> Bool {
+    return dns15_key_may_write(key, zone_name, record_name, rtype, is_delete);
+}
+fn dns_key_authorizes_update(
+    key: &Dns15UpdateKey,
+    update: &DnsUpdateMessage
+) -> String {
+    return dns15_key_authorizes_update(key, update);
+}
+fn dns_append_tsig_error(
+    message: &String,
+    key_name: &String,
+    algorithm: &String,
+    time_signed: Int,
+    fudge: Int,
+    mac: &String,
+    original_id: Int,
+    tsig_error: Int,
+    other: &String
+) -> String {
+    return dns15_append_tsig_error(message, key_name, algorithm, time_signed, fudge, mac, original_id, tsig_error, other);
+}
+fn dns_time48(value: Int) -> String {
+    return dns15_time48(value);
+}
+type DnsUpdateResult = Dns15UpdateResult;
+fn dns_result(
+    zone: &Dns12Zone,
+    response: &String,
+    rcode: Int,
+    tsig_error: Int,
+    applied: Bool,
+    changed: Bool,
+    key_name: &String,
+    reason: &String
+) -> Dns15UpdateResult {
+    return dns15_result(zone, response, rcode, tsig_error, applied, changed, key_name, reason);
+}
+fn dns_signed_error(
+    zone: &Dns12Zone,
+    unsigned_message: &String,
+    key: &Dns15UpdateKey,
+    tsig_error: Int,
+    other: &String,
+    now: Int,
+    request_mac: &String,
+    reason: &String
+) -> Dns15UpdateResult {
+    return dns15_signed_error(zone, unsigned_message, key, tsig_error, other, now, request_mac, reason);
+}
+fn dns_apply_signed_update(
+    zone: &mut Dns12Zone,
+    policy: &Dns15UpdatePolicy,
+    message: &String,
+    now: Int
+) -> Dns15UpdateResult {
+    return dns15_apply_signed_update(zone, policy, message, now);
+}
+type DnsTkeyResult = Dns15TkeyResult;
+fn dns_tkey_response(
+    request: &String,
+    tkey: &Dns11Tkey,
+    error_code: Int,
+    key_data: &String
+) -> String {
+    return dns15_tkey_response(request, tkey, error_code, key_data);
+}
+fn dns_install_tkey_key(
+    policy: &mut Dns15UpdatePolicy,
+    tkey: &Dns11Tkey,
+    secret: &String,
+    zone_name: &String,
+    subtree: &String,
+    allowed_types: &List<Int>,
+    can_delete: Bool
+) -> String {
+    return dns15_install_tkey_key(policy, tkey, secret, zone_name, subtree, allowed_types, can_delete);
+}
+fn dns_tkey_handle(
+    policy: &mut Dns15UpdatePolicy,
+    message: &String,
+    now: Int,
+    supported_modes: Int,
+    authenticated: Bool,
+    zone_name: &String,
+    subtree: &String,
+    allowed_types: &List<Int>,
+    can_delete: Bool
+) -> Dns15TkeyResult {
+    return dns15_tkey_handle(policy, message, now, supported_modes, authenticated, zone_name, subtree, allowed_types, can_delete);
+}
+fn dns_tkey_dh_install(
+    policy: &mut Dns15UpdatePolicy,
+    message: &String,
+    now: Int,
+    private_exponent: &String,
+    zone_name: &String,
+    subtree: &String,
+    allowed_types: &List<Int>,
+    can_delete: Bool
+) -> Dns15TkeyResult {
+    return dns15_tkey_dh_install(policy, message, now, private_exponent, zone_name, subtree, allowed_types, can_delete);
+}
+const DNS_GSS_MECH_KERBEROS5: Int = DNS17_GSS_MECH_KERBEROS5;
+const DNS_GSS_MECH_SPNEGO: Int = DNS17_GSS_MECH_SPNEGO;
+fn dns_der_length(len: Int) -> String {
+    return dns17_der_length(len);
+}
+fn dns_gss_mech_oid(mech: Int) -> String {
+    return dns17_gss_mech_oid(mech);
+}
+fn dns_gss_token_wrap(mech: Int, token: &String) -> String {
+    return dns17_gss_token_wrap(mech, token);
+}
+type DnsGssToken = Dns17GssToken;
+fn dns_gss_bad(error: &String) -> Dns17GssToken {
+    return dns17_gss_bad(error);
+}
+fn dns_der_length_at(data: &String, at: Int) -> Int {
+    return dns17_der_length_at(data, at);
+}
+fn dns_der_length_size(data: &String, at: Int) -> Int {
+    return dns17_der_length_size(data, at);
+}
+fn dns_gss_token_unwrap(data: &String) -> Dns17GssToken {
+    return dns17_gss_token_unwrap(data);
+}

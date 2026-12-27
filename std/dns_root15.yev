@@ -1048,3 +1048,146 @@ fn dns20_prefetch_due(ttl_s: Int, age_s: Int)
     }
     return 0;
 }
+
+// ------------------------------------------------------------
+// Stable aliases (closure36-a): this unit's public names
+// historically carry the closure-batch number that added
+// them (e.g. the `11` in `dns11_...`). The names below are
+// the stable, batch-free spellings; each is a pure alias
+// (type alias, constant alias, or one-line forwarding
+// function) for the original, which keeps working
+// unchanged (additions only). Prefer the stable spelling
+// in new code. Note: a type alias names the type (usable
+// in signatures) but struct literals still use the
+// original struct name. 42 aliases in this unit.
+const DNS_ACT_QUERY: Int = DNS15_ACT_QUERY;
+const DNS_ACT_ANSWER: Int = DNS15_ACT_ANSWER;
+const DNS_ACT_NXDOMAIN: Int = DNS15_ACT_NXDOMAIN;
+const DNS_ACT_NODATA: Int = DNS15_ACT_NODATA;
+const DNS_ACT_CNAME_RESTART: Int = DNS15_ACT_CNAME_RESTART;
+const DNS_ACT_GLUE_LOOKUP: Int = DNS15_ACT_GLUE_LOOKUP;
+const DNS_ACT_RETRY_TCP: Int = DNS15_ACT_RETRY_TCP;
+const DNS_ACT_SERVFAIL: Int = DNS15_ACT_SERVFAIL;
+type DnsRootHint = Dns15RootHint;
+fn dns_root_hints() -> List<Dns15RootHint> {
+    return dns15_root_hints();
+}
+fn dns_hint_addresses(
+    hints: &List<Dns15RootHint>,
+    prefer_ipv6: Bool
+) -> List<String> {
+    return dns15_hint_addresses(hints, prefer_ipv6);
+}
+fn dns_format_ipv4(rdata: &String) -> String {
+    return dns15_format_ipv4(rdata);
+}
+fn dns_format_ipv6(rdata: &String) -> String {
+    return dns15_format_ipv6(rdata);
+}
+fn dns_priming_due(last_primed: Int, now: Int, root_ns_ttl: Int) -> Bool {
+    return dns15_priming_due(last_primed, now, root_ns_ttl);
+}
+fn dns_clone_hints(hints: &List<Dns15RootHint>) -> List<Dns15RootHint> {
+    return dns15_clone_hints(hints);
+}
+fn dns_priming_apply(
+    hints: &List<Dns15RootHint>,
+    message: &String
+) -> List<Dns15RootHint> {
+    return dns15_priming_apply(hints, message);
+}
+type DnsRecursion = Dns15Recursion;
+type DnsDecision = Dns15Decision;
+fn dns_decision(action: Int, reason: &String) -> Dns15Decision {
+    return dns15_decision(action, reason);
+}
+fn dns_label_count(name: &String) -> Int {
+    return dns15_label_count(name);
+}
+fn dns_in_zone(name: &String, zone: &String) -> Bool {
+    return dns15_in_zone(name, zone);
+}
+fn dns_recursion_new(
+    qname: &String,
+    qtype: Int,
+    hints: &List<Dns15RootHint>,
+    prefer_ipv6: Bool,
+    minimisation: Bool
+) -> Dns15Recursion {
+    return dns15_recursion_new(qname, qtype, hints, prefer_ipv6, minimisation);
+}
+fn dns_server_tried(state: &Dns15Recursion, server: &String) -> Bool {
+    return dns15_server_tried(state, server);
+}
+fn dns_recursion_next(state: &mut Dns15Recursion) -> Dns15Decision {
+    return dns15_recursion_next(state);
+}
+fn dns_recursion_add_server(
+    state: &mut Dns15Recursion,
+    address: &String
+) -> Bool {
+    return dns15_recursion_add_server(state, address);
+}
+fn dns_fail_server(
+    state: &mut Dns15Recursion,
+    reason: &String
+) -> Dns15Decision {
+    return dns15_fail_server(state, reason);
+}
+fn dns_recursion_on_response(
+    state: &mut Dns15Recursion,
+    message: &String
+) -> Dns15Decision {
+    return dns15_recursion_on_response(state, message);
+}
+const DNS_RETRY_BASE_MS: Int = DNS17_RETRY_BASE_MS;
+const DNS_RETRY_CAP_MS: Int = DNS17_RETRY_CAP_MS;
+const DNS_UDP_NO_EDNS: Int = DNS17_UDP_NO_EDNS;
+const DNS_UDP_EDNS_DEFAULT: Int = DNS17_UDP_EDNS_DEFAULT;
+const DNS_UDP_EDNS_MAX: Int = DNS17_UDP_EDNS_MAX;
+fn dns_retry_timeout_ms(attempt: Int, jitter_ms: Int) -> Int {
+    return dns17_retry_timeout_ms(attempt, jitter_ms);
+}
+fn dns_recursion_deadline_ms(max_queries: Int) -> Int {
+    return dns17_recursion_deadline_ms(max_queries);
+}
+fn dns_recursion_timed_out(
+    state: &Dns15Recursion,
+    elapsed_ms: Int
+) -> Bool {
+    return dns17_recursion_timed_out(state, elapsed_ms);
+}
+fn dns_udp_payload_size(mtu_budget: Int) -> Int {
+    return dns17_udp_payload_size(mtu_budget);
+}
+fn dns_udp_response_action(
+    response_bytes: Int,
+    tc_bit: Bool,
+    advertised: Int
+) -> Int {
+    return dns17_udp_response_action(response_bytes, tc_bit, advertised);
+}
+fn dns_negative_cache_ttl(soa_ttl: Int, soa_minimum: Int, cap: Int) -> Int {
+    return dns19_negative_cache_ttl(soa_ttl, soa_minimum, cap);
+}
+fn dns_serve_stale_decision(
+    expired_for_s: Int,
+    stale_window_s: Int,
+    upstream_failed: Bool,
+    waited_ms: Int
+) -> Int {
+    return dns19_serve_stale_decision(expired_for_s, stale_window_s, upstream_failed, waited_ms);
+}
+fn dns_cache_remaining_ttl(ttl_s: Int, age_s: Int) -> Int {
+    return dns20_cache_remaining_ttl(ttl_s, age_s);
+}
+fn dns_cache_entry_state(
+    ttl_s: Int,
+    age_s: Int,
+    stale_window_s: Int
+) -> Int {
+    return dns20_cache_entry_state(ttl_s, age_s, stale_window_s);
+}
+fn dns_prefetch_due(ttl_s: Int, age_s: Int) -> Int {
+    return dns20_prefetch_due(ttl_s, age_s);
+}

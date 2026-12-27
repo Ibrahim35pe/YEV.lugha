@@ -722,3 +722,723 @@ fn adp_outcome_name(outcome: Int) -> String {
     }
     return "unknown";
 }
+
+// ---- closure batch 34 track B: yev.device / yev.media ----
+// Unified section 20.14 catalog + Mobile Extensions ch. 6/9.3
+// decision layer. Every interface the documents name is one
+// row here with its Android permission, consent, foreground /
+// background policy, minimum SDK and sensitivity, so the
+// permission broker, the manifest audit and the lifecycle
+// policy all read the same table the Android adapter
+// (YevHardwareSessions) implements. Per-engine models stay in
+// their units (camera/location/sensors/haptics/biometric/
+// media_session/video/photo/mobile); this layer decides
+// whether an operation may start, what must happen first, and
+// what a lifecycle event forces. No hardware is touched here;
+// hardware proof is the deferred device stage.
+
+const DM34_IMAGE_DECODE: Int = 1;
+const DM34_IMAGE_ENCODE: Int = 2;
+const DM34_AUDIO_PLAYER: Int = 3;
+const DM34_AUDIO_RECORDER: Int = 4;
+const DM34_VIDEO_PLAYER: Int = 5;
+const DM34_VIDEO_ENCODER: Int = 6;
+const DM34_CAMERA_CAPTURE: Int = 7;
+const DM34_MEDIA_PICKER: Int = 8;
+const DM34_LOCATION: Int = 9;
+const DM34_CAMERA_REQUEST: Int = 10;
+const DM34_SENSORS: Int = 11;
+const DM34_HAPTICS: Int = 12;
+const DM34_CLIPBOARD: Int = 13;
+const DM34_SHARE: Int = 14;
+const DM34_NOTIFICATIONS: Int = 15;
+const DM34_BIOMETRICS: Int = 16;
+const DM34_DEVICE_INFO: Int = 17;
+const DM34_INTERFACE_COUNT: Int = 17;
+
+fn dm34_interface_name(kind: Int) -> String {
+    if kind == DM34_IMAGE_DECODE {
+        return "ImageDecoder.decode";
+    }
+    if kind == DM34_IMAGE_ENCODE {
+        return "ImageEncoder.encode";
+    }
+    if kind == DM34_AUDIO_PLAYER {
+        return "AudioPlayer.play/pause/stop";
+    }
+    if kind == DM34_AUDIO_RECORDER {
+        return "AudioRecorder.start/stop";
+    }
+    if kind == DM34_VIDEO_PLAYER {
+        return "VideoPlayer.open/play/pause";
+    }
+    if kind == DM34_VIDEO_ENCODER {
+        return "VideoEncoder.encode";
+    }
+    if kind == DM34_CAMERA_CAPTURE {
+        return "Camera.capture";
+    }
+    if kind == DM34_MEDIA_PICKER {
+        return "MediaPicker.pick";
+    }
+    if kind == DM34_LOCATION {
+        return "location.current";
+    }
+    if kind == DM34_CAMERA_REQUEST {
+        return "camera.request";
+    }
+    if kind == DM34_SENSORS {
+        return "sensors.subscribe";
+    }
+    if kind == DM34_HAPTICS {
+        return "haptics.vibrate";
+    }
+    if kind == DM34_CLIPBOARD {
+        return "clipboard.read/write";
+    }
+    if kind == DM34_SHARE {
+        return "share.open";
+    }
+    if kind == DM34_NOTIFICATIONS {
+        return "notifications.schedule";
+    }
+    if kind == DM34_BIOMETRICS {
+        return "biometrics.authenticate";
+    }
+    if kind == DM34_DEVICE_INFO {
+        return "device.info";
+    }
+    return "";
+}
+
+// Android runtime permission for the interface, "" when none
+// is required (system picker / share sheet / own data /
+// normal permission). SDK-dependent rows are decided in
+// dm34_permission_for_sdk.
+fn dm34_permission(kind: Int) -> String {
+    if kind == DM34_AUDIO_RECORDER
+        || kind == DM34_VIDEO_ENCODER {
+        return "android.permission.RECORD_AUDIO";
+    }
+    if kind == DM34_CAMERA_CAPTURE
+        || kind == DM34_CAMERA_REQUEST {
+        return "android.permission.CAMERA";
+    }
+    if kind == DM34_LOCATION {
+        return "android.permission.ACCESS_FINE_LOCATION";
+    }
+    if kind == DM34_NOTIFICATIONS {
+        return "android.permission.POST_NOTIFICATIONS";
+    }
+    if kind == DM34_HAPTICS {
+        return "android.permission.VIBRATE";
+    }
+    if kind == DM34_BIOMETRICS {
+        return "android.permission.USE_BIOMETRIC";
+    }
+    return "";
+}
+
+fn dm34_permission_for_sdk(kind: Int, sdk: Int) -> String {
+    // POST_NOTIFICATIONS is a runtime permission only on
+    // API 33+; USE_BIOMETRIC is normal (install-time).
+    if kind == DM34_NOTIFICATIONS && sdk < 33 {
+        return "";
+    }
+    if kind == DM34_BIOMETRICS || kind == DM34_HAPTICS {
+        return "";
+    }
+    return dm34_permission(kind);
+}
+
+fn dm34_needs_consent(kind: Int) -> Bool {
+    return dm34_permission(kind).len() > 0
+        && kind != DM34_HAPTICS;
+}
+
+fn dm34_foreground_required(kind: Int) -> Bool {
+    // Capture, biometric prompt, clipboard read, picker and
+    // share sheet need a foreground UI; playback may continue
+    // in background under a media foreground service.
+    return kind == DM34_CAMERA_CAPTURE
+        || kind == DM34_CAMERA_REQUEST
+        || kind == DM34_AUDIO_RECORDER
+        || kind == DM34_VIDEO_ENCODER
+        || kind == DM34_MEDIA_PICKER
+        || kind == DM34_CLIPBOARD
+        || kind == DM34_SHARE
+        || kind == DM34_BIOMETRICS;
+}
+
+// Foreground-service type that may keep the interface alive
+// in background (Android 14 types), "" when background use
+// is not allowed at all.
+fn dm34_background_fgs_type(kind: Int) -> String {
+    if kind == DM34_AUDIO_PLAYER || kind == DM34_VIDEO_PLAYER {
+        return "mediaPlayback";
+    }
+    if kind == DM34_AUDIO_RECORDER {
+        return "microphone";
+    }
+    if kind == DM34_CAMERA_CAPTURE || kind == DM34_VIDEO_ENCODER {
+        return "camera";
+    }
+    if kind == DM34_LOCATION {
+        return "location";
+    }
+    return "";
+}
+
+fn dm34_min_sdk(kind: Int) -> Int {
+    if kind == DM34_BIOMETRICS {
+        return 28;
+    }
+    if kind == DM34_MEDIA_PICKER {
+        // System photo picker; SAF fallback below 33 is a
+        // strategy choice, not unavailability.
+        return 19;
+    }
+    if kind >= 1 && kind <= DM34_INTERFACE_COUNT {
+        return 21;
+    }
+    return 0;
+}
+
+fn dm34_sensitive(kind: Int) -> Bool {
+    // Privacy-manifest rows (Mobile 6.2 / 10.2): every use is
+    // recorded with its reason.
+    return kind == DM34_CAMERA_CAPTURE
+        || kind == DM34_CAMERA_REQUEST
+        || kind == DM34_AUDIO_RECORDER
+        || kind == DM34_VIDEO_ENCODER
+        || kind == DM34_LOCATION
+        || kind == DM34_BIOMETRICS
+        || kind == DM34_MEDIA_PICKER
+        || kind == DM34_CLIPBOARD
+        || kind == DM34_SENSORS;
+}
+
+struct Dm34Decision {
+    outcome: Int,
+    action: Int,
+    reason: String
+}
+
+fn dm34_decision(outcome: Int, action: Int,
+                 reason: &String) -> Dm34Decision {
+    return Dm34Decision { outcome: outcome, action: action,
+        reason: adp_copy(reason) };
+}
+
+// Permission-broker decision for one 20.14 operation (Mobile
+// 6.1/6.2): declared in manifest, reason shown, asked only at
+// moment of need, refusal disables only this feature, never
+// re-asked after denied-forever, hardware absence never
+// prompts, foreground rules enforced.
+fn dm34_decide(kind: Int, sdk: Int, has_hardware: Bool,
+               os_enabled: Bool, perm_state: Int,
+               foreground: Bool, fgs_running: Bool,
+               declared: Bool,
+               reason_given: Bool) -> Dm34Decision {
+    if kind < 1 || kind > DM34_INTERFACE_COUNT {
+        return dm34_decision(ADP_INVALID, ADP_ACT_UNAVAILABLE,
+                             &"unknown interface");
+    }
+    if sdk < dm34_min_sdk(kind) {
+        return dm34_decision(ADP_UNAVAILABLE,
+                             ADP_ACT_UNAVAILABLE,
+                             &"unsupported sdk");
+    }
+    if !has_hardware {
+        return dm34_decision(ADP_UNAVAILABLE,
+                             ADP_ACT_UNAVAILABLE,
+                             &"no hardware");
+    }
+    if !os_enabled {
+        return dm34_decision(ADP_UNAVAILABLE,
+                             ADP_ACT_UNAVAILABLE,
+                             &"disabled by system");
+    }
+    if dm34_foreground_required(kind) && !foreground
+        && !(fgs_running
+             && dm34_background_fgs_type(kind).len() > 0) {
+        return dm34_decision(ADP_NOT_READY, ADP_ACT_ASK_LATER,
+                             &"needs foreground");
+    }
+    let perm = dm34_permission_for_sdk(kind, sdk);
+    if perm.len() == 0 {
+        return dm34_decision(ADP_OK, ADP_ACT_READY, &"ready");
+    }
+    if !declared {
+        return dm34_decision(ADP_INVALID, ADP_ACT_UNAVAILABLE,
+                             &"not declared in manifest");
+    }
+    if perm_state == ADP_PERM_GRANTED {
+        return dm34_decision(ADP_OK, ADP_ACT_READY, &"ready");
+    }
+    if perm_state == ADP_PERM_LIMITED {
+        return dm34_decision(ADP_OK, ADP_ACT_USE_LIMITED,
+                             &"limited grant");
+    }
+    if perm_state == ADP_PERM_DENIED_FOREVER
+        || perm_state == ADP_PERM_NEEDS_SETTINGS {
+        return dm34_decision(ADP_DENIED, ADP_ACT_OPEN_SETTINGS,
+                             &"denied forever; settings only");
+    }
+    if perm_state == ADP_PERM_DENIED {
+        if reason_given {
+            return dm34_decision(ADP_DENIED, ADP_ACT_REQUEST,
+                                 &"re-request with rationale");
+        }
+        return dm34_decision(ADP_DENIED,
+                             ADP_ACT_SHOW_RATIONALE,
+                             &"show rationale first");
+    }
+    if perm_state == ADP_PERM_CANCELLED {
+        return dm34_decision(ADP_CANCELLED, ADP_ACT_ASK_LATER,
+                             &"request cancelled");
+    }
+    if perm_state == ADP_PERM_UNAVAILABLE {
+        return dm34_decision(ADP_UNAVAILABLE,
+                             ADP_ACT_UNAVAILABLE,
+                             &"permission unavailable");
+    }
+    if !reason_given && dm34_sensitive(kind) {
+        return dm34_decision(ADP_NOT_READY,
+                             ADP_ACT_SHOW_RATIONALE,
+                             &"explain reason before asking");
+    }
+    return dm34_decision(ADP_NOT_READY, ADP_ACT_REQUEST,
+                         &"ask at moment of need");
+}
+
+// Lifecycle forcing (Mobile ch. 8): what an app lifecycle
+// event must do to a live interface session.
+const DM34_LIFE_BACKGROUND: Int = 1;
+const DM34_LIFE_FOREGROUND: Int = 2;
+const DM34_LIFE_DESTROY: Int = 3;
+const DM34_LIFE_PERMISSION_REVOKED: Int = 4;
+const DM34_LIFE_LOW_MEMORY: Int = 5;
+const DM34_LIFE_CONTINUE: Int = 0;
+const DM34_LIFE_PAUSE: Int = 1;
+const DM34_LIFE_STOP: Int = 2;
+const DM34_LIFE_RELEASE: Int = 3;
+
+fn dm34_lifecycle_action(kind: Int, event: Int,
+                         fgs_running: Bool) -> Int {
+    if event == DM34_LIFE_DESTROY
+        || event == DM34_LIFE_PERMISSION_REVOKED {
+        return DM34_LIFE_RELEASE;
+    }
+    if event == DM34_LIFE_LOW_MEMORY {
+        if kind == DM34_IMAGE_DECODE
+            || kind == DM34_VIDEO_PLAYER
+            || kind == DM34_AUDIO_PLAYER {
+            return DM34_LIFE_PAUSE;
+        }
+        return DM34_LIFE_CONTINUE;
+    }
+    if event == DM34_LIFE_BACKGROUND {
+        if fgs_running
+            && dm34_background_fgs_type(kind).len() > 0 {
+            return DM34_LIFE_CONTINUE;
+        }
+        if kind == DM34_AUDIO_PLAYER
+            || kind == DM34_VIDEO_PLAYER {
+            return DM34_LIFE_PAUSE;
+        }
+        if dm34_foreground_required(kind)
+            || kind == DM34_SENSORS
+            || kind == DM34_LOCATION {
+            return DM34_LIFE_STOP;
+        }
+        return DM34_LIFE_CONTINUE;
+    }
+    return DM34_LIFE_CONTINUE;
+}
+
+// Manifest permissions for a set of opted-in interfaces
+// (least privilege, deduplicated, SDK-aware).
+fn dm34_manifest_permissions(kinds: &List<Int>,
+                             sdk: Int) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < kinds.len() {
+        let perm = dm34_permission_for_sdk(kinds[i], sdk);
+        if perm.len() > 0 {
+            var seen = false;
+            var j = 0;
+            while j < out.len() {
+                if out[j] == perm {
+                    seen = true;
+                }
+                j = j + 1;
+            }
+            if !seen {
+                out.push(adp_copy(&perm));
+            }
+        }
+        // Video recording needs CAMERA as well as microphone.
+        if kinds[i] == DM34_VIDEO_ENCODER {
+            let cam = "android.permission.CAMERA";
+            var seen2 = false;
+            var j2 = 0;
+            while j2 < out.len() {
+                if out[j2] == cam {
+                    seen2 = true;
+                }
+                j2 = j2 + 1;
+            }
+            if !seen2 {
+                out.push(adp_copy(&cam));
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn dm34_overdeclared_count(declared: &List<String>,
+                           kinds: &List<Int>,
+                           sdk: Int) -> Int {
+    let needed = dm34_manifest_permissions(kinds, sdk);
+    var extra = 0;
+    var i = 0;
+    while i < declared.len() {
+        var ok = false;
+        var j = 0;
+        while j < needed.len() {
+            if declared[i] == needed[j] {
+                ok = true;
+            }
+            j = j + 1;
+        }
+        if !ok {
+            extra = extra + 1;
+        }
+        i = i + 1;
+    }
+    return extra;
+}
+
+// ---- AudioRecorder state machine (20.14) ----
+// idle -> recording <-> paused -> stopped/cancelled; logical
+// clock supplied by caller; max duration/size auto-stop is a
+// named outcome, never silent truncation; meter peak is
+// clamped PCM16. Illegal transitions change nothing and are
+// counted.
+const DM34_REC_IDLE: Int = 0;
+const DM34_REC_RECORDING: Int = 1;
+const DM34_REC_PAUSED: Int = 2;
+const DM34_REC_STOPPED: Int = 3;
+const DM34_REC_CANCELLED: Int = 4;
+const DM34_REC_ERROR: Int = 5;
+
+struct Dm34Recorder {
+    state: Int,
+    sample_rate: Int,
+    channels: Int,
+    started_ms: Int,
+    accumulated_ms: Int,
+    max_duration_ms: Int,
+    max_bytes: Int,
+    peak: Int,
+    rejected: Int,
+    auto_stopped: Bool
+}
+
+fn dm34_recorder_new(sample_rate: Int, channels: Int,
+                     max_duration_ms: Int,
+                     max_bytes: Int) -> Dm34Recorder {
+    var rate = sample_rate;
+    if rate < 8000 {
+        rate = 8000;
+    }
+    if rate > 192000 {
+        rate = 192000;
+    }
+    var ch = channels;
+    if ch < 1 {
+        ch = 1;
+    }
+    if ch > 2 {
+        ch = 2;
+    }
+    return Dm34Recorder { state: DM34_REC_IDLE,
+        sample_rate: rate, channels: ch, started_ms: 0,
+        accumulated_ms: 0, max_duration_ms: max_duration_ms,
+        max_bytes: max_bytes, peak: 0, rejected: 0,
+        auto_stopped: false };
+}
+
+fn dm34_recorder_elapsed_ms(rec: &Dm34Recorder,
+                            now_ms: Int) -> Int {
+    if rec.state == DM34_REC_RECORDING {
+        var live = now_ms - rec.started_ms;
+        if live < 0 {
+            live = 0;
+        }
+        return rec.accumulated_ms + live;
+    }
+    return rec.accumulated_ms;
+}
+
+fn dm34_recorder_bytes(rec: &Dm34Recorder,
+                       now_ms: Int) -> Int {
+    // PCM16 bytes for the elapsed audio.
+    return dm34_recorder_elapsed_ms(rec, now_ms)
+        * rec.sample_rate * rec.channels * 2 / 1000;
+}
+
+fn dm34_recorder_start(rec: &mut Dm34Recorder,
+                       now_ms: Int) -> Bool {
+    if rec.state != DM34_REC_IDLE {
+        rec.rejected = rec.rejected + 1;
+        return false;
+    }
+    rec.state = DM34_REC_RECORDING;
+    rec.started_ms = now_ms;
+    return true;
+}
+
+fn dm34_recorder_pause(rec: &mut Dm34Recorder,
+                       now_ms: Int) -> Bool {
+    if rec.state != DM34_REC_RECORDING {
+        rec.rejected = rec.rejected + 1;
+        return false;
+    }
+    rec.accumulated_ms = dm34_recorder_elapsed_ms(rec, now_ms);
+    rec.state = DM34_REC_PAUSED;
+    return true;
+}
+
+fn dm34_recorder_resume(rec: &mut Dm34Recorder,
+                        now_ms: Int) -> Bool {
+    if rec.state != DM34_REC_PAUSED {
+        rec.rejected = rec.rejected + 1;
+        return false;
+    }
+    rec.started_ms = now_ms;
+    rec.state = DM34_REC_RECORDING;
+    return true;
+}
+
+fn dm34_recorder_stop(rec: &mut Dm34Recorder,
+                      now_ms: Int) -> Bool {
+    if rec.state != DM34_REC_RECORDING
+        && rec.state != DM34_REC_PAUSED {
+        rec.rejected = rec.rejected + 1;
+        return false;
+    }
+    rec.accumulated_ms = dm34_recorder_elapsed_ms(rec, now_ms);
+    rec.state = DM34_REC_STOPPED;
+    return true;
+}
+
+fn dm34_recorder_cancel(rec: &mut Dm34Recorder) -> Bool {
+    if rec.state != DM34_REC_RECORDING
+        && rec.state != DM34_REC_PAUSED
+        && rec.state != DM34_REC_IDLE {
+        rec.rejected = rec.rejected + 1;
+        return false;
+    }
+    rec.state = DM34_REC_CANCELLED;
+    rec.accumulated_ms = 0;
+    rec.peak = 0;
+    return true;
+}
+
+// Feed one meter peak and enforce limits. Returns true while
+// recording may continue; auto-stop sets auto_stopped.
+fn dm34_recorder_tick(rec: &mut Dm34Recorder, now_ms: Int,
+                      peak: Int) -> Bool {
+    if rec.state != DM34_REC_RECORDING {
+        return false;
+    }
+    var p = peak;
+    if p < 0 {
+        p = 0 - p;
+    }
+    if p > 32767 {
+        p = 32767;
+    }
+    if p > rec.peak {
+        rec.peak = p;
+    }
+    let elapsed = dm34_recorder_elapsed_ms(rec, now_ms);
+    if rec.max_duration_ms > 0
+        && elapsed >= rec.max_duration_ms {
+        rec.accumulated_ms = rec.max_duration_ms;
+        rec.state = DM34_REC_STOPPED;
+        rec.auto_stopped = true;
+        return false;
+    }
+    if rec.max_bytes > 0
+        && dm34_recorder_bytes(rec, now_ms) >= rec.max_bytes {
+        rec.accumulated_ms = elapsed;
+        rec.state = DM34_REC_STOPPED;
+        rec.auto_stopped = true;
+        return false;
+    }
+    return true;
+}
+
+fn dm34_recorder_fail(rec: &mut Dm34Recorder) -> Unit {
+    rec.state = DM34_REC_ERROR;
+}
+
+// ---- MediaPicker strategy (20.14, Mobile ch. 6) ----
+// Prefer the system picker (no permission); limited access is
+// never upgraded; selection bounds are enforced by name.
+const DM34_PICK_PHOTO_PICKER: Int = 1;
+const DM34_PICK_SAF: Int = 2;
+const DM34_PICK_LEGACY_PERMISSION: Int = 3;
+
+fn dm34_picker_strategy(sdk: Int, wants_video: Bool,
+                        wants_files: Bool) -> Int {
+    if wants_files {
+        return DM34_PICK_SAF;
+    }
+    if sdk >= 33 {
+        return DM34_PICK_PHOTO_PICKER;
+    }
+    return DM34_PICK_SAF;
+}
+
+fn dm34_picker_validate(max_items: Int, picked: Int,
+                        picked_video: Int,
+                        allow_video: Bool) -> Int {
+    if picked < 0 || picked_video < 0
+        || picked_video > picked {
+        return ADP_INVALID;
+    }
+    if picked == 0 {
+        return ADP_CANCELLED;
+    }
+    if max_items > 0 && picked > max_items {
+        return ADP_INVALID;
+    }
+    if picked_video > 0 && !allow_video {
+        return ADP_INVALID;
+    }
+    return ADP_OK;
+}
+
+// ---- Clipboard policy (20.14) ----
+// Android 10+: read only with window focus (foreground);
+// sensitive clips expire and are never logged.
+fn dm34_clipboard_may_read(sdk: Int, foreground: Bool,
+                           has_focus: Bool) -> Bool {
+    if sdk >= 29 {
+        return foreground && has_focus;
+    }
+    return foreground;
+}
+
+fn dm34_clipboard_expired(sensitive: Bool, age_ms: Int,
+                          ttl_ms: Int) -> Bool {
+    if !sensitive {
+        return false;
+    }
+    var ttl = ttl_ms;
+    if ttl <= 0 {
+        ttl = 60000;
+    }
+    return age_ms >= ttl;
+}
+
+// ---- Notifications schedule decision (20.14) ----
+fn dm34_notification_decide(sdk: Int, perm_state: Int,
+                            exact: Bool,
+                            exact_alarm_granted: Bool,
+                            delay_ms: Int) -> Dm34Decision {
+    if delay_ms < 0 {
+        return dm34_decision(ADP_INVALID, ADP_ACT_UNAVAILABLE,
+                             &"negative delay");
+    }
+    if sdk >= 33 && perm_state != ADP_PERM_GRANTED {
+        if perm_state == ADP_PERM_DENIED_FOREVER {
+            return dm34_decision(ADP_DENIED,
+                                 ADP_ACT_OPEN_SETTINGS,
+                                 &"notifications denied forever");
+        }
+        return dm34_decision(ADP_NOT_READY, ADP_ACT_REQUEST,
+                             &"ask POST_NOTIFICATIONS");
+    }
+    if exact && sdk >= 31 && !exact_alarm_granted {
+        // Fall back to inexact; never silently claim exact.
+        return dm34_decision(ADP_OK, ADP_ACT_USE_LIMITED,
+                             &"inexact fallback");
+    }
+    return dm34_decision(ADP_OK, ADP_ACT_READY, &"ready");
+}
+
+// ---- Codec format truth for ImageDecoder/Encoder ----
+// What std/media.yev actually decodes/encodes here; anything
+// else is unavailable, never guessed. WebP/HEIC/AVIF remain
+// named remainders (no codec in tree).
+fn dm34_image_format_supported(format: &String,
+                               encode: Bool) -> Bool {
+    let f = adp_lower(format);
+    if f == "jpeg" || f == "jpg" || f == "png"
+        || f == "bmp" || f == "gif" {
+        return true;
+    }
+    if !encode && (f == "ppm" || f == "pgm") {
+        return true;
+    }
+    return false;
+}
+
+fn adp_lower(s: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        var b = s.byte_at(i);
+        if b >= 65 && b <= 90 {
+            b = b + 32;
+        }
+        let pair = adp_u16le(b);
+        out = out + pair.slice(0, 1);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn adp_u16le(v: Int) -> String {
+    return byte_string(v & 255)
+        + byte_string((v >> 8) & 255);
+}
+
+// Device.capabilities aggregate: counts over capability
+// verdicts (ADP_CAP_*) for the interfaces an app opted into.
+struct Dm34CapabilitySummary {
+    ready: Int,
+    limited: Int,
+    needs_permission: Int,
+    unavailable: Int
+}
+
+fn dm34_capability_summary(verdicts: &List<Int>)
+    -> Dm34CapabilitySummary {
+    var ready = 0;
+    var limited = 0;
+    var needs = 0;
+    var unavail = 0;
+    var i = 0;
+    while i < verdicts.len() {
+        if verdicts[i] == ADP_CAP_READY {
+            ready = ready + 1;
+        } else if verdicts[i] == ADP_CAP_LIMITED_READY {
+            limited = limited + 1;
+        } else if verdicts[i] == ADP_CAP_NEEDS_PERMISSION {
+            needs = needs + 1;
+        } else {
+            unavail = unavail + 1;
+        }
+        i = i + 1;
+    }
+    return Dm34CapabilitySummary { ready: ready,
+        limited: limited, needs_permission: needs,
+        unavailable: unavail };
+}

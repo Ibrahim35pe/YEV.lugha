@@ -3952,3 +3952,828 @@ fn krb26_tcp_unframe(data: &String) -> Krb26TcpFrame {
         consumed: 4 + n
     };
 }
+
+// ------------------------------------------------------------
+// Stable aliases (closure36-a): this unit's public names
+// historically carry the closure-batch number that added
+// them (e.g. the `11` in `dns11_...`). The names below are
+// the stable, batch-free spellings; each is a pure alias
+// (type alias, constant alias, or one-line forwarding
+// function) for the original, which keeps working
+// unchanged (additions only). Prefer the stable spelling
+// in new code. Note: a type alias names the type (usable
+// in signatures) but struct literals still use the
+// original struct name. 215 aliases in this unit.
+fn dns_copy(s: &String) -> String {
+    return dns11_copy(s);
+}
+fn dns_u32be(value: Int) -> String {
+    return dns11_u32be(value);
+}
+fn dns_time48be(value: Int) -> String {
+    return dns11_time48be(value);
+}
+const DNS_ENVELOPE_MAX_UNSIGNED: Int = DNS11_ENVELOPE_MAX_UNSIGNED;
+type DnsEnvelopeResult = Dns11EnvelopeResult;
+fn dns_envelope_fail(code: Int, reason: &String) -> Dns11EnvelopeResult {
+    return dns11_envelope_fail(code, reason);
+}
+fn dns_append_tsig(
+    message: &String,
+    key_name: &String,
+    algorithm: &String,
+    time_signed: Int,
+    fudge: Int,
+    mac: &String,
+    original_id: Int
+) -> String {
+    return dns11_append_tsig(message, key_name, algorithm, time_signed, fudge, mac, original_id);
+}
+fn dns_envelope_mac_input(
+    prior_mac: &String,
+    pending: &List<String>,
+    current_unsigned: &String,
+    time_signed: Int,
+    fudge: Int
+) -> String {
+    return dns11_envelope_mac_input(prior_mac, pending, current_unsigned, time_signed, fudge);
+}
+type DnsEnvelopeSigner = Dns11EnvelopeSigner;
+fn dns_envelope_signer_new(
+    key_name: &String,
+    algorithm: &String,
+    key_material: &String
+) -> Dns11EnvelopeSigner {
+    return dns11_envelope_signer_new(key_name, algorithm, key_material);
+}
+fn dns_envelope_sign_first(
+    signer: &mut Dns11EnvelopeSigner,
+    message: &String,
+    time_signed: Int,
+    fudge: Int,
+    request_mac: &String
+) -> String {
+    return dns11_envelope_sign_first(signer, message, time_signed, fudge, request_mac);
+}
+fn dns_envelope_add_unsigned(
+    signer: &mut Dns11EnvelopeSigner,
+    message: &String
+) -> String {
+    return dns11_envelope_add_unsigned(signer, message);
+}
+fn dns_envelope_must_sign(signer: &Dns11EnvelopeSigner) -> Bool {
+    return dns11_envelope_must_sign(signer);
+}
+fn dns_envelope_sign_next(
+    signer: &mut Dns11EnvelopeSigner,
+    message: &String,
+    time_signed: Int,
+    fudge: Int,
+    final: Bool
+) -> String {
+    return dns11_envelope_sign_next(signer, message, time_signed, fudge, final);
+}
+type DnsEnvelopeVerifier = Dns11EnvelopeVerifier;
+fn dns_envelope_verifier_new(
+    key_name: &String,
+    algorithm: &String,
+    key_material: &String
+) -> Dns11EnvelopeVerifier {
+    return dns11_envelope_verifier_new(key_name, algorithm, key_material);
+}
+fn dns_envelope_verify_first(
+    verifier: &mut Dns11EnvelopeVerifier,
+    message: &String,
+    now: Int,
+    request_mac: &String
+) -> Dns11EnvelopeResult {
+    return dns11_envelope_verify_first(verifier, message, now, request_mac);
+}
+fn dns_envelope_accept_unsigned(
+    verifier: &mut Dns11EnvelopeVerifier,
+    message: &String
+) -> Dns11EnvelopeResult {
+    return dns11_envelope_accept_unsigned(verifier, message);
+}
+fn dns_envelope_verify_next(
+    verifier: &mut Dns11EnvelopeVerifier,
+    message: &String,
+    now: Int
+) -> Dns11EnvelopeResult {
+    return dns11_envelope_verify_next(verifier, message, now);
+}
+fn dns_envelope_verifier_finish(
+    verifier: &Dns11EnvelopeVerifier
+) -> Dns11EnvelopeResult {
+    return dns11_envelope_verifier_finish(verifier);
+}
+const DNS_TKEY_MODE_SERVER_ASSIGNMENT: Int = DNS11_TKEY_MODE_SERVER_ASSIGNMENT;
+const DNS_TKEY_MODE_DIFFIE_HELLMAN: Int = DNS11_TKEY_MODE_DIFFIE_HELLMAN;
+const DNS_TKEY_MODE_GSSAPI: Int = DNS11_TKEY_MODE_GSSAPI;
+const DNS_TKEY_MODE_RESOLVER_ASSIGNMENT: Int = DNS11_TKEY_MODE_RESOLVER_ASSIGNMENT;
+const DNS_TKEY_MODE_KEY_DELETION: Int = DNS11_TKEY_MODE_KEY_DELETION;
+const DNS_TSIG_ERROR_BADSIG: Int = DNS11_TSIG_ERROR_BADSIG;
+const DNS_TSIG_ERROR_BADKEY: Int = DNS11_TSIG_ERROR_BADKEY;
+const DNS_TSIG_ERROR_BADTIME: Int = DNS11_TSIG_ERROR_BADTIME;
+const DNS_TSIG_ERROR_BADMODE: Int = DNS11_TSIG_ERROR_BADMODE;
+const DNS_TSIG_ERROR_BADNAME: Int = DNS11_TSIG_ERROR_BADNAME;
+const DNS_TSIG_ERROR_BADALG: Int = DNS11_TSIG_ERROR_BADALG;
+const DNS_TSIG_ERROR_BADTRUNC: Int = DNS11_TSIG_ERROR_BADTRUNC;
+fn dns_tkey_mode_name(mode: Int) -> String {
+    return dns11_tkey_mode_name(mode);
+}
+fn dns_extended_error_name(code: Int) -> String {
+    return dns11_extended_error_name(code);
+}
+type DnsTkey = Dns11Tkey;
+fn dns_tkey_error(message: &String) -> Dns11Tkey {
+    return dns11_tkey_error(message);
+}
+fn dns_tkey_build_query(
+    id: Int,
+    key_name: &String,
+    algorithm: &String,
+    inception: Int,
+    expiration: Int,
+    mode: Int,
+    error_code: Int,
+    key_data: &String,
+    other: &String
+) -> String {
+    return dns11_tkey_build_query(id, key_name, algorithm, inception, expiration, mode, error_code, key_data, other);
+}
+fn dns_tkey_parse(message: &String) -> Dns11Tkey {
+    return dns11_tkey_parse(message);
+}
+const DNS_TKEY_ACT_REJECT: Int = DNS11_TKEY_ACT_REJECT;
+const DNS_TKEY_ACT_EXPECT_KEY_RR: Int = DNS11_TKEY_ACT_EXPECT_KEY_RR;
+const DNS_TKEY_ACT_FERRY_TOKEN: Int = DNS11_TKEY_ACT_FERRY_TOKEN;
+const DNS_TKEY_ACT_INSTALL_KEY: Int = DNS11_TKEY_ACT_INSTALL_KEY;
+const DNS_TKEY_ACT_DELETE_KEY: Int = DNS11_TKEY_ACT_DELETE_KEY;
+type DnsTkeyDecision = Dns11TkeyDecision;
+fn dns_tkey_decide(
+    request: &Dns11Tkey,
+    now: Int,
+    supported_modes: Int,
+    key_exists: Bool,
+    authenticated: Bool
+) -> Dns11TkeyDecision {
+    return dns11_tkey_decide(request, now, supported_modes, key_exists, authenticated);
+}
+fn dns_doh2_headers(method: &String) -> List<Http2Header> {
+    return dns11_doh2_headers(method);
+}
+fn dns_doh2_parse_response(
+    status: Int,
+    headers: &List<Http2Header>,
+    body: &String,
+    name: &String,
+    qtype: Int
+) -> DnsRawMessage {
+    return dns11_doh2_parse_response(status, headers, body, name, qtype);
+}
+fn dns_doh2_request(
+    conn: &mut Http2Conn,
+    scheme: &String,
+    path: &String,
+    host_header: &String,
+    method: &String,
+    name: &String,
+    qtype: Int
+) -> DnsRawMessage {
+    return dns11_doh2_request(conn, scheme, path, host_header, method, name, qtype);
+}
+fn dns_doh2_resolve(
+    dial_host: &String,
+    port: Int,
+    server_name: &String,
+    ca_pem: &String,
+    path: &String,
+    host_header: &String,
+    method: &String,
+    name: &String,
+    qtype: Int
+) -> DnsRawMessage {
+    return dns11_doh2_resolve(dial_host, port, server_name, ca_pem, path, host_header, method, name, qtype);
+}
+fn dns_doh2_resolve_h2c_loopback(
+    host: &String,
+    port: Int,
+    path: &String,
+    host_header: &String,
+    method: &String,
+    name: &String,
+    qtype: Int
+) -> DnsRawMessage {
+    return dns11_doh2_resolve_h2c_loopback(host, port, path, host_header, method, name, qtype);
+}
+const DNS_TYPE_KEY: Int = DNS11_TYPE_KEY;
+const DNS_KEY_PROTOCOL_RESERVED: Int = DNS11_KEY_PROTOCOL_RESERVED;
+const DNS_KEY_PROTOCOL_TLS: Int = DNS11_KEY_PROTOCOL_TLS;
+const DNS_KEY_PROTOCOL_EMAIL: Int = DNS11_KEY_PROTOCOL_EMAIL;
+const DNS_KEY_PROTOCOL_DNSSEC: Int = DNS11_KEY_PROTOCOL_DNSSEC;
+const DNS_KEY_PROTOCOL_IPSEC: Int = DNS11_KEY_PROTOCOL_IPSEC;
+const DNS_KEY_PROTOCOL_ALL: Int = DNS11_KEY_PROTOCOL_ALL;
+const DNS_KEY_ALGORITHM_DH: Int = DNS11_KEY_ALGORITHM_DH;
+const DNS_TKEY_ACT_DH_KEY_READY: Int = DNS11_TKEY_ACT_DH_KEY_READY;
+fn dns_key_protocol_name(protocol: Int) -> String {
+    return dns11_key_protocol_name(protocol);
+}
+fn dns_key_algorithm_name(algorithm: Int) -> String {
+    return dns11_key_algorithm_name(algorithm);
+}
+fn dns_lower(s: &String) -> String {
+    return dns11_lower(s);
+}
+type DnsKeyRr = Dns11KeyRr;
+fn dns_key_error(message: &String) -> Dns11KeyRr {
+    return dns11_key_error(message);
+}
+fn dns_key_rdata(
+    flags: Int,
+    protocol: Int,
+    algorithm: Int,
+    public_key: &String
+) -> String {
+    return dns11_key_rdata(flags, protocol, algorithm, public_key);
+}
+fn dns_key_parse_rdata(rdata: &String) -> Dns11KeyRr {
+    return dns11_key_parse_rdata(rdata);
+}
+fn dns_key_build_message(
+    id: Int,
+    owner: &String,
+    flags: Int,
+    protocol: Int,
+    algorithm: Int,
+    public_key: &String
+) -> String {
+    return dns11_key_build_message(id, owner, flags, protocol, algorithm, public_key);
+}
+fn dns_key_parse_message(message: &String) -> Dns11KeyRr {
+    return dns11_key_parse_message(message);
+}
+type DnsDhKey = Dns11DhKey;
+fn dns_dh_error(message: &String) -> Dns11DhKey {
+    return dns11_dh_error(message);
+}
+fn dns_bigint_compare(a: &String, b: &String) -> Int {
+    return dns11_bigint_compare(a, b);
+}
+fn dns_dh_key_validate(
+    prime: &String,
+    generator: &String,
+    public_value: &String
+) -> String {
+    return dns11_dh_key_validate(prime, generator, public_value);
+}
+fn dns_dh_key_encode(
+    prime: &String,
+    generator: &String,
+    public_value: &String
+) -> String {
+    return dns11_dh_key_encode(prime, generator, public_value);
+}
+fn dns_dh_key_decode(public_key: &String) -> Dns11DhKey {
+    return dns11_dh_key_decode(public_key);
+}
+fn dns_tkey_dh_decide(
+    request: &Dns11Tkey,
+    key: &Dns11KeyRr
+) -> Dns11TkeyDecision {
+    return dns11_tkey_dh_decide(request, key);
+}
+type DnsDhSecret = Dns11DhSecret;
+fn dns_dh_secret_error(message: &String) -> Dns11DhSecret {
+    return dns11_dh_secret_error(message);
+}
+fn dns_bigint_strip(s: &String) -> String {
+    return dns11_bigint_strip(s);
+}
+fn dns_bigint_minus_one(s: &String) -> String {
+    return dns11_bigint_minus_one(s);
+}
+fn dns_mont_limbs(s: &String, n: Int) -> List<Int> {
+    return dns11_mont_limbs(s, n);
+}
+fn dns_mont_bytes(limbs: &List<Int>, byte_len: Int) -> String {
+    return dns11_mont_bytes(limbs, byte_len);
+}
+fn dns_mont_cmp(a: &List<Int>, b: &List<Int>) -> Int {
+    return dns11_mont_cmp(a, b);
+}
+fn dns_mont_sub(a: &mut List<Int>, b: &List<Int>) -> Unit {
+    dns11_mont_sub(a, b);
+}
+fn dns_mont_double(a: &mut List<Int>, p: &List<Int>) -> Unit {
+    dns11_mont_double(a, p);
+}
+fn dns_mont_mul(
+    a: &List<Int>,
+    b: &List<Int>,
+    p: &List<Int>,
+    p_prime: Int
+) -> List<Int> {
+    return dns11_mont_mul(a, b, p, p_prime);
+}
+fn dns_dh_modpow(
+    prime_in: &String,
+    base_in: &String,
+    exponent_in: &String
+) -> Dns11DhSecret {
+    return dns11_dh_modpow(prime_in, base_in, exponent_in);
+}
+fn dns_dh_public_value(
+    prime: &String,
+    generator: &String,
+    private_exponent: &String
+) -> Dns11DhSecret {
+    return dns11_dh_public_value(prime, generator, private_exponent);
+}
+fn dns_dh_shared_secret(
+    prime: &String,
+    peer_public: &String,
+    private_exponent: &String
+) -> Dns11DhSecret {
+    return dns11_dh_shared_secret(prime, peer_public, private_exponent);
+}
+fn dns_dh_shared_from_key(
+    key: &Dns11DhKey,
+    private_exponent: &String
+) -> Dns11DhSecret {
+    return dns11_dh_shared_from_key(key, private_exponent);
+}
+const KRB_ETYPE_AES128: Int = KRB26_ETYPE_AES128;
+const KRB_ETYPE_AES256: Int = KRB26_ETYPE_AES256;
+const KRB_PA_TGS_REQ: Int = KRB26_PA_TGS_REQ;
+const KRB_PA_ENC_TIMESTAMP: Int = KRB26_PA_ENC_TIMESTAMP;
+const KRB_PA_ETYPE_INFO2: Int = KRB26_PA_ETYPE_INFO2;
+const KRB_USAGE_PA_ENC_TIMESTAMP: Int = KRB26_USAGE_PA_ENC_TIMESTAMP;
+const KRB_USAGE_TICKET: Int = KRB26_USAGE_TICKET;
+const KRB_USAGE_AS_REP: Int = KRB26_USAGE_AS_REP;
+const KRB_USAGE_TGS_AUTHENTICATOR: Int = KRB26_USAGE_TGS_AUTHENTICATOR;
+const KRB_USAGE_TGS_REP: Int = KRB26_USAGE_TGS_REP;
+const KRB_USAGE_AP_AUTHENTICATOR: Int = KRB26_USAGE_AP_AUTHENTICATOR;
+const KRB_USAGE_AP_REP: Int = KRB26_USAGE_AP_REP;
+const KRB_USAGE_GSS_ACCEPTOR_SEAL: Int = KRB26_USAGE_GSS_ACCEPTOR_SEAL;
+const KRB_USAGE_GSS_ACCEPTOR_SIGN: Int = KRB26_USAGE_GSS_ACCEPTOR_SIGN;
+const KRB_USAGE_GSS_INITIATOR_SEAL: Int = KRB26_USAGE_GSS_INITIATOR_SEAL;
+const KRB_USAGE_GSS_INITIATOR_SIGN: Int = KRB26_USAGE_GSS_INITIATOR_SIGN;
+type KrbKey = Krb26Key;
+fn krb_key_len(etype: Int) -> Int {
+    return krb26_key_len(etype);
+}
+fn krb_key_valid(key: &Krb26Key) -> Bool {
+    return krb26_key_valid(key);
+}
+fn krb_copy(s: &String) -> String {
+    return krb26_copy(s);
+}
+fn krb_zeros(n: Int) -> String {
+    return krb26_zeros(n);
+}
+fn krb_xor(a: &String, b: &String) -> String {
+    return krb26_xor(a, b);
+}
+fn krb_sha1(data: &String) -> String {
+    return krb26_sha1(data);
+}
+fn krb_hmac_sha1(key: &String, data: &String) -> String {
+    return krb26_hmac_sha1(key, data);
+}
+fn krb_rotate_right(data: &String, bits: Int) -> String {
+    return krb26_rotate_right(data, bits);
+}
+fn krb_nfold(data: &String, out_len: Int) -> String {
+    return krb26_nfold(data, out_len);
+}
+fn krb_aes_block(key: &String, block: &String, encrypt: Bool) -> String {
+    return krb26_aes_block(key, block, encrypt);
+}
+fn krb_dk(key: &Krb26Key, constant: &String) -> String {
+    return krb26_dk(key, constant);
+}
+fn krb_usage_constant(usage: Int, kind: Int) -> String {
+    return krb26_usage_constant(usage, kind);
+}
+fn krb_derive(key: &Krb26Key, usage: Int, kind: Int) -> Krb26Key {
+    return krb26_derive(key, usage, kind);
+}
+fn krb_cts_encrypt(key: &String, plaintext: &String) -> String {
+    return krb26_cts_encrypt(key, plaintext);
+}
+fn krb_cts_decrypt(key: &String, ciphertext: &String) -> String {
+    return krb26_cts_decrypt(key, ciphertext);
+}
+fn krb_encrypt(
+    key: &Krb26Key,
+    usage: Int,
+    plaintext: &String,
+    confounder: &String
+) -> String {
+    return krb26_encrypt(key, usage, plaintext, confounder);
+}
+fn krb_decrypt(key: &Krb26Key, usage: Int, ciphertext: &String) -> String {
+    return krb26_decrypt(key, usage, ciphertext);
+}
+fn krb_checksum(key: &Krb26Key, usage: Int, data: &String) -> String {
+    return krb26_checksum(key, usage, data);
+}
+fn krb_random_confounder() -> String {
+    return krb26_random_confounder();
+}
+fn krb_pbkdf2_sha1(
+    password: &String,
+    salt: &String,
+    iterations: Int,
+    out_len: Int
+) -> String {
+    return krb26_pbkdf2_sha1(password, salt, iterations, out_len);
+}
+fn krb_string_to_key(
+    etype: Int,
+    password: &String,
+    salt: &String,
+    iterations: Int
+) -> Krb26Key {
+    return krb26_string_to_key(etype, password, salt, iterations);
+}
+fn krb_default_salt(realm: &String, components: &List<String>) -> String {
+    return krb26_default_salt(realm, components);
+}
+fn krb_der_len(n: Int) -> String {
+    return krb26_der_len(n);
+}
+fn krb_tlv(tag: Int, content: &String) -> String {
+    return krb26_tlv(tag, content);
+}
+fn krb_ctx(n: Int, content: &String) -> String {
+    return krb26_ctx(n, content);
+}
+fn krb_app(n: Int, content: &String) -> String {
+    return krb26_app(n, content);
+}
+fn krb_seq(content: &String) -> String {
+    return krb26_seq(content);
+}
+fn krb_der_int(value: Int) -> String {
+    return krb26_der_int(value);
+}
+fn krb_der_octet(data: &String) -> String {
+    return krb26_der_octet(data);
+}
+fn krb_der_general_string(s: &String) -> String {
+    return krb26_der_general_string(s);
+}
+fn krb_der_flags(flags: Int) -> String {
+    return krb26_der_flags(flags);
+}
+fn krb_generalized_time(epoch: Int) -> String {
+    return krb26_generalized_time(epoch);
+}
+fn krb_pad(value: Int, width: Int) -> String {
+    return krb26_pad(value, width);
+}
+fn krb_der_time(epoch: Int) -> String {
+    return krb26_der_time(epoch);
+}
+fn krb_parse_generalized_time(text: &String) -> Int {
+    return krb26_parse_generalized_time(text);
+}
+type KrbTlv = Krb26Tlv;
+fn krb_bad_tlv() -> Krb26Tlv {
+    return krb26_bad_tlv();
+}
+fn krb_read_tlv(data: &String, at: Int) -> Krb26Tlv {
+    return krb26_read_tlv(data, at);
+}
+type KrbField = Krb26Field;
+fn krb_ctx_field(body: &String, n: Int) -> Krb26Field {
+    return krb26_ctx_field(body, n);
+}
+fn krb_ctx_unwrap(body: &String, n: Int) -> Krb26Tlv {
+    return krb26_ctx_unwrap(body, n);
+}
+fn krb_field_int(body: &String, n: Int) -> Int {
+    return krb26_field_int(body, n);
+}
+fn krb_field_string(body: &String, n: Int, tag: Int) -> Krb26Field {
+    return krb26_field_string(body, n, tag);
+}
+fn krb_field_time(body: &String, n: Int) -> Int {
+    return krb26_field_time(body, n);
+}
+fn krb_field_flags(body: &String, n: Int) -> Int {
+    return krb26_field_flags(body, n);
+}
+fn krb_bad_principal() -> Krb26Principal {
+    return krb26_bad_principal();
+}
+fn krb_bad_encrypted() -> Krb26Encrypted {
+    return krb26_bad_encrypted();
+}
+fn krb_bad_error() -> Krb26Error {
+    return krb26_bad_error();
+}
+fn krb_bad_etype_info() -> Krb26EtypeInfo {
+    return krb26_bad_etype_info();
+}
+fn krb_bad_ap_rep() -> Krb26ApRep {
+    return krb26_bad_ap_rep();
+}
+fn krb_bad_gss_mic() -> Krb26GssMic {
+    return krb26_bad_gss_mic();
+}
+fn krb_bad_gss_unwrap() -> Krb26GssUnwrap {
+    return krb26_bad_gss_unwrap();
+}
+fn krb_bad_gss_tsig() -> Krb26GssTsigResult {
+    return krb26_bad_gss_tsig();
+}
+fn krb_bad_tcp_frame() -> Krb26TcpFrame {
+    return krb26_bad_tcp_frame();
+}
+fn krb_principal_der(name_type: Int, components: &List<String>) -> String {
+    return krb26_principal_der(name_type, components);
+}
+type KrbPrincipal = Krb26Principal;
+fn krb_parse_principal(body: &String, n: Int) -> Krb26Principal {
+    return krb26_parse_principal(body, n);
+}
+fn krb_components_equal(a: &List<String>, b: &List<String>) -> Bool {
+    return krb26_components_equal(a, b);
+}
+fn krb_encrypted_data_der(
+    etype: Int,
+    kvno: Int,
+    cipher: &String
+) -> String {
+    return krb26_encrypted_data_der(etype, kvno, cipher);
+}
+type KrbEncrypted = Krb26Encrypted;
+fn krb_parse_encrypted_field(body: &String, n: Int) -> Krb26Encrypted {
+    return krb26_parse_encrypted_field(body, n);
+}
+fn krb_encryption_key_der(key: &Krb26Key) -> String {
+    return krb26_encryption_key_der(key);
+}
+fn krb_parse_encryption_key(body: &String, n: Int) -> Krb26Key {
+    return krb26_parse_encryption_key(body, n);
+}
+fn krb_pa_data_der(pa_type: Int, value: &String) -> String {
+    return krb26_pa_data_der(pa_type, value);
+}
+type KrbPaData = Krb26PaData;
+fn krb_parse_pa_sequence(body: &String, n: Int) -> List<Krb26PaData> {
+    return krb26_parse_pa_sequence(body, n);
+}
+type KrbTicket = Krb26Ticket;
+fn krb_bad_ticket() -> Krb26Ticket {
+    return krb26_bad_ticket();
+}
+fn krb_parse_ticket(raw: &String) -> Krb26Ticket {
+    return krb26_parse_ticket(raw);
+}
+fn krb_build_ticket(
+    realm: &String,
+    sname: &List<String>,
+    service_key: &Krb26Key,
+    kvno: Int,
+    enc_part: &String,
+    confounder: &String
+) -> String {
+    return krb26_build_ticket(realm, sname, service_key, kvno, enc_part, confounder);
+}
+fn krb_enc_ticket_part_der(
+    flags: Int,
+    session: &Krb26Key,
+    crealm: &String,
+    cname: &List<String>,
+    authtime: Int,
+    starttime: Int,
+    endtime: Int,
+    renew_till: Int
+) -> String {
+    return krb26_enc_ticket_part_der(flags, session, crealm, cname, authtime, starttime, endtime, renew_till);
+}
+type KrbCred = Krb26Cred;
+fn krb_bad_cred(error: &String) -> Krb26Cred {
+    return krb26_bad_cred(error);
+}
+fn krb_kdc_req_body(
+    cname: &List<String>,
+    realm: &String,
+    sname: &List<String>,
+    till: Int,
+    nonce: Int,
+    etypes: &List<Int>,
+    options: Int
+) -> String {
+    return krb26_kdc_req_body(cname, realm, sname, till, nonce, etypes, options);
+}
+fn krb_kdc_req(
+    msg_type: Int,
+    app_tag: Int,
+    padata: &List<Krb26PaData>,
+    body_der: &String
+) -> String {
+    return krb26_kdc_req(msg_type, app_tag, padata, body_der);
+}
+fn krb_pa_enc_timestamp(
+    key: &Krb26Key,
+    epoch: Int,
+    usec: Int,
+    confounder: &String
+) -> String {
+    return krb26_pa_enc_timestamp(key, epoch, usec, confounder);
+}
+fn krb_as_req(
+    cname: &List<String>,
+    realm: &String,
+    till: Int,
+    nonce: Int,
+    etypes: &List<Int>,
+    padata: &List<Krb26PaData>
+) -> String {
+    return krb26_as_req(cname, realm, till, nonce, etypes, padata);
+}
+fn krb_authenticator_der(
+    crealm: &String,
+    cname: &List<String>,
+    checksum_type: Int,
+    checksum: &String,
+    cusec: Int,
+    ctime: Int,
+    subkey: &Krb26Key,
+    seq_number: Int
+) -> String {
+    return krb26_authenticator_der(crealm, cname, checksum_type, checksum, cusec, ctime, subkey, seq_number);
+}
+fn krb_ap_req(
+    cred: &Krb26Cred,
+    usage: Int,
+    ctime: Int,
+    cusec: Int,
+    confounder: &String,
+    mutual: Bool,
+    subkey: &Krb26Key,
+    seq_number: Int,
+    gss_flags: Int
+) -> String {
+    return krb26_ap_req(cred, usage, ctime, cusec, confounder, mutual, subkey, seq_number, gss_flags);
+}
+fn krb_tgs_req(
+    tgt: &Krb26Cred,
+    sname: &List<String>,
+    till: Int,
+    nonce: Int,
+    etypes: &List<Int>,
+    ctime: Int,
+    cusec: Int,
+    confounder: &String
+) -> String {
+    return krb26_tgs_req(tgt, sname, till, nonce, etypes, ctime, cusec, confounder);
+}
+type KrbError = Krb26Error;
+fn krb_parse_error(data: &String) -> Krb26Error {
+    return krb26_parse_error(data);
+}
+type KrbEtypeInfo = Krb26EtypeInfo;
+fn krb_etype_info2(
+    padata: &List<Krb26PaData>,
+    etype: Int
+) -> Krb26EtypeInfo {
+    return krb26_etype_info2(padata, etype);
+}
+fn krb_parse_kdc_rep(
+    data: &String,
+    key: &Krb26Key,
+    expected_msg_type: Int,
+    expected_nonce: Int
+) -> Krb26Cred {
+    return krb26_parse_kdc_rep(data, key, expected_msg_type, expected_nonce);
+}
+type KrbApResult = Krb26ApResult;
+fn krb_bad_ap(error: &String) -> Krb26ApResult {
+    return krb26_bad_ap(error);
+}
+fn krb_ap_verify(
+    ap_req: &String,
+    service_key: &Krb26Key,
+    usage: Int,
+    now: Int,
+    skew_seconds: Int,
+    replay: &mut List<String>
+) -> Krb26ApResult {
+    return krb26_ap_verify(ap_req, service_key, usage, now, skew_seconds, replay);
+}
+fn krb_ap_rep(
+    session: &Krb26Key,
+    ctime: Int,
+    cusec: Int,
+    subkey: &Krb26Key,
+    seq_number: Int,
+    confounder: &String
+) -> String {
+    return krb26_ap_rep(session, ctime, cusec, subkey, seq_number, confounder);
+}
+type KrbApRep = Krb26ApRep;
+fn krb_parse_ap_rep(data: &String, session: &Krb26Key) -> Krb26ApRep {
+    return krb26_parse_ap_rep(data, session);
+}
+fn krb_gss_init_token(ap_req: &String) -> String {
+    return krb26_gss_init_token(ap_req);
+}
+fn krb_gss_parse_init_token(token: &String) -> String {
+    return krb26_gss_parse_init_token(token);
+}
+fn krb_gss_seq_bytes(seq: Int) -> String {
+    return krb26_gss_seq_bytes(seq);
+}
+fn krb_gss_read_seq(data: &String, at: Int) -> Int {
+    return krb26_gss_read_seq(data, at);
+}
+fn krb_gss_mic(
+    key: &Krb26Key,
+    initiator: Bool,
+    seq: Int,
+    message: &String
+) -> String {
+    return krb26_gss_mic(key, initiator, seq, message);
+}
+type KrbGssMic = Krb26GssMic;
+fn krb_gss_verify_mic(
+    key: &Krb26Key,
+    token: &String,
+    message: &String,
+    expect_acceptor: Bool
+) -> Krb26GssMic {
+    return krb26_gss_verify_mic(key, token, message, expect_acceptor);
+}
+fn krb_gss_wrap(
+    key: &Krb26Key,
+    initiator: Bool,
+    seq: Int,
+    data: &String,
+    seal: Bool,
+    confounder: &String
+) -> String {
+    return krb26_gss_wrap(key, initiator, seq, data, seal, confounder);
+}
+type KrbGssUnwrap = Krb26GssUnwrap;
+fn krb_gss_unwrap(
+    key: &Krb26Key,
+    token: &String,
+    expect_acceptor: Bool
+) -> Krb26GssUnwrap {
+    return krb26_gss_unwrap(key, token, expect_acceptor);
+}
+fn krb_gss_tkey_query(
+    id: Int,
+    key_name: &String,
+    ap_req: &String,
+    inception: Int,
+    expiration: Int
+) -> String {
+    return krb26_gss_tkey_query(id, key_name, ap_req, inception, expiration);
+}
+fn krb_gss_tkey_response(
+    id: Int,
+    key_name: &String,
+    ap_rep: &String,
+    inception: Int,
+    expiration: Int,
+    error_code: Int
+) -> String {
+    return krb26_gss_tkey_response(id, key_name, ap_rep, inception, expiration, error_code);
+}
+fn krb_gss_tsig_sign(
+    message: &String,
+    key_name: &String,
+    key: &Krb26Key,
+    initiator: Bool,
+    seq: Int,
+    time_signed: Int,
+    fudge: Int,
+    prior_mac: &String
+) -> String {
+    return krb26_gss_tsig_sign(message, key_name, key, initiator, seq, time_signed, fudge, prior_mac);
+}
+type KrbGssTsigResult = Krb26GssTsigResult;
+fn krb_gss_tsig_verify(
+    message: &String,
+    key_name: &String,
+    key: &Krb26Key,
+    expect_acceptor: Bool,
+    now: Int,
+    prior_mac: &String
+) -> Krb26GssTsigResult {
+    return krb26_gss_tsig_verify(message, key_name, key, expect_acceptor, now, prior_mac);
+}
+fn krb_tcp_frame(message: &String) -> String {
+    return krb26_tcp_frame(message);
+}
+type KrbTcpFrame = Krb26TcpFrame;
+fn krb_tcp_unframe(data: &String) -> Krb26TcpFrame {
+    return krb26_tcp_unframe(data);
+}
