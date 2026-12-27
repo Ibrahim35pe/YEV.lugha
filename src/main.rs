@@ -6910,7 +6910,7 @@ fn usage_text() -> String {
          \x20 yevc verify <package-dir>\n\
          \x20 yevc sbom <project-dir> [--format cyclonedx|spdx] [-o <file>]\n\
          \x20 yevc audit <project-dir> [--json]\n\
-         \x20 yevc plugin-run <plugin.yev> --capability <cap> [--input <s>] [--permissions a,b] [--timeout-ms <ms>] [--work-dir <dir>]\n\
+         \x20 yevc plugin-run <plugin.yev> --capability <cap> [--input <s>] [--permissions a,b] [--timeout-ms <ms>] [--host-abi <n>] [--work-dir <dir>]\n\
          \x20 yevc bench <file.yev|project-dir> [--runs N] [--warmup N] [--opt] [--json] [-- args...]\n\
          \x20 yevc trace <file.yev> [--fn <name>] [--all] [--json] [-- args...]\n\
          \x20 yevc profile <file.yev> [--fn <name>] [--all] [--json] [-- args...]\n\
@@ -7354,41 +7354,452 @@ fn cmd_prove_contracts(path: &str, src: &str, files: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Closure batch 33 helpers for `plugin-run`: the
+/// runner's manifest validation mirrors
+/// `std/plugin.yev` exactly (before batch 33 it was a
+/// lax prefix scan: duplicate `@plugin`/`@entry`
+/// last-won, bad names/versions, unknown directives,
+/// `@depends`/`@abi`/`@hook` silently ignored).
+fn plugin_manifest_name_valid(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name.as_bytes()[0].is_ascii_lowercase()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+fn plugin_manifest_entry_valid(entry: &str) -> bool {
+    !entry.is_empty()
+        && entry.len() <= 64
+        && (entry.as_bytes()[0].is_ascii_alphabetic() || entry.as_bytes()[0] == b'_')
+        && entry
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Strict Semantic Versioning 2.0.0, mirroring
+/// `plugin_semver_parse` in std/plugin.yev.
+fn plugin_manifest_version_valid(version: &str) -> bool {
+    let ident_ok =
+        |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    let mut rest = version;
+    if let Some(plus) = rest.find('+') {
+        if !rest[plus + 1..].split('.').all(ident_ok) {
+            return false;
+        }
+        rest = &rest[..plus];
+    }
+    if let Some(dash) = rest.find('-') {
+        let pre = &rest[dash + 1..];
+        for id in pre.split('.') {
+            if !ident_ok(id) {
+                return false;
+            }
+            if id.bytes().all(|b| b.is_ascii_digit()) && id.len() > 1 && id.starts_with('0') {
+                return false;
+            }
+        }
+        rest = &rest[..dash];
+    }
+    let parts: Vec<&str> = rest.split('.').collect();
+    parts.len() == 3
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && part.len() <= 9
+                && part.bytes().all(|b| b.is_ascii_digit())
+                && (part.len() == 1 || !part.starts_with('0'))
+        })
+}
+
+/// Declared on a code line (`fn name(` / `pub fn name(`),
+/// comments stripped, mirroring `plugin_entry_declared`.
+fn plugin_fn_declared(source: &str, entry: &str) -> bool {
+    for line in source.lines() {
+        let code = line.split("//").next().unwrap_or("");
+        let mut rest = code.trim();
+        if let Some(stripped) = rest.strip_prefix("pub ") {
+            rest = stripped.trim_start();
+        }
+        if let Some(after) = rest.strip_prefix("fn ") {
+            let after = after.trim_start();
+            if let Some(tail) = after.strip_prefix(entry) {
+                if tail.trim_start().starts_with('(') {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+struct PluginManifestRs {
+    name: String,
+    version: String,
+    capabilities: Vec<String>,
+    permissions: Vec<String>,
+    depends: Vec<String>,
+    abi: u64,
+    init_hook: String,
+    shutdown_hook: String,
+    entry: String,
+    entries: Vec<(String, String)>,
+}
+
+fn plugin_parse_manifest_rs(source: &str) -> Result<PluginManifestRs, String> {
+    let mut manifest = PluginManifestRs {
+        name: String::new(),
+        version: String::new(),
+        capabilities: Vec::new(),
+        permissions: Vec::new(),
+        depends: Vec::new(),
+        abi: 0,
+        init_hook: String::new(),
+        shutdown_hook: String::new(),
+        entry: String::new(),
+        entries: Vec::new(),
+    };
+    let mut seen_plugin = false;
+    let mut seen_name = false;
+    let mut seen_version = false;
+    for line in source.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("//") else {
+            continue;
+        };
+        let rest = rest.trim();
+        if !rest.starts_with('@') {
+            continue;
+        }
+        let words: Vec<&str> = rest.split_whitespace().collect();
+        match words[0] {
+            "@plugin" => {
+                if seen_plugin {
+                    return Err("duplicate @plugin directive".into());
+                }
+                seen_plugin = true;
+                for word in &words[1..] {
+                    if let Some(v) = word.strip_prefix("name=") {
+                        if seen_name {
+                            return Err("duplicate name= field".into());
+                        }
+                        seen_name = true;
+                        manifest.name = v.to_string();
+                    } else if let Some(v) = word.strip_prefix("version=") {
+                        if seen_version {
+                            return Err("duplicate version= field".into());
+                        }
+                        seen_version = true;
+                        manifest.version = v.to_string();
+                    } else {
+                        return Err("unknown @plugin field".into());
+                    }
+                }
+            }
+            "@capability" => {
+                if words.len() != 2 || !plugin_manifest_name_valid(words[1]) {
+                    return Err("malformed @capability".into());
+                }
+                if manifest.capabilities.iter().any(|c| c == words[1]) {
+                    return Err("duplicate capability".into());
+                }
+                manifest.capabilities.push(words[1].to_string());
+            }
+            "@permission" => {
+                if words.len() != 2 {
+                    return Err("malformed @permission".into());
+                }
+                if manifest.permissions.iter().any(|p| p == words[1]) {
+                    return Err("duplicate permission".into());
+                }
+                manifest.permissions.push(words[1].to_string());
+            }
+            "@depends" => {
+                if words.len() < 2 {
+                    return Err("malformed @depends (want capability@range)".into());
+                }
+                let req = words[1..].join(" ");
+                let Some(at) = req.find('@') else {
+                    return Err("malformed @depends (want capability@range)".into());
+                };
+                if !plugin_manifest_name_valid(&req[..at]) || req[at + 1..].is_empty() {
+                    return Err("malformed @depends (want capability@range)".into());
+                }
+                if manifest
+                    .depends
+                    .iter()
+                    .any(|d| d.split('@').next() == Some(&req[..at]))
+                {
+                    return Err("duplicate @depends capability".into());
+                }
+                manifest.depends.push(req);
+            }
+            "@abi" => {
+                if words.len() != 2 || manifest.abi != 0 {
+                    return Err("malformed or duplicate @abi".into());
+                }
+                match words[1].parse::<u64>() {
+                    Ok(v) if v >= 1 => manifest.abi = v,
+                    _ => return Err("@abi takes a positive integer".into()),
+                }
+            }
+            "@hook" => {
+                if words.len() != 3 {
+                    return Err("malformed @hook (want @hook init|shutdown <fn>)".into());
+                }
+                match words[1] {
+                    "init" if manifest.init_hook.is_empty() => {
+                        manifest.init_hook = words[2].to_string()
+                    }
+                    "shutdown" if manifest.shutdown_hook.is_empty() => {
+                        manifest.shutdown_hook = words[2].to_string()
+                    }
+                    _ => return Err("malformed or duplicate @hook".into()),
+                }
+            }
+            "@entry" => {
+                if words.len() != 2 || !manifest.entry.is_empty() {
+                    return Err("malformed or duplicate @entry".into());
+                }
+                manifest.entry = words[1].to_string();
+            }
+            "@entry-for" => {
+                if words.len() != 3 || !plugin_manifest_name_valid(words[1]) {
+                    return Err("malformed @entry-for (want @entry-for \
+                         <capability> <fn>)"
+                        .into());
+                }
+                if manifest.entries.iter().any(|(cap, _)| cap == words[1]) {
+                    return Err("duplicate @entry-for capability".into());
+                }
+                manifest
+                    .entries
+                    .push((words[1].to_string(), words[2].to_string()));
+            }
+            other => return Err(format!("unknown directive: {other}")),
+        }
+    }
+    if !seen_plugin {
+        return Err("missing @plugin directive".into());
+    }
+    if !plugin_manifest_name_valid(&manifest.name) {
+        return Err("invalid plugin name".into());
+    }
+    if !plugin_manifest_version_valid(&manifest.version) {
+        return Err("invalid plugin version (want MAJOR.MINOR.PATCH)".into());
+    }
+    if manifest.capabilities.is_empty() {
+        return Err("plugin declares no capability".into());
+    }
+    if manifest.entry.is_empty() && manifest.entries.is_empty() {
+        return Err("missing @entry directive".into());
+    }
+    if !manifest.entry.is_empty() && !plugin_manifest_entry_valid(&manifest.entry) {
+        return Err("invalid @entry name".into());
+    }
+    for (cap, func) in &manifest.entries {
+        if !manifest.capabilities.contains(cap) {
+            return Err(format!("@entry-for undeclared capability: {cap}"));
+        }
+        if !plugin_manifest_entry_valid(func) {
+            return Err(format!("invalid @entry-for function name: {func}"));
+        }
+    }
+    if manifest.entry.is_empty() {
+        for cap in &manifest.capabilities {
+            if !manifest.entries.iter().any(|(c, _)| c == cap) {
+                return Err(format!(
+                    "capability has no entry (no @entry and no \
+                     @entry-for): {cap}"
+                ));
+            }
+        }
+    }
+    for hook in [&manifest.init_hook, &manifest.shutdown_hook] {
+        if !hook.is_empty() && !plugin_manifest_entry_valid(hook) {
+            return Err(format!("invalid @hook function name: {hook}"));
+        }
+    }
+    Ok(manifest)
+}
+
+/// Plain relative imports of one source file:
+/// `import "path";` lines only. Any other import form
+/// (alias, names, `pkg:`, `generated:`) is an error
+/// naming the line, so nothing is silently unaudited.
+fn plugin_plain_imports(source: &str) -> Result<Vec<String>, String> {
+    let mut imports = Vec::new();
+    for line in source.lines() {
+        let trimmed = line.trim_start();
+        let Some(rest) = trimmed.strip_prefix("import") else {
+            continue;
+        };
+        if !rest.starts_with(|c: char| c.is_whitespace() || c == '"') {
+            continue;
+        }
+        let rest = rest.trim_start();
+        let Some(rest) = rest.strip_prefix('"') else {
+            return Err(format!(
+                "sandbox: only plain relative imports are allowed \
+                 in isolated plugins: {}",
+                trimmed.trim()
+            ));
+        };
+        let Some(end) = rest.find('"') else {
+            return Err(format!(
+                "sandbox: malformed import in isolated plugin: {}",
+                trimmed.trim()
+            ));
+        };
+        let path = &rest[..end];
+        let tail = rest[end + 1..].trim();
+        if !(tail.is_empty() || tail == ";" || tail.starts_with("//")) {
+            return Err(format!(
+                "sandbox: only plain relative imports are allowed \
+                 in isolated plugins: {}",
+                trimmed.trim()
+            ));
+        }
+        imports.push(path.to_string());
+    }
+    Ok(imports)
+}
+
+/// Lexical audit of one plugin file against the
+/// permissions the plugin *declared* (closure batch 33:
+/// before this the audit gated on the host-granted set,
+/// so a plugin could use a capability it never declared
+/// whenever the host granted it). Annotations and macro
+/// invocations are refused like the std audit, and
+/// `async`/`await` are caught as keyword tokens (the
+/// identifier scan never saw them).
+fn plugin_audit_source(source: &str, declared: &[String], label: &str) -> Result<(), String> {
+    if let Ok(toks) = lexer::lex(source) {
+        for (i, token) in toks.iter().enumerate() {
+            match &token.tok {
+                lexer::Tok::Async | lexer::Tok::Await => {
+                    return Err(format!(
+                        "sandbox: async/await is refused in isolated \
+                         plugin source ({label})"
+                    ));
+                }
+                lexer::Tok::At => {
+                    let annotation_at = i == 0
+                        || matches!(
+                            toks[i - 1].tok,
+                            lexer::Tok::Semi | lexer::Tok::LBrace | lexer::Tok::RBrace
+                        );
+                    if annotation_at {
+                        return Err(format!(
+                            "sandbox: annotations are refused in \
+                             isolated plugin source ({label})"
+                        ));
+                    }
+                }
+                lexer::Tok::Ident(name) => {
+                    if matches!(toks.get(i + 1).map(|t| &t.tok), Some(lexer::Tok::Bang))
+                        && matches!(toks.get(i + 2).map(|t| &t.tok), Some(lexer::Tok::LParen))
+                    {
+                        return Err(format!(
+                            "sandbox: macro invocation `{name}!` is \
+                             refused in isolated plugin source ({label})"
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for ident in source_identifiers(source) {
+        if ident == "main" {
+            return Err(format!(
+                "sandbox: plugin must not define `main` (the isolated \
+                 runner owns it) ({label})"
+            ));
+        }
+        if matches!(
+            ident.as_str(),
+            "spawn"
+                | "spawn_cancellable"
+                | "exit"
+                | "panic"
+                | "assert"
+                | "assert_eq"
+                | "assert_ne"
+                | "actor"
+                | "macro"
+        ) {
+            return Err(format!(
+                "sandbox: `{ident}` is refused in isolated plugin \
+                 source ({label})"
+            ));
+        }
+        let needed = build_script_permission_for(&ident);
+        if needed == "!" {
+            return Err(format!(
+                "sandbox: `{ident}` is refused in isolated plugin \
+                 source ({label})"
+            ));
+        }
+        if !needed.is_empty() && !declared.iter().any(|g| g == needed) {
+            return Err(format!(
+                "sandbox: `{ident}` needs permission `{needed}` \
+                 which the plugin did not declare ({label})"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// `yevc plugin-run <plugin.yev> --capability <cap>
 /// [--input <s>] [--permissions a,b] [--timeout-ms n]
-/// [--work-dir <dir>]` (closure batch 27, stage 7
-/// plugin runtime isolation): execute plugin source
-/// isolated from the host. The manifest comments
-/// (`@plugin`, `@capability`, `@permission`, `@entry`,
-/// the std/plugin.yev format) are validated, the
-/// capability must be declared, every declared
-/// permission must be host-granted via
-/// `--permissions`, and the lexical sandbox audit
-/// (identifier permission scan; imports, `main`,
-/// spawn/panic/assert/async/extern/unsafe/macro and
-/// ungranted builtin families refused) runs over the
-/// source. The entry `fn <entry>(argument: String) ->
-/// String` is then compiled into its own binary and
-/// run as a child process in the same OS sandbox as
-/// build scripts (Linux Landlock/seccomp/namespaces
-/// where probed and reported, cleared environment,
-/// writes confined to a fresh output directory,
-/// reads confined there too unless `storage-read`
-/// was granted for the plugin's directory, network
-/// only with the `network` permission), with a
-/// wall-clock timeout that kills the whole process
-/// group and a 1 MiB output cap. Plugin stdout is
-/// the command stdout; a crash, timeout or refusal
-/// is a named error and exit 1, never a host crash.
-/// On platforms without probed sandbox layers the
-/// run is process isolation + audit + cleared env +
-/// timeout, reported as exactly that on stderr.
+/// [--host-abi n] [--work-dir <dir>]` (closure batch
+/// 27, stage 7 plugin runtime isolation; batch 33
+/// closure): execute plugin source isolated from the
+/// host. The manifest is validated exactly as
+/// `std/plugin.yev` validates it (name, strict semver,
+/// capabilities, permissions, `@depends`, `@abi`,
+/// `@hook`, `@entry` / per-capability `@entry-for`, no
+/// duplicates or unknown directives); the capability
+/// must be declared and every declared permission
+/// host-granted via `--permissions`. The lexical audit
+/// gates builtin families on the *declared* permissions
+/// (least privilege: a host grant the plugin never
+/// declared unlocks nothing), over the plugin file and
+/// every file it imports: plain relative imports are
+/// allowed when they resolve inside the plugin's own
+/// directory (symlink escapes refused), are audited
+/// the same way, and are staged preserving their
+/// relative paths. `@hook init`/`shutdown` functions
+/// run inside the child around the entry; a declared
+/// `@abi` needs `--host-abi` at least as large;
+/// `@depends` is refused by name (one plugin cannot
+/// satisfy another plugin's dependency — the registry
+/// in std/plugin.yev is that surface). The entry
+/// `fn <entry>(argument: String) -> String` is compiled
+/// into its own binary and run as a child process in
+/// the same OS sandbox as build scripts (Linux
+/// Landlock/seccomp/namespaces where probed and
+/// reported, cleared environment, network only with a
+/// declared+granted `network` permission, reads of the
+/// plugin directory only with `storage-read`, the
+/// output directory writable only with declared
+/// `storage-write`), with a wall-clock timeout that
+/// kills the whole process group and a 1 MiB cap on
+/// stdout and stderr enforced while the child runs.
+/// Plugin stdout is the command stdout; a crash,
+/// timeout or refusal is a named error and exit 1,
+/// never a host crash. On platforms without probed
+/// sandbox layers the run is process isolation + audit
+/// + cleared env + timeout, reported as exactly that
+/// on stderr.
 fn cmd_plugin_run(args: &[String]) -> ExitCode {
     let mut path: Option<String> = None;
     let mut capability: Option<String> = None;
     let mut input = String::new();
     let mut granted: Vec<String> = Vec::new();
     let mut timeout_ms: u64 = 10_000;
+    let mut host_abi: Option<u64> = None;
     let mut work_dir: Option<std::path::PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
@@ -7429,6 +7840,11 @@ fn cmd_plugin_run(args: &[String]) -> ExitCode {
                 Some(v) if v > 0 && v <= 600_000 => timeout_ms = v,
                 _ => return usage_error("`plugin-run --timeout-ms` needs 1..600000"),
             }
+        } else if arg.starts_with("--host-abi") {
+            match take(&mut i, "--host-abi").and_then(|v| v.parse::<u64>().ok()) {
+                Some(v) if v >= 1 => host_abi = Some(v),
+                _ => return usage_error("`plugin-run --host-abi` needs a positive integer"),
+            }
         } else if arg.starts_with("--work-dir") {
             match take(&mut i, "--work-dir") {
                 Some(v) => work_dir = Some(std::path::PathBuf::from(v)),
@@ -7446,7 +7862,8 @@ fn cmd_plugin_run(args: &[String]) -> ExitCode {
     let (Some(path), Some(capability)) = (path, capability) else {
         return usage_error(
             "`plugin-run` takes <plugin.yev> --capability <cap> [--input <s>] \
-             [--permissions a,b] [--timeout-ms <ms>] [--work-dir <dir>]",
+             [--permissions a,b] [--timeout-ms <ms>] [--host-abi <n>] \
+             [--work-dir <dir>]",
         );
     };
     let known = [
@@ -7468,49 +7885,22 @@ fn cmd_plugin_run(args: &[String]) -> ExitCode {
         Ok(s) => s,
         Err(code) => return code,
     };
-    // Manifest from header comments (std/plugin.yev
-    // format).
-    let mut name = String::new();
-    let mut capabilities: Vec<String> = Vec::new();
-    let mut declared: Vec<String> = Vec::new();
-    let mut entry = String::new();
-    for line in src.lines() {
-        let line = line.trim();
-        let Some(rest) = line.strip_prefix("//") else {
-            continue;
-        };
-        let rest = rest.trim();
-        if let Some(fields) = rest.strip_prefix("@plugin") {
-            for field in fields.split_whitespace() {
-                if let Some(v) = field.strip_prefix("name=") {
-                    name = v.to_string();
-                }
-            }
-        } else if let Some(v) = rest.strip_prefix("@capability") {
-            capabilities.push(v.trim().to_string());
-        } else if let Some(v) = rest.strip_prefix("@permission") {
-            declared.push(v.trim().to_string());
-        } else if let Some(v) = rest.strip_prefix("@entry") {
-            entry = v.trim().to_string();
-        }
-    }
     let refuse = |msg: String| -> ExitCode {
         eprintln!("yevc: plugin-run: {msg}");
         ExitCode::from(1)
     };
-    if name.is_empty() {
-        return refuse(format!("{path} declares no @plugin name"));
-    }
-    if entry.is_empty() {
-        return refuse(format!("plugin `{name}` declares no @entry"));
-    }
-    if !capabilities.iter().any(|c| c == &capability) {
+    let manifest = match plugin_parse_manifest_rs(&src) {
+        Ok(m) => m,
+        Err(e) => return refuse(format!("invalid plugin manifest: {e}")),
+    };
+    let name = manifest.name.clone();
+    if !manifest.capabilities.contains(&capability) {
         return refuse(format!(
             "plugin `{name}` does not declare capability `{capability}` (declared: {})",
-            capabilities.join(", ")
+            manifest.capabilities.join(", ")
         ));
     }
-    for permission in &declared {
+    for permission in &manifest.permissions {
         if !known.contains(&permission.as_str()) {
             return refuse(format!(
                 "plugin `{name}` declares unknown permission `{permission}`"
@@ -7523,59 +7913,145 @@ fn cmd_plugin_run(args: &[String]) -> ExitCode {
             ));
         }
     }
-    // Lexical sandbox audit over the plugin source.
-    for line in src.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("import ") || trimmed.starts_with("import\"") {
-            return refuse(format!(
-                "sandbox: import refused (isolated plugins are self-contained): {}",
-                trimmed.trim()
-            ));
-        }
-    }
-    let idents = source_identifiers(&src);
-    if idents.iter().any(|id| id == "main") {
-        return refuse(
-            "sandbox: plugin must not define `main` (the isolated runner owns it)".to_string(),
-        );
-    }
-    if !idents.iter().any(|id| id == &entry) {
+    if let Some(req) = manifest.depends.first() {
         return refuse(format!(
-            "plugin `{name}` entry `{entry}` is not declared in the source"
+            "plugin `{name}` depends on `{req}`, which a single-plugin \
+             isolated run cannot satisfy; load it through the \
+             std/plugin.yev registry with its dependencies"
         ));
     }
-    for ident in &idents {
-        if matches!(
-            ident.as_str(),
-            "spawn"
-                | "spawn_cancellable"
-                | "exit"
-                | "panic"
-                | "assert"
-                | "assert_eq"
-                | "assert_ne"
-                | "async"
-                | "actor"
-                | "await"
-                | "macro"
-        ) {
-            return refuse(format!(
-                "sandbox: `{ident}` is refused in isolated plugin source"
-            ));
+    if manifest.abi > 0 {
+        match host_abi {
+            None => {
+                return refuse(format!(
+                    "plugin `{name}` declares @abi {}; pass --host-abi \
+                     <n> with the host ABI version to run it",
+                    manifest.abi
+                ))
+            }
+            Some(host) if manifest.abi > host => {
+                return refuse(format!(
+                    "plugin `{name}` declares @abi {} newer than host \
+                     ABI {host}",
+                    manifest.abi
+                ))
+            }
+            _ => {}
         }
-        let needed = build_script_permission_for(ident);
-        if needed == "!" {
-            return refuse(format!(
-                "sandbox: `{ident}` is refused in isolated plugin source"
-            ));
+    }
+    let entry = manifest
+        .entries
+        .iter()
+        .find(|(cap, _)| cap == &capability)
+        .map(|(_, func)| func.clone())
+        .unwrap_or_else(|| manifest.entry.clone());
+    // Resolve the import graph confined to the plugin
+    // directory; audit every file; stage preserving
+    // relative paths.
+    let plugin_abs = match std::path::Path::new(&path).canonicalize() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("yevc: plugin-run: cannot resolve {path}: {e}");
+            return ExitCode::from(2);
         }
-        if !needed.is_empty() && !granted.iter().any(|g| g == needed) {
+    };
+    let root = plugin_abs
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let mut staged: Vec<(std::path::PathBuf, String)> = Vec::new();
+    let mut queue: Vec<std::path::PathBuf> = vec![plugin_abs.clone()];
+    let mut visited: Vec<std::path::PathBuf> = Vec::new();
+    while let Some(file) = queue.pop() {
+        if visited.contains(&file) {
+            continue;
+        }
+        visited.push(file.clone());
+        let Ok(rel) = file.strip_prefix(&root) else {
             return refuse(format!(
-                "sandbox: `{ident}` needs permission `{needed}` which was not granted"
+                "sandbox: import escapes the plugin directory: {}",
+                file.display()
+            ));
+        };
+        let rel = rel.to_path_buf();
+        let source = if file == plugin_abs {
+            src.clone()
+        } else {
+            match std::fs::read_to_string(&file) {
+                Ok(s) => s,
+                Err(e) => {
+                    return refuse(format!(
+                        "cannot read imported plugin file {}: {e}",
+                        rel.display()
+                    ))
+                }
+            }
+        };
+        if file != plugin_abs {
+            for line in source.lines() {
+                let line = line.trim();
+                if line.starts_with("//") && line[2..].trim_start().starts_with('@') {
+                    return refuse(format!(
+                        "sandbox: manifest directives belong in the \
+                         plugin file, not in imported {}",
+                        rel.display()
+                    ));
+                }
+            }
+        }
+        if let Err(e) =
+            plugin_audit_source(&source, &manifest.permissions, &rel.display().to_string())
+        {
+            return refuse(e);
+        }
+        let imports = match plugin_plain_imports(&source) {
+            Ok(imports) => imports,
+            Err(e) => return refuse(e),
+        };
+        for import in imports {
+            let import_path = std::path::Path::new(&import);
+            if import_path.is_absolute() || import.contains(':') || !import.ends_with(".yev") {
+                return refuse(format!(
+                    "sandbox: import refused (isolated plugins may \
+                     only import relative .yev files inside the \
+                     plugin directory): {import}"
+                ));
+            }
+            let base = file.parent().unwrap_or(&root);
+            let resolved = match base.join(import_path).canonicalize() {
+                Ok(p) => p,
+                Err(_) => {
+                    return refuse(format!(
+                        "sandbox: imported file not found: {import} \
+                         (from {})",
+                        rel.display()
+                    ))
+                }
+            };
+            if !resolved.starts_with(&root) {
+                return refuse(format!(
+                    "sandbox: import escapes the plugin directory: \
+                     {import} (from {})",
+                    rel.display()
+                ));
+            }
+            queue.push(resolved);
+        }
+        staged.push((rel, source));
+    }
+    for func in [&entry, &manifest.init_hook, &manifest.shutdown_hook] {
+        if !func.is_empty()
+            && !staged
+                .iter()
+                .any(|(_, source)| plugin_fn_declared(source, func))
+        {
+            return refuse(format!(
+                "plugin `{name}` function `{func}` is not declared \
+                 in the plugin source"
             ));
         }
     }
-    // Compile the plugin plus a host-owned wrapper.
+    // Compile the staged plugin plus a host-owned wrapper.
     let work = work_dir.unwrap_or_else(|| {
         std::env::temp_dir().join(format!(
             "yev-plugin-run-{}-{}",
@@ -7587,13 +8063,56 @@ fn cmd_plugin_run(args: &[String]) -> ExitCode {
         ))
     });
     let out_dir = work.join("out");
-    if let Err(e) = std::fs::create_dir_all(&out_dir) {
-        eprintln!("yevc: plugin-run: cannot create {}: {e}", out_dir.display());
+    let src_dir = work.join("src");
+    if let Err(e) =
+        std::fs::create_dir_all(&out_dir).and_then(|()| std::fs::create_dir_all(&src_dir))
+    {
+        eprintln!("yevc: plugin-run: cannot create {}: {e}", work.display());
         return ExitCode::from(2);
     }
-    let wrapper_path = work.join("plugin_main.yev");
-    let wrapper =
-        format!("{src}\nfn main() -> Int {{\n    println({entry}(arg(2)));\n    return 0;\n}}\n");
+    let plugin_rel = plugin_abs
+        .strip_prefix(&root)
+        .unwrap_or(&plugin_abs)
+        .to_path_buf();
+    for (rel, source) in &staged {
+        let dest = src_dir.join(rel);
+        if let Some(parent) = dest.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                eprintln!("yevc: plugin-run: cannot create {}: {e}", parent.display());
+                return ExitCode::from(2);
+            }
+        }
+        if let Err(e) = std::fs::write(&dest, source) {
+            eprintln!("yevc: plugin-run: cannot write {}: {e}", dest.display());
+            return ExitCode::from(2);
+        }
+    }
+    let mut wrapper_name = "__yev_plugin_wrapper.yev".to_string();
+    while staged
+        .iter()
+        .any(|(rel, _)| rel == &std::path::PathBuf::from(&wrapper_name))
+    {
+        wrapper_name = format!("_{wrapper_name}");
+    }
+    let wrapper_path = src_dir.join(&wrapper_name);
+    let mut wrapper = format!(
+        "import \"{}\";\nfn main() -> Int {{\n",
+        plugin_rel.display().to_string().replace('\\', "/")
+    );
+    if !manifest.init_hook.is_empty() {
+        wrapper.push_str(&format!(
+            "    let __yev_init = {}(\"init\");\n",
+            manifest.init_hook
+        ));
+    }
+    wrapper.push_str(&format!("    println({entry}(arg(2)));\n"));
+    if !manifest.shutdown_hook.is_empty() {
+        wrapper.push_str(&format!(
+            "    let __yev_shutdown = {}(\"shutdown\");\n",
+            manifest.shutdown_hook
+        ));
+    }
+    wrapper.push_str("    return 0;\n}\n");
     if let Err(e) = std::fs::write(&wrapper_path, &wrapper) {
         eprintln!("yevc: plugin-run: cannot write wrapper: {e}");
         return ExitCode::from(2);
@@ -7616,18 +8135,16 @@ fn cmd_plugin_run(args: &[String]) -> ExitCode {
     if code != ExitCode::SUCCESS {
         return code;
     }
-    // Run isolated.
+    // Run isolated. Effective permissions are the
+    // declared ones (already checked host-granted).
     let out_abs = out_dir.canonicalize().unwrap_or_else(|_| out_dir.clone());
     let bin_abs = bin.canonicalize().unwrap_or_else(|_| bin.clone());
     let caps = build_sandbox_caps();
-    let network_granted = granted.iter().any(|g| g == "network");
-    let read_dirs: Vec<std::path::PathBuf> = if granted.iter().any(|g| g == "storage-read") {
-        std::path::Path::new(&path)
-            .canonicalize()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-            .into_iter()
-            .collect()
+    let declared = &manifest.permissions;
+    let network_granted = declared.iter().any(|g| g == "network");
+    let out_writable = declared.iter().any(|g| g == "storage-write");
+    let read_dirs: Vec<std::path::PathBuf> = if declared.iter().any(|g| g == "storage-read") {
+        vec![root.clone()]
     } else {
         Vec::new()
     };
@@ -7638,6 +8155,7 @@ fn cmd_plugin_run(args: &[String]) -> ExitCode {
         &bin_abs,
         &read_dirs,
         timeout_ms,
+        out_writable,
     ) {
         Ok(s) => s,
         Err(e) => {
@@ -7680,10 +8198,10 @@ fn cmd_plugin_run(args: &[String]) -> ExitCode {
     eprintln!(
         "plugin-run: {name} capability={capability} sandbox={} permissions={}",
         caps.short(),
-        if granted.is_empty() {
+        if declared.is_empty() {
             "none".to_string()
         } else {
-            granted.join(",")
+            declared.join(",")
         }
     );
     let mut child = match command.spawn() {
@@ -7694,10 +8212,25 @@ fn cmd_plugin_run(args: &[String]) -> ExitCode {
         }
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    let mut output_exceeded = false;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) => {
+                // Enforce the output cap while the child
+                // runs, not after it has filled the disk.
+                let over = [&stdout_path, &stderr_path].iter().any(|p| {
+                    std::fs::metadata(p)
+                        .map(|m| m.len() > 1024 * 1024)
+                        .unwrap_or(false)
+                });
+                if over {
+                    output_exceeded = true;
+                    build_sandbox_linux::kill_process_group(child.id());
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
                 if std::time::Instant::now() >= deadline {
                     build_sandbox_linux::kill_process_group(child.id());
                     let _ = child.kill();
@@ -7715,6 +8248,11 @@ fn cmd_plugin_run(args: &[String]) -> ExitCode {
     build_sandbox_linux::kill_process_group(child.id());
     let stdout = std::fs::read(&stdout_path).unwrap_or_default();
     let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+    if output_exceeded {
+        return refuse(format!(
+            "plugin `{name}` output exceeds the 1 MiB cap and was killed"
+        ));
+    }
     match status {
         None => refuse(format!(
             "plugin `{name}` timed out after {timeout_ms}ms and was killed"
@@ -9530,6 +10068,7 @@ mod build_sandbox_linux {
         out_dir: &std::path::Path,
         bin: &std::path::Path,
         read_dirs: &[std::path::PathBuf],
+        out_writable: bool,
     ) -> Result<i32, String> {
         let attr = RulesetAttr {
             handled_access_fs: handled_fs_rights(abi),
@@ -9611,7 +10150,15 @@ mod build_sandbox_linux {
         if !network_granted {
             out_denied |= FS_RESOLVE_UNIX;
         }
-        add_rule(out_dir, handled_fs_rights(abi) & !out_denied)?;
+        if out_writable {
+            add_rule(out_dir, handled_fs_rights(abi) & !out_denied)?;
+        } else {
+            // Closure batch 33: without a declared
+            // `storage-write` permission the output
+            // directory is read-only in the sandbox,
+            // not merely audit-gated.
+            add_rule(out_dir, FS_READ_FILE | FS_READ_DIR)?;
+        }
         // The script binary itself: the one file the
         // script may execute (its own re-exec) or read.
         add_rule(bin, FS_EXECUTE | FS_READ_FILE)?;
@@ -9907,9 +10454,17 @@ mod build_sandbox_linux {
         bin: &std::path::Path,
         read_dirs: &[std::path::PathBuf],
         timeout_ms: u64,
+        out_writable: bool,
     ) -> Result<Prepared, String> {
         let ruleset_fd = if caps.landlock_abi > 0 {
-            landlock_ruleset(caps.landlock_abi, network_granted, out_dir, bin, read_dirs)?
+            landlock_ruleset(
+                caps.landlock_abi,
+                network_granted,
+                out_dir,
+                bin,
+                read_dirs,
+                out_writable,
+            )?
         } else {
             -1
         };
@@ -10031,6 +10586,7 @@ mod build_sandbox_linux {
         _bin: &std::path::Path,
         _read_dirs: &[std::path::PathBuf],
         _timeout_ms: u64,
+        _out_writable: bool,
     ) -> Result<Prepared, String> {
         Ok(Prepared)
     }
@@ -10555,6 +11111,7 @@ fn run_one_build_script(
         &bin,
         &read_dirs,
         timeout_ms,
+        true,
     ) {
         Ok(sandbox) => sandbox,
         Err(e) => {

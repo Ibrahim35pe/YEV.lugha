@@ -26,7 +26,11 @@
 // batch 11 adds an LPC FLAC encoder with stereo
 // decorrelation search, partitioned Rice, wasted bits,
 // real STREAMINFO MD5 (+ verified decode) and Ogg-FLAC
-// encode/decode. This layer
+// encode/decode. Closure batch 28 adds AAC-LC PCM
+// decoding (ADTS/ADIF/MP4), batch 29 MP3 Layer III
+// PCM synthesis, and batch 33 MPEG Layer I/II
+// decoding, free-format streams and CRC verification
+// for all MPEG layers (docs/closure33-d.md). This layer
 // makes and inspects the samples. (std/media.yev has a broader
 // media toolkit; this package is the focused audio one.)
 //
@@ -3442,43 +3446,38 @@ fn audio_mp3_inspect(data: &String) -> AudioCodecDecision {
             decision.reason = 2;
             return decision;
         }
-        if layer != 1 {
-            decision.reason = 3;
-            return decision;
-        }
         let bitrate_index = (head >> 12) & 15;
         let rate_index = (head >> 10) & 3;
         let padding = (head >> 9) & 1;
         let channel_mode = (head >> 6) & 3;
-        if bitrate_index == 0 || bitrate_index == 15
-            || rate_index == 3 {
-            // Free-format (0) is a real variant this layer
-            // declines to size; 15/3 are reserved.
+        if bitrate_index == 15 || rate_index == 3 {
             decision.reason = 3;
             return decision;
         }
-        let bitrate = audio_mp3_bitrate(
-            version, bitrate_index);
-        var rate = 44100;
-        if rate_index == 1 { rate = 48000; }
-        if rate_index == 2 { rate = 32000; }
-        if version == 2 { rate = rate / 2; }
-        if version == 0 { rate = rate / 4; }
+        let bitrate = audio33_mpeg_bitrate(
+            version, layer, bitrate_index);
+        let rate = audio33_mpeg_rate(
+            version, rate_index);
         var channels = 2;
         if channel_mode == 3 {
             channels = 1;
         }
+        let samples = audio33_mpeg_samples(
+            version, layer);
         var frame_len = 0;
-        var samples = 1152;
-        if version == 3 {
-            frame_len = 144 * bitrate * 1000 / rate
-                + padding;
+        if bitrate_index == 0 {
+            frame_len = audio33_free_len(data, pos,
+                version, layer, rate_index,
+                channel_mode);
         } else {
-            frame_len = 72 * bitrate * 1000 / rate
-                + padding;
-            samples = 576;
+            frame_len = audio33_mpeg_frame_len(version,
+                layer, bitrate, rate, padding);
         }
         if frame_len < 4 || pos + frame_len > data.len() {
+            decision.reason = 2;
+            return decision;
+        }
+        if !audio33_mpeg_crc_ok(data, pos, frame_len) {
             decision.reason = 2;
             return decision;
         }
@@ -3589,10 +3588,9 @@ fn audio_aac_adts_inspect(data: &String)
 }
 
 // Route bytes to the right inspector by signature.
-// FLAC, AAC-LC (ADTS/ADIF/MP4) and MP3 Layer III
-// report supported_decode=true (this package decodes
-// them); other MPEG layers and free-format streams
-// report false.
+// FLAC, AAC-LC (ADTS/ADIF/MP4) and MPEG audio
+// Layer I/II/III (including free-format) report
+// supported_decode=true (this package decodes them).
 fn audio_codec_decide(data: &String) -> AudioCodecDecision {
     var pos = 0;
     if data.len() >= 10 && data.byte_at(0) == 73
@@ -3678,9 +3676,8 @@ fn audio_codec_decide(data: &String) -> AudioCodecDecision {
             return decision;
         }
         var decision = audio_mp3_inspect(data);
-        // Layer III decodes here (closure29-a); the
-        // inspector already rejects Layer I/II and
-        // free-format streams.
+        // All MPEG layers decode here (closure29-a
+        // Layer III, closure33-d Layer I/II).
         decision.supported_decode = decision.ok;
         return decision;
     }
@@ -3710,8 +3707,8 @@ fn audio_codec_decide(data: &String) -> AudioCodecDecision {
         return decision;
     }
     if pos != 0 {
-        // ID3 tag: let the MP3 inspector name the
-        // outcome; Layer III behind the tag decodes.
+        // ID3 tag: let the MPEG inspector name the
+        // outcome; MPEG audio behind the tag decodes.
         var decision = audio_mp3_inspect(data);
         decision.supported_decode = decision.ok;
         return decision;
@@ -6126,42 +6123,38 @@ fn audio_mp3_frame_index(data: &String)
         if version == 1 || layer == 0 {
             return audio27_index_copy(&index);
         }
-        if layer != 1 {
-            index.reason = 3;
-            return audio27_index_copy(&index);
-        }
         let protection = (head >> 16) & 1;
         let bitrate_index = (head >> 12) & 15;
         let rate_index = (head >> 10) & 3;
         let padding_bit = (head >> 9) & 1;
         let channel_mode = (head >> 6) & 3;
-        if bitrate_index == 0 || bitrate_index == 15
-                || rate_index == 3 {
+        if bitrate_index == 15 || rate_index == 3 {
             index.reason = 3;
             return audio27_index_copy(&index);
         }
-        let bitrate = audio_mp3_bitrate(
-            version, bitrate_index);
-        var rate = 44100;
-        if rate_index == 1 { rate = 48000; }
-        if rate_index == 2 { rate = 32000; }
-        if version == 2 { rate = rate / 2; }
-        if version == 0 { rate = rate / 4; }
+        let bitrate = audio33_mpeg_bitrate(
+            version, layer, bitrate_index);
+        let rate = audio33_mpeg_rate(
+            version, rate_index);
         var channels = 2;
         if channel_mode == 3 {
             channels = 1;
         }
+        var samples = audio33_mpeg_samples(
+            version, layer);
         var frame_len = 0;
-        var samples = 1152;
-        if version == 3 {
-            frame_len = 144 * bitrate * 1000 / rate
-                + padding_bit;
+        if bitrate_index == 0 {
+            frame_len = audio33_free_len(data, pos,
+                version, layer, rate_index,
+                channel_mode);
         } else {
-            frame_len = 72 * bitrate * 1000 / rate
-                + padding_bit;
-            samples = 576;
+            frame_len = audio33_mpeg_frame_len(version,
+                layer, bitrate, rate, padding_bit);
         }
         if frame_len < 4 || pos + frame_len > data.len() {
+            return audio27_index_copy(&index);
+        }
+        if !audio33_mpeg_crc_ok(data, pos, frame_len) {
             return audio27_index_copy(&index);
         }
         if index.offsets.len() == 0 {
@@ -6184,7 +6177,7 @@ fn audio_mp3_frame_index(data: &String)
             if protection == 0 {
                 xing = xing + 2;
             }
-            if xing + 8 <= pos + frame_len
+            if layer == 1 && xing + 8 <= pos + frame_len
                     && (audio_tag_equals(
                             data, xing, &"Xing")
                         || audio_tag_equals(
@@ -9994,6 +9987,23 @@ fn audio_mp3_side_info(data: &String)
     frames = index.offsets.len();
     delay = index.delay;
     padding = index.padding;
+    if index.offsets.len() > 0
+            && ((data.byte_at(index.offsets[0] + 1)
+                >> 1) & 3) != 1 {
+        // Side information is a Layer III structure.
+        reason = 3;
+        return AudioMp3SideInfo {
+            ok: ok, reason: reason, version: version,
+            sample_rate: sample_rate, channels: channels,
+            frames: frames,
+            granules_per_frame: granules_per_frame,
+            main_data_bytes: main_data_bytes,
+            reservoir_max: reservoir_max,
+            xing_frame: xing_frame, delay: delay,
+            padding: padding,
+            granule_fields: audio28_copy_int_rows(&granule_fields),
+            scalefactors: audio28_copy_int_rows(&scalefactors) };
+    }
     if index.samples.len() > 0
             && index.samples[0] == 0 {
         xing_frame = true;
@@ -12392,6 +12402,15 @@ fn audio_mp3_decode(data: &String)
     if !index.ok {
         return Option::None;
     }
+    if index.offsets.len() > 0 {
+        let first = index.offsets[0];
+        let layer_bits = (data.byte_at(first + 1)
+            >> 1) & 3;
+        if layer_bits != 1 {
+            return audio33_mpeg12_decode(
+                data, &index);
+        }
+    }
     let version = index.profile;
     let channels = index.channels;
     var xing = false;
@@ -12636,4 +12655,994 @@ fn audio_mp3_decode_trimmed(data: &String)
             return Option::None;
         }
     };
+}
+
+// ---- closure batch 33 track D: MPEG Layer I/II,
+// free-format and CRC verification ----
+//
+// Batches 28/29 closed AAC-LC and MP3 Layer III PCM
+// synthesis and named three MPEG-audio tails: Layer
+// I/II, free-format streams and CRC verification (CRC
+// bytes were skipped). This section closes them in the
+// existing audio unit:
+//
+// - Layer I (384 samples/frame) and Layer II (1152)
+//   decode for MPEG-1/2/2.5, mono/stereo/dual/joint
+//   (intensity) stereo with every bound, all five
+//   Layer II allocation tables (ISO/IEC 11172-3
+//   B.2a-d and the 13818-3 LSF table), grouped
+//   3/5/9-level coding and scfsi scalefactor sharing.
+//   Subband samples feed the same polyphase synthesis
+//   filterbank as Layer III, accumulated in 18-sample
+//   steps so Layer I frames (12 subband samples) keep
+//   exact QMF state across frames; a trailing partial
+//   step is zero-padded and only the real samples are
+//   returned.
+// - Free-format streams (bitrate index 0) in all
+//   layers: the frame length is the distance to the
+//   next matching frame header (the last frame runs
+//   to EOF, minus a trailing ID3v1 tag); candidates
+//   must chain to a further header or EOF so a sync
+//   pattern inside frame data is not mistaken for a
+//   frame. Layer II free-format uses the high-rate
+//   allocation table for the sample rate (table a at
+//   48 kHz, b otherwise), as libmad does; mpg123
+//   differs there, and such streams are very rare.
+// - CRC-16 verification (polynomial x^16+x^15+x^2+1,
+//   init 0xFFFF) for protected MPEG-audio frames:
+//   the last 16 header bits plus, per layer, the
+//   allocation (I), allocation + scfsi (II) or side
+//   information (III). A mismatch fails closed in
+//   inspect/index/info/decode. ADTS CRC is not
+//   verified (its protected-bit definition is the
+//   remaining named tail; see docs/closure33-d.md).
+//
+// audio_mp3_inspect / audio_mp3_frame_index /
+// audio_mp3_info / audio_mp3_decode now cover all
+// three MPEG layers (the names are historical);
+// audio_mpeg_info additionally reports the layer,
+// free-format and CRC-protected frame count.
+// audio_mp3_side_info stays Layer III only.
+
+struct AudioMpegInfo {
+    ok: Bool,
+    // 0 ok, 1 unknown, 2 malformed/truncated,
+    // 3 unsupported, 4 inconsistent.
+    reason: Int,
+    // MPEG version bits: 3 MPEG-1, 2 MPEG-2, 0 MPEG-2.5.
+    version: Int,
+    // Layer number 1, 2 or 3 (0 when unknown).
+    layer: Int,
+    sample_rate: Int,
+    channels: Int,
+    frames: Int,
+    total_samples: Int,
+    // Nominal bitrate; derived from frame length for
+    // free-format streams.
+    bitrate_kbps: Int,
+    free_format: Bool,
+    crc_protected_frames: Int,
+    // LAME gapless delay/padding (Layer III Xing);
+    // -1 when unknown.
+    delay: Int,
+    padding: Int
+}
+
+fn audio33_mpeg_bitrate(version: Int, layer: Int,
+                        index: Int) -> Int {
+    if index <= 0 || index >= 15 {
+        return 0;
+    }
+    if version == 3 && layer == 3 {
+        let t: List<Int> = [0, 32, 64, 96, 128, 160,
+            192, 224, 256, 288, 320, 352, 384, 416, 448];
+        return t[index];
+    }
+    if version == 3 && layer == 2 {
+        let t: List<Int> = [0, 32, 48, 56, 64, 80, 96,
+            112, 128, 160, 192, 224, 256, 320, 384];
+        return t[index];
+    }
+    if version == 3 {
+        return audio_mp3_bitrate(version, index);
+    }
+    if layer == 3 {
+        let t: List<Int> = [0, 32, 48, 56, 64, 80, 96,
+            112, 128, 144, 160, 176, 192, 224, 256];
+        return t[index];
+    }
+    return audio_mp3_bitrate(version, index);
+}
+
+fn audio33_mpeg_rate(version: Int,
+                     rate_index: Int) -> Int {
+    var rate = 44100;
+    if rate_index == 1 { rate = 48000; }
+    if rate_index == 2 { rate = 32000; }
+    if version == 2 { rate = rate / 2; }
+    if version == 0 { rate = rate / 4; }
+    return rate;
+}
+
+fn audio33_mpeg_samples(version: Int,
+                        layer: Int) -> Int {
+    if layer == 3 {
+        return 384;
+    }
+    if layer == 1 && version != 3 {
+        return 576;
+    }
+    return 1152;
+}
+
+fn audio33_mpeg_frame_len(version: Int, layer: Int,
+        bitrate: Int, rate: Int, padding: Int) -> Int {
+    if layer == 3 {
+        return (12 * bitrate * 1000 / rate + padding) * 4;
+    }
+    if layer == 2 || version == 3 {
+        return 144 * bitrate * 1000 / rate + padding;
+    }
+    return 72 * bitrate * 1000 / rate + padding;
+}
+
+// Is there a matching free-format header at pos?
+fn audio33_free_header_at(data: &String, pos: Int,
+        version: Int, layer: Int, rate_index: Int,
+        channel_mode: Int) -> Bool {
+    if pos + 4 > data.len() {
+        return false;
+    }
+    let head = data.byte_at(pos) * 16777216
+        + data.byte_at(pos + 1) * 65536
+        + data.byte_at(pos + 2) * 256
+        + data.byte_at(pos + 3);
+    if head >> 21 != 2047 {
+        return false;
+    }
+    return ((head >> 19) & 3) == version
+        && ((head >> 17) & 3) == layer
+        && ((head >> 12) & 15) == 0
+        && ((head >> 10) & 3) == rate_index
+        && ((head >> 6) & 3) == channel_mode;
+}
+
+// End of stream for free-format sizing: EOF minus a
+// trailing ID3v1 tag.
+fn audio33_stream_end(data: &String) -> Int {
+    if data.len() >= 128
+            && data.byte_at(data.len() - 128) == 84
+            && data.byte_at(data.len() - 127) == 65
+            && data.byte_at(data.len() - 126) == 71 {
+        return data.len() - 128;
+    }
+    return data.len();
+}
+
+// Free-format frame length at pos, or 0 when no
+// chained candidate exists. A candidate next header
+// must itself be followed by another matching header
+// at a plausible distance or by end of stream.
+fn audio33_free_len(data: &String, pos: Int,
+        version: Int, layer: Int, rate_index: Int,
+        channel_mode: Int) -> Int {
+    let end = audio33_stream_end(data);
+    var cand = pos + 8;
+    while cand + 4 <= end {
+        if audio33_free_header_at(data, cand, version,
+                layer, rate_index, channel_mode) {
+            // Chain check: scan for the header after
+            // cand; accept when it exists or cand's
+            // frame plausibly runs to end of stream
+            // with the same length as this candidate.
+            let len1 = cand - pos;
+            if cand + len1 == end {
+                return len1;
+            }
+            // The next frame has the same length,
+            // give or take one padding slot (1 byte,
+            // 4 for Layer I).
+            var slot = 1;
+            if layer == 3 {
+                slot = 4;
+            }
+            var delta = 0 - slot;
+            while delta <= slot {
+                if cand + len1 + delta < end
+                        && audio33_free_header_at(
+                            data, cand + len1 + delta,
+                            version, layer, rate_index,
+                            channel_mode) {
+                    return len1;
+                }
+                delta = delta + slot;
+            }
+            // Or cand is the last frame and runs to
+            // end of stream at about this length.
+            if end - cand >= len1 - slot
+                    && end - cand <= len1 + slot {
+                return len1;
+            }
+        }
+        cand = cand + 1;
+    }
+    // Last frame: runs to end of stream.
+    if end - pos >= 8 {
+        return end - pos;
+    }
+    return 0;
+}
+
+fn audio33_crc16_bits(data: &String, start_bit: Int,
+        nbits: Int, crc_in: Int) -> Int {
+    var crc = crc_in;
+    var i = 0;
+    while i < nbits {
+        let at = start_bit + i;
+        var bit = 0;
+        if at / 8 < data.len() {
+            bit = (data.byte_at(at / 8)
+                >> (7 - at % 8)) & 1;
+        }
+        let top = (crc >> 15) & 1;
+        crc = (crc << 1) & 65535;
+        if (top ^ bit) != 0 {
+            crc = crc ^ 32773;
+        }
+        i = i + 1;
+    }
+    return crc;
+}
+
+// Bitrate implied by a free-format frame length,
+// rounded to kbps; selects the Layer II allocation
+// table the encoder used.
+fn audio33_derived_bitrate(frame_len: Int, rate: Int,
+                           samples: Int) -> Int {
+    if samples <= 0 {
+        return 0;
+    }
+    return (frame_len * 8 * rate / samples + 500) / 1000;
+}
+
+// Layer II allocation table 0..4 (a, b, c, d, LSF).
+// bitrate 0 = free format (high-rate table; callers
+// pass the derived bitrate when the frame length is
+// known, which is the table the encoder used).
+fn audio33_l2_table(version: Int, rate: Int,
+        bitrate: Int, channels: Int) -> Int {
+    if version != 3 {
+        return 4;
+    }
+    if bitrate == 0 {
+        if rate == 48000 {
+            return 0;
+        }
+        return 1;
+    }
+    let ch_bitrate = bitrate / channels;
+    if (rate == 48000 && ch_bitrate >= 56)
+            || (ch_bitrate >= 56 && ch_bitrate <= 80) {
+        return 0;
+    }
+    if rate != 48000 && ch_bitrate >= 96 {
+        return 1;
+    }
+    if rate != 32000 && ch_bitrate <= 48 {
+        return 2;
+    }
+    return 3;
+}
+
+fn audio33_l2_sblimit(table: Int) -> Int {
+    if table == 0 { return 27; }
+    if table == 1 { return 30; }
+    if table == 2 { return 8; }
+    if table == 3 { return 12; }
+    return 30;
+}
+
+fn audio33_l2_alloc_width(table: Int, sb: Int) -> Int {
+    if table == 0 || table == 1 {
+        if sb <= 10 { return 4; }
+        if sb <= 22 { return 3; }
+        return 2;
+    }
+    if table == 2 || table == 3 {
+        if sb <= 1 { return 4; }
+        return 3;
+    }
+    if sb <= 3 { return 4; }
+    if sb <= 10 { return 3; }
+    return 2;
+}
+
+// Quantisation levels for an allocation value;
+// 0 = silent subband.
+fn audio33_l2_levels(table: Int, sb: Int,
+                      alloc: Int) -> Int {
+    if alloc <= 0 {
+        return 0;
+    }
+    var classes: List<Int> = [];
+    if table == 0 || table == 1 {
+        if sb <= 2 {
+            classes = [3, 7, 15, 31, 63, 127, 255, 511,
+                1023, 2047, 4095, 8191, 16383, 32767,
+                65535];
+        } else if sb <= 10 {
+            classes = [3, 5, 7, 9, 15, 31, 63, 127,
+                255, 511, 1023, 2047, 4095, 8191,
+                65535];
+        } else if sb <= 22 {
+            classes = [3, 5, 7, 9, 15, 31, 65535];
+        } else {
+            classes = [3, 5, 65535];
+        }
+    } else if table == 2 || table == 3 {
+        if sb <= 1 {
+            classes = [3, 5, 9, 15, 31, 63, 127, 255,
+                511, 1023, 2047, 4095, 8191, 16383,
+                32767];
+        } else {
+            classes = [3, 5, 9, 15, 31, 63, 127];
+        }
+    } else {
+        if sb <= 3 {
+            classes = [3, 5, 7, 9, 15, 31, 63, 127,
+                255, 511, 1023, 2047, 4095, 8191,
+                16383];
+        } else if sb <= 10 {
+            classes = [3, 5, 9, 15, 31, 63, 127];
+        } else {
+            classes = [3, 5, 9];
+        }
+    }
+    if alloc > classes.len() {
+        return 0;
+    }
+    return classes[alloc - 1];
+}
+
+fn audio33_bound(mode: Int, mode_ext: Int) -> Int {
+    if mode != 1 {
+        return 32;
+    }
+    let bounds: List<Int> = [4, 8, 12, 16];
+    return bounds[mode_ext & 3];
+}
+
+// Read n bits at absolute bit position; caller keeps
+// the position inside the frame.
+fn audio33_read_bits(data: &String, pos_bit: Int,
+                     n: Int) -> Int {
+    var value = 0;
+    var i = 0;
+    while i < n {
+        let at = pos_bit + i;
+        var bit = 0;
+        if at / 8 < data.len() {
+            bit = (data.byte_at(at / 8)
+                >> (7 - at % 8)) & 1;
+        }
+        value = (value << 1) | bit;
+        i = i + 1;
+    }
+    return value;
+}
+
+// CRC check for one MPEG-audio frame. True when the
+// frame is unprotected or the CRC matches; false on
+// mismatch or when the protected fields do not fit
+// the frame.
+fn audio33_mpeg_crc_ok(data: &String, pos: Int,
+                       frame_len: Int) -> Bool {
+    if pos + 4 > data.len() || frame_len < 4 {
+        return false;
+    }
+    let head = data.byte_at(pos) * 16777216
+        + data.byte_at(pos + 1) * 65536
+        + data.byte_at(pos + 2) * 256
+        + data.byte_at(pos + 3);
+    let protected = ((head >> 16) & 1) == 0;
+    var stored = 0;
+    if protected {
+        if pos + 6 > data.len() {
+            return false;
+        }
+        stored = data.byte_at(pos + 4) * 256
+            + data.byte_at(pos + 5);
+    }
+    let version = (head >> 19) & 3;
+    let layer = (head >> 17) & 3;
+    let bitrate_index = (head >> 12) & 15;
+    let rate_index = (head >> 10) & 3;
+    let mode = (head >> 6) & 3;
+    let mode_ext = (head >> 4) & 3;
+    var channels = 2;
+    if mode == 3 {
+        channels = 1;
+    }
+    let rate = audio33_mpeg_rate(version, rate_index);
+    let bitrate = audio33_mpeg_bitrate(
+        version, layer, bitrate_index);
+    var crc = audio33_crc16_bits(
+        data, pos * 8 + 16, 16, 65535);
+    var body_bit = (pos + 4) * 8;
+    if protected {
+        body_bit = (pos + 6) * 8;
+    }
+    let frame_bits = (pos + frame_len) * 8;
+    if layer == 1 {
+        var side_len = 32;
+        if version == 3 && channels == 1 {
+            side_len = 17;
+        }
+        if version != 3 && channels == 2 {
+            side_len = 17;
+        }
+        if version != 3 && channels == 1 {
+            side_len = 9;
+        }
+        if body_bit + side_len * 8 > frame_bits {
+            return false;
+        }
+        if !protected {
+            return true;
+        }
+        crc = audio33_crc16_bits(
+            data, body_bit, side_len * 8, crc);
+        return crc == stored;
+    }
+    if layer == 3 {
+        // Allocation: 4 bits per subband/channel,
+        // shared above the intensity bound.
+        let bound = audio33_bound(mode, mode_ext);
+        var nbits = 0;
+        var sb = 0;
+        while sb < 32 {
+            if channels == 1 || sb >= bound {
+                nbits = nbits + 4;
+            } else {
+                nbits = nbits + 8;
+            }
+            sb = sb + 1;
+        }
+        if body_bit + nbits > frame_bits {
+            return false;
+        }
+        var at = body_bit;
+        while at < body_bit + nbits {
+            if audio33_read_bits(data, at, 4) == 15 {
+                return false;
+            }
+            at = at + 4;
+        }
+        if !protected {
+            return true;
+        }
+        crc = audio33_crc16_bits(
+            data, body_bit, nbits, crc);
+        return crc == stored;
+    }
+    // Layer II: allocation + scfsi.
+    var table_bitrate = bitrate;
+    if table_bitrate == 0 {
+        table_bitrate = audio33_derived_bitrate(
+            frame_len, rate, 1152);
+    }
+    let table = audio33_l2_table(
+        version, rate, table_bitrate, channels);
+    let sblimit = audio33_l2_sblimit(table);
+    let bound = audio33_bound(mode, mode_ext);
+    var alloc: List<Int> = [];
+    var i = 0;
+    while i < 64 {
+        alloc.push(0);
+        i = i + 1;
+    }
+    var at = body_bit;
+    var sb = 0;
+    while sb < sblimit {
+        let width = audio33_l2_alloc_width(table, sb);
+        var c = 0;
+        while c < channels {
+            if sb >= bound && c == 1 {
+                alloc[c * 32 + sb] = alloc[sb];
+            } else {
+                if at + width > frame_bits {
+                    return false;
+                }
+                alloc[c * 32 + sb]
+                    = audio33_read_bits(data, at, width);
+                at = at + width;
+            }
+            c = c + 1;
+        }
+        sb = sb + 1;
+    }
+    var scfsi_bits = 0;
+    sb = 0;
+    while sb < sblimit {
+        var c = 0;
+        while c < channels {
+            if alloc[c * 32 + sb] != 0 {
+                scfsi_bits = scfsi_bits + 2;
+            }
+            c = c + 1;
+        }
+        sb = sb + 1;
+    }
+    if at + scfsi_bits > frame_bits {
+        return false;
+    }
+    if !protected {
+        return true;
+    }
+    crc = audio33_crc16_bits(
+        data, body_bit, at - body_bit + scfsi_bits, crc);
+    return crc == stored;
+}
+
+fn audio_mpeg_info(data: &String) -> AudioMpegInfo {
+    let index = audio_mp3_frame_index(data);
+    var layer = 0;
+    var free_format = false;
+    var crc_frames = 0;
+    var bitrate = 0;
+    if index.offsets.len() > 0 {
+        let pos = index.offsets[0];
+        let head = data.byte_at(pos) * 16777216
+            + data.byte_at(pos + 1) * 65536
+            + data.byte_at(pos + 2) * 256
+            + data.byte_at(pos + 3);
+        let layer_bits = (head >> 17) & 3;
+        layer = 4 - layer_bits;
+        free_format = ((head >> 12) & 15) == 0;
+        bitrate = audio33_mpeg_bitrate(index.profile,
+            layer_bits, (head >> 12) & 15);
+        if free_format && index.sample_rate > 0
+                && index.total_samples > 0 {
+            var total_bytes = 0;
+            var f = 0;
+            while f < index.lengths.len() {
+                total_bytes = total_bytes
+                    + index.lengths[f];
+                f = f + 1;
+            }
+            bitrate = total_bytes * 8
+                * index.sample_rate
+                / (index.lengths.len()
+                    * audio33_mpeg_samples(
+                        index.profile, layer_bits)
+                    * 1000);
+        }
+        var f = 0;
+        while f < index.offsets.len() {
+            let p = index.offsets[f];
+            let h = data.byte_at(p) * 16777216
+                + data.byte_at(p + 1) * 65536
+                + data.byte_at(p + 2) * 256
+                + data.byte_at(p + 3);
+            if ((h >> 16) & 1) == 0 {
+                crc_frames = crc_frames + 1;
+            }
+            f = f + 1;
+        }
+    }
+    return AudioMpegInfo {
+        ok: index.ok, reason: index.reason,
+        version: index.profile, layer: layer,
+        sample_rate: index.sample_rate,
+        channels: index.channels,
+        frames: index.offsets.len(),
+        total_samples: index.total_samples,
+        bitrate_kbps: bitrate,
+        free_format: free_format,
+        crc_protected_frames: crc_frames,
+        delay: index.delay, padding: index.padding };
+}
+
+fn audio33_scalefactor(index: Int) -> Float {
+    // 2^(1 - index/3); index 63 is unused by encoders
+    // but the formula still defines it.
+    return audio_exp((1.0 - toFloat(index) / 3.0)
+        * 0.6931471805599453);
+}
+
+// Decode Layer I/II frames (index already validated,
+// CRC already verified by the index) to PCM through
+// the Layer III synthesis filterbank.
+fn audio33_mpeg12_decode(data: &String,
+        index: &AudioFrameIndex)
+        -> Option<AudioBuffer> {
+    let version = index.profile;
+    let channels = index.channels;
+    var dec = audio29_mp3_decoder_new();
+    var buf = audio_buffer_new(
+        index.sample_rate, channels);
+    // Pending subband samples [channel][subband][t],
+    // t < 18; synth runs per full 18-step.
+    var pending: List<Float> = [];
+    var i = 0;
+    while i < 2 * 32 * 18 {
+        pending.push(0.0);
+        i = i + 1;
+    }
+    var pending_t = 0;
+    var produced = 0;
+    var f = 0;
+    while f < index.offsets.len() {
+        let pos = index.offsets[f];
+        let frame_len = index.lengths[f];
+        let head = data.byte_at(pos) * 16777216
+            + data.byte_at(pos + 1) * 65536
+            + data.byte_at(pos + 2) * 256
+            + data.byte_at(pos + 3);
+        let layer = (head >> 17) & 3;
+        let protection = (head >> 16) & 1;
+        let bitrate = audio33_mpeg_bitrate(version,
+            layer, (head >> 12) & 15);
+        let mode = (head >> 6) & 3;
+        let mode_ext = (head >> 4) & 3;
+        let bound = audio33_bound(mode, mode_ext);
+        var at = (pos + 4) * 8;
+        if protection == 0 {
+            at = at + 16;
+        }
+        let frame_bits = (pos + frame_len) * 8;
+        // Per channel/subband allocation levels and
+        // scalefactor indices (Layer II: 3 parts).
+        var levels: List<Int> = [];
+        var scale_idx: List<Int> = [];
+        i = 0;
+        while i < 64 {
+            levels.push(0);
+            i = i + 1;
+        }
+        i = 0;
+        while i < 64 * 3 {
+            scale_idx.push(0);
+            i = i + 1;
+        }
+        var sblimit = 32;
+        if layer == 3 {
+            var sb = 0;
+            while sb < 32 {
+                var c = 0;
+                while c < channels {
+                    if sb >= bound && c == 1 {
+                        levels[c * 32 + sb]
+                            = levels[sb];
+                    } else {
+                        if at + 4 > frame_bits {
+                            return Option::None;
+                        }
+                        let alloc = audio33_read_bits(
+                            data, at, 4);
+                        at = at + 4;
+                        if alloc == 15 {
+                            return Option::None;
+                        }
+                        if alloc > 0 {
+                            levels[c * 32 + sb]
+                                = (1 << (alloc + 1)) - 1;
+                        }
+                    }
+                    c = c + 1;
+                }
+                sb = sb + 1;
+            }
+            sb = 0;
+            while sb < 32 {
+                var c = 0;
+                while c < channels {
+                    if levels[c * 32 + sb] > 0 {
+                        if at + 6 > frame_bits {
+                            return Option::None;
+                        }
+                        scale_idx[(c * 32 + sb) * 3]
+                            = audio33_read_bits(
+                                data, at, 6);
+                        at = at + 6;
+                    }
+                    c = c + 1;
+                }
+                sb = sb + 1;
+            }
+        } else {
+            var table_bitrate = bitrate;
+            if table_bitrate == 0 {
+                table_bitrate
+                    = audio33_derived_bitrate(
+                        frame_len, index.sample_rate,
+                        1152);
+            }
+            let table = audio33_l2_table(version,
+                index.sample_rate, table_bitrate,
+                channels);
+            sblimit = audio33_l2_sblimit(table);
+            var sb = 0;
+            while sb < sblimit {
+                let width = audio33_l2_alloc_width(
+                    table, sb);
+                var c = 0;
+                while c < channels {
+                    if sb >= bound && c == 1 {
+                        levels[c * 32 + sb]
+                            = levels[sb];
+                    } else {
+                        if at + width > frame_bits {
+                            return Option::None;
+                        }
+                        let alloc = audio33_read_bits(
+                            data, at, width);
+                        at = at + width;
+                        levels[c * 32 + sb]
+                            = audio33_l2_levels(
+                                table, sb, alloc);
+                    }
+                    c = c + 1;
+                }
+                sb = sb + 1;
+            }
+            var scfsi: List<Int> = [];
+            i = 0;
+            while i < 64 {
+                scfsi.push(0);
+                i = i + 1;
+            }
+            sb = 0;
+            while sb < sblimit {
+                var c = 0;
+                while c < channels {
+                    if levels[c * 32 + sb] > 0 {
+                        if at + 2 > frame_bits {
+                            return Option::None;
+                        }
+                        scfsi[c * 32 + sb]
+                            = audio33_read_bits(
+                                data, at, 2);
+                        at = at + 2;
+                    }
+                    c = c + 1;
+                }
+                sb = sb + 1;
+            }
+            sb = 0;
+            while sb < sblimit {
+                var c = 0;
+                while c < channels {
+                    if levels[c * 32 + sb] > 0 {
+                        let s = scfsi[c * 32 + sb];
+                        var vals: List<Int> = [0, 0, 0];
+                        var need = 3;
+                        if s == 1 || s == 3 {
+                            need = 2;
+                        }
+                        if s == 2 {
+                            need = 1;
+                        }
+                        var k = 0;
+                        while k < need {
+                            if at + 6 > frame_bits {
+                                return Option::None;
+                            }
+                            vals[k] = audio33_read_bits(
+                                data, at, 6);
+                            at = at + 6;
+                            k = k + 1;
+                        }
+                        let base = (c * 32 + sb) * 3;
+                        if s == 0 {
+                            scale_idx[base] = vals[0];
+                            scale_idx[base + 1] = vals[1];
+                            scale_idx[base + 2] = vals[2];
+                        } else if s == 1 {
+                            scale_idx[base] = vals[0];
+                            scale_idx[base + 1] = vals[0];
+                            scale_idx[base + 2] = vals[1];
+                        } else if s == 2 {
+                            scale_idx[base] = vals[0];
+                            scale_idx[base + 1] = vals[0];
+                            scale_idx[base + 2] = vals[0];
+                        } else {
+                            scale_idx[base] = vals[0];
+                            scale_idx[base + 1] = vals[1];
+                            scale_idx[base + 2] = vals[1];
+                        }
+                    }
+                    c = c + 1;
+                }
+                sb = sb + 1;
+            }
+        }
+        // Samples. Layer I: 12 slots; Layer II: 12
+        // groups of 3. Above the bound one code serves
+        // both channels (own scalefactors).
+        var groups = 12;
+        var per_group = 1;
+        if layer == 2 {
+            per_group = 3;
+        }
+        var gr = 0;
+        while gr < groups {
+            if pending_t == 18 {
+                audio33_flush_pending(&mut dec,
+                    &mut pending, &mut buf, channels);
+                pending_t = 0;
+                produced = produced + 576;
+            }
+            var sb = 0;
+            while sb < sblimit {
+                var shared: List<Int> = [0, 0, 0];
+                var have_shared = false;
+                var c = 0;
+                while c < channels {
+                    let lev = levels[c * 32 + sb];
+                    if lev > 0 {
+                        var vals: List<Int> = [0, 0, 0];
+                        if sb >= bound && c == 1
+                                && have_shared {
+                            vals[0] = shared[0];
+                            vals[1] = shared[1];
+                            vals[2] = shared[2];
+                        } else if layer == 2
+                                && (lev == 3 || lev == 5
+                                    || lev == 9) {
+                            var bits = 5;
+                            if lev == 5 { bits = 7; }
+                            if lev == 9 { bits = 10; }
+                            if at + bits > frame_bits {
+                                return Option::None;
+                            }
+                            let code = audio33_read_bits(
+                                data, at, bits);
+                            at = at + bits;
+                            if code >= lev * lev * lev {
+                                return Option::None;
+                            }
+                            vals[0] = code % lev;
+                            vals[1] = (code / lev) % lev;
+                            vals[2] = code / (lev * lev);
+                            shared[0] = vals[0];
+                            shared[1] = vals[1];
+                            shared[2] = vals[2];
+                            have_shared = true;
+                        } else {
+                            var bits = 0;
+                            var p = 1;
+                            while p <= lev {
+                                p = p * 2;
+                                bits = bits + 1;
+                            }
+                            var k = 0;
+                            while k < per_group {
+                                if at + bits
+                                        > frame_bits {
+                                    return Option::None;
+                                }
+                                vals[k]
+                                    = audio33_read_bits(
+                                        data, at, bits);
+                                at = at + bits;
+                                if vals[k] >= lev {
+                                    return Option::None;
+                                }
+                                k = k + 1;
+                            }
+                            shared[0] = vals[0];
+                            shared[1] = vals[1];
+                            shared[2] = vals[2];
+                            have_shared = true;
+                        }
+                        var part = 0;
+                        if layer == 2 {
+                            part = gr / 4;
+                        }
+                        let sf = audio33_scalefactor(
+                            scale_idx[(c * 32 + sb) * 3
+                                + part]);
+                        var k = 0;
+                        while k < per_group {
+                            let t = pending_t + k;
+                            let sample = (toFloat(
+                                    2 * vals[k] + 1 - lev)
+                                / toFloat(lev)) * sf;
+                            pending[(c * 32 + sb) * 18 + t]
+                                = sample;
+                            k = k + 1;
+                        }
+                    }
+                    c = c + 1;
+                }
+                sb = sb + 1;
+            }
+            // Advance one subband-sample step per
+            // sample in the group; silent subbands
+            // already hold 0 in pending (cleared on
+            // flush), but slots written this frame for
+            // later t must not leak: pending is zeroed
+            // by flush and starts zeroed, and each
+            // (sb,t) is written at most once per step.
+            pending_t = pending_t + per_group;
+            gr = gr + 1;
+        }
+        f = f + 1;
+    }
+    // Trailing partial step: zero-pad, flush, then
+    // drop the padded PCM frames.
+    let total = index.total_samples;
+    if pending_t > 0 {
+        audio33_flush_pending(&mut dec, &mut pending,
+            &mut buf, channels);
+        produced = produced + 576;
+    }
+    if produced < total {
+        return Option::None;
+    }
+    while buf.samples.len() > total * channels {
+        let dropped = buf.samples.pop();
+    }
+    return Option::Some(buf);
+}
+
+// One 18-step synthesis from pending subband samples;
+// zeroes pending afterwards. Mono duplicates into
+// both lanes and keeps the left, as Layer III does.
+fn audio33_flush_pending(dec: &mut Audio29Mp3Decoder,
+        pending: &mut List<Float>,
+        buf: &mut AudioBuffer,
+        channels: Int) -> Unit {
+    var grbuf: List<Float> = [];
+    var i = 0;
+    while i < 1152 {
+        grbuf.push(0.0);
+        i = i + 1;
+    }
+    var c = 0;
+    while c < 2 {
+        var src = c;
+        if channels == 1 {
+            src = 0;
+        }
+        var sb = 0;
+        while sb < 32 {
+            var t = 0;
+            while t < 18 {
+                // Direct subband samples need no
+                // frequency inversion (the Layer III
+                // IMDCT applies its own); the 1/2 is
+                // the synthesis filterbank's
+                // normalisation for subband input,
+                // verified exact against ffmpeg.
+                let v = pending[(src * 32 + sb) * 18 + t]
+                    * 0.5;
+                grbuf[c * 576 + sb * 18 + t] = v;
+                t = t + 1;
+            }
+            sb = sb + 1;
+        }
+        c = c + 1;
+    }
+    var out: List<Int> = [];
+    i = 0;
+    while i < 1152 {
+        out.push(0);
+        i = i + 1;
+    }
+    audio29_mp3_synth_granule(dec, &mut grbuf, &mut out);
+    i = 0;
+    while i < 576 {
+        buf.samples.push(out[i * 2]);
+        if channels == 2 {
+            buf.samples.push(out[i * 2 + 1]);
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < pending.len() {
+        pending[i] = 0.0;
+        i = i + 1;
+    }
 }
