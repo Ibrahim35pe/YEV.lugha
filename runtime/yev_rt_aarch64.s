@@ -9207,6 +9207,269 @@ yev_rt_io_chmod:
     bl yev_io_errno
     ldp x29, x30, [sp], 16
     ret
+# ---- closure25-a: fd-based positioned I/O + POSIX locks ----
+# Same surface/semantics as the x86-64 runtimes, over libc.
+# io_open_rw: x0=&String path, x1=create Bool -> fd or -errno.
+    .globl yev_rt_io_open_rw
+yev_rt_io_open_rw:
+    stp x29, x30, [sp, -16]!
+    mov x29, sp
+    ldr x0, [x0]
+    mov x9, 524288
+    add x9, x9, 2
+    cbz x1, .La64_io_orw_flags
+    add x9, x9, 64
+.La64_io_orw_flags:
+    mov x1, x9
+    mov x2, 420
+    bl open
+    cmp x0, 0
+    b.ge .La64_io_orw_ret
+    bl yev_io_errno
+    neg x0, x0
+.La64_io_orw_ret:
+    ldp x29, x30, [sp], 16
+    ret
+# io_pread: x0=fd, x1=offset, x2=length -> Result<String, Int>.
+    .globl yev_rt_io_pread
+yev_rt_io_pread:
+    stp x29, x30, [sp, -64]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    str x21, [sp, 32]
+    str x22, [sp, 40]
+    cmp x0, 0
+    b.lt .La64_io_pr_einval
+    cmp x1, 0
+    b.lt .La64_io_pr_einval
+    cmp x2, 0
+    b.lt .La64_io_pr_einval
+    mov x20, x0
+    mov x21, x1
+    mov x22, x2
+    add x0, x22, 16
+    bl yev_rt_alloc_zero
+    cbz x0, .La64_io_oom
+    mov x19, x0
+    str xzr, [sp, 48]
+.La64_io_pr_loop:
+    ldr x9, [sp, 48]
+    cmp x9, x22
+    b.hs .La64_io_pr_done
+    mov x0, x20
+    add x1, x19, x9
+    sub x2, x22, x9
+    add x3, x21, x9
+    bl pread
+    cmp x0, 0
+    b.gt .La64_io_pr_got
+    b.eq .La64_io_pr_done
+    bl yev_io_errno
+    cmp x0, 4
+    b.eq .La64_io_pr_loop
+    mov x19, x0
+    b .La64_io_pr_err_box
+.La64_io_pr_got:
+    ldr x9, [sp, 48]
+    add x9, x9, x0
+    str x9, [sp, 48]
+    b .La64_io_pr_loop
+.La64_io_pr_done:
+    mov x0, 24
+    bl yev_rt_alloc_zero
+    str x19, [x0]
+    ldr x9, [sp, 48]
+    str x9, [x0, 8]
+    add x9, x22, 16
+    str x9, [x0, 16]
+    ldr x9, [sp, 48]
+    strb wzr, [x19, x9]
+    mov x19, x0
+    mov x0, 16
+    bl yev_rt_alloc_zero
+    str xzr, [x0]
+    str x19, [x0, 8]
+    b .La64_io_pr_ret
+.La64_io_pr_einval:
+    mov x19, 22
+.La64_io_pr_err_box:
+    mov x0, 16
+    bl yev_rt_alloc_zero
+    mov x9, 1
+    str x9, [x0]
+    str x19, [x0, 8]
+.La64_io_pr_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldr x21, [sp, 32]
+    ldr x22, [sp, 40]
+    ldp x29, x30, [sp], 64
+    ret
+# io_pwrite: x0=fd, x1=offset, x2=&String -> Int errno.
+    .globl yev_rt_io_pwrite
+yev_rt_io_pwrite:
+    stp x29, x30, [sp, -64]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    str x21, [sp, 32]
+    str x22, [sp, 40]
+    cmp x0, 0
+    b.lt .La64_io_pw_einval
+    cmp x1, 0
+    b.lt .La64_io_pw_einval
+    mov x20, x0
+    mov x21, x1
+    ldr x19, [x2]
+    ldr x22, [x2, 8]
+    str xzr, [sp, 48]
+.La64_io_pw_loop:
+    ldr x9, [sp, 48]
+    cmp x9, x22
+    b.hs .La64_io_pw_ok
+    mov x0, x20
+    add x1, x19, x9
+    sub x2, x22, x9
+    add x3, x21, x9
+    bl pwrite
+    cmp x0, 0
+    b.gt .La64_io_pw_got
+    b.eq .La64_io_pw_eio
+    bl yev_io_errno
+    cmp x0, 4
+    b.eq .La64_io_pw_loop
+    b .La64_io_pw_ret
+.La64_io_pw_got:
+    ldr x9, [sp, 48]
+    add x9, x9, x0
+    str x9, [sp, 48]
+    b .La64_io_pw_loop
+.La64_io_pw_eio:
+    mov x0, 5
+    b .La64_io_pw_ret
+.La64_io_pw_einval:
+    mov x0, 22
+    b .La64_io_pw_ret
+.La64_io_pw_ok:
+    mov x0, 0
+.La64_io_pw_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldr x21, [sp, 32]
+    ldr x22, [sp, 40]
+    ldp x29, x30, [sp], 64
+    ret
+# io_lock_range / io_unlock_range: x0=fd, x1=offset,
+# x2=length, x3=exclusive Bool (lock only) -> Int errno.
+# Non-blocking POSIX fcntl F_SETLK byte-range lock.
+    .globl yev_rt_io_lock_range
+yev_rt_io_lock_range:
+    cbz x3, .La64_io_lk_shared
+    mov x3, 1
+    b yev_io_lock_common
+.La64_io_lk_shared:
+    mov x3, 0
+    b yev_io_lock_common
+    .globl yev_rt_io_unlock_range
+yev_rt_io_unlock_range:
+    mov x3, 2
+yev_io_lock_common:
+    stp x29, x30, [sp, -64]!
+    mov x29, sp
+    cmp x0, 0
+    b.lt .La64_io_lk_einval
+    cmp x1, 0
+    b.lt .La64_io_lk_einval
+    cmp x2, 0
+    b.le .La64_io_lk_einval
+    strh w3, [sp, 16]
+    strh wzr, [sp, 18]
+    str wzr, [sp, 20]
+    str x1, [sp, 24]
+    str x2, [sp, 32]
+    str wzr, [sp, 40]
+    str wzr, [sp, 44]
+    mov x1, 6
+    add x2, sp, 16
+    bl fcntl
+    cbz w0, .La64_io_lk_ok
+    bl yev_io_errno
+    b .La64_io_lk_ret
+.La64_io_lk_ok:
+    mov x0, 0
+    b .La64_io_lk_ret
+.La64_io_lk_einval:
+    mov x0, 22
+.La64_io_lk_ret:
+    ldp x29, x30, [sp], 64
+    ret
+# io_close_fd: x0=fd -> Int errno.
+    .globl yev_rt_io_close_fd
+yev_rt_io_close_fd:
+    stp x29, x30, [sp, -16]!
+    mov x29, sp
+    cmp x0, 0
+    b.lt .La64_io_cf_einval
+    bl close
+    cbz w0, .La64_io_cf_ok
+    bl yev_io_errno
+    b .La64_io_cf_ret
+.La64_io_cf_ok:
+    mov x0, 0
+    b .La64_io_cf_ret
+.La64_io_cf_einval:
+    mov x0, 22
+.La64_io_cf_ret:
+    ldp x29, x30, [sp], 16
+    ret
+# io_fsync_fd: x0=fd -> Int errno (EINTR retried).
+    .globl yev_rt_io_fsync_fd
+yev_rt_io_fsync_fd:
+    stp x29, x30, [sp, -32]!
+    mov x29, sp
+    str x19, [sp, 16]
+    cmp x0, 0
+    b.lt .La64_io_ff_einval
+    mov x19, x0
+.La64_io_ff_loop:
+    mov x0, x19
+    bl fsync
+    cbz w0, .La64_io_ff_ok
+    bl yev_io_errno
+    cmp x0, 4
+    b.eq .La64_io_ff_loop
+    b .La64_io_ff_ret
+.La64_io_ff_ok:
+    mov x0, 0
+    b .La64_io_ff_ret
+.La64_io_ff_einval:
+    mov x0, 22
+.La64_io_ff_ret:
+    ldr x19, [sp, 16]
+    ldp x29, x30, [sp], 32
+    ret
+# io_ftruncate: x0=fd, x1=size -> Int errno.
+    .globl yev_rt_io_ftruncate
+yev_rt_io_ftruncate:
+    stp x29, x30, [sp, -16]!
+    mov x29, sp
+    cmp x0, 0
+    b.lt .La64_io_ft_einval
+    cmp x1, 0
+    b.lt .La64_io_ft_einval
+    bl ftruncate
+    cbz w0, .La64_io_ft_ok
+    bl yev_io_errno
+    b .La64_io_ft_ret
+.La64_io_ft_ok:
+    mov x0, 0
+    b .La64_io_ft_ret
+.La64_io_ft_einval:
+    mov x0, 22
+.La64_io_ft_ret:
+    ldp x29, x30, [sp], 16
+    ret
     .globl yev_rt_io_remove
 yev_rt_io_remove:
     stp x29, x30, [sp, -16]!
