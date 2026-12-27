@@ -5203,3 +5203,420 @@ fn vision_sift_keypoints_refined_spacing_checked(
         img, max_points, double_initial,
         spacing_milli);
 }
+
+// ---- closure batch 31 track C: document-named vision tails ----
+// Mobile Extensions 9.2 (image/document processing: protect
+// location metadata, faces and sensitive content per user
+// settings), chapter 6 Media & Photo (create thumbnails), and
+// 9.1 on-device classification (a real feature vector a local
+// classifier in std/ml can consume). Detection of a face or
+// sensitive region itself is a model/device matter: the caller
+// (or an on-device model) supplies the rectangle, these
+// functions guarantee the pixels inside it are destroyed.
+// Metadata stripping fails closed: malformed input returns ""
+// rather than bytes that might still carry location data.
+
+// Aspect-preserving thumbnail fitting inside max_w x max_h,
+// never upscaling. Bilinear sampling (vision_resize_bilinear).
+// Invalid image or non-positive box gives 0x0.
+fn vision_thumbnail(img: &VisionImage, max_w: Int,
+                    max_h: Int) -> VisionImage {
+    if !vision_is_valid(img) || img.width <= 0
+        || img.height <= 0 || max_w <= 0 || max_h <= 0 {
+        return vision_new(0, 0, 0);
+    }
+    var scale = toFloat(max_w) / toFloat(img.width);
+    let scale_h = toFloat(max_h) / toFloat(img.height);
+    if scale_h < scale {
+        scale = scale_h;
+    }
+    if scale > 1.0 {
+        scale = 1.0;
+    }
+    var new_w = toInt(toFloat(img.width) * scale);
+    var new_h = toInt(toFloat(img.height) * scale);
+    if new_w < 1 {
+        new_w = 1;
+    }
+    if new_h < 1 {
+        new_h = 1;
+    }
+    if new_w > max_w {
+        new_w = max_w;
+    }
+    if new_h > max_h {
+        new_h = max_h;
+    }
+    return vision_resize_bilinear(img, new_w, new_h);
+}
+
+fn vision_color_thumbnail(img: &VisionColorImage, max_w: Int,
+                          max_h: Int) -> VisionColorImage {
+    if !vision_color_is_valid(img) {
+        return vision_color_new(0, 0, 0, 0, 0);
+    }
+    let r = vision_color_channel(img, 0);
+    let g = vision_color_channel(img, 1);
+    let b = vision_color_channel(img, 2);
+    let tr = vision_thumbnail(&r, max_w, max_h);
+    let tg = vision_thumbnail(&g, max_w, max_h);
+    let tb = vision_thumbnail(&b, max_w, max_h);
+    return vision_color_merge(&tr, &tg, &tb);
+}
+
+// Destroy a rectangle (face / sensitive content, Mobile 9.2):
+// every pixel inside the rectangle intersected with the image
+// becomes `fill`. A rectangle with no overlap is a clone.
+fn vision_redact_region(img: &VisionImage, x0: Int, y0: Int,
+                        w: Int, h: Int,
+                        fill: Int) -> VisionImage {
+    if !vision_is_valid(img) {
+        return vision_clone(img);
+    }
+    var out = vision_clone(img);
+    var y = y0;
+    while y < y0 + h {
+        var x = x0;
+        while x < x0 + w {
+            if x >= 0 && x < img.width && y >= 0
+                && y < img.height {
+                out.pixels[y * img.width + x] =
+                    vision_clamp_pixel(fill);
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return out;
+}
+
+fn vision_color_redact_region(img: &VisionColorImage, x0: Int,
+                              y0: Int, w: Int, h: Int, r: Int,
+                              g: Int, b: Int)
+        -> VisionColorImage {
+    var out = vision_color_new(img.width, img.height, 0, 0, 0);
+    if !vision_color_is_valid(img) {
+        return vision_color_new(0, 0, 0, 0, 0);
+    }
+    var i = 0;
+    while i < img.pixels.len() {
+        out.pixels[i] = img.pixels[i];
+        i = i + 1;
+    }
+    var y = y0;
+    while y < y0 + h {
+        var x = x0;
+        while x < x0 + w {
+            if x >= 0 && x < img.width && y >= 0
+                && y < img.height {
+                let at = 3 * (y * img.width + x);
+                out.pixels[at] = vision_clamp_pixel(r);
+                out.pixels[at + 1] = vision_clamp_pixel(g);
+                out.pixels[at + 2] = vision_clamp_pixel(b);
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return out;
+}
+
+// Pixelate a rectangle into block x block cells of their mean
+// (rounded to nearest), the usual face-protection rendering.
+// block <= 1 or no overlap is a clone; edge cells average only
+// the pixels inside both the rectangle and the image.
+fn vision_pixelate_region(img: &VisionImage, x0: Int, y0: Int,
+                          w: Int, h: Int,
+                          block: Int) -> VisionImage {
+    if !vision_is_valid(img) || block <= 1 || w <= 0 || h <= 0 {
+        return vision_clone(img);
+    }
+    var out = vision_clone(img);
+    var by = y0;
+    while by < y0 + h {
+        var bx = x0;
+        while bx < x0 + w {
+            var sum = 0;
+            var count = 0;
+            var y = by;
+            while y < by + block && y < y0 + h {
+                var x = bx;
+                while x < bx + block && x < x0 + w {
+                    if x >= 0 && x < img.width && y >= 0
+                        && y < img.height {
+                        sum = sum + img.pixels[y * img.width + x];
+                        count = count + 1;
+                    }
+                    x = x + 1;
+                }
+                y = y + 1;
+            }
+            if count > 0 {
+                let mean = (sum + count / 2) / count;
+                var fy = by;
+                while fy < by + block && fy < y0 + h {
+                    var fx = bx;
+                    while fx < bx + block && fx < x0 + w {
+                        if fx >= 0 && fx < img.width && fy >= 0
+                            && fy < img.height {
+                            out.pixels[fy * img.width + fx] =
+                                vision_clamp_pixel(mean);
+                        }
+                        fx = fx + 1;
+                    }
+                    fy = fy + 1;
+                }
+            }
+            bx = bx + block;
+        }
+        by = by + block;
+    }
+    return out;
+}
+
+// Strip privacy metadata from JPEG bytes: APP1..APP15 segments
+// (EXIF incl. GPS location, XMP, ICC) and COM comments are
+// removed; SOI, APP0/JFIF, quantisation/Huffman/frame/scan
+// segments and the entropy-coded scan are copied byte for
+// byte, so the decoded pixels are unchanged. Malformed input
+// (no SOI, truncated/overrunning segment, no scan) returns ""
+// -- fail closed, never hand back unstripped bytes.
+fn vision_strip_jpeg_metadata(data: &String) -> String {
+    if data.len() < 4 || data.byte_at(0) != 255
+        || data.byte_at(1) != 216 {
+        return "";
+    }
+    var pieces: List<String> = [];
+    pieces.push(data.slice(0, 2));
+    var pos = 2;
+    var saw_scan = false;
+    while pos + 1 < data.len() {
+        if data.byte_at(pos) != 255 {
+            return "";
+        }
+        var marker = data.byte_at(pos + 1);
+        var marker_at = pos;
+        while marker == 255 && pos + 2 < data.len() {
+            pos = pos + 1;
+            marker = data.byte_at(pos + 1);
+        }
+        if marker == 0 {
+            return "";
+        }
+        if marker == 217 {
+            pieces.push(data.slice(marker_at, pos + 2));
+            pos = pos + 2;
+            break;
+        }
+        if marker == 1 || (marker >= 208 && marker <= 215) {
+            pieces.push(data.slice(marker_at, pos + 2));
+            pos = pos + 2;
+        } else {
+            if pos + 3 >= data.len() {
+                return "";
+            }
+            let length = data.byte_at(pos + 2) * 256
+                + data.byte_at(pos + 3);
+            if length < 2 || pos + 2 + length > data.len() {
+                return "";
+            }
+            if marker == 218 {
+                // SOS: header + entropy data + EOI verbatim.
+                pieces.push(data.slice(marker_at, data.len()));
+                saw_scan = true;
+                pos = data.len();
+                break;
+            }
+            let drop = (marker >= 225 && marker <= 239)
+                || marker == 254;
+            if !drop {
+                pieces.push(
+                    data.slice(marker_at, pos + 2 + length));
+            }
+            pos = pos + 2 + length;
+        }
+    }
+    if !saw_scan {
+        return "";
+    }
+    return vision_join_pieces(pieces);
+}
+
+// Strip privacy metadata from PNG bytes: only IHDR, PLTE,
+// tRNS, IDAT, IEND and the colour-rendering chunks gAMA/cHRM/
+// sRGB survive; tEXt/zTXt/iTXt (text), eXIf (incl. GPS), tIME
+// and every other ancillary chunk are removed, kept chunks
+// byte for byte (CRC included). Malformed input (bad
+// signature, truncated/overrunning chunk, missing IHDR/IDAT/
+// IEND) returns "" -- fail closed.
+fn vision_png_chunk_kept(data: &String, at: Int) -> Bool {
+    let a = data.byte_at(at);
+    let b = data.byte_at(at + 1);
+    let c = data.byte_at(at + 2);
+    let d = data.byte_at(at + 3);
+    if a == 73 && b == 72 && c == 68 && d == 82 {
+        return true;
+    }
+    if a == 80 && b == 76 && c == 84 && d == 69 {
+        return true;
+    }
+    if a == 116 && b == 82 && c == 78 && d == 83 {
+        return true;
+    }
+    if a == 73 && b == 68 && c == 65 && d == 84 {
+        return true;
+    }
+    if a == 73 && b == 69 && c == 78 && d == 68 {
+        return true;
+    }
+    if a == 103 && b == 65 && c == 77 && d == 65 {
+        return true;
+    }
+    if a == 99 && b == 72 && c == 82 && d == 77 {
+        return true;
+    }
+    if a == 115 && b == 82 && c == 71 && d == 66 {
+        return true;
+    }
+    return false;
+}
+
+fn vision_strip_png_metadata(data: &String) -> String {
+    let sig: List<Int> = [137, 80, 78, 71, 13, 10, 26, 10];
+    if data.len() < 8 {
+        return "";
+    }
+    var s = 0;
+    while s < 8 {
+        if data.byte_at(s) != sig[s] {
+            return "";
+        }
+        s = s + 1;
+    }
+    var pieces: List<String> = [];
+    pieces.push(data.slice(0, 8));
+    var pos = 8;
+    var saw_ihdr = false;
+    var saw_idat = false;
+    var saw_iend = false;
+    while pos + 8 <= data.len() {
+        let length = data.byte_at(pos) * 16777216
+            + data.byte_at(pos + 1) * 65536
+            + data.byte_at(pos + 2) * 256
+            + data.byte_at(pos + 3);
+        if length < 0 || pos + 12 + length > data.len() {
+            return "";
+        }
+        let a = data.byte_at(pos + 4);
+        let b = data.byte_at(pos + 5);
+        let c = data.byte_at(pos + 6);
+        let d = data.byte_at(pos + 7);
+        if a == 73 && b == 72 && c == 68 && d == 82 {
+            saw_ihdr = true;
+        }
+        if a == 73 && b == 68 && c == 65 && d == 84 {
+            saw_idat = true;
+        }
+        if vision_png_chunk_kept(data, pos + 4) {
+            pieces.push(data.slice(pos, pos + 12 + length));
+        }
+        pos = pos + 12 + length;
+        if a == 73 && b == 69 && c == 78 && d == 68 {
+            saw_iend = true;
+            break;
+        }
+    }
+    if !saw_ihdr || !saw_idat || !saw_iend {
+        return "";
+    }
+    return vision_join_pieces(pieces);
+}
+
+// HOG feature vector for on-device classification (Mobile
+// 9.1): central-difference gradients (border-clamped), unsigned
+// orientation in [0, pi) voted by magnitude into `bins` bins
+// (linear split between neighbouring bin centres, wrapping),
+// accumulated per cell x cell cell, each cell L2-normalised
+// (a zero cell stays zero). Length is
+// ceil(w/cell) * ceil(h/cell) * bins; invalid image, cell <= 0
+// or bins outside 2..36 gives an empty list. The vector is
+// what a local std/ml classifier (kNN/tree/MLP) consumes;
+// model training/weights remain the application's.
+fn vision_hog_features(img: &VisionImage, cell: Int,
+                       bins: Int) -> List<Float> {
+    if !vision_is_valid(img) || img.width <= 0
+        || img.height <= 0 || cell <= 0 || bins < 2
+        || bins > 36 {
+        var empty: List<Float> = [];
+        return empty;
+    }
+    var out: List<Float> = [];
+    let cells_x = (img.width + cell - 1) / cell;
+    let cells_y = (img.height + cell - 1) / cell;
+    var i = 0;
+    while i < cells_x * cells_y * bins {
+        out.push(0.0);
+        i = i + 1;
+    }
+    let pi = 3.141592653589793;
+    var y = 0;
+    while y < img.height {
+        var x = 0;
+        while x < img.width {
+            let gx = toFloat(vision_get_clamped(img, x + 1, y)
+                - vision_get_clamped(img, x - 1, y));
+            let gy = toFloat(vision_get_clamped(img, x, y + 1)
+                - vision_get_clamped(img, x, y - 1));
+            let mag = vision_sqrt_float(gx * gx + gy * gy);
+            if mag > 0.0 {
+                var angle = vision_atan2(gy, gx);
+                if angle < 0.0 {
+                    angle = angle + pi;
+                }
+                if angle >= pi {
+                    angle = angle - pi;
+                }
+                let posf = angle / pi * toFloat(bins) - 0.5;
+                var bin0 = toInt(posf);
+                if posf < 0.0 && toFloat(bin0) != posf {
+                    bin0 = bin0 - 1;
+                }
+                let frac = posf - toFloat(bin0);
+                let base = ((y / cell) * cells_x + (x / cell))
+                    * bins;
+                var b0 = bin0 % bins;
+                if b0 < 0 {
+                    b0 = b0 + bins;
+                }
+                var b1 = (bin0 + 1) % bins;
+                if b1 < 0 {
+                    b1 = b1 + bins;
+                }
+                out[base + b0] = out[base + b0]
+                    + mag * (1.0 - frac);
+                out[base + b1] = out[base + b1] + mag * frac;
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    var c = 0;
+    while c < cells_x * cells_y {
+        var norm = 0.0;
+        var k = 0;
+        while k < bins {
+            norm = norm + out[c * bins + k] * out[c * bins + k];
+            k = k + 1;
+        }
+        norm = vision_sqrt_float(norm);
+        if norm > 0.0 {
+            var j = 0;
+            while j < bins {
+                out[c * bins + j] = out[c * bins + j] / norm;
+                j = j + 1;
+            }
+        }
+        c = c + 1;
+    }
+    return out;
+}

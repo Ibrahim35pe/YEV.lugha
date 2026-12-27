@@ -3708,3 +3708,822 @@ fn g3_scene_render_depth_aa(canvas: &mut GfxCanvas,
     }
     return drawn;
 }
+
+// ---- closure batch 31 (Graphics 3D enumeration audit) ----
+//
+// Named limits closed here (docs/closure31-a.md): lighting
+// was one white directional light with a fixed ambient, the
+// shadow map was a standalone query never consumed by a
+// scene renderer, the camera was perspective-only with no
+// screen-to-world inverse, and OBJ face vt/vn indices were
+// parsed-then-discarded so a textured OBJ mesh could not be
+// built. Additions only: every entry point above keeps its
+// behaviour. GPU/window presentation stays the device stage.
+
+// ---- lights (directional / point / spot) ----
+//
+// kind: 0 directional, 1 point, 2 spot. For a directional
+// light `direction` points TO the light (the light_dir
+// convention used everywhere above); for a spot it is the
+// direction the light travels. intensity_mille 1000 = 1.0.
+// Point/spot attenuation: range > 0 gives
+// (1 - d/range)^2 clamped at the range; range <= 0 gives
+// 1/(1 + d*d). Spot cone: smoothstep between the outer and
+// inner cone angles (degrees, outer >= inner).
+struct G3Light {
+    kind: Int,
+    position: Vec3,
+    direction: Vec3,
+    color: Int,
+    intensity_mille: Int,
+    range: Float,
+    inner_deg: Float,
+    outer_deg: Float
+}
+fn g3_light_directional(to_light: Vec3, color: Int,
+                        intensity_mille: Int) -> G3Light {
+    return G3Light {
+        kind: 0, position: g3_vec_zero(),
+        direction: to_light, color: color & 16777215,
+        intensity_mille: intensity_mille, range: 0.0,
+        inner_deg: 0.0, outer_deg: 0.0
+    };
+}
+fn g3_light_point(position: Vec3, color: Int,
+                  intensity_mille: Int,
+                  range: Float) -> G3Light {
+    return G3Light {
+        kind: 1, position: position,
+        direction: g3_vec_zero(), color: color & 16777215,
+        intensity_mille: intensity_mille, range: range,
+        inner_deg: 0.0, outer_deg: 0.0
+    };
+}
+fn g3_light_spot(position: Vec3, direction: Vec3,
+                 color: Int, intensity_mille: Int,
+                 range: Float, inner_deg: Float,
+                 outer_deg: Float) -> G3Light {
+    var inner = inner_deg;
+    var outer = outer_deg;
+    if inner < 0.0 { inner = 0.0; }
+    if outer < inner { outer = inner; }
+    if outer > 180.0 { outer = 180.0; }
+    return G3Light {
+        kind: 2, position: position, direction: direction,
+        color: color & 16777215,
+        intensity_mille: intensity_mille, range: range,
+        inner_deg: inner, outer_deg: outer
+    };
+}
+fn g3_clamp01(v: Float) -> Float {
+    if v < 0.0 { return 0.0; }
+    if v > 1.0 { return 1.0; }
+    return v;
+}
+// Blinn-Phong under any number of coloured lights.
+// ambient_mille is the ambient fraction (150 matches the
+// 0.15 baked into g3_shade_blinn_phong). shadow_factor
+// (0..1) multiplies directional lights only: the shadow
+// map is built from one directional light.
+fn g3_shade_lights(material: &G3Material, normal: &Vec3,
+                   point: &Vec3, view_dir: &Vec3,
+                   lights: &List<G3Light>,
+                   ambient_mille: Int,
+                   shadow_factor: Float) -> Int {
+    let n = g3_vec_normalize(normal);
+    let v = g3_vec_normalize(view_dir);
+    var ambient = toFloat(ambient_mille) / 1000.0;
+    if ambient < 0.0 { ambient = 0.0; }
+    if ambient > 1.0 { ambient = 1.0; }
+    let shadow = g3_clamp01(shadow_factor);
+    let roughness = g3_clamp01(
+        toFloat(material.roughness_mille) / 1000.0);
+    let metal = g3_clamp01(
+        toFloat(material.metalness_mille) / 1000.0);
+    let shininess = 4.0 + (1.0 - roughness) * 124.0;
+    var totals: List<Float> = [0.0, 0.0, 0.0];
+    var shift = 16;
+    var ch = 0;
+    while shift >= 0 {
+        let base_c = toFloat(
+            material.color >> shift & 255) / 255.0;
+        totals[ch] = base_c * ambient
+            + toFloat(material.emissive >> shift & 255)
+                / 255.0;
+        shift = shift - 8;
+        ch = ch + 1;
+    }
+    var li = 0;
+    while li < lights.len() {
+        let light = &lights[li];
+        var to_light = g3_vec_zero();
+        var scale = toFloat(light.intensity_mille) / 1000.0;
+        if scale < 0.0 { scale = 0.0; }
+        if light.kind == 0 {
+            to_light = g3_vec_normalize(&light.direction);
+            scale = scale * shadow;
+        } else {
+            let delta = g3_vec_sub(&light.position, point);
+            let dist = g3_vec_length(&delta);
+            if dist > 0.0 {
+                to_light = g3_vec_scale(&delta, 1.0 / dist);
+            }
+            var att = 0.0;
+            if light.range > 0.0 {
+                let f = g3_clamp01(1.0 - dist / light.range);
+                att = f * f;
+            } else {
+                att = 1.0 / (1.0 + dist * dist);
+            }
+            scale = scale * att;
+            if light.kind == 2 && dist > 0.0 {
+                let travel = g3_vec_normalize(
+                    &light.direction);
+                let cosang = g3_vec_dot(
+                    &travel,
+                    &g3_vec_scale(&to_light, 0.0 - 1.0));
+                let cos_inner = g3_cos(
+                    g3_deg_to_rad(light.inner_deg));
+                let cos_outer = g3_cos(
+                    g3_deg_to_rad(light.outer_deg));
+                var cone = 0.0;
+                if cos_inner > cos_outer {
+                    let t = g3_clamp01(
+                        (cosang - cos_outer)
+                        / (cos_inner - cos_outer));
+                    cone = t * t * (3.0 - 2.0 * t);
+                } else if cosang >= cos_inner {
+                    cone = 1.0;
+                }
+                scale = scale * cone;
+            }
+        }
+        let diff = g3_clamp01(g3_vec_dot(&n, &to_light));
+        var spec = 0.0;
+        if diff > 0.0 {
+            let half = g3_vec_normalize(
+                &g3_vec_add(&to_light, &v));
+            let ndh = g3_clamp01(g3_vec_dot(&n, &half));
+            spec = 1.0;
+            var power = toInt(shininess);
+            var base = ndh;
+            while power > 0 {
+                if power % 2 == 1 {
+                    spec = spec * base;
+                }
+                base = base * base;
+                power = power / 2;
+            }
+        }
+        if scale > 0.0 && (diff > 0.0 || spec > 0.0) {
+            shift = 16;
+            ch = 0;
+            while shift >= 0 {
+                let base_c = toFloat(
+                    material.color >> shift & 255) / 255.0;
+                let light_c = toFloat(
+                    light.color >> shift & 255) / 255.0;
+                let spec_tint = (1.0 - metal) * 0.04
+                    + metal * base_c;
+                totals[ch] = totals[ch] + light_c * scale
+                    * (base_c * diff + spec_tint * spec);
+                shift = shift - 8;
+                ch = ch + 1;
+            }
+        }
+        li = li + 1;
+    }
+    var channels: List<Int> = [];
+    ch = 0;
+    while ch < 3 {
+        channels.push(toInt(
+            g3_clamp01(totals[ch]) * 255.0 + 0.5));
+        ch = ch + 1;
+    }
+    return gfx_rgb(channels[0], channels[1], channels[2]);
+}
+
+// ---- multi-light / ortho / shadowed scene rendering ----
+//
+// One core behind the wrappers below. ortho_half_height
+// > 0 selects an orthographic projection with that
+// half-height in world units (aspect from the canvas);
+// <= 0 is the perspective camera. use_shadow samples the
+// shadow map at each triangle centroid (flat shading, so
+// one factor per triangle, PCF inside g3_shadow_factor).
+fn g3_render_lights_core(canvas: &mut GfxCanvas,
+                         depth_buf: &mut List<Int>,
+                         mesh: &G3Mesh,
+                         material: &G3Material,
+                         camera: &G3Camera,
+                         lights: &List<G3Light>,
+                         ambient_mille: Int,
+                         ortho_half_height: Float,
+                         shadow: &G3ShadowMap,
+                         use_shadow: Bool,
+                         shadow_bias: Float) -> Int {
+    var opacity = material.opacity;
+    if opacity < 0 { opacity = 0; }
+    if opacity > 255 { opacity = 255; }
+    if canvas.is_empty() || mesh.colors.len() == 0
+        || !g3_mesh_valid(mesh) || opacity <= 0 {
+        return 0;
+    }
+    let w = canvas.width();
+    let h = canvas.height();
+    if depth_buf.len() < w * h {
+        return 0;
+    }
+    var near = camera.near;
+    if near != near || near <= 0.0 { near = 0.1; }
+    var far = camera.far;
+    if far != far || far <= near { far = near + 1.0; }
+    let view = g3_mat_look_at(&camera.eye, &camera.target,
+                              &camera.up);
+    let aspect = toFloat(w) / toFloat(h);
+    var proj = g3_mat_perspective(camera.fov_y_deg, aspect,
+                                  near, far);
+    if ortho_half_height > 0.0 {
+        let half_w = ortho_half_height * aspect;
+        proj = g3_mat_ortho(0.0 - half_w, half_w,
+                            0.0 - ortho_half_height,
+                            ortho_half_height, near, far);
+    }
+    var order: List<Int> = [];
+    var t = 0;
+    while t < mesh.colors.len() {
+        order.push(t);
+        t = t + 1;
+    }
+    if opacity < 255 {
+        var depths: List<Float> = [];
+        t = 0;
+        while t < mesh.colors.len() {
+            var total = 0.0;
+            var k = 0;
+            while k < 3 {
+                let world = &mesh.vertices[
+                    mesh.indices[t * 3 + k]];
+                let in_view = g3_mat_transform_point(
+                    &view, world);
+                total = total + (0.0 - in_view.z);
+                k = k + 1;
+            }
+            depths.push(total / 3.0);
+            t = t + 1;
+        }
+        var i = 1;
+        while i < order.len() {
+            var j = i;
+            while j > 0
+                && depths[order[j]] > depths[order[j - 1]] {
+                let tmp = order[j];
+                order[j] = order[j - 1];
+                order[j - 1] = tmp;
+                j = j - 1;
+            }
+            i = i + 1;
+        }
+    }
+    var drawn = 0;
+    var oi = 0;
+    while oi < order.len() {
+        t = order[oi];
+        var poly: List<Vec3> = [];
+        var k = 0;
+        while k < 3 {
+            let world = &mesh.vertices[mesh.indices[t * 3 + k]];
+            poly.push(g3_mat_transform_point(&view, world));
+            k = k + 1;
+        }
+        poly = g3_clip_polygon(&poly, 0, near, far);
+        poly = g3_clip_polygon(&poly, 1, near, far);
+        if poly.len() >= 3 {
+            var screen: List<G3ScreenVert> = [];
+            var ok = true;
+            k = 0;
+            while k < poly.len() {
+                let p = &poly[k];
+                let clip_x = proj.m00 * p.x + proj.m01 * p.y
+                    + proj.m02 * p.z + proj.m03;
+                let clip_y = proj.m10 * p.x + proj.m11 * p.y
+                    + proj.m12 * p.z + proj.m13;
+                let clip_z = proj.m20 * p.x + proj.m21 * p.y
+                    + proj.m22 * p.z + proj.m23;
+                let clip_w = proj.m30 * p.x + proj.m31 * p.y
+                    + proj.m32 * p.z + proj.m33;
+                if clip_w <= 0.0 {
+                    ok = false;
+                } else {
+                    screen.push(G3ScreenVert {
+                        x: (clip_x / clip_w + 1.0) / 2.0
+                            * toFloat(w - 1),
+                        y: (1.0 - clip_y / clip_w) / 2.0
+                            * toFloat(h - 1),
+                        z: clip_z / clip_w,
+                        inv_w: 1.0 / clip_w
+                    });
+                }
+                k = k + 1;
+            }
+            if ok {
+                let normal = g3_mesh_face_normal(mesh, t);
+                var centroid = g3_vec_zero();
+                k = 0;
+                while k < 3 {
+                    let world = &mesh.vertices[
+                        mesh.indices[t * 3 + k]];
+                    centroid = g3_vec_add(&centroid, world);
+                    k = k + 1;
+                }
+                centroid = g3_vec_scale(&centroid, 1.0 / 3.0);
+                let view_dir = g3_vec_sub(&camera.eye,
+                                          &centroid);
+                var factor = 1.0;
+                if use_shadow {
+                    factor = g3_shadow_factor(
+                        shadow, &centroid, shadow_bias);
+                }
+                let shaded = g3_shade_lights(
+                    material, &normal, &centroid, &view_dir,
+                    lights, ambient_mille, factor);
+                var fan = 1;
+                while fan + 1 < screen.len() {
+                    drawn = drawn
+                        + g3_rasterize_triangle_alpha(
+                            canvas, depth_buf, w, h,
+                            &screen[0], &screen[fan],
+                            &screen[fan + 1], shaded,
+                            true, opacity, opacity >= 255);
+                    fan = fan + 1;
+                }
+            }
+        }
+        oi = oi + 1;
+    }
+    return drawn;
+}
+fn g3_no_shadow() -> G3ShadowMap {
+    return G3ShadowMap {
+        size: 0, depth: [], view_proj: g3_mat_identity(),
+        light_dir: g3_vec(0.0, 1.0, 0.0)
+    };
+}
+// Material render under a light list into a shared depth
+// buffer (the canvas is NOT cleared).
+fn g3_render_lights_into(canvas: &mut GfxCanvas,
+                         depth_buf: &mut List<Int>,
+                         mesh: &G3Mesh,
+                         material: &G3Material,
+                         camera: &G3Camera,
+                         lights: &List<G3Light>,
+                         ambient_mille: Int) -> Int {
+    let shadow = g3_no_shadow();
+    return g3_render_lights_core(
+        canvas, depth_buf, mesh, material, camera, lights,
+        ambient_mille, 0.0, &shadow, false, 0.0);
+}
+fn g3_scene_render_lights_impl(canvas: &mut GfxCanvas,
+                               scene: &G3Scene,
+                               lights: &List<G3Light>,
+                               ambient_mille: Int,
+                               ortho_half_height: Float,
+                               shadow: &G3ShadowMap,
+                               use_shadow: Bool,
+                               shadow_bias: Float) -> Int {
+    if canvas.is_empty() {
+        return 0;
+    }
+    canvas.clear(scene.background);
+    var depth_buf = g3_depth_buffer_new(
+        canvas.width(), canvas.height());
+    var drawn = 0;
+    var transparent: List<Int> = [];
+    var i = 0;
+    while i < scene.meshes.len() {
+        if scene.materials[i].opacity >= 255 {
+            drawn = drawn + g3_render_lights_core(
+                canvas, &mut depth_buf, &scene.meshes[i],
+                &scene.materials[i], &scene.camera, lights,
+                ambient_mille, ortho_half_height, shadow,
+                use_shadow, shadow_bias);
+        } else if scene.materials[i].opacity > 0 {
+            transparent.push(i);
+        }
+        i = i + 1;
+    }
+    var a = 1;
+    while a < transparent.len() {
+        var b = a;
+        while b > 0
+            && g3_mesh_eye_distance_sq(
+                &scene.meshes[transparent[b]],
+                &scene.camera.eye)
+                > g3_mesh_eye_distance_sq(
+                    &scene.meshes[transparent[b - 1]],
+                    &scene.camera.eye) {
+            let tmp = transparent[b];
+            transparent[b] = transparent[b - 1];
+            transparent[b - 1] = tmp;
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+    i = 0;
+    while i < transparent.len() {
+        let at = transparent[i];
+        drawn = drawn + g3_render_lights_core(
+            canvas, &mut depth_buf, &scene.meshes[at],
+            &scene.materials[at], &scene.camera, lights,
+            ambient_mille, ortho_half_height, shadow,
+            use_shadow, shadow_bias);
+        i = i + 1;
+    }
+    return drawn;
+}
+// Scene render under a light list: one shared depth
+// buffer, opaque first, transparent back-to-front.
+fn g3_scene_render_lights(canvas: &mut GfxCanvas,
+                          scene: &G3Scene,
+                          lights: &List<G3Light>,
+                          ambient_mille: Int) -> Int {
+    let shadow = g3_no_shadow();
+    return g3_scene_render_lights_impl(
+        canvas, scene, lights, ambient_mille, 0.0,
+        &shadow, false, 0.0);
+}
+// Orthographic scene render (CAD-style parallel
+// projection): half_height world units above/below the
+// view centre; the scene light_dir is the single white
+// directional light, ambient 150 as in the depth render.
+fn g3_scene_render_ortho(canvas: &mut GfxCanvas,
+                         scene: &G3Scene,
+                         half_height: Float) -> Int {
+    var lights: List<G3Light> = [];
+    lights.push(g3_light_directional(
+        scene.light_dir, 16777215, 1000));
+    let shadow = g3_no_shadow();
+    return g3_scene_render_lights_impl(
+        canvas, scene, &lights, 150, half_height,
+        &shadow, false, 0.0);
+}
+// Scene render with shadows: builds one shadow map from
+// every scene mesh under the first directional light in
+// the list (no directional light = plain lights render).
+// shadow_size is clamped to 16..1024.
+fn g3_scene_render_shadowed(canvas: &mut GfxCanvas,
+                            scene: &G3Scene,
+                            lights: &List<G3Light>,
+                            ambient_mille: Int,
+                            shadow_size: Int,
+                            shadow_bias: Float) -> Int {
+    var dir = g3_vec_zero();
+    var found = false;
+    var i = 0;
+    while i < lights.len() && !found {
+        if lights[i].kind == 0 {
+            dir = lights[i].direction;
+            found = true;
+        }
+        i = i + 1;
+    }
+    if !found || scene.meshes.len() == 0 {
+        return g3_scene_render_lights(
+            canvas, scene, lights, ambient_mille);
+    }
+    var merged = g3_mesh_new();
+    i = 0;
+    while i < scene.meshes.len() {
+        merged = g3_mesh_merge(&merged, &scene.meshes[i]);
+        i = i + 1;
+    }
+    let bounds = g3_mesh_bounds(&merged);
+    let center = g3_bounds_center(&bounds);
+    var radius = g3_vec_length(
+        &g3_bounds_size(&bounds)) / 2.0;
+    if radius <= 0.0 { radius = 1.0; }
+    var size = shadow_size;
+    if size < 16 { size = 16; }
+    if size > 1024 { size = 1024; }
+    let shadow = g3_shadow_map_build(
+        &merged, &dir, &center, radius, size);
+    return g3_scene_render_lights_impl(
+        canvas, scene, lights, ambient_mille, 0.0,
+        &shadow, true, shadow_bias);
+}
+
+// ---- camera inverse: unproject + screen ray ----
+struct G3Unproject {
+    point: Vec3,
+    ok: Bool
+}
+// Inverse of g3_project: canvas pixel + NDC depth
+// (-1 near .. 1 far) back to a world point. ok=false for
+// a degenerate canvas or a singular view-projection.
+fn g3_unproject(camera: &G3Camera, canvas_w: Int,
+                canvas_h: Int, px: Int, py: Int,
+                ndc_z: Float) -> G3Unproject {
+    if canvas_w < 2 || canvas_h < 2 {
+        return G3Unproject {
+            point: g3_vec_zero(), ok: false
+        };
+    }
+    let aspect = toFloat(canvas_w) / toFloat(canvas_h);
+    let vp = g3_view_projection(camera, aspect);
+    let inv = g3_mat_inverse(&vp);
+    if !inv.ok {
+        return G3Unproject {
+            point: g3_vec_zero(), ok: false
+        };
+    }
+    let ndc = g3_vec(
+        2.0 * toFloat(px) / toFloat(canvas_w - 1) - 1.0,
+        1.0 - 2.0 * toFloat(py) / toFloat(canvas_h - 1),
+        ndc_z);
+    return G3Unproject {
+        point: g3_mat_transform_point(&inv.mat, &ndc),
+        ok: true
+    };
+}
+struct G3Ray {
+    origin: Vec3,
+    direction: Vec3,
+    ok: Bool
+}
+// World ray through a canvas pixel, for picking with
+// g3_ray_pick. Origin is the camera eye; direction unit.
+fn g3_screen_ray(camera: &G3Camera, canvas_w: Int,
+                 canvas_h: Int, px: Int,
+                 py: Int) -> G3Ray {
+    let far_point = g3_unproject(
+        camera, canvas_w, canvas_h, px, py, 1.0);
+    if !far_point.ok {
+        return G3Ray {
+            origin: camera.eye,
+            direction: g3_vec(0.0, 0.0, 0.0 - 1.0),
+            ok: false
+        };
+    }
+    let dir = g3_vec_normalize(
+        &g3_vec_sub(&far_point.point, &camera.eye));
+    return G3Ray {
+        origin: camera.eye, direction: dir,
+        ok: g3_vec_length(&dir) > 0.0
+    };
+}
+
+// ---- scene / graph management ----
+fn g3_scene_remove(scene: &mut G3Scene, index: Int) -> Bool {
+    if index < 0 || index >= scene.meshes.len() {
+        return false;
+    }
+    let _m = scene.meshes.remove(index);
+    let _mat = scene.materials.remove(index);
+    return true;
+}
+fn g3_scene_clear(scene: &mut G3Scene) -> Unit {
+    while scene.meshes.len() > 0 {
+        let _m = scene.meshes.pop();
+        let _mat = scene.materials.pop();
+    }
+}
+// First node with this name, or -1.
+fn g3_graph_find_node(graph: &G3Graph,
+                      name: &String) -> Int {
+    var i = 0;
+    while i < graph.nodes.len() {
+        if &graph.nodes[i].name == name {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// ---- OBJ with face vt/vn indices honoured ----
+//
+// g3_obj_parse keeps its behaviour (raw vt/vn lists, face
+// vt/vn indices ignored). This parser resolves every face
+// corner's v/vt/vn triple, splitting vertices where one
+// position carries different uv/normal pairs, validates
+// every index (negative = relative), and returns per-vertex
+// uvs/normals aligned with mesh.vertices, ready for
+// G3TexturedMesh. has_uvs/has_normals are true only when
+// every face corner supplied that index.
+struct G3ObjFull {
+    ok: Bool,
+    error: String,
+    mesh: G3Mesh,
+    uvs: List<Float>,
+    normals: List<Vec3>,
+    has_uvs: Bool,
+    has_normals: Bool
+}
+fn g3_obj_full_error(message: String) -> G3ObjFull {
+    return G3ObjFull {
+        ok: false, error: message, mesh: g3_mesh_new(),
+        uvs: [], normals: [], has_uvs: false,
+        has_normals: false
+    };
+}
+// Resolve a 1-based (or negative relative) OBJ index;
+// -1 when absent (0) or out of range.
+fn g3_obj_resolve(index: Int, count: Int) -> Int {
+    var at = index;
+    if at < 0 {
+        at = count + at + 1;
+    }
+    if at < 1 || at > count {
+        return 0 - 1;
+    }
+    return at - 1;
+}
+fn g3_obj_parse_full(text: &String, color: Int) -> G3ObjFull {
+    var positions: List<Vec3> = [];
+    var texcoords: List<Float> = [];
+    var file_normals: List<Vec3> = [];
+    var mesh = g3_mesh_new();
+    var uvs: List<Float> = [];
+    var normals: List<Vec3> = [];
+    var key_v: List<Int> = [];
+    var key_vt: List<Int> = [];
+    var key_vn: List<Int> = [];
+    var has_uvs = true;
+    var has_normals = true;
+    var saw_face = false;
+    var lines: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i <= text.len() {
+        if i == text.len() || text.byte_at(i) == 10 {
+            lines.push(text.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    var li = 0;
+    while li < lines.len() {
+        let words = g3_words(&lines[li]);
+        if words.len() > 0 {
+            if &words[0] == &"v" && words.len() >= 4 {
+                positions.push(g3_vec(
+                    g3_parse_float(&words[1]),
+                    g3_parse_float(&words[2]),
+                    g3_parse_float(&words[3])));
+            } else if &words[0] == &"vt" && words.len() >= 3 {
+                texcoords.push(g3_parse_float(&words[1]));
+                texcoords.push(g3_parse_float(&words[2]));
+            } else if &words[0] == &"vn"
+                && words.len() >= 4 {
+                file_normals.push(g3_vec(
+                    g3_parse_float(&words[1]),
+                    g3_parse_float(&words[2]),
+                    g3_parse_float(&words[3])));
+            } else if &words[0] == &"f" && words.len() >= 4 {
+                saw_face = true;
+                var face: List<Int> = [];
+                var w = 1;
+                while w < words.len() {
+                    let token = &words[w];
+                    var parts: List<String> = [];
+                    var seg = 0;
+                    var j = 0;
+                    while j <= token.len() {
+                        if j == token.len()
+                            || token.byte_at(j) == 47 {
+                            parts.push(token.slice(seg, j));
+                            seg = j + 1;
+                        }
+                        j = j + 1;
+                    }
+                    let v_at = g3_obj_resolve(
+                        g3_parse_int(&parts[0]),
+                        positions.len());
+                    if v_at < 0 {
+                        return g3_obj_full_error(
+                            "OBJ face vertex index "
+                            + "out of range");
+                    }
+                    var vt_at = 0 - 1;
+                    var vn_at = 0 - 1;
+                    if parts.len() >= 2
+                        && parts[1].len() > 0 {
+                        vt_at = g3_obj_resolve(
+                            g3_parse_int(&parts[1]),
+                            texcoords.len() / 2);
+                        if vt_at < 0 {
+                            return g3_obj_full_error(
+                                "OBJ face texcoord index "
+                                + "out of range");
+                        }
+                    }
+                    if parts.len() >= 3
+                        && parts[2].len() > 0 {
+                        vn_at = g3_obj_resolve(
+                            g3_parse_int(&parts[2]),
+                            file_normals.len());
+                        if vn_at < 0 {
+                            return g3_obj_full_error(
+                                "OBJ face normal index "
+                                + "out of range");
+                        }
+                    }
+                    if vt_at < 0 { has_uvs = false; }
+                    if vn_at < 0 { has_normals = false; }
+                    var found = 0 - 1;
+                    var s = 0;
+                    while s < key_v.len() && found < 0 {
+                        if key_v[s] == v_at
+                            && key_vt[s] == vt_at
+                            && key_vn[s] == vn_at {
+                            found = s;
+                        }
+                        s = s + 1;
+                    }
+                    if found < 0 {
+                        found = mesh.vertices.len();
+                        key_v.push(v_at);
+                        key_vt.push(vt_at);
+                        key_vn.push(vn_at);
+                        g3_mesh_add_vertex(
+                            &mut mesh, positions[v_at]);
+                        if vt_at >= 0 {
+                            uvs.push(texcoords[vt_at * 2]);
+                            uvs.push(texcoords[vt_at * 2 + 1]);
+                        } else {
+                            uvs.push(0.0);
+                            uvs.push(0.0);
+                        }
+                        if vn_at >= 0 {
+                            normals.push(file_normals[vn_at]);
+                        } else {
+                            normals.push(g3_vec_zero());
+                        }
+                    }
+                    face.push(found);
+                    w = w + 1;
+                }
+                var t = 1;
+                while t + 1 < face.len() {
+                    g3_mesh_add_triangle(
+                        &mut mesh, face[0], face[t],
+                        face[t + 1], color);
+                    t = t + 1;
+                }
+            }
+        }
+        li = li + 1;
+    }
+    if !saw_face || mesh.colors.len() == 0 {
+        return g3_obj_full_error("OBJ has no faces");
+    }
+    return G3ObjFull {
+        ok: true, error: "", mesh: mesh, uvs: uvs,
+        normals: normals, has_uvs: has_uvs,
+        has_normals: has_normals
+    };
+}
+// OBJ export with per-vertex UVs (f v/vt form); uvs must
+// hold 2 floats per vertex, else plain g3_obj_export.
+fn g3_obj_export_uv(mesh: &G3Mesh,
+                    uvs: &List<Float>) -> String {
+    if uvs.len() != mesh.vertices.len() * 2
+        || !g3_mesh_valid(mesh) {
+        return g3_obj_export(mesh);
+    }
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < mesh.vertices.len() {
+        let v = &mesh.vertices[i];
+        pieces.push("v " + g3_float_text(v.x) + " "
+            + g3_float_text(v.y) + " "
+            + g3_float_text(v.z) + "\n");
+        i = i + 1;
+    }
+    i = 0;
+    while i < mesh.vertices.len() {
+        pieces.push("vt " + g3_float_text(uvs[i * 2])
+            + " " + g3_float_text(uvs[i * 2 + 1]) + "\n");
+        i = i + 1;
+    }
+    var t = 0;
+    while t < mesh.colors.len() {
+        var line = "f";
+        var k = 0;
+        while k < 3 {
+            let at = mesh.indices[t * 3 + k] + 1;
+            line = line + " " + to_string(at) + "/"
+                + to_string(at);
+            k = k + 1;
+        }
+        pieces.push(line + "\n");
+        t = t + 1;
+    }
+    var joined = "";
+    i = 0;
+    while i < pieces.len() {
+        joined = joined + pieces[i];
+        i = i + 1;
+    }
+    return joined;
+}

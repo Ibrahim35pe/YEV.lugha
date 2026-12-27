@@ -33,7 +33,12 @@
 // malformed request line / Content-Length / chunk framing ->
 // 400, non-chunked Transfer-Encoding -> 501, Content-Length
 // together with Transfer-Encoding -> 400;
-// "Expect: 100-continue" is answered). HEAD is answered from
+// "Expect: 100-continue" is answered, any other Expect ->
+// 417; the request line must carry HTTP/1.0 or HTTP/1.1 and
+// header lines must be well-formed (no obs-fold, no space
+// before the colon, no control bytes, at most one Host);
+// the serving paths additionally require exactly one Host
+// on HTTP/1.1). HEAD is answered from
 // the GET handler with the body stripped, OPTIONS automatically,
 // and 405 carries an Allow header. Plain serving is sequential
 // (server_serve_concurrent_n for thread-per-connection).
@@ -256,30 +261,27 @@ fn server_format_response(resp: &ServerResponse) -> String {
     pieces.push("\r\nContent-Type: ");
     pieces.push(server_safe_content_type(&resp.content_type));
     pieces.push("\r\nContent-Length: ");
-    pieces.push(to_string(resp.body.len()));
+    pieces.push(to_string(server_wire_body_len(code,
+        resp.body.len())));
     pieces.push("\r\nConnection: close\r\n");
     var i = 0;
     while i < resp.extra_headers.len() {
         // Extra headers were validated on the way in; re-check so
-        // a hand-built ServerResponse cannot inject either.
+        // a hand-built ServerResponse cannot inject either, and
+        // drop framing headers (a duplicate Content-Length /
+        // Transfer-Encoding / Connection / Content-Type from a
+        // handler is a response-splitting differential).
         let header = server_copy_string(&resp.extra_headers[i]);
-        var safe = header.len() > 0;
-        var j = 0;
-        while j < header.len() {
-            let b = header.byte_at(j);
-            if b < 32 || b > 126 {
-                safe = false;
-            }
-            j = j + 1;
-        }
-        if safe {
+        if server_extra_header_safe(&header) {
             pieces.push(header);
             pieces.push("\r\n");
         }
         i = i + 1;
     }
     pieces.push("\r\n");
-    pieces.push(server_copy_string(&resp.body));
+    if !server_status_no_body(code) {
+        pieces.push(server_copy_string(&resp.body));
+    }
     return server_join_pieces(pieces);
 }
 
@@ -800,6 +802,36 @@ fn server_parse_request(raw: &String) -> Option<ServerRequest> {
         return Option::None;
     }
     let target = raw.slice(target_start, i);
+    // Target must not carry controls or DEL (a tab inside the
+    // target would otherwise be routed as part of the path).
+    var tb = 0;
+    while tb < target.len() {
+        let b = target.byte_at(tb);
+        if b <= 32 || b == 127 {
+            return Option::None;
+        }
+        tb = tb + 1;
+    }
+    // Request line must end with exactly " HTTP/1.0" or
+    // " HTTP/1.1" (closure31-d: previously any trailing bytes,
+    // or no version at all, were accepted and routed).
+    if i >= raw.len() || raw.byte_at(i) != 32 {
+        return Option::None;
+    }
+    var line_end = i + 1;
+    while line_end < raw.len() && raw.byte_at(line_end) != 10 {
+        line_end = line_end + 1;
+    }
+    var version_end = line_end;
+    if version_end > i + 1
+        && raw.byte_at(version_end - 1) == 13 {
+        version_end = version_end - 1;
+    }
+    let version = raw.slice(i + 1, version_end);
+    let is_http11 = &version == &"HTTP/1.1";
+    if !is_http11 && &version != &"HTTP/1.0" {
+        return Option::None;
+    }
     // Path/query split, with absolute-form reduction.
     var start = 0;
     var scheme_end = 0 - 1;
@@ -847,6 +879,15 @@ fn server_parse_request(raw: &String) -> Option<ServerRequest> {
     var headers_raw = "";
     if headers_start < header_end {
         headers_raw = raw.slice(headers_start, header_end);
+    }
+    // Header lines must be well-formed field lines
+    // (closure31-d; obs-fold / space-before-colon / control
+    // bytes are classic smuggling differentials). Missing
+    // Host on HTTP/1.1 is refused by the serving paths
+    // (server_request_host_ok), not the parser, preserving
+    // this function's prior contract for raw fragments.
+    if !server_headers_well_formed(&headers_raw) {
+        return Option::None;
     }
     var body_end = raw.len();
     let length = server_content_length(raw);
@@ -929,6 +970,22 @@ fn server_read_conn(client: Int,
             } else {
                 match server_parse_request(&buffer.text) {
                     Some(partial) => {
+                        let expect_early = server_header(
+                            &partial, &"Expect");
+                        if expect_early.len() > 0
+                            && !server_ascii_ieq(
+                                &expect_early,
+                                &"100-continue") {
+                            buffer.text = "";
+                            return server_conn_error(417,
+                                &"expectation failed");
+                        }
+                        if !server_request_host_ok(
+                                &buffer.text) {
+                            buffer.text = "";
+                            return server_conn_error(400,
+                                &"missing host header");
+                        }
                         let has_te = server_has_header(&buffer.text,
                             &"Transfer-Encoding");
                         let declared = server_content_length(&buffer.text);
@@ -938,9 +995,7 @@ fn server_read_conn(client: Int,
                                 &"content-length with transfer-encoding");
                         }
                         if has_te {
-                            if !server_header_has_token(&partial,
-                                    &"Transfer-Encoding",
-                                    &"chunked") {
+                            if !server_te_chunked_only(&partial) {
                                 buffer.text = "";
                                 return server_conn_error(501,
                                     &"transfer-encoding not supported");
@@ -1233,8 +1288,7 @@ fn server_etag(body: &String) -> String {
 fn server_conditional(req: &ServerRequest,
                       body: &String) -> ServerResponse {
     let tag = server_etag(body);
-    let inm = server_header(req, &"If-None-Match");
-    if &inm == &tag || &inm == &"*" {
+    if server_etag_matches(req, &tag) {
         var resp = server_text(304, &"");
         resp.extra_headers.push("ETag: " + tag);
         return resp;
@@ -1257,14 +1311,14 @@ fn server_cors(resp: ServerResponse, origin: &String,
 }
 
 // ---- auto_pkg: HTTP Range requests (RFC 9110 section 14) ----
-// Single-range byte serving for resumable downloads and media
-// seeking: 206 with Content-Range, 416 for a range past the
-// end, Accept-Ranges on every response, and If-Range honoured
-// in its ETag form (a stale validator gets the full 200 body,
-// never a slice of a different version). Multi-range requests
-// and malformed Range headers are ignored with a full 200, as
-// the RFC permits, rather than answered with a multipart body
-// this unit does not build.
+// Byte serving for resumable downloads and media seeking:
+// 206 with Content-Range, 416 for a range past the end,
+// Accept-Ranges on every response, and If-Range honoured in
+// its ETag form (a stale validator gets the full 200 body,
+// never a slice of a different version). Multi-range
+// requests are answered multipart/byteranges (closure31-d);
+// malformed Range headers are ignored with a full 200, as
+// the RFC permits.
 
 struct ServerRange {
     present: Bool,
@@ -1411,6 +1465,53 @@ fn server_range_parse(req: &ServerRequest,
 fn server_range_response(req: &ServerRequest,
                          content_type: &String,
                          body: &String) -> ServerResponse {
+    // Multi-range first (closure31-d): a comma in the Range
+    // value means server_range_parse reports it invalid and
+    // the single-range path below would answer a full 200.
+    let raw_range = server_header(req, &"Range");
+    if server_find_substring(&raw_range, &",", 0) >= 0 {
+        let multi = server_ranges_parse(req, body.len());
+        var honour_multi = multi.present && multi.valid;
+        if honour_multi {
+            let if_range = server_header(req, &"If-Range");
+            if if_range.len() > 0
+                && &if_range != &server_etag(body) {
+                honour_multi = false;
+            }
+        }
+        if honour_multi && multi.starts.len() == 0 {
+            var resp = server_text(416,
+                &"range not satisfiable");
+            server_response_header(&mut resp,
+                &"Content-Range",
+                &("bytes */" + to_string(body.len())));
+            server_response_header(&mut resp,
+                &"Accept-Ranges", &"bytes");
+            return resp;
+        }
+        if honour_multi && multi.starts.len() >= 2 {
+            return server_multipart_range_response(
+                &multi, content_type, body);
+        }
+        if honour_multi && multi.starts.len() == 1 {
+            var resp = server_response_new(206, content_type,
+                &body.slice(multi.starts[0],
+                    multi.ends[0] + 1));
+            server_response_header(&mut resp,
+                &"Content-Range",
+                &("bytes " + to_string(multi.starts[0])
+                    + "-" + to_string(multi.ends[0]) + "/"
+                    + to_string(body.len())));
+            server_response_header(&mut resp,
+                &"Accept-Ranges", &"bytes");
+            server_response_header(&mut resp, &"ETag",
+                &server_etag(body));
+            return resp;
+        }
+        // Invalid multi-range or stale If-Range: full 200
+        // via the single-range path below (it re-derives the
+        // same conclusion).
+    }
     let range = server_range_parse(req, body.len());
     var honour = range.present && range.valid;
     if honour {
@@ -1463,6 +1564,7 @@ fn server_status_text_full(status: Int) -> String {
     if status == 414 { return "URI Too Long"; }
     if status == 415 { return "Unsupported Media Type"; }
     if status == 416 { return "Range Not Satisfiable"; }
+    if status == 417 { return "Expectation Failed"; }
     if status == 422 { return "Unprocessable Content"; }
     if status == 429 { return "Too Many Requests"; }
     if status == 502 { return "Bad Gateway"; }
@@ -1729,6 +1831,11 @@ fn server_format_response_chunked(resp: &ServerResponse) -> String {
     if code < 100 || code > 599 {
         code = 500;
     }
+    if server_status_no_body(code) {
+        // 1xx/204/304 carry no body; chunked framing of an
+        // empty body would still be a body framing.
+        return server_format_response_conn(resp, false, false);
+    }
     var pieces: List<String> = [];
     pieces.push("HTTP/1.1 " + to_string(code) + " "
         + server_status_text_full(code));
@@ -1739,16 +1846,7 @@ fn server_format_response_chunked(resp: &ServerResponse) -> String {
     var i = 0;
     while i < resp.extra_headers.len() {
         let header = server_copy_string(&resp.extra_headers[i]);
-        var safe = header.len() > 0;
-        var j = 0;
-        while j < header.len() {
-            let b = header.byte_at(j);
-            if b < 32 || b > 126 {
-                safe = false;
-            }
-            j = j + 1;
-        }
-        if safe {
+        if server_extra_header_safe(&header) {
             pieces.push(header);
             pieces.push("\r\n");
         }
@@ -1788,10 +1886,8 @@ fn server_format_response_conn(resp: &ServerResponse,
     if code < 100 || code > 599 {
         code = 500;
     }
-    var body_len = resp.body.len();
-    if code == 204 {
-        body_len = 0;
-    }
+    let body_len = server_wire_body_len(code,
+        resp.body.len());
     var pieces: List<String> = [];
     pieces.push("HTTP/1.1 " + to_string(code) + " "
         + server_status_text_full(code));
@@ -1807,23 +1903,14 @@ fn server_format_response_conn(resp: &ServerResponse,
     var i = 0;
     while i < resp.extra_headers.len() {
         let header = server_copy_string(&resp.extra_headers[i]);
-        var safe = header.len() > 0;
-        var j = 0;
-        while j < header.len() {
-            let b = header.byte_at(j);
-            if b < 32 || b > 126 {
-                safe = false;
-            }
-            j = j + 1;
-        }
-        if safe {
+        if server_extra_header_safe(&header) {
             pieces.push(header);
             pieces.push("\r\n");
         }
         i = i + 1;
     }
     pieces.push("\r\n");
-    if !head_only && code != 204 {
+    if !head_only && !server_status_no_body(code) {
         pieces.push(server_copy_string(&resp.body));
     }
     return server_join_pieces(pieces);
@@ -2478,8 +2565,7 @@ fn server_static_file(root: &String,
         match read_file(&candidates[c]) {
             Ok(content) => {
                 let tag = server_etag(&content);
-                let inm = server_header(req, &"If-None-Match");
-                if &inm == &tag || &inm == &"*" {
+                if server_etag_matches(req, &tag) {
                     var not_modified = server_text(304, &"");
                     server_response_header(&mut not_modified,
                         &"ETag", &tag);
@@ -2643,6 +2729,15 @@ fn server_serve_concurrent_n(srv: &Server, port: Int,
     if listener < 0 {
         return false;
     }
+    return server_serve_concurrent_listener(
+        srv, listener, total_requests, options);
+}
+// Concurrent serving on an already-bound listener (closed
+// on return); closure31-d bind-address variants share this.
+fn server_serve_concurrent_listener(srv: &Server,
+                             listener: Int,
+                             total_requests: Int,
+                             options: &ServerOptions) -> Bool {
     var max_conn = options.max_connections;
     if max_conn <= 0 {
         max_conn = 64;
@@ -2919,17 +3014,25 @@ fn server_gzip(data: &String) -> String {
 fn server_gzip_response(request: &ServerRequest,
                         response: &ServerResponse)
         -> ServerResponse {
-    let accept = server_header(request, &"Accept-Encoding");
-    var accepts = false;
-    var i = 0;
-    while i + 4 <= accept.len() {
-        if server_ascii_ieq(
-                &accept.slice(i, i + 4), &"gzip") {
-            accepts = true;
+    // Proper content negotiation (closure31-d): token match
+    // with q-values -- "gzip;q=0" refuses gzip, "xgzip" is
+    // not gzip, "*" accepts unless gzip is explicitly
+    // refused. Never encode twice, never encode a no-body
+    // status.
+    let accepts = server_accepts_gzip(request);
+    var already_encoded = false;
+    var h = 0;
+    while h < response.extra_headers.len() {
+        if server_extra_header_name_is(
+                &response.extra_headers[h],
+                &"content-encoding") {
+            already_encoded = true;
         }
-        i = i + 1;
+        h = h + 1;
     }
-    if !accepts || response.body.len() < 64 {
+    if !accepts || already_encoded
+        || server_status_no_body(response.status)
+        || response.body.len() < 64 {
         return ServerResponse {
             status: response.status,
             content_type: server_copy_string(
@@ -3518,6 +3621,22 @@ fn server_read_tls_conn(conn: &mut TlsClient,
             } else {
                 match server_parse_request(&buffer.text) {
                     Some(partial) => {
+                        let expect_early = server_header(
+                            &partial, &"Expect");
+                        if expect_early.len() > 0
+                            && !server_ascii_ieq(
+                                &expect_early,
+                                &"100-continue") {
+                            buffer.text = "";
+                            return server_conn_error(417,
+                                &"expectation failed");
+                        }
+                        if !server_request_host_ok(
+                                &buffer.text) {
+                            buffer.text = "";
+                            return server_conn_error(400,
+                                &"missing host header");
+                        }
                         let has_te = server_has_header(
                             &buffer.text,
                             &"Transfer-Encoding");
@@ -3529,10 +3648,8 @@ fn server_read_tls_conn(conn: &mut TlsClient,
                                 &"content-length with transfer-encoding");
                         }
                         if has_te {
-                            if !server_header_has_token(
-                                    &partial,
-                                    &"Transfer-Encoding",
-                                    &"chunked") {
+                            if !server_te_chunked_only(
+                                    &partial) {
                                 buffer.text = "";
                                 return server_conn_error(501,
                                     &"transfer-encoding not supported");
@@ -3949,6 +4066,17 @@ fn server_serve_tls_concurrent_push_inner(
     if listener < 0 {
         return false;
     }
+    return server_serve_tls_concurrent_listener(
+        srv, listener, config, n, options, enable_push);
+}
+// Concurrent TLS serving on an already-bound listener
+// (closed on return); closure31-d bind-address variants
+// share this. Credentials are checked by the caller.
+fn server_serve_tls_concurrent_listener(
+        srv: &Server, listener: Int,
+        config: &TlsServerConfig, n: Int,
+        options: &ServerOptions,
+        enable_push: Bool) -> Bool {
     var max_conn = options.max_connections;
     if max_conn <= 0 {
         max_conn = 64;
@@ -4651,4 +4779,1287 @@ fn server_bearer_token_check(req: &ServerRequest,
     let presented = server_bearer_token(req);
     let token_ok = server_ct_equal(&presented, token);
     return token.len() > 0 && token_ok;
+}
+
+// ---- closure batch 31 track D: server enumeration audit ----
+//
+// Gaps closed here (docs/closure31-d.md): request-line
+// version + header-line + Host validation, exact
+// Transfer-Encoding token, Expect 417, response framing
+// hardening (no-body statuses, duplicate framing headers
+// dropped), gzip q-value negotiation and no double-encode,
+// weak/list ETag matching, multi-range multipart/byteranges,
+// bind-address/IPv6 serving, sequential serving with
+// timeouts, serving statistics, graceful shutdown, a
+// secret-safe access-log line, CORS preflight, and a token
+// bucket rate limiter. Additions only: every pre-existing
+// entry point keeps its signature and behaviour for
+// well-formed traffic.
+
+fn server_is_tchar(b: Int) -> Bool {
+    if (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        || (b >= 48 && b <= 57) {
+        return true;
+    }
+    // ! # $ % & ' * + - . ^ _ ` | ~
+    return b == 33 || b == 35 || b == 36 || b == 37
+        || b == 38 || b == 39 || b == 42 || b == 43
+        || b == 45 || b == 46 || b == 94 || b == 95
+        || b == 96 || b == 124 || b == 126;
+}
+
+// Every header line well-formed; at most one Host, and a
+// Host that is present must be non-empty.
+fn server_headers_well_formed(headers_raw: &String)
+        -> Bool {
+    var host_count = 0;
+    var line_start = 0;
+    while line_start < headers_raw.len() {
+        var line_end = line_start;
+        while line_end < headers_raw.len()
+            && headers_raw.byte_at(line_end) != 10 {
+            line_end = line_end + 1;
+        }
+        var content_end = line_end;
+        if content_end > line_start
+            && headers_raw.byte_at(content_end - 1) == 13 {
+            content_end = content_end - 1;
+        }
+        if content_end > line_start {
+            let first = headers_raw.byte_at(line_start);
+            if first == 32 || first == 9 {
+                return false;
+            }
+            var colon = line_start;
+            while colon < content_end
+                && headers_raw.byte_at(colon) != 58 {
+                if !server_is_tchar(
+                        headers_raw.byte_at(colon)) {
+                    return false;
+                }
+                colon = colon + 1;
+            }
+            if colon >= content_end || colon == line_start {
+                return false;
+            }
+            var v = colon + 1;
+            var value_nonempty = false;
+            while v < content_end {
+                let b = headers_raw.byte_at(v);
+                if (b < 32 && b != 9) || b == 127 {
+                    return false;
+                }
+                if b != 32 && b != 9 {
+                    value_nonempty = true;
+                }
+                v = v + 1;
+            }
+            let name = headers_raw.slice(line_start, colon);
+            if server_ascii_ieq(&name, &"host") {
+                host_count = host_count + 1;
+                if !value_nonempty {
+                    return false;
+                }
+            }
+        }
+        line_start = line_end + 1;
+    }
+    return host_count <= 1;
+}
+
+// Serving-path Host policy: HTTP/1.1 requires exactly one
+// Host header; HTTP/1.0 may omit it. (Duplicate/empty Host
+// already fails parsing.)
+fn server_request_host_ok(raw: &String) -> Bool {
+    match server_parse_request(raw) {
+        Some(req) => {
+            var line_end = 0;
+            while line_end < raw.len()
+                && raw.byte_at(line_end) != 10 {
+                line_end = line_end + 1;
+            }
+            var end = line_end;
+            if end > 0 && raw.byte_at(end - 1) == 13 {
+                end = end - 1;
+            }
+            if end >= 8
+                && &raw.slice(end - 8, end)
+                    == &"HTTP/1.0" {
+                return true;
+            }
+            return server_header_all(&req, &"Host").len()
+                == 1;
+        },
+        None => {
+            return false;
+        }
+    };
+}
+
+// All values of a header, in order (server_header is first
+// only; duplicate-sensitive checks need every value).
+fn server_header_all(req: &ServerRequest,
+                     name: &String) -> List<String> {
+    var out: List<String> = [];
+    let raw = server_copy_string(&req.headers_raw);
+    var line_start = 0;
+    while line_start < raw.len() {
+        var line_end = line_start;
+        while line_end < raw.len()
+            && raw.byte_at(line_end) != 10 {
+            line_end = line_end + 1;
+        }
+        var content_end = line_end;
+        if content_end > line_start
+            && raw.byte_at(content_end - 1) == 13 {
+            content_end = content_end - 1;
+        }
+        var colon = line_start;
+        while colon < content_end
+            && raw.byte_at(colon) != 58 {
+            colon = colon + 1;
+        }
+        if colon < content_end
+            && colon - line_start == name.len() {
+            var same = true;
+            var k = 0;
+            while k < name.len() {
+                if server_lower_byte(
+                        raw.byte_at(line_start + k))
+                    != server_lower_byte(name.byte_at(k)) {
+                    same = false;
+                }
+                k = k + 1;
+            }
+            if same {
+                out.push(server_trim(
+                    &raw.slice(colon + 1, content_end)));
+            }
+        }
+        line_start = line_end + 1;
+    }
+    return out;
+}
+
+// True only when every Transfer-Encoding value together is
+// exactly the single token "chunked". "gzip, chunked" is
+// not decoded here and must be refused, not half-honoured;
+// "chunkedx" is not chunked.
+fn server_te_chunked_only(req: &ServerRequest) -> Bool {
+    let values = server_header_all(req,
+        &"Transfer-Encoding");
+    if values.len() == 0 {
+        return false;
+    }
+    var tokens = 0;
+    var chunked = 0;
+    var i = 0;
+    while i < values.len() {
+        var start = 0;
+        var k = 0;
+        while k <= values[i].len() {
+            if k == values[i].len()
+                || values[i].byte_at(k) == 44 {
+                let token = server_trim(
+                    &values[i].slice(start, k));
+                if token.len() > 0 {
+                    tokens = tokens + 1;
+                    if server_ascii_ieq(&token,
+                            &"chunked") {
+                        chunked = chunked + 1;
+                    }
+                }
+                start = k + 1;
+            }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return tokens == 1 && chunked == 1;
+}
+
+fn server_status_no_body(status: Int) -> Bool {
+    return (status >= 100 && status < 200)
+        || status == 204 || status == 304;
+}
+
+// Content-Length to put on the wire: 0 for 1xx/204, the
+// would-be body length for 304, the body length otherwise.
+fn server_wire_body_len(status: Int, body_len: Int) -> Int {
+    if (status >= 100 && status < 200) || status == 204 {
+        return 0;
+    }
+    return body_len;
+}
+
+fn server_extra_header_name_is(header: &String,
+                               name: &String) -> Bool {
+    var colon = 0;
+    while colon < header.len()
+        && header.byte_at(colon) != 58 {
+        colon = colon + 1;
+    }
+    if colon >= header.len() || colon == 0 {
+        return false;
+    }
+    let actual = server_trim(&header.slice(0, colon));
+    return server_ascii_ieq(&actual, name);
+}
+
+// An extra header may reach the wire only when it is a
+// well-formed printable field line whose name is not one
+// the formatter itself emits.
+fn server_extra_header_safe(header: &String) -> Bool {
+    if header.len() == 0 {
+        return false;
+    }
+    var colon = 0;
+    while colon < header.len()
+        && header.byte_at(colon) != 58 {
+        if !server_is_tchar(header.byte_at(colon)) {
+            return false;
+        }
+        colon = colon + 1;
+    }
+    if colon >= header.len() || colon == 0 {
+        return false;
+    }
+    var j = colon + 1;
+    while j < header.len() {
+        let b = header.byte_at(j);
+        if b < 32 || b > 126 {
+            return false;
+        }
+        j = j + 1;
+    }
+    if server_extra_header_name_is(header,
+            &"content-length")
+        || server_extra_header_name_is(header,
+            &"transfer-encoding")
+        || server_extra_header_name_is(header,
+            &"connection")
+        || server_extra_header_name_is(header,
+            &"content-type")
+        || server_extra_header_name_is(header,
+            &"keep-alive") {
+        return false;
+    }
+    return true;
+}
+
+// Accept-Encoding negotiation for gzip with q-values.
+fn server_accepts_gzip(req: &ServerRequest) -> Bool {
+    let accept = server_header(req, &"Accept-Encoding");
+    if accept.len() == 0 {
+        return false;
+    }
+    var gzip_q = 0 - 1;
+    var star_q = 0 - 1;
+    var start = 0;
+    var i = 0;
+    while i <= accept.len() {
+        if i == accept.len() || accept.byte_at(i) == 44 {
+            let entry = server_trim(
+                &accept.slice(start, i));
+            var semi = 0;
+            while semi < entry.len()
+                && entry.byte_at(semi) != 59 {
+                semi = semi + 1;
+            }
+            let coding = server_trim(
+                &entry.slice(0, semi));
+            var q_milli = 1000;
+            if semi < entry.len() {
+                let params = server_trim(&entry.slice(
+                    semi + 1, entry.len()));
+                if params.len() >= 2
+                    && (params.byte_at(0) == 113
+                        || params.byte_at(0) == 81)
+                    && params.byte_at(1) == 61 {
+                    q_milli = server_parse_q_milli(
+                        &params.slice(2, params.len()));
+                }
+            }
+            if server_ascii_ieq(&coding, &"gzip") {
+                gzip_q = q_milli;
+            } else if &coding == &"*" {
+                star_q = q_milli;
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if gzip_q >= 0 {
+        return gzip_q > 0;
+    }
+    return star_q > 0;
+}
+
+// "0", "0.5", "1", "1.000" -> milliunits; malformed -> 0
+// (refuse rather than guess).
+fn server_parse_q_milli(text: &String) -> Int {
+    let t = server_trim(text);
+    if t.len() == 0 {
+        return 0;
+    }
+    var i = 0;
+    var whole = 0;
+    var digits = 0;
+    while i < t.len() && t.byte_at(i) >= 48
+        && t.byte_at(i) <= 57 {
+        whole = whole * 10 + (t.byte_at(i) - 48);
+        digits = digits + 1;
+        i = i + 1;
+    }
+    if digits == 0 || whole > 1 {
+        return 0;
+    }
+    var frac = 0;
+    var scale = 100;
+    if i < t.len() && t.byte_at(i) == 46 {
+        i = i + 1;
+        while i < t.len() && t.byte_at(i) >= 48
+            && t.byte_at(i) <= 57 && scale >= 1 {
+            frac = frac + (t.byte_at(i) - 48) * scale;
+            scale = scale / 10;
+            i = i + 1;
+        }
+        while i < t.len() && t.byte_at(i) >= 48
+            && t.byte_at(i) <= 57 {
+            i = i + 1;
+        }
+    }
+    if i != t.len() {
+        return 0;
+    }
+    if whole == 1 && frac > 0 {
+        return 0;
+    }
+    return whole * 1000 + frac;
+}
+
+// If-None-Match matching: list form, weak validators, "*".
+fn server_etag_matches(req: &ServerRequest,
+                       tag: &String) -> Bool {
+    let inm = server_header(req, &"If-None-Match");
+    if inm.len() == 0 {
+        return false;
+    }
+    var start = 0;
+    var i = 0;
+    while i <= inm.len() {
+        if i == inm.len() || inm.byte_at(i) == 44 {
+            var entry = server_trim(&inm.slice(start, i));
+            if &entry == &"*" {
+                return true;
+            }
+            if entry.len() > 2 && entry.byte_at(0) == 87
+                && entry.byte_at(1) == 47 {
+                entry = server_trim(
+                    &entry.slice(2, entry.len()));
+            }
+            if &entry == tag {
+                return true;
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// ---- multi-range ----
+
+struct ServerRanges {
+    present: Bool,
+    valid: Bool,
+    starts: List<Int>,
+    ends: List<Int>
+}
+
+// Parse a multi-range Range header. valid=false when the
+// header is malformed (caller ignores it, full 200);
+// starts/ends hold only the satisfiable ranges, in order.
+fn server_ranges_parse(req: &ServerRequest,
+                       total: Int) -> ServerRanges {
+    var starts: List<Int> = [];
+    var ends: List<Int> = [];
+    let value = server_header(req, &"Range");
+    let present = value.len() > 0 && total >= 0;
+    var eq = 0;
+    while eq < value.len() && value.byte_at(eq) != 61 {
+        eq = eq + 1;
+    }
+    var valid = present && eq < value.len()
+        && server_ascii_ieq(
+            &server_trim(&value.slice(0, eq)), &"bytes");
+    if valid {
+        let specs = value.slice(eq + 1, value.len());
+        var start = 0;
+        var i = 0;
+        var any_spec = false;
+        while valid && i <= specs.len() {
+            if i == specs.len() || specs.byte_at(i) == 44 {
+                let spec = server_trim(
+                    &specs.slice(start, i));
+                if spec.len() == 0 {
+                    valid = false;
+                } else {
+                    any_spec = true;
+                    let one = server_range_spec(
+                        &spec, total);
+                    if !one.valid {
+                        valid = false;
+                    } else if one.satisfiable {
+                        starts.push(one.start);
+                        ends.push(one.end);
+                    }
+                }
+                start = i + 1;
+            }
+            i = i + 1;
+        }
+        if !any_spec {
+            valid = false;
+        }
+    }
+    if !valid {
+        starts = [];
+        ends = [];
+    }
+    return ServerRanges {
+        present: present, valid: valid,
+        starts: starts, ends: ends
+    };
+}
+
+// One "a-b" / "a-" / "-b" spec against total bytes.
+fn server_range_spec(spec: &String,
+                     total: Int) -> ServerRange {
+    var result = ServerRange {
+        present: true, valid: false, satisfiable: false,
+        start: 0, end: 0 - 1
+    };
+    var dash = 0;
+    while dash < spec.len() && spec.byte_at(dash) != 45 {
+        dash = dash + 1;
+    }
+    if dash >= spec.len() {
+        return result;
+    }
+    let first = server_parse_range_number(spec, 0, dash);
+    let last = server_parse_range_number(spec, dash + 1,
+        spec.len());
+    if dash > 0 && first < 0 {
+        return result;
+    }
+    if dash + 1 < spec.len() && last < 0 {
+        return result;
+    }
+    if first < 0 && last < 0 {
+        return result;
+    }
+    result.valid = true;
+    if first < 0 {
+        if last == 0 {
+            result.valid = false;
+            return result;
+        }
+        if total == 0 {
+            return result;
+        }
+        result.satisfiable = true;
+        result.end = total - 1;
+        if last >= total {
+            result.start = 0;
+        } else {
+            result.start = total - last;
+        }
+        return result;
+    }
+    if total == 0 || first >= total {
+        return result;
+    }
+    if last >= 0 && last < first {
+        result.valid = false;
+        return result;
+    }
+    result.satisfiable = true;
+    result.start = first;
+    if last < 0 || last >= total {
+        result.end = total - 1;
+    } else {
+        result.end = last;
+    }
+    return result;
+}
+
+fn server_multipart_range_response(ranges: &ServerRanges,
+                         content_type: &String,
+                         body: &String) -> ServerResponse {
+    var boundary = "yev-range-boundary";
+    var tries = 0;
+    while server_find_substring(body, &boundary, 0) >= 0
+        && tries < 64 {
+        boundary = boundary + "x";
+        tries = tries + 1;
+    }
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < ranges.starts.len() {
+        pieces.push("--" + boundary + "\r\n");
+        pieces.push("Content-Type: "
+            + server_safe_content_type(content_type)
+            + "\r\n");
+        pieces.push("Content-Range: bytes "
+            + to_string(ranges.starts[i]) + "-"
+            + to_string(ranges.ends[i]) + "/"
+            + to_string(body.len()) + "\r\n\r\n");
+        pieces.push(body.slice(ranges.starts[i],
+            ranges.ends[i] + 1));
+        pieces.push("\r\n");
+        i = i + 1;
+    }
+    pieces.push("--" + boundary + "--\r\n");
+    var resp = server_response_new(206,
+        &("multipart/byteranges; boundary=" + boundary),
+        &server_join_pieces(pieces));
+    server_response_header(&mut resp, &"Accept-Ranges",
+        &"bytes");
+    server_response_header(&mut resp, &"ETag",
+        &server_etag(body));
+    return resp;
+}
+
+// ---- bind address / timeouts / statistics / shutdown ----
+
+// Sequential serving with per-connection read timeout and
+// request cap from options (plain server_serve_n has no
+// timeout: a silent client blocks it forever).
+fn server_serve_opts_n(srv: &Server, port: Int, n: Int,
+                       options: &ServerOptions) -> Bool {
+    if n <= 0 {
+        return true;
+    }
+    let listener: Int = tcp_listen(port);
+    if listener < 0 {
+        return false;
+    }
+    var served = 0;
+    while served < n {
+        let client: Int = tcp_accept(listener);
+        if client >= 0 {
+            var cap = options.max_requests_per_conn;
+            if cap <= 0 || cap > n - served {
+                cap = n - served;
+            }
+            served = served + server_handle_client_opts(
+                srv, client, &ServerOptions {
+                    read_timeout_ms:
+                        options.read_timeout_ms,
+                    max_requests_per_conn: cap,
+                    max_connections:
+                        options.max_connections
+                });
+        }
+    }
+    tcp_close(listener);
+    return true;
+}
+
+// Serve exactly n requests bound to host (e.g. "127.0.0.1"
+// for loopback-only, instead of every interface).
+fn server_serve_addr_n(srv: &Server, host: &String,
+                       port: Int, n: Int) -> Bool {
+    if n <= 0 {
+        return true;
+    }
+    let listener: Int = tcp_listen_addr(host, port);
+    if listener < 0 {
+        return false;
+    }
+    var served = 0;
+    while served < n {
+        let client: Int = tcp_accept(listener);
+        if client >= 0 {
+            served = served + server_handle_client_n(
+                srv, client, n - served);
+        }
+    }
+    tcp_close(listener);
+    return true;
+}
+
+// Serve exactly n requests on IPv6.
+fn server_serve6_n(srv: &Server, port: Int,
+                   n: Int) -> Bool {
+    if n <= 0 {
+        return true;
+    }
+    let listener: Int = tcp_listen6(port);
+    if listener < 0 {
+        return false;
+    }
+    var served = 0;
+    while served < n {
+        let client: Int = tcp_accept(listener);
+        if client >= 0 {
+            served = served + server_handle_client_n(
+                srv, client, n - served);
+        }
+    }
+    tcp_close(listener);
+    return true;
+}
+
+fn server_serve_concurrent_addr_n(srv: &Server,
+                             host: &String, port: Int,
+                             total_requests: Int,
+                             options: &ServerOptions)
+        -> Bool {
+    if total_requests <= 0 {
+        return true;
+    }
+    let listener: Int = tcp_listen_addr(host, port);
+    if listener < 0 {
+        return false;
+    }
+    return server_serve_concurrent_listener(
+        srv, listener, total_requests, options);
+}
+
+fn server_serve_tls_addr_n(srv: &Server, host: &String,
+                      port: Int,
+                      config: &TlsServerConfig,
+                      n: Int) -> Bool {
+    if n <= 0 {
+        return true;
+    }
+    if !server_tls_credentials_ok(config) {
+        return false;
+    }
+    let listener: Int = tcp_listen_addr(host, port);
+    if listener < 0 {
+        return false;
+    }
+    let options = server_options();
+    var served = 0;
+    while served < n {
+        let fd: Int = tcp_accept(listener);
+        if fd >= 0 {
+            served = served + server_handle_tls_conn(
+                srv, fd, config, &options);
+        }
+    }
+    tcp_close(listener);
+    return true;
+}
+
+fn server_serve_tls6_n(srv: &Server, port: Int,
+                      config: &TlsServerConfig,
+                      n: Int) -> Bool {
+    if n <= 0 {
+        return true;
+    }
+    if !server_tls_credentials_ok(config) {
+        return false;
+    }
+    let listener: Int = tcp_listen6(port);
+    if listener < 0 {
+        return false;
+    }
+    let options = server_options();
+    var served = 0;
+    while served < n {
+        let fd: Int = tcp_accept(listener);
+        if fd >= 0 {
+            served = served + server_handle_tls_conn(
+                srv, fd, config, &options);
+        }
+    }
+    tcp_close(listener);
+    return true;
+}
+
+struct ServerStats {
+    connections: Int,
+    requests: Int,
+    errors: Int,
+    bytes_sent: Int
+}
+
+fn server_stats_new() -> ServerStats {
+    return ServerStats {
+        connections: 0, requests: 0, errors: 0,
+        bytes_sent: 0
+    };
+}
+
+// One connection, counted: errors are protocol errors plus
+// responses with status >= 400; bytes_sent is wire bytes.
+fn server_handle_client_stats(srv: &Server, client: Int,
+                              max_requests: Int,
+                              options: &ServerOptions)
+        -> ServerStats {
+    var stats = server_stats_new();
+    stats.connections = 1;
+    if options.read_timeout_ms > 0 {
+        tcp_set_timeout(client, options.read_timeout_ms);
+    }
+    var buffer = ServerBuffer { text: "" };
+    var open = true;
+    while open && stats.requests < max_requests {
+        let read = server_read_conn(client, &mut buffer);
+        if !read.has_request {
+            open = false;
+        } else if read.is_error {
+            tcp_send(client, &read.text);
+            stats.requests = stats.requests + 1;
+            stats.errors = stats.errors + 1;
+            stats.bytes_sent = stats.bytes_sent
+                + read.text.len();
+            open = false;
+        } else {
+            match server_parse_request(&read.text) {
+                Some(request) => {
+                    let head_only =
+                        &request.method == &"HEAD";
+                    let response =
+                        server_dispatch(srv, request);
+                    let keep = read.keep_alive
+                        && stats.requests + 1
+                            < max_requests;
+                    let wire = server_format_response_conn(
+                        &response, keep, head_only);
+                    tcp_send(client, &wire);
+                    stats.requests = stats.requests + 1;
+                    if response.status >= 400 {
+                        stats.errors = stats.errors + 1;
+                    }
+                    stats.bytes_sent = stats.bytes_sent
+                        + wire.len();
+                    if !keep {
+                        open = false;
+                    }
+                },
+                None => {
+                    let wire = server_format_response(
+                        &server_text(400,
+                            &"malformed request line"));
+                    tcp_send(client, &wire);
+                    stats.requests = stats.requests + 1;
+                    stats.errors = stats.errors + 1;
+                    stats.bytes_sent = stats.bytes_sent
+                        + wire.len();
+                    open = false;
+                }
+            };
+        }
+    }
+    tcp_close(client);
+    return stats;
+}
+
+fn server_stats_add(into: &mut ServerStats,
+                    from: &ServerStats) -> Unit {
+    into.connections = into.connections + from.connections;
+    into.requests = into.requests + from.requests;
+    into.errors = into.errors + from.errors;
+    into.bytes_sent = into.bytes_sent + from.bytes_sent;
+}
+
+// Serve exactly n requests (sequential, with timeouts) and
+// report what happened. Listen failure is all-zero stats
+// with connections == 0 and requests == 0 when n > 0 only
+// if nothing was served; callers needing the distinction
+// use server_serve_opts_n.
+fn server_serve_stats_n(srv: &Server, port: Int, n: Int,
+                        options: &ServerOptions)
+        -> ServerStats {
+    var stats = server_stats_new();
+    if n <= 0 {
+        return stats;
+    }
+    let listener: Int = tcp_listen(port);
+    if listener < 0 {
+        return stats;
+    }
+    while stats.requests < n {
+        let client: Int = tcp_accept(listener);
+        if client >= 0 {
+            var cap = options.max_requests_per_conn;
+            if cap <= 0 || cap > n - stats.requests {
+                cap = n - stats.requests;
+            }
+            let one = server_handle_client_stats(
+                srv, client, cap, options);
+            server_stats_add(&mut stats, &one);
+        }
+    }
+    tcp_close(listener);
+    return stats;
+}
+
+// Serve until a value arrives on `stop` (graceful
+// shutdown): the listener is polled, an in-flight
+// connection finishes its current request set, then the
+// listener closes and statistics return. The sender must
+// stay alive until it signals; a closed stop channel also
+// stops the server. Listen failure returns zero stats.
+fn server_serve_until(srv: &Server, port: Int,
+                      options: &ServerOptions,
+                      stop: Channel<Int>) -> ServerStats {
+    var stats = server_stats_new();
+    let listener: Int = tcp_listen(port);
+    if listener < 0 {
+        return stats;
+    }
+    var running = true;
+    while running {
+        var stop_seen = false;
+        select {
+            v = stop.recv() => {
+                match v {
+                    Some(_x) => { stop_seen = true; },
+                    None => { stop_seen = true; },
+                };
+            },
+            timeout(1) => {},
+        }
+        if stop_seen {
+            running = false;
+        } else {
+            let client: Int = tcp_accept_timeout(
+                listener, 50);
+            if client >= 0 {
+                var cap = options.max_requests_per_conn;
+                if cap <= 0 {
+                    cap = 100;
+                }
+                let one = server_handle_client_stats(
+                    srv, client, cap, options);
+                server_stats_add(&mut stats, &one);
+            }
+        }
+    }
+    tcp_close(listener);
+    return stats;
+}
+
+// Secret-safe access-log line: method, path (query string
+// deliberately omitted -- it carries tokens), status,
+// wire bytes. Control bytes are replaced, never emitted.
+fn server_access_log_line(req: &ServerRequest,
+                          status: Int,
+                          bytes_sent: Int) -> String {
+    var method = "";
+    var i = 0;
+    while i < req.method.len() {
+        let b = req.method.byte_at(i);
+        if b > 32 && b < 127 {
+            method = method + req.method.slice(i, i + 1);
+        } else {
+            method = method + "?";
+        }
+        i = i + 1;
+    }
+    var path = "";
+    i = 0;
+    while i < req.path.len() {
+        let b = req.path.byte_at(i);
+        if b > 32 && b < 127 {
+            path = path + req.path.slice(i, i + 1);
+        } else {
+            path = path + "?";
+        }
+        i = i + 1;
+    }
+    if method.len() == 0 {
+        method = "-";
+    }
+    if path.len() == 0 {
+        path = "/";
+    }
+    return method + " " + path + " " + to_string(status)
+        + " " + to_string(bytes_sent);
+}
+
+// CORS preflight: Some(204 response) only for a real
+// preflight (OPTIONS + Origin + Access-Control-Request-
+// Method) with printable caller-supplied allow values;
+// None otherwise (dispatch normally). The caller owns the
+// origin decision: pass the exact origin to allow, or "*"
+// only when that is really intended.
+fn server_cors_preflight(req: &ServerRequest,
+                         allowed_origin: &String,
+                         allowed_methods: &String,
+                         allowed_headers: &String,
+                         max_age_seconds: Int)
+        -> Option<ServerResponse> {
+    if &req.method != &"OPTIONS"
+        || server_header(req, &"Origin").len() == 0
+        || server_header(req,
+            &"Access-Control-Request-Method").len() == 0 {
+        return Option::None;
+    }
+    var resp = server_text(204, &"");
+    if !server_response_header(&mut resp,
+            &"Access-Control-Allow-Origin",
+            allowed_origin) {
+        return Option::None;
+    }
+    if !server_response_header(&mut resp,
+            &"Access-Control-Allow-Methods",
+            allowed_methods) {
+        return Option::None;
+    }
+    if allowed_headers.len() > 0
+        && !server_response_header(&mut resp,
+            &"Access-Control-Allow-Headers",
+            allowed_headers) {
+        return Option::None;
+    }
+    if max_age_seconds >= 0 {
+        server_response_header(&mut resp,
+            &"Access-Control-Max-Age",
+            &to_string(max_age_seconds));
+    }
+    server_response_header(&mut resp, &"Vary",
+        &"Origin, Access-Control-Request-Method, Access-Control-Request-Headers");
+    return Option::Some(resp);
+}
+
+// ---- token-bucket rate limiting ----
+
+struct ServerRateLimiter {
+    capacity_milli: Int,
+    refill_milli_per_ms: Int,
+    tokens_milli: Int,
+    last_ms: Int
+}
+
+// capacity requests burst, refill_per_second sustained.
+fn server_rate_limiter(capacity: Int,
+                       refill_per_second: Int)
+        -> ServerRateLimiter {
+    var cap = capacity;
+    if cap < 1 {
+        cap = 1;
+    }
+    var refill = refill_per_second;
+    if refill < 0 {
+        refill = 0;
+    }
+    return ServerRateLimiter {
+        capacity_milli: cap * 1000,
+        refill_milli_per_ms: refill,
+        tokens_milli: cap * 1000,
+        last_ms: 0 - 1
+    };
+}
+
+// Consume one token at now_ms (monotonic). Deterministic
+// in now_ms so callers/tests control the clock.
+fn server_rate_allow(limiter: &mut ServerRateLimiter,
+                     now_ms: Int) -> Bool {
+    if limiter.last_ms < 0 {
+        limiter.last_ms = now_ms;
+    } else if now_ms > limiter.last_ms {
+        let gained = (now_ms - limiter.last_ms)
+            * limiter.refill_milli_per_ms;
+        limiter.tokens_milli = limiter.tokens_milli
+            + gained;
+        if limiter.tokens_milli
+            > limiter.capacity_milli {
+            limiter.tokens_milli
+                = limiter.capacity_milli;
+        }
+        limiter.last_ms = now_ms;
+    }
+    if limiter.tokens_milli >= 1000 {
+        limiter.tokens_milli = limiter.tokens_milli - 1000;
+        return true;
+    }
+    return false;
+}
+
+fn server_rate_allow_now(limiter: &mut ServerRateLimiter)
+        -> Bool {
+    return server_rate_allow(limiter, monotonic_ms());
+}
+
+// Dispatch through the limiter: 429 with Retry-After when
+// the bucket is empty (retry seconds rounded up, at least
+// 1 when refill is possible; omitted when refill is 0).
+fn server_dispatch_rate_limited(srv: &Server,
+                                req: ServerRequest,
+                                limiter: &mut ServerRateLimiter,
+                                now_ms: Int)
+        -> ServerResponse {
+    if server_rate_allow(limiter, now_ms) {
+        return server_dispatch(srv, req);
+    }
+    var resp = server_text(429, &"too many requests");
+    if limiter.refill_milli_per_ms > 0 {
+        let missing = 1000 - limiter.tokens_milli;
+        var wait_ms = missing
+            / limiter.refill_milli_per_ms;
+        if missing % limiter.refill_milli_per_ms != 0 {
+            wait_ms = wait_ms + 1;
+        }
+        var wait_s = wait_ms / 1000;
+        if wait_ms % 1000 != 0 {
+            wait_s = wait_s + 1;
+        }
+        if wait_s < 1 {
+            wait_s = 1;
+        }
+        server_response_header(&mut resp, &"Retry-After",
+            &to_string(wait_s));
+    }
+    return resp;
+}
+
+// ---- streaming responses + HTTP Date (closure31-d) ----
+//
+// Router handlers return a whole ServerResponse, so a large
+// or slowly produced body (file download, event stream)
+// was fully buffered. A streaming handler writes chunked
+// pieces as they are produced; the application routes on
+// req.path itself.
+
+struct ServerStream {
+    client: Int,
+    started: Bool,
+    finished: Bool,
+    status: Int,
+    bytes_sent: Int
+}
+
+fn server_stream_begin(stream: &mut ServerStream,
+                       status: Int,
+                       content_type: &String) -> Bool {
+    if stream.started || stream.finished {
+        return false;
+    }
+    var code = status;
+    if code < 100 || code > 599 {
+        code = 500;
+    }
+    stream.status = code;
+    stream.started = true;
+    if server_status_no_body(code) {
+        let wire = server_format_response_conn(
+            &server_text(code, &""), false, false);
+        tcp_send(stream.client, &wire);
+        stream.bytes_sent = stream.bytes_sent + wire.len();
+        stream.finished = true;
+        return true;
+    }
+    let head = "HTTP/1.1 " + to_string(code) + " "
+        + server_status_text_full(code)
+        + "\r\nContent-Type: "
+        + server_safe_content_type(content_type)
+        + "\r\nTransfer-Encoding: chunked"
+        + "\r\nConnection: close\r\n\r\n";
+    tcp_send(stream.client, &head);
+    stream.bytes_sent = stream.bytes_sent + head.len();
+    return true;
+}
+
+fn server_stream_write(stream: &mut ServerStream,
+                       chunk: &String) -> Bool {
+    if !stream.started || stream.finished {
+        return false;
+    }
+    if chunk.len() == 0 {
+        return true;
+    }
+    let hex = "0123456789abcdef";
+    var size = chunk.len();
+    var digits: List<Int> = [];
+    while size > 0 {
+        digits.push(size % 16);
+        size = size / 16;
+    }
+    var frame = "";
+    var k = digits.len() - 1;
+    while k >= 0 {
+        frame = frame + hex.slice(digits[k], digits[k] + 1);
+        k = k - 1;
+    }
+    frame = frame + "\r\n" + chunk.slice(0, chunk.len())
+        + "\r\n";
+    tcp_send(stream.client, &frame);
+    stream.bytes_sent = stream.bytes_sent + frame.len();
+    return true;
+}
+
+fn server_stream_end(stream: &mut ServerStream) -> Bool {
+    if !stream.started || stream.finished {
+        return false;
+    }
+    tcp_send(stream.client, &"0\r\n\r\n");
+    stream.bytes_sent = stream.bytes_sent + 5;
+    stream.finished = true;
+    return true;
+}
+
+fn server_stream_peer_host(stream: &ServerStream)
+        -> String {
+    return tcp_peer_host(stream.client);
+}
+
+// Serve exactly n requests with a streaming handler
+// (sequential, timeouts from options, protocol errors
+// answered as in the router path). Returns statistics.
+fn server_serve_streaming_n(
+        handler: fn(ServerRequest, &mut ServerStream)
+            -> Unit,
+        port: Int, n: Int,
+        options: &ServerOptions) -> ServerStats {
+    var stats = server_stats_new();
+    if n <= 0 {
+        return stats;
+    }
+    let listener: Int = tcp_listen(port);
+    if listener < 0 {
+        return stats;
+    }
+    while stats.requests < n {
+        let client: Int = tcp_accept(listener);
+        if client >= 0 {
+            stats.connections = stats.connections + 1;
+            if options.read_timeout_ms > 0 {
+                tcp_set_timeout(client,
+                    options.read_timeout_ms);
+            }
+            var buffer = ServerBuffer { text: "" };
+            let read = server_read_conn(client, &mut buffer);
+            if !read.has_request {
+                tcp_close(client);
+            } else if read.is_error {
+                tcp_send(client, &read.text);
+                stats.requests = stats.requests + 1;
+                stats.errors = stats.errors + 1;
+                stats.bytes_sent = stats.bytes_sent
+                    + read.text.len();
+                tcp_close(client);
+            } else {
+                match server_parse_request(&read.text) {
+                    Some(request) => {
+                        var stream = ServerStream {
+                            client: client, started: false,
+                            finished: false, status: 0,
+                            bytes_sent: 0
+                        };
+                        handler(request, &mut stream);
+                        if !stream.started {
+                            server_stream_begin(&mut stream,
+                                204, &"text/plain");
+                        } else if !stream.finished {
+                            server_stream_end(&mut stream);
+                        }
+                        stats.requests
+                            = stats.requests + 1;
+                        if stream.status >= 400 {
+                            stats.errors
+                                = stats.errors + 1;
+                        }
+                        stats.bytes_sent
+                            = stats.bytes_sent
+                            + stream.bytes_sent;
+                        tcp_close(client);
+                    },
+                    None => {
+                        let wire = server_format_response(
+                            &server_text(400,
+                                &"malformed request line"));
+                        tcp_send(client, &wire);
+                        stats.requests
+                            = stats.requests + 1;
+                        stats.errors = stats.errors + 1;
+                        stats.bytes_sent
+                            = stats.bytes_sent + wire.len();
+                        tcp_close(client);
+                    }
+                };
+            }
+        }
+    }
+    tcp_close(listener);
+    return stats;
+}
+
+// IMF-fixdate (RFC 9110) for a Unix-epoch millisecond
+// instant, e.g. "Sun, 06 Nov 1994 08:49:37 GMT".
+fn server_http_date(now_ms: Int) -> String {
+    var seconds = now_ms / 1000;
+    if now_ms < 0 && now_ms % 1000 != 0 {
+        seconds = seconds - 1;
+    }
+    var days = seconds / 86400;
+    var secs = seconds % 86400;
+    if secs < 0 {
+        secs = secs + 86400;
+        days = days - 1;
+    }
+    // Civil from days (Howard Hinnant's algorithm).
+    let z = days + 719468;
+    var era = z / 146097;
+    if z < 0 && z % 146097 != 0 {
+        era = era - 1;
+    }
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524
+        - doe / 146096) / 365;
+    var year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    var month = mp + 3;
+    if mp >= 10 {
+        month = mp - 9;
+    }
+    if month <= 2 {
+        year = year + 1;
+    }
+    var weekday = (days + 4) % 7;
+    if weekday < 0 {
+        weekday = weekday + 7;
+    }
+    let weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu",
+        "Fri", "Sat"];
+    let months = ["Jan", "Feb", "Mar", "Apr", "May",
+        "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    return weekdays[weekday] + ", "
+        + server_pad2(day) + " " + months[month - 1]
+        + " " + server_pad_year(year) + " "
+        + server_pad2(secs / 3600) + ":"
+        + server_pad2((secs / 60) % 60) + ":"
+        + server_pad2(secs % 60) + " GMT";
+}
+
+fn server_pad2(value: Int) -> String {
+    if value >= 0 && value < 10 {
+        return "0" + to_string(value);
+    }
+    return to_string(value);
+}
+
+fn server_pad_year(year: Int) -> String {
+    if year >= 0 && year < 10 {
+        return "000" + to_string(year);
+    }
+    if year >= 10 && year < 100 {
+        return "00" + to_string(year);
+    }
+    if year >= 100 && year < 1000 {
+        return "0" + to_string(year);
+    }
+    return to_string(year);
+}
+
+fn server_date_header_value() -> String {
+    return server_http_date(time_ms());
 }
