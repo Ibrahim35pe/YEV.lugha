@@ -4382,11 +4382,39 @@ impl Parser {
                 *aspan,
                 "E002",
                 format!(
-                    "associated-type binding `{aname} = ...` is only supported in `dyn Trait<...>` and in a supertrait (`trait B: Trait<{aname} = ...>`), not in a bound or `impl` header"
+                    "associated-type binding `{aname} = ...` is only supported in `dyn Trait<...>`, in a supertrait (`trait B: Trait<{aname} = ...>`), and in a bound (`T: Trait<{aname} = ...>`), not in an `impl` header or `implements` list"
                 ),
             ));
         }
         Ok((self.encode_trait_use(name, &args), span))
+    }
+
+    /// Closure30-a: a bound trait use, which may carry
+    /// associated-type bindings (`T: Iter<Item = Int>`,
+    /// `T: Conv<Int, Out = String>`). The bindings ride
+    /// in the bound string after `#` (see
+    /// `ast::encode_bound_type`); a preserving parse
+    /// stores the display form for the formatter.
+    fn parse_bound_trait_use(&mut self) -> PResult<(String, Span)> {
+        let (name, args, assoc, span) = self.parse_trait_use_parts()?;
+        if assoc.is_empty() {
+            return Ok((self.encode_trait_use(name, &args), span));
+        }
+        if self.preserve_source {
+            let mut inside: Vec<String> = args.iter().map(crate::fmt::ty).collect();
+            inside.extend(
+                assoc
+                    .iter()
+                    .map(|(aname, aty, _)| format!("{aname} = {}", crate::fmt::ty(aty))),
+            );
+            return Ok((format!("{name}<{}>", inside.join(", ")), span));
+        }
+        let encoded = self.encode_trait_use(name, &args);
+        let binds: Vec<String> = assoc
+            .iter()
+            .map(|(aname, aty, _)| format!("{aname}={}", encode_bound_type(aty)))
+            .collect();
+        Ok((format!("{encoded}#{}", binds.join(";")), span))
     }
 
     /// Encoded identity of a trait use (`Conv<Int>` ->
@@ -4460,9 +4488,9 @@ impl Parser {
                 // joined with `+` (trait names cannot contain
                 // it); the checker splits them back out.
                 let bound = if self.eat(&Tok::Colon) {
-                    let mut bounds = vec![self.parse_trait_use()?.0];
+                    let mut bounds = vec![self.parse_bound_trait_use()?.0];
                     while self.eat(&Tok::Plus) {
-                        bounds.push(self.parse_trait_use()?.0);
+                        bounds.push(self.parse_bound_trait_use()?.0);
                     }
                     Some(bounds.join("+"))
                 } else {
@@ -4487,9 +4515,9 @@ impl Parser {
         loop {
             let (name, nspan) = self.ident()?;
             self.expect(&Tok::Colon, "`:` after type parameter in `where` clause")?;
-            let mut bounds = vec![self.parse_trait_use()?.0];
+            let mut bounds = vec![self.parse_bound_trait_use()?.0];
             while self.eat(&Tok::Plus) {
-                bounds.push(self.parse_trait_use()?.0);
+                bounds.push(self.parse_bound_trait_use()?.0);
             }
             let bound = bounds.join("+");
             match type_params.iter_mut().find(|(n, _)| *n == name) {

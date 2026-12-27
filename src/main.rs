@@ -995,7 +995,21 @@ fn rename_bounds(params: &mut [(String, Option<String>)], map: &RenameMap) {
         if let Some(b) = bound {
             *b = b
                 .split('+')
-                .map(|one| rename_bound_name(one, map).unwrap_or_else(|| one.to_string()))
+                .map(|one| {
+                    // Closure30-a: the binding type
+                    // renames like any type reference;
+                    // the associated-type name does not.
+                    let one = ast::map_bound_assoc_types(one, &mut |t| rename_type(t, map));
+                    let (trait_use, binds) = match one.split_once('#') {
+                        Some((t, rest)) => (t.to_string(), Some(rest.to_string())),
+                        None => (one, None),
+                    };
+                    let trait_use = rename_bound_name(&trait_use, map).unwrap_or(trait_use);
+                    match binds {
+                        Some(rest) => format!("{trait_use}#{rest}"),
+                        None => trait_use,
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join("+");
         }
@@ -1295,9 +1309,20 @@ fn rewrite_alias_refs(items: &mut [ast::Item], alias: &str, map: &RenameMap) {
                 *bound = bound
                     .split('+')
                     .map(|one| {
-                        let mut one = one.to_string();
-                        trait_name(&mut one, alias, map);
-                        one
+                        // Closure30-a: rewrite a qualified
+                        // binding type (`Item = b::MyType`)
+                        // through the alias map; the
+                        // associated-type name stays.
+                        let one = ast::map_bound_assoc_types(one, &mut |t| ty(t, alias, map));
+                        let (mut trait_use, binds) = match one.split_once('#') {
+                            Some((t, rest)) => (t.to_string(), Some(rest.to_string())),
+                            None => (one, None),
+                        };
+                        trait_name(&mut trait_use, alias, map);
+                        match binds {
+                            Some(rest) => format!("{trait_use}#{rest}"),
+                            None => trait_use,
+                        }
                     })
                     .collect::<Vec<_>>()
                     .join("+");
