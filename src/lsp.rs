@@ -37,9 +37,13 @@
 //! by a local binding are excluded. References/rename also
 //! cross files: the declaring file plus open/workspace files
 //! that import it. Range formatting formats the selected
-//! lines (expanding to the whole document when formatting
-//! changes the line count). Call/type hierarchy and a
-//! debugger are not implemented. Symbols come from the expanded AST, so
+//! lines only (a line-count-changing hunk that intersects
+//! the selection is returned whole); formatting honors
+//! `FormattingOptions` (tabSize, insertSpaces,
+//! trimTrailingWhitespace, insertFinalNewline,
+//! trimFinalNewlines) and keeps a CRLF document's newline
+//! convention. Call/type hierarchy are implemented; a
+//! debugger is not. Symbols come from the expanded AST, so
 //! a `class` appears as its struct with methods merged in, and
 //! `@derive` methods may appear under their impl. Formatting
 //! uses a source-preserving parse, so metaprogramming files
@@ -809,6 +813,14 @@ const BUILTINS: &[&str] = &[
     "io_watch_next",
     "io_watch_close",
     "io_chmod",
+    "io_open_rw",
+    "io_pread",
+    "io_pwrite",
+    "io_lock_range",
+    "io_unlock_range",
+    "io_close_fd",
+    "io_fsync_fd",
+    "io_ftruncate",
     "fsync_file",
     "fsync_dir",
     "list_dir",
@@ -1549,18 +1561,8 @@ pub fn run() -> std::process::ExitCode {
                 let id = id.unwrap_or(Json::Num("1".into()));
                 let uri = param_uri(&params);
                 let source = docs.get(&uri).map(|d| d.text.clone()).unwrap_or_default();
-                // FormattingOptions: tabSize / insertSpaces.
-                let options = params.get("options");
-                let tab_size = options
-                    .and_then(|o| o.get("tabSize"))
-                    .and_then(|v| v.as_usize())
-                    .unwrap_or(4)
-                    .clamp(1, 16);
-                let insert_spaces = options
-                    .and_then(|o| o.get("insertSpaces"))
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
-                match parse_doc_fmt(&source) {
+                let options = format_options(&params);
+                match parse_doc_fmt(&source, &uri) {
                     None => send_error(
                         &mut out,
                         &id,
@@ -1568,58 +1570,10 @@ pub fn run() -> std::process::ExitCode {
                         "cannot format: the document does not parse",
                     ),
                     Some(prog) => {
-                        let formatted = crate::fmt::format_program_with_source(&prog, &source);
-                        let formatted = reindent(&formatted, tab_size, insert_spaces);
+                        let formatted = formatted_document(&source, &prog, &options);
+                        let formatted = with_doc_newline(&formatted, &source);
                         let result = if formatted == source {
                             "[]".to_string()
-                        } else if method == "textDocument/rangeFormatting" {
-                            // Format the selected lines: when
-                            // formatting keeps the line count,
-                            // return an edit for exactly the
-                            // requested lines; otherwise the
-                            // selection cannot be mapped, so
-                            // return a whole-document edit.
-                            let range = params.get("range");
-                            let start_line = range
-                                .and_then(|r| r.get("start"))
-                                .and_then(|p| p.get("line"))
-                                .and_then(|v| v.as_usize())
-                                .unwrap_or(0);
-                            let end_line = range
-                                .and_then(|r| r.get("end"))
-                                .and_then(|p| p.get("line"))
-                                .and_then(|v| v.as_usize())
-                                .unwrap_or(start_line);
-                            let src_lines: Vec<&str> = source.lines().collect();
-                            let fmt_lines: Vec<&str> = formatted.lines().collect();
-                            if src_lines.len() == fmt_lines.len() && end_line < fmt_lines.len() {
-                                let new_text = fmt_lines[start_line..=end_line].join("\n");
-                                let old_text = src_lines[start_line..=end_line].join("\n");
-                                if new_text == old_text {
-                                    "[]".to_string()
-                                } else {
-                                    format!(
-                                        "[{{\"range\":{},\"newText\":\"{}\"}}]",
-                                        range_json(
-                                            (start_line, 0),
-                                            (
-                                                end_line,
-                                                src_lines[end_line]
-                                                    .chars()
-                                                    .map(|c| c.len_utf16())
-                                                    .sum()
-                                            )
-                                        ),
-                                        json_escape(&new_text)
-                                    )
-                                }
-                            } else {
-                                format!(
-                                    "[{{\"range\":{},\"newText\":\"{}\"}}]",
-                                    range_json((0, 0), doc_end_pos(&source)),
-                                    json_escape(&formatted)
-                                )
-                            }
                         } else {
                             format!(
                                 "[{{\"range\":{},\"newText\":\"{}\"}}]",
@@ -1635,16 +1589,7 @@ pub fn run() -> std::process::ExitCode {
                 let id = id.unwrap_or(Json::Num("1".into()));
                 let uri = param_uri(&params);
                 let source = docs.get(&uri).map(|d| d.text.clone()).unwrap_or_default();
-                let options = params.get("options");
-                let tab_size = options
-                    .and_then(|o| o.get("tabSize"))
-                    .and_then(|v| v.as_usize())
-                    .unwrap_or(4)
-                    .clamp(1, 16);
-                let insert_spaces = options
-                    .and_then(|o| o.get("insertSpaces"))
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
+                let options = format_options(&params);
                 let range = params.get("range");
                 let start_line = range
                     .and_then(|r| r.get("start"))
@@ -1656,7 +1601,22 @@ pub fn run() -> std::process::ExitCode {
                     .and_then(|p| p.get("line"))
                     .and_then(|v| v.as_usize())
                     .unwrap_or(start_line);
-                match parse_doc_fmt(&source) {
+                let end_char = range
+                    .and_then(|r| r.get("end"))
+                    .and_then(|p| p.get("character"))
+                    .and_then(|v| v.as_usize())
+                    .unwrap_or(0);
+                // Closure22: a selection ending at column 0
+                // of a line does not include that line; a
+                // reversed range is normalized.
+                let (start_line, end_line) = if end_line < start_line {
+                    (end_line, start_line)
+                } else if end_char == 0 && end_line > start_line {
+                    (start_line, end_line - 1)
+                } else {
+                    (start_line, end_line)
+                };
+                match parse_doc_fmt(&source, &uri) {
                     None => send_error(
                         &mut out,
                         &id,
@@ -1664,16 +1624,45 @@ pub fn run() -> std::process::ExitCode {
                         "cannot format: the document does not parse",
                     ),
                     Some(prog) => {
-                        let formatted = crate::fmt::format_program_with_source(&prog, &source);
-                        let formatted = reindent(&formatted, tab_size, insert_spaces);
-                        let edits = range_format_edits(&source, &formatted, start_line, end_line);
+                        let formatted = formatted_document(&source, &prog, &options);
+                        let mut edits =
+                            range_format_edits(&source, &formatted, start_line, end_line);
+                        // A final-newline-only difference is
+                        // invisible to the line diff; edit it
+                        // when the selection reaches EOF
+                        // (closure23 stage 9).
+                        let source_final = source.chars().rev().take_while(|c| *c == '\n').count();
+                        let formatted_final =
+                            formatted.chars().rev().take_while(|c| *c == '\n').count();
+                        let last_line = source.lines().count().saturating_sub(1);
+                        if source_final != formatted_final && end_line >= last_line {
+                            if formatted_final > source_final {
+                                let at = doc_end_pos(&source);
+                                if !edits.iter().any(|(s, e, _)| *s <= at && at <= *e) {
+                                    edits.push((
+                                        at,
+                                        at,
+                                        "\n".repeat(formatted_final - source_final),
+                                    ));
+                                }
+                            } else {
+                                let end = doc_end_pos(&source);
+                                let start = (end.0 - (source_final - formatted_final), 0);
+                                // The line diff may already
+                                // delete those blank lines;
+                                // never delete them twice.
+                                if !edits.iter().any(|(s, e, _)| *s < end && start < *e) {
+                                    edits.push((start, end, String::new()));
+                                }
+                            }
+                        }
                         let result = edits
                             .iter()
                             .map(|(s, e, text)| {
                                 format!(
                                     "{{\"range\":{},\"newText\":\"{}\"}}",
                                     range_json(*s, *e),
-                                    json_escape(text)
+                                    json_escape(&with_doc_newline(text, &source))
                                 )
                             })
                             .collect::<Vec<_>>()
@@ -1882,19 +1871,10 @@ pub fn run() -> std::process::ExitCode {
                 // an error the editor surfaces while typing.
                 let mut result = "[]".to_string();
                 if matches!(ch, "\n" | "}" | ";" | "{") {
-                    let options = params.get("options");
-                    let tab_size = options
-                        .and_then(|o| o.get("tabSize"))
-                        .and_then(|v| v.as_usize())
-                        .unwrap_or(4)
-                        .clamp(1, 16);
-                    let insert_spaces = options
-                        .and_then(|o| o.get("insertSpaces"))
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(true);
-                    if let Some(prog) = parse_doc_fmt(&source) {
-                        let formatted = crate::fmt::format_program_with_source(&prog, &source);
-                        let formatted = reindent(&formatted, tab_size, insert_spaces);
+                    let options = format_options(&params);
+                    let (tab_size, insert_spaces) = (options.tab_size, options.insert_spaces);
+                    if let Some(prog) = parse_doc_fmt(&source, &uri) {
+                        let formatted = formatted_document(&source, &prog, &options);
                         // On-type formatting is local: only
                         // edit hunks around the trigger line
                         // are returned, never a whole-document
@@ -1913,7 +1893,7 @@ pub fn run() -> std::process::ExitCode {
                                     format!(
                                         "{{\"range\":{},\"newText\":\"{}\"}}",
                                         range_json(*start, *end),
-                                        json_escape(text)
+                                        json_escape(&with_doc_newline(text, &source))
                                     )
                                 })
                                 .collect();
@@ -2023,6 +2003,98 @@ fn reindent(formatted: &str, tab_size: usize, insert_spaces: bool) -> String {
     out
 }
 
+/// LSP `FormattingOptions` (closure23 stage 9: the
+/// trim/final-newline options used to be ignored).
+struct FormatOptions {
+    tab_size: usize,
+    insert_spaces: bool,
+    trim_trailing_whitespace: Option<bool>,
+    insert_final_newline: Option<bool>,
+    trim_final_newlines: Option<bool>,
+}
+
+fn format_options(params: &Json) -> FormatOptions {
+    let options = params.get("options");
+    let get_bool = |key: &str| options.and_then(|o| o.get(key)).and_then(|v| v.as_bool());
+    FormatOptions {
+        tab_size: options
+            .and_then(|o| o.get("tabSize"))
+            .and_then(|v| v.as_usize())
+            .unwrap_or(4)
+            .clamp(1, 16),
+        insert_spaces: get_bool("insertSpaces").unwrap_or(true),
+        trim_trailing_whitespace: get_bool("trimTrailingWhitespace"),
+        insert_final_newline: get_bool("insertFinalNewline"),
+        trim_final_newlines: get_bool("trimFinalNewlines"),
+    }
+}
+
+/// Format a document under the client's options, in
+/// internal LF form; callers convert to the document's
+/// own newline convention for the edit text.
+fn formatted_document(source: &str, prog: &Program, options: &FormatOptions) -> String {
+    let formatted = crate::fmt::format_program_with_source(prog, source);
+    let formatted = reindent(&formatted, options.tab_size, options.insert_spaces);
+    apply_format_options(formatted, source, options)
+}
+
+fn apply_format_options(mut formatted: String, source: &str, options: &FormatOptions) -> String {
+    if options.trim_trailing_whitespace == Some(true) {
+        formatted = formatted
+            .split_inclusive('\n')
+            .map(|line| match line.strip_suffix('\n') {
+                Some(text) => format!("{}\n", text.trim_end()),
+                None => line.trim_end().to_string(),
+            })
+            .collect();
+    }
+    let source_final = source.chars().rev().take_while(|c| *c == '\n').count();
+    if options.trim_final_newlines == Some(false) && source_final > 1 {
+        // Preserve the source's extra final newlines.
+        while formatted.ends_with('\n') {
+            formatted.pop();
+        }
+        for _ in 0..source_final {
+            formatted.push('\n');
+        }
+    } else if options.insert_final_newline == Some(false) && !source.ends_with('\n') {
+        // Do not insert a final newline the source lacks.
+        if formatted.ends_with('\n') {
+            formatted.pop();
+        }
+    } else if options.trim_final_newlines == Some(true) {
+        while formatted.ends_with("\n\n") {
+            formatted.pop();
+        }
+        if options.insert_final_newline == Some(true) && !formatted.ends_with('\n') {
+            formatted.push('\n');
+        }
+    } else if options.insert_final_newline == Some(true) && !formatted.ends_with('\n') {
+        formatted.push('\n');
+    }
+    formatted
+}
+
+/// The document's newline convention: a CRLF document
+/// keeps CRLF in formatting edits (closure23 stage 9;
+/// document formatting used to rewrite it to LF and
+/// range insertions mixed the two).
+fn doc_newline(source: &str) -> &'static str {
+    if source.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    }
+}
+
+fn with_doc_newline(text: &str, source: &str) -> String {
+    if doc_newline(source) == "\r\n" {
+        text.replace('\n', "\r\n")
+    } else {
+        text.to_string()
+    }
+}
+
 fn valid_local_name(new_name: &str, source: &str, resolved: &Resolved) -> Result<(), String> {
     valid_identifier(new_name)?;
     if new_name == resolved.name {
@@ -2130,12 +2202,17 @@ fn parse_doc(source: &str) -> Option<Program> {
 
 /// Source-preserving parse for formatting: metaprogramming
 /// forms stay as written.
-fn parse_doc_fmt(source: &str) -> Option<Program> {
+fn parse_doc_fmt(source: &str, uri: &str) -> Option<Program> {
     let toks = crate::lexer::lex(source).ok()?;
-    crate::parser::Parser::new(toks)
-        .for_formatting()
-        .parse_program()
-        .ok()
+    // Closure24: seed imported macros/reflection
+    // types from the document's imports on disk,
+    // exactly as `yevc fmt` does.
+    let path = uri_to_path(uri);
+    let (seeded_macros, seed) = crate::fmt_import_seeds(std::path::Path::new(&path), &toks);
+    let mut parser = crate::parser::Parser::new(toks).for_formatting();
+    parser.seed_macros(seeded_macros);
+    parser.seed_contracts(&seed);
+    parser.parse_program().ok()
 }
 
 fn tokens_of(source: &str) -> Vec<crate::lexer::Token> {
@@ -4756,6 +4833,9 @@ fn infer_expr_type_expected(
             let ta = infer_expr_type(a, decls, locals, pos)?;
             element_type(&ta).or_else(|| infer_expr_type(b, decls, locals, pos))
         }
+        // Formatter-only node; a normal parse (what the
+        // LSP infers over) desugars the pipeline to a call.
+        ExprKind::Pipeline(_, _) => None,
         ExprKind::SafeNav(inner, field, args) => {
             let recv = infer_expr_type(inner, decls, locals, pos)?;
             let base = base_type_name(&recv);
@@ -4928,7 +5008,7 @@ fn let_chain_locals(
     let mut cursor = search_from;
     for seg in segs {
         match seg {
-            LetChainSeg::Pattern(pattern, scrut) => {
+            LetChainSeg::Pattern(pattern, scrut, _) => {
                 expr_locals(source, scrut, decls, out);
                 let scrut_ty = infer_expr_type(scrut, decls, out, scrut.span);
                 let before = out.len();
@@ -5432,7 +5512,7 @@ fn expr_locals(source: &str, expr: &Expr, decls: &[DeclInfo], out: &mut Vec<Loca
                 }
             }
         }
-        ExprKind::Coalesce(a, b) => {
+        ExprKind::Coalesce(a, b) | ExprKind::Pipeline(a, b) => {
             expr_locals(source, a, decls, out);
             expr_locals(source, b, decls, out);
         }
@@ -5583,6 +5663,38 @@ const BUILTIN_SIGS: &[(&str, &str)] = &[
     (
         "io_chmod",
         "fn io_chmod(path: String, mode: Int) -> Int",
+    ),
+    (
+        "io_open_rw",
+        "fn io_open_rw(path: String, create: Bool) -> Int",
+    ),
+    (
+        "io_pread",
+        "fn io_pread(fd: Int, offset: Int, length: Int) -> Result<String, Int>",
+    ),
+    (
+        "io_pwrite",
+        "fn io_pwrite(fd: Int, offset: Int, contents: String) -> Int",
+    ),
+    (
+        "io_lock_range",
+        "fn io_lock_range(fd: Int, offset: Int, length: Int, exclusive: Bool) -> Int",
+    ),
+    (
+        "io_unlock_range",
+        "fn io_unlock_range(fd: Int, offset: Int, length: Int) -> Int",
+    ),
+    (
+        "io_close_fd",
+        "fn io_close_fd(fd: Int) -> Int",
+    ),
+    (
+        "io_fsync_fd",
+        "fn io_fsync_fd(fd: Int) -> Int",
+    ),
+    (
+        "io_ftruncate",
+        "fn io_ftruncate(fd: Int, size: Int) -> Int",
     ),
     ("fsync_file", "fn fsync_file(path: String) -> Bool"),
     ("fsync_dir", "fn fsync_dir(path: String) -> Bool"),
@@ -7336,7 +7448,7 @@ fn inlay_hints(
             } => {
                 for seg in segs {
                     match seg {
-                        LetChainSeg::Pattern(_, scrut) => {
+                        LetChainSeg::Pattern(_, scrut, _) => {
                             walk_expr(source, scrut, decls, in_range, out)
                         }
                         LetChainSeg::Cond(cond) => walk_expr(source, cond, decls, in_range, out),
@@ -7353,7 +7465,7 @@ fn inlay_hints(
             Stmt::WhileLet { segs, body, .. } => {
                 for seg in segs {
                     match seg {
-                        LetChainSeg::Pattern(_, scrut) => {
+                        LetChainSeg::Pattern(_, scrut, _) => {
                             walk_expr(source, scrut, decls, in_range, out)
                         }
                         LetChainSeg::Cond(cond) => walk_expr(source, cond, decls, in_range, out),
@@ -7519,8 +7631,9 @@ fn code_actions(
     };
     let mut out: Vec<String> = Vec::new();
     if wants("source.formatAll") {
-        if let Some(prog) = parse_doc_fmt(source) {
+        if let Some(prog) = parse_doc_fmt(source, uri) {
             let formatted = crate::fmt::format_program_with_source(&prog, source);
+            let formatted = with_doc_newline(&formatted, source);
             if formatted != source {
                 let end = doc_end_pos(source);
                 out.push(format!(
@@ -7600,10 +7713,18 @@ fn doc_end_pos(source: &str) -> Pos {
 }
 
 /// Range formatting edits: format the whole document, diff
-/// old vs new lines (LCS), and return only the edit hunks
-/// whose old lines intersect the requested line range.
+/// old vs new lines (LCS), and return only the edits whose
+/// old lines intersect the requested line range (inclusive).
 /// Lines outside the selection are never rewritten, even
-/// when the formatter would change them.
+/// when the formatter would change them: a hunk with as
+/// many new lines as old (the common reindent/respace
+/// case) is split per line so only selected lines are
+/// edited (closure22 stage 9). A hunk that changes the
+/// line count cannot be split safely, so it is returned
+/// whole when it intersects the selection. Pure deletions
+/// remove the lines' newlines too (no blank line is left
+/// behind), and pure insertions carry their trailing
+/// newline.
 fn range_format_edits(
     source: &str,
     formatted: &str,
@@ -7615,63 +7736,69 @@ fn range_format_edits(
     }
     let old: Vec<&str> = source.lines().collect();
     let new: Vec<&str> = formatted.lines().collect();
-    // LCS table over lines (documents are editor-sized; cap
-    // the quadratic table and fall back to one whole-range
-    // edit for very large files).
-    if old.len() > 4000 || new.len() > 4000 {
-        let end = end_line.min(old.len().saturating_sub(1));
-        let replacement: Vec<&str> = new
-            .iter()
-            .skip(start_line)
-            .take(end + 1 - start_line.min(end))
-            .cloned()
-            .collect();
-        return vec![(
-            (start_line, 0),
-            (
-                end,
-                old.get(end)
-                    .map(|l| l.chars().map(|c| c.len_utf16()).sum())
-                    .unwrap_or(0),
-            ),
-            replacement.join("\n"),
-        )];
-    }
-    let mut lcs = vec![vec![0usize; new.len() + 1]; old.len() + 1];
-    for i in (0..old.len()).rev() {
-        for j in (0..new.len()).rev() {
-            lcs[i][j] = if old[i] == new[j] {
-                lcs[i + 1][j + 1] + 1
-            } else {
-                lcs[i + 1][j].max(lcs[i][j + 1])
-            };
-        }
-    }
-    // Walk the diff, grouping consecutive delete+insert runs
-    // into hunks (old_start, old_end_exclusive, new_lines).
+    let end_line = end_line.max(start_line);
+    // Hunks: (old_start, old_end_exclusive, new_lines).
     let mut hunks: Vec<(usize, usize, Vec<String>)> = Vec::new();
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < old.len() || j < new.len() {
-        if i < old.len() && j < new.len() && old[i] == new[j] {
-            i += 1;
-            j += 1;
-            continue;
+    if old.len() > 4000 || new.len() > 4000 {
+        // Cap the quadratic LCS table: trim the common
+        // prefix/suffix and treat the middle as one hunk
+        // (still split per line below when counts match).
+        let mut prefix = 0;
+        while prefix < old.len() && prefix < new.len() && old[prefix] == new[prefix] {
+            prefix += 1;
         }
-        let hunk_old_start = i;
-        let mut inserted: Vec<String> = Vec::new();
+        let mut suffix = 0;
+        while suffix < old.len() - prefix
+            && suffix < new.len() - prefix
+            && old[old.len() - 1 - suffix] == new[new.len() - 1 - suffix]
+        {
+            suffix += 1;
+        }
+        hunks.push((
+            prefix,
+            old.len() - suffix,
+            new[prefix..new.len() - suffix]
+                .iter()
+                .map(|l| l.to_string())
+                .collect(),
+        ));
+    } else {
+        let mut lcs = vec![vec![0usize; new.len() + 1]; old.len() + 1];
+        for i in (0..old.len()).rev() {
+            for j in (0..new.len()).rev() {
+                lcs[i][j] = if old[i] == new[j] {
+                    lcs[i + 1][j + 1] + 1
+                } else {
+                    lcs[i + 1][j].max(lcs[i][j + 1])
+                };
+            }
+        }
+        // Walk the diff, grouping consecutive delete+insert
+        // runs into hunks.
+        let (mut i, mut j) = (0usize, 0usize);
         while i < old.len() || j < new.len() {
             if i < old.len() && j < new.len() && old[i] == new[j] {
-                break;
-            }
-            if j < new.len() && (i >= old.len() || lcs[i][j + 1] >= lcs[i + 1][j]) {
-                inserted.push(new[j].to_string());
-                j += 1;
-            } else if i < old.len() {
                 i += 1;
+                j += 1;
+                continue;
             }
+            let hunk_old_start = i;
+            let mut inserted: Vec<String> = Vec::new();
+            while i < old.len() || j < new.len() {
+                if i < old.len() && j < new.len() && old[i] == new[j] {
+                    break;
+                }
+                if j < new.len() && (i >= old.len() || lcs[i][j + 1] >= lcs[i + 1][j]) {
+                    inserted.push(new[j].to_string());
+                    j += 1;
+                } else if i < old.len() {
+                    i += 1;
+                }
+            }
+            hunks.push((hunk_old_start, i, inserted));
         }
-        hunks.push((hunk_old_start, i, inserted));
     }
+    let utf16_len = |line: &str| line.chars().map(|c| c.len_utf16()).sum::<usize>();
     let mut edits = Vec::new();
     for (hunk_start, hunk_end, inserted) in hunks {
         // Pure insertions at a line boundary belong to the
@@ -7684,23 +7811,66 @@ fn range_format_edits(
         if !intersects {
             continue;
         }
-        let edit_start = (hunk_start, 0);
-        let edit_end = if hunk_end > hunk_start {
-            let last = hunk_end - 1;
-            (
-                last,
-                old.get(last)
-                    .map(|l| l.chars().map(|c| c.len_utf16()).sum())
-                    .unwrap_or(0),
-            )
-        } else {
-            (hunk_start, 0)
-        };
-        let mut text = inserted.join("\n");
-        if hunk_start == hunk_end && !text.is_empty() {
-            text.push('\n');
+        if hunk_end - hunk_start == inserted.len() && hunk_end > hunk_start {
+            // Same line count: edit only the selected
+            // lines of the hunk, one edit per line.
+            for (offset, text) in inserted.iter().enumerate() {
+                let line = hunk_start + offset;
+                if line < start_line || line > end_line || old[line] == text.as_str() {
+                    continue;
+                }
+                edits.push(((line, 0), (line, utf16_len(old[line])), text.clone()));
+            }
+            continue;
         }
-        edits.push((edit_start, edit_end, text));
+        if inserted.is_empty() {
+            // Pure deletion: remove the newlines with the
+            // lines, so no blank line remains. Deleting to
+            // end of file needs the source to end with a
+            // newline for the end position to exist;
+            // otherwise delete the line contents and the
+            // preceding newline via the previous line end.
+            if hunk_end < old.len() || source.ends_with('\n') {
+                edits.push(((hunk_start, 0), (hunk_end, 0), String::new()));
+            } else if hunk_start > 0 {
+                edits.push((
+                    (hunk_start - 1, utf16_len(old[hunk_start - 1])),
+                    (hunk_end - 1, utf16_len(old[hunk_end - 1])),
+                    String::new(),
+                ));
+            } else {
+                edits.push((
+                    (0, 0),
+                    (hunk_end - 1, utf16_len(old[hunk_end - 1])),
+                    String::new(),
+                ));
+            }
+            continue;
+        }
+        if hunk_start == hunk_end {
+            // Pure insertion before `hunk_start` (which may
+            // be one past the last line, at end of file).
+            let mut text = inserted.join("\n");
+            if hunk_start >= old.len() && !source.ends_with('\n') && !source.is_empty() {
+                text = format!("\n{text}\n");
+                edits.push((
+                    (old.len() - 1, utf16_len(old[old.len() - 1])),
+                    (old.len() - 1, utf16_len(old[old.len() - 1])),
+                    text,
+                ));
+            } else {
+                text.push('\n');
+                edits.push(((hunk_start, 0), (hunk_start, 0), text));
+            }
+            continue;
+        }
+        // Line-count-changing replacement: whole hunk.
+        let last = hunk_end - 1;
+        edits.push((
+            (hunk_start, 0),
+            (last, utf16_len(old[last])),
+            inserted.join("\n"),
+        ));
     }
     edits
 }
@@ -9357,5 +9527,80 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn range_formatting_edits_stay_in_selection() {
+        // Closure22 stage 9: equal-count hunks split per
+        // line, deletions take their newline, insertions
+        // carry theirs.
+        let source = "fn a() -> Int {\nreturn 1;\n}\nfn b() -> Int {\nreturn 2;\n}\n";
+        let formatted = "fn a() -> Int {\n    return 1;\n}\nfn b() -> Int {\n    return 2;\n}\n";
+        // Selecting only line 1 edits only line 1, even
+        // though line 4 would also change.
+        let edits = range_format_edits(source, formatted, 1, 1);
+        assert_eq!(edits, vec![((1, 0), (1, 9), "    return 1;".to_string())]);
+        // Pure deletion removes the blank line's newline.
+        let edits = range_format_edits("a\n\n\nb\n", "a\n\nb\n", 0, 3);
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].2, "");
+        assert_eq!(edits[0].1, (edits[0].0 .0 + 1, 0));
+        // Pure insertion carries its newline; outside the
+        // selection it is not returned.
+        let edits = range_format_edits("a\nb\n", "a\n\nb\n", 0, 2);
+        assert_eq!(edits, vec![((1, 0), (1, 0), "\n".to_string())]);
+        assert!(range_format_edits("a\nb\n", "a\n\nb\n", 2, 2).is_empty());
+        // Already formatted: no edits.
+        assert!(range_format_edits(formatted, formatted, 0, 5).is_empty());
+    }
+
+    #[test]
+    fn formatting_options_and_crlf_are_honored() {
+        // Closure23 stage 9: trimTrailingWhitespace,
+        // insertFinalNewline and trimFinalNewlines, and
+        // a CRLF document keeps its newline convention.
+        let base = FormatOptions {
+            tab_size: 4,
+            insert_spaces: true,
+            trim_trailing_whitespace: None,
+            insert_final_newline: None,
+            trim_final_newlines: None,
+        };
+        let no_insert = FormatOptions {
+            insert_final_newline: Some(false),
+            ..FormatOptions {
+                tab_size: 4,
+                insert_spaces: true,
+                trim_trailing_whitespace: None,
+                insert_final_newline: None,
+                trim_final_newlines: None,
+            }
+        };
+        assert_eq!(apply_format_options("a\n".into(), "a", &no_insert), "a");
+        let keep_final = FormatOptions {
+            trim_final_newlines: Some(false),
+            ..FormatOptions {
+                tab_size: 4,
+                insert_spaces: true,
+                trim_trailing_whitespace: None,
+                insert_final_newline: None,
+                trim_final_newlines: None,
+            }
+        };
+        assert_eq!(
+            apply_format_options("a\n".into(), "a\n\n\n", &keep_final),
+            "a\n\n\n"
+        );
+        let trim = FormatOptions {
+            trim_trailing_whitespace: Some(true),
+            trim_final_newlines: Some(true),
+            ..base
+        };
+        assert_eq!(
+            apply_format_options("a  \n\n\n".into(), "a\n", &trim),
+            "a\n"
+        );
+        assert_eq!(with_doc_newline("a\nb\n", "x\r\ny\r\n"), "a\r\nb\r\n");
+        assert_eq!(with_doc_newline("a\nb\n", "x\ny\n"), "a\nb\n");
     }
 }

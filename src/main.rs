@@ -316,7 +316,10 @@ fn offset_stmt(s: &mut ast::Stmt, delta: i64) {
             offset_span(span, delta);
             for seg in segs {
                 match seg {
-                    ast::LetChainSeg::Pattern(_, scrut) => offset_expr(scrut, delta),
+                    ast::LetChainSeg::Pattern(_, scrut, seg_span) => {
+                        offset_span(seg_span, delta);
+                        offset_expr(scrut, delta);
+                    }
                     ast::LetChainSeg::Cond(cond) => offset_expr(cond, delta),
                 }
             }
@@ -334,7 +337,10 @@ fn offset_stmt(s: &mut ast::Stmt, delta: i64) {
             offset_span(span, delta);
             for seg in segs {
                 match seg {
-                    ast::LetChainSeg::Pattern(_, scrut) => offset_expr(scrut, delta),
+                    ast::LetChainSeg::Pattern(_, scrut, seg_span) => {
+                        offset_span(seg_span, delta);
+                        offset_expr(scrut, delta);
+                    }
                     ast::LetChainSeg::Cond(cond) => offset_expr(cond, delta),
                 }
             }
@@ -457,6 +463,41 @@ fn offset_expr(e: &mut ast::Expr, delta: i64) {
 
 type RenameMap = std::collections::HashMap<String, String>;
 
+/// Closure24: rename the provider declaration names
+/// encoded in a scope-set reference through `map`
+/// (a copy rename: mangled/rich/renamed targets).
+/// The written base name stays as written, for
+/// diagnostics. A provider target renames by exact
+/// key, by its pinned name, or by its base name.
+fn rename_scope_set(name: &str, map: &RenameMap) -> Option<String> {
+    let (base, targets) = scope_set_parts(name)?;
+    let mut changed = false;
+    let renamed: Vec<String> = targets
+        .iter()
+        .map(|target| {
+            let new = map
+                .get(target)
+                .cloned()
+                .or_else(|| {
+                    target
+                        .split_once("$pin$")
+                        .and_then(|(pin_base, _)| map.get(pin_base).cloned())
+                })
+                .or_else(|| hidden_decl_base(target).and_then(|b| map.get(b).cloned()))
+                .unwrap_or_else(|| target.clone());
+            if new != *target {
+                changed = true;
+            }
+            new
+        })
+        .collect();
+    if changed {
+        Some(scope_set_name(base, &renamed))
+    } else {
+        None
+    }
+}
+
 fn rename_bound_name(name: &str, map: &RenameMap) -> Option<String> {
     // Trait uses may be encoded `Converter$Int`.
     if let Some((base, rest)) = name.split_once('$') {
@@ -465,6 +506,48 @@ fn rename_bound_name(name: &str, map: &RenameMap) -> Option<String> {
         }
     }
     map.get(name).cloned()
+}
+
+/// Closure22: rename a synthetic name that embeds a
+/// declaration name (`$contract$Owner$method`,
+/// `$invwrap$Class$method`, `$invariant$check$Class`,
+/// `$static$Owner$field`, `$class$Name`, an actor's
+/// `$Name$State`/`$Name$Msg`/`$Name$run`) through
+/// `map`. Without this, two mangled copies of one
+/// package emit identical synthetic names and
+/// collide, and a subclass of a mangled parent calls
+/// the plain copy's invariant check. The owner may
+/// itself contain `$` (an already-mangled target),
+/// so owner/method split at the last `$`.
+fn rename_synthetic(name: &str, map: &RenameMap) -> Option<String> {
+    for prefix in ["$contract$", "$invwrap$", "$static$"] {
+        if let Some(rest) = name.strip_prefix(prefix) {
+            if let Some((owner, tail)) = rest.rsplit_once('$') {
+                if let Some(new) = map.get(owner) {
+                    return Some(format!("{prefix}{new}${tail}"));
+                }
+            }
+            return None;
+        }
+    }
+    for prefix in ["$invariant$check$", "$class$"] {
+        if let Some(owner) = name.strip_prefix(prefix) {
+            if let Some(new) = map.get(owner) {
+                return Some(format!("{prefix}{new}"));
+            }
+            return None;
+        }
+    }
+    if let Some(rest) = name.strip_prefix('$') {
+        for suffix in ["$State", "$Msg", "$run"] {
+            if let Some(owner) = rest.strip_suffix(suffix) {
+                if let Some(new) = map.get(owner) {
+                    return Some(format!("${new}{suffix}"));
+                }
+            }
+        }
+    }
+    None
 }
 
 fn rename_type(t: &mut ast::TypeExpr, map: &RenameMap) {
@@ -490,8 +573,20 @@ fn rename_type(t: &mut ast::TypeExpr, map: &RenameMap) {
                     *name = new;
                 }
             }
-            for a in args {
-                rename_type(a, map);
+            // Closure23: in `$assoc` (`alias::Box<Int>`)
+            // the member name is not a plain reference:
+            // renaming it here would hide it from the
+            // alias rewrite that follows. The owner and
+            // the type arguments rename normally.
+            if name == "$assoc" && args.len() >= 2 {
+                rename_type(&mut args[0], map);
+                for a in &mut args[2..] {
+                    rename_type(a, map);
+                }
+            } else {
+                for a in args {
+                    rename_type(a, map);
+                }
             }
         }
         ast::TypeExpr::Fn(params, ret, _) => {
@@ -670,7 +765,7 @@ fn rename_stmt(s: &mut ast::Stmt, map: &RenameMap, bound: &mut Vec<String>) {
         } => {
             for seg in segs {
                 match seg {
-                    ast::LetChainSeg::Pattern(_, scrut) => rename_expr(scrut, map, bound),
+                    ast::LetChainSeg::Pattern(_, scrut, _) => rename_expr(scrut, map, bound),
                     ast::LetChainSeg::Cond(cond) => rename_expr(cond, map, bound),
                 }
             }
@@ -685,7 +780,7 @@ fn rename_stmt(s: &mut ast::Stmt, map: &RenameMap, bound: &mut Vec<String>) {
         ast::Stmt::WhileLet { segs, body, .. } => {
             for seg in segs {
                 match seg {
-                    ast::LetChainSeg::Pattern(_, scrut) => rename_expr(scrut, map, bound),
+                    ast::LetChainSeg::Pattern(_, scrut, _) => rename_expr(scrut, map, bound),
                     ast::LetChainSeg::Cond(cond) => rename_expr(cond, map, bound),
                 }
             }
@@ -706,8 +801,37 @@ fn rename_expr(e: &mut ast::Expr, map: &RenameMap, bound: &mut Vec<String>) {
     match &mut e.kind {
         ast::ExprKind::Name(name) => {
             if !bound.iter().any(|b| b == name) {
-                if let Some(new) = map.get(name) {
+                // Closure24: a reflection form in a
+                // macro body encodes its seed lookup
+                // key (`$reflect$\u{1}lookup\u{1}arity
+                // \u{1}display`); rename the lookup
+                // through the copy map (exact key,
+                // then the member of a qualified
+                // lookup) so it binds the copy's
+                // reflection seed wherever the macro
+                // expands. The display form is kept.
+                if let Some(rest) = name.clone().strip_prefix("$reflect$\u{1}") {
+                    let parts: Vec<&str> = rest.split('\u{1}').collect();
+                    if parts.len() == 3 {
+                        let lookup = parts[0];
+                        let new_lookup = map.get(lookup).cloned().or_else(|| {
+                            lookup
+                                .split_once('$')
+                                .and_then(|(_, member)| map.get(member).cloned())
+                        });
+                        if let Some(new_lookup) = new_lookup {
+                            *name = format!(
+                                "$reflect$\u{1}{new_lookup}\u{1}{}\u{1}{}",
+                                parts[1], parts[2]
+                            );
+                        }
+                    }
+                } else if let Some(new) = map.get(name) {
                     *name = new.clone();
+                } else if let Some(new) = rename_scope_set(name, map) {
+                    *name = new;
+                } else if let Some(new) = rename_synthetic(name, map) {
+                    *name = new;
                 }
             }
         }
@@ -726,7 +850,8 @@ fn rename_expr(e: &mut ast::Expr, map: &RenameMap, bound: &mut Vec<String>) {
         | ast::ExprKind::Spread(inner) => rename_expr(inner, map, bound),
         ast::ExprKind::Binary(_, a, b)
         | ast::ExprKind::Index(a, b)
-        | ast::ExprKind::Coalesce(a, b) => {
+        | ast::ExprKind::Coalesce(a, b)
+        | ast::ExprKind::Pipeline(a, b) => {
             rename_expr(a, map, bound);
             rename_expr(b, map, bound);
         }
@@ -736,7 +861,12 @@ fn rename_expr(e: &mut ast::Expr, map: &RenameMap, bound: &mut Vec<String>) {
                 rename_expr(a, map, bound);
             }
         }
-        ast::ExprKind::Field(recv, _) => rename_expr(recv, map, bound),
+        ast::ExprKind::Field(recv, field) => {
+            if let Some(new) = rename_synthetic(field, map) {
+                *field = new;
+            }
+            rename_expr(recv, map, bound);
+        }
         ast::ExprKind::StructLit(name, fields) => {
             if let Some(new) = map.get(name) {
                 *name = new.clone();
@@ -756,6 +886,8 @@ fn rename_expr(e: &mut ast::Expr, map: &RenameMap, bound: &mut Vec<String>) {
             if !bound.iter().any(|b| b == name) {
                 if let Some(new) = map.get(name) {
                     *name = new.clone();
+                } else if let Some(new) = rename_scope_set(name, map) {
+                    *name = new;
                 }
             }
             for t in type_args {
@@ -876,7 +1008,9 @@ fn decl_name(item: &ast::Item) -> Option<String> {
     // semantics for Clone/Default are keyed by trait name,
     // and a trait name alone grants no values.
     match item {
-        ast::Item::Fn(f) if !f.name.starts_with('$') => Some(f.name.clone()),
+        ast::Item::Fn(f) if !f.name.starts_with('$') || hidden_decl_base(&f.name).is_some() => {
+            Some(f.name.clone())
+        }
         ast::Item::Struct(s) => Some(s.name.clone()),
         ast::Item::Enum(e) => Some(e.name.clone()),
         ast::Item::Const(c) if !c.name.starts_with('$') => Some(c.name.clone()),
@@ -894,12 +1028,16 @@ fn rename_item(item: &mut ast::Item, map: &RenameMap) {
         ast::Item::Fn(f) => {
             if let Some(new) = map.get(&f.name) {
                 f.name = new.clone();
+            } else if let Some(new) = rename_synthetic(&f.name.clone(), map) {
+                f.name = new;
             }
             rename_fn(f, map);
         }
         ast::Item::Struct(s) => {
             if let Some(new) = map.get(&s.name) {
                 s.name = new.clone();
+            } else if let Some(new) = rename_synthetic(&s.name.clone(), map) {
+                s.name = new;
             }
             for (_, t, _) in &mut s.fields {
                 rename_type(t, map);
@@ -912,6 +1050,8 @@ fn rename_item(item: &mut ast::Item, map: &RenameMap) {
         ast::Item::Enum(e) => {
             if let Some(new) = map.get(&e.name) {
                 e.name = new.clone();
+            } else if let Some(new) = rename_synthetic(&e.name.clone(), map) {
+                e.name = new;
             }
             for (_, payload, _) in &mut e.variants {
                 for t in payload {
@@ -942,15 +1082,38 @@ fn rename_item(item: &mut ast::Item, map: &RenameMap) {
                 // names imports.
                 if let Some(rest) = c.name.clone().strip_prefix("$meta$") {
                     if let Some((kind, key)) = rest.split_once('$') {
-                        let (head, tail) = match key.split_once('$') {
-                            Some((h, t)) => (h, Some(t)),
-                            None => (key, None),
-                        };
-                        if let Some(new) = map.get(head) {
-                            c.name = match tail {
-                                Some(t) => format!("$meta${kind}${new}${t}"),
-                                None => format!("$meta${kind}${new}"),
+                        // Closure23r2: a pinned overload's
+                        // record key is `pick$pin$a`; the
+                        // pin segment is not part of the
+                        // renamed identity.
+                        if let Some((base, pin_rest)) = key.split_once("$pin$") {
+                            let tail = pin_rest.split_once('$').map(|(_, tail)| tail.to_string());
+                            let new = map
+                                .get(key)
+                                .or_else(|| {
+                                    map.get(&format!(
+                                        "{base}$pin${}",
+                                        pin_rest.split('$').next().unwrap_or("")
+                                    ))
+                                })
+                                .or_else(|| map.get(base));
+                            if let Some(new) = new {
+                                c.name = match tail {
+                                    Some(t) => format!("$meta${kind}${new}${t}"),
+                                    None => format!("$meta${kind}${new}"),
+                                };
+                            }
+                        } else {
+                            let (head, tail) = match key.split_once('$') {
+                                Some((h, t)) => (h, Some(t)),
+                                None => (key, None),
                             };
+                            if let Some(new) = map.get(head) {
+                                c.name = match tail {
+                                    Some(t) => format!("$meta${kind}${new}${t}"),
+                                    None => format!("$meta${kind}${new}"),
+                                };
+                            }
                         }
                     }
                 }
@@ -975,6 +1138,9 @@ fn rename_item(item: &mut ast::Item, map: &RenameMap) {
                 rename_expr(init, map, &mut Vec::new());
             }
             for m in &mut im.methods {
+                if let Some(new) = rename_synthetic(&m.name.clone(), map) {
+                    m.name = new;
+                }
                 rename_fn(m, map);
             }
         }
@@ -1042,6 +1208,9 @@ fn rename_item(item: &mut ast::Item, map: &RenameMap) {
                 }
             }
             for method in &mut c.methods {
+                if let Some(new) = rename_synthetic(&method.decl.name.clone(), map) {
+                    method.decl.name = new;
+                }
                 rename_fn(&mut method.decl, map);
             }
             for inv in &mut c.invariants {
@@ -1052,14 +1221,74 @@ fn rename_item(item: &mut ast::Item, map: &RenameMap) {
 }
 
 /// Rewrite `alias::name` references in the importer's own
-/// items to the renamed declaration `alias$name`, and
-/// `alias::Type` in type position likewise.
-fn rewrite_alias_refs(items: &mut [ast::Item], alias: &str) {
-    fn expr(e: &mut ast::Expr, alias: &str) {
+/// items to the declaration `map[name]` (closure22:
+/// the target is per-name, because a plain import's
+/// qualified form may reach a plain copy, a mangled
+/// copy under a different prefix, or a re-exported
+/// declaration), and `alias::Type` in type position
+/// likewise. A name the map does not carry is left
+/// alone (it may be a type path of the importer's
+/// own).
+fn rewrite_alias_refs(items: &mut [ast::Item], alias: &str, map: &RenameMap) {
+    // Closure23: a qualified trait name as stored
+    // (`alias::Show`, generic-encoded
+    // `alias::Show$Int`) rewrites to its target.
+    fn trait_name(name: &mut String, alias: &str, map: &RenameMap) {
+        if let Some(rest) = name
+            .strip_prefix(&format!("{alias}::"))
+            .map(|rest| rest.to_string())
+        {
+            let (member, suffix) = match rest.split_once('$') {
+                Some((member, suffix)) => (member.to_string(), format!("${suffix}")),
+                None => (rest, String::new()),
+            };
+            if let Some(target) = map.get(&member) {
+                *name = format!("{target}{suffix}");
+            }
+        }
+    }
+    fn bounds(params: &mut [(String, Option<String>)], alias: &str, map: &RenameMap) {
+        for (_, bound) in params {
+            if let Some(bound) = bound {
+                *bound = bound
+                    .split('+')
+                    .map(|one| {
+                        let mut one = one.to_string();
+                        trait_name(&mut one, alias, map);
+                        one
+                    })
+                    .collect::<Vec<_>>()
+                    .join("+");
+            }
+        }
+    }
+    fn expr(e: &mut ast::Expr, alias: &str, map: &RenameMap) {
         if let ast::ExprKind::Qualified(parts) = &e.kind {
-            if parts.len() == 2 && parts[0] == alias {
-                e.kind = ast::ExprKind::Name(format!("{alias}${}", parts[1]));
-                return;
+            if parts.len() >= 2 && parts[0] == alias {
+                if let Some(target) = map.get(&parts[1]) {
+                    if parts.len() == 2 {
+                        e.kind = ast::ExprKind::Name(target.clone());
+                    } else {
+                        let mut rest = vec![target.clone()];
+                        rest.extend(parts[2..].iter().cloned());
+                        e.kind = ast::ExprKind::Qualified(rest);
+                    }
+                    return;
+                }
+            }
+        }
+        // A subclass of a qualified parent calls the
+        // parent's invariant check by its synthetic
+        // name; point it at the actual target class.
+        if let ast::ExprKind::Field(_, field) = &mut e.kind {
+            if let Some(owner) = field
+                .strip_prefix("$invariant$check$")
+                .and_then(|rest| rest.strip_prefix(&format!("{alias}$")))
+                .map(|owner| owner.to_string())
+            {
+                if let Some(target) = map.get(&owner) {
+                    *field = format!("$invariant$check${target}");
+                }
             }
         }
         // Reuse the rename walker with an empty map for
@@ -1068,200 +1297,477 @@ fn rewrite_alias_refs(items: &mut [ast::Item], alias: &str) {
         // maps nothing but recurse here for Qualified.
         match &mut e.kind {
             ast::ExprKind::Call(callee, args) => {
-                expr(callee, alias);
+                expr(callee, alias, map);
                 for a in args {
-                    expr(a, alias);
+                    expr(a, alias, map);
                 }
             }
-            ast::ExprKind::Field(recv, _) => expr(recv, alias),
+            ast::ExprKind::Field(recv, _) => expr(recv, alias, map),
             ast::ExprKind::Binary(_, a, b) | ast::ExprKind::Index(a, b) => {
-                expr(a, alias);
-                expr(b, alias);
+                expr(a, alias, map);
+                expr(b, alias, map);
             }
             ast::ExprKind::Unary(_, inner)
             | ast::ExprKind::Try(inner)
-            | ast::ExprKind::Await(inner) => expr(inner, alias),
+            | ast::ExprKind::Await(inner) => expr(inner, alias, map),
             ast::ExprKind::ListLit(items) | ast::ExprKind::TupleLit(items) => {
                 for i in items {
-                    expr(i, alias);
+                    expr(i, alias, map);
                 }
             }
-            ast::ExprKind::StructLit(_, fields) => {
+            ast::ExprKind::StructLit(name, fields) => {
+                // Closure23: `alias::Box { v: 1 }`.
+                trait_name(name, alias, map);
                 for (_, v, _) in fields {
-                    expr(v, alias);
+                    expr(v, alias, map);
                 }
             }
-            ast::ExprKind::Block(b) => block(b, alias),
+            ast::ExprKind::Block(b) => block(b, alias, map),
             ast::ExprKind::If(cond, then, els) => {
-                expr(cond, alias);
-                block(then, alias);
-                block(els, alias);
+                expr(cond, alias, map);
+                block(then, alias, map);
+                block(els, alias, map);
             }
-            ast::ExprKind::Match(scrut, arms) => {
-                expr(scrut, alias);
+            ast::ExprKind::Match(scrut, arms) | ast::ExprKind::When(scrut, arms) => {
+                expr(scrut, alias, map);
                 for arm in arms {
+                    pattern(&mut arm.pattern, alias, map);
                     if let Some(g) = &mut arm.guard {
-                        expr(g, alias);
+                        expr(g, alias, map);
                     }
                     match &mut arm.body {
-                        ast::ArmBody::Expr(e) => expr(e, alias),
-                        ast::ArmBody::Block(b) => block(b, alias),
+                        ast::ArmBody::Expr(e) => expr(e, alias, map),
+                        ast::ArmBody::Block(b) => block(b, alias, map),
                     }
                 }
             }
             ast::ExprKind::Lambda { body, .. } | ast::ExprKind::AsyncLambda { body, .. } => {
-                expr(body, alias)
+                expr(body, alias, map)
             }
-            ast::ExprKind::GenericCall(_, _, args) => {
+            ast::ExprKind::Coalesce(a, b) | ast::ExprKind::Pipeline(a, b) => {
+                expr(a, alias, map);
+                expr(b, alias, map);
+            }
+            ast::ExprKind::Yield(inner)
+            | ast::ExprKind::YieldFrom(inner)
+            | ast::ExprKind::Spread(inner) => expr(inner, alias, map),
+            ast::ExprKind::SpreadList(items) => {
+                for i in items {
+                    expr(i, alias, map);
+                }
+            }
+            ast::ExprKind::Defer(b) => block(b, alias, map),
+            ast::ExprKind::Guard { cond, els } => {
+                expr(cond, alias, map);
+                block(els, alias, map);
+            }
+            ast::ExprKind::NamedArg(_, v) => expr(v, alias, map),
+            ast::ExprKind::SafeNav(recv, _, args) => {
+                expr(recv, alias, map);
+                if let Some(args) = args {
+                    for a in args {
+                        expr(a, alias, map);
+                    }
+                }
+            }
+            ast::ExprKind::Select(arms) => {
+                for arm in arms {
+                    match &mut arm.kind {
+                        ast::SelectArmKind::Recv { channel, .. } => expr(channel, alias, map),
+                        ast::SelectArmKind::Send { channel, value, .. } => {
+                            expr(channel, alias, map);
+                            expr(value, alias, map);
+                        }
+                        ast::SelectArmKind::Timeout(e) => expr(e, alias, map),
+                        ast::SelectArmKind::Default => {}
+                    }
+                    block(&mut arm.body, alias, map);
+                }
+            }
+            ast::ExprKind::GenericCall(name, type_args, args) => {
+                // Closure23: `alias::pick::<Int>(...)`.
+                trait_name(name, alias, map);
+                for t in type_args {
+                    ty(t, alias, map);
+                }
                 for a in args {
-                    expr(a, alias);
+                    expr(a, alias, map);
+                }
+            }
+            ast::ExprKind::MacroCall(_, args) => {
+                for a in args {
+                    expr(a, alias, map);
                 }
             }
             _ => {}
         }
     }
-    fn block(b: &mut ast::Block, alias: &str) {
-        for s in &mut b.stmts {
-            stmt(s, alias);
-        }
-        if let Some(t) = &mut b.tail {
-            expr(t, alias);
+    fn pattern(p: &mut ast::Pattern, alias: &str, map: &RenameMap) {
+        match p {
+            ast::Pattern::Variant(name, _) => {
+                if let Some(rest) = name
+                    .strip_prefix(&format!("{alias}::"))
+                    .map(|rest| rest.to_string())
+                {
+                    if let Some((member, variant)) = rest.split_once("::") {
+                        if let Some(target) = map.get(member) {
+                            *name = format!("{target}::{variant}");
+                        }
+                    } else if let Some(target) = map.get(&rest) {
+                        // Closure23: a qualified class
+                        // pattern (`alias::Dog(d)`).
+                        *name = target.clone();
+                    }
+                }
+            }
+            ast::Pattern::Struct { name, fields, .. } => {
+                if let Some(member) = name
+                    .strip_prefix(&format!("{alias}::"))
+                    .map(|member| member.to_string())
+                {
+                    if let Some(target) = map.get(&member) {
+                        *name = target.clone();
+                    }
+                }
+                for (_, sub) in fields {
+                    pattern(sub, alias, map);
+                }
+            }
+            ast::Pattern::Tuple(ps) | ast::Pattern::Or(ps) => {
+                for sub in ps {
+                    pattern(sub, alias, map);
+                }
+            }
+            ast::Pattern::At(_, inner) => pattern(inner, alias, map),
+            _ => {}
         }
     }
-    fn stmt(s: &mut ast::Stmt, alias: &str) {
+    fn block(b: &mut ast::Block, alias: &str, map: &RenameMap) {
+        for s in &mut b.stmts {
+            stmt(s, alias, map);
+        }
+        if let Some(t) = &mut b.tail {
+            expr(t, alias, map);
+        }
+    }
+    fn stmt(s: &mut ast::Stmt, alias: &str, map: &RenameMap) {
         match s {
             ast::Stmt::Let { ty: t, value, .. } => {
                 if let Some(t) = t {
-                    ty(t, alias);
+                    ty(t, alias, map);
                 }
-                expr(value, alias);
+                expr(value, alias, map);
             }
             ast::Stmt::Assign { place, value, .. } => {
-                expr(place, alias);
-                expr(value, alias);
+                expr(place, alias, map);
+                expr(value, alias, map);
             }
             ast::Stmt::Return(Some(e), _) => {
-                expr(e, alias);
+                expr(e, alias, map);
             }
             ast::Stmt::Return(None, _) => {}
-            ast::Stmt::Expr(e) => expr(e, alias),
+            ast::Stmt::Expr(e) => expr(e, alias, map),
             ast::Stmt::If {
                 cond, then, els, ..
             } => {
-                expr(cond, alias);
-                block(then, alias);
+                expr(cond, alias, map);
+                block(then, alias, map);
                 if let Some(els) = els {
                     match &mut **els {
-                        ast::StmtOrBlock::Block(b) => block(b, alias),
-                        ast::StmtOrBlock::If(inner) => stmt(inner, alias),
+                        ast::StmtOrBlock::Block(b) => block(b, alias, map),
+                        ast::StmtOrBlock::If(inner) => stmt(inner, alias, map),
                     }
                 }
             }
             ast::Stmt::While { cond, body, .. } => {
-                expr(cond, alias);
-                block(body, alias);
+                expr(cond, alias, map);
+                block(body, alias, map);
             }
             ast::Stmt::For { from, to, body, .. } => {
-                expr(from, alias);
-                expr(to, alias);
-                block(body, alias);
+                expr(from, alias, map);
+                expr(to, alias, map);
+                block(body, alias, map);
             }
             ast::Stmt::ForEach { iter, body, .. } => {
-                expr(iter, alias);
-                block(body, alias);
+                expr(iter, alias, map);
+                block(body, alias, map);
             }
-            ast::Stmt::LetTuple { value, .. } => expr(value, alias),
+            ast::Stmt::LetTuple { value, .. } => expr(value, alias, map),
+            // Closure23 audit: qualified references in
+            // these statement forms were not rewritten.
+            ast::Stmt::GuardLet { value, els, .. } => {
+                expr(value, alias, map);
+                block(els, alias, map);
+            }
+            ast::Stmt::IfLet {
+                segs, then, els, ..
+            } => {
+                for seg in segs {
+                    match seg {
+                        ast::LetChainSeg::Pattern(pat, scrut, _) => {
+                            pattern(pat, alias, map);
+                            expr(scrut, alias, map);
+                        }
+                        ast::LetChainSeg::Cond(cond) => expr(cond, alias, map),
+                    }
+                }
+                block(then, alias, map);
+                if let Some(els) = els {
+                    match &mut **els {
+                        ast::StmtOrBlock::Block(b) => block(b, alias, map),
+                        ast::StmtOrBlock::If(inner) => stmt(inner, alias, map),
+                    }
+                }
+            }
+            ast::Stmt::WhileLet { segs, body, .. } => {
+                for seg in segs {
+                    match seg {
+                        ast::LetChainSeg::Pattern(pat, scrut, _) => {
+                            pattern(pat, alias, map);
+                            expr(scrut, alias, map);
+                        }
+                        ast::LetChainSeg::Cond(cond) => expr(cond, alias, map),
+                    }
+                }
+                block(body, alias, map);
+            }
+            ast::Stmt::LetPattern {
+                pattern: pat,
+                value,
+                els,
+                ..
+            } => {
+                pattern(pat, alias, map);
+                expr(value, alias, map);
+                if let Some(els) = els {
+                    block(els, alias, map);
+                }
+            }
+            ast::Stmt::LocalFn(decl) => {
+                bounds(&mut decl.type_params, alias, map);
+                for (_, t, _) in &mut decl.params {
+                    ty(t, alias, map);
+                }
+                ty(&mut decl.ret, alias, map);
+                block(&mut decl.body, alias, map);
+            }
             _ => {}
         }
     }
-    fn ty(t: &mut ast::TypeExpr, alias: &str) {
+    fn ty(t: &mut ast::TypeExpr, alias: &str, map: &RenameMap) {
         match t {
             ast::TypeExpr::Generic(name, args, span) if name == "$assoc" => {
-                if let [ast::TypeExpr::Named(owner, _), ast::TypeExpr::Named(member, _)] =
-                    args.as_slice()
-                {
-                    if owner == alias {
-                        *t = ast::TypeExpr::Named(format!("{alias}${member}"), *span);
-                        return;
+                // Closure23: `alias::Box<Int>` carries
+                // its type arguments after owner/member.
+                let qualified = match args.as_slice() {
+                    [ast::TypeExpr::Named(owner, _), ast::TypeExpr::Named(member, _), ..]
+                        if owner == alias =>
+                    {
+                        map.get(member).cloned().or_else(|| {
+                            // Already in target form.
+                            map.values()
+                                .any(|target| target == member)
+                                .then(|| member.clone())
+                        })
                     }
+                    _ => None,
+                };
+                if let Some(target) = qualified {
+                    let mut type_args: Vec<ast::TypeExpr> = args.drain(2..).collect();
+                    for a in &mut type_args {
+                        ty(a, alias, map);
+                    }
+                    *t = if type_args.is_empty() {
+                        ast::TypeExpr::Named(target, *span)
+                    } else {
+                        ast::TypeExpr::Generic(target, type_args, *span)
+                    };
+                    return;
                 }
                 for a in args {
-                    ty(a, alias);
+                    ty(a, alias, map);
                 }
             }
-            ast::TypeExpr::Option(inner, _) | ast::TypeExpr::List(inner, _) => ty(inner, alias),
+            ast::TypeExpr::Generic(name, args, _) if name == "$dyn" => {
+                // Closure23: `dyn alias::Show`.
+                if let Some(ast::TypeExpr::Named(trait_name_text, _)) = args.first_mut() {
+                    trait_name(trait_name_text, alias, map);
+                }
+            }
+            ast::TypeExpr::Option(inner, _) | ast::TypeExpr::List(inner, _) => {
+                ty(inner, alias, map)
+            }
             ast::TypeExpr::Result(a, b, _) => {
-                ty(a, alias);
-                ty(b, alias);
+                ty(a, alias, map);
+                ty(b, alias, map);
             }
             ast::TypeExpr::Tuple(ts, _) => {
                 for t in ts {
-                    ty(t, alias);
+                    ty(t, alias, map);
                 }
             }
             ast::TypeExpr::Generic(_, args, _) => {
                 for a in args {
-                    ty(a, alias);
+                    ty(a, alias, map);
                 }
             }
             ast::TypeExpr::Fn(params, ret, _) => {
                 for p in params {
-                    ty(p, alias);
+                    ty(p, alias, map);
                 }
-                ty(ret, alias);
+                ty(ret, alias, map);
             }
-            ast::TypeExpr::Ref(_, inner, _) => ty(inner, alias),
+            ast::TypeExpr::Ref(_, inner, _) => ty(inner, alias, map),
             ast::TypeExpr::Named(_, _) => {}
         }
     }
     for item in items {
         match item {
             ast::Item::Fn(f) => {
+                bounds(&mut f.type_params, alias, map);
                 for (_, t, _) in &mut f.params {
-                    ty(t, alias);
+                    ty(t, alias, map);
                 }
-                ty(&mut f.ret, alias);
-                block(&mut f.body, alias);
+                ty(&mut f.ret, alias, map);
+                for d in f.defaults.iter_mut().flatten() {
+                    expr(d, alias, map);
+                }
+                for e in &mut f.requires {
+                    expr(e, alias, map);
+                }
+                for e in &mut f.ensures {
+                    expr(e, alias, map);
+                }
+                block(&mut f.body, alias, map);
             }
             ast::Item::Impl(im) => {
-                for m in &mut im.methods {
-                    for (_, t, _) in &mut m.params {
-                        ty(t, alias);
+                if let Some(trait_name_text) = &mut im.trait_name {
+                    trait_name(trait_name_text, alias, map);
+                }
+                if let Some(member) = im
+                    .type_name
+                    .strip_prefix(&format!("{alias}::"))
+                    .map(|member| member.to_string())
+                {
+                    if let Some(target) = map.get(&member) {
+                        im.type_name = target.clone();
                     }
-                    ty(&mut m.ret, alias);
-                    block(&mut m.body, alias);
+                }
+                for (_, t, _) in &mut im.assoc_types {
+                    ty(t, alias, map);
+                }
+                for (_, t, init, _) in &mut im.companion_statics {
+                    ty(t, alias, map);
+                    expr(init, alias, map);
+                }
+                for m in &mut im.methods {
+                    bounds(&mut m.type_params, alias, map);
+                    for (_, t, _) in &mut m.params {
+                        ty(t, alias, map);
+                    }
+                    ty(&mut m.ret, alias, map);
+                    block(&mut m.body, alias, map);
                 }
             }
             ast::Item::Class(c) => {
+                bounds(&mut c.type_params, alias, map);
+                for (implemented, _) in &mut c.implements {
+                    trait_name(implemented, alias, map);
+                }
                 // `extends alias::Parent` -> the loader's
                 // renamed `alias$Parent` (closure11).
                 if let Some((parent, _)) = &mut c.parent {
-                    if let Some(member) = parent.strip_prefix(&format!("{alias}::")) {
-                        *parent = format!("{alias}${member}");
+                    if let Some(member) = parent
+                        .strip_prefix(&format!("{alias}::"))
+                        .map(|member| member.to_string())
+                    {
+                        if let Some(target) = map.get(&member) {
+                            *parent = target.clone();
+                        }
                     }
                 }
+                for t in &mut c.parent_args {
+                    ty(t, alias, map);
+                }
+                for inv in &mut c.invariants {
+                    expr(inv, alias, map);
+                }
                 for field in &mut c.fields {
-                    ty(&mut field.ty, alias);
+                    ty(&mut field.ty, alias, map);
                     if let Some(d) = &mut field.default {
-                        expr(d, alias);
+                        expr(d, alias, map);
                     }
                 }
                 for method in &mut c.methods {
+                    bounds(&mut method.decl.type_params, alias, map);
                     for (_, t, _) in &mut method.decl.params {
-                        ty(t, alias);
+                        ty(t, alias, map);
                     }
-                    ty(&mut method.decl.ret, alias);
-                    block(&mut method.decl.body, alias);
+                    ty(&mut method.decl.ret, alias, map);
+                    block(&mut method.decl.body, alias, map);
                 }
             }
             ast::Item::Struct(s) => {
                 for (_, t, _) in &mut s.fields {
-                    ty(t, alias);
+                    ty(t, alias, map);
+                }
+                for (_, _, t, init, _) in &mut s.special_fields {
+                    ty(t, alias, map);
+                    expr(init, alias, map);
                 }
             }
             ast::Item::Const(c) => {
-                ty(&mut c.ty, alias);
-                expr(&mut c.value, alias);
+                // Closure23: a companion static of a
+                // qualified type records
+                // `$static$alias::Box$field`.
+                if let Some(rest) = c.name.strip_prefix("$static$").map(|rest| rest.to_string()) {
+                    if let Some((owner, field)) = rest.rsplit_once('$') {
+                        let mut owner = owner.to_string();
+                        trait_name(&mut owner, alias, map);
+                        c.name = format!("$static${owner}${field}");
+                    }
+                }
+                ty(&mut c.ty, alias, map);
+                expr(&mut c.value, alias, map);
+            }
+            ast::Item::Enum(e) => {
+                for (_, payload, _) in &mut e.variants {
+                    for t in payload {
+                        ty(t, alias, map);
+                    }
+                }
+            }
+            ast::Item::TypeAlias(a) => {
+                ty(&mut a.ty, alias, map);
+            }
+            ast::Item::Trait(t) => {
+                for (_, default, _) in &mut t.assoc_types {
+                    if let Some(d) = default {
+                        ty(d, alias, map);
+                    }
+                }
+                for m in &mut t.methods {
+                    for (_, mt, _) in &mut m.params {
+                        ty(mt, alias, map);
+                    }
+                    ty(&mut m.ret, alias, map);
+                }
+            }
+            ast::Item::Actor(a) => {
+                for (_, t, _) in &mut a.fields {
+                    ty(t, alias, map);
+                }
+                for m in &mut a.methods {
+                    bounds(&mut m.type_params, alias, map);
+                    for (_, t, _) in &mut m.params {
+                        ty(t, alias, map);
+                    }
+                    ty(&mut m.ret, alias, map);
+                    block(&mut m.body, alias, map);
+                }
+            }
+            ast::Item::Macro(m) => {
+                expr(&mut m.body, alias, map);
             }
             _ => {}
         }
@@ -1288,12 +1794,1726 @@ fn cfg_matches(cfg: &str) -> bool {
 }
 
 // ---- module loader ----
+//
+// Closure22 stage 9 (plain-import / loader tails):
+// every plain (`import "x";`) or re-export
+// (`pub import "x";`) import target gets one global
+// *plain assignment* the first time any file
+// plain-imports it, in depth-first import order.
+// The first copy of a package (or the first file
+// providing a declaration) keeps the plain names;
+// a later colliding copy — another version/source
+// of one package, or a plain file import whose
+// declarations duplicate an earlier plain copy's —
+// is mangled under a unique prefix instead of
+// duplicate-erroring. Each importing file then
+// binds its own unqualified references to the first
+// plain import in that file providing each name
+// (so a transitive importer binds its own version),
+// and reaches every plain import qualified as
+// `qualifier::name` (the renamed dependency alias,
+// the package name, or a file import's directory
+// qualifier), macros and contract owners included.
+// A re-exported declaration is plainly re-exported:
+// an importer with no earlier provider binds the
+// plain name to the re-exported copy, and
+// `reexporter::name` reaches it otherwise.
+
+#[derive(Clone, PartialEq)]
+enum ScannedKind {
+    Plain,
+    Reexport,
+    Alias(String),
+    Names(Vec<(String, Option<String>)>),
+    /// Closure24: `pub import "x" { foo as bar };`
+    ReexportNames(Vec<(String, Option<String>)>),
+}
+
+struct ScannedImport {
+    rel: String,
+    kind: ScannedKind,
+    cfg: Option<String>,
+}
+
+/// Scan import statements out of a token stream
+/// (the loader needs them before parsing, to seed
+/// macros/contracts and assign plain copies).
+fn scan_imports(toks: &[lexer::Token]) -> Vec<ScannedImport> {
+    let ident_at = |i: usize| -> Option<String> {
+        match toks.get(i).map(|t| &t.tok) {
+            Some(lexer::Tok::Ident(name)) => Some(name.clone()),
+            _ => None,
+        }
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < toks.len() {
+        let (at, reexport) = if matches!(toks[i].tok, lexer::Tok::Import) {
+            (i, false)
+        } else if ident_at(i).as_deref() == Some("pub")
+            && toks
+                .get(i + 1)
+                .is_some_and(|t| matches!(t.tok, lexer::Tok::Import))
+        {
+            (i + 1, true)
+        } else {
+            i += 1;
+            continue;
+        };
+        let Some(lexer::Tok::Str(rel)) = toks.get(at + 1).map(|t| &t.tok).cloned() else {
+            i += 1;
+            continue;
+        };
+        let mut j = at + 2;
+        let mut kind = if reexport {
+            ScannedKind::Reexport
+        } else {
+            ScannedKind::Plain
+        };
+        if ident_at(j).as_deref() == Some("as") {
+            if let Some(mut alias) = ident_at(j + 1) {
+                j += 2;
+                // Closure23: a hyphenated alias
+                // (`as core-lib`) scans as one alias.
+                while toks
+                    .get(j)
+                    .is_some_and(|t| matches!(t.tok, lexer::Tok::Minus))
+                    && ident_at(j + 1).is_some()
+                {
+                    alias.push('-');
+                    alias.push_str(&ident_at(j + 1).unwrap_or_default());
+                    j += 2;
+                }
+                kind = ScannedKind::Alias(alias);
+            } else {
+                j += 2;
+            }
+        } else if toks
+            .get(j)
+            .is_some_and(|t| matches!(t.tok, lexer::Tok::LBrace))
+        {
+            j += 1;
+            let mut list = Vec::new();
+            // Closure23r2: a names-import original or
+            // rename may be hyphenated (`{ foo as my-foo }`).
+            let hyphenated_at = |mut at: usize| -> Option<(String, usize)> {
+                let mut name = ident_at(at)?;
+                at += 1;
+                while toks
+                    .get(at)
+                    .is_some_and(|t| matches!(t.tok, lexer::Tok::Minus))
+                    && ident_at(at + 1).is_some()
+                {
+                    name.push('-');
+                    name.push_str(&ident_at(at + 1).unwrap_or_default());
+                    at += 2;
+                }
+                Some((name, at))
+            };
+            while let Some((name, next)) = hyphenated_at(j) {
+                j = next;
+                let mut renamed = None;
+                if ident_at(j).as_deref() == Some("as") {
+                    if let Some((alias, next)) = hyphenated_at(j + 1) {
+                        renamed = Some(alias);
+                        j = next;
+                    } else {
+                        j += 1;
+                    }
+                }
+                list.push((name, renamed));
+                if toks
+                    .get(j)
+                    .is_some_and(|t| matches!(t.tok, lexer::Tok::Comma))
+                {
+                    j += 1;
+                    continue;
+                }
+                break;
+            }
+            if toks
+                .get(j)
+                .is_some_and(|t| matches!(t.tok, lexer::Tok::RBrace))
+            {
+                j += 1;
+            }
+            kind = if reexport {
+                ScannedKind::ReexportNames(list)
+            } else {
+                ScannedKind::Names(list)
+            };
+        }
+        let mut cfg: Option<String> = None;
+        if toks.get(j).is_some_and(|t| matches!(t.tok, lexer::Tok::If)) {
+            j += 1;
+            let neg = toks
+                .get(j)
+                .is_some_and(|t| matches!(t.tok, lexer::Tok::Bang));
+            if neg {
+                j += 1;
+            }
+            if let Some(name) = ident_at(j) {
+                cfg = Some(if neg { format!("!{name}") } else { name });
+                j += 1;
+            }
+        }
+        i = j.max(i + 1);
+        out.push(ScannedImport { rel, kind, cfg });
+    }
+    out
+}
+
+/// Closure23: the top-level declaration names a file
+/// itself declares, scanned from tokens (the loader
+/// needs them before parsing, to let an own
+/// declaration/macro win the plain name over an
+/// imported macro of the same name — the imported
+/// macro stays reachable qualified). Exact
+/// own-vs-import declaration collisions are detected
+/// after the harvest parse, by declaration key.
+fn scan_own_decl_names(toks: &[lexer::Token]) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut depth = 0i32;
+    for i in 0..toks.len() {
+        match &toks[i].tok {
+            lexer::Tok::LBrace => depth += 1,
+            lexer::Tok::RBrace => depth -= 1,
+            _ if depth == 0 => {
+                let is_decl = matches!(
+                    toks[i].tok,
+                    lexer::Tok::Fn
+                        | lexer::Tok::Struct
+                        | lexer::Tok::Enum
+                        | lexer::Tok::Const
+                        | lexer::Tok::Trait
+                        | lexer::Tok::Class
+                        | lexer::Tok::Type
+                        | lexer::Tok::Interface
+                ) || matches!(&toks[i].tok, lexer::Tok::Ident(word)
+                    if matches!(word.as_str(), "macro" | "actor" | "record" | "union"));
+                if is_decl {
+                    if let Some(lexer::Tok::Ident(name)) = toks.get(i + 1).map(|t| &t.tok) {
+                        if !names.contains(name) {
+                            names.push(name.clone());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
+/// Closure23: pick the workspace member declaring
+/// `pkg` that an import binds: the one whose version
+/// satisfies every declared requirement, refused by
+/// name when several do (a path dependency
+/// disambiguates). No satisfying member falls back
+/// to the first, so the caller's version check
+/// reports the mismatch as before.
+fn pick_workspace_member(
+    ctx: &tools::ProjectContext,
+    pkg: &str,
+    reqs: &[String],
+) -> Result<Option<std::path::PathBuf>, String> {
+    let candidates: Vec<std::path::PathBuf> = ctx
+        .locals()
+        .into_iter()
+        .filter(|(name, _)| name == pkg)
+        .map(|(_, dir)| dir)
+        .collect();
+    if candidates.len() <= 1 {
+        return Ok(candidates.into_iter().next());
+    }
+    let satisfying: Vec<std::path::PathBuf> = candidates
+        .iter()
+        .filter(|dir| {
+            tools::read_manifest(dir).is_ok_and(|manifest| {
+                reqs.iter().all(|req| {
+                    tools::requirement_dist_tag(req).is_some()
+                        || tools::requirement_matches(req, &manifest.version)
+                })
+            })
+        })
+        .cloned()
+        .collect();
+    match satisfying.len() {
+        1 => Ok(satisfying.into_iter().next()),
+        0 => Ok(candidates.into_iter().next()),
+        _ => Err(format!(
+            "package `{pkg}` is declared by {} workspace members satisfying \
+             requirement ({}) ({}); declare a path dependency naming the intended member",
+            satisfying.len(),
+            if reqs.is_empty() {
+                "none declared".to_string()
+            } else {
+                reqs.join(", ")
+            },
+            satisfying
+                .iter()
+                .map(|dir| dir.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+fn sanitize_ident(name: &str) -> String {
+    let mut out: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if out.is_empty() {
+        out = "import".to_string();
+    }
+    if out.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        out = format!("_{out}");
+    }
+    out
+}
+
+/// What one import statement resolves to, before the
+/// plain/rich decision: the canonical entry file,
+/// its collision group (the real package name for
+/// `pkg:` imports; the entry itself for file
+/// imports, whose collisions are declaration-based),
+/// and the qualifier an importer reaches it by.
+struct ImportIdentity {
+    entry: std::path::PathBuf,
+    display: String,
+    group: String,
+    qualifier: String,
+    /// Closure23: the qualifier as written, when it
+    /// differs from the sanitized form (a hyphenated
+    /// package name or directory: `core-lib` for
+    /// `core_lib`). Both forms reach the import.
+    qualifier_raw: String,
+    /// The qualifier is written by the importer (a
+    /// package alias/name), so it stays the exposed
+    /// qualifier even when the mangled prefix had to
+    /// be disambiguated. A file import's derived
+    /// qualifier instead follows the final prefix.
+    qualifier_authored: bool,
+    hidden_prefix: String,
+    version: Option<String>,
+}
+
+/// The declarations, macros and contract seed one
+/// entry exposes to a plain importer, with final
+/// (possibly mangled) target names. `decls` is the
+/// entry's own declarations plus its `pub import`
+/// re-exports; `decls_all` also carries transitive
+/// plain-import declarations (for rich alias/names
+/// imports, whose rename covers the whole subtree).
+/// Macro bodies already reference final declaration
+/// names; sibling-macro invocations keep the plain
+/// macro name and are qualified by the importer
+/// when it seeds the qualified form.
+#[derive(Clone, Default)]
+struct ExportInfo {
+    decls: Vec<(String, String)>,
+    decls_all: Vec<(String, String)>,
+    /// Closure23: the entry's own declaration names,
+    /// so a rich import can tell an own declaration
+    /// from a same-name inner plain import it
+    /// collides with (the inner copy mangles and
+    /// keeps its mangled name under the rich rename).
+    own_decls: Vec<String>,
+    /// Closure23r2: original names that are free
+    /// functions (own plus re-exported), so a pinned
+    /// overload target is only ever a function.
+    fn_decls: Vec<String>,
+    /// Closure24: every free-function provider this
+    /// entry makes plainly visible, as (visible name,
+    /// final declaration name): own, transitive plain
+    /// imports and renamed re-exports, duplicates by
+    /// visible name kept (an overload set may span
+    /// files). A plain reference in a file resolves
+    /// among exactly the providers visible there.
+    fn_providers: Vec<(String, String, String)>,
+    /// Closure24: declaration collision keys of this
+    /// entry's own plus renamed re-exported
+    /// declarations, under their exported names.
+    decl_keys: Vec<String>,
+    macros_plain: Vec<parser::MacroDecl>,
+    macros_reexport: Vec<parser::MacroDecl>,
+    seed: parser::ContractSeed,
+}
+
+impl ExportInfo {
+    /// Closure23: does `original` name an own
+    /// declaration whose target differs from the
+    /// `decls_all` target (an inner plain import
+    /// colliding with the own declaration)?
+    fn own_collides(&self, original: &str, target: &str) -> bool {
+        self.own_decls.iter().any(|decl| decl == original)
+            && self
+                .decls
+                .iter()
+                .find(|(name, _)| name == original)
+                .is_some_and(|(_, own_target)| own_target != target)
+    }
+}
+
+#[derive(Clone)]
+struct PlainAssignment {
+    group: String,
+    /// `None` for the plain copy; the unique mangle
+    /// prefix for a colliding later copy.
+    prefix: Option<String>,
+    /// Closure23r2: for a plain copy whose function
+    /// overloads are pinned (a qualified reference must
+    /// reach this file's overload alone), the unique
+    /// pin suffix: the declaration is renamed
+    /// `name$pin$<pin_prefix>` and the checker keeps it
+    /// in the plain overload set under `name`.
+    pin_prefix: Option<String>,
+    export: ExportInfo,
+}
+
+/// One file's own declarations/macros/contract seed
+/// as written, harvested once. Assignment-independent:
+/// the seed is the file's own only, macro bodies are
+/// as written.
+struct RawFile {
+    decls: Vec<String>,
+    /// Closure23r2: own free-function names.
+    fn_decls: Vec<String>,
+    decl_keys: Vec<String>,
+    macros: Vec<parser::MacroDecl>,
+    seed: parser::ContractSeed,
+    imports: Vec<ScannedImport>,
+}
+
+/// What one file's imports give its parse and its
+/// own items: the contract seed and macro seed to
+/// parse with, the ordered plain-binding renames
+/// for its own references, and the qualified
+/// `alias::name` maps.
+struct FileBindings {
+    seed: parser::ContractSeed,
+    macros: Vec<parser::MacroDecl>,
+    /// (rename map, declaration names this import
+    /// provides) per plain/re-export/names import,
+    /// in source order. A rename entry applies only
+    /// when no earlier import (or the file itself)
+    /// already provides that name.
+    plain_imports: Vec<(RenameMap, Vec<String>)>,
+    alias_maps: Vec<(String, RenameMap)>,
+    /// Closure24: free-function providers this file's
+    /// imports make plainly visible, (visible name,
+    /// final declaration name), in import order.
+    fn_providers: Vec<(String, String, String)>,
+}
+
+/// Span-free type key for overload-collision
+/// detection between plain file imports.
+fn type_key(t: &ast::TypeExpr) -> String {
+    match t {
+        ast::TypeExpr::Named(name, _) => name.clone(),
+        ast::TypeExpr::Option(inner, _) => format!("Option<{}>", type_key(inner)),
+        ast::TypeExpr::List(inner, _) => format!("List<{}>", type_key(inner)),
+        ast::TypeExpr::Result(a, b, _) => {
+            format!("Result<{},{}>", type_key(a), type_key(b))
+        }
+        ast::TypeExpr::Tuple(ts, _) => format!(
+            "({})",
+            ts.iter().map(type_key).collect::<Vec<_>>().join(",")
+        ),
+        ast::TypeExpr::Generic(name, args, _) => format!(
+            "{name}<{}>",
+            args.iter().map(type_key).collect::<Vec<_>>().join(",")
+        ),
+        ast::TypeExpr::Fn(params, ret, _) => format!(
+            "fn({})->{}",
+            params.iter().map(type_key).collect::<Vec<_>>().join(","),
+            type_key(ret)
+        ),
+        ast::TypeExpr::Ref(mutable, inner, _) => {
+            format!("&{}{}", if *mutable { "mut " } else { "" }, type_key(inner))
+        }
+    }
+}
+
+/// Declaration collision keys for one file's items:
+/// two plain copies collide when a key repeats
+/// across entries. Overloaded free functions with
+/// different parameter types do not collide (they
+/// are one overload set, as the checker allows);
+/// every other top-level name is one declaration.
+fn decl_keys(items: &[ast::Item], macros: &[parser::MacroDecl]) -> Vec<String> {
+    let mut keys = Vec::new();
+    let fn_key = |owner: Option<&str>, f: &ast::FnDecl| -> Option<String> {
+        if f.name.starts_with('$') {
+            return None;
+        }
+        let params: Vec<String> = f.params.iter().map(|(_, t, _)| type_key(t)).collect();
+        Some(match owner {
+            Some(owner) => format!("impl:{owner}::{}({})", f.name, params.join(",")),
+            None if f.type_params.is_empty() => {
+                format!("fn:{}({})", f.name, params.join(","))
+            }
+            None => format!("decl:{}", f.name),
+        })
+    };
+    for item in items {
+        match item {
+            ast::Item::Fn(f) => keys.extend(fn_key(None, f)),
+            ast::Item::Struct(s) if !s.name.starts_with('$') => {
+                keys.push(format!("decl:{}", s.name))
+            }
+            ast::Item::Enum(e) if !e.name.starts_with('$') => keys.push(format!("decl:{}", e.name)),
+            ast::Item::Const(c) if !c.name.starts_with('$') => {
+                keys.push(format!("decl:{}", c.name))
+            }
+            ast::Item::Trait(t) => keys.push(format!("decl:{}", t.name)),
+            ast::Item::TypeAlias(a) => keys.push(format!("decl:{}", a.name)),
+            ast::Item::Class(c) => keys.push(format!("decl:{}", c.name)),
+            ast::Item::Actor(a) => keys.push(format!("decl:{}", a.name)),
+            ast::Item::Impl(im) => {
+                let owner = match &im.trait_name {
+                    Some(trait_name) => {
+                        format!("{trait_name} for {}", im.type_name)
+                    }
+                    None => im.type_name.clone(),
+                };
+                for m in &im.methods {
+                    keys.extend(fn_key(Some(&owner), m));
+                }
+            }
+            _ => {}
+        }
+    }
+    for m in macros {
+        keys.push(format!("macro:{}", m.name));
+    }
+    keys
+}
+
+/// Closure24: deterministic hidden declaration name
+/// for a copy whose exported name may collide with
+/// another copy's (`$scope$<hash>$<name>`). The hash
+/// is of the owning entry path and the exported
+/// name, so the loader, macro seeding and export
+/// computation all derive the same name without
+/// predicting load order.
+fn hidden_decl_name(owner: &std::path::Path, name: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    owner.hash(&mut hasher);
+    name.hash(&mut hasher);
+    format!("$scope${:016x}${name}", hasher.finish())
+}
+
+/// Closure24: deterministic hidden name for an
+/// unselected declaration of a names/pub-names
+/// copy. Macro bodies and contract clauses that
+/// reference an unselected declaration of their
+/// defining file bind this name, and the copy
+/// loads the declaration under it, so the
+/// reference resolves however the macro/contract
+/// was imported. The selection is part of the
+/// identity: two names imports of one file with
+/// different selections are different copies.
+fn hidden_names_copy_decl_name(
+    importer: &std::path::Path,
+    inner: &std::path::Path,
+    names: &[(String, Option<String>)],
+    name: &str,
+) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    importer.hash(&mut hasher);
+    inner.hash(&mut hasher);
+    let mut selection: Vec<String> = names
+        .iter()
+        .map(|(name, renamed)| format!("{name}={}", renamed.as_deref().unwrap_or(name)))
+        .collect();
+    selection.sort();
+    selection.hash(&mut hasher);
+    name.hash(&mut hasher);
+    format!("$scope${:016x}${name}", hasher.finish())
+}
+
+/// Closure24: the base name of a hidden declaration
+/// name (`$scope$<hash>$bar` -> `bar`), if it is one.
+fn hidden_decl_base(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix("$scope$")?;
+    let (hash, base) = rest.split_once('$')?;
+    if hash.len() == 16 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(base)
+    } else {
+        None
+    }
+}
+
+/// Closure24: encode a plain-reference overload set
+/// visible in one file as a synthetic reference name
+/// (`pick$scope$pick%24pin%a+pick%24pin%b`): the
+/// written name, then the final declaration names
+/// of exactly the providers visible in that file,
+/// percent-escaped and `+`-joined. The checker
+/// expands it to those declarations alone, so a
+/// plain reference never resolves through providers
+/// its file cannot see. Encoding the set in the
+/// name (rather than a side table) keeps it correct
+/// through macro expansion, contract seeding and
+/// copy renaming, which all rewrite the name.
+fn scope_set_name(name: &str, targets: &[String]) -> String {
+    let encoded: Vec<String> = targets
+        .iter()
+        .map(|target| {
+            target
+                .replace('%', "%25")
+                .replace('$', "%24")
+                .replace('+', "%2B")
+        })
+        .collect();
+    format!("{name}$scope${}", encoded.join("+"))
+}
+
+/// Decode a scope-set reference name into its
+/// written name and provider declaration names.
+fn scope_set_parts(name: &str) -> Option<(&str, Vec<String>)> {
+    if name.starts_with('$') {
+        return None;
+    }
+    let (base, encoded) = name.split_once("$scope$")?;
+    if base.is_empty() || encoded.is_empty() {
+        return None;
+    }
+    let mut targets = Vec::new();
+    for part in encoded.split('+') {
+        let mut target = String::new();
+        let mut chars = part.chars();
+        while let Some(c) = chars.next() {
+            if c == '%' {
+                let hex: String = chars.by_ref().take(2).collect();
+                match hex.as_str() {
+                    "24" => target.push('$'),
+                    "25" => target.push('%'),
+                    "2B" => target.push('+'),
+                    _ => return None,
+                }
+            } else {
+                target.push(c);
+            }
+        }
+        targets.push(target);
+    }
+    Some((base, targets))
+}
+
+/// Closure24: a declaration collision key under a
+/// renamed re-export (`fn:foo(Int)` -> `fn:bar(Int)`,
+/// `decl:Box` -> `decl:Crate`, `macro:twice` ->
+/// `macro:dbl`, `impl:Box::m(Int)` ->
+/// `impl:Crate::m(Int)`).
+fn renamed_decl_key(key: &str, name: &str, renamed: &str) -> Option<String> {
+    if let Some(rest) = key.strip_prefix(&format!("fn:{name}(")) {
+        return Some(format!("fn:{renamed}({rest}"));
+    }
+    if key == format!("decl:{name}") {
+        return Some(format!("decl:{renamed}"));
+    }
+    if key == format!("macro:{name}") {
+        return Some(format!("macro:{renamed}"));
+    }
+    if let Some(rest) = key.strip_prefix(&format!("impl:{name}::")) {
+        return Some(format!("impl:{renamed}::{rest}"));
+    }
+    if let Some(rest) = key.strip_prefix("impl:") {
+        if let Some((owner, tail)) = rest.split_once("::") {
+            if let Some((trait_name, type_name)) = owner.split_once(" for ") {
+                if type_name == name {
+                    return Some(format!("impl:{trait_name} for {renamed}::{tail}"));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Closure24: visit every plain free-function
+/// reference name in an expression, bound-aware:
+/// `Name` and `GenericCall` names that are not
+/// local bindings, macro markers or synthetic
+/// names. The callback may rewrite the name in
+/// place (plain-scope pinning) or record it
+/// (pin discovery). Method names, qualified paths,
+/// struct-literal and type names are not plain
+/// function references and are not visited.
+fn visit_plain_refs_expr(
+    e: &mut ast::Expr,
+    bound: &mut Vec<String>,
+    visit: &mut dyn FnMut(&mut String),
+) {
+    match &mut e.kind {
+        ast::ExprKind::Name(name) => {
+            if !bound.iter().any(|b| b == name) && !name.starts_with('$') {
+                visit(name);
+            }
+        }
+        ast::ExprKind::GenericCall(name, _, args) => {
+            if !bound.iter().any(|b| b == name) && !name.starts_with('$') {
+                visit(name);
+            }
+            for arg in args {
+                visit_plain_refs_expr(arg, bound, visit);
+            }
+        }
+        ast::ExprKind::Call(callee, args) => {
+            visit_plain_refs_expr(callee, bound, visit);
+            for arg in args {
+                visit_plain_refs_expr(arg, bound, visit);
+            }
+        }
+        ast::ExprKind::Unary(_, inner)
+        | ast::ExprKind::Try(inner)
+        | ast::ExprKind::Await(inner)
+        | ast::ExprKind::Yield(inner)
+        | ast::ExprKind::YieldFrom(inner)
+        | ast::ExprKind::Spread(inner)
+        | ast::ExprKind::DeferExpr(inner)
+        | ast::ExprKind::Field(inner, _) => visit_plain_refs_expr(inner, bound, visit),
+        ast::ExprKind::Binary(_, a, b)
+        | ast::ExprKind::Index(a, b)
+        | ast::ExprKind::Coalesce(a, b)
+        | ast::ExprKind::Pipeline(a, b) => {
+            visit_plain_refs_expr(a, bound, visit);
+            visit_plain_refs_expr(b, bound, visit);
+        }
+        ast::ExprKind::StructLit(_, fields) => {
+            for (_, value, _) in fields {
+                visit_plain_refs_expr(value, bound, visit);
+            }
+        }
+        ast::ExprKind::ListLit(items)
+        | ast::ExprKind::TupleLit(items)
+        | ast::ExprKind::SpreadList(items) => {
+            for item in items {
+                visit_plain_refs_expr(item, bound, visit);
+            }
+        }
+        ast::ExprKind::Lambda { params, body, .. }
+        | ast::ExprKind::AsyncLambda { params, body, .. } => {
+            let saved = bound.len();
+            bound.extend(params.iter().map(|(name, _, _)| name.clone()));
+            visit_plain_refs_expr(body, bound, visit);
+            bound.truncate(saved);
+        }
+        ast::ExprKind::If(cond, then, els) => {
+            visit_plain_refs_expr(cond, bound, visit);
+            visit_plain_refs_block(then, bound, visit);
+            visit_plain_refs_block(els, bound, visit);
+        }
+        ast::ExprKind::Match(scrut, arms) | ast::ExprKind::When(scrut, arms) => {
+            visit_plain_refs_expr(scrut, bound, visit);
+            for arm in arms {
+                let saved = bound.len();
+                let mut binds = Vec::new();
+                pattern_bindings(&arm.pattern, &mut binds);
+                bound.extend(binds);
+                if let Some(guard) = &mut arm.guard {
+                    visit_plain_refs_expr(guard, bound, visit);
+                }
+                match &mut arm.body {
+                    ast::ArmBody::Expr(body) => visit_plain_refs_expr(body, bound, visit),
+                    ast::ArmBody::Block(block) => visit_plain_refs_block(block, bound, visit),
+                }
+                bound.truncate(saved);
+            }
+        }
+        ast::ExprKind::Block(block) | ast::ExprKind::Defer(block) => {
+            visit_plain_refs_block(block, bound, visit)
+        }
+        ast::ExprKind::Guard { cond, els } => {
+            visit_plain_refs_expr(cond, bound, visit);
+            visit_plain_refs_block(els, bound, visit);
+        }
+        ast::ExprKind::Select(arms) => {
+            for arm in arms {
+                match &mut arm.kind {
+                    ast::SelectArmKind::Recv { channel, .. } => {
+                        visit_plain_refs_expr(channel, bound, visit)
+                    }
+                    ast::SelectArmKind::Send { channel, value, .. } => {
+                        visit_plain_refs_expr(channel, bound, visit);
+                        visit_plain_refs_expr(value, bound, visit);
+                    }
+                    ast::SelectArmKind::Timeout(timeout) => {
+                        visit_plain_refs_expr(timeout, bound, visit)
+                    }
+                    ast::SelectArmKind::Default => {}
+                }
+                visit_plain_refs_block(&mut arm.body, bound, visit);
+            }
+        }
+        ast::ExprKind::MacroCall(_, args) => {
+            for arg in args {
+                visit_plain_refs_expr(arg, bound, visit);
+            }
+        }
+        ast::ExprKind::NamedArg(_, value) => visit_plain_refs_expr(value, bound, visit),
+        ast::ExprKind::SafeNav(recv, _, args) => {
+            visit_plain_refs_expr(recv, bound, visit);
+            if let Some(args) = args {
+                for arg in args {
+                    visit_plain_refs_expr(arg, bound, visit);
+                }
+            }
+        }
+        ast::ExprKind::IfLet(segs, then, els) => {
+            let saved = bound.len();
+            for seg in segs {
+                match seg {
+                    ast::LetChainSeg::Pattern(pattern, scrut, _) => {
+                        visit_plain_refs_expr(scrut, bound, visit);
+                        let mut binds = Vec::new();
+                        pattern_bindings(pattern, &mut binds);
+                        bound.extend(binds);
+                    }
+                    ast::LetChainSeg::Cond(cond) => visit_plain_refs_expr(cond, bound, visit),
+                }
+            }
+            visit_plain_refs_block(then, bound, visit);
+            visit_plain_refs_block(els, bound, visit);
+            bound.truncate(saved);
+        }
+        ast::ExprKind::Interp(segs) => {
+            for seg in segs {
+                if let ast::InterpSeg::Expr(inner) = seg {
+                    visit_plain_refs_expr(inner, bound, visit);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn visit_plain_refs_block(
+    block: &mut ast::Block,
+    bound: &mut Vec<String>,
+    visit: &mut dyn FnMut(&mut String),
+) {
+    let saved = bound.len();
+    for stmt in &mut block.stmts {
+        visit_plain_refs_stmt(stmt, bound, visit);
+    }
+    if let Some(tail) = &mut block.tail {
+        visit_plain_refs_expr(tail, bound, visit);
+    }
+    bound.truncate(saved);
+}
+
+fn visit_plain_refs_stmt(
+    stmt: &mut ast::Stmt,
+    bound: &mut Vec<String>,
+    visit: &mut dyn FnMut(&mut String),
+) {
+    match stmt {
+        ast::Stmt::Let { name, value, .. } => {
+            visit_plain_refs_expr(value, bound, visit);
+            bound.push(name.clone());
+        }
+        ast::Stmt::LetTuple { names, value, .. } => {
+            visit_plain_refs_expr(value, bound, visit);
+            bound.extend(names.iter().cloned());
+        }
+        ast::Stmt::Assign { place, value, .. } => {
+            visit_plain_refs_expr(place, bound, visit);
+            visit_plain_refs_expr(value, bound, visit);
+        }
+        ast::Stmt::Return(Some(value), _) | ast::Stmt::Expr(value) => {
+            visit_plain_refs_expr(value, bound, visit)
+        }
+        ast::Stmt::If {
+            cond, then, els, ..
+        } => {
+            visit_plain_refs_expr(cond, bound, visit);
+            visit_plain_refs_block(then, bound, visit);
+            if let Some(els) = els {
+                match &mut **els {
+                    ast::StmtOrBlock::Block(block) => visit_plain_refs_block(block, bound, visit),
+                    ast::StmtOrBlock::If(inner) => visit_plain_refs_stmt(inner, bound, visit),
+                }
+            }
+        }
+        ast::Stmt::While {
+            cond,
+            body,
+            invariants,
+            variant,
+            ..
+        } => {
+            visit_plain_refs_expr(cond, bound, visit);
+            for invariant in invariants {
+                visit_plain_refs_expr(invariant, bound, visit);
+            }
+            if let Some(variant) = variant {
+                visit_plain_refs_expr(variant, bound, visit);
+            }
+            visit_plain_refs_block(body, bound, visit);
+        }
+        ast::Stmt::For {
+            name,
+            from,
+            to,
+            body,
+            invariants,
+            variant,
+            ..
+        } => {
+            visit_plain_refs_expr(from, bound, visit);
+            visit_plain_refs_expr(to, bound, visit);
+            for invariant in invariants {
+                visit_plain_refs_expr(invariant, bound, visit);
+            }
+            if let Some(variant) = variant {
+                visit_plain_refs_expr(variant, bound, visit);
+            }
+            bound.push(name.clone());
+            visit_plain_refs_block(body, bound, visit);
+            bound.pop();
+        }
+        ast::Stmt::ForEach {
+            name,
+            iter,
+            body,
+            invariants,
+            variant,
+            ..
+        } => {
+            visit_plain_refs_expr(iter, bound, visit);
+            for invariant in invariants {
+                visit_plain_refs_expr(invariant, bound, visit);
+            }
+            if let Some(variant) = variant {
+                visit_plain_refs_expr(variant, bound, visit);
+            }
+            bound.push(name.clone());
+            visit_plain_refs_block(body, bound, visit);
+            bound.pop();
+        }
+        ast::Stmt::GuardLet {
+            name, value, els, ..
+        } => {
+            visit_plain_refs_expr(value, bound, visit);
+            visit_plain_refs_block(els, bound, visit);
+            bound.push(name.clone());
+        }
+        ast::Stmt::IfLet {
+            segs, then, els, ..
+        } => {
+            let saved = bound.len();
+            for seg in segs {
+                match seg {
+                    ast::LetChainSeg::Pattern(pattern, scrut, _) => {
+                        visit_plain_refs_expr(scrut, bound, visit);
+                        let mut binds = Vec::new();
+                        pattern_bindings(pattern, &mut binds);
+                        bound.extend(binds);
+                    }
+                    ast::LetChainSeg::Cond(cond) => visit_plain_refs_expr(cond, bound, visit),
+                }
+            }
+            visit_plain_refs_block(then, bound, visit);
+            if let Some(els) = els {
+                match &mut **els {
+                    ast::StmtOrBlock::Block(block) => visit_plain_refs_block(block, bound, visit),
+                    ast::StmtOrBlock::If(inner) => visit_plain_refs_stmt(inner, bound, visit),
+                }
+            }
+            bound.truncate(saved);
+        }
+        ast::Stmt::WhileLet { segs, body, .. } => {
+            let saved = bound.len();
+            for seg in segs {
+                match seg {
+                    ast::LetChainSeg::Pattern(pattern, scrut, _) => {
+                        visit_plain_refs_expr(scrut, bound, visit);
+                        let mut binds = Vec::new();
+                        pattern_bindings(pattern, &mut binds);
+                        bound.extend(binds);
+                    }
+                    ast::LetChainSeg::Cond(cond) => visit_plain_refs_expr(cond, bound, visit),
+                }
+            }
+            visit_plain_refs_block(body, bound, visit);
+            bound.truncate(saved);
+        }
+        ast::Stmt::LetPattern {
+            pattern,
+            value,
+            els,
+            ..
+        } => {
+            visit_plain_refs_expr(value, bound, visit);
+            if let Some(els) = els {
+                visit_plain_refs_block(els, bound, visit);
+            }
+            let mut binds = Vec::new();
+            pattern_bindings(pattern, &mut binds);
+            bound.extend(binds);
+        }
+        ast::Stmt::LocalFn(decl) => {
+            visit_plain_refs_fn(decl, visit);
+            bound.push(decl.name.clone());
+        }
+        _ => {}
+    }
+}
+
+fn visit_plain_refs_fn(decl: &mut ast::FnDecl, visit: &mut dyn FnMut(&mut String)) {
+    let mut bound: Vec<String> = decl
+        .params
+        .iter()
+        .map(|(name, _, _)| name.clone())
+        .collect();
+    bound.push("self".to_string());
+    bound.push("result".to_string());
+    for default in decl.defaults.iter_mut().flatten() {
+        visit_plain_refs_expr(default, &mut bound, visit);
+    }
+    for clause in decl.requires.iter_mut().chain(decl.ensures.iter_mut()) {
+        visit_plain_refs_expr(clause, &mut bound, visit);
+    }
+    visit_plain_refs_block(&mut decl.body, &mut bound, visit);
+}
+
+/// Visit plain references in one item's bodies,
+/// defaults, contract clauses and initializers
+/// (never its declaration name or type positions).
+fn visit_plain_refs_item(item: &mut ast::Item, visit: &mut dyn FnMut(&mut String)) {
+    match item {
+        ast::Item::Fn(decl) => visit_plain_refs_fn(decl, visit),
+        ast::Item::Const(decl) => visit_plain_refs_expr(&mut decl.value, &mut Vec::new(), visit),
+        ast::Item::Impl(decl) => {
+            for (_, _, init, _) in &mut decl.companion_statics {
+                visit_plain_refs_expr(init, &mut Vec::new(), visit);
+            }
+            for method in &mut decl.methods {
+                visit_plain_refs_fn(method, visit);
+            }
+        }
+        ast::Item::Class(decl) => {
+            for field in &mut decl.fields {
+                if let Some(default) = &mut field.default {
+                    visit_plain_refs_expr(default, &mut Vec::new(), visit);
+                }
+            }
+            for invariant in &mut decl.invariants {
+                let mut bound = vec!["self".to_string()];
+                visit_plain_refs_expr(invariant, &mut bound, visit);
+            }
+            for method in &mut decl.methods {
+                visit_plain_refs_fn(&mut method.decl, visit);
+            }
+        }
+        ast::Item::Struct(decl) => {
+            for (_, _, _, init, _) in &mut decl.special_fields {
+                visit_plain_refs_expr(init, &mut Vec::new(), visit);
+            }
+        }
+        ast::Item::Trait(decl) => {
+            for method in &mut decl.methods {
+                let mut bound: Vec<String> = method
+                    .params
+                    .iter()
+                    .map(|(name, _, _)| name.clone())
+                    .collect();
+                bound.push("self".to_string());
+                bound.push("result".to_string());
+                for clause in method.requires.iter_mut().chain(method.ensures.iter_mut()) {
+                    visit_plain_refs_expr(clause, &mut bound, visit);
+                }
+            }
+        }
+        ast::Item::Actor(decl) => {
+            for method in &mut decl.methods {
+                visit_plain_refs_fn(method, visit);
+            }
+        }
+        ast::Item::Macro(decl) => {
+            let mut bound = decl.params.clone();
+            visit_plain_refs_expr(&mut decl.body, &mut bound, visit);
+        }
+        _ => {}
+    }
+}
+
+/// Closure24: the plain-scope rewrite for one
+/// written name from its visible providers: a
+/// single provider's final declaration name, or a
+/// scope-set name encoding several providers.
+/// `None` when the single provider already carries
+/// the written name (a later copy rename makes it
+/// unique) or there is no provider.
+/// Closure24: deterministic hidden name for a macro
+/// invocation bound in its defining file. A macro
+/// body invoking a sibling/imported macro rewrites
+/// the invocation to this name and carries the
+/// target as a hidden sibling, so the expansion
+/// resolves in the defining scope however the
+/// outer macro was imported (plain, qualified,
+/// alias, names-only, renamed re-export).
+fn hidden_macro_name(entry: &std::path::Path, invocation: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    entry.hash(&mut hasher);
+    invocation.hash(&mut hasher);
+    format!(
+        "$scope${:016x}${}",
+        hasher.finish(),
+        invocation.replace("::", "$")
+    )
+}
+
+/// Closure24: rewrite qualified references in one
+/// expression (a macro body or contract clause)
+/// through one import's alias map.
+fn rewrite_alias_expr(e: &mut ast::Expr, alias: &str, map: &RenameMap) {
+    let span = e.span;
+    let mut items = vec![ast::Item::Const(ast::ConstDecl {
+        name: "$scope$rewrite".to_string(),
+        span,
+        ty: ast::TypeExpr::Named("Int".to_string(), span),
+        value: e.clone(),
+        annotations: Vec::new(),
+    })];
+    rewrite_alias_refs(&mut items, alias, map);
+    if let ast::Item::Const(decl) = items.into_iter().next().unwrap() {
+        *e = decl.value;
+    }
+}
+
+/// Closure24: collect hidden macro invocation names
+/// (`$macro$$scope$...`) in an expression.
+fn collect_macro_invocations(e: &ast::Expr, out: &mut Vec<String>) {
+    if let ast::ExprKind::Call(callee, _) = &e.kind {
+        if let ast::ExprKind::Name(name) = &callee.kind {
+            if let Some(invocation) = name.strip_prefix("$macro$") {
+                if invocation.starts_with("$scope$") && !out.contains(&invocation.to_string()) {
+                    out.push(invocation.to_string());
+                }
+            }
+        }
+    }
+    match &e.kind {
+        ast::ExprKind::Call(callee, args) => {
+            collect_macro_invocations(callee, out);
+            for arg in args {
+                collect_macro_invocations(arg, out);
+            }
+        }
+        ast::ExprKind::GenericCall(_, _, args) => {
+            for arg in args {
+                collect_macro_invocations(arg, out);
+            }
+        }
+        ast::ExprKind::Unary(_, inner)
+        | ast::ExprKind::Try(inner)
+        | ast::ExprKind::Await(inner)
+        | ast::ExprKind::Yield(inner)
+        | ast::ExprKind::YieldFrom(inner)
+        | ast::ExprKind::Spread(inner)
+        | ast::ExprKind::DeferExpr(inner)
+        | ast::ExprKind::Field(inner, _) => collect_macro_invocations(inner, out),
+        ast::ExprKind::Binary(_, a, b)
+        | ast::ExprKind::Index(a, b)
+        | ast::ExprKind::Coalesce(a, b)
+        | ast::ExprKind::Pipeline(a, b) => {
+            collect_macro_invocations(a, out);
+            collect_macro_invocations(b, out);
+        }
+        ast::ExprKind::StructLit(_, fields) => {
+            for (_, value, _) in fields {
+                collect_macro_invocations(value, out);
+            }
+        }
+        ast::ExprKind::ListLit(items)
+        | ast::ExprKind::TupleLit(items)
+        | ast::ExprKind::SpreadList(items) => {
+            for item in items {
+                collect_macro_invocations(item, out);
+            }
+        }
+        ast::ExprKind::Lambda { body, .. } | ast::ExprKind::AsyncLambda { body, .. } => {
+            collect_macro_invocations(body, out)
+        }
+        ast::ExprKind::If(cond, then, els) => {
+            collect_macro_invocations(cond, out);
+            collect_macro_invocations_block(then, out);
+            collect_macro_invocations_block(els, out);
+        }
+        ast::ExprKind::Match(scrut, arms) | ast::ExprKind::When(scrut, arms) => {
+            collect_macro_invocations(scrut, out);
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    collect_macro_invocations(guard, out);
+                }
+                match &arm.body {
+                    ast::ArmBody::Expr(body) => collect_macro_invocations(body, out),
+                    ast::ArmBody::Block(block) => collect_macro_invocations_block(block, out),
+                }
+            }
+        }
+        ast::ExprKind::Block(block) | ast::ExprKind::Defer(block) => {
+            collect_macro_invocations_block(block, out)
+        }
+        ast::ExprKind::Guard { cond, els } => {
+            collect_macro_invocations(cond, out);
+            collect_macro_invocations_block(els, out);
+        }
+        ast::ExprKind::Select(arms) => {
+            for arm in arms {
+                match &arm.kind {
+                    ast::SelectArmKind::Recv { channel, .. } => {
+                        collect_macro_invocations(channel, out)
+                    }
+                    ast::SelectArmKind::Send { channel, value, .. } => {
+                        collect_macro_invocations(channel, out);
+                        collect_macro_invocations(value, out);
+                    }
+                    ast::SelectArmKind::Timeout(timeout) => collect_macro_invocations(timeout, out),
+                    ast::SelectArmKind::Default => {}
+                }
+                collect_macro_invocations_block(&arm.body, out);
+            }
+        }
+        ast::ExprKind::MacroCall(_, args) => {
+            for arg in args {
+                collect_macro_invocations(arg, out);
+            }
+        }
+        ast::ExprKind::NamedArg(_, value) => collect_macro_invocations(value, out),
+        ast::ExprKind::SafeNav(recv, _, args) => {
+            collect_macro_invocations(recv, out);
+            if let Some(args) = args {
+                for arg in args {
+                    collect_macro_invocations(arg, out);
+                }
+            }
+        }
+        ast::ExprKind::IfLet(segs, then, els) => {
+            for seg in segs {
+                match seg {
+                    ast::LetChainSeg::Pattern(_, scrut, _) => collect_macro_invocations(scrut, out),
+                    ast::LetChainSeg::Cond(cond) => collect_macro_invocations(cond, out),
+                }
+            }
+            collect_macro_invocations_block(then, out);
+            collect_macro_invocations_block(els, out);
+        }
+        ast::ExprKind::Interp(segs) => {
+            for seg in segs {
+                if let ast::InterpSeg::Expr(inner) = seg {
+                    collect_macro_invocations(inner, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_macro_invocations_block(block: &ast::Block, out: &mut Vec<String>) {
+    for stmt in &block.stmts {
+        collect_macro_invocations_stmt(stmt, out);
+    }
+    if let Some(tail) = &block.tail {
+        collect_macro_invocations(tail, out);
+    }
+}
+
+fn collect_macro_invocations_stmt(stmt: &ast::Stmt, out: &mut Vec<String>) {
+    match stmt {
+        ast::Stmt::Let { value, .. }
+        | ast::Stmt::LetTuple { value, .. }
+        | ast::Stmt::Return(Some(value), _)
+        | ast::Stmt::Expr(value) => collect_macro_invocations(value, out),
+        ast::Stmt::Assign { place, value, .. } => {
+            collect_macro_invocations(place, out);
+            collect_macro_invocations(value, out);
+        }
+        ast::Stmt::If {
+            cond, then, els, ..
+        } => {
+            collect_macro_invocations(cond, out);
+            collect_macro_invocations_block(then, out);
+            if let Some(els) = els {
+                match &**els {
+                    ast::StmtOrBlock::Block(block) => collect_macro_invocations_block(block, out),
+                    ast::StmtOrBlock::If(inner) => collect_macro_invocations_stmt(inner, out),
+                }
+            }
+        }
+        ast::Stmt::While { cond, body, .. } => {
+            collect_macro_invocations(cond, out);
+            collect_macro_invocations_block(body, out);
+        }
+        ast::Stmt::For { from, to, body, .. } => {
+            collect_macro_invocations(from, out);
+            collect_macro_invocations(to, out);
+            collect_macro_invocations_block(body, out);
+        }
+        ast::Stmt::ForEach { iter, body, .. } => {
+            collect_macro_invocations(iter, out);
+            collect_macro_invocations_block(body, out);
+        }
+        ast::Stmt::GuardLet { value, els, .. } => {
+            collect_macro_invocations(value, out);
+            collect_macro_invocations_block(els, out);
+        }
+        ast::Stmt::IfLet {
+            segs, then, els, ..
+        } => {
+            for seg in segs {
+                match seg {
+                    ast::LetChainSeg::Pattern(_, scrut, _) => collect_macro_invocations(scrut, out),
+                    ast::LetChainSeg::Cond(cond) => collect_macro_invocations(cond, out),
+                }
+            }
+            collect_macro_invocations_block(then, out);
+            if let Some(els) = els {
+                match &**els {
+                    ast::StmtOrBlock::Block(block) => collect_macro_invocations_block(block, out),
+                    ast::StmtOrBlock::If(inner) => collect_macro_invocations_stmt(inner, out),
+                }
+            }
+        }
+        ast::Stmt::WhileLet { segs, body, .. } => {
+            for seg in segs {
+                match seg {
+                    ast::LetChainSeg::Pattern(_, scrut, _) => collect_macro_invocations(scrut, out),
+                    ast::LetChainSeg::Cond(cond) => collect_macro_invocations(cond, out),
+                }
+            }
+            collect_macro_invocations_block(body, out);
+        }
+        ast::Stmt::LetPattern { value, els, .. } => {
+            collect_macro_invocations(value, out);
+            if let Some(els) = els {
+                collect_macro_invocations_block(els, out);
+            }
+        }
+        ast::Stmt::LocalFn(decl) => collect_macro_invocations_block(&decl.body, out),
+        _ => {}
+    }
+}
+
+/// Closure24: plainly visible providers after
+/// collision forcing: when two providers carry the
+/// same declaration key (same name and signature,
+/// or two generics of one name), the first wins the
+/// plain name and the later copy is reached
+/// qualified only — it must not join the plain
+/// overload set and make the call ambiguous.
+/// The free-function name a declaration key
+/// (`fn:pick(Int)`, generic `decl:pick`) provides,
+/// when `is_fn` confirms the name is a function.
+fn fn_provider_name<'a>(key: &'a str, is_fn: impl Fn(&str) -> bool) -> Option<&'a str> {
+    match key.strip_prefix("fn:") {
+        Some(rest) => rest.split('(').next(),
+        None => key.strip_prefix("decl:").filter(|rest| is_fn(rest)),
+    }
+}
+
+fn visible_fn_providers(providers: &[(String, String, String)]) -> Vec<(String, String, String)> {
+    let mut seen_keys: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for provider in providers {
+        if seen_keys.contains(&provider.2) {
+            continue;
+        }
+        seen_keys.push(provider.2.clone());
+        out.push(provider.clone());
+    }
+    out
+}
+
+fn plain_scope_target(name: &str, providers: &[(String, String, String)]) -> Option<String> {
+    let mut targets: Vec<String> = Vec::new();
+    for (visible, target, _) in providers {
+        if visible == name && !targets.contains(target) {
+            targets.push(target.clone());
+        }
+    }
+    match targets.len() {
+        0 => None,
+        1 if targets[0] == name => None,
+        1 => Some(targets.into_iter().next().unwrap()),
+        _ => Some(scope_set_name(name, &targets)),
+    }
+}
+
+/// Closure23r2: record qualified function references
+/// (`qualifier::name`, `qualifier::name::<T>(...)`)
+/// in one file's own items whose alias-map target is
+/// still the plain name. When the merged program
+/// turns out to declare that name more than once,
+/// the loader restarts with the name pinned, so the
+/// qualified form reaches its file's overload alone.
+fn scan_qualified_fn_refs(
+    items: &[ast::Item],
+    macros: &[parser::MacroDecl],
+    alias_maps: &[(String, RenameMap)],
+    out: &mut std::collections::HashSet<String>,
+) {
+    fn note(
+        qualifier: &str,
+        member: &str,
+        alias_maps: &[(String, RenameMap)],
+        out: &mut std::collections::HashSet<String>,
+    ) {
+        for (alias, map) in alias_maps {
+            if alias == qualifier && map.get(member).is_some_and(|target| target == member) {
+                out.insert(member.to_string());
+            }
+        }
+    }
+    fn expr(
+        e: &ast::Expr,
+        alias_maps: &[(String, RenameMap)],
+        out: &mut std::collections::HashSet<String>,
+    ) {
+        match &e.kind {
+            ast::ExprKind::Qualified(parts) if parts.len() == 2 => {
+                note(&parts[0], &parts[1], alias_maps, out);
+            }
+            ast::ExprKind::GenericCall(name, _, args) => {
+                if let Some((qualifier, member)) = name.split_once("::") {
+                    if !member.contains("::") {
+                        note(qualifier, member, alias_maps, out);
+                    }
+                }
+                for a in args {
+                    expr(a, alias_maps, out);
+                }
+            }
+            ast::ExprKind::Call(callee, args) => {
+                expr(callee, alias_maps, out);
+                for a in args {
+                    expr(a, alias_maps, out);
+                }
+            }
+            ast::ExprKind::Unary(_, inner)
+            | ast::ExprKind::Try(inner)
+            | ast::ExprKind::Await(inner)
+            | ast::ExprKind::Yield(inner)
+            | ast::ExprKind::YieldFrom(inner)
+            | ast::ExprKind::Spread(inner)
+            | ast::ExprKind::DeferExpr(inner)
+            | ast::ExprKind::Field(inner, _) => expr(inner, alias_maps, out),
+            ast::ExprKind::Binary(_, a, b)
+            | ast::ExprKind::Index(a, b)
+            | ast::ExprKind::Coalesce(a, b) => {
+                expr(a, alias_maps, out);
+                expr(b, alias_maps, out);
+            }
+            ast::ExprKind::StructLit(_, fields) => {
+                for (_, v, _) in fields {
+                    expr(v, alias_maps, out);
+                }
+            }
+            ast::ExprKind::ListLit(items)
+            | ast::ExprKind::TupleLit(items)
+            | ast::ExprKind::SpreadList(items) => {
+                for i in items {
+                    expr(i, alias_maps, out);
+                }
+            }
+            ast::ExprKind::Lambda { body, .. } | ast::ExprKind::AsyncLambda { body, .. } => {
+                expr(body, alias_maps, out)
+            }
+            ast::ExprKind::If(cond, then, els) => {
+                expr(cond, alias_maps, out);
+                block(then, alias_maps, out);
+                block(els, alias_maps, out);
+            }
+            ast::ExprKind::Match(scrut, arms) | ast::ExprKind::When(scrut, arms) => {
+                expr(scrut, alias_maps, out);
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        expr(g, alias_maps, out);
+                    }
+                    match &arm.body {
+                        ast::ArmBody::Expr(e) => expr(e, alias_maps, out),
+                        ast::ArmBody::Block(b) => block(b, alias_maps, out),
+                    }
+                }
+            }
+            ast::ExprKind::Block(b) | ast::ExprKind::Defer(b) => block(b, alias_maps, out),
+            ast::ExprKind::Guard { cond, els } => {
+                expr(cond, alias_maps, out);
+                block(els, alias_maps, out);
+            }
+            ast::ExprKind::Select(arms) => {
+                for arm in arms {
+                    match &arm.kind {
+                        ast::SelectArmKind::Recv { channel, .. } => expr(channel, alias_maps, out),
+                        ast::SelectArmKind::Send { channel, value, .. } => {
+                            expr(channel, alias_maps, out);
+                            expr(value, alias_maps, out);
+                        }
+                        ast::SelectArmKind::Timeout(e) => expr(e, alias_maps, out),
+                        ast::SelectArmKind::Default => {}
+                    }
+                    block(&arm.body, alias_maps, out);
+                }
+            }
+            ast::ExprKind::MacroCall(_, args) => {
+                for a in args {
+                    expr(a, alias_maps, out);
+                }
+            }
+            ast::ExprKind::NamedArg(_, v) => expr(v, alias_maps, out),
+            ast::ExprKind::SafeNav(recv, _, args) => {
+                expr(recv, alias_maps, out);
+                if let Some(args) = args {
+                    for a in args {
+                        expr(a, alias_maps, out);
+                    }
+                }
+            }
+            ast::ExprKind::IfLet(segs, then, els) => {
+                for seg in segs {
+                    match seg {
+                        ast::LetChainSeg::Pattern(_, scrut, _) => expr(scrut, alias_maps, out),
+                        ast::LetChainSeg::Cond(cond) => expr(cond, alias_maps, out),
+                    }
+                }
+                block(then, alias_maps, out);
+                block(els, alias_maps, out);
+            }
+            ast::ExprKind::Interp(segs) => {
+                for seg in segs {
+                    if let ast::InterpSeg::Expr(e) = seg {
+                        expr(e, alias_maps, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    fn block(
+        b: &ast::Block,
+        alias_maps: &[(String, RenameMap)],
+        out: &mut std::collections::HashSet<String>,
+    ) {
+        for stmt in &b.stmts {
+            match stmt {
+                ast::Stmt::Let { value, .. }
+                | ast::Stmt::LetTuple { value, .. }
+                | ast::Stmt::Return(Some(value), _)
+                | ast::Stmt::Expr(value) => expr(value, alias_maps, out),
+                ast::Stmt::Assign { place, value, .. } => {
+                    expr(place, alias_maps, out);
+                    expr(value, alias_maps, out);
+                }
+                ast::Stmt::If {
+                    cond, then, els, ..
+                } => {
+                    expr(cond, alias_maps, out);
+                    block(then, alias_maps, out);
+                    if let Some(els) = els {
+                        match &**els {
+                            ast::StmtOrBlock::Block(b) => block(b, alias_maps, out),
+                            ast::StmtOrBlock::If(inner) => block(
+                                &ast::Block {
+                                    stmts: vec![(**inner).clone()],
+                                    tail: None,
+                                    span: inner_span(inner),
+                                },
+                                alias_maps,
+                                out,
+                            ),
+                        }
+                    }
+                }
+                ast::Stmt::While {
+                    cond,
+                    body,
+                    invariants,
+                    variant,
+                    ..
+                } => {
+                    expr(cond, alias_maps, out);
+                    for e in invariants {
+                        expr(e, alias_maps, out);
+                    }
+                    if let Some(e) = variant {
+                        expr(e, alias_maps, out);
+                    }
+                    block(body, alias_maps, out);
+                }
+                ast::Stmt::For {
+                    from,
+                    to,
+                    body,
+                    invariants,
+                    variant,
+                    ..
+                } => {
+                    expr(from, alias_maps, out);
+                    expr(to, alias_maps, out);
+                    for e in invariants {
+                        expr(e, alias_maps, out);
+                    }
+                    if let Some(e) = variant {
+                        expr(e, alias_maps, out);
+                    }
+                    block(body, alias_maps, out);
+                }
+                ast::Stmt::ForEach {
+                    iter,
+                    body,
+                    invariants,
+                    variant,
+                    ..
+                } => {
+                    expr(iter, alias_maps, out);
+                    for e in invariants {
+                        expr(e, alias_maps, out);
+                    }
+                    if let Some(e) = variant {
+                        expr(e, alias_maps, out);
+                    }
+                    block(body, alias_maps, out);
+                }
+                ast::Stmt::GuardLet { value, els, .. } => {
+                    expr(value, alias_maps, out);
+                    block(els, alias_maps, out);
+                }
+                ast::Stmt::IfLet {
+                    segs, then, els, ..
+                } => {
+                    for seg in segs {
+                        match seg {
+                            ast::LetChainSeg::Pattern(_, scrut, _) => expr(scrut, alias_maps, out),
+                            ast::LetChainSeg::Cond(cond) => expr(cond, alias_maps, out),
+                        }
+                    }
+                    block(then, alias_maps, out);
+                    if let Some(els) = els {
+                        match &**els {
+                            ast::StmtOrBlock::Block(b) => block(b, alias_maps, out),
+                            ast::StmtOrBlock::If(inner) => {
+                                let wrapped = ast::Block {
+                                    stmts: vec![(**inner).clone()],
+                                    tail: None,
+                                    span: inner_span(inner),
+                                };
+                                block(&wrapped, alias_maps, out);
+                            }
+                        }
+                    }
+                }
+                ast::Stmt::WhileLet { segs, body, .. } => {
+                    for seg in segs {
+                        match seg {
+                            ast::LetChainSeg::Pattern(_, scrut, _) => expr(scrut, alias_maps, out),
+                            ast::LetChainSeg::Cond(cond) => expr(cond, alias_maps, out),
+                        }
+                    }
+                    block(body, alias_maps, out);
+                }
+                ast::Stmt::LetPattern { value, els, .. } => {
+                    expr(value, alias_maps, out);
+                    if let Some(els) = els {
+                        block(els, alias_maps, out);
+                    }
+                }
+                ast::Stmt::LocalFn(decl) => fn_decl(decl, alias_maps, out),
+                _ => {}
+            }
+        }
+        if let Some(tail) = &b.tail {
+            expr(tail, alias_maps, out);
+        }
+    }
+    fn inner_span(stmt: &ast::Stmt) -> diag::Span {
+        match stmt {
+            ast::Stmt::If { span, .. } => *span,
+            _ => diag::Span::new(1, 1),
+        }
+    }
+    fn fn_decl(
+        f: &ast::FnDecl,
+        alias_maps: &[(String, RenameMap)],
+        out: &mut std::collections::HashSet<String>,
+    ) {
+        for d in f.defaults.iter().flatten() {
+            expr(d, alias_maps, out);
+        }
+        for e in f.requires.iter().chain(f.ensures.iter()) {
+            expr(e, alias_maps, out);
+        }
+        block(&f.body, alias_maps, out);
+    }
+    for item in items {
+        match item {
+            ast::Item::Fn(f) => fn_decl(f, alias_maps, out),
+            ast::Item::Const(c) => expr(&c.value, alias_maps, out),
+            ast::Item::Impl(im) => {
+                for (_, _, init, _) in &im.companion_statics {
+                    expr(init, alias_maps, out);
+                }
+                for m in &im.methods {
+                    fn_decl(m, alias_maps, out);
+                }
+            }
+            ast::Item::Class(c) => {
+                for field in &c.fields {
+                    if let Some(d) = &field.default {
+                        expr(d, alias_maps, out);
+                    }
+                }
+                for inv in &c.invariants {
+                    expr(inv, alias_maps, out);
+                }
+                for m in &c.methods {
+                    fn_decl(&m.decl, alias_maps, out);
+                }
+            }
+            ast::Item::Struct(s) => {
+                for (_, _, _, init, _) in &s.special_fields {
+                    expr(init, alias_maps, out);
+                }
+            }
+            ast::Item::Trait(t) => {
+                for m in &t.methods {
+                    for e in m.requires.iter().chain(m.ensures.iter()) {
+                        expr(e, alias_maps, out);
+                    }
+                }
+            }
+            ast::Item::Actor(a) => {
+                for m in &a.methods {
+                    fn_decl(m, alias_maps, out);
+                }
+            }
+            ast::Item::Macro(m) => expr(&m.body, alias_maps, out),
+            _ => {}
+        }
+    }
+    for m in macros {
+        expr(&m.body, alias_maps, out);
+    }
+}
 
 struct Loader {
     /// Canonical paths on the current import chain (cycle detection).
     stack: Vec<std::path::PathBuf>,
-    /// Canonical paths fully loaded: a diamond import is loaded once
-    /// and later imports of it contribute no duplicate items.
+    /// Canonical paths fully loaded plainly: a diamond import is
+    /// loaded once and later imports of it contribute no
+    /// duplicate items.
     done: std::collections::HashSet<std::path::PathBuf>,
     files: Vec<String>,
     file_ids: std::collections::HashMap<std::path::PathBuf, usize>,
@@ -1313,26 +3533,82 @@ struct Loader {
     /// incompatible majors resolve side by side; the importer's
     /// declared requirement picks which one it loads.
     preferred: std::collections::HashMap<String, Vec<(String, Option<std::path::PathBuf>)>>,
+    /// Closure22: the caller resolved the dependency
+    /// graph for this build/test, so `pkg:` imports
+    /// may only load packages visible in that graph's
+    /// scope subset — a dev/build/unenabled-optional
+    /// (or undeclared) package must not fall through
+    /// to a registry "latest" load.
+    graph_resolved: bool,
     rich_import_counter: usize,
-    /// Contract declarations harvested from plain-imported
-    /// files (closure10 stage 7), seeded into every file
-    /// parse so contract inheritance crosses files.
-    contract_seed: parser::ContractSeed,
-    harvested: std::collections::HashSet<std::path::PathBuf>,
-    /// Per-file harvested seed + declaration names, so a
-    /// rich (alias/names) import of an already-harvested
-    /// file can still seed the renamed contracts.
-    harvested_seeds:
-        std::collections::HashMap<std::path::PathBuf, (parser::ContractSeed, Vec<String>)>,
-    /// Files whose seed was already merged unrenamed
-    /// (plain/re-export import semantics).
-    harvested_plain_merged: std::collections::HashSet<std::path::PathBuf>,
-    /// Closure16-e: macros exported by each harvested file
-    /// (its own plus plain/re-export transitive ones) and
-    /// its exported declaration names, for importers.
-    harvested_macros:
-        std::collections::HashMap<std::path::PathBuf, (Vec<parser::MacroDecl>, Vec<String>)>,
-    macro_harvest_stack: Vec<std::path::PathBuf>,
+    /// Harvested own-declaration info per entry file.
+    raw_cache: std::collections::HashMap<std::path::PathBuf, Option<std::rc::Rc<RawFile>>>,
+    raw_stack: Vec<std::path::PathBuf>,
+    /// Closure22: the plain assignment of every entry
+    /// plain-imported so far (see the module comment).
+    plain_assignments: std::collections::HashMap<std::path::PathBuf, PlainAssignment>,
+    /// Declaration keys already provided by a plain
+    /// copy, and the entry providing each.
+    plain_decl_keys: std::collections::HashMap<String, std::path::PathBuf>,
+    /// Mangle prefixes already taken, and by which
+    /// entry: a third distinct entry under one alias
+    /// gets a disambiguated prefix, never a duplicate
+    /// mangled name.
+    prefix_owners: std::collections::HashMap<String, std::path::PathBuf>,
+    assignment_stack: Vec<std::path::PathBuf>,
+    /// (canonical entry, mangle prefix) -> rename map
+    /// of copies already emitted, so two importers of
+    /// a mangled copy share it.
+    mangled_packages: std::collections::HashMap<(std::path::PathBuf, String), RenameMap>,
+    /// Closure23: entries forced to mangle because a
+    /// file's own declaration collides with theirs
+    /// (learned on a previous load pass; see
+    /// `note_own_collisions` and the restart loop in
+    /// `frontend_opts_preferred`). The importing
+    /// file's own declaration keeps the plain name;
+    /// the import is reached qualified.
+    forced_mangle: std::collections::HashSet<std::path::PathBuf>,
+    /// Entries this pass learned must mangle.
+    discovered_mangle: std::collections::HashSet<std::path::PathBuf>,
+    /// Closure23r2: function names whose plain-copy
+    /// declarations are pinned on this pass (learned
+    /// on a previous pass: a qualified reference to
+    /// the name exists and the merged program has
+    /// more than one declaration of it, so the
+    /// qualified form must reach its file's overload
+    /// alone instead of resolving by argument types
+    /// across files).
+    pin_names: std::collections::HashSet<String>,
+    /// Qualified function references seen this pass
+    /// whose target is the plain name (candidates for
+    /// pinning on the restart pass).
+    qualified_fn_names: std::collections::HashSet<String>,
+    /// Closure24: plain function references seen this
+    /// pass whose name has a provider visible in the
+    /// referencing file (candidates for pinning on
+    /// the restart pass, so the plain reference
+    /// resolves among its file's providers alone).
+    plain_fn_names: std::collections::HashSet<String>,
+    /// Closure24: the root entry file, whose own
+    /// pinned declarations rename under a root pin
+    /// suffix (it has no plain assignment).
+    root_entry: Option<std::path::PathBuf>,
+    /// Pin suffixes already taken, and by which entry.
+    pin_prefix_owners: std::collections::HashMap<String, std::path::PathBuf>,
+}
+
+/// Snapshot of the plain-assignment registries,
+/// restored after a rich (alias/names) subtree:
+/// declarations inside it are all renamed, so its
+/// plain assignments must not trigger mangling (or
+/// claim plain names) outside it.
+struct RegistrySnapshot {
+    plain_assignments: std::collections::HashMap<std::path::PathBuf, PlainAssignment>,
+    plain_decl_keys: std::collections::HashMap<String, std::path::PathBuf>,
+    prefix_owners: std::collections::HashMap<String, std::path::PathBuf>,
+    pin_prefix_owners: std::collections::HashMap<String, std::path::PathBuf>,
+    mangled_packages: std::collections::HashMap<(std::path::PathBuf, String), RenameMap>,
+    discovered_mangle: std::collections::HashSet<std::path::PathBuf>,
 }
 
 impl Loader {
@@ -1347,13 +3623,41 @@ impl Loader {
             seen_extra: Vec::new(),
             seen_pins: Vec::new(),
             preferred: std::collections::HashMap::new(),
+            graph_resolved: false,
             rich_import_counter: 0,
-            contract_seed: parser::ContractSeed::default(),
-            harvested: std::collections::HashSet::new(),
-            harvested_seeds: std::collections::HashMap::new(),
-            harvested_plain_merged: std::collections::HashSet::new(),
-            harvested_macros: std::collections::HashMap::new(),
-            macro_harvest_stack: Vec::new(),
+            raw_cache: std::collections::HashMap::new(),
+            raw_stack: Vec::new(),
+            plain_assignments: std::collections::HashMap::new(),
+            plain_decl_keys: std::collections::HashMap::new(),
+            prefix_owners: std::collections::HashMap::new(),
+            assignment_stack: Vec::new(),
+            mangled_packages: std::collections::HashMap::new(),
+            forced_mangle: std::collections::HashSet::new(),
+            discovered_mangle: std::collections::HashSet::new(),
+            pin_names: std::collections::HashSet::new(),
+            qualified_fn_names: std::collections::HashSet::new(),
+            plain_fn_names: std::collections::HashSet::new(),
+            root_entry: None,
+            pin_prefix_owners: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Closure23: record plain-import entries whose
+    /// declarations collide (by exact declaration
+    /// key, so overload-compatible functions do not
+    /// count) with the own declarations of `entry`.
+    /// The caller restarts the load with those
+    /// entries forced to mangle: the own declaration
+    /// keeps the plain name and the import is
+    /// reached qualified, exactly like an
+    /// import-vs-import collision.
+    fn note_own_collisions(&mut self, entry: &std::path::Path, keys: &[String]) {
+        for key in keys {
+            if let Some(owner) = self.plain_decl_keys.get(key) {
+                if owner != entry {
+                    self.discovered_mangle.insert(owner.clone());
+                }
+            }
         }
     }
 
@@ -1440,6 +3744,20 @@ impl Loader {
                         }
                     }
                 }
+                // Closure23: in a build script only
+                // the declared build-dependency
+                // requirement picks the version (a
+                // normal declaration of the same alias
+                // at another requirement must not
+                // veto the build copy).
+                if build_script_build() {
+                    reqs = m
+                        .build_dependencies
+                        .iter()
+                        .filter(|(n, _)| n == pkg)
+                        .map(|(_, v)| v.clone())
+                        .collect();
+                }
                 reqs
             }
             None => Vec::new(),
@@ -1456,9 +3774,103 @@ impl Loader {
         let alias = pkg;
         let pkg = real_pkg.as_str();
         if let Some(candidates) = self.preferred.get(pkg).cloned() {
+            // Closure22: when the importer declares a
+            // path (or dev-path, in a test build)
+            // source for this alias, that tree is the
+            // entry it loads, even when another local
+            // source of the same package at the same
+            // version also satisfies the requirement.
+            if let Some(ctx) = &ctx {
+                let published = ctx.dir.join("yev-package.json").is_file();
+                if !published {
+                    let declared_dir = if build_script_build() {
+                        ctx.manifest
+                            .build_path_dependency(alias)
+                            .or_else(|| ctx.manifest.path_dependency(alias))
+                    } else {
+                        ctx.manifest.path_dependency(alias).or_else(|| {
+                            if test_build() {
+                                ctx.manifest.dev_path_dependency(alias)
+                            } else {
+                                None
+                            }
+                        })
+                    }
+                    .map(|path| ctx.dir.join(path));
+                    // A plain dependency naming a
+                    // workspace member loads that
+                    // member's tree (closure23: the
+                    // member whose version satisfies
+                    // the requirement, when several
+                    // members declare the name).
+                    let declared_dir = match declared_dir {
+                        Some(dir) => Some(dir),
+                        None if alias == pkg => pick_workspace_member(ctx, pkg, &reqs)?,
+                        None => None,
+                    };
+                    if let Some(declared_dir) = declared_dir {
+                        let declared_canon = declared_dir
+                            .canonicalize()
+                            .unwrap_or_else(|_| declared_dir.clone());
+                        if candidates.iter().any(|(_, local_dir)| {
+                            local_dir.as_ref().is_some_and(|dir| {
+                                dir.canonicalize().unwrap_or_else(|_| dir.clone()) == declared_canon
+                            })
+                        }) {
+                            return tools::resolve_local_package(&declared_dir, pkg);
+                        }
+                    }
+                }
+            }
+            // Closure24: a dist-tag requirement picks
+            // the version its channel currently
+            // resolves to among the graph candidates
+            // (renamed `latest` beside a ranged alias
+            // at another major), instead of matching
+            // every candidate and reporting ambiguity.
+            // When the same alias also declares a
+            // ranged requirement and a lock pin
+            // satisfies it, the pin is the assignment
+            // (the resolver honours it the same way),
+            // even if the channel has since moved.
+            let channel_version = reqs
+                .iter()
+                .find_map(|r| tools::requirement_dist_tag(r))
+                .and_then(|tag| {
+                    tools::resolve_package(pkg, Some(tag), &self.seen_extra.clone())
+                        .ok()
+                        .map(|resolved| resolved.version)
+                });
+            let ranged_reqs: Vec<&String> = reqs
+                .iter()
+                .filter(|r| tools::requirement_dist_tag(r).is_none())
+                .collect();
+            let lock_pick = if channel_version.is_some() && !ranged_reqs.is_empty() {
+                self.seen_pins
+                    .iter()
+                    .filter(|pin| pin.name == pkg)
+                    .find(|pin| {
+                        ranged_reqs
+                            .iter()
+                            .all(|r| tools::requirement_matches(r, &pin.version))
+                            && candidates.iter().any(|(v, _)| v == &pin.version)
+                    })
+                    .map(|pin| pin.version.clone())
+            } else {
+                None
+            };
             let satisfying: Vec<&(String, Option<std::path::PathBuf>)> = candidates
                 .iter()
                 .filter(|(version, _)| {
+                    if let Some(pick) = &lock_pick {
+                        return version == pick;
+                    }
+                    if let Some(channel) = &channel_version {
+                        return version == channel
+                            && ranged_reqs
+                                .iter()
+                                .all(|r| tools::requirement_matches(r, version));
+                    }
                     reqs.iter().all(|r| {
                         tools::requirement_dist_tag(r).is_some()
                             || tools::requirement_matches(r, version)
@@ -1497,6 +3909,27 @@ impl Loader {
                 }
             }
         }
+        if self.graph_resolved {
+            return Err(format!(
+                "package `{pkg}` is not visible in this {} build: it is undeclared, \
+                 dev/build-only, or an optional dependency no enabled feature turned on \
+                 (declare it in [dependencies]{} or enable the feature that turns it on)",
+                if test_build() {
+                    "test"
+                } else if build_script_build() {
+                    "build-script"
+                } else {
+                    "normal"
+                },
+                if test_build() {
+                    " or [dev-dependencies]"
+                } else if build_script_build() {
+                    " or [build-dependencies]"
+                } else {
+                    ""
+                }
+            ));
+        }
         let Some(ctx) = ctx else {
             return tools::resolve_package(pkg, None, &self.seen_extra.clone());
         };
@@ -1507,26 +3940,31 @@ impl Loader {
         // graph resolver does.
         let published = ctx.dir.join("yev-package.json").is_file();
         if !published {
-            let local_dir = manifest
-                // Path dependencies are declared under
-                // the alias (closure17).
-                .path_dependency(alias)
-                // Closure18: a dev-dependency path
-                // resolves in test builds only.
-                .or_else(|| {
+            // Path dependencies are declared under
+            // the alias (closure17). Closure18: a
+            // dev-dependency path resolves in test
+            // builds only. Closure23: a
+            // build-dependency path resolves in build
+            // scripts only, and wins there over a
+            // normal path declaration of the alias.
+            let local_dir = if build_script_build() {
+                manifest
+                    .build_path_dependency(alias)
+                    .or_else(|| manifest.path_dependency(alias))
+            } else {
+                manifest.path_dependency(alias).or_else(|| {
                     if test_build() {
                         manifest.dev_path_dependency(alias)
                     } else {
                         None
                     }
                 })
-                .map(|path| ctx.dir.join(path))
-                .or_else(|| {
-                    ctx.locals()
-                        .into_iter()
-                        .find(|(n, _)| n == pkg)
-                        .map(|(_, d)| d)
-                });
+            }
+            .map(|path| ctx.dir.join(path));
+            let local_dir = match local_dir {
+                Some(dir) => Some(dir),
+                None => pick_workspace_member(&ctx, pkg, &reqs)?,
+            };
             if let Some(local_dir) = local_dir {
                 let resolved = tools::resolve_local_package(&local_dir, pkg)?;
                 if let Some(req) = reqs
@@ -1549,6 +3987,17 @@ impl Loader {
         // `yevc update` re-resolves).
         if let Some(pin) = self.seen_pins.iter().find(|p| {
             p.name == pkg
+                // Closure21/22: a dev-only pin is
+                // honoured only in test builds, and
+                // build/optional pins never load program
+                // code; a normal build must not be
+                // pulled to a dev/build/optional version
+                // (or load such a package by pin).
+                // Feature-enabled optionals load through
+                // the graph-resolved preferred set.
+                && (!p.dev || test_build())
+                && (!p.build || build_script_build())
+                && !p.optional
                 && reqs.iter().all(|r| {
                     tools::requirement_dist_tag(r).is_some()
                         || tools::requirement_matches(r, &p.version)
@@ -1560,411 +4009,1482 @@ impl Loader {
         tools::resolve_package(pkg, req.as_deref(), &extra)
     }
 
-    /// Harvest contract declarations from the imports
-    /// named in `toks`, recursively (closure11: plain,
-    /// re-export, alias and names imports, cfg-gated when
-    /// the cfg matches this build, and `pkg:` imports
-    /// resolved the same way the load resolves them).
-    /// Rich imports seed the harvest renamed exactly as
-    /// the loader renames their declarations. Files
-    /// without contract keywords are traversed for their
-    /// own imports but not parsed, so a large import
-    /// graph is not double-parsed whole. Errors are
-    /// ignored here: the real load reports them.
-    /// Closure16-e: macros visible to the file at `importer`
-    /// through its imports. Returns (seed for this file's
-    /// parse, plain/re-export macros this file re-exports,
-    /// plain/re-export declaration names). Plain and
-    /// `pub import` bring macros under their own names;
-    /// `import "x" { m as n }` brings only the listed macros
-    /// (renamed); `import "x" as lib` brings them as
-    /// `lib::m!(...)`, with body references to the defining
-    /// file's declarations renamed to the loader's
-    /// `lib$decl` form. A macro body that invokes a sibling
-    /// macro works under plain import; under alias/names it
-    /// is a named remainder (the sibling is not seeded
-    /// under the name the body uses).
-    fn harvest_macros(
-        &mut self,
-        importer: &std::path::Path,
-        toks: &[lexer::Token],
-    ) -> (Vec<parser::MacroDecl>, Vec<parser::MacroDecl>, Vec<String>) {
-        let parent = importer
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| std::path::PathBuf::from("."));
-        let ident_at = |toks: &[lexer::Token], i: usize| -> Option<String> {
-            match toks.get(i).map(|t| &t.tok) {
-                Some(lexer::Tok::Ident(name)) => Some(name.clone()),
-                _ => None,
-            }
-        };
-        let mut seed: Vec<parser::MacroDecl> = Vec::new();
-        let mut plain_macros: Vec<parser::MacroDecl> = Vec::new();
-        let mut plain_decls: Vec<String> = Vec::new();
-        let mut i = 0;
-        while i < toks.len() {
-            let import_at = if matches!(toks[i].tok, lexer::Tok::Import) {
-                Some(i)
-            } else if ident_at(toks, i).as_deref() == Some("pub")
-                && toks
-                    .get(i + 1)
-                    .is_some_and(|t| matches!(t.tok, lexer::Tok::Import))
-            {
-                Some(i + 1)
-            } else {
-                None
-            };
-            let Some(at) = import_at else {
-                i += 1;
-                continue;
-            };
-            let Some(lexer::Tok::Str(rel)) = toks.get(at + 1).map(|t| &t.tok).cloned() else {
-                i += 1;
-                continue;
-            };
-            let mut j = at + 2;
-            let mut alias: Option<String> = None;
-            let mut names: Option<Vec<(String, Option<String>)>> = None;
-            if ident_at(toks, j).as_deref() == Some("as") {
-                alias = ident_at(toks, j + 1);
-                j += 2;
-            } else if toks
-                .get(j)
-                .is_some_and(|t| matches!(t.tok, lexer::Tok::LBrace))
-            {
-                j += 1;
-                let mut list = Vec::new();
-                while let Some(name) = ident_at(toks, j) {
-                    j += 1;
-                    let mut renamed = None;
-                    if ident_at(toks, j).as_deref() == Some("as") {
-                        renamed = ident_at(toks, j + 1);
-                        j += 2;
-                    }
-                    list.push((name, renamed));
-                    if toks
-                        .get(j)
-                        .is_some_and(|t| matches!(t.tok, lexer::Tok::Comma))
-                    {
-                        j += 1;
-                        continue;
-                    }
-                    break;
-                }
-                if toks
-                    .get(j)
-                    .is_some_and(|t| matches!(t.tok, lexer::Tok::RBrace))
-                {
-                    j += 1;
-                }
-                names = Some(list);
-            }
-            let mut cfg: Option<String> = None;
-            if toks.get(j).is_some_and(|t| matches!(t.tok, lexer::Tok::If)) {
-                j += 1;
-                let neg = toks
-                    .get(j)
-                    .is_some_and(|t| matches!(t.tok, lexer::Tok::Bang));
-                if neg {
-                    j += 1;
-                }
-                if let Some(name) = ident_at(toks, j) {
-                    cfg = Some(if neg { format!("!{name}") } else { name });
-                    j += 1;
-                }
-            }
-            i = j.max(i + 1);
-            if cfg.as_deref().is_some_and(|c| !cfg_matches(c)) {
-                continue;
-            }
-            let canonical = if let Some(pkg) = rel.strip_prefix("pkg:") {
-                match self.resolve_import(pkg, &parent) {
-                    Ok(resolved) => match resolved.entry.canonicalize() {
-                        Ok(c) => c,
-                        Err(_) => continue,
-                    },
-                    Err(_) => continue,
-                }
-            } else {
-                match parent.join(&rel).canonicalize() {
-                    Ok(c) => c,
-                    Err(_) => continue,
-                }
-            };
-            let (exported, decls) = self.harvest_macro_file(&canonical);
-            if let Some(alias) = alias {
-                let map: RenameMap = decls
-                    .iter()
-                    .map(|d| (d.clone(), format!("{alias}${d}")))
-                    .collect();
-                for mut m in exported {
-                    let mut bound = m.params.clone();
-                    rename_expr(&mut m.body, &map, &mut bound);
-                    m.name = format!("{alias}::{}", m.name);
-                    seed.push(m);
-                }
-            } else if let Some(names) = names {
-                let map: RenameMap = names
-                    .iter()
-                    .filter_map(|(name, renamed)| {
-                        renamed.as_ref().map(|r| (name.clone(), r.clone()))
-                    })
-                    .collect();
-                for (name, renamed) in &names {
-                    if let Some(mut m) = exported.iter().find(|m| &m.name == name).cloned() {
-                        let mut bound = m.params.clone();
-                        rename_expr(&mut m.body, &map, &mut bound);
-                        if let Some(r) = renamed {
-                            m.name = r.clone();
-                        }
-                        seed.push(m);
-                    }
-                }
-            } else {
-                seed.extend(exported.iter().cloned());
-                plain_macros.extend(exported);
-                plain_decls.extend(decls);
-            }
+    fn registry_snapshot(&self) -> RegistrySnapshot {
+        RegistrySnapshot {
+            plain_assignments: self.plain_assignments.clone(),
+            plain_decl_keys: self.plain_decl_keys.clone(),
+            prefix_owners: self.prefix_owners.clone(),
+            pin_prefix_owners: self.pin_prefix_owners.clone(),
+            mangled_packages: self.mangled_packages.clone(),
+            discovered_mangle: self.discovered_mangle.clone(),
         }
-        (seed, plain_macros, plain_decls)
     }
 
-    /// Macros + declaration names one file exports to its
-    /// importers: its own macros plus plain/re-export
-    /// transitive ones. Cached; cycles yield what is known
-    /// so far (the real load reports the cycle).
-    fn harvest_macro_file(
+    fn registry_restore(&mut self, snapshot: RegistrySnapshot) {
+        self.plain_assignments = snapshot.plain_assignments;
+        self.plain_decl_keys = snapshot.plain_decl_keys;
+        self.prefix_owners = snapshot.prefix_owners;
+        self.pin_prefix_owners = snapshot.pin_prefix_owners;
+        self.mangled_packages = snapshot.mangled_packages;
+        // Closure23: own-collision discoveries inside
+        // a rich subtree still force the colliding
+        // entry to mangle on the restart pass (its
+        // plain assignments are discarded, the
+        // collision is not).
+        self.discovered_mangle.extend(snapshot.discovered_mangle);
+    }
+
+    /// Resolve one import statement to its entry and
+    /// identity (see `ImportIdentity`).
+    fn import_identity(
         &mut self,
-        canonical: &std::path::Path,
-    ) -> (Vec<parser::MacroDecl>, Vec<String>) {
-        if let Some(cached) = self.harvested_macros.get(canonical) {
+        rel: &str,
+        importer_dir: &std::path::Path,
+    ) -> Result<ImportIdentity, String> {
+        // Closure23 round 2: `import "generated:<file>";`
+        // names a file the importing package's build
+        // script generated into
+        // `build/build-out/<name>-<version>/`, without
+        // a file-path import into `build/` that breaks
+        // when the version changes. Plain, alias,
+        // names and re-export forms all resolve here.
+        // The file must stay inside the output
+        // directory: `..`, an absolute path and a
+        // symlink out of it all refuse by name.
+        if let Some(generated) = rel.strip_prefix("generated:") {
+            let ctx = self.declared_context(importer_dir)?.ok_or_else(|| {
+                format!(
+                    "import `{rel}` needs a yev.toml at or above {} to name the \
+                     package whose build output it reads",
+                    importer_dir.display()
+                )
+            })?;
+            let out_dir = ctx
+                .dir
+                .join("build")
+                .join("build-out")
+                .join(format!("{}-{}", ctx.manifest.name, ctx.manifest.version));
+            let generated_path = std::path::Path::new(generated);
+            if generated.is_empty()
+                || generated_path.is_absolute()
+                || generated_path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(format!(
+                    "import `{rel}` must name a relative path inside the build \
+                     script output directory {}",
+                    out_dir.display()
+                ));
+            }
+            let dep_path = out_dir.join(generated_path);
+            let entry = dep_path.canonicalize().map_err(|_| {
+                // Closure24: name the package, its
+                // build script and whether this file is
+                // a declared `[build] include`, so the
+                // remedy is exact on every path that
+                // reaches the loader (check/lint/doc
+                // preflight covers the entry itself;
+                // a dependency's entry or a plain file
+                // import lands here).
+                format!(
+                    "cannot read import `{rel}` ({}): the generated file does not \
+                     exist; package `{}` {} declares build script `{}`{}, which \
+                     has not run (or did not produce it); run it first with \
+                     --allow-build-scripts (`yevc check <entry> \
+                     --allow-build-scripts`, or `yevc build` / `yevc test` with \
+                     --allow-build-scripts) only if you trust this code",
+                    dep_path.display(),
+                    ctx.manifest.name,
+                    ctx.manifest.version,
+                    ctx.manifest.build_script.as_deref().unwrap_or("<none>"),
+                    if ctx.manifest.build_includes.iter().any(|i| i == generated) {
+                        " and this file in [build] include"
+                    } else {
+                        ""
+                    }
+                )
+            })?;
+            let out_canon = out_dir.canonicalize().unwrap_or_else(|_| out_dir.clone());
+            if !entry.starts_with(&out_canon) {
+                return Err(format!(
+                    "import `{rel}` ({}) escapes the build script output \
+                     directory {}; refusing it",
+                    entry.display(),
+                    out_canon.display()
+                ));
+            }
+            let qualifier_raw = generated_path
+                .parent()
+                .and_then(|parent| parent.file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+                .filter(|name| sanitize_ident(name) != "_" && !name.is_empty())
+                .unwrap_or_else(|| {
+                    generated_path
+                        .file_stem()
+                        .map(|stem| stem.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "generated".to_string())
+                });
+            let qualifier = sanitize_ident(&qualifier_raw);
+            return Ok(ImportIdentity {
+                display: dep_path.display().to_string(),
+                group: format!("file:{}", entry.display()),
+                hidden_prefix: qualifier.clone(),
+                qualifier_raw,
+                qualifier,
+                qualifier_authored: false,
+                entry,
+                version: None,
+            });
+        }
+        if let Some(pkg) = rel.strip_prefix("pkg:") {
+            let resolved = self.resolve_import(pkg, importer_dir)?;
+            let entry = resolved
+                .entry
+                .canonicalize()
+                .map_err(|e| format!("cannot read import `{rel}`: {e}"))?;
+            if !self.packages.iter().any(|p| {
+                p.name == resolved.name
+                    && p.version == resolved.version
+                    && p.entry.canonicalize().ok().as_ref() == Some(&entry)
+            }) {
+                self.packages.push(resolved.clone());
+            }
+            let real = sanitize_ident(&resolved.name);
+            let version: String = resolved
+                .version
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                .collect();
+            Ok(ImportIdentity {
+                entry,
+                display: resolved.entry.display().to_string(),
+                group: format!("pkg:{}", resolved.name),
+                qualifier_raw: pkg.to_string(),
+                qualifier: sanitize_ident(pkg),
+                qualifier_authored: true,
+                // One `$` only in mangled names
+                // (`pkg_core_2_0_0$core_value`): names
+                // with several `$` segments are read as
+                // owner/method encodings downstream.
+                hidden_prefix: format!("pkg_{real}_{version}"),
+                version: Some(resolved.version.clone()),
+            })
+        } else {
+            let dep_path = importer_dir.join(rel);
+            let entry = dep_path
+                .canonicalize()
+                .map_err(|e| format!("cannot read import `{rel}` ({}): {e}", dep_path.display()))?;
+            // A file import's qualifier is its parent
+            // directory as written (`v2/util.yev` is
+            // reached as `v2::name`), falling back to
+            // the file stem for a bare `util.yev`.
+            let rel_path = std::path::Path::new(rel);
+            let qualifier_raw = rel_path
+                .parent()
+                .and_then(|parent| parent.file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+                .filter(|name| sanitize_ident(name) != "_" && !name.is_empty())
+                .unwrap_or_else(|| {
+                    rel_path
+                        .file_stem()
+                        .map(|stem| stem.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "import".to_string())
+                });
+            let qualifier = sanitize_ident(&qualifier_raw);
+            Ok(ImportIdentity {
+                display: dep_path.display().to_string(),
+                group: format!("file:{}", entry.display()),
+                hidden_prefix: qualifier.clone(),
+                qualifier_raw,
+                qualifier,
+                qualifier_authored: false,
+                entry,
+                version: None,
+            })
+        }
+    }
+
+    /// Harvest one file's own declarations, macros and
+    /// contract seed. The file is parsed with the seed
+    /// its own imports give it (so imported macros and
+    /// contract ancestors work in the harvest parse),
+    /// but only its own declarations are kept.
+    /// Errors yield `None`: the real load reports them.
+    fn raw_file(&mut self, entry: &std::path::Path) -> Option<std::rc::Rc<RawFile>> {
+        if let Some(cached) = self.raw_cache.get(entry) {
             return cached.clone();
         }
-        if self.macro_harvest_stack.contains(&canonical.to_path_buf()) {
-            return (Vec::new(), Vec::new());
+        if self.raw_stack.contains(&entry.to_path_buf()) {
+            return None;
         }
-        let Ok(src) = std::fs::read_to_string(canonical) else {
-            return (Vec::new(), Vec::new());
-        };
-        if !src.contains("macro") && !src.contains("import") {
-            let empty = (Vec::new(), Vec::new());
-            self.harvested_macros
-                .insert(canonical.to_path_buf(), empty.clone());
-            return empty;
-        }
-        let Ok(toks) = lexer::lex(&src) else {
-            return (Vec::new(), Vec::new());
-        };
-        self.macro_harvest_stack.push(canonical.to_path_buf());
-        let (seed, plain_macros, mut decls) = self.harvest_macros(canonical, &toks);
-        let mut exported = plain_macros;
+        let src = std::fs::read_to_string(entry).ok()?;
+        let toks = lexer::lex(&src).ok()?;
+        let imports = scan_imports(&toks);
+        self.raw_stack.push(entry.to_path_buf());
+        let bindings = self.file_bindings(entry, &toks);
         let mut file_parser = parser::Parser::new(toks);
-        file_parser.set_source_name(&canonical.display().to_string());
-        file_parser.seed_contracts(&self.contract_seed);
-        file_parser.seed_macros(seed);
-        if let Ok(prog) = file_parser.parse_program() {
+        file_parser.set_source_name(&entry.display().to_string());
+        file_parser.seed_contracts(&bindings.seed);
+        file_parser.seed_macros(bindings.macros);
+        let parsed = file_parser.parse_program();
+        self.raw_stack.pop();
+        let raw = parsed.ok().map(|prog| {
+            let mut decls: Vec<String> = Vec::new();
+            let mut fn_decls: Vec<String> = Vec::new();
             for item in &prog.items {
-                if let Some(d) = decl_name(item) {
-                    if !decls.contains(&d) {
-                        decls.push(d);
+                if let ast::Item::Fn(f) = item {
+                    if !f.name.starts_with('$') && !fn_decls.contains(&f.name) {
+                        fn_decls.push(f.name.clone());
+                    }
+                }
+                let name = decl_name(item).or_else(|| match item {
+                    ast::Item::Trait(t) => Some(t.name.clone()),
+                    _ => None,
+                });
+                if let Some(name) = name {
+                    if !decls.contains(&name) {
+                        decls.push(name);
                     }
                 }
             }
-            for mut m in file_parser.defined_macros() {
-                m.origin = canonical.display().to_string();
-                exported.push(m);
+            let mut macros = file_parser.defined_macros();
+            for m in &mut macros {
+                m.origin = entry.display().to_string();
             }
+            let keys = decl_keys(&prog.items, &macros);
+            std::rc::Rc::new(RawFile {
+                decls,
+                fn_decls,
+                decl_keys: keys,
+                macros,
+                seed: file_parser.own_contract_seed(),
+                imports,
+            })
+        });
+        if let Some(raw) = &raw {
+            let keys = raw.decl_keys.clone();
+            self.note_own_collisions(entry, &keys);
         }
-        self.macro_harvest_stack.pop();
-        let result = (exported, decls);
-        self.harvested_macros
-            .insert(canonical.to_path_buf(), result.clone());
-        result
+        self.raw_cache.insert(entry.to_path_buf(), raw.clone());
+        raw
     }
 
-    fn harvest_contracts(&mut self, importer: &std::path::Path, toks: &[lexer::Token]) {
-        let parent = importer
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| std::path::PathBuf::from("."));
-        let ident_at = |toks: &[lexer::Token], i: usize| -> Option<String> {
-            match toks.get(i).map(|t| &t.tok) {
-                Some(lexer::Tok::Ident(name)) => Some(name.clone()),
-                _ => None,
+    /// Closure24: declaration collision keys a file
+    /// re-exports under renamed names
+    /// (`pub import "x" { foo as bar }` -> `fn:bar(..)`),
+    /// computed from the inner export without letting
+    /// its plain assignments leak (rich snapshot).
+    fn reexport_names_keys(&mut self, raw: &RawFile, parent: &std::path::Path) -> Vec<String> {
+        let mut keys = Vec::new();
+        for import in &raw.imports {
+            if import.cfg.as_deref().is_some_and(|cfg| !cfg_matches(cfg)) {
+                continue;
             }
-        };
-        let mut i = 0;
-        while i < toks.len() {
-            // `import "path" ...;` or `pub import "path" ...;`
-            let import_at = if matches!(toks[i].tok, lexer::Tok::Import) {
-                Some(i)
-            } else if ident_at(toks, i).as_deref() == Some("pub")
-                && toks
-                    .get(i + 1)
-                    .is_some_and(|t| matches!(t.tok, lexer::Tok::Import))
-            {
-                Some(i + 1)
+            let ScannedKind::ReexportNames(names) = &import.kind else {
+                continue;
+            };
+            let Ok(inner_identity) = self.import_identity(&import.rel, parent) else {
+                continue;
+            };
+            let inner_export = self.rich_export(&inner_identity);
+            for (name, renamed) in names {
+                let renamed = renamed.clone().unwrap_or_else(|| name.clone());
+                for key in &inner_export.decl_keys {
+                    if let Some(key) = renamed_decl_key(key, name, &renamed) {
+                        if !keys.contains(&key) {
+                            keys.push(key);
+                        }
+                    }
+                }
+            }
+        }
+        keys
+    }
+
+    /// The plain assignment for one entry, deciding
+    /// plain vs mangled on first plain import (see
+    /// the module comment). Idempotent per entry.
+    fn assign_plain(&mut self, identity: &ImportIdentity) -> PlainAssignment {
+        if let Some(existing) = self.plain_assignments.get(&identity.entry) {
+            return existing.clone();
+        }
+        if self.assignment_stack.contains(&identity.entry) {
+            // Import cycle: the real load reports it;
+            // assignment only needs to not recurse.
+            return PlainAssignment {
+                group: identity.group.clone(),
+                prefix: None,
+                pin_prefix: None,
+                export: ExportInfo::default(),
+            };
+        }
+        self.assignment_stack.push(identity.entry.clone());
+        let raw = self.raw_file(&identity.entry);
+        let mut keys: Vec<String> = raw
+            .as_ref()
+            .map(|raw| raw.decl_keys.clone())
+            .unwrap_or_default();
+        // Closure24: renamed re-exports collide (and
+        // mangle) exactly like own declarations.
+        if let Some(raw) = &raw {
+            let parent = identity
+                .entry
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
+            for key in self.reexport_names_keys(raw, &parent) {
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+        }
+        let group_collides = self.plain_assignments.iter().any(|(entry, assignment)| {
+            entry != &identity.entry
+                && assignment.group == identity.group
+                && assignment.prefix.is_none()
+        });
+        let decl_collides = keys.iter().any(|key| {
+            self.plain_decl_keys
+                .get(key)
+                .is_some_and(|owner| owner != &identity.entry)
+        });
+        let prefix =
+            if group_collides || decl_collides || self.forced_mangle.contains(&identity.entry) {
+                let base = if identity.qualifier_authored
+                    && identity.qualifier != identity.group.trim_start_matches("pkg:")
+                {
+                    // A renamed dependency mangles under
+                    // its alias (`core2$core_value`).
+                    identity.qualifier.clone()
+                } else if identity.qualifier_authored {
+                    identity.hidden_prefix.clone()
+                } else {
+                    identity.qualifier.clone()
+                };
+                let mut candidates = vec![base.clone()];
+                if let Some(version) = &identity.version {
+                    let version: String = version
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                        .collect();
+                    candidates.push(format!("{base}_{version}"));
+                }
+                for n in 2..64 {
+                    candidates.push(format!("{base}_{n}"));
+                }
+                Some(
+                    candidates
+                        .into_iter()
+                        .find(|candidate| {
+                            self.prefix_owners
+                                .get(candidate)
+                                .is_none_or(|owner| owner == &identity.entry)
+                        })
+                        .unwrap_or_else(|| format!("{base}_x")),
+                )
             } else {
                 None
             };
-            let Some(at) = import_at else {
-                i += 1;
-                continue;
-            };
-            let Some(lexer::Tok::Str(rel)) = toks.get(at + 1).map(|t| &t.tok).cloned() else {
-                i += 1;
-                continue;
-            };
-            let mut j = at + 2;
-            let mut alias: Option<String> = None;
-            let mut names: Option<Vec<(String, Option<String>)>> = None;
-            if ident_at(toks, j).as_deref() == Some("as") {
-                alias = ident_at(toks, j + 1);
-                j += 2;
-            } else if toks
-                .get(j)
-                .is_some_and(|t| matches!(t.tok, lexer::Tok::LBrace))
-            {
-                j += 1;
-                let mut list = Vec::new();
-                loop {
-                    let Some(name) = ident_at(toks, j) else {
-                        break;
-                    };
-                    j += 1;
-                    let mut renamed = None;
-                    if ident_at(toks, j).as_deref() == Some("as") {
-                        renamed = ident_at(toks, j + 1);
-                        j += 2;
-                    }
-                    list.push((name, renamed));
-                    if toks
-                        .get(j)
-                        .is_some_and(|t| matches!(t.tok, lexer::Tok::Comma))
-                    {
-                        j += 1;
-                        continue;
-                    }
-                    break;
-                }
-                if toks
-                    .get(j)
-                    .is_some_and(|t| matches!(t.tok, lexer::Tok::RBrace))
-                {
-                    j += 1;
-                }
-                names = Some(list);
-            }
-            let mut cfg: Option<String> = None;
-            if toks.get(j).is_some_and(|t| matches!(t.tok, lexer::Tok::If)) {
-                j += 1;
-                let neg = toks
-                    .get(j)
-                    .is_some_and(|t| matches!(t.tok, lexer::Tok::Bang));
-                if neg {
-                    j += 1;
-                }
-                if let Some(name) = ident_at(toks, j) {
-                    cfg = Some(if neg { format!("!{name}") } else { name });
-                    j += 1;
-                }
-            }
-            i = j.max(i + 1);
-            if cfg.as_deref().is_some_and(|c| !cfg_matches(c)) {
-                continue;
-            }
-            let canonical = if let Some(pkg) = rel.strip_prefix("pkg:") {
-                match self.resolve_import(pkg, &parent) {
-                    Ok(resolved) => match resolved.entry.canonicalize() {
-                        Ok(c) => c,
-                        Err(_) => continue,
-                    },
-                    Err(_) => continue,
-                }
-            } else {
-                match parent.join(&rel).canonicalize() {
-                    Ok(c) => c,
-                    Err(_) => continue,
-                }
-            };
-            let plain = alias.is_none() && names.is_none();
-            let Some((seed, decls)) = self.harvest_contract_file(&canonical, plain) else {
-                continue;
-            };
-            if let Some(alias) = alias {
-                // Declaration names plus every contract
-                // owner (transitive ancestors included):
-                // the loader renames all of them to
-                // `alias$Name`. Contracts whose clauses
-                // mention other unmapped names are dropped
-                // rather than seeded broken.
-                let mut map: std::collections::HashMap<String, String> = decls
+        // Closure23r2: a plain copy declaring a pinned
+        // function name gets a unique pin suffix, so a
+        // qualified reference reaches its overload alone
+        // (`pick$pin$a`) while the plain name stays the
+        // overload set across files.
+        let pin_prefix = if prefix.is_none()
+            && raw.as_ref().is_some_and(|raw| {
+                raw.fn_decls
                     .iter()
-                    .map(|d| (d.clone(), format!("{alias}${d}")))
-                    .collect();
-                for owner in seed.owner_names() {
-                    map.entry(owner.clone())
-                        .or_insert_with(|| format!("{alias}${owner}"));
-                }
-                self.contract_seed.merge(seed.renamed(&map, true));
-            } else if let Some(names) = names {
-                let map: std::collections::HashMap<String, String> = names
-                    .iter()
-                    .map(|(name, renamed)| {
-                        (
-                            name.clone(),
-                            renamed.clone().unwrap_or_else(|| name.clone()),
-                        )
+                    .any(|name| self.pin_names.contains(name))
+            }) {
+            let base = identity.qualifier.clone();
+            let mut candidates = vec![base.clone()];
+            for n in 2..64 {
+                candidates.push(format!("{base}_{n}"));
+            }
+            Some(
+                candidates
+                    .into_iter()
+                    .find(|candidate| {
+                        self.pin_prefix_owners
+                            .get(candidate)
+                            .is_none_or(|owner| owner == &identity.entry)
                     })
-                    .collect();
-                self.contract_seed.merge(seed.renamed(&map, true));
-            }
-            // Plain/re-export imports already merged their
-            // seed inside harvest_contract_file.
+                    .unwrap_or_else(|| format!("{base}_x")),
+            )
+        } else {
+            None
+        };
+        let export = match &raw {
+            Some(raw) => self.export_info(identity, prefix.as_deref(), pin_prefix.as_deref(), raw),
+            None => ExportInfo::default(),
+        };
+        self.assignment_stack.pop();
+        if let Some(pin_prefix) = &pin_prefix {
+            self.pin_prefix_owners
+                .insert(pin_prefix.clone(), identity.entry.clone());
         }
+        if let Some(prefix) = &prefix {
+            self.prefix_owners
+                .insert(prefix.clone(), identity.entry.clone());
+        } else {
+            for key in keys {
+                self.plain_decl_keys
+                    .entry(key)
+                    .or_insert_with(|| identity.entry.clone());
+            }
+        }
+        let assignment = PlainAssignment {
+            group: identity.group.clone(),
+            prefix,
+            pin_prefix,
+            export,
+        };
+        self.plain_assignments
+            .insert(identity.entry.clone(), assignment.clone());
+        assignment
     }
 
-    /// Pre-parse one imported file for its contract
-    /// declarations, merging them into the loader seed
-    /// (plain-import semantics) and caching the file's own
-    /// seed + declaration names for rich-import renaming.
-    fn harvest_contract_file(
+    /// Compute what one entry exposes to plain
+    /// importers, given its assignment prefix.
+    fn export_info(
+        &mut self,
+        identity: &ImportIdentity,
+        prefix: Option<&str>,
+        pin_prefix: Option<&str>,
+        raw: &RawFile,
+    ) -> ExportInfo {
+        let parent = identity
+            .entry
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let pin_names = self.pin_names.clone();
+        let own_target = |name: &str| match prefix {
+            Some(prefix) => format!("{prefix}${name}"),
+            // Closure23r2: a pinned function declaration
+            // of a plain copy is renamed under its pin
+            // suffix; every other declaration keeps the
+            // plain name.
+            None if pin_prefix.is_some()
+                && raw.fn_decls.iter().any(|decl| decl == name)
+                && pin_names.contains(name) =>
+            {
+                format!("{name}$pin${}", pin_prefix.unwrap())
+            }
+            None => name.to_string(),
+        };
+        let mut export = ExportInfo {
+            own_decls: raw.decls.clone(),
+            fn_decls: raw.fn_decls.clone(),
+            decl_keys: raw.decl_keys.clone(),
+            fn_providers: raw
+                .decl_keys
+                .iter()
+                .filter_map(|key| {
+                    let name =
+                        fn_provider_name(key, |rest| raw.fn_decls.iter().any(|decl| decl == rest))?;
+                    Some((name.to_string(), own_target(name), key.clone()))
+                })
+                .collect(),
+            ..ExportInfo::default()
+        };
+        // Own declarations first: they win the plain
+        // and qualified names over a re-export of the
+        // same name.
+        for decl in &raw.decls {
+            export.decls.push((decl.clone(), own_target(decl)));
+        }
+        let mut provided: Vec<String> = Vec::new();
+        let mut decl_rename: RenameMap = RenameMap::new();
+        let mut macro_provided: Vec<String> = Vec::new();
+        let mut reexport_macro_provided: Vec<String> = Vec::new();
+        // Closure24: this file's defining scope for
+        // macro bodies and contract clauses written
+        // here: every plainly visible free-function
+        // provider, every qualified import map, and
+        // every macro invocation visible here (plain,
+        // qualified, alias, renamed). Own macro
+        // bodies and own contract seed clauses are
+        // rewritten into this scope below, so they
+        // bind the defining file's declarations
+        // wherever they expand or are inherited.
+        let mut visible_providers: Vec<(String, String, String)> = export.fn_providers.clone();
+        let mut visible_alias_maps: Vec<(String, RenameMap)> = Vec::new();
+        let mut macro_scope: Vec<(String, parser::MacroDecl)> = Vec::new();
+        for import in &raw.imports {
+            if import.cfg.as_deref().is_some_and(|cfg| !cfg_matches(cfg)) {
+                continue;
+            }
+            // Closure24: a renamed re-export
+            // (`pub import "x" { foo as bar }`) exposes
+            // the selected declarations, macros and
+            // seed under the renamed names, exactly as
+            // a plain re-export exposes the original
+            // names. The copy itself is a rich copy
+            // (renamed at load); its final target is
+            // the renamed name, the mangle-prefixed
+            // renamed name when this entry mangles, or
+            // a hidden name when the renamed function
+            // name is pinned (so a plain reference to
+            // it can resolve to this copy alone).
+            if let ScannedKind::ReexportNames(names) = &import.kind {
+                let Ok(inner_identity) = self.import_identity(&import.rel, &parent) else {
+                    continue;
+                };
+                let inner_export = self.rich_export(&inner_identity);
+                let mut map: RenameMap = RenameMap::new();
+                let mut selected_macros: Vec<parser::MacroDecl> = Vec::new();
+                for (name, renamed) in names {
+                    let renamed = renamed.clone().unwrap_or_else(|| name.clone());
+                    let is_fn = inner_export.fn_decls.contains(name);
+                    let final_target = if let Some(prefix) = prefix {
+                        format!("{prefix}${renamed}")
+                    } else if is_fn
+                        && pin_names.contains(&renamed)
+                        && inner_export
+                            .decls_all
+                            .iter()
+                            .filter(|(decl, _)| decl == name)
+                            .count()
+                            == 1
+                    {
+                        hidden_decl_name(&identity.entry, &renamed)
+                    } else {
+                        renamed.clone()
+                    };
+                    map.insert(name.clone(), final_target.clone());
+                    if let Some((_, target)) =
+                        inner_export.decls_all.iter().find(|(decl, _)| decl == name)
+                    {
+                        if !inner_export.own_collides(name, target) {
+                            map.insert(target.clone(), final_target.clone());
+                        }
+                    }
+                    if !export.decls_all.iter().any(|(decl, _)| decl == &renamed) {
+                        export
+                            .decls_all
+                            .push((renamed.clone(), final_target.clone()));
+                    }
+                    if !export.decls.iter().any(|(decl, _)| decl == &renamed) {
+                        export.decls.push((renamed.clone(), final_target.clone()));
+                    }
+                    if is_fn {
+                        if !export.fn_decls.contains(&renamed) {
+                            export.fn_decls.push(renamed.clone());
+                        }
+                        for key in &inner_export.decl_keys {
+                            if let Some(key) = renamed_decl_key(key, name, &renamed) {
+                                let provider = (renamed.clone(), final_target.clone(), key);
+                                if !export.fn_providers.contains(&provider) {
+                                    export.fn_providers.push(provider.clone());
+                                }
+                                if !visible_providers.contains(&provider) {
+                                    visible_providers.push(provider);
+                                }
+                            }
+                        }
+                    }
+                    for key in &inner_export.decl_keys {
+                        if let Some(key) = renamed_decl_key(key, name, &renamed) {
+                            if !export.decl_keys.contains(&key) {
+                                export.decl_keys.push(key);
+                            }
+                        }
+                    }
+                    if let Some(m) = inner_export
+                        .macros_plain
+                        .iter()
+                        .chain(inner_export.macros_reexport.iter())
+                        .find(|m| &m.name == name)
+                    {
+                        let mut m = m.clone();
+                        m.name = renamed.clone();
+                        selected_macros.push(m);
+                    }
+                    if !provided.contains(&renamed) {
+                        provided.push(renamed.clone());
+                        if renamed != final_target && !final_target.contains("$pin$") {
+                            decl_rename.insert(renamed.clone(), final_target.clone());
+                        }
+                    }
+                }
+                // Closure24: unselected declarations
+                // of the copy load under deterministic
+                // hidden names; a selected macro body
+                // or contract clause referencing one
+                // binds that name.
+                for (original, target) in &inner_export.decls_all {
+                    let hidden = hidden_names_copy_decl_name(
+                        &identity.entry,
+                        &inner_identity.entry,
+                        names,
+                        original,
+                    );
+                    map.entry(original.clone())
+                        .or_insert_with(|| hidden.clone());
+                    if !inner_export.own_collides(original, target) {
+                        map.entry(target.clone()).or_insert(hidden);
+                    }
+                }
+                for mut m in selected_macros {
+                    let mut bound = m.params.clone();
+                    rename_expr(&mut m.body, &map, &mut bound);
+                    if !macro_scope.iter().any(|(name, _)| name == &m.name) {
+                        macro_scope.push((m.name.clone(), m.clone()));
+                    }
+                    if !macro_provided.contains(&m.name) {
+                        macro_provided.push(m.name.clone());
+                        export.macros_plain.push(m.clone());
+                    }
+                    if !reexport_macro_provided.contains(&m.name) {
+                        reexport_macro_provided.push(m.name.clone());
+                        export.macros_reexport.push(m);
+                    }
+                }
+                export
+                    .seed
+                    .merge_first(inner_export.seed.renamed(&map, true));
+                continue;
+            }
+            // Closure24: alias and names imports are
+            // not re-exported, but they are part of
+            // this file's defining scope: a macro body
+            // or contract clause written here may use
+            // `alias::name`, a renamed names import,
+            // or invoke an imported macro.
+            if let ScannedKind::Alias(alias) = &import.kind {
+                let Ok(inner_identity) = self.import_identity(&import.rel, &parent) else {
+                    continue;
+                };
+                let inner_export = self.rich_export(&inner_identity);
+                let prefix = sanitize_ident(alias);
+                let mut map: RenameMap = RenameMap::new();
+                for (original, target) in &inner_export.decls_all {
+                    map.insert(original.clone(), format!("{prefix}${original}"));
+                    if !inner_export.own_collides(original, target) {
+                        map.insert(target.clone(), format!("{prefix}${original}"));
+                    }
+                }
+                let mut qualifiers = vec![alias.clone()];
+                if prefix != *alias {
+                    qualifiers.push(prefix.clone());
+                }
+                for qualifier in &qualifiers {
+                    visible_alias_maps.push((
+                        qualifier.clone(),
+                        inner_export
+                            .decls_all
+                            .iter()
+                            .map(|(original, _)| (original.clone(), format!("{prefix}${original}")))
+                            .collect(),
+                    ));
+                    for m in &inner_export.macros_plain {
+                        let invocation = format!("{qualifier}::{}", m.name);
+                        if !macro_scope.iter().any(|(name, _)| name == &invocation) {
+                            let mut m = m.clone();
+                            let mut bound = m.params.clone();
+                            rename_expr(&mut m.body, &map, &mut bound);
+                            macro_scope.push((invocation, m));
+                        }
+                    }
+                }
+                continue;
+            }
+            if let ScannedKind::Names(names) = &import.kind {
+                let Ok(inner_identity) = self.import_identity(&import.rel, &parent) else {
+                    continue;
+                };
+                let inner_export = self.rich_export(&inner_identity);
+                let mut map: RenameMap = RenameMap::new();
+                for (name, renamed) in names {
+                    let renamed = renamed.clone().unwrap_or_else(|| name.clone());
+                    let is_fn = inner_export.fn_decls.contains(name);
+                    let final_target = if is_fn
+                        && pin_names.contains(&renamed)
+                        && inner_export
+                            .decls_all
+                            .iter()
+                            .filter(|(decl, _)| decl == name)
+                            .count()
+                            == 1
+                    {
+                        hidden_decl_name(&identity.entry, &renamed)
+                    } else {
+                        renamed.clone()
+                    };
+                    if is_fn {
+                        for key in &inner_export.decl_keys {
+                            if let Some(key) = renamed_decl_key(key, name, &renamed) {
+                                let provider = (renamed.clone(), final_target.clone(), key);
+                                if !visible_providers.contains(&provider) {
+                                    visible_providers.push(provider);
+                                }
+                            }
+                        }
+                    }
+                    map.insert(name.clone(), final_target.clone());
+                    if let Some((_, target)) =
+                        inner_export.decls_all.iter().find(|(decl, _)| decl == name)
+                    {
+                        if !inner_export.own_collides(name, target) {
+                            map.insert(target.clone(), final_target);
+                        }
+                    }
+                }
+                for (original, target) in &inner_export.decls_all {
+                    let hidden = hidden_names_copy_decl_name(
+                        &identity.entry,
+                        &inner_identity.entry,
+                        names,
+                        original,
+                    );
+                    map.entry(original.clone())
+                        .or_insert_with(|| hidden.clone());
+                    if !inner_export.own_collides(original, target) {
+                        map.entry(target.clone()).or_insert(hidden);
+                    }
+                }
+                for (name, renamed) in names {
+                    let renamed = renamed.clone().unwrap_or_else(|| name.clone());
+                    if let Some(m) = inner_export
+                        .macros_plain
+                        .iter()
+                        .chain(inner_export.macros_reexport.iter())
+                        .find(|m| &m.name == name)
+                    {
+                        if !macro_scope
+                            .iter()
+                            .any(|(invocation, _)| invocation == &renamed)
+                        {
+                            let mut m = m.clone();
+                            let mut bound = m.params.clone();
+                            rename_expr(&mut m.body, &map, &mut bound);
+                            m.name = renamed.clone();
+                            macro_scope.push((renamed, m));
+                        }
+                    }
+                }
+                continue;
+            }
+            if !matches!(import.kind, ScannedKind::Plain | ScannedKind::Reexport) {
+                continue;
+            }
+            let Ok(inner_identity) = self.import_identity(&import.rel, &parent) else {
+                continue;
+            };
+            let inner = self.assign_plain(&inner_identity);
+            let inner_export = &inner.export;
+            // This file's own unqualified references
+            // bind the first plain import providing
+            // each name; record that rename for macro
+            // bodies and contract clauses written here.
+            let qualifier = if inner_identity.qualifier_authored {
+                inner_identity.qualifier.clone()
+            } else {
+                inner
+                    .prefix
+                    .clone()
+                    .unwrap_or_else(|| inner_identity.qualifier.clone())
+            };
+            for (original, target) in &inner_export.decls {
+                if !provided.contains(original) {
+                    provided.push(original.clone());
+                    // Closure23r2: a pinned target keeps
+                    // plain-reference semantics in macro
+                    // bodies and contract clauses (the
+                    // plain name is the overload set);
+                    // only a qualified reference pins.
+                    if original != target && !target.contains("$pin$") {
+                        decl_rename.insert(original.clone(), target.clone());
+                    }
+                }
+                // `extends qualifier::Base` records the
+                // parent as `qualifier$Base` in this
+                // file's own seed; point it at the
+                // actual target for downstream seeds.
+                decl_rename
+                    .entry(format!("{qualifier}${original}"))
+                    .or_insert_with(|| target.clone());
+                if !export.decls_all.iter().any(|(name, _)| name == original) {
+                    export.decls_all.push((original.clone(), target.clone()));
+                }
+                if import.kind == ScannedKind::Reexport
+                    && !export.decls.iter().any(|(name, _)| name == original)
+                {
+                    export.decls.push((original.clone(), target.clone()));
+                    if inner_export.fn_decls.contains(original)
+                        && !export.fn_decls.contains(original)
+                    {
+                        export.fn_decls.push(original.clone());
+                    }
+                }
+            }
+            for (original, target) in &inner_export.decls_all {
+                if !export.decls_all.iter().any(|(name, _)| name == original) {
+                    export.decls_all.push((original.clone(), target.clone()));
+                }
+            }
+            // Closure24: every plainly visible
+            // free-function provider, transitively.
+            for provider in &inner_export.fn_providers {
+                if !export.fn_providers.contains(provider) {
+                    export.fn_providers.push(provider.clone());
+                }
+                if !visible_providers.contains(provider) {
+                    visible_providers.push(provider.clone());
+                }
+            }
+            {
+                let mut qualifiers = vec![qualifier.clone()];
+                if inner_identity.qualifier_raw != qualifier
+                    && (inner_identity.qualifier_authored || qualifier == inner_identity.qualifier)
+                {
+                    qualifiers.push(inner_identity.qualifier_raw.clone());
+                }
+                for qualifier in &qualifiers {
+                    visible_alias_maps.push((
+                        qualifier.clone(),
+                        inner_export
+                            .decls_all
+                            .iter()
+                            .map(|(original, target)| (original.clone(), target.clone()))
+                            .collect(),
+                    ));
+                    let mut qualified: Vec<&parser::MacroDecl> =
+                        inner_export.macros_reexport.iter().collect();
+                    for m in &inner_export.macros_plain {
+                        if !qualified.iter().any(|q| q.name == m.name) {
+                            qualified.push(m);
+                        }
+                    }
+                    for m in qualified {
+                        let invocation = format!("{qualifier}::{}", m.name);
+                        if !macro_scope.iter().any(|(name, _)| name == &invocation) {
+                            macro_scope.push((invocation, (*m).clone()));
+                        }
+                    }
+                }
+                for m in &inner_export.macros_plain {
+                    if !macro_scope.iter().any(|(name, _)| name == &m.name) {
+                        macro_scope.push((m.name.clone(), m.clone()));
+                    }
+                }
+            }
+            for m in &inner_export.macros_plain {
+                if !macro_provided.contains(&m.name) {
+                    macro_provided.push(m.name.clone());
+                    export.macros_plain.push(m.clone());
+                }
+            }
+            if import.kind == ScannedKind::Reexport {
+                for m in &inner_export.macros_reexport {
+                    if !reexport_macro_provided.contains(&m.name) {
+                        reexport_macro_provided.push(m.name.clone());
+                        export.macros_reexport.push(m.clone());
+                    }
+                }
+            }
+            export.seed.merge_first(inner_export.seed.clone());
+        }
+        for decl in &raw.decls {
+            if !export.decls_all.iter().any(|(name, _)| name == decl) {
+                export.decls_all.push((decl.clone(), own_target(decl)));
+            }
+        }
+        // Own macros and contract seed, renamed to
+        // final declaration names and scoped to this
+        // file's defining scope (closure24): plain
+        // references bind this file's visible
+        // providers, qualified references bind the
+        // import they name, and macro invocations
+        // bind hidden siblings carried with the
+        // macro. Wherever the macro expands or the
+        // contract is inherited, it means what it
+        // meant here.
+        let mut own_map = decl_rename.clone();
+        for decl in &raw.decls {
+            let target = own_target(decl);
+            if !target.contains("$pin$") {
+                own_map.insert(decl.clone(), target);
+            }
+        }
+        // Self-qualified references (`lib::helper`
+        // inside lib) bind this file's declarations.
+        visible_alias_maps.push((
+            identity.qualifier.clone(),
+            export
+                .decls_all
+                .iter()
+                .map(|(original, target)| (original.clone(), target.clone()))
+                .collect(),
+        ));
+        if identity.qualifier_raw != identity.qualifier {
+            visible_alias_maps.push((
+                identity.qualifier_raw.clone(),
+                export
+                    .decls_all
+                    .iter()
+                    .map(|(original, target)| (original.clone(), target.clone()))
+                    .collect(),
+            ));
+        }
+        let visible_providers = visible_fn_providers(&visible_providers);
+        let scope_map: RenameMap = pin_names
+            .iter()
+            .filter_map(|name| {
+                plain_scope_target(name, &visible_providers).map(|target| (name.clone(), target))
+            })
+            .collect();
+        // Own macros win the plain invocation name
+        // over an imported macro; the self-qualified
+        // invocation is the own macro too.
+        // Reflection lookups in a macro body bind
+        // the final type name of this file's scope:
+        // `helper::Box` and plain `Box` alike.
+        let mut macro_map = own_map.clone();
+        for (alias, map) in &visible_alias_maps {
+            for (member, target) in map {
+                macro_map
+                    .entry(format!("{alias}${member}"))
+                    .or_insert_with(|| target.clone());
+            }
+        }
+        let mut own_macros: Vec<parser::MacroDecl> = Vec::new();
+        for m in &raw.macros {
+            let mut m = m.clone();
+            let mut bound = m.params.clone();
+            rename_expr(&mut m.body, &macro_map, &mut bound);
+            for (alias, map) in &visible_alias_maps {
+                rewrite_alias_expr(&mut m.body, alias, map);
+            }
+            if !scope_map.is_empty() {
+                let mut bound = m.params.clone();
+                visit_plain_refs_expr(&mut m.body, &mut bound, &mut |name| {
+                    if let Some(target) = scope_map.get(name.as_str()) {
+                        *name = target.clone();
+                    }
+                });
+            }
+            own_macros.push(m);
+        }
+        for m in &own_macros {
+            match macro_scope.iter_mut().find(|(name, _)| name == &m.name) {
+                Some((_, existing)) => *existing = m.clone(),
+                None => macro_scope.push((m.name.clone(), m.clone())),
+            }
+            let qualified = format!("{}::{}", identity.qualifier, m.name);
+            match macro_scope.iter_mut().find(|(name, _)| name == &qualified) {
+                Some((_, existing)) => *existing = m.clone(),
+                None => macro_scope.push((qualified, m.clone())),
+            }
+        }
+        // Rewrite every own macro body's invocations
+        // to hidden sibling names, then attach the
+        // reachable closure. Imported scope macros
+        // already carry their own closure; their
+        // bodies are final in this program's names
+        // (a rich/mangled copy rename rewrites them
+        // through the copy map, hidden invocation
+        // names excluded).
+        let invocation_map: RenameMap = macro_scope
+            .iter()
+            .map(|(invocation, _)| {
+                (
+                    format!("$macro${invocation}"),
+                    format!("$macro${}", hidden_macro_name(&identity.entry, invocation)),
+                )
+            })
+            .collect();
+        for m in &mut own_macros {
+            let mut bound = m.params.clone();
+            rename_expr(&mut m.body, &invocation_map, &mut bound);
+        }
+        // The scope entries for own macros must carry
+        // the invocation-rewritten bodies too, so a
+        // sibling reached through the closure expands
+        // its own invocations hidden as well.
+        for (invocation, decl) in &mut macro_scope {
+            if let Some(own) = own_macros.iter().find(|m| {
+                &m.name == invocation
+                    || format!("{}::{}", identity.qualifier, m.name) == *invocation
+            }) {
+                decl.body = own.body.clone();
+            }
+        }
+        let hidden_to_invocation: std::collections::HashMap<String, String> = macro_scope
+            .iter()
+            .map(|(invocation, _)| {
+                (
+                    hidden_macro_name(&identity.entry, invocation),
+                    invocation.clone(),
+                )
+            })
+            .collect();
+        fn collect_closure(
+            invocation: &str,
+            entry: &std::path::Path,
+            macro_scope: &[(String, parser::MacroDecl)],
+            hidden_to_invocation: &std::collections::HashMap<String, String>,
+            visited: &mut Vec<String>,
+            out: &mut Vec<parser::MacroDecl>,
+        ) {
+            if visited.contains(&invocation.to_string()) {
+                return;
+            }
+            visited.push(invocation.to_string());
+            let Some((_, decl)) = macro_scope.iter().find(|(name, _)| name == invocation) else {
+                return;
+            };
+            let decl = decl.clone();
+            let mut hidden = decl.clone();
+            hidden.name = hidden_macro_name(entry, invocation);
+            hidden.hidden_siblings = Vec::new();
+            if !out.iter().any(|existing| existing.name == hidden.name) {
+                out.push(hidden);
+            }
+            for sibling in &decl.hidden_siblings {
+                if !out.iter().any(|existing| existing.name == sibling.name) {
+                    let mut sibling = sibling.clone();
+                    sibling.hidden_siblings = Vec::new();
+                    out.push(sibling);
+                }
+            }
+            let mut invocations = Vec::new();
+            collect_macro_invocations(&decl.body, &mut invocations);
+            for hidden_name in invocations {
+                if let Some(next) = hidden_to_invocation.get(&hidden_name) {
+                    collect_closure(next, entry, macro_scope, hidden_to_invocation, visited, out);
+                }
+            }
+        }
+        for m in &mut own_macros {
+            let mut invocations = Vec::new();
+            collect_macro_invocations(&m.body, &mut invocations);
+            let mut visited: Vec<String> = Vec::new();
+            let mut closure: Vec<parser::MacroDecl> = Vec::new();
+            for hidden_name in invocations {
+                if let Some(invocation) = hidden_to_invocation.get(&hidden_name) {
+                    collect_closure(
+                        invocation,
+                        &identity.entry,
+                        &macro_scope,
+                        &hidden_to_invocation,
+                        &mut visited,
+                        &mut closure,
+                    );
+                }
+            }
+            // Flatten: every sibling carries the whole
+            // closure, so seeding any one of them
+            // seeds them all.
+            let base = closure.clone();
+            for sibling in &mut closure {
+                sibling.hidden_siblings = base.clone();
+            }
+            m.hidden_siblings = closure;
+        }
+        for m in own_macros {
+            // Closure23: an own macro wins the plain
+            // export over a re-exported macro of the
+            // same name, but the re-exported macro
+            // stays the qualified (`reexporter::m!`)
+            // one, mirroring declarations.
+            match export
+                .macros_plain
+                .iter_mut()
+                .find(|existing| existing.name == m.name)
+            {
+                Some(existing) => *existing = m.clone(),
+                None => export.macros_plain.push(m.clone()),
+            }
+            if !export
+                .macros_reexport
+                .iter()
+                .any(|existing| existing.name == m.name)
+            {
+                export.macros_reexport.push(m.clone());
+            }
+        }
+        // Own contract seed clauses, scoped the same
+        // way (plain providers, qualified imports).
+        // Macro invocations in a clause were expanded
+        // when this file was parsed, in this file's
+        // scope, so only references remain to bind.
+        let mut own_seed = raw.seed.renamed(&own_map, false);
+        own_seed.rewrite_clauses(&mut |clause, params| {
+            for (alias, map) in &visible_alias_maps {
+                rewrite_alias_expr(clause, alias, map);
+            }
+            if !scope_map.is_empty() {
+                let mut bound: Vec<String> = params.to_vec();
+                bound.push("self".to_string());
+                bound.push("result".to_string());
+                visit_plain_refs_expr(clause, &mut bound, &mut |name| {
+                    if let Some(target) = scope_map.get(name.as_str()) {
+                        *name = target.clone();
+                    }
+                });
+            }
+        });
+        export.seed.merge_first(own_seed);
+        export
+    }
+
+    /// The export of a rich (alias/names) import
+    /// target, computed without letting its plain
+    /// assignments leak into the surrounding program.
+    fn rich_export(&mut self, identity: &ImportIdentity) -> ExportInfo {
+        let snapshot = self.registry_snapshot();
+        let export = self.assign_plain(identity).export;
+        self.registry_restore(snapshot);
+        export
+    }
+
+    /// Build one file's import bindings: contract and
+    /// macro seeds for its parse, plain-binding
+    /// renames and qualified maps for its own items.
+    fn file_bindings(
         &mut self,
         canonical: &std::path::Path,
-        merge_plain: bool,
-    ) -> Option<(parser::ContractSeed, Vec<String>)> {
-        if let Some(cached) = self.harvested_seeds.get(canonical).cloned() {
-            if merge_plain && self.harvested_plain_merged.insert(canonical.to_path_buf()) {
-                self.contract_seed.merge(cached.0.clone());
+        toks: &[lexer::Token],
+    ) -> FileBindings {
+        let parent = canonical
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let mut bindings = FileBindings {
+            seed: parser::ContractSeed::default(),
+            macros: Vec::new(),
+            plain_imports: Vec::new(),
+            alias_maps: Vec::new(),
+            fn_providers: Vec::new(),
+        };
+        // Closure23: this file's own top-level names
+        // win the plain macro name over an imported
+        // macro (which stays qualified).
+        let own_names = scan_own_decl_names(toks);
+        let mut provided_macros: Vec<String> = own_names.clone();
+        let mut seeded_macro_names: Vec<String> = Vec::new();
+        let mut seed_macro = |bindings: &mut FileBindings, m: parser::MacroDecl| {
+            // Closure24: seed the macro's hidden
+            // sibling closure alongside it, so its
+            // body expands in its defining scope
+            // however it was imported.
+            let siblings = m.hidden_siblings.clone();
+            if !seeded_macro_names.contains(&m.name) {
+                seeded_macro_names.push(m.name.clone());
+                bindings.macros.push(m);
             }
-            return Some(cached);
+            for sibling in siblings {
+                if !seeded_macro_names.contains(&sibling.name) {
+                    seeded_macro_names.push(sibling.name.clone());
+                    bindings.macros.push(sibling);
+                }
+            }
+        };
+        for import in scan_imports(toks) {
+            if import.cfg.as_deref().is_some_and(|cfg| !cfg_matches(cfg)) {
+                continue;
+            }
+            let Ok(identity) = self.import_identity(&import.rel, &parent) else {
+                continue;
+            };
+            match &import.kind {
+                ScannedKind::Plain | ScannedKind::Reexport => {
+                    let assignment = self.assign_plain(&identity);
+                    let export = &assignment.export;
+                    let qualifier = if identity.qualifier_authored {
+                        identity.qualifier.clone()
+                    } else {
+                        assignment
+                            .prefix
+                            .clone()
+                            .unwrap_or_else(|| identity.qualifier.clone())
+                    };
+                    // Closure23: a hyphenated qualifier
+                    // (`core-lib::name`) reaches the
+                    // import alongside its sanitized
+                    // form, unless a disambiguated
+                    // prefix replaced the derived
+                    // qualifier (then the hyphenated
+                    // form would be ambiguous).
+                    let mut qualifiers = vec![qualifier.clone()];
+                    if identity.qualifier_raw != qualifier
+                        && (identity.qualifier_authored || qualifier == identity.qualifier)
+                    {
+                        qualifiers.push(identity.qualifier_raw.clone());
+                    }
+                    // Contract seed in three owner views:
+                    // final names, plain names (the
+                    // first provider in this file binds
+                    // them; merge_first keeps it), and
+                    // `qualifier$` names for a subclass
+                    // written `extends qualifier::Base`.
+                    bindings.seed.merge_first(export.seed.clone());
+                    let plain_view: RenameMap = export
+                        .decls
+                        .iter()
+                        .filter(|(original, target)| original != target)
+                        .map(|(original, target)| (target.clone(), original.clone()))
+                        .collect();
+                    if !plain_view.is_empty() {
+                        bindings
+                            .seed
+                            .merge_first(export.seed.renamed_owners(&plain_view));
+                    }
+                    for qualifier in &qualifiers {
+                        let qualifier_view: RenameMap = export
+                            .decls
+                            .iter()
+                            .map(|(original, target)| {
+                                (target.clone(), format!("{qualifier}${original}"))
+                            })
+                            .collect();
+                        bindings
+                            .seed
+                            .merge_first(export.seed.renamed_owners(&qualifier_view));
+                    }
+                    // Macros: the first provider binds
+                    // the plain name; every import also
+                    // seeds `qualifier::name`, preferring
+                    // the re-exported macro of that name.
+                    let mut qualified: Vec<&parser::MacroDecl> =
+                        export.macros_reexport.iter().collect();
+                    for m in &export.macros_plain {
+                        if !qualified.iter().any(|q| q.name == m.name) {
+                            qualified.push(m);
+                        }
+                    }
+                    let sibling_names: Vec<String> =
+                        qualified.iter().map(|m| m.name.clone()).collect();
+                    for m in &export.macros_plain {
+                        if !provided_macros.contains(&m.name) {
+                            provided_macros.push(m.name.clone());
+                            seed_macro(&mut bindings, m.clone());
+                        }
+                    }
+                    for qualifier in &qualifiers {
+                        for m in &qualified {
+                            let mut m = (*m).clone();
+                            let sibling_map: RenameMap = sibling_names
+                                .iter()
+                                .map(|name| {
+                                    (
+                                        format!("$macro${name}"),
+                                        format!("$macro${qualifier}::{name}"),
+                                    )
+                                })
+                                .collect();
+                            let mut bound = m.params.clone();
+                            rename_expr(&mut m.body, &sibling_map, &mut bound);
+                            m.name = format!("{qualifier}::{}", m.name);
+                            seed_macro(&mut bindings, m);
+                        }
+                        bindings.alias_maps.push((
+                            qualifier.clone(),
+                            export
+                                .decls_all
+                                .iter()
+                                .map(|(original, target)| (original.clone(), target.clone()))
+                                .collect(),
+                        ));
+                    }
+                    for provider in &export.fn_providers {
+                        if !bindings.fn_providers.contains(provider) {
+                            bindings.fn_providers.push(provider.clone());
+                        }
+                    }
+                    bindings.plain_imports.push((
+                        export
+                            .decls
+                            .iter()
+                            // Closure23r2: a pinned function
+                            // target is not a plain-binding
+                            // rename: the plain name stays
+                            // the overload set across files,
+                            // and only `qualifier::name`
+                            // reaches the pinned declaration.
+                            .filter(|(original, target)| {
+                                original != target && !target.contains("$pin$")
+                            })
+                            .map(|(original, target)| (original.clone(), target.clone()))
+                            .collect(),
+                        export
+                            .decls
+                            .iter()
+                            .map(|(original, _)| original.clone())
+                            .collect(),
+                    ));
+                }
+                ScannedKind::Alias(alias) => {
+                    // Closure23: a hyphenated alias
+                    // (`as core-lib`) mangles under its
+                    // sanitized form; both spellings
+                    // reach the import qualified.
+                    let prefix = sanitize_ident(alias);
+                    let mut qualifiers = vec![alias.clone()];
+                    if prefix != *alias {
+                        qualifiers.push(prefix.clone());
+                    }
+                    let export = self.rich_export(&identity);
+                    let mut map: RenameMap = RenameMap::new();
+                    for (original, target) in &export.decls_all {
+                        map.insert(original.clone(), format!("{prefix}${original}"));
+                        if !export.own_collides(original, target) {
+                            map.insert(target.clone(), format!("{prefix}${original}"));
+                        }
+                    }
+                    for owner in export.seed.owner_names() {
+                        let original = owner.rsplit('$').next().unwrap_or(&owner).to_string();
+                        map.entry(owner)
+                            .or_insert_with(|| format!("{prefix}${original}"));
+                    }
+                    bindings.seed.merge_first(export.seed.renamed(&map, true));
+                    for qualifier in &qualifiers {
+                        if *qualifier != prefix {
+                            let raw_view: RenameMap = export
+                                .decls_all
+                                .iter()
+                                .map(|(original, _)| {
+                                    (
+                                        format!("{prefix}${original}"),
+                                        format!("{qualifier}${original}"),
+                                    )
+                                })
+                                .collect();
+                            bindings.seed.merge_first(
+                                export.seed.renamed(&map, true).renamed_owners(&raw_view),
+                            );
+                        }
+                    }
+                    let sibling_names: Vec<String> =
+                        export.macros_plain.iter().map(|m| m.name.clone()).collect();
+                    for qualifier in &qualifiers {
+                        for m in &export.macros_plain {
+                            let mut m = m.clone();
+                            let mut body_map = map.clone();
+                            for name in &sibling_names {
+                                body_map.insert(
+                                    format!("$macro${name}"),
+                                    format!("$macro${qualifier}::{name}"),
+                                );
+                            }
+                            let mut bound = m.params.clone();
+                            rename_expr(&mut m.body, &body_map, &mut bound);
+                            m.name = format!("{qualifier}::{}", m.name);
+                            seed_macro(&mut bindings, m);
+                        }
+                        bindings.alias_maps.push((
+                            qualifier.clone(),
+                            export
+                                .decls_all
+                                .iter()
+                                .map(|(original, _)| {
+                                    (original.clone(), format!("{prefix}${original}"))
+                                })
+                                .collect(),
+                        ));
+                    }
+                }
+                ScannedKind::Names(names) | ScannedKind::ReexportNames(names) => {
+                    let export = self.rich_export(&identity);
+                    let mut map: RenameMap = RenameMap::new();
+                    for (name, renamed) in names {
+                        let target_name = renamed.clone().unwrap_or_else(|| name.clone());
+                        // Closure24: a selected function
+                        // whose visible name is pinned
+                        // loads under a hidden name, so a
+                        // plain reference to it in this
+                        // file resolves to this copy
+                        // alone (see `hidden_decl_name`).
+                        let is_fn = export.fn_decls.contains(name);
+                        let final_target = if is_fn
+                            && self.pin_names.contains(&target_name)
+                            && export
+                                .decls_all
+                                .iter()
+                                .filter(|(original, _)| original == name)
+                                .count()
+                                == 1
+                        {
+                            hidden_decl_name(canonical, &target_name)
+                        } else {
+                            target_name.clone()
+                        };
+                        if is_fn {
+                            for key in &export.decl_keys {
+                                if let Some(key) = renamed_decl_key(key, name, &target_name) {
+                                    let provider = (target_name.clone(), final_target.clone(), key);
+                                    if !bindings.fn_providers.contains(&provider) {
+                                        bindings.fn_providers.push(provider);
+                                    }
+                                }
+                            }
+                        }
+                        map.insert(name.clone(), final_target.clone());
+                        if let Some((_, target)) = export
+                            .decls_all
+                            .iter()
+                            .find(|(original, _)| original == name)
+                        {
+                            if !export.own_collides(name, target) {
+                                map.insert(target.clone(), final_target);
+                            }
+                        }
+                    }
+                    // Closure24: unselected copy
+                    // declarations bind deterministic
+                    // hidden names (see
+                    // `hidden_names_copy_decl_name`), so
+                    // a selected macro body or contract
+                    // clause referencing one resolves,
+                    // and the seed is not dropped for
+                    // mentioning it.
+                    for (original, target) in &export.decls_all {
+                        let hidden = hidden_names_copy_decl_name(
+                            canonical,
+                            &identity.entry,
+                            names,
+                            original,
+                        );
+                        map.entry(original.clone())
+                            .or_insert_with(|| hidden.clone());
+                        if !export.own_collides(original, target) {
+                            map.entry(target.clone()).or_insert(hidden);
+                        }
+                    }
+                    bindings.seed.merge_first(export.seed.renamed(&map, true));
+                    for (name, renamed) in names {
+                        let found = export
+                            .macros_plain
+                            .iter()
+                            .chain(export.macros_reexport.iter())
+                            .find(|m| &m.name == name);
+                        if let Some(m) = found {
+                            let mut m = m.clone();
+                            let mut bound = m.params.clone();
+                            rename_expr(&mut m.body, &map, &mut bound);
+                            if let Some(renamed) = renamed {
+                                m.name = renamed.clone();
+                            }
+                            if !provided_macros.contains(&m.name) {
+                                provided_macros.push(m.name.clone());
+                                seed_macro(&mut bindings, m);
+                            }
+                        }
+                    }
+                    bindings.plain_imports.push((
+                        RenameMap::new(),
+                        names
+                            .iter()
+                            .map(|(name, renamed)| renamed.clone().unwrap_or_else(|| name.clone()))
+                            .collect(),
+                    ));
+                }
+            }
         }
-        if !self.harvested.insert(canonical.to_path_buf()) {
-            return None;
-        }
-        let src = std::fs::read_to_string(canonical).ok()?;
-        let toks = lexer::lex(&src).ok()?;
-        self.harvest_contracts(canonical, &toks);
-        // Closure batch 19: every imported file is
-        // pre-parsed, not only contract-bearing ones, so
-        // compile-time reflection types (struct/enum/class
-        // fields) harvest across files like contracts do.
-        // A file that fails this pre-parse reports its
-        // error in the real load; here it simply seeds
-        // nothing.
-        let mut file_parser = parser::Parser::new(toks);
-        file_parser.set_source_name(&canonical.display().to_string());
-        file_parser.seed_contracts(&self.contract_seed);
-        let prog = file_parser.parse_program().ok()?;
-        let seed = file_parser.contract_seed();
-        let decls: Vec<String> = prog.items.iter().filter_map(decl_name).collect();
-        if merge_plain && self.harvested_plain_merged.insert(canonical.to_path_buf()) {
-            self.contract_seed.merge(seed.clone());
-        }
-        self.harvested_seeds
-            .insert(canonical.to_path_buf(), (seed.clone(), decls.clone()));
-        Some((seed, decls))
+        bindings
     }
 
     /// Load one file and, recursively, its imports. `source` overrides
@@ -1988,7 +5508,7 @@ impl Loader {
                 id
             }
         };
-        let src = match source {
+        let mut src = match source {
             Some(s) => s.to_string(),
             None => std::fs::read_to_string(canonical).map_err(|e| {
                 vec![FileDiag::new(
@@ -2001,22 +5521,58 @@ impl Loader {
                 )]
             })?,
         };
+        // Closure23 round 2: automatic generated-output
+        // include wiring. When this file is the entry
+        // of a package declaring `[build] include =
+        // ["generated.yev"]`, the generated files are
+        // imported into the entry without the entry
+        // naming them: one `import "generated:<file>";`
+        // per include is appended in memory (appended,
+        // not prepended, so the entry's own line
+        // numbers do not move; the loader's import
+        // scan, macro/contract seeds and plain bindings
+        // all see the appended imports exactly as if
+        // written). This applies however the entry is
+        // loaded — the package's own build/test, or a
+        // consumer importing the package — after the
+        // build script has run. It never applies while
+        // compiling a build script itself (the output
+        // does not exist yet), and a manifest that
+        // cannot be read injects nothing (the load
+        // that needs the manifest reports it).
+        if !build_script_build() {
+            if let Some(parent) = canonical.parent() {
+                if let Ok(Some(ctx)) = self.declared_context(parent) {
+                    let entry_path = ctx.dir.join(&ctx.manifest.entry);
+                    let is_entry = entry_path
+                        .canonicalize()
+                        .is_ok_and(|entry| entry == canonical);
+                    if is_entry && !ctx.manifest.build_includes.is_empty() {
+                        if !src.ends_with('\n') {
+                            src.push('\n');
+                        }
+                        for include in &ctx.manifest.build_includes {
+                            src.push_str(&format!("import \"generated:{include}\";\n"));
+                        }
+                    }
+                }
+            }
+        }
         let toks = lexer::lex(&src).map_err(|errors| {
             errors
                 .into_iter()
                 .map(|d| FileDiag::new(display, d))
                 .collect::<Vec<_>>()
         })?;
-        // Contract inheritance across files: harvest the
-        // imports' contract declarations before parsing
-        // this file, then seed the parser with them.
-        self.harvest_contracts(canonical, &toks);
-        let (macro_seed, _, _) = self.harvest_macros(canonical, &toks);
-        // Closure11: pre-parse this file itself (when it
-        // mentions contracts) so an ancestor declared
-        // later in the same file is in the seed for the
-        // real parse. Errors are ignored here; the real
+        // Contract/macro seeds from this file's
+        // imports, assignment-aware (closure22), then
+        // this file itself pre-parsed (when it mentions
+        // contracts) so an ancestor declared later in
+        // the same file is in the seed for the real
+        // parse. Errors are ignored here; the real
         // parse below reports them.
+        let bindings = self.file_bindings(canonical, &toks);
+        let mut seed = bindings.seed.clone();
         if src.contains("requires")
             || src.contains("ensures")
             || src.contains("invariant")
@@ -2024,29 +5580,38 @@ impl Loader {
         {
             let mut pre_parser = parser::Parser::new(toks.clone());
             pre_parser.set_source_name(display);
-            pre_parser.seed_contracts(&self.contract_seed);
+            pre_parser.seed_contracts(&seed);
+            pre_parser.seed_macros(bindings.macros.clone());
             if pre_parser.parse_program().is_ok() {
-                let own_seed = pre_parser.contract_seed();
-                self.contract_seed.merge(own_seed);
+                seed.merge(pre_parser.own_contract_seed());
             }
         }
         let mut file_parser = parser::Parser::new(toks);
         file_parser.set_source_name(display);
-        file_parser.seed_contracts(&self.contract_seed);
-        file_parser.seed_macros(macro_seed);
+        file_parser.seed_contracts(&seed);
+        file_parser.seed_macros(bindings.macros.clone());
         let prog = file_parser
             .parse_program()
             .map_err(|e| vec![FileDiag::new(display, e)])?;
-        let harvested_seed = file_parser.contract_seed();
-        self.contract_seed.merge(harvested_seed);
+        // Closure23: own declarations colliding with a
+        // plain import's force that import to mangle
+        // on the restart pass.
+        let own_keys = decl_keys(&prog.items, &file_parser.defined_macros());
+        self.note_own_collisions(canonical, &own_keys);
         let parent = canonical
             .parent()
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| std::path::PathBuf::from("."));
         self.stack.push(canonical.to_path_buf());
-        let mut items = Vec::new();
-        let mut own_start = 0usize;
-        let mut aliases: Vec<String> = Vec::new();
+        // Own items are collected apart from imported
+        // ones (order preserved by slots) so this
+        // file's plain-binding renames and qualified
+        // maps rewrite only its own references.
+        enum Slot {
+            Imported(Vec<ast::Item>),
+            Own(Box<ast::Item>),
+        }
+        let mut slots: Vec<Slot> = Vec::new();
         let mut result: Result<(), Vec<FileDiag>> = Ok(());
         for item in prog.items {
             match item {
@@ -2056,14 +5621,8 @@ impl Loader {
                             continue;
                         }
                     }
-                    if let ast::ImportKind::Alias(a) = &kind {
-                        aliases.push(a.clone());
-                    }
-                    match self.load_import_kind(&rel, span, display, &parent, &kind) {
-                        Ok(sub) => {
-                            items.extend(sub);
-                            own_start = items.len();
-                        }
+                    match self.load_import_kind(&rel, span, display, canonical, &parent, &kind) {
+                        Ok(sub) => slots.push(Slot::Imported(sub)),
                         Err(e) => {
                             result = Err(e);
                             break;
@@ -2072,15 +5631,230 @@ impl Loader {
                 }
                 mut other => {
                     offset_item(&mut other, (file_id * LINE_OFFSET) as i64);
-                    items.push(other);
+                    slots.push(Slot::Own(Box::new(other)));
                 }
             }
         }
         self.stack.pop();
         result?;
-        for alias in &aliases {
-            let _ = own_start;
-            rewrite_alias_refs(&mut items, alias);
+        // Closure23r2: record qualified function
+        // references to a plain target in this file's
+        // own items (and macro templates), for pin
+        // discovery on the restart pass.
+        {
+            let own_items: Vec<ast::Item> = slots
+                .iter()
+                .filter_map(|slot| match slot {
+                    Slot::Own(item) => Some((**item).clone()),
+                    Slot::Imported(_) => None,
+                })
+                .collect();
+            let macros = file_parser.defined_macros();
+            scan_qualified_fn_refs(
+                &own_items,
+                &macros,
+                &bindings.alias_maps,
+                &mut self.qualified_fn_names,
+            );
+        }
+        // Closure24: plain-reference scope. A plain
+        // reference in this file resolves among
+        // exactly the free-function providers visible
+        // here: its own declarations plus its imports'
+        // plainly visible providers. Record plain
+        // references for pin discovery (a name the
+        // merged program declares more than once
+        // restarts the load pinned), and build the
+        // scope rewrite for names already pinned.
+        let is_root = self.root_entry.as_deref() == Some(canonical);
+        let assignment_pin = self
+            .plain_assignments
+            .get(canonical)
+            .and_then(|assignment| assignment.pin_prefix.clone());
+        let mut providers: Vec<(String, String, String)> = Vec::new();
+        {
+            let own_items: Vec<ast::Item> = slots
+                .iter()
+                .filter_map(|slot| match slot {
+                    Slot::Own(item) => Some((**item).clone()),
+                    Slot::Imported(_) => None,
+                })
+                .collect();
+            let own_fn_names: Vec<(String, String)> =
+                decl_keys(&own_items, &file_parser.defined_macros())
+                    .iter()
+                    .filter_map(|key| {
+                        let name = fn_provider_name(key, |rest| {
+                            own_items.iter().any(
+                                |item| matches!(item, ast::Item::Fn(decl) if decl.name == rest),
+                            )
+                        })?;
+                        Some((name.to_string(), key.clone()))
+                    })
+                    .collect();
+            for (name, key) in own_fn_names {
+                // The root file has no plain
+                // assignment: its own pinned
+                // declaration loads under a hidden
+                // name. A plain copy's own pinned
+                // declaration carries its pin suffix.
+                // Any other copy (mangled/rich) is
+                // renamed by its caller, references
+                // included, so the written name is
+                // the target here.
+                let target = if self.pin_names.contains(&name) && is_root {
+                    hidden_decl_name(canonical, &name)
+                } else if self.pin_names.contains(&name) {
+                    match &assignment_pin {
+                        Some(pin) => format!("{name}$pin${pin}"),
+                        None => name.clone(),
+                    }
+                } else {
+                    name.clone()
+                };
+                providers.push((name, target, key));
+            }
+            for provider in &bindings.fn_providers {
+                if !providers.contains(provider) {
+                    providers.push(provider.clone());
+                }
+            }
+            providers = visible_fn_providers(&providers);
+        }
+        {
+            let visible: std::collections::HashSet<String> =
+                providers.iter().map(|(name, _, _)| name.clone()).collect();
+            let mut own_items: Vec<ast::Item> = slots
+                .iter()
+                .filter_map(|slot| match slot {
+                    Slot::Own(item) => Some((**item).clone()),
+                    Slot::Imported(_) => None,
+                })
+                .collect();
+            for item in &mut own_items {
+                visit_plain_refs_item(item, &mut |name| {
+                    if visible.contains(name.as_str()) {
+                        self.plain_fn_names.insert(name.clone());
+                    }
+                });
+            }
+            // Macro templates defined here: their
+            // plain references bind this file's
+            // providers wherever they expand.
+            for decl in file_parser.defined_macros() {
+                let mut body = decl.body.clone();
+                let mut bound = decl.params.clone();
+                visit_plain_refs_expr(&mut body, &mut bound, &mut |name| {
+                    if visible.contains(name.as_str()) {
+                        self.plain_fn_names.insert(name.clone());
+                    }
+                });
+            }
+        }
+        // Root own pinned declarations (and their
+        // annotation records) load under the hidden
+        // name the scope rewrite targets.
+        if is_root && !self.pin_names.is_empty() {
+            for slot in &mut slots {
+                if let Slot::Own(item) = slot {
+                    match &mut **item {
+                        ast::Item::Fn(decl) if self.pin_names.contains(&decl.name) => {
+                            decl.name = hidden_decl_name(canonical, &decl.name.clone());
+                        }
+                        ast::Item::Const(decl) if decl.name.starts_with("$meta$") => {
+                            for kind in ["deprecated", "must_use", "allow_deprecated"] {
+                                let prefix = format!("$meta${kind}$");
+                                if let Some(key) = decl.name.clone().strip_prefix(&prefix) {
+                                    if self.pin_names.contains(key) {
+                                        decl.name =
+                                            format!("{prefix}{}", hidden_decl_name(canonical, key));
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        // Plain-binding renames in import order: a
+        // name this file itself declares, or an
+        // earlier import already provides, stays
+        // bound as it is.
+        let mut provided: Vec<String> = slots
+            .iter()
+            .filter_map(|slot| match slot {
+                Slot::Own(item) => decl_name(item).or_else(|| match &**item {
+                    ast::Item::Trait(t) => Some(t.name.clone()),
+                    _ => None,
+                }),
+                Slot::Imported(_) => None,
+            })
+            .collect();
+        for (rename, decls) in &bindings.plain_imports {
+            let filtered: RenameMap = rename
+                .iter()
+                // Closure24: a pinned function name
+                // is rewritten by the plain-scope
+                // pass below, among all its visible
+                // providers, not bound to the first
+                // provider here.
+                .filter(|(name, _)| !provided.contains(name) && !self.pin_names.contains(*name))
+                .map(|(name, target)| (name.clone(), target.clone()))
+                .collect();
+            if !filtered.is_empty() {
+                for slot in &mut slots {
+                    if let Slot::Own(item) = slot {
+                        rename_item(item, &filtered);
+                    }
+                }
+            }
+            for decl in decls {
+                if !provided.contains(decl) {
+                    provided.push(decl.clone());
+                }
+            }
+        }
+        for (alias, map) in &bindings.alias_maps {
+            for slot in &mut slots {
+                if let Slot::Own(item) = slot {
+                    rewrite_alias_refs(std::slice::from_mut(item.as_mut()), alias, map);
+                }
+            }
+        }
+        // Closure24: rewrite plain references to
+        // pinned names among this file's visible
+        // providers alone (a single provider's final
+        // declaration, or a scope-set name encoding
+        // several). Qualified references were already
+        // rewritten to their file's declaration
+        // above and do not match the written name.
+        if !self.pin_names.is_empty() {
+            let scope_map: RenameMap = self
+                .pin_names
+                .iter()
+                .filter_map(|name| {
+                    plain_scope_target(name, &providers).map(|target| (name.clone(), target))
+                })
+                .collect();
+            if !scope_map.is_empty() {
+                for slot in &mut slots {
+                    if let Slot::Own(item) = slot {
+                        visit_plain_refs_item(item, &mut |name| {
+                            if let Some(target) = scope_map.get(name.as_str()) {
+                                *name = target.clone();
+                            }
+                        });
+                    }
+                }
+            }
+        }
+        let mut items = Vec::new();
+        for slot in slots {
+            match slot {
+                Slot::Imported(sub) => items.extend(sub),
+                Slot::Own(item) => items.push(*item),
+            }
         }
         self.done.insert(canonical.to_path_buf());
         Ok(items)
@@ -2091,6 +5865,7 @@ impl Loader {
         rel: &str,
         span: diag::Span,
         importer_display: &str,
+        importer_entry: &std::path::Path,
         importer_dir: &std::path::Path,
         kind: &ast::ImportKind,
     ) -> Result<Vec<ast::Item>, Vec<FileDiag>> {
@@ -2100,81 +5875,159 @@ impl Loader {
                 diag::Diagnostic::new(span, "E101", msg),
             )]
         };
-        let dep_path = if let Some(pkg) = rel.strip_prefix("pkg:") {
-            match self.resolve_import(pkg, importer_dir) {
-                Ok(resolved) => {
-                    let entry = resolved.entry.clone();
-                    if !self
-                        .packages
-                        .iter()
-                        .any(|p| p.name == resolved.name && p.version == resolved.version)
-                    {
-                        self.packages.push(resolved);
-                    }
-                    entry
-                }
-                Err(e) => return Err(err(e)),
-            }
-        } else {
-            importer_dir.join(rel)
-        };
-        let canonical = dep_path.canonicalize().map_err(|e| {
-            err(format!(
-                "cannot read import `{rel}` ({}): {e}",
-                dep_path.display()
-            ))
-        })?;
-        if self.stack.contains(&canonical) {
+        let identity = self.import_identity(rel, importer_dir).map_err(err)?;
+        if self.stack.contains(&identity.entry) {
             return Err(err(format!(
                 "import cycle involving `{rel}` ({})",
-                dep_path.display()
+                identity.display
             )));
         }
-        let rich = matches!(kind, ast::ImportKind::Alias(_) | ast::ImportKind::Names(_));
-        if self.done.contains(&canonical) && !rich {
-            return Ok(Vec::new());
-        }
-        let was_done = self.done.contains(&canonical);
+        let rich = matches!(
+            kind,
+            ast::ImportKind::Alias(_)
+                | ast::ImportKind::Names(_)
+                | ast::ImportKind::ReexportNames(_)
+        );
         if rich {
-            // A rich import needs its own renamed copy even
-            // when the file was already loaded plainly, and
-            // must not mark the file plain-loaded.
-            self.done.remove(&canonical);
-        }
-        let mut items = self.load(&dep_path.display().to_string(), &canonical, None)?;
-        if rich {
-            if was_done {
-                self.done.insert(canonical.clone());
-            } else {
-                self.done.remove(&canonical);
-            }
+            // A rich subtree's declarations are all
+            // renamed; neither its plain assignments
+            // nor its files mark anything plain-loaded
+            // outside it.
+            let snapshot = self.registry_snapshot();
+            let export = self.rich_export(&identity);
+            let done_snapshot = self.done.clone();
+            self.done.remove(&identity.entry);
+            let loaded = self.load(&identity.display, &identity.entry, None);
+            self.done = done_snapshot;
+            self.registry_restore(snapshot);
+            let mut items = loaded?;
             self.rich_import_counter += 1;
             let counter = self.rich_import_counter;
-            let decls: Vec<String> = items.iter().filter_map(decl_name).collect();
             let mut map: RenameMap = RenameMap::new();
             match kind {
                 ast::ImportKind::Alias(alias) => {
-                    for d in &decls {
-                        map.insert(d.clone(), format!("{alias}${d}"));
+                    // Closure23: a hyphenated alias
+                    // mangles under its sanitized form.
+                    let alias = &sanitize_ident(alias);
+                    for (original, target) in &export.decls_all {
+                        map.insert(original.clone(), format!("{alias}${original}"));
+                        if !export.own_collides(original, target) {
+                            map.insert(target.clone(), format!("{alias}${original}"));
+                        }
+                    }
+                    for item in &items {
+                        if let Some(decl) = decl_name(item).or_else(|| match item {
+                            ast::Item::Trait(t) => Some(t.name.clone()),
+                            _ => None,
+                        }) {
+                            if !decl.starts_with('$') || hidden_decl_base(&decl).is_some() {
+                                // Closure23r2: a pinned
+                                // declaration renames to the
+                                // alias form of its base name.
+                                // Closure24: a hidden
+                                // declaration likewise.
+                                let base = decl
+                                    .split_once("$pin$")
+                                    .map(|(base, _)| base.to_string())
+                                    .or_else(|| {
+                                        hidden_decl_base(&decl).map(|base| base.to_string())
+                                    })
+                                    .unwrap_or_else(|| decl.clone());
+                                map.entry(decl.clone())
+                                    .or_insert_with(|| format!("{alias}${base}"));
+                            }
+                        }
                     }
                 }
-                ast::ImportKind::Names(names) => {
+                ast::ImportKind::Names(names) | ast::ImportKind::ReexportNames(names) => {
                     for (name, alias) in names {
                         let is_trait = items
                             .iter()
                             .any(|i| matches!(i, ast::Item::Trait(t) if &t.name == name));
-                        let is_macro = self
-                            .harvested_macros
-                            .get(&canonical)
-                            .is_some_and(|(ms, _)| ms.iter().any(|m| &m.name == name));
-                        if !decls.contains(name) && !is_trait && !is_macro {
+                        let is_macro = export
+                            .macros_plain
+                            .iter()
+                            .chain(export.macros_reexport.iter())
+                            .any(|m| &m.name == name);
+                        if !export
+                            .decls_all
+                            .iter()
+                            .any(|(original, _)| original == name)
+                            && !is_trait
+                            && !is_macro
+                        {
                             return Err(err(format!("import `{rel}` has no declaration `{name}`")));
                         }
-                        map.insert(name.clone(), alias.clone().unwrap_or_else(|| name.clone()));
+                        let target_name = alias.clone().unwrap_or_else(|| name.clone());
+                        // Closure24: a selected pinned
+                        // function loads under a hidden
+                        // name (matching `file_bindings`
+                        // and the export computation).
+                        let final_target = if export.fn_decls.contains(name)
+                            && self.pin_names.contains(&target_name)
+                            && export
+                                .decls_all
+                                .iter()
+                                .filter(|(original, _)| original == name)
+                                .count()
+                                == 1
+                        {
+                            hidden_decl_name(importer_entry, &target_name)
+                        } else {
+                            target_name.clone()
+                        };
+                        map.insert(name.clone(), final_target.clone());
+                        if let Some((_, target)) = export
+                            .decls_all
+                            .iter()
+                            .find(|(original, _)| original == name)
+                        {
+                            if !export.own_collides(name, target) {
+                                map.insert(target.clone(), final_target);
+                            }
+                        }
                     }
-                    for d in &decls {
-                        map.entry(d.clone())
-                            .or_insert_with(|| format!("$import{counter}${d}"));
+                    for (original, target) in &export.decls_all {
+                        // Closure24: unselected copy
+                        // declarations load under the
+                        // deterministic hidden name macro
+                        // bodies and contract clauses
+                        // bind (see
+                        // `hidden_names_copy_decl_name`).
+                        let hidden = hidden_names_copy_decl_name(
+                            importer_entry,
+                            &identity.entry,
+                            names,
+                            original,
+                        );
+                        map.entry(original.clone())
+                            .or_insert_with(|| hidden.clone());
+                        if !export.own_collides(original, target) {
+                            map.entry(target.clone()).or_insert(hidden);
+                        }
+                    }
+                    for item in &items {
+                        if let Some(decl) = decl_name(item) {
+                            if !decl.starts_with('$') || hidden_decl_base(&decl).is_some() {
+                                let base = decl
+                                    .split_once("$pin$")
+                                    .map(|(base, _)| base.to_string())
+                                    .or_else(|| {
+                                        hidden_decl_base(&decl).map(|base| base.to_string())
+                                    })
+                                    .unwrap_or_else(|| decl.clone());
+                                // A hidden declaration whose
+                                // base name was selected
+                                // renames to the selected
+                                // target; otherwise it is an
+                                // unselected copy declaration.
+                                let renamed = map
+                                    .get(&base)
+                                    .cloned()
+                                    .unwrap_or_else(|| format!("$import{counter}${base}"));
+                                map.entry(decl.clone()).or_insert(renamed);
+                            }
+                        }
                     }
                 }
                 _ => unreachable!(),
@@ -2184,8 +6037,152 @@ impl Loader {
             for item in &mut items {
                 rename_item(item, &map);
             }
+            return Ok(items);
         }
-        Ok(items)
+        // Plain / re-export: the assignment decided
+        // plain vs mangled when this entry was first
+        // plain-imported (in `file_bindings`, before
+        // the importer was parsed).
+        let assignment = self.assign_plain(&identity);
+        match &assignment.prefix {
+            None => {
+                if self.done.contains(&identity.entry) {
+                    return Ok(Vec::new());
+                }
+                let mut items = self.load(&identity.display, &identity.entry, None)?;
+                // Closure23r2: rename this entry's own
+                // pinned function declarations under
+                // their pin suffix. Inner copies already
+                // carry their own pinned/mangled/rich
+                // names and are untouched; plain
+                // references stay plain (the overload
+                // set), qualified references were
+                // rewritten to the pinned name through
+                // the importer's alias map.
+                if let Some(pin_prefix) = &assignment.pin_prefix {
+                    let own_fns: Vec<String> = self
+                        .raw_file(&identity.entry)
+                        .map(|raw| raw.fn_decls.clone())
+                        .unwrap_or_default();
+                    for item in &mut items {
+                        match item {
+                            ast::Item::Fn(f)
+                                if own_fns.contains(&f.name)
+                                    && self.pin_names.contains(&f.name) =>
+                            {
+                                f.name = format!("{}$pin${pin_prefix}", f.name);
+                            }
+                            // Annotation records follow
+                            // their pinned declaration, so
+                            // enforcement selects the same
+                            // overload the call selected.
+                            ast::Item::Const(c) if c.name.starts_with("$meta$") => {
+                                for kind in ["deprecated", "must_use", "allow_deprecated"] {
+                                    let prefix = format!("$meta${kind}$");
+                                    if let Some(key) = c.name.clone().strip_prefix(&prefix) {
+                                        if own_fns.iter().any(|name| name == key)
+                                            && self.pin_names.contains(key)
+                                        {
+                                            c.name = format!("{prefix}{key}$pin${pin_prefix}");
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(items)
+            }
+            Some(prefix) => {
+                if self
+                    .mangled_packages
+                    .contains_key(&(identity.entry.clone(), prefix.clone()))
+                {
+                    // This mangled copy is already
+                    // emitted; the importer's bindings
+                    // still name it.
+                    return Ok(Vec::new());
+                }
+                // The mangled subtree does not mark its
+                // files plain-loaded (a later plain
+                // import of a shared file still loads
+                // it plainly), but the mangled copy
+                // itself is remembered so a second
+                // importer shares it.
+                let done_snapshot = self.done.clone();
+                self.done.remove(&identity.entry);
+                let loaded = self.load(&identity.display, &identity.entry, None);
+                self.done = done_snapshot;
+                let mut items = loaded?;
+                let raw_decls: Vec<String> = self
+                    .raw_file(&identity.entry)
+                    .map(|raw| raw.decls.clone())
+                    .unwrap_or_default();
+                // Rename this entry's own declarations
+                // (and plain inner declarations not
+                // re-exported) under the prefix.
+                // Declarations already carrying a `$`
+                // (an inner mangled copy) keep their
+                // names: renaming them again would
+                // produce a two-`$` symbol downstream
+                // owner/method decoding misbinds, and
+                // the inner copy is shared. A
+                // re-exported plain declaration also
+                // keeps its plain name: the export
+                // target names that shared plain copy.
+                let reexport_targets: Vec<String> = assignment
+                    .export
+                    .decls
+                    .iter()
+                    .filter(|(original, _)| !raw_decls.contains(original))
+                    .map(|(_, target)| target.clone())
+                    .collect();
+                let mut map: RenameMap = RenameMap::new();
+                for item in &items {
+                    let decl = decl_name(item).or_else(|| match item {
+                        ast::Item::Trait(t) => Some(t.name.clone()),
+                        _ => None,
+                    });
+                    if let Some(decl) = decl {
+                        if !decl.contains('$') && !reexport_targets.contains(&decl) {
+                            map.insert(decl.clone(), format!("{prefix}${decl}"));
+                        } else if let Some(base) = hidden_decl_base(&decl) {
+                            // Closure24: a hidden
+                            // declaration in a mangled copy
+                            // renames under the prefix by
+                            // its base name, unless the
+                            // export target is the hidden
+                            // name itself.
+                            if !reexport_targets.contains(&decl) {
+                                map.insert(decl.clone(), format!("{prefix}${base}"));
+                                map.entry(base.to_string())
+                                    .or_insert_with(|| format!("{prefix}${base}"));
+                            }
+                        } else if let Some((base, _)) = decl.split_once("$pin$") {
+                            // Closure23r2: a pinned inner
+                            // declaration (and plain
+                            // references to its base name
+                            // in this subtree) renames
+                            // under the mangle prefix,
+                            // unless it is a re-exported
+                            // shared plain copy.
+                            if !reexport_targets.contains(&decl) {
+                                map.insert(decl.clone(), format!("{prefix}${base}"));
+                                map.entry(base.to_string())
+                                    .or_insert_with(|| format!("{prefix}${base}"));
+                            }
+                        }
+                    }
+                }
+                for item in &mut items {
+                    rename_item(item, &map);
+                }
+                self.mangled_packages
+                    .insert((identity.entry.clone(), prefix.clone()), map);
+                Ok(items)
+            }
+        }
     }
 }
 
@@ -2233,18 +6230,100 @@ fn frontend_opts_preferred(
     let canonical = root
         .canonicalize()
         .unwrap_or_else(|_| absolute_normalized(root));
-    let mut loader = Loader::new();
-    for pkg in preferred {
-        loader.preferred.entry(pkg.name.clone()).or_default().push((
-            pkg.version.clone(),
-            if pkg.local {
-                Some(pkg.dir.clone())
-            } else {
-                None
-            },
-        ));
-    }
-    let mut items = loader.load(path, &canonical, Some(src))?;
+    // Closure21: a test build's full-graph resolution
+    // (set by `cmd_test`) applies when the caller did
+    // not pass its own preferred set.
+    let test_preferred;
+    let preferred = if preferred.is_empty() && test_build() {
+        test_preferred = TEST_PREFERRED.with(|cell| cell.borrow().clone());
+        &test_preferred
+    } else {
+        preferred
+    };
+    // Closure23: own-declaration collisions with a
+    // plain import are only known once the importing
+    // file is harvested, after its imports were
+    // assigned. Restart the load with the colliding
+    // entries forced to mangle (the own declaration
+    // keeps the plain name, the import is reached
+    // qualified); each restart forces at least one
+    // more entry, so this terminates.
+    let mut forced_mangle: std::collections::HashSet<std::path::PathBuf> =
+        std::collections::HashSet::new();
+    // Closure23r2: qualified overload pinning, learned
+    // the same way: a qualified reference to a plain
+    // function name that the merged program declares
+    // more than once restarts the load with that name
+    // pinned, so `qualifier::name` reaches its file's
+    // overload alone while the plain name stays the
+    // overload set. Each restart pins at least one
+    // more name, so this terminates.
+    let mut pin_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let (loader, mut items) = loop {
+        let mut loader = Loader::new();
+        loader.root_entry = Some(canonical.clone());
+        loader.forced_mangle = forced_mangle.clone();
+        loader.pin_names = pin_names.clone();
+        loader.graph_resolved = !preferred.is_empty()
+            || (test_build() && TEST_GRAPH_RESOLVED.with(|flag| flag.get()))
+            || build_script_build();
+        for pkg in preferred {
+            loader.preferred.entry(pkg.name.clone()).or_default().push((
+                pkg.version.clone(),
+                if pkg.local {
+                    Some(pkg.dir.clone())
+                } else {
+                    None
+                },
+            ));
+        }
+        let loaded = loader.load(path, &canonical, Some(src));
+        let newly_discovered: Vec<std::path::PathBuf> = loader
+            .discovered_mangle
+            .difference(&forced_mangle)
+            .cloned()
+            .collect();
+        let newly_pinned: Vec<String> = match &loaded {
+            Ok(items) => {
+                // Closure24: qualified references and
+                // plain references alike pin a name
+                // the merged program declares more
+                // than once (plain copies, pinned
+                // copies and hidden renamed copies
+                // all count as declarations of it).
+                let decl_count = |name: &str| {
+                    items
+                        .iter()
+                        .filter(|item| match item {
+                            ast::Item::Fn(f) => {
+                                f.name == name
+                                    || f.name.starts_with(&format!("{name}$pin$"))
+                                    || hidden_decl_base(&f.name) == Some(name)
+                            }
+                            _ => false,
+                        })
+                        .count()
+                };
+                loader
+                    .qualified_fn_names
+                    .iter()
+                    .chain(loader.plain_fn_names.iter())
+                    .filter(|name| !pin_names.contains(*name) && decl_count(name) > 1)
+                    .cloned()
+                    .collect::<std::collections::HashSet<String>>()
+                    .into_iter()
+                    .collect()
+            }
+            Err(_) => Vec::new(),
+        };
+        if (newly_discovered.is_empty() && newly_pinned.is_empty())
+            || forced_mangle.len() + pin_names.len() >= 256
+        {
+            break (loader, loaded?);
+        }
+        forced_mangle.extend(newly_discovered);
+        pin_names.extend(newly_pinned);
+    };
     // Omitted default arguments in calls to imported free
     // functions (e.g. `assert(cond)` from std/core.yev) can
     // only be resolved once the imports are merged.
@@ -2320,21 +6399,21 @@ fn usage_text() -> String {
     format!(
         "yevc {VERSION} (YEV Stage 0 compiler)\n\
          usage:\n\
-         \x20 yevc check <file.yev> [--contracts=<level>] [--prove-contracts]\n\
+         \x20 yevc check <file.yev> [--contracts=<level>] [--prove-contracts] [--allow-build-scripts]\n\
          \x20 yevc emit-yir <file.yev> [--opt]\n\
          \x20 yevc emit-asm <file.yev> [--opt]\n\
          \x20 yevc emit-asm-aarch64 <file.yev> [--opt]\n\
          \x20 yevc build <file.yev> -o <output> [--opt] [--opt-stats] [--mode=debug|release|profile|sanitized|reproducible] [--lto] [--pgo=<profile.json>] [--size] [--debug-info] [--strip] [--linker=cc] [--debug-map] [--contracts=<level>]\n\
          \x20 yevc disasm <executable> [--check]\n\
-         \x20 yevc build <project-dir> [--locked] [--offline] [--frozen] [--features <a,b>] [--no-default-features]\n\
+         \x20 yevc build <project-dir> [--locked] [--offline] [--frozen] [--features <a,b>] [--no-default-features] [--allow-build-scripts]\n\
          \x20 yevc new <name>\n\
          \x20 yevc init [dir] [--name <name>]\n\
-         \x20 yevc run [<file.yev|project-dir>] [--contracts=<level>] [-- args...]\n\
-         \x20 yevc remove [<project-dir>] <name>\n\
+         \x20 yevc run [<file.yev|project-dir>] [--locked] [--offline] [--frozen] [--features <a,b>] [--no-default-features] [--allow-build-scripts] [-- args...]\n\
+         \x20 yevc remove [<project-dir>] <name> [--dev|--build]\n\
          \x20 yevc update [<project-dir>] [<name>]\n\
          \x20 yevc outdated [<project-dir>] [--json]\n\
          \x20 yevc vendor [<project-dir>] [--out <dir>]\n\
-         \x20 yevc lock [<project-dir>] [--check]\n\
+         \x20 yevc lock [<project-dir>] [--check] [--features <a,b>] [--no-default-features]\n\
          \x20 yevc package [<project-dir>] [-o <archive.tar>] [--sign-key <file>]\n\
          \x20 yevc clean [<project-dir>] [--dry-run]\n\
          \x20 yevc doctor [<project-dir>] [--json]\n\
@@ -2342,9 +6421,9 @@ fn usage_text() -> String {
          \x20 yevc generate <module|test|example> <name> [<project-dir>]\n\
          \x20 yevc sign <package-dir|project-dir|file> --key <file>\n\
          \x20 yevc fmt <file.yev> [--check | -w]\n\
-         \x20 yevc lint <file.yev>\n\
-         \x20 yevc doc <file.yev>\n\
-         \x20 yevc test <project-dir> [--coverage] [--coverage-imports] [--coverage-json] [--filter <substr>] [--list] [--junit <path>]\n\
+         \x20 yevc lint <file.yev> [--allow-build-scripts]\n\
+         \x20 yevc doc <file.yev> [--allow-build-scripts]\n\
+         \x20 yevc test <project-dir> [--coverage] [--coverage-imports] [--coverage-json] [--coverage-lcov <path>] [--filter <substr>] [--exact] [--list] [--junit <path>] [--timeout-ms <ms>] [--locked] [--offline] [--frozen] [--features <a,b>] [--no-default-features] [--allow-build-scripts]\n\
          \x20 yevc publish <project-dir> <registry-dir> [--sign-key <file>]\n\
          \x20 yevc publish <project-dir> https://<registry-host> --sign-key <file>\n\
          \x20 yevc yank <name> <version> <registry-dir|https://<registry-host>>\n\
@@ -2367,7 +6446,7 @@ fn usage_text() -> String {
          \x20 yevc registry witness-init <registry-dir>\n\
          \x20 yevc registry checkpoint <registry-dir|https://…>\n\
          \x20 yevc registry witness <https://…> --key <witness.yevkey> [--name <name>]\n\
-         \x20 yevc add <project-dir> <name> [<requirement>]\n\
+         \x20 yevc add <project-dir> [<name> [<requirement>]] [--dev|--build] [--optional] [--features <a,b>] [--no-default-features] [--path <dir>] [--rename <alias>] [--package <real>] [--target <target>]\n\
          \x20 yevc keygen <key-file>\n\
          \x20 yevc verify <package-dir>\n\
          \x20 yevc sbom <project-dir> [--format cyclonedx|spdx] [-o <file>]\n\
@@ -2395,6 +6474,13 @@ fn usage_text() -> String {
          \x20 https fetch/publish verify certificates against YEV_REGISTRY_CA_FILE\n\
          \x20 or the system CA bundle (no skip-verify); YEV_ALLOW_YANKED=1 resolves\n\
          \x20 yanked versions only to reproduce an existing lockfile\n\
+         build scripts: [package] build = \"build.yev\" (or [build] script / [scripts] build) runs\n\
+         \x20 only with --allow-build-scripts (or YEV_ALLOW_BUILD_SCRIPTS=1), cleared env,\n\
+         \x20 output in build/build-out/<name>-<version> ($YEV_BUILD_OUT_DIR), in an OS sandbox\n\
+         \x20 where available (Linux Landlock/seccomp/namespaces, probed and reported);\n\
+         \x20 [build] permissions gates network/storage-read/env/clock builtins (default\n\
+         \x20 log + storage-write); [build] include = [\"generated.yev\"] wires generated\n\
+         \x20 output into the entry; import \"generated:generated.yev\"; names it anywhere\n\
          \x20 yevc --help | --version\n\
          contracts: --contracts=off|pre|ensure|invariant|all (default all, or YEV_CONTRACTS)\n\
          exit codes: 0 success, 1 compile/test/lint/format errors, 2 usage or I/O errors\n"
@@ -2436,6 +6522,57 @@ fn main() -> ExitCode {
                 return usage_error("--version takes no arguments");
             }
             println!("yevc {VERSION}");
+            return ExitCode::SUCCESS;
+        }
+        // Closure23 round 2: throwaway child that
+        // reports which OS sandbox layers this machine
+        // offers for build scripts (see
+        // `build_sandbox_caps`). Not a user command.
+        "__build-sandbox-probe" => {
+            let caps = build_sandbox_linux::probe();
+            println!(
+                "landlock={} landlock_known={} seccomp={} namespaces={} platform={} applied={}",
+                caps.landlock_abi,
+                LANDLOCK_KNOWN_ABI,
+                caps.seccomp as u8,
+                caps.namespaces as u8,
+                std::env::consts::OS,
+                sandbox_plan_for(std::env::consts::OS, caps).applied
+            );
+            return ExitCode::SUCCESS;
+        }
+        // Closure24: the per-platform build-script
+        // sandbox decision, by name (see
+        // `sandbox_plan_for`). Not a user command; the
+        // check script and `yevc audit`/`doctor`
+        // reporting read the same decision text.
+        "__build-sandbox-plan" => {
+            let platform = args
+                .get(2)
+                .map(|s| s.as_str())
+                .unwrap_or(std::env::consts::OS);
+            let caps = if platform == std::env::consts::OS {
+                build_sandbox_caps()
+            } else {
+                BuildSandboxCaps::default()
+            };
+            let plan = sandbox_plan_for(platform, caps);
+            println!("platform={}", plan.platform);
+            println!("applied={}", plan.applied);
+            println!("decision={}", plan.decision);
+            match platform {
+                "macos" => print!(
+                    "{}",
+                    macos_seatbelt_profile(
+                        std::path::Path::new("<out-dir>"),
+                        std::path::Path::new("<script-binary>"),
+                        &[std::path::PathBuf::from("<package-tree>")],
+                        false,
+                    )
+                ),
+                "windows" => println!("{}", windows_job_plan(60_000, false)),
+                _ => {}
+            }
             return ExitCode::SUCCESS;
         }
         "lsp" => {
@@ -2537,6 +6674,7 @@ fn main() -> ExitCode {
         "publish" => return cmd_publish_args(rest),
         "yank" => return cmd_yank_args(rest, true),
         "unyank" => return cmd_yank_args(rest, false),
+        "add" => return cmd_add_args(rest),
         "registry" => return cmd_registry(rest),
         "init" => return cmd_init(rest),
         "run" => return cmd_run(rest),
@@ -2562,12 +6700,37 @@ fn main() -> ExitCode {
             .map(|a| usage_error(&format!("unknown flag `{a}` for `{cmd}`")))
     };
     match cmd {
-        "new" | "lint" | "doc" | "check" => {
+        "new" => {
             if rest.len() != 1 {
-                return usage_error(&format!("`{cmd}` takes exactly one argument"));
+                return usage_error("`new` takes exactly one argument");
             }
             if let Some(code) = no_flags(rest) {
                 return code;
+            }
+        }
+        // Closure24: check/lint/doc accept
+        // `--allow-build-scripts` so checking an entry
+        // whose `[build] include` output does not
+        // exist yet can run the script first (with
+        // the same explicit approval build/test
+        // require) instead of only reporting the
+        // missing generated file.
+        "lint" | "doc" | "check" => {
+            let positional: Vec<&String> = rest
+                .iter()
+                .filter(|a| a.as_str() != "--allow-build-scripts")
+                .collect();
+            if positional.len() != 1
+                || rest
+                    .iter()
+                    .any(|a| a.starts_with('-') && a.as_str() != "--allow-build-scripts")
+            {
+                return usage_error(&format!(
+                    "`{cmd}` takes one file argument and optional --allow-build-scripts"
+                ));
+            }
+            if rest.iter().any(|a| a == "--allow-build-scripts") {
+                std::env::set_var("YEV_ALLOW_BUILD_SCRIPTS", "1");
             }
         }
         "emit-yir" | "emit-asm" | "emit-asm-aarch64" => {
@@ -2582,16 +6745,6 @@ fn main() -> ExitCode {
                 ));
             }
         }
-        "add" => {
-            if rest.len() != 2 && rest.len() != 3 {
-                return usage_error("`add` takes <project-dir> <name> [<requirement>]");
-            }
-            // A requirement may start with `^`, `~`, `>`, `<`, `=`
-            // or a digit; only the project/name may not be flags.
-            if rest[0].starts_with('-') || rest[1].starts_with('-') {
-                return usage_error("`add` takes <project-dir> <name> [<requirement>]");
-            }
-        }
         "fmt" => return cmd_fmt(rest),
         "test" => return cmd_test(rest),
         "build" => return cmd_build(rest),
@@ -2599,16 +6752,22 @@ fn main() -> ExitCode {
     }
     match cmd {
         "new" => cmd_new(&rest[0]),
-        "lint" => cmd_lint(&rest[0]),
-        "doc" => cmd_doc(&rest[0]),
-        "add" => cmd_add(&rest[0], &rest[1], rest.get(2).map(|s| s.as_str())),
+        "lint" => cmd_lint(rest.iter().find(|a| !a.starts_with('-')).unwrap()),
+        "doc" => cmd_doc(rest.iter().find(|a| !a.starts_with('-')).unwrap()),
         _ => {
             // check / emit-*
             let emit_opt = rest.iter().any(|a| a == "--opt");
             let path = rest
                 .iter()
-                .find(|a| a.as_str() != "--opt")
+                .find(|a| a.as_str() != "--opt" && a.as_str() != "--allow-build-scripts")
                 .unwrap_or(&rest[0]);
+            // Closure24: run approved build scripts /
+            // report missing generated includes before
+            // the frontend sees the entry (check and
+            // emit-* alike).
+            if let Err(code) = prepare_entry_generated(path, cmd) {
+                return code;
+            }
             let src = match read_source(path) {
                 Ok(s) => s,
                 Err(code) => return code,
@@ -2789,6 +6948,46 @@ fn cmd_disasm(args: &[String]) -> ExitCode {
     }
 }
 
+/// Parse one `--features <a,b>` / `--features=<a,b>`
+/// occurrence at `args[i]` (closure21: shared by
+/// build/test/run/add). Entries may be root features,
+/// `dep/feature` or weak `dep?/feature` requests.
+/// Returns the next index, or a usage error.
+fn parse_features_flag(
+    args: &[String],
+    i: usize,
+    cmd: &str,
+    features: &mut Vec<String>,
+) -> Result<usize, ExitCode> {
+    let (value, next) = if args[i] == "--features" {
+        match args.get(i + 1) {
+            Some(value) => (value.clone(), i + 2),
+            None => {
+                return Err(usage_error(&format!(
+                    "`{cmd} --features` takes a comma-separated feature list"
+                )))
+            }
+        }
+    } else if let Some(value) = args[i].strip_prefix("--features=") {
+        (value.to_string(), i + 1)
+    } else {
+        return Err(usage_error(&format!(
+            "unknown flag `{}` for `{cmd}`",
+            args[i]
+        )));
+    };
+    for feature in value.split(',') {
+        let feature = feature.trim();
+        if feature.is_empty() {
+            return Err(usage_error(&format!(
+                "`{cmd} --features` takes a comma-separated feature list"
+            )));
+        }
+        features.push(feature.to_string());
+    }
+    Ok(next)
+}
+
 fn cmd_build(args: &[String]) -> ExitCode {
     let Some(first) = args.first() else {
         return usage_error("`build` takes a file or project directory");
@@ -2812,37 +7011,20 @@ fn cmd_build(args: &[String]) -> ExitCode {
                     offline = true;
                 }
                 "--no-default-features" => allow_default = false,
-                "--features" => {
-                    let Some(value) = args.get(i + 1) else {
-                        return usage_error(
-                            "`build --features` takes a comma-separated feature list",
-                        );
-                    };
-                    for feature in value.split(',') {
-                        let feature = feature.trim();
-                        if feature.is_empty() {
-                            return usage_error(
-                                "`build --features` takes a comma-separated feature list",
-                            );
-                        }
-                        features.push(feature.to_string());
-                    }
-                    i += 1;
-                }
+                "--allow-build-scripts" => std::env::set_var("YEV_ALLOW_BUILD_SCRIPTS", "1"),
+                "--features" => match parse_features_flag(args, i, "build", &mut features) {
+                    Ok(next) => i = next - 1,
+                    Err(code) => return code,
+                },
                 other if other.starts_with("--features=") => {
-                    for feature in other["--features=".len()..].split(',') {
-                        let feature = feature.trim();
-                        if feature.is_empty() {
-                            return usage_error(
-                                "`build --features` takes a comma-separated feature list",
-                            );
-                        }
-                        features.push(feature.to_string());
+                    match parse_features_flag(args, i, "build", &mut features) {
+                        Ok(next) => i = next - 1,
+                        Err(code) => return code,
                     }
                 }
                 other => {
                     return usage_error(&format!(
-                        "unknown flag `{other}` for `build <project-dir>` (supported: --locked, --offline, --frozen, --features <a,b>, --no-default-features)"
+                        "unknown flag `{other}` for `build <project-dir>` (supported: --locked, --offline, --frozen, --features <a,b>, --no-default-features, --allow-build-scripts)"
                     ));
                 }
             }
@@ -3275,6 +7457,26 @@ fn cmd_new(name: &str) -> ExitCode {
     }
 }
 
+/// Closure24: import seeds (macros and contract/
+/// reflection seed) for formatting one file, from
+/// the imports resolvable on disk. An unresolved
+/// import contributes nothing: formatting still
+/// works for a file whose imports do not exist,
+/// unless it uses a macro or reflection type from
+/// one of them, which then refuses as before.
+pub(crate) fn fmt_import_seeds(
+    path: &std::path::Path,
+    toks: &[lexer::Token],
+) -> (Vec<parser::MacroDecl>, parser::ContractSeed) {
+    let canonical = path
+        .canonicalize()
+        .unwrap_or_else(|_| absolute_normalized(path));
+    let mut loader = Loader::new();
+    loader.root_entry = Some(canonical.clone());
+    let bindings = loader.file_bindings(&canonical, toks);
+    (bindings.macros, bindings.seed)
+}
+
 fn cmd_fmt(args: &[String]) -> ExitCode {
     let mut path: Option<String> = None;
     let mut check = false;
@@ -3306,6 +7508,9 @@ fn cmd_fmt(args: &[String]) -> ExitCode {
     };
     // Format the single file as written: imports stay as statements
     // and need not exist on disk, and no type checking is required.
+    // Closure24: imports that do resolve seed the
+    // validation parse, so an imported macro or
+    // reflection type formats instead of refusing.
     let toks = match lexer::lex(&src) {
         Ok(t) => t,
         Err(errors) => {
@@ -3318,7 +7523,12 @@ fn cmd_fmt(args: &[String]) -> ExitCode {
     // Source-preserving parse: metaprogramming forms are kept
     // as written so they format instead of being refused or
     // printed as their expansion.
-    let prog = match parser::Parser::new(toks).for_formatting().parse_program() {
+    let (seeded_macros, seed) = fmt_import_seeds(std::path::Path::new(&path), &toks);
+    let mut file_parser = parser::Parser::new(toks).for_formatting();
+    file_parser.set_source_name(&path);
+    file_parser.seed_macros(seeded_macros);
+    file_parser.seed_contracts(&seed);
+    let prog = match file_parser.parse_program() {
         Ok(p) => p,
         Err(d) => {
             eprintln!("{}", d.render(&path));
@@ -3362,7 +7572,205 @@ fn cmd_fmt(args: &[String]) -> ExitCode {
     }
 }
 
+/// Closure24: checking an entry before its build
+/// script has run. When `path` is the entry of a
+/// package declaring `[build] include` (or the file
+/// itself names a `generated:` import) and the
+/// generated output does not exist yet:
+///
+/// - with explicit approval (`--allow-build-scripts`
+///   on check/lint/doc, or `YEV_ALLOW_BUILD_SCRIPTS=1`)
+///   the build scripts run first, exactly as
+///   `yevc build`/`test` run them (dependency order,
+///   sandbox, permission scan), and checking then
+///   sees the generated declarations;
+/// - without approval nothing runs, and the error
+///   names the package, the script, every missing
+///   generated include, its permissions and the
+///   sandbox decision, plus the exact remedy —
+///   instead of a loader error at a synthetic
+///   appended-import line.
+///
+/// A file that is not a package entry, a package
+/// without a build script, and output that already
+/// exists are all untouched: checking stays
+/// side-effect-free unless approval was given and
+/// generated output was actually missing. Existing
+/// (possibly stale) generated output is checked as
+/// it stands, as before; `yevc build` regenerates.
+fn prepare_entry_generated(path: &str, cmd: &str) -> Result<(), ExitCode> {
+    let file = std::path::Path::new(path);
+    let Ok(canonical) = file.canonicalize() else {
+        return Ok(()); // read_source reports it
+    };
+    let Some(parent) = canonical.parent() else {
+        return Ok(());
+    };
+    let mut cur = Some(parent);
+    let mut ctx = None;
+    while let Some(dir) = cur {
+        if dir.join("yev.toml").is_file() {
+            ctx = tools::project_context(dir).ok();
+            break;
+        }
+        cur = dir.parent();
+    }
+    let Some(ctx) = ctx else {
+        return Ok(());
+    };
+    let manifest = &ctx.manifest;
+    let Some(script) = &manifest.build_script else {
+        return Ok(());
+    };
+    let is_entry = ctx
+        .dir
+        .join(&manifest.entry)
+        .canonicalize()
+        .is_ok_and(|entry| entry == canonical);
+    let out_dir = ctx
+        .dir
+        .join("build")
+        .join("build-out")
+        .join(format!("{}-{}", manifest.name, manifest.version));
+    let missing: Vec<&String> = if is_entry {
+        manifest
+            .build_includes
+            .iter()
+            .filter(|include| !out_dir.join(include).is_file())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // Explicit `generated:` imports may sit in a
+    // plain file the entry imports, not only in the
+    // entry itself; scan the package's source trees.
+    let mut package_sources = String::new();
+    fn collect_sources(dir: &std::path::Path, depth: usize, out: &mut String) {
+        if depth == 0 {
+            return;
+        }
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    collect_sources(&path, depth - 1, out);
+                } else if path.extension().is_some_and(|e| e == "yev") {
+                    if let Ok(src) = std::fs::read_to_string(&path) {
+                        out.push_str(&src);
+                        out.push('\n');
+                    }
+                }
+            }
+        }
+    }
+    for tree in ["src", "lib"] {
+        collect_sources(&ctx.dir.join(tree), 6, &mut package_sources);
+    }
+    if package_sources.is_empty() {
+        package_sources = std::fs::read_to_string(&canonical).unwrap_or_default();
+    }
+    let names_generated = package_sources.contains("generated:");
+    if missing.is_empty() && !names_generated {
+        return Ok(());
+    }
+    // An explicit `generated:` import whose file
+    // already exists needs no script run either.
+    if missing.is_empty() && names_generated {
+        let mut any_missing = false;
+        for part in package_sources.split("generated:").skip(1) {
+            let name: String = part
+                .chars()
+                .take_while(|c| !matches!(c, '"' | '\'' | ';' | ' ' | '\t' | '\n'))
+                .collect();
+            if !name.is_empty() && !out_dir.join(&name).is_file() {
+                any_missing = true;
+            }
+        }
+        if !any_missing {
+            return Ok(());
+        }
+    }
+    if !build_scripts_allowed() {
+        eprintln!(
+            "yevc: cannot {cmd} {} yet: package `{}` {} declares build script \
+             `{script}` and generated output that does not exist:",
+            path, manifest.name, manifest.version
+        );
+        if missing.is_empty() {
+            eprintln!(
+                "yevc:   a `generated:` import in this file (output directory {})",
+                out_dir.display()
+            );
+        }
+        for include in &missing {
+            eprintln!(
+                "yevc:   [build] include `{include}` (expected at {})",
+                out_dir.join(include).display()
+            );
+        }
+        eprintln!(
+            "yevc: build script permissions: {}; sandbox: {}",
+            if manifest.build_permissions.is_empty() {
+                "log, storage-write (default)".to_string()
+            } else {
+                manifest.build_permissions.join(", ")
+            },
+            build_sandbox_caps()
+                .describe(manifest.build_permissions.iter().any(|p| p == "network"))
+        );
+        eprintln!(
+            "yevc: re-run as `yevc {cmd} {path} --allow-build-scripts` to run \
+             the build script first, or `yevc build {} --allow-build-scripts`, \
+             only if you trust this code",
+            ctx.dir.display()
+        );
+        return Err(ExitCode::from(1));
+    }
+    // Approved: resolve the pinned graph (so a
+    // dependency's build script runs too, in
+    // dependency order) and run the scripts exactly
+    // as build/test do.
+    let graph = match tools::resolve_project_graph_pinned(&ctx.dir) {
+        Ok((_, graph)) => graph,
+        Err(e) => {
+            eprintln!(
+                "yevc: cannot run the build script of `{}` before {cmd}: {e}",
+                manifest.name
+            );
+            return Err(ExitCode::from(1));
+        }
+    };
+    let targets = vec![(ctx.dir.clone(), manifest.clone())];
+    let code = run_build_scripts(&targets, &graph, &[]);
+    if code != ExitCode::SUCCESS {
+        return Err(code);
+    }
+    let still_missing: Vec<&String> = missing
+        .iter()
+        .copied()
+        .filter(|include| !out_dir.join(include).is_file())
+        .collect();
+    if !still_missing.is_empty() {
+        eprintln!(
+            "yevc: build script `{script}` of `{}` ran but did not produce \
+             the declared [build] include file(s): {} (expected in {})",
+            manifest.name,
+            still_missing
+                .iter()
+                .map(|i| format!("`{i}`"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            out_dir.display()
+        );
+        return Err(ExitCode::from(1));
+    }
+    Ok(())
+}
+
 fn cmd_lint(path: &str) -> ExitCode {
+    if let Err(code) = prepare_entry_generated(path, "lint") {
+        return code;
+    }
     let src = match read_source(path) {
         Ok(s) => s,
         Err(code) => return code,
@@ -3390,6 +7798,9 @@ fn cmd_lint(path: &str) -> ExitCode {
 }
 
 fn cmd_doc(path: &str) -> ExitCode {
+    if let Err(code) = prepare_entry_generated(path, "doc") {
+        return code;
+    }
     let src = match read_source(path) {
         Ok(s) => s,
         Err(code) => return code,
@@ -3464,14 +7875,36 @@ fn cmd_build_project_features(
         std::env::set_var("YEV_OFFLINE", "1");
     }
     let dirp = std::path::Path::new(dir);
-    let (ctx, resolved) =
-        match tools::resolve_project_graph_with_features(dirp, features, allow_default) {
-            Ok(pair) => pair,
-            Err(e) => {
-                eprintln!("yevc: {e}");
-                return ExitCode::from(1);
-            }
-        };
+    // Closure21/22 stage 9: resolve the pinned graph
+    // (dev + build + every optional) with the
+    // requested features for the build itself, which
+    // sees only the normal subset — a dev/build/
+    // unenabled-optional package cannot be imported
+    // by a normal build, and a dev-requested feature
+    // cannot enable an optional in it (resolver-v2).
+    // The lock is the canonical pinned graph (default
+    // features), so a feature build neither rewrites
+    // pin kinds nor finds the lock stale afterwards.
+    let (ctx, graph) = match tools::resolve_project_graph_scoped(
+        dirp,
+        features,
+        allow_default,
+        tools::GraphOptions::pinned(),
+    ) {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!("yevc: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let resolved: Vec<tools::ResolvedPackage> = graph.subset(tools::SCOPE_NORMAL);
+    let pinned = match tools::resolve_project_graph_pinned(dirp) {
+        Ok((_, pinned)) => pinned,
+        Err(e) => {
+            eprintln!("yevc: {e}");
+            return ExitCode::from(1);
+        }
+    };
     if let Err(e) = validate_manifest(&ctx.manifest, false) {
         eprintln!("yevc: {e}");
         return ExitCode::from(2);
@@ -3486,7 +7919,7 @@ fn cmd_build_project_features(
                 return ExitCode::from(1);
             }
             Some(lock) => {
-                if let Some(reason) = tools::lock_staleness(&ctx, lock, &resolved) {
+                if let Some(reason) = tools::lock_staleness_scoped(&ctx, lock, &pinned) {
                     eprintln!(
                         "yevc: --locked but yev.lock is stale: {reason}; run `yevc lock {dir}` to refresh it"
                     );
@@ -3505,6 +7938,14 @@ fn cmd_build_project_features(
         (Some(ws), true) => ws.members.clone(),
         _ => vec![(dirp.to_path_buf(), ctx.manifest.clone())],
     };
+    // Closure23 stage 9: build scripts run (with
+    // explicit approval) before anything compiles, so
+    // generated files in build/build-out/ are there
+    // for the entry to import.
+    let code = run_build_scripts(&targets, &graph, features);
+    if code != ExitCode::SUCCESS {
+        return code;
+    }
     for (target_dir, manifest) in &targets {
         // A workspace-root build checks library members (no `main`)
         // instead of failing them; a direct project build still
@@ -3516,7 +7957,7 @@ fn cmd_build_project_features(
     }
     if !locked {
         let lock_text = match &ctx.workspace {
-            Some(ws) => tools::workspace_lockfile_text(ws, &resolved),
+            Some(ws) => tools::workspace_lockfile_text_scoped(ws, &pinned),
             None => {
                 let entry_src = match std::fs::read(dirp.join(&ctx.manifest.entry)) {
                     Ok(bytes) => bytes,
@@ -3525,7 +7966,7 @@ fn cmd_build_project_features(
                         return ExitCode::from(2);
                     }
                 };
-                tools::lockfile_text(&ctx.manifest, &entry_src, &resolved)
+                tools::lockfile_text_scoped(&ctx.manifest, &entry_src, &pinned)
             }
         };
         let lock_path = ctx.lock_dir.join("yev.lock");
@@ -3535,6 +7976,1760 @@ fn cmd_build_project_features(
         }
     }
     ExitCode::SUCCESS
+}
+
+/// Closure23 stage 9 (spec §15.2 `scripts/plugins`,
+/// §14.2 build plugin, §15.3 plugin safety): build
+/// scripts. A package declares one with
+/// `[package] build = "build.yev"` (or `[build]
+/// script` / `[scripts] build`); it is a YEV program
+/// whose `pkg:` imports resolve only against the
+/// build-dependency subset of the graph, so
+/// `[build-dependencies]` finally have the import /
+/// code surface they exist for. Execution is never
+/// implicit: it requires explicit approval
+/// (`--allow-build-scripts` or
+/// `YEV_ALLOW_BUILD_SCRIPTS=1`), runs with a cleared
+/// environment (only `YEV_BUILD_*` variables, never
+/// inherited secrets), in its own output directory
+/// (`build/build-out/<name>-<version>`, also
+/// `$YEV_BUILD_OUT_DIR`), with stdin closed and a
+/// timeout (`YEV_BUILD_SCRIPT_TIMEOUT_MS`, default
+/// 60s). Declared `[build] permissions` gate the
+/// network / storage-read / env / clock builtin
+/// families in the script and its imported build
+/// packages (default grant: `log` + `storage-write`
+/// for the output directory); `extern` / `unsafe` /
+/// device builtins are always refused. Closure23
+/// round 2 adds the OS-level sandbox below
+/// (Landlock/seccomp/namespaces on Linux, probed and
+/// reported by name; honestly absent where the
+/// platform provides none). Approval stays explicit
+/// either way.
+fn build_scripts_allowed() -> bool {
+    matches!(
+        std::env::var("YEV_ALLOW_BUILD_SCRIPTS").as_deref(),
+        Ok("1") | Ok("true")
+    )
+}
+
+/// Packages whose build script must run for this
+/// build, in dependency order (a dependency's script
+/// before its dependent's, roots last): the build
+/// targets plus every resolved package visible in a
+/// normal/dev/build scope that declares one.
+/// Optional-only and non-host target packages never
+/// run a script on this host.
+fn collect_build_scripts(
+    targets: &[(std::path::PathBuf, tools::Manifest)],
+    graph: &tools::GraphResolution,
+) -> Vec<(std::path::PathBuf, tools::Manifest)> {
+    let mut all: Vec<(std::path::PathBuf, tools::Manifest)> = Vec::new();
+    let same_dir = |all: &[(std::path::PathBuf, tools::Manifest)], dir: &std::path::Path| {
+        let key = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        all.iter()
+            .any(|(d, _)| d.canonicalize().unwrap_or_else(|_| d.clone()) == key)
+    };
+    for pkg in &graph.packages {
+        let scopes = graph.scopes_of(pkg);
+        if scopes & (tools::SCOPE_NORMAL | tools::SCOPE_DEV | tools::SCOPE_BUILD) == 0 {
+            continue;
+        }
+        if let Ok(manifest) = tools::read_manifest(&pkg.dir) {
+            if manifest.build_script.is_some() && !same_dir(&all, &pkg.dir) {
+                all.push((pkg.dir.clone(), manifest));
+            }
+        }
+    }
+    for (dir, manifest) in targets {
+        if manifest.build_script.is_some() && !same_dir(&all, dir) {
+            all.push((dir.clone(), manifest.clone()));
+        }
+    }
+    // Dependency order by declared normal/build edges
+    // among the collected set; cycles (refused by the
+    // resolver for normal edges) fall back to the
+    // collected order for the remainder.
+    let mut ordered: Vec<(std::path::PathBuf, tools::Manifest)> = Vec::new();
+    let mut visiting: Vec<std::path::PathBuf> = Vec::new();
+    fn visit(
+        index: usize,
+        all: &[(std::path::PathBuf, tools::Manifest)],
+        ordered: &mut Vec<(std::path::PathBuf, tools::Manifest)>,
+        visiting: &mut Vec<std::path::PathBuf>,
+    ) {
+        let (dir, manifest) = &all[index];
+        if ordered.iter().any(|(d, _)| d == dir) || visiting.contains(dir) {
+            return;
+        }
+        visiting.push(dir.clone());
+        for (alias, _) in manifest
+            .dependencies
+            .iter()
+            .chain(manifest.build_dependencies.iter())
+        {
+            let real = manifest.real_dependency_name(alias);
+            if let Some(dep_index) = all.iter().position(|(_, m)| m.name == real) {
+                if dep_index != index {
+                    visit(dep_index, all, ordered, visiting);
+                }
+            }
+        }
+        visiting.retain(|d| d != dir);
+        ordered.push(all[index].clone());
+    }
+    for index in 0..all.len() {
+        visit(index, &all, &mut ordered, &mut visiting);
+    }
+    ordered
+}
+
+/// Closure23 round 2: OS-level sandbox for build
+/// scripts, as far as this platform provides one.
+/// On Linux (the platform closable and verifiable
+/// here) the script process gets, before it execs:
+/// - Landlock (when the kernel offers it): writes
+///   confined to the output directory, execute
+///   confined to the script binary itself (so the
+///   script cannot exec a shell or another program),
+///   reads confined to the output directory, the
+///   script binary, `/dev/null`/`urandom`/`zero`,
+///   and — only with the `storage-read` permission —
+///   the package tree and its build packages' trees;
+///   TCP bind/connect denied unless `network` is
+///   granted (Landlock net rights, ABI 4+); signalling
+///   processes outside the sandbox and abstract unix
+///   sockets denied (scoped rights, ABI 6+).
+/// - A seccomp filter denying the privilege /
+///   escape syscall families (mount, ptrace, module
+///   loading, bpf, keyring, io_uring, setuid family,
+///   setsid/setpgid, namespace entry, …) and, unless
+///   `network` is granted, the socket family.
+/// - User/mount/IPC/UTS namespaces with the caller's
+///   uid/gid mapped to root inside and mount
+///   propagation made private, plus a network
+///   namespace (no network at all) unless `network`
+///   is granted — when unprivileged namespaces are
+///   available.
+/// - `no_new_privs`, resource limits (CPU tied to
+///   the timeout, file size, open files, core dumps
+///   off, address space), its own session/process
+///   group, and the whole group is killed when the
+///   script ends or times out, so a spawned helper
+///   cannot outlive the build step.
+///
+/// What is actually available is probed in a
+/// throwaway child (`yevc __build-sandbox-probe`)
+/// and reported by name in the approval prompt, the
+/// run log and `$YEV_BUILD_SANDBOX`; a layer the
+/// probe found available but that then fails to
+/// install aborts the spawn (fail closed), a layer
+/// the probe found unavailable is named as absent.
+/// Closure24 handles the newer Landlock ABIs by
+/// name (7 logging flags, 8 TSYNC, 9 RESOLVE_UNIX,
+/// 10 quiet-rule attribute) and reports a kernel
+/// newer than the known set instead of claiming its
+/// rights. On macOS/Windows the decision and
+/// reporting layer exists (`sandbox_plan_for`) but
+/// no layer is applied until device-tested there:
+/// the sandbox is approval + cleared environment +
+/// output directory + timeout + permission scan,
+/// and it is reported as exactly that. Approval
+/// remains a trust decision either way — the
+/// sandbox confines the script, it does not make
+/// untrusted code safe to approve.
+/// Closure24: the newest Landlock ABI whose rights
+/// and flags this code handles by name: ABI 7
+/// restrict-self logging flags, ABI 8
+/// `LANDLOCK_RESTRICT_SELF_TSYNC`, ABI 9
+/// `LANDLOCK_ACCESS_FS_RESOLVE_UNIX`, ABI 10 quiet
+/// rules (the extended ruleset attribute; quiet is
+/// deliberately left off so denials stay in the
+/// audit log). A kernel reporting a newer ABI still
+/// gets every known right handled; the unknown
+/// remainder is reported, never silently claimed
+/// (`landlock11~10` in `$YEV_BUILD_SANDBOX`).
+const LANDLOCK_KNOWN_ABI: i64 = 10;
+
+#[derive(Clone, Copy, Default)]
+struct BuildSandboxCaps {
+    landlock_abi: i64,
+    seccomp: bool,
+    namespaces: bool,
+}
+
+impl BuildSandboxCaps {
+    fn short(&self) -> String {
+        let mut layers: Vec<String> = Vec::new();
+        if self.landlock_abi > 0 {
+            if self.landlock_abi > LANDLOCK_KNOWN_ABI {
+                layers.push(format!(
+                    "landlock{}~{}",
+                    self.landlock_abi, LANDLOCK_KNOWN_ABI
+                ));
+            } else {
+                layers.push(format!("landlock{}", self.landlock_abi));
+            }
+        }
+        if self.seccomp {
+            layers.push("seccomp".to_string());
+        }
+        if self.namespaces {
+            layers.push("namespaces".to_string());
+        }
+        if layers.is_empty() {
+            // Closure24: name the platform decision in
+            // the value the script itself can read, so
+            // "none" on macOS/Windows is never mistaken
+            // for a Linux kernel without Landlock.
+            match std::env::consts::OS {
+                "macos" => "none-macos-not-applied".to_string(),
+                "windows" => "none-windows-not-applied".to_string(),
+                _ => "none".to_string(),
+            }
+        } else {
+            layers.join("+")
+        }
+    }
+
+    fn describe(&self, network_granted: bool) -> String {
+        if self.landlock_abi == 0 && !self.seccomp && !self.namespaces {
+            return sandbox_plan_for(std::env::consts::OS, *self).decision;
+        }
+        format!(
+            "OS sandbox {} (writes confined to the output directory, \
+             execute confined to the script binary, reads confined to \
+             the output directory{}; network {}{})",
+            self.short(),
+            if self.landlock_abi > 0 {
+                " and any storage-read package trees"
+            } else {
+                ""
+            },
+            if network_granted {
+                "allowed by the declared `network` permission"
+            } else {
+                "denied"
+            },
+            if self.landlock_abi > LANDLOCK_KNOWN_ABI {
+                format!(
+                    "; Landlock ABI {} is newer than the known rights set \
+                     (ABI {}), so rights introduced after ABI {} are not handled",
+                    self.landlock_abi, LANDLOCK_KNOWN_ABI, LANDLOCK_KNOWN_ABI
+                )
+            } else {
+                String::new()
+            }
+        )
+    }
+}
+
+/// Closure24: the build-script sandbox decision per
+/// platform, in one place, so the approval prompt,
+/// the run log, `yevc audit`, `yevc doctor` and
+/// `$YEV_BUILD_SANDBOX` all report the same thing.
+///
+/// - Linux/Android: Landlock/seccomp/namespaces,
+///   probed and applied (fail closed).
+/// - macOS: the decision is a Seatbelt profile
+///   (`macos_seatbelt_profile` generates it: deny by
+///   default, writes to the output directory, reads
+///   of the output directory / script binary /
+///   storage-read trees, network only when granted)
+///   applied via `sandbox-exec`. It is **not applied
+///   yet**: `sandbox-exec` is deprecated by Apple,
+///   its profile language is undocumented, and this
+///   machine cannot device-test it, so shipping it
+///   untested would claim confinement that may not
+///   exist. The generated profile is the reviewed
+///   starting point for the macOS device stage.
+/// - Windows: the decision is a Job Object
+///   (kill-on-close, CPU/memory/process limits —
+///   `windows_job_plan`) plus a restricted token /
+///   AppContainer for filesystem and network
+///   confinement. Also **not applied yet**, for the
+///   same reason: no Windows device here to prove
+///   the token/ACL behaviour, and a half-applied
+///   token that fails open is worse than an honest
+///   "not applied".
+///
+/// Until those device stages, macOS/Windows build
+/// scripts get approval + cleared environment +
+/// output directory + timeout + permission scan,
+/// reported as exactly that everywhere.
+struct SandboxPlan {
+    platform: &'static str,
+    /// Short machine-readable applied-state.
+    applied: &'static str,
+    /// Human decision text for prompts/audit/doctor.
+    decision: String,
+}
+
+fn sandbox_plan_for(platform: &str, caps: BuildSandboxCaps) -> SandboxPlan {
+    match platform {
+        "linux" | "android" => SandboxPlan {
+            platform: if platform == "linux" {
+                "linux"
+            } else {
+                "android"
+            },
+            applied: if caps.landlock_abi > 0 || caps.seccomp || caps.namespaces {
+                "landlock-seccomp-namespaces"
+            } else {
+                "none-probed"
+            },
+            decision: if caps.landlock_abi > 0 || caps.seccomp || caps.namespaces {
+                format!("OS sandbox {} applied (probed)", caps.short())
+            } else {
+                "no OS sandbox layers probed on this Linux machine \
+                 (approval, cleared environment, output directory, \
+                 timeout and the permission scan only)"
+                    .to_string()
+            },
+        },
+        "macos" => SandboxPlan {
+            platform: "macos",
+            applied: "none-macos-not-applied",
+            decision: "no OS sandbox applied on macOS yet (decision: Seatbelt \
+                       profile via sandbox-exec, generated and reported but \
+                       not applied until macOS device-tested; approval, \
+                       cleared environment, output directory, timeout and \
+                       the permission scan only)"
+                .to_string(),
+        },
+        "windows" => SandboxPlan {
+            platform: "windows",
+            applied: "none-windows-not-applied",
+            decision: "no OS sandbox applied on Windows yet (decision: Job \
+                       Object limits plus restricted token/AppContainer, \
+                       planned and reported but not applied until Windows \
+                       device-tested; approval, cleared environment, \
+                       output directory, timeout and the permission scan \
+                       only)"
+                .to_string(),
+        },
+        _ => SandboxPlan {
+            platform: "other",
+            applied: "none",
+            decision: "no OS sandbox on this platform (approval, cleared \
+                       environment, output directory, timeout and the \
+                       permission scan only)"
+                .to_string(),
+        },
+    }
+}
+
+/// Closure24: the macOS Seatbelt (SBPL) profile the
+/// decision above will apply via `sandbox-exec -p`,
+/// generated from the same inputs the Linux sandbox
+/// takes. Deny by default; the script binary may
+/// execute and be read, the output directory is the
+/// only writable tree, storage-read trees are
+/// read-only, `/dev/null`/`urandom`/`zero` are
+/// readable, and network is denied unless granted.
+/// Not applied on any platform yet (see
+/// `sandbox_plan_for`); unit-tested here so the
+/// profile text is reviewed before the device stage,
+/// not invented there.
+fn macos_seatbelt_profile(
+    out_dir: &std::path::Path,
+    bin: &std::path::Path,
+    read_dirs: &[std::path::PathBuf],
+    network_granted: bool,
+) -> String {
+    fn sbpl_path(path: &std::path::Path) -> String {
+        // SBPL string literal: escape backslash and
+        // quote so a path cannot break out of the
+        // profile and add its own allow rules.
+        path.display()
+            .to_string()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+    }
+    let mut profile = String::from("(version 1)\n(deny default)\n");
+    profile.push_str(&format!(
+        "(allow process-exec (literal \"{}\"))\n",
+        sbpl_path(bin)
+    ));
+    profile.push_str("(allow process-fork)\n(allow signal (target self))\n");
+    profile.push_str(&format!(
+        "(allow file-read* file-write* (subpath \"{}\"))\n",
+        sbpl_path(out_dir)
+    ));
+    profile.push_str(&format!(
+        "(allow file-read* (literal \"{}\"))\n",
+        sbpl_path(bin)
+    ));
+    for dir in read_dirs {
+        profile.push_str(&format!(
+            "(allow file-read* (subpath \"{}\"))\n",
+            sbpl_path(dir)
+        ));
+    }
+    for device in ["/dev/null", "/dev/urandom", "/dev/random", "/dev/zero"] {
+        profile.push_str(&format!("(allow file-read* (literal \"{device}\"))\n"));
+    }
+    profile.push_str("(allow file-write* (literal \"/dev/null\"))\n");
+    if network_granted {
+        profile.push_str("(allow network*)\n");
+    } else {
+        profile.push_str("(deny network*)\n");
+    }
+    profile
+}
+
+/// Closure24: the Windows Job Object limits the
+/// decision above will apply (kill-on-close so
+/// helpers cannot outlive the build step, CPU tied
+/// to the timeout, memory and active-process caps
+/// mirroring the Linux rlimits), as the plan text
+/// the reporting layer shows. Filesystem/network
+/// confinement needs the restricted token /
+/// AppContainer half, which is device-stage work;
+/// a Job Object alone confines resources, not
+/// paths, and the plan says so.
+fn windows_job_plan(timeout_ms: u64, network_granted: bool) -> String {
+    format!(
+        "windows job-object plan (not applied): kill-on-close, \
+         cpu-time-limit={}s, memory-limit=4GiB, active-process-limit=64; \
+         filesystem/network confinement via restricted token/AppContainer \
+         is the unapplied half (network {})",
+        timeout_ms / 1000 + 5,
+        if network_granted {
+            "allowed by the declared `network` permission"
+        } else {
+            "to be denied by the AppContainer capability set"
+        }
+    )
+}
+
+/// Probe what sandbox layers this machine actually
+/// offers, in a throwaway child process (installing
+/// a seccomp filter or unsharing namespaces in
+/// `yevc` itself would confine the compiler).
+/// Cached; a probe that cannot run reports no
+/// layers, honestly, rather than assuming them.
+fn build_sandbox_caps() -> BuildSandboxCaps {
+    static CAPS: std::sync::OnceLock<BuildSandboxCaps> = std::sync::OnceLock::new();
+    *CAPS.get_or_init(|| {
+        let Ok(exe) = std::env::current_exe() else {
+            return BuildSandboxCaps::default();
+        };
+        let Ok(output) = std::process::Command::new(exe)
+            .arg("__build-sandbox-probe")
+            .stdin(std::process::Stdio::null())
+            .output()
+        else {
+            return BuildSandboxCaps::default();
+        };
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut caps = BuildSandboxCaps::default();
+        for field in text.split_whitespace() {
+            if let Some((key, value)) = field.split_once('=') {
+                match key {
+                    "landlock" => caps.landlock_abi = value.parse().unwrap_or(0),
+                    "seccomp" => caps.seccomp = value == "1",
+                    "namespaces" => caps.namespaces = value == "1",
+                    _ => {}
+                }
+            }
+        }
+        caps
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod build_sandbox_linux {
+    use super::BuildSandboxCaps;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+
+    extern "C" {
+        fn syscall(num: i64, ...) -> i64;
+        fn prctl(option: i32, ...) -> i64;
+        fn setrlimit(resource: i32, limits: *const Rlimit) -> i32;
+        fn unshare(flags: i32) -> i32;
+        fn mount(
+            source: *const u8,
+            target: *const u8,
+            fstype: *const u8,
+            flags: u64,
+            data: *const u8,
+        ) -> i32;
+        fn setsid() -> i32;
+        fn open(path: *const std::ffi::c_char, flags: i32, ...) -> i32;
+        fn write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
+        fn close(fd: i32) -> i32;
+        fn getuid() -> u32;
+        fn getgid() -> u32;
+        fn kill(pid: i32, signal: i32) -> i32;
+    }
+
+    #[repr(C)]
+    struct Rlimit {
+        current: u64,
+        maximum: u64,
+    }
+
+    const SYS_LANDLOCK_CREATE_RULESET: i64 = 444;
+    const SYS_LANDLOCK_ADD_RULE: i64 = 445;
+    const SYS_LANDLOCK_RESTRICT_SELF: i64 = 446;
+    const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1;
+    const LANDLOCK_RULE_PATH_BENEATH: i64 = 1;
+
+    // Landlock filesystem access rights.
+    const FS_EXECUTE: u64 = 1 << 0;
+    const FS_WRITE_FILE: u64 = 1 << 1;
+    const FS_READ_FILE: u64 = 1 << 2;
+    const FS_READ_DIR: u64 = 1 << 3;
+    const FS_REMOVE_DIR: u64 = 1 << 4;
+    const FS_REMOVE_FILE: u64 = 1 << 5;
+    const FS_MAKE_CHAR: u64 = 1 << 6;
+    const FS_MAKE_DIR: u64 = 1 << 7;
+    const FS_MAKE_REG: u64 = 1 << 8;
+    const FS_MAKE_SOCK: u64 = 1 << 9;
+    const FS_MAKE_FIFO: u64 = 1 << 10;
+    const FS_MAKE_BLOCK: u64 = 1 << 11;
+    const FS_MAKE_SYM: u64 = 1 << 12;
+    const FS_REFER: u64 = 1 << 13;
+    const FS_TRUNCATE: u64 = 1 << 14;
+    const FS_IOCTL_DEV: u64 = 1 << 15;
+    // Closure24: pathname unix-socket resolution
+    // (ABI 9+). Handled always at ABI 9+, granted
+    // nowhere except the output directory when the
+    // `network` permission is declared, so a script
+    // cannot connect to a host pathname socket
+    // (abstract sockets are already scoped at ABI
+    // 6+, and the socket family itself is
+    // seccomp-denied without `network`).
+    const FS_RESOLVE_UNIX: u64 = 1 << 16;
+    // Landlock network rights (ABI 4+) and scoped
+    // rights (ABI 6+).
+    const NET_BIND_TCP: u64 = 1 << 0;
+    const NET_CONNECT_TCP: u64 = 1 << 1;
+    const SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
+    const SCOPE_SIGNAL: u64 = 1 << 1;
+
+    fn landlock_abi() -> i64 {
+        let abi = unsafe {
+            syscall(
+                SYS_LANDLOCK_CREATE_RULESET,
+                std::ptr::null::<u8>(),
+                0usize,
+                LANDLOCK_CREATE_RULESET_VERSION,
+            )
+        };
+        if abi > 0 {
+            abi
+        } else {
+            0
+        }
+    }
+
+    fn handled_fs_rights(abi: i64) -> u64 {
+        let mut rights = FS_EXECUTE
+            | FS_WRITE_FILE
+            | FS_READ_FILE
+            | FS_READ_DIR
+            | FS_REMOVE_DIR
+            | FS_REMOVE_FILE
+            | FS_MAKE_CHAR
+            | FS_MAKE_DIR
+            | FS_MAKE_REG
+            | FS_MAKE_SOCK
+            | FS_MAKE_FIFO
+            | FS_MAKE_BLOCK
+            | FS_MAKE_SYM;
+        if abi >= 2 {
+            rights |= FS_REFER;
+        }
+        if abi >= 3 {
+            rights |= FS_TRUNCATE;
+        }
+        if abi >= 5 {
+            rights |= FS_IOCTL_DEV;
+        }
+        if abi >= 9 {
+            rights |= FS_RESOLVE_UNIX;
+        }
+        rights
+    }
+
+    #[repr(C)]
+    struct RulesetAttr {
+        handled_access_fs: u64,
+        handled_access_net: u64,
+        scoped: u64,
+        // Closure24 (ABI 10): quiet-access fields.
+        // Deliberately zero: quiet rules suppress
+        // audit logging of denials, and a build
+        // script's denied accesses are exactly what
+        // the audit log should keep. The extended
+        // attribute is passed at ABI 10+ so the
+        // layout is handled by name, not by the
+        // kernel's smaller-struct tolerance.
+        quiet_access_fs: u64,
+        quiet_access_net: u64,
+        quiet_scoped: u64,
+    }
+
+    #[repr(C)]
+    struct PathBeneathAttr {
+        allowed_access: u64,
+        parent_fd: i32,
+        reserved: i32,
+    }
+
+    /// Create the Landlock ruleset in the parent, so
+    /// the child only has to restrict itself to it
+    /// between fork and exec.
+    fn landlock_ruleset(
+        abi: i64,
+        network_granted: bool,
+        out_dir: &std::path::Path,
+        bin: &std::path::Path,
+        read_dirs: &[std::path::PathBuf],
+    ) -> Result<i32, String> {
+        let attr = RulesetAttr {
+            handled_access_fs: handled_fs_rights(abi),
+            handled_access_net: if abi >= 4 && !network_granted {
+                NET_BIND_TCP | NET_CONNECT_TCP
+            } else {
+                0
+            },
+            scoped: if abi >= 6 {
+                SCOPE_ABSTRACT_UNIX_SOCKET | SCOPE_SIGNAL
+            } else {
+                0
+            },
+            quiet_access_fs: 0,
+            quiet_access_net: 0,
+            quiet_scoped: 0,
+        };
+        let attr_size = if abi >= 10 {
+            48usize
+        } else if abi >= 6 {
+            24usize
+        } else if abi >= 4 {
+            16usize
+        } else {
+            8usize
+        };
+        let ruleset_fd = unsafe {
+            syscall(
+                SYS_LANDLOCK_CREATE_RULESET,
+                &attr as *const RulesetAttr,
+                attr_size,
+                0u32,
+            )
+        };
+        if ruleset_fd < 0 {
+            return Err(format!(
+                "cannot create the Landlock ruleset (errno {})",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let ruleset_fd = ruleset_fd as i32;
+        let add_rule = |path: &std::path::Path, allowed: u64| -> Result<(), String> {
+            // O_PATH | O_CLOEXEC: a handle for the rule,
+            // never readable itself.
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(0o10000000 | 0o2000000)
+                .open(path)
+                .map_err(|e| format!("cannot open {} for the sandbox: {e}", path.display()))?;
+            let rule = PathBeneathAttr {
+                allowed_access: allowed & handled_fs_rights(abi),
+                parent_fd: file.as_raw_fd(),
+                reserved: 0,
+            };
+            let result = unsafe {
+                syscall(
+                    SYS_LANDLOCK_ADD_RULE,
+                    ruleset_fd,
+                    LANDLOCK_RULE_PATH_BENEATH,
+                    &rule as *const PathBeneathAttr,
+                    0u32,
+                )
+            };
+            if result < 0 {
+                return Err(format!(
+                    "cannot add the Landlock rule for {} (errno {})",
+                    path.display(),
+                    std::io::Error::last_os_error()
+                ));
+            }
+            Ok(())
+        };
+        // The output directory: everything a generator
+        // needs, except executing what it wrote,
+        // creating device nodes, and (closure24,
+        // ABI 9+) resolving pathname unix sockets
+        // unless `network` is granted.
+        let mut out_denied = FS_EXECUTE | FS_MAKE_CHAR | FS_MAKE_BLOCK;
+        if !network_granted {
+            out_denied |= FS_RESOLVE_UNIX;
+        }
+        add_rule(out_dir, handled_fs_rights(abi) & !out_denied)?;
+        // The script binary itself: the one file the
+        // script may execute (its own re-exec) or read.
+        add_rule(bin, FS_EXECUTE | FS_READ_FILE)?;
+        for read_dir in read_dirs {
+            add_rule(read_dir, FS_READ_FILE | FS_READ_DIR)?;
+        }
+        // The devices a runtime legitimately touches.
+        for (device, allowed) in [
+            ("/dev/null", FS_READ_FILE | FS_WRITE_FILE | FS_IOCTL_DEV),
+            ("/dev/urandom", FS_READ_FILE),
+            ("/dev/random", FS_READ_FILE),
+            ("/dev/zero", FS_READ_FILE),
+        ] {
+            let path = std::path::Path::new(device);
+            if path.exists() {
+                add_rule(path, allowed)?;
+            }
+        }
+        Ok(ruleset_fd)
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SockFilter {
+        code: u16,
+        jt: u8,
+        jf: u8,
+        k: u32,
+    }
+
+    #[repr(C)]
+    struct SockFprog {
+        len: u16,
+        filter: *const SockFilter,
+    }
+
+    /// Syscalls a build script never needs, denied
+    /// with EPERM: privilege, escape and kernel-surface
+    /// families. `execve` is deliberately not here —
+    /// the filter is installed before the script
+    /// binary itself execs — because Landlock's
+    /// execute confinement above is what stops the
+    /// script exec'ing anything else. `clone` stays
+    /// allowed for the runtime's threads; the process
+    /// group kill and the setsid/setpgid denial below
+    /// keep helpers from outliving the build step.
+    fn denied_syscalls(network_granted: bool) -> Vec<u32> {
+        #[cfg(target_arch = "x86_64")]
+        let mut denied: Vec<u32> = vec![
+            101, // ptrace
+            103, // syslog
+            105, 106, 113, 114, 117, 119, 122, 123, 126, // setuid family, capset
+            109, 112, // setpgid, setsid
+            155, 161, 163, 164, 165, 166, 167, 168,
+            169, // pivot_root chroot acct settimeofday mount umount2 swapon swapoff reboot
+            175, 176, // init_module delete_module
+            179, // quotactl
+            227, 159, 305, // clock_settime adjtimex clock_adjtime
+            246, 320, // kexec_load kexec_file_load
+            248, 249, 250, // add_key request_key keyctl
+            272, 308, // unshare setns
+            298, // perf_event_open
+            303, 304, // name_to_handle_at open_by_handle_at
+            310, 311, // process_vm_readv/writev
+            313, // finit_module
+            317, // seccomp (already filtered; no stacking games)
+            321, // bpf
+            425, 426, 427, // io_uring
+            428, 429, 430, 431, 432, 433, 442, // mount API
+            444, 445, 446, // landlock (already restricted)
+        ];
+        #[cfg(target_arch = "aarch64")]
+        let mut denied: Vec<u32> = vec![
+            39, 40, 41, 51, // umount2 mount pivot_root chroot
+            60, // quotactl
+            89, 112, 116, 170, 171,
+            266, // acct clock_settime syslog settimeofday adjtimex clock_adjtime
+            91, 143, 144, 145, 146, 147, 149, 151, 152, // capset setuid family
+            97, 268, // unshare setns
+            104, 294, // kexec_load kexec_file_load
+            105, 106, 273, // init_module delete_module finit_module
+            117, // ptrace
+            142, 224, 225, // reboot swapon swapoff
+            154, 157, // setpgid setsid
+            217, 218, 219, // add_key request_key keyctl
+            241, // perf_event_open
+            264, 265, // name_to_handle_at open_by_handle_at
+            270, 271, // process_vm_readv/writev
+            277, // seccomp
+            280, // bpf
+            425, 426, 427, // io_uring
+            428, 429, 430, 431, 432, 433, 442, // mount API
+            444, 445, 446, // landlock
+        ];
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let mut denied: Vec<u32> = Vec::new();
+        if !network_granted {
+            #[cfg(target_arch = "x86_64")]
+            denied.extend([
+                41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 288,
+            ]); // socket family, accept4
+            #[cfg(target_arch = "aarch64")]
+            denied.extend([
+                198, 199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 242,
+            ]); // socket family, accept4
+        }
+        denied
+    }
+
+    fn seccomp_filter(network_granted: bool) -> Vec<SockFilter> {
+        const BPF_LD_W_ABS: u16 = 0x20;
+        const BPF_JMP_JEQ_K: u16 = 0x15;
+        const BPF_RET_K: u16 = 0x06;
+        const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
+        const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+        const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+        const EPERM: u32 = 1;
+        #[cfg(target_arch = "x86_64")]
+        const AUDIT_ARCH: u32 = 0xC000_003E;
+        #[cfg(target_arch = "aarch64")]
+        const AUDIT_ARCH: u32 = 0xC000_00B7;
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        const AUDIT_ARCH: u32 = 0;
+        let mut filter = vec![
+            // seccomp_data.arch at offset 4; a foreign
+            // architecture (32-bit compat syscalls have
+            // different numbers) is killed, not guessed.
+            SockFilter {
+                code: BPF_LD_W_ABS,
+                jt: 0,
+                jf: 0,
+                k: 4,
+            },
+            SockFilter {
+                code: BPF_JMP_JEQ_K,
+                jt: 1,
+                jf: 0,
+                k: AUDIT_ARCH,
+            },
+            SockFilter {
+                code: BPF_RET_K,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_KILL_PROCESS,
+            },
+            // seccomp_data.nr at offset 0.
+            SockFilter {
+                code: BPF_LD_W_ABS,
+                jt: 0,
+                jf: 0,
+                k: 0,
+            },
+        ];
+        for nr in denied_syscalls(network_granted) {
+            filter.push(SockFilter {
+                code: BPF_JMP_JEQ_K,
+                jt: 0,
+                jf: 1,
+                k: nr,
+            });
+            filter.push(SockFilter {
+                code: BPF_RET_K,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_ERRNO | EPERM,
+            });
+        }
+        filter.push(SockFilter {
+            code: BPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ALLOW,
+        });
+        filter
+    }
+
+    fn install_seccomp(network_granted: bool) -> bool {
+        const PR_SET_SECCOMP: i32 = 22;
+        const SECCOMP_MODE_FILTER: i64 = 2;
+        let filter = seccomp_filter(network_granted);
+        if denied_syscalls(network_granted).is_empty() {
+            return false;
+        }
+        let prog = SockFprog {
+            len: filter.len() as u16,
+            filter: filter.as_ptr(),
+        };
+        unsafe {
+            prctl(
+                PR_SET_SECCOMP,
+                SECCOMP_MODE_FILTER,
+                &prog as *const SockFprog,
+            ) == 0
+        }
+    }
+
+    const CLONE_NEWNS: i32 = 0x0002_0000;
+    const CLONE_NEWUTS: i32 = 0x0400_0000;
+    const CLONE_NEWIPC: i32 = 0x0800_0000;
+    const CLONE_NEWUSER: i32 = 0x1000_0000;
+    const CLONE_NEWNET: i32 = 0x4000_0000;
+
+    fn write_proc_file(path: &[u8], contents: &[u8]) -> bool {
+        // O_WRONLY
+        let fd = unsafe { open(path.as_ptr() as *const std::ffi::c_char, 1) };
+        if fd < 0 {
+            return false;
+        }
+        let written = unsafe {
+            write(
+                fd,
+                contents.as_ptr() as *const std::ffi::c_void,
+                contents.len(),
+            )
+        };
+        unsafe { close(fd) };
+        written == contents.len() as isize
+    }
+
+    /// Unshare the namespaces and map the caller's
+    /// uid/gid to root inside the user namespace, so
+    /// files the script creates in its output
+    /// directory are owned by the caller outside.
+    fn enter_namespaces(network_granted: bool) -> bool {
+        let mut flags = CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWIPC | CLONE_NEWUTS;
+        if !network_granted {
+            flags |= CLONE_NEWNET;
+        }
+        let (uid, gid) = unsafe { (getuid(), getgid()) };
+        if unsafe { unshare(flags) } != 0 {
+            return false;
+        }
+        if !write_proc_file(b"/proc/self/setgroups\0", b"deny") {
+            return false;
+        }
+        if !write_proc_file(b"/proc/self/uid_map\0", format!("0 {uid} 1").as_bytes()) {
+            return false;
+        }
+        if !write_proc_file(b"/proc/self/gid_map\0", format!("0 {gid} 1").as_bytes()) {
+            return false;
+        }
+        // Mount propagation private, so nothing the
+        // script mounts (mount itself is seccomp-
+        // denied, but the namespace is the boundary
+        // either way) can propagate back.
+        const MS_REC: u64 = 0x4000;
+        const MS_PRIVATE: u64 = 0x0004_0000;
+        unsafe {
+            mount(
+                std::ptr::null(),
+                c"/".as_ptr() as *const u8,
+                std::ptr::null(),
+                MS_REC | MS_PRIVATE,
+                std::ptr::null(),
+            );
+        }
+        true
+    }
+
+    /// The probe child: report what this machine
+    /// actually offers, by trying it.
+    pub fn probe() -> BuildSandboxCaps {
+        let abi = landlock_abi();
+        let namespaces = enter_namespaces(false);
+        // Seccomp last: the filter denies unshare.
+        const PR_SET_NO_NEW_PRIVS: i32 = 38;
+        unsafe { prctl(PR_SET_NO_NEW_PRIVS, 1i64) };
+        let seccomp = install_seccomp(false);
+        BuildSandboxCaps {
+            landlock_abi: abi,
+            seccomp,
+            namespaces,
+        }
+    }
+
+    /// Everything the child needs between fork and
+    /// exec, prepared in the parent.
+    pub struct Prepared {
+        ruleset_fd: i32,
+        filter: Vec<SockFilter>,
+        caps: BuildSandboxCaps,
+        network_granted: bool,
+        cpu_seconds: u64,
+        /// Closure24: `landlock_restrict_self` flags
+        /// for this kernel's ABI (see `prepare`).
+        restrict_flags: u32,
+    }
+
+    pub fn prepare(
+        caps: BuildSandboxCaps,
+        network_granted: bool,
+        out_dir: &std::path::Path,
+        bin: &std::path::Path,
+        read_dirs: &[std::path::PathBuf],
+        timeout_ms: u64,
+    ) -> Result<Prepared, String> {
+        let ruleset_fd = if caps.landlock_abi > 0 {
+            landlock_ruleset(caps.landlock_abi, network_granted, out_dir, bin, read_dirs)?
+        } else {
+            -1
+        };
+        // Closure24: ABI 7 logging flags and ABI 8
+        // TSYNC. LOG_NEW_EXEC_ON keeps denials by
+        // the exec'd script binary in the audit log
+        // (the default stops logging at exec, which
+        // is exactly when the untrusted code starts);
+        // TSYNC applies the domain to every thread
+        // atomically, so a sibling thread cannot stay
+        // outside it. Older kernels get flags=0, as
+        // before; an unknown flag would EINVAL, so
+        // each bit is gated on the probed ABI.
+        const RESTRICT_LOG_NEW_EXEC_ON: u32 = 1 << 1;
+        const RESTRICT_TSYNC: u32 = 1 << 3;
+        let mut restrict_flags = 0u32;
+        if caps.landlock_abi >= 7 {
+            restrict_flags |= RESTRICT_LOG_NEW_EXEC_ON;
+        }
+        if caps.landlock_abi >= 8 {
+            restrict_flags |= RESTRICT_TSYNC;
+        }
+        Ok(Prepared {
+            ruleset_fd,
+            filter: seccomp_filter(network_granted),
+            caps,
+            network_granted,
+            cpu_seconds: timeout_ms / 1000 + 5,
+            restrict_flags,
+        })
+    }
+
+    impl Prepared {
+        /// Install the sandbox in the forked child.
+        /// A layer the probe found available that
+        /// fails here is an error (fail closed): the
+        /// spawn aborts rather than running the script
+        /// less confined than reported.
+        pub fn install(&self) -> std::io::Result<()> {
+            unsafe { setsid() };
+            if self.caps.namespaces && !enter_namespaces(self.network_granted) {
+                return Err(std::io::Error::from_raw_os_error(1));
+            }
+            const PR_SET_NO_NEW_PRIVS: i32 = 38;
+            unsafe { prctl(PR_SET_NO_NEW_PRIVS, 1i64) };
+            // Resource limits: CPU tied to the wall
+            // timeout, generated-file size, open files,
+            // no core dumps, address space.
+            for (resource, limit) in [
+                (0, self.cpu_seconds), // RLIMIT_CPU
+                (1, 1 << 30),          // RLIMIT_FSIZE
+                (4, 0),                // RLIMIT_CORE
+                (7, 1024),             // RLIMIT_NOFILE
+                (9, 4 << 30),          // RLIMIT_AS
+            ] {
+                let limits = Rlimit {
+                    current: limit,
+                    maximum: limit,
+                };
+                unsafe { setrlimit(resource, &limits) };
+            }
+            if self.ruleset_fd >= 0 {
+                let result = unsafe {
+                    syscall(
+                        SYS_LANDLOCK_RESTRICT_SELF,
+                        self.ruleset_fd,
+                        self.restrict_flags,
+                    )
+                };
+                unsafe { close(self.ruleset_fd) };
+                if result < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            if self.caps.seccomp {
+                const PR_SET_SECCOMP: i32 = 22;
+                const SECCOMP_MODE_FILTER: i64 = 2;
+                let prog = SockFprog {
+                    len: self.filter.len() as u16,
+                    filter: self.filter.as_ptr(),
+                };
+                if unsafe {
+                    prctl(
+                        PR_SET_SECCOMP,
+                        SECCOMP_MODE_FILTER,
+                        &prog as *const SockFprog,
+                    )
+                } != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Kill the script's whole process group (it is
+    /// a session leader; setsid/setpgid are denied,
+    /// so helpers stay in the group).
+    pub fn kill_process_group(pid: u32) {
+        unsafe { kill(-(pid as i32), 9) };
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+mod build_sandbox_linux {
+    use super::BuildSandboxCaps;
+
+    pub fn probe() -> BuildSandboxCaps {
+        BuildSandboxCaps::default()
+    }
+
+    pub struct Prepared;
+
+    pub fn prepare(
+        _caps: BuildSandboxCaps,
+        _network_granted: bool,
+        _out_dir: &std::path::Path,
+        _bin: &std::path::Path,
+        _read_dirs: &[std::path::PathBuf],
+        _timeout_ms: u64,
+    ) -> Result<Prepared, String> {
+        Ok(Prepared)
+    }
+
+    impl Prepared {
+        pub fn install(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    pub fn kill_process_group(_pid: u32) {}
+}
+
+fn run_build_scripts(
+    targets: &[(std::path::PathBuf, tools::Manifest)],
+    graph: &tools::GraphResolution,
+    features: &[String],
+) -> ExitCode {
+    let scripts = collect_build_scripts(targets, graph);
+    if scripts.is_empty() {
+        return ExitCode::SUCCESS;
+    }
+    if !build_scripts_allowed() {
+        eprintln!(
+            "yevc: this build declares {} build script(s), which run code at build time \
+             and need explicit approval (spec §15.2/§15.3):",
+            scripts.len()
+        );
+        for (dir, manifest) in &scripts {
+            eprintln!(
+                "yevc:   {} {}: {} (permissions: {})",
+                manifest.name,
+                manifest.version,
+                dir.join(manifest.build_script.as_deref().unwrap_or_default())
+                    .display(),
+                if manifest.build_permissions.is_empty() {
+                    "log, storage-write (default)".to_string()
+                } else {
+                    manifest.build_permissions.join(", ")
+                }
+            );
+        }
+        eprintln!(
+            "yevc: sandbox: {}",
+            build_sandbox_caps().describe(
+                scripts
+                    .iter()
+                    .any(|(_, m)| m.build_permissions.iter().any(|p| p == "network"))
+            )
+        );
+        eprintln!(
+            "yevc: re-run with --allow-build-scripts (or YEV_ALLOW_BUILD_SCRIPTS=1) \
+             only if you trust this code"
+        );
+        return ExitCode::from(1);
+    }
+    for (dir, manifest) in &scripts {
+        let code = run_one_build_script(dir, manifest, graph, features);
+        if code != ExitCode::SUCCESS {
+            return code;
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// Identifiers in YEV source outside strings and
+/// comments, for the build-script permission scan.
+/// Closure23 round 2: lexed, not character-scanned,
+/// so an identifier inside an f-string expression
+/// (`f"{tcp_connect(...)}"`) is seen — the old scan
+/// skipped the whole string, interpolation included,
+/// which hid exactly the calls the scan exists to
+/// gate. A source that does not lex (the scan runs
+/// after a successful compile, so this is only a
+/// belt-and-braces path) falls back to the character
+/// scan.
+fn source_identifiers(source: &str) -> Vec<String> {
+    fn collect(source: &str, idents: &mut Vec<String>) -> bool {
+        let Ok(toks) = lexer::lex(source) else {
+            return false;
+        };
+        for token in toks {
+            match token.tok {
+                lexer::Tok::Ident(name) => idents.push(name),
+                lexer::Tok::Interp(parts) => {
+                    for part in parts {
+                        if let lexer::InterpPart::Expr(expr, _) = part {
+                            if !collect(&expr, idents) {
+                                idents.extend(source_identifiers_fallback(&expr));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+    let mut idents = Vec::new();
+    if collect(source, &mut idents) {
+        idents
+    } else {
+        source_identifiers_fallback(source)
+    }
+}
+
+fn source_identifiers_fallback(source: &str) -> Vec<String> {
+    let chars: Vec<char> = source.chars().collect();
+    let mut idents = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '/' && chars.get(i + 1) == Some(&'/') {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+        } else if c == '/' && chars.get(i + 1) == Some(&'*') {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i += 2;
+        } else if c == '"' || c == '\'' {
+            let quote = c;
+            i += 1;
+            while i < chars.len() && chars[i] != quote {
+                if chars[i] == '\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            i += 1;
+        } else if c.is_ascii_alphabetic() || c == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            idents.push(chars[start..i].iter().collect());
+        } else {
+            i += 1;
+        }
+    }
+    idents
+}
+
+/// The permission one identifier needs in a build
+/// script: `""` none, `"!"` always refused.
+fn build_script_permission_for(name: &str) -> &'static str {
+    if matches!(name, "extern" | "unsafe" | "input") || name.starts_with("device_") {
+        return "!";
+    }
+    // Closure23 round 2 audit: the std wrapper
+    // families over the socket builtins gate the
+    // same way, so importing bundled std/http (which
+    // the scan excludes as language library) does
+    // not ungate the network call it wraps.
+    if name.starts_with("tcp_")
+        || name.starts_with("udp_")
+        || name.starts_with("net_")
+        || name.starts_with("sock_")
+        || name.starts_with("http_")
+        || name.starts_with("https_")
+        || name.starts_with("ws_")
+        || name.starts_with("mqtt_")
+        || name.starts_with("dns_")
+    {
+        return "network";
+    }
+    if matches!(name, "env" | "arg" | "arg_count" | "os_random") {
+        return "env";
+    }
+    if matches!(
+        name,
+        "time_ms" | "monotonic_ms" | "sleep_ms" | "sleep_cancellable"
+    ) {
+        return "clock";
+    }
+    if matches!(
+        name,
+        "read_file"
+            | "io_copy_file"
+            | "io_read_file"
+            | "io_read_range"
+            | "io_list_dir"
+            | "io_stat"
+            | "io_statvfs"
+            | "list_dir"
+            | "is_dir"
+            | "is_symlink"
+            | "file_exists"
+    ) {
+        return "storage-read";
+    }
+    if name.starts_with("io_")
+        || matches!(
+            name,
+            "write_file"
+                | "append_file"
+                | "remove_file"
+                | "rename_file"
+                | "make_dir"
+                | "remove_dir"
+                | "fsync_file"
+                | "fsync_dir"
+                | "file_try_lock"
+                | "file_unlock"
+        )
+    {
+        return "storage-write";
+    }
+    if matches!(name, "print" | "println" | "eprint" | "eprintln") {
+        return "log";
+    }
+    ""
+}
+
+/// Every file whose code will run in a build script,
+/// for the permission scan: the script, the entry of
+/// every build package it imported, and — closure23
+/// round 2 — every plain file import reachable from
+/// any of those (plain, alias, names and re-export
+/// forms, cfg-matching only), every `generated:`
+/// import, and the generated files a build package's
+/// `[build] include` wires into its entry. Before
+/// this the scan covered only the script and package
+/// entries, so a build package could hide a network
+/// call one plain import deep in its own tree.
+/// The one exclusion is the language's own bundled
+/// standard library (the `std/` tree beside the
+/// `yevc` executable, or one/two levels above it in
+/// a build tree): it is not package code, and its
+/// units legitimately name the device/network
+/// builtins they wrap. A `std/` directory inside the
+/// script's package or a build package is package
+/// code and is scanned; a copied std tree elsewhere
+/// is scanned too (it is indistinguishable from
+/// package code, and the sandbox below is the
+/// enforcement behind this scan either way).
+fn build_script_scan_files(
+    dir: &std::path::Path,
+    manifest: &tools::Manifest,
+    script_path: &std::path::Path,
+    front: &Frontend,
+) -> Vec<std::path::PathBuf> {
+    let canon = |path: &std::path::Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    // Package trees whose code this is: the script's
+    // package and every imported build package.
+    let mut package_dirs: Vec<std::path::PathBuf> = vec![canon(dir)];
+    for pkg in &front.packages {
+        let pkg_dir = canon(&pkg.dir);
+        if !package_dirs.contains(&pkg_dir) {
+            package_dirs.push(pkg_dir);
+        }
+    }
+    let bundled_std: Vec<std::path::PathBuf> = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|parent| parent.to_path_buf()))
+        .map(|exe_dir| {
+            [
+                exe_dir.join("std"),
+                exe_dir.join("../std"),
+                exe_dir.join("../../std"),
+            ]
+            .iter()
+            .filter_map(|candidate| candidate.canonicalize().ok())
+            .collect()
+        })
+        .unwrap_or_default();
+    let is_bundled_std = |file: &std::path::Path| {
+        bundled_std.iter().any(|std_dir| file.starts_with(std_dir))
+            && !package_dirs.iter().any(|pkg_dir| file.starts_with(pkg_dir))
+    };
+    // (package dir, name, version) for resolving a
+    // `generated:` import from inside that package.
+    let mut owners: Vec<(std::path::PathBuf, String, String)> =
+        vec![(canon(dir), manifest.name.clone(), manifest.version.clone())];
+    for pkg in &front.packages {
+        owners.push((canon(&pkg.dir), pkg.name.clone(), pkg.version.clone()));
+    }
+    let mut queue: Vec<std::path::PathBuf> = vec![canon(script_path)];
+    for pkg in &front.packages {
+        queue.push(canon(&pkg.entry));
+    }
+    let mut seen: Vec<std::path::PathBuf> = Vec::new();
+    let mut index = 0;
+    while index < queue.len() {
+        let file = queue[index].clone();
+        index += 1;
+        if seen.contains(&file) || is_bundled_std(&file) {
+            continue;
+        }
+        seen.push(file.clone());
+        let Ok(source) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let importer_dir = file
+            .parent()
+            .map(|parent| parent.to_path_buf())
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        // A build package entry's `[build] include`
+        // generated files run as part of the entry.
+        for (pkg_dir, name, version) in &owners {
+            if !file.starts_with(pkg_dir) {
+                continue;
+            }
+            if let Ok(pkg_manifest) = tools::read_manifest(pkg_dir) {
+                let entry = canon(&pkg_dir.join(&pkg_manifest.entry));
+                if entry == file {
+                    for include in &pkg_manifest.build_includes {
+                        queue.push(canon(
+                            &pkg_dir
+                                .join("build")
+                                .join("build-out")
+                                .join(format!("{name}-{version}"))
+                                .join(include),
+                        ));
+                    }
+                }
+            }
+        }
+        let Ok(toks) = lexer::lex(&source) else {
+            continue;
+        };
+        for import in scan_imports(&toks) {
+            if let Some(cfg) = &import.cfg {
+                if !cfg_matches(cfg) {
+                    continue;
+                }
+            }
+            if import.rel.starts_with("pkg:") {
+                // Build package entries are already
+                // queue roots; their own imports are
+                // walked from there.
+                continue;
+            }
+            if let Some(generated) = import.rel.strip_prefix("generated:") {
+                if let Some((pkg_dir, name, version)) = owners
+                    .iter()
+                    .filter(|(pkg_dir, _, _)| file.starts_with(pkg_dir))
+                    .max_by_key(|(pkg_dir, _, _)| pkg_dir.components().count())
+                {
+                    queue.push(canon(
+                        &pkg_dir
+                            .join("build")
+                            .join("build-out")
+                            .join(format!("{name}-{version}"))
+                            .join(generated),
+                    ));
+                }
+                continue;
+            }
+            queue.push(canon(&importer_dir.join(&import.rel)));
+        }
+    }
+    seen
+}
+
+fn run_one_build_script(
+    dir: &std::path::Path,
+    manifest: &tools::Manifest,
+    graph: &tools::GraphResolution,
+    features: &[String],
+) -> ExitCode {
+    let Some(script_rel) = &manifest.build_script else {
+        return ExitCode::SUCCESS;
+    };
+    if let Err(e) = tools::validate_manifest_basic(manifest, false) {
+        eprintln!("yevc: {e}");
+        return ExitCode::from(2);
+    }
+    let script_path = dir.join(script_rel);
+    if std::fs::symlink_metadata(&script_path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        eprintln!(
+            "yevc: build script {} is a symlink; refusing it",
+            script_path.display()
+        );
+        return ExitCode::from(1);
+    }
+    let script_src = match std::fs::read_to_string(&script_path) {
+        Ok(src) => src,
+        Err(e) => {
+            eprintln!(
+                "yevc: cannot read build script {}: {e}",
+                script_path.display()
+            );
+            return ExitCode::from(2);
+        }
+    };
+    let out_dir = dir
+        .join("build")
+        .join("build-out")
+        .join(format!("{}-{}", manifest.name, manifest.version));
+    let bin_dir = dir.join("build").join("build-scripts");
+    for d in [&out_dir, &bin_dir] {
+        if let Err(e) = std::fs::create_dir_all(d) {
+            eprintln!("yevc: cannot create {}: {e}", d.display());
+            return ExitCode::from(2);
+        }
+    }
+    // Compile with only the build-dependency subset
+    // visible to `pkg:` imports.
+    let preferred = graph.subset(tools::SCOPE_BUILD);
+    BUILD_SCRIPT_BUILD.with(|flag| flag.set(true));
+    let front = frontend_opts_preferred(
+        &script_path.to_string_lossy(),
+        &script_src,
+        true,
+        &preferred,
+    );
+    BUILD_SCRIPT_BUILD.with(|flag| flag.set(false));
+    let mut front = match front {
+        Ok(front) => front,
+        Err(errors) => {
+            print_errors(&errors);
+            eprintln!(
+                "yevc: build script of {} {} does not compile",
+                manifest.name, manifest.version
+            );
+            return ExitCode::from(1);
+        }
+    };
+    // Permission scan over the script, the build
+    // packages it imported and every plain/generated
+    // file import reachable from them (closure23
+    // round 2; only the bundled std tree beside the
+    // executable is excluded — see
+    // `build_script_scan_files`).
+    let mut granted: Vec<&str> = vec!["log", "storage-write"];
+    for permission in &manifest.build_permissions {
+        if !granted.contains(&permission.as_str()) {
+            granted.push(permission.as_str());
+        }
+    }
+    let scan_files = build_script_scan_files(dir, manifest, &script_path, &front);
+    for file in &scan_files {
+        let Ok(source) = std::fs::read_to_string(file) else {
+            continue;
+        };
+        for ident in source_identifiers(&source) {
+            let needed = build_script_permission_for(&ident);
+            if needed == "!" {
+                eprintln!(
+                    "yevc: build script of {} {} uses `{ident}` ({}), which is always \
+                     refused in a build script",
+                    manifest.name,
+                    manifest.version,
+                    file.display()
+                );
+                return ExitCode::from(1);
+            }
+            if !needed.is_empty() && !granted.contains(&needed) {
+                eprintln!(
+                    "yevc: build script of {} {} uses `{ident}` ({}), which needs the \
+                     `{needed}` permission; declare it in [build] permissions in yev.toml \
+                     (granted: {})",
+                    manifest.name,
+                    manifest.version,
+                    file.display(),
+                    granted.join(", ")
+                );
+                return ExitCode::from(1);
+            }
+        }
+    }
+    let module = yir::lower(&front.prog, &mut front.checker);
+    if let Err(e) = module.verify() {
+        eprintln!("yevc: internal error: invalid YIR: {e}");
+        return ExitCode::from(2);
+    }
+    let bin = bin_dir.join(format!("{}-{}", manifest.name, manifest.version));
+    let code = build(&module, &bin.to_string_lossy(), false, true);
+    if code != ExitCode::SUCCESS {
+        return code;
+    }
+    let out_abs = out_dir.canonicalize().unwrap_or_else(|_| out_dir.clone());
+    let dir_abs = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let timeout_ms: u64 = std::env::var("YEV_BUILD_SCRIPT_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(60_000);
+    let stdout_path = bin_dir.join(format!("{}-{}.out", manifest.name, manifest.version));
+    let stderr_path = bin_dir.join(format!("{}-{}.err", manifest.name, manifest.version));
+    let (Ok(stdout_file), Ok(stderr_file)) = (
+        std::fs::File::create(&stdout_path),
+        std::fs::File::create(&stderr_path),
+    ) else {
+        eprintln!(
+            "yevc: cannot create build script output files in {}",
+            bin_dir.display()
+        );
+        return ExitCode::from(2);
+    };
+    // Closure23 round 2: prepare the OS sandbox
+    // (Landlock ruleset created here, installed in
+    // the child between fork and exec; see
+    // `BuildSandboxCaps`). Reads beyond the output
+    // directory exist only with `storage-read`, and
+    // then only the package tree and its build
+    // packages' trees.
+    let sandbox_caps = build_sandbox_caps();
+    let network_granted = granted.contains(&"network");
+    let read_dirs: Vec<std::path::PathBuf> = if granted.contains(&"storage-read") {
+        let mut dirs = vec![dir_abs.clone()];
+        for pkg in &front.packages {
+            let pkg_dir = pkg.dir.canonicalize().unwrap_or_else(|_| pkg.dir.clone());
+            if !dirs.contains(&pkg_dir) {
+                dirs.push(pkg_dir);
+            }
+        }
+        dirs
+    } else {
+        Vec::new()
+    };
+    let sandbox = match build_sandbox_linux::prepare(
+        sandbox_caps,
+        network_granted,
+        &out_abs,
+        &bin,
+        &read_dirs,
+        timeout_ms,
+    ) {
+        Ok(sandbox) => sandbox,
+        Err(e) => {
+            eprintln!(
+                "yevc: cannot prepare the build script sandbox for {} {}: {e}",
+                manifest.name, manifest.version
+            );
+            return ExitCode::from(2);
+        }
+    };
+    let mut command = std::process::Command::new(&bin);
+    command
+        .current_dir(&out_abs)
+        .env_clear()
+        .env("YEV_BUILD_OUT_DIR", &out_abs)
+        .env("YEV_BUILD_MANIFEST_DIR", &dir_abs)
+        .env("YEV_BUILD_PACKAGE_NAME", &manifest.name)
+        .env("YEV_BUILD_PACKAGE_VERSION", &manifest.version)
+        .env(
+            "YEV_BUILD_TARGET",
+            if cfg!(target_os = "windows") {
+                "windows"
+            } else if cfg!(target_os = "macos") {
+                "macos"
+            } else if cfg!(target_os = "android") {
+                "android"
+            } else if cfg!(target_os = "ios") {
+                "ios"
+            } else {
+                "linux"
+            },
+        )
+        .env("YEV_BUILD_FEATURES", features.join(","))
+        .env("YEV_BUILD_SANDBOX", sandbox_caps.short())
+        .stdin(std::process::Stdio::null())
+        .stdout(stdout_file)
+        .stderr(stderr_file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: the closure only calls the sandbox
+        // installer (unshare/prctl/setrlimit/Landlock/
+        // seccomp) on data prepared before the fork.
+        unsafe {
+            command.pre_exec(move || sandbox.install());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = &sandbox;
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            eprintln!("yevc: cannot run build script {}: {e}", bin.display());
+            return ExitCode::from(2);
+        }
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    // Kill the whole process group, not
+                    // just the script: a helper it
+                    // spawned must not outlive the
+                    // timeout (setsid is denied, so it
+                    // is still in the group).
+                    build_sandbox_linux::kill_process_group(child.id());
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(e) => {
+                eprintln!("yevc: build script wait failed: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    };
+    // A helper the script spawned and left running
+    // does not outlive the build step either.
+    build_sandbox_linux::kill_process_group(child.id());
+    for path in [&stdout_path, &stderr_path] {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            for line in text.lines().take(200) {
+                eprintln!("build script {}: {line}", manifest.name);
+            }
+        }
+    }
+    match status {
+        None => {
+            eprintln!(
+                "yevc: build script of {} {} timed out after {timeout_ms}ms and was killed",
+                manifest.name, manifest.version
+            );
+            ExitCode::from(1)
+        }
+        Some(status) if status.success() => {
+            eprintln!(
+                "build script {} {}: ok (output in {}; sandbox {})",
+                manifest.name,
+                manifest.version,
+                out_abs.display(),
+                sandbox_caps.short()
+            );
+            ExitCode::SUCCESS
+        }
+        Some(status) => {
+            eprintln!(
+                "yevc: build script of {} {} failed ({status})",
+                manifest.name, manifest.version
+            );
+            ExitCode::from(1)
+        }
+    }
 }
 
 /// Compile one project/member entry to `<dir>/build/<name>`.
@@ -3737,8 +9932,11 @@ fn cmd_publish_https(project: &str, registry: &str, sign_key: Option<&str>) -> E
         eprintln!("yevc: project directory {project} does not exist");
         return ExitCode::from(2);
     }
-    let manifest = match tools::read_manifest(dirp) {
-        Ok(m) => m,
+    // Closure23: publish the inheritance-resolved
+    // manifest; the staged yev.toml is rewritten
+    // explicit below.
+    let manifest = match tools::project_context(dirp) {
+        Ok(ctx) => ctx.manifest,
         Err(e) => {
             eprintln!("yevc: {e}");
             return ExitCode::from(2);
@@ -3779,6 +9977,11 @@ fn cmd_publish_https(project: &str, registry: &str, sign_key: Option<&str>) -> E
             std::fs::remove_dir_all(&staging).map_err(|e| e.to_string())?;
         }
         copy_tree(dirp, &staging).map_err(|e| e.to_string())?;
+        std::fs::write(
+            staging.join("yev.toml"),
+            tools::publish_manifest_text(dirp)?,
+        )
+        .map_err(|e| e.to_string())?;
         let files = tools::collect_package_files(&staging, false)?;
         if !files.iter().any(|f| f.path == manifest.entry) {
             return Err(format!(
@@ -3891,8 +10094,11 @@ fn cmd_publish(project: &str, registry: &str, sign_key: Option<&str>) -> ExitCod
         eprintln!("yevc: project directory {project} does not exist");
         return ExitCode::from(2);
     }
-    let manifest = match tools::read_manifest(dirp) {
-        Ok(m) => m,
+    // Closure23: publish the inheritance-resolved
+    // manifest; the staged yev.toml is rewritten
+    // explicit below.
+    let manifest = match tools::project_context(dirp) {
+        Ok(ctx) => ctx.manifest,
         Err(e) => {
             eprintln!("yevc: {e}");
             return ExitCode::from(2);
@@ -3987,6 +10193,11 @@ fn cmd_publish(project: &str, registry: &str, sign_key: Option<&str>) -> ExitCod
             std::fs::remove_dir_all(&staging).map_err(|e| e.to_string())?;
         }
         copy_tree(dirp, &staging).map_err(|e| e.to_string())?;
+        std::fs::write(
+            staging.join("yev.toml"),
+            tools::publish_manifest_text(dirp)?,
+        )
+        .map_err(|e| e.to_string())?;
         let files = tools::collect_package_files(&staging, false)?;
         let signature = seed.as_ref().map(|seed| {
             tools::sign_package(
@@ -4788,11 +10999,241 @@ fn cmd_registry(rest: &[String]) -> ExitCode {
 /// prerelease-only package is added exactly); a requirement is
 /// recorded as written. The whole graph must resolve with the new
 /// dependency before yev.toml or yev.lock are touched.
-fn cmd_add(project: &str, name: &str, requirement: Option<&str>) -> ExitCode {
-    if !tools::valid_package_name(name) {
-        eprintln!("yevc: invalid package name `{name}`");
-        return ExitCode::from(2);
+/// Closure21 stage 9: `yevc add <project> <name>
+/// [<requirement>] [--dev] [--optional]
+/// [--features a,b] [--no-default-features]` —
+/// requesting features on a dependency from the CLI,
+/// persisted in yev.toml. The features named are
+/// features of the added dependency itself.
+fn cmd_add_args(args: &[String]) -> ExitCode {
+    let mut positional: Vec<String> = Vec::new();
+    let mut section = "dependencies";
+    let mut optional: Option<bool> = None;
+    let mut features: Vec<String> = Vec::new();
+    let mut features_given = false;
+    let mut default_features: Option<bool> = None;
+    // Closure22 stage 9: `add --path <dir>`,
+    // `add <real> --rename <alias>`,
+    // `add <alias> --package <real>`, `add --build`.
+    let mut path: Option<String> = None;
+    let mut rename: Option<String> = None;
+    let mut package: Option<String> = None;
+    // Closure23 stage 9: `add --target <target>`
+    // declares under `[target.<target>.*-dependencies]`
+    // (combined with --dev/--build for those classes).
+    let mut target: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let flag_value = |name: &str, i: usize| -> Result<(String, usize), ExitCode> {
+            if arg == name {
+                match args.get(i + 1) {
+                    Some(value) => Ok((value.clone(), i + 2)),
+                    None => Err(usage_error(&format!("`add {name}` takes a value"))),
+                }
+            } else if let Some(value) = arg.strip_prefix(&format!("{name}=")) {
+                Ok((value.to_string(), i + 1))
+            } else {
+                Err(usage_error(&format!("unknown flag `{arg}` for `add`")))
+            }
+        };
+        match arg {
+            "--dev" | "--build" => {
+                let wanted = if arg == "--dev" {
+                    "dev-dependencies"
+                } else {
+                    "build-dependencies"
+                };
+                if section != "dependencies" && section != wanted {
+                    return usage_error("`add --dev` and `add --build` cannot be combined");
+                }
+                section = wanted;
+            }
+            "--optional" => optional = Some(true),
+            "--no-optional" => optional = Some(false),
+            "--no-default-features" => default_features = Some(false),
+            "--default-features" => default_features = Some(true),
+            "--features" => {
+                features_given = true;
+                match parse_features_flag(args, i, "add", &mut features) {
+                    Ok(next) => i = next - 1,
+                    Err(code) => return code,
+                }
+            }
+            flag if flag.starts_with("--features=") => {
+                features_given = true;
+                match parse_features_flag(args, i, "add", &mut features) {
+                    Ok(next) => i = next - 1,
+                    Err(code) => return code,
+                }
+            }
+            "--path" => match flag_value("--path", i) {
+                Ok((value, next)) => {
+                    path = Some(value);
+                    i = next - 1;
+                }
+                Err(code) => return code,
+            },
+            flag if flag.starts_with("--path=") => match flag_value("--path", i) {
+                Ok((value, next)) => {
+                    path = Some(value);
+                    i = next - 1;
+                }
+                Err(code) => return code,
+            },
+            "--rename" => match flag_value("--rename", i) {
+                Ok((value, next)) => {
+                    rename = Some(value);
+                    i = next - 1;
+                }
+                Err(code) => return code,
+            },
+            flag if flag.starts_with("--rename=") => match flag_value("--rename", i) {
+                Ok((value, next)) => {
+                    rename = Some(value);
+                    i = next - 1;
+                }
+                Err(code) => return code,
+            },
+            "--package" => match flag_value("--package", i) {
+                Ok((value, next)) => {
+                    package = Some(value);
+                    i = next - 1;
+                }
+                Err(code) => return code,
+            },
+            flag if flag.starts_with("--package=") => match flag_value("--package", i) {
+                Ok((value, next)) => {
+                    package = Some(value);
+                    i = next - 1;
+                }
+                Err(code) => return code,
+            },
+            "--target" => match flag_value("--target", i) {
+                Ok((value, next)) => {
+                    target = Some(value);
+                    i = next - 1;
+                }
+                Err(code) => return code,
+            },
+            flag if flag.starts_with("--target=") => match flag_value("--target", i) {
+                Ok((value, next)) => {
+                    target = Some(value);
+                    i = next - 1;
+                }
+                Err(code) => return code,
+            },
+            flag if flag.starts_with('-') && positional.len() < 2 => {
+                return usage_error(&format!("unknown flag `{flag}` for `add`"));
+            }
+            other => positional.push(other.to_string()),
+        }
+        i += 1;
     }
+    // <project> [<name> [<requirement>]]; the name may
+    // be omitted with --path (taken from the path
+    // package's manifest).
+    if positional.is_empty() || positional.len() > 3 || (positional.len() == 1 && path.is_none()) {
+        return usage_error(
+            "`add` takes <project-dir> [<name> [<requirement>]] [--dev|--build] [--optional] [--features a,b] [--no-default-features] [--path <dir>] [--rename <alias>] [--package <real>] [--target <target>]",
+        );
+    }
+    for feature in &features {
+        if !tools::valid_package_name(feature) {
+            return usage_error(&format!(
+                "`add --features` names features of the added dependency (`{feature}` is not a feature name; use `build/test/run --features dep/feature` for a request on an existing dependency)"
+            ));
+        }
+    }
+    cmd_add(
+        &positional[0],
+        positional.get(1).map(|s| s.as_str()),
+        positional.get(2).map(|s| s.as_str()),
+        section,
+        optional,
+        if features_given {
+            Some(features.as_slice())
+        } else {
+            None
+        },
+        default_features,
+        path.as_deref(),
+        rename.as_deref(),
+        package.as_deref(),
+        target.as_deref(),
+    )
+}
+
+/// Relative path from `from` (a directory) to `to`,
+/// both canonicalized by the caller; `None` when they
+/// share no prefix component.
+fn relative_path(from: &std::path::Path, to: &std::path::Path) -> Option<String> {
+    let from_parts: Vec<std::ffi::OsString> = from
+        .components()
+        .map(|c| c.as_os_str().to_os_string())
+        .collect();
+    let to_parts: Vec<std::ffi::OsString> = to
+        .components()
+        .map(|c| c.as_os_str().to_os_string())
+        .collect();
+    let mut common = 0;
+    while common < from_parts.len()
+        && common < to_parts.len()
+        && from_parts[common] == to_parts[common]
+    {
+        common += 1;
+    }
+    if common == 0 {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for _ in common..from_parts.len() {
+        parts.push("..".to_string());
+    }
+    for part in &to_parts[common..] {
+        parts.push(part.to_string_lossy().to_string());
+    }
+    if parts.is_empty() {
+        Some(".".to_string())
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_add(
+    project: &str,
+    name: Option<&str>,
+    requirement: Option<&str>,
+    section: &str,
+    optional: Option<bool>,
+    features: Option<&[String]>,
+    default_features: Option<bool>,
+    path: Option<&str>,
+    rename: Option<&str>,
+    package: Option<&str>,
+    target: Option<&str>,
+) -> ExitCode {
+    // Closure23: normalize/validate the target once;
+    // the written section header quotes a cfg(...)
+    // target as TOML requires.
+    let target: Option<String> = match target {
+        Some(target) => match tools::validate_target(target) {
+            Ok(target) => Some(target),
+            Err(e) => {
+                eprintln!("yevc: `add --target`: {e}");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+    let section_header: String = match &target {
+        Some(target) if target.starts_with("cfg(") => {
+            format!("target.'{target}'.{section}")
+        }
+        Some(target) => format!("target.{target}.{section}"),
+        None => section.to_string(),
+    };
     if let Some(req) = requirement {
         if tools::requirement_exact(req).is_none() && tools::requirement_dist_tag(req).is_none() {
             if let Err(e) = tools::parse_requirement(req) {
@@ -4817,22 +11258,123 @@ fn cmd_add(project: &str, name: &str, requirement: Option<&str>) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // Closure22: --path resolves relative to the
+    // current directory (cargo's form), falling back
+    // to relative to the project; the stored path is
+    // relative to the project directory when possible
+    // so the manifest stays portable.
+    let (path_manifest, written_path) = match path {
+        Some(path_arg) => {
+            let given = std::path::Path::new(path_arg);
+            let candidate = if given.is_absolute() || given.join("yev.toml").is_file() {
+                given.to_path_buf()
+            } else {
+                dirp.join(given)
+            };
+            let manifest = match tools::read_manifest(&candidate) {
+                Ok(manifest) => manifest,
+                Err(e) => {
+                    eprintln!("yevc: cannot add --path {path_arg}: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let written = match (dirp.canonicalize(), candidate.canonicalize()) {
+                (Ok(from), Ok(to)) => relative_path(&from, &to)
+                    .unwrap_or_else(|| candidate.to_string_lossy().to_string()),
+                _ => path_arg.to_string(),
+            };
+            (Some(manifest), Some(written))
+        }
+        None => (None, None),
+    };
+    // Alias (what yev.toml/imports name) vs real
+    // package name (registry/lock):
+    //   add real --rename alias
+    //   add alias --package real
+    //   add [alias] --path dir   (real = dir's name)
+    let real_name: String = match (package, &path_manifest, name, rename) {
+        (Some(real), _, _, _) => real.to_string(),
+        (None, Some(manifest), _, _) => manifest.name.clone(),
+        (None, None, Some(name), _) => name.to_string(),
+        _ => {
+            eprintln!("yevc: `add` needs a package name or --path");
+            return ExitCode::from(2);
+        }
+    };
+    let alias: String = match (rename, name) {
+        (Some(alias), _) => alias.to_string(),
+        (None, Some(name)) => name.to_string(),
+        (None, None) => real_name.clone(),
+    };
+    if !tools::valid_package_name(&alias) || !tools::valid_package_name(&real_name) {
+        eprintln!("yevc: invalid package name `{alias}` / `{real_name}`");
+        return ExitCode::from(2);
+    }
+    // A host-matching target dev/build declaration is
+    // the plain declaration; adding the other form of
+    // the same alias would duplicate it (parse refuses
+    // both forms together).
+    if section == "dev-dependencies" || section == "build-dependencies" {
+        let (plain, target_decls) = if section == "dev-dependencies" {
+            (
+                &ctx.manifest.dev_dependencies,
+                &ctx.manifest.target_dev_dependencies,
+            )
+        } else {
+            (
+                &ctx.manifest.build_dependencies,
+                &ctx.manifest.target_build_dependencies,
+            )
+        };
+        let host_target = target_decls
+            .iter()
+            .any(|(t, n, _, _)| n == &alias && tools::host_target_matches(t));
+        let plain_only = plain.iter().any(|(n, _)| n == &alias) && !host_target;
+        match &target {
+            Some(target) if tools::host_target_matches(target) && plain_only => {
+                eprintln!(
+                    "yevc: `{alias}` is already declared in [{section}]; \
+                     a host target declaration would duplicate it"
+                );
+                return ExitCode::from(2);
+            }
+            None if host_target => {
+                eprintln!(
+                    "yevc: `{alias}` is declared for a host target in \
+                     [{section}]; use `add --target <target>` to change it"
+                );
+                return ExitCode::from(2);
+            }
+            _ => {}
+        }
+    }
+    if let Some(manifest) = &path_manifest {
+        if manifest.name != real_name {
+            eprintln!(
+                "yevc: --path package is `{}` but --package names `{real_name}`",
+                manifest.name
+            );
+            return ExitCode::from(2);
+        }
+    }
     // A workspace member is added by name against its local version.
     let member_version = ctx
         .locals()
         .into_iter()
-        .find(|(n, _)| n == name)
+        .find(|(n, _)| n == &real_name)
         .and_then(|(_, dir)| tools::read_manifest(&dir).ok())
         .map(|m| m.version);
     let req = match requirement {
         Some(req) => req.to_string(),
-        None => match &member_version {
-            Some(version) => format!("^{version}"),
-            None => {
-                let versions = match tools::available_versions(name, &ctx.extra) {
+        None => match (&path_manifest, &member_version) {
+            // Path-only form: no version key written.
+            (Some(_), _) => "*".to_string(),
+            (None, Some(version)) => format!("^{version}"),
+            (None, None) => {
+                let versions = match tools::available_versions(&real_name, &ctx.extra) {
                     Ok(v) => v,
                     Err(e) => {
-                        eprintln!("yevc: cannot add `{name}`: {e}");
+                        eprintln!("yevc: cannot add `{real_name}`: {e}");
                         return ExitCode::from(1);
                     }
                 };
@@ -4844,18 +11386,41 @@ fn cmd_add(project: &str, name: &str, requirement: Option<&str>) -> ExitCode {
                     }
                     Some(latest) => latest.clone(),
                     None => {
-                        eprintln!("yevc: cannot add `{name}`: no published versions");
+                        eprintln!("yevc: cannot add `{real_name}`: no published versions");
                         return ExitCode::from(1);
                     }
                 }
             }
         },
     };
-    let already_present = ctx
-        .manifest
-        .dependencies
-        .iter()
-        .any(|(n, existing)| n == name && *existing == req);
+    let already_present = optional.is_none()
+        && features.is_none()
+        && default_features.is_none()
+        && path.is_none()
+        && rename.is_none()
+        && package.is_none()
+        && match &target {
+            Some(target) => {
+                let decls = match section {
+                    "dev-dependencies" => &ctx.manifest.target_dev_dependencies,
+                    "build-dependencies" => &ctx.manifest.target_build_dependencies,
+                    _ => &ctx.manifest.target_dependencies,
+                };
+                decls
+                    .iter()
+                    .any(|(t, n, existing, _)| t == target && n == &alias && *existing == req)
+            }
+            None => {
+                let declared = match section {
+                    "dev-dependencies" => &ctx.manifest.dev_dependencies,
+                    "build-dependencies" => &ctx.manifest.build_dependencies,
+                    _ => &ctx.manifest.dependencies,
+                };
+                declared
+                    .iter()
+                    .any(|(n, existing)| n == &alias && *existing == req)
+            }
+        };
     // Resolve the graph with the new dependency first (even when it
     // is already declared: `add` still verifies the registry and
     // the package integrity); only then write the manifest and
@@ -4863,30 +11428,190 @@ fn cmd_add(project: &str, name: &str, requirement: Option<&str>) -> ExitCode {
     let mut roots = ctx.roots();
     for (manifest, manifest_dir) in &mut roots {
         if manifest_dir.canonicalize().ok() == dirp.canonicalize().ok() {
-            match manifest.dependencies.iter_mut().find(|(n, _)| n == name) {
-                Some(entry) => entry.1 = req.clone(),
-                None => manifest.dependencies.push((name.to_string(), req.clone())),
+            match &target {
+                Some(target) => {
+                    let decls = match section {
+                        "dev-dependencies" => &mut manifest.target_dev_dependencies,
+                        "build-dependencies" => &mut manifest.target_build_dependencies,
+                        _ => &mut manifest.target_dependencies,
+                    };
+                    match decls
+                        .iter_mut()
+                        .find(|(t, n, _, _)| t == target && n == &alias)
+                    {
+                        Some(entry) => {
+                            entry.2 = req.clone();
+                            if let Some(optional) = optional {
+                                entry.3 = optional;
+                            }
+                        }
+                        None => decls.push((
+                            target.clone(),
+                            alias.clone(),
+                            req.clone(),
+                            optional.unwrap_or(false),
+                        )),
+                    }
+                    // A host-matching target dev/build
+                    // declaration also joins the plain
+                    // list the graph reads.
+                    if tools::host_target_matches(target) && section != "dependencies" {
+                        let deps = match section {
+                            "dev-dependencies" => &mut manifest.dev_dependencies,
+                            _ => &mut manifest.build_dependencies,
+                        };
+                        match deps.iter_mut().find(|(n, _)| n == &alias) {
+                            Some(entry) => entry.1 = req.clone(),
+                            None => deps.push((alias.clone(), req.clone())),
+                        }
+                    }
+                }
+                None => {
+                    let deps = match section {
+                        "dev-dependencies" => &mut manifest.dev_dependencies,
+                        "build-dependencies" => &mut manifest.build_dependencies,
+                        _ => &mut manifest.dependencies,
+                    };
+                    match deps.iter_mut().find(|(n, _)| n == &alias) {
+                        Some(entry) => entry.1 = req.clone(),
+                        None => deps.push((alias.clone(), req.clone())),
+                    }
+                }
+            }
+            // Rename: alias -> real, or cleared when the
+            // alias is the real name.
+            manifest.renamed_dependencies.retain(|(a, _)| a != &alias);
+            if alias != real_name {
+                manifest
+                    .renamed_dependencies
+                    .push((alias.clone(), real_name.clone()));
+            }
+            if let Some(written) = &written_path {
+                if let Some(target) = &target {
+                    let target_paths = match section {
+                        "dev-dependencies" => &mut manifest.target_dev_path_dependencies,
+                        "build-dependencies" => &mut manifest.target_build_path_dependencies,
+                        _ => &mut manifest.target_path_dependencies,
+                    };
+                    target_paths.retain(|(t, n, _)| !(t == target && n == &alias));
+                    target_paths.push((target.clone(), alias.clone(), written.clone()));
+                }
+                if target
+                    .as_ref()
+                    .is_none_or(|t| tools::host_target_matches(t))
+                {
+                    let paths = match section {
+                        "dev-dependencies" => &mut manifest.dev_path_dependencies,
+                        "build-dependencies" => &mut manifest.build_path_dependencies,
+                        _ => &mut manifest.path_dependencies,
+                    };
+                    paths.retain(|(n, _)| n != &alias);
+                    paths.push((alias.clone(), written.clone()));
+                }
+            }
+            // The feature request being added, so
+            // resolution verifies it before any file
+            // is written (an unknown feature refuses).
+            if features.is_some() || default_features.is_some() {
+                let requests = match section {
+                    "dev-dependencies" => &mut manifest.dev_dep_features,
+                    "build-dependencies" => &mut manifest.build_dep_features,
+                    _ => &mut manifest.dep_features,
+                };
+                let entry = (
+                    alias.clone(),
+                    features.map(|f| f.to_vec()).unwrap_or_default(),
+                    default_features.unwrap_or(true),
+                    target.clone(),
+                );
+                match requests
+                    .iter_mut()
+                    .find(|(n, _, _, decl_target)| n == &alias && decl_target == &target)
+                {
+                    Some(existing) => *existing = entry,
+                    None => requests.push(entry),
+                }
+            }
+            if let Some(optional) = optional {
+                if target
+                    .as_ref()
+                    .is_some_and(|t| !tools::host_target_matches(t))
+                    && section != "dependencies"
+                {
+                    // Non-host target dev/build: the
+                    // tuple flag above carries it; the
+                    // host optional-name lists stay
+                    // host-only.
+                } else {
+                    let names = match section {
+                        "dev-dependencies" => &mut manifest.dev_optional_names,
+                        "build-dependencies" => &mut manifest.build_optional_names,
+                        _ => &mut manifest.optional_names,
+                    };
+                    if optional {
+                        if !names.iter().any(|n| n == &alias) {
+                            names.push(alias.clone());
+                        }
+                    } else {
+                        names.retain(|n| n != &alias);
+                    }
+                }
             }
         }
     }
-    let resolved = match tools::resolve_graph(&roots, &ctx.extra, &ctx.locals(), &ctx.pins()) {
-        Ok(resolved) => resolved,
+    // Closure21/22: add resolves the full pinned
+    // graph (the lock it refreshes pins dev, build and
+    // optional dependencies too).
+    let graph = match tools::resolve_graph_scoped(
+        &roots,
+        &ctx.extra,
+        &ctx.locals(),
+        &ctx.pins(),
+        &[],
+        true,
+        tools::GraphOptions::pinned(),
+    ) {
+        Ok(graph) => graph,
         Err(e) => {
-            eprintln!("yevc: cannot add `{name}` {req}: {e}");
+            eprintln!("yevc: cannot add `{alias}` {req}: {e}");
             return ExitCode::from(1);
         }
     };
+    let resolved = &graph.packages;
     if let Some(lock) = &ctx.lock {
-        if let Err(e) = tools::verify_lock_integrity(lock, &resolved) {
+        if let Err(e) = tools::verify_lock_integrity(lock, resolved) {
             eprintln!("yevc: {e}");
             return ExitCode::from(1);
         }
     }
+    let label = match section {
+        "dev-dependencies" => "dev-",
+        "build-dependencies" => "build-",
+        _ => "",
+    };
     if already_present {
-        println!("dependency {name} {req} already present");
+        println!("{label}dependency {alias} {req} already present");
         return ExitCode::SUCCESS;
     }
-    let new_text = tools::set_dependency_text(&text, name, &req);
+    let package_arg: Option<Option<&str>> = if alias != real_name {
+        Some(Some(real_name.as_str()))
+    } else if rename.is_some() || package.is_some() || path.is_some() {
+        Some(None)
+    } else {
+        None
+    };
+    let path_arg: Option<Option<&str>> = written_path.as_deref().map(Some);
+    let new_text = tools::set_dependency_text_v2(
+        &text,
+        &alias,
+        &req,
+        &section_header,
+        features,
+        optional,
+        default_features,
+        package_arg,
+        path_arg,
+    );
     if let Err(e) = std::fs::write(&toml_path, new_text) {
         eprintln!("yevc: cannot write {}: {e}", toml_path.display());
         return ExitCode::from(2);
@@ -4896,10 +11621,30 @@ fn cmd_add(project: &str, name: &str, requirement: Option<&str>) -> ExitCode {
         Ok(_) => {
             let version = resolved
                 .iter()
-                .find(|p| p.name == name)
+                .find(|p| p.name == real_name)
                 .map(|p| p.version.clone())
                 .unwrap_or_default();
-            println!("added dependency {name} {req} (resolved {version})");
+            println!(
+                "added {label}dependency {alias} {req} (resolved {version}){}{}{}",
+                if alias != real_name {
+                    format!(" (package {real_name})")
+                } else {
+                    String::new()
+                },
+                match &written_path {
+                    Some(written) => format!(" (path {written})"),
+                    None => String::new(),
+                },
+                match features {
+                    Some(features) if !features.is_empty() => {
+                        format!(" with features {}", features.join(","))
+                    }
+                    _ => String::new(),
+                }
+            );
+            if let Some(target) = &target {
+                println!("  (declared for target {target})");
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -4957,15 +11702,39 @@ thread_local! {
     /// Closure18: true while `yevc test` builds test
     /// binaries. Dev-dependencies resolve only then
     /// (Cargo semantics): a normal build importing a
-    /// dev-only package still falls through to the
-    /// registry/lock exactly as before, and the graph
-    /// resolver / lockfile never see dev-dependencies.
+    /// dev-only package is refused by the graph
+    /// check, and dev lock pins are honoured only
+    /// here. Closure21: the lockfile pins the full
+    /// graph, dev-dependencies marked dev-only.
     static TEST_BUILD: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// Closure21: graph-resolved packages for the
+    /// test build in progress (full graph, dev
+    /// included), so test imports load exactly the
+    /// locked versions. Empty outside `yevc test`.
+    static TEST_PREFERRED: std::cell::RefCell<Vec<tools::ResolvedPackage>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// Closure22: `yevc test` resolved the project
+    /// graph (even when the visible subset is empty),
+    /// so test imports are restricted to it.
+    static TEST_GRAPH_RESOLVED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// Closure23 stage 9: true while compiling a
+    /// build script. Its `pkg:` imports resolve only
+    /// against the build-dependency subset of the
+    /// graph (cargo semantics): normal/dev/optional
+    /// packages are not visible to it, and build
+    /// lock pins are honoured only here.
+    static BUILD_SCRIPT_BUILD: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
 }
 
 fn test_build() -> bool {
     TEST_BUILD.with(|flag| flag.get())
+}
+
+fn build_script_build() -> bool {
+    BUILD_SCRIPT_BUILD.with(|flag| flag.get())
 }
 
 /// One discovered unit test: a zero-argument
@@ -5015,6 +11784,82 @@ fn discover_unit_tests(path: &std::path::Path) -> Vec<(String, bool)> {
         }
     }
     names
+}
+
+/// Closure21: `test_*`/`prop_*` functions that look like
+/// tests but are NOT discovered (async, generic, taking
+/// parameters, or wrong return type), with the reason.
+/// `--list` prints them so a silently-undiscovered test
+/// is visible instead of simply absent.
+fn near_miss_tests(path: &std::path::Path) -> Vec<(String, String)> {
+    let Ok(src) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(toks) = lexer::lex(&src) else {
+        return Vec::new();
+    };
+    let Ok(prog) = parser::Parser::new(toks).parse_program() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in &prog.items {
+        if let ast::Item::Fn(f) = item {
+            let want = if f.name.starts_with("test_") && f.name.len() > 5 {
+                Some("Bool")
+            } else if f.name.starts_with("prop_") && f.name.len() > 5 {
+                Some("PropResult")
+            } else {
+                None
+            };
+            let Some(want) = want else { continue };
+            let reason = if f.is_async {
+                Some("async tests are not discovered".to_string())
+            } else if !f.type_params.is_empty() {
+                Some("generic tests are not discovered".to_string())
+            } else if !f.params.is_empty() {
+                Some("tests must take no parameters".to_string())
+            } else if !matches!(&f.ret, ast::TypeExpr::Named(n, _) if n == want) {
+                Some(format!("tests must return {want}"))
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                out.push((f.name.clone(), reason));
+            }
+        }
+    }
+    out
+}
+
+/// Closure21: LCOV tracefile for `--coverage-lcov`
+/// (SF/DA/LF/LH per file; hit counts are 1/0 — coverage
+/// records covered lines, not execution counts).
+fn lcov_report(
+    coverable: &std::collections::HashMap<String, std::collections::HashSet<usize>>,
+    covered: &std::collections::HashMap<String, std::collections::HashSet<usize>>,
+) -> String {
+    let mut paths: Vec<&String> = coverable.keys().collect();
+    paths.sort();
+    let mut out = String::new();
+    for path in paths {
+        let lines = &coverable[path];
+        let hit = covered.get(path).cloned().unwrap_or_default();
+        let mut sorted: Vec<usize> = lines.iter().cloned().collect();
+        sorted.sort_unstable();
+        out.push_str(&format!("SF:{path}\n"));
+        for line in &sorted {
+            out.push_str(&format!(
+                "DA:{line},{}\n",
+                if hit.contains(line) { 1 } else { 0 }
+            ));
+        }
+        out.push_str(&format!(
+            "LF:{}\nLH:{}\nend_of_record\n",
+            sorted.len(),
+            sorted.iter().filter(|l| hit.contains(l)).count()
+        ));
+    }
+    out
 }
 
 /// Build `entry` (a source file on disk) to `output`, optionally
@@ -5235,9 +12080,18 @@ fn rename_top_level_main(src: &str) -> String {
 /// message and elapsed time included) for CI systems;
 /// it cannot be combined with `--list`, and a report
 /// that cannot be written is an error (exit 2), never
-/// silently dropped.
-/// Generic/async functions and tail expressions are not
-/// counted.
+/// silently dropped. Closure21: build/read/harness/
+/// spawn/timeout cases are JUnit `<error>`s, assertion
+/// and stdout mismatches `<failure>`s; `--exact` makes
+/// `--filter` match a whole label or test name;
+/// `--timeout-ms <ms>` overrides `YEV_TEST_TIMEOUT_MS`;
+/// `--coverage-lcov <path>` also writes an LCOV
+/// tracefile; `--list` also prints near-miss
+/// `test_*`/`prop_*` functions that are not discovered
+/// (with the reason) and unit tests shadowed by a
+/// sibling `.expected`, neither counted. Coverage
+/// counts generic/async/reference-returning bodies and
+/// tail-expression lines (closure16).
 /// One finished test for the JUnit report (closure20):
 /// classname is the test file, name the test function
 /// (or file name for a program test), failure the
@@ -5246,6 +12100,11 @@ struct JunitCase {
     classname: String,
     name: String,
     failure: Option<String>,
+    /// Closure21: true when the test could not run as
+    /// intended (build/read/harness/spawn/timeout) —
+    /// JUnit `<error>`, distinct from an assertion
+    /// `<failure>`.
+    error: bool,
     seconds: f64,
 }
 
@@ -5269,19 +12128,28 @@ fn xml_escape(text: &str) -> String {
 }
 
 fn junit_xml(cases: &[JunitCase]) -> String {
-    let failures = cases.iter().filter(|c| c.failure.is_some()).count();
+    let failures = cases
+        .iter()
+        .filter(|c| c.failure.is_some() && !c.error)
+        .count();
+    let errors = cases
+        .iter()
+        .filter(|c| c.failure.is_some() && c.error)
+        .count();
     let total: f64 = cases.iter().map(|c| c.seconds).sum();
     let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     out.push_str(&format!(
-        "<testsuites tests=\"{}\" failures=\"{}\" errors=\"0\" time=\"{:.3}\">\n",
+        "<testsuites tests=\"{}\" failures=\"{}\" errors=\"{}\" time=\"{:.3}\">\n",
         cases.len(),
         failures,
+        errors,
         total
     ));
     out.push_str(&format!(
-        "  <testsuite name=\"yevc test\" tests=\"{}\" failures=\"{}\" errors=\"0\" skipped=\"0\" time=\"{:.3}\">\n",
+        "  <testsuite name=\"yevc test\" tests=\"{}\" failures=\"{}\" errors=\"{}\" skipped=\"0\" time=\"{:.3}\">\n",
         cases.len(),
         failures,
+        errors,
         total
     ));
     for case in cases {
@@ -5294,8 +12162,9 @@ fn junit_xml(cases: &[JunitCase]) -> String {
         match &case.failure {
             None => out.push_str("</testcase>\n"),
             Some(message) => {
+                let tag = if case.error { "error" } else { "failure" };
                 out.push_str(&format!(
-                    "\n      <failure message=\"{}\">{}</failure>\n    </testcase>\n",
+                    "\n      <{tag} message=\"{}\">{}</{tag}>\n    </testcase>\n",
                     xml_escape(message),
                     xml_escape(message)
                 ));
@@ -5314,7 +12183,22 @@ fn cmd_test(args: &[String]) -> ExitCode {
     let mut coverage_json = false;
     let mut list_only = false;
     let mut filter: Option<String> = None;
+    let mut exact = false;
+    let mut timeout_flag: Option<u64> = None;
+    let mut lcov_path: Option<String> = None;
     let mut junit_path: Option<String> = None;
+    // Closure21 stage 9: `test --locked/--offline/
+    // --frozen/--features/--no-default-features`,
+    // like build; `--features dep/feature` requests
+    // a feature on a (dev-)dependency from the CLI.
+    let mut locked = false;
+    let mut offline = false;
+    // Closure24: tracked so `--list` can refuse it
+    // like the other run-only flags instead of
+    // silently approving build scripts nothing runs.
+    let mut allow_build_scripts = false;
+    let mut features: Vec<String> = Vec::new();
+    let mut allow_default = true;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -5328,19 +12212,109 @@ fn cmd_test(args: &[String]) -> ExitCode {
                 coverage_json = true;
             }
             "--list" => list_only = true,
-            "--junit" => {
-                i += 1;
-                let Some(value) = args.get(i) else {
-                    return usage_error("`test --junit` takes a report path argument");
-                };
-                junit_path = Some(value.clone());
+            "--locked" => locked = true,
+            "--offline" => offline = true,
+            "--frozen" => {
+                locked = true;
+                offline = true;
             }
-            "--filter" => {
-                i += 1;
-                let Some(value) = args.get(i) else {
-                    return usage_error("`test --filter` takes a substring argument");
+            "--no-default-features" => allow_default = false,
+            "--allow-build-scripts" => {
+                allow_build_scripts = true;
+                std::env::set_var("YEV_ALLOW_BUILD_SCRIPTS", "1")
+            }
+            "--features" => match parse_features_flag(args, i, "test", &mut features) {
+                Ok(next) => i = next - 1,
+                Err(code) => return code,
+            },
+            flag if flag.starts_with("--features=") => {
+                match parse_features_flag(args, i, "test", &mut features) {
+                    Ok(next) => i = next - 1,
+                    Err(code) => return code,
+                }
+            }
+            "--exact" => exact = true,
+            // Closure22: value flags accept `--flag=value`
+            // (parity with `--features=`), refuse duplicates
+            // instead of silently last-wins, and refuse an
+            // empty `--filter` (substring would match
+            // everything, `--exact` nothing, neither said so).
+            flag if flag == "--timeout-ms" || flag.starts_with("--timeout-ms=") => {
+                if timeout_flag.is_some() {
+                    return usage_error("`test --timeout-ms` given twice");
+                }
+                let value = match flag.strip_prefix("--timeout-ms=") {
+                    Some(v) => v.to_string(),
+                    None => {
+                        i += 1;
+                        let Some(value) = args.get(i) else {
+                            return usage_error("`test --timeout-ms` takes a millisecond argument");
+                        };
+                        value.clone()
+                    }
                 };
-                filter = Some(value.clone());
+                match value.parse::<u64>() {
+                    Ok(v) if v > 0 => timeout_flag = Some(v),
+                    _ => return usage_error("`test --timeout-ms` must be a positive integer"),
+                }
+            }
+            flag if flag == "--coverage-lcov" || flag.starts_with("--coverage-lcov=") => {
+                if lcov_path.is_some() {
+                    return usage_error("`test --coverage-lcov` given twice");
+                }
+                let value = match flag.strip_prefix("--coverage-lcov=") {
+                    Some(v) if !v.is_empty() => v.to_string(),
+                    Some(_) => {
+                        return usage_error("`test --coverage-lcov` takes a report path argument")
+                    }
+                    None => {
+                        i += 1;
+                        let Some(value) = args.get(i) else {
+                            return usage_error(
+                                "`test --coverage-lcov` takes a report path argument",
+                            );
+                        };
+                        value.clone()
+                    }
+                };
+                coverage = true;
+                lcov_path = Some(value);
+            }
+            flag if flag == "--junit" || flag.starts_with("--junit=") => {
+                if junit_path.is_some() {
+                    return usage_error("`test --junit` given twice");
+                }
+                let value = match flag.strip_prefix("--junit=") {
+                    Some(v) if !v.is_empty() => v.to_string(),
+                    Some(_) => return usage_error("`test --junit` takes a report path argument"),
+                    None => {
+                        i += 1;
+                        let Some(value) = args.get(i) else {
+                            return usage_error("`test --junit` takes a report path argument");
+                        };
+                        value.clone()
+                    }
+                };
+                junit_path = Some(value);
+            }
+            flag if flag == "--filter" || flag.starts_with("--filter=") => {
+                if filter.is_some() {
+                    return usage_error("`test --filter` given twice");
+                }
+                let value = match flag.strip_prefix("--filter=") {
+                    Some(v) => v.to_string(),
+                    None => {
+                        i += 1;
+                        let Some(value) = args.get(i) else {
+                            return usage_error("`test --filter` takes a substring argument");
+                        };
+                        value.clone()
+                    }
+                };
+                if value.is_empty() {
+                    return usage_error("`test --filter` must not be empty");
+                }
+                filter = Some(value);
             }
             flag if flag.starts_with('-') => {
                 return usage_error(&format!("unknown flag `{flag}` for `test`"));
@@ -5359,6 +12333,38 @@ fn cmd_test(args: &[String]) -> ExitCode {
     };
     if list_only && junit_path.is_some() {
         return usage_error("`test --junit` cannot be combined with `--list` (nothing runs)");
+    }
+    if list_only && (locked || !features.is_empty()) {
+        return usage_error(
+            "`test --locked/--features` cannot be combined with `--list` (nothing runs)",
+        );
+    }
+    if offline {
+        std::env::set_var("YEV_OFFLINE", "1");
+    }
+    if list_only && coverage {
+        return usage_error("`test --coverage*` cannot be combined with `--list` (nothing runs)");
+    }
+    // Closure22: the remaining run-only flags refuse
+    // `--list` too, and the two report paths must differ
+    // (same path silently overwrote one report).
+    if list_only && (timeout_flag.is_some() || offline || !allow_default) {
+        return usage_error(
+            "`test --timeout-ms/--offline/--no-default-features` cannot be combined \
+             with `--list` (nothing runs)",
+        );
+    }
+    if list_only && allow_build_scripts {
+        return usage_error(
+            "`test --allow-build-scripts` cannot be combined with `--list` \
+             (nothing runs, so no build script would run either)",
+        );
+    }
+    if junit_path.is_some() && junit_path == lcov_path {
+        return usage_error("`test --junit` and `--coverage-lcov` must be different paths");
+    }
+    if exact && filter.is_none() {
+        return usage_error("`test --exact` requires `--filter <name>`");
     }
     let dirp = std::path::Path::new(dir);
     if !dirp.is_dir() {
@@ -5405,6 +12411,11 @@ fn cmd_test(args: &[String]) -> ExitCode {
     }
     let matches_filter = |label: &str| match &filter {
         None => true,
+        Some(f) if exact => {
+            label == f
+                || label.rsplit("::").next() == Some(f.as_str())
+                || label.rsplit('/').next() == Some(f.as_str())
+        }
         Some(f) => label.contains(f.as_str()),
     };
     if list_only {
@@ -5430,6 +12441,25 @@ fn cmd_test(args: &[String]) -> ExitCode {
             if matches_filter(&label) {
                 println!("{label} (missing .expected, no test_* functions)");
                 count += 1;
+            }
+        }
+        // Closure21: visible, not counted — near-miss
+        // test functions and unit tests shadowed by a
+        // sibling .expected (program test wins).
+        for path in src_files.iter().chain(test_files.iter()) {
+            for (name, reason) in near_miss_tests(path) {
+                let label = format!("{}::{name}", path.display());
+                if matches_filter(&label) {
+                    println!("{label} (not discovered: {reason})");
+                }
+            }
+        }
+        for path in &program_tests {
+            for (name, _) in discover_unit_tests(path) {
+                let label = format!("{}::{name}", path.display());
+                if matches_filter(&label) {
+                    println!("{label} (not run: file is a program test with .expected)");
+                }
             }
         }
         println!("{count} tests discovered");
@@ -5464,13 +12494,105 @@ fn cmd_test(args: &[String]) -> ExitCode {
                 return ExitCode::from(2);
             }
         }
+        if let Some(path) = &lcov_path {
+            if let Err(e) = std::fs::write(path, "") {
+                eprintln!("yevc: cannot write LCOV report {path}: {e}");
+                return ExitCode::from(2);
+            }
+        }
         return ExitCode::from(1);
     }
-    let timeout_ms: u64 = std::env::var("YEV_TEST_TIMEOUT_MS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|v| *v > 0)
-        .unwrap_or(10_000);
+    // Closure21/22 stage 9: resolve the pinned graph
+    // before building any test, honour/refresh
+    // yev.lock exactly like a build (canonical pinned
+    // graph), and load test imports at the resolved
+    // normal+dev versions — build and unenabled
+    // optional packages stay invisible to tests too.
+    // A directory without yev.toml keeps the
+    // historical behaviour (no graph, no lock) unless
+    // --locked/--features asked for one.
+    if dirp.join("yev.toml").is_file() {
+        match tools::resolve_project_graph_scoped(
+            dirp,
+            &features,
+            allow_default,
+            tools::GraphOptions::pinned(),
+        ) {
+            Ok((ctx, graph)) => {
+                let resolved = graph.subset(tools::SCOPE_NORMAL | tools::SCOPE_DEV);
+                let pinned = match tools::resolve_project_graph_pinned(dirp) {
+                    Ok((_, pinned)) => pinned,
+                    Err(e) => {
+                        eprintln!("yevc: {e}");
+                        return ExitCode::from(1);
+                    }
+                };
+                if locked {
+                    match &ctx.lock {
+                        None => {
+                            eprintln!(
+                                "yevc: --locked but there is no yev.lock in {}; run `yevc lock {dir}` first",
+                                ctx.lock_dir.display()
+                            );
+                            return ExitCode::from(1);
+                        }
+                        Some(lock) => {
+                            if let Some(reason) = tools::lock_staleness_scoped(&ctx, lock, &pinned)
+                            {
+                                eprintln!(
+                                    "yevc: --locked but yev.lock is stale: {reason}; run `yevc lock {dir}` to refresh it"
+                                );
+                                return ExitCode::from(1);
+                            }
+                        }
+                    }
+                } else {
+                    let lock_text =
+                        match &ctx.workspace {
+                            Some(ws) => Some(tools::workspace_lockfile_text_scoped(ws, &pinned)),
+                            None => std::fs::read(dirp.join(&ctx.manifest.entry)).ok().map(
+                                |entry_src| {
+                                    tools::lockfile_text_scoped(&ctx.manifest, &entry_src, &pinned)
+                                },
+                            ),
+                        };
+                    if let Some(lock_text) = lock_text {
+                        let lock_path = ctx.lock_dir.join("yev.lock");
+                        if let Err(e) = std::fs::write(&lock_path, lock_text) {
+                            eprintln!("yevc: cannot write {}: {e}", lock_path.display());
+                            return ExitCode::from(2);
+                        }
+                    }
+                }
+                // Closure23: build scripts run before
+                // tests compile (explicit approval, as
+                // in `yevc build`).
+                let targets = vec![(dirp.to_path_buf(), ctx.manifest.clone())];
+                let code = run_build_scripts(&targets, &graph, &features);
+                if code != ExitCode::SUCCESS {
+                    return code;
+                }
+                TEST_PREFERRED.with(|cell| *cell.borrow_mut() = resolved);
+                TEST_GRAPH_RESOLVED.with(|flag| flag.set(true));
+            }
+            Err(e) => {
+                eprintln!("yevc: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    } else if locked || !features.is_empty() {
+        eprintln!(
+            "yevc: `test --locked/--features` needs a project directory with yev.toml ({dir} has none)"
+        );
+        return ExitCode::from(2);
+    }
+    let timeout_ms: u64 = timeout_flag.unwrap_or_else(|| {
+        std::env::var("YEV_TEST_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(10_000)
+    });
     let Some(tmp_dir) = fresh_temp_dir("test") else {
         eprintln!("yevc: cannot create a unique temporary directory");
         return ExitCode::from(2);
@@ -5522,6 +12644,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
                     classname: test.display().to_string(),
                     name: case_name,
                     failure: Some("build failed".to_string()),
+                    error: true,
                     seconds: started.elapsed().as_secs_f64(),
                 });
                 continue;
@@ -5538,6 +12661,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
                     classname: test.display().to_string(),
                     name: case_name.clone(),
                     failure: Some(format!("timeout after {timeout_ms} ms")),
+                    error: true,
                     seconds: started.elapsed().as_secs_f64(),
                 });
             }
@@ -5552,6 +12676,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
                         classname: test.display().to_string(),
                         name: case_name.clone(),
                         failure: None,
+                        error: false,
                         seconds: started.elapsed().as_secs_f64(),
                     });
                 } else {
@@ -5576,6 +12701,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
                                 format!(", stderr {stderr:?}")
                             }
                         )),
+                        error: false,
                         seconds: started.elapsed().as_secs_f64(),
                     });
                 }
@@ -5586,6 +12712,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
                     classname: test.display().to_string(),
                     name: case_name.clone(),
                     failure: Some(e.to_string()),
+                    error: true,
                     seconds: started.elapsed().as_secs_f64(),
                 });
             }
@@ -5611,6 +12738,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
                 "missing .expected file: {}, and no test_* functions discovered",
                 path.with_extension("expected").display()
             )),
+            error: false,
             seconds: 0.0,
         });
     }
@@ -5636,6 +12764,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
                         classname: unit.path.display().to_string(),
                         name: name.clone(),
                         failure: Some(format!("read: {e}")),
+                        error: true,
                         seconds: 0.0,
                     });
                 }
@@ -5682,6 +12811,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
                     classname: unit.path.display().to_string(),
                     name: name.clone(),
                     failure: Some(format!("harness write: {e}")),
+                    error: true,
                     seconds: 0.0,
                 });
             }
@@ -5715,6 +12845,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
                         classname: unit.path.display().to_string(),
                         name: name.clone(),
                         failure: Some("build failed".to_string()),
+                        error: true,
                         seconds: 0.0,
                     });
                 }
@@ -5742,6 +12873,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
                         classname: unit.path.display().to_string(),
                         name: name.clone(),
                         failure: Some(format!("timeout after {timeout_ms} ms")),
+                        error: true,
                         seconds: started.elapsed().as_secs_f64(),
                     });
                 }
@@ -5756,6 +12888,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
                             classname: unit.path.display().to_string(),
                             name: name.clone(),
                             failure: None,
+                            error: false,
                             seconds: started.elapsed().as_secs_f64(),
                         });
                         if *is_property {
@@ -5790,6 +12923,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
                                     format!(", stderr {stderr:?}")
                                 }
                             )),
+                            error: false,
                             seconds: started.elapsed().as_secs_f64(),
                         });
                     }
@@ -5800,6 +12934,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
                         classname: unit.path.display().to_string(),
                         name: name.clone(),
                         failure: Some(e.to_string()),
+                        error: true,
                         seconds: started.elapsed().as_secs_f64(),
                     });
                 }
@@ -5883,6 +13018,13 @@ fn cmd_test(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     }
+    if let Some(path) = &lcov_path {
+        let report = lcov_report(&cov_coverable, &cov_covered);
+        if let Err(e) = std::fs::write(path, report) {
+            eprintln!("yevc: cannot write LCOV report {path}: {e}");
+            return ExitCode::from(2);
+        }
+    }
     if passed == ran && ran > 0 {
         ExitCode::SUCCESS
     } else {
@@ -5909,27 +13051,86 @@ mod tests {
                 classname: "tests/a&b.yev".to_string(),
                 name: "test_ok".to_string(),
                 failure: None,
+                error: false,
                 seconds: 0.25,
             },
             JunitCase {
                 classname: "tests/a&b.yev".to_string(),
                 name: "test_bad".to_string(),
                 failure: Some("stdout \"<x>\" != expected".to_string()),
+                error: true,
                 seconds: 0.5,
             },
         ];
         let xml = junit_xml(&cases);
-        assert!(xml.contains("tests=\"2\" failures=\"1\""), "{xml}");
+        assert!(
+            xml.contains("tests=\"2\" failures=\"0\" errors=\"1\""),
+            "{xml}"
+        );
+        assert!(xml.contains("<error message="), "{xml}");
         assert!(xml.contains("classname=\"tests/a&amp;b.yev\""), "{xml}");
         assert!(
             xml.contains("name=\"test_ok\" time=\"0.250\"></testcase>"),
             "{xml}"
         );
         assert!(
-            xml.contains("<failure message=\"stdout &quot;&lt;x&gt;&quot; != expected\">"),
+            xml.contains("<error message=\"stdout &quot;&lt;x&gt;&quot; != expected\">"),
             "{xml}"
         );
         assert!(junit_xml(&[]).contains("tests=\"0\" failures=\"0\""));
+    }
+
+    #[test]
+    fn closure24_sandbox_plan_and_newer_landlock_abi() {
+        // Newer-than-known ABI is reported, not claimed.
+        let caps = BuildSandboxCaps {
+            landlock_abi: LANDLOCK_KNOWN_ABI + 1,
+            seccomp: true,
+            namespaces: false,
+        };
+        assert_eq!(
+            caps.short(),
+            format!(
+                "landlock{}~{}+seccomp",
+                LANDLOCK_KNOWN_ABI + 1,
+                LANDLOCK_KNOWN_ABI
+            )
+        );
+        assert!(
+            caps.describe(false).contains("not handled"),
+            "{}",
+            caps.describe(false)
+        );
+        // macOS/Windows decisions are named not-applied.
+        for platform in ["macos", "windows"] {
+            let plan = sandbox_plan_for(platform, BuildSandboxCaps::default());
+            assert!(plan.applied.contains("not-applied"), "{}", plan.applied);
+            assert!(plan.decision.contains("not applied"), "{}", plan.decision);
+            assert!(plan.decision.contains("device-tested"), "{}", plan.decision);
+        }
+        // The Seatbelt profile denies by default,
+        // confines writes to the output directory,
+        // denies network without the permission, and
+        // a quote in a path cannot break out of it.
+        let profile = macos_seatbelt_profile(
+            std::path::Path::new("/tmp/out\" (allow network*) (\""),
+            std::path::Path::new("/tmp/script-bin"),
+            &[std::path::PathBuf::from("/tmp/pkg")],
+            false,
+        );
+        assert!(profile.contains("(deny default)"), "{profile}");
+        assert!(profile.contains("(deny network*)"), "{profile}");
+        assert!(!profile.contains("\n(allow network*)"), "{profile}");
+        assert!(profile.contains("\\\""), "{profile}");
+        let net = macos_seatbelt_profile(
+            std::path::Path::new("/tmp/out"),
+            std::path::Path::new("/tmp/script-bin"),
+            &[],
+            true,
+        );
+        assert!(net.contains("(allow network*)"), "{net}");
+        assert!(windows_job_plan(60_000, false).contains("not applied"));
+        assert!(windows_job_plan(60_000, false).contains("kill-on-close"));
     }
 
     #[test]
@@ -6182,19 +13383,58 @@ fn cmd_run(args: &[String]) -> ExitCode {
     } else {
         &prog_args[1..]
     };
-    if head.len() > 1 {
-        return usage_error("`run` takes one file or project directory, then `-- args...`");
+    // Closure21 stage 9: `run <project> [--locked]
+    // [--offline] [--frozen] [--features a,dep/feat]
+    // [--no-default-features] [-- args...]`, like
+    // build. Flags after `--` are the program's.
+    let mut target: Option<String> = None;
+    let mut locked = false;
+    let mut offline = false;
+    let mut features: Vec<String> = Vec::new();
+    let mut allow_default = true;
+    let mut i = 0;
+    while i < head.len() {
+        match head[i].as_str() {
+            "--locked" => locked = true,
+            "--offline" => offline = true,
+            "--frozen" => {
+                locked = true;
+                offline = true;
+            }
+            "--no-default-features" => allow_default = false,
+            "--allow-build-scripts" => std::env::set_var("YEV_ALLOW_BUILD_SCRIPTS", "1"),
+            "--features" => match parse_features_flag(head, i, "run", &mut features) {
+                Ok(next) => i = next - 1,
+                Err(code) => return code,
+            },
+            flag if flag.starts_with("--features=") => {
+                match parse_features_flag(head, i, "run", &mut features) {
+                    Ok(next) => i = next - 1,
+                    Err(code) => return code,
+                }
+            }
+            flag if flag.starts_with('-') => {
+                return usage_error(&format!("unknown flag `{flag}` for `run`"));
+            }
+            positional => {
+                if target.is_some() {
+                    return usage_error(
+                        "`run` takes one file or project directory, then `-- args...`",
+                    );
+                }
+                target = Some(positional.to_string());
+            }
+        }
+        i += 1;
     }
-    if let Some(flag) = head.first().filter(|a| a.starts_with('-')) {
-        return usage_error(&format!("unknown flag `{flag}` for `run`"));
-    }
-    let target = head.first().cloned().unwrap_or_else(|| ".".to_string());
+    let target = target.unwrap_or_else(|| ".".to_string());
     let path = std::path::Path::new(&target);
     if path.is_dir() {
         // Build the project (writing build/<name> + yev.lock), then
         // run it; build chatter stays off stdout so the program's
         // own output is exactly what the caller sees.
-        let code = cmd_build_project_quiet(&target, true);
+        let code =
+            cmd_build_project_features(&target, true, locked, offline, &features, allow_default);
         if code != ExitCode::SUCCESS {
             return code;
         }
@@ -6206,6 +13446,11 @@ fn cmd_run(args: &[String]) -> ExitCode {
             }
         };
         return run_built(&path.join("build").join(&manifest.name), prog_args);
+    }
+    if locked || offline || !features.is_empty() || !allow_default {
+        return usage_error(
+            "`run --locked/--offline/--features/--no-default-features` takes a project directory, not a file",
+        );
     }
     if !path.is_file() {
         eprintln!("yevc: {target} is not a .yev file or project directory");
@@ -6227,16 +13472,29 @@ fn cmd_run(args: &[String]) -> ExitCode {
 }
 
 fn cmd_remove(args: &[String]) -> ExitCode {
-    let (project, name) = match args {
-        [name] if !name.starts_with('-') => (".".to_string(), name.clone()),
-        [project, name] if !project.starts_with('-') && !name.starts_with('-') => {
-            (project.clone(), name.clone())
+    // Closure21/22: `remove [<project-dir>] <name>
+    // [--dev|--build]`.
+    let mut section: Option<&str> = None;
+    let mut positional: Vec<String> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--dev" => section = Some("dev-dependencies"),
+            "--build" => section = Some("build-dependencies"),
+            flag if flag.starts_with('-') => {
+                return usage_error(&format!("unknown flag `{flag}` for `remove`"));
+            }
+            other => positional.push(other.to_string()),
         }
-        _ => return usage_error("`remove` takes [<project-dir>] <name>"),
+    }
+    let (project, name) = match positional.as_slice() {
+        [name] => (".".to_string(), name.clone()),
+        [project, name] => (project.clone(), name.clone()),
+        _ => return usage_error("`remove` takes [<project-dir>] <name> [--dev|--build]"),
     };
-    tool_exit(tools::remove_dependency(
+    tool_exit(tools::remove_dependency_section(
         std::path::Path::new(&project),
         &name,
+        section,
     ))
 }
 
@@ -6273,11 +13531,29 @@ fn cmd_update(args: &[String]) -> ExitCode {
 }
 
 fn cmd_lock(args: &[String]) -> ExitCode {
+    // Closure22 stage 9: `lock [<project>] [--check]
+    // [--features a,dep/feat] [--no-default-features]`.
+    // Features are validated; the lock itself pins
+    // every optional dependency either way.
     let mut project: Option<String> = None;
     let mut check = false;
-    for arg in args {
-        match arg.as_str() {
+    let mut features: Vec<String> = Vec::new();
+    let mut allow_default = true;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
             "--check" => check = true,
+            "--no-default-features" => allow_default = false,
+            "--features" => match parse_features_flag(args, i, "lock", &mut features) {
+                Ok(next) => i = next - 1,
+                Err(code) => return code,
+            },
+            flag if flag.starts_with("--features=") => {
+                match parse_features_flag(args, i, "lock", &mut features) {
+                    Ok(next) => i = next - 1,
+                    Err(code) => return code,
+                }
+            }
             other if other.starts_with('-') => {
                 return usage_error(&format!("unknown flag `{other}` for `lock`"));
             }
@@ -6288,6 +13564,7 @@ fn cmd_lock(args: &[String]) -> ExitCode {
                 project = Some(other.to_string());
             }
         }
+        i += 1;
     }
     let project = project.unwrap_or_else(|| ".".to_string());
     let dir = std::path::Path::new(&project);
@@ -6298,7 +13575,7 @@ fn cmd_lock(args: &[String]) -> ExitCode {
         // expected_lockfile integrity-checks the existing lock, so
         // a tampered lock fails here with the integrity message
         // rather than a plain "stale".
-        return match tools::expected_lockfile(dir) {
+        return match tools::expected_lockfile_features(dir, &features, allow_default) {
             Ok((manifest, deps, expected)) => match std::fs::read_to_string(&lock_path) {
                 Ok(actual) if actual == expected => {
                     println!(
@@ -6321,7 +13598,7 @@ fn cmd_lock(args: &[String]) -> ExitCode {
             Err(e) => tool_exit(Err(e)),
         };
     }
-    match tools::write_lockfile(dir) {
+    match tools::write_lockfile_features(dir, &features, allow_default) {
         Ok((manifest, deps)) => {
             println!(
                 "locked {} {} ({} dependencies) in {}",
@@ -6367,13 +13644,17 @@ fn cmd_outdated(args: &[String]) -> ExitCode {
                     None => "null".to_string(),
                 };
                 format!(
-                    "{{\"name\":\"{}\",\"requirement\":\"{}\",\"current\":{},\"wanted\":{},\"latest\":{},\"local\":{},\"outdated\":{}}}",
+                    "{{\"name\":\"{}\",\"requirement\":\"{}\",\"current\":{},\"wanted\":{},\"latest\":{},\"local\":{},\"dev\":{},\"build\":{},\"optional\":{},\"target\":{},\"outdated\":{}}}",
                     tools::json_escape(&row.name),
                     tools::json_escape(&row.requirement),
                     opt(&row.current),
                     opt(&row.wanted),
                     opt(&row.latest),
                     row.local,
+                    row.dev,
+                    row.build,
+                    row.optional,
+                    row.target,
                     row.is_outdated()
                 )
             })
@@ -6404,7 +13685,29 @@ fn cmd_outdated(args: &[String]) -> ExitCode {
             row.current.as_deref().unwrap_or("-"),
             row.wanted.as_deref().unwrap_or("-"),
             row.latest.as_deref().unwrap_or("-"),
-            if row.local { " (local)" } else { "" }
+            {
+                let mut marks: Vec<&str> = Vec::new();
+                if row.local {
+                    marks.push("local");
+                }
+                if row.dev {
+                    marks.push("dev");
+                }
+                if row.build {
+                    marks.push("build");
+                }
+                if row.optional {
+                    marks.push("optional");
+                }
+                if row.target {
+                    marks.push("target");
+                }
+                if marks.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", marks.join(", "))
+                }
+            }
         );
     }
     if !any_outdated {
@@ -6914,7 +14217,7 @@ fn cmd_verify(dir: &str) -> ExitCode {
 
 fn project_manifest_and_deps(
     dir: &str,
-) -> Result<(tools::Manifest, Vec<tools::ResolvedPackage>), ExitCode> {
+) -> Result<(tools::Manifest, tools::GraphResolution), ExitCode> {
     let dirp = std::path::Path::new(dir);
     if !dirp.is_dir() {
         eprintln!("yevc: {dir} is not a project directory");
@@ -6928,13 +14231,15 @@ fn project_manifest_and_deps(
         eprintln!("yevc: {e}");
         return Err(ExitCode::from(2));
     }
-    let deps = tools::resolve_project_graph(dirp)
-        .map(|(_, deps)| deps)
+    // Closure22: SBOM covers the full pinned graph
+    // (dev/build/optional included, marked by scope).
+    let graph = tools::resolve_project_graph_pinned(dirp)
+        .map(|(_, graph)| graph)
         .map_err(|e| {
             eprintln!("yevc: {e}");
             ExitCode::from(1)
         })?;
-    Ok((manifest, deps))
+    Ok((manifest, graph))
 }
 
 fn cmd_sbom(args: &[String]) -> ExitCode {
@@ -6980,12 +14285,12 @@ fn cmd_sbom(args: &[String]) -> ExitCode {
     if !matches!(format.as_str(), "cyclonedx" | "spdx") {
         return usage_error("`sbom --format` must be cyclonedx or spdx");
     }
-    let (manifest, deps) = match project_manifest_and_deps(&project) {
+    let (manifest, graph) = match project_manifest_and_deps(&project) {
         Ok(v) => v,
         Err(code) => return code,
     };
     let (root, components) =
-        match tools::sbom_components(&manifest, std::path::Path::new(&project), &deps) {
+        match tools::sbom_components_scoped(&manifest, std::path::Path::new(&project), &graph) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("yevc: {e}");
@@ -7046,13 +14351,16 @@ fn cmd_audit(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     }
     let extra = vec![dirp.join("yev-registry")];
-    let (manifest, deps, findings) = match tools::audit_project(dirp, &extra) {
+    let (manifest, graph, findings) = match tools::audit_project_scoped(dirp, &extra) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("yevc: {e}");
             return ExitCode::from(2);
         }
     };
+    let deps = &graph.packages;
+    let count_kind = |kind: tools::PinKind| graph.only_kind(kind).len();
+    let count_target = graph.target_only().len();
     let errors = findings.iter().filter(|f| f.severity == "error").count();
     let warnings = findings.iter().filter(|f| f.severity == "warning").count();
     if json {
@@ -7068,20 +14376,30 @@ fn cmd_audit(args: &[String]) -> ExitCode {
             })
             .collect();
         println!(
-            "{{\"package\":\"{}\",\"version\":\"{}\",\"dependencies\":{},\"errors\":{},\"warnings\":{},\"findings\":[{}]}}",
+            "{{\"package\":\"{}\",\"version\":\"{}\",\"dependencies\":{},\"normal\":{},\"dev\":{},\"build\":{},\"optional\":{},\"target\":{},\"errors\":{},\"warnings\":{},\"findings\":[{}]}}",
             tools::json_escape(&manifest.name),
             tools::json_escape(&manifest.version),
             deps.len(),
+            count_kind(tools::PinKind::Normal),
+            count_kind(tools::PinKind::Dev),
+            count_kind(tools::PinKind::Build),
+            count_kind(tools::PinKind::Optional),
+            count_target,
             errors,
             warnings,
             items.join(",")
         );
     } else {
         println!(
-            "audit {} {} ({} dependencies)",
+            "audit {} {} ({} dependencies: {} normal, {} dev, {} build, {} optional, {} target-only)",
             manifest.name,
             manifest.version,
-            deps.len()
+            deps.len(),
+            count_kind(tools::PinKind::Normal),
+            count_kind(tools::PinKind::Dev),
+            count_kind(tools::PinKind::Build),
+            count_kind(tools::PinKind::Optional),
+            count_target
         );
         for finding in &findings {
             println!(
