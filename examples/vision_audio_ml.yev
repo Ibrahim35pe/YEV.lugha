@@ -3,9 +3,11 @@
 // application developer would -- no internals, only the public
 // API documented in docs/WAVE3_ENGINES.md.
 // Run: ./target/debug/yevc build examples/vision_audio_ml.yev
-//        -o /tmp/vision_audio_ml && /tmp/vision_audio_ml
+//        -o ./vision_audio_ml && ./vision_audio_ml
 import "../std/vision.yev";
+
 import "../std/audio.yev";
+
 import "../std/ml.yev";
 
 fn main() -> Int {
@@ -37,13 +39,11 @@ fn main() -> Int {
     println(edge_pixels);
 
     // --- Audio: synthesise, analyse, master, save ---
-    let melody = audio_melody(&[69, 72, 76, 81], 200, 8000,
-                              700, AUDIO_WAVE_SINE);
+    let melody = audio_melody(&[69, 72, 76, 81], 200, 8000, 700, AUDIO_WAVE_SINE);
     let first_note = audio_trim(&melody, 0, 1600);
     print("audio: first note pitch Hz = ");
-    println(audio_pitch_hz(&first_note, 100.0, 1000.0));
-    let mastered = audio_limit(
-        &audio_compress(&melody, 400, 30, 5, 80, 1100), 950);
+    println(audio_pitch_hz(&first_note, 100.0, 1e3));
+    let mastered = audio_limit(&audio_compress(&melody, 400, 30, 5, 80, 1100), 950);
     print("audio: mastered peak = ");
     println(audio_peak(&mastered));
     print("audio: mastered duration ms = ");
@@ -51,8 +51,14 @@ fn main() -> Int {
 
     // --- ML: train, cross-validate, serialise, restore ---
     let features: List<List<Float>> = [
-        [1.0, 2.0], [5.0, 6.0], [1.2, 2.1], [5.2, 5.9],
-        [0.9, 1.8], [4.8, 6.2], [1.1, 1.9], [5.1, 6.1]
+        [1.0, 2.0],
+        [5.0, 6.0],
+        [1.2, 2.1],
+        [5.2, 5.9],
+        [0.9, 1.8],
+        [4.8, 6.2],
+        [1.1, 1.9],
+        [5.1, 6.1]
     ];
     let labels: List<Int> = [0, 1, 0, 1, 0, 1, 0, 1];
     let scaler = ml_scaler_fit(&features);

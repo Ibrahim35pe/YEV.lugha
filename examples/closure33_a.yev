@@ -5,8 +5,13 @@
 // Build and run: yevc run examples/closure33_a.yev
 import "../std/plugin.yev";
 
-fn greet_main(a: String) -> String { return "greet " + a; }
-fn shout_main(a: String) -> String { return "SHOUT " + a; }
+fn greet_main(a: String) -> String {
+    return "greet " + a;
+}
+
+fn shout_main(a: String) -> String {
+    return "SHOUT " + a;
+}
 
 fn main() -> Int {
     var reg = plugin_registry_new_sandboxed(&["log"], 0);
@@ -32,7 +37,11 @@ fn main() -> Int {
     let with_import = "import \"sub/helper.yev\";\nfn e(a: String) -> String { return a; }\n";
     var allowed: List<String> = ["sub/helper.yev"];
     var granted: List<String> = ["log"];
-    println("audit_allowed_import=" + to_string(plugin_sandbox_audit_imports(&with_import, &granted, &allowed).ok));
+    println("audit_allowed_import=" + to_string(plugin_sandbox_audit_imports(
+        &with_import,
+        &granted,
+        &allowed
+    ).ok));
     println("audit_plain_import=" + to_string(plugin_sandbox_audit(&with_import, &granted).ok));
     let net_src = "fn e(a: String) -> String { return http_get(&a); }\n";
     println("audit_http_ungated=" + to_string(plugin_sandbox_audit(&net_src, &granted).ok));

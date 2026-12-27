@@ -3,13 +3,13 @@
 // sees, case-map with a locale, segment words, sort names in
 // collation order, and format a receipt line.
 //
-// Build: yevc build examples/text_catalog.yev -o /tmp/textcat
+// Build: yevc build examples/text_catalog.yev -o ./textcat
 import "../std/text.yev";
 
 fn main() -> Int {
     // normalize: the same "é" written two ways becomes one form.
     let composed = "café";
-    let decomposed = "cafe\u{301}";
+    let decomposed = "café";
     println(text_equal_canonical(&composed, &decomposed));
     println(normalize(&decomposed, UnicodeForm::NFC));
 
@@ -32,11 +32,13 @@ fn main() -> Int {
 
     // Typed parse errors instead of silent failure.
     match parseInt(&"42x") {
-        Ok(value) => { println(value); },
+        Ok(value) => {
+            println(value);
+        },
         Err(error) => {
             println(parse_error_name(error.kind));
             println(error.position);
-        }
+        },
     };
 
     // format with a Map<String, Any>.

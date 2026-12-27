@@ -47,7 +47,7 @@ class Circle extends Shape {
     override fn draw(self: &Self) -> String {
         return "(circle)";
     }
-    pub fn grow(self: &mut Self) -> Unit {
+    pub fn grow(self: & mut Self) -> Unit {
         self.radius += 1;
     }
 }
@@ -93,10 +93,7 @@ fn total_area(shapes: &List<Shape>) -> Int {
 }
 
 fn main() -> Int {
-    let shapes: List<Shape> = [
-        Square::new("sq", 4),
-        Circle::new("ci", 2),
-    ];
+    let shapes: List<Shape> = [Square::new("sq", 4), Circle::new("ci", 2)];
     var i: Int = 0;
     while i < shapes.len() {
         println(shapes[i].describe());
@@ -122,7 +119,7 @@ fn main() -> Int {
         },
         Err(other) => {
             println(other.describe());
-        }
+        },
     };
     return 0;
 }

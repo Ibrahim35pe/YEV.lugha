@@ -4,7 +4,7 @@
 // self-hosted compiler (selfhost/compiler.yev).
 
 struct Money {
-    cents: Int
+    cents: Int,
 }
 
 impl Money {
@@ -33,17 +33,12 @@ class Account {
     entries: List<String>,
 
     fn open(owner: String) -> Self {
-        return Account {
-            owner: owner,
-            balance: Money::of(0, 0),
-            entries: []
-        };
+        return Account { owner: owner, balance: Money::of(0, 0), entries: [] };
     }
 
-    fn deposit(self: &mut Self, amount: Money) -> Unit
+    fn deposit(self: & mut Self, amount: Money) -> Unit
         requires amount.cents > 0
-        ensures self.balance.cents
-            == old(self.balance.cents) + old(amount.cents) {
+        ensures self.balance.cents == old(self.balance.cents) + old(amount.cents) {
         self.balance = self.balance.plus(&amount);
         self.entries.push(amount.text());
     }
@@ -63,8 +58,7 @@ class Account {
 
 impl Summary for Account {
     fn summary(self: &Self) -> String {
-        return f"{self.owner}: {self.balance_text()} "
-            + f"({self.entries.len()} deposits)";
+        return f"{self.owner}: {self.balance_text()} " + f"({self.entries.len()} deposits)";
     }
 }
 
@@ -85,6 +79,6 @@ fn main() -> Int {
         println(texts[i]);
         i += 1;
     }
-    println((9).squared());
+    println(9.squared());
     return 0;
 }

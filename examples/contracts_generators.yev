@@ -7,15 +7,14 @@
 // `withdraw` shows `old(...)`: the balance before the call,
 // snapshotted on entry and compared against the result.
 //
-// Build with Stage 0:   yevc build examples/contracts_generators.yev -o /tmp/cg
+// Build with Stage 0:   yevc build examples/contracts_generators.yev -o ./cg
 // Or with the self-hosted compiler (selfhost/compiler.yev):
-//   compiler examples/contracts_generators.yev /tmp/cg.s
-//   cc -nostdlib -static /tmp/cg.s -o /tmp/cg
+//   compiler examples/contracts_generators.yev ./cg.s
+//   cc -nostdlib -static ./cg.s -o ./cg
 
 generator fn squares(n: Int) -> Int
     requires n >= 0
-    ensures result.len() == n
-{
+    ensures result.len() == n {
     var i = 0;
     while i < n {
         yield i * i;
@@ -32,8 +31,7 @@ fn withdraw(balance: Int, amount: Int) -> Int
     requires amount > 0
     requires amount <= balance
     ensures result == old(balance) - amount
-    ensures result >= 0
-{
+    ensures result >= 0 {
     return balance - amount;
 }
 

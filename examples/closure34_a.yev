@@ -1,0 +1,30 @@
+// Closure batch 34 track A outside-developer example:
+// runtime UTS #46 IDNA processing and DNSSEC-validating
+// resolution. The check script points the resolver at a
+// crafted signed zone through YEV_DNS_NAMESERVER and
+// YEV_DNSSEC_ANCHOR; without those overrides the built-in
+// root trust anchor and /etc/resolv.conf servers are used.
+// Build and run: yevc run examples/closure34_a.yev
+import "../std/net.yev";
+
+fn show(host: String) -> Int {
+    let addrs = net_resolve(&host);
+    println(host + " => [" + addrs + "] status=" + to_string(net_dnssec_last_status()) + " "
+        + net_dnssec_status_name(net_dnssec_last_status()));
+    return 0;
+}
+
+fn main() -> Int {
+    println("idna=" + net_idna_to_ascii(&"مثال.test"));
+    println("idna=" + net_idna_to_ascii(&"faß.de"));
+    println("idna=" + net_idna_to_ascii(&"ＡＢＣ.com"));
+    println("idna_bad=[" + net_idna_to_ascii(&"☃.com") + "]");
+    show("www.test");
+    show("alias.test");
+    show("x.wild.test");
+    show("host.sub.test");
+    show("host.insecure.test");
+    show("missing.test");
+    show("مثال.test");
+    return 0;
+}

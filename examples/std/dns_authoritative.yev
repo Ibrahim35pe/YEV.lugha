@@ -1,0 +1,12 @@
+// Runnable example for std/dns_authoritative.yev (see docs/std/dns_authoritative.md).
+// Build and run: yevc run examples/std/dns_authoritative.yev
+// Expected stdout:
+// wire_len=13
+// wildcard=\052.example.com
+import "../../std/dns_authoritative.yev";
+
+fn main() -> Int {
+    println("wire_len=" + to_string(dns12_name_wire(&"example.com").len()));
+    println("wildcard=" + dns12_op_name(&"*.example.com"));
+    return 0;
+}

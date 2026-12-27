@@ -5,7 +5,7 @@
 // expected type.
 
 struct Box<T> {
-    value: T
+    value: T,
 }
 
 impl Box {
@@ -19,19 +19,19 @@ impl Box {
 
 struct Pair<A, B> {
     first: A,
-    second: B
+    second: B,
 }
 
 enum Wrap<T> {
     Empty,
-    Full(T)
+    Full(T),
 }
 
 impl Wrap {
     fn is_full(self: &Self) -> Bool {
         return match self {
             Empty => false,
-            Full(_) => true
+            Full(_) => true,
         };
     }
 }
@@ -88,7 +88,7 @@ fn main() -> Int {
     println(w.is_full());
     match w {
         Empty => println(0),
-        Full(v) => println(v)
+        Full(v) => println(v),
     };
     let e: Wrap<Int> = Wrap::Empty;
     println(e.is_full());

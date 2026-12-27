@@ -9,13 +9,25 @@
 trait Getter<T> {
     fn get(self: &Self) -> T;
 }
-struct Num { x: Int }
-impl Getter<Int> for Num {
-    fn get(self: &Self) -> Int { return self.x; }
+
+struct Num {
+    x: Int,
 }
-struct Word { x: String }
+
+impl Getter<Int> for Num {
+    fn get(self: &Self) -> Int {
+        return self.x;
+    }
+}
+
+struct Word {
+    x: String,
+}
+
 impl Getter<String> for Word {
-    fn get(self: &Self) -> String { return "" + self.x; }
+    fn get(self: &Self) -> String {
+        return "" + self.x;
+    }
 }
 
 trait Step {
@@ -23,21 +35,27 @@ trait Step {
     fn val(self: &Self) -> Int;
     fn add(self: &Self, other: &Self) -> Self;
     fn take(self: &Self, other: Self) -> Int;
-    fn bump(self: &mut Self, other: &mut Self) -> Int;
+    fn bump(self: & mut Self, other: & mut Self) -> Int;
 }
-struct Counter { x: Int }
+
+struct Counter {
+    x: Int,
+}
+
 impl Step for Counter {
     fn next(self: &Self) -> Counter {
         return Counter { x: self.x + 1 };
     }
-    fn val(self: &Self) -> Int { return self.x; }
+    fn val(self: &Self) -> Int {
+        return self.x;
+    }
     fn add(self: &Self, other: &Self) -> Counter {
         return Counter { x: self.x + other.x };
     }
     fn take(self: &Self, other: Counter) -> Int {
         return self.x + other.x;
     }
-    fn bump(self: &mut Self, other: &mut Counter) -> Int {
+    fn bump(self: & mut Self, other: & mut Counter) -> Int {
         other.x = other.x + 10;
         return other.x;
     }
@@ -47,27 +65,45 @@ trait Iter {
     type Item;
     fn first(self: &Self) -> Self::Item;
 }
-struct Nums { x: Int }
+
+struct Nums {
+    x: Int,
+}
+
 impl Iter for Nums {
     type Item = Int;
-    fn first(self: &Self) -> Int { return self.x; }
+    fn first(self: &Self) -> Int {
+        return self.x;
+    }
 }
 
 trait Shape {
     fn area(self: &Self) -> Int;
 }
-struct Square { x: Int }
-impl Shape for Square {
-    fn area(self: &Self) -> Int { return self.x * self.x; }
+
+struct Square {
+    x: Int,
 }
 
-struct Cell { x: Int }
-fn pick(calls: &mut List<Int>) -> Int {
+impl Shape for Square {
+    fn area(self: &Self) -> Int {
+        return self.x * self.x;
+    }
+}
+
+struct Cell {
+    x: Int,
+}
+
+fn pick(calls: & mut List<Int>) -> Int {
     calls[0] = calls[0] + 1;
     return 0;
 }
 
-struct Bag { x: Int }
+struct Bag {
+    x: Int,
+}
+
 impl Bag {
     fn add(self: &Self, other: &String) -> Bag {
         return Bag { x: self.x + other.len() };
@@ -81,10 +117,10 @@ impl Bag {
     fn get(self: &Self, k: String) -> Int {
         return self.x + k.len();
     }
-    fn set(self: &mut Self, k: String, v: Int) -> Unit {
+    fn set(self: & mut Self, k: String, v: Int) -> Unit {
         self.x = v + k.len();
     }
-    fn set(self: &mut Self, i: Int, v: Int) -> Unit {
+    fn set(self: & mut Self, i: Int, v: Int) -> Unit {
         self.x = v + i;
     }
 }
@@ -112,20 +148,21 @@ fn main() -> Int {
     // Untyped coercion through containers.
     var t: (dyn Shape, Int) = (Square { x: 3 }, 4);
     println(t.0.area() + t.1);
-    var o: Option<dyn Shape> =
-        Option::Some(Square { x: 5 });
+    var o: Option<dyn Shape> = Option::Some(Square { x: 5 });
     match o {
-        Some(sh) => { println(sh.area()); },
-        None => { println(0); }
+        Some(sh) => {
+            println(sh.area());
+        },
+        None => {
+            println(0);
+        },
     };
-    var xs: List<dyn Shape> =
-        [Square { x: 2 }, Square { x: 7 }];
+    var xs: List<dyn Shape> = [Square { x: 2 }, Square { x: 7 }];
     println(xs[0].area() + xs[1].area());
 
     // Compound place base evaluated once.
     var calls: List<Int> = [0];
-    var cells: List<Cell> =
-        [Cell { x: 10 }, Cell { x: 20 }];
+    var cells: List<Cell> = [Cell { x: 10 }, Cell { x: 20 }];
     cells[pick(&mut calls)].x += 5;
     println(cells[0].x);
     println(cells[1].x);

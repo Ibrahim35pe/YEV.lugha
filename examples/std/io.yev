@@ -9,7 +9,7 @@ import "../../std/io.yev";
 fn main() -> Int {
     let path = path_join(&path_new(&"docs"), &path_new(&"guide.md"));
     println("path=" + path_text(&path));
-    println("absolute=" + to_string(path_is_absolute(&path_new(&"/tmp/x"))));
+    println("absolute=" + to_string(path_is_absolute(&path_new(&"/absolute/x"))));
     println("valid=" + to_string(path_is_valid(&path)));
     return 0;
 }

@@ -49,7 +49,14 @@ fn main() -> Int {
     println(ni_to_ascii(&"bücher.de", &options).value);
 
     // 4. Adapter plans: auth-bound key, share URI.
-    let key = sfa_keystore_plan(&"yev.secrets", SEC_COMPARTMENT_SECRETS, SEC_ACCESS_WHEN_UNLOCKED, 34, true, true);
+    let key = sfa_keystore_plan(
+        &"yev.secrets",
+        SEC_COMPARTMENT_SECRETS,
+        SEC_ACCESS_WHEN_UNLOCKED,
+        34,
+        true,
+        true
+    );
     println(key.ok);
     println(key.strongbox_requested);
     println(key.auth_validity_seconds);

@@ -1,0 +1,12 @@
+// Runnable example for std/quic_closure12.yev (see docs/std/quic_closure12.md).
+// Build and run: yevc run examples/std/quic_closure12.yev
+// Expected stdout:
+// algo1=cubic
+// algo2=bbr
+import "../../std/quic_closure12.yev";
+
+fn main() -> Int {
+    println("algo1=" + quic12_algo_name(QUIC12_ALGO_CUBIC));
+    println("algo2=" + quic12_algo_name(QUIC12_ALGO_BBR));
+    return 0;
+}

@@ -2,9 +2,11 @@
 // vision + Harris/Hough/NCC, audio EQ/resampling/G.711/MIDI/
 // MFCC, and MLP/SVM/forest/boosting ML -- public API only.
 // Run: ./target/release/yevc build examples/stage3_closure.yev
-//        -o /tmp/stage3_closure && /tmp/stage3_closure
+//        -o ./stage3_closure && ./stage3_closure
 import "../std/vision.yev";
+
 import "../std/audio.yev";
+
 import "../std/ml.yev";
 
 fn main() -> Int {
@@ -24,8 +26,7 @@ fn main() -> Int {
     let corners = vision_harris_corners(&img, 40, 100, 8);
     print("vision: harris corners = ");
     println(corners.len());
-    let lines = vision_hough_lines(&vision_canny(&img, 50, 150),
-                                   15, 4);
+    let lines = vision_hough_lines(&vision_canny(&img, 50, 150), 15, 4);
     print("vision: hough lines = ");
     println(lines.len());
     var colour = vision_color_new(4, 2, 200, 40, 40);
@@ -38,8 +39,7 @@ fn main() -> Int {
 
     // Audio: notch out a hum tone, resample cleanly, compand,
     // write a MIDI note and extract MFCCs.
-    let hum = audio_tone(440.0, 500, 8000, 800,
-                         AUDIO_WAVE_SINE);
+    let hum = audio_tone(440.0, 500, 8000, 800, AUDIO_WAVE_SINE);
     let cleaned = audio_notch(&hum, 440.0, 8.0);
     print("audio: peak before/after notch = ");
     print(audio_peak(&hum));
@@ -51,10 +51,13 @@ fn main() -> Int {
     let companded = audio_g711_encode(&hum, 0);
     print("audio: mu-law bytes = ");
     println(companded.len());
-    var notes: List<AudioMidiNote> = [
-        AudioMidiNote { start_tick: 0, duration_tick: 480,
-                        channel: 0, pitch: 69, velocity: 100 }
-    ];
+    var notes: List<AudioMidiNote> = [AudioMidiNote {
+        start_tick: 0,
+        duration_tick: 480,
+        channel: 0,
+        pitch: 69,
+        velocity: 100
+    }];
     let midi = audio_midi_encode(&notes, 120);
     print("audio: midi bytes = ");
     println(midi.len());
@@ -64,16 +67,20 @@ fn main() -> Int {
 
     // ML: MLP on XOR, kernel SVM, forest, boosting.
     let xor_x: List<List<Float>> = [
-        [0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0],
-        [0.1, 0.1], [0.1, 0.9], [0.9, 0.1], [0.9, 0.9]
+        [0.0, 0.0],
+        [0.0, 1.0],
+        [1.0, 0.0],
+        [1.0, 1.0],
+        [0.1, 0.1],
+        [0.1, 0.9],
+        [0.9, 0.1],
+        [0.9, 0.9]
     ];
     let xor_y: List<Int> = [0, 1, 1, 0, 0, 1, 1, 0];
-    let mlp = ml_mlp_train(&xor_x, &xor_y, 8, 600, 0.5,
-                           0.001, 7);
+    let mlp = ml_mlp_train(&xor_x, &xor_y, 8, 600, 0.5, 1e-3, 7);
     print("ml: mlp xor accuracy per-mille = ");
     println(mlp.train_accuracy_milli);
-    let ksvm = ml_kernel_svm_train(&xor_x, &xor_y, 10.0, 1.0,
-                                   60);
+    let ksvm = ml_kernel_svm_train(&xor_x, &xor_y, 10.0, 1.0, 60);
     print("ml: kernel svm xor accuracy per-mille = ");
     println(ksvm.train_accuracy_milli);
     var grid_x: List<List<Float>> = [];
@@ -84,7 +91,9 @@ fn main() -> Int {
         while gj < 10 {
             grid_x.push([toFloat(gi) / 9.0, toFloat(gj) / 9.0]);
             var label = 0;
-            if (gi < 5) != (gj < 5) { label = 1; }
+            if gi < 5 != (gj < 5) {
+                label = 1;
+            }
             grid_y.push(label);
             gj = gj + 1;
         }

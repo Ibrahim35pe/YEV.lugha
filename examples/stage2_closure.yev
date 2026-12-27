@@ -25,7 +25,11 @@ fn add(a: Int, b: Int) -> Int {
 
 fn main() -> Int {
     // Infinite source, filtered/mapped/taken lazily.
-    let total = gen_fold(gen_take(gen_map(gen_filter(gen_range(0, 1000000, 1), is_even), square), 5), 0, add);
+    let total = gen_fold(
+        gen_take(gen_map(gen_filter(gen_range(0, 1000000, 1), is_even), square), 5),
+        0,
+        add
+    );
     println(total); // 0 + 4 + 16 + 36 + 64 = 120
 
     // TLS client offering two ALPN names; verification is

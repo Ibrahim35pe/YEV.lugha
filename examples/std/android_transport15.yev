@@ -1,0 +1,13 @@
+// Runnable example for std/android_transport15.yev (see docs/std/android_transport15.md).
+// Build and run: yevc run examples/std/android_transport15.yev
+// Expected stdout:
+// next_id=1
+// ops=0
+import "../../std/android_transport15.yev";
+
+fn main() -> Int {
+    let queue = and15_gatt_queue_new();
+    println("next_id=" + to_string(queue.next_id));
+    println("ops=" + to_string(queue.ops.len()));
+    return 0;
+}

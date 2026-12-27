@@ -18,8 +18,7 @@ fn main() -> Int {
     println(mob_app_screen_count(&app));
 
     var broker = mob_perm_broker_new();
-    let d = mob_perm_declare(&mut broker, &"camera", &"scan",
-                             &"Scan product barcodes at checkout");
+    let d = mob_perm_declare(&mut broker, &"camera", &"scan", &"Scan product barcodes at checkout");
     if !d {
         println("permission declare failed");
         return 1;
@@ -28,15 +27,13 @@ fn main() -> Int {
 
     var eng = mob_lifecycle_new();
     let l1 = mob_lifecycle_dispatch(&mut eng, MOB_LC_EVENT_LAUNCH);
-    let l2 = mob_lifecycle_dispatch(&mut eng,
-                                    MOB_LC_EVENT_BECAME_ACTIVE);
+    let l2 = mob_lifecycle_dispatch(&mut eng, MOB_LC_EVENT_BECAME_ACTIVE);
     let s = mob_lifecycle_save(&mut eng, &"draft", &"cart:3 items");
     if !(l1 && l2 && s && mob_lifecycle_is_foreground(&eng)) {
         println("lifecycle failed");
         return 1;
     }
-    println(mob_diag_event(&"app",
-                           &"started for user@example.com token=abc123"));
+    println(mob_diag_event(&"app", &"started for user@example.com token=abc123"));
     println("mobile reference app ok");
     return 0;
 }

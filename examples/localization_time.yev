@@ -6,6 +6,7 @@
 //
 // Build: yevc build examples/localization_time.yev -o lt && ./lt
 import "../std/localization.yev";
+
 import "../std/time.yev";
 
 fn main() -> Int {
@@ -25,7 +26,7 @@ fn main() -> Int {
             let info = time_zone_offset_at_seconds(&zone, 1767225600);
             println(time_format_offset(info.offset_seconds));
         },
-        None => println("unknown zone")
+        None => println("unknown zone"),
     };
     return 0;
 }

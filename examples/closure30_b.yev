@@ -16,7 +16,7 @@ trait SizedNamed: Named {
 
 trait Iter {
     type Item;
-    fn next(self: &mut Self) -> Option<Self::Item>;
+    fn next(self: & mut Self) -> Option<Self::Item>;
     fn label(self: &Self) -> String;
 }
 
@@ -45,7 +45,7 @@ impl SizedNamed for Counter {
 
 impl Iter for Counter {
     type Item = Int;
-    fn next(self: &mut Self) -> Option<Int> {
+    fn next(self: & mut Self) -> Option<Int> {
         self.n += 1;
         return Option::Some(self.n);
     }
@@ -86,7 +86,10 @@ fn main() -> Int {
     println(make().size());
     var it: dyn NamedIter = Counter { n: 100 };
     var plain: dyn Iter<Item = Int> = it;
-    println(match plain.next() { Some(v) => v, None => 0 });
+    println(match plain.next() {
+        Some(v) => v,
+        None => 0,
+    });
     println(plain.label());
     return 0;
 }

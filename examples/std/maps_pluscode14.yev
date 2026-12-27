@@ -1,0 +1,12 @@
+// Runnable example for std/maps_pluscode14.yev (see docs/std/maps_pluscode14.md).
+// Build and run: yevc run examples/std/maps_pluscode14.yev
+// Expected stdout:
+// valid=true
+// separator=8
+import "../../std/maps_pluscode14.yev";
+
+fn main() -> Int {
+    println("valid=" + to_string(maps14_plus_code_is_valid(&"8FW4V75V+8F")));
+    println("separator=" + to_string(maps14_separator_at(&"8FW4V75V+8F")));
+    return 0;
+}

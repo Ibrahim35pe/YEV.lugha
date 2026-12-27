@@ -5,7 +5,7 @@
 // failed=0
 import "../../std/test.yev";
 
-fn checks(ctx: &mut TestContext) -> Unit {
+fn checks(ctx: & mut TestContext) -> Unit {
     assertTrue(ctx, 1 + 1 == 2);
     assertFalse(ctx, 1 == 2);
 }

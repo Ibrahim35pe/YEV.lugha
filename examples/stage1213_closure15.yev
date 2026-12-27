@@ -8,10 +8,13 @@
 // developer would call them.
 //
 // Build: yevc build examples/stage1213_closure15.yev \
-//          -o /tmp/stage1213_15
+//          -o ./stage1213_15
 import "../std/quic_live15.yev";
+
 import "../std/dns_update15.yev";
+
 import "../std/dns_root15.yev";
+
 import "../std/android_transport15.yev";
 
 fn bytes_of(text: &String) -> List<Int> {
@@ -29,10 +32,8 @@ fn main() -> Int {
     // resumption PSK and ClientHello hash; here they
     // are fixed test values.
     let params = quic_default_transport_params();
-    var client = quic_new_conn(0 - 1, false, &params,
-        1200, 10000);
-    var server = quic_new_conn(0 - 1, true, &params,
-        1200, 10000);
+    var client = quic_new_conn(0 - 1, false, &params, 1200, 10000);
+    var server = quic_new_conn(0 - 1, true, &params, 1200, 10000);
     client.local_cid = bytes_of(&"clientcid1");
     client.peer_cid = bytes_of(&"servercid1");
     server.local_cid = bytes_of(&"servercid1");
@@ -42,12 +43,13 @@ fn main() -> Int {
     let peer_versions = [QUIC_VERSION_1, QUIC_VERSION_2];
     let client_dcid = bytes_of(&"servercid1");
     let server_dcid = bytes_of(&"servercid1");
-    println(quic15_bind_version(&mut client,
-        &mut client_binding, &peer_versions,
-        &client_dcid) == QUIC_VERSION_2);
-    println(quic15_bind_chosen(&mut server,
-        &mut server_binding, QUIC_VERSION_2,
-        &server_dcid));
+    println(quic15_bind_version(
+        &mut client,
+        &mut client_binding,
+        &peer_versions,
+        &client_dcid
+    ) == QUIC_VERSION_2);
+    println(quic15_bind_chosen(&mut server, &mut server_binding, QUIC_VERSION_2, &server_dcid));
     var psk: List<Int> = [];
     var hello_hash: List<Int> = [];
     var i = 0;
@@ -56,10 +58,19 @@ fn main() -> Int {
         hello_hash.push(97 + i);
         i = i + 1;
     }
-    let offered = quic15_client_offer_early(&mut client,
-        &mut client_binding, &psk, TLS_SUITE_AES128_GCM,
-        &hello_hash, QUIC_VERSION_2, 16384,
-        1048576, 262144, 16, 16);
+    let offered = quic15_client_offer_early(
+        &mut client,
+        &mut client_binding,
+        &psk,
+        TLS_SUITE_AES128_GCM,
+        &hello_hash,
+        QUIC_VERSION_2,
+        16384,
+        1048576,
+        262144,
+        16,
+        16
+    );
     println(offered.decision == QUIC_EARLY_ACCEPT);
     let offer = QuicEarlyDataOffer {
         ticket_version: QUIC_VERSION_2,
@@ -76,30 +87,43 @@ fn main() -> Int {
         offered_max_streams_bidi: 16
     };
     let accepted = quic15_server_accept_early(
-        &mut server, &mut server_binding, &offer, &psk,
-        TLS_SUITE_AES128_GCM, &hello_hash,
+        &mut server,
+        &mut server_binding,
+        &offer,
+        &psk,
+        TLS_SUITE_AES128_GCM,
+        &hello_hash,
         &bytes_of(&"ticket-identity"),
         &bytes_of(&"client-random-0123456789ab"),
-        100000, 262144, 16);
+        100000,
+        262144,
+        16
+    );
     println(accepted.decision == QUIC_EARLY_ACCEPT);
-    let sent = quic15_send_early_stream(&mut client,
-        &mut client_binding, 0,
-        &bytes_of(&"GET / HTTP/3"), true);
+    let sent = quic15_send_early_stream(
+        &mut client,
+        &mut client_binding,
+        0,
+        &bytes_of(&"GET / HTTP/3"),
+        true
+    );
     println(sent.ok);
-    let received = quic15_recv_early_packet(&mut server,
-        &mut server_binding, &sent.packet);
+    let received = quic15_recv_early_packet(&mut server, &mut server_binding, &sent.packet);
     println(received.ok);
     println(received.stream_bytes);
     println(server.streams[0].recv_data.len());
-    println(quic15_client_early_verdict(&mut client,
-        &mut client_binding, true));
+    println(quic15_client_early_verdict(&mut client, &mut client_binding, true));
 
     // 2. TSIG-signed UPDATE under a scoped key: the
     // key may write A records under dyn.example.com
     // and delete them, nothing else.
-    var zone = dns12_zone_new(&"example.com",
-        &"ns1.example.com", &"hostmaster.example.com",
-        100, 3600);
+    var zone = dns12_zone_new(
+        &"example.com",
+        &"ns1.example.com",
+        &"hostmaster.example.com",
+        100,
+        3600
+    );
     var policy = dns15_policy_new(true, false);
     var allowed: List<Int> = [DNS_TYPE_A];
     let key = Dns15UpdateKey {
@@ -115,8 +139,7 @@ fn main() -> Int {
         source: DNS15_KEY_STATIC,
         revoked: false
     };
-    println(dns15_policy_add_key(&mut policy, &key)
-        .len());
+    println(dns15_policy_add_key(&mut policy, &key).len());
     var prereqs: List<DnsRawRecord> = [];
     var ops: List<DnsUpdateOp> = [DnsUpdateOp {
         kind: DNS_UPDATE_ADD,
@@ -125,26 +148,26 @@ fn main() -> Int {
         ttl: 300,
         rdata: dns_rdata_a(&"192.0.2.55")
     }];
-    let update = dns_update_build(4242, &"example.com",
-        &prereqs, &ops);
-    let signed = dns_tsig_sign(&update,
-        &"dyn-key.example.com", &"hmac-sha256",
+    let update = dns_update_build(4242, &"example.com", &prereqs, &ops);
+    let signed = dns_tsig_sign(
+        &update,
+        &"dyn-key.example.com",
+        &"hmac-sha256",
         &"0123456789abcdef0123456789abcdef",
-        1700000000, 300, &"");
-    let applied = dns15_apply_signed_update(&mut zone,
-        &policy, &signed, 1700000000);
+        1700000000,
+        300,
+        &""
+    );
+    let applied = dns15_apply_signed_update(&mut zone, &policy, &signed, 1700000000);
     println(applied.applied);
     println(applied.new_serial);
-    println(dns12_zone_lookup(&zone,
-        &"host.dyn.example.com", DNS_TYPE_A).len());
+    println(dns12_zone_lookup(&zone, &"host.dyn.example.com", DNS_TYPE_A).len());
 
     // 3. Root recursion: first minimised query goes
     // to a root server asking for the TLD.
     let hints = dns15_root_hints();
     println(hints.len());
-    var recursion = dns15_recursion_new(
-        &"www.example.com", DNS_TYPE_A, &hints, false,
-        true);
+    var recursion = dns15_recursion_new(&"www.example.com", DNS_TYPE_A, &hints, false, true);
     let step = dns15_recursion_next(&mut recursion);
     println(step.server);
     println(step.ask_name);
@@ -159,8 +182,7 @@ fn main() -> Int {
     println(first.op.kind == AND15_GATT_REQUEST_MTU);
     let blocked = and15_gatt_next(&mut queue, 1000);
     println(blocked.action == AND15_GATT_ACT_NONE);
-    let frame = and15_hr_frame_encode(
-        AND15_HR_FRAME_CHUNK, 7, 0, 1, &"bundle-bytes");
+    let frame = and15_hr_frame_encode(AND15_HR_FRAME_CHUNK, 7, 0, 1, &"bundle-bytes");
     let decoded = and15_hr_frame_decode(&frame);
     println(decoded.ok);
     println(decoded.payload);

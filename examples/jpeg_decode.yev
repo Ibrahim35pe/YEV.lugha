@@ -20,7 +20,8 @@ fn main() -> Int {
                     var i = 0;
                     while i < image.canvas.pixels.len() {
                         let pixel = image.canvas.pixels[i];
-                        checksum = checksum + gfx_red_of(pixel) + gfx_green_of(pixel) + gfx_blue_of(pixel);
+                        checksum = checksum + gfx_red_of(pixel) + gfx_green_of(pixel)
+                            + gfx_blue_of(pixel);
                         i = i + 1;
                     }
                     print(image.width);

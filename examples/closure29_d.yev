@@ -7,7 +7,7 @@
 // Stage 0 only; no self-host content.
 trait Iter {
     type Item;
-    fn next(self: &mut Self) -> Option<Self::Item>;
+    fn next(self: & mut Self) -> Option<Self::Item>;
 }
 
 trait NamedIter: Iter<Item = Int> {
@@ -24,7 +24,7 @@ struct Counter {
 
 impl Iter for Counter {
     type Item = Int;
-    fn next(self: &mut Self) -> Option<Int> {
+    fn next(self: & mut Self) -> Option<Int> {
         self.n += 1;
         return Option::Some(self.n);
     }
@@ -42,8 +42,11 @@ impl Conv for Counter {
     }
 }
 
-fn first<T: NamedIter>(it: &mut T) -> Int {
-    return match it.next() { Some(v) => v, None => 0 };
+fn first<T: NamedIter>(it: & mut T) -> Int {
+    return match it.next() {
+        Some(v) => v,
+        None => 0,
+    };
 }
 
 fn via_bound<T: Conv>(x: &T) -> String {
@@ -52,7 +55,10 @@ fn via_bound<T: Conv>(x: &T) -> String {
 
 fn main() -> Int {
     var it: dyn Iter<Item = Int> = Counter { n: 0 };
-    println(match it.next() { Some(v) => v, None => 0 });
+    println(match it.next() {
+        Some(v) => v,
+        None => 0,
+    });
     var c = Counter { n: 10 };
     println(first(&mut c));
     println(c.name());
@@ -60,7 +66,7 @@ fn main() -> Int {
     println(d.name());
     println(c.conv(42));
     println(via_bound(&c));
-    println(toInt128(1.0e30));
+    println(toInt128(1e30));
     println(toUInt128(0.0 - 1.0));
     return 0;
 }

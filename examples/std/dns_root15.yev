@@ -1,0 +1,10 @@
+// Runnable example for std/dns_root15.yev (see docs/std/dns_root15.md).
+// Build and run: yevc run examples/std/dns_root15.yev
+// Expected stdout:
+// root_hints=13
+import "../../std/dns_root15.yev";
+
+fn main() -> Int {
+    println("root_hints=" + to_string(dns15_root_hints().len()));
+    return 0;
+}

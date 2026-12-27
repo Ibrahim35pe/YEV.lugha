@@ -1,0 +1,12 @@
+// Runnable example for std/regex_closure11.yev (see docs/std/regex_closure11.md).
+// Build and run: yevc run examples/std/regex_closure11.yev
+// Expected stdout:
+// tr_turkic=true
+// en_turkic=false
+import "../../std/regex_closure11.yev";
+
+fn main() -> Int {
+    println("tr_turkic=" + to_string(regex11_is_turkic(&"tr")));
+    println("en_turkic=" + to_string(regex11_is_turkic(&"en")));
+    return 0;
+}

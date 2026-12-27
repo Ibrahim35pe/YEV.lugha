@@ -17,13 +17,20 @@ fn main() -> Int {
     nav_add_route(&mut nav, &"/home", &"home");
     nav_add_route(&mut nav, &"/product/:id", &"product");
     nav_add_route(&mut nav, &"/checkout", &"checkout");
-    let trust = nav_link_trust(&"https://shop.example.com/product/42?token=abc", &["example.com"], true);
+    let trust = nav_link_trust(
+        &"https://shop.example.com/product/42?token=abc",
+        &["example.com"],
+        true
+    );
     println(trust);
     nav_push(&mut nav, &"/home");
     nav_push(&mut nav, &"/product/42?token=abc");
     println(nav_current_name(&nav));
     println(nav_current_url_safe(&nav));
-    var flow = nav_flow_new(&["cart", "address", "payment", "confirm"], &[false, false, false, true]);
+    var flow = nav_flow_new(
+        &["cart", "address", "payment", "confirm"],
+        &[false, false, false, true]
+    );
     nav_flow_set_valid(&mut flow, 0, true, &"2 items");
     nav_flow_next(&mut flow);
     nav_flow_set_valid(&mut flow, 1, true, &"Cairo");

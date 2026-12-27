@@ -1,0 +1,12 @@
+// Runnable example for std/dns_signing14.yev (see docs/std/dns_signing14.md).
+// Build and run: yevc run examples/std/dns_signing14.yev
+// Expected stdout:
+// dnskey_is_dnssec=true
+// a_is_dnssec=false
+import "../../std/dns_signing14.yev";
+
+fn main() -> Int {
+    println("dnskey_is_dnssec=" + to_string(dns14_is_dnssec_type(DNS_TYPE_DNSKEY)));
+    println("a_is_dnssec=" + to_string(dns14_is_dnssec_type(1)));
+    return 0;
+}

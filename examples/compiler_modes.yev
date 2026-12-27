@@ -4,11 +4,11 @@
 // a higher-order call (devirtualisation), a counted loop
 // (unrolling) and wrapping lane arithmetic (vectorisation).
 //
-//   yevc build examples/compiler_modes.yev -o /tmp/cm --mode=debug
-//   yevc build examples/compiler_modes.yev -o /tmp/cm --mode=release
-//   yevc build examples/compiler_modes.yev -o /tmp/cm --mode=profile
-//   yevc build examples/compiler_modes.yev -o /tmp/cm --mode=sanitized
-//   yevc build examples/compiler_modes.yev -o /tmp/cm --mode=reproducible
+//   yevc build examples/compiler_modes.yev -o ./cm --mode=debug
+//   yevc build examples/compiler_modes.yev -o ./cm --mode=release
+//   yevc build examples/compiler_modes.yev -o ./cm --mode=profile
+//   yevc build examples/compiler_modes.yev -o ./cm --mode=sanitized
+//   yevc build examples/compiler_modes.yev -o ./cm --mode=reproducible
 
 struct Vec2 {
     x: Int,

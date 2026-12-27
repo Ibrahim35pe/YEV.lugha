@@ -1,0 +1,12 @@
+// Runnable example for std/quic_live15.yev (see docs/std/quic_live15.md).
+// Build and run: yevc run examples/std/quic_live15.yev
+// Expected stdout:
+// padding_early=true
+// ack_early=false
+import "../../std/quic_live15.yev";
+
+fn main() -> Int {
+    println("padding_early=" + to_string(quic15_frame_allowed_early(QUIC_FRAME_PADDING)));
+    println("ack_early=" + to_string(quic15_frame_allowed_early(QUIC_FRAME_ACK)));
+    return 0;
+}

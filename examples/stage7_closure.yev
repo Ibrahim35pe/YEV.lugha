@@ -6,17 +6,20 @@
 // stateful proptest -- exercised the way an application
 // developer would write it.
 //
-// Build: yevc build examples/stage7_closure.yev -o /tmp/s7
+// Build: yevc build examples/stage7_closure.yev -o ./s7
 import "../std/media.yev";
+
 import "../std/graphics3d.yev";
+
 import "../std/resource.yev";
+
 import "../std/plugin.yev";
+
 import "../std/proptest.yev";
 
 async fn double_checked(x: Int) -> Int
     requires x >= 0
-    ensures result == x * 2
-{
+    ensures result == x * 2 {
     return x * 2;
 }
 
@@ -55,7 +58,8 @@ async fn main() -> Int {
     match media_jpeg_decode(&lossless) {
         Some(img) => {
             let p = img.canvas.get_pixel(3, 2);
-            println("lossless " + to_string(gfx_red_of(p)) + "," + to_string(gfx_green_of(p)) + "," + to_string(gfx_blue_of(p)));
+            println("lossless " + to_string(gfx_red_of(p)) + "," + to_string(gfx_green_of(p)) + ","
+                + to_string(gfx_blue_of(p)));
         },
         None => {
             println("lossless FAILED");
@@ -81,7 +85,8 @@ async fn main() -> Int {
     let jpg12 = media_jpeg_encode_planes(8, 8, 1, 12, false, 90, &samples);
     match media_jpeg_decode(&jpg12) {
         Some(img) => {
-            println("12bit precision " + to_string(img.precision) + " last " + to_string(img.plane_samples[63]));
+            println("12bit precision " + to_string(img.precision) + " last "
+                + to_string(img.plane_samples[63]));
         },
         None => {
             println("12bit FAILED");
@@ -104,14 +109,39 @@ async fn main() -> Int {
     println("textured drawn " + to_string(drawn));
 
     var graph = g3_graph_new();
-    let root = g3_graph_add_node(&mut graph, &"root", 0 - 1, g3_vec(1.0, 0.0, 0.0), g3_vec(0.0, 0.0, 0.0), g3_vec(1.0, 1.0, 1.0));
-    let child = g3_graph_add_node(&mut graph, &"child", root, g3_vec(0.0, 2.0, 0.0), g3_vec(0.0, 0.0, 0.0), g3_vec(1.0, 1.0, 1.0));
+    let root = g3_graph_add_node(
+        &mut graph,
+        &"root",
+        0 - 1,
+        g3_vec(1.0, 0.0, 0.0),
+        g3_vec(0.0, 0.0, 0.0),
+        g3_vec(1.0, 1.0, 1.0)
+    );
+    let child = g3_graph_add_node(
+        &mut graph,
+        &"child",
+        root,
+        g3_vec(0.0, 2.0, 0.0),
+        g3_vec(0.0, 0.0, 0.0),
+        g3_vec(1.0, 1.0, 1.0)
+    );
     let world = g3_graph_world_matrix(&graph, child);
-    println("graph world " + to_string(toInt(world.m03 * 1000.0)) + "," + to_string(toInt(world.m13 * 1000.0)));
+    println("graph world " + to_string(toInt(world.m03 * 1e3)) + ","
+        + to_string(toInt(world.m13 * 1e3)));
 
     var keys: List<G3Keyframe> = [];
-    keys.push(G3Keyframe { time: 0.0, translation: g3_vec(0.0, 0.0, 0.0), euler_deg: g3_vec(0.0, 0.0, 0.0), scale: g3_vec(1.0, 1.0, 1.0) });
-    keys.push(G3Keyframe { time: 2.0, translation: g3_vec(4.0, 0.0, 0.0), euler_deg: g3_vec(0.0, 90.0, 0.0), scale: g3_vec(1.0, 1.0, 1.0) });
+    keys.push(G3Keyframe {
+        time: 0.0,
+        translation: g3_vec(0.0, 0.0, 0.0),
+        euler_deg: g3_vec(0.0, 0.0, 0.0),
+        scale: g3_vec(1.0, 1.0, 1.0)
+    });
+    keys.push(G3Keyframe {
+        time: 2.0,
+        translation: g3_vec(4.0, 0.0, 0.0),
+        euler_deg: g3_vec(0.0, 90.0, 0.0),
+        scale: g3_vec(1.0, 1.0, 1.0)
+    });
     let anim = G3Animation { keys: keys, duration: 2.0 };
     let mid = g3_animation_sample(&anim, 1.0, false);
     println("anim mid x " + to_string(toInt(mid.translation.x)));
@@ -142,7 +172,11 @@ async fn main() -> Int {
         Some(signature) => {
             match ed25519_public_key(&seed) {
                 Some(public_key) => {
-                    println("signed " + to_string(resource_verify_bundle_signature(&bundle, &public_key, &signature)));
+                    println("signed " + to_string(resource_verify_bundle_signature(
+                        &bundle,
+                        &public_key,
+                        &signature
+                    )));
                 },
                 None => {
                     println("sign FAILED");
@@ -159,7 +193,10 @@ async fn main() -> Int {
     var reg = plugin_registry_new(&no_permissions, 0);
     let source = "// @plugin name=greeter version=1.0.0\n// @capability greet\n// @depends core@>=1.0.0 <2.0.0\n// @abi 2\n// @hook init on_init\n// @hook shutdown on_shutdown\n// @entry greet_entry\nfn greet_entry() -> Int { return 1; }\nfn on_init() -> Int { return 0; }\nfn on_shutdown() -> Int { return 0; }\n";
     let loaded = plugin_load_lifecycle(&mut reg, &source, hook_handler);
-    println("plugin " + to_string(loaded.ok) + " abi " + to_string(plugin_abi_of(&reg, &"greeter")));
+    println("plugin " + to_string(loaded.ok) + " abi " + to_string(plugin_abi_of(
+        &reg,
+        &"greeter"
+    )));
     println("fetch plan " + to_string(plugin_fetch_plan(&reg).len()));
     let unloaded = plugin_unload_lifecycle(&mut reg, &"greeter", hook_handler);
     println("unloaded " + to_string(unloaded));
@@ -172,4 +209,3 @@ async fn main() -> Int {
     println(prop_result_report(&result));
     return 0;
 }
-

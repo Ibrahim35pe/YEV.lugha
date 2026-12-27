@@ -1,0 +1,10 @@
+// Runnable example for std/dns_closure11.yev (see docs/std/dns_closure11.md).
+// Build and run: yevc run examples/std/dns_closure11.yev
+// Expected stdout:
+// u32be_len=4
+import "../../std/dns_closure11.yev";
+
+fn main() -> Int {
+    println("u32be_len=" + to_string(dns11_u32be(16909060).len()));
+    return 0;
+}

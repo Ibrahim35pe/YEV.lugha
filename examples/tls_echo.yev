@@ -42,16 +42,16 @@ fn parse_port(text: &String) -> Int {
     }
     return value;
 }
+
 fn read_pem(path: &String) -> String {
     return match read_file(path) {
         Ok(content) => content,
-        Err(e) => ""
+        Err(e) => "",
     };
 }
 
-fn echo_connection(conn: &mut TlsClient) -> Unit {
-    println("connected: " + tls_version_name(conn) + " "
-        + tls_negotiated_suite_name(conn)
+fn echo_connection(conn: & mut TlsClient) -> Unit {
+    println("connected: " + tls_version_name(conn) + " " + tls_negotiated_suite_name(conn)
         + " alpn=" + tls_negotiated_alpn(conn));
     var done = false;
     while !done {
@@ -66,8 +66,7 @@ fn echo_connection(conn: &mut TlsClient) -> Unit {
     tls_close(conn);
 }
 
-fn serve(port: Int, chain_pem: &String,
-        key_pem: &String) -> Int {
+fn serve(port: Int, chain_pem: &String, key_pem: &String) -> Int {
     let listener = tcp_listen(port);
     if listener < 0 {
         println("listen failed");
@@ -81,8 +80,7 @@ fn serve(port: Int, chain_pem: &String,
             println("accept failed");
             return 1;
         }
-        var result = tls_accept(fd, chain_pem, key_pem,
-            &"yev-echo");
+        var result = tls_accept(fd, chain_pem, key_pem, &"yev-echo");
         match result {
             Ok(accepted) => {
                 var conn = accepted;
@@ -90,7 +88,7 @@ fn serve(port: Int, chain_pem: &String,
             },
             Err(reason) => {
                 println("handshake failed: " + reason);
-            }
+            },
         };
         served = served + 1;
     }
@@ -98,19 +96,17 @@ fn serve(port: Int, chain_pem: &String,
     return 0;
 }
 
-fn connect(port: Int, server_name: &String, ca_pem: &String,
-        message: &String) -> Int {
-    var result = tls_connect(&"127.0.0.1", port, server_name,
-        ca_pem, &"yev-echo");
+fn connect(port: Int, server_name: &String, ca_pem: &String, message: &String) -> Int {
+    var result = tls_connect(&"127.0.0.1", port, server_name, ca_pem, &"yev-echo");
     var conn = match result {
         Ok(connected) => connected,
         Err(reason) => {
             println("connect failed: " + reason);
             return 1;
-        }
+        },
     };
-    println("connected: " + tls_negotiated_suite_name(&conn)
-        + " alpn=" + tls_negotiated_alpn(&conn));
+    println("connected: " + tls_negotiated_suite_name(&conn) + " alpn="
+        + tls_negotiated_alpn(&conn));
     if !tls_send(&mut conn, &(message + "\n")) {
         println("send failed: " + tls_last_error(&conn));
         tls_close(&mut conn);
@@ -147,8 +143,7 @@ fn main() -> Int {
         return 2;
     }
     if &mode == &"serve" {
-        return serve(port, &read_pem(&arg(3)),
-            &read_pem(&arg(4)));
+        return serve(port, &read_pem(&arg(3)), &read_pem(&arg(4)));
     }
     if &mode == &"connect" {
         let message = if arg_count() >= 6 {
@@ -156,8 +151,7 @@ fn main() -> Int {
         } else {
             "hello tls"
         };
-        return connect(port, &arg(3), &read_pem(&arg(4)),
-            &message);
+        return connect(port, &arg(3), &read_pem(&arg(4)), &message);
     }
     println("unknown mode: " + mode);
     return 2;

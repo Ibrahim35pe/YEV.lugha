@@ -5,7 +5,7 @@
 // Stage 0 only; no self-host content.
 trait Iter {
     type Item;
-    fn next(self: &mut Self) -> Option<Self::Item>;
+    fn next(self: & mut Self) -> Option<Self::Item>;
 }
 
 struct Counter {
@@ -14,7 +14,7 @@ struct Counter {
 
 impl Iter for Counter {
     type Item = Int;
-    fn next(self: &mut Self) -> Option<Int> {
+    fn next(self: & mut Self) -> Option<Int> {
         self.n += 1;
         return Option::Some(self.n);
     }
@@ -25,17 +25,26 @@ class Holder<T: Iter<Item = Int>> {
     pub fn new(v: T) -> Holder<T> {
         return Holder { v: v };
     }
-    pub fn first(self: &mut Self) -> Int {
-        return match self.v.next() { Some(v) => v, None => 0 };
+    pub fn first(self: & mut Self) -> Int {
+        return match self.v.next() {
+            Some(v) => v,
+            None => 0,
+        };
     }
 }
 
-fn first<T: Iter<Item = Int>>(it: &mut T) -> T::Item {
-    return match it.next() { Some(v) => v, None => 0 };
+fn first<T: Iter<Item = Int>>(it: & mut T) -> T::Item {
+    return match it.next() {
+        Some(v) => v,
+        None => 0,
+    };
 }
 
-fn second<T>(it: &mut T) -> Int where T: Iter<Item = Int> {
-    return match it.next() { Some(v) => v, None => 0 };
+fn second<T: Iter<Item = Int>>(it: & mut T) -> Int {
+    return match it.next() {
+        Some(v) => v,
+        None => 0,
+    };
 }
 
 fn main() -> Int {

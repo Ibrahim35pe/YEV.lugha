@@ -1,0 +1,12 @@
+// Runnable example for std/dns_update15.yev (see docs/std/dns_update15.md).
+// Build and run: yevc run examples/std/dns_update15.yev
+// Expected stdout:
+// sha1_weak=true
+// sha256_weak=false
+import "../../std/dns_update15.yev";
+
+fn main() -> Int {
+    println("sha1_weak=" + to_string(dns15_algorithm_weak(&"hmac-sha1")));
+    println("sha256_weak=" + to_string(dns15_algorithm_weak(&"hmac-sha256")));
+    return 0;
+}

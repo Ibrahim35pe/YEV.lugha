@@ -5,7 +5,12 @@
 import "../../std/server.yev";
 
 fn hello(request: ServerRequest) -> ServerResponse {
-    return ServerResponse { status: 200, content_type: "text/plain", body: "hello", extra_headers: [] };
+    return ServerResponse {
+        status: 200,
+        content_type: "text/plain",
+        body: "hello",
+        extra_headers: []
+    };
 }
 
 fn main() -> Int {

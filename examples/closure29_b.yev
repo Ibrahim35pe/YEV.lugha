@@ -13,15 +13,14 @@ import "../std/decimal.yev";
 fn dx(s: &String) -> DecimalX {
     return match decimalx_parse_wide(s, 100000000) {
         Some(v) => v,
-        None => decimalx_nan(false)
+        None => decimalx_nan(false),
     };
 }
 
 fn show(label: &String, v: Option<DecimalX>) -> Unit {
     match v {
-        Some(r) => println(
-            label + "=" + decimalx_to_string_python(&r)),
-        None => println(label + "=none")
+        Some(r) => println(label + "=" + decimalx_to_string_python(&r)),
+        None => println(label + "=none"),
     };
 }
 
@@ -32,20 +31,14 @@ fn main() -> Int {
     // Exactly halfway: half-even rounds to 1.0,
     // half-up to 1.1. A guard-precision loop cannot
     // prove either answer; exact detection can.
-    show(&"boundary-half-even", decimalx_ctx_power_sig(
-        &mut ctx, &dx(&"1.1025"), &dx(&"0.5")));
+    show(&"boundary-half-even", decimalx_ctx_power_sig(&mut ctx, &dx(&"1.1025"), &dx(&"0.5")));
     ctx.base.rounding = DECIMAL_ROUND_HALF_UP;
-    show(&"boundary-half-up", decimalx_ctx_power_sig(
-        &mut ctx, &dx(&"1.1025"), &dx(&"0.5")));
+    show(&"boundary-half-up", decimalx_ctx_power_sig(&mut ctx, &dx(&"1.1025"), &dx(&"0.5")));
     ctx.base.rounding = DECIMAL_ROUND_HALF_EVEN;
     ctx.base.precision = 50;
-    show(&"exp-1", decimalx_ctx_exp_sig(
-        &mut ctx, &dx(&"1")));
-    show(&"ln-2", decimalx_ctx_ln_sig(
-        &mut ctx, &dx(&"2")));
-    show(&"log10-2", decimalx_ctx_log10_sig(
-        &mut ctx, &dx(&"2")));
-    show(&"sqrt2-power", decimalx_ctx_power_sig(
-        &mut ctx, &dx(&"2"), &dx(&"0.5")));
+    show(&"exp-1", decimalx_ctx_exp_sig(&mut ctx, &dx(&"1")));
+    show(&"ln-2", decimalx_ctx_ln_sig(&mut ctx, &dx(&"2")));
+    show(&"log10-2", decimalx_ctx_log10_sig(&mut ctx, &dx(&"2")));
+    show(&"sqrt2-power", decimalx_ctx_power_sig(&mut ctx, &dx(&"2"), &dx(&"0.5")));
     return 0;
 }

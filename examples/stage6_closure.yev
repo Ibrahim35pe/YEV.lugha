@@ -3,8 +3,8 @@
 // exemplar, and a SQLite database with generated columns,
 // a STRICT table and WAL checkpoint modes. Run from the
 // repository root:
-//   yevc build examples/stage6_closure.yev -o /tmp/stage6
-//   /tmp/stage6 /tmp/stage6.db
+//   yevc build examples/stage6_closure.yev -o ./stage6
+//   ./stage6 ./stage6.db
 import "../std/supervision.yev";
 
 import "../std/navigation.yev";
@@ -16,7 +16,10 @@ import "../std/sqlite_write.yev";
 fn main() -> Int {
     // A significant main child finishing shuts the whole
     // supervisor down (OTP auto_shutdown).
-    let config = supervisor_config_auto_shutdown(supervisor_config(RestartStrategy::OneForOne, 3, 5000), SUP_AUTO_ANY_SIGNIFICANT);
+    let config = supervisor_config_auto_shutdown(
+        supervisor_config(RestartStrategy::OneForOne, 3, 5000),
+        SUP_AUTO_ANY_SIGNIFICANT
+    );
     let main_child = child_spec_significant("main", |tok: CancelToken| -> ChildExit {
         sleep_ms(20);
         return ChildExit::Normal;
@@ -30,7 +33,8 @@ fn main() -> Int {
     match supervisor_start(config, [main_child, worker]) {
         Ok(sup) => {
             let report = supervisor_wait(sup);
-            println("supervisor outcome " + to_string(report.outcome_code) + " (2 = auto_shutdown)");
+            println("supervisor outcome " + to_string(report.outcome_code)
+                + " (2 = auto_shutdown)");
         },
         Err(reason) => println("supervisor failed: " + reason),
     };
@@ -49,10 +53,15 @@ fn main() -> Int {
     print(obs_float_prometheus(&metrics));
 
     // SQLite: generated columns + STRICT + WAL checkpoints.
+    // Generated data goes under target/example-data/
+    // (relative to the working directory), never a
+    // fixed absolute path.
+    make_dir(&"target");
+    make_dir(&"target/example-data");
     let path = if arg_count() > 1 {
         arg(1)
     } else {
-        "/tmp/stage6.db"
+        "target/example-data/stage6.db"
     };
     var db = sqlitew_open(&path);
     if !db.ok {
@@ -60,12 +69,17 @@ fn main() -> Int {
         return 1;
     }
     sqlitew_set_journal_mode(&mut db, &"wal");
-    let cols = [sqlitew_column(&"a", &"INT"), sqlitew_column_generated(&sqlitew_column(&"b", &"INT"), &"a * 2", false), sqlitew_column_generated(&sqlitew_column(&"d", &"INT"), &"a + 1", true)];
+    let cols = [
+        sqlitew_column(&"a", &"INT"),
+        sqlitew_column_generated(&sqlitew_column(&"b", &"INT"), &"a * 2", false),
+        sqlitew_column_generated(&sqlitew_column(&"d", &"INT"), &"a + 1", true)
+    ];
     sqlitew_create_table(&mut db, &"t", cols, []);
     let inserted = sqlitew_insert_cols(&mut db, &"t", ["a"], [sqlitew_int(21)]);
     println("insert ok: " + to_string(inserted.ok));
     let checkpoint = sqlitew_wal_checkpoint_mode(&mut db, &"PASSIVE");
-    println("checkpoint busy=" + to_string(checkpoint.busy) + " log=" + to_string(checkpoint.log_frames) + " checkpointed=" + to_string(checkpoint.checkpointed));
+    println("checkpoint busy=" + to_string(checkpoint.busy) + " log="
+        + to_string(checkpoint.log_frames) + " checkpointed=" + to_string(checkpoint.checkpointed));
     sqlitew_close(&mut db);
     println("done; inspect with: sqlite3 " + path + " 'select a,b,d from t'");
     return 0;

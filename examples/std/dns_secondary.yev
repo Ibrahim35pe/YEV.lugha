@@ -1,0 +1,13 @@
+// Runnable example for std/dns_secondary.yev (see docs/std/dns_secondary.md).
+// Build and run: yevc run examples/std/dns_secondary.yev
+// Expected stdout:
+// ok=false
+// serial=0
+import "../../std/dns_secondary.yev";
+
+fn main() -> Int {
+    let soa = dns13_soa_error();
+    println("ok=" + to_string(soa.ok));
+    println("serial=" + to_string(soa.serial));
+    return 0;
+}

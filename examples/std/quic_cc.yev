@@ -1,0 +1,10 @@
+// Runnable example for std/quic_cc.yev (see docs/std/quic_cc.md).
+// Build and run: yevc run examples/std/quic_cc.yev
+// Expected stdout:
+// cuberoot27=3
+import "../../std/quic_cc.yev";
+
+fn main() -> Int {
+    println("cuberoot27=" + to_string(quic11_cuberoot(27.0)));
+    return 0;
+}

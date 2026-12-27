@@ -12,7 +12,7 @@ import "../std/concurrent.yev";
 
 actor Pricer {
     priced: Int,
-    fn price(self: &mut Self, amount: Int) -> Int {
+    fn price(self: & mut Self, amount: Int) -> Int {
         self.priced += 1;
         return amount * 2;
     }

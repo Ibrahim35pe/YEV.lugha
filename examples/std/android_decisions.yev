@@ -1,0 +1,10 @@
+// Runnable example for std/android_decisions.yev (see docs/std/android_decisions.md).
+// Build and run: yevc run examples/std/android_decisions.yev
+// Expected stdout:
+// go=Go
+import "../../std/android_decisions.yev";
+
+fn main() -> Int {
+    println("go=" + and11_ime_action_label(AND11_IME_ACTION_GO));
+    return 0;
+}

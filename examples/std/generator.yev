@@ -18,7 +18,11 @@ fn add(a: Int, b: Int) -> Int {
 }
 
 fn main() -> Int {
-    let total = gen_fold(gen_take(gen_map(gen_filter(gen_range(0, 1000000, 1), is_even), square), 5), 0, add);
+    let total = gen_fold(
+        gen_take(gen_map(gen_filter(gen_range(0, 1000000, 1), is_even), square), 5),
+        0,
+        add
+    );
     println("total=" + to_string(total));
     println("count=" + to_string(gen_count(gen_take(gen_range(0, 100, 1), 5))));
     return 0;

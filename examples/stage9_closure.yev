@@ -1,9 +1,13 @@
 // Closure stage 9 outside-developer trial: the new surfaces
 // used the way an app developer would combine them.
 import "../std/encoding.yev";
+
 import "../std/hash.yev";
+
 import "../std/decimal.yev";
+
 import "../std/biometric.yev";
+
 import "../std/media_session.yev";
 
 fn main() -> Int {
@@ -15,12 +19,18 @@ fn main() -> Int {
 
     // Money math with a transcendental at 20 digits.
     match decimal_ln(&decimal_const(&"2"), 20, 0) {
-        Some(v) => { println(decimal_to_string(&v)); },
-        None => { println("none"); }
+        Some(v) => {
+            println(decimal_to_string(&v));
+        },
+        None => {
+            println("none");
+        },
     };
     println(decimal_to_string(&decimal_fma(
-        &decimal_const(&"19.99"), &decimal_const(&"3"),
-        &decimal_const(&"4.50"))));
+        &decimal_const(&"19.99"),
+        &decimal_const(&"3"),
+        &decimal_const(&"4.50")
+    )));
 
     // Per-operation biometric policy, persisted as text.
     var store = bio_policy_store_new();
@@ -37,7 +47,9 @@ fn main() -> Int {
             println(restored.queue[0].title);
             println(restored.position_ms);
         },
-        None => { println("none"); }
+        None => {
+            println("none");
+        },
     };
     println(msess_pitch_shift_milli_semitones(1500));
     return 0;

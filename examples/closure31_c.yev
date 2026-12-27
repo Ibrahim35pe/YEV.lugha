@@ -80,13 +80,10 @@ fn main() -> Int {
     ];
     let small = vision_from_rows(&rows);
     print_img(&"redact", &vision_redact_region(&small, 1, 1, 2, 2, 0));
-    print_img(&"redact-oob",
-        &vision_redact_region(&small, 3, 3, 5, 5, 255));
+    print_img(&"redact-oob", &vision_redact_region(&small, 3, 3, 5, 5, 255));
     print_img(&"pixelate", &vision_pixelate_region(&small, 0, 0, 4, 4, 2));
-    print_img(&"pixelate-part",
-        &vision_pixelate_region(&small, 1, 1, 3, 3, 2));
-    let cred = vision_color_redact_region(
-        &vision_gray_to_color(&small), 0, 0, 2, 1, 255, 0, 0);
+    print_img(&"pixelate-part", &vision_pixelate_region(&small, 1, 1, 3, 3, 2));
+    let cred = vision_color_redact_region(&vision_gray_to_color(&small), 0, 0, 2, 1, 255, 0, 0);
     print("credact px=");
     var i = 0;
     while i < 9 {
@@ -100,38 +97,152 @@ fn main() -> Int {
 
     // Synthetic JPEG: SOI APP0 APP1(EXIF/GPS) COM DQT SOS scan EOI.
     let jpeg: List<Int> = [
-        255, 216,
-        255, 224, 0, 4, 74, 70,
-        255, 225, 0, 8, 69, 120, 105, 102, 71, 80,
-        255, 254, 0, 5, 104, 105, 33,
-        255, 219, 0, 4, 0, 16,
-        255, 218, 0, 4, 1, 0, 17, 34, 255, 0, 51, 255, 217
+        255,
+        216,
+        255,
+        224,
+        0,
+        4,
+        74,
+        70,
+        255,
+        225,
+        0,
+        8,
+        69,
+        120,
+        105,
+        102,
+        71,
+        80,
+        255,
+        254,
+        0,
+        5,
+        104,
+        105,
+        33,
+        255,
+        219,
+        0,
+        4,
+        0,
+        16,
+        255,
+        218,
+        0,
+        4,
+        1,
+        0,
+        17,
+        34,
+        255,
+        0,
+        51,
+        255,
+        217
     ];
-    print_bytes(&"jpeg-strip",
-        &vision_strip_jpeg_metadata(&bytes_of(&jpeg)));
+    print_bytes(&"jpeg-strip", &vision_strip_jpeg_metadata(&bytes_of(&jpeg)));
     let jpeg_bad: List<Int> = [255, 216, 255, 225, 0, 100, 1, 2];
-    print_bytes(&"jpeg-bad",
-        &vision_strip_jpeg_metadata(&bytes_of(&jpeg_bad)));
+    print_bytes(&"jpeg-bad", &vision_strip_jpeg_metadata(&bytes_of(&jpeg_bad)));
     let jpeg_noscan: List<Int> = [255, 216, 255, 224, 0, 4, 74, 70];
-    print_bytes(&"jpeg-noscan",
-        &vision_strip_jpeg_metadata(&bytes_of(&jpeg_noscan)));
+    print_bytes(&"jpeg-noscan", &vision_strip_jpeg_metadata(&bytes_of(&jpeg_noscan)));
 
     // Synthetic PNG: sig IHDR tEXt eXIf gAMA IDAT IEND.
     let png: List<Int> = [
-        137, 80, 78, 71, 13, 10, 26, 10,
-        0, 0, 0, 2, 73, 72, 68, 82, 1, 2, 3, 4, 5, 6,
-        0, 0, 0, 3, 116, 69, 88, 116, 71, 80, 83, 5, 6, 7, 8,
-        0, 0, 0, 1, 101, 88, 73, 102, 9, 10, 11, 12, 13,
-        0, 0, 0, 1, 103, 65, 77, 65, 0, 14, 15, 16, 17,
-        0, 0, 0, 2, 73, 68, 65, 84, 120, 156, 18, 19, 20, 21,
-        0, 0, 0, 0, 73, 69, 78, 68, 22, 23, 24, 25
+        137,
+        80,
+        78,
+        71,
+        13,
+        10,
+        26,
+        10,
+        0,
+        0,
+        0,
+        2,
+        73,
+        72,
+        68,
+        82,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        0,
+        0,
+        0,
+        3,
+        116,
+        69,
+        88,
+        116,
+        71,
+        80,
+        83,
+        5,
+        6,
+        7,
+        8,
+        0,
+        0,
+        0,
+        1,
+        101,
+        88,
+        73,
+        102,
+        9,
+        10,
+        11,
+        12,
+        13,
+        0,
+        0,
+        0,
+        1,
+        103,
+        65,
+        77,
+        65,
+        0,
+        14,
+        15,
+        16,
+        17,
+        0,
+        0,
+        0,
+        2,
+        73,
+        68,
+        65,
+        84,
+        120,
+        156,
+        18,
+        19,
+        20,
+        21,
+        0,
+        0,
+        0,
+        0,
+        73,
+        69,
+        78,
+        68,
+        22,
+        23,
+        24,
+        25
     ];
-    print_bytes(&"png-strip",
-        &vision_strip_png_metadata(&bytes_of(&png)));
-    let png_bad: List<Int> = [137, 80, 78, 71, 13, 10, 26, 10,
-        0, 0, 0, 50, 73, 72, 68, 82, 1];
-    print_bytes(&"png-bad",
-        &vision_strip_png_metadata(&bytes_of(&png_bad)));
+    print_bytes(&"png-strip", &vision_strip_png_metadata(&bytes_of(&png)));
+    let png_bad: List<Int> = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 50, 73, 72, 68, 82, 1];
+    print_bytes(&"png-bad", &vision_strip_png_metadata(&bytes_of(&png_bad)));
 
     // HOG: vertical step edge in 8x8, cell 4, bins 9; flat too.
     var step = vision_new(8, 8, 0);
@@ -153,7 +264,7 @@ fn main() -> Int {
         if h > 0 {
             print(",");
         }
-        print(toInt(hog[h] * 1000.0 + 0.5));
+        print(toInt(hog[h] * 1e3 + 0.5));
         h = h + 1;
     }
     println("");
@@ -167,7 +278,7 @@ fn main() -> Int {
     print("hog-flat len=");
     print(flat.len());
     print(" sum-milli=");
-    println(toInt(flat_sum * 1000.0 + 0.5));
+    println(toInt(flat_sum * 1e3 + 0.5));
     print("hog-bad len=");
     println(vision_hog_features(&step, 0, 9).len());
     return 0;

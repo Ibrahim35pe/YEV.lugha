@@ -1,0 +1,13 @@
+// Runnable example for std/sort_parallel.yev (see docs/std/sort_parallel.md).
+// Build and run: yevc run examples/std/sort_parallel.yev
+// Expected stdout:
+// clamped=64
+// chunks=2
+import "../../std/sort_parallel.yev";
+
+fn main() -> Int {
+    println("clamped=" + to_string(sort_parallel_clamp_workers(100, 1000)));
+    let plan: List<Int> = [0, 4, 4, 8];
+    println("chunks=" + to_string(sort_parallel_chunk_count(&plan)));
+    return 0;
+}

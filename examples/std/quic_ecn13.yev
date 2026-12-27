@@ -1,0 +1,12 @@
+// Runnable example for std/quic_ecn13.yev (see docs/std/quic_ecn13.md).
+// Build and run: yevc run examples/std/quic_ecn13.yev
+// Expected stdout:
+// tos=2
+// ce_sendable=false
+import "../../std/quic_ecn13.yev";
+
+fn main() -> Int {
+    println("tos=" + to_string(quic13_ecn_tos_byte(0, QUIC13_ECN_ECT0)));
+    println("ce_sendable=" + to_string(quic13_ecn_mark_sendable(QUIC13_ECN_CE)));
+    return 0;
+}
