@@ -27,8 +27,10 @@
 //     %% for a literal percent sign.
 //
 // Documented limits/differences:
-//   * Keys are lower-cased ASCII-only (configparser lower-cases
-//     Unicode); section names and values are byte-preserved UTF-8.
+//   * Keys are lower-cased with full Unicode rules (closure
+//     stage 9); section names and values are byte-preserved UTF-8.
+//     closure21-c adds ini_parse_lenient (configparser
+//     strict=False) and ini_format_with_options.
 //   * Interpolation recursion is capped at depth 10 (configparser
 //     caps at MAX_INTERPOLATION_DEPTH = 10 as well) and a missing
 //     or malformed reference yields None instead of an exception.
@@ -268,6 +270,14 @@ fn ini_indent_of(line: &String) -> Int {
 }
 
 fn ini_parse(s: &String) -> Result<Ini, String> {
+    return ini_parse_impl(s, true);
+}
+// configparser strict=False: duplicate sections merge and a
+// duplicate option's last value wins, instead of an error.
+fn ini_parse_lenient(s: &String) -> Result<Ini, String> {
+    return ini_parse_impl(s, false);
+}
+fn ini_parse_impl(s: &String, strict: Bool) -> Result<Ini, String> {
     var ini = ini_new();
     var current = 0 - 1;
     var last_entry = 0 - 1;
@@ -326,10 +336,14 @@ fn ini_parse(s: &String) -> Result<Ini, String> {
                     current = 0;
                 } else {
                     if ini_section_index(&ini, &name) >= 0 {
-                        return Result::Err("ini: line " + ini_int_to_string(line_no) + ": duplicate section '" + name + "'");
+                        if strict {
+                            return Result::Err("ini: line " + ini_int_to_string(line_no) + ": duplicate section '" + name + "'");
+                        }
+                        current = ini_section_index(&ini, &name);
+                    } else {
+                        ini.sections.push(name);
+                        current = ini.sections.len() - 1;
                     }
-                    ini.sections.push(name);
-                    current = ini.sections.len() - 1;
                 }
                 last_entry = 0 - 1;
             } else {
@@ -352,14 +366,20 @@ fn ini_parse(s: &String) -> Result<Ini, String> {
                 if key.len() == 0 {
                     return Result::Err("ini: line " + ini_int_to_string(line_no) + ": empty option name");
                 }
-                if ini_entry_index(&ini, current, &key) >= 0 {
+                let existing = ini_entry_index(&ini, current, &key);
+                if existing >= 0 && strict {
                     return Result::Err("ini: line " + ini_int_to_string(line_no) + ": duplicate option '" + key + "'");
                 }
                 let value = ini_trim(&trimmed.slice(delim + 1, trimmed.len()));
-                ini.entry_section.push(current);
-                ini.entry_key.push(key);
-                ini.entry_value.push(value);
-                last_entry = ini.entry_key.len() - 1;
+                if existing >= 0 {
+                    ini.entry_value[existing] = value;
+                    last_entry = existing;
+                } else {
+                    ini.entry_section.push(current);
+                    ini.entry_key.push(key);
+                    ini.entry_value.push(value);
+                    last_entry = ini.entry_key.len() - 1;
+                }
                 last_indent = ini_indent_of(&line);
             }
         }
@@ -984,110 +1004,424 @@ fn ini_get_extended(ini: &Ini, section: &String,
 // for none), inline_comment strips " <byte>..." from values
 // (or -1), and allow_no_value accepts bare keys with an empty
 // value. Duplicate sections/options are errors (strict), as in
-// ini_parse. Continuation lines are not part of this surface.
+// ini_parse. Continuation lines are part of this surface since
+// closure23-e (parity with ini_parse_with_options_full).
 fn ini_parse_with_options(src: &String, delimiter: Int,
         comment: Int, inline_comment: Int,
         allow_no_value: Bool) -> Option<Ini> {
-    var ini = ini_new();
-    var section = "";
-    var have_section = false;
-    var start = 0;
-    var i = 0;
-    while i <= src.len() {
-        if i == src.len() || src.byte_at(i) == 10 {
-            var line = src.slice(start, i);
-            if line.len() > 0 && line.byte_at(line.len() - 1) == 13 {
-                line = line.slice(0, line.len() - 1);
+    // Closure23-e parity: this older surface now parses exactly
+    // like ini_parse_with_options_full (continuation lines
+    // included, a continuation after a bare key modelled as
+    // there) and returns its Ini. A bare key is still stored as
+    // an empty value in a plain Ini, which cannot record the
+    // distinction; ini_parse_with_options_doc /
+    // ini_parse_with_options_full keep it.
+    return match ini_parse_with_options_full(src, delimiter,
+            comment, inline_comment, allow_no_value) {
+        Some(doc) => Option::Some(doc.ini),
+        None => Option::None
+    };
+}
+
+// ---------- closure21-c: writer options ----------
+// configparser write(space_around_delimiters=...): delimiter
+// is a byte (61 for '=', 58 for ':'); space_around selects
+// "key = value" over "key=value". Any other delimiter byte is
+// refused (empty string) rather than emitting unparseable
+// text. Layout otherwise matches ini_format.
+fn ini_format_with_options(ini: &Ini, delimiter: Int,
+        space_around: Bool) -> String {
+    if delimiter != 61 && delimiter != 58 {
+        return "";
+    }
+    var joiner = byte_string(delimiter);
+    if space_around {
+        joiner = " " + joiner + " ";
+    }
+    var pieces: List<String> = [];
+    var wrote = false;
+    var s = 0;
+    while s < ini.sections.len() {
+        var has_entries = false;
+        var i = 0;
+        while i < ini.entry_key.len() {
+            if ini.entry_section[i] == s {
+                has_entries = true;
             }
-            let trimmed = ini_trim(&line);
-            if trimmed.len() > 0
-                && !(comment >= 0 && trimmed.byte_at(0) == comment) {
-                if trimmed.byte_at(0) == 91 {
-                    var close = 0 - 1;
-                    var j = 0;
-                    while j < trimmed.len() {
-                        if trimmed.byte_at(j) == 93 {
-                            close = j;
+            i = i + 1;
+        }
+        if s > 0 || has_entries {
+            if wrote {
+                pieces.push("\n");
+            }
+            pieces.push("[" + ini.sections[s] + "]\n");
+            i = 0;
+            while i < ini.entry_key.len() {
+                if ini.entry_section[i] == s {
+                    pieces.push(ini.entry_key[i]
+                        .slice(0, ini.entry_key[i].len()));
+                    pieces.push(joiner.slice(0, joiner.len()));
+                    let value = ini.entry_value[i]
+                        .slice(0, ini.entry_value[i].len());
+                    var start = 0;
+                    var first = true;
+                    var done = false;
+                    while !done {
+                        var end = start;
+                        while end < value.len()
+                            && value.byte_at(end) != 10 {
+                            end = end + 1;
                         }
-                        j = j + 1;
-                    }
-                    if close < 1 {
-                        return Option::None;
-                    }
-                    section = trimmed.slice(1, close);
-                    if ini_section_index(&ini, &section) >= 0
-                        && section != "DEFAULT" {
-                        return Option::None;
-                    }
-                    have_section = true;
-                    if ini_section_index(&ini, &section) < 0 {
-                        ini_add_section(&mut ini, &section);
-                    }
-                } else {
-                    if !have_section {
-                        return Option::None;
-                    }
-                    var delim = 0 - 1;
-                    var j = 0;
-                    while j < trimmed.len() && delim < 0 {
-                        if trimmed.byte_at(j) == delimiter {
-                            delim = j;
+                        if !first {
+                            pieces.push("\n    ");
                         }
-                        j = j + 1;
-                    }
-                    var key = "";
-                    var value = "";
-                    if delim < 0 {
-                        if !allow_no_value {
-                            return Option::None;
+                        if end > start {
+                            pieces.push(value.slice(start, end));
                         }
-                        key = ini_trim(&trimmed);
-                    } else {
-                        key = ini_trim(&trimmed.slice(0, delim));
-                        value = ini_trim(
-                            &trimmed.slice(delim + 1, trimmed.len()));
-                        if inline_comment >= 0 {
-                            var k = 1;
-                            var cut = 0 - 1;
-                            while k < value.len() && cut < 0 {
-                                if value.byte_at(k) == inline_comment
-                                    && (value.byte_at(k - 1) == 32
-                                        || value.byte_at(k - 1) == 9) {
-                                    cut = k;
-                                }
-                                k = k + 1;
-                            }
-                            if cut >= 0 {
-                                value = ini_trim(
-                                    &value.slice(0, cut));
-                            }
+                        first = false;
+                        if end >= value.len() {
+                            done = true;
+                        } else {
+                            start = end + 1;
                         }
                     }
-                    if key.len() == 0 {
-                        return Option::None;
-                    }
-                    match ini_get(&ini, &section, &key) {
-                        Some(existing) => {
-                            // Strict: duplicate option. (A DEFAULT
-                            // fallback also counts here only when
-                            // the section itself defines it; check
-                            // the raw entry table to be exact.)
-                            let at = ini_section_index(&ini, &section);
-                            let lowered = ini_lower(&key);
-                            if ini_entry_index(&ini, at, &lowered) >= 0 {
-                                return Option::None;
-                            }
-                        },
-                        None => { }
-                    };
-                    if !ini_set(&mut ini, &section, &key, &value) {
-                        return Option::None;
-                    }
+                    pieces.push("\n");
                 }
+                i = i + 1;
             }
-            start = i + 1;
+            wrote = true;
+        }
+        s = s + 1;
+    }
+    return ini_join_pieces(&pieces);
+}
+
+// ---------- closure22-d: options continuation + no-value writer --
+// ini_parse_with_options above has no continuation lines and
+// stores a bare (allow_no_value) key as an empty value, so the
+// writer cannot tell it from "key =". This surface fixes both:
+// ini_parse_with_options_full mirrors configparser continuation
+// (a line indented more than its option line continues the
+// value, blank lines inside become empty lines, comments do
+// not break it) under the same delimiter/comment/inline-comment
+// options, and records which entries had no value at all.
+// ini_format_options_doc writes those back as bare keys, like
+// configparser write() with allow_no_value; empty values keep
+// their delimiter. A continuation after a bare key is modelled
+// (closure23-e, below): the continuation lines become the value.
+struct IniOptionsDoc {
+    ini: Ini,
+    no_value_sections: List<String>,
+    no_value_keys: List<String>
+}
+fn ini_options_doc_has_no_value(doc: &IniOptionsDoc,
+        section: &String, key: &String) -> Bool {
+    let lowered = ini_lower(&ini_trim(key));
+    var i = 0;
+    while i < doc.no_value_keys.len() {
+        if doc.no_value_sections[i] == section
+            && doc.no_value_keys[i] == lowered {
+            return true;
         }
         i = i + 1;
     }
-    return Option::Some(ini);
+    return false;
+}
+// Raw value, or None both for a missing option and for a
+// no-value option (configparser returns None for the latter);
+// use ini_options_doc_has_no_value to tell them apart.
+fn ini_options_doc_get(doc: &IniOptionsDoc, section: &String,
+        key: &String) -> Option<String> {
+    if ini_options_doc_has_no_value(doc, section, key) {
+        return Option::None;
+    }
+    return ini_get(&doc.ini, section, key);
+}
+fn ini_parse_with_options_full(src: &String, delimiter: Int,
+        comment: Int, inline_comment: Int,
+        allow_no_value: Bool) -> Option<IniOptionsDoc> {
+    var doc = IniOptionsDoc {
+        ini: ini_new(), no_value_sections: [],
+        no_value_keys: []
+    };
+    var section = "";
+    var have_section = false;
+    var last_entry = 0 - 1;
+    var last_indent = 0;
+    var last_no_value = false;
+    var pending_blanks = 0;
+    var start = 0;
+    var done = false;
+    while !done {
+        var end = start;
+        while end < src.len() && src.byte_at(end) != 10 {
+            end = end + 1;
+        }
+        var line = src.slice(start, end);
+        if line.len() > 0 && line.byte_at(line.len() - 1) == 13 {
+            line = line.slice(0, line.len() - 1);
+        }
+        let trimmed = ini_trim(&line);
+        if trimmed.len() == 0 {
+            if last_entry >= 0 {
+                pending_blanks = pending_blanks + 1;
+            }
+        } else if comment >= 0
+            && trimmed.byte_at(0) == comment {
+            // Full-line comment; does not break continuation.
+        } else if last_entry >= 0
+            && ini_indent_of(&line) > last_indent {
+            // Closure23-e: a continuation after a bare key is
+            // modelled, not refused. configparser crashes on it
+            // (its value list is None); the model here is the
+            // empty value list, so the continuation lines become
+            // the value (blank lines before the first one become
+            // leading empty lines) and the entry stops being a
+            // no-value entry.
+            var pieces: List<String> = [];
+            if last_no_value {
+                var kept_sections: List<String> = [];
+                var kept_keys: List<String> = [];
+                var nv = 0;
+                while nv < doc.no_value_keys.len() {
+                    if !(doc.no_value_sections[nv] == section
+                        && doc.no_value_keys[nv]
+                            == doc.ini.entry_key[last_entry]) {
+                        kept_sections.push(
+                            doc.no_value_sections[nv].slice(
+                                0,
+                                doc.no_value_sections[nv].len()));
+                        kept_keys.push(
+                            doc.no_value_keys[nv].slice(
+                                0, doc.no_value_keys[nv].len()));
+                    }
+                    nv = nv + 1;
+                }
+                doc.no_value_sections = kept_sections;
+                doc.no_value_keys = kept_keys;
+                last_no_value = false;
+                var b0 = 0;
+                while b0 < pending_blanks {
+                    pieces.push("\n");
+                    b0 = b0 + 1;
+                }
+                pieces.push(trimmed);
+            } else {
+                pieces.push(doc.ini.entry_value[last_entry].slice(
+                    0, doc.ini.entry_value[last_entry].len()));
+                var b = 0;
+                while b < pending_blanks {
+                    pieces.push("\n");
+                    b = b + 1;
+                }
+                pieces.push("\n");
+                pieces.push(trimmed);
+            }
+            doc.ini.entry_value[last_entry] =
+                ini_join_pieces(&pieces);
+            pending_blanks = 0;
+        } else {
+            pending_blanks = 0;
+            if trimmed.byte_at(0) == 91 {
+                var close = 0 - 1;
+                var j = 0;
+                while j < trimmed.len() {
+                    if trimmed.byte_at(j) == 93 {
+                        close = j;
+                    }
+                    j = j + 1;
+                }
+                if close < 1 {
+                    return Option::None;
+                }
+                section = trimmed.slice(1, close);
+                if ini_section_index(&doc.ini, &section) >= 0
+                    && section != "DEFAULT" {
+                    return Option::None;
+                }
+                have_section = true;
+                if ini_section_index(&doc.ini, &section) < 0 {
+                    ini_add_section(&mut doc.ini, &section);
+                }
+                last_entry = 0 - 1;
+                last_no_value = false;
+            } else {
+                if !have_section {
+                    return Option::None;
+                }
+                var delim = 0 - 1;
+                var j = 0;
+                while j < trimmed.len() && delim < 0 {
+                    if trimmed.byte_at(j) == delimiter {
+                        delim = j;
+                    }
+                    j = j + 1;
+                }
+                var key = "";
+                var value = "";
+                var no_value = false;
+                if delim < 0 {
+                    if !allow_no_value {
+                        return Option::None;
+                    }
+                    key = ini_trim(&trimmed);
+                    no_value = true;
+                } else {
+                    key = ini_trim(&trimmed.slice(0, delim));
+                    value = ini_trim(&trimmed.slice(
+                        delim + 1, trimmed.len()));
+                    if inline_comment >= 0 {
+                        var k = 1;
+                        var cut = 0 - 1;
+                        while k < value.len() && cut < 0 {
+                            if value.byte_at(k) == inline_comment
+                                && (value.byte_at(k - 1) == 32
+                                    || value.byte_at(k - 1)
+                                        == 9) {
+                                cut = k;
+                            }
+                            k = k + 1;
+                        }
+                        if cut >= 0 {
+                            value = ini_trim(
+                                &value.slice(0, cut));
+                        }
+                    }
+                }
+                if key.len() == 0 {
+                    return Option::None;
+                }
+                let lowered = ini_lower(&key);
+                let at = ini_section_index(&doc.ini, &section);
+                if ini_entry_index(&doc.ini, at, &lowered) >= 0 {
+                    return Option::None;
+                }
+                if !ini_set(&mut doc.ini, &section, &key,
+                        &value) {
+                    return Option::None;
+                }
+                let section_at = ini_section_index(
+                    &doc.ini, &section);
+                last_entry = ini_entry_index(
+                    &doc.ini, section_at, &lowered);
+                last_indent = ini_indent_of(&line);
+                last_no_value = no_value;
+                if no_value {
+                    doc.no_value_sections.push(
+                        section.slice(0, section.len()));
+                    doc.no_value_keys.push(lowered);
+                }
+            }
+        }
+        if end >= src.len() {
+            done = true;
+        } else {
+            start = end + 1;
+            if start > src.len() {
+                done = true;
+            }
+        }
+    }
+    return Option::Some(doc);
+}
+// configparser write() for an options document: bare keys for
+// no-value entries, delimiter (with optional surrounding
+// spaces) for the rest, multi-line values as indented
+// continuation lines. "" for a delimiter other than '=' / ':'.
+fn ini_format_options_doc(doc: &IniOptionsDoc, delimiter: Int,
+        space_around: Bool) -> String {
+    if delimiter != 61 && delimiter != 58 {
+        return "";
+    }
+    var joiner = byte_string(delimiter);
+    if space_around {
+        joiner = " " + joiner + " ";
+    }
+    var pieces: List<String> = [];
+    var wrote = false;
+    var s = 0;
+    while s < doc.ini.sections.len() {
+        var has_entries = false;
+        var i = 0;
+        while i < doc.ini.entry_key.len() {
+            if doc.ini.entry_section[i] == s {
+                has_entries = true;
+            }
+            i = i + 1;
+        }
+        if s > 0 || has_entries {
+            if wrote {
+                pieces.push("\n");
+            }
+            pieces.push("[" + doc.ini.sections[s] + "]\n");
+            i = 0;
+            while i < doc.ini.entry_key.len() {
+                if doc.ini.entry_section[i] == s {
+                    pieces.push(doc.ini.entry_key[i].slice(
+                        0, doc.ini.entry_key[i].len()));
+                    if ini_options_doc_has_no_value(doc,
+                            &doc.ini.sections[s],
+                            &doc.ini.entry_key[i]) {
+                        pieces.push("\n");
+                    } else {
+                        pieces.push(joiner.slice(
+                            0, joiner.len()));
+                        let value = doc.ini.entry_value[i]
+                            .slice(0,
+                                doc.ini.entry_value[i].len());
+                        var vstart = 0;
+                        var first = true;
+                        var vdone = false;
+                        while !vdone {
+                            var vend = vstart;
+                            while vend < value.len()
+                                && value.byte_at(vend) != 10 {
+                                vend = vend + 1;
+                            }
+                            if !first {
+                                pieces.push("\n    ");
+                            }
+                            if vend > vstart {
+                                pieces.push(value.slice(
+                                    vstart, vend));
+                            }
+                            first = false;
+                            if vend >= value.len() {
+                                vdone = true;
+                            } else {
+                                vstart = vend + 1;
+                            }
+                        }
+                        pieces.push("\n");
+                    }
+                }
+                i = i + 1;
+            }
+            wrote = true;
+        }
+        s = s + 1;
+    }
+    return ini_join_pieces(&pieces);
+}
+
+// ---------- closure23-e: old options surfaces, doc parity --------
+// The pre-closure22 names now have document forms with the same
+// behaviour as the closure22-d surfaces, so the old family is at
+// parity: ini_parse_with_options (above) parses with continuation
+// like the full form, ini_parse_with_options_doc is that parse
+// keeping the no-value distinction, and
+// ini_format_with_options_doc writes a document (bare keys for
+// no-value entries) under the old writer's name and options.
+// ini_format_with_options on a plain Ini is unchanged: a plain
+// Ini cannot tell a bare key from "key =", so both write with
+// the delimiter; use the doc form to keep bare keys bare.
+fn ini_parse_with_options_doc(src: &String, delimiter: Int,
+        comment: Int, inline_comment: Int,
+        allow_no_value: Bool) -> Option<IniOptionsDoc> {
+    return ini_parse_with_options_full(src, delimiter, comment,
+        inline_comment, allow_no_value);
+}
+fn ini_format_with_options_doc(doc: &IniOptionsDoc,
+        delimiter: Int, space_around: Bool) -> String {
+    return ini_format_options_doc(doc, delimiter, space_around);
 }

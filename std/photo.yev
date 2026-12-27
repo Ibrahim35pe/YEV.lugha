@@ -1128,3 +1128,260 @@ fn photo_atan(x: Float) -> Float {
     }
     return sign * scale * sum;
 }
+
+// ---------- closure21-d stage 9: access/export decisions ----------
+// What the UI should offer for the current access level. The
+// adapter supplies the facts (access level, whether the user
+// wants full access, whether a previous request was permanently
+// denied); opening Settings or the system prompt is the
+// adapter's job, never this layer's. -1 for an access level
+// outside the vocabulary (a broken adapter report).
+const PHOTO_ACTION_NONE: Int = 0;
+const PHOTO_ACTION_REQUEST: Int = 1;
+const PHOTO_ACTION_MANAGE_LIMITED: Int = 2;
+const PHOTO_ACTION_REQUEST_FULL: Int = 3;
+const PHOTO_ACTION_OPEN_SETTINGS: Int = 4;
+fn photo_access_action(access: Int, want_full: Bool,
+                        permanently_denied: Bool) -> Int {
+    if access < PHOTO_ACCESS_NONE || access > PHOTO_ACCESS_FULL {
+        return 0 - 1;
+    }
+    if access == PHOTO_ACCESS_FULL {
+        return PHOTO_ACTION_NONE;
+    }
+    if access == PHOTO_ACCESS_LIMITED {
+        if want_full {
+            return PHOTO_ACTION_REQUEST_FULL;
+        }
+        return PHOTO_ACTION_MANAGE_LIMITED;
+    }
+    if permanently_denied {
+        // Re-requesting would be auto-denied by the OS without
+        // showing anything; Settings is the only honest route.
+        return PHOTO_ACTION_OPEN_SETTINGS;
+    }
+    return PHOTO_ACTION_REQUEST;
+}
+fn photo_access_action_name(action: Int) -> String {
+    if action == PHOTO_ACTION_NONE {
+        return "none";
+    }
+    if action == PHOTO_ACTION_REQUEST {
+        return "request";
+    }
+    if action == PHOTO_ACTION_MANAGE_LIMITED {
+        return "manage-limited";
+    }
+    if action == PHOTO_ACTION_REQUEST_FULL {
+        return "request-full";
+    }
+    if action == PHOTO_ACTION_OPEN_SETTINGS {
+        return "open-settings";
+    }
+    return "unknown";
+}
+// Drop selection entries that no longer name a library record
+// (removed, or deselected in a limited-access re-pick), plus
+// any duplicate entries after the first. Returns how many were
+// dropped, or -1 with the selection untouched when access is
+// none: the records are held but unreadable, and pruning
+// against them would destroy a selection the user may get
+// back when access returns.
+fn photo_selection_prune(sel: &mut PhotoSelection,
+                         lib: &PhotoLibrary) -> Int {
+    if lib.access == PHOTO_ACCESS_NONE {
+        return 0 - 1;
+    }
+    var kept: List<String> = [];
+    var dropped = 0;
+    var i = 0;
+    while i < sel.ids.len() {
+        let id = photo_copy(&sel.ids[i]);
+        var seen = false;
+        var j = 0;
+        while j < kept.len() {
+            if kept[j] == id {
+                seen = true;
+            }
+            j = j + 1;
+        }
+        if seen || photo_find(lib, &id) < 0 {
+            dropped = dropped + 1;
+        } else {
+            kept.push(id);
+        }
+        i = i + 1;
+    }
+    sel.ids = kept;
+    return dropped;
+}
+// Reconcile the library with the id set the adapter now
+// reports (a limited-access re-pick, or a fresh enumeration):
+// records the OS no longer exposes are removed, records it
+// still exposes are kept as-is. Returns how many were removed,
+// or -1 with the library untouched when access is none or the
+// reported set contains a blank or duplicate id (a broken
+// report must not delete records). An empty set is a valid
+// report -- the user deselected everything -- and removes all.
+fn photo_library_retain(lib: &mut PhotoLibrary,
+                        ids: &List<String>) -> Int {
+    if lib.access == PHOTO_ACCESS_NONE {
+        return 0 - 1;
+    }
+    var i = 0;
+    while i < ids.len() {
+        if photo_is_blank(&ids[i]) {
+            return 0 - 1;
+        }
+        var j = i + 1;
+        while j < ids.len() {
+            if ids[j] == ids[i] {
+                return 0 - 1;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    var kept: List<PhotoMeta> = [];
+    var removed = 0;
+    var k = 0;
+    while k < lib.photos.len() {
+        var exposed = false;
+        var m = 0;
+        while m < ids.len() {
+            if ids[m] == lib.photos[k].id {
+                exposed = true;
+            }
+            m = m + 1;
+        }
+        if exposed {
+            kept.push(lib.photos[k]);
+        } else {
+            removed = removed + 1;
+        }
+        k = k + 1;
+    }
+    lib.photos = kept;
+    return removed;
+}
+// Plan (never perform) eviction down to a byte quota: the ids
+// to evict, oldest first by taken_at with library order
+// breaking ties, stopping as soon as the remainder fits. An
+// empty plan means the library already fits; a negative quota
+// is invalid input and also plans nothing -- a quota bug must
+// not become a delete-everything plan.
+fn photo_evict_plan(lib: &PhotoLibrary,
+                    quota_bytes: Int) -> List<String> {
+    var plan: List<String> = [];
+    var remaining = photo_total_bytes(lib);
+    if quota_bytes >= 0 && remaining > quota_bytes {
+    var order: List<Int> = [];
+    var i = 0;
+    while i < lib.photos.len() {
+        order.push(i);
+        i = i + 1;
+    }
+    var a = 1;
+    while a < order.len() {
+        let key = order[a];
+        var b = a - 1;
+        var shifting = true;
+        while shifting && b >= 0 {
+            if lib.photos[order[b]].taken_at
+                > lib.photos[key].taken_at {
+                order[b + 1] = order[b];
+                b = b - 1;
+            } else {
+                shifting = false;
+            }
+        }
+        order[b + 1] = key;
+        a = a + 1;
+    }
+    var j = 0;
+    while j < order.len() && remaining > quota_bytes {
+        plan.push(photo_copy(&lib.photos[order[j]].id));
+        remaining = remaining - lib.photos[order[j]].bytes;
+        j = j + 1;
+    }
+    }
+    return plan;
+}
+// Export/share format decision. COPY: same format, hand the
+// file over untouched. TRANSCODE_LOSSLESS: decode and re-encode
+// with no new loss (into PNG, or out of RAW/HEIC into PNG).
+// TRANSCODE_LOSSY: the target throws information away (any
+// re-encode to JPEG/HEIC/WebP), allowed only
+// when the caller accepts loss. REFUSED: unknown formats, a
+// RAW target (raw sensor data cannot be synthesised from a
+// processed image), or a lossy encode the caller refused.
+const PHOTO_EXPORT_COPY: Int = 0;
+const PHOTO_EXPORT_TRANSCODE_LOSSLESS: Int = 1;
+const PHOTO_EXPORT_TRANSCODE_LOSSY: Int = 2;
+const PHOTO_EXPORT_REFUSED: Int = 3;
+fn photo_format_known(format: Int) -> Bool {
+    return format >= PHOTO_FORMAT_JPEG
+        && format <= PHOTO_FORMAT_WEBP;
+}
+fn photo_export_decision(format: Int, target_format: Int,
+                         allow_lossy: Bool) -> Int {
+    if !photo_format_known(format)
+        || !photo_format_known(target_format) {
+        return PHOTO_EXPORT_REFUSED;
+    }
+    if format == target_format {
+        return PHOTO_EXPORT_COPY;
+    }
+    if target_format == PHOTO_FORMAT_RAW {
+        return PHOTO_EXPORT_REFUSED;
+    }
+    // PNG is the only lossless transcode target in the
+    // vocabulary; re-encoding into JPEG/HEIC/WebP discards
+    // information even from an already-lossy source.
+    let lossy = target_format != PHOTO_FORMAT_PNG;
+    if lossy {
+        if allow_lossy {
+            return PHOTO_EXPORT_TRANSCODE_LOSSY;
+        }
+        return PHOTO_EXPORT_REFUSED;
+    }
+    return PHOTO_EXPORT_TRANSCODE_LOSSLESS;
+}
+
+// ---- closure22: selection remaining slots ----
+// How many more photos the bounded selection can take:
+// -1 when no bound is declared (max <= 0, as everywhere
+// in this unit), otherwise max - count, never below 0
+// even if a held selection already exceeds a bound that
+// was lowered after the fact. This is also the max_pick
+// the next picker round should declare, so the picker
+// cannot report more picks than the selection can hold
+// (photo_picker_finish would call that invalid).
+// Decision logic only: running the picker is the
+// adapter's job.
+fn photo_selection_remaining(sel: &PhotoSelection) -> Int {
+    if sel.max <= 0 {
+        return 0 - 1;
+    }
+    let left = sel.max - sel.ids.len();
+    if left < 0 {
+        return 0;
+    }
+    return left;
+}
+fn photo_picker_max_pick(sel: &PhotoSelection) -> Int {
+    // Same value, named for the picker call site:
+    // <= 0 already means unbounded to
+    // photo_picker_finish, and 0 remaining means the
+    // picker should not be opened at all.
+    return photo_selection_remaining(sel);
+}
+fn photo_picker_should_open(sel: &PhotoSelection,
+                            access: Int) -> Bool {
+    if access < PHOTO_ACCESS_NONE
+        || access > PHOTO_ACCESS_FULL
+        || access == PHOTO_ACCESS_NONE {
+        return false;
+    }
+    return photo_selection_remaining(sel) != 0;
+}

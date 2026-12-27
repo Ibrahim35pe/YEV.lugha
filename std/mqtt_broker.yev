@@ -2504,13 +2504,17 @@ fn mqtt_broker_handle_connect(state: &mut MqttBrokerState,
         state.clients[idx].will_properties = will_props;
     }
     state.clients[idx].last_seen_ms = time_ms();
-    // User name / password authentication.
+    // User name / password authentication. Both fields are
+    // compared in constant time and neither comparison
+    // short-circuits the other (closure batch 24 constant-
+    // time audit: the old form skipped the password check
+    // entirely when the username differed).
     if state.config.username.len() > 0 {
-        if &options.username != &state.config.username
-            || !options.has_password
-            || !hash_constant_time_equal(
-                &options.password,
-                &state.config.password) {
+        let user_ok = hash_constant_time_equal(
+            &options.username, &state.config.username);
+        let pass_ok = hash_constant_time_equal(
+            &options.password, &state.config.password);
+        if !user_ok || !options.has_password || !pass_ok {
             mqtt_broker_refuse_connect(state, idx, level,
                 MQTT5_REASON_BAD_USERNAME_OR_PASSWORD);
             return;

@@ -2015,3 +2015,3768 @@ fn blake2s_hex(s: &String) -> String {
         None => { return ""; }
     };
 }
+
+// ---------- closure21-c: algorithm registry, weak-hash gate ----------
+// MD5 and SHA-1 stay available for interoperability, but the
+// by-name surface refuses them unless the caller explicitly
+// passes allow_weak = true, so a config-driven algorithm choice
+// cannot silently select a collision-broken hash. Names are
+// case-insensitive and ignore '-'/'_' (so "SHA-512/256",
+// "sha512_256" and "sha512256" agree). BLAKE2b/BLAKE2s here are
+// the unkeyed full-length forms; use the *_digest_bytes forms
+// for keyed/variable-length. SHAKE is variable-length and is
+// deliberately not in the fixed-length registry.
+struct HashAlgorithmInfo {
+    name: String,
+    digest_len: Int,
+    block_len: Int,
+    weak: Bool
+}
+fn hash_normalize_name(name: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < name.len() {
+        var b = name.byte_at(i);
+        if b >= 65 && b <= 90 {
+            b = b + 32;
+        }
+        if b != 45 && b != 95 && b != 47 && b != 32 {
+            out = out + byte_string(b);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn hash_algorithm_info(name: &String) -> Option<HashAlgorithmInfo> {
+    let n = hash_normalize_name(name);
+    if n == "md5" {
+        return Option::Some(HashAlgorithmInfo {
+            name: "md5", digest_len: 16, block_len: 64,
+            weak: true
+        });
+    }
+    if n == "sha1" {
+        return Option::Some(HashAlgorithmInfo {
+            name: "sha1", digest_len: 20, block_len: 64,
+            weak: true
+        });
+    }
+    if n == "sha224" {
+        return Option::Some(HashAlgorithmInfo {
+            name: "sha224", digest_len: 28, block_len: 64,
+            weak: false
+        });
+    }
+    if n == "sha256" {
+        return Option::Some(HashAlgorithmInfo {
+            name: "sha256", digest_len: 32, block_len: 64,
+            weak: false
+        });
+    }
+    if n == "sha384" {
+        return Option::Some(HashAlgorithmInfo {
+            name: "sha384", digest_len: 48, block_len: 128,
+            weak: false
+        });
+    }
+    if n == "sha512" {
+        return Option::Some(HashAlgorithmInfo {
+            name: "sha512", digest_len: 64, block_len: 128,
+            weak: false
+        });
+    }
+    if n == "sha512224" {
+        return Option::Some(HashAlgorithmInfo {
+            name: "sha512224", digest_len: 28, block_len: 128,
+            weak: false
+        });
+    }
+    if n == "sha512256" {
+        return Option::Some(HashAlgorithmInfo {
+            name: "sha512256", digest_len: 32, block_len: 128,
+            weak: false
+        });
+    }
+    if n == "sha3224" {
+        return Option::Some(HashAlgorithmInfo {
+            name: "sha3224", digest_len: 28, block_len: 144,
+            weak: false
+        });
+    }
+    if n == "sha3256" {
+        return Option::Some(HashAlgorithmInfo {
+            name: "sha3256", digest_len: 32, block_len: 136,
+            weak: false
+        });
+    }
+    if n == "sha3384" {
+        return Option::Some(HashAlgorithmInfo {
+            name: "sha3384", digest_len: 48, block_len: 104,
+            weak: false
+        });
+    }
+    if n == "sha3512" {
+        return Option::Some(HashAlgorithmInfo {
+            name: "sha3512", digest_len: 64, block_len: 72,
+            weak: false
+        });
+    }
+    if n == "blake2b" {
+        return Option::Some(HashAlgorithmInfo {
+            name: "blake2b", digest_len: 64, block_len: 128,
+            weak: false
+        });
+    }
+    if n == "blake2s" {
+        return Option::Some(HashAlgorithmInfo {
+            name: "blake2s", digest_len: 32, block_len: 64,
+            weak: false
+        });
+    }
+    return Option::None;
+}
+fn hash_algorithm_names() -> List<String> {
+    return ["md5", "sha1", "sha224", "sha256", "sha384",
+        "sha512", "sha512224", "sha512256", "sha3224",
+        "sha3256", "sha3384", "sha3512", "blake2b", "blake2s"];
+}
+fn hash_is_weak(name: &String) -> Bool {
+    return match hash_algorithm_info(name) {
+        Some(info) => info.weak,
+        None => false
+    };
+}
+// Digest by registry name; None for an unknown name or for a
+// weak algorithm (md5/sha1) without allow_weak.
+fn hash_digest_by_name(name: &String, data: &String,
+        allow_weak: Bool) -> Option<List<Int> > {
+    let info = match hash_algorithm_info(name) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    if info.weak && !allow_weak {
+        return Option::None;
+    }
+    let n = info.name;
+    if n == "md5" { return Option::Some(md5_digest(data)); }
+    if n == "sha1" { return Option::Some(sha1_digest(data)); }
+    if n == "sha224" { return Option::Some(sha224_digest(data)); }
+    if n == "sha256" { return Option::Some(sha256_digest(data)); }
+    if n == "sha384" { return Option::Some(sha384_digest(data)); }
+    if n == "sha512" { return Option::Some(sha512_digest(data)); }
+    if n == "sha512224" {
+        return Option::Some(sha512_224_digest(data));
+    }
+    if n == "sha512256" {
+        return Option::Some(sha512_256_digest(data));
+    }
+    if n == "sha3224" { return Option::Some(sha3_224_digest(data)); }
+    if n == "sha3256" { return Option::Some(sha3_256_digest(data)); }
+    if n == "sha3384" { return Option::Some(sha3_384_digest(data)); }
+    if n == "sha3512" { return Option::Some(sha3_512_digest(data)); }
+    let empty: List<Int> = [];
+    if n == "blake2b" {
+        return blake2b_digest_bytes(
+            &hash_bytes_of_string(data), &empty, 64);
+    }
+    return blake2s_digest_bytes(
+        &hash_bytes_of_string(data), &empty, 32);
+}
+fn hash_hex_by_name(name: &String, data: &String,
+        allow_weak: Bool) -> Option<String> {
+    return match hash_digest_by_name(name, data, allow_weak) {
+        Some(digest) => hash_digest_hex(&digest),
+        None => Option::None
+    };
+}
+// Byte-list forms that were missing for the stage-9 additions;
+// None when a byte is outside 0..255 (hash_checked_string).
+fn md5_digest_bytes(bytes: &List<Int>) -> Option<List<Int> > {
+    return match hash_checked_string(bytes) {
+        Some(text) => Option::Some(md5_digest(&text)),
+        None => Option::None
+    };
+}
+fn sha512_224_digest_bytes(bytes: &List<Int>)
+        -> Option<List<Int> > {
+    return match hash_checked_string(bytes) {
+        Some(text) => Option::Some(sha512_224_digest(&text)),
+        None => Option::None
+    };
+}
+fn sha512_256_digest_bytes(bytes: &List<Int>)
+        -> Option<List<Int> > {
+    return match hash_checked_string(bytes) {
+        Some(text) => Option::Some(sha512_256_digest(&text)),
+        None => Option::None
+    };
+}
+fn shake128_hex(s: &String, out_len: Int) -> Option<String> {
+    return match shake128_digest(s, out_len) {
+        Some(digest) => hash_digest_hex(&digest),
+        None => Option::None
+    };
+}
+fn shake256_hex(s: &String, out_len: Int) -> Option<String> {
+    return match shake256_digest(s, out_len) {
+        Some(digest) => hash_digest_hex(&digest),
+        None => Option::None
+    };
+}
+
+// ---------- closure22-d: SHAKE registry + keyed BLAKE2 registry --
+// The fixed-length registry above is unchanged. SHAKE128/256
+// are variable-length XOFs, so they get their own registry
+// surface with an explicit output length; BLAKE2b/BLAKE2s get
+// a keyed/variable-length registry surface (key and digest
+// sizes validated against the algorithm, hashlib parity).
+struct HashXofInfo {
+    name: String,
+    rate_len: Int,
+    security_bits: Int,
+    weak: Bool
+}
+fn hash_xof_info(name: &String) -> Option<HashXofInfo> {
+    let n = hash_normalize_name(name);
+    if n == "shake128" {
+        return Option::Some(HashXofInfo {
+            name: "shake128", rate_len: 168,
+            security_bits: 128, weak: false
+        });
+    }
+    if n == "shake256" {
+        return Option::Some(HashXofInfo {
+            name: "shake256", rate_len: 136,
+            security_bits: 256, weak: false
+        });
+    }
+    return Option::None;
+}
+fn hash_xof_names() -> List<String> {
+    return ["shake128", "shake256"];
+}
+fn hash_is_xof(name: &String) -> Bool {
+    return match hash_xof_info(name) {
+        Some(info) => true,
+        None => false
+    };
+}
+// XOF digest by registry name; None for an unknown name or an
+// output length outside 1..1048576 (the shake*_digest cap).
+fn hash_xof_digest_by_name(name: &String, data: &String,
+        out_len: Int) -> Option<List<Int> > {
+    let info = match hash_xof_info(name) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    if info.name == "shake128" {
+        return shake128_digest(data, out_len);
+    }
+    return shake256_digest(data, out_len);
+}
+fn hash_xof_hex_by_name(name: &String, data: &String,
+        out_len: Int) -> Option<String> {
+    return match hash_xof_digest_by_name(name, data, out_len) {
+        Some(digest) => hash_digest_hex(&digest),
+        None => Option::None
+    };
+}
+fn shake128_digest_bytes(bytes: &List<Int>, out_len: Int)
+        -> Option<List<Int> > {
+    return match hash_checked_string(bytes) {
+        Some(text) => shake128_digest(&text, out_len),
+        None => Option::None
+    };
+}
+fn shake256_digest_bytes(bytes: &List<Int>, out_len: Int)
+        -> Option<List<Int> > {
+    return match hash_checked_string(bytes) {
+        Some(text) => shake256_digest(&text, out_len),
+        None => Option::None
+    };
+}
+struct HashKeyedInfo {
+    name: String,
+    max_key_len: Int,
+    max_digest_len: Int,
+    default_digest_len: Int,
+    block_len: Int,
+    weak: Bool
+}
+fn hash_keyed_info(name: &String) -> Option<HashKeyedInfo> {
+    let n = hash_normalize_name(name);
+    if n == "blake2b" {
+        return Option::Some(HashKeyedInfo {
+            name: "blake2b", max_key_len: 64,
+            max_digest_len: 64, default_digest_len: 64,
+            block_len: 128, weak: false
+        });
+    }
+    if n == "blake2s" {
+        return Option::Some(HashKeyedInfo {
+            name: "blake2s", max_key_len: 32,
+            max_digest_len: 32, default_digest_len: 32,
+            block_len: 64, weak: false
+        });
+    }
+    return Option::None;
+}
+fn hash_keyed_names() -> List<String> {
+    return ["blake2b", "blake2s"];
+}
+// Keyed digest by registry name. An empty key is the unkeyed
+// form; out_len 0 selects the algorithm's default digest size.
+// None for an unknown name, an over-long key, or an output
+// length outside 1..max_digest_len.
+fn hash_keyed_digest_by_name(name: &String,
+        data: &List<Int>, key: &List<Int>, out_len: Int)
+        -> Option<List<Int> > {
+    let info = match hash_keyed_info(name) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    var size = out_len;
+    if size == 0 {
+        size = info.default_digest_len;
+    }
+    if key.len() > info.max_key_len || size < 1
+        || size > info.max_digest_len {
+        return Option::None;
+    }
+    if info.name == "blake2b" {
+        return blake2b_digest_bytes(data, key, size);
+    }
+    return blake2s_digest_bytes(data, key, size);
+}
+fn hash_keyed_hex_by_name(name: &String, data: &String,
+        key: &String, out_len: Int) -> Option<String> {
+    return match hash_keyed_digest_by_name(
+            name, &hash_bytes_of_string(data),
+            &hash_bytes_of_string(key), out_len) {
+        Some(digest) => hash_digest_hex(&digest),
+        None => Option::None
+    };
+}
+fn blake2b_keyed_hex(data: &String, key: &String,
+        out_len: Int) -> Option<String> {
+    return hash_keyed_hex_by_name(&"blake2b", data, key, out_len);
+}
+fn blake2s_keyed_hex(data: &String, key: &String,
+        out_len: Int) -> Option<String> {
+    return hash_keyed_hex_by_name(&"blake2s", data, key, out_len);
+}
+
+// ---------- closure23-d: keyed hashes beyond BLAKE2, SHAKE
+// streaming ----------
+// The keyed registry above (BLAKE2 only) is unchanged. This
+// section adds the other keyed forms the unit already had
+// the pieces for: HMAC (RFC 2104) over every fixed-length
+// registry hash -- the unit previously exposed HMAC only
+// for SHA-256/384/512 -- and KMAC128/256 (SP 800-185, the
+// keyed SHAKE form) with cSHAKE underneath. Weak hashes
+// (md5/sha1) stay behind the same allow_weak gate as the
+// fixed registry. SHAKE's 1 MiB one-shot cap is unchanged;
+// hash_xof_stream_* squeezes in caller-sized chunks with no
+// total cap, and shake*_digest_ext takes an explicit caller
+// cap up to 64 MiB.
+fn hash_hmac_info(name: &String)
+        -> Option<HashAlgorithmInfo> {
+    return hash_algorithm_info(name);
+}
+fn hash_hmac_names() -> List<String> {
+    return hash_algorithm_names();
+}
+fn hash_hmac_digest_by_name(name: &String, key: &List<Int>,
+        message: &List<Int>, allow_weak: Bool)
+        -> Option<List<Int> > {
+    let info = match hash_algorithm_info(name) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    if info.weak && !allow_weak {
+        return Option::None;
+    }
+    let key_text = match hash_checked_string(key) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    let message_text = match hash_checked_string(message) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    var key_bytes: List<Int> = [];
+    if key.len() > info.block_len {
+        key_bytes = match hash_digest_by_name(
+                &info.name, &key_text, true) {
+            Some(d) => d,
+            None => { return Option::None; }
+        };
+    } else {
+        var i = 0;
+        while i < key.len() {
+            key_bytes.push(key[i]);
+            i = i + 1;
+        }
+    }
+    while key_bytes.len() < info.block_len {
+        key_bytes.push(0);
+    }
+    var inner = "";
+    var outer = "";
+    var i = 0;
+    while i < info.block_len {
+        inner = inner + byte_string(key_bytes[i] ^ 54);
+        outer = outer + byte_string(key_bytes[i] ^ 92);
+        i = i + 1;
+    }
+    let inner_hash = match hash_digest_by_name(
+            &info.name, &(inner + message_text), true) {
+        Some(d) => d,
+        None => { return Option::None; }
+    };
+    return hash_digest_by_name(&info.name,
+        &(outer + hash_bytes_to_string(&inner_hash)), true);
+}
+fn hash_hmac_hex_by_name(name: &String, key: &String,
+        message: &String, allow_weak: Bool)
+        -> Option<String> {
+    return match hash_hmac_digest_by_name(name,
+            &hash_bytes_of_string(key),
+            &hash_bytes_of_string(message), allow_weak) {
+        Some(digest) => hash_digest_hex(&digest),
+        None => Option::None
+    };
+}
+fn hmac_sha224_hex(key: &String, message: &String) -> String {
+    return match hash_hmac_hex_by_name(
+            &"sha224", key, message, false) {
+        Some(t) => t,
+        None => ""
+    };
+}
+// Streaming SHAKE: absorb once, squeeze any total length in
+// chunks of 1..1048576 bytes. The state is the Keccak lane
+// state plus the squeeze offset within the current block.
+struct HashXofStream {
+    name: String,
+    rate: Int,
+    lanes: List<Int>,
+    offset: Int
+}
+fn hash_xof_stream_new_bytes(name: &String,
+        data: &List<Int>) -> Option<HashXofStream> {
+    let info = match hash_xof_info(name) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    let text = match hash_checked_string(data) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    var state: List<Int> = [];
+    var i = 0;
+    while i < 25 {
+        state.push(0);
+        i = i + 1;
+    }
+    var pos = 0;
+    var done = false;
+    while !done {
+        var block: List<Int> = [];
+        var j = 0;
+        while j < info.rate_len {
+            block.push(0);
+            j = j + 1;
+        }
+        var take = text.len() - pos;
+        if take >= info.rate_len {
+            take = info.rate_len;
+        } else {
+            block[take] = 31;
+            block[info.rate_len - 1] =
+                block[info.rate_len - 1] | 128;
+            done = true;
+        }
+        j = 0;
+        while j < take {
+            block[j] = text.byte_at(pos + j);
+            j = j + 1;
+        }
+        var lane = 0;
+        while lane < info.rate_len / 8 {
+            var v = 0;
+            var k = 7;
+            while k >= 0 {
+                v = (v << 8) | block[lane * 8 + k];
+                k = k - 1;
+            }
+            state[lane] = state[lane] ^ v;
+            lane = lane + 1;
+        }
+        hash_keccak_f1600(&mut state);
+        pos = pos + take;
+    }
+    return Option::Some(HashXofStream {
+        name: info.name.slice(0, info.name.len()),
+        rate: info.rate_len, lanes: state, offset: 0
+    });
+}
+fn hash_xof_stream_new(name: &String, data: &String)
+        -> Option<HashXofStream> {
+    return hash_xof_stream_new_bytes(
+        name, &hash_bytes_of_string(data));
+}
+fn hash_xof_stream_squeeze(stream: &mut HashXofStream,
+        out_len: Int) -> Option<List<Int> > {
+    if out_len < 1 || out_len > 1048576 {
+        return Option::None;
+    }
+    var out: List<Int> = [];
+    while out.len() < out_len {
+        if stream.offset >= stream.rate {
+            hash_keccak_f1600(&mut stream.lanes);
+            stream.offset = 0;
+        }
+        var take = stream.rate - stream.offset;
+        if out_len - out.len() < take {
+            take = out_len - out.len();
+        }
+        var i = 0;
+        while i < take {
+            let at = stream.offset + i;
+            out.push((stream.lanes[at / 8]
+                >> ((at % 8) * 8)) & 255);
+            i = i + 1;
+        }
+        stream.offset = stream.offset + take;
+    }
+    return Option::Some(out);
+}
+fn hash_xof_stream_squeeze_hex(stream: &mut HashXofStream,
+        out_len: Int) -> Option<String> {
+    return match hash_xof_stream_squeeze(stream, out_len) {
+        Some(digest) => hash_digest_hex(&digest),
+        None => Option::None
+    };
+}
+// One-shot SHAKE with a caller-chosen cap (1..67108864);
+// None when out_len is outside 1..max_out or the cap itself
+// is out of range. The original 1 MiB forms are unchanged.
+fn shake128_digest_ext(s: &String, out_len: Int,
+        max_out: Int) -> Option<List<Int> > {
+    if max_out < 1 || max_out > 67108864 || out_len < 1
+        || out_len > max_out {
+        return Option::None;
+    }
+    return Option::Some(hash_keccak_sponge(s, 168, 31, out_len));
+}
+fn shake256_digest_ext(s: &String, out_len: Int,
+        max_out: Int) -> Option<List<Int> > {
+    if max_out < 1 || max_out > 67108864 || out_len < 1
+        || out_len > max_out {
+        return Option::None;
+    }
+    return Option::Some(hash_keccak_sponge(s, 136, 31, out_len));
+}
+// SP 800-185 encodings.
+fn hash_left_encode(x: Int) -> List<Int> {
+    var bytes: List<Int> = [];
+    var value = x;
+    if value == 0 {
+        bytes.push(0);
+    }
+    while value > 0 {
+        bytes.push(value % 256);
+        value = value / 256;
+    }
+    var out: List<Int> = [bytes.len()];
+    var i = bytes.len() - 1;
+    while i >= 0 {
+        out.push(bytes[i]);
+        i = i - 1;
+    }
+    return out;
+}
+fn hash_right_encode(x: Int) -> List<Int> {
+    var bytes: List<Int> = [];
+    var value = x;
+    if value == 0 {
+        bytes.push(0);
+    }
+    while value > 0 {
+        bytes.push(value % 256);
+        value = value / 256;
+    }
+    var out: List<Int> = [];
+    var i = bytes.len() - 1;
+    while i >= 0 {
+        out.push(bytes[i]);
+        i = i - 1;
+    }
+    out.push(bytes.len());
+    return out;
+}
+fn hash_encode_string(bytes: &List<Int>) -> List<Int> {
+    var out = hash_left_encode(bytes.len() * 8);
+    var i = 0;
+    while i < bytes.len() {
+        out.push(bytes[i]);
+        i = i + 1;
+    }
+    return out;
+}
+fn hash_bytepad(bytes: &List<Int>, width: Int) -> List<Int> {
+    var out = hash_left_encode(width);
+    var i = 0;
+    while i < bytes.len() {
+        out.push(bytes[i]);
+        i = i + 1;
+    }
+    while out.len() % width != 0 {
+        out.push(0);
+    }
+    return out;
+}
+fn hash_concat_bytes(a: &List<Int>,
+        b: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < a.len() {
+        out.push(a[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < b.len() {
+        out.push(b[i]);
+        i = i + 1;
+    }
+    return out;
+}
+// cSHAKE (SP 800-185): with empty name and customization it
+// is exactly SHAKE. Output 1..67108864 bytes.
+fn hash_cshake_digest(rate: Int, data: &List<Int>,
+        out_len: Int, name: &List<Int>,
+        custom: &List<Int>) -> Option<List<Int> > {
+    if out_len < 1 || out_len > 67108864 {
+        return Option::None;
+    }
+    let data_text = match hash_checked_string(data) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    match hash_checked_string(name) {
+        Some(t) => { },
+        None => { return Option::None; }
+    };
+    match hash_checked_string(custom) {
+        Some(t) => { },
+        None => { return Option::None; }
+    };
+    if name.len() == 0 && custom.len() == 0 {
+        return Option::Some(hash_keccak_sponge(
+            &data_text, rate, 31, out_len));
+    }
+    let prefix = hash_bytepad(&hash_concat_bytes(
+        &hash_encode_string(name),
+        &hash_encode_string(custom)), rate);
+    let input = hash_concat_bytes(&prefix, data);
+    let input_text = hash_bytes_to_string(&input);
+    // Domain suffix bits "00" plus the pad bit: byte 0x04.
+    return Option::Some(hash_keccak_sponge(
+        &input_text, rate, 4, out_len));
+}
+fn cshake128_digest_bytes(data: &List<Int>, out_len: Int,
+        name: &List<Int>, custom: &List<Int>)
+        -> Option<List<Int> > {
+    return hash_cshake_digest(168, data, out_len, name, custom);
+}
+fn cshake256_digest_bytes(data: &List<Int>, out_len: Int,
+        name: &List<Int>, custom: &List<Int>)
+        -> Option<List<Int> > {
+    return hash_cshake_digest(136, data, out_len, name, custom);
+}
+fn cshake128_hex(data: &String, out_len: Int, name: &String,
+        custom: &String) -> Option<String> {
+    return match cshake128_digest_bytes(
+            &hash_bytes_of_string(data), out_len,
+            &hash_bytes_of_string(name),
+            &hash_bytes_of_string(custom)) {
+        Some(digest) => hash_digest_hex(&digest),
+        None => Option::None
+    };
+}
+fn cshake256_hex(data: &String, out_len: Int, name: &String,
+        custom: &String) -> Option<String> {
+    return match cshake256_digest_bytes(
+            &hash_bytes_of_string(data), out_len,
+            &hash_bytes_of_string(name),
+            &hash_bytes_of_string(custom)) {
+        Some(digest) => hash_digest_hex(&digest),
+        None => Option::None
+    };
+}
+// KMAC (SP 800-185): keyed cSHAKE with name "KMAC". The
+// fixed-length form encodes the output length in bits; the
+// XOF form encodes 0 and may be squeezed to any length in
+// one call up to the cSHAKE cap.
+fn hash_kmac_digest(rate: Int, key: &List<Int>,
+        data: &List<Int>, out_len: Int, custom: &List<Int>,
+        xof: Bool) -> Option<List<Int> > {
+    match hash_checked_string(key) {
+        Some(t) => { },
+        None => { return Option::None; }
+    };
+    var encoded_len = out_len * 8;
+    if xof {
+        encoded_len = 0;
+    }
+    let input = hash_concat_bytes(
+        &hash_concat_bytes(
+            &hash_bytepad(&hash_encode_string(key), rate),
+            data),
+        &hash_right_encode(encoded_len));
+    return hash_cshake_digest(rate, &input, out_len,
+        &hash_bytes_of_string(&"KMAC"), custom);
+}
+fn kmac128_digest_bytes(key: &List<Int>, data: &List<Int>,
+        out_len: Int, custom: &List<Int>)
+        -> Option<List<Int> > {
+    return hash_kmac_digest(168, key, data, out_len, custom,
+        false);
+}
+fn kmac256_digest_bytes(key: &List<Int>, data: &List<Int>,
+        out_len: Int, custom: &List<Int>)
+        -> Option<List<Int> > {
+    return hash_kmac_digest(136, key, data, out_len, custom,
+        false);
+}
+fn kmac128_xof_digest_bytes(key: &List<Int>,
+        data: &List<Int>, out_len: Int, custom: &List<Int>)
+        -> Option<List<Int> > {
+    return hash_kmac_digest(168, key, data, out_len, custom,
+        true);
+}
+fn kmac256_xof_digest_bytes(key: &List<Int>,
+        data: &List<Int>, out_len: Int, custom: &List<Int>)
+        -> Option<List<Int> > {
+    return hash_kmac_digest(136, key, data, out_len, custom,
+        true);
+}
+fn kmac128_hex(key: &String, data: &String, out_len: Int,
+        custom: &String) -> Option<String> {
+    return match kmac128_digest_bytes(
+            &hash_bytes_of_string(key),
+            &hash_bytes_of_string(data), out_len,
+            &hash_bytes_of_string(custom)) {
+        Some(digest) => hash_digest_hex(&digest),
+        None => Option::None
+    };
+}
+fn kmac256_hex(key: &String, data: &String, out_len: Int,
+        custom: &String) -> Option<String> {
+    return match kmac256_digest_bytes(
+            &hash_bytes_of_string(key),
+            &hash_bytes_of_string(data), out_len,
+            &hash_bytes_of_string(custom)) {
+        Some(digest) => hash_digest_hex(&digest),
+        None => Option::None
+    };
+}
+
+// ---------- closure23r2-e: incremental hashers for every
+// fixed hash, BLAKE2 parameters, TupleHash/ParallelHash,
+// SipHash ----------
+// The one-shot surfaces above are unchanged. This section
+// closes the tails named in docs/closure23-d.md: incremental
+// (streaming-update) hashers existed only for SHA-256, and
+// BLAKE2 salt/person, TupleHash/ParallelHash and SipHash had
+// no surface. HashStream is a true streaming hasher for
+// every fixed-length registry hash: full blocks are
+// compressed as they arrive and only a partial block is
+// buffered, final is non-consuming, and clone forks the
+// state, as with hashlib objects. Weak hashes stay behind
+// the allow_weak gate. scrypt and Argon2 are not duplicated
+// here: they live in std/security.yev (password hashing),
+// which is where the documents put them.
+fn hash_md5_compress(state: &mut List<Int>,
+        block: &List<Int>) -> Unit {
+    var m: List<Int> = [];
+    var i = 0;
+    while i < 16 {
+        let at = i * 4;
+        m.push(block[at] | (block[at + 1] << 8)
+            | (block[at + 2] << 16) | (block[at + 3] << 24));
+        i = i + 1;
+    }
+    var a = state[0];
+    var b = state[1];
+    var c = state[2];
+    var d = state[3];
+    let k_table = hash_md5_k();
+    let shifts = hash_md5_shifts();
+    i = 0;
+    while i < 64 {
+        var f = 0;
+        var g = 0;
+        if i < 16 {
+            f = hash_or32(hash_and32(b, c),
+                hash_and32(hash_not32(b), d));
+            g = i;
+        } else if i < 32 {
+            f = hash_or32(hash_and32(d, b),
+                hash_and32(hash_not32(d), c));
+            g = (5 * i + 1) % 16;
+        } else if i < 48 {
+            f = hash_xor32(hash_xor32(b, c), d);
+            g = (3 * i + 5) % 16;
+        } else {
+            f = hash_xor32(c, hash_or32(b, hash_not32(d)));
+            g = (7 * i) % 16;
+        }
+        let tmp = d;
+        d = c;
+        c = b;
+        let sum = hash_add32(hash_add32(hash_add32(a, f),
+            k_table[i]), m[g]);
+        b = hash_add32(b, hash_rotl32(sum, shifts[i]));
+        a = tmp;
+        i = i + 1;
+    }
+    state[0] = hash_add32(state[0], a);
+    state[1] = hash_add32(state[1], b);
+    state[2] = hash_add32(state[2], c);
+    state[3] = hash_add32(state[3], d);
+}
+fn hash_sha1_compress(state: &mut List<Int>,
+        block: &List<Int>) -> Unit {
+    var w: List<Int> = [];
+    var t = 0;
+    while t < 16 {
+        let at = t * 4;
+        w.push(block[at] * 16777216 + block[at + 1] * 65536
+            + block[at + 2] * 256 + block[at + 3]);
+        t = t + 1;
+    }
+    while t < 80 {
+        let v = w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16];
+        w.push(hash_rotl32(v, 1));
+        t = t + 1;
+    }
+    var a = state[0];
+    var b = state[1];
+    var c = state[2];
+    var d = state[3];
+    var e = state[4];
+    t = 0;
+    while t < 80 {
+        var f = 0;
+        var k = 0;
+        if t < 20 {
+            f = (b & c) | ((4294967295 - b) & d);
+            k = 1518500249;
+        } else if t < 40 {
+            f = b ^ c ^ d;
+            k = 1859775393;
+        } else if t < 60 {
+            f = (b & c) | (b & d) | (c & d);
+            k = 2400959708;
+        } else {
+            f = b ^ c ^ d;
+            k = 3395469782;
+        }
+        let temp = (hash_rotl32(a, 5) + f + e + k + w[t])
+            % 4294967296;
+        e = d;
+        d = c;
+        c = hash_rotl32(b, 30);
+        b = a;
+        a = temp;
+        t = t + 1;
+    }
+    state[0] = (state[0] + a) % 4294967296;
+    state[1] = (state[1] + b) % 4294967296;
+    state[2] = (state[2] + c) % 4294967296;
+    state[3] = (state[3] + d) % 4294967296;
+    state[4] = (state[4] + e) % 4294967296;
+}
+// SHA-512 family compression on a flattened state of
+// sixteen 32-bit halves [hi0, lo0, hi1, lo1, ...].
+fn hash_sha512_compress(state: &mut List<Int>,
+        block: &List<Int>) -> Unit {
+    var w: List<List<Int>> = [];
+    var i = 0;
+    while i < 16 {
+        let at = i * 8;
+        w.push([
+            (block[at] << 24) | (block[at + 1] << 16)
+                | (block[at + 2] << 8) | block[at + 3],
+            (block[at + 4] << 24) | (block[at + 5] << 16)
+                | (block[at + 6] << 8) | block[at + 7]
+        ]);
+        i = i + 1;
+    }
+    while w.len() < 80 {
+        let t = w.len();
+        let s0 = hash_xor64w(&hash_xor64w(
+            &hash_rotr64w(&w[t - 15], 1),
+            &hash_rotr64w(&w[t - 15], 8)),
+            &hash_shr64w(&w[t - 15], 7));
+        let s1 = hash_xor64w(&hash_xor64w(
+            &hash_rotr64w(&w[t - 2], 19),
+            &hash_rotr64w(&w[t - 2], 61)),
+            &hash_shr64w(&w[t - 2], 6));
+        w.push(hash_add64w(&hash_add64w(&w[t - 16], &s0),
+            &hash_add64w(&w[t - 7], &s1)));
+    }
+    var regs: List<List<Int>> = [];
+    i = 0;
+    while i < 8 {
+        regs.push([state[i * 2], state[i * 2 + 1]]);
+        i = i + 1;
+    }
+    let k_hi = hash_sha512_k_hi();
+    let k_lo = hash_sha512_k_lo();
+    var round = 0;
+    while round < 80 {
+        let a = regs[0];
+        let b = regs[1];
+        let c = regs[2];
+        let d = regs[3];
+        let e = regs[4];
+        let f = regs[5];
+        let g = regs[6];
+        let h = regs[7];
+        let big_s1 = hash_xor64w(&hash_xor64w(
+            &hash_rotr64w(&e, 14), &hash_rotr64w(&e, 18)),
+            &hash_rotr64w(&e, 41));
+        let ch = [((e[0] & f[0])
+                ^ ((4294967295 - e[0]) & g[0])),
+            ((e[1] & f[1])
+                ^ ((4294967295 - e[1]) & g[1]))];
+        let temp1 = hash_add64w(&hash_add64w(
+            &hash_add64w(&h, &big_s1),
+            &hash_add64w(&ch, &[k_hi[round], k_lo[round]])),
+            &w[round]);
+        let big_s0 = hash_xor64w(&hash_xor64w(
+            &hash_rotr64w(&a, 28), &hash_rotr64w(&a, 34)),
+            &hash_rotr64w(&a, 39));
+        let maj = [((a[0] & b[0]) ^ (a[0] & c[0])
+                ^ (b[0] & c[0])),
+            ((a[1] & b[1]) ^ (a[1] & c[1])
+                ^ (b[1] & c[1]))];
+        let temp2 = hash_add64w(&big_s0, &maj);
+        regs[7] = g;
+        regs[6] = f;
+        regs[5] = e;
+        regs[4] = hash_add64w(&d, &temp1);
+        regs[3] = c;
+        regs[2] = b;
+        regs[1] = a;
+        regs[0] = hash_add64w(&temp1, &temp2);
+        round = round + 1;
+    }
+    i = 0;
+    while i < 8 {
+        let sum = hash_add64w(
+            &[state[i * 2], state[i * 2 + 1]], &regs[i]);
+        state[i * 2] = sum[0];
+        state[i * 2 + 1] = sum[1];
+        i = i + 1;
+    }
+}
+// BLAKE2 compression with the last-node flag the one-shot
+// forms do not expose (tree hashing).
+fn hash_blake2b_compress_ext(h: &mut List<Int>,
+        block: &List<Int>, counter: Int, last: Bool,
+        last_node: Bool) -> Unit {
+    var m: List<Int> = [];
+    var i = 0;
+    while i < 16 {
+        var word = 0;
+        var k = 7;
+        while k >= 0 {
+            word = (word << 8) | block[i * 8 + k];
+            k = k - 1;
+        }
+        m.push(word);
+        i = i + 1;
+    }
+    let iv = hash_blake2b_iv();
+    var v: List<Int> = [];
+    i = 0;
+    while i < 8 {
+        v.push(h[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 8 {
+        v.push(iv[i]);
+        i = i + 1;
+    }
+    v[12] = v[12] ^ counter;
+    if last {
+        v[14] = 0 - 1 ^ v[14];
+    }
+    if last_node {
+        v[15] = 0 - 1 ^ v[15];
+    }
+    let sigma = hash_blake2b_sigma();
+    var round = 0;
+    while round < 12 {
+        let s = round * 16;
+        hash_blake2b_g(&mut v, 0, 4, 8, 12,
+            m[sigma[s]], m[sigma[s + 1]]);
+        hash_blake2b_g(&mut v, 1, 5, 9, 13,
+            m[sigma[s + 2]], m[sigma[s + 3]]);
+        hash_blake2b_g(&mut v, 2, 6, 10, 14,
+            m[sigma[s + 4]], m[sigma[s + 5]]);
+        hash_blake2b_g(&mut v, 3, 7, 11, 15,
+            m[sigma[s + 6]], m[sigma[s + 7]]);
+        hash_blake2b_g(&mut v, 0, 5, 10, 15,
+            m[sigma[s + 8]], m[sigma[s + 9]]);
+        hash_blake2b_g(&mut v, 1, 6, 11, 12,
+            m[sigma[s + 10]], m[sigma[s + 11]]);
+        hash_blake2b_g(&mut v, 2, 7, 8, 13,
+            m[sigma[s + 12]], m[sigma[s + 13]]);
+        hash_blake2b_g(&mut v, 3, 4, 9, 14,
+            m[sigma[s + 14]], m[sigma[s + 15]]);
+        round = round + 1;
+    }
+    i = 0;
+    while i < 8 {
+        h[i] = h[i] ^ v[i] ^ v[i + 8];
+        i = i + 1;
+    }
+}
+fn hash_blake2s_compress_ext(h: &mut List<Int>,
+        block: &List<Int>, counter: Int, last: Bool,
+        last_node: Bool) -> Unit {
+    var m: List<Int> = [];
+    var i = 0;
+    while i < 16 {
+        let at = i * 4;
+        m.push(block[at] | (block[at + 1] << 8)
+            | (block[at + 2] << 16) | (block[at + 3] << 24));
+        i = i + 1;
+    }
+    var v: List<Int> = [];
+    i = 0;
+    while i < 8 {
+        v.push(h[i]);
+        i = i + 1;
+    }
+    let iv = [1779033703, 3144134277, 1013904242, 2773480762,
+        1359893119, 2600822924, 528734635, 1541459225];
+    i = 0;
+    while i < 8 {
+        v.push(iv[i]);
+        i = i + 1;
+    }
+    v[12] = hash_xor32(v[12], counter & 4294967295);
+    v[13] = hash_xor32(v[13],
+        (counter >> 32) & 4294967295);
+    if last {
+        v[14] = hash_not32(v[14]);
+    }
+    if last_node {
+        v[15] = hash_not32(v[15]);
+    }
+    let sigma = hash_blake2b_sigma();
+    var round = 0;
+    while round < 10 {
+        let s = round * 16;
+        hash_blake2s_g(&mut v, 0, 4, 8, 12,
+            m[sigma[s]], m[sigma[s + 1]]);
+        hash_blake2s_g(&mut v, 1, 5, 9, 13,
+            m[sigma[s + 2]], m[sigma[s + 3]]);
+        hash_blake2s_g(&mut v, 2, 6, 10, 14,
+            m[sigma[s + 4]], m[sigma[s + 5]]);
+        hash_blake2s_g(&mut v, 3, 7, 11, 15,
+            m[sigma[s + 6]], m[sigma[s + 7]]);
+        hash_blake2s_g(&mut v, 0, 5, 10, 15,
+            m[sigma[s + 8]], m[sigma[s + 9]]);
+        hash_blake2s_g(&mut v, 1, 6, 11, 12,
+            m[sigma[s + 10]], m[sigma[s + 11]]);
+        hash_blake2s_g(&mut v, 2, 7, 8, 13,
+            m[sigma[s + 12]], m[sigma[s + 13]]);
+        hash_blake2s_g(&mut v, 3, 4, 9, 14,
+            m[sigma[s + 14]], m[sigma[s + 15]]);
+        round = round + 1;
+    }
+    i = 0;
+    while i < 8 {
+        h[i] = hash_xor32(hash_xor32(h[i], v[i]), v[i + 8]);
+        i = i + 1;
+    }
+}
+// Full BLAKE2 parameter set (RFC 7693 / hashlib): digest
+// length, key, salt and personalization strings (shorter
+// values zero-padded, as hashlib does), and the tree-hashing
+// fields. digest_len 0 selects the algorithm default.
+struct Blake2Params {
+    digest_len: Int,
+    key: List<Int>,
+    salt: List<Int>,
+    person: List<Int>,
+    fanout: Int,
+    depth: Int,
+    leaf_size: Int,
+    node_offset: Int,
+    node_depth: Int,
+    inner_size: Int,
+    last_node: Bool
+}
+fn blake2_params_default() -> Blake2Params {
+    let empty: List<Int> = [];
+    return Blake2Params {
+        digest_len: 0, key: empty, salt: [], person: [],
+        fanout: 1, depth: 1, leaf_size: 0, node_offset: 0,
+        node_depth: 0, inner_size: 0, last_node: false
+    };
+}
+fn hash_bytes_valid(bytes: &List<Int>) -> Bool {
+    var i = 0;
+    while i < bytes.len() {
+        if bytes[i] < 0 || bytes[i] > 255 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn blake2_params_valid(is_b: Bool, params: &Blake2Params)
+        -> Bool {
+    var max_digest = 32;
+    var salt_len = 8;
+    if is_b {
+        max_digest = 64;
+        salt_len = 16;
+    }
+    if params.digest_len < 0
+        || params.digest_len > max_digest {
+        return false;
+    }
+    if params.key.len() > max_digest
+        || params.salt.len() > salt_len
+        || params.person.len() > salt_len {
+        return false;
+    }
+    if !hash_bytes_valid(&params.key)
+        || !hash_bytes_valid(&params.salt)
+        || !hash_bytes_valid(&params.person) {
+        return false;
+    }
+    if params.fanout < 0 || params.fanout > 255
+        || params.depth < 1 || params.depth > 255
+        || params.leaf_size < 0
+        || params.leaf_size > 4294967295
+        || params.node_depth < 0 || params.node_depth > 255
+        || params.inner_size < 0
+        || params.inner_size > max_digest {
+        return false;
+    }
+    if params.node_offset < 0 {
+        return false;
+    }
+    if !is_b && params.node_offset > 281474976710655 {
+        return false;
+    }
+    return true;
+}
+fn blake2_digest_len(is_b: Bool, params: &Blake2Params)
+        -> Int {
+    if params.digest_len > 0 {
+        return params.digest_len;
+    }
+    if is_b {
+        return 64;
+    }
+    return 32;
+}
+// Parameter block bytes, then the initial state with the
+// block XORed in little-endian words.
+fn blake2_param_block(is_b: Bool, params: &Blake2Params)
+        -> List<Int> {
+    var salt_len = 8;
+    if is_b {
+        salt_len = 16;
+    }
+    var block: List<Int> = [
+        blake2_digest_len(is_b, params), params.key.len(),
+        params.fanout, params.depth
+    ];
+    var i = 0;
+    while i < 4 {
+        block.push((params.leaf_size >> (i * 8)) & 255);
+        i = i + 1;
+    }
+    var offset_bytes = 6;
+    if is_b {
+        offset_bytes = 8;
+    }
+    i = 0;
+    while i < offset_bytes {
+        block.push((params.node_offset >> (i * 8)) & 255);
+        i = i + 1;
+    }
+    block.push(params.node_depth);
+    block.push(params.inner_size);
+    if is_b {
+        i = 0;
+        while i < 14 {
+            block.push(0);
+            i = i + 1;
+        }
+    }
+    i = 0;
+    while i < salt_len {
+        if i < params.salt.len() {
+            block.push(params.salt[i]);
+        } else {
+            block.push(0);
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < salt_len {
+        if i < params.person.len() {
+            block.push(params.person[i]);
+        } else {
+            block.push(0);
+        }
+        i = i + 1;
+    }
+    return block;
+}
+fn blake2_initial_state(is_b: Bool, params: &Blake2Params)
+        -> List<Int> {
+    let block = blake2_param_block(is_b, params);
+    var h: List<Int> = [];
+    if is_b {
+        h = hash_blake2b_iv();
+        var i = 0;
+        while i < 8 {
+            var word = 0;
+            var k = 7;
+            while k >= 0 {
+                word = (word << 8) | block[i * 8 + k];
+                k = k - 1;
+            }
+            h[i] = h[i] ^ word;
+            i = i + 1;
+        }
+    } else {
+        h = [1779033703, 3144134277, 1013904242, 2773480762,
+            1359893119, 2600822924, 528734635, 1541459225];
+        var i2 = 0;
+        while i2 < 8 {
+            let at = i2 * 4;
+            let word2 = block[at] | (block[at + 1] << 8)
+                | (block[at + 2] << 16)
+                | (block[at + 3] << 24);
+            h[i2] = hash_xor32(h[i2], word2);
+            i2 = i2 + 1;
+        }
+    }
+    return h;
+}
+// The incremental hasher. aux is [output length, bytes
+// already compressed (BLAKE2 counter base), last-node flag].
+struct HashStream {
+    name: String,
+    state: List<Int>,
+    buffer: List<Int>,
+    total: Int,
+    aux: List<Int>
+}
+fn hash_stream_initial_state(name: &String) -> List<Int> {
+    if name == "md5" {
+        return [1732584193, 4023233417, 2562383102,
+            271733878];
+    }
+    if name == "sha1" {
+        return [1732584193, 4023233417, 2562383102,
+            271733878, 3285377520];
+    }
+    if name == "sha224" {
+        return [3238371032, 914150663, 812702999,
+            4144912697, 4290775857, 1750603025,
+            1694076839, 3204075428];
+    }
+    if name == "sha256" {
+        return hash_sha256_iv();
+    }
+    if name == "sha512" {
+        return [1779033703, 4089235720, 3144134277,
+            2227873595, 1013904242, 4271175723,
+            2773480762, 1595750129, 1359893119,
+            2917565137, 2600822924, 725511199,
+            528734635, 4215389547, 1541459225, 327033209];
+    }
+    if name == "sha384" {
+        return [3418070365, 3238371032, 1654270250,
+            914150663, 2438529370, 812702999,
+            355462360, 4144912697, 1731405415,
+            4290775857, 2394180231, 1750603025,
+            3675008525, 1694076839, 1203062813, 3204075428];
+    }
+    if name == "sha512224" {
+        return [2352822216, 424955298, 1944164710,
+            2312950998, 502970286, 855612546,
+            1738396948, 1479516111, 258812777,
+            2077511080, 2011393907, 79989058,
+            1067287976, 1780299464, 286451373, 2446758561];
+    }
+    if name == "sha512256" {
+        return [573645204, 4230739756, 2673172387,
+            3360449730, 596883563, 1867755857,
+            2520282905, 1497426621, 2519219938,
+            2827943907, 3193839141, 1401305490,
+            721525244, 746961066, 246885852, 2177182882];
+    }
+    var zeros: List<Int> = [];
+    var i = 0;
+    while i < 25 {
+        zeros.push(0);
+        i = i + 1;
+    }
+    return zeros;
+}
+fn hash_stream_new(name: &String, allow_weak: Bool)
+        -> Option<HashStream> {
+    let info = match hash_algorithm_info(name) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    if info.weak && !allow_weak {
+        return Option::None;
+    }
+    if info.name == "blake2b" || info.name == "blake2s" {
+        return hash_stream_new_blake2(
+            &info.name, &blake2_params_default());
+    }
+    return Option::Some(HashStream {
+        name: info.name.slice(0, info.name.len()),
+        state: hash_stream_initial_state(&info.name),
+        buffer: [], total: 0,
+        aux: [info.digest_len, 0, 0]
+    });
+}
+fn hash_stream_new_blake2(name: &String,
+        params: &Blake2Params) -> Option<HashStream> {
+    let n = hash_normalize_name(name);
+    if n != "blake2b" && n != "blake2s" {
+        return Option::None;
+    }
+    let is_b = n == "blake2b";
+    if !blake2_params_valid(is_b, params) {
+        return Option::None;
+    }
+    var block_len = 64;
+    if is_b {
+        block_len = 128;
+    }
+    var buffer: List<Int> = [];
+    if params.key.len() > 0 {
+        var i = 0;
+        while i < block_len {
+            if i < params.key.len() {
+                buffer.push(params.key[i]);
+            } else {
+                buffer.push(0);
+            }
+            i = i + 1;
+        }
+    }
+    var last_node = 0;
+    if params.last_node {
+        last_node = 1;
+    }
+    return Option::Some(HashStream {
+        name: n.slice(0, n.len()),
+        state: blake2_initial_state(is_b, params),
+        buffer: buffer, total: 0,
+        aux: [blake2_digest_len(is_b, params), 0, last_node]
+    });
+}
+fn hash_stream_clone(stream: &HashStream) -> HashStream {
+    var state: List<Int> = [];
+    var i = 0;
+    while i < stream.state.len() {
+        state.push(stream.state[i]);
+        i = i + 1;
+    }
+    var buffer: List<Int> = [];
+    i = 0;
+    while i < stream.buffer.len() {
+        buffer.push(stream.buffer[i]);
+        i = i + 1;
+    }
+    var aux: List<Int> = [];
+    i = 0;
+    while i < stream.aux.len() {
+        aux.push(stream.aux[i]);
+        i = i + 1;
+    }
+    return HashStream {
+        name: stream.name.slice(0, stream.name.len()),
+        state: state, buffer: buffer,
+        total: stream.total, aux: aux
+    };
+}
+fn hash_stream_name(stream: &HashStream) -> String {
+    return stream.name.slice(0, stream.name.len());
+}
+fn hash_stream_digest_len(stream: &HashStream) -> Int {
+    return stream.aux[0];
+}
+fn hash_stream_block_len(stream: &HashStream) -> Int {
+    return match hash_algorithm_info(&stream.name) {
+        Some(info) => info.block_len,
+        None => 0
+    };
+}
+fn hash_stream_total(stream: &HashStream) -> Int {
+    return stream.total;
+}
+fn hash_stream_compress_block(stream: &mut HashStream,
+        block: &List<Int>) -> Unit {
+    let name = stream.name.slice(0, stream.name.len());
+    if name == "md5" {
+        hash_md5_compress(&mut stream.state, block);
+    } else if name == "sha1" {
+        hash_sha1_compress(&mut stream.state, block);
+    } else if name == "sha224" || name == "sha256" {
+        hash_sha256_compress(&mut stream.state, block);
+    } else if name == "blake2b" {
+        stream.aux[1] = stream.aux[1] + 128;
+        hash_blake2b_compress_ext(&mut stream.state, block,
+            stream.aux[1], false, false);
+    } else if name == "blake2s" {
+        stream.aux[1] = stream.aux[1] + 64;
+        hash_blake2s_compress_ext(&mut stream.state, block,
+            stream.aux[1], false, false);
+    } else if name == "sha3224" || name == "sha3256"
+        || name == "sha3384" || name == "sha3512" {
+        var lane = 0;
+        while lane < block.len() / 8 {
+            var v = 0;
+            var k = 7;
+            while k >= 0 {
+                v = (v << 8) | block[lane * 8 + k];
+                k = k - 1;
+            }
+            stream.state[lane] = stream.state[lane] ^ v;
+            lane = lane + 1;
+        }
+        hash_keccak_f1600(&mut stream.state);
+    } else {
+        hash_sha512_compress(&mut stream.state, block);
+    }
+}
+// Feed bytes; false (and nothing absorbed) when a byte is
+// outside 0..255. Full blocks compress immediately; for
+// BLAKE2 the final block is held back, since it carries
+// the last-block flag and the true byte counter.
+fn hash_stream_update_bytes(stream: &mut HashStream,
+        bytes: &List<Int>) -> Bool {
+    if !hash_bytes_valid(bytes) {
+        return false;
+    }
+    var buffer: List<Int> = [];
+    var i = 0;
+    while i < stream.buffer.len() {
+        buffer.push(stream.buffer[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < bytes.len() {
+        buffer.push(bytes[i]);
+        i = i + 1;
+    }
+    stream.total = stream.total + bytes.len();
+    let block_len = hash_stream_block_len(stream);
+    let is_blake = stream.name == "blake2b"
+        || stream.name == "blake2s";
+    var offset = 0;
+    var ready = buffer.len() - offset >= block_len;
+    if is_blake {
+        ready = buffer.len() - offset > block_len;
+    }
+    while ready {
+        var block: List<Int> = [];
+        var j = 0;
+        while j < block_len {
+            block.push(buffer[offset + j]);
+            j = j + 1;
+        }
+        hash_stream_compress_block(stream, &block);
+        offset = offset + block_len;
+        ready = buffer.len() - offset >= block_len;
+        if is_blake {
+            ready = buffer.len() - offset > block_len;
+        }
+    }
+    var rest: List<Int> = [];
+    i = offset;
+    while i < buffer.len() {
+        rest.push(buffer[i]);
+        i = i + 1;
+    }
+    stream.buffer = rest;
+    return true;
+}
+fn hash_stream_update(stream: &mut HashStream,
+        text: &String) -> Bool {
+    return hash_stream_update_bytes(
+        stream, &hash_bytes_of_string(text));
+}
+// Digest of everything absorbed so far; non-consuming, so
+// updating may continue afterwards (hashlib semantics).
+fn hash_stream_final(stream: &HashStream) -> List<Int> {
+    var work = hash_stream_clone(stream);
+    let name = work.name.slice(0, work.name.len());
+    let out_len = work.aux[0];
+    if name == "blake2b" || name == "blake2s" {
+        let block_len = hash_stream_block_len(&work);
+        var block: List<Int> = [];
+        var i = 0;
+        while i < block_len {
+            if i < work.buffer.len() {
+                block.push(work.buffer[i]);
+            } else {
+                block.push(0);
+            }
+            i = i + 1;
+        }
+        let counter = work.aux[1] + work.buffer.len();
+        if name == "blake2b" {
+            hash_blake2b_compress_ext(&mut work.state,
+                &block, counter, true, work.aux[2] == 1);
+        } else {
+            hash_blake2s_compress_ext(&mut work.state,
+                &block, counter, true, work.aux[2] == 1);
+        }
+        var out: List<Int> = [];
+        i = 0;
+        while out.len() < out_len {
+            if name == "blake2b" {
+                out.push((work.state[i / 8]
+                    >> ((i % 8) * 8)) & 255);
+            } else {
+                out.push((work.state[i / 4]
+                    >> ((i % 4) * 8)) & 255);
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+    if name == "sha3224" || name == "sha3256"
+        || name == "sha3384" || name == "sha3512" {
+        let rate = hash_stream_block_len(&work);
+        var block2: List<Int> = [];
+        var i2 = 0;
+        while i2 < rate {
+            block2.push(0);
+            i2 = i2 + 1;
+        }
+        i2 = 0;
+        while i2 < work.buffer.len() {
+            block2[i2] = work.buffer[i2];
+            i2 = i2 + 1;
+        }
+        block2[work.buffer.len()] = 6;
+        block2[rate - 1] = block2[rate - 1] | 128;
+        hash_stream_compress_block(&mut work, &block2);
+        var out2: List<Int> = [];
+        i2 = 0;
+        while i2 < out_len {
+            out2.push((work.state[i2 / 8]
+                >> ((i2 % 8) * 8)) & 255);
+            i2 = i2 + 1;
+        }
+        return out2;
+    }
+    // Merkle-Damgard padding: 0x80, zeros, bit length
+    // (little-endian for MD5, big-endian otherwise, 128-bit
+    // for the SHA-512 family).
+    let block_len2 = hash_stream_block_len(&work);
+    var tail: List<Int> = [];
+    var j = 0;
+    while j < work.buffer.len() {
+        tail.push(work.buffer[j]);
+        j = j + 1;
+    }
+    tail.push(128);
+    var length_bytes = 8;
+    if block_len2 == 128 {
+        length_bytes = 16;
+    }
+    while tail.len() % block_len2
+        != block_len2 - length_bytes {
+        tail.push(0);
+    }
+    let bit_len = work.total * 8;
+    if name == "md5" {
+        j = 0;
+        while j < 8 {
+            tail.push((bit_len >> (j * 8)) & 255);
+            j = j + 1;
+        }
+    } else {
+        j = length_bytes - 1;
+        while j >= 0 {
+            if j < 8 {
+                tail.push((bit_len >> (j * 8)) & 255);
+            } else {
+                tail.push(0);
+            }
+            j = j - 1;
+        }
+    }
+    var offset = 0;
+    while offset < tail.len() {
+        var block3: List<Int> = [];
+        j = 0;
+        while j < block_len2 {
+            block3.push(tail[offset + j]);
+            j = j + 1;
+        }
+        hash_stream_compress_block(&mut work, &block3);
+        offset = offset + block_len2;
+    }
+    var out3: List<Int> = [];
+    if name == "md5" {
+        j = 0;
+        while j < 4 {
+            var k = 0;
+            while k < 4 {
+                out3.push((work.state[j] >> (k * 8)) & 255);
+                k = k + 1;
+            }
+            j = j + 1;
+        }
+        return out3;
+    }
+    var out4: List<Int> = [];
+    j = 0;
+    while out4.len() < out_len {
+        var shift = 24;
+        while shift >= 0 && out4.len() < out_len {
+            out4.push((work.state[j] >> shift) & 255);
+            shift = shift - 8;
+        }
+        j = j + 1;
+    }
+    return out4;
+}
+fn hash_stream_final_hex(stream: &HashStream) -> String {
+    return match hash_digest_hex(&hash_stream_final(stream)) {
+        Some(text) => text,
+        None => ""
+    };
+}
+// One-shot BLAKE2 with the full parameter set, and the
+// salt/person convenience forms. None for invalid
+// parameters or bytes outside 0..255.
+fn blake2_digest_params(name: &String, data: &List<Int>,
+        params: &Blake2Params) -> Option<List<Int>> {
+    var stream = match hash_stream_new_blake2(name, params) {
+        Some(s) => s,
+        None => { return Option::None; }
+    };
+    if !hash_stream_update_bytes(&mut stream, data) {
+        return Option::None;
+    }
+    return Option::Some(hash_stream_final(&stream));
+}
+fn blake2b_digest_params(data: &List<Int>,
+        params: &Blake2Params) -> Option<List<Int>> {
+    return blake2_digest_params(&"blake2b", data, params);
+}
+fn blake2s_digest_params(data: &List<Int>,
+        params: &Blake2Params) -> Option<List<Int>> {
+    return blake2_digest_params(&"blake2s", data, params);
+}
+fn blake2b_hex_params(data: &String, params: &Blake2Params)
+        -> Option<String> {
+    return match blake2b_digest_params(
+            &hash_bytes_of_string(data), params) {
+        Some(digest) => hash_digest_hex(&digest),
+        None => Option::None
+    };
+}
+fn blake2s_hex_params(data: &String, params: &Blake2Params)
+        -> Option<String> {
+    return match blake2s_digest_params(
+            &hash_bytes_of_string(data), params) {
+        Some(digest) => hash_digest_hex(&digest),
+        None => Option::None
+    };
+}
+fn blake2_salt_person_params(key: &List<Int>, out_len: Int,
+        salt: &List<Int>, person: &List<Int>)
+        -> Blake2Params {
+    var params = blake2_params_default();
+    params.digest_len = out_len;
+    var i = 0;
+    while i < key.len() {
+        params.key.push(key[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < salt.len() {
+        params.salt.push(salt[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < person.len() {
+        params.person.push(person[i]);
+        i = i + 1;
+    }
+    return params;
+}
+fn blake2b_digest_salt_person(data: &List<Int>,
+        key: &List<Int>, out_len: Int, salt: &List<Int>,
+        person: &List<Int>) -> Option<List<Int>> {
+    return blake2b_digest_params(data,
+        &blake2_salt_person_params(key, out_len, salt,
+            person));
+}
+fn blake2s_digest_salt_person(data: &List<Int>,
+        key: &List<Int>, out_len: Int, salt: &List<Int>,
+        person: &List<Int>) -> Option<List<Int>> {
+    return blake2s_digest_params(data,
+        &blake2_salt_person_params(key, out_len, salt,
+            person));
+}
+fn blake2b_hex_salt_person(data: &String, key: &String,
+        out_len: Int, salt: &String, person: &String)
+        -> Option<String> {
+    return match blake2b_digest_salt_person(
+            &hash_bytes_of_string(data),
+            &hash_bytes_of_string(key), out_len,
+            &hash_bytes_of_string(salt),
+            &hash_bytes_of_string(person)) {
+        Some(digest) => hash_digest_hex(&digest),
+        None => Option::None
+    };
+}
+fn blake2s_hex_salt_person(data: &String, key: &String,
+        out_len: Int, salt: &String, person: &String)
+        -> Option<String> {
+    return match blake2s_digest_salt_person(
+            &hash_bytes_of_string(data),
+            &hash_bytes_of_string(key), out_len,
+            &hash_bytes_of_string(salt),
+            &hash_bytes_of_string(person)) {
+        Some(digest) => hash_digest_hex(&digest),
+        None => Option::None
+    };
+}
+// Streaming Keccak absorb for SHAKE/cSHAKE (the earlier
+// HashXofStream squeezes a one-shot absorb; this form
+// absorbs incrementally, then squeezes). pending holds
+// bytes absorbed at the switch to squeezing (TupleHash's
+// length encoding). Update after squeezing answers false.
+struct HashKeccakStream {
+    rate: Int,
+    suffix: Int,
+    lanes: List<Int>,
+    buffer: List<Int>,
+    pending: List<Int>,
+    offset: Int,
+    squeezing: Bool
+}
+fn hash_keccak_stream_blank(rate: Int, suffix: Int)
+        -> HashKeccakStream {
+    var lanes: List<Int> = [];
+    var i = 0;
+    while i < 25 {
+        lanes.push(0);
+        i = i + 1;
+    }
+    return HashKeccakStream {
+        rate: rate, suffix: suffix, lanes: lanes,
+        buffer: [], pending: [], offset: 0, squeezing: false
+    };
+}
+fn hash_keccak_stream_absorb_block(
+        stream: &mut HashKeccakStream,
+        block: &List<Int>) -> Unit {
+    var lane = 0;
+    while lane < stream.rate / 8 {
+        var v = 0;
+        var k = 7;
+        while k >= 0 {
+            v = (v << 8) | block[lane * 8 + k];
+            k = k - 1;
+        }
+        stream.lanes[lane] = stream.lanes[lane] ^ v;
+        lane = lane + 1;
+    }
+    hash_keccak_f1600(&mut stream.lanes);
+}
+fn hash_keccak_stream_update_bytes(
+        stream: &mut HashKeccakStream,
+        bytes: &List<Int>) -> Bool {
+    if stream.squeezing || !hash_bytes_valid(bytes) {
+        return false;
+    }
+    var buffer: List<Int> = [];
+    var i = 0;
+    while i < stream.buffer.len() {
+        buffer.push(stream.buffer[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < bytes.len() {
+        buffer.push(bytes[i]);
+        i = i + 1;
+    }
+    var offset = 0;
+    while buffer.len() - offset >= stream.rate {
+        var block: List<Int> = [];
+        var j = 0;
+        while j < stream.rate {
+            block.push(buffer[offset + j]);
+            j = j + 1;
+        }
+        hash_keccak_stream_absorb_block(stream, &block);
+        offset = offset + stream.rate;
+    }
+    var rest: List<Int> = [];
+    i = offset;
+    while i < buffer.len() {
+        rest.push(buffer[i]);
+        i = i + 1;
+    }
+    stream.buffer = rest;
+    return true;
+}
+fn hash_keccak_stream_update(stream: &mut HashKeccakStream,
+        text: &String) -> Bool {
+    return hash_keccak_stream_update_bytes(
+        stream, &hash_bytes_of_string(text));
+}
+fn hash_keccak_stream_squeeze(stream: &mut HashKeccakStream,
+        out_len: Int) -> Option<List<Int>> {
+    if out_len < 1 || out_len > 1048576 {
+        return Option::None;
+    }
+    if !stream.squeezing {
+        var pending: List<Int> = [];
+        var i = 0;
+        while i < stream.pending.len() {
+            pending.push(stream.pending[i]);
+            i = i + 1;
+        }
+        stream.pending = [];
+        if pending.len() > 0 {
+            let ok = hash_keccak_stream_update_bytes(
+                stream, &pending);
+            if !ok {
+                return Option::None;
+            }
+        }
+        var block: List<Int> = [];
+        i = 0;
+        while i < stream.rate {
+            block.push(0);
+            i = i + 1;
+        }
+        i = 0;
+        while i < stream.buffer.len() {
+            block[i] = stream.buffer[i];
+            i = i + 1;
+        }
+        block[stream.buffer.len()] = stream.suffix;
+        block[stream.rate - 1] =
+            block[stream.rate - 1] | 128;
+        stream.buffer = [];
+        hash_keccak_stream_absorb_block(stream, &block);
+        stream.squeezing = true;
+        stream.offset = 0;
+    }
+    var out: List<Int> = [];
+    while out.len() < out_len {
+        if stream.offset >= stream.rate {
+            hash_keccak_f1600(&mut stream.lanes);
+            stream.offset = 0;
+        }
+        var take = stream.rate - stream.offset;
+        if out_len - out.len() < take {
+            take = out_len - out.len();
+        }
+        var j = 0;
+        while j < take {
+            let at = stream.offset + j;
+            out.push((stream.lanes[at / 8]
+                >> ((at % 8) * 8)) & 255);
+            j = j + 1;
+        }
+        stream.offset = stream.offset + take;
+    }
+    return Option::Some(out);
+}
+fn hash_keccak_stream_squeeze_hex(
+        stream: &mut HashKeccakStream, out_len: Int)
+        -> Option<String> {
+    return match hash_keccak_stream_squeeze(stream, out_len) {
+        Some(digest) => hash_digest_hex(&digest),
+        None => Option::None
+    };
+}
+fn shake128_stream_new() -> HashKeccakStream {
+    return hash_keccak_stream_blank(168, 31);
+}
+fn shake256_stream_new() -> HashKeccakStream {
+    return hash_keccak_stream_blank(136, 31);
+}
+// cSHAKE absorb stream; empty name and customization is
+// exactly SHAKE, as in the one-shot form.
+fn hash_cshake_stream_new(rate: Int, name: &List<Int>,
+        custom: &List<Int>) -> Option<HashKeccakStream> {
+    if !hash_bytes_valid(name) || !hash_bytes_valid(custom) {
+        return Option::None;
+    }
+    if name.len() == 0 && custom.len() == 0 {
+        return Option::Some(
+            hash_keccak_stream_blank(rate, 31));
+    }
+    var stream = hash_keccak_stream_blank(rate, 4);
+    let prefix = hash_bytepad(&hash_concat_bytes(
+        &hash_encode_string(name),
+        &hash_encode_string(custom)), rate);
+    let ok = hash_keccak_stream_update_bytes(
+        &mut stream, &prefix);
+    if !ok {
+        return Option::None;
+    }
+    return Option::Some(stream);
+}
+fn cshake128_stream_new(name: &List<Int>, custom: &List<Int>)
+        -> Option<HashKeccakStream> {
+    return hash_cshake_stream_new(168, name, custom);
+}
+fn cshake256_stream_new(name: &List<Int>, custom: &List<Int>)
+        -> Option<HashKeccakStream> {
+    return hash_cshake_stream_new(136, name, custom);
+}
+// TupleHash128/256 (SP 800-185): each item is absorbed as
+// encode_string(item), then right_encode of the output
+// length in bits (0 for the XOF form), under cSHAKE with
+// name "TupleHash" and the caller's customization. The
+// builder form adds items one at a time; out_len 0 selects
+// the XOF form, squeezed in chunks of up to 1 MiB.
+fn tuplehash_stream_new(rate: Int, out_len: Int,
+        custom: &List<Int>) -> Option<HashKeccakStream> {
+    if out_len < 0 || out_len > 67108864 {
+        return Option::None;
+    }
+    var stream = match hash_cshake_stream_new(rate,
+            &hash_bytes_of_string(&"TupleHash"), custom) {
+        Some(s) => s,
+        None => { return Option::None; }
+    };
+    stream.pending = hash_right_encode(out_len * 8);
+    return Option::Some(stream);
+}
+fn tuplehash128_stream_new(out_len: Int, custom: &List<Int>)
+        -> Option<HashKeccakStream> {
+    return tuplehash_stream_new(168, out_len, custom);
+}
+fn tuplehash256_stream_new(out_len: Int, custom: &List<Int>)
+        -> Option<HashKeccakStream> {
+    return tuplehash_stream_new(136, out_len, custom);
+}
+fn tuplehash_stream_add_item(stream: &mut HashKeccakStream,
+        item: &List<Int>) -> Bool {
+    if !hash_bytes_valid(item) {
+        return false;
+    }
+    return hash_keccak_stream_update_bytes(
+        stream, &hash_encode_string(item));
+}
+fn tuplehash_digest(rate: Int, items: &List<List<Int>>,
+        out_len: Int, custom: &List<Int>)
+        -> Option<List<Int>> {
+    if out_len < 1 {
+        return Option::None;
+    }
+    var stream = match tuplehash_stream_new(
+            rate, out_len, custom) {
+        Some(s) => s,
+        None => { return Option::None; }
+    };
+    var i = 0;
+    while i < items.len() {
+        if !tuplehash_stream_add_item(&mut stream,
+                &items[i]) {
+            return Option::None;
+        }
+        i = i + 1;
+    }
+    // Squeeze in chunks so out_len may exceed the 1 MiB
+    // per-call squeeze cap, up to the 64 MiB stream cap.
+    var out: List<Int> = [];
+    while out.len() < out_len {
+        var take = out_len - out.len();
+        if take > 1048576 {
+            take = 1048576;
+        }
+        match hash_keccak_stream_squeeze(&mut stream, take) {
+            Some(chunk) => {
+                var j = 0;
+                while j < chunk.len() {
+                    out.push(chunk[j]);
+                    j = j + 1;
+                }
+            },
+            None => { return Option::None; }
+        };
+    }
+    return Option::Some(out);
+}
+fn tuplehash128_digest_bytes(items: &List<List<Int>>,
+        out_len: Int, custom: &List<Int>)
+        -> Option<List<Int>> {
+    return tuplehash_digest(168, items, out_len, custom);
+}
+fn tuplehash256_digest_bytes(items: &List<List<Int>>,
+        out_len: Int, custom: &List<Int>)
+        -> Option<List<Int>> {
+    return tuplehash_digest(136, items, out_len, custom);
+}
+fn tuplehash128_xof_digest_bytes(items: &List<List<Int>>,
+        out_len: Int, custom: &List<Int>)
+        -> Option<List<Int>> {
+    var stream = match tuplehash128_stream_new(0, custom) {
+        Some(s) => s,
+        None => { return Option::None; }
+    };
+    var i = 0;
+    while i < items.len() {
+        if !tuplehash_stream_add_item(&mut stream,
+                &items[i]) {
+            return Option::None;
+        }
+        i = i + 1;
+    }
+    if out_len < 1 || out_len > 67108864 {
+        return Option::None;
+    }
+    var out: List<Int> = [];
+    while out.len() < out_len {
+        var take = out_len - out.len();
+        if take > 1048576 {
+            take = 1048576;
+        }
+        match hash_keccak_stream_squeeze(&mut stream, take) {
+            Some(chunk) => {
+                var j = 0;
+                while j < chunk.len() {
+                    out.push(chunk[j]);
+                    j = j + 1;
+                }
+            },
+            None => { return Option::None; }
+        };
+    }
+    return Option::Some(out);
+}
+fn tuplehash256_xof_digest_bytes(items: &List<List<Int>>,
+        out_len: Int, custom: &List<Int>)
+        -> Option<List<Int>> {
+    var stream = match tuplehash256_stream_new(0, custom) {
+        Some(s) => s,
+        None => { return Option::None; }
+    };
+    var i = 0;
+    while i < items.len() {
+        if !tuplehash_stream_add_item(&mut stream,
+                &items[i]) {
+            return Option::None;
+        }
+        i = i + 1;
+    }
+    if out_len < 1 || out_len > 67108864 {
+        return Option::None;
+    }
+    var out: List<Int> = [];
+    while out.len() < out_len {
+        var take = out_len - out.len();
+        if take > 1048576 {
+            take = 1048576;
+        }
+        match hash_keccak_stream_squeeze(&mut stream, take) {
+            Some(chunk) => {
+                var j = 0;
+                while j < chunk.len() {
+                    out.push(chunk[j]);
+                    j = j + 1;
+                }
+            },
+            None => { return Option::None; }
+        };
+    }
+    return Option::Some(out);
+}
+fn tuplehash128_hex(items: &List<String>, out_len: Int,
+        custom: &String) -> Option<String> {
+    var byte_items: List<List<Int>> = [];
+    var i = 0;
+    while i < items.len() {
+        byte_items.push(hash_bytes_of_string(&items[i]));
+        i = i + 1;
+    }
+    return match tuplehash128_digest_bytes(&byte_items,
+            out_len, &hash_bytes_of_string(custom)) {
+        Some(digest) => hash_digest_hex(&digest),
+        None => Option::None
+    };
+}
+fn tuplehash256_hex(items: &List<String>, out_len: Int,
+        custom: &String) -> Option<String> {
+    var byte_items: List<List<Int>> = [];
+    var i = 0;
+    while i < items.len() {
+        byte_items.push(hash_bytes_of_string(&items[i]));
+        i = i + 1;
+    }
+    return match tuplehash256_digest_bytes(&byte_items,
+            out_len, &hash_bytes_of_string(custom)) {
+        Some(digest) => hash_digest_hex(&digest),
+        None => Option::None
+    };
+}
+// ParallelHash128/256 (SP 800-185): the input is split
+// into block_size-byte blocks, each leaf-hashed with plain
+// cSHAKE (256/512-bit output), and the leaves are combined
+// under cSHAKE with name "ParallelHash". The stream form
+// leaf-hashes blocks as they fill, so only one partial
+// block plus the leaf digests are held. out_len 0 in the
+// stream constructor selects the XOF form.
+struct ParallelHashStream {
+    rate: Int,
+    leaf_len: Int,
+    block_size: Int,
+    buffer: List<Int>,
+    combined: List<Int>,
+    blocks: Int,
+    total: Int,
+    out_len: Int,
+    custom: List<Int>
+}
+fn parallelhash_stream_new(rate: Int, block_size: Int,
+        out_len: Int, custom: &List<Int>)
+        -> Option<ParallelHashStream> {
+    if block_size < 1 || block_size > 67108864
+        || out_len < 0 || out_len > 67108864
+        || !hash_bytes_valid(custom) {
+        return Option::None;
+    }
+    var leaf_len = 32;
+    if rate == 136 {
+        leaf_len = 64;
+    }
+    var custom_copy: List<Int> = [];
+    var i = 0;
+    while i < custom.len() {
+        custom_copy.push(custom[i]);
+        i = i + 1;
+    }
+    return Option::Some(ParallelHashStream {
+        rate: rate, leaf_len: leaf_len,
+        block_size: block_size, buffer: [],
+        combined: hash_left_encode(block_size),
+        blocks: 0, total: 0, out_len: out_len,
+        custom: custom_copy
+    });
+}
+fn parallelhash128_stream_new(block_size: Int, out_len: Int,
+        custom: &List<Int>) -> Option<ParallelHashStream> {
+    return parallelhash_stream_new(168, block_size, out_len,
+        custom);
+}
+fn parallelhash256_stream_new(block_size: Int, out_len: Int,
+        custom: &List<Int>) -> Option<ParallelHashStream> {
+    return parallelhash_stream_new(136, block_size, out_len,
+        custom);
+}
+fn parallelhash_stream_leaf(stream: &mut ParallelHashStream,
+        block: &List<Int>) -> Bool {
+    let empty: List<Int> = [];
+    match hash_cshake_digest(stream.rate, block,
+            stream.leaf_len, &empty, &empty) {
+        Some(leaf) => {
+            var i = 0;
+            while i < leaf.len() {
+                stream.combined.push(leaf[i]);
+                i = i + 1;
+            }
+            stream.blocks = stream.blocks + 1;
+            return true;
+        },
+        None => { return false; }
+    };
+}
+fn parallelhash_stream_update_bytes(
+        stream: &mut ParallelHashStream,
+        bytes: &List<Int>) -> Bool {
+    if !hash_bytes_valid(bytes) {
+        return false;
+    }
+    var buffer: List<Int> = [];
+    var i = 0;
+    while i < stream.buffer.len() {
+        buffer.push(stream.buffer[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < bytes.len() {
+        buffer.push(bytes[i]);
+        i = i + 1;
+    }
+    stream.total = stream.total + bytes.len();
+    var offset = 0;
+    while buffer.len() - offset > stream.block_size {
+        var block: List<Int> = [];
+        var j = 0;
+        while j < stream.block_size {
+            block.push(buffer[offset + j]);
+            j = j + 1;
+        }
+        if !parallelhash_stream_leaf(stream, &block) {
+            return false;
+        }
+        offset = offset + stream.block_size;
+    }
+    var rest: List<Int> = [];
+    i = offset;
+    while i < buffer.len() {
+        rest.push(buffer[i]);
+        i = i + 1;
+    }
+    stream.buffer = rest;
+    return true;
+}
+fn parallelhash_stream_update(
+        stream: &mut ParallelHashStream, text: &String)
+        -> Bool {
+    return parallelhash_stream_update_bytes(
+        stream, &hash_bytes_of_string(text));
+}
+// Final digest; consuming in effect (the held final block
+// is leaf-hashed), so a stream is finalised once. For the
+// XOF form out_len here is this call's output length and
+// the encoded length stays 0.
+fn parallelhash_stream_final(stream: &mut ParallelHashStream,
+        out_len: Int) -> Option<List<Int>> {
+    var want = out_len;
+    if stream.out_len > 0 {
+        want = stream.out_len;
+    }
+    if want < 1 || want > 67108864 {
+        return Option::None;
+    }
+    if stream.buffer.len() > 0 {
+        var block: List<Int> = [];
+        var i = 0;
+        while i < stream.buffer.len() {
+            block.push(stream.buffer[i]);
+            i = i + 1;
+        }
+        stream.buffer = [];
+        if !parallelhash_stream_leaf(stream, &block) {
+            return Option::None;
+        }
+    }
+    var input = hash_concat_bytes(&stream.combined,
+        &hash_right_encode(stream.blocks));
+    input = hash_concat_bytes(&input,
+        &hash_right_encode(stream.out_len * 8));
+    return hash_cshake_digest(stream.rate, &input, want,
+        &hash_bytes_of_string(&"ParallelHash"),
+        &stream.custom);
+}
+fn parallelhash_digest(rate: Int, data: &List<Int>,
+        block_size: Int, out_len: Int, custom: &List<Int>,
+        xof: Bool) -> Option<List<Int>> {
+    var encoded = out_len;
+    if xof {
+        encoded = 0;
+    }
+    var stream = match parallelhash_stream_new(
+            rate, block_size, encoded, custom) {
+        Some(s) => s,
+        None => { return Option::None; }
+    };
+    if !parallelhash_stream_update_bytes(&mut stream, data) {
+        return Option::None;
+    }
+    return parallelhash_stream_final(&mut stream, out_len);
+}
+fn parallelhash128_digest_bytes(data: &List<Int>,
+        block_size: Int, out_len: Int, custom: &List<Int>)
+        -> Option<List<Int>> {
+    return parallelhash_digest(168, data, block_size,
+        out_len, custom, false);
+}
+fn parallelhash256_digest_bytes(data: &List<Int>,
+        block_size: Int, out_len: Int, custom: &List<Int>)
+        -> Option<List<Int>> {
+    return parallelhash_digest(136, data, block_size,
+        out_len, custom, false);
+}
+fn parallelhash128_xof_digest_bytes(data: &List<Int>,
+        block_size: Int, out_len: Int, custom: &List<Int>)
+        -> Option<List<Int>> {
+    return parallelhash_digest(168, data, block_size,
+        out_len, custom, true);
+}
+fn parallelhash256_xof_digest_bytes(data: &List<Int>,
+        block_size: Int, out_len: Int, custom: &List<Int>)
+        -> Option<List<Int>> {
+    return parallelhash_digest(136, data, block_size,
+        out_len, custom, true);
+}
+fn parallelhash128_hex(data: &String, block_size: Int,
+        out_len: Int, custom: &String) -> Option<String> {
+    return match parallelhash128_digest_bytes(
+            &hash_bytes_of_string(data), block_size, out_len,
+            &hash_bytes_of_string(custom)) {
+        Some(digest) => hash_digest_hex(&digest),
+        None => Option::None
+    };
+}
+fn parallelhash256_hex(data: &String, block_size: Int,
+        out_len: Int, custom: &String) -> Option<String> {
+    return match parallelhash256_digest_bytes(
+            &hash_bytes_of_string(data), block_size, out_len,
+            &hash_bytes_of_string(custom)) {
+        Some(digest) => hash_digest_hex(&digest),
+        None => Option::None
+    };
+}
+// SipHash (Aumasson/Bernstein): keyed 64-bit hash, 16-byte
+// key, c compression rounds and d finalisation rounds
+// (SipHash-2-4 is the standard form, SipHash-1-3 the fast
+// form), plus the 128-bit output variant. It is a MAC/PRF
+// for hash tables and short messages, not a password hash.
+// The stream form processes 8-byte blocks as they arrive.
+fn hash_rotl64(x: Int, n: Int) -> Int {
+    let mask = ((1 << (n - 1)) - 1) * 2 + 1;
+    return (x << n) | ((x >> (64 - n)) & mask);
+}
+struct SipHashStream {
+    v: List<Int>,
+    buffer: List<Int>,
+    total: Int,
+    c_rounds: Int,
+    d_rounds: Int
+}
+fn siphash_stream_new(key: &List<Int>, c_rounds: Int,
+        d_rounds: Int) -> Option<SipHashStream> {
+    if key.len() != 16 || !hash_bytes_valid(key)
+        || c_rounds < 1 || c_rounds > 16
+        || d_rounds < 1 || d_rounds > 16 {
+        return Option::None;
+    }
+    var k0 = 0;
+    var k1 = 0;
+    var i = 7;
+    while i >= 0 {
+        k0 = (k0 << 8) | key[i];
+        k1 = (k1 << 8) | key[8 + i];
+        i = i - 1;
+    }
+    return Option::Some(SipHashStream {
+        v: [k0 ^ 8317987319222330741,
+            k1 ^ 7237128888997146477,
+            k0 ^ 7816392313619706465,
+            k1 ^ 8387220255154660723],
+        buffer: [], total: 0,
+        c_rounds: c_rounds, d_rounds: d_rounds
+    });
+}
+fn siphash_round(v: &mut List<Int>) -> Unit {
+    v[0] = hash_add64(v[0], v[1]);
+    v[1] = hash_rotl64(v[1], 13);
+    v[1] = v[1] ^ v[0];
+    v[0] = hash_rotl64(v[0], 32);
+    v[2] = hash_add64(v[2], v[3]);
+    v[3] = hash_rotl64(v[3], 16);
+    v[3] = v[3] ^ v[2];
+    v[0] = hash_add64(v[0], v[3]);
+    v[3] = hash_rotl64(v[3], 21);
+    v[3] = v[3] ^ v[0];
+    v[2] = hash_add64(v[2], v[1]);
+    v[1] = hash_rotl64(v[1], 17);
+    v[1] = v[1] ^ v[2];
+    v[2] = hash_rotl64(v[2], 32);
+}
+fn siphash_stream_update_bytes(stream: &mut SipHashStream,
+        bytes: &List<Int>) -> Bool {
+    if !hash_bytes_valid(bytes) {
+        return false;
+    }
+    var buffer: List<Int> = [];
+    var i = 0;
+    while i < stream.buffer.len() {
+        buffer.push(stream.buffer[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < bytes.len() {
+        buffer.push(bytes[i]);
+        i = i + 1;
+    }
+    stream.total = stream.total + bytes.len();
+    var offset = 0;
+    while buffer.len() - offset >= 8 {
+        var word = 0;
+        var k = 7;
+        while k >= 0 {
+            word = (word << 8) | buffer[offset + k];
+            k = k - 1;
+        }
+        stream.v[3] = stream.v[3] ^ word;
+        var round = 0;
+        while round < stream.c_rounds {
+            siphash_round(&mut stream.v);
+            round = round + 1;
+        }
+        stream.v[0] = stream.v[0] ^ word;
+        offset = offset + 8;
+    }
+    var rest: List<Int> = [];
+    i = offset;
+    while i < buffer.len() {
+        rest.push(buffer[i]);
+        i = i + 1;
+    }
+    stream.buffer = rest;
+    return true;
+}
+fn siphash_stream_update(stream: &mut SipHashStream,
+        text: &String) -> Bool {
+    return siphash_stream_update_bytes(
+        stream, &hash_bytes_of_string(text));
+}
+fn siphash_stream_clone(stream: &SipHashStream)
+        -> SipHashStream {
+    var v: List<Int> = [];
+    var i = 0;
+    while i < 4 {
+        v.push(stream.v[i]);
+        i = i + 1;
+    }
+    var buffer: List<Int> = [];
+    i = 0;
+    while i < stream.buffer.len() {
+        buffer.push(stream.buffer[i]);
+        i = i + 1;
+    }
+    return SipHashStream {
+        v: v, buffer: buffer, total: stream.total,
+        c_rounds: stream.c_rounds, d_rounds: stream.d_rounds
+    };
+}
+// Finalisation on a clone, so updating may continue.
+fn siphash_stream_final_words(stream: &SipHashStream,
+        words: Int) -> List<Int> {
+    var work = siphash_stream_clone(stream);
+    var last = (work.total & 255) << 56;
+    var i = 0;
+    while i < work.buffer.len() {
+        last = last | (work.buffer[i] << (i * 8));
+        i = i + 1;
+    }
+    work.v[3] = work.v[3] ^ last;
+    var round = 0;
+    while round < work.c_rounds {
+        siphash_round(&mut work.v);
+        round = round + 1;
+    }
+    work.v[0] = work.v[0] ^ last;
+    var out: List<Int> = [];
+    var word = 0;
+    while word < words {
+        if words == 1 {
+            work.v[2] = work.v[2] ^ 255;
+        } else if word == 0 {
+            work.v[2] = work.v[2] ^ 238;
+        } else {
+            work.v[2] = work.v[2] ^ 221;
+        }
+        round = 0;
+        while round < work.d_rounds {
+            siphash_round(&mut work.v);
+            round = round + 1;
+        }
+        out.push(work.v[0] ^ work.v[1] ^ work.v[2]
+            ^ work.v[3]);
+        word = word + 1;
+    }
+    return out;
+}
+fn siphash_words_to_bytes(words: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < words.len() {
+        var j = 0;
+        while j < 8 {
+            out.push((words[i] >> (j * 8)) & 255);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn siphash_stream_final(stream: &SipHashStream)
+        -> List<Int> {
+    return siphash_words_to_bytes(
+        &siphash_stream_final_words(stream, 1));
+}
+fn siphash_stream_final128(stream: &SipHashStream)
+        -> List<Int> {
+    return siphash_words_to_bytes(
+        &siphash_stream_final_words(stream, 2));
+}
+fn siphash_stream_final_int(stream: &SipHashStream) -> Int {
+    return siphash_stream_final_words(stream, 1)[0];
+}
+fn siphash_stream_final_hex(stream: &SipHashStream)
+        -> String {
+    return match hash_digest_hex(
+            &siphash_stream_final(stream)) {
+        Some(text) => text,
+        None => ""
+    };
+}
+fn siphash_digest(key: &List<Int>, data: &List<Int>,
+        c_rounds: Int, d_rounds: Int, words: Int)
+        -> Option<List<Int>> {
+    var stream = match siphash_stream_new(
+            key, c_rounds, d_rounds) {
+        Some(s) => s,
+        None => { return Option::None; }
+    };
+    if !siphash_stream_update_bytes(&mut stream, data) {
+        return Option::None;
+    }
+    return Option::Some(siphash_words_to_bytes(
+        &siphash_stream_final_words(&stream, words)));
+}
+fn siphash24_digest(key: &List<Int>, data: &List<Int>)
+        -> Option<List<Int>> {
+    return siphash_digest(key, data, 2, 4, 1);
+}
+fn siphash13_digest(key: &List<Int>, data: &List<Int>)
+        -> Option<List<Int>> {
+    return siphash_digest(key, data, 1, 3, 1);
+}
+fn siphash24_128_digest(key: &List<Int>, data: &List<Int>)
+        -> Option<List<Int>> {
+    return siphash_digest(key, data, 2, 4, 2);
+}
+fn siphash13_128_digest(key: &List<Int>, data: &List<Int>)
+        -> Option<List<Int>> {
+    return siphash_digest(key, data, 1, 3, 2);
+}
+fn siphash24_hex(key: &String, data: &String)
+        -> Option<String> {
+    return match siphash24_digest(
+            &hash_bytes_of_string(key),
+            &hash_bytes_of_string(data)) {
+        Some(digest) => hash_digest_hex(&digest),
+        None => Option::None
+    };
+}
+fn siphash24_int(key: &List<Int>, data: &List<Int>)
+        -> Option<Int> {
+    var stream = match siphash_stream_new(key, 2, 4) {
+        Some(s) => s,
+        None => { return Option::None; }
+    };
+    if !siphash_stream_update_bytes(&mut stream, data) {
+        return Option::None;
+    }
+    return Option::Some(siphash_stream_final_int(&stream));
+}
+// Incremental HMAC over any fixed registry hash (the
+// one-shot registry form is unchanged), built on HashStream:
+// the inner stream absorbs ipad then the message, final
+// hashes opad || inner digest. Non-consuming final, clone
+// forks, weak hashes behind the same gate.
+struct HmacStream {
+    name: String,
+    inner: HashStream,
+    outer_pad: List<Int>
+}
+fn hmac_stream_new(name: &String, key: &List<Int>,
+        allow_weak: Bool) -> Option<HmacStream> {
+    let info = match hash_algorithm_info(name) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    if info.weak && !allow_weak {
+        return Option::None;
+    }
+    if !hash_bytes_valid(key) {
+        return Option::None;
+    }
+    var key_bytes: List<Int> = [];
+    if key.len() > info.block_len {
+        var key_stream = match hash_stream_new(
+                &info.name, true) {
+            Some(s) => s,
+            None => { return Option::None; }
+        };
+        if !hash_stream_update_bytes(&mut key_stream, key) {
+            return Option::None;
+        }
+        key_bytes = hash_stream_final(&key_stream);
+    } else {
+        var i = 0;
+        while i < key.len() {
+            key_bytes.push(key[i]);
+            i = i + 1;
+        }
+    }
+    while key_bytes.len() < info.block_len {
+        key_bytes.push(0);
+    }
+    var inner_pad: List<Int> = [];
+    var outer_pad: List<Int> = [];
+    var j = 0;
+    while j < info.block_len {
+        inner_pad.push(key_bytes[j] ^ 54);
+        outer_pad.push(key_bytes[j] ^ 92);
+        j = j + 1;
+    }
+    var inner = match hash_stream_new(&info.name, true) {
+        Some(s) => s,
+        None => { return Option::None; }
+    };
+    if !hash_stream_update_bytes(&mut inner, &inner_pad) {
+        return Option::None;
+    }
+    return Option::Some(HmacStream {
+        name: info.name.slice(0, info.name.len()),
+        inner: inner, outer_pad: outer_pad
+    });
+}
+fn hmac_stream_clone(stream: &HmacStream) -> HmacStream {
+    var outer_pad: List<Int> = [];
+    var i = 0;
+    while i < stream.outer_pad.len() {
+        outer_pad.push(stream.outer_pad[i]);
+        i = i + 1;
+    }
+    return HmacStream {
+        name: stream.name.slice(0, stream.name.len()),
+        inner: hash_stream_clone(&stream.inner),
+        outer_pad: outer_pad
+    };
+}
+fn hmac_stream_update_bytes(stream: &mut HmacStream,
+        bytes: &List<Int>) -> Bool {
+    return hash_stream_update_bytes(&mut stream.inner, bytes);
+}
+fn hmac_stream_update(stream: &mut HmacStream,
+        text: &String) -> Bool {
+    return hash_stream_update(&mut stream.inner, text);
+}
+fn hmac_stream_final(stream: &HmacStream) -> List<Int> {
+    var outer = match hash_stream_new(&stream.name, true) {
+        Some(s) => s,
+        None => {
+            let empty: List<Int> = [];
+            return empty;
+        }
+    };
+    let ok1 = hash_stream_update_bytes(
+        &mut outer, &stream.outer_pad);
+    let ok2 = hash_stream_update_bytes(
+        &mut outer, &hash_stream_final(&stream.inner));
+    if !ok1 || !ok2 {
+        let empty2: List<Int> = [];
+        return empty2;
+    }
+    return hash_stream_final(&outer);
+}
+fn hmac_stream_final_hex(stream: &HmacStream) -> String {
+    return match hash_digest_hex(&hmac_stream_final(stream)) {
+        Some(text) => text,
+        None => ""
+    };
+}
+// KMAC absorb stream: the key block is absorbed at
+// construction, the message incrementally, and the length
+// encoding at the switch to squeezing (0 for the XOF form).
+fn hash_kmac_stream_new(rate: Int, key: &List<Int>,
+        out_len: Int, custom: &List<Int>, xof: Bool)
+        -> Option<HashKeccakStream> {
+    if out_len < 0 || out_len > 67108864
+        || !hash_bytes_valid(key) {
+        return Option::None;
+    }
+    var stream = match hash_cshake_stream_new(rate,
+            &hash_bytes_of_string(&"KMAC"), custom) {
+        Some(s) => s,
+        None => { return Option::None; }
+    };
+    let key_block = hash_bytepad(
+        &hash_encode_string(key), rate);
+    if !hash_keccak_stream_update_bytes(
+            &mut stream, &key_block) {
+        return Option::None;
+    }
+    var encoded = out_len * 8;
+    if xof {
+        encoded = 0;
+    }
+    stream.pending = hash_right_encode(encoded);
+    return Option::Some(stream);
+}
+fn kmac128_stream_new(key: &List<Int>, out_len: Int,
+        custom: &List<Int>) -> Option<HashKeccakStream> {
+    return hash_kmac_stream_new(168, key, out_len, custom,
+        false);
+}
+fn kmac256_stream_new(key: &List<Int>, out_len: Int,
+        custom: &List<Int>) -> Option<HashKeccakStream> {
+    return hash_kmac_stream_new(136, key, out_len, custom,
+        false);
+}
+fn kmac128_xof_stream_new(key: &List<Int>,
+        custom: &List<Int>) -> Option<HashKeccakStream> {
+    return hash_kmac_stream_new(168, key, 0, custom, true);
+}
+fn kmac256_xof_stream_new(key: &List<Int>,
+        custom: &List<Int>) -> Option<HashKeccakStream> {
+    return hash_kmac_stream_new(136, key, 0, custom, true);
+}
+
+// ---------- closure24-d: checksum streaming, ParallelHash
+// clone/non-consuming final, wide squeeze/output caps,
+// SipHash rounds ----------
+// Everything above is unchanged: the one-shot checksums,
+// the 1 MiB per-call squeeze cap, the 64 MiB
+// TupleHash/ParallelHash/KMAC output cap and the SipHash
+// 16-round cap keep their exact behaviour. This section
+// closes the closure23r2-e hash tails with opt-in forms:
+//
+//   * ChecksumStream: incremental crc32, crc32c, fnv1a-32,
+//     fnv1a-64 and adler32, with non-consuming final,
+//     clone and reset, plus crc/adler combine forms.
+//   * parallelhash_stream_clone and
+//     parallelhash_stream_final_ext: a non-consuming final
+//     (finalise, keep updating, finalise again), with the
+//     output cap raised to 256 MiB.
+//   * *_wide squeeze/output forms: 16 MiB per squeeze call
+//     and 256 MiB one-shot output for SHAKE/cSHAKE/
+//     TupleHash/KMAC/ParallelHash. The result is still
+//     materialised as a byte list, so memory bounds what a
+//     caller can actually ask for.
+//   * SipHash rounds to 1024 per phase through
+//     siphash_stream_new_wide / siphash_digest_wide.
+const HASH_WIDE_MAX_SQUEEZE: Int = 16777216;
+const HASH_WIDE_MAX_OUTPUT: Int = 268435456;
+const SIPHASH_WIDE_MAX_ROUNDS: Int = 1024;
+const CHECKSUM_CRC32: Int = 0;
+const CHECKSUM_CRC32C: Int = 1;
+const CHECKSUM_FNV1A32: Int = 2;
+const CHECKSUM_FNV1A64: Int = 3;
+const CHECKSUM_ADLER32: Int = 4;
+
+struct ChecksumStream {
+    kind: Int,
+    state: Int,
+    a: Int,
+    b: Int,
+    total: Int
+}
+fn checksum_stream_new_kind(kind: Int)
+        -> Option<ChecksumStream> {
+    if kind == CHECKSUM_CRC32 || kind == CHECKSUM_CRC32C {
+        return Option::Some(ChecksumStream {
+            kind: kind, state: 4294967295,
+            a: 0, b: 0, total: 0
+        });
+    }
+    if kind == CHECKSUM_FNV1A32 {
+        return Option::Some(ChecksumStream {
+            kind: kind, state: 2166136261,
+            a: 0, b: 0, total: 0
+        });
+    }
+    if kind == CHECKSUM_FNV1A64 {
+        return Option::Some(ChecksumStream {
+            kind: kind,
+            state: 0 - 3750763034362895579,
+            a: 0, b: 0, total: 0
+        });
+    }
+    if kind == CHECKSUM_ADLER32 {
+        return Option::Some(ChecksumStream {
+            kind: kind, state: 0, a: 1, b: 0, total: 0
+        });
+    }
+    return Option::None;
+}
+fn checksum_stream_new(name: &String)
+        -> Option<ChecksumStream> {
+    let normalized = hash_normalize_name(name);
+    if normalized == "crc32" {
+        return checksum_stream_new_kind(CHECKSUM_CRC32);
+    }
+    if normalized == "crc32c" {
+        return checksum_stream_new_kind(CHECKSUM_CRC32C);
+    }
+    if normalized == "fnv1a32" || normalized == "fnv1a-32" {
+        return checksum_stream_new_kind(CHECKSUM_FNV1A32);
+    }
+    if normalized == "fnv1a64" || normalized == "fnv1a-64" {
+        return checksum_stream_new_kind(CHECKSUM_FNV1A64);
+    }
+    if normalized == "adler32" {
+        return checksum_stream_new_kind(CHECKSUM_ADLER32);
+    }
+    return Option::None;
+}
+fn crc32_stream_new() -> ChecksumStream {
+    return match checksum_stream_new_kind(CHECKSUM_CRC32) {
+        Some(s) => s,
+        None => ChecksumStream {
+            kind: 0, state: 4294967295, a: 0, b: 0, total: 0
+        }
+    };
+}
+fn crc32c_stream_new() -> ChecksumStream {
+    return match checksum_stream_new_kind(CHECKSUM_CRC32C) {
+        Some(s) => s,
+        None => crc32_stream_new()
+    };
+}
+fn fnv1a32_stream_new() -> ChecksumStream {
+    return match checksum_stream_new_kind(CHECKSUM_FNV1A32) {
+        Some(s) => s,
+        None => crc32_stream_new()
+    };
+}
+fn fnv1a64_stream_new() -> ChecksumStream {
+    return match checksum_stream_new_kind(CHECKSUM_FNV1A64) {
+        Some(s) => s,
+        None => crc32_stream_new()
+    };
+}
+fn adler32_stream_new() -> ChecksumStream {
+    return match checksum_stream_new_kind(CHECKSUM_ADLER32) {
+        Some(s) => s,
+        None => crc32_stream_new()
+    };
+}
+fn checksum_stream_name(stream: &ChecksumStream) -> String {
+    if stream.kind == CHECKSUM_CRC32 {
+        return "crc32";
+    }
+    if stream.kind == CHECKSUM_CRC32C {
+        return "crc32c";
+    }
+    if stream.kind == CHECKSUM_FNV1A32 {
+        return "fnv1a32";
+    }
+    if stream.kind == CHECKSUM_FNV1A64 {
+        return "fnv1a64";
+    }
+    if stream.kind == CHECKSUM_ADLER32 {
+        return "adler32";
+    }
+    return "";
+}
+fn checksum_stream_total(stream: &ChecksumStream) -> Int {
+    return stream.total;
+}
+fn checksum_stream_clone(stream: &ChecksumStream)
+        -> ChecksumStream {
+    return ChecksumStream {
+        kind: stream.kind, state: stream.state,
+        a: stream.a, b: stream.b, total: stream.total
+    };
+}
+fn checksum_stream_reset(stream: &mut ChecksumStream)
+        -> Unit {
+    match checksum_stream_new_kind(stream.kind) {
+        Some(fresh) => {
+            stream.state = fresh.state;
+            stream.a = fresh.a;
+            stream.b = fresh.b;
+            stream.total = 0;
+        },
+        None => { }
+    };
+}
+fn checksum_stream_update_bytes(stream: &mut ChecksumStream,
+        bytes: &List<Int>) -> Bool {
+    if !hash_bytes_valid(bytes) {
+        return false;
+    }
+    var i = 0;
+    if stream.kind == CHECKSUM_CRC32
+        || stream.kind == CHECKSUM_CRC32C {
+        var poly = 3988292384;
+        if stream.kind == CHECKSUM_CRC32C {
+            poly = 2197175160;
+        }
+        var crc = stream.state;
+        while i < bytes.len() {
+            crc = hash_xor32(crc, bytes[i]);
+            var bit = 0;
+            while bit < 8 {
+                if crc % 2 == 1 {
+                    crc = hash_xor32(crc / 2, poly);
+                } else {
+                    crc = crc / 2;
+                }
+                bit = bit + 1;
+            }
+            i = i + 1;
+        }
+        stream.state = crc;
+    } else if stream.kind == CHECKSUM_FNV1A32 {
+        var hash = stream.state;
+        while i < bytes.len() {
+            hash = hash_xor32(hash, bytes[i]);
+            hash = (hash * 16777619) % 4294967296;
+            i = i + 1;
+        }
+        stream.state = hash;
+    } else if stream.kind == CHECKSUM_FNV1A64 {
+        var hash2 = stream.state;
+        while i < bytes.len() {
+            hash2 = hash2 ^ bytes[i];
+            hash2 = hash_mul64_low(hash2, 1099511628211);
+            i = i + 1;
+        }
+        stream.state = hash2;
+    } else if stream.kind == CHECKSUM_ADLER32 {
+        var a = stream.a;
+        var b = stream.b;
+        while i < bytes.len() {
+            a = (a + bytes[i]) % 65521;
+            b = (b + a) % 65521;
+            i = i + 1;
+        }
+        stream.a = a;
+        stream.b = b;
+    } else {
+        return false;
+    }
+    stream.total = stream.total + bytes.len();
+    return true;
+}
+fn checksum_stream_update(stream: &mut ChecksumStream,
+        text: &String) -> Bool {
+    return checksum_stream_update_bytes(
+        stream, &hash_bytes_of_string(text));
+}
+// Non-consuming final: the checksum of everything absorbed
+// so far; updating may continue afterwards. fnv1a64 is
+// the signed Int holding the 64-bit pattern, as fnv1a_64.
+fn checksum_stream_final(stream: &ChecksumStream) -> Int {
+    if stream.kind == CHECKSUM_CRC32
+        || stream.kind == CHECKSUM_CRC32C {
+        return hash_xor32(stream.state, 4294967295);
+    }
+    if stream.kind == CHECKSUM_ADLER32 {
+        return stream.b * 65536 + stream.a;
+    }
+    return stream.state;
+}
+fn checksum_stream_final_hex(stream: &ChecksumStream)
+        -> String {
+    let value = checksum_stream_final(stream);
+    let digits = "0123456789abcdef";
+    var width = 8;
+    if stream.kind == CHECKSUM_FNV1A64 {
+        width = 16;
+    }
+    var out = "";
+    var shift = (width - 1) * 4;
+    while shift >= 0 {
+        let nibble = (value >> shift) & 15;
+        out = out + digits.slice(nibble, nibble + 1);
+        shift = shift - 4;
+    }
+    return out;
+}
+// One-shot byte forms completing the checksum set.
+fn fnv1a_64_bytes(bytes: &List<Int>) -> Option<Int> {
+    var stream = fnv1a64_stream_new();
+    if !checksum_stream_update_bytes(&mut stream, bytes) {
+        return Option::None;
+    }
+    return Option::Some(checksum_stream_final(&stream));
+}
+fn adler32_hex(s: &String) -> String {
+    var stream = adler32_stream_new();
+    let ok = checksum_stream_update(&mut stream, s);
+    if !ok {
+        return "";
+    }
+    return checksum_stream_final_hex(&stream);
+}
+fn crc32_hex(s: &String) -> String {
+    var stream = crc32_stream_new();
+    let ok = checksum_stream_update(&mut stream, s);
+    if !ok {
+        return "";
+    }
+    return checksum_stream_final_hex(&stream);
+}
+fn crc32c_hex(s: &String) -> String {
+    var stream = crc32c_stream_new();
+    let ok = checksum_stream_update(&mut stream, s);
+    if !ok {
+        return "";
+    }
+    return checksum_stream_final_hex(&stream);
+}
+fn fnv1a_32_hex(s: &String) -> String {
+    var stream = fnv1a32_stream_new();
+    let ok = checksum_stream_update(&mut stream, s);
+    if !ok {
+        return "";
+    }
+    return checksum_stream_final_hex(&stream);
+}
+// Combine checksums of two consecutive pieces, as zlib's
+// crc32_combine / adler32_combine: combine(checksum(A),
+// checksum(B), len(B)) == checksum(A ++ B). The CRC form
+// exponentiates the GF(2) shift operator for the reflected
+// polynomial; len2 caps at 2^40 so the loop is bounded.
+fn hash_crc_combine(poly: Int, crc1: Int, crc2: Int,
+        len2: Int) -> Option<Int> {
+    if crc1 < 0 || crc1 > 4294967295
+        || crc2 < 0 || crc2 > 4294967295
+        || len2 < 0 || len2 > 1099511627776 {
+        return Option::None;
+    }
+    // Operator for one zero bit, squared up to len2 bytes.
+    var odd: List<Int> = [];
+    var even: List<Int> = [];
+    var i = 0;
+    while i < 32 {
+        odd.push(0);
+        even.push(0);
+        i = i + 1;
+    }
+    odd[0] = poly;
+    var row = 1;
+    i = 1;
+    while i < 32 {
+        odd[i] = row;
+        row = row * 2;
+        i = i + 1;
+    }
+    // even = odd^2 (two zero bits), odd = even^2 (four).
+    var square = 0;
+    while square < 2 {
+        var n = 0;
+        while n < 32 {
+            var sum = 0;
+            var vec = odd[n];
+            var idx = 0;
+            while vec != 0 {
+                if vec % 2 == 1 {
+                    sum = hash_xor32(sum, odd[idx]);
+                }
+                vec = vec / 2;
+                idx = idx + 1;
+            }
+            even[n] = sum;
+            n = n + 1;
+        }
+        var tmp = odd;
+        odd = even;
+        even = tmp;
+        square = square + 1;
+    }
+    var crc = crc1;
+    var remaining = len2;
+    while remaining != 0 {
+        // even = odd^2 (one zero byte in odd at entry).
+        var n2 = 0;
+        while n2 < 32 {
+            var sum2 = 0;
+            var vec2 = odd[n2];
+            var idx2 = 0;
+            while vec2 != 0 {
+                if vec2 % 2 == 1 {
+                    sum2 = hash_xor32(sum2, odd[idx2]);
+                }
+                vec2 = vec2 / 2;
+                idx2 = idx2 + 1;
+            }
+            even[n2] = sum2;
+            n2 = n2 + 1;
+        }
+        if remaining % 2 == 1 {
+            var sum3 = 0;
+            var vec3 = crc;
+            var idx3 = 0;
+            while vec3 != 0 {
+                if vec3 % 2 == 1 {
+                    sum3 = hash_xor32(sum3, even[idx3]);
+                }
+                vec3 = vec3 / 2;
+                idx3 = idx3 + 1;
+            }
+            crc = sum3;
+        }
+        remaining = remaining / 2;
+        if remaining == 0 {
+            break;
+        }
+        // odd = even^2.
+        var n3 = 0;
+        while n3 < 32 {
+            var sum4 = 0;
+            var vec4 = even[n3];
+            var idx4 = 0;
+            while vec4 != 0 {
+                if vec4 % 2 == 1 {
+                    sum4 = hash_xor32(sum4, even[idx4]);
+                }
+                vec4 = vec4 / 2;
+                idx4 = idx4 + 1;
+            }
+            odd[n3] = sum4;
+            n3 = n3 + 1;
+        }
+        if remaining % 2 == 1 {
+            var sum5 = 0;
+            var vec5 = crc;
+            var idx5 = 0;
+            while vec5 != 0 {
+                if vec5 % 2 == 1 {
+                    sum5 = hash_xor32(sum5, odd[idx5]);
+                }
+                vec5 = vec5 / 2;
+                idx5 = idx5 + 1;
+            }
+            crc = sum5;
+        }
+        remaining = remaining / 2;
+    }
+    return Option::Some(hash_xor32(crc, crc2));
+}
+fn crc32_combine(crc1: Int, crc2: Int, len2: Int)
+        -> Option<Int> {
+    return hash_crc_combine(3988292384, crc1, crc2, len2);
+}
+fn crc32c_combine(crc1: Int, crc2: Int, len2: Int)
+        -> Option<Int> {
+    return hash_crc_combine(2197175160, crc1, crc2, len2);
+}
+fn adler32_combine(adler1: Int, adler2: Int, len2: Int)
+        -> Option<Int> {
+    if adler1 < 0 || adler1 > 4294967295
+        || adler2 < 0 || adler2 > 4294967295
+        || len2 < 0 || len2 > 1099511627776 {
+        return Option::None;
+    }
+    let mod = 65521;
+    let a1 = adler1 % 65536;
+    let b1 = adler1 / 65536;
+    let a2 = adler2 % 65536;
+    let b2 = adler2 / 65536;
+    let rem = len2 % mod;
+    var a = (a1 + a2 - 1) % mod;
+    if a < 0 {
+        a = a + mod;
+    }
+    var b = (rem * a1 + b1 + b2 - rem) % mod;
+    if b < 0 {
+        b = b + mod * ((0 - b) / mod + 1);
+        b = b % mod;
+    }
+    return Option::Some(b * 65536 + a);
+}
+// Keccak stream clone and wide squeeze: 16 MiB per call,
+// squeezed through the original 1 MiB form in chunks.
+fn hash_keccak_stream_clone(stream: &HashKeccakStream)
+        -> HashKeccakStream {
+    var lanes: List<Int> = [];
+    var i = 0;
+    while i < stream.lanes.len() {
+        lanes.push(stream.lanes[i]);
+        i = i + 1;
+    }
+    var buffer: List<Int> = [];
+    i = 0;
+    while i < stream.buffer.len() {
+        buffer.push(stream.buffer[i]);
+        i = i + 1;
+    }
+    var pending: List<Int> = [];
+    i = 0;
+    while i < stream.pending.len() {
+        pending.push(stream.pending[i]);
+        i = i + 1;
+    }
+    return HashKeccakStream {
+        rate: stream.rate, suffix: stream.suffix,
+        lanes: lanes, buffer: buffer, pending: pending,
+        offset: stream.offset, squeezing: stream.squeezing
+    };
+}
+fn hash_keccak_stream_squeeze_wide(
+        stream: &mut HashKeccakStream, out_len: Int)
+        -> Option<List<Int>> {
+    if out_len < 1 || out_len > HASH_WIDE_MAX_SQUEEZE {
+        return Option::None;
+    }
+    var out: List<Int> = [];
+    while out.len() < out_len {
+        var take = out_len - out.len();
+        if take > 1048576 {
+            take = 1048576;
+        }
+        match hash_keccak_stream_squeeze(stream, take) {
+            Some(chunk) => {
+                var j = 0;
+                while j < chunk.len() {
+                    out.push(chunk[j]);
+                    j = j + 1;
+                }
+            },
+            None => { return Option::None; }
+        };
+    }
+    return Option::Some(out);
+}
+fn hash_keccak_stream_squeeze_hex_wide(
+        stream: &mut HashKeccakStream, out_len: Int)
+        -> Option<String> {
+    return match hash_keccak_stream_squeeze_wide(
+            stream, out_len) {
+        Some(digest) => hash_digest_hex(&digest),
+        None => Option::None
+    };
+}
+fn hash_xof_stream_clone(stream: &HashXofStream)
+        -> HashXofStream {
+    var lanes: List<Int> = [];
+    var i = 0;
+    while i < stream.lanes.len() {
+        lanes.push(stream.lanes[i]);
+        i = i + 1;
+    }
+    return HashXofStream {
+        name: stream.name.slice(0, stream.name.len()),
+        rate: stream.rate, lanes: lanes,
+        offset: stream.offset
+    };
+}
+fn hash_xof_stream_squeeze_wide(stream: &mut HashXofStream,
+        out_len: Int) -> Option<List<Int>> {
+    if out_len < 1 || out_len > HASH_WIDE_MAX_SQUEEZE {
+        return Option::None;
+    }
+    var out: List<Int> = [];
+    while out.len() < out_len {
+        var take = out_len - out.len();
+        if take > 1048576 {
+            take = 1048576;
+        }
+        match hash_xof_stream_squeeze(stream, take) {
+            Some(chunk) => {
+                var j = 0;
+                while j < chunk.len() {
+                    out.push(chunk[j]);
+                    j = j + 1;
+                }
+            },
+            None => { return Option::None; }
+        };
+    }
+    return Option::Some(out);
+}
+fn hash_xof_stream_squeeze_hex_wide(
+        stream: &mut HashXofStream, out_len: Int)
+        -> Option<String> {
+    return match hash_xof_stream_squeeze_wide(
+            stream, out_len) {
+        Some(digest) => hash_digest_hex(&digest),
+        None => Option::None
+    };
+}
+// Squeeze a whole wide output from a keccak stream in
+// 16 MiB calls.
+fn hash_keccak_stream_squeeze_all_wide(
+        stream: &mut HashKeccakStream, out_len: Int)
+        -> Option<List<Int>> {
+    if out_len < 1 || out_len > HASH_WIDE_MAX_OUTPUT {
+        return Option::None;
+    }
+    var out: List<Int> = [];
+    while out.len() < out_len {
+        var take = out_len - out.len();
+        if take > HASH_WIDE_MAX_SQUEEZE {
+            take = HASH_WIDE_MAX_SQUEEZE;
+        }
+        match hash_keccak_stream_squeeze_wide(stream, take) {
+            Some(chunk) => {
+                var j = 0;
+                while j < chunk.len() {
+                    out.push(chunk[j]);
+                    j = j + 1;
+                }
+            },
+            None => { return Option::None; }
+        };
+    }
+    return Option::Some(out);
+}
+// Wide one-shot cSHAKE/SHAKE: output to 256 MiB.
+fn hash_cshake_digest_wide(rate: Int, data: &List<Int>,
+        out_len: Int, name: &List<Int>, custom: &List<Int>)
+        -> Option<List<Int>> {
+    if out_len < 1 || out_len > HASH_WIDE_MAX_OUTPUT
+        || !hash_bytes_valid(data) {
+        return Option::None;
+    }
+    var stream = match hash_cshake_stream_new(
+            rate, name, custom) {
+        Some(s) => s,
+        None => { return Option::None; }
+    };
+    if !hash_keccak_stream_update_bytes(&mut stream, data) {
+        return Option::None;
+    }
+    return hash_keccak_stream_squeeze_all_wide(
+        &mut stream, out_len);
+}
+fn cshake128_digest_wide(data: &List<Int>, out_len: Int,
+        name: &List<Int>, custom: &List<Int>)
+        -> Option<List<Int>> {
+    return hash_cshake_digest_wide(
+        168, data, out_len, name, custom);
+}
+fn cshake256_digest_wide(data: &List<Int>, out_len: Int,
+        name: &List<Int>, custom: &List<Int>)
+        -> Option<List<Int>> {
+    return hash_cshake_digest_wide(
+        136, data, out_len, name, custom);
+}
+fn shake128_digest_wide(data: &List<Int>, out_len: Int)
+        -> Option<List<Int>> {
+    let empty: List<Int> = [];
+    return hash_cshake_digest_wide(
+        168, data, out_len, &empty, &empty);
+}
+fn shake256_digest_wide(data: &List<Int>, out_len: Int)
+        -> Option<List<Int>> {
+    let empty: List<Int> = [];
+    return hash_cshake_digest_wide(
+        136, data, out_len, &empty, &empty);
+}
+fn shake128_hex_wide(data: &String, out_len: Int)
+        -> Option<String> {
+    return match shake128_digest_wide(
+            &hash_bytes_of_string(data), out_len) {
+        Some(digest) => hash_digest_hex(&digest),
+        None => Option::None
+    };
+}
+fn shake256_hex_wide(data: &String, out_len: Int)
+        -> Option<String> {
+    return match shake256_digest_wide(
+            &hash_bytes_of_string(data), out_len) {
+        Some(digest) => hash_digest_hex(&digest),
+        None => Option::None
+    };
+}
+// Wide TupleHash/KMAC stream constructors and one-shots:
+// the encoded output length may reach the 256 MiB cap.
+fn tuplehash_stream_new_wide(rate: Int, out_len: Int,
+        custom: &List<Int>) -> Option<HashKeccakStream> {
+    if out_len < 0 || out_len > HASH_WIDE_MAX_OUTPUT {
+        return Option::None;
+    }
+    var stream = match hash_cshake_stream_new(rate,
+            &hash_bytes_of_string(&"TupleHash"), custom) {
+        Some(s) => s,
+        None => { return Option::None; }
+    };
+    stream.pending = hash_right_encode(out_len * 8);
+    return Option::Some(stream);
+}
+fn tuplehash128_stream_new_wide(out_len: Int,
+        custom: &List<Int>) -> Option<HashKeccakStream> {
+    return tuplehash_stream_new_wide(168, out_len, custom);
+}
+fn tuplehash256_stream_new_wide(out_len: Int,
+        custom: &List<Int>) -> Option<HashKeccakStream> {
+    return tuplehash_stream_new_wide(136, out_len, custom);
+}
+fn tuplehash_digest_wide(rate: Int,
+        items: &List<List<Int>>, out_len: Int,
+        custom: &List<Int>, xof: Bool)
+        -> Option<List<Int>> {
+    if out_len < 1 || out_len > HASH_WIDE_MAX_OUTPUT {
+        return Option::None;
+    }
+    var encoded = out_len;
+    if xof {
+        encoded = 0;
+    }
+    var stream = match tuplehash_stream_new_wide(
+            rate, encoded, custom) {
+        Some(s) => s,
+        None => { return Option::None; }
+    };
+    var i = 0;
+    while i < items.len() {
+        if !tuplehash_stream_add_item(&mut stream,
+                &items[i]) {
+            return Option::None;
+        }
+        i = i + 1;
+    }
+    return hash_keccak_stream_squeeze_all_wide(
+        &mut stream, out_len);
+}
+fn tuplehash128_digest_wide(items: &List<List<Int>>,
+        out_len: Int, custom: &List<Int>)
+        -> Option<List<Int>> {
+    return tuplehash_digest_wide(
+        168, items, out_len, custom, false);
+}
+fn tuplehash256_digest_wide(items: &List<List<Int>>,
+        out_len: Int, custom: &List<Int>)
+        -> Option<List<Int>> {
+    return tuplehash_digest_wide(
+        136, items, out_len, custom, false);
+}
+fn tuplehash128_xof_digest_wide(items: &List<List<Int>>,
+        out_len: Int, custom: &List<Int>)
+        -> Option<List<Int>> {
+    return tuplehash_digest_wide(
+        168, items, out_len, custom, true);
+}
+fn tuplehash256_xof_digest_wide(items: &List<List<Int>>,
+        out_len: Int, custom: &List<Int>)
+        -> Option<List<Int>> {
+    return tuplehash_digest_wide(
+        136, items, out_len, custom, true);
+}
+fn hash_kmac_stream_new_wide(rate: Int, key: &List<Int>,
+        out_len: Int, custom: &List<Int>, xof: Bool)
+        -> Option<HashKeccakStream> {
+    if out_len < 0 || out_len > HASH_WIDE_MAX_OUTPUT
+        || !hash_bytes_valid(key) {
+        return Option::None;
+    }
+    var stream = match hash_cshake_stream_new(rate,
+            &hash_bytes_of_string(&"KMAC"), custom) {
+        Some(s) => s,
+        None => { return Option::None; }
+    };
+    let key_block = hash_bytepad(
+        &hash_encode_string(key), rate);
+    if !hash_keccak_stream_update_bytes(
+            &mut stream, &key_block) {
+        return Option::None;
+    }
+    var encoded = out_len * 8;
+    if xof {
+        encoded = 0;
+    }
+    stream.pending = hash_right_encode(encoded);
+    return Option::Some(stream);
+}
+fn kmac128_stream_new_wide(key: &List<Int>, out_len: Int,
+        custom: &List<Int>) -> Option<HashKeccakStream> {
+    return hash_kmac_stream_new_wide(
+        168, key, out_len, custom, false);
+}
+fn kmac256_stream_new_wide(key: &List<Int>, out_len: Int,
+        custom: &List<Int>) -> Option<HashKeccakStream> {
+    return hash_kmac_stream_new_wide(
+        136, key, out_len, custom, false);
+}
+fn kmac128_xof_stream_new_wide(key: &List<Int>,
+        custom: &List<Int>) -> Option<HashKeccakStream> {
+    return hash_kmac_stream_new_wide(
+        168, key, 0, custom, true);
+}
+fn kmac256_xof_stream_new_wide(key: &List<Int>,
+        custom: &List<Int>) -> Option<HashKeccakStream> {
+    return hash_kmac_stream_new_wide(
+        136, key, 0, custom, true);
+}
+fn hash_kmac_digest_wide(rate: Int, key: &List<Int>,
+        data: &List<Int>, out_len: Int, custom: &List<Int>,
+        xof: Bool) -> Option<List<Int>> {
+    if out_len < 1 || out_len > HASH_WIDE_MAX_OUTPUT {
+        return Option::None;
+    }
+    var stream = match hash_kmac_stream_new_wide(
+            rate, key, out_len, custom, xof) {
+        Some(s) => s,
+        None => { return Option::None; }
+    };
+    if !hash_keccak_stream_update_bytes(&mut stream, data) {
+        return Option::None;
+    }
+    return hash_keccak_stream_squeeze_all_wide(
+        &mut stream, out_len);
+}
+fn kmac128_digest_wide(key: &List<Int>, data: &List<Int>,
+        out_len: Int, custom: &List<Int>)
+        -> Option<List<Int>> {
+    return hash_kmac_digest_wide(
+        168, key, data, out_len, custom, false);
+}
+fn kmac256_digest_wide(key: &List<Int>, data: &List<Int>,
+        out_len: Int, custom: &List<Int>)
+        -> Option<List<Int>> {
+    return hash_kmac_digest_wide(
+        136, key, data, out_len, custom, false);
+}
+fn kmac128_xof_digest_wide(key: &List<Int>,
+        data: &List<Int>, out_len: Int, custom: &List<Int>)
+        -> Option<List<Int>> {
+    return hash_kmac_digest_wide(
+        168, key, data, out_len, custom, true);
+}
+fn kmac256_xof_digest_wide(key: &List<Int>,
+        data: &List<Int>, out_len: Int, custom: &List<Int>)
+        -> Option<List<Int>> {
+    return hash_kmac_digest_wide(
+        136, key, data, out_len, custom, true);
+}
+// ParallelHash clone and non-consuming final. The ext
+// final works on a clone, so a stream can be finalised,
+// updated further and finalised again; its output cap is
+// the wide 256 MiB. The original consuming final and its
+// 64 MiB cap are unchanged.
+fn parallelhash_stream_clone(stream: &ParallelHashStream)
+        -> ParallelHashStream {
+    var buffer: List<Int> = [];
+    var i = 0;
+    while i < stream.buffer.len() {
+        buffer.push(stream.buffer[i]);
+        i = i + 1;
+    }
+    var combined: List<Int> = [];
+    i = 0;
+    while i < stream.combined.len() {
+        combined.push(stream.combined[i]);
+        i = i + 1;
+    }
+    var custom: List<Int> = [];
+    i = 0;
+    while i < stream.custom.len() {
+        custom.push(stream.custom[i]);
+        i = i + 1;
+    }
+    return ParallelHashStream {
+        rate: stream.rate, leaf_len: stream.leaf_len,
+        block_size: stream.block_size, buffer: buffer,
+        combined: combined, blocks: stream.blocks,
+        total: stream.total, out_len: stream.out_len,
+        custom: custom
+    };
+}
+fn parallelhash_stream_new_wide(rate: Int, block_size: Int,
+        out_len: Int, custom: &List<Int>)
+        -> Option<ParallelHashStream> {
+    if block_size < 1 || block_size > HASH_WIDE_MAX_OUTPUT
+        || out_len < 0 || out_len > HASH_WIDE_MAX_OUTPUT
+        || !hash_bytes_valid(custom) {
+        return Option::None;
+    }
+    var leaf_len = 32;
+    if rate == 136 {
+        leaf_len = 64;
+    }
+    var custom_copy: List<Int> = [];
+    var i = 0;
+    while i < custom.len() {
+        custom_copy.push(custom[i]);
+        i = i + 1;
+    }
+    return Option::Some(ParallelHashStream {
+        rate: rate, leaf_len: leaf_len,
+        block_size: block_size, buffer: [],
+        combined: hash_left_encode(block_size),
+        blocks: 0, total: 0, out_len: out_len,
+        custom: custom_copy
+    });
+}
+fn parallelhash128_stream_new_wide(block_size: Int,
+        out_len: Int, custom: &List<Int>)
+        -> Option<ParallelHashStream> {
+    return parallelhash_stream_new_wide(
+        168, block_size, out_len, custom);
+}
+fn parallelhash256_stream_new_wide(block_size: Int,
+        out_len: Int, custom: &List<Int>)
+        -> Option<ParallelHashStream> {
+    return parallelhash_stream_new_wide(
+        136, block_size, out_len, custom);
+}
+fn parallelhash_stream_final_ext(
+        stream: &ParallelHashStream, out_len: Int)
+        -> Option<List<Int>> {
+    var work = parallelhash_stream_clone(stream);
+    var want = out_len;
+    if work.out_len > 0 {
+        want = work.out_len;
+    }
+    if want < 1 || want > HASH_WIDE_MAX_OUTPUT {
+        return Option::None;
+    }
+    if work.buffer.len() > 0 {
+        var block: List<Int> = [];
+        var i = 0;
+        while i < work.buffer.len() {
+            block.push(work.buffer[i]);
+            i = i + 1;
+        }
+        work.buffer = [];
+        if !parallelhash_stream_leaf(&mut work, &block) {
+            return Option::None;
+        }
+    }
+    var input = hash_concat_bytes(&work.combined,
+        &hash_right_encode(work.blocks));
+    input = hash_concat_bytes(&input,
+        &hash_right_encode(work.out_len * 8));
+    return hash_cshake_digest_wide(work.rate, &input, want,
+        &hash_bytes_of_string(&"ParallelHash"),
+        &work.custom);
+}
+fn parallelhash_stream_final_hex_ext(
+        stream: &ParallelHashStream, out_len: Int)
+        -> Option<String> {
+    return match parallelhash_stream_final_ext(
+            stream, out_len) {
+        Some(digest) => hash_digest_hex(&digest),
+        None => Option::None
+    };
+}
+fn parallelhash_digest_wide(rate: Int, data: &List<Int>,
+        block_size: Int, out_len: Int, custom: &List<Int>,
+        xof: Bool) -> Option<List<Int>> {
+    var encoded = out_len;
+    if xof {
+        encoded = 0;
+    }
+    var stream = match parallelhash_stream_new_wide(
+            rate, block_size, encoded, custom) {
+        Some(s) => s,
+        None => { return Option::None; }
+    };
+    if !parallelhash_stream_update_bytes(&mut stream, data) {
+        return Option::None;
+    }
+    return parallelhash_stream_final_ext(&stream, out_len);
+}
+fn parallelhash128_digest_wide(data: &List<Int>,
+        block_size: Int, out_len: Int, custom: &List<Int>)
+        -> Option<List<Int>> {
+    return parallelhash_digest_wide(
+        168, data, block_size, out_len, custom, false);
+}
+fn parallelhash256_digest_wide(data: &List<Int>,
+        block_size: Int, out_len: Int, custom: &List<Int>)
+        -> Option<List<Int>> {
+    return parallelhash_digest_wide(
+        136, data, block_size, out_len, custom, false);
+}
+fn parallelhash128_xof_digest_wide(data: &List<Int>,
+        block_size: Int, out_len: Int, custom: &List<Int>)
+        -> Option<List<Int>> {
+    return parallelhash_digest_wide(
+        168, data, block_size, out_len, custom, true);
+}
+fn parallelhash256_xof_digest_wide(data: &List<Int>,
+        block_size: Int, out_len: Int, custom: &List<Int>)
+        -> Option<List<Int>> {
+    return parallelhash_digest_wide(
+        136, data, block_size, out_len, custom, true);
+}
+// SipHash with wide round counts: c and d each 1..1024.
+// The stream returned is an ordinary SipHashStream, so
+// update/clone/final work as before; only construction
+// and the one-shot forms are new.
+fn siphash_stream_new_wide(key: &List<Int>, c_rounds: Int,
+        d_rounds: Int) -> Option<SipHashStream> {
+    if key.len() != 16 || !hash_bytes_valid(key)
+        || c_rounds < 1
+        || c_rounds > SIPHASH_WIDE_MAX_ROUNDS
+        || d_rounds < 1
+        || d_rounds > SIPHASH_WIDE_MAX_ROUNDS {
+        return Option::None;
+    }
+    var k0 = 0;
+    var k1 = 0;
+    var i = 7;
+    while i >= 0 {
+        k0 = (k0 << 8) | key[i];
+        k1 = (k1 << 8) | key[8 + i];
+        i = i - 1;
+    }
+    return Option::Some(SipHashStream {
+        v: [k0 ^ 8317987319222330741,
+            k1 ^ 7237128888997146477,
+            k0 ^ 7816392313619706465,
+            k1 ^ 8387220255154660723],
+        buffer: [], total: 0,
+        c_rounds: c_rounds, d_rounds: d_rounds
+    });
+}
+fn siphash_digest_wide(key: &List<Int>, data: &List<Int>,
+        c_rounds: Int, d_rounds: Int, words: Int)
+        -> Option<List<Int>> {
+    if words < 1 || words > 2 {
+        return Option::None;
+    }
+    var stream = match siphash_stream_new_wide(
+            key, c_rounds, d_rounds) {
+        Some(s) => s,
+        None => { return Option::None; }
+    };
+    if !siphash_stream_update_bytes(&mut stream, data) {
+        return Option::None;
+    }
+    return Option::Some(siphash_words_to_bytes(
+        &siphash_stream_final_words(&stream, words)));
+}
+fn siphash_hex_wide(key: &String, data: &String,
+        c_rounds: Int, d_rounds: Int) -> Option<String> {
+    return match siphash_digest_wide(
+            &hash_bytes_of_string(key),
+            &hash_bytes_of_string(data),
+            c_rounds, d_rounds, 1) {
+        Some(digest) => hash_digest_hex(&digest),
+        None => Option::None
+    };
+}
+fn siphash128_hex_wide(key: &String, data: &String,
+        c_rounds: Int, d_rounds: Int) -> Option<String> {
+    return match siphash_digest_wide(
+            &hash_bytes_of_string(key),
+            &hash_bytes_of_string(data),
+            c_rounds, d_rounds, 2) {
+        Some(digest) => hash_digest_hex(&digest),
+        None => Option::None
+    };
+}

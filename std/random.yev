@@ -7,7 +7,9 @@
 // 2^64 - 1 for any non-zero state. This is a fast statistical
 // PRNG for games, simulations, and shuffling -- it is NOT
 // cryptographically secure and must not be used for keys, tokens,
-// or gambling-grade draws.
+// or gambling-grade draws. closure21-c adds the rng_secure_*
+// surface drawing from the OS CSPRNG (getrandom) with no
+// fallback, for exactly those uses.
 //
 // Bounded integers use rejection sampling over 32-bit draws, so
 // rng_range is unbiased (no modulo bias) for ranges up to 2^32.
@@ -901,4 +903,307 @@ fn rng_state_import(text: &String) -> Option<Rng> {
         return Option::None;
     }
     return Option::Some(Rng { state: state });
+}
+
+// ---------- closure21-c: cryptographic random (OS CSPRNG) ----------
+// The xorshift Rng above stays a statistical PRNG. This surface
+// draws directly from the operating system CSPRNG through the
+// os_random builtin (getrandom(2) on Linux/Android), the same
+// source std/crypto's crypto_os_random uses. There is NO
+// fallback: when the OS cannot supply bytes every function
+// here returns None rather than degrading to the PRNG, the
+// clock, or a seed. Use these for keys, tokens, nonces and
+// unguessable identifiers.
+fn rng_secure_bytes(n: Int) -> Option<String> {
+    if n < 1 || n > 1048576 {
+        return Option::None;
+    }
+    let raw = os_random(n);
+    if raw.len() != n {
+        return Option::None;
+    }
+    return Option::Some(raw.slice(0, raw.len()));
+}
+fn rng_secure_byte_list(n: Int) -> Option<List<Int> > {
+    return match rng_secure_bytes(n) {
+        Some(raw) => {
+            var out: List<Int> = [];
+            var i = 0;
+            while i < raw.len() {
+                out.push(raw.byte_at(i));
+                i = i + 1;
+            }
+            Option::Some(out)
+        },
+        None => Option::None
+    };
+}
+// One 64-bit draw as a signed Int (full range, sign included).
+fn rng_secure_u64() -> Option<Int> {
+    return match rng_secure_bytes(8) {
+        Some(raw) => {
+            var value = 0;
+            var i = 0;
+            while i < 8 {
+                value = (value << 8) | raw.byte_at(i);
+                i = i + 1;
+            }
+            Option::Some(value)
+        },
+        None => Option::None
+    };
+}
+// Unbiased draw in [lo, hi) by rejection sampling over 32-bit
+// CSPRNG words, for widths up to 2^32. None for an empty or
+// over-wide range or when the OS source fails.
+fn rng_secure_range(lo: Int, hi: Int) -> Option<Int> {
+    if hi <= lo || hi - lo > 4294967296 {
+        return Option::None;
+    }
+    let width = hi - lo;
+    if width == 4294967296 {
+        return match rng_secure_bytes(4) {
+            Some(raw) => Option::Some(lo
+                + raw.byte_at(0) * 16777216
+                + raw.byte_at(1) * 65536
+                + raw.byte_at(2) * 256 + raw.byte_at(3)),
+            None => Option::None
+        };
+    }
+    let limit = 4294967296 - (4294967296 % width);
+    var done = false;
+    var result = lo;
+    while !done {
+        match rng_secure_bytes(4) {
+            Some(raw) => {
+                let draw = raw.byte_at(0) * 16777216
+                    + raw.byte_at(1) * 65536
+                    + raw.byte_at(2) * 256 + raw.byte_at(3);
+                if draw < limit {
+                    result = lo + (draw % width);
+                    done = true;
+                }
+            },
+            None => { return Option::None; }
+        };
+    }
+    return Option::Some(result);
+}
+fn rng_secure_bool() -> Option<Bool> {
+    return match rng_secure_range(0, 2) {
+        Some(v) => Option::Some(v == 1),
+        None => Option::None
+    };
+}
+// Lowercase hex of `digits` CSPRNG hex digits (a token form).
+fn rng_secure_hex(digits: Int) -> Option<String> {
+    if digits < 1 || digits > 2097152 {
+        return Option::None;
+    }
+    let byte_count = (digits + 1) / 2;
+    return match rng_secure_bytes(byte_count) {
+        Some(raw) => {
+            let hex = "0123456789abcdef";
+            var out = "";
+            var i = 0;
+            while i < digits {
+                let b = raw.byte_at(i / 2);
+                var nibble = b % 16;
+                if i % 2 == 0 {
+                    nibble = b / 16;
+                }
+                out = out + hex.slice(nibble, nibble + 1);
+                i = i + 1;
+            }
+            Option::Some(out)
+        },
+        None => Option::None
+    };
+}
+// RFC 4122 version-4 UUID from CSPRNG bytes: unguessable,
+// unlike rng_uuid_v4.
+fn rng_secure_uuid_v4() -> Option<String> {
+    return match rng_secure_byte_list(16) {
+        Some(drawn) => {
+            var bytes = drawn;
+            bytes[6] = (bytes[6] & 15) | 64;
+            bytes[8] = (bytes[8] & 63) | 128;
+            let digits = "0123456789abcdef";
+            var out = "";
+            var i = 0;
+            while i < 16 {
+                if i == 4 || i == 6 || i == 8 || i == 10 {
+                    out = out + "-";
+                }
+                out = out
+                    + digits.slice(bytes[i] / 16, bytes[i] / 16 + 1);
+                out = out
+                    + digits.slice(bytes[i] % 16, bytes[i] % 16 + 1);
+                i = i + 1;
+            }
+            Option::Some(out)
+        },
+        None => Option::None
+    };
+}
+// A statistical Rng seeded from the CSPRNG, for callers that
+// need a fast stream whose seed must be unpredictable. The
+// stream itself is still xorshift: reseeding does not make
+// outputs cryptographic, and the state can be recovered from
+// outputs. None when the OS source fails.
+fn rng_new_secure() -> Option<Rng> {
+    return match rng_secure_u64() {
+        Some(seed) => Option::Some(rng_new(seed)),
+        None => Option::None
+    };
+}
+// Fisher-Yates shuffle driven by CSPRNG draws (for draws where
+// the permutation itself must be unguessable). Rollback-safe
+// since closure23-e: the list is snapshotted before the first
+// swap and restored if the OS source fails mid-shuffle, so on
+// false the list is exactly as it was and the caller may retry
+// or keep using it (the pre-closure23 form left swaps already
+// made in place). Draws and swaps on the success path are
+// unchanged. The atomic forms below pre-draw instead; both
+// guarantee an untouched list on failure.
+fn rng_secure_shuffle_ints(xs: &mut List<Int>) -> Bool {
+    var snapshot: List<Int> = [];
+    var k = 0;
+    while k < xs.len() {
+        snapshot.push(xs[k]);
+        k = k + 1;
+    }
+    var i = xs.len() - 1;
+    while i > 0 {
+        match rng_secure_range(0, i + 1) {
+            Some(j) => {
+                let held = xs[i];
+                xs[i] = xs[j];
+                xs[j] = held;
+            },
+            None => {
+                k = 0;
+                while k < xs.len() {
+                    xs[k] = snapshot[k];
+                    k = k + 1;
+                }
+                return false;
+            }
+        };
+        i = i - 1;
+    }
+    return true;
+}
+// The strings form of the original shuffle, with the same
+// rollback guarantee (closure23-e; previously only the atomic
+// strings form existed).
+fn rng_secure_shuffle_strings(xs: &mut List<String>) -> Bool {
+    var snapshot: List<String> = [];
+    var k = 0;
+    while k < xs.len() {
+        snapshot.push(xs[k].slice(0, xs[k].len()));
+        k = k + 1;
+    }
+    var i = xs.len() - 1;
+    while i > 0 {
+        match rng_secure_range(0, i + 1) {
+            Some(j) => {
+                let held = xs[i].slice(0, xs[i].len());
+                xs[i] = xs[j].slice(0, xs[j].len());
+                xs[j] = held;
+            },
+            None => {
+                k = 0;
+                while k < xs.len() {
+                    xs[k] = snapshot[k].slice(
+                        0, snapshot[k].len());
+                    k = k + 1;
+                }
+                return false;
+            }
+        };
+        i = i - 1;
+    }
+    return true;
+}
+
+// ---------- closure22-d: atomic secure shuffle (pre-draw) ------
+// rng_secure_shuffle_ints above swaps as it draws, so an OS
+// failure mid-shuffle leaves a partially permuted list. The
+// atomic forms pre-draw every Fisher-Yates index first and only
+// then swap: on failure (false / None) the input list is
+// guaranteed untouched, so the caller can retry or keep using
+// it. Draws are the same unbiased rng_secure_range rejection
+// sampling; no fallback on OS failure.
+fn rng_secure_shuffle_ints_atomic(xs: &mut List<Int>) -> Bool {
+    var draws: List<Int> = [];
+    var i = xs.len() - 1;
+    while i > 0 {
+        match rng_secure_range(0, i + 1) {
+            Some(j) => { draws.push(j); },
+            None => { return false; }
+        };
+        i = i - 1;
+    }
+    var at = 0;
+    i = xs.len() - 1;
+    while i > 0 {
+        let j = draws[at];
+        let held = xs[i];
+        xs[i] = xs[j];
+        xs[j] = held;
+        at = at + 1;
+        i = i - 1;
+    }
+    return true;
+}
+fn rng_secure_shuffle_strings_atomic(
+        xs: &mut List<String>) -> Bool {
+    var draws: List<Int> = [];
+    var i = xs.len() - 1;
+    while i > 0 {
+        match rng_secure_range(0, i + 1) {
+            Some(j) => { draws.push(j); },
+            None => { return false; }
+        };
+        i = i - 1;
+    }
+    var at = 0;
+    i = xs.len() - 1;
+    while i > 0 {
+        let j = draws[at];
+        let held = xs[i].slice(0, xs[i].len());
+        xs[i] = xs[j].slice(0, xs[j].len());
+        xs[j] = held;
+        at = at + 1;
+        i = i - 1;
+    }
+    return true;
+}
+// Copying form: None on OS failure, input never modified.
+fn rng_secure_shuffled_ints(xs: &List<Int>)
+        -> Option<List<Int> > {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < xs.len() {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    if rng_secure_shuffle_ints_atomic(&mut out) {
+        return Option::Some(out);
+    }
+    return Option::None;
+}
+fn rng_secure_shuffled_strings(xs: &List<String>)
+        -> Option<List<String> > {
+    var out: List<String> = [];
+    var i = 0;
+    while i < xs.len() {
+        out.push(xs[i].slice(0, xs[i].len()));
+        i = i + 1;
+    }
+    if rng_secure_shuffle_strings_atomic(&mut out) {
+        return Option::Some(out);
+    }
+    return Option::None;
 }

@@ -1391,3 +1391,241 @@ fn msess_decode(text: &String) -> Option<MsessSession> {
     }
     return Option::Some(s);
 }
+
+// ---------- closure21-d stage 9: supported-actions decision ----------
+// Which transport controls a lock screen / notification /
+// headset may offer right now, as a bit mask. This is a pure
+// query: unlike probing with msess_remote_command it mutates
+// nothing and never increments rejected_commands, and every
+// bit agrees with what the command would actually do (play is
+// not offered while already playing, next is not offered at
+// the end of the active order, nothing is offered in ERROR).
+// Decision logic only -- rendering the controls and routing
+// the OS media buttons is the platform adapter's job.
+const MSESS_ACT_PLAY: Int = 1;
+const MSESS_ACT_PAUSE: Int = 2;
+const MSESS_ACT_STOP: Int = 4;
+const MSESS_ACT_SEEK: Int = 8;
+const MSESS_ACT_NEXT: Int = 16;
+const MSESS_ACT_PREVIOUS: Int = 32;
+const MSESS_ACT_FORWARD: Int = 64;
+const MSESS_ACT_BACK: Int = 128;
+fn msess_supported_actions(s: &MsessSession) -> Int {
+    if !msess_has_current(s) || s.state == MSESS_ERROR
+        || s.state == MSESS_IDLE || s.state == MSESS_STOPPED {
+        return 0;
+    }
+    let view = msess_lock_view(s);
+    var mask = MSESS_ACT_STOP | MSESS_ACT_SEEK
+        | MSESS_ACT_FORWARD | MSESS_ACT_BACK;
+    if view.can_play {
+        mask = mask | MSESS_ACT_PLAY;
+    }
+    if view.can_pause {
+        mask = mask | MSESS_ACT_PAUSE;
+    }
+    if view.can_next {
+        mask = mask | MSESS_ACT_NEXT;
+    }
+    if view.can_previous {
+        mask = mask | MSESS_ACT_PREVIOUS;
+    }
+    return mask;
+}
+// Would this remote command be accepted right now? Answered
+// from the supported-actions mask, so asking never changes
+// state or the rejected count. Toggle is supported when
+// either direction of it is.
+fn msess_can_command(s: &MsessSession, command: Int) -> Bool {
+    let mask = msess_supported_actions(s);
+    if command == MSESS_CMD_PLAY {
+        return (mask & MSESS_ACT_PLAY) != 0;
+    }
+    if command == MSESS_CMD_PAUSE {
+        return (mask & MSESS_ACT_PAUSE) != 0;
+    }
+    if command == MSESS_CMD_TOGGLE {
+        return (mask & (MSESS_ACT_PLAY | MSESS_ACT_PAUSE)) != 0;
+    }
+    if command == MSESS_CMD_NEXT {
+        return (mask & MSESS_ACT_NEXT) != 0;
+    }
+    if command == MSESS_CMD_PREVIOUS {
+        return (mask & MSESS_ACT_PREVIOUS) != 0;
+    }
+    if command == MSESS_CMD_FORWARD_10S {
+        return (mask & MSESS_ACT_FORWARD) != 0;
+    }
+    if command == MSESS_CMD_BACK_10S {
+        return (mask & MSESS_ACT_BACK) != 0;
+    }
+    if command == MSESS_CMD_STOP {
+        return (mask & MSESS_ACT_STOP) != 0;
+    }
+    return false;
+}
+// Ids that will play after the current item, in active order
+// (shuffle-aware), at most max_count of them (clamped to
+// 1000; max_count <= 0 previews nothing). Repeat-one previews
+// the current item once -- that is what auto-advance does.
+// Repeat-all wraps around the order, so a preview longer than
+// the queue repeats the cycle, exactly as playback would.
+// Repeat-off stops at the end of the order.
+fn msess_upcoming_ids(s: &MsessSession,
+                      max_count: Int) -> List<Int> {
+    var out: List<Int> = [];
+    if msess_has_current(s) && max_count > 0 {
+        var limit = max_count;
+        if limit > 1000 {
+            limit = 1000;
+        }
+        if s.repeat_mode == MSESS_REPEAT_ONE {
+            out.push(s.queue[s.current].id);
+        } else {
+            var order: List<Int> = [];
+            if s.shuffle
+                && s.shuffle_order.len() == s.queue.len() {
+                var i = 0;
+                while i < s.shuffle_order.len() {
+                    order.push(s.shuffle_order[i]);
+                    i = i + 1;
+                }
+            } else {
+                var j = 0;
+                while j < s.queue.len() {
+                    order.push(j);
+                    j = j + 1;
+                }
+            }
+            var at = 0 - 1;
+            var k = 0;
+            while k < order.len() {
+                if order[k] == s.current {
+                    at = k;
+                }
+                k = k + 1;
+            }
+            var step = 1;
+            var done = at < 0;
+            while !done && out.len() < limit {
+                var pos = at + step;
+                if pos >= order.len() {
+                    if s.repeat_mode != MSESS_REPEAT_ALL {
+                        done = true;
+                    } else {
+                        pos = pos % order.len();
+                    }
+                }
+                if !done {
+                    let idx = order[pos];
+                    if idx >= 0 && idx < s.queue.len() {
+                        out.push(s.queue[idx].id);
+                    }
+                    step = step + 1;
+                }
+            }
+        }
+    }
+    return out;
+}
+// Is anything actually audible right now: playing (buffering
+// renders silence), unmuted, and above zero effective volume
+// after ducking. A ducked session is still audible; a muted
+// or zero-volume one is not, however PLAYING it claims to be.
+fn msess_is_audible(s: &MsessSession) -> Bool {
+    return s.state == MSESS_PLAYING
+        && msess_effective_volume(s) > 0;
+}
+fn msess_queue_total_ms(s: &MsessSession) -> Int {
+    var total = 0;
+    var i = 0;
+    while i < s.queue.len() {
+        total = total + s.queue[i].duration_ms;
+        i = i + 1;
+    }
+    return total;
+}
+// Progress through the whole queue in milli-units (0..1000)
+// under repeat-off semantics: durations before the current
+// item in the active order plus the position inside it, over
+// the queue total. -1 when nothing is selected. Durations are
+// milliseconds, so elapsed*1000 stays far from Int overflow
+// for any real queue.
+fn msess_queue_progress_milli(s: &MsessSession) -> Int {
+    if !msess_has_current(s) {
+        return 0 - 1;
+    }
+    let total = msess_queue_total_ms(s);
+    if total <= 0 {
+        return 0 - 1;
+    }
+    var elapsed = s.position_ms;
+    if elapsed > s.queue[s.current].duration_ms {
+        elapsed = s.queue[s.current].duration_ms;
+    }
+    if elapsed < 0 {
+        elapsed = 0;
+    }
+    if s.shuffle && s.shuffle_order.len() == s.queue.len() {
+        let at = msess_order_position(s);
+        var i = 0;
+        while i < at {
+            let idx = s.shuffle_order[i];
+            if idx >= 0 && idx < s.queue.len() {
+                elapsed = elapsed + s.queue[idx].duration_ms;
+            }
+            i = i + 1;
+        }
+    } else {
+        var j = 0;
+        while j < s.current {
+            elapsed = elapsed + s.queue[j].duration_ms;
+            j = j + 1;
+        }
+    }
+    if elapsed >= total {
+        return 1000;
+    }
+    return elapsed * 1000 / total;
+}
+
+// ---- closure22: relative-seek target preview ----
+// Where a relative seek (the lock-screen +/-10s buttons,
+// a scrubber drag) would land, decided without mutating
+// anything: -1 exactly when msess_seek would reject
+// (no current item, or IDLE/STOPPED/ERROR), otherwise
+// position + delta clamped to [0, duration] exactly as
+// msess_seek clamps. Asking never changes state and
+// never increments rejected_commands, so a UI can show
+// the target while scrubbing. Decision logic only:
+// rendering and routing OS media buttons is the
+// adapter's job.
+fn msess_seek_target_ms(s: &MsessSession,
+                        delta_ms: Int) -> Int {
+    if !msess_has_current(s) || s.state == MSESS_IDLE
+        || s.state == MSESS_STOPPED
+        || s.state == MSESS_ERROR {
+        return 0 - 1;
+    }
+    var target = s.position_ms + delta_ms;
+    if target < 0 {
+        target = 0;
+    }
+    let duration = msess_duration_ms(s);
+    if target > duration {
+        target = duration;
+    }
+    return target;
+}
+// Would that relative seek land on the exact end (and so
+// complete the item while playing, or park ENDED while
+// paused, per msess_seek)? False when the seek itself
+// would be rejected.
+fn msess_seek_would_complete(s: &MsessSession,
+                             delta_ms: Int) -> Bool {
+    let target = msess_seek_target_ms(s, delta_ms);
+    if target < 0 {
+        return false;
+    }
+    return target == msess_duration_ms(s);
+}
