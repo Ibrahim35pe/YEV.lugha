@@ -304,6 +304,10 @@ pub struct Program {
     /// no longer contains the source form; in a
     /// source-preserving parse (`Parser::preserve_source`, the
     /// formatter's parse) `items` carries the written form.
+    // Retained parse-mode record (see doc above); the
+    // formatter distinguishes the two parses by `items`
+    // content today, this flag is the explicit marker.
+    #[allow(dead_code)]
     pub meta_expanded: bool,
 }
 
@@ -331,14 +335,6 @@ pub struct Annotation {
 pub enum AnnArg {
     Ident(String, Span),
     Str(String, Span),
-}
-
-impl AnnArg {
-    pub fn span(&self) -> Span {
-        match self {
-            AnnArg::Ident(_, span) | AnnArg::Str(_, span) => *span,
-        }
-    }
 }
 
 /// Prefix of synthetic metaprogramming constants (see above).

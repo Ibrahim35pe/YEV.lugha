@@ -232,6 +232,12 @@ pub const NET12_BUILTINS: &[(&str, &str, &str, &str)] = &[
     ("net_clear_error", "", "I", "yev_rt_net_clear_error"),
     ("net_idna_to_ascii", "S", "S", "yev_rt_net_idna_to_ascii"),
     ("net_search_domains", "", "S", "yev_rt_net_search_domains"),
+    (
+        "net_dnssec_last_status",
+        "",
+        "I",
+        "yev_rt_net_dnssec_last_status",
+    ),
     ("tcp_connect_happy", "SIII", "I", "yev_rt_tcp_connect_happy"),
     ("tcp_connect_start", "SI", "I", "yev_rt_tcp_connect_start"),
     (
@@ -1035,6 +1041,9 @@ pub struct ClassFieldInfo {
     pub vis: Visibility,
     pub default: Option<Expr>,
     pub span: Span,
+    // Declaring owner, recorded for diagnostics/LSP
+    // attribution; layout uses the field order today.
+    #[allow(dead_code)]
     pub declaring: String,
 }
 
@@ -1050,6 +1059,9 @@ pub struct ClassMethodInfo {
     pub is_final: bool,
     pub is_override: bool,
     pub from_trait: bool,
+    // Provenance (class body vs impl block), recorded
+    // for diagnostics; resolution does not branch on it.
+    #[allow(dead_code)]
     pub in_class_body: bool,
     pub span: Span,
     pub declaring: String,
@@ -1077,6 +1089,10 @@ impl ClassMethodInfo {
 /// `Item::Class`. See docs/INHERITANCE.md.
 #[derive(Clone, Debug)]
 pub struct ClassInfo {
+    // The class name duplicates the registry key;
+    // kept so a ClassInfo is self-describing in
+    // diagnostics/debug output.
+    #[allow(dead_code)]
     pub name: String,
     pub span: Span,
     pub parent: Option<String>,
@@ -2037,15 +2053,6 @@ impl Checker {
             .collect()
     }
 
-    /// Is `name` a generic-class template-checking instance
-    /// (its type arguments still contain a parameter)?
-    pub fn is_param_instance(&self, name: &str) -> bool {
-        self.classes
-            .get(name)
-            .map(|i| i.type_args.iter().any(type_contains_param))
-            .unwrap_or(false)
-    }
-
     /// Least upper bound of two class types, if they share an
     /// ancestor class.
     fn class_lub(&self, a: &str, b: &str) -> Option<String> {
@@ -2258,19 +2265,6 @@ impl Checker {
             }
         }
         None
-    }
-
-    /// Signature of `method` on concrete owner `owner`, with
-    /// generic type parameters substituted from the instance
-    /// (`Box<Int>` -> the `impl Box` signature at `Int`), the
-    /// same substitution `property_sig` applies. Returns the
-    /// declaring owner and the substituted signature. Used by
-    /// compound assignment and index `get`/`set` places, which
-    /// call the method on an already-evaluated receiver temp
-    /// instead of going through a source-level method call.
-    pub fn method_sig_for(&self, owner: &str, method: &str) -> Option<(String, FnSig)> {
-        self.method_sig_for_args(owner, method, &[])
-            .map(|(decl, sig, _)| (decl, sig))
     }
 
     /// `method_sig_for` choosing among same-name operator
@@ -12393,10 +12387,6 @@ impl Checker {
             }
             _ => {}
         }
-    }
-
-    fn check_fn(&mut self, f: &FnDecl) {
-        self.check_fn_as(f, &f.name.clone());
     }
 
     fn check_fn_as(&mut self, f: &FnDecl, key: &str) {
