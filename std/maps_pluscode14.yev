@@ -380,3 +380,61 @@ fn maps14_plus_code_recover_nearest(code_in: &String,
     let adjusted = MapsPoint { lat: lat, lon: lon };
     return maps_plus_code_encode(&adjusted, length);
 }
+
+// ------------------------------------------------------------
+// Stable aliases (closure36-a): this unit's public names
+// historically carry the closure-batch number that added
+// them (e.g. the `11` in `dns11_...`). The names below are
+// the stable, batch-free spellings; each is a pure alias
+// (type alias, constant alias, or one-line forwarding
+// function) for the original, which keeps working
+// unchanged (additions only). Prefer the stable spelling
+// in new code. Note: a type alias names the type (usable
+// in signatures) but struct literals still use the
+// original struct name. 14 aliases in this unit.
+fn maps_upper(code: &String) -> String {
+    return maps14_upper(code);
+}
+fn maps_separator_at(code: &String) -> Int {
+    return maps14_separator_at(code);
+}
+fn maps_plus_code_is_short(code: &String) -> Bool {
+    return maps14_plus_code_is_short(code);
+}
+fn maps_plus_code_is_full(code: &String) -> Bool {
+    return maps14_plus_code_is_full(code);
+}
+fn maps_plus_code_is_padded(code: &String) -> Bool {
+    return maps14_plus_code_is_padded(code);
+}
+fn maps_plus_code_length(code_in: &String) -> Int {
+    return maps14_plus_code_length(code_in);
+}
+type MapsCodeArea = Maps14CodeArea;
+fn maps_bad_area() -> Maps14CodeArea {
+    return maps14_bad_area();
+}
+fn maps_plus_code_area(code_in: &String) -> Maps14CodeArea {
+    return maps14_plus_code_area(code_in);
+}
+fn maps_plus_code_contains(code: &String, point: &MapsPoint) -> Bool {
+    return maps14_plus_code_contains(code, point);
+}
+fn maps_latitude_precision(length: Int) -> Float {
+    return maps14_latitude_precision(length);
+}
+fn maps_plus_code_shorten(
+    code_in: &String,
+    reference: &MapsPoint
+) -> String {
+    return maps14_plus_code_shorten(code_in, reference);
+}
+fn maps_clip_lat(lat: Float) -> Float {
+    return maps14_clip_lat(lat);
+}
+fn maps_plus_code_recover_nearest(
+    code_in: &String,
+    reference: &MapsPoint
+) -> String {
+    return maps14_plus_code_recover_nearest(code_in, reference);
+}

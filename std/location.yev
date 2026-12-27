@@ -19,6 +19,15 @@
 // are logical milliseconds supplied by the caller.
 
 // ---- outcomes ----
+//
+// Adapter status (closure36-c): DECISION LAYER ONLY in std.
+// A real LocationManager subscription exists in
+// android/java/com/yev/tasks/YevHardwareSessions.java
+// (startLocation, compile-verified) but nothing instantiates
+// or calls it, the Tasks manifest declares no location
+// permission, and there is no generic YEV-facing location
+// channel yet; the C bridge only probes location/GPS
+// hardware and permission facts.
 const LOC_OK: Int = 1;
 const LOC_DENIED: Int = 2;
 const LOC_UNAVAILABLE: Int = 3;

@@ -21,6 +21,12 @@
 //     pressure, battery saver) and up slow (well under
 //     budget plus a cooldown) -- hysteresis, no oscillation.
 //   * Texture caps per tier are respected before allocation.
+//
+// Adapter status (closure36-c): DECISION LAYER ONLY. The C
+// bridge probes GLES version and Vulkan feature presence and
+// computes a tier ceiling; the renderer is software RGB.
+// No GLES/Vulkan renderer exists yet, so no tier above
+// software is ever actually selected for drawing.
 
 const GPU_SOFTWARE: Int = 0;
 const GPU_GLES2: Int = 1;

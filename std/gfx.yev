@@ -636,9 +636,11 @@ fn gfx_isqrt(n: Int) -> Int {
 // smaller scales draw nothing and measure 0). ASCII printable
 // characters have real glyphs (lowercase included); any other byte
 // draws the '?' glyph. '\n' starts a new line, '\t' advances four
-// character cells, '\r' is ignored. There is no shaping, kerning,
-// or non-ASCII coverage -- Arabic/UTF-8 text will show '?' glyphs,
-// which is stated here rather than silently mangled.
+// character cells, '\r' is ignored. This byte-wise entry point is
+// the legacy ASCII fast path only: Arabic/UTF-8 text shows '?'
+// glyphs here. All UI surfaces use gfx_draw_text_unicode below
+// (shaping + bidi + anti-aliased rendering); use that for any
+// user-visible text.
 const GFX_FONT_W: Int = 5;
 const GFX_FONT_H: Int = 7;
 const GFX_FONT_ADVANCE: Int = 6;
@@ -853,9 +855,11 @@ impl GfxCanvas {
             pad = 0;
         }
         self.fill_rect(x - pad, y - pad,
-                       gfx_text_width(text, scale) + 2 * pad,
+                       gfx_measure_text_unicode(text, scale)
+                           + 2 * pad,
                        gfx_text_height(text, scale) + 2 * pad, bg);
-        self.draw_text(x, y, text, fg, scale);
+        let _ = gfx_draw_text_unicode(self, x, y, text, fg,
+                                      scale);
     }
 }
 
@@ -1456,11 +1460,49 @@ fn gfx_arabic_text_width(text: &String, scale: Int) -> Int {
 }
 fn gfx_ar_line(canvas: &mut GfxCanvas, x0: Int, y0: Int, x1: Int,
                y1: Int, color: Int, scale: Int) -> Unit {
-    canvas.draw_line(x0, y0, x1, y1, color, scale);
+    // Stroke weight ~1.33 units: the old 1-unit stroke read as a
+    // hairline next to Latin stems (closure34-d audit).
+    var thick = scale + scale / 3;
+    if thick < 1 {
+        thick = 1;
+    }
+    canvas.draw_line(x0, y0, x1, y1, color, thick);
+    // Round joints so connected letters have no notches.
+    canvas.fill_circle(x0, y0, thick / 2, color);
+    canvas.fill_circle(x1, y1, thick / 2, color);
+}
+// Thick ring (letter bowls): offset 1px circles across the
+// stroke weight; a single draw_circle was a hairline.
+fn gfx_ar_circle(canvas: &mut GfxCanvas, cx: Int, cy: Int,
+                 r: Int, color: Int, scale: Int) -> Unit {
+    var thick = scale + scale / 3;
+    if thick < 1 {
+        thick = 1;
+    }
+    var step = thick / 3;
+    if step < 1 {
+        step = 1;
+    }
+    var dy = 0 - thick / 2;
+    while dy <= thick / 2 {
+        var dx = 0 - thick / 2;
+        while dx <= thick / 2 {
+            canvas.draw_circle(cx + dx, cy + dy, r, color);
+            dx = dx + step;
+        }
+        dy = dy + step;
+    }
 }
 fn gfx_ar_dot(canvas: &mut GfxCanvas, x: Int, y: Int, color: Int,
               scale: Int) -> Unit {
-    canvas.fill_rect(x, y, scale, scale, color);
+    // Diamond-ish dot, larger than the old 1-unit square so
+    // i'jam dots stay visible at UI sizes.
+    var d = scale + scale / 2;
+    if d < 1 {
+        d = 1;
+    }
+    canvas.fill_circle(x + d / 2, y + d / 2, d / 2, color);
+    canvas.fill_rect(x, y + d / 2, d, 1, color);
 }
 fn gfx_ar_dots(canvas: &mut GfxCanvas, cx: Int, y: Int, count: Int,
                color: Int, scale: Int) -> Unit {
@@ -1481,9 +1523,11 @@ fn gfx_ar_draw_glyph(canvas: &mut GfxCanvas, x: Int, y: Int,
                      cp: Int, form: Int, color: Int,
                      scale: Int) -> Unit {
     let s = scale;
-    let b = y + 11 * s;
-    let t = y + 2 * s;
-    let m = y + 7 * s;
+    // Body occupies m..b (6 of 16 units; was 4, which made
+    // Arabic read tiny next to Latin at the same scale).
+    let b = y + 12 * s;
+    let t = y + 1 * s;
+    let m = y + 6 * s;
     let d = y + 15 * s;
     let l = x;
     let r = x + 8 * s;
@@ -1656,7 +1700,7 @@ fn gfx_ar_draw_glyph(canvas: &mut GfxCanvas, x: Int, y: Int,
         return;
     }
     if cp == 1589 || cp == 1590 || cp == 1591 || cp == 1592 {
-        canvas.draw_circle(x + 5 * s, m, 2 * s, color);
+        gfx_ar_circle(canvas, x + 5 * s, m, 2 * s, color, s);
         gfx_ar_line(canvas, x + 3 * s, b, x + 7 * s, b, color, s);
         if cp == 1591 || cp == 1592 {
             gfx_ar_line(canvas, x + 5 * s, t, x + 5 * s, b,
@@ -1675,7 +1719,7 @@ fn gfx_ar_draw_glyph(canvas: &mut GfxCanvas, x: Int, y: Int,
         return;
     }
     if cp == 1601 || cp == 1602 {
-        canvas.draw_circle(c, m - s, 2 * s, color);
+        gfx_ar_circle(canvas, c, m - s, 2 * s, color, s);
         gfx_ar_line(canvas, c, m + s, c, b, color, s);
         if cp == 1602 && !conn_l {
             gfx_ar_line(canvas, x + 2 * s, b, x + 2 * s, d - s,
@@ -1712,7 +1756,7 @@ fn gfx_ar_draw_glyph(canvas: &mut GfxCanvas, x: Int, y: Int,
         return;
     }
     if cp == 1605 {
-        canvas.draw_circle(c, m, 2 * s, color);
+        gfx_ar_circle(canvas, c, m, 2 * s, color, s);
         if conn_l {
             gfx_ar_line(canvas, c, m + 2 * s, c, b, color, s);
         } else {
@@ -1722,11 +1766,11 @@ fn gfx_ar_draw_glyph(canvas: &mut GfxCanvas, x: Int, y: Int,
         return;
     }
     if cp == 1607 {
-        canvas.draw_circle(c, m + s, 3 * s, color);
+        gfx_ar_circle(canvas, c, m + s, 3 * s, color, s);
         return;
     }
     if cp == 1608 || cp == 1572 {
-        canvas.draw_circle(x + 5 * s, m, 2 * s, color);
+        gfx_ar_circle(canvas, x + 5 * s, m, 2 * s, color, s);
         gfx_ar_line(canvas, x + 5 * s, m + 2 * s, x + 3 * s, d,
                     color, s);
         gfx_ar_line(canvas, x + 3 * s, d, x + s, d - 2 * s,
@@ -1757,8 +1801,8 @@ fn gfx_draw_arabic(canvas: &mut GfxCanvas, x: Int, y: Int,
         let form = pairs[i + 1];
         if gfx_arabic_joining(cp) == GFX_AR_JOIN_TRANSPARENT {
             gfx_ar_line(canvas, last_cell + 3 * scale,
-                        y + 4 * scale, last_cell + 5 * scale,
-                        y + 3 * scale, color, scale);
+                        y + 5 * scale, last_cell + 5 * scale,
+                        y + 4 * scale, color, scale);
         } else if cp == 32 {
             cursor = cursor - 4 * scale;
             last_cell = cursor;
@@ -3878,106 +3922,2423 @@ fn drawPath(ctx: &mut GfxContext, path: &GfxPath) -> Unit {
         gfx_stroke_path(&mut ctx.canvas, &moved, &paint_copy);
     }
 }
-// Unicode-aware text measurement/drawing for drawText: Arabic runs
-// use the shaping renderer, ASCII the bitmap font, any other
-// codepoint one '?' glyph (never one per UTF-8 byte -- the old
-// byte-wise behaviour this replaces at the catalog surface).
+// BEGIN GENERATED FONT DATA (scripts/gen_font_data.py)
+// Embedded outline subset: Noto Naskh Arabic +
+// Liberation Sans, SIL Open Font License 1.1
+// (see scripts/gen_font_data.py for notices).
+// 680 glyphs, 22221 outline points,
+// 1000-unit em, y up. Do not edit by hand.
+// Packed outline stream (base-44 varints, delta
+// points; decoder is gfx_font_outline below).
+fn gfx_font_data_0() -> String {
+    return "#%'z*t+Z&#:d9`'#'S'##d'^'##c'%'p0d8V&#4t,Q'#'h(d8T&#8t,S'#%?x6l6q$V+r(##a%Z)#y$P,a%#v$Q,P+#u$P,a"
+        + "%#v$Q,e'##b%O(#p$W+i(##b%S)#O%Q,b%#y$P,S+#z$Q,b%#y$P,n'##a%'d,l6s$V+Q+#p$W+&Nf.7c&7u%O$V%j$i$W%J"
+        + "p%r&G?w$n$P%l$J[&>#O.o'd$T&S%c$l%*l&G[%j$r$p&p$`&5#x%p%##w%Q&2b&e$j$k$j$i&u&BHW%LQ$Z$Gm%=#u,n(m$"
+        + "l%q$n$u%-{&Hc%w%s%u%T$i&8#i&o%#+p7p+2O%R$b$P(z$#_-[&=h$IS$W$*p([:+c$Y$q$`'q$#^,m&FV$H(3tIl,@y'w$"
+        + "]&V&g$m%#X%G]%n%Fr%,d(O$h'b$z$z$W$Q'1[%F[%o%Gs%'n.#a&#d7[Bd&#3p+hBh%4p%R%S$_%=P(.e&e$w&m$m$i&Jg&"
+        + "Ko$l$c$z&.f&=Q(S$`%n$j$1fFl,0z&Jd%P$Ic$/{$>X$w$:e&'X'U$g&p$T$h$#Y$?d$z%2b/l8.x&Ld%m$S$g$#Z$<X$w$"
+        + ":c&/_(O$c%S$Jb$.b$1Q$IMf%&If=.Z'O$_%t$V%e$_&X$o%.c&3w&z$m$S%L['1`%KU%f$x$x'U&k$n'&[&?W%W%`%d&S$x"
+        + "&*x%a$^$g$ER&2{$Ls$s%c%y'a%f&e(O&k&t$Y&z$v(Y&La$]'Z&R)p$a$x$@h&/#{%.[6U<2p$o$h$s%1c%R$Jm$*e$9V&M"
+        + "X%Y(r%h$z$/l4t'k'U)c%O'u$Le%e%>g$(o%O$g%`$X$r$Bd&*f%E$'x(d8T&#6t,S'#$5t%t.1x'Mf'n%S)Y'l(v&#V'q(w"
+        + "$P'k$i)0q'1q'l$g)v$R'Y'q(u&#X'l(m%S)Lf'$5^/p.0w'Lg'm%P)X'k(u&#W'r(x$Q'l$h)1t'0r'k$j)w$Q'V'r(v&#Y"
+        + "'m(n%R)Me'$2U-p;v([%O$w%Z)k$S'g(k%i$]&p(c&m(k%j$W'f(X)l$O$z%x(_%,j)O&#$/x1f0#e,Z&##f,a,##Y&b,##f"
+        + ",[&##e,b,##X&$,h+v'$e(Da&Jq$o%#^$`%Ed&y$##v'$'O%^-#h&U.##g&$'U'##v'`'##u'$'#6U,bDf&#P,aD%9f:l2&y"
+        + "%JR(DR%V%]&P&y$u$8R'#c&^$a$U$V%[&k$W*1t+[$f'Mr$j%h%h&^$['#f&]$b$T$S%X&[$e'5d6l2.t'Bl&T%^&X%Mq%#X"
+        + "$2y$a$o$R':Z'#R(O$u(W%_&Y%Ln%#W$3x$f$t$Y'$.d&##b&z*##Q;P*P(#r&b*S(n&##u>j*##a&$A[%##t%U%r&l%Q&p+"
+        + "l*Q%z%=t%:n%L^$a$Ks%9o%8c$JT$Z$Fi%R'3`$z&O&t%n%Q$O(/`']$O%q$Y$a%5y%Fk&e%i&m,k+s%w&^3##a&$X$[:l+4"
+        + "T&<_$o$X%i%e$]&Dq&#g'[$Z%p$e$`%FQ&U'3d$g&`$R$r$@`&*v%K`$W$Gl$/U%Bl%R%v$a&Im&%#d&d&%U%9n$KW$^$=j&"
+        + "J`%V$W$k$AR&+Z&]$R$Z$Fg%{&1Ct%d%W&v&t$z'-U&@^&_%EP$Gi%%k%:P%s$a%T's$h%>x%s$[$o$%.h6S*#R*q&##S*o1"
+        + "##S&^1S8W'##P8b'##T&&r2r=P.g3Q.#$J`:W-&w$LZ&w$i%m%s$c&Jm&$y%=a&S%g$Q%Hl%Q'7l$y%^$Lj$:W&&U%=n$[$U"
+        + "$r$Ah&0W%Ht$c$d$u$IT''o$:X%e$w&#Q$t3r4##a&T1#<w,[%[$n%?[&#S&Hf&w%^$m%%I[:Y-4k&]$y%R%X%s%a$c&6s&?"
+        + "k$Ek%h%Nn$]$^'2f+3t%b$n'Q$x$p%r%f&`$n'$W%Dr$Z$`$q$M]%s&@_$d%P$Eo%=e%8{$g$c$g%Jc&0_'l$S%Y%`$p&AW&"
+        + "6j%Z$O%T%Y$q%3Y6Q-.d%FO%]$d$q%S$V%%o%N_$Z$P$o%-q&IZ%Y%c%x$BY&-n$Kr$f%$0O:Q?u(m,]%R(w$g)>o)V'#Kb*"
+        + "l$Y(['l+Y'j)s3##b&n7#&D^:p+6V&]$g%i&i%]&Dw&#]&Ek&h%_$h%0f$$v%;U%U$t$h$b$z%U$a&z$V$h$@t$,Q%5l%Y%U"
+        + "&x&v$Q(/b'Z$S%o$j$g&%c%6w$]%R&m%T$S&X$h$a$S$s$2`5d:Jb&V$Q$o&IP%,X%R$L]$:m%;q%O$]$b$Jv%8x%7b$IM[$"
+        + "4U6S,<O&T$b$g%Y$]%-T&:i$P$c$]%.P%/]%Es$^$Z$v$D`%.`%/f%^$Q$h$%GU:[38u(a$k'P$w$o%o%i&a$c&&g&Ke%S%i"
+        + "$d&t&=b$e%`%Z$t%#[%O$b%d&Y$d('[%Jc$T%q$q$Dy%4R&7i%`$P$Q$T%U'0b(K[&p$h%Y$Q$v%^$j&7r&<z%u$W$a$p$m&"
+        + "3r5U7.r%F^%_$t$q$S$T%3T%0a%k$R$s$<e&=i&S$s$b%m$d&*b%O$S%f%%'U'b6#j'`'##i''U'##j'`'##i'%,h+j'$X(D"
+        + "a&Jq$o%#^$`%Ed&y$##j''Y'b6#j'^'##i'$*Y%n/#h'S9[,#a&P6T+Q6T+#a&%'Y%O6#[&S9##Z&'Y%l*#[&S9##Z&$*Y%b"
+        + "&#b&Q6U+P6U+#b&S9Z,#g'%Aj:x90c%JP%i$u$c(a'X$P%0o$u&#+p$n$`&p(l'[$j$CQ%#z$P$b%_$U$s$Cg'#u$Dc$X$Li"
+        + "$8{$R'/GW&l%h&l%h$O(GW(Fl%e$t$V%'p,##d'^'##c'%t$YMr36m'_$R'T%R&q%y$X&>u%?e$v$(z%w%e&k%c$w%8i&Gs$"
+        + "d$X$S%<l%)`'t$U(f$S%z%`%b&S$Q&&z%Z$x$i%O$h&d&#_&{2/V%I@n%7t$n$b$f%S$d''S':v%R$l%i%W&m&U%w%E_(+w&"
+        + "De&e$P&X%c%w%s$g&T$w&4Z'?q'U$s%l$_%U%u$l%a$z%H`&.W(;O'U$W'x$Y$c%P'{$c']$g'<k(/Z(r$w%O%X&Q'_$^&@p"
+        + "&%b'Il'r$Y'S'^(j&j%U't$d'Kf'%r&>t'V%h%T%z$k%n$s'2r?j3:b%Z%U%c&5R&]$]%y%Z$T'#V'`$q%Y$Bh$,W%3O%U$W"
+        + "&Q'Mj%%+x<#i&U,X1#i&T,a'#r/[Bt'#h/ZB&W2S?s(k2n.#&7x>t+&i$Nq%y$T%s%e$g&Bq1&#[B^20S&JW%e$`$T%5o%,R"
+        + "%{$Z&k$T$R%@p%>Q&u$n$u%,t8W:<f%T$S$k$Ce-3#u,b+%Q&Ct$p$/l:U,0O%Jh$i$S$T%As%-w*##Z.p,%b%7b%h$Il$$N"
+        + "j4[?{$(a&P$m%T%u$R&Ju&#a'Mw&Ik$`%q%d$Ll$Br&:f%/Y%Ez$[$p$t$d$`%d&o$q$w%k&X&{%_$T(Dg&1V&My&h%y$`%c"
+        + "$x%H`&.r&?d(z$d'W&`&Y'O%f%;l''O(V$t&i%h%w&P']$P$z$c%W%P%M%2lAz2.m&i$q's%q&g%s$y%X$Z&<c0&#[B`0*r%"
+        + "6j'w$d&V&W${$b$q'1b=z2(Y%P$r&Hh$g%b%c&f$R%3]+'#c;j,-d'x$n$l$^$S%W$r&$/p&##[Bp:##c&e6##P-W5##a&V5"
+        + "##w-b7##c&$-z*t>#k.d4##e&c4##m/X'##[BY9##c&$K[%r2+x%^$O(U$S%Y&[&^'Q%h%9v''Q(P$p&a%l%u&P'V$X$x$g$"
+        + "b$T'j$k'%g&P$m%R%s$P&P$V)9]'=w$z$T&t%V%h&R$j(+U'd$^%n$#l(],##h&Y0##q-_&k%o(V%o)4R(W$s%h$X&`&P%h'"
+        + "$/v;##f1w3##e1X'##[BY'##X0x3##Y0['##ZB$'W'##[B['##ZB$9U-6w%1a%O$u$l$a$^%Fz%U'A[$a&d%s$d%*h$9Y$Q$"
+        + "[$d&%r6{(##d&Y-##y84]&V$o%y$P%g%Z$$/h;#e/S2R'R&#{.X'##[BY'##m2S2n2O(#]0i0S2m4$)p&##[BY'##s>t2##c"
+        + "&$3^A#+f>i$X(a+Z9{%#V+^8y$W))e>q&##[Bj(#^+m8`$y'n,l=d(##ZB$-O;#o3l=-k=q&##[Bx'#x3s=,t=t&##ZB%>WD"
+        + "r20o&H]&c%X'Z%R%s%i$V&Lk&0k&1X&Mq%h$Z%U%a%W'H`&0p&Af(z$b'f$t$r&p%v'`$r%)l&.W&Jt%g$[%P%b%T'I]&9v?"
+        + "r2P$S)u$S&o%U%e&Q$P%)w&8T&i$X$V$w$P&P$V)9]'b$g&Q$c$r%X%l$@t&:S%)f&Q$p%U%Q$d$b$h&%2x>v8&o$Ly%s$_%"
+        + "m%m$]&HR.&#V/X'##[BW2&d&Fn%g$Q$R$`$i%0n:t80W%Hn$c$Y$P%Ck%-a+##]/j+#j%-z$Ed$[$Gp$%GWDr2(g%P$g'T%q"
+        + "&R&u%w&o$Z%6^$q%n$o$[%Bb&-#y%V&8Z&1R%Kg%j%w$b'u'Ko%^$]%v$s$`%]$v%FY&.j&Af(z$b'f$t$r&p%v'`$r%)l&."
+        + "W&Jt%g$[%P%b%T'I]&9v?r2P$S)u$S&o%U%e&Q$P%)w&8T&i$X$V$w$P&P$V)9]'b$g&Q$c$r%X%l$@t&:S%)f&Q$p%U%Q$d"
+        + "$b$h&%4t<#R+O0q,##{/X'##[Bp3&x'a$[%u$GV$Kq%%y%@c%T%y%T%_$k%Dx+c0.Y<[90O%Hh$a%h$Z%7a.%#g.Y-#f&=`%"
+        + "n$Il$$T$Y?l+(k$R$u%T%X%V&e${&Dg)-a&Mm%j$u$Y%T$v%U'Gb$s%j$]$`&R$f'*n%7S%Kb$^$Gt%6S%o$p$V/f&u%b$a$"
+        + "W$e$f%2h%7x%f$`%O'^%x(Ef(<n&q$p$P%W$q%V'BBr$u$t$u%My&)a%4i%]$V$X%%P%?Z$Y%k$p,g%z'X%Y%o%$+O3t>#s>"
+        + "X'##t>q-##d&p<##c&$;Y36Z'9g&f$u$h$P%Q&NY(#x6Y'##g6Ga'`$R%Q%c$Y'Db'GW%d$f$W%Gh'#[6Y'#${7Nw&P%T&P&"
+        + "X%w&X$$*`4#a'#q/[Bf'#f-g>d-h>f'#$0hD#R(#y)h=P*g=P(#X,[Bd'#d*g>`*h>S'#`*g>b*h>b'#$/n;#a,n0i,m0m'#"
+        + "x.Y3{-Q2p'#n+Z/d+[/n'#m-u1j.a3$,Y4z/#y/V'##z/P/^5n'#f,w1d,x1n'#$-`=#w;##W&Q6l;c4##d&[9##R&P6o;S7"
+        + "#$+Y&c,#bMQ,##u%V(##mGW(##u%$'Q,6P,bDf&#U,aD$+3c,#v%W(##nGV(##v%Q,##aM$*d4z1u)Q1q)P1i&#W+^3f'#W+"
+        + "]3$'@P,#x%d=##w%$)n,l=]*W)#?j'#t'_)#6%HW,6m&Aa%Q%HO%0b%Kv&h$v$d%^$b&Cd*+*b&P$S%{$S$w%)_%:_$X$>{$"
+        + "V'5C^%^$t$x$[$h%Ev'+x%>O&X%S$Z%;{1U$k$Y%%#e%R&2X%5_$[$DU&T%o%g$V$q$B.S-h%Y&?f%t$p$b&)d&Z*0w$<_$N"
+        + "R$k%3o%U$_$%8`:U/2g'P$e&q$g%c%e$V&8q&?R%`$k$W%.o&u&#)zCO'#&s/^%v%^%S$n'-v%LS%y$E_$Q$c&2W6O/8O(c$"
+        + "O&i$Q$T%1_&FR%e%Ja'+Z(Y$i&h$c$S%Bb%#x$Ct$b%$GS)U/;u'MZ%d$c$U&F[%5t$Y$Y$Q&Q'.]$k&m%k%a%Lu%2k&9g$?"
+        + "e%Q%o$Q&Fz&#j'Iz&n$O&W$U$v%h$j&9p%0`%Jn%c%b$e&T'.@S%a$f$V%AT&.m$NV$o$@k%%8Y5v&X%u%X&Z$q&$u%MT$Io"
+        + "$d%Nd&2f'3f'Q$h&r$f%d%f$W&9t&>S%_$j$V%#n/O'#)yCs&#2S)Q/9P(d$y%j$P$U%2b&IQ%h%M`',^(Z$h&e$d$R%Aa%#"
+        + "w$Bs$a%%AU)W./{%Ga%`$q$v$R$`%2r%3f%j$O$p$h&NR$P%g$i$y$T$_%@u'&c&O$k%Q%Nb$_$f&6h'7^'`$b&W%f%b$K`&"
+        + "O$t(2z%g$S%g%[$i&7R(,U6Y16p%e$t%a%d$V%/P&@g$Z$c$s%2e%$7O+S8#R8{&##S8_&##x%`&#-Q(Cr$U$U$l%Iz&*#P&"
+        + "]%)_$6BR$.{$#V%n'##w%%HW/c,w%/_&[$V%^%FS%O'=9X$[$_$p%HO&/n$GW$b$Cz$-`)_%y%_&e$P%*T&7a%b$m$`%Nb&,"
+        + "x)CQ'b$z%U%z$`$=[&9n&DU%e$f$X%/O'v&'(]:4k&X$s%{$P%s%X$2Y5O/DQ(o$r%R&h$w$$w$@u$c%H]')_(U$i&^$_$z$"
+        + "@l%'x$K[%Y&$9Q*x6S$n$O%r$f&Q$h%$f%<d%T%U$w&%o4{&#*r4P$d%X$Eq$3o&@T%R%F{$.a%#V1{&##zCO'#%'Q&U@#t&"
+        + "O'##s&'Q&##O;O'##{:%'Q&U@#t&O'##s&.Q*y%8a&a$R%a%Js&)#S&v%)?9;f$'O?O'#$/S5#R+z-y%a%#g+{&##zCO'##i"
+        + "7h-l.n'#o,]-Y-m0$'Q&##zCO'##yC$IQ4#(n46p$FS$X$Aq$+u$0g$JT$g$BR%,e3{&#(O;r&#+R'`%S&x%^$v%'j%>t$e$"
+        + "S$_%`%O&Y%W$U'/U&V$`$i$O$w&%m4y&#0l5>b$NIc%7m%@_$Z$Lq$8o&#w0$9^5#*n4P$h%V$Es$3q&@e$Z$R$s$<m&#w0{"
+        + "&#(O;r&#+R'h%Q&f$In%=h%$d%<d%V%U$u&%o4%8`:Q/&a%J{&q${%V$R$P&e$s(2s$5y%f$T%j%Dj$Hz&1r)^$f&U%d%Q&f"
+        + "$v&9x&8Q&c$S%a%Y$e&3W6Q/:z'i$Q&{%`$k%#V%BT%e%J]'+Z([$m&h$g$Q%Dl%#Y%Ch$f$O$[%%7`:U/2g'P$e&q$g%c%e"
+        + "$V&8u&Ae$GR%n%$V0{&#(dDv&#-u&Y%t%[%S$p'/t%LU%w$b$w%3W6Q/8z'c$z%i$Q$T%3c%2X$>q$]%Hs&)w(Y$i&h$a$S%"
+        + "Bb%#v$Av$b%%:p-6Z&9]$?R%z$_$z%D^)3f'Q$h&r$f%d%f$W&9Q%(d%F`$Nl$X%/z&v&'(qD{&#'b0m$_%]$P$i$>3Y5^/:"
+        + "p'm$O&w%`$a%#w$Bs$c%F]'+c(U$k&^$a$v$@b%#U%Ef$h$O$^%$2U&#(O;r&#+w'`$O&d$l$U%Ad%*#k&P&)k$@X$a$F{$6"
+        + "i%$P1$P$S8l)4c%X${$]&y$P&<{')i%Cy$W$a$p$HY%f&A=_$h$c$`%DY&&n%;U$EI`%<z$]$O$c+l%a&[%Jh$.z$3`%U$v$"
+        + "Q&v$j'?W'8O&g$`$k$EX%k&6Dn$i$S$]'9o$,o$JDe$%_$7Lj$T$h*V%v%a$t$T%$7^/+P':o$-_$?g$l%*z4q%##x%z%#U$"
+        + "`(n%##_(d'##w%c'##T2-o$=Lp$6^%1$9z)O;1]53R$[$_$O&<U%1p$M[$h$GS%/d3O'#){:q&#*S'g%P&]%T$u$0e%%e%?c"
+        + "%U%R$x&&n4$*j0#o'#o+O;['#t)u7S*v7['#$0Q=#k'#{'p7T(o7k'#m)O;x&#Q(m7`(n7^'#W(m7[(n7x&#$/r4#c)v,e)u"
+        + ",]'#h+^/T+n.b'#O)],z(^,d'#T+k.l+_/$3Y'c,o%/#O&v$(p%IY%l%^$x%g,x:['#W*c6v)d6Y'#X,{:Z%w'o%V&y$N$-v"
+        + "$##Q&b0v4m/##S&b4##P&c0u4x0##R&$D`.c,w%?a$S$Lj$8Q%.Q.c$d%R&M#t%d%9U$ICY$7l%%Y,Iv%W$`$l$GS(/#u%s%"
+        + ",P$:@L:T%,a-c$i%k%a$l%c$f$k%+a-Gm%d$Nt%,#u%$'Q'k,#jMn&##iM$FS%i)O%7Y$^$9U%-d-d$j%l%b$i%b$e$j%,d-"
+        + "8U%BMR$;o%-#v%x%#S%.l$Fj$V%9P%-R.f$c%`$@r$,#s%T&JZ$o$4k%$V,8P%Li$c$R$s$:{&&#v%$/p5[/V.h%Z%.X&m$#"
+        + "W&[&h$Q&1p-i%^&CS%^$#]&i%_$#%'x(W2[&#;c9_'#'r,O;#c']'##d'%Bz.Q&g'd$T%S%w$p'.^)Cn&d$z%U%S%`$CW&C#"
+        + "d&p%##c&b&Jr$Z$x$k%AZ%R'0T$n%V$Q$_$9#]5l%f$Y$Q&Q'.R$a&c$s$w%s$c%8#o&o%#,z.n;k$8o$e$JV%8y'-a&Ck%l"
+        + "$Z%W%L$If;x):a%P$y$g$a${$Hs4.#b&O%f$h$v%1S)T'##v%U'#3`,S$d%t$r$O'^$W(2z$Hh$Z$b$e%s&Z$Z$x$P%Q$P&&"
+        + "y$P$V${%$c*Q,##u%P,#$s&<s%]$]%q$e$U/)Q%[$O$f%%?Q&W2/`%d$Y&X%Y%^%[%W%X%U%U$f&A`%.Y&e$U%U%^%]%T%T%"
+        + "f$Z&/]%>e&V$R%Y%X%Z%]%X%Y%X&c$_%.a%/V&f$]%]%Z%^%[%[%c$Y&3d)Y2As%W$i$d%e$x$0t%?h$W$j$d%/z$@t%V$j$"
+        + "c%h$w$/w$.c%g$V$g$$:O3p2S*##q%e+##a&f+##s%e+##o)y&##p)c+##t%d+#%b&e+##r%U*#_,h2b'#Y+_1^+`1d'#%'Q"
+        + "'n2#[4n&##Z4'Q'k,#[4n&##Z4%_$Q0zCS':U%LW%X%EP%i&6V$U%R$?_'9g%8T$@He$%a$W$k$[$BU,{%[%m$ER$=g%6c%a"
+        + "$P%{%g$j&e%My$+e$Jc&k$o$u&g$T(.{%9]%K]%`%HY%j&A9a$d$e$d$<[&0W%)d%Gh$U%,Q%T$b$s%b$y'^$o&l$g$b$T$f"
+        + "%#r$GU%p$v$d%U$X%U$i$n$BQ%1O&U$r$v$`$h%I1Y6p1:p$NO$c(S%q$.R%P$_$]%+y$Q$Z$f%]$v%Fr%7`$C[$j$%'p,Q>"
+        + "#S'l&##R''O$Q>#S'n&##R'&?rCn2Dy'_$P&y$o%e%X%y%o$T&N_&2{'GT&b$o%Q%V%d%m$z%NS&0[&3`&O$U&r%['d%Y%z%"
+        + "n$W&Q$^&1`&0W&P$Y'q%Y%c%n$y%Q$T&>pAn2>^'w%O(V%z$g%d$q%Ky%1w%0o%Jg%c$V%y$m$_%X$m%>Z'?]'Y$m%p$_%U%"
+        + "w$h%e$p%Hx%0x%1r%Ij%f$W%x$n$`%Y$n%EQ.p2/e%C{$[$e$l$JQ%0f%;Q$Aj$Y%h%Ds$m%V%i$m%@k%%o%GT%j$y$r&2[&"
+        + "3[&v$n&S%j$p%El&&r$:p%X%O$m$g%BP$h$c$O$c%9P%.k$HV$c$By$%Br(d1e%7s$`$FW%-p%Gf$^%d$d*?.U&Z$^$s$1g$"
+        + ",V$BBP%]&-+K[$W%Y%d$Q&7^&8j$Hb$V%3R-;Lp$##]%g&#V$K>z$s$R%T$@-l)x3W%7p$b$It$%U%w'.P%N:]$%e$KZ$%,n"
+        + "6U&e*S+#b$f*Y+p&##@e*Z+h*T+#>,^,U&c*S+#b$d*Y+n&##@a*Z+d*T+#>$)S8O'#f,u5##Y&S9##o/$'O%^-#h&U.##g&"
+        + "'?rCn2Dy'_$P&y$o%e%X%y%o$T&N_&2{'GT&b$o%Q%V%d%m$z%NS&0[&3`&O$U&r%['d%Y%z%n$W&Q$^&1`&0W&P$Y'q%Y%c"
+        + "%n$y%Q$T&>pAn2>^'w%O(V%z$g%d$q%Ky%1w%0o%Jg%c$V%y$m$_%X$m%>Z'?]'Y$m%p$_%U%w$h%e$p%Hx%0x%1r%Ij%f$W"
+        + "%x$n$`%Y$n%1W8b)a'd*g&##c*s%##d5S,,t$@r$q$=i%4_%X$q$g%Z$x'q**v7h6>O%_$Ik(/#m)v(3d$d$$'f<YCu<##S%"
+        + "v<#%3d2b<0{$g$e%g%g$y$.{$/e%j$X$j$>v%?v%W$j$h%j$O%/x%>j$V$h$e%3Q0b<*[$Nj$LCs$5s$4NDBN4s$5s$CNj$N"
+        + "Y$*r$5O$EO$j$%/U1S2#q+Z&##r+a,##Y&b,##p+[&##o+b,##X&'d$##Y&S9##X&$=Mf/$[%S$t$^%`%Y(U'Q$h$3f$FY%a"
+        + "%Ge%FT$]%y%+Ih%z$t$r$CY&+n%F[$R$Gc$/q$@i%{$e%](X'g$P%t,##e%$KY1l4<m%R$]$k$JP%6e&)Z&l$Nb$8t$Q&//R"
+        + "$`$c$`%6[%9CA=S%@z$H={&9#b%h%)U%b$3O%8[$g$MZ%#m$LBw${%/b$W&Y%b$z%9Q&8S%a$O$R%.m%P$e$g%V$Y&a$CP$$"
+        + "(j$l=t't)j'##>]*V)$>S&c,#dDQ'#+a4;o$O$X$b$Bv$.S%1n$Kp$f%=p&#x0O'#%]6Co$U%&#u%e%6R%3_$U$Dt%Z%q%s%"
+        + "_$]&#w%j$#q-$4l6O@#uEe%##vEs'##uEe%##[8w&Cq%Y%Z$f&/U't$U&O%`$h%AO1'#Z%$'b(x,#v'^'##u'$4p-k(Ng%V$"
+        + "Fo$6V'&#W%S&$z$Q$2r$a$;V%#^$Q'`%#HX%U%2O$<AF$.r$f/#`%n'##r0e'R&#n%n'Q&p%##a3r'##_%%4Q3U:@]'Z$T%P"
+        + "&u$q%2o%3{%v$k$b&0Q&1Q&n$`&v$d$x&Er%0U%P$h$o$Kc%0p/U:>W'_$j$X&9c$8P$LHc%(i&?u%`$m$W&:S%MS$Q%%,z2"
+        + "U&o&##?f*U+c*[+#An&#f*X+#a$,l(U&q&##?f*U+c*[+#Ap&#b*X+#a$'.Y$f/#`%n'##r0c'R&#n%l'Q&p%##a3r'##_%'"
+        + "z-#]&#j6[BW&#.lF[&#R'a%##S'_,##t$S,U/n%##T/r%##s$&YDl1{)g,O*#&.Y$f/#`%n'##r0c'R&#n%l'Q&p%##a3r'#"
+        + "#_%'z-#]&#j6[BW&#?`:%$[%S$t$^%`%Y(U'Q$h$3f$8v$g$Q$q$'e$6P$P$8i$y%+7r$l$S%f%Y$Y&+n%F^$R$Ec$/q$@i%"
+        + "{$e%](X'g$P%t,##e%''`.#Z&#h6[BY&#.lF[&#R'a%##S'_,##t$S,U/n%##T/r%##s$&YDl1{)g,O*#L[2l4.u$Fe$X%g$"
+        + "R%6e&)Z&l$Lb$8t$O&//R$`$c$b%6[%9CA;S%@z$F=P'9#b%U&1j$Y$3f$:r$g$MZ%#k$LBw${%/7r$Mb$W%b$O&9O&8U%a$"
+        + "MR%.m%P$e$e%V$W&a$EP$%Ax%S$1d%KQ%W%b%v'v&Y$Q%1p$v&#*m$T$m%T$_$s'm&i$w$BP%#y$Q$a%`$T$t$Bh'%v$Cd$Y"
+        + "$d$j&S'.FV&k%g&T'{$e&2k&3V'O%s$U%'r3O;#c']'##d'&+x<#i&U,X1#i&T,a'#r/[Bt'#h/ZB&W2S?s(k2n.#)l3zDu)"
+        + "t'#?j'#t'{'#6&+x<#i&U,X1#i&T,a'#r/[Bt'#h/ZB&W2S?s(k2n.#)U/zD#7t'O(j'##>u)s'&+x<#i&U,X1#i&T,a'#r/"
+        + "[Bt'#h/ZB&W2S?s(k2n.#,f9bE#6]%#u'S&V(R&]%##7W(^(h'#&+x<#i&U,X1#i&T,a'#r/[Bt'#h/ZB&W2S?s(k2n.#6n5"
+        + "zDu$5k'Y%V$&J<Fy${$#3^%Iz$r$d$f$-x$4j'X%p$5U$Y%Q%#4]%R$]%i$R$'+x<#i&U,X1#i&T,a'#r/[Bt'#h/ZB&W2S?"
+        + "s(k2n.#'t4zD#S'l&##R''S,zD#S'l&##R''+x<#i&U,X1#i&T,a'#r/[Bt'#h/ZB&W2S?s(k2n.#3j7^E:c%P$_$R%]$m$,"
+        + "m$-T%^$]$U%,n$-n$^$S%`$O$d%=b%<`$N`$R%,W5^E:p$w$Y$Z%:JP$0_$IT%U%JU%K%3f8##U,T/#a'T,a'#Y2[Bt=##c&"
+        + "u3##P-h2##a&g2##w-r4##c&'f8O?_&#X*g2j-#%Nj4[?{$(a&P$m%T%u$R&Ju&#a'Mw&Ik$`%q%d$Ll$Br&:f%/Y%Ez$[$p"
+        + "$t$d$`%d&o$q$w%k&X&{%_$T(Dg&1V&My&h%y$`%c$x%H`&.r&?d(z$d'W&`&Y'O%f%;l''O(V$t&i%h%w&P']$P$z$c%W%P"
+        + "%M4Q9k(,a$y$y$o$6V'&#W%S&$z$Q$0r$c$;V%#^$Q'`%#HX%U%2O$<AF%/p&##[Bp:##c&e6##P-W5##a&V5##w-b7##c&)"
+        + "^3zDu)t'#?j'#t'{'#6%/p&##[Bp:##c&e6##P-W5##a&V5##w-b7##c&)Y/zD#7t'O(j'##>u)s'%/p&##[Bp:##c&e6##P"
+        + "-W5##a&V5##w-b7##c&,O:bE#6]%#u'S&V(R&]%##7W(^(h'#&/p&##[Bp:##c&e6##P-W5##a&V5##w-b7##c&'S5zD#S'l"
+        + "&##R''`,zD#S'n&##R'%'W'##[B['##ZB)S*zDw)t'#?j'#t'{'#6%'W'##[B['##ZB)U&zD#7t'O(j'##>u)s'%'W'##[B["
+        + "'##ZB,n0bE#6]%#u'S&X(R&Z%##7W(^(f'#&'W'##[B['##ZB'x+zD#S'j&##R'')zD#S'n&##R'%51r4b&##f0`-#r(>j'w"
+        + "$d&V&W${$b$q'(e)JZ&e$w%{$_%y&e%s'T$c0&#`1a&#5b=z2(Y%P$r&Hh$g%b%c&f$R%3]+'#R-Q,##a&P,##y-j,-d'x$n"
+        + "$l$^$S%W$r&%-O;#o3l=-k=q&##[Bx'#x3s=,t=t&##ZB5W7zDu$5k'Y%T%@Dy$P%#=x%Mp$f$S$f$-v$4j'X%r$5U$Y%O%#"
+        + "@X&Da$NF&>WDr20o&H]&c%X'Z%R%s%i$V&Lk&0k&1X&Mq%h$Z%U%a%W'H`&0p&Af(z$b'f$t$r&p%v'`$r%)l&.W&Jt%g$[%"
+        + "P%b%T'I]&9v?r2P$S)u$S&o%U%e&Q$P%)w&8T&i$X$V$w$P&P$V)9]'b$g&Q$c$r%X%l$@t&:S%)f&Q$p%U%Q$d$b$h&)z5z"
+        + "Du)t'#?j'#t'{'#6&>WDr20o&H]&c%X'Z%R%s%i$V&Lk&0k&1X&Mq%h$Z%U%a%W'H`&0p&Af(z$b'f$t$r&p%v'`$r%)l&.W"
+        + "&Jt%g$[%P%b%T'I]&9v?r2P$S)u$S&o%U%e&Q$P%)w&8T&i$X$V$w$P&P$V)9]'b$g&Q$c$r%X%l$@t&:S%)f&Q$p%U%Q$d$"
+        + "b$h&)r0zD#7t'O(j'##>u)s'&>WDr20o&H]&c%X'Z%R%s%i$V&Lk&0k&1X&Mq%h$Z%U%a%W'H`&0p&Af(z$b'f$t$r&p%v'`"
+        + "$r%)l&.W&Jt%g$[%P%b%T'I]&9v?r2P$S)u$S&o%U%e&Q$P%)w&8T&i$X$V$w$P&P$V)9]'b$g&Q$c$r%X%l$@t&:S%)f&Q$"
+        + "p%U%Q$d$b$h&,S<bE#6]%#u'S&V(R&]%##7W(^(h'#&>WDr20o&H]&c%X'Z%R%s%i$V&Lk&0k&1X&Mq%h$Z%U%a%W'H`&0p&"
+        + "Af(z$b'f$t$r&p%v'`$r%)l&.W&Jt%g$[%P%b%T'I]&9v?r2P$S)u$S&o%U%e&Q$P%)w&8T&i$X$V$w$P&P$V)9]'b$g&Q$c"
+        + "$r%X%l$@t&:S%)f&Q$p%U%Q$d$b$h&5v7zDu$5k'Y%R%@Fy${$#=x%Mp$d$S$f$-x$4j'X%r$5S$Y%Q%#4]%R$]%i$R$'>WD"
+        + "r20o&H]&c%X'Z%R%s%i$V&Lk&0k&1X&Mq%h$Z%U%a%W'H`&0p&Af(z$b'f$t$r&p%v'`$r%)l&.W&Jt%g$[%P%b%T'I]&9v?"
+        + "r2P$S)u$S&o%U%e&Q$P%)w&8T&i$X$V$w$P&P$V)9]'b$g&Q$c$r%X%l$@t&:S%)f&Q$p%U%Q$d$b$h&'W7zD#S'l&##R''d"
+        + ".zD#S'n&##R'$/U&^*v*v*s*t*^%[%r*s*r*r*^%]%q*o*t*s*Z%]%s*t*w*u*&?WDr2@c(V$T&q$m%k&y%k'm$k&0R'5R(S"
+        + "%m%X&V'#b'`(c%x&D^%>`(Af(z$b'[&`&O%W$v'`$x'%t&DY&g$n%Y&['#c'_(d%u&EZ%.v?r2D^(a$v%o2y5`%Z$r%>l&%f"
+        + "&Q$p%U%v$U&=v$.d)r23q&v$i'p2x5a%[$q%=i&$e&P$e$J]%i%a$e&%;Y36Z'9g&f$u$h$P%Q&NY(#x6Y'##g6Ga'`$R%Q%"
+        + "c$Y'Db'GW%d$f$W%Gh'#[6Y'#${7Nw&P%T&P&X%w&X$)Q5zDu)t'#?j'#t'{'#6%;Y36Z'9g&f$u$h$P%Q&NY(#x6Y'##g6G"
+        + "a'`$R%Q%c$Y'Db'GW%d$f$W%Gh'#[6Y'#${7Nw&P%T&P&X%w&X$)h/zD#7t'O(j'##>u)s'%;Y36Z'9g&f$u$h$P%Q&NY(#x"
+        + "6Y'##g6Ga'`$R%Q%c$Y'Db'GW%d$f$W%Gh'#[6Y'#${7Nw&P%T&P&X%w&X$,p:bE#6]%#u'S&V(R&]%##7W(^(h'#&;Y36Z'"
+        + "9g&f$u$h$P%Q&NY(#x6Y'##g6Ga'`$R%Q%c$Y'Db'GW%d$f$W%Gh'#[6Y'#${7Nw&P%T&P&X%w&X$'z5zD#S'j&##R''W-zD"
+        + "#S'n&##R'%,Y4z/#y/V'##z/P/^5n'#f,w1d,x1n'#)x.zD#7t'O(j'##>w)s'%2x>^3*V%R$u%q%w%V'i$o.*#i)X'##[BY"
+        + "'##i(z-&x'e$Y$Hv$]%.n:Y30W%Hp$a%r$]%;s,%#q/x,%Y%;p$U$W$j$$P$x<h)Dc&]$m$y$V$c%<w%$s'Q$$l&^'_$b&#Q"
+        + "%Y$A[%Lh%V(z&s$Q&(O%5f$U'x'3n$,Y$BQ$u$U$i%3]%.e%e$No$6Z%&P;{&#)p;GY&C^$S%Q%x%Y$^(1Q'R$l%X%GP%0g&"
+        + "V$T%u%s%:q$=V$S)P(G_$&HW,6m&Aa%Q%HO%0b%Kv&h$v$d%^$b&Cd*+*b&P$S%{$S$w%)_%:_$X$>{$V'5C^%^$t$x$[$h%"
+        + "Ev'+x%>O&X%S$Z%;{1U$k$Y%%#e%R&2X%5_$[$DU&T%o%g$V$q$B.S-h%Y&?f%t$p$b&)d&Z*0w$<_$NR$k%3o%U$_$)v0l="
+        + "]*W)#?j'#t'_)#6&HW,6m&Aa%Q%HO%0b%Kv&h$v$d%^$b&Cd*+*b&P$S%{$S$w%)_%:_$X$>{$V'5C^%^$t$x$[$h%Ev'+x%"
+        + ">O&X%S$Z%;{1U$k$Y%%#e%R&2X%5_$[$DU&T%o%g$V$q$B.S-h%Y&?f%t$p$b&)d&Z*0w$<_$NR$k%3o%U$_$(U,l=t't)j'"
+        + "##>]*V)&HW,6m&Aa%Q%HO%0b%Kv&h$v$d%^$b&Cd*+*b&P$S%{$S$w%)_%:_$X$>{$V'5C^%^$t$x$[$h%Ev'+x%>O&X%S$Z"
+        + "%;{1U$k$Y%%#e%R&2X%5_$[$DU&T%o%g$V$q$B.S-h%Y&?f%t$p$b&)d&Z*0w$<_$NR$k%3o%U$_$,h6S>#6_%#u'r&V(q&]"
+        + "%##7Y(O)f'#&HW,6m&Aa%Q%HO%0b%Kv&h$v$d%^$b&Cd*+*b&P$S%{$S$w%)_%:_$X$>{$V'5C^%^$t$x$[$h%Ev'+x%>O&X"
+        + "%S$Z%;{1U$k$Y%%#e%R&2X%5_$[$DU&T%o%g$V$q$B.S-h%Y&?f%t$p$b&)d&Z*0w$<_$NR$k%3o%U$_$4`3l=u$5y'[%s$B"
+        + "Dy$P%#[$^'^$Y$b$5Q%,Y(a%f$5U$Y%O%#@X&D_$NH'HW,6m&Aa%Q%HO%0b%Kv&h$v$d%^$b&Cd*+*b&P$S%{$S$w%)_%:_$"
+        + "X$>{$V'5C^%^$t$x$[$h%Ev'+x%>O&X%S$Z%;{1U$k$Y%%#e%R&2X%5_$[$DU&T%o%g$V$q$B.S-h%Y&?f%t$p$b&)d&Z*0w"
+        + "$<_$NR$k%3o%U$_$'z1Q>#S'l&##R''Y)Q>#S'l&##R''HW,6m&Aa%Q%HO%0b%Kv&h$v$d%^$b&Cd*+*b&P$S%{$S$w%)_%:"
+        + "_$X$>{$V'5C^%^$t$x$[$h%Ev'+x%>O&X%S$Z%;{1U$k$Y%%#e%R&2X%5_$[$DU&T%o%g$V$q$B.S-h%Y&?f%t$p$b&)d&Z*"
+        + "0w$<_$NR$k%3o%U$_$3p4[B:a%P$_$R%]$m$.c%=_$O$]$U%,l$-p$^$S%U%^$n$-l$,U%]$Q$_$,^2[BHU%R%IT%HHT%;o$"
+        + "z$Z$[%;KS$&Y$f8W./]&GZ%^$m$t$NY%2r%3f%j$O$p$h&NR$P%g$i$y$T$X(Jw'Ku$U$e$l$R$Q%e$X%m$i$u$P$_&Fm%%_"
+        + "%=s$Y$V$r$<W%%r%Gd%n$v$W'n$W,76['D[${$Q${%)a%8a$X$BP%T'5C^%^$t$z$[$l%E[()`&L^%{$f%O%W(S$t&8z%g$S"
+        + "%g%[$i&7R(0d4v._*2R&Z$L]$6k$)P%;T$d$T$U%4f%3S%Q$j$l$Q$Q%,[EY16p%e$t%a%d$V%/y%@e$X$a$s%0g%%GS)U/;"
+        + "u'MZ%d$c$U&F[%5t$Y$Y$Q&Q'.]$k&m%k%a%Lu%2k&9g$?e%Q%o$Q&Fz&#j'Iz&n$O&W$U$v%h$j&9p%0`%Jn%c%b$e&T'.@"
+        + "S%a$f$V%AT&.m$NV$o$@k%4n3k(Ng%V$Fo$6V'&#W%S&$z$Q$2r$a$;V%#^$Q'`%#HX%U%2O$<I]$&AU)W./{%Ga%`$q$v$R"
+        + "$`%2r%3f%j$O$p$h&NR$P%g$i$y$T$_%@u'&c&O$k%Q%Nb$_$f&6h'7^'`$b&W%f%b$K`&O$t(2z%g$S%g%[$i&7R(,U6Y16"
+        + "p%e$t%a%d$V%/P&@g$Z$c$s%2e%)j1l=]*W)#?j'#t'_)#6&AU)W./{%Ga%`$q$v$R$`%2r%3f%j$O$p$h&NR$P%g$i$y$T$"
+        + "_%@u'&c&O$k%Q%Nb$_$f&6h'7^'`$b&W%f%b$K`&O$t(2z%g$S%g%[$i&7R(,U6Y16p%e$t%a%d$V%/P&@g$Z$c$s%2e%(r,"
+        + "l=t't)j'##>]*V)&AU)W./{%Ga%`$q$v$R$`%2r%3f%j$O$p$h&NR$P%g$i$y$T$_%@u'&c&O$k%Q%Nb$_$f&6h'7^'`$b&W"
+        + "%f%b$K`&O$t(2z%g$S%g%[$i&7R(,U6Y16p%e$t%a%d$V%/P&@g$Z$c$s%2e%,U7S>#6]%#u'r&X(q&Z%##7W(O)f'#'AU)W"
+        + "./{%Ga%`$q$v$R$`%2r%3f%j$O$p$h&NR$P%g$i$y$T$_%@u'&c&O$k%Q%Nb$_$f&6h'7^'`$b&W%f%b$K`&O$t(2z%g$S%g"
+        + "%[$i&7R(,U6Y16p%e$t%a%d$V%/P&@g$Z$c$s%2e%'Y2Q>#S'l&##R''f)Q>#S'n&##R'%'^'##O;O'##{:)h*l=]*W)#?j'"
+        + "#t'_)#6%'^'##O;O'##{:(O&l=t't)j'##>]*V)%'^'##O;O'##{:,n0S>#6]%#u'r&V(q&]%##7W(O)h'#&'^'##O;O'##{"
+        + ":'x+Q>#S'l&##R''+Q>#S'l&##R'%Ch/6o&7i$=g%t$N[$m$z'3z(^$S&O$Y$j%t$b&KQ%'^&6t$H{$f&X&v&m)y%#h%v'Q%"
+        + "_(h&l'#r&Z%r)x%#c%m'P%v&g'h%Z(U$q(2_)]$Z&V%a%R&a$3b6n-<['m$j%{%U$s&,w$Jo$k%<X'=Z'O$w$f%m$^%0j%1x"
+        + "$M^$h$G^%%9b5#*n4P$h%V$Es$3q&@e$Z$R$s$<m&#w0{&#(O;r&#+R'h%Q&d$Ip%=h%$d%<d%V%U$u&%o44`3l=u$5y'[%s"
+        + "$BDy$P%#[$^'^$Y$b$5Q%,Y(a%f$5U$Y%O%#@X&D_$NH&8`:Q/&a%J{&q${%V$R$P&e$s(2s$5y%f$T%j%Dj$Hz&1r)^$f&U"
+        + "%d%Q&f$v&9x&8Q&c$S%a%Y$e&3W6Q/:z'i$Q&{%`$k%#V%BT%e%J]'+Z([$m&h$g$Q%Dl%#Y%Ch$f$O$[%)l1l=]*W)#?j'#"
+        + "t'_)#6&8`:Q/&a%J{&q${%V$R$P&e$s(2s$5y%f$T%j%Dj$Hz&1r)^$f&U%d%Q&f$v&9x&8Q&c$S%a%Y$e&3W6Q/:z'i$Q&{"
+        + "%`$k%#V%BT%e%J]'+Z([$m&h$g$Q%Dl%#Y%Ch$f$O$[%(h,l=t't)j'##>]*V)&8`:Q/&a%J{&q${%V$R$P&e$s(2s$5y%f$"
+        + "T%j%Dj$Hz&1r)^$f&U%d%Q&f$v&9x&8Q&c$S%a%Y$e&3W6Q/:z'i$Q&{%`$k%#V%BT%e%J]'+Z([$m&h$g$Q%Dl%#Y%Ch$f$"
+        + "O$[%,O7S>#6]%#u'r&V(q&]%##7W(O)h'#&8`:Q/&a%J{&q${%V$R$P&e$s(2s$5y%f$T%j%Dj$Hz&1r)^$f&U%d%Q&f$v&9"
+        + "x&8Q&c$S%a%Y$e&3W6Q/:z'i$Q&{%`$k%#V%BT%e%J]'+Z([$m&h$g$Q%Dl%#Y%Ch$f$O$[%4b3l=u$5y'[%s$BDy$P%#[$^"
+        + "'^$Y$b$5Q%,Y(a%f$5U$Y%O%#@X&D_$k$T$'8`:Q/&a%J{&q${%V$R$P&e$s(2s$5y%f$T%j%Dj$Hz&1r)^$f&U%d%Q&f$v&"
+        + "9x&8Q&c$S%a%Y$e&3W6Q/:z'i$Q&{%`$k%#V%BT%e%J]'+Z([$m&h$g$Q%Dl%#Y%Ch$f$O$[%'[2Q>#S'l&##R''h)Q>#S'n"
+        + "&##R'&'j-[8#Q'p&##P''d$f0#Y&S9##X&'j-z'#Q'p&##P'&<n;Q/6g']$e&N_$k%y$a&Nm&$w%A_%b$X%i%o&#S'r'V$r%"
+        + "<b&3b)^$f&U%d%O&f$x&9Y&0r&m$O%^%p&#u&c'h$a',f7Q/:x'm-e/d$X$x$>h%#W%CU%h%Cl%,b*Q/;q'n-d/c$U$y$=e%"
+        + "$V%Bg$c$P$Z%%9S*O;1]53R$[$_$O&<U%1p$M[$h$GS%/d3O'#){:q&#*S'g%P&]%T$u$0g%%c%?c%U%T$x&$n4)x1l=]*W)"
+        + "#?j'#t'_)#6%9S*O;1]53R$[$_$O&<U%1p$M[$h$GS%/d3O'#){:q&#*S'g%P&]%T$u$0g%%c%?c%U%T$x&$n4(Y,l=t't)j"
+        + "'##>]*V)%9S*O;1]53R$[$_$O&<U%1p$M[$h$GS%/d3O'#){:q&#*S'g%P&]%T$u$0g%%c%?c%U%T$x&$n4,O7S>#6]%#u'r"
+        + "&X(q&Z%##7W(O)h'#&9S*O;1]53R$[$_$O&<U%1p$M[$h$GS%/d3O'#){:q&#*S'g%P&]%T$u$0g%%c%?c%U%T$x&$n4'O2Q"
+        + ">#S'l&##R''[)Q>#S'l&##R'%3Y'c,o%/#O&v$(p%IY%l%^$x%g,x:['#W*c6v)d6Y'#X,{:Z%w'o%V&y$N(v*l=t't)j'##"
+        + ">]*V)%8Q&zCO'#&s/n$[%Q%`$v&AW&8f%a$MR$b$w%A{&.y)P$e&q$g%c%e$V&8R%+Z&^$R%n%$V0{&#3W6Q/8z'c$z%i$Q$"
+        + "T%3c%2X$>q$]%Hs&)w(Y$i&h$a$S%Bb%#v$Av$b%&3Y'c,o%/#O&v$(p%IY%l%^$x%g,x:['#W*c6v)d6Y'#X,{:Z%w'o%V&"
+        + "y$N'x0Q>#S'j&##R''U(Q>#S'n&##R'$/l'o%P%KBl$%d$b$n&U&`'Y$P$o$u%F]&ANv$DP$V%%11t7)x%JQ&Gn$U$P%n%U&"
+        + "n$=Q$.IF7Z$Fc%Z%c$_&%.V%*n&`<n%9O$I,;V$M{$2y$Z%$8-t7)x%JQ&Mv$Y$k%f$D6x$U$Y%x$?z$X$4<s%+@0'>;Nj$D"
+        + "f%K(e$T&Z$e&$,s$%/v'l9k%[$1Cr$2h$/`$W$?^$m$r&[$`$Y${&(T%_$e%3_%t9;n%CS$[%n$s$5{$>2S$;GO%5z&P$^%#"
+        + ">m$P%,c%R$m$i$>w$''#b@a$Y$Q$^$b$Z$/U)z7i%[$-Ax%*Q%l$5O$k$f&1S$K=Y$X'(y$_$e%1o$r7'v%HS&Cl$-/O$Z%l";
+}
+fn gfx_font_data_1() -> String {
+    return "%U&n$=`$8Q$u$He%Z%_$]&#.V%*j$^<n%9Q$K,;V$KP%2w$Z%$5Y)Y:c$=BQ$Z%P$X',m%3<5*Id*/n$=h$b$?,?o$W$,O%Y"
+        + "%;6X$c%e$Z$%5r$v6m%)o%Y$+;h%8GMJl(3KA1=u$621y&h$b$Q%E`$6W$_$DX%m$H*z$S8b%3j$EV$^$o$)e$Hi$m$%*Mv<"
+        + "6Y,+CK;?P%62$y*2Z$Y9u'-m%K7^$Q%`$Q(b$Dx*S$M5T+<u$u)Z%v*8t*C/B]$D%'A^@X$S$Y$[$U$R$0NO6Z%M-=l$*t$9"
+        + "^$b$7S$m$l&'AMCW$e&.X&k$V%$(e%O8-x$h(x$#J>L%0T$`7H+6Mf%Q$Z$U$&r$O$b$r$7E@/T$.y$M$&8)U$p:'p$47F&0"
+        + "2+J$(e%T+-z$h(x$#L>L%/t'O+P%KBl$%d$b$l&U&`'Y$P$o$s%D]&ANt$DP$X%'n({%i&`%O%h&f&m%%:v-d'o$S$1d%6^$"
+        + "X(t&BQ$:^%Ed&U%S&S&Q%h%7d%0t%q$?e$8g$HLu%x$s&%w%o$u$P&p({%Q%V%7s%(v,X&i&`%O%h&^%a$U$Z$$?S&m$>x$W"
+        + "'h$]$W$JO%=z%[$Q%[$^$x$Q$l$/W%:Q$R$1R$8m%_$;3U$.+m%-X&s$FL1>x$w$l%NY*d$CJ0{$a$FP*H%+p'#Z$W>;S%f%"
+        + "Y$j$a(X$P$/w/0q--$SD:MO&U%x'B^&G3Nk$Z$s$Be%%w%G%+p'#Z$W>;S%f%Y$j$a(X$P$/w/0q-3`%SC(r$t$O$R$5:I/x"
+        + "$S%Q%S%&?a$0X$m$O$P$:FV$l$Hr%-&o$&=r+X,c&Gq&S%?f$h(Hp&CQ&W%j$W%U$W&e&V%i&2e%O$X$[$Bj$&t&l$`'W%f%"
+        + "t$G^$#p%e$p$a%p$y')i'V$V'V%k&m%Z%.Y/p&j'O$F`%g$j%T%n$w$)c$JV$e$:i%5P$d$V$5U+h3*z$O%S$g$I.h$1S$O%"
+        + "S%O$3j$.Ci$2]$L-8I@&q$s$t$LQ&/&w$%+p'#Z$W>;S%f%Y$j$a(X$P$/w/0q-3[&o-&r$r$O$P$7:G7Y%z$n$Q%&?_$0Z$"
+        + "k$O$P$8FV$h$Ht%/&q$%M^.w.s%3Z%Q$_%x%Dz'IW(n$48o%/w%Ey$U%{$S&@r%-Q&CW'r$S%d$`$r$u(Eu%M_$[$:U$,`&z"
+        + "$j'S&j&[&v$^%.[$k$?y$k$6B=P$'c%R$a&V&o$e&b%V$`(P$t$D[$y$0s%a%P&w&m%k's$5Y&W'*z$O%S$g$I.h$1S$O%S%"
+        + "O$3j$.Ci$2]$L-8I@&q$s$t$LQ&/&w$$+p'#Z$W>;S%f%Y$j$a(X$P$/w/0q-%<[1#g(Ao&S%_$W%0^$$l&9t%l$#&X&=c%G"
+        + "V$x$]$t%Fr&.[+IW*`%e%Q+EO%Y%t$n$V,.V%]$T&i%a$m'g$k&B'[4a,Z&O&W&^&O&{%'5l+#u$-e$CX$W$Jh%?d'd$j%`%"
+        + "l%LM*^$W$x$Y&q$x%u%O%g&7_%H]&s$R&P%T$-U,l&n%?W%`$Z$b&u&^'m%Z&NP&3m$AFM<'z.[8{%t%x%Q&t%o%'U(l7P&r"
+        + "%z%S&r%o%&<[1#g(Ao&S%_$W%0^$$l&9t%l$#&X&=c%GV$x$]$t%Fr&.[+IW*`%e%Q+EO%Y%t$n$V,.V%]$T&i%a$m'g$k&B"
+        + "'t6x1{%t%x%Q&t%o%'O0[1P&r%z%S&r%o%'<[1#g(Ao&S%_$W%0^$$l&9t%l$#&X&=c%GV$x$]$t%Fr&.[+IW*`%e%Q+EO%Y"
+        + "%t$n$V,.V%]$T&i%a$m'g$k&B'p3j5g%Y%b%h%f%g%'z6v1m%f%l%r%f%e%'f0[1o%f%l%r%f%e%%H`3P0R'7Z&`$c%[%c$U"
+        + "&6Q(7Y%f$`&Y&t&^(Y&k'd$]%+s$0i%a$>^$+n$CQ$z$U$x'+z,m%[),]$e&m(@s(P%w%o$i%V%T%]&8m%5i%Y$R%Q%e$v%J"
+        + "x'0z,[$;e$i%]$q'k$'S4a&Z&O&W&^&O&{%$H`3P0R'7Z&`$c%[%c$U&6Q(7Y%f$`&Y&t&^(Y&k'd$]%+s$0i%a$>^$+n$CQ"
+        + "$z$U$x'+z,m%[),]$e&m(@s(P%w%o$i%V%T%]&8m%5i%Y$R%Q%e$v%Jx'0z,[$;e$i%]$q'k$%H`3P0R'7Z&`$c%[%c$U&6Q"
+        + "(7Y%f$`&Y&t&^(Y&k'd$]%+s$0i%a$>^$+n$CQ$z$U$x'+z,m%[),]$e&m(@s(P%w%o$i%V%T%]&8m%5i%Y$R%Q%e$v%Jx'0"
+        + "z,[$;e$i%]$q'k$'d2Y7Z&z%W&^&O&y%$4S*#g&7R$=@E&W%A[$O%V$`&>[&)p&Gk't,1d%O%b$Y'u,)u%e$i&e'e$%4S*#g"
+        + "&7R$=@E&W%A[$O%V$`&>[&)p&Gk't,1d%O%b$Y'u,)u%e$i&e'e$'x,z7Z&z%W&^&O&y%$6Q(Z,V&Mq%j$=f$^'8p&CS%^$h"
+        + "%S&W$t%m&^*Br%7j$W%j$^&V-'P&6k%a$m&V%s%u%s$%6Q(Z,V&Mq%j$=f$^'8p&CS%^$h%S&W$t%m&^*Br%7j$W%j$^&V-'"
+        + "P&6k%a$m&V%s%u%s$'Y,W5Z&z%W&^&O&y%$Q$^.w.s%3Z%Q$_%x%Dz'IW(n$48o%/w%Ey$^$e$r$HU%0j'ES'O%h%x%w$f'N"
+        + "n&3Y%b$h$U$EU$a)W%4Y&+d$9[%d)GEY$%=.y$q(`&X$l':k%Q+EO%Y%t$r$c,6o%Z$Z&P(5i'h$<LX$:X)2>T'q%y&c'u%'"
+        + "Q$^.w.s%3Z%Q$_%x%Dz'IW(n$48o%/w%Ey$^$e$r$HU%0j'ES'O%h%x%w$f'Nn&3Y%b$h$U$EU$a)W%4Y&+d$9[%d)GEY$%="
+        + ".y$q(`&X$l':k%Q+EO%Y%t$r$c,6o%Z$Z&P(5i'h$<LX$:X)2>T'q%y&c'u%'tCf5g%Y%b%h%f%g%'QGr1m%f%l%r%f%e%'j"
+        + "@W1o%f%l%r%f%e%%L^.w.s%3Z%Q$_%x%Dz'IW(n$46e';V%S$o$f$V$z$<v&+p%GY&n$h%x%X%b(B[&AU%[%x$KX(Q$2p)f*"
+        + "x%[%p%^$x%7p$8b%a$j%g%Gm$,i%c$q%o$i$k&u$_'R$o)#P(K#y%:V%q%y&c'u%-[Dd&`%)t'[$O(f%u$f%{%S%Z%7w$2k'"
+        + "q%P(V(&L^.w.s%3Z%Q$_%x%Dz'IW(n$46e';V%S$o$f$V$z$<v&+p%GY&n$h%x%X%b(B[&AU%[%x$KX(Q$2p)f*x%[%p%^$x"
+        + "%7p$8b%a$j%g%Gm$,i%c$q%o$i$k&u$_'R$o)#P(K#y%:V%q%y&c'u%-[Dd&`%)t'[$O(f%u$f%{%S%Z%7w$2k'q%P(V('QD"
+        + "d7Z&z%W&^&O&y%%;O5#Z,;P&W$q&W%9j$v)a$l%[&y%h6Cb%^%W$j$a(X$P$`$k1t'`'W%`$x&S$p$2v%i$f%a%Iq$<i&T$s"
+        + "$o$i$P(Z%-d5d&`%)v'[$x'f%u$f%y%S%Z%7w$2o'w%Z(_(&;O5#Z,;P&W$q&W%9j$v)a$l%[&y%h6Cb%^%W$j$a(X$P$`$k"
+        + "1t'`'W%`$x&S$p$2v%i$f%a%Iq$<i&T$s$o$i$P(Z%-d5d&`%)v'[$x'f%u$f%y%S%Z%7w$2o'w%Z(_('f:d7Z&z%W&^&O&y"
+        + "%$Nx3{/R(E{%h$V%^%X$z%,Y%=x&Cr$`%`&V%Q$Z%U%Fh$,f%O$[&f$[%v$j$S%GO%$n$<^&]%Dc$u%Ai%'m'i$Aw%W$g$p$"
+        + "X$d&R$z*h&9a$Lw$m*o&_'i&V$R%4w$'k$IT%r%Z%v%HY),d+Y$9g$X*y%%Nx3{/R(E{%h$V%^%X$z%,Y%=x&Cr$`%`&V%Q$"
+        + "Z%U%Fh$,f%O$[&f$[%v$j$S%GO%$n$<^&]%Dc$u%Ai%'m'i$Aw%W$g$p$X$d&R$z*h&9a$Lw$m*o&_'i&V$R%4w$'k$IT%r%"
+        + "Z%v%HY),d+Y$9g$X*y%'^-b;Z&z%W&^&O&y%&HO1#_(9y$=T%b$HW$:z$;n&l$#&m%Y$s$p$Dl%6h)$O'7Q)U%{$f&R&t%c'"
+        + "j%P%#R$ABl$'r$Q$Q&U3h*AR$$V$V$o$T2k)r%Hz&y$Y'c&f$u$S$m%8c&s$R%P&e$Z'J'S6l=R%z$Q%W%z$y$'W2l;P%z$O"
+        + "%U%z$w$'HO1#_(9y$=T%b$HW$:z$;n&l$#&m%Y$s$p$Dl%6h)$O'7Q)U%{$f&R&t%c'j%P%#R$ABl$'r$Q$Q&U3h*AR$$V$V"
+        + "$o$T2k)r%Hz&y$Y'c&f$u$S$m%8c&s$R%P&e$Z'J'z:P%p%e%k%q%e%d%'d4k%p%e%k%q%e%f%'p7_)h%Z%a%e%e%f%%M^.w"
+        + ".s%3Z%Q$_%x%Dz'IW(n$48o%/w%Ey$U%{$S&@r%-Q&CW'r$S%d$`$r$u(Eu%M_$[$:U$,`&z$j'S&j&[&v$^%.[$k$?y$k$6"
+        + "B=P$'c%R$a&V&o$e&b%V$`(P$t$D[$y$0s%a%P&w&m%k's$.U-p5x&V*c$2_$9m%l']$y&Ns$0'@G%K`%j(&M^.w.s%3Z%Q$"
+        + "_%x%Dz'IW(n$48o%/w%Ey$U%{$S&@r%-Q&CW'r$S%d$`$r$u(Eu%M_$[$:U$,`&z$j'S&j&[&v$^%.[$k$?y$k$6B=P$'c%R"
+        + "$a&V&o$e&b%V$`(P$t$D[$y$0s%a%P&w&m%k's$'z,n({%t%x%Q&t%o%'U&Q(P&r%z%S&r%o%'M^.w.s%3Z%Q$_%x%Dz'IW("
+        + "n$48o%/w%Ey$U%{$S&@r%-Q&CW'r$S%d$`$r$u(Eu%M_$[$:U$,`&z$j'S&j&[&v$^%.[$k$?y$k$6B=P$'c%R$a&V&o$e&b"
+        + "%V$`(P$t$D[$y$0s%a%P&w&m%k's$'v)`,g%Y%b%h%f%g%'S-l(m%f%l%r%f%e%'l&Q(o%f%l%r%f%e%$(##2--Y&S-,.X&&"
+        + "Fh1#T'1V&K]%h$_$W%6r%?O(l$#(Z&MR&Q$P$[%T$n%:Y)&U*Gt'Q$p&[$>h&q&R%m%4c$-X$C_$v$4j$'n%[$x&`%l%r%7Y"
+        + "&i$d%g&Y$a'-]'g$w&{&s$](]$,S?W.r'U$X%Y's$Y$w$+L4T$]$:s%Ki$'Q?h;Z&z%W&^&O&y%'GS/w.c'GV%d$e$Q%HY'I"
+        + "x(n$48X&?g&W$o$p$T$h&>v&7v&`$d%f$`%f%8Q(i&Z%k&4o$;a$Q$Nd$8r$;n'W%z&b%p$x%&l$Jh$g$`%X'Q$V((k&:R%R"
+        + "%m&a&{%_'P%.U6p&l'Q$]%r'V%r$i$-R$4k$k$>V$(s$5P$d$V$'r8z4{%t%x%Q&t%o%'z1^4P&r%z%S&r%o%%3[-#_,E3W&"
+        + "-7f'@S).t+Kc&x8'p$=[$^%Y$j$a(V$Nf$u1#V)_$Z%3W+t+B+0CU&IQ%j$o&?BQ$)b$Q%[%U%+CR$V%6_$m$n&V$/_$_%X%"
+        + "$?^.w.P'Gq%`%]$t&#h&9r%/U$n$48X&=c&r$a%r$Hx&*l&MW&p$Y%[%1=]'x?'l$=[$[%U$l$a(P$J^%]8(s(e$T&g%q%o'"
+        + "c%$9z&u0Hd1d$v&S(U$l)3T&d'u$f$Z$)Z$6g%u%c$Cl$W&z$W%W%O$h$&f%q$O'y'x$o$o$k'o).V*c$W%R0%=^.w.s%3Z%"
+        + "Q$_%x%Dz'IW(n$48o%/w%Ey$^$e$r$HU%0d(S$Y&n$h%x%X%b(B[&AU%[%x$n$k-.i%HT%Z%w%X&Z%e%P$'h/n-Z&z%W&^&O"
+        + "&y%%5l+#u$-e$CX$W$Jh%?d'd$j%`%l%LM*^$W$x$Y&q$x%u%O%g&7_%H]&s$R&P%T$-U,l&n%?W%`$Z$b&u&^'m%Z&NP&3m"
+        + "$AFM<%=r+X,c&Gq&S%?f$h(Hp&CQ&W%j$W%U$W&e&V%i&2e%O$X$[$Bj$&t&l$`'W%f%t$G^$#p%e$p$a%p$y')i'V$V'V%k"
+        + "&m%Z%.Y/p&j'O$F`%g$j%T%n$w$)c$JV$e$:i%5P$d$V$$M^.w.s%3Z%Q$_%x%Dz'IW(n$48o%/w%Ey$U%{$S&@r%-Q&CW'r"
+        + "$S%d$`$r$u(Eu%M_$[$:U$,`&z$j'S&j&[&v$^%.[$k$?y$k$6B=P$'c%R$a&V&o$e&b%V$`(P$t$D[$y$0s%a%P&w&m%k's"
+        + "$&M^.w.s%3Z%Q$_%x%Dz'IW(n$48o%/w%Ey$U%{$S&@r%-Q&CW'r$S%d$`$r$u(Eu%M_$[$:U$,`&z$j'S&j&[&v$^%.[$k$"
+        + "?y$k$6B=P$'c%R$a&V&o$e&b%V$`(P$t$D[$y$0s%a%P&w&m%k's$'S3P6y%r%x%Q&t%o%'^,o6P&r%z%S&r%o%%(Ln:)t$O"
+        + "+r%(_$FF(8b7+z$Q+r%(Z$HF%9Et6P$C*z$m$:27f$f$G/O$<#X%[%K71a$Y$(r$b$l$h$-GH)y%`$,*BB6g$$T%k$(p'p:("
+        + "S%R$-86%<%(#o&)f$r*j%,V$>4'1R))f$t*j%>g$$(8h7-z$O+r%(]$HD%2#p6R$5*CY'p$k$l$/p$l$d$^$$Ig$(]%b$&*B"
+        + "B6c$$u$i$(U'p:-Q$2Q$_$%#V$$(8y'-z$O+r%(Z$HF$9S$`7T$1:A*`$;f$=(&e$;@[$5'Y%M==u$G8G)/3@[%Q$MCe%>{$"
+        + "g$Bc$?P$]$%-z%v7_$7HU%7r$GIO$1Q$0IH7s$Bq$+O&f9G+?CBQ$R$1L@#F7<$-g%d<:MO&U%x'B^&G3Nk$Z$s$Be%%w%G$"
+        + "3*t9(r$t$O$R$5:I/x$S%Q%S%&?a$0X$m$O$P$:FV$l$Hr%-&o$$4U$q)&r$r$O$P$7:G/x$t$v$K1d$.?_$0Z$k$O$P$8FV"
+        + "$h$Ht%/&q$$)9c.V$f+9Y$W$MAs)4c%%3W&W8H1@O$0h$-z$m$)/GU$=b$#r&l%[%%?J{'V%j$a$3g$T$R%*t&x9M5)M:Cc$"
+        + "A(o$7H$0W'`:g$3X$Q$Lf%-U$I;W$R&j$<h$=b$S&C(4y$]$k%$'W$O83j$p+7Fe$$,x'f1i&h)b%#j%]'d$U'?Q$;,5Z$X%"
+        + "V($,^%d2F9*K^%[(W%Ej&g)q$.B3e%['$-#X2_%ML`%M`%^$IQ$)Q$(^$HM_%L_%%2d+O9u$9X&d%y$)BA(=n$'$S&Q$j$x$"
+        + ",l$y$&R%o$c$S({$4P$)j&r=r$Q$1K8Aa$*4X$&'h&[>k$b$U$h$n$c$)S$U:7t$Y&r$f'[&/g$0<'j*j9m$b$W$h$n$a$$5"
+        + "Z$i)>9j$p$`&&k$n$)d$E[$O%Y$^$.;B,s$e$Mu$i$Q%R$^%3&m$Z'm$X%A$(^+`)u'U&r%r'r%o$r$o$$-[-#o$5Hf-g$^("
+        + "i%p(3z$Q%x$Q&y)f${(5R($:[-#o$5,r(BW(u$v({$W'(v$E`$j$W$`%T(z%Fd$-W$Ch$t%3U%t$2._&Bk%Z$u$q$T$Z%2i$"
+        + "1W${)$@[-#o$5FO-e$b(m%U)%[$E`$j$Y$`%T(h%Fl$;9A/['`$7?Z'S$.M)MO$-Y&v$&#Z'JV%NP$s$:V%?y$u$g$,]$1U$"
+        + "])$>p/&m'CR%h$<d$%Q%U$W&v$b&u&S%c$S%;v%p$[&r%`%l&U%'q$Fw$o(m't$a$n&X$Y$m%o&P(J{$-R$`$JU%>r(37FT%"
+        + "g%%4v*p%V%/X%^$R$h%,W&MQ(U%r'[%p%[$C^$%`%]$p$y%KT'$T(LX&o$R%Z%_$2`+h)z$5l$Q$KS$7j$,n%Nz%k$O%P%CT"
+        + "$8k$V%c${&,R%+_$b$q$$2n1$o$t']$v(.`(C`(P)$w'U$Q$v&['R$n*5;BDw'1a)M{'W%q($1[,#k&z-P(f-&f$Ef$`$[$I"
+        + "a$U'c,z%y,O&d.x&`,x$Z&]'q,_&u-$3^%#y$Y&v'Q.v%l,d%t$U&o,f(g.)o$Ba$a$]$4?g%O(e%`)e%t+X%V,{$q(%6U1$"
+        + "]%S*HU*y$:u%-u$A]$U$Dl$,l%Il%r$`%W%d$S%'p$B[$c$IZ%S$m-Au%^%m(-n,d4O$'.t$<d$Z$`$Z%5P%Z$*g$Q$T$^%L"
+        + "&(O'o%i$Y%z.f:Q$]$)m$(x([1_'v%d%`'^%a$t$q$(b1>_'x%d%`'h%i$j$i$$1p%R&i%p$-Mv%,h$p$;h%m$h'/U$MQ$t$"
+        + "_'/k&8P%X$T%V$L$4'T%#l$d$Il$Q%Y$b&:MT$._$=2;%f$Y$[$U%'W$HA]$0R'LX%c${$$)9Q6V$f+Af$O$AAs)4c%&+p'#"
+        + "Z$W>;S%f%Y$j$a(X$P$/w/0q-0[$QD>7j$z$S$3E.d%`%b$)[$N1T%0N<2i%8X&Q$(b)vEb%7DIT$){$V$%+p'#Z$W>;S%f%"
+        + "Y$j$a(X$P$/w/0q-4W$pC>9t$t$U&*i$n$/r$S%Q%t$&9B(s$e$Ku$g$[%V$Q%5&k$Z'o$_%A%+p'#Z$W>;S%f%Y$j$a(X$P"
+        + "$/w/0q-5^$s->9j$p$`&&k$n$)d$E[$O%Y$^$.;B,s$e$Mu$i$Q%R$^%3&m$Z'm$a%A$3'`;(r$t$O$R$5:I/x$S%Q%S%&?a"
+        + "$0X$m$O$P$:FV$l$Hr%-&o$%+p'#Z$W>;S%f%Y$j$a(X$P$/w/0q-3h,`;(r$t$O$R$5:I/x$S%Q%S%&?a$0X$m$O$P$:FV$"
+        + "l$Hr%-&o$&=r+X,c&Gq&S%?f$h(Hp&CQ&W%j$W%U$W&e&V%i&2e%O$X$[$Bj$&t&l$`'W%f%t$G^$#p%e$p$a%p$y')i'V$V"
+        + "'V%k&m%Z%.Y/p&j'O$F`%g$j%T%n$w$)c$JV$e$:i%5P$d$V$3l2Q4(r$t$O$R$5:I/x$S%Q%S%&?a$0X$m$O$P$8FX$l$Hr"
+        + "%-&o$(=r+X,c&Gq&S%?f$h(Hp&CQ&W%j$W%U$W&e&V%i&2e%O$X$[$Bj$&t&l$`'W%f%t$G^$#p%e$p$a%p$y')i'V$V'V%k"
+        + "&m%Z%.Y/p&j'O$F`%g$j%T%n$w$)c$JV$e$:i%5P$d$V$2Q(n3R$5*CY'p$k$l$/p$l$d$^$$Ig$(]%b$&*BB6c$$u$i$)W,"
+        + "n7-Q$2Q$]$%02/F3`0Q4(r$t$O$R$5:I/x$S%Q%S%&?a$0X$m$O$P$8FX$l$Hr%-&o$%M^.w.s%3Z%Q$_%x%Dz'IW(n$48o%"
+        + "/w%Ey$U%{$S&@r%-Q&CW'r$S%d$`$r$u(Eu%M_$[$:U$,`&z$j'S&j&[&v$^%.[$k$?y$k$6B=P$'c%R$a&V&o$e&b%V$`(P"
+        + "$t$D[$y$0s%a%P&w&m%k's$5Q=f4*z$O%S$g$I.h$1S$O%S%O$3j$.Ci$2]$L-8I@&q$s$t$LQ&/&w$&<[1#g(Ao&S%_$W%0"
+        + "^$$l&9t%l$#&X&=c%GV$x$]$t%Fr&.[+IW*`%e%Q+EO%Y%t$n$V,.V%]$T&i%a$m'g$k&B6^4z1_%-V&Y$/U$S%2GKR$h'Y$"
+        + "W$?'7c$02)y%r$`$^$1`$<b$o$6o$HHq$F(b4z3d&CZ$Gi$)m%i$&<[1#g(Ao&S%_$W%0^$$l&9t%l$#&X&=c%GV$x$]$t%F"
+        + "r&.[+IW*`%e%Q+EO%Y%t$n$V,.V%]$T&i%a$m'g$k&B'S3t6o%f%n%p%f%c%'l3U1m%f%l%r%f%e%&<[1#g(Ao&S%_$W%0^$"
+        + "$l&9t%l$#&X&=c%GV$x$]$t%Fr&.[+IW*`%e%Q+EO%Y%t$n$V,.V%]$T&i%a$m'g$k&B'W4T*m%h%l%p%f%e%'r4s/o%h%l%"
+        + "p%f%c%(<[1#g(Ao&S%_$W%0^$$l&9t%l$#&X&=c%GV$x$]$t%Fr&.[+IW*`%e%Q+EO%Y%t$n$V,.V%]$T&i%a$m'g$k&B+t3"
+        + "R'R%EHS%IQ%U%EU%DI{$HT%+t3g%O$31C,Q$P$7L02B-P$'t6x1{%t%x%Q&t%o%'O0[1P&r%z%S&r%o%'<[1#g(Ao&S%_$W%"
+        + "0^$$l&9t%l$#&X&=c%GV$x$]$t%Fr&.[+IW*`%e%Q+EO%Y%t$n$V,.V%]$T&i%a$m'g$k&B'n6n4o%f%n%r%f%e%'W0S4o%f"
+        + "%l%r%h%c%'h3O1i%Y%d%f%d%e%'<[1#g(Ao&S%_$W%0^$$l&9t%l$#&X&=c%GV$x$]$t%Fr&.[+IW*`%e%Q+EO%Y%t$n$V,."
+        + "V%]$T&i%a$m'g$k&B'n7P%p%e%k%q%e%d%'W1k%p%e%k%q%e%f%'d4_)h%Z%a%e%e%f%(<[1#g(Ao&S%_$W%0^$$l&9t%l$#"
+        + "&X&=c%GV$x$]$t%Fr&.[+IW*`%e%Q+EO%Y%t$n$V,.V%]$T&i%a$m'g$k&B'b5v5V%O%U%W%O%y$'t0v5V%O%U%W%O%y$'[1"
+        + "^1V%O%U%Y%O%{$'v5^1V%O%S%Y%O%{$(<[1#g(Ao&S%_$W%0^$$l&9t%l$#&X&=c%GV$x$]$t%Fr&.[+IW*`%e%Q+EO%Y%t$"
+        + "n$V,.V%]$T&i%a$m'g$k&B'l6X)V%O%U%W%O%{$'Q2X)V%O%U%W%O%{$'f2q-V%O%U%W%O%y$'S7q-V%O%S%W%O%y$%H`3P0"
+        + "R'7Z&`$c%[%c$U&6Q(7Y%f$`&Y&t&^(Y&k'd$]%+s$0i%a$>^$+n$CQ$z$U$x'+z,m%[),]$e&m(@s(P%w%o$i%V%T%]&8m%"
+        + "5i%Y$R%Q%e$v%Jx'0z,[$;e$i%]$q'k$5Q/h5*z$O%S$g$I.h$1S$O%S%O$3j$.Ci$2]$L-8I@&q$s$t$LQ&/&w$&H`3P0R'"
+        + "7Z&`$c%[%c$U&6Q(7Y%f$`&Y&t&^(Y&k'd$]%+s$0i%a$>^$+n$CQ$z$U$x'+z,m%[),]$e&m(@s(P%w%o$i%V%T%]&8m%5i"
+        + "%Y$R%Q%e$v%Jx'0z,[$;e$i%]$q'k$'Q2z;o%f%n%p%f%c%'j2[6m%f%l%r%f%e%&H`3P0R'7Z&`$c%[%c$U&6Q(7Y%f$`&Y"
+        + "&t&^(Y&k'd$]%+s$0i%a$>^$+n$CQ$z$U$x'+z,m%[),]$e&m(@s(P%w%o$i%V%T%]&8m%5i%Y$R%Q%e$v%Jx'0z,[$;e$i%"
+        + "]$q'k$'S7w%y%r%x%Q&t%o%'^0i&P&r%z%S&r%o%&H`3P0R'7Z&`$c%[%c$U&6Q(7Y%f$`&Y&t&^(Y&k'd$]%+s$0i%a$>^$"
+        + "+n$CQ$z$U$x'+z,m%[),]$e&m(@s(P%w%o$i%V%T%]&8m%5i%Y$R%Q%e$v%Jx'0z,[$;e$i%]$q'k$'l3,m%h%l%p%f%e%'Y"
+        + "4w(o%h%l%p%f%c%'H`3P0R'7Z&`$c%[%c$U&6Q(7Y%f$`&Y&t&^(Y&k'd$]%+s$0i%a$>^$+n$CQ$z$U$x'+z,m%[),]$e&m"
+        + "(@s(P%w%o$i%V%T%]&8m%5i%Y$R%Q%e$v%Jx'0z,[$;e$i%]$q'k$'n2p:g%Y%b%h%f%g%'x5O7m%f%l%r%f%e%'d/b6o%f%"
+        + "l%r%f%e%'H`3P0R'7Z&`$c%[%c$U&6Q(7Y%f$`&Y&t&^(Y&k'd$]%+s$0i%a$>^$+n$CQ$z$U$x'+z,m%[),]$e&m(@s(P%w"
+        + "%o$i%V%T%]&8m%5i%Y$R%Q%e$v%Jx'0z,[$;e$i%]$q'k$'^7k$o%h%n%n%f%c%'t0X%o%f%n%r%d%e%'[4_(g%[%b%h%f%g"
+        + "%(H`3P0R'7Z&`$c%[%c$U&6Q(7Y%f$`&Y&t&^(Y&k'd$]%+s$0i%a$>^$+n$CQ$z$U$x'+z,m%[),]$e&m(@s(P%w%o$i%V%"
+        + "T%]&8m%5i%Y$R%Q%e$v%Jx'0z,[$;e$i%]$q'k$'^6*V%O%U%W%O%{$'p1*V%O%U%W%O%{$'W2o'V%O%U%W%O%y$'r6o'V%O"
+        + "%S%W%O%y$&4Y*#g&7R$=@E&W%A[$O%V$`&>[&)p&Gk't,1d%O%b$Y'u,)u%e$i&e'e$6v-t7_%-V&Y$/U$S%2GKR$h'Y$W$?"
+        + "'7a$04)y%r$`$^$1`$<b$o$6o$HHq$F(z-t9d&CZ$Gi$)m%i$&4S*#g&7R$=@E&W%A[$O%V$`&>[&)p&Gk't,1d%O%b$Y'u,"
+        + ")u%e$i&e'e$+j,R'T%EFS%GQ%W%EU%DI{$HT%+j,g%G-9I,Q$P$7L02B-P$%4S*#g&7R$=@E&W%A[$O%V$`&>[&)p&Gk't,1"
+        + "d%O%b$Y'u,)u%e$i&e'e$'j,y+Z&O&W&^&O&{%'4S*#g&7R$=@E&W%A[$O%V$`&>[&)p&Gk't,1d%O%b$Y'u,)u%e$i&e'e$"
+        + "'j,y+Z&O&W&^&O&{%6p-t7_%-V&Y$/U$S%2GKR$h'Y$W$?'7a$04)y%r$`$^$1`$<b$o$6o$HHq$F(t-t9d&CZ$Gi$)m%i$&"
+        + "4S*#g&7R$=@E&W%A[$O%V$`&>[&)p&Gk't,1d%O%b$Y'u,)u%e$i&e'e$'Y0r7{%t%x%Q&t%o%'b)U7P&r%z%S&r%o%&4S*#"
+        + "g&7R$=@E&W%A[$O%V$`&>[&)p&Gk't,1d%O%b$Y'u,)u%e$i&e'e$'U0s*y%r%x%Q&t%o%'`)e+P&r%z%S&r%o%'4S*#g&7R"
+        + "$=@E&W%A[$O%V$`&>[&)p&Gk't,1d%O%b$Y'u,)u%e$i&e'e$'U-d;g%Y%b%h%f%g%'`0p7m%f%l%r%f%e%'x)U7o%f%l%r%"
+        + "f%e%'4S*#g&7R$=@E&W%A[$O%V$`&>[&)p&Gk't,1d%O%b$Y'u,)u%e$i&e'e$'S0h:o%f%n%r%f%e%'j)z9o%f%l%r%h%c%"
+        + "'z,v6i%Y%d%f%d%e%(4S*#g&7R$=@E&W%A[$O%V$`&>[&)p&Gk't,1d%O%b$Y'u,)u%e$i&e'e$'t.p;V%O%U%W%O%y$'Y*p"
+        + ";V%O%U%W%O%y$'n*W7V%O%U%Y%O%{$'[/W7V%O%S%Y%O%{$&6Q(Z,V&Mq%j$=f$^'8p&CS%^$h%S&W$t%m&^*Br%7j$W%j$^"
+        + "&V-'P&6k%a$m&V%s%u%s$6Q-Q5_%-V&Y$/U$S%2GKR$h'Y$W$?'7c$02)y%r$`$^$1`$<b$o$6o$HHq$F(U-Q7d&CZ$Gi$)m"
+        + "%i$%6Q(Z,V&Mq%j$=f$^'8p&CS%^$h%S&W$t%m&^*Br%7j$W%j$^&V-'P&6k%a$m&V%s%u%s$.W+x4w&W*d$3`$8n%k'f$`'"
+        + "Gb$1&AF$J_%i(&6Q(Z,V&Mq%j$=f$^'8p&CS%^$h%S&W$t%m&^*Br%7j$W%j$^&V-'P&6k%a$m&V%s%u%s$+Y,Z/T%EFS%GQ"
+        + "%W%EU%DI{$HT%+Y,o-G-9I,Q$P$7L02B-P$%6Q(Z,V&Mq%j$=f$^'8p&CS%^$h%S&W$t%m&^*Br%7j$W%j$^&V-'P&6k%a$m"
+        + "&V%s%u%s$'`(k4Z&O&W&^&O&{%%6Q(Z,V&Mq%j$=f$^'8p&CS%^$h%S&W$t%m&^*Br%7j$W%j$^&V-'P&6k%a$m&V%s%u%s$"
+        + "-^'s5i&h)n$1K4b%X'f$['=M;,5Z$X%X(&6Q(Z,V&Mq%j$=f$^'8p&CS%^$h%S&W$t%m&^*Br%7j$W%j$^&V-'P&6k%a$m&V"
+        + "%s%u%s$'`(k4Z&O&W&^&O&{%'Y,W5Z&z%W&^&O&y%&6Q(Z,V&Mq%j$=f$^'8p&CS%^$h%S&W$t%m&^*Br%7j$W%j$^&V-'P&"
+        + "6k%a$m&V%s%u%s$'h/O5{%t%x%Q&t%o%'p(`4P&r%z%S&r%o%'6Q(Z,V&Mq%j$=f$^'8p&CS%^$h%S&W$t%m&^*Br%7j$W%j"
+        + "$^&V-'P&6k%a$m&V%s%u%s$'d,n8g%Y%b%h%f%g%'n/z4m%f%l%r%f%e%'Y)`4o%f%l%r%f%e%(6Q(Z,V&Mq%j$=f$^'8p&C"
+        + "S%^$h%S&W$t%m&^*Br%7j$W%j$^&V-'P&6k%a$m&V%s%u%s$'U.z8V%O%U%W%O%y$'h)z8V%O%U%W%O%y$'O*b4V%O%U%Y%O"
+        + "%{$'j.b4V%O%S%Y%O%{$&Q$^.w.s%3Z%Q$_%x%Dz'IW(n$48o%/w%Ey$^$e$r$HU%0j'ES'O%h%x%w$f'Nn&3Y%b$h$U$EU$"
+        + "a)W%4Y&+d$9[%d)GEY$%=.y$q(`&X$l':k%Q+EO%Y%t$r$c,6o%Z$Z&P(5i'h$<LX$:X)2>T'q%y&c'u%'jCO2Z&z%W&^&O&"
+        + "y%'xCa,Z&O&W&^&O&{%'Q$^.w.s%3Z%Q$_%x%Dz'IW(n$48o%/w%Ey$^$e$r$HU%0j'ES'O%h%x%w$f'Nn&3Y%b$h$U$EU$a"
+        + ")W%4Y&+d$9[%d)GEY$%=.y$q(`&X$l':k%Q+EO%Y%t$r$c,6o%Z$Z&P(5i'h$<LX$:X)2>T'q%y&c'u%'^GP%p%e%k%q%e%d"
+        + "%'t@k%p%e%k%q%e%f%'SD_)h%Z%a%e%e%f%*Q$^.w.s%3Z%Q$_%x%Dz'IW(n$48o%/w%Ey$^$e$r$HU%0j'ES'O%h%x%w$f'"
+        + "Nn&3Y%b$h$U$EU$a)W%4Y&+d$9[%d)GEY$%=.y$q(`&X$l':k%Q+EO%Y%t$r$c,6o%Z$Z&P(5i'h$<LX$:X)2>T'q%y&c'u%"
+        + "'tCf5g%Y%b%h%f%g%'QGr1m%f%l%r%f%e%'j@W1o%f%l%r%f%e%'^GP%p%e%k%q%e%d%'t@k%p%e%k%q%e%f%'SD_)h%Z%a%"
+        + "e%e%f%'L^.w.s%3Z%Q$_%x%Dz'IW(n$46e';V%S$o$f$V$z$<v&+p%GY&n$h%x%X%b(B[&AU%[%x$KX(Q$2p)f*x%[%p%^$x"
+        + "%7p$8b%a$j%g%Gm$,i%c$q%o$i$k&u$_'R$o)#P(K#y%:V%q%y&c'u%-[Dd&`%)t'[$O(f%u$f%{%S%Z%7w$2k'q%P(V('pI"
+        + "Z+y%r%x%Q&t%o%'zBy+P&r%z%S&r%o%(L^.w.s%3Z%Q$_%x%Dz'IW(n$46e';V%S$o$f$V$z$<v&+p%GY&n$h%x%X%b(B[&A"
+        + "U%[%x$KX(Q$2p)f*x%[%p%^$x%7p$8b%a$j%g%Gm$,i%c$q%o$i$k&u$_'R$o)#P(K#y%:V%q%y&c'u%-[Dd&`%)t'[$O(f%"
+        + "u$f%{%S%Z%7w$2k'q%P(V('[Dz:g%Y%b%h%f%g%'fGY7m%f%l%r%f%e%'QAl6o%f%l%r%f%e%(;O5#Z,;P&W$q&W%9j$v)a$"
+        + "l%[&y%h6Cb%^%W$j$a(X$P$`$k1t'`'W%`$x&S$p$2v%i$f%a%Iq$<i&T$s$o$i$P(Z%-d5d&`%)v'[$x'f%u$f%y%S%Z%7w"
+        + "$2o'w%Z(_('p:z:g%Y%b%h%f%g%'z=Y7m%f%l%r%f%e%'f7l6o%f%l%r%f%e%'Nx3{/R(E{%h$V%^%X$z%,Y%=x&Cr$`%`&V"
+        + "%Q$Z%U%Fh$,f%O$[&f$[%v$j$S%GO%$n$<^&]%Dc$u%Ai%'m'i$Aw%W$g$p$X$d&R$z*h&9a$Lw$m*o&_'i&V$R%4w$'k$IT"
+        + "%r%Z%v%HY),d+Y$9g$X*y%'h-x>g%Y%b%h%f%g%'r0W;m%f%l%r%f%e%'^*j:o%f%l%r%f%e%%Fh1#T'1V&K]%h$_$W%6r%?"
+        + "O(l$#(Z&MR&Q$P$[%T$n%:Y)&U*Gt'Q$p&[$>h&q&R%m%4c$-X$C_$v$4j$'n%[$x&`%l%r%7Y&i$d%g&Y$a'-]'g$w&{&s$"
+        + "](]$,S?W.r'U$X%Y's$Y$w$+L4T$]$:s%Ki$&Fh1#T'1V&K]%h$_$W%6r%?O(l$#(Z&MR&Q$P$[%T$n%:Y)&U*Gt'Q$p&[$>"
+        + "h&q&R%m%4c$-X$C_$v$4j$'n%[$x&`%l%r%7Y&i$d%g&Y$a'-]'g$w&{&s$](]$,S?W.r'U$X%Y's$Y$w$+L4T$]$:s%Ki$'"
+        + "h@e+Z&O&W&^&O&{%'Fh1#T'1V&K]%h$_$W%6r%?O(l$#(Z&MR&Q$P$[%T$n%:Y)&U*Gt'Q$p&[$>h&q&R%m%4c$-X$C_$v$4"
+        + "j$'n%[$x&`%l%r%7Y&i$d%g&Y$a'-]'g$w&{&s$](]$,S?W.r'U$X%Y's$Y$w$+L4T$]$:s%Ki$'h@e+Z&O&W&^&O&{%'Q?h"
+        + ";Z&z%W&^&O&y%(Fh1#T'1V&K]%h$_$W%6r%?O(l$#(Z&MR&Q$P$[%T$n%:Y)&U*Gt'Q$p&[$>h&q&R%m%4c$-X$C_$v$4j$'"
+        + "n%[$x&`%l%r%7Y&i$d%g&Y$a'-]'g$w&{&s$](]$,S?W.r'U$X%Y's$Y$w$+L4T$]$:s%Ki$'[?Q?g%Y%b%h%f%g%'fB^;m%"
+        + "f%l%r%f%e%'Q<p:o%f%l%r%f%e%(Fh1#T'1V&K]%h$_$W%6r%?O(l$#(Z&MR&Q$P$[%T$n%:Y)&U*Gt'Q$p&[$>h&q&R%m%4"
+        + "c$-X$C_$v$4j$'n%[$x&`%l%r%7Y&i$d%g&Y$a'-]'g$w&{&s$](]$,S?W.r'U$X%Y's$Y$w$+L4T$]$:s%Ki$'zCT$p%e%k"
+        + "%q%e%d%'d=o$p%e%k%q%e%f%'p@c(h%Z%a%e%e%f%)Fh1#T'1V&K]%h$_$W%6r%?O(l$#(Z&MR&Q$P$[%T$n%:Y)&U*Gt'Q$"
+        + "p&[$>h&q&R%m%4c$-X$C_$v$4j$'n%[$x&`%l%r%7Y&i$d%g&Y$a'-]'g$w&{&s$](]$,S?W.r'U$X%Y's$Y$w$+L4T$]$:s"
+        + "%Ki$'z@^?V%O%U%W%O%y$'`<^?V%O%U%W%O%y$'t<r:V%O%U%Y%O%{$'bAr:V%O%S%Y%O%{$&GS/w.c'GV%d$e$Q%HY'Ix(n"
+        + "$48X&?g&W$o$p$T$h&>v&7v&`$d%f$`%f%8Q(i&Z%k&4o$;a$Q$Nd$8r$;n'W%z&b%p$x%&l$Jh$g$`%X'Q$V((k&:R%R%m&"
+        + "a&{%_'P%.U6p&l'Q$]%r'V%r$i$-R$4k$k$>V$(s$5P$d$V$'d5U5Z&z%W&^&O&y%(GS/w.c'GV%d$e$Q%HY'Ix(n$48X&?g"
+        + "&W$o$p$T$h&>v&7v&`$d%f$`%f%8Q(i&Z%k&4o$;a$Q$Nd$8r$;n'W%z&b%p$x%&l$Jh$g$`%X'Q$V((k&:R%R%m&a&{%_'P"
+        + "%.U6p&l'Q$]%r'V%r$i$-R$4k$k$>V$(s$5P$d$V$'n5l8g%Y%b%h%f%g%'x8x4m%f%l%r%f%e%'d2^4o%f%l%r%f%e%$HO1"
+        + "#_(9y$=T%b$HW$:z$;n&l$#&m%Y$s$p$Dl%6h)$O'7Q)U%{$f&R&t%c'j%P%#R$ABl$'r$Q$Q&U3h*AR$$V$V$o$T2k)r%Hz"
+        + "&y$Y'c&f$u$S$m%8c&s$R%P&e$Z'J$EO0#a*+X&Ai$Y$0d%r)J`**^49W-Ik$d%s%U$q7<P&3u$Q$Fz$'[%5`$p$j%j'l&z("
+        + "h%%R%@c$i+w'q$m$'P$Y'P$U4?v&.h&k$`$k$9]$)R%LP&k/_$&HO1#_(9y$=T%b$HW$:z$;n&l$#&m%Y$s$p$Dl%6h)$O'7"
+        + "Q)U%{$f&R&t%c'j%P%#R$ABl$'r$Q$Q&U3h*AR$$V$V$o$T2k)r%Hz&y$Y'c&f$u$S$m%8c&s$R%P&e$Z'J+W<W6R%EHS%IQ"
+        + "%U%EU%DI{$HT%+W<p7O$31C,Q$P$7L02B-P$&3[-#_,E3W&-7f'@S).t+Kc&x8'p$=[$^%Y$j$a(V$Nf$u1#V)_$Z%3W+t+B"
+        + "+0CU&IQ%j$o&?BQ$)b$Q%[%U%+CR$V%6_$m$n&V$/_$_%X%'b-d8Z&z%W&^&O&y%(3[-#_,E3W&-7f'@S).t+Kc&x8'p$=[$"
+        + "^%Y$j$a(V$Nf$u1#V)_$Z%3W+t+B+0CU&IQ%j$o&?BQ$)b$Q%[%U%+CR$V%6_$m$n&V$/_$_%X%'f-l:w$l$t$t$r$s$'z/["
+        + "7{$v$z$O%t$s$'W+x6{$t$z$O%t$q$(3[-#_,E3W&-7f'@S).t+Kc&x8'p$=[$^%Y$j$a(V$Nf$u1#V)_$Z%3W+t+B+0CU&I"
+        + "Q%j$o&?BQ$)b$Q%[%U%+CR$V%6_$m$n&V$/_$_%X%'f2P%p%e%k%q%e%d%'O,k%p%e%k%q%e%f%'[/_)h%Z%a%e%e%f%%HO1"
+        + "#_(9y$=T%b$HW$:z$;n&l$#&m%Y$s$p$Dl%6h)$O'7Q)U%{$f&R&t%c'j%P%#R$ABl$'r$Q$Q&U3h*AR$$V$V$o$T2k)r%Hz"
+        + "&y$Y'c&f$u$S$m%8c&s$R%P&e$Z'J)Q0[:0`%p4h+78)i$HJ'HO1#_(9y$=T%b$HW$:z$;n&l$#&m%Y$s$p$Dl%6h)$O'7Q)"
+        + "U%{$f&R&t%c'j%P%#R$ABl$'r$Q$Q&U3h*AR$$V$V$o$T2k)r%Hz&y$Y'c&f$u$S$m%8c&s$R%P&e$Z'J+W<W6R%EHS%IQ%U"
+        + "%EU%DI{$HT%+W<p7O$31C,Q$P$7L02B-P$)z/[:0`%p4h+78)i$HJ'HO1#_(9y$=T%b$HW$:z$;n&l$#&m%Y$s$p$Dl%6h)$"
+        + "O'7Q)U%{$f&R&t%c'j%P%#R$ABl$'r$Q$Q&U3h*AR$$V$V$o$T2k)r%Hz&y$Y'c&f$u$S$m%8c&s$R%P&e$Z'J)z/[:0`%p4"
+        + "h+78)i$HJ'S6pAR%z$Q%W%z$y$'W2p?P%z$O%U%z$w$'HO1#_(9y$=T%b$HW$:z$;n&l$#&m%Y$s$p$Dl%6h)$O'7Q)U%{$f"
+        + "&R&t%c'j%P%#R$ABl$'r$Q$Q&U3h*AR$$V$V$o$T2k)r%Hz&y$Y'c&f$u$S$m%8c&s$R%P&e$Z'J)Q0[:0`%p4h+78)i$HJ'"
+        + "S;Z+y%r%x%Q&t%o%'^4y+P&r%z%S&r%o%'HO1#_(9y$=T%b$HW$:z$;n&l$#&m%Y$s$p$Dl%6h)$O'7Q)U%{$f&R&t%c'j%P"
+        + "%#R$ABl$'r$Q$Q&U3h*AR$$V$V$o$T2k)r%Hz&y$Y'c&f$u$S$m%8c&s$R%P&e$Z'J)Q0[:0`%p4h+78)i$HJ'd7T*m%h%l%"
+        + "p%f%e%'Q8s/o%h%l%p%f%c%(HO1#_(9y$=T%b$HW$:z$;n&l$#&m%Y$s$p$Dl%6h)$O'7Q)U%{$f&R&t%c'j%P%#R$ABl$'r"
+        + "$Q$Q&U3h*AR$$V$V$o$T2k)r%Hz&y$Y'c&f$u$S$m%8c&s$R%P&e$Z'J)z/[:0`%p4h+78)i$HJ'v3vD{$r$x$x$x$w$'v6W"
+        + "BT%z$S%U%x$w$'p2`@R%x$Q%U%x$w$%?^.w.P'Gq%`%]$t&#h&9r%/U$n$48X&=c&r$a%r$Hx&*l&MW&p$Y%[%1=]'x?'l$="
+        + "[$[%U$l$a(P$J^%]8(s(e$T&g%q%o'c%,`5WDi&h)b%#j%]'d$U'?Q$;,5Z$X%V(%?^.w.P'Gq%`%]$t&#h&9r%/U$n$48X&"
+        + "=c&r$a%r$Hx&*l&MW&p$Y%[%1=]'x?'l$=[$[%U$l$a(P$J^%]8(s(e$T&g%q%o'c%'l6xCZ&z%W&^&O&y%'?^.w.P'Gq%`%"
+        + "]$t&#h&9r%/U$n$48X&=c&r$a%r$Hx&*l&MW&p$Y%[%1=]'x?'l$=[$[%U$l$a(P$J^%]8(s(e$T&g%q%o'c%'v6bGg%Y%b%"
+        + "h%f%g%'S:nCm%f%l%r%f%e%'l3SCo%f%l%r%f%e%'?^.w.P'Gq%`%]$t&#h&9r%/U$n$48X&=c&r$a%r$Hx&*l&MW&p$Y%[%"
+        + "1=]'x?'l$=[$[%U$l$a(P$J^%]8(s(e$T&g%q%o'c%'n2P0p%e%k%q%e%d%'W,k0p%e%k%q%e%f%'d/_4h%Z%a%e%e%f%&=^"
+        + ".w.s%3Z%Q$_%x%Dz'IW(n$48o%/w%Ey$^$e$r$HU%0d(S$Y&n$h%x%X%b(B[&AU%[%x$n$k-.i%HT%Z%w%X&Z%e%P$'h/n-Z"
+        + "&z%W&^&O&y%'[/a7Z&O&W&^&O&{%$=^.w.s%3Z%Q$_%x%Dz'IW(n$48o%/w%Ey$^$e$r$HU%0d(S$Y&n$h%x%X%b(B[&AU%[";
+}
+fn gfx_font_data_2() -> String {
+    return "%x$n$k-.i%HT%Z%w%X&Z%e%P$&=^.w.s%3Z%Q$_%x%Dz'IW(n$48o%/w%Ey$^$e$r$HU%0d(S$Y&n$h%x%X%b(B[&AU%[%x$"
+        + "n$k-.i%HT%Z%w%X&Z%e%P$6`0h-_%-V&Y$/U$S%2GKR$h'Y$W$?'7a$04)y%r$`$^$1`$<b$o$6o$HHq$F(d0h/d&CZ$Gi$)"
+        + "m%i$'=^.w.s%3Z%Q$_%x%Dz'IW(n$48o%/w%Ey$^$e$r$HU%0d(S$Y&n$h%x%X%b(B[&AU%[%x$n$k-.i%HT%Z%w%X&Z%e%P"
+        + "$'h/n-Z&z%W&^&O&y%+j.R3T%EFS%GQ%W%EU%DI{$HT%+j.g1G-9I,Q$P$7L02B-P$'=^.w.s%3Z%Q$_%x%Dz'IW(n$48o%/"
+        + "w%Ey$^$e$r$HU%0d(S$Y&n$h%x%X%b(B[&AU%[%x$n$k-.i%HT%Z%w%X&Z%e%P$'r/W1g%Y%b%h%f%g%'O3d-m%f%l%r%f%e"
+        + "%'h,v,o%f%l%r%f%e%&8Q;Fa'Em(Q%V'm$q&,X(W%5h$Q(2j'?_%Q&6t%O$f&^$O%n$[$Q$z%x%Nz&X%W&y%W%a&Ga%+_&,W"
+        + "1n(f$n$GU&:O%NU$T$5X$2]$R$m$T&,x:f%6[&Ld%]$b%{%`&Mu%$R%De%e$X%(H`3P0R'7Z&`$c%[%c$U&6Q(7Y%f$`&Y&t"
+        + "&^(Y&k'd$]%+s$0i%a$>^$+n$CQ$z$U$x'+z,m%[),]$e&m(@s(P%w%o$i%V%T%]&8m%5i%Y$R%Q%e$v%Jx'0z,[$;e$i%]$"
+        + "q'k$'d2Y7Z&z%W&^&O&y%'^7k$o%h%n%n%f%c%'t0X%o%f%n%r%d%e%'[4_(g%[%b%h%f%g%&5l+#u$-e$CX$W$Jh%?d'd$j"
+        + "%`%l%LM*^$W$x$Y&q$x%u%O%g&7_%H]&s$R&P%T$-U,l&n%?W%`$Z$b&u&^'m%Z&NP&3m$AFM<5Y(r6*z$O%S$g$I.h$1S$O"
+        + "%S%O$3j$.Ci$2]$L-8I@&q$s$t$LQ&/&w$%5l+#u$-e$CX$W$Jh%?d'd$j%`%l%LM*^$W$x$Y&q$x%u%O%g&7_%H]&s$R&P%"
+        + "T$-U,l&n%?W%`$Z$b&u&^'m%Z&NP&3m$AFM<&5l+#u$-e$CX$W$Jh%?d'd$j%`%l%LM*^$W$x$Y&q$x%u%O%g&7_%H]&s$R&"
+        + "P%T$-U,l&n%?W%`$Z$b&u&^'m%Z&NP&3m$AFM<5Y(r6*z$O%S$g$I.h$1S$O%S%O$3j$.Ci$2]$L-8I@&q$s$t$LQ&/&w$'6"
+        + "^,#u$-V%[$Lb$8r$)r%Ih%d&`'FC0h$1S$IGY&q$x%u%O%g&7_%H]&s$R&P%T$-t,l&n%?W%`$Z$b&u&^'m%Z&NP&3m$AFM<"
+        + "'l/[8{%t%x%Q&t%o%'t(l7P&r%z%S&r%o%'=r+X,c&Gq&S%?f$h(Hp&CQ&W%j$W%U$W&e&V%i&2e%O$X$[$Bj$&t&l$`'W%f"
+        + "%t$G^$#p%e$p$a%p$y')i'V$V'V%k&m%Z%.Y/p&j'O$F`%g$j%T%n$w$)c$JV$e$:i%5P$d$V$+z*i*T%EFS%GS%W%CU%BIP"
+        + "%HT%+z*P)G-9I,Q$P$7L02B-P$%Dr+X,c&Gq&S%?f$h(HW'KK;e$=R%5T%<BU$d$Q$d$3[(e$t$p%Il%e&V%i&2e%O$X$[$B"
+        + "j$&t&l$`'W%f%t$G^$#p%e$p$a%p$y')i'V$V'V%k&m%Z%.Y/p&j'O$X$Y&q$b%y$U$c$#c$JV$e$:i%5P$d$V$&=r+X,c&G"
+        + "q&S%?f$h(Hp&CQ&W%j$W%U$W&e&V%i&2e%O$X$[$Bj$&t&l$`'W%f%t$G^$#p%e$p$a%p$y')i'V$V'V%k&m%Z%.Y/p&j'O$"
+        + "F`%g$j%T%n$w$)c$JV$e$:i%5P$d$V$.f-z4w&W*d$3`$8n%k'^$z&O$t$1&AF$J_%i('=r+X,c&Gq&S%?f$h(Hp&CQ&W%j$"
+        + "W%U$W&e&V%i&2e%O$X$[$Bj$&t&l$`'W%f%t$G^$#p%e$p$a%p$y')i'V$V'V%k&m%Z%.Y/p&j'O$F`%g$j%T%n$w$)c$JV$"
+        + "e$:i%5P$d$V$2f+h4R$5*CY'p$k$l$/p$l$d$^$$Ig$(]%b$&*BB6c$$u$i$)l/h8-Q$2Q$]$%02/F&=r+X,c&Gq&S%?f$h("
+        + "Hp&CQ&W%j$W%U$W&e&V%i&2e%O$X$[$Bj$&t&l$`'W%f%t$G^$#p%e$p$a%p$y')i'V$V'V%k&m%Z%.Y/p&j'O$F`%g$j%T%"
+        + "n$w$)c$JV$e$:i%5P$d$V$)O.f5V$f+7Y$Y$MAs)4c%&=r+X,c&Gq&S%?f$h(Hp&CQ&W%j$W%U$W&e&V%i&2e%O$X$[$Bj$&"
+        + "t&l$`'W%f%t$G^$#p%e$p$a%p$y')i'V$V'V%k&m%Z%.Y/p&j'O$F`%g$j%T%n$w$)c$JV$e$:i%5P$d$V$,Y,p4F9*K^%[("
+        + "W%Ej&g)q$.B3e%[''=r+X,c&Gq&S%?f$h(Hp&CQ&W%j$W%U$W&e&V%i&2e%O$X$[$Bj$&t&l$`'W%f%t$G^$#p%e$p$a%p$y"
+        + "')i'V$V'V%k&m%Z%.Y/p&j'O$F`%g$j%T%n$w$)c$JV$e$:i%5P$d$V$'v1Q5{%t%x%Q&t%o%'Q+b4P&r%z%S&r%o%(=r+X,"
+        + "c&Gq&S%?f$h(Hp&CQ&W%j$W%U$W&e&V%i&2e%O$X$[$Bj$&t&l$`'W%f%t$G^$#p%e$p$a%p$y')i'V$V'V%k&m%Z%.Y/p&j"
+        + "'O$F`%g$j%T%n$w$)c$JV$e$:i%5P$d$V$'r.p8g%Y%b%h%f%g%'O2O5m%f%l%r%f%e%'h+b4o%f%l%r%f%e%$M^.w.s%3Z%"
+        + "Q$_%x%Dz'IW(n$48o%/w%Ey$U%{$S&@r%-Q&CW'r$S%d$`$r$u(Eu%M_$[$:U$,`&z$j'S&j&[&v$^%.[$k$?y$k$6B=P$'c"
+        + "%R$a&V&o$e&b%V$`(P$t$D[$y$0s%a%P&w&m%k's$$R$d4w.P'Gq%`%]$t&-b(P)Z&4U$/b$^$W$O)Y&f$BJT'=u&Q$o$h$V"
+        + "$U&@r%-Q&CU'r$S%d$b$r$u(Ew%M_$[$:U$,`&z$j'S&j&[&v$^%.[$k$?y$i$6B=R$'a%R$a&V&q$e&b%V$`(P$r$DY$g$+"
+        + "g$4m$a%P&w&m%k's$%M^.w.s%3Z%Q$_%x%Dz'IW(n$48o%/w%Ey$U%{$S&@r%-Q&CW'r$S%d$`$r$u(Eu%M_$[$:U$,`&z$j"
+        + "'S&j&[&v$^%.[$k$?y$k$6B=P$'c%R$a&V&o$e&b%V$`(P$t$D[$y$0s%a%P&w&m%k's$.p+z-w&W*d$3`$8n%k'f$`'Gb$1"
+        + "&AF$J_%i(&=r+X,c&Gq&S%?f$h(Hp&CQ&W%j$W%U$W&e&V%i&2e%O$X$[$Bj$&t&l$`'W%f%t$G^$#p%e$p$a%p$y')i'V$V"
+        + "'V%k&m%Z%.Y/p&j'O$F`%g$j%T%n$w$)c$JV$e$:i%5P$d$V$'h.Y5Z&z%W&^&O&y%&M^.w.s%3Z%Q$_%x%Dz'IW(n$48o%/"
+        + "w%Ey$U%{$S&@r%-Q&CW'r$S%d$`$r$u(Eu%M_$[$:U$,`&z$j'S&j&[&v$^%.[$k$?y$k$6B=P$'c%R$a&V&o$e&b%V$`(P$"
+        + "t$D[$y$0s%a%P&w&m%k's$'d/w4m%h%l%p%f%e%'Q0i:o%h%l%p%f%c%'M^.w.s%3Z%Q$_%x%Dz'IW(n$48o%/w%Ey$U%{$S"
+        + "&@r%-Q&CW'r$S%d$`$r$u(Eu%M_$[$:U$,`&z$j'S&j&[&v$^%.[$k$?y$k$6B=P$'c%R$a&V&o$e&b%V$`(P$t$D[$y$0s%"
+        + "a%P&w&m%k's$'z2s/p%e%k%q%e%d%'d,a0p%e%k%q%e%f%'p/T4h%Z%a%e%e%f%$:d5#V-Ca'O$D?Ix&Y$t$U&O%O)^%f$v$"
+        + "b$Dy$a&c$Jm({$y%s$h'Z$f*>p*3p+p$;H%R$:Fw%a$g*V$%:d5#V-Ca'O$D?Ix&Y$t$U&O%O)^%f$v$b$Dy$a&c$Jm({$y%"
+        + "s$h'Z$f*>p*3p+p$;H%R$:Fw%a$g*V$5f*l2*z$O%S$g$I.h$1S$O%S%O$3j$.Ci$2]$L-8I@&q$s$t$LQ&/&w$%Ci(Y9c&/"
+        + "Z%I7^$f$S$h(n$@t+U$M-q,l%0z$Q%;*8V$I2h&n&O%Ah$<^$Z$)P$6V$q%o$u&*{%IHB]$,y$?X)q$L:[&6U*3+F<:*l(Q>"
+        + "t$-p%Y$i$l$s$)m$Ny${$'CZ%Y9c&/X%I5^$d$Q$j(p$@t+W$M+q,f%4r'K,^$c%JD+BI-v%EO$M3Q$,W$X$;Z$-i%<_${$J"
+        + "k&0{$?c'T$o%V$d'8z(5-JL:'Q)pET$Q$U$U$Q$N'f&dET$S$S$U$Q$P$*W(l@t$7<[$a$GJ60H-H%1Z*Q5g$+#7x$+^%Q$v"
+        + "$p$v%['M1I4Y$Z&<w$c$(k%Ka%a%'z$p8:^%B?g$R%%7w%U8'W$Y&p%V%S%P%KFU$%E99O(i'1v$<S'5GE1=P%64%u&<e$[$"
+        + "_%(FN>&Lf9v%5Ld$%:'f4o%Ce$U%(W%Az$b$n$t$Q$m%?k$@(U$^$Ml*T$6]$_&<s$J_$T$D_$/_%n$X$l%.`&7-<N6'%j7V"
+        + "$U$W$Y$U$R$&'#l3w$l$t$t$r$s$'d%[0{$v$z$O%t$s$']%x/{$t$z$O%t$q$$EV'W6i$1NM8z$1Y%?*(T%IZ$d$4Q%3U%p"
+        + "$R$^&C[$3-=T%z$$?=Az$G58T%d$Bf$&Lt%+EMI?a&:Z%Z%%c$9>8_%*&e$X$w$k$P$+Ll?]/y%z%q)z$_&h$y%z$c&S&R'r"
+        + "(G3I2]%h(V$j))b&Gv&h%U)m$#n%Q'`&f&x&x%f(f%l'S$f$S$O%`%O%Z%l$R$O)s$b'T%z&q%^&a&r%{&s$#`%T)Eg)Dm)_"
+        + "%V)K3K2m%w&Z&_&s&q%a'V%q)V%,l?xIt$ACt$.U$BGg$5o$@>m$?s$-Y1bFd(x%b&^$?K*U$_$=V$0]'{$]&R%2e$-[N[F["
+        + "$Q$$O$:={&`%c'v$o$>$L;Jj&a$FhCi%d)d%W'b&`$.t%W&z$j&^$p'/^&<S(m$j'R'b(Z$2g'`&T'r$_&1i%V$u$S$o%#c("
+        + "{$a'_&c$3X&{&T%a'BX&,V(;]&n$i'S'V(d$/f$g$p&c%l'm$W%%b%b$Y%]$.dFg)l&d$r'r%=A,b$V$;c'g%X'm$BF%LC@-"
+        + "x8k)l$?-M<I_'v$a'h%c$H$X$^$R$Y&u$+l?]+t$ACp$Bp$s$Co$@>q$?o$/3x7i+q(v(_+##[+s(v(t(v(#[+`+#r(v(x(u"
+        + "(^+##Z+t(u(s(u(#Z+]+#&Q4h<r*#w&x&&Y+p5d(b(c(#+n2Z$h-#d*b*#h-c*d*g-#c*c*#g-&nDp5#b(c(#3x7^*X$+i$Q"
+        + "$P$j$*[$+[$Q$l$O$Et$5^$*j$NQ$k$+Z$*Z$P$i$i$P$&r)h*#p*s&u&&UFh*r&v&q&v&+x7n+z$EEz$Dz$y$Eu$DDy$Ey$"
+        + "&Y+Z$d(#c(b(&Y?Z$d(##b(&x7i)x&v&q*#%+#h7{$K6p$CO%p$=r$@Aw$@y$+#p8M35G.Y$R$9H,8X$9X$%+#r5i$;Hz%Iz"
+        + "%j$;j$:Iy%Hy%+#z6I37U$(b%JEV$26e$-{$$1a%h7Z$Gj&GY%b%V&+k$B,?5O$G9v$+l&BR$_%i$s$e$@$0k%`4,v';p$r&"
+        + "?k$t$k$N:-^$O%d$/l%{%>q$g'>?y&$CV'o.w$;HS$0j$1W%?((V%IZ$d$4Q%5U%r$R$[&A[$5-;R%Y%$O$`%O$7>X%O&@Lv"
+        + "%+EMI?a&<Z%T%%g$;@:]%(&g$X$w$m$P$$,e'^88K`%v$Y'<p%E/J_$V$s$DT'I%3n&Lo%S$/=Q&,U%r$7S$m$Bk$#]$^$5x"
+        + "%KU$h$1l$]$Gi&0c$Z$y$*r'x&z$5V$W%k$1JL&R$=>$1p*#i'5V$?;r$l&v$?C;0BZ$s&s$W(@h(E/6.>T$6$0.`7y&/u$E"
+        + "EO%W&d$II;.BZ$s&s$Y(@f(E-6NN%'Bb=V$S$U$[$S$P$3R$S6{$;FU$.v$1v$?(&V%U$c$W%(h$9j$h$P$[&Q$h$Aq&,m$X"
+        + "%]%),Mq%^'x'#U.]'v'l-p-n-o-_'u'#T.`'w',`&o$d3#{%f&#x.O'd'X,[,V,Z,z&c'#w.*Y*.#Y2s%W&W*Y*W*X*s%V&#"
+        + "X2*U+Ex)##r1`%j%s(t(s(s(`%i%*U,[%#Q1m$t$U'Y'U'X'm$s$#P1*v,S&b&##f0d$h$T&Y&R&X&`$g$%'#g2y%O&z%z%z"
+        + "%y%'#a1v$v$u$v$u$u$%'#O8y%O&z%z%z%y%'#U9v$v$u$t$u$s$$-#z6_%MLb%M^%^$IQ$)Q$(^$HM]%La%$0k%s2,v';p$"
+        + "l&?g$t$i$N:-^$O%d$/l%{%>q$g'>?y&$(^+`)u'U&r%r'r%o$r$o$$-[-#o$5Hf-g$^(i%p(3z$Q%x$Q&y)f${(5R($:[-#"
+        + "o$5,r(BW(u$v({$W'(v$E`$j$W$`%T(z%Fd$-W$Ch$t%3U%t$2._&Bk%Z$u$q$T$Z%2i$1W${)$@[-#o$5FO-e$b(m%U)%[$"
+        + "E`$j$Y$`%T(h%Fl$;9A/['`$7?Z'S$.M)MO$-Y&v$&#Z'JV%NP$s$:V%?y$u$g$,]$1U$])$C[-#o$50n)>z&T$['w%n)%[$"
+        + "E`$j$W$t%_)j%DJW$*Q$Kz%[%Q%U%)h$Jl$w$P$P$s%O$X%@0*=w$r$T$`$,j&d$-w$Z$u$m%R$a&.o%;Q$V*%9Y*1q$1{$p"
+        + "$R$Q&,n%IU(v$^'d%Q'.`%Il%z'u'b&e'l$w&=m'<V'L{$Z$c$g$>_$#_$;T$S$R$R$5S*W'd$;O$r%l$I?R&f$P$d$'C9U$"
+        + "U%.l%c$[&V&b'e%h%V&i'P%i($P%;m$U$Z$$>Q'#]$W%t%S(U&W'k%S$a%b%:Y%;`&Q$[%U%W%O%Ch%,p$DO&Z%Fi$q&S$y$"
+        + "$T&LJ<7_%=Lh%k$^&8x(Y&5g%i$q$i*{($1[,#k&z-P(f-&f$Ef$`$[$Ia$U'c,z%y,O&d.x&`,x$Z&]'q,_&u-$3^%#y$Y&"
+        + "v'Q.v%l,d%t$U&o,f(g.)o$Ba$a$]$4?g%O(e%`)e%t+X%V,{$q(%6W1$]%S*HU*y$:u%-u$A]$U$Dl$,l%Il%r$`%W%d$S%"
+        + "'p$B[$c$IZ%S$m-Au%^%m(-p,d4O$'.t$<d$Z$`$Z%5P%Z$*g$Q$T$r$F$'#O-#Q&[<##P&$'#O-#Q&dP$##P&$,t%U8%v'E"
+        + "d&Mt$n%#q$g&0Z%z$##]'$,[*Q?4w&]${%o%#r$f&1[%y$##`'^'#%,Q,U8%v'O$Q'AY$n%#]$_%Dc&z$##]',n$U8%v'Ed&"
+        + "Mt$n%#_$a%Da&O%##]'%,d0Q?2m&_$X&m%#^$`%Ed&y$##^'['#,U)Q?.X&c$m&o%#^$`%Ed&y$##^'^'#$3U1U20w$e$c%c"
+        + "%i${$.o%?g$W$T$j$>t%/x$f$b%b%f$v$/z$.d%g$W$e$&'OF##v'['##u''l7##v'Y'##u''W)##v'^'##u'$U$^2t%l$)z"
+        + "$MY$l$5f$S'0c$g&m%c%q&R$]&%X&K_$GX%^%g$[&JU'q&#Iv%n%##l&g&#It%v%#j$t(Id$Y%Y%v%^$h&7v%.d&i$l$o$d$"
+        + "g&T'0BS%JQ$X$Ac%5]%0s$Ju$i%NX'x,#Js%V,,%a&Q-#Ju%y+#Q$_'Y$y$n$]$$/Y1j)l%_'i$#e&`&e%h$#Gf%h$f&`&j$"
+        + "#k%_'z8##w$$/b-j7_'k%#j$`&f&h$f%G#h$e%`&e&#i$_'l%#y8w$#$/YBf+k%`'j$#f&_&f%g$#Fe%g$e&_&i$#l%`'y8#"
+        + "#x$$/^/j&`'l%#i$_&e&g$e%F#g$f%_&f&#j$`'k%#z8x$#$'Y%f0#Y&S9##X&&+p'#Z$W>;S%f%Y$j$a(X$P$/w/0q-0[$Q"
+        + "D>7j$z$S$3E.d%`%b$)[$N1T%0N<2i%8X&Q$(b)vEb%7DIT$){$V$&.x.#w%3g$CV$MFx${$O;S&h%?u<r$DW&6)P&0S$QD>"
+        + "7j$z$S$3E.d%`%b$)[$N1T%0N<2i%8X&Q$(Y)vEb%7DIT$){$V$&<[1#g(Ao&S%_$W%0^$$l&9t%l$#&X&=c%GV$x$]$t%Fr"
+        + "&.[+IW*`%e%Q+EO%Y%t$n$V,.V%]$T&i%a$m'g$k&B'W4T*m%h%l%p%f%e%'r4s/o%h%l%p%f%c%&>[1#g(Ao&S%_$W%0^$$"
+        + "l&9t%l$#&X&MP&l$e$f%Nd&6h''^+f$^%S$b%b&[$-G0w$T'`%Z$z&H,X&g&9{%h$_$W$s)_%'h5T*m%h%l%p%f%e%'U6s/o"
+        + "%h%l%p%f%c%&/##2--Y&b'7r&Y$e%Q+9l$d%W%p$u,]$P'0<_&i$'`)T*m%h%l%p%f%e%'z)s/o%h%l%p%f%c%&3##2-%S&n"
+        + "%1`%S$S&U(I7f$0X%s'v%_$Y&<,X&]&5{&[%NX$]$@'[*T*m%h%l%p%f%e%'v*s/o%h%l%p%f%c%'<[1#g(Ao&S%_$W%0^$$"
+        + "l&9t%l$#&X&=c%GV$x$]$t%Fr&.[+IW*`%e%Q+EO%Y%t$n$V,.V%]$T&i%a$m'g$k&B'n7P%p%e%k%q%e%d%'W1k%p%e%k%q"
+        + "%e%f%'d4_)h%Z%a%e%e%f%'>[1#g(Ao&S%_$W%0^$$l&9t%l$#&X&MP&l$e$f%Nd&6h''^+f$^%S$b%b&[$-G0w$T'`%Z$z&"
+        + "H,X&g&9{%h$_$W$s)_%'Q9P%p%e%k%q%e%d%'h2k%p%e%k%q%e%f%'t5_)h%Z%a%e%e%f%'/##2--Y&z)9^'W$g%Q+GQ%W%r"
+        + "$n$],,P%]$T&i(w$'S.P%p%e%k%q%e%d%'j'k%p%e%k%q%e%f%'v*_)h%Z%a%e%e%f%'4##2-%S&t(9n$9[$Y$d%^'I7f$0T"
+        + "%o'Y%Z$r&D,X&]&5{&Y%JR$i$<'U/P%p%e%k%q%e%d%'l(k%p%e%k%q%e%f%'x+_)h%Z%a%e%e%f%(<[1#g(Ao&S%_$W%0^$"
+        + "$l&9t%l$#&X&=c%GV$x$]$t%Fr&.[+IW*`%e%Q+EO%Y%t$n$V,.V%]$T&i%a$m'g$k&B'l6X)V%O%U%W%O%{$'Q2X)V%O%U%"
+        + "W%O%{$'f2q-V%O%U%W%O%y$'S7q-V%O%S%W%O%y$(>[1#g(Ao&S%_$W%0^$$l&9t%l$#&X&MP&l$e$f%Nd&6h''^+f$^%S$b"
+        + "%b&[$-G0w$T'`%Z$z&H,X&g&9{%h$_$W$s)_%'O8X)V%O%U%W%O%{$'b3X)V%O%U%W%O%{$'v3q-V%O%U%W%O%y$'d8q-V%O"
+        + "%S%W%O%y$(/##2--Y&z)9^'W$g%Q+GQ%W%r$n$],,P%]$T&i(w$'Q-X)V%O%U%W%O%{$'d(X)V%O%U%W%O%{$'x(q-V%O%U%"
+        + "W%O%y$'f-q-V%O%S%W%O%y$(4##2-%S&t(9n$9[$Y$d%^'I7f$0T%o'Y%Z$r&D,X&]&5{&Y%JR$i$<'S.X)V%O%U%W%O%{$'"
+        + "f)X)V%O%U%W%O%{$'z)q-V%O%U%W%O%y$'h.q-V%O%S%W%O%y$&<[1#g(Ao&S%_$W%0^$$l&9t%l$#&X&=c%GV$x$]$t%Fr&"
+        + ".[+IW*`%e%Q+EO%Y%t$n$V,.V%]$T&i%a$m'g$k&B'S3t6o%f%n%p%f%c%'l3U1m%f%l%r%f%e%&>[1#g(Ao&S%_$W%0^$$l"
+        + "&9t%l$#&X&MP&l$e$f%Nd&6h''^+f$^%S$b%b&[$-G0w$T'`%Z$z&H,X&g&9{%h$_$W$s)_%'h3t6o%f%n%p%f%c%'S4U1m%"
+        + "f%l%r%f%e%&/##2--Y&z)9^'W$g%Q+GQ%W%r$n$],,P%]$T&i(w$'`+t;o%f%n%p%f%c%'x+U6m%f%l%r%f%e%&4##2-%S&t"
+        + "(9n$9[$Y$d%^'I7f$0T%o'Y%Z$r&D,X&]&5{&Y%JR$i$<'h+`6o%f%n%p%f%c%'S,n0m%f%l%r%f%e%(<[1#g(Ao&S%_$W%0"
+        + "^$$l&9t%l$#&X&=c%GV$x$]$t%Fr&.[+IW*`%e%Q+EO%Y%t$n$V,.V%]$T&i%a$m'g$k&B'b5v5V%O%U%W%O%y$'t0v5V%O%"
+        + "U%W%O%y$'[1^1V%O%U%Y%O%{$'v5^1V%O%S%Y%O%{$(>[1#g(Ao&S%_$W%0^$$l&9t%l$#&X&MP&l$e$f%Nd&6h''^+f$^%S"
+        + "$b%b&[$-G0w$T'`%Z$z&H,X&g&9{%h$_$W$s)_%'v5v5V%O%U%W%O%y$'[1v5V%O%U%W%O%y$'p1^1V%O%U%Y%O%{$'^6^1V"
+        + "%O%S%Y%O%{$(/##2--Y&z)9^'W$g%Q+GQ%W%r$n$],,P%]$T&i(w$'n-v:V%O%U%W%O%y$'S)v:V%O%U%W%O%y$'h)^6V%O%"
+        + "U%Y%O%{$'U.^6V%O%S%Y%O%{$(4##2-%S&t(9n$9[$Y$d%^'I7f$0T%o'Y%Z$r&D,X&]&5{&Y%JR$i$<'v-b5V%O%U%W%O%y"
+        + "$'[)b5V%O%U%W%O%y$'p)v0V%O%U%Y%O%{$'^.v0V%O%S%Y%O%{$&<[1#g(Ao&S%_$W%0^$$l&9t%l$#&X&=c%GV$x$]$t%F"
+        + "r&.[+IW*`%e%Q+EO%Y%t$n$V,.V%]$T&i%a$m'g$k&B6^4z1_%-V&Y$/U$S%2GKR$h'Y$W$?'7c$02)y%r$`$^$1`$<b$o$6"
+        + "o$HHq$F(b4z3d&CZ$Gi$)m%i$&>[1#g(Ao&S%_$W%0^$$l&9t%l$#&X&MP&l$e$f%Nd&6h''^+f$^%S$b%b&[$-G0w$T'`%Z"
+        + "$z&H,X&g&9{%h$_$W$s)_%6r4z1_%-V&Y$/U$S%2GKR$h'Y$W$?'7c$02)y%r$`$^$1`$<b$o$6o$HHq$F(v4z3d&CZ$Gi$)"
+        + "m%i$&/##2--Y&b'7r&Y$e%Q+9l$d%W%p$u,]$P'0<_&i$6Q*z6_%-V&Y$/U$S%2GKR$h'Y$W$?'7c$02)y%r$`$^$1`$<b$o"
+        + "$6o$HHq$F(U*z8d&CZ$Gi$)m%i$&4##2-%S&t(9n$9[$Y$d%^'I7f$0T%o'Y%Z$r&D,X&]&5{&Y%JR$i$<6r,f1_%-V&Y$/U"
+        + "$S%2GKR$h'Y$W$?'7c$02)y%r$`$^$1`$<b$o$6o$HHq$F(v,f3d&CZ$Gi$)m%i$(Fh1#T'1V&K]%h$_$W%6r%?O(l$#(Z&M"
+        + "R&Q$P$[%T$n%:Y)&U*Gt'Q$p&[$>h&q&R%m%4c$-X$C_$v$4j$'n%[$x&`%l%r%7Y&i$d%g&Y$a'-]'g$w&{&s$](]$,S?W."
+        + "r'U$X%Y's$Y$w$+L4T$]$:s%Ki$'[?Q?g%Y%b%h%f%g%'fB^;m%f%l%r%f%e%'Q<p:o%f%l%r%f%e%(Bh1#T'1V&K]%h$_$W"
+        + "%6r%?O(l$#+P(?]$n$c$^'Z$`+'U&9g$b%.[%CO'U$p$O%v$b%S$W%)v$T$r$R&Aw&4e%X%T&r(:'Z&g')R(h$q(]$+r>b(S"
+        + "(t%V$b&{$Y%_$,m$R$P&s&z$w$'O@j:g%Y%b%h%f%g%'YCv6m%f%l%r%f%e%'r<[6o%f%l%r%f%e%(8%#4//W&j,-l'I*Q$Z"
+        + "&Ho'7{$f$JO%9W'U$`%f$r$p$Q$W$+z%Ld%q%j$R'1T'g$a'])e$-b,b*U'=,[$R$^%i$v$_$EP%${$y$6_%t$w$'p+h;g%Y"
+        + "%b%h%f%g%'z.t7m%f%l%r%f%e%'f(Y7o%f%l%r%f%e%(8%#4/%Q&['1a$^%.Y%=f&[$W%Q%v$j$Gf%7t$Bl$P%[$g'.{%k${"
+        + "%U(.'Z&g''T(Y$s%L+l+n'l'r%NQ&X%j%o$4o$Z$k%c&j%X%'b,W:g%Y%b%h%f%g%'l/d6m%f%l%r%f%e%'W)v5o%f%l%r%f"
+        + "%e%)Fh1#T'1V&K]%h$_$W%6r%?O(l$#(Z&MR&Q$P$[%T$n%:Y)&U*Gt'Q$p&[$>h&q&R%m%4c$-X$C_$v$4j$'n%[$x&`%l%"
+        + "r%7Y&i$d%g&Y$a'-]'g$w&{&s$](]$,S?W.r'U$X%Y's$Y$w$+L4T$]$:s%Ki$'z@^?V%O%U%W%O%y$'`<^?V%O%U%W%O%y$"
+        + "'t<r:V%O%U%Y%O%{$'bAr:V%O%S%Y%O%{$)Bh1#T'1V&K]%h$_$W%6r%?O(l$#+P(?]$n$c$^'Z$`+'U&9g$b%.[%CO'U$p$"
+        + "O%v$b%S$W%)v$T$r$R&Aw&4e%X%T&r(:'Z&g')R(h$q(]$+r>b(S(t%V$b&{$Y%_$,m$R$P&s&z$w$'nAv:V%O%U%W%O%y$'"
+        + "S=v:V%O%U%W%O%y$'h=^6V%O%U%Y%O%{$'UB^6V%O%S%Y%O%{$)8%#4//W&j,-l'I*Q$Z&Ho'7{$f$JO%9W'U$`%f$r$p$Q$"
+        + "W$+z%Ld%q%j$R'1T'g$a'])e$-b,b*U'=,[$R$^%i$v$_$EP%${$y$6_%t$w$'b-t;V%O%U%W%O%y$'t(t;V%O%U%W%O%y$'"
+        + "[)[7V%O%U%Y%O%{$'v-[7V%O%S%Y%O%{$)8%#4/%Q&['1a$^%.Y%=f&[$W%Q%v$j$Gf%7t$Bl$P%[$g'.{%k${%U(.'Z&g''"
+        + "T(Y$s%L+l+n'l'r%NQ&X%j%o$4o$Z$k%c&j%X%'S.d:V%O%U%W%O%y$'f)d:V%O%U%W%O%y$'z)x5V%O%U%Y%O%{$'h.x5V%"
+        + "O%S%Y%O%{$&H`3P0R'7Z&`$c%[%c$U&6Q(7Y%f$`&Y&t&^(Y&k'd$]%+s$0i%a$>^$+n$CQ$z$U$x'+z,m%[),]$e&m(@s(P"
+        + "%w%o$i%V%T%]&8m%5i%Y$R%Q%e$v%Jx'0z,[$;e$i%]$q'k$'l3,m%h%l%p%f%e%'Y4w(o%h%l%p%f%c%&Nj1{/_'EZ&[%y$"
+        + "f&4Y'Az%v%b'^&n%j'W%u)h%a%,{%g$<M)S%CQ$z$S$['+p-q&U).]$e&P(2Y$c%W$Z$^%Dh(8,X&Z)Cg$Eu$n$c$f%BY%u("
+        + "{$Z'y%k$R%NV&5o%S%i%p&c$^&.`(=['Q$?e$P*V&'t1i$m%h%l%p%f%e%'b2Z*o%h%l%p%f%c%&7##2--Y&U*5j-z%a*l'_"
+        + "&$P&g$:O$)Q%[$f$`$Aj%3`%4Q-q(`)Dq$]&i(%_-_'P'@'Q3R)m%h%l%p%f%e%'l3q.o%h%l%p%f%c%&?##2--Y&r+Az+Q&"
+        + "y(n&w$Aw%(P&g$>r$;t$j$^$`%?x&8b,X(b)Dq$_&w&3$0O%k$b*B.X&m'3a%?u$Q$a%`&q,g'P'@'Q3R)m%h%l%p%f%e%'l"
+        + "3q.o%h%l%p%f%c%&H`3P0R'7Z&`$c%[%c$U&6Q(7Y%f$`&Y&t&^(Y&k'd$]%+s$0i%a$>^$+n$CQ$z$U$x'+z,m%[),]$e&m"
+        + "(@s(P%w%o$i%V%T%]&8m%5i%Y$R%Q%e$v%Jx'0z,[$;e$i%]$q'k$'S7w%y%r%x%Q&t%o%'^0i&P&r%z%S&r%o%&Nj1{/_'E"
+        + "Z&[%y$f&4Y'Az%v%b'^&n%j'W%u)h%a%,{%g$<M)S%CQ$z$S$['+p-q&U).]$e&P(2Y$c%W$Z$^%Dh(8,X&Z)Cg$Eu$n$c$f"
+        + "%BY%u({$Z'y%k$R%NV&5o%S%i%p&c$^&.`(=['Q$?e$P*V&'[5Z'y%r%x%Q&t%o%'f.y'P&r%z%S&r%o%&7##2--Y&U*5j-z"
+        + "%a*l'_&$P&g$:O$)Q%[$f$`$Aj%3`%4Q-q(`)Dq$]&i(%_-_'P'@'n6X*y%r%x%Q&t%o%'x/w*P&r%z%S&r%o%&?##2--Y&r"
+        + "+Az+Q&y(n&w$Aw%(P&g$>r$;t$j$^$`%?x&8b,X(b)Dq$_&w&3$0O%k$b*B.X&m'3a%?u$Q$a%`&q,g'P'@'n6X*y%r%x%Q&"
+        + "t%o%'x/w*P&r%z%S&r%o%'H`3P0R'7Z&`$c%[%c$U&6Q(7Y%f$`&Y&t&^(Y&k'd$]%+s$0i%a$>^$+n$CQ$z$U$x'+z,m%[)"
+        + ",]$e&m(@s(P%w%o$i%V%T%]&8m%5i%Y$R%Q%e$v%Jx'0z,[$;e$i%]$q'k$'^7k$o%h%n%n%f%c%'t0X%o%f%n%r%d%e%'[4"
+        + "_(g%[%b%h%f%g%'Nj1{/_'EZ&[%y$f&4Y'Az%v%b'^&n%j'W%u)h%a%,{%g$<M)S%CQ$z$S$['+p-q&U).]$e&P(2Y$c%W$Z"
+        + "$^%Dh(8,X&Z)Cg$Eu$n$c$f%BY%u({$Z'y%k$R%NV&5o%S%i%p&c$^&.`(=['Q$?e$P*V&'f5{%o%h%n%n%f%c%'O/i&o%f%"
+        + "n%r%d%e%'d2o)g%[%b%h%f%g%'7##2--Y&U*5j-z%a*l'_&$P&g$:O$)Q%[$f$`$Aj%3`%4Q-q(`)Dq$]&i(%_-_'P'@'h6N"
+        + "p%e%k%q%e%d%'Q0i$p%e%k%q%e%f%'^3](h%Z%a%e%e%f%'?##2--Y&r+Az+Q&y(n&w$Aw%(P&g$>r$;t$j$^$`%?x&8b,X("
+        + "b)Dq$_&w&3$0O%k$b*B.X&m'3a%?u$Q$a%`&q,g'P'@'h6Np%e%k%q%e%d%'Q0i$p%e%k%q%e%f%'^3](h%Z%a%e%e%f%(H`"
+        + "3P0R'7Z&`$c%[%c$U&6Q(7Y%f$`&Y&t&^(Y&k'd$]%+s$0i%a$>^$+n$CQ$z$U$x'+z,m%[),]$e&m(@s(P%w%o$i%V%T%]&"
+        + "8m%5i%Y$R%Q%e$v%Jx'0z,[$;e$i%]$q'k$'^6*V%O%U%W%O%{$'p1*V%O%U%W%O%{$'W2o'V%O%U%W%O%y$'r6o'V%O%S%W"
+        + "%O%y$(Nj1{/_'EZ&[%y$f&4Y'Az%v%b'^&n%j'W%u)h%a%,{%g$<M)S%CQ$z$S$['+p-q&U).]$e&P(2Y$c%W$Z$^%Dh(8,X"
+        + "&Z)Cg$Eu$n$c$f%BY%u({$Z'y%k$R%NV&5o%S%i%p&c$^&.`(=['Q$?e$P*V&'f4g$V%O%U%W%O%{$'x/g$V%O%U%W%O%{$'"
+        + "`0R)V%O%U%W%O%y$'z4R)V%O%S%W%O%y$(7##2--Y&U*5j-z%a*l'_&$P&g$:O$)Q%[$f$`$Aj%3`%4Q-q(`)Dq$]&i(%_-_"
+        + "'P'@'f5V(V%O%U%W%O%{$'x0V(V%O%U%W%O%{$'`1o,V%O%U%W%O%y$'z5o,V%O%S%W%O%y$(?##2--Y&r+Az+Q&y(n&w$Aw"
+        + "%(P&g$>r$;t$j$^$`%?x&8b,X(b)Dq$_&w&3$0O%k$b*B.X&m'3a%?u$Q$a%`&q,g'P'@'f5V(V%O%U%W%O%{$'x0V(V%O%U"
+        + "%W%O%{$'`1o,V%O%U%W%O%y$'z5o,V%O%S%W%O%y$&4S*#g&7R$=@E&W%A[$O%V$`&>[&)p&Gk't,1d%O%b$Y'u,)u%e$i&e"
+        + "'e$'U0s*y%r%x%Q&t%o%'`)e+P&r%z%S&r%o%&9S*#g&7R$=Jt$/j$;GO%V$`&>W&)x&Gq%t(]$f'3z$Q%b$O&],r%X'W$DY"
+        + "%:$R&{%/{%z$Z({$'b0s*y%r%x%Q&t%o%'l)e+P&r%z%S&r%o%&4S*#g&7R$=@E&W%A[$O%V$`&>[&)p&Gk't,1d%O%b$Y'u"
+        + ",)u%e$i&e'e$'Y0r7{%t%x%Q&t%o%'b)U7P&r%z%S&r%o%&9S*#g&7R$=Jt$/j$;GO%V$`&>W&)x&Gq%t(]$f'3z$Q%b$O&]"
+        + ",r%X'W$DY%:$R&{%/{%z$Z({$'h0r7{%t%x%Q&t%o%'p)U7P&r%z%S&r%o%'4S*#g&7R$=@E&W%A[$O%V$`&>[&)p&Gk't,1"
+        + "d%O%b$Y'u,)u%e$i&e'e$'U-d;g%Y%b%h%f%g%'`0p7m%f%l%r%f%e%'x)U7o%f%l%r%f%e%'9S*#g&7R$=Jt$/j$;GO%V$`"
+        + "&>W&)x&Gq%t(]$f'3z$Q%b$O&],r%X'W$DY%:$R&{%/{%z$Z({$'d-d;g%Y%b%h%f%g%'n0p7m%f%l%r%f%e%'Y*U7o%f%l%"
+        + "r%f%e%&4Y*#g&7R$=@E&W%A[$O%V$`&>[&)p&Gk't,1d%O%b$Y'u,)u%e$i&e'e$6v-t7_%-V&Y$/U$S%2GKR$h'Y$W$?'7a"
+        + "$04)y%r$`$^$1`$<b$o$6o$HHq$F(z-t9d&CZ$Gi$)m%i$&9S*#g&7R$=Jt$/j$;GO%V$`&>W&)x&Gq%t(]$f'3z$Q%b$O&]"
+        + ",r%X'W$DY%:$R&{%/{%z$Z({$6Q.t7_%-V&Y$/U$S%2GKR$h'Y$W$?'7a$04)y%r$`$^$1`$<b$o$6o$HHq$F(U.t9d&CZ$G"
+        + "i$)m%i$'6Q(Z,V&Mq%j$=f$^'8p&CS%^$h%S&W$t%m&^*Br%7j$W%j$^&V-'P&6k%a$m&V%s%u%s$'d,n8g%Y%b%h%f%g%'n"
+        + "/z4m%f%l%r%f%e%'Y)`4o%f%l%r%f%e%'8Q(Z,V&Mq%j$=f$^'8p&CS%^$h%S&W$t%m&^*Br%7j$W%j$d&T.r&L'Z&y$%R%K"
+        + "_$e'q$m%T&_%'d,n8g%Y%b%h%f%g%'n/z4m%f%l%r%f%e%'Y)`4o%f%l%r%f%e%&6Q(Z,V&Mq%j$=f$^'8p&CS%^$h%S&W$t"
+        + "%m&^*Br%7j$W%j$^&V-'P&6k%a$m&V%s%u%s$6Q-Q5_%-V&Y$/U$S%2GKR$h'Y$W$?'7c$02)y%r$`$^$1`$<b$o$6o$HHq$"
+        + "F(U-Q7d&CZ$Gi$)m%i$&8Q(Z,V&Mq%j$=f$^'8p&CS%^$h%S&W$t%m&^*Br%7j$W%j$d&T.r&L'Z&y$%R%K_$e'q$m%T&_%6"
+        + "Q-Q5_%-V&Y$/U$S%2GKR$h'Y$W$?'7c$02)y%r$`$^$1`$<b$o$6o$HHq$F(U-Q7d&CZ$Gi$)m%i$$HO1#_(9y$=T%b$HW$:"
+        + "z$;n&l$#&m%Y$s$p$Dl%6h)$O'7Q)U%{$f&R&t%c'j%P%#R$ABl$'r$Q$Q&U3h*AR$$V$V$o$T2k)r%Hz&y$Y'c&f$u$S$m%"
+        + "8c&s$R%P&e$Z'J$Kz0#k(=i&p$i$v%#d%9n$l$#&m%Y$s$p$Dl%6Q((f(;Q)U%c$t%a%j%w+l(:Y$'n$Mf$h&Q%U1S)AV$#J"
+        + "6Z$B>T3q)S({$b'T&v%o&Ak%.s$^%a$Y'F'Z&R%#c%Ag&f%q&T%y(P$$?##2--Y&d*?S)Q%e$x%k%n%_(^&{$#a$Q$8Q%Q$v"
+        + "&x*S'b+l&=H'Z$Jm$c2s)^(P%l&_%v$q$Q%s%=q$$Z%8Z$w$T%R&c$P&B$B##2--Y&^)5f&Ep&f$R$[%q%S&w+n(<n$=U%l$"
+        + "`$x&O%n/`(AT%.LJJV3q)U({$`'T&v%o&Ak%.s$^%a$Y'F'Z&o&3]%S$P%p$i$V$o&_$%HO1#_(9y$=T%b$HW$:z$;n&l$#&"
+        + "m%Y$s$p$Dl%6h)$O'7Q)U%{$f&R&t%c'j%P%#R$ABl$'r$Q$Q&U3h*AR$$V$V$o$T2k)r%Hz&y$Y'c&f$u$S$m%8c&s$R%P&"
+        + "e$Z'J)Q0[:0`%p4h+78)i$HJ%Kz0#k(=i&p$i$v%#d%9n$l$#&m%Y$s$p$Dl%6Q((f(;Q)U%c$t%a%j%w+l(:Y$'n$Mf$h&Q"
+        + "%U1S)AV$#J6Z$B>T3q)S({$b'T&v%o&Ak%.s$^%a$Y'F'Z&R%#c%Ag&f%q&T%y(P$*Q0p92[%K;O6n+78-T$Na$%?##2--Y&"
+        + "d*?S)Q%e$x%k%n%_(^&{$#a$Q$8Q%Q$v&x*S'b+l&=H'Z$Jm$c2s)^(P%l&_%v$q$Q%s%=q$$Z%8Z$w$T%R&c$P&B)D[:0`%"
+        + "p4h+78)i$HJ%B##2--Y&^)5f&Ep&f$R$[%q%S&w+n(<n$=U%l$`$x&O%n/`(AT%.LJJV3q)U({$`'T&v%o&Ak%.s$^%a$Y'F"
+        + "'Z&o&3]%S$P%p$i$V$o&_$*i$p92[%I;Q6n+78-T$Na$'HO1#_(9y$=T%b$HW$:z$;n&l$#&m%Y$s$p$Dl%6h)$O'7Q)U%{$"
+        + "f&R&t%c'j%P%#R$ABl$'r$Q$Q&U3h*AR$$V$V$o$T2k)r%Hz&y$Y'c&f$u$S$m%8c&s$R%P&e$Z'J)Q0[:0`%p4h+78)i$HJ"
+        + "'S;Z+y%r%x%Q&t%o%'^4y+P&r%z%S&r%o%'Kz0#k(=i&p$i$v%#d%9n$l$#&m%Y$s$p$Dl%6Q((f(;Q)U%c$t%a%j%w+l(:Y"
+        + "$'n$Mf$h&Q%U1S)AV$#J6Z$B>T3q)S({$b'T&v%o&Ak%.s$^%a$Y'F'Z&R%#c%Ag&f%q&T%y(P$*t/p92[%K;O6n+78'k$HJ"
+        + "'d7T*m%h%l%p%f%e%'Q8s/o%h%l%p%f%c%'?##2--Y&d*?S)Q%e$x%k%n%_(^&{$#a$Q$8Q%Q$v&x*S'b+l&=H'Z$Jm$c2s)"
+        + "^(P%l&_%v$q$Q%s%=q$$Z%8Z$w$T%R&c$P&B)@[:0`%p4h+78)i$HJ'z+T*m%h%l%p%f%e%'h,s/o%h%l%p%f%c%'B##2--Y"
+        + "&^)5f&Ep&f$R$[%q%S&w+n(<n$=U%l$`$x&O%n/`(AT%.LJJV3q)U({$`'T&v%o&Ak%.s$^%a$Y'F'Z&o&3]%S$P%p$i$V$o"
+        + "&_$*i$p92[%I;Q6n+78-T$Na$'z+T*m%h%l%p%f%e%'h,s/o%h%l%p%f%c%'HO1#_(9y$=T%b$HW$:z$;n&l$#&m%Y$s$p$D"
+        + "l%6h)$O'7Q)U%{$f&R&t%c'j%P%#R$ABl$'r$Q$Q&U3h*AR$$V$V$o$T2k)r%Hz&y$Y'c&f$u$S$m%8c&s$R%P&e$Z'J)z/["
+        + ":0`%p4h+78)i$HJ'S6pAR%z$Q%W%z$y$'W2p?P%z$O%U%z$w$'Kz0#k(=i&p$i$v%#d%9n$l$#&m%Y$s$p$Dl%6Q((f(;Q)U"
+        + "%c$t%a%j%w+l(:Y$'n$Mf$h&Q%U1S)AV$#J6Z$B>T3q)S({$b'T&v%o&Ak%.s$^%a$Y'F'Z&R%#c%Ag&f%q&T%y(P$*t/p92"
+        + "[%K;O6n+78'k$HJ'S6pAR%z$Q%W%z$y$'W2p?P%z$O%U%z$w$'?##2--Y&d*?S)Q%e$x%k%n%_(^&{$#a$Q$8Q%Q$v&x*S'b"
+        + "+l&=H'Z$Jm$c2s)^(P%l&_%v$q$Q%s%=q$$Z%8Z$w$T%R&c$P&B)D[:0`%p4h+78)i$HJ'x(pAR%z$Q%W%z$y$'O%p?P%z$O"
+        + "%U%z$w$'B##2--Y&^)5f&Ep&f$R$[%q%S&w+n(<n$=U%l$`$x&O%n/`(AT%.LJJV3q)U({$`'T&v%o&Ak%.s$^%a$Y'F'Z&o"
+        + "&3]%S$P%p$i$V$o&_$*i$p92[%I;Q6n+78-T$Na$'x(pAR%z$Q%W%z$y$'O%p?P%z$O%U%z$w$$=^.w.s%3Z%Q$_%x%Dz'IW"
+        + "(n$48o%/w%Ey$^$e$r$HU%0d(S$Y&n$h%x%X%b(B[&AU%[%x$n$k-.i%HT%Z%w%X&Z%e%P$$?^.w.s%3Z%Q$_%x%Dz'IW(n$"
+        + "48o%/w%Ey$^$e$r$HU%0d(S$Y&n$h%x%X%b(B[&AU%[%x$Q$P)j&F'Z&R&5<i'w$P&s$q$q'c%&=^.w.s%3Z%Q$_%x%Dz'IW"
+        + "(n$48o%/w%Ey$^$e$r$HU%0d(S$Y&n$h%x%X%b(B[&AU%[%x$n$k-.i%HT%Z%w%X&Z%e%P$6`0h-_%-V&Y$/U$S%2GKR$h'Y"
+        + "$W$?'7a$04)y%r$`$^$1`$<b$o$6o$HHq$F(d0h/d&CZ$Gi$)m%i$&?^.w.s%3Z%Q$_%x%Dz'IW(n$48o%/w%Ey$^$e$r$HU";
+}
+fn gfx_font_data_3() -> String {
+    return "%0d(S$Y&n$h%x%X%b(B[&AU%[%x$Q$P)j&F'Z&R&5<i'w$P&s$q$q'c%6`0h-_%-V&Y$/U$S%2GKR$h'Y$W$?'7a$04)y%r$"
+        + "`$^$1`$<b$o$6o$HHq$F(d0h/d&CZ$Gi$)m%i$&/##2--Y&b'7r&Y$e%Q+9l$d%W%p$u,]$P'0<_&i$6Q*z6_%-V&Y$/U$S%"
+        + "2GKR$h'Y$W$?'7c$02)y%r$`$^$1`$<b$o$6o$HHq$F(U*z8d&CZ$Gi$)m%i$&4##2-%S&t(9n$9[$Y$d%^'I7f$0T%o'Y%Z"
+        + "$r&D,X&]&5{&Y%JR$i$<6r,f1_%-V&Y$/U$S%2GKR$h'Y$W$?'7c$02)y%r$`$^$1`$<b$o$6o$HHq$F(v,f3d&CZ$Gi$)m%"
+        + "i$&5l+#u$-e$CX$W$Jh%?d'd$j%`%l%LM*^$W$x$Y&q$x%u%O%g&7_%H]&s$R&P%T$-U,l&n%?W%`$Z$b&u&^'m%Z&NP&3m$"
+        + "AFM<5Y(r6*z$O%S$g$I.h$1S$O%S%O$3j$.Ci$2]$L-8I@&q$s$t$LQ&/&w$&7x7#w%3g$Ae$h$>^%k$T&u&9V%Ge%d$NW$E"
+        + "t%z$Q&O&^%r&x$*Y$^&`%5o1p%P$[%,)P&(Y1d(V$b*s&k$w&T&Y&u$5[*r6*z$O%S$g$I.h$1S$O%S%O$3j$.Ci$2]$L-8I"
+        + "@&q$s$t$LQ&/&w$%5l+#u$-e$CX$W$Jh%?d'd$j%`%l%LM*^$W$x$Y&q$x%u%O%g&7_%H]&s$R&P%T$-U,l&n%?W%`$Z$b&u"
+        + "&^'m%Z&NP&3m$AFM<$1['#V$Q$l$[%j&n&O&d$S%0n&q&O&V$&{%i$(V&Q$k&^&i$5q%i$%/##2--Y&b'7r&Y$e%Q+9l$d%W"
+        + "%p$u,]$P'0<_&i$-x(k,e$C<f$7^%[%z&Y$DX$Z%(u$r$Z$T$i$$:p+y,u%p%e$U%a$`&4b%u%:#W&f%5W%`%Q$&G@8k%=e&"
+        + "[$i%v$a%S$U'x$x%`&z$x%#0V&c(>Di%,k'&8Q;Fa'Em(Q%V'm$q&,X(W%5h$Q(2j'?_%Q&6t%O$f&^$O%n$[$Q$z%x%Nz&X"
+        + "%W&y%W%a&Ga%+_&,W1n(f$n$GU&:O%NU$T$5X$2]$R$m$T&,x:f%6[&Ld%]$b%{%`&Mu%$R%De%e$X%&>r)#Z%9o&r$5h$U("
+        + "2z'Ki%O&B^&Y$r&Q$f$t$b$Q$z%^({$z'k&p$T%S$]%-s(E@b%8#q%26]&3i$[$P$>e%2])t$c&s$+^1d)l$S%7h%@b%>EX$"
+        + "5c%X$s$Z&.j9b&S$+EC6v&]%p&q&p%O$]%%{%>]%Z$R%U&X$&7b5Fc'Ei(Q%s&g$g&6_$-)W&d(?_%S&6t%O$f&^$O%n$[$Q"
+        + "$z%z%P$z&Z%U&u%W%a&Ga%+]&+j+n(f$l$GW&Fb%u$U$X$2]$R$m$T&+^5f%8^&a$d&u&r'GV%'s%Bc%c$X%&;##2-%U&S)O"
+        + "$m%[&<Q&Y$r&Q$f$r$b$Q$z%^({$z'k&p$T%S$]%-s(E@b%80X&{%/w$`$R$>e%2])t$e'P%,v+d)h$Q%;j%Bb%>EX$5c%X$"
+        + "JR$HV%/S4b&S$+EC#z$Bh%{$S&s&p%Q$k%#o%>]%Z$P%t%T$$:d5#V-Ca'O$D?Ix&Y$t$U&O%O)^%f$v$b$Dy$a&c$Jm({$y"
+        + "%s$h'Z$f*>p*3p+p$;H%R$:Fw%a$g*V$$9l0Z,q)?q'b$@AU$r&['Q&d(z$Q*O$z))+w%06u+0g(D_'_$q&P%x&Hd)6t.S$="
+        + "L$]$s$c$X'>%:d5#V-Ca'O$D?Ix&Y$t$U&O%O)^%f$v$b$Dy$a&c$Jm({$y%s$h'Z$f*>p*3p+p$;H%R$:Fw%a$g*V$5f*l2"
+        + "*z$O%S$g$I.h$1S$O%S%O$3j$.Ci$2]$L-8I@&q$s$t$LQ&/&w$%9z/Z,q)?q'b$@AU$r&['Q&d(z$Q*O$z))+w%06u+0g(D"
+        + "_'_$q&P%x&Hd)6t.S$=L$]$s$c$X'>5U)n(*z$O%S$g$I.h$1S$O%S%O$3j$.Ci$2]$L-8I@&q$s$t$LQ&/&w$$'U,n1Z&z%"
+        + "W&^&O&y%$'`+s+Z&O&W&^&O&{%(3[-#_,E3W&-7f'@S).t+Kc&x8'p$=[$^%Y$j$a(V$Nf$u1#V)_$Z%3W+t+B+0CU&IQ%j$"
+        + "o&?BQ$)b$Q%[%U%+CR$V%6_$m$n&V$/_$_%X%'f-l:w$l$t$t$r$s$'z/[7{$v$z$O%t$s$'W+x6{$t$z$O%t$q$(:O1#c(7"
+        + "]&`$c$p$8b$(p%=b%j$#&i%Cy$j$V$[%>v*,j,`$s$S:O&h%?s<n%P$^%,'Z&X&/{%z$u)s$3z0t+B+0CU&IQ%j$o&?BQ$)b"
+        + "$Q%[%U%+CR$y$0i$s$n&V$/_$_%X%'^3S;w$l$t$t$r$s$'r5p7{$v$z$O%t$s$'O1`7{$t$z$O%t$q$'?##2--Y&d*?S)Q%"
+        + "e$x%k%n%_(^&{$#a$Q$8Q%Q$v&x*S'b+l&=H'Z$Jm$c2s)^(P%l&_%v$q$Q%s%=q$$Z%8Z$w$T%R&c$P&B'Y&S@{$r$x$x$x"
+        + "$w$'Y)b=T%z$S%U%x$w$'S%j;R%x$Q%U%x$w$'B##2--Y&^)5f&Ep&f$R$[%q%S&w+n(<n$=U%l$`$x&O%n/`(AT%.LJJV3q"
+        + ")U({$`'T&v%o&Ak%.s$^%a$Y'F'Z&o&3]%S$P%p$i$V$o&_$'Y&S@{$r$x$x$x$w$'Y)b=T%z$S%U%x$w$'S%j;R%x$Q%U%x"
+        + "$w$'=r+X,c&Gq&S%?f$h(Hp&CQ&W%j$W%U$W&e&V%i&2e%O$X$[$Bj$&t&l$`'W%f%t$G^$#p%e$p$a%p$y')i'V$V'V%k&m"
+        + "%Z%.Y/p&j'O$F`%g$j%T%n$w$)c$JV$e$:i%5P$d$V$2f+h4R$5*CY'p$k$l$/p$l$d$^$$Ig$(]%b$&*BB6c$$u$i$)l/h8"
+        + "-Q$2Q$]$%02/F'>r+X,c&Gq&S%?f$^'F`'7f&Y%Q%O&g*Q$c%h$Fv$+f'd$f&W%d%t$G`$#S%P$x$T%r$Z'=u'z%$)P&,2]&"
+        + "#i$u&e%T&Z%e$-U4f&k$O(Z%p%e$A]$&a%y$F]%5k$EFY&V$2f+h4R$5*CY'p$k$l$/p$l$d$^$$Ig$(]%b$&*BB6c$$u$i$"
+        + ")l/h8-Q$2Q$]$%02/F&=r+X,c&Gq&S%?f$h(Hp&CQ&W%j$W%U$W&e&V%i&2e%O$X$[$Bj$&t&l$`'W%f%t$G^$#p%e$p$a%p"
+        + "$y')i'V$V'V%k&m%Z%.Y/p&j'O$F`%g$j%T%n$w$)c$JV$e$:i%5P$d$V$.f-z4w&W*d$3`$8n%k'^$z&O$t$1&AF$J_%i(&"
+        + ">r+X,c&Gq&S%?f$^'F`'7f&Y%Q%O&g*Q$c%h$Fv$+f'd$f&W%d%t$G`$#S%P$x$T%r$Z'=u'z%$)P&,2]&#i$u&e%T&Z%e$-"
+        + "U4f&k$O(Z%p%e$A]$&a%y$F]%5k$EFY&V$.f-z4w&W*d$3`$8n%k'^$z&O$t$1&AF$J_%i(&=r+X,c&Gq&S%?f$h(Hp&CQ&W"
+        + "%j$W%U$W&e&V%i&2e%O$X$[$Bj$&t&l$`'W%f%t$G^$#p%e$p$a%p$y')i'V$V'V%k&m%Z%.Y/p&j'O$F`%g$j%T%n$w$)c$"
+        + "JV$e$:i%5P$d$V$)O.f5V$f+7Y$Y$MAs)4c%&>r+X,c&Gq&S%?f$^'F`'7f&Y%Q%O&g*Q$c%h$Fv$+f'd$f&W%d%t$G`$#S%"
+        + "P$x$T%r$Z'=u'z%$)P&,2]&#i$u&e%T&Z%e$-U4f&k$O(Z%p%e$A]$&a%y$F]%5k$EFY&V$)O.f5V$f+7Y$Y$MAs)4c%(=r+"
+        + "X,c&Gq&S%?f$h(Hp&CQ&W%j$W%U$W&e&V%i&2e%O$X$[$Bj$&t&l$`'W%f%t$G^$#p%e$p$a%p$y')i'V$V'V%k&m%Z%.Y/p"
+        + "&j'O$F`%g$j%T%n$w$)c$JV$e$:i%5P$d$V$2Q(n3R$5*CY'p$k$l$/p$l$d$^$$Ig$(]%b$&*BB6c$$u$i$)W,n7-Q$2Q$]"
+        + "$%02/F3`0Q4(r$t$O$R$5:I/x$S%Q%S%&?a$0X$m$O$P$8FX$l$Hr%-&o$(=r+X,c&Gq&S%?f$h(Hp&CQ&W%j$W%U$W&e&V%"
+        + "i&2e%O$X$[$Bj$&t&l$`'W%f%t$G^$#p%e$p$a%p$y')i'V$V'V%k&m%Z%.Y/p&j'O$F`%g$j%T%n$w$)c$JV$e$:i%5P$d$"
+        + "V$'r.p8g%Y%b%h%f%g%'O2O5m%f%l%r%f%e%'h+b4o%f%l%r%f%e%(>r+X,c&Gq&S%?f$^'F`'7f&Y%Q%O&g*Q$c%h$Fv$+f"
+        + "'d$f&W%d%t$G`$#S%P$x$T%r$Z'=u'z%$)P&,2]&#i$u&e%T&Z%e$-U4f&k$O(Z%p%e$A]$&a%y$F]%5k$EFY&V$'r.p8g%Y"
+        + "%b%h%f%g%'O2O5m%f%l%r%f%e%'h+b4o%f%l%r%f%e%%Dr+X,c&Gq&S%?f$h(HW'KK;e$=R%5T%<BU$d$Q$d$3[(e$t$p%Il"
+        + "%e&V%i&2e%O$X$[$Bj$&t&l$`'W%f%t$G^$#p%e$p$a%p$y')i'V$V'V%k&m%Z%.Y/p&j'O$X$Y&q$b%y$U$c$#c$JV$e$:i"
+        + "%5P$d$V$%Er+X,c&Gq&S%?f$h(HW'KK;e$=R%5T%<BU$d$Q$d$3[(e$v$t%g*Q$c%h$Fv$+f'd$f&W%d%t$G`$#S%P$x$T%r"
+        + "$Z'=u'z%$)P&,2]&#i$u&e%T&Z%e$-U4f&k$O(Z%p%e$A]$&a%y$Bi$$]$Y$u$n&Z$&=r+X,c&Gq&S%?f$h(Hp&CQ&W%j$W%"
+        + "U$W&e&V%i&2e%O$X$[$Bj$&t&l$`'W%f%t$G^$#p%e$p$a%p$y')i'V$V'V%k&m%Z%.Y/p&j'O$F`%g$j%T%n$w$)c$JV$e$"
+        + ":i%5P$d$V$,Y,p4F9*K^%[(W%Ej&g)q$.B3e%['&>r+X,c&Gq&S%?f$^'F`'7f&Y%Q%O&g*Q$c%h$Fv$+f'd$f&W%d%t$G`$"
+        + "#S%P$x$T%r$Z'=u'z%$)P&,2]&#i$u&e%T&Z%e$-U4f&k$O(Z%p%e$A]$&a%y$F]%5k$EFY&V$,Y,p4F9*K^%[(W%Ej&g)q$"
+        + ".B3e%['&M^.w.s%3Z%Q$_%x%Dz'IW(n$48o%/w%Ey$U%{$S&@r%-Q&CW'r$S%d$`$r$u(Eu%M_$[$:U$,`&z$j'S&j&[&v$^"
+        + "%.[$k$?y$k$6B=P$'c%R$a&V&o$e&b%V$`(P$t$D[$y$0s%a%P&w&m%k's$'d/w4m%h%l%p%f%e%'Q0i:o%h%l%p%f%c%&>v"
+        + "/u.a&3o%Q$o%x%JY'Ix(n$44e'AV%`$o$Q&g$['0U*It&d$d%n$o*n'.U$^$b%n-N0T&V*GQ'X%EF'q%{$a%q(y%X'R$'`0w"
+        + "4m%h%l%p%f%e%'z0i:o%h%l%p%f%c%&/##2--Y&z)9^'W$g%Q+GQ%W%r$n$],,P%]$T&i(w$'j*T*m%h%l%p%f%e%'W+s/o%"
+        + "h%l%p%f%c%&4##2-%S&t(9n$9[$Y$d%^'I7f$0T%o'Y%Z$r&D,X&]&5{&Y%JR$i$<'l+T*m%h%l%p%f%e%'Y,s/o%h%l%p%f"
+        + "%c%$M^.w.s%3Z%Q$_%x%Dz'IW(n$48o%/w%Ey$U%{$S&@r%-Q&CW'r$S%d$`$r$u(Eu%M_$[$:U$,`&z$j'S&j&[&v$^%.[$"
+        + "k$?y$k$6B=P$'c%R$a&V&o$e&b%V$`(P$t$D[$y$0s%a%P&w&m%k's$$>v/u.a&3o%Q$o%x%JY'Ix(n$44e'AV%`$o$Q&g$["
+        + "'0U*It&d$d%n$o*n'.U$^$b%n-N0T&V*GQ'X%EF'q%{$a%q(y%X'R$&/##2--Y&z)9^'W$g%Q+GQ%W%r$n$],,P%]$T&i(w$"
+        + "'Y.Z+y%r%x%Q&t%o%'d'y+P&r%z%S&r%o%&4##2-%S&t(9n$9[$Y$d%^'I7f$0T%o'Y%Z$r&D,X&]&5{&Y%JR$i$<'[/Z+y%"
+        + "r%x%Q&t%o%'f(y+P&r%z%S&r%o%$?S&m$>x$W'h$]$W$JO%=z%[$Q%[$^$x$Q$l$/W%:Q$R$1R$8m%_$;3U$.+m%-X&s$FL1"
+        + ">x$w$l%NY*d$CJ0{$a$FP*H%+p'#Z$W>;S%f%Y$j$a(X$P$/w/0q--$SD:MO&U%x'B^&G3Nk$Z$s$Be%%w%G%.x.#w%3g$CV"
+        + "$MFx${$O;S&h%?u<r$DW&6)P&-,SD:MO&U%x'B^&G3Nk$Z$s$Be%%w%G%+p'#Z$W>;S%f%Y$j$a(X$P$/w/0q-3`%SC(r$t$"
+        + "O$R$5:I/x$S%Q%S%&?a$0X$m$O$P$:FV$l$Hr%-&o$%.x.#w%3g$CV$MFx${$O;S&h%?u<r$DW&6)P&3W%SC(r$t$O$R$5:I"
+        + "/x$S%Q%S%&?a$0X$m$O$P$:FV$l$Hr%-&o$&=r+X,c&Gq&S%?f$h(Hp&CQ&W%j$W%U$W&e&V%i&2e%O$X$[$Bj$&t&l$`'W%"
+        + "f%t$G^$#p%e$p$a%p$y')i'V$V'V%k&m%Z%.Y/p&j'O$F`%g$j%T%n$w$)c$JV$e$:i%5P$d$V$5U+h3*z$O%S$g$I.h$1S$"
+        + "O%S%O$3j$.Ci$2]$L-8I@&q$s$t$LQ&/&w$&>r+X,c&Gq&S%?f$^'F`'7f&Y%Q%O&g*Q$c%h$Fv$+f'd$f&W%d%t$G`$#S%P"
+        + "$x$T%r$Z'=u'z%$)P&,2]&#i$u&e%T&Z%e$-U4f&k$O(Z%p%e$A]$&a%y$F]%5k$EFY&V$5U+h3*z$O%S$g$I.h$1S$O%S%O"
+        + "$3j$.Ci$2]$L-8I@&q$s$t$LQ&/&w$%+p'#Z$W>;S%f%Y$j$a(X$P$/w/0q-3[&o-&r$r$O$P$7:G7Y%z$n$Q%&?_$0Z$k$O"
+        + "$P$8FV$h$Ht%/&q$%.x.#w%3g$CV$MFx${$O;S&h%?u<r$DW&6)P&4v'{-&r$r$O$P$7:G/x$t$v$K1d$.?_$0Z$k$O$P$8F"
+        + "V$h$Ht%/&q$%M^.w.s%3Z%Q$_%x%Dz'IW(n$48o%/w%Ey$U%{$S&@r%-Q&CW'r$S%d$`$r$u(Eu%M_$[$:U$,`&z$j'S&j&["
+        + "&v$^%.[$k$?y$k$6B=P$'c%R$a&V&o$e&b%V$`(P$t$D[$y$0s%a%P&w&m%k's$5Y&W'*z$O%S$g$I.h$1S$O%S%O$3j$.Ci"
+        + "$2]$L-8I@&q$s$t$LQ&/&w$%>v/u.a&3o%Q$o%x%JY'Ix(n$44e'AV%`$o$Q&g$['0U*It&d$d%n$o*n'.U$^$b%n-N0T&V*"
+        + "GQ'X%EF'q%{$a%q(y%X'R$5Y&W'*z$O%S$g$I.h$1S$O%S%O$3j$.Ci$2]$L-8I@&q$s$t$LQ&/&w$%/##2--Y&b'7r&Y$e%"
+        + "Q+9l$d%W%p$u,]$P'0<_&i$5t%b5*z$O%S$g$I.h$1S$O%S%O$3j$.Ci$2]$L-8I@&q$s$t$LQ&/&w$%3##2-%S&n%1`%S$S"
+        + "&U(I7f$0X%s'v%_$Y&<,X&]&5{&[%NX$]$@5p&z/*z$O%S$g$I.h$1S$O%S%O$3j$.Ci$2]$L-8I@&q$s$t$LQ&/&w$$+p'#"
+        + "Z$W>;S%f%Y$j$a(X$P$/w/0q-$.x.#w%3g$CV$MFx${$O;S&h%?u<r$DW&6)P&%<[1#g(Ao&S%_$W%0^$$l&9t%l$#&X&=c%"
+        + "GV$x$]$t%Fr&.[+IW*`%e%Q+EO%Y%t$n$V,.V%]$T&i%a$m'g$k&B'[4a,Z&O&W&^&O&{%%>[1#g(Ao&S%_$W%0^$$l&9t%l"
+        + "$#&X&MP&l$e$f%Nd&6h''^+f$^%S$b%b&[$-G0w$T'`%Z$z&H,X&g&9{%h$_$W$s)_%'l5a,Z&O&W&^&O&{%%/##2--Y&b'7"
+        + "r&Y$e%Q+9l$d%W%p$u,]$P'0<_&i$'d)a,Z&O&W&^&O&{%%3##2-%S&n%1`%S$S&U(I7f$0X%s'v%_$Y&<,X&]&5{&[%NX$]"
+        + "$@'`*a,Z&O&W&^&O&{%'5l+#u$-e$CX$W$Jh%?d'd$j%`%l%LM*^$W$x$Y&q$x%u%O%g&7_%H]&s$R&P%T$-U,l&n%?W%`$Z"
+        + "$b&u&^'m%Z&NP&3m$AFM<'z.[8{%t%x%Q&t%o%'U(l7P&r%z%S&r%o%'7j8#w%3T%U$JS$>^%k$T&s&9X%Ge%d$NW$KW&t$n"
+        + "%O&^%r&x$*Y$^&`%5o1p%P$[%,)P&(x1d(V$b*s&k$w&T&Y&u$'n1[8{%t%x%Q&t%o%'v*l7P&r%z%S&r%o%&<[1#g(Ao&S%"
+        + "_$W%0^$$l&9t%l$#&X&=c%GV$x$]$t%Fr&.[+IW*`%e%Q+EO%Y%t$n$V,.V%]$T&i%a$m'g$k&B't6x1{%t%x%Q&t%o%'O0["
+        + "1P&r%z%S&r%o%&>[1#g(Ao&S%_$W%0^$$l&9t%l$#&X&MP&l$e$f%Nd&6h''^+f$^%S$b%b&[$-G0w$T'`%Z$z&H,X&g&9{%"
+        + "h$_$W$s)_%'[7x1{%t%x%Q&t%o%'d0[1P&r%z%S&r%o%&/##2--Y&b'7r&Y$e%Q+9l$d%W%p$u,]$P'0<_&i$'h,x6{%t%x%"
+        + "Q&t%o%'p%[6P&r%z%S&r%o%&4##2-%S&t(9n$9[$Y$d%^'I7f$0T%o'Y%Z$r&D,X&]&5{&Y%JR$i$<'[/d1{%t%x%Q&t%o%'"
+        + "d(t0P&r%z%S&r%o%'<[1#g(Ao&S%_$W%0^$$l&9t%l$#&X&=c%GV$x$]$t%Fr&.[+IW*`%e%Q+EO%Y%t$n$V,.V%]$T&i%a$"
+        + "m'g$k&B'p3j5g%Y%b%h%f%g%'z6v1m%f%l%r%f%e%'f0[1o%f%l%r%f%e%'>[1#g(Ao&S%_$W%0^$$l&9t%l$#&X&MP&l$e$"
+        + "f%Nd&6h''^+f$^%S$b%b&[$-G0w$T'`%Z$z&H,X&g&9{%h$_$W$s)_%'W4j5g%Y%b%h%f%g%'b7v1m%f%l%r%f%e%'z0[1o%"
+        + "f%l%r%f%e%'/##2--Y&b'7r&Y$e%Q+9l$d%W%p$u,]$P'0<_&i$'d)j:g%Y%b%h%f%g%'n,v6m%f%l%r%f%e%'Y&[6o%f%l%"
+        + "r%f%e%'4##2-%S&t(9n$9[$Y$d%^'I7f$0T%o'Y%Z$r&D,X&]&5{&Y%JR$i$<'W,U5g%Y%b%h%f%g%'b/b1m%f%l%r%f%e%'"
+        + "z(t0o%f%l%r%f%e%%H`3P0R'7Z&`$c%[%c$U&6Q(7Y%f$`&Y&t&^(Y&k'd$]%+s$0i%a$>^$+n$CQ$z$U$x'+z,m%[),]$e&"
+        + "m(@s(P%w%o$i%V%T%]&8m%5i%Y$R%Q%e$v%Jx'0z,[$;e$i%]$q'k$'S4a&Z&O&W&^&O&{%%Nj1{/_'EZ&[%y$f&4Y'Az%v%"
+        + "b'^&n%j'W%u)h%a%,{%g$<M)S%CQ$z$S$['+p-q&U).]$e&P(2Y$c%W$Z$^%Dh(8,X&Z)Cg$Eu$n$c$f%BY%u({$Z'y%k$R%"
+        + "NV&5o%S%i%p&c$^&.`(=['Q$?e$P*V&'[2q'Z&O&W&^&O&{%%7##2--Y&U*5j-z%a*l'_&$P&g$:O$)Q%[$f$`$Aj%3`%4Q-"
+        + "q(`)Dq$]&i(%_-_'P'@'U3_+Z&O&W&^&O&{%%?##2--Y&r+Az+Q&y(n&w$Aw%(P&g$>r$;t$j$^$`%?x&8b,X(b)Dq$_&w&3"
+        + "$0O%k$b*B.X&m'3a%?u$Q$a%`&q,g'P'@'U3_+Z&O&W&^&O&{%$H`3P0R'7Z&`$c%[%c$U&6Q(7Y%f$`&Y&t&^(Y&k'd$]%+"
+        + "s$0i%a$>^$+n$CQ$z$U$x'+z,m%[),]$e&m(@s(P%w%o$i%V%T%]&8m%5i%Y$R%Q%e$v%Jx'0z,[$;e$i%]$q'k$$Nj1{/_'"
+        + "EZ&[%y$f&4Y'Az%v%b'^&n%j'W%u)h%a%,{%g$<M)S%CQ$z$S$['+p-q&U).]$e&P(2Y$c%W$Z$^%Dh(8,X&Z)Cg$Eu$n$c$"
+        + "f%BY%u({$Z'y%k$R%NV&5o%S%i%p&c$^&.`(=['Q$?e$P*V&$7##2--Y&U*5j-z%a*l'_&$P&g$:O$)Q%[$f$`$Aj%3`%4Q-"
+        + "q(`)Dq$]&i(%_-_'P'@$?##2--Y&r+Az+Q&y(n&w$Aw%(P&g$>r$;t$j$^$`%?x&8b,X(b)Dq$_&w&3$0O%k$b*B.X&m'3a%"
+        + "?u$Q$a%`&q,g'P'@%H`3P0R'7Z&`$c%[%c$U&6Q(7Y%f$`&Y&t&^(Y&k'd$]%+s$0i%a$>^$+n$CQ$z$U$x'+z,m%[),]$e&"
+        + "m(@s(P%w%o$i%V%T%]&8m%5i%Y$R%Q%e$v%Jx'0z,[$;e$i%]$q'k$'d2Y7Z&z%W&^&O&y%%Nj1{/_'EZ&[%y$f&4Y'Az%v%"
+        + "b'^&n%j'W%u)h%a%,{%g$<M)S%CQ$z$S$['+p-q&U).]$e&P(2Y$c%W$Z$^%Dh(8,X&Z)Cg$Eu$n$c$f%BY%u({$Z'y%k$R%"
+        + "NV&5o%S%i%p&c$^&.`(=['Q$?e$P*V&'d2v5Z&z%W&^&O&y%%7##2--Y&U*5j-z%a*l'_&$P&g$:O$)Q%[$f$`$Aj%3`%4Q-"
+        + "q(`)Dq$]&i(%_-_'P'@'d0S6Z&z%W&^&O&y%%?##2--Y&r+Az+Q&y(n&w$Aw%(P&g$>r$;t$j$^$`%?x&8b,X(b)Dq$_&w&3"
+        + "$0O%k$b*B.X&m'3a%?u$Q$a%`&q,g'P'@'d0S6Z&z%W&^&O&y%$4S*#g&7R$=@E&W%A[$O%V$`&>[&)p&Gk't,1d%O%b$Y'u"
+        + ",)u%e$i&e'e$$9S*#g&7R$=Jt$/j$;GO%V$`&>W&)x&Gq%t(]$f'3z$Q%b$O&],r%X'W$DY%:$R&{%/{%z$Z({$%4S*#g&7R"
+        + "$=@E&W%A[$O%V$`&>[&)p&Gk't,1d%O%b$Y'u,)u%e$i&e'e$'x,z7Z&z%W&^&O&y%%9S*#g&7R$=Jt$/j$;GO%V$`&>W&)x"
+        + "&Gq%t(]$f'3z$Q%b$O&],r%X'W$DY%:$R&{%/{%z$Z({$'Y-z7Z&z%W&^&O&y%$6Q(Z,V&Mq%j$=f$^'8p&CS%^$h%S&W$t%"
+        + "m&^*Br%7j$W%j$^&V-'P&6k%a$m&V%s%u%s$$8Q(Z,V&Mq%j$=f$^'8p&CS%^$h%S&W$t%m&^*Br%7j$W%j$d&T.r&L'Z&y$"
+        + "%R%K_$e'q$m%T&_%%6Q(Z,V&Mq%j$=f$^'8p&CS%^$h%S&W$t%m&^*Br%7j$W%j$^&V-'P&6k%a$m&V%s%u%s$'Y,W5Z&z%W"
+        + "&^&O&y%%8Q(Z,V&Mq%j$=f$^'8p&CS%^$h%S&W$t%m&^*Br%7j$W%j$d&T.r&L'Z&y$%R%K_$e'q$m%T&_%'Y,W5Z&z%W&^&"
+        + "O&y%$Q$^.w.s%3Z%Q$_%x%Dz'IW(n$48o%/w%Ey$^$e$r$HU%0j'ES'O%h%x%w$f'Nn&3Y%b$h$U$EU$a)W%4Y&+d$9[%d)G"
+        + "EY$%=.y$q(`&X$l':k%Q+EO%Y%t$r$c,6o%Z$Z&P(5i'h$<LX$:X)2>T'q%y&c'u%$S$^.w.s%3Z%Q$_%x%Dz'IW(n$46e';"
+        + "V%S$o$f$V$z$<v&+p%GY&n$h%x%X%b(B[&5p$x$x$?5W$g)v&.p%7h%v)E=j$&V%T*v%:Q%7Q&[*Q$9^$0]%c)f%V$W&6&a&"
+        + "k&Ay%r$P$k$k%Dg%)R%MV&P$]''>X'q%y&c'u%$A[-#i&=y$Gw$P$P&0&[&r%9Y$Aj%h&Y$7S$0u$T'f&<S'7Q%t(C^$M5`$"
+        + "0{$q(t&_$Y'4k%v*9r$f%Y%r$],2e%a$k&P(5i'h$X$]$$G[-#y%5i%O$w$P$P&0&[&r%9Y$Aj%h&Y$7S$0u$T'f&<S'7Q%t"
+        + "(=U$S$=`$0_%{)v$:Q&7p%t)=CO$-S$0Z%c)p%X$S&<.X&k&Ay%r$P$k$i%Di%)P%Mm$D'Q$^.w.s%3Z%Q$_%x%Dz'IW(n$4"
+        + "8o%/w%Ey$^$e$r$HU%0j'ES'O%h%x%w$f'Nn&3Y%b$h$U$EU$a)W%4Y&+d$9[%d)GEY$%=.y$q(`&X$l':k%Q+EO%Y%t$r$c"
+        + ",6o%Z$Z&P(5i'h$<LX$:X)2>T'q%y&c'u%'tCf5g%Y%b%h%f%g%'QGr1m%f%l%r%f%e%'j@W1o%f%l%r%f%e%'S$^.w.s%3Z"
+        + "%Q$_%x%Dz'IW(n$46e';V%S$o$f$V$z$<v&+p%GY&n$h%x%X%b(B[&5p$x$x$?5W$g)v&.p%7h%v)E=j$&V%T*v%:Q%7Q&[*"
+        + "Q$9^$0]%c)f%V$W&6&a&k&Ay%r$P$k$k%Dg%)R%MV&P$]''>X'q%y&c'u%'tCf5g%Y%b%h%f%g%'QGr1m%f%l%r%f%e%'j@W"
+        + "1o%f%l%r%f%e%'A[-#i&=y$Gw$P$P&0&[&r%9Y$Aj%h&Y$7S$0u$T'f&<S'7Q%t(C^$M5`$0{$q(t&_$Y'4k%v*9r$f%Y%r$"
+        + "],2e%a$k&P(5i'h$X$]$'d3f5g%Y%b%h%f%g%'n6r1m%f%l%r%f%e%'Y0W1o%f%l%r%f%e%'G[-#y%5i%O$w$P$P&0&[&r%9"
+        + "Y$Aj%h&Y$7S$0u$T'f&<S'7Q%t(=U$S$=`$0_%{)v$:Q&7p%t)=CO$-S$0Z%c)p%X$S&<.X&k&Ay%r$P$k$i%Di%)P%Mm$D'"
+        + "d3f5g%Y%b%h%f%g%'n6r1m%f%l%r%f%e%'Y0W1o%f%l%r%f%e%%L^.w.s%3Z%Q$_%x%Dz'IW(n$46e';V%S$o$f$V$z$<v&+"
+        + "p%GY&n$h%x%X%b(B[&AU%[%x$KX(Q$2p)f*x%[%p%^$x%7p$8b%a$j%g%Gm$,i%c$q%o$i$k&u$_'R$o)#P(K#y%:V%q%y&c"
+        + "'u%-[Dd&`%)t'[$O(f%u$f%{%S%Z%7w$2k'q%P(V(%Q$^.w.s%3Z%Q$_%x%Dz'IW(n$46e';V%S$o$f$V$z$<v&+p%GY&n$h"
+        + "%x%X%b(B[&AU%[%x$KX(Q$2p)f*x%[%p%^$x%7p$8b%a$j%g%Gm$$k$:P%V$q$r$DW&6&a&X&9q&Y%s'{$c&<y(%P(K#y%:V"
+        + "%q%y&c'u%-[Dd&`%)t'[$O(f%u$f%{%S%Z%7y$2i's%P(T(%=O5#])?y(x$Z%y$c&<2-#v%-3b&Cb$b$x$Q&I7b$2]$T&Y%J"
+        + "x't(S&r%['f%U&5`&c$W&u%KZ%>R&w$k%X&P%X'_$-d5d&`%)v'[$x'f%u$f%y%S%Z%7u$0c'm%Z(Z(%CO5#])?y(x$Z%y$c"
+        + "&<2-#v%-3b&Cb$b$x$Q&I7b$2]$T&Y%JS(z(S&r%U'`%S&5`&c$W&u%Iq$$g$:{$R$s$n%R$b%,'Z&c&3T%Mo$`${'R%-d5d"
+        + "&`%)v'[$x'f%u$f%y%S%Z%7u$0c'm%Z(Z(&L^.w.s%3Z%Q$_%x%Dz'IW(n$46e';V%S$o$f$V$z$<v&+p%GY&n$h%x%X%b(B"
+        + "[&AU%[%x$KX(Q$2p)f*x%[%p%^$x%7p$8b%a$j%g%Gm$,i%c$q%o$i$k&u$_'R$o)#P(K#y%:V%q%y&c'u%-[Dd&`%)t'[$O"
+        + "(f%u$f%{%S%Z%7w$2k'q%P(V('QDd7Z&z%W&^&O&y%&Q$^.w.s%3Z%Q$_%x%Dz'IW(n$46e';V%S$o$f$V$z$<v&+p%GY&n$"
+        + "h%x%X%b(B[&AU%[%x$KX(Q$2p)f*x%[%p%^$x%7p$8b%a$j%g%Gm$$k$:P%V$q$r$DW&6&a&X&9q&Y%s'{$c&<y(%P(K#y%:"
+        + "V%q%y&c'u%-[Dd&`%)t'[$O(f%u$f%{%S%Z%7y$2i's%P(T('QDd7Z&z%W&^&O&y%&=O5#])?y(x$Z%y$c&<2-#v%-3b&Cb$"
+        + "b$x$Q&I7b$2]$T&Y%Jx't(S&r%['f%U&5`&c$W&u%KZ%>R&w$k%X&P%X'_$-d5d&`%)v'[$x'f%u$f%y%S%Z%7u$0c'm%Z(Z"
+        + "('v4d7Z&z%W&^&O&y%&CO5#])?y(x$Z%y$c&<2-#v%-3b&Cb$b$x$Q&I7b$2]$T&Y%JS(z(S&r%U'`%S&5`&c$W&u%Iq$$g$"
+        + ":{$R$s$n%R$b%,'Z&c&3T%Mo$`${'R%-d5d&`%)v'[$x'f%u$f%y%S%Z%7u$0c'm%Z(Z('v4d7Z&z%W&^&O&y%%;O5#Z,;P&"
+        + "W$q&W%9j$v)a$l%[&y%h6Cb%^%W$j$a(X$P$`$k1t'`'W%`$x&S$p$2v%i$f%a%Iq$<i&T$s$o$i$P(Z%-d5d&`%)v'[$x'f"
+        + "%u$f%y%S%Z%7w$2o'w%Z(_(%>O5#Z,;P&W$q&W%9j$v)a$l%[&R%U/F^*?d%`%Y$j$a(X$P$b$i1d%d%f'Y&Q%GO&'U']%f%"
+        + "R&$V&c$s%S(a$,X&X&9u&[%u'P%-d5d&`%)v'[$x'f%u$f%y%S%Z%7w$2o'w%Z(_(%9##2-%S&S'+Q&t&y%j6A`%^%Y$l$a("
+        + "V$N`$a1Q)Y(W&h$^%/`&c$W&u%KZ%8e%c$T%a%q$a&c$q,u$+d)h&W-O$`'`$j'Y%V&j&Z%Q$c%)_'a%%?##2-%S&Y'+x%t&"
+        + "y%j6A`%^%Y$l$a(V$]$`$R1p&b&d&d%z%U$j%.h&T%f%R&-P$8g%m%R&n$@Q&4'Z&i&5Z%S$i$`$i'c$Z)P$+d)h&W-O$`'`"
+        + "$j'Y%V&j&Z%Q$c%)_'a%&;O5#Z,;P&W$q&W%9j$v)a$l%[&y%h6Cb%^%W$j$a(X$P$`$k1t'`'W%`$x&S$p$2v%i$f%a%Iq$"
+        + "<i&T$s$o$i$P(Z%-d5d&`%)v'[$x'f%u$f%y%S%Z%7w$2o'w%Z(_('f:d7Z&z%W&^&O&y%&>O5#Z,;P&W$q&W%9j$v)a$l%["
+        + "&R%U/F^*?d%`%Y$j$a(X$P$b$i1d%d%f'Y&Q%GO&'U']%f%R&$V&c$s%S(a$,X&X&9u&[%u'P%-d5d&`%)v'[$x'f%u$f%y%"
+        + "S%Z%7w$2o'w%Z(_('f:d7Z&z%W&^&O&y%&9##2-%S&S'+Q&t&y%j6A`%^%Y$l$a(V$N`$a1Q)Y(W&h$^%/`&c$W&u%KZ%8e%"
+        + "c$T%a%q$a&c$q,u$+d)h&W-O$`'`$j'Y%V&j&Z%Q$c%)_'a%'r5x7Z&z%W&^&O&y%&?##2-%S&Y'+x%t&y%j6A`%^%Y$l$a("
+        + "V$]$`$R1p&b&d&d%z%U$j%.h&T%f%R&-P$8g%m%R&n$@Q&4'Z&i&5Z%S$i$`$i'c$Z)P$+d)h&W-O$`'`$j'Y%V&j&Z%Q$c%"
+        + ")_'a%'Y6x7Z&z%W&^&O&y%$Nx3{/R(E{%h$V%^%X$z%,Y%=x&Cr$`%`&V%Q$Z%U%Fh$,f%O$[&f$[%v$j$S%GO%$n$<^&]%D"
+        + "c$u%Ai%'m'i$Aw%W$g$p$X$d&R$z*h&9a$Lw$m*o&_'i&V$R%4w$'k$IT%r%Z%v%HY),d+Y$9g$X*y%%KS2{/g&7w%^$T%O%"
+        + "_$W&*d%Kb&Q'`'{&Y(X$W$B6BW$&[$7W$t$f$b'h$`'&^$6Q%g$U$T%,e&o$o%_%y$O&Dv',+{%.4V$#q'7k'U%k%P%i$w$@"
+        + "R%/k%t${$d&R$r)#O(^$Ag$o(y%+[/z([%S%Kh$$p$DU$_$AZ%'X']$$<##2--Y&t()X$Q$X$x$.l$3b%W%z&[&Y%^&$f'y%"
+        + "Fc$Z&O$Z%#m'k$=w%r$]%Q%Z$f&Bp*d%9H.X%q$Nu-Z%%<%#4//W&l&+['Ko&z'V$S$B6:E(Q%K`$f&z$`'Cd&BQ%g$U$T%$"
+        + "w%a$w%c%e%x$:f'0'Z&o'-s'S%s'u$,f-O)l$[$`$t$1[$<p$X$Ki$/Z&8R%H%Nx3{/R(E{%h$V%^%X$z%,Y%=x&Cr$`%`&V"
+        + "%Q$Z%U%Fh$,f%O$[&f$[%v$j$S%GO%$n$<^&]%Dc$u%Ai%'m'i$Aw%W$g$p$X$d&R$z*h&9a$Lw$m*o&_'i&V$R%4w$'k$IT"
+        + "%r%Z%v%HY),d+Y$9g$X*y%'^-b;Z&z%W&^&O&y%&KS2{/g&7w%^$T%O%_$W&*d%Kb&Q'`'{&Y(X$W$B6BW$&[$7W$t$f$b'h"
+        + "$`'&^$6Q%g$U$T%,e&o$o%_%y$O&Dv',+{%.4V$#q'7k'U%k%P%i$w$@R%/k%t${$d&R$r)#O(^$Ag$o(y%+[/z([%S%Kh$$"
+        + "p$DU$_$AZ%'X']$'^.Q7Z&z%W&^&O&y%%<##2--Y&t()X$Q$X$x$.l$3b%W%z&[&Y%^&$f'y%Fc$Z&O$Z%#m'k$=w%r$]%Q%"
+        + "Z$f&Bp*d%9H.X%q$Nu-Z%'v,Q7Z&z%W&^&O&y%&<%#4//W&l&+['Ko&z'V$S$B6:E(Q%K`$f&z$`'Cd&BQ%g$U$T%$w%a$w%"
+        + "c%e%x$:f'0'Z&o'-s'S%s'u$,f-O)l$[$`$t$1[$<p$X$Ki$/Z&8R%H'n,Q7Z&z%W&^&O&y%&Fh1#T'1V&K]%h$_$W%6r%?O"
+        + "(l$#(Z&MR&Q$P$[%T$n%:Y)&U*Gt'Q$p&[$>h&q&R%m%4c$-X$C_$v$4j$'n%[$x&`%l%r%7Y&i$d%g&Y$a'-]'g$w&{&s$]"
+        + "(]$,S?W.r'U$X%Y's$Y$w$+L4T$]$:s%Ki$'Q?h;Z&z%W&^&O&y%&Bh1#T'1V&K]%h$_$W%6r%?O(l$#+P(?]$n$c$^'Z$`+"
+        + "'U&9g$b%.[%CO'U$p$O%v$b%S$W%)v$T$r$R&Aw&4e%X%T&r(:'Z&g')R(h$q(]$+r>b(S(t%V$b&{$Y%_$,m$R$P&s&z$w$"
+        + "'r?S7Z&z%W&^&O&y%&<%#4//W&d+=Y)v$<h&R&s${$<T%$y$Kk$n%(j%7l%O$^%^$p$n$Q$U$+t$.l$Fl%T&n$u'1q'g$y&Z"
+        + "%X$_'_$-j+b-t'U$X$v%P$`$s$Y$w$+L4T$]$:s%Ig$'f+r:Z&z%W&^&O&y%&8%#4/%Q&['1a$^%.Y%=f&[$W%Q%v$j$Gf%7"
+        + "t$Bl$P%[$g'.{%k${%U(.'Z&g''T(Y$s%L+l+n'l'r%NQ&X%j%o$4o$Z$k%c&j%X%'W,n6Z&z%W&^&O&y%'GS/w.c'GV%d$e"
+        + "$Q%HY'Ix(n$48X&?g&W$o$p$T$h&>v&7v&`$d%f$`%f%8Q(i&Z%k&4o$;a$Q$Nd$8r$;n'W%z&b%p$x%&l$Jh$g$`%X'Q$V("
+        + "(k&:R%R%m&a&{%_'P%.U6p&l'Q$]%r'V%r$i$-R$4k$k$>V$(s$5P$d$V$'r8z4{%t%x%Q&t%o%'z1^4P&r%z%S&r%o%'HS/"
+        + "w.c'GV%d$e$Q%HY'Ix(n$48X&?g&W$o$p$T$h&>S&/x%Ct&O%p%t%(`%T'+w'MX%l$JS%-S'z$Y'n$p$Y$?r%$Y%c$z$e%f$"
+        + "Z&Q$u'x%,$R&w%(>i%V$_%s&w&w&P%,Q;h&a$['e%`&a$Aa$$a%y$Dm%U$P%O']$'r8b5{%t%x%Q&t%o%'z1r4P&r%z%S&r%"
+        + "o%'<%#4//W&d+=Y)v$<h&R&s${$<T%$y$Kk$n%(j%7l%O$^%^$p$n$Q$U$+t$.l$Fl%T&n$u'1q'g$y&Z%X$_'_$-j+b-t'U"
+        + "$X$v%P$`$s$Y$w$+L4T$]$:s%Ig$'t.j:{%t%x%Q&t%o%'O(z9P&r%z%S&r%o%'8%#4/%Q&['1a$^%.Y%=f&[$W%Q%v$j$Gf"
+        + "%7t$Bl$P%[$g'.{%k${%U(.'Z&g''T(Y$s%L+l+n'l'r%NQ&X%j%o$4o$Z$k%c&j%X%'f/f6{%t%x%Q&t%o%'n(v5P&r%z%S"
+        + "&r%o%%3[-#_,E3W&-7f'@S).t+Kc&x8'p$=[$^%Y$j$a(V$Nf$u1#V)_$Z%3W+t+B+0CU&IQ%j$o&?BQ$)b$Q%[%U%+CR$V%"
+        + "6_$m$n&V$/_$_%X%%:O1#c(7]&`$c$p$8b$(p%=b%j$#&i%Cy$j$V$[%>v*,j,`$s$S:O&h%?s<n%P$^%,'Z&X&/{%z$u)s$"
+        + "3z0t+B+0CU&IQ%j$o&?BQ$)b$Q%[%U%+CR$y$0i$s$n&V$/_$_%X%$?##2--Y&d*?S)Q%e$x%k%n%_(^&{$#a$Q$8Q%Q$v&x"
+        + "*S'b+l&=H'Z$Jm$c2s)^(P%l&_%v$q$Q%s%=q$$Z%8Z$w$T%R&c$P&B$B##2--Y&^)5f&Ep&f$R$[%q%S&w+n(<n$=U%l$`$"
+        + "x&O%n/`(AT%.LJJV3q)U({$`'T&v%o&Ak%.s$^%a$Y'F'Z&o&3]%S$P%p$i$V$o&_$$?^.w.P'Gq%`%]$t&#h&9r%/U$n$48"
+        + "X&=c&r$a%r$Hx&*l&MW&p$Y%[%1=]'x?'l$=[$[%U$l$a(P$J^%]8(s(e$T&g%q%o'c%$D^.w.P'Gq%`%]$t&#h&9r%/U$n$"
+        + "48X&=c&r$a%r$Hx&*l&MW&p$Y%[%1=]'n?'v$=[$[%U$l$a(P$JW%y6h&F'Z&k$#q$=$i%:V%u$P&s$q$o'c%$.$#4-%S&f%"
+        + "1x%Q$Z%[:O&h%Y$m;>Z%c$g%s$B$1##2-%S&^&;z$Eu$^:Q&h%?s<n%P$^%,'Z&q%)s%`$c%T$$9z&u0Hd1d$v&S(U$l)3T&"
+        + "d'u$f$Z$)Z$6g%u%c$Cl$W&z$W%W%O$h$&f%q$O'y'x$o$o$k'o).V*c$W%R0%=f'u0a$t33Q&Y$p%l%W%`(^&b%O$p$+O$H"
+        + "S$w$`&o*[$X$^$8&{%T%)a%l$:y$i&-V'S$]%Y$_$j$,r$Gh%k$R$V%k$h%w4)`6U&s$O'Nv'e&a%m%]&l']%%6[3#a(?g(S"
+        + "%]%R%{%>2-#v%-3h%;b$S$n&j)Q%d%x$S$S%+Q$:h$o$W%e('e':a$+[2d&4^&Z$b&R$W$g$.s$o$P%k&v%V$%5^1#w'9{%I"
+        + "i&R$V&$%S&[&=,f%t$['t%W&Q&h$v$8h'q,W$_$h$<0V&y$1_%n$)Q1U&q$t&P$O(a&Z%s%c&p']%%=^.w.s%3Z%Q$_%x%Dz"
+        + "'IW(n$48o%/w%Ey$^$e$r$HU%0d(S$Y&n$h%x%X%b(B[&AU%[%x$n$k-.i%HT%Z%w%X&Z%e%P$'h/n-Z&z%W&^&O&y%%?^.w"
+        + ".s%3Z%Q$_%x%Dz'IW(n$48o%/w%Ey$^$e$r$HU%0d(S$Y&n$h%x%X%b(B[&AU%[%x$Q$P)j&F'Z&R&5<i'w$P&s$q$q'c%'h"
+        + "/n-Z&z%W&^&O&y%%/##2--Y&b'7r&Y$e%Q+9l$d%W%p$u,]$P'0<_&i$'Y)S7Z&z%W&^&O&y%%3##2-%S&n%1`%S$S&U(I7f"
+        + "$0X%s'v%_$Y&<,X&]&5{&[%NX$]$@'U*l1Z&z%W&^&O&y%%5l+#u$-e$CX$W$Jh%?d'd$j%`%l%LM*^$W$x$Y&q$x%u%O%g&"
+        + "7_%H]&s$R&P%T$-U,l&n%?W%`$Z$b&u&^'m%Z&NP&3m$AFM<%7x7#w%3g$Ae$h$>^%k$T&u&9V%Ge%d$NW$Et%z$Q&O&^%r&"
+        + "x$*Y$^&`%5o1p%P$[%,)P&(Y1d(V$b*s&k$w&T&Y&u$&7b5Fc'Ei(Q%s&g$g&6_$-)W&d(?_%S&6t%O$f&^$O%n$[$Q$z%z%"
+        + "P$z&Z%U&u%W%a&Ga%+]&+j+n(f$l$GW&Fb%u$U$X$2]$R$m$T&+^5f%8^&a$d&u&r'GV%'s%Bc%c$X%&=j.Z,i%1V%O$e%p%"
+        + "]$O'o$B6O%V$+%S&[&/?^&W$Y&z&W)r%x%l$6`$m,Bw%{%P&b(1x$.&{%i&8h$P$O$s$X$T'g$_$(p(b&[&Iv%t$a$j+g&T)"
+        + "-O/R)l$1`$Kc$b%X&Q%g%5q$.CR%h$Z%S%X$%=r+X,c&Gq&S%?f$h(Hp&CQ&W%j$W%U$W&e&V%i&2e%O$X$[$Bj$&t&l$`'W";
+}
+fn gfx_font_data_4() -> String {
+    return "%f%t$G^$#p%e$p$a%p$y')i'V$V'V%k&m%Z%.Y/p&j'O$F`%g$j%T%n$w$)c$JV$e$:i%5P$d$V$%>r+X,c&Gq&S%?f$^'F`"
+        + "'7f&Y%Q%O&g*Q$c%h$Fv$+f'd$f&W%d%t$G`$#S%P$x$T%r$Z'=u'z%$)P&,2]&#i$u&e%T&Z%e$-U4f&k$O(Z%p%e$A]$&a"
+        + "%y$F]%5k$EFY&V$$M^.w.s%3Z%Q$_%x%Dz'IW(n$48o%/w%Ey$U%{$S&@r%-Q&CW'r$S%d$`$r$u(Eu%M_$[$:U$,`&z$j'S"
+        + "&j&[&v$^%.[$k$?y$k$6B=P$'c%R$a&V&o$e&b%V$`(P$t$D[$y$0s%a%P&w&m%k's$$>v/u.a&3o%Q$o%x%JY'Ix(n$44e'"
+        + "AV%`$o$Q&g$['0U*It&d$d%n$o*n'.U$^$b%n-N0T&V*GQ'X%EF'q%{$a%q(y%X'R$&M^.w.s%3Z%Q$_%x%Dz'IW(n$48o%/"
+        + "w%Ey$U%{$S&@r%-Q&CW'r$S%d$`$r$u(Eu%M_$[$:U$,`&z$j'S&j&[&v$^%.[$k$?y$k$6B=P$'c%R$a&V&o$e&b%V$`(P$"
+        + "t$D[$y$0s%a%P&w&m%k's$'S3P6y%r%x%Q&t%o%'^,o6P&r%z%S&r%o%&>v/u.a&3o%Q$o%x%JY'Ix(n$44e'AV%`$o$Q&g$"
+        + "['0U*It&d$d%n$o*n'.U$^$b%n-N0T&V*GQ'X%EF'q%{$a%q(y%X'R$'O4P6y%r%x%Q&t%o%'Y-o6P&r%z%S&r%o%&/##2--"
+        + "Y&z)9^'W$g%Q+GQ%W%r$n$],,P%]$T&i(w$'Y.Z+y%r%x%Q&t%o%'d'y+P&r%z%S&r%o%&4##2-%S&t(9n$9[$Y$d%^'I7f$"
+        + "0T%o'Y%Z$r&D,X&]&5{&Y%JR$i$<'[/Z+y%r%x%Q&t%o%'f(y+P&r%z%S&r%o%&?Y)#7`&Q$'W%p$U(W(i&l&{&U&{$Y$m$&"
+        + "a$j$@h$+U%[$U$Q$B[*V)x'X(I^'e$h.9j$h%[$l$a(X$P$-s+k$a(`&a)4P%<T$X$2&^.h&S+Gw%Y'-]$[>:MO&U%x'B^&G"
+        + "3Nk$Z$s$Be%%w%G%Eh%#(j$b*U%l&z$T%[']&v'q%Q&m$#X$f$Dz$/n$d$[$W%m$v%X&W&u'U&q*[%b&U$`&Q$p(=p+Q&h%A"
+        + "s<n%P$[%,'Z&P';]%z$Jh(BY-i$w,Lm%i%m&m$R$u$8-R$p=:MO&U%x'B^&G3Nk$Z$s$Be%%w%G&?Y)#7`&Q$'W%p$U(W(i&"
+        + "l&{&U&{$Y$m$&a$j$@h$+U%[$U$Q$B[*V)x'X(I^'e$h.9j$h%[$l$a(X$P$-s+k$a(`&a)4P%<T$X$2&^.h&S+Gw%Y'3.[="
+        + "(r$t$O$R$5:I/x$S%Q%S%&?a$0X$m$O$P$:FV$l$Hr%-&o$%Eh%#(j$b*U%l&z$T%[']&v'q%Q&m$#X$f$Dz$/n$d$[$W%m$"
+        + "v%X&W&u'U&q*[%b&U$`&Q$p(=p+Q&h%As<n%P$[%,'Z&P';]%z$Jh(BY-i$w,Lm%i%m&m$R$u$83Ip<(r$t$O$R$5:I/x$S%"
+        + "Q%S%&?a$0X$m$O$X$B>Nl$Hr%-&o$&?Y)#7`&Q$'W%p$U(W(i&l&{&U&{$Y$m$&a$j$@h$+U%[$U$Q$B[*V)x'X(I^'e$h.9"
+        + "j$h%[$l$a(X$P$-s+k$a(`&a)4P%<T$X$2&^.h&S+Gw%Y'4U(V.&r$r$O$P$7:G/x$t$v$K1d$.?_$0Z$k$O$P$8FV$h$Ht%"
+        + "/&q$%Eh%#(j$b*U%l&z$T%[']&v'q%Q&m$#X$f$Dz$/n$d$[$W%m$v%X&W&u'U&q*[%b&U$`&Q$p(=p+Q&h%As<n%P$[%,'Z"
+        + "&P';]%z$Jh(BY-i$w,Lm%i%m&m$R$u$84Y)V.&r$r$O$P$7:G/x$t$v$K1d$.?_$0Z$k$O$P$8FV$h$Ht%/&q$%?Y)#7`&Q$"
+        + "'W%p$U(W(i&l&{&U&{$Y$m$&a$j$@h$+U%[$U$Q$B[*V)x'X(I^'e$h.9j$h%[$l$a(X$P$-s+k$a(`&a)4P%<T$X$2&^.h&"
+        + "S+Gw%Y'$Eh%#(j$b*U%l&z$T%[']&v'q%Q&m$#X$f$Dz$/n$d$[$W%m$v%X&W&u'U&q*[%b&U$`&Q$p(=p+Q&h%As<n%P$[%"
+        + ",'Z&P';]%z$Jh(BY-i$w,Lm%i%m&m$R$u$8#";
+}
+fn gfx_font_data() -> String {
+    return gfx_font_data_0() + gfx_font_data_1() + gfx_font_data_2() + gfx_font_data_3() + gfx_font_data_4();
+}
+// [advance_em1000, data_offset, data_length] or []
+fn gfx_font_meta(cp: Int) -> List<Int> {
+    if cp == 32 { return [278, 0, 1]; }
+    if cp == 33 { return [278, 1, 28]; }
+    if cp == 34 { return [355, 29, 29]; }
+    if cp == 35 { return [556, 58, 113]; }
+    if cp == 36 { return [556, 171, 202]; }
+    if cp == 37 { return [889, 373, 228]; }
+    if cp == 38 { return [667, 601, 220]; }
+    if cp == 39 { return [191, 821, 15]; }
+    if cp == 40 { return [333, 836, 67]; }
+    if cp == 41 { return [333, 903, 67]; }
+    if cp == 42 { return [389, 970, 60]; }
+    if cp == 43 { return [584, 1030, 39]; }
+    if cp == 44 { return [278, 1069, 31]; }
+    if cp == 45 { return [333, 1100, 15]; }
+    if cp == 46 { return [278, 1115, 14]; }
+    if cp == 47 { return [278, 1129, 15]; }
+    if cp == 48 { return [556, 1144, 145]; }
+    if cp == 49 { return [556, 1289, 37]; }
+    if cp == 50 { return [556, 1326, 106]; }
+    if cp == 51 { return [556, 1432, 183]; }
+    if cp == 52 { return [556, 1615, 49]; }
+    if cp == 53 { return [556, 1664, 133]; }
+    if cp == 54 { return [556, 1797, 192]; }
+    if cp == 55 { return [556, 1989, 48]; }
+    if cp == 56 { return [556, 2037, 231]; }
+    if cp == 57 { return [556, 2268, 190]; }
+    if cp == 58 { return [278, 2458, 28]; }
+    if cp == 59 { return [278, 2486, 45]; }
+    if cp == 60 { return [584, 2531, 27]; }
+    if cp == 61 { return [584, 2558, 29]; }
+    if cp == 62 { return [584, 2587, 27]; }
+    if cp == 63 { return [556, 2614, 119]; }
+    if cp == 64 { return [1015, 2733, 345]; }
+    if cp == 65 { return [667, 3078, 42]; }
+    if cp == 66 { return [667, 3120, 142]; }
+    if cp == 67 { return [722, 3262, 155]; }
+    if cp == 68 { return [722, 3417, 107]; }
+    if cp == 69 { return [667, 3524, 38]; }
+    if cp == 70 { return [611, 3562, 33]; }
+    if cp == 71 { return [778, 3595, 149]; }
+    if cp == 72 { return [722, 3744, 38]; }
+    if cp == 73 { return [278, 3782, 14]; }
+    if cp == 74 { return [500, 3796, 78]; }
+    if cp == 75 { return [667, 3874, 43]; }
+    if cp == 76 { return [556, 3917, 20]; }
+    if cp == 77 { return [833, 3937, 57]; }
+    if cp == 78 { return [722, 3994, 34]; }
+    if cp == 79 { return [778, 4028, 180]; }
+    if cp == 80 { return [667, 4208, 96]; }
+    if cp == 81 { return [778, 4304, 213]; }
+    if cp == 82 { return [722, 4517, 96]; }
+    if cp == 83 { return [667, 4613, 178]; }
+    if cp == 84 { return [611, 4791, 27]; }
+    if cp == 85 { return [722, 4818, 84]; }
+    if cp == 86 { return [667, 4902, 26]; }
+    if cp == 87 { return [944, 4928, 48]; }
+    if cp == 88 { return [667, 4976, 46]; }
+    if cp == 89 { return [667, 5022, 33]; }
+    if cp == 90 { return [611, 5055, 34]; }
+    if cp == 91 { return [278, 5089, 27]; }
+    if cp == 92 { return [278, 5116, 16]; }
+    if cp == 93 { return [278, 5132, 26]; }
+    if cp == 94 { return [469, 5158, 28]; }
+    if cp == 95 { return [556, 5186, 14]; }
+    if cp == 96 { return [333, 5200, 21]; }
+    if cp == 97 { return [556, 5221, 166]; }
+    if cp == 98 { return [556, 5387, 128]; }
+    if cp == 99 { return [500, 5515, 125]; }
+    if cp == 100 { return [556, 5640, 127]; }
+    if cp == 101 { return [556, 5767, 142]; }
+    if cp == 102 { return [278, 5909, 64]; }
+    if cp == 103 { return [556, 5973, 182]; }
+    if cp == 104 { return [556, 6155, 76]; }
+    if cp == 105 { return [222, 6231, 28]; }
+    if cp == 106 { return [222, 6259, 50]; }
+    if cp == 107 { return [500, 6309, 43]; }
+    if cp == 108 { return [222, 6352, 14]; }
+    if cp == 109 { return [833, 6366, 126]; }
+    if cp == 110 { return [556, 6492, 74]; }
+    if cp == 111 { return [556, 6566, 134]; }
+    if cp == 112 { return [556, 6700, 127]; }
+    if cp == 113 { return [556, 6827, 136]; }
+    if cp == 114 { return [333, 6963, 50]; }
+    if cp == 115 { return [500, 7013, 155]; }
+    if cp == 116 { return [278, 7168, 63]; }
+    if cp == 117 { return [556, 7231, 75]; }
+    if cp == 118 { return [500, 7306, 26]; }
+    if cp == 119 { return [722, 7332, 48]; }
+    if cp == 120 { return [500, 7380, 46]; }
+    if cp == 121 { return [500, 7426, 59]; }
+    if cp == 122 { return [500, 7485, 34]; }
+    if cp == 123 { return [334, 7519, 108]; }
+    if cp == 124 { return [260, 7627, 15]; }
+    if cp == 125 { return [334, 7642, 116]; }
+    if cp == 126 { return [584, 7758, 45]; }
+    if cp == 160 { return [278, 7803, 1]; }
+    if cp == 161 { return [333, 7804, 29]; }
+    if cp == 162 { return [556, 7833, 141]; }
+    if cp == 163 { return [556, 7974, 135]; }
+    if cp == 164 { return [556, 8109, 165]; }
+    if cp == 165 { return [556, 8274, 75]; }
+    if cp == 166 { return [260, 8349, 29]; }
+    if cp == 167 { return [556, 8378, 256]; }
+    if cp == 168 { return [333, 8634, 29]; }
+    if cp == 169 { return [737, 8663, 320]; }
+    if cp == 170 { return [370, 8983, 134]; }
+    if cp == 171 { return [556, 9117, 63]; }
+    if cp == 172 { return [584, 9180, 21]; }
+    if cp == 173 { return [333, 9201, 15]; }
+    if cp == 174 { return [737, 9216, 276]; }
+    if cp == 175 { return [552, 9492, 15]; }
+    if cp == 176 { return [400, 9507, 106]; }
+    if cp == 177 { return [549, 9613, 52]; }
+    if cp == 178 { return [333, 9665, 90]; }
+    if cp == 179 { return [333, 9755, 132]; }
+    if cp == 180 { return [333, 9887, 19]; }
+    if cp == 181 { return [576, 9906, 90]; }
+    if cp == 182 { return [537, 9996, 58]; }
+    if cp == 183 { return [333, 10054, 15]; }
+    if cp == 184 { return [333, 10069, 55]; }
+    if cp == 185 { return [333, 10124, 38]; }
+    if cp == 186 { return [365, 10162, 106]; }
+    if cp == 187 { return [556, 10268, 61]; }
+    if cp == 188 { return [834, 10329, 100]; }
+    if cp == 189 { return [834, 10429, 149]; }
+    if cp == 190 { return [834, 10578, 195]; }
+    if cp == 191 { return [611, 10773, 122]; }
+    if cp == 192 { return [667, 10895, 62]; }
+    if cp == 193 { return [667, 10957, 62]; }
+    if cp == 194 { return [667, 11019, 72]; }
+    if cp == 195 { return [667, 11091, 106]; }
+    if cp == 196 { return [667, 11197, 70]; }
+    if cp == 197 { return [667, 11267, 129]; }
+    if cp == 198 { return [1000, 11396, 67]; }
+    if cp == 199 { return [722, 11463, 210]; }
+    if cp == 200 { return [667, 11673, 58]; }
+    if cp == 201 { return [667, 11731, 58]; }
+    if cp == 202 { return [667, 11789, 68]; }
+    if cp == 203 { return [667, 11857, 66]; }
+    if cp == 204 { return [278, 11923, 34]; }
+    if cp == 205 { return [278, 11957, 34]; }
+    if cp == 206 { return [278, 11991, 44]; }
+    if cp == 207 { return [278, 12035, 41]; }
+    if cp == 208 { return [722, 12076, 127]; }
+    if cp == 209 { return [722, 12203, 93]; }
+    if cp == 210 { return [778, 12296, 200]; }
+    if cp == 211 { return [778, 12496, 200]; }
+    if cp == 212 { return [778, 12696, 210]; }
+    if cp == 213 { return [778, 12906, 242]; }
+    if cp == 214 { return [778, 13148, 208]; }
+    if cp == 215 { return [584, 13356, 50]; }
+    if cp == 216 { return [778, 13406, 185]; }
+    if cp == 217 { return [722, 13591, 104]; }
+    if cp == 218 { return [722, 13695, 104]; }
+    if cp == 219 { return [722, 13799, 114]; }
+    if cp == 220 { return [722, 13913, 112]; }
+    if cp == 221 { return [667, 14025, 53]; }
+    if cp == 222 { return [667, 14078, 91]; }
+    if cp == 223 { return [611, 14169, 156]; }
+    if cp == 224 { return [556, 14325, 186]; }
+    if cp == 225 { return [556, 14511, 184]; }
+    if cp == 226 { return [556, 14695, 196]; }
+    if cp == 227 { return [556, 14891, 223]; }
+    if cp == 228 { return [556, 15114, 194]; }
+    if cp == 229 { return [556, 15308, 254]; }
+    if cp == 230 { return [889, 15562, 271]; }
+    if cp == 231 { return [500, 15833, 180]; }
+    if cp == 232 { return [556, 16013, 162]; }
+    if cp == 233 { return [556, 16175, 160]; }
+    if cp == 234 { return [556, 16335, 172]; }
+    if cp == 235 { return [556, 16507, 170]; }
+    if cp == 236 { return [278, 16677, 34]; }
+    if cp == 237 { return [278, 16711, 32]; }
+    if cp == 238 { return [278, 16743, 44]; }
+    if cp == 239 { return [278, 16787, 41]; }
+    if cp == 240 { return [556, 16828, 173]; }
+    if cp == 241 { return [556, 17001, 131]; }
+    if cp == 242 { return [556, 17132, 154]; }
+    if cp == 243 { return [556, 17286, 152]; }
+    if cp == 244 { return [556, 17438, 164]; }
+    if cp == 245 { return [556, 17602, 193]; }
+    if cp == 246 { return [556, 17795, 162]; }
+    if cp == 247 { return [549, 17957, 43]; }
+    if cp == 248 { return [611, 18000, 156]; }
+    if cp == 249 { return [556, 18156, 95]; }
+    if cp == 250 { return [556, 18251, 93]; }
+    if cp == 251 { return [556, 18344, 105]; }
+    if cp == 252 { return [556, 18449, 103]; }
+    if cp == 253 { return [500, 18552, 77]; }
+    if cp == 254 { return [556, 18629, 131]; }
+    if cp == 255 { return [500, 18760, 87]; }
+    if cp == 1548 { return [212, 18847, 43]; }
+    if cp == 1552 { return [0, 18890, 69]; }
+    if cp == 1553 { return [0, 18959, 65]; }
+    if cp == 1554 { return [0, 19024, 97]; }
+    if cp == 1555 { return [0, 19121, 128]; }
+    if cp == 1556 { return [0, 19249, 58]; }
+    if cp == 1557 { return [0, 19307, 80]; }
+    if cp == 1558 { return [0, 19387, 69]; }
+    if cp == 1559 { return [0, 19456, 58]; }
+    if cp == 1560 { return [0, 19514, 17]; }
+    if cp == 1561 { return [0, 19531, 56]; }
+    if cp == 1562 { return [0, 19587, 17]; }
+    if cp == 1563 { return [212, 19604, 60]; }
+    if cp == 1567 { return [425, 19664, 102]; }
+    if cp == 1569 { return [437, 19766, 92]; }
+    if cp == 1570 { return [238, 19858, 61]; }
+    if cp == 1571 { return [238, 19919, 82]; }
+    if cp == 1572 { return [468, 20001, 192]; }
+    if cp == 1573 { return [256, 20193, 82]; }
+    if cp == 1574 { return [618, 20275, 204]; }
+    if cp == 1575 { return [238, 20479, 30]; }
+    if cp == 1576 { return [772, 20509, 104]; }
+    if cp == 1577 { return [408, 20613, 132]; }
+    if cp == 1578 { return [772, 20745, 121]; }
+    if cp == 1579 { return [772, 20866, 138]; }
+    if cp == 1580 { return [636, 21004, 151]; }
+    if cp == 1581 { return [636, 21155, 134]; }
+    if cp == 1582 { return [636, 21289, 151]; }
+    if cp == 1583 { return [414, 21440, 58]; }
+    if cp == 1584 { return [414, 21498, 75]; }
+    if cp == 1585 { return [386, 21573, 70]; }
+    if cp == 1586 { return [386, 21643, 87]; }
+    if cp == 1587 { return [1013, 21730, 157]; }
+    if cp == 1588 { return [1013, 21887, 208]; }
+    if cp == 1589 { return [1096, 22095, 183]; }
+    if cp == 1590 { return [1096, 22278, 200]; }
+    if cp == 1591 { return [769, 22478, 129]; }
+    if cp == 1592 { return [769, 22607, 146]; }
+    if cp == 1593 { return [604, 22753, 153]; }
+    if cp == 1594 { return [604, 22906, 170]; }
+    if cp == 1595 { return [722, 23076, 163]; }
+    if cp == 1596 { return [722, 23239, 180]; }
+    if cp == 1597 { return [618, 23419, 184]; }
+    if cp == 1598 { return [618, 23603, 182]; }
+    if cp == 1599 { return [618, 23785, 199]; }
+    if cp == 1600 { return [210, 23984, 15]; }
+    if cp == 1601 { return [848, 23999, 172]; }
+    if cp == 1602 { return [647, 24171, 202]; }
+    if cp == 1603 { return [558, 24373, 107]; }
+    if cp == 1604 { return [595, 24480, 98]; }
+    if cp == 1605 { return [489, 24578, 83]; }
+    if cp == 1606 { return [586, 24661, 110]; }
+    if cp == 1607 { return [408, 24771, 98]; }
+    if cp == 1608 { return [468, 24869, 136]; }
+    if cp == 1609 { return [618, 25005, 148]; }
+    if cp == 1610 { return [618, 25153, 182]; }
+    if cp == 1611 { return [0, 25335, 33]; }
+    if cp == 1612 { return [0, 25368, 81]; }
+    if cp == 1613 { return [0, 25449, 31]; }
+    if cp == 1614 { return [0, 25480, 17]; }
+    if cp == 1615 { return [0, 25497, 65]; }
+    if cp == 1616 { return [0, 25562, 17]; }
+    if cp == 1617 { return [0, 25579, 63]; }
+    if cp == 1618 { return [0, 25642, 52]; }
+    if cp == 1619 { return [0, 25694, 33]; }
+    if cp == 1620 { return [0, 25727, 52]; }
+    if cp == 1621 { return [0, 25779, 55]; }
+    if cp == 1622 { return [0, 25834, 21]; }
+    if cp == 1623 { return [0, 25855, 71]; }
+    if cp == 1624 { return [0, 25926, 44]; }
+    if cp == 1625 { return [0, 25970, 15]; }
+    if cp == 1626 { return [0, 25985, 33]; }
+    if cp == 1627 { return [0, 26018, 30]; }
+    if cp == 1628 { return [0, 26048, 32]; }
+    if cp == 1629 { return [0, 26080, 70]; }
+    if cp == 1630 { return [0, 26150, 56]; }
+    if cp == 1631 { return [0, 26206, 61]; }
+    if cp == 1632 { return [314, 26267, 22]; }
+    if cp == 1633 { return [316, 26289, 37]; }
+    if cp == 1634 { return [413, 26326, 79]; }
+    if cp == 1635 { return [478, 26405, 93]; }
+    if cp == 1636 { return [420, 26498, 96]; }
+    if cp == 1637 { return [382, 26594, 114]; }
+    if cp == 1638 { return [445, 26708, 52]; }
+    if cp == 1639 { return [436, 26760, 54]; }
+    if cp == 1640 { return [436, 26814, 61]; }
+    if cp == 1641 { return [433, 26875, 101]; }
+    if cp == 1642 { return [401, 26976, 62]; }
+    if cp == 1643 { return [222, 27038, 49]; }
+    if cp == 1644 { return [161, 27087, 55]; }
+    if cp == 1648 { return [0, 27142, 21]; }
+    if cp == 1649 { return [238, 27163, 87]; }
+    if cp == 1650 { return [238, 27250, 87]; }
+    if cp == 1651 { return [256, 27337, 90]; }
+    if cp == 1652 { return [127, 27427, 52]; }
+    if cp == 1653 { return [337, 27479, 82]; }
+    if cp == 1654 { return [468, 27561, 188]; }
+    if cp == 1655 { return [468, 27749, 254]; }
+    if cp == 1656 { return [747, 28003, 204]; }
+    if cp == 1657 { return [772, 28207, 165]; }
+    if cp == 1658 { return [772, 28372, 121]; }
+    if cp == 1659 { return [772, 28493, 121]; }
+    if cp == 1660 { return [772, 28614, 170]; }
+    if cp == 1661 { return [772, 28784, 138]; }
+    if cp == 1662 { return [772, 28922, 138]; }
+    if cp == 1663 { return [772, 29060, 155]; }
+    if cp == 1664 { return [772, 29215, 155]; }
+    if cp == 1665 { return [636, 29370, 190]; }
+    if cp == 1666 { return [636, 29560, 168]; }
+    if cp == 1667 { return [636, 29728, 168]; }
+    if cp == 1668 { return [636, 29896, 167]; }
+    if cp == 1669 { return [636, 30063, 185]; }
+    if cp == 1670 { return [636, 30248, 185]; }
+    if cp == 1671 { return [636, 30433, 200]; }
+    if cp == 1672 { return [417, 30633, 136]; }
+    if cp == 1673 { return [414, 30769, 106]; }
+    if cp == 1674 { return [414, 30875, 75]; }
+    if cp == 1675 { return [414, 30950, 153]; }
+    if cp == 1676 { return [414, 31103, 92]; }
+    if cp == 1677 { return [414, 31195, 92]; }
+    if cp == 1678 { return [414, 31287, 109]; }
+    if cp == 1679 { return [414, 31396, 109]; }
+    if cp == 1680 { return [414, 31505, 126]; }
+    if cp == 1681 { return [372, 31631, 148]; }
+    if cp == 1682 { return [372, 31779, 106]; }
+    if cp == 1683 { return [372, 31885, 118]; }
+    if cp == 1684 { return [386, 32003, 87]; }
+    if cp == 1685 { return [372, 32090, 103]; }
+    if cp == 1686 { return [386, 32193, 104]; }
+    if cp == 1687 { return [386, 32297, 104]; }
+    if cp == 1688 { return [386, 32401, 121]; }
+    if cp == 1689 { return [386, 32522, 138]; }
+    if cp == 1690 { return [1013, 32660, 191]; }
+    if cp == 1691 { return [1013, 32851, 208]; }
+    if cp == 1692 { return [1013, 33059, 259]; }
+    if cp == 1693 { return [1096, 33318, 217]; }
+    if cp == 1694 { return [1096, 33535, 234]; }
+    if cp == 1695 { return [769, 33769, 180]; }
+    if cp == 1696 { return [604, 33949, 204]; }
+    if cp == 1697 { return [848, 34153, 155]; }
+    if cp == 1698 { return [848, 34308, 172]; }
+    if cp == 1699 { return [848, 34480, 189]; }
+    if cp == 1700 { return [848, 34669, 206]; }
+    if cp == 1701 { return [848, 34875, 206]; }
+    if cp == 1702 { return [848, 35081, 223]; }
+    if cp == 1703 { return [647, 35304, 185]; }
+    if cp == 1704 { return [647, 35489, 219]; }
+    if cp == 1705 { return [722, 35708, 129]; }
+    if cp == 1706 { return [1015, 35837, 117]; }
+    if cp == 1707 { return [687, 35954, 178]; }
+    if cp == 1708 { return [558, 36132, 124]; }
+    if cp == 1709 { return [558, 36256, 158]; }
+    if cp == 1710 { return [558, 36414, 158]; }
+    if cp == 1711 { return [722, 36572, 148]; }
+    if cp == 1712 { return [722, 36720, 197]; }
+    if cp == 1713 { return [722, 36917, 182]; }
+    if cp == 1714 { return [722, 37099, 182]; }
+    if cp == 1715 { return [722, 37281, 182]; }
+    if cp == 1716 { return [722, 37463, 199]; }
+    if cp == 1717 { return [595, 37662, 130]; }
+    if cp == 1718 { return [595, 37792, 115]; }
+    if cp == 1719 { return [595, 37907, 149]; }
+    if cp == 1720 { return [595, 38056, 149]; }
+    if cp == 1721 { return [586, 38205, 127]; }
+    if cp == 1722 { return [586, 38332, 93]; }
+    if cp == 1723 { return [586, 38425, 171]; }
+    if cp == 1724 { return [586, 38596, 158]; }
+    if cp == 1725 { return [586, 38754, 144]; }
+    if cp == 1726 { return [631, 38898, 140]; }
+    if cp == 1727 { return [636, 39038, 202]; }
+    if cp == 1728 { return [408, 39240, 154]; }
+    if cp == 1729 { return [408, 39394, 98]; }
+    if cp == 1730 { return [408, 39492, 154]; }
+    if cp == 1731 { return [423, 39646, 132]; }
+    if cp == 1732 { return [468, 39778, 184]; }
+    if cp == 1733 { return [468, 39962, 157]; }
+    if cp == 1734 { return [468, 40119, 173]; }
+    if cp == 1735 { return [468, 40292, 202]; }
+    if cp == 1736 { return [468, 40494, 157]; }
+    if cp == 1737 { return [468, 40651, 165]; }
+    if cp == 1738 { return [468, 40816, 170]; }
+    if cp == 1739 { return [468, 40986, 187]; }
+    if cp == 1740 { return [618, 41173, 148]; }
+    if cp == 1741 { return [753, 41321, 168]; }
+    if cp == 1742 { return [618, 41489, 184]; }
+    if cp == 1743 { return [468, 41673, 153]; }
+    if cp == 1744 { return [618, 41826, 182]; }
+    if cp == 1745 { return [618, 42008, 199]; }
+    if cp == 1746 { return [773, 42207, 80]; }
+    if cp == 1747 { return [773, 42287, 136]; }
+    if cp == 1750 { return [0, 42423, 126]; }
+    if cp == 1751 { return [0, 42549, 152]; }
+    if cp == 1752 { return [0, 42701, 61]; }
+    if cp == 1753 { return [0, 42762, 70]; }
+    if cp == 1754 { return [0, 42832, 91]; }
+    if cp == 1755 { return [0, 42923, 51]; }
+    if cp == 1756 { return [0, 42974, 101]; }
+    if cp == 1757 { return [189, 43075, 472]; }
+    if cp == 1758 { return [921, 43547, 264]; }
+    if cp == 1759 { return [0, 43811, 48]; }
+    if cp == 1760 { return [0, 43859, 49]; }
+    if cp == 1761 { return [0, 43908, 46]; }
+    if cp == 1762 { return [0, 43954, 44]; }
+    if cp == 1763 { return [0, 43998, 99]; }
+    if cp == 1764 { return [0, 44097, 30]; }
+    if cp == 1765 { return [205, 44127, 76]; }
+    if cp == 1766 { return [344, 44203, 42]; }
+    if cp == 1767 { return [0, 44245, 39]; }
+    if cp == 1768 { return [0, 44284, 71]; }
+    if cp == 1769 { return [510, 44355, 175]; }
+    if cp == 1770 { return [0, 44530, 33]; }
+    if cp == 1771 { return [0, 44563, 33]; }
+    if cp == 1772 { return [0, 44596, 32]; }
+    if cp == 1773 { return [0, 44628, 44]; }
+    if cp == 1776 { return [314, 44672, 22]; }
+    if cp == 1777 { return [316, 44694, 37]; }
+    if cp == 1778 { return [413, 44731, 79]; }
+    if cp == 1779 { return [478, 44810, 93]; }
+    if cp == 1780 { return [466, 44903, 110]; }
+    if cp == 1781 { return [454, 45013, 142]; }
+    if cp == 1782 { return [444, 45155, 94]; }
+    if cp == 1783 { return [436, 45249, 54]; }
+    if cp == 1784 { return [436, 45303, 61]; }
+    if cp == 1785 { return [429, 45364, 101]; }
+    if cp == 8211 { return [556, 45465, 14]; }
+    if cp == 8212 { return [1000, 45479, 15]; }
+    if cp == 8216 { return [222, 45494, 31]; }
+    if cp == 8217 { return [222, 45525, 32]; }
+    if cp == 8220 { return [333, 45557, 62]; }
+    if cp == 8221 { return [333, 45619, 63]; }
+    if cp == 8226 { return [350, 45682, 59]; }
+    if cp == 8230 { return [1000, 45741, 40]; }
+    if cp == 8364 { return [556, 45781, 170]; }
+    if cp == 8592 { return [1000, 45951, 44]; }
+    if cp == 8593 { return [500, 45995, 44]; }
+    if cp == 8594 { return [1000, 46039, 44]; }
+    if cp == 8595 { return [500, 46083, 44]; }
+    if cp == 8722 { return [584, 46127, 15]; }
+    if cp == 64336 { return [238, 46142, 87]; }
+    if cp == 64337 { return [253, 46229, 94]; }
+    if cp == 64338 { return [772, 46323, 121]; }
+    if cp == 64339 { return [817, 46444, 127]; }
+    if cp == 64340 { return [275, 46571, 75]; }
+    if cp == 64341 { return [292, 46646, 86]; }
+    if cp == 64342 { return [772, 46732, 138]; }
+    if cp == 64343 { return [817, 46870, 144]; }
+    if cp == 64344 { return [343, 47014, 93]; }
+    if cp == 64345 { return [360, 47107, 106]; }
+    if cp == 64346 { return [772, 47213, 155]; }
+    if cp == 64347 { return [817, 47368, 161]; }
+    if cp == 64348 { return [343, 47529, 110]; }
+    if cp == 64349 { return [360, 47639, 123]; }
+    if cp == 64350 { return [772, 47762, 121]; }
+    if cp == 64351 { return [817, 47883, 127]; }
+    if cp == 64352 { return [343, 48010, 76]; }
+    if cp == 64353 { return [360, 48086, 89]; }
+    if cp == 64354 { return [772, 48175, 155]; }
+    if cp == 64355 { return [817, 48330, 161]; }
+    if cp == 64356 { return [343, 48491, 110]; }
+    if cp == 64357 { return [360, 48601, 123]; }
+    if cp == 64358 { return [772, 48724, 165]; }
+    if cp == 64359 { return [817, 48889, 171]; }
+    if cp == 64360 { return [275, 49060, 119]; }
+    if cp == 64361 { return [360, 49179, 133]; }
+    if cp == 64362 { return [848, 49312, 206]; }
+    if cp == 64363 { return [817, 49518, 191]; }
+    if cp == 64364 { return [413, 49709, 158]; }
+    if cp == 64365 { return [387, 49867, 152]; }
+    if cp == 64366 { return [848, 50019, 223]; }
+    if cp == 64367 { return [817, 50242, 208]; }
+    if cp == 64368 { return [413, 50450, 175]; }
+    if cp == 64369 { return [387, 50625, 169]; }
+    if cp == 64370 { return [636, 50794, 167]; }
+    if cp == 64371 { return [666, 50961, 186]; }
+    if cp == 64372 { return [636, 51147, 101]; }
+    if cp == 64373 { return [666, 51248, 127]; }
+    if cp == 64374 { return [636, 51375, 168]; }
+    if cp == 64375 { return [666, 51543, 186]; }
+    if cp == 64376 { return [636, 51729, 101]; }
+    if cp == 64377 { return [666, 51830, 127]; }
+    if cp == 64378 { return [636, 51957, 185]; }
+    if cp == 64379 { return [666, 52142, 203]; }
+    if cp == 64380 { return [636, 52345, 117]; }
+    if cp == 64381 { return [666, 52462, 143]; }
+    if cp == 64382 { return [636, 52605, 200]; }
+    if cp == 64383 { return [666, 52805, 220]; }
+    if cp == 64384 { return [636, 53025, 135]; }
+    if cp == 64385 { return [666, 53160, 161]; }
+    if cp == 64386 { return [414, 53321, 92]; }
+    if cp == 64387 { return [474, 53413, 109]; }
+    if cp == 64388 { return [414, 53522, 92]; }
+    if cp == 64389 { return [474, 53614, 109]; }
+    if cp == 64390 { return [414, 53723, 109]; }
+    if cp == 64391 { return [474, 53832, 126]; }
+    if cp == 64392 { return [417, 53958, 136]; }
+    if cp == 64393 { return [474, 54094, 153]; }
+    if cp == 64394 { return [386, 54247, 121]; }
+    if cp == 64395 { return [404, 54368, 127]; }
+    if cp == 64396 { return [372, 54495, 148]; }
+    if cp == 64397 { return [390, 54643, 154]; }
+    if cp == 64398 { return [722, 54797, 129]; }
+    if cp == 64399 { return [776, 54926, 137]; }
+    if cp == 64400 { return [415, 55063, 98]; }
+    if cp == 64401 { return [459, 55161, 107]; }
+    if cp == 64402 { return [722, 55268, 148]; }
+    if cp == 64403 { return [776, 55416, 159]; }
+    if cp == 64404 { return [415, 55575, 116]; }
+    if cp == 64405 { return [459, 55691, 129]; }
+    if cp == 64406 { return [722, 55820, 182]; }
+    if cp == 64407 { return [776, 56002, 192]; }
+    if cp == 64408 { return [415, 56194, 150]; }
+    if cp == 64409 { return [459, 56344, 163]; }
+    if cp == 64410 { return [722, 56507, 182]; }
+    if cp == 64411 { return [776, 56689, 192]; }
+    if cp == 64412 { return [415, 56881, 150]; }
+    if cp == 64413 { return [459, 57031, 163]; }
+    if cp == 64414 { return [586, 57194, 93]; }
+    if cp == 64415 { return [585, 57287, 99]; }
+    if cp == 64416 { return [586, 57386, 171]; }
+    if cp == 64417 { return [585, 57557, 177]; }
+    if cp == 64418 { return [275, 57734, 119]; }
+    if cp == 64419 { return [360, 57853, 133]; }
+    if cp == 64420 { return [408, 57986, 154]; }
+    if cp == 64421 { return [452, 58140, 147]; }
+    if cp == 64422 { return [408, 58287, 98]; }
+    if cp == 64423 { return [425, 58385, 53]; }
+    if cp == 64424 { return [275, 58438, 77]; }
+    if cp == 64425 { return [395, 58515, 80]; }
+    if cp == 64426 { return [631, 58595, 140]; }
+    if cp == 64427 { return [634, 58735, 161]; }
+    if cp == 64428 { return [508, 58896, 132]; }
+    if cp == 64429 { return [513, 59028, 156]; }
+    if cp == 64430 { return [773, 59184, 80]; }
+    if cp == 64431 { return [560, 59264, 75]; }
+    if cp == 64432 { return [773, 59339, 136]; }
+    if cp == 64433 { return [545, 59475, 131]; }
+    if cp == 64434 { return [425, 59606, 18]; }
+    if cp == 64435 { return [425, 59624, 18]; }
+    if cp == 64467 { return [558, 59642, 158]; }
+    if cp == 64468 { return [736, 59800, 184]; }
+    if cp == 64469 { return [415, 59984, 149]; }
+    if cp == 64470 { return [459, 60133, 158]; }
+    if cp == 64471 { return [468, 60291, 202]; }
+    if cp == 64472 { return [468, 60493, 197]; }
+    if cp == 64473 { return [468, 60690, 173]; }
+    if cp == 64474 { return [468, 60863, 168]; }
+    if cp == 64475 { return [468, 61031, 157]; }
+    if cp == 64476 { return [468, 61188, 152]; }
+    if cp == 64477 { return [468, 61340, 254]; }
+    if cp == 64478 { return [468, 61594, 187]; }
+    if cp == 64479 { return [468, 61781, 182]; }
+    if cp == 64480 { return [468, 61963, 157]; }
+    if cp == 64481 { return [468, 62120, 154]; }
+    if cp == 64482 { return [468, 62274, 165]; }
+    if cp == 64483 { return [468, 62439, 160]; }
+    if cp == 64484 { return [618, 62599, 182]; }
+    if cp == 64485 { return [687, 62781, 129]; }
+    if cp == 64486 { return [343, 62910, 76]; }
+    if cp == 64487 { return [360, 62986, 89]; }
+    if cp == 64508 { return [618, 63075, 148]; }
+    if cp == 64509 { return [687, 63223, 95]; }
+    if cp == 64510 { return [343, 63318, 76]; }
+    if cp == 64511 { return [360, 63394, 89]; }
+    if cp == 65152 { return [437, 63483, 92]; }
+    if cp == 65153 { return [238, 63575, 61]; }
+    if cp == 65154 { return [253, 63636, 68]; }
+    if cp == 65155 { return [238, 63704, 82]; }
+    if cp == 65156 { return [253, 63786, 89]; }
+    if cp == 65157 { return [468, 63875, 192]; }
+    if cp == 65158 { return [468, 64067, 187]; }
+    if cp == 65159 { return [256, 64254, 82]; }
+    if cp == 65160 { return [253, 64336, 91]; }
+    if cp == 65161 { return [618, 64427, 204]; }
+    if cp == 65162 { return [687, 64631, 151]; }
+    if cp == 65163 { return [275, 64782, 97]; }
+    if cp == 65164 { return [292, 64879, 108]; }
+    if cp == 65165 { return [238, 64987, 30]; }
+    if cp == 65166 { return [253, 65017, 37]; }
+    if cp == 65167 { return [772, 65054, 104]; }
+    if cp == 65168 { return [817, 65158, 110]; }
+    if cp == 65169 { return [275, 65268, 58]; }
+    if cp == 65170 { return [292, 65326, 69]; }
+    if cp == 65171 { return [408, 65395, 132]; }
+    if cp == 65172 { return [467, 65527, 125]; }
+    if cp == 65173 { return [772, 65652, 121]; }
+    if cp == 65174 { return [817, 65773, 127]; }
+    if cp == 65175 { return [275, 65900, 75]; }
+    if cp == 65176 { return [360, 65975, 89]; }
+    if cp == 65177 { return [772, 66064, 138]; }
+    if cp == 65178 { return [817, 66202, 144]; }
+    if cp == 65179 { return [275, 66346, 92]; }
+    if cp == 65180 { return [360, 66438, 106]; }
+    if cp == 65181 { return [636, 66544, 151]; }
+    if cp == 65182 { return [666, 66695, 169]; }
+    if cp == 65183 { return [636, 66864, 84]; }
+    if cp == 65184 { return [666, 66948, 110]; }
+    if cp == 65185 { return [636, 67058, 134]; }
+    if cp == 65186 { return [666, 67192, 152]; }
+    if cp == 65187 { return [636, 67344, 67]; }
+    if cp == 65188 { return [666, 67411, 93]; }
+    if cp == 65189 { return [636, 67504, 151]; }
+    if cp == 65190 { return [666, 67655, 169]; }
+    if cp == 65191 { return [636, 67824, 84]; }
+    if cp == 65192 { return [666, 67908, 110]; }
+    if cp == 65193 { return [414, 68018, 58]; }
+    if cp == 65194 { return [474, 68076, 75]; }
+    if cp == 65195 { return [414, 68151, 75]; }
+    if cp == 65196 { return [474, 68226, 92]; }
+    if cp == 65197 { return [386, 68318, 70]; }
+    if cp == 65198 { return [404, 68388, 76]; }
+    if cp == 65199 { return [386, 68464, 87]; }
+    if cp == 65200 { return [404, 68551, 93]; }
+    if cp == 65201 { return [1013, 68644, 157]; }
+    if cp == 65202 { return [1017, 68801, 165]; }
+    if cp == 65203 { return [658, 68966, 103]; }
+    if cp == 65204 { return [663, 69069, 120]; }
+    if cp == 65205 { return [1013, 69189, 208]; }
+    if cp == 65206 { return [1017, 69397, 216]; }
+    if cp == 65207 { return [658, 69613, 154]; }
+    if cp == 65208 { return [663, 69767, 171]; }
+    if cp == 65209 { return [1096, 69938, 183]; }
+    if cp == 65210 { return [1099, 70121, 198]; }
+    if cp == 65211 { return [786, 70319, 128]; }
+    if cp == 65212 { return [778, 70447, 147]; }
+    if cp == 65213 { return [1096, 70594, 200]; }
+    if cp == 65214 { return [1099, 70794, 215]; }
+    if cp == 65215 { return [786, 71009, 145]; }
+    if cp == 65216 { return [778, 71154, 164]; }
+    if cp == 65217 { return [769, 71318, 129]; }
+    if cp == 65218 { return [775, 71447, 138]; }
+    if cp == 65219 { return [660, 71585, 111]; }
+    if cp == 65220 { return [629, 71696, 132]; }
+    if cp == 65221 { return [769, 71828, 146]; }
+    if cp == 65222 { return [775, 71974, 155]; }
+    if cp == 65223 { return [660, 72129, 128]; }
+    if cp == 65224 { return [629, 72257, 149]; }
+    if cp == 65225 { return [604, 72406, 153]; }
+    if cp == 65226 { return [477, 72559, 168]; }
+    if cp == 65227 { return [505, 72727, 85]; }
+    if cp == 65228 { return [414, 72812, 113]; }
+    if cp == 65229 { return [604, 72925, 170]; }
+    if cp == 65230 { return [477, 73095, 185]; }
+    if cp == 65231 { return [505, 73280, 102]; }
+    if cp == 65232 { return [414, 73382, 130]; }
+    if cp == 65233 { return [848, 73512, 172]; }
+    if cp == 65234 { return [817, 73684, 157]; }
+    if cp == 65235 { return [420, 73841, 139]; }
+    if cp == 65236 { return [387, 73980, 118]; }
+    if cp == 65237 { return [647, 74098, 202]; }
+    if cp == 65238 { return [642, 74300, 198]; }
+    if cp == 65239 { return [420, 74498, 156]; }
+    if cp == 65240 { return [387, 74654, 135]; }
+    if cp == 65241 { return [558, 74789, 107]; }
+    if cp == 65242 { return [736, 74896, 133]; }
+    if cp == 65243 { return [415, 75029, 98]; }
+    if cp == 65244 { return [459, 75127, 107]; }
+    if cp == 65245 { return [595, 75234, 98]; }
+    if cp == 65246 { return [591, 75332, 113]; }
+    if cp == 65247 { return [212, 75445, 38]; }
+    if cp == 65248 { return [245, 75483, 47]; }
+    if cp == 65249 { return [489, 75530, 83]; }
+    if cp == 65250 { return [528, 75613, 120]; }
+    if cp == 65251 { return [456, 75733, 96]; }
+    if cp == 65252 { return [413, 75829, 88]; }
+    if cp == 65253 { return [586, 75917, 110]; }
+    if cp == 65254 { return [585, 76027, 116]; }
+    if cp == 65255 { return [275, 76143, 58]; }
+    if cp == 65256 { return [292, 76201, 69]; }
+    if cp == 65257 { return [408, 76270, 98]; }
+    if cp == 65258 { return [452, 76368, 91]; }
+    if cp == 65259 { return [508, 76459, 132]; }
+    if cp == 65260 { return [381, 76591, 149]; }
+    if cp == 65261 { return [468, 76740, 136]; }
+    if cp == 65262 { return [468, 76876, 131]; }
+    if cp == 65263 { return [618, 77007, 148]; }
+    if cp == 65264 { return [687, 77155, 95]; }
+    if cp == 65265 { return [618, 77250, 182]; }
+    if cp == 65266 { return [687, 77432, 129]; }
+    if cp == 65267 { return [343, 77561, 76]; }
+    if cp == 65268 { return [360, 77637, 89]; }
+    if cp == 65269 { return [518, 77726, 145]; }
+    if cp == 65270 { return [610, 77871, 156]; }
+    if cp == 65271 { return [518, 78027, 164]; }
+    if cp == 65272 { return [610, 78191, 174]; }
+    if cp == 65273 { return [518, 78365, 167]; }
+    if cp == 65274 { return [610, 78532, 178]; }
+    if cp == 65275 { return [518, 78710, 113]; }
+    if cp == 65276 { return [610, 78823, 124]; }
+    if cp == 65279 { return [0, 78947, 1]; }
+    return [];
+}
+// END GENERATED FONT DATA
+// =====================================================================
+// Modern text engine (closure34-d): shaping + bidi + anti-aliasing
+// =====================================================================
+// Audit finding (2026-12-27, external tester app): Arabic text in
+// YEV apps rendered as thin, separated, dot-matrix letters and
+// mixed Arabic/English/number lines came out in the wrong order.
+// Causes, all in this layer: (1) std/ui widgets drew through the
+// byte-wise ASCII draw_text ('?' per UTF-8 byte); (2) the Arabic
+// scale mapping made Arabic ~half the Latin height with hairline
+// strokes; (3) gfx_draw_text_unicode laid runs out in logical
+// order, so an RTL paragraph read left-to-right; (4) measurement
+// counted vowel marks and lam-alef as extra glyphs, so centering
+// drifted. This engine is now the single user-visible text path
+// for gfx drawText, std/ui and std/mobile_ui:
+//
+//   * Arabic shaping: contextual isolated/final/initial/medial
+//     forms, lam-alef ligatures, tatweel, ZWJ/ZWNJ and transparent
+//     vowel marks (gfx_arabic_shape_pairs above), drawn as
+//     connected presentation-form glyphs on a shared baseline.
+//   * Bidi: UAX #9 level resolution for the classes that occur in
+//     UI text (L, R, AL, EN, AN, ES/ET/CS, NSM, WS, ON) with
+//     first-strong paragraph direction, L2 visual reordering and
+//     bracket mirroring. Numbers keep their digit order and sit
+//     on the correct side of Arabic runs. Explicit embeddings /
+//     isolates (LRE..PDI) are treated as zero-width controls here;
+//     std/localization loc_bidi_* remains the full algorithm.
+//   * Rasterization: real outline glyphs (embedded subset of
+//     Noto Naskh Arabic + Liberation Sans, OFL 1.1; generated
+//     data above) scanline-filled at 4x supersampling and
+//     alpha-blended down, so both scripts get clean
+//     anti-aliased edges at any scale. There is no platform
+//     font in the Android frame path (the bridge blits YEV
+//     canvas pixels), so this software rasterizer is the font
+//     rendering path on every platform -- see
+//     docs/closure34-d.md for the honest limits (no OpenType
+//     kerning/ligatures beyond lam-alef, mark positioning is
+//     centred rather than anchor-based, no colour emoji).
 fn gfx_text_is_arabic(cp: Int) -> Bool {
     return (cp >= 1536 && cp <= 1791) || (cp >= 1872 && cp <= 1919)
         || (cp >= 64336 && cp <= 65023) || (cp >= 65136 && cp <= 65279);
 }
-// Arabic glyph cells are 8x16 units vs the ASCII font's 6x7, so an
-// Arabic run at ASCII scale would render >2x too tall. Map the
-// scale so both scripts share a line height.
+// Arabic scale matched to Latin: Arabic cell is 16 units tall with
+// the baseline at 12; at this scale its body height and stroke
+// weight match the 7-unit Latin cell at `scale`.
 fn gfx_arabic_scale_for(scale: Int) -> Int {
-    let mapped = scale * 7 / 16;
+    let mapped = (scale * 5 + 4) / 8;
     if mapped < 1 {
         return 1;
     }
     return mapped;
 }
+// Bidi classes (subset; see header).
+const GFX_BD_L: Int = 0;
+const GFX_BD_R: Int = 1;
+const GFX_BD_AL: Int = 2;
+const GFX_BD_EN: Int = 3;
+const GFX_BD_AN: Int = 4;
+const GFX_BD_NSM: Int = 5;
+const GFX_BD_WS: Int = 6;
+const GFX_BD_ON: Int = 7;
+const GFX_BD_ET: Int = 8;
+const GFX_BD_ES: Int = 9;
+const GFX_BD_CS: Int = 10;
+const GFX_BD_BN: Int = 11;
+fn gfx_bidi_class(cp: Int) -> Int {
+    if cp == 8203 || cp == 8204 || cp == 8205 || cp == 65279
+        || (cp >= 8234 && cp <= 8238)
+        || (cp >= 8294 && cp <= 8297) || cp == 1564 {
+        return GFX_BD_BN;
+    }
+    if cp == 32 || cp == 9 || cp == 160 {
+        return GFX_BD_WS;
+    }
+    if cp >= 48 && cp <= 57 {
+        return GFX_BD_EN;
+    }
+    if (cp >= 1632 && cp <= 1641) || (cp >= 1776 && cp <= 1785) {
+        return GFX_BD_AN;
+    }
+    if gfx_arabic_joining(cp) == GFX_AR_JOIN_TRANSPARENT
+        || (cp >= 768 && cp <= 879) {
+        return GFX_BD_NSM;
+    }
+    if gfx_text_is_arabic(cp) {
+        // Arabic punctuation/digits handled above; letters are AL,
+        // the rest (، ؛ ؟ ٪) behave as neutrals/terminators.
+        if cp == 1548 || cp == 1563 || cp == 1567 {
+            return GFX_BD_ON;
+        }
+        if cp == 1642 {
+            return GFX_BD_ET;
+        }
+        if cp == 1643 || cp == 1644 {
+            return GFX_BD_CS;
+        }
+        return GFX_BD_AL;
+    }
+    if (cp >= 1424 && cp <= 1535) || (cp >= 64285 && cp <= 64335) {
+        return GFX_BD_R;
+    }
+    if cp == 36 || cp == 37 || cp == 163 || cp == 165
+        || cp == 8364 || cp == 43 {
+        return GFX_BD_ET;
+    }
+    if cp == 45 || cp == 8722 {
+        return GFX_BD_ES;
+    }
+    if cp == 44 || cp == 46 || cp == 47 || cp == 58 || cp == 59 {
+        return GFX_BD_CS;
+    }
+    if (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)
+        || (cp >= 192 && cp <= 687 && cp != 215 && cp != 247)
+        || (cp >= 880 && cp <= 8191 && cp < 1424)
+        || (cp >= 12352 && cp <= 12543)
+        || (cp >= 19968 && cp <= 40959)
+        || (cp >= 44032 && cp <= 55215) {
+        return GFX_BD_L;
+    }
+    return GFX_BD_ON;
+}
+// Paragraph base direction: first strong character (UAX #9 P2/P3).
+fn gfx_text_base_rtl_cps(cps: &List<Int>) -> Bool {
+    var i = 0;
+    while i < cps.len() {
+        let cls = gfx_bidi_class(cps[i]);
+        if cls == GFX_BD_L {
+            return false;
+        }
+        if cls == GFX_BD_R || cls == GFX_BD_AL {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+fn gfx_text_base_rtl(text: &String) -> Bool {
+    return gfx_text_base_rtl_cps(&gfx_utf8_decode(text));
+}
+// Resolved embedding level per codepoint (one paragraph/line).
+fn gfx_bidi_levels(cps: &List<Int>, base_rtl: Bool) -> List<Int> {
+    let n = cps.len();
+    let base = if base_rtl { 1 } else { 0 };
+    var classes: List<Int> = [];
+    var types: List<Int> = [];
+    var levels: List<Int> = [];
+    var i = 0;
+    while i < n {
+        classes.push(gfx_bidi_class(cps[i]));
+        types.push(classes[i]);
+        levels.push(base);
+        i = i + 1;
+    }
+    // W2: EN after AL (skipping neutrals/numbers) becomes AN.
+    i = 0;
+    while i < n {
+        if types[i] == GFX_BD_EN {
+            var j = i - 1;
+            var strong = 0 - 1;
+            while j >= 0 && strong < 0 {
+                let t = types[j];
+                if t == GFX_BD_L || t == GFX_BD_R
+                    || t == GFX_BD_AL {
+                    strong = t;
+                }
+                j = j - 1;
+            }
+            if strong == GFX_BD_AL {
+                types[i] = GFX_BD_AN;
+            }
+        }
+        i = i + 1;
+    }
+    // W4/W5: separators/terminators inside or beside numbers.
+    i = 0;
+    while i < n {
+        let t = types[i];
+        if (t == GFX_BD_ES || t == GFX_BD_CS) && i > 0
+            && i + 1 < n {
+            let before = types[i - 1];
+            let after = types[i + 1];
+            if before == after
+                && (before == GFX_BD_EN || before == GFX_BD_AN) {
+                types[i] = before;
+            }
+        }
+        if t == GFX_BD_ET {
+            var near_en = false;
+            var j = i - 1;
+            while j >= 0 && types[j] == GFX_BD_ET {
+                j = j - 1;
+            }
+            if j >= 0 && types[j] == GFX_BD_EN {
+                near_en = true;
+            }
+            j = i + 1;
+            while j < n && types[j] == GFX_BD_ET {
+                j = j + 1;
+            }
+            if j < n && types[j] == GFX_BD_EN {
+                near_en = true;
+            }
+            if near_en {
+                types[i] = GFX_BD_EN;
+            }
+        }
+        i = i + 1;
+    }
+    // W6: remaining ES/ET/CS are neutrals.
+    i = 0;
+    while i < n {
+        if types[i] == GFX_BD_ES || types[i] == GFX_BD_ET
+            || types[i] == GFX_BD_CS {
+            types[i] = GFX_BD_ON;
+        }
+        i = i + 1;
+    }
+    // Direction of a resolved type for neutral resolution:
+    // 0 = L, 1 = R (numbers count as R), -1 = neutral.
+    // N1/N2: neutrals between same-direction sides take it,
+    // otherwise the paragraph direction.
+    i = 0;
+    while i < n {
+        if types[i] == GFX_BD_ON || types[i] == GFX_BD_WS {
+            var end = i;
+            while end < n && (types[end] == GFX_BD_ON
+                || types[end] == GFX_BD_WS) {
+                end = end + 1;
+            }
+            var before_dir = base;
+            if i > 0 {
+                let t = types[i - 1];
+                if t == GFX_BD_L {
+                    before_dir = 0;
+                } else if t != GFX_BD_NSM && t != GFX_BD_BN {
+                    before_dir = 1;
+                }
+            }
+            var after_dir = base;
+            if end < n {
+                let t = types[end];
+                if t == GFX_BD_L {
+                    after_dir = 0;
+                } else if t != GFX_BD_NSM && t != GFX_BD_BN {
+                    after_dir = 1;
+                }
+            }
+            let dir = if before_dir == after_dir {
+                before_dir
+            } else {
+                base
+            };
+            var k = i;
+            while k < end {
+                types[k] = if dir == 0 { GFX_BD_L } else { GFX_BD_R };
+                k = k + 1;
+            }
+            i = end;
+        } else {
+            i = i + 1;
+        }
+    }
+    // I1/I2 implicit levels; NSM takes the previous level (W1).
+    i = 0;
+    while i < n {
+        let t = types[i];
+        if classes[i] == GFX_BD_NSM {
+            levels[i] = if i > 0 { levels[i - 1] } else { base };
+        } else if t == GFX_BD_L {
+            levels[i] = if base == 0 { 0 } else { 2 };
+        } else if t == GFX_BD_R || t == GFX_BD_AL {
+            levels[i] = 1;
+        } else if t == GFX_BD_EN || t == GFX_BD_AN {
+            // Numbers are level 2 (digit order preserved inside
+            // RTL text), except a European number in an LTR
+            // paragraph, which stays at the base level. EN after
+            // Arabic already became AN in W2 above.
+            levels[i] = 2;
+            if base == 0 && types[i] == GFX_BD_EN {
+                levels[i] = 0;
+            }
+        } else {
+            levels[i] = base;
+        }
+        i = i + 1;
+    }
+    return levels;
+}
+// Visual (drawing) order of codepoint indices for one line: L2
+// reversal from the highest level down to the lowest odd level.
+fn gfx_bidi_visual_order(cps: &List<Int>,
+                         base_rtl: Bool) -> List<Int> {
+    let levels = gfx_bidi_levels(cps, base_rtl);
+    var order: List<Int> = [];
+    var max_level = 0;
+    var i = 0;
+    while i < cps.len() {
+        order.push(i);
+        if levels[i] > max_level {
+            max_level = levels[i];
+        }
+        i = i + 1;
+    }
+    var lvl = max_level;
+    while lvl >= 1 {
+        i = 0;
+        while i < order.len() {
+            if levels[order[i]] >= lvl {
+                var end = i;
+                while end < order.len()
+                    && levels[order[end]] >= lvl {
+                    end = end + 1;
+                }
+                var lo = i;
+                var hi = end - 1;
+                while lo < hi {
+                    let tmp = order[lo];
+                    order[lo] = order[hi];
+                    order[hi] = tmp;
+                    lo = lo + 1;
+                    hi = hi - 1;
+                }
+                i = end;
+            } else {
+                i = i + 1;
+            }
+        }
+        lvl = lvl - 1;
+    }
+    return order;
+}
+fn gfx_bidi_mirror(cp: Int) -> Int {
+    if cp == 40 { return 41; }
+    if cp == 41 { return 40; }
+    if cp == 91 { return 93; }
+    if cp == 93 { return 91; }
+    if cp == 123 { return 125; }
+    if cp == 125 { return 123; }
+    if cp == 60 { return 62; }
+    if cp == 62 { return 60; }
+    if cp == 171 { return 187; }
+    if cp == 187 { return 171; }
+    return cp;
+}
+// One line of text in visual order (brackets mirrored), for
+// renderers/tests that draw left-to-right. Shaping is applied by
+// the drawing path, not here: the returned string keeps logical
+// codepoints, only their order is visual.
+fn gfx_bidi_visual_text(text: &String) -> String {
+    let cps = gfx_utf8_decode(text);
+    let base_rtl = gfx_text_base_rtl_cps(&cps);
+    let levels = gfx_bidi_levels(&cps, base_rtl);
+    let order = gfx_bidi_visual_order(&cps, base_rtl);
+    var parts: List<String> = [];
+    var i = 0;
+    while i < order.len() {
+        var cp = cps[order[i]];
+        if levels[order[i]] % 2 == 1 {
+            cp = gfx_bidi_mirror(cp);
+        }
+        if gfx_bidi_class(cp) != GFX_BD_BN {
+            parts.push(gfx_utf8_encode_one(cp));
+        }
+        i = i + 1;
+    }
+    return gfx_join_pieces(parts);
+}
+// ---- Outline font rasterizer ----
+// Glyph outlines (generated data above) are scanline-filled with
+// the nonzero winding rule at 4x supersampling, then blended
+// down: real anti-aliased font rendering, no bitmap blocks.
+// Font size: 1 scale unit = 9.6px em, so Latin cap height and
+// Arabic ascenders both sit ~7 units above the baseline, the
+// same visual size the old bitmap font had at the same scale.
+fn gfx_font_read_uint(data: &String, pos: Int) -> List<Int> {
+    var value = 0;
+    var mult = 1;
+    var p = pos;
+    var done = false;
+    while !done && p < data.len() {
+        let b = data.byte_at(p);
+        var idx = b - 35;
+        if b > 92 {
+            idx = b - 36;
+        }
+        p = p + 1;
+        if idx >= 44 {
+            value = value + (idx - 44) * mult;
+            mult = mult * 44;
+        } else {
+            value = value + idx * mult;
+            done = true;
+        }
+    }
+    return [value, p];
+}
+fn gfx_font_read_int(data: &String, pos: Int) -> List<Int> {
+    let r = gfx_font_read_uint(data, pos);
+    let zz = r[0];
+    var v = zz / 2;
+    if zz % 2 == 1 {
+        v = 0 - (zz + 1) / 2;
+    }
+    return [v, r[1]];
+}
+// Decoded outline: [contour_count, n, x, y, ..., n, x, y, ...]
+// in 1000-unit em coordinates, y up. [] for unknown/blank.
+fn gfx_font_outline(cp: Int) -> List<Int> {
+    let meta = gfx_font_meta(cp);
+    if meta.len() == 0 {
+        return [];
+    }
+    let data = gfx_font_data();
+    var pos = meta[1];
+    let r0 = gfx_font_read_uint(&data, pos);
+    let contours = r0[0];
+    pos = r0[1];
+    var out: List<Int> = [contours];
+    var c = 0;
+    while c < contours {
+        let rn = gfx_font_read_uint(&data, pos);
+        let n = rn[0];
+        pos = rn[1];
+        out.push(n);
+        var px = 0;
+        var py = 0;
+        var i = 0;
+        while i < n {
+            let rx = gfx_font_read_int(&data, pos);
+            pos = rx[1];
+            let ry = gfx_font_read_int(&data, pos);
+            pos = ry[1];
+            px = px + rx[0];
+            py = py + ry[0];
+            out.push(px);
+            out.push(py);
+            i = i + 1;
+        }
+        c = c + 1;
+    }
+    return out;
+}
+// Advance of a codepoint in milli-pixels at the given
+// milli-scale (1000 = scale 1; unknown codepoints advance
+// as '?'). Milli-scale lets UI layers pick a true font size
+// instead of jumping between integer scales.
+fn gfx_font_advance_milli(cp: Int, scale_milli: Int) -> Int {
+    var meta = gfx_font_meta(cp);
+    if meta.len() == 0 {
+        meta = gfx_font_meta(63);
+    }
+    return meta[0] * scale_milli * 48 / 5000;
+}
+fn gfx_text_cp_advance_milli(cp: Int, scale_milli: Int) -> Int {
+    if gfx_bidi_class(cp) == GFX_BD_BN
+        || gfx_arabic_joining(cp) == GFX_AR_JOIN_TRANSPARENT
+        || (cp >= 768 && cp <= 879) || cp == 13 {
+        return 0;
+    }
+    if cp == 9 {
+        return 4 * gfx_font_advance_milli(32, scale_milli);
+    }
+    // Shaped Arabic codepoints advance as their presentation
+    // form; unshaped letters as their isolated form.
+    let base = gfx_arabic_form_base(cp);
+    if base >= 0 {
+        return gfx_font_advance_milli(base, scale_milli);
+    }
+    return gfx_font_advance_milli(cp, scale_milli);
+}
+// Width of one line in milli-pixels, shaped glyph counts:
+// lam-alef is one glyph, vowel marks add nothing.
+fn gfx_text_line_width_milli(cps: &List<Int>,
+                             scale_milli: Int) -> Int {
+    let pairs = gfx_arabic_shape_pairs(cps);
+    var w = 0;
+    var i = 0;
+    while i < pairs.len() {
+        let cp = pairs[i];
+        let form = pairs[i + 1];
+        let base = gfx_arabic_form_base(cp);
+        if base >= 0 {
+            w = w + gfx_font_advance_milli(base + form, scale_milli);
+        } else {
+            w = w + gfx_text_cp_advance_milli(cp, scale_milli);
+        }
+        i = i + 2;
+    }
+    return w;
+}
+fn gfx_measure_text_milli(text: &String,
+                          scale_milli: Int) -> Int {
+    if scale_milli <= 0 {
+        return 0;
+    }
+    // Measured in the same 4x internal units the rasterizer
+    // draws in, so measurement and ink width agree.
+    let iscale = scale_milli * 4;
+    let cps = gfx_utf8_decode(text);
+    var widest = 0;
+    var line: List<Int> = [];
+    var i = 0;
+    while i <= cps.len() {
+        if i == cps.len() || cps[i] == 10 {
+            let w = gfx_text_line_width_milli(&line, iscale);
+            if w > widest {
+                widest = w;
+            }
+            line = [];
+        } else {
+            line.push(cps[i]);
+        }
+        i = i + 1;
+    }
+    return (widest + 2000) / 4000;
+}
 fn gfx_measure_text_unicode(text: &String, scale: Int) -> Int {
-    if scale <= 0 {
+    return gfx_measure_text_milli(text, scale * 1000);
+}
+// Pixel height of unicode text: 11 units for one line
+// (ascenders + descenders), 12 units per extra line.
+fn gfx_text_height_milli(text: &String,
+                         scale_milli: Int) -> Int {
+    if scale_milli <= 0 || text.len() == 0 {
+        return 0;
+    }
+    var lines = 1;
+    var i = 0;
+    while i < text.len() {
+        if text.byte_at(i) == 10 {
+            lines = lines + 1;
+        }
+        i = i + 1;
+    }
+    return ((lines - 1) * 12 + 11) * scale_milli / 1000;
+}
+fn gfx_text_height_unicode(text: &String, scale: Int) -> Int {
+    return gfx_text_height_milli(text, scale * 1000);
+}
+fn gfx_ceil_div1000(v: Int) -> Int {
+    if v >= 0 {
+        return (v + 999) / 1000;
+    }
+    return 0 - ((0 - v) / 1000);
+}
+// Fill one glyph outline. origin_milli_x is the glyph origin in
+// milli-pixels, baseline_y the baseline in pixels.
+fn gfx_font_draw_glyph(canvas: &mut GfxCanvas,
+                       origin_milli_x: Int,
+                       baseline_milli_y: Int,
+                       cp: Int, color: Int,
+                       scale_milli: Int) -> Unit {
+    var outline = gfx_font_outline(cp);
+    if outline.len() == 0 {
+        outline = gfx_font_outline(63);
+        if outline.len() == 0 {
+            return;
+        }
+    }
+    // Transform points to milli-pixels: em_px = 9.6 * scale.
+    var pts: List<Int> = [];
+    var min_y = 0;
+    var max_y = 0;
+    var first = true;
+    var idx = 1;
+    var c = 0;
+    while c < outline[0] {
+        let n = outline[idx];
+        idx = idx + 1;
+        pts.push(n);
+        var i = 0;
+        while i < n {
+            let xm = origin_milli_x
+                + outline[idx] * scale_milli * 48 / 5000;
+            let ym = baseline_milli_y
+                - outline[idx + 1] * scale_milli * 48 / 5000;
+            idx = idx + 2;
+            pts.push(xm);
+            pts.push(ym);
+            if first || ym < min_y {
+                min_y = ym;
+            }
+            if first || ym > max_y {
+                max_y = ym;
+            }
+            first = false;
+            i = i + 1;
+        }
+        c = c + 1;
+    }
+    var py = gfx_ceil_div1000(min_y) - 1;
+    let py_end = gfx_ceil_div1000(max_y);
+    while py <= py_end {
+        let yc = py * 1000 + 500;
+        // Crossings as flat [x_milli, winding, ...].
+        var cross: List<Int> = [];
+        var pidx = 0;
+        c = 0;
+        while c < outline[0] {
+            let n = pts[pidx];
+            pidx = pidx + 1;
+            var i = 0;
+            while i < n {
+                let x1 = pts[pidx + i * 2];
+                let y1 = pts[pidx + i * 2 + 1];
+                let j = (i + 1) % n;
+                let x2 = pts[pidx + j * 2];
+                let y2 = pts[pidx + j * 2 + 1];
+                if (y1 <= yc && yc < y2)
+                    || (y2 <= yc && yc < y1) {
+                    let xc = x1 + (yc - y1) * (x2 - x1)
+                        / (y2 - y1);
+                    cross.push(xc);
+                    if y2 > y1 {
+                        cross.push(1);
+                    } else {
+                        cross.push(0 - 1);
+                    }
+                }
+                i = i + 1;
+            }
+            pidx = pidx + n * 2;
+            c = c + 1;
+        }
+        // Insertion sort crossings by x.
+        var a = 2;
+        while a < cross.len() {
+            let kx = cross[a];
+            let kw = cross[a + 1];
+            var b = a - 2;
+            while b >= 0 && cross[b] > kx {
+                cross[b + 2] = cross[b];
+                cross[b + 3] = cross[b + 1];
+                b = b - 2;
+            }
+            cross[b + 2] = kx;
+            cross[b + 3] = kw;
+            a = a + 2;
+        }
+        var winding = 0;
+        a = 0;
+        while a + 2 < cross.len() {
+            winding = winding + cross[a + 1];
+            if winding != 0 {
+                var px = gfx_ceil_div1000(cross[a]);
+                let px_end = gfx_ceil_div1000(cross[a + 2]);
+                while px < px_end {
+                    canvas.set_pixel(px, py, color);
+                    px = px + 1;
+                }
+            }
+            a = a + 2;
+        }
+        py = py + 1;
+    }
+}
+// Direct renderer at an explicit scale (the public entry point
+// supersamples through this). Lines split on '\n'; each line is
+// bidi-ordered, Arabic segments shaped and drawn connected.
+fn gfx_draw_text_direct(canvas: &mut GfxCanvas, x: Int, y: Int,
+                        text: &String, color: Int,
+                        scale_milli: Int) -> Int {
+    if scale_milli <= 0 {
         return 0;
     }
     let cps = gfx_utf8_decode(text);
     var widest = 0;
-    var line = 0;
-    var i = 0;
-    while i < cps.len() {
-        let cp = cps[i];
-        if cp == 10 {
-            if line > widest {
-                widest = line;
+    var cy = y;
+    var start = 0;
+    var idx = 0;
+    while idx <= cps.len() {
+        if idx == cps.len() || cps[idx] == 10 {
+            var line: List<Int> = [];
+            var k = start;
+            while k < idx {
+                line.push(cps[k]);
+                k = k + 1;
             }
-            line = 0;
-        } else if cp == 9 {
-            line = line + 4 * GFX_FONT_ADVANCE * scale;
-        } else if gfx_text_is_arabic(cp) {
-            line = line + 8 * gfx_arabic_scale_for(scale);
-        } else if cp != 13 {
-            line = line + GFX_FONT_ADVANCE * scale;
+            let line_w = gfx_text_line_width_milli(&line,
+                                                   scale_milli);
+            if line_w > widest {
+                widest = line_w;
+            }
+            let baseline = cy * 1000 + 7 * scale_milli;
+            let base_rtl = gfx_text_base_rtl_cps(&line);
+            let levels = gfx_bidi_levels(&line, base_rtl);
+            let order = gfx_bidi_visual_order(&line, base_rtl);
+            var cx_milli = x * 1000;
+            var oi = 0;
+            while oi < order.len() {
+                let at = order[oi];
+                let cp = line[at];
+                if gfx_arabic_form_base(cp) >= 0 || cp == 1600 {
+                    // Contiguous logical Arabic segment: in
+                    // visual order its indices decrease by one.
+                    var seg_end = oi;
+                    var expect = at;
+                    while seg_end < order.len()
+                        && order[seg_end] == expect
+                        && (gfx_arabic_form_base(line[expect]) >= 0
+                            || line[expect] == 1600
+                            || gfx_arabic_joining(line[expect])
+                                == GFX_AR_JOIN_TRANSPARENT) {
+                        seg_end = seg_end + 1;
+                        expect = expect - 1;
+                    }
+                    var hi = at;
+                    while hi + 1 < line.len()
+                        && gfx_arabic_joining(line[hi + 1])
+                            == GFX_AR_JOIN_TRANSPARENT {
+                        hi = hi + 1;
+                    }
+                    var seg: List<Int> = [];
+                    var s_i = expect + 1;
+                    while s_i <= hi {
+                        seg.push(line[s_i]);
+                        s_i = s_i + 1;
+                    }
+                    let pairs = gfx_arabic_shape_pairs(&seg);
+                    var total = 0;
+                    var pi = 0;
+                    while pi < pairs.len() {
+                        let pcp = pairs[pi];
+                        let pform = pairs[pi + 1];
+                        let pbase = gfx_arabic_form_base(pcp);
+                        if pbase >= 0 {
+                            total = total
+                                + gfx_font_advance_milli(
+                                    pbase + pform, scale_milli);
+                        } else if pcp == 1600
+                            || (pcp >= 65269 && pcp <= 65276) {
+                            total = total
+                                + gfx_font_advance_milli(
+                                    pcp, scale_milli);
+                        }
+                        pi = pi + 2;
+                    }
+                    var cur = cx_milli + total;
+                    var last_origin = cur;
+                    var last_adv = 0;
+                    var mark_stack = 0;
+                    pi = 0;
+                    while pi < pairs.len() {
+                        let pcp = pairs[pi];
+                        let pform = pairs[pi + 1];
+                        let pbase = gfx_arabic_form_base(pcp);
+                        if gfx_arabic_joining(pcp)
+                            == GFX_AR_JOIN_TRANSPARENT {
+                            // Vowel mark centred over its letter;
+                            // stacked marks (shadda + fatha, ...)
+                            // step away from the baseline instead
+                            // of overprinting each other.
+                            let mx = last_origin + last_adv / 2
+                                - 85 * scale_milli * 48 / 5000;
+                            var my = baseline;
+                            if pcp == 1613 || pcp == 1616
+                                || pcp == 1621 || pcp == 1622
+                                || pcp == 1628 || pcp == 1631 {
+                                my = baseline + mark_stack * 160
+                                    * scale_milli * 48 / 5000;
+                            } else {
+                                my = baseline - mark_stack * 160
+                                    * scale_milli * 48 / 5000;
+                            }
+                            mark_stack = mark_stack + 1;
+                            gfx_font_draw_glyph(canvas, mx, my,
+                                                pcp, color,
+                                                scale_milli);
+                        } else if pbase >= 0 {
+                            mark_stack = 0;
+                            let adv = gfx_font_advance_milli(
+                                pbase + pform, scale_milli);
+                            cur = cur - adv;
+                            gfx_font_draw_glyph(canvas, cur,
+                                                baseline,
+                                                pbase + pform,
+                                                color, scale_milli);
+                            last_origin = cur;
+                            last_adv = adv;
+                        } else if pcp == 1600
+                            || (pcp >= 65269 && pcp <= 65276) {
+                            mark_stack = 0;
+                            let adv = gfx_font_advance_milli(
+                                pcp, scale_milli);
+                            cur = cur - adv;
+                            gfx_font_draw_glyph(canvas, cur,
+                                                baseline, pcp,
+                                                color, scale_milli);
+                            last_origin = cur;
+                            last_adv = adv;
+                        }
+                        pi = pi + 2;
+                    }
+                    cx_milli = cx_milli + total;
+                    oi = seg_end;
+                    while oi < order.len() && order[oi] > at
+                        && order[oi] <= hi {
+                        oi = oi + 1;
+                    }
+                } else if gfx_bidi_class(cp) == GFX_BD_BN
+                    || gfx_arabic_joining(cp)
+                        == GFX_AR_JOIN_TRANSPARENT
+                    || (cp >= 768 && cp <= 879) || cp == 13 {
+                    oi = oi + 1;
+                } else {
+                    var shown = cp;
+                    if levels[at] % 2 == 1 {
+                        shown = gfx_bidi_mirror(cp);
+                    }
+                    if cp != 32 && cp != 9 && cp != 160 {
+                        gfx_font_draw_glyph(canvas, cx_milli,
+                                            baseline, shown,
+                                            color, scale_milli);
+                    }
+                    cx_milli = cx_milli
+                        + gfx_text_cp_advance_milli(cp, scale_milli);
+                    oi = oi + 1;
+                }
+            }
+            cy = cy + 12 * scale_milli / 1000;
+            start = idx + 1;
         }
-        i = i + 1;
+        idx = idx + 1;
     }
-    if line > widest {
-        widest = line;
-    }
-    if widest > 0 {
-        return widest - scale;
-    }
-    return 0;
+    return (widest + 500) / 1000;
 }
-// Draw one line of mixed text; returns the advance width. Arabic
-// runs are shaped and drawn right-to-left as a unit.
+// Public text entry point: shaped, bidi-ordered, anti-aliased
+// outline-font rendering. Returns the width of the widest line
+// (0 for scale < 1 or empty text). The line is rendered at 4x
+// into a coverage buffer and box-downsampled with alpha
+// blending, so text composes cleanly over any background.
+fn gfx_draw_text_milli(canvas: &mut GfxCanvas, x: Int, y: Int,
+                       text: &String, color: Int,
+                       scale_milli: Int) -> Int {
+    if scale_milli <= 0 || text.len() == 0 {
+        return 0;
+    }
+    let width = gfx_measure_text_milli(text, scale_milli);
+    let height = gfx_text_height_milli(text, scale_milli);
+    if width <= 0 || height <= 0 {
+        return 0;
+    }
+    let ss = 4;
+    let pad = 3 * scale_milli / 1000 + 1;
+    let tw = (width + 2 * pad) * ss;
+    let th = (height + 2 * pad) * ss;
+    if tw > 8192 || th > 8192 || tw > 16777216 / th {
+        return gfx_draw_text_direct(canvas, x, y, text, color,
+                                    scale_milli);
+    }
+    var cover = gfx_canvas_new(tw, th, GFX_BLACK);
+    if cover.is_empty() {
+        return gfx_draw_text_direct(canvas, x, y, text, color,
+                                    scale_milli);
+    }
+    let _ = gfx_draw_text_direct(&mut cover, pad * ss, pad * ss,
+                                 text, GFX_WHITE,
+                                 scale_milli * ss);
+    var py = 0;
+    while py < height + 2 * pad {
+        var px = 0;
+        while px < width + 2 * pad {
+            var sum = 0;
+            var sy = 0;
+            while sy < ss {
+                var sx = 0;
+                while sx < ss {
+                    sum = sum + gfx_red_of(cover.get_pixel(
+                        px * ss + sx, py * ss + sy));
+                    sx = sx + 1;
+                }
+                sy = sy + 1;
+            }
+            let alpha = sum / (ss * ss);
+            if alpha > 0 {
+                canvas.blend_pixel(x - pad + px, y - pad + py,
+                                   color, alpha);
+            }
+            px = px + 1;
+        }
+        py = py + 1;
+    }
+    return width;
+}
 fn gfx_draw_text_unicode(canvas: &mut GfxCanvas, x: Int, y: Int,
                          text: &String, color: Int,
                          scale: Int) -> Int {
-    if scale <= 0 {
-        return 0;
-    }
-    let cps = gfx_utf8_decode(text);
-    var cx = x;
-    var cy = y;
-    var i = 0;
-    while i < cps.len() {
-        let cp = cps[i];
-        if cp == 10 {
-            cx = x;
-            cy = cy + GFX_FONT_LINE * scale;
-            i = i + 1;
-        } else if cp == 9 {
-            cx = cx + 4 * GFX_FONT_ADVANCE * scale;
-            i = i + 1;
-        } else if cp == 13 {
-            i = i + 1;
-        } else if gfx_text_is_arabic(cp) {
-            // Collect the Arabic run (letters, marks, spaces inside).
-            var run = "";
-            var j = i;
-            while j < cps.len()
-                && (gfx_text_is_arabic(cps[j]) || cps[j] == 32) {
-                run += gfx_utf8_encode_one(cps[j]);
-                j = j + 1;
-            }
-            // Trailing spaces belong to the following LTR text.
-            var trimmed = run;
-            while trimmed.len() > 0
-                && trimmed.byte_at(trimmed.len() - 1) == 32 {
-                trimmed = trimmed.slice(0, trimmed.len() - 1);
-                j = j - 1;
-            }
-            let w = gfx_draw_arabic(canvas, cx, cy, &trimmed, color,
-                                    gfx_arabic_scale_for(scale));
-            cx = cx + w + scale;
-            i = j;
-        } else {
-            canvas.draw_char(cx, cy, cp, color, scale);
-            cx = cx + GFX_FONT_ADVANCE * scale;
-            i = i + 1;
-        }
-    }
-    return cx - x;
+    return gfx_draw_text_milli(canvas, x, y, text, color,
+                               scale * 1000);
 }
 // Catalog function: drawText (context transform translation + clip
 // bounds accounting; glyphs themselves are axis-aligned, the
@@ -3986,7 +6347,7 @@ fn drawText(ctx: &mut GfxContext, x: Int, y: Int, text: &String,
             scale: Int) -> Unit {
     let origin = gfx_transform_apply(&ctx.transform, x, y);
     let w = gfx_measure_text_unicode(text, scale);
-    let h = gfx_text_height(text, scale);
+    let h = gfx_text_height_unicode(text, scale);
     gfx_context_note_draw(ctx, &gfx_rect_new(origin.0, origin.1, w, h));
     let _ = gfx_draw_text_unicode(&mut ctx.canvas, origin.0, origin.1, text,
                                   ctx.paint.color, scale);
