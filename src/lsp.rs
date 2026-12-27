@@ -3902,7 +3902,7 @@ fn fn_detail(f: &crate::ast::FnDecl) -> String {
             f.type_params
                 .iter()
                 .map(|(n, bound)| match bound {
-                    Some(b) => format!("{n}: {b}"),
+                    Some(b) => format!("{n}: {}", crate::ast::display_bound(b)),
                     None => n.clone(),
                 })
                 .collect::<Vec<_>>()

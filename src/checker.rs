@@ -2060,10 +2060,15 @@ impl Checker {
 
     /// Subtyping for upcasting: a class value/reference may be
     /// used where an ancestor class (or ancestor reference) is
-    /// expected. Containers are invariant (`List<Dog>` is not a
-    /// `List<Animal>`: pushing a `Cat` through the alias would
-    /// corrupt the `List<Dog>`), and there is no implicit
-    /// downcast.
+    /// expected, and a `dyn B` where a `dyn A` is expected
+    /// when `A` is a (transitive) supertrait of `B`
+    /// (closure30-b; YIR rebuilds the trait-object box with
+    /// `A`'s vtable layout, since `dyn B` lays its own
+    /// methods out before its supertraits'). Containers are
+    /// invariant (`List<Dog>` is not a `List<Animal>`: pushing
+    /// a `Cat` through the alias would corrupt the
+    /// `List<Dog>`; likewise `List<dyn B>` is not a
+    /// `List<dyn A>`), and there is no implicit downcast.
     pub fn is_subtype(&self, sub: &Type, sup: &Type) -> bool {
         match (sub, sup) {
             (Type::Named(a), Type::Named(b)) => a == b || self.is_subclass(a, b),
@@ -2091,12 +2096,71 @@ impl Checker {
                         }
                     })
             }
+            (Type::Dyn(sub_t, sub_binds), Type::Dyn(sup_t, sup_binds)) => {
+                // Closure30-b: `dyn B` upcasts to `dyn A`
+                // exactly when `A` is in `B`'s supertrait
+                // closure (encoded names, so a generic
+                // supertrait must match its arguments:
+                // `dyn IntConv` -> `dyn Conv<Int>` yes,
+                // -> `dyn Conv<String>` no; `dyn B` ->
+                // `dyn B` is the identity case of the
+                // same rule). Associated types: for every
+                // associated type visible through `A`, if
+                // the target fixes it (explicit binding,
+                // then a supertrait constraint of `A`,
+                // then the trait default) the source must
+                // fix it to exactly that type the same
+                // way; an unfixed source cannot prove the
+                // impl's assignment, so it is rejected
+                // (`dyn B` -> `dyn A<Item = Int>` when
+                // nothing fixes `Item` through `B`). If
+                // the target does not fix it, the
+                // coercion drops the knowledge
+                // (`dyn B<Item = Int>` -> plain `dyn A`
+                // is allowed; methods mentioning `Item`
+                // are then E205 through the target, as
+                // with any unfixed `dyn`). Associated
+                // types only `B` declares are dropped
+                // with `B`'s own methods.
+                self.trait_closure(sub_t).iter().any(|t| t == sup_t)
+                    && self.trait_all_assoc(sup_t).iter().all(|(_, aname, _)| {
+                        match self.dyn_assoc_type(sup_t, sup_binds, aname) {
+                            Some(want) => {
+                                self.dyn_assoc_type(sub_t, sub_binds, aname) == Some(want)
+                            }
+                            None => true,
+                        }
+                    })
+            }
             (Type::Ref(sub_mut, a), Type::Ref(sup_mut, b)) => {
                 // &mut Dog -> &mut Animal and &Animal; &Dog -> &Animal.
+                // Likewise &dyn B -> &dyn A (and &mut forms)
+                // by recursion into the dyn arm above.
                 (!sup_mut || *sub_mut) && self.is_subtype(a, b)
             }
             _ => sub == sup,
         }
+    }
+
+    /// Covariant-return test for a class override. Class
+    /// layout is a prefix, so a subclass return reads
+    /// soundly through the ancestor type; a trait object
+    /// is not a prefix of another trait object (nor of the
+    /// concrete value), and virtual dispatch hands the
+    /// override's result to a caller expecting the
+    /// ancestor's exact `dyn` layout with no place to
+    /// rebuild the box. An override whose return type
+    /// differs from the ancestor's in a `dyn` therefore
+    /// does not match, even though the same pair coerces
+    /// at a let/return/argument/assignment position
+    /// (closure30-b; before this guard a concrete return
+    /// overriding a `dyn` return was accepted and
+    /// segfaulted at the caller's dispatch).
+    fn override_ret_ok(&self, sub: &Type, sup: &Type) -> bool {
+        if sub != sup && (matches!(sub, Type::Dyn(..)) || matches!(sup, Type::Dyn(..))) {
+            return false;
+        }
+        self.is_subtype(sub, sup)
     }
 
     /// The method/property declared directly for `class` under
@@ -2968,19 +3032,19 @@ impl Checker {
             };
         }
         if self.current_type_params.iter().any(|(n, _)| n == owner) {
-            // A supertrait constraint on the bound
-            // (`T: B`, `trait B: A<Item = Int>`) fixes
-            // the associated type concretely.
+            // An explicit binding (`T: Iter<Item =
+            // Int>`, closure30-a) or a supertrait
+            // constraint on the bound (`T: B`,
+            // `trait B: A<Item = Int>`) fixes the
+            // associated type concretely.
             if let Some(bound) = self
                 .current_type_params
                 .iter()
                 .find(|(n, _)| n == owner)
                 .and_then(|(_, b)| b.clone())
             {
-                for one in Self::bound_traits(&bound) {
-                    if let Some(ty) = self.supertrait_assoc_constraint(one, assoc) {
-                        return ty;
-                    }
+                if let Some(ty) = self.bound_assoc_constraint(&bound, assoc) {
+                    return ty;
                 }
             }
             return Type::Param(format!("{owner}::{assoc}"));
@@ -3737,7 +3801,10 @@ impl Checker {
                     Some(Type::Param(name.clone()))
                 }
                 _ => self.aliases.get(name).cloned().or_else(|| {
-                    if self.structs.contains_key(name) || self.enums.contains_key(name) {
+                    if self.structs.contains_key(name)
+                        || self.enums.contains_key(name)
+                        || self.classes.contains_key(name)
+                    {
                         Some(Type::Named(name.clone()))
                     } else {
                         None
@@ -3827,7 +3894,16 @@ impl Checker {
                 } else if extra_params.iter().any(|n| n == &owner)
                     || self.current_type_params.iter().any(|(n, _)| n == &owner)
                 {
-                    Some(Type::Param(format!("{owner}::{assoc}")))
+                    // A bound binding / supertrait
+                    // constraint fixes `T::Item`
+                    // (closure30-a).
+                    let fixed = self
+                        .current_type_params
+                        .iter()
+                        .find(|(n, _)| n == &owner)
+                        .and_then(|(_, b)| b.as_deref())
+                        .and_then(|b| self.bound_assoc_constraint(b, &assoc));
+                    Some(fixed.unwrap_or_else(|| Type::Param(format!("{owner}::{assoc}"))))
                 } else {
                     self.assoc_type_of(&Type::Named(owner), &assoc)
                 }
@@ -3882,6 +3958,7 @@ impl Checker {
                 }
                 if !self.struct_templates.contains_key(name)
                     && !self.enum_templates.contains_key(name)
+                    && !self.class_templates.contains_key(name)
                 {
                     return None;
                 }
@@ -4489,11 +4566,12 @@ impl Checker {
                 .iter()
                 .find(|(n, _)| n == pname)
                 .and_then(|(_, b)| b.clone())?;
-            let (_owner, _tdecl, m) = self.bound_method(&bound, method)?;
+            let (owner, _tdecl, m) = self.bound_method(&bound, method)?;
             let mut extra = vec!["Self".to_string()];
             extra.extend(m.type_params.iter().map(|(n, _)| n.clone()));
             let mut subst: HashMap<String, Type> = HashMap::new();
             subst.insert("Self".to_string(), Type::Param(pname.clone()));
+            self.bound_assoc_subst(&bound, pname, &owner, &mut subst);
             // Generic trait method: infer its parameters
             // from the argument guesses, as the checker
             // proper does.
@@ -6122,9 +6200,27 @@ impl Checker {
     }
 
     /// The trait names in a (possibly multiple) bound:
-    /// `A + B` is stored joined with `+`.
+    /// `A + B` is stored joined with `+`, and a part's
+    /// associated-type bindings (`Iter<Item = Int>`,
+    /// closure30-a) are stripped.
     pub fn bound_traits(bound: &str) -> Vec<&str> {
-        bound.split('+').filter(|b| !b.is_empty()).collect()
+        bound
+            .split('+')
+            .filter(|b| !b.is_empty())
+            .map(bound_part_trait)
+            .collect()
+    }
+
+    /// The parts of a (possibly multiple) bound, each
+    /// with its associated-type bindings:
+    /// `Iter<Item = Int> + Named` ->
+    /// `[("Iter", [("Item", Int)]), ("Named", [])]`.
+    pub fn bound_parts(bound: &str) -> Vec<(&str, Vec<(String, TypeExpr)>)> {
+        bound
+            .split('+')
+            .filter(|b| !b.is_empty())
+            .map(|part| (bound_part_trait(part), bound_assoc_bindings(part)))
+            .collect()
     }
 
     /// Encoded identity of a supertrait use, matching
@@ -6292,6 +6388,146 @@ impl Checker {
         None
     }
 
+    /// Closure30-a: the type a bound fixes associated
+    /// type `assoc` to, if any: an explicit binding
+    /// (`T: Iter<Item = Int>`) wins, then a supertrait
+    /// constraint visible through a bound trait
+    /// (`T: B`, `trait B: Iter<Item = Int>`). The
+    /// binding type resolves in the current type
+    /// parameters, so `Item = U` fixes it to the
+    /// parameter `U`.
+    pub fn bound_assoc_constraint(&self, bound: &str, assoc: &str) -> Option<Type> {
+        for (_, binds) in Self::bound_parts(bound) {
+            for (aname, aty) in &binds {
+                if aname == assoc {
+                    if let Some(ty) = self.resolve_type_clone_params(aty, &[]) {
+                        return Some(ty);
+                    }
+                }
+            }
+        }
+        Self::bound_traits(bound)
+            .into_iter()
+            .find_map(|one| self.supertrait_assoc_constraint(one, assoc))
+    }
+
+    /// Closure30-a: fill `subst` with the associated
+    /// types a bound fixes (`Self::Item` and
+    /// `T::Item` -> the bound type), so a bound
+    /// method signature mentioning `Self::Item` is
+    /// seen at the fixed type.
+    fn bound_assoc_subst(
+        &self,
+        bound: &str,
+        pname: &str,
+        trait_name: &str,
+        subst: &mut HashMap<String, Type>,
+    ) {
+        for (_, aname, _) in self.trait_all_assoc(trait_name) {
+            if let Some(ty) = self.bound_assoc_constraint(bound, &aname) {
+                subst.insert(format!("Self::{aname}"), ty.clone());
+                subst.insert(format!("{pname}::{aname}"), ty);
+            }
+        }
+    }
+
+    /// Closure30-a: validate one bound at its
+    /// declaration: every trait is known, every
+    /// associated-type binding names an associated
+    /// type of that trait (inherited ones included),
+    /// no binding is duplicated or conflicting, and
+    /// the binding type resolves. `params` are the
+    /// type parameters in scope for the binding type
+    /// (`Item = U`). Unknown/duplicate bindings are
+    /// E101, like `dyn` bindings.
+    fn validate_bound(
+        &mut self,
+        span: Span,
+        pname: &str,
+        bound: &str,
+        params: &[(String, Option<String>)],
+    ) {
+        // Associated types fixed so far across the
+        // whole bound (`T: A<Item = Int> + B<Item =
+        // String>` conflicts; repeating the identical
+        // fixing, e.g. inline plus `where`, is fine).
+        let mut fixed: Vec<(String, Type)> = Vec::new();
+        for (trait_name, binds) in Self::bound_parts(bound) {
+            if !self.ensure_trait(trait_name) {
+                self.err(
+                    span,
+                    "E101",
+                    format!("unknown trait `{trait_name}` in bound on `{pname}`"),
+                );
+                continue;
+            }
+            let mut seen: HashSet<&str> = HashSet::new();
+            for (aname, aty) in &binds {
+                if !seen.insert(aname.as_str()) {
+                    self.err(
+                        span,
+                        "E101",
+                        format!(
+                            "duplicate associated-type binding `{aname}` in bound `{pname}: {}`",
+                            display_bound(bound)
+                        ),
+                    );
+                    continue;
+                }
+                if !self
+                    .trait_all_assoc(trait_name)
+                    .iter()
+                    .any(|(_, n, _)| n == aname)
+                {
+                    self.err(
+                        span,
+                        "E101",
+                        format!(
+                            "trait `{trait_name}` has no associated type `{aname}` to bind in bound on `{pname}`"
+                        ),
+                    );
+                    continue;
+                }
+                let saved = std::mem::replace(&mut self.current_type_params, params.to_vec());
+                let want = self.resolve_type(aty);
+                self.current_type_params = saved;
+                if want == Type::Error {
+                    continue;
+                }
+                if let Some(super_ty) = self.supertrait_assoc_constraint(trait_name, aname) {
+                    if !type_contains_param(&want) && want != super_ty {
+                        self.err(
+                            span,
+                            "E101",
+                            format!(
+                                "associated-type binding `{aname} = {}` in bound on `{pname}` conflicts with the supertrait constraint of `{trait_name}`, which fixes `{aname}` to {}",
+                                want.display(),
+                                super_ty.display()
+                            ),
+                        );
+                        continue;
+                    }
+                }
+                match fixed.iter().find(|(n, _)| n == aname) {
+                    Some((_, prev)) if *prev != want => {
+                        self.err(
+                            span,
+                            "E101",
+                            format!(
+                                "conflicting associated-type bindings for `{aname}` in bound `{pname}: {}`: {} and {}",
+                                display_bound(bound),
+                                prev.display(),
+                                want.display()
+                            ),
+                        );
+                    }
+                    Some(_) => {}
+                    None => fixed.push((aname.clone(), want)),
+                }
+            }
+        }
+    }
+
     /// Find a method visible through a (possibly
     /// multiple) bound, searching supertraits too:
     /// (declaring trait, its declaration, the method).
@@ -6312,15 +6548,8 @@ impl Checker {
                 self.err(f.span, "E101", format!("duplicate type parameter `{name}`"));
             }
             if let Some(bound) = bound {
-                for trait_name in Self::bound_traits(bound) {
-                    if !self.ensure_trait(trait_name) {
-                        self.err(
-                            f.span,
-                            "E101",
-                            format!("unknown trait `{trait_name}` in bound on `{name}`"),
-                        );
-                    }
-                }
+                let params = f.type_params.clone();
+                self.validate_bound(f.span, name, bound, &params);
             }
         }
     }
@@ -6749,15 +6978,13 @@ impl Checker {
                     );
                 }
                 if let Some(bound) = bound {
-                    for trait_name in Self::bound_traits(bound) {
-                        if !self.ensure_trait(trait_name) {
-                            self.err(
-                                m.span,
-                                "E101",
-                                format!("unknown trait `{trait_name}` in bound on `{pname}`"),
-                            );
-                        }
-                    }
+                    let params: Vec<(String, Option<String>)> = t
+                        .type_params
+                        .iter()
+                        .map(|n| (n.clone(), None))
+                        .chain(m.type_params.iter().cloned())
+                        .collect();
+                    self.validate_bound(m.span, pname, bound, &params);
                 }
             }
         }
@@ -7067,15 +7294,8 @@ impl Checker {
                     );
                 }
                 if let Some(bound) = bound {
-                    for bound in Self::bound_traits(bound) {
-                        if !self.ensure_trait(bound) {
-                            self.err(
-                                c.span,
-                                "E101",
-                                format!("unknown trait `{bound}` in bound on `{pname}`"),
-                            );
-                        }
-                    }
+                    let params = c.type_params.clone();
+                    self.validate_bound(c.span, pname, bound, &params);
                 }
             }
         }
@@ -7137,6 +7357,20 @@ impl Checker {
         let mut declared: Vec<ClassMethodInfo> = Vec::new();
         for m in &c.methods {
             let decl = &m.decl;
+            // Closure30-a: generic class method bounds
+            // (including associated-type bindings) are
+            // validated like free-function bounds.
+            for (pname, bound) in &decl.type_params {
+                if let Some(bound) = bound {
+                    let params: Vec<(String, Option<String>)> = c
+                        .type_params
+                        .iter()
+                        .cloned()
+                        .chain(decl.type_params.iter().cloned())
+                        .collect();
+                    self.validate_bound(decl.span, pname, bound, &params);
+                }
+            }
             if !decl.type_params.is_empty() {
                 if m.is_abstract || m.is_override {
                     self.err(
@@ -7337,33 +7571,46 @@ impl Checker {
                 format!("type arguments of `{name}` cannot be borrowed values"),
             );
         }
-        // Bounds on the template's parameters.
-        for ((pname, bound), arg) in tpl.type_params.iter().zip(arg_tys.iter()) {
-            if let Some(bound) = bound {
-                for bound in Self::bound_traits(bound) {
-                    if !self.ensure_trait(bound) {
-                        self.err(
-                            tpl.span,
-                            "E101",
-                            format!("unknown trait `{bound}` in bound on `{pname}`"),
-                        );
-                    } else {
-                        let saved = std::mem::replace(
-                            &mut self.current_type_params,
-                            tpl.type_params.clone(),
-                        );
-                        self.check_trait_bound(span, arg, bound, pname);
-                        self.current_type_params = saved;
-                    }
-                }
-            }
-        }
         let subst: HashMap<String, Type> = tpl
             .type_params
             .iter()
             .map(|(n, _)| n.clone())
             .zip(arg_tys.iter().cloned())
             .collect();
+        // Bounds on the template's parameters
+        // (including associated-type bindings,
+        // closure30-a). The caller's type parameters
+        // stay in scope so `Box<U>` inside a generic
+        // function checks `U`'s own bound; the
+        // template's parameters fill in for the
+        // parameter instance (`Box<T>` checked
+        // against its own declaration).
+        for ((pname, bound), arg) in tpl.type_params.iter().zip(arg_tys.iter()) {
+            if let Some(bound) = bound {
+                let mut known = true;
+                for one in Self::bound_traits(bound) {
+                    if !self.ensure_trait(one) {
+                        self.err(
+                            tpl.span,
+                            "E101",
+                            format!("unknown trait `{one}` in bound on `{pname}`"),
+                        );
+                        known = false;
+                    }
+                }
+                if known {
+                    let mut merged = self.current_type_params.clone();
+                    for param in &tpl.type_params {
+                        if !merged.iter().any(|(n, _)| n == &param.0) {
+                            merged.push(param.clone());
+                        }
+                    }
+                    let saved = std::mem::replace(&mut self.current_type_params, merged);
+                    self.check_trait_bound_subst(span, arg, bound, pname, Some(&subst));
+                    self.current_type_params = saved;
+                }
+            }
+        }
         // Placeholder first: recursive references
         // (`class Node<T> { next: Option<Node<T>> }`, a parent
         // cycle) terminate here and are diagnosed by the
@@ -10158,7 +10405,7 @@ impl Checker {
                                         "`{display}` in class `{name}` cannot override `{anc}::{display}`: async effect differs (an async override needs an async ancestor method, and vice versa)"
                                     ),
                                 );
-                            } else if !self.is_subtype(&sig.ret, &anc_sig.ret) {
+                            } else if !self.override_ret_ok(&sig.ret, &anc_sig.ret) {
                                 self.err(
                                     m.span,
                                     "E102",
@@ -10277,7 +10524,7 @@ impl Checker {
                         // return type (class layout is a
                         // prefix, so a caller expecting the
                         // ancestor type reads it soundly).
-                        || !self.is_subtype(&sig.ret, &anc_sig.ret)
+                        || !self.override_ret_ok(&sig.ret, &anc_sig.ret)
                     {
                         self.err(
                             m.span,
@@ -10485,6 +10732,19 @@ impl Checker {
         // Resolve method signatures first so trait comparison uses them.
         let mut sigs: HashMap<String, FnSig> = HashMap::new();
         for m in &im.methods {
+            // Closure30-a: validate a generic inherent
+            // method's bounds (a trait impl method's
+            // bounds are validated on the trait method
+            // and must match it exactly).
+            if im.trait_name.is_none() {
+                for (pname, bound) in &m.type_params {
+                    if let Some(bound) = bound {
+                        let mut params = self.impl_type_params_for(im);
+                        params.extend(m.type_params.iter().cloned());
+                        self.validate_bound(m.span, pname, bound, &params);
+                    }
+                }
+            }
             self.current_impl = Some(im.type_name.clone());
             self.current_type_params = self.impl_type_params_for(im);
             self.current_type_params.extend(m.type_params.clone());
@@ -10664,7 +10924,7 @@ impl Checker {
                                             req.type_params
                                                 .iter()
                                                 .map(|(n, b)| match b {
-                                                    Some(b) => format!("{n}: {b}"),
+                                                    Some(b) => format!("{n}: {}", display_bound(b)),
                                                     None => n.clone(),
                                                 })
                                                 .collect::<Vec<_>>()
@@ -10673,7 +10933,7 @@ impl Checker {
                                             m.type_params
                                                 .iter()
                                                 .map(|(n, b)| match b {
-                                                    Some(b) => format!("{n}: {b}"),
+                                                    Some(b) => format!("{n}: {}", display_bound(b)),
                                                     None => n.clone(),
                                                 })
                                                 .collect::<Vec<_>>()
@@ -15073,7 +15333,18 @@ impl Checker {
                     if self.contains_ref(&t) {
                         self.err(elem.span, "E203", "a tuple cannot store borrowed values");
                     }
-                    ts.push(t);
+                    // An element that coerces to the
+                    // expected element type (a concrete
+                    // value or `dyn B` where `dyn A` is
+                    // expected, closure30-b) has the
+                    // expected type in the tuple, exactly
+                    // as `Option::Some` normalizes its
+                    // payload; YIR lowers the element
+                    // against the same expected type.
+                    ts.push(match exp {
+                        Some(exp) if self.type_accepts(exp, &t) => exp.clone(),
+                        _ => t,
+                    });
                 }
                 Type::Tuple(ts)
             }
@@ -15377,7 +15648,7 @@ impl Checker {
             .iter()
             .find(|(n, _)| n == pname)
             .and_then(|(_, b)| b.clone())?;
-        let (_, _, m) = self.bound_method(&bound, method)?;
+        let (_trait_name, _, m) = self.bound_method(&bound, method)?;
         if !m.type_params.is_empty()
             || m.params
                 .first()
@@ -15390,22 +15661,42 @@ impl Checker {
         // `Self` inside an impl; here Self is the
         // parameter itself, so intercept it (and
         // references to it) before delegating.
-        fn resolve_bound(checker: &Checker, pname: &str, ty: &TypeExpr) -> Option<Type> {
+        // `Self::Item` is the type the bound fixes
+        // (explicit binding or supertrait
+        // constraint, closure30-a).
+        fn resolve_bound(
+            checker: &Checker,
+            pname: &str,
+            bound: &str,
+            ty: &TypeExpr,
+        ) -> Option<Type> {
             match ty {
                 TypeExpr::Named(name, _) if name == "Self" => Some(Type::Param(pname.to_string())),
                 TypeExpr::Ref(m, inner, _) => Some(Type::Ref(
                     *m,
-                    Box::new(resolve_bound(checker, pname, inner)?),
+                    Box::new(resolve_bound(checker, pname, bound, inner)?),
                 )),
+                TypeExpr::Generic(name, args, _) if name == "$assoc" && args.len() >= 2 => {
+                    let assoc = match &args[1] {
+                        TypeExpr::Named(n, _) => n.clone(),
+                        _ => return None,
+                    };
+                    match &args[0] {
+                        TypeExpr::Named(owner, _) if owner == "Self" || owner == pname => checker
+                            .bound_assoc_constraint(bound, &assoc)
+                            .or(Some(Type::Param(format!("{pname}::{assoc}")))),
+                        _ => checker.resolve_type_clone_params(ty, &["Self".to_string()]),
+                    }
+                }
                 _ => checker.resolve_type_clone_params(ty, &["Self".to_string()]),
             }
         }
         let params: Vec<Type> = m
             .params
             .iter()
-            .map(|(_, ty, _)| resolve_bound(self, pname, ty))
+            .map(|(_, ty, _)| resolve_bound(self, pname, &bound, ty))
             .collect::<Option<Vec<_>>>()?;
-        let ret = resolve_bound(self, pname, &m.ret)?;
+        let ret = resolve_bound(self, pname, &bound, &m.ret)?;
         Some(FnSig {
             params,
             ret,
@@ -15730,6 +16021,14 @@ impl Checker {
                     let raw = self.trait_method_sig(&tdecl, m);
                     let mut subst: HashMap<String, Type> = HashMap::new();
                     subst.insert("Self".to_string(), Type::Param(owner.clone()));
+                    if let Some(owner_bound) = self
+                        .current_type_params
+                        .iter()
+                        .find(|(n, _)| n == owner)
+                        .and_then(|(_, b)| b.clone())
+                    {
+                        self.bound_assoc_subst(&owner_bound, owner, &bound, &mut subst);
+                    }
                     let sig = FnSig {
                         params: raw.params.iter().map(|t| subst_type(t, &subst)).collect(),
                         ret: subst_type(&raw.ret, &subst),
@@ -15765,7 +16064,8 @@ impl Checker {
                 span,
                 "E101",
                 format!(
-                    "type parameter `{owner}` (bound by `{bound}`) has no associated function `{variant}`"
+                    "type parameter `{owner}` (bound by `{}`) has no associated function `{variant}`",
+                            display_bound(&bound)
                 ),
             );
             for a in args {
@@ -16536,37 +16836,178 @@ impl Checker {
     }
 
     fn check_trait_bound(&mut self, span: Span, ty: &Type, trait_name: &str, pname: &str) {
+        self.check_trait_bound_subst(span, ty, trait_name, pname, None);
+    }
+
+    /// Resolve a bound binding type (`Item = U`,
+    /// `Item = List<U>`) at a call site: `subst` maps
+    /// the callee's parameters to the call's types.
+    fn resolve_bound_binding(
+        &mut self,
+        aty: &TypeExpr,
+        subst: Option<&HashMap<String, Type>>,
+    ) -> Option<Type> {
+        let mut subst = subst.cloned().unwrap_or_default();
+        self.enrich_assoc_subst(&mut subst);
+        let extra: Vec<String> = subst.keys().cloned().collect();
+        let resolved = match self.resolve_type_clone_params(aty, &extra) {
+            Some(ty) => ty,
+            None => {
+                // A class / generic-class binding type
+                // does not resolve read-only; resolve it
+                // properly, suppressing a duplicate
+                // diagnostic (validation already
+                // reported an unknown binding type).
+                let before = self.errors.len();
+                let saved = std::mem::replace(
+                    &mut self.current_type_params,
+                    extra.iter().map(|n| (n.clone(), None)).collect(),
+                );
+                let ty = self.resolve_type(aty);
+                self.current_type_params = saved;
+                if ty == Type::Error {
+                    self.errors.truncate(before);
+                    return None;
+                }
+                ty
+            }
+        };
+        Some(subst_type(&resolved, &subst))
+    }
+
+    /// Associated type `assoc` of `ty` as assigned by
+    /// an impl of `trait_name` (or a supertrait of
+    /// it), walking class ancestors; falls back to
+    /// any impl's assignment, as `dyn` coercion does.
+    fn assoc_type_for_trait(&self, ty: &Type, trait_name: &str, assoc: &str) -> Option<Type> {
+        let owner = match ty {
+            Type::Named(n) => n.clone(),
+            other => Self::type_owner_name(other).unwrap_or_default(),
+        };
+        let mut owners = vec![owner.clone()];
+        owners.extend(self.class_chain(&owner));
+        for cand in &owners {
+            let cand_ty = if cand == &owner {
+                ty.clone()
+            } else {
+                Type::Named(cand.clone())
+            };
+            for trait_owner in self.trait_closure(trait_name) {
+                if let Some(assigned) = self.assoc_impls.get(&(
+                    trait_owner,
+                    Self::base_owner_name(cand),
+                    assoc.to_string(),
+                )) {
+                    // Substitute the owner's type
+                    // arguments (`impl Iter for Box<T>
+                    // { type Item = T; }`).
+                    let resolved = match &cand_ty {
+                        Type::Named(n) => match generic_instance(n) {
+                            Some((base, args)) => {
+                                let params = self.impl_type_params(&base);
+                                let subst: HashMap<String, Type> = params
+                                    .iter()
+                                    .map(|(p, _)| p.clone())
+                                    .zip(args.iter().cloned())
+                                    .collect();
+                                subst_type(assigned, &subst)
+                            }
+                            None => assigned.clone(),
+                        },
+                        _ => assigned.clone(),
+                    };
+                    return Some(resolved);
+                }
+            }
+            if let Some(found) = self.assoc_type_of(&cand_ty, assoc) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn check_trait_bound_subst(
+        &mut self,
+        span: Span,
+        ty: &Type,
+        bound: &str,
+        pname: &str,
+        subst: Option<&HashMap<String, Type>>,
+    ) {
         // Multiple bounds `T: A + B`: each must hold.
-        if trait_name.contains('+') {
-            for one in Self::bound_traits(trait_name) {
-                self.check_trait_bound(span, ty, one, pname);
+        if bound.contains('+') {
+            for part in bound.split('+').filter(|b| !b.is_empty()) {
+                self.check_trait_bound_subst(span, ty, part, pname, subst);
             }
             return;
         }
+        let trait_name = bound_part_trait(bound);
+        let binds = bound_assoc_bindings(bound);
         match ty {
             Type::Error => {}
             Type::Param(p) => {
                 // A bound on a subtrait implies its
                 // supertraits (`T: B` where `B: A`
-                // satisfies a requirement `T: A`).
-                let ok = self.current_type_params.iter().any(|(n, b)| {
-                    n == p
-                        && b.as_deref()
-                            .map(|b| {
-                                Self::bound_traits(b).iter().any(|one| {
-                                    self.trait_closure(one).iter().any(|c| c == trait_name)
-                                })
-                            })
-                            .unwrap_or(false)
+                // satisfies a requirement `T: A`), and
+                // an associated-type binding is
+                // satisfied only when the caller's own
+                // bound fixes that associated type to
+                // the same type (explicitly or through
+                // a supertrait constraint).
+                let caller_bound = self
+                    .current_type_params
+                    .iter()
+                    .find(|(n, _)| n == p)
+                    .and_then(|(_, b)| b.clone());
+                let implied = caller_bound.as_deref().is_some_and(|b| {
+                    Self::bound_traits(b)
+                        .iter()
+                        .any(|one| self.trait_closure(one).iter().any(|c| c == trait_name))
                 });
-                if !ok {
+                if !implied {
                     self.err(
                         span,
                         "E102",
                         format!(
-                            "type parameter `{p}` does not declare bound `{trait_name}` (required by `{pname}: {trait_name}`)"
+                            "type parameter `{p}` does not declare bound `{}` (required by `{pname}: {}`)",
+                            display_bound(bound),
+                            display_bound(bound)
                         ),
                     );
+                    return;
+                }
+                for (aname, aty) in &binds {
+                    let want = self.resolve_bound_binding(aty, subst);
+                    let fixed = caller_bound
+                        .as_deref()
+                        .and_then(|b| self.bound_assoc_constraint(b, aname));
+                    match (want, fixed) {
+                        (Some(want), Some(fixed)) if want == fixed => {}
+                        (Some(want), Some(fixed)) => {
+                            self.err(
+                                span,
+                                "E102",
+                                format!(
+                                    "type parameter `{p}` does not satisfy bound `{pname}: {}`: its bound fixes associated type `{aname}` to {}, but the bound requires {}",
+                                    display_bound(bound),
+                                    fixed.display(),
+                                    want.display()
+                                ),
+                            );
+                        }
+                        (Some(want), None) => {
+                            self.err(
+                                span,
+                                "E102",
+                                format!(
+                                    "type parameter `{p}` does not satisfy bound `{pname}: {}`: its bound does not fix associated type `{aname}` to {}",
+                                    display_bound(bound),
+                                    want.display()
+                                ),
+                            );
+                        }
+                        _ => {}
+                    }
                 }
             }
             Type::Ref(_, _) => {
@@ -16602,6 +17043,43 @@ impl Checker {
                         ),
                     );
                     return;
+                }
+                // Closure30-a: the impl's associated-type
+                // assignment must match every binding.
+                for (aname, aty) in &binds {
+                    let Some(want) = self.resolve_bound_binding(aty, subst) else {
+                        continue;
+                    };
+                    match self.assoc_type_for_trait(ty, trait_name, aname) {
+                        Some(got) if got == want => {}
+                        Some(got) => {
+                            self.err(
+                                span,
+                                "E102",
+                                format!(
+                                    "{} does not satisfy bound `{pname}: {}`: associated type `{aname}` of {} is {}, but the bound requires {}",
+                                    ty.display(),
+                                    display_bound(bound),
+                                    ty.display(),
+                                    got.display(),
+                                    want.display()
+                                ),
+                            );
+                        }
+                        None => {
+                            self.err(
+                                span,
+                                "E102",
+                                format!(
+                                    "{} does not satisfy bound `{pname}: {}`: no associated type `{aname}` assignment for {} was found, but the bound requires {}",
+                                    ty.display(),
+                                    display_bound(bound),
+                                    ty.display(),
+                                    want.display()
+                                ),
+                            );
+                        }
+                    }
                 }
                 // Core-trait element bounds (yev.core, spec 20.1):
                 // `List<T>`/`Option<T>`/`Result<T, E>` and generic
@@ -16932,7 +17410,7 @@ impl Checker {
                 );
             }
             if let Some(trait_name) = bound {
-                self.check_trait_bound(span, &ty, trait_name, pname);
+                self.check_trait_bound_subst(span, &ty, trait_name, pname, Some(&subst));
             }
         }
         let arg_tys: Vec<Type> = tpl
@@ -18414,26 +18892,11 @@ impl Checker {
                         let raw = self.trait_method_sig(&tdecl, m);
                         let mut subst: HashMap<String, Type> = HashMap::new();
                         subst.insert("Self".to_string(), Type::Param(pname.clone()));
-                        for (_, aname, _) in self.trait_all_assoc(&trait_name) {
-                            // The constraint lives on the
-                            // subtrait in the bound
-                            // (`T: B`, `B: A<Item = Int>`),
-                            // not on the declaring trait.
-                            let bound = self
-                                .current_type_params
-                                .iter()
-                                .find(|(n, _)| n == pname)
-                                .and_then(|(_, b)| b.clone());
-                            let ty = bound.as_deref().and_then(|b| {
-                                Self::bound_traits(b)
-                                    .iter()
-                                    .find_map(|one| self.supertrait_assoc_constraint(one, &aname))
-                            });
-                            if let Some(ty) = ty {
-                                subst.insert(format!("Self::{aname}"), ty.clone());
-                                subst.insert(format!("{pname}::{aname}"), ty);
-                            }
-                        }
+                        // An explicit binding (`T:
+                        // Iter<Item = Int>`) or a
+                        // supertrait constraint on the
+                        // bound fixes `Self::Item`.
+                        self.bound_assoc_subst(&bound, pname, &trait_name, &mut subst);
                         // Closure29-d: generic trait
                         // method through a bound: infer
                         // its parameters from explicit
@@ -18494,7 +18957,13 @@ impl Checker {
                             for (mpname, mbound) in &m.type_params {
                                 let ty = subst[mpname].clone();
                                 if let Some(mbound) = mbound {
-                                    self.check_trait_bound(span, &ty, mbound, mpname);
+                                    self.check_trait_bound_subst(
+                                        span,
+                                        &ty,
+                                        mbound,
+                                        mpname,
+                                        Some(&subst),
+                                    );
                                 }
                             }
                             // Record the instantiation for
@@ -18728,7 +19197,7 @@ impl Checker {
                 for (pname, bound) in &tpl.type_params {
                     let ty = subst[pname].clone();
                     if let Some(trait_name) = bound {
-                        self.check_trait_bound(span, &ty, trait_name, pname);
+                        self.check_trait_bound_subst(span, &ty, trait_name, pname, Some(&subst));
                     }
                 }
                 let arg_tys: Vec<Type> = tpl
