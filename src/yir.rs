@@ -242,6 +242,11 @@ impl YirModule {
             "yev_rt_udp_set_broadcast",
             "yev_rt_udp_get_broadcast",
             "yev_rt_udp_set_ttl",
+            "yev_rt_udp_set_ecn",
+            "yev_rt_udp_get_ecn",
+            "yev_rt_udp_set_recv_ecn",
+            "yev_rt_udp_recv_from_ecn",
+            "yev_rt_udp_last_recv_ecn",
             "yev_rt_udp_get_ttl",
             "yev_rt_udp_set_multicast_ttl",
             "yev_rt_udp_set_multicast_loop",
@@ -294,6 +299,14 @@ impl YirModule {
             "yev_rt_udp_join_multicast6",
             "yev_rt_udp_leave_multicast6",
             "yev_rt_sock_family",
+            "yev_rt_net_nss_hosts",
+            "yev_rt_net_sort_addresses",
+            "yev_rt_net_connect_errors",
+            "yev_rt_sock_open",
+            "yev_rt_sock_bind",
+            "yev_rt_sock_listen",
+            "yev_rt_sock_connect",
+            "yev_rt_udp_recv_batch_from",
             "yev_rt_rename_file",
             "yev_rt_io_read_file",
             "yev_rt_io_read_range",
@@ -319,6 +332,7 @@ impl YirModule {
             "yev_rt_io_close_fd",
             "yev_rt_io_fsync_fd",
             "yev_rt_io_ftruncate",
+            "yev_rt_io_thread_id",
             "yev_rt_fsync_file",
             "yev_rt_fsync_dir",
             "yev_rt_list_dir",
@@ -361,6 +375,14 @@ impl YirModule {
             "yev_rt_channel_poll_begin",
             "yev_rt_channel_poll_end",
             "yev_rt_task_done",
+            "yev_rt_recover_new",
+            "yev_rt_recover_arm",
+            "yev_rt_recover_disarm",
+            "yev_rt_recover_kill",
+            "yev_rt_recover_message",
+            "yev_rt_recover_safepoint",
+            "yev_rt_recover_set_reply",
+            "yev_rt_recover_close_reply",
         ];
         for f in &self.fns {
             if matches!(f.ret, Type::Ref(_, _)) {
@@ -668,9 +690,13 @@ struct Lower<'a> {
     ret_ty: Type,
     self_type: Option<String>,
     /// (label, continue, break, defer-frame depth of the loop
-    /// body block). A labeled break/continue targets the matching
-    /// entry; its defer depth makes inner scopes' defers run too.
-    loops: Vec<(Option<String>, String, String, usize)>,
+    /// body block, scope depth whose locals drop on exit). A
+    /// labeled break/continue targets the matching entry; its
+    /// defer depth makes inner scopes' defers run too, and its
+    /// scope depth makes locals declared inside the loop (the
+    /// loop variable scope included) run their destructors on
+    /// break/continue instead of leaking them.
+    loops: Vec<(Option<String>, String, String, usize, usize)>,
     /// Generator for-each loops currently being lowered:
     /// (index into `loops`, generator box local, element type).
     /// A `break`/`return`/`?` that leaves such a loop must close
@@ -844,7 +870,7 @@ pub fn lower(prog: &Program, checker: &mut Checker) -> YirModule {
             Item::Fn(f) if f.type_params.is_empty() => {
                 let key = checker
                     .overload_decl_keys
-                    .get(&(f.span.line, f.span.col))
+                    .get(&(f.span.line, f.span.col, f.name.clone()))
                     .cloned()
                     .unwrap_or_else(|| f.name.clone());
                 let (f, lifted) = lower_fn(
@@ -1105,7 +1131,15 @@ pub fn lower(prog: &Program, checker: &mut Checker) -> YirModule {
             break;
         }
     }
-    YirModule { fns }
+    let mut module = YirModule { fns };
+    // `tailrec` is a language guarantee (constant
+    // stack), not an optimisation: eliminate self tail
+    // calls here so every build/run/trace path gets it.
+    // (The `run` path previously skipped this and a
+    // deep tailrec segfaulted under `yevc run` while
+    // the same program worked under `yevc build`.)
+    crate::opt::eliminate_tail_calls(&mut module);
+    module
 }
 
 fn lower_fn(
@@ -1321,6 +1355,14 @@ impl<'a> Lower<'a> {
                     self.emit_drop_local(v.id, &v.ty.clone());
                 }
             }
+        }
+    }
+
+    /// Drop every owned local in scopes at or below
+    /// `depth` (innermost first), for break/continue exits.
+    fn drop_scopes_from(&mut self, depth: usize) {
+        for idx in (depth..self.scopes.len()).rev() {
+            self.drop_scope_locals(idx);
         }
     }
 
@@ -1738,6 +1780,21 @@ impl<'a> Lower<'a> {
         t
     }
 
+    /// Brutal-kill safepoint (closure batch 27-a): emitted
+    /// at every loop head. The runtime fast path is one
+    /// load and test when no kill is pending; when a kill
+    /// is pending for an armed control on this thread it
+    /// longjmps into that control and never returns.
+    fn emit_safepoint(&mut self) {
+        let t = self.temp(Type::Unit);
+        self.emit(Inst::RtCall(
+            t,
+            "yev_rt_recover_safepoint",
+            vec![],
+            Type::Unit,
+        ));
+    }
+
     fn sleep_1ms(&mut self) {
         let one = self.const_int(1);
         let slept = self.temp(Type::Unit);
@@ -2025,21 +2082,21 @@ impl<'a> Lower<'a> {
     fn loop_target(
         &self,
         label: &Option<String>,
-    ) -> Option<(Option<String>, String, String, usize)> {
+    ) -> Option<(Option<String>, String, String, usize, usize)> {
         self.loop_target_idx(label).map(|(_, target)| target)
     }
 
     fn loop_target_idx(
         &self,
         label: &Option<String>,
-    ) -> Option<(usize, (Option<String>, String, String, usize))> {
+    ) -> Option<(usize, (Option<String>, String, String, usize, usize))> {
         match label {
             Some(name) => self
                 .loops
                 .iter()
                 .enumerate()
                 .rev()
-                .find(|(_, (l, _, _, _))| l.as_deref() == Some(name.as_str()))
+                .find(|(_, (l, _, _, _, _))| l.as_deref() == Some(name.as_str()))
                 .map(|(idx, target)| (idx, target.clone())),
             None => self
                 .loops
@@ -2140,13 +2197,14 @@ impl<'a> Lower<'a> {
                                 }),
                             // Closure20-e: compound
                             // assignment through `dyn Trait`.
-                            Type::Dyn(trait_name) => crate::checker::operator_method_name(*op)
-                                .and_then(|method| {
+                            Type::Dyn(trait_name, _dyn_binds) => {
+                                crate::checker::operator_method_name(*op).and_then(|method| {
                                     self.checker
-                                        .dyn_operator_sig(trait_name, method)
+                                        .dyn_operator_sig(trait_name, _dyn_binds, method)
                                         .filter(|sig| sig.params.len() == 2 && !sig.is_async)
                                         .map(|sig| (method, sig))
-                                }),
+                                })
+                            }
                             _ => None,
                         };
                         if let Some((method, sig)) = op_method {
@@ -2205,8 +2263,11 @@ impl<'a> Lower<'a> {
                 self.emit(Inst::Label(l));
             }
             Stmt::Break(label, _) => {
-                if let Some((target_idx, (_, _, brk, defer_depth))) = self.loop_target_idx(label) {
+                if let Some((target_idx, (_, _, brk, defer_depth, scope_depth))) =
+                    self.loop_target_idx(label)
+                {
                     self.run_defers_from(defer_depth);
+                    self.drop_scopes_from(scope_depth);
                     // Breaking out of a generator for-each loop
                     // (or an outer loop from inside one) closes
                     // and joins the producer(s) being left.
@@ -2217,8 +2278,11 @@ impl<'a> Lower<'a> {
                 }
             }
             Stmt::Continue(label, _) => {
-                if let Some((target_idx, (_, cont, _, defer_depth))) = self.loop_target_idx(label) {
+                if let Some((target_idx, (_, cont, _, defer_depth, scope_depth))) =
+                    self.loop_target_idx(label)
+                {
                     self.run_defers_from(defer_depth);
+                    self.drop_scopes_from(scope_depth);
                     // Continuing an outer loop leaves any inner
                     // generator loop; continuing the generator
                     // loop itself keeps its producer running.
@@ -2264,6 +2328,7 @@ impl<'a> Lower<'a> {
                 let end_l = self.label("while_end");
                 self.emit(Inst::Br(cond_l.clone()));
                 self.emit(Inst::Label(cond_l.clone()));
+                self.emit_safepoint();
                 let (c, _) = self.expr(cond, Some(&Type::Bool));
                 self.emit(Inst::BrCond(c, body_l.clone(), end_l.clone()));
                 self.emit(Inst::Label(body_l));
@@ -2272,6 +2337,7 @@ impl<'a> Lower<'a> {
                     cond_l.clone(),
                     end_l.clone(),
                     self.defers.len(),
+                    self.scopes.len(),
                 ));
                 self.block(body, None);
                 self.loops.pop();
@@ -2300,6 +2366,7 @@ impl<'a> Lower<'a> {
                 let end_l = self.label("for_end");
                 self.emit(Inst::Br(cond_l.clone()));
                 self.emit(Inst::Label(cond_l.clone()));
+                self.emit_safepoint();
                 let cur = self.temp(var_ty.clone());
                 self.emit(Inst::LoadLocal(cur, var_id));
                 let end = self.temp(var_ty.clone());
@@ -2329,6 +2396,7 @@ impl<'a> Lower<'a> {
                     inc_l.clone(),
                     end_l.clone(),
                     self.defers.len(),
+                    self.scopes.len() - 1,
                 ));
                 self.block(body, None);
                 self.loops.pop();
@@ -2405,6 +2473,7 @@ impl<'a> Lower<'a> {
                     let end_l = self.label("foreach_end");
                     self.emit(Inst::Br(cond_l.clone()));
                     self.emit(Inst::Label(cond_l.clone()));
+                    self.emit_safepoint();
                     let len_t = self.temp(Type::Int);
                     self.emit(Inst::RtCall(
                         len_t,
@@ -2452,6 +2521,7 @@ impl<'a> Lower<'a> {
                         inc_l.clone(),
                         end_l.clone(),
                         self.defers.len(),
+                        self.scopes.len() - 1,
                     ));
                     self.block(body, None);
                     self.loops.pop();
@@ -2564,6 +2634,7 @@ impl<'a> Lower<'a> {
         let end_l = self.label("gen_foreach_end");
         self.emit(Inst::Br(cond_l.clone()));
         self.emit(Inst::Label(cond_l.clone()));
+        self.emit_safepoint();
         let box_t = self.temp(Type::Int);
         self.emit(Inst::LoadLocal(box_t, gen_id));
         let val_t = self.generator_next_box(box_t, elem);
@@ -2593,6 +2664,7 @@ impl<'a> Lower<'a> {
             cond_l.clone(),
             cleanup_l.clone(),
             self.defers.len(),
+            self.scopes.len() - 1,
         ));
         self.gen_loops
             .push((self.loops.len() - 1, gen_id, elem.clone()));
@@ -3023,8 +3095,11 @@ impl<'a> Lower<'a> {
                 // Closure20-e: index place through
                 // `dyn Trait` (`g[i] = v` / `g[i] op= v`
                 // call the trait object's `set`/`get`).
-                if let Type::Dyn(trait_name) = base_ty.deref_ty() {
-                    if let Some(sig) = self.checker.dyn_operator_sig(&trait_name, "set") {
+                if let Type::Dyn(trait_name, _dyn_binds) = base_ty.deref_ty() {
+                    if let Some(sig) =
+                        self.checker
+                            .dyn_operator_sig(&trait_name, &_dyn_binds, "set")
+                    {
                         if sig.params.len() == 3 && !sig.is_async {
                             let idx_ty = sig.params[1].deref_ty();
                             let (idx_t, idx_actual) = self.expr(idx, Some(&idx_ty));
@@ -3292,12 +3367,13 @@ impl<'a> Lower<'a> {
         &mut self,
         base_t: Temp,
         trait_name: &str,
+        binds: &[(String, Type)],
         method: &str,
         args: Vec<(Temp, Type)>,
     ) -> Option<(Temp, Type)> {
         let methods = self.checker.dyn_trait_methods(trait_name);
         let idx = methods.iter().position(|m| m == method)?;
-        let sig = self.checker.dyn_operator_sig(trait_name, method)?;
+        let sig = self.checker.dyn_operator_sig(trait_name, binds, method)?;
         let fn_t = self.temp(Type::Int);
         self.emit(Inst::FieldLoad(fn_t, base_t, idx + 1, Type::Int));
         let recv_t = self.temp(Type::Int);
@@ -3316,7 +3392,7 @@ impl<'a> Lower<'a> {
             // concrete value (`&V` for `&Self`) already
             // points at the concrete value and passes
             // unchanged.
-            if matches!(pty_deref, Type::Dyn(_)) && matches!(aty.deref_ty(), Type::Dyn(_)) {
+            if matches!(pty_deref, Type::Dyn(..)) && matches!(aty.deref_ty(), Type::Dyn(..)) {
                 let val_t = self.temp(Type::Int);
                 self.emit(Inst::FieldLoad(val_t, at, 0, Type::Int));
                 at = val_t;
@@ -3327,7 +3403,7 @@ impl<'a> Lower<'a> {
         let ret = sig.ret.clone();
         let t = self.temp(ret.clone());
         self.emit(Inst::CallPtr(t, fn_t, arg_temps, arg_tys, ret.clone()));
-        if matches!(&ret, Type::Dyn(n) if n == trait_name) {
+        if matches!(&ret, Type::Dyn(n, _) if n == trait_name) {
             let box_t = self.temp(ret.clone());
             self.emit(Inst::AllocBox(box_t, methods.len() + 1));
             self.emit(Inst::FieldStore(box_t, 0, t));
@@ -3348,7 +3424,7 @@ impl<'a> Lower<'a> {
         method: &str,
         arg_temps: Vec<Temp>,
     ) -> Option<(Temp, Type)> {
-        if let Type::Dyn(trait_name) = base_ty.deref_ty() {
+        if let Type::Dyn(trait_name, _dyn_binds) = base_ty.deref_ty() {
             let args: Vec<(Temp, Type)> = arg_temps
                 .into_iter()
                 .map(|t| {
@@ -3356,7 +3432,7 @@ impl<'a> Lower<'a> {
                     (t, ty)
                 })
                 .collect();
-            return self.dyn_call_temp(base_t, &trait_name, method, args);
+            return self.dyn_call_temp(base_t, &trait_name, &_dyn_binds, method, args);
         }
         let owner = match base_ty.deref_ty() {
             Type::Named(owner) => owner,
@@ -3616,7 +3692,21 @@ impl<'a> Lower<'a> {
                 Type::Array(Box::new(elem), n)
             }
             TypeExpr::Generic(name, args, _) if name == "$dyn" => match args.first() {
-                Some(TypeExpr::Named(n, _)) => Type::Dyn(n.clone()),
+                Some(TypeExpr::Named(n, _)) => {
+                    let mut binds: Vec<(String, Type)> = Vec::new();
+                    for arg in args.iter().skip(1) {
+                        if let TypeExpr::Generic(bname, bargs, _) = arg {
+                            if bname == "$assoc_bind" && bargs.len() == 2 {
+                                if let TypeExpr::Named(aname, _) = &bargs[0] {
+                                    let ty = self.resolve(&bargs[1]);
+                                    binds.push((aname.clone(), ty));
+                                }
+                            }
+                        }
+                    }
+                    binds.sort_by(|a, b| a.0.cmp(&b.0));
+                    Type::Dyn(n.clone(), binds)
+                }
                 _ => Type::Error,
             },
             TypeExpr::Generic(name, args, _) if name == "$assoc" => {
@@ -3639,17 +3729,30 @@ impl<'a> Lower<'a> {
                     owner.clone()
                 };
                 self.checker
-                    .assoc_impls
-                    .iter()
-                    .find(|((_, o, a), _)| {
-                        (o == &concrete_owner
-                            || o.as_str()
-                                == crate::checker::Checker::base_owner_name(&concrete_owner))
-                            && *a == assoc
-                    })
-                    .map(|(_, t)| t.clone())
+                    .assoc_type_of(&Type::Named(concrete_owner), &assoc)
                     .unwrap_or(Type::Error)
             }
+            TypeExpr::Generic(name, args, _) if name == "$assoc_owner" => {
+                let assoc = match args.get(1) {
+                    Some(TypeExpr::Named(n, _)) => n.clone(),
+                    _ => String::new(),
+                };
+                let owner_ty = match args.first() {
+                    Some(owner) => self.resolve(owner),
+                    None => Type::Error,
+                };
+                self.checker
+                    .assoc_type_of(&owner_ty, &assoc)
+                    .unwrap_or(Type::Error)
+            }
+            TypeExpr::Generic(name, args, span) if name == "$pure_fn" => match args.first() {
+                Some(TypeExpr::Fn(params, ret, _)) => {
+                    let ps: Vec<Type> = params.iter().map(|t| self.resolve(t)).collect();
+                    let r = self.resolve(ret);
+                    Type::Fn(false, ps, Box::new(r))
+                }
+                _ => Type::Error,
+            },
             TypeExpr::Generic(name, args, span) if name == "$async_fn" => match args.first() {
                 Some(TypeExpr::Fn(params, ret, _)) => {
                     let ps: Vec<Type> = params.iter().map(|t| self.resolve(t)).collect();
@@ -3836,10 +3939,12 @@ impl<'a> Lower<'a> {
                 }
                 // Closure20-e: index read through
                 // `dyn Trait` in borrowed position.
-                if let Some(Type::Dyn(trait_name)) = self.guess_ty(base).map(|t| t.deref_ty()) {
+                if let Some(Type::Dyn(trait_name, _dyn_binds)) =
+                    self.guess_ty(base).map(|t| t.deref_ty())
+                {
                     if self
                         .checker
-                        .dyn_operator_sig(&trait_name, "get")
+                        .dyn_operator_sig(&trait_name, &_dyn_binds, "get")
                         .map(|sig| sig.params.len() == 2 && !sig.is_async)
                         .unwrap_or(false)
                     {
@@ -3876,9 +3981,9 @@ impl<'a> Lower<'a> {
 
     fn expr(&mut self, e: &Expr, expected: Option<&Type>) -> (Temp, Type) {
         let (t, ty) = self.expr_inner(e, expected);
-        if let Some(Type::Dyn(trait_name)) = expected {
+        if let Some(Type::Dyn(trait_name, _dyn_binds)) = expected {
             if let Type::Named(owner) = &ty {
-                return self.wrap_dyn(t, owner, trait_name);
+                return self.wrap_dyn(t, owner, trait_name, _dyn_binds);
             }
         }
         (t, ty)
@@ -3886,9 +3991,15 @@ impl<'a> Lower<'a> {
 
     /// Box a concrete value as `dyn Trait`:
     /// [value, method fn ptrs in trait order].
-    fn wrap_dyn(&mut self, value_t: Temp, owner: &str, trait_name: &str) -> (Temp, Type) {
+    fn wrap_dyn(
+        &mut self,
+        value_t: Temp,
+        owner: &str,
+        trait_name: &str,
+        binds: &[(String, Type)],
+    ) -> (Temp, Type) {
         let methods = self.checker.dyn_trait_methods(trait_name);
-        let dyn_ty = Type::Dyn(trait_name.to_string());
+        let dyn_ty = Type::Dyn(trait_name.to_string(), binds.to_vec());
         let box_t = self.temp(dyn_ty.clone());
         self.emit(Inst::AllocBox(box_t, methods.len() + 1));
         self.emit(Inst::FieldStore(box_t, 0, value_t));
@@ -3997,7 +4108,7 @@ impl<'a> Lower<'a> {
             ExprKind::Unary(op, inner) => match op {
                 UnOp::Neg | UnOp::Not | UnOp::BitNot
                     if matches!(self.guess_ty(inner).map(|t| t.deref_ty()), Some(Type::Named(owner)) if self.checker.lookup_method(&owner, match *op { UnOp::Neg => "neg", UnOp::Not => "not", _ => "bitnot" }).is_some())
-                        || matches!(self.guess_ty(inner).map(|t| t.deref_ty()), Some(Type::Dyn(trait_name)) if self.checker.dyn_operator_sig(&trait_name, match *op { UnOp::Neg => "neg", UnOp::Not => "not", _ => "bitnot" }).map(|sig| sig.params.len() == 1 && !sig.is_async).unwrap_or(false)) =>
+                        || matches!(self.guess_ty(inner).map(|t| t.deref_ty()), Some(Type::Dyn(trait_name, _dyn_binds)) if self.checker.dyn_operator_sig(&trait_name, &_dyn_binds, match *op { UnOp::Neg => "neg", UnOp::Not => "not", _ => "bitnot" }).map(|sig| sig.params.len() == 1 && !sig.is_async).unwrap_or(false)) =>
                 {
                     let method = match *op {
                         UnOp::Neg => "neg",
@@ -4076,16 +4187,18 @@ impl<'a> Lower<'a> {
                     // Closure20-e: binary operator
                     // through `dyn Trait`, including the
                     // `!=` fallback to `!eq(...)`.
-                    if let Some(Type::Dyn(trait_name)) = self.guess_ty(lhs).map(|t| t.deref_ty()) {
+                    if let Some(Type::Dyn(trait_name, _dyn_binds)) =
+                        self.guess_ty(lhs).map(|t| t.deref_ty())
+                    {
                         let has = self
                             .checker
-                            .dyn_operator_sig(&trait_name, method)
+                            .dyn_operator_sig(&trait_name, &_dyn_binds, method)
                             .map(|sig| sig.params.len() == 2 && !sig.is_async)
                             .unwrap_or(false);
                         if has {
                             let wants_ref = self
                                 .checker
-                                .dyn_operator_sig(&trait_name, method)
+                                .dyn_operator_sig(&trait_name, &_dyn_binds, method)
                                 .map(|sig| matches!(sig.params.get(1), Some(Type::Ref(_, _))))
                                 .unwrap_or(false);
                             let arg = if wants_ref
@@ -4110,7 +4223,7 @@ impl<'a> Lower<'a> {
                         if *op == BinOp::NotEq
                             && self
                                 .checker
-                                .dyn_operator_sig(&trait_name, "eq")
+                                .dyn_operator_sig(&trait_name, &_dyn_binds, "eq")
                                 .map(|sig| sig.params.len() == 2 && !sig.is_async)
                                 .unwrap_or(false)
                         {
@@ -4344,10 +4457,12 @@ impl<'a> Lower<'a> {
                 }
                 // Closure20-e: index read through
                 // `dyn Trait` in value position.
-                if let Some(Type::Dyn(trait_name)) = self.guess_ty(base).map(|t| t.deref_ty()) {
+                if let Some(Type::Dyn(trait_name, _dyn_binds)) =
+                    self.guess_ty(base).map(|t| t.deref_ty())
+                {
                     if self
                         .checker
-                        .dyn_operator_sig(&trait_name, "get")
+                        .dyn_operator_sig(&trait_name, &_dyn_binds, "get")
                         .map(|sig| sig.params.len() == 2 && !sig.is_async)
                         .unwrap_or(false)
                     {
@@ -4781,6 +4896,12 @@ impl<'a> Lower<'a> {
             ExprKind::Int(_) => Some(Type::Int),
             ExprKind::Float(_) => Some(Type::Float),
             ExprKind::Num(v) => Some(num_value_type(*v)),
+            // Closure 26-a: associated constants guess
+            // their type, so Int128::MAX == x dispatches
+            // to the wide comparison, not pointer equality.
+            ExprKind::Qualified(parts) if parts.len() == 2 => {
+                associated_const(&parts[0], &parts[1]).map(|(ty, _)| ty)
+            }
             ExprKind::Str(_) => Some(Type::Str),
             ExprKind::Bool(_) => Some(Type::Bool),
             ExprKind::Name(name) => self
@@ -4870,9 +4991,9 @@ impl<'a> Lower<'a> {
                     .map(|(_, sig)| sig.ret),
                 // Closure20-e: dyn index read guesses
                 // the trait `get` return type.
-                Type::Dyn(trait_name) => self
+                Type::Dyn(trait_name, _dyn_binds) => self
                     .checker
-                    .dyn_operator_sig(&trait_name, "get")
+                    .dyn_operator_sig(&trait_name, &_dyn_binds, "get")
                     .filter(|sig| sig.params.len() == 2 && !sig.is_async)
                     .map(|sig| sig.ret),
                 _ => None,
@@ -4908,10 +5029,10 @@ impl<'a> Lower<'a> {
                     let bt = self.guess_ty(base)?.deref_ty();
                     // Closure20-e: dyn method call
                     // guesses the trait return type.
-                    if let Type::Dyn(trait_name) = &bt {
+                    if let Type::Dyn(trait_name, _dyn_binds) = &bt {
                         return self
                             .checker
-                            .dyn_operator_sig(trait_name, method)
+                            .dyn_operator_sig(trait_name, _dyn_binds, method)
                             .map(|sig| sig.ret);
                     }
                     let owner = match &bt {
@@ -5028,11 +5149,13 @@ impl<'a> Lower<'a> {
                         }
                     }
                     match name.as_str() {
-                        "to_string" | "input" | "arg" | "char_string" | "byte_string"
-                        | "tcp_recv" | "os_random" | "udp_recv" | "udp_recv_from"
-                        | "udp_peer_host" | "net_resolve" | "net_parse_ip" | "net_error_string"
-                        | "net_hostname" | "tcp_peer_host" | "tcp_local_host" | "tcp_recv_n"
-                        | "udp_local_host" | "udp_peek" => Some(Type::Str),
+                        "to_string" | "debug_render" | "input" | "arg" | "char_string"
+                        | "byte_string" | "tcp_recv" | "os_random" | "udp_recv"
+                        | "udp_recv_from" | "udp_peer_host" | "net_resolve" | "net_parse_ip"
+                        | "net_error_string" | "net_hostname" | "tcp_peer_host"
+                        | "tcp_local_host" | "tcp_recv_n" | "udp_local_host" | "udp_peek" => {
+                            Some(Type::Str)
+                        }
                         "udp_connect"
                         | "udp_send"
                         | "udp_send_to"
@@ -5054,6 +5177,8 @@ impl<'a> Lower<'a> {
                         | "udp_disconnect"
                         | "udp_set_broadcast"
                         | "udp_set_ttl"
+                        | "udp_set_ecn"
+                        | "udp_set_recv_ecn"
                         | "udp_set_multicast_ttl"
                         | "udp_set_multicast_loop"
                         | "udp_join_multicast"
@@ -5106,8 +5231,22 @@ impl<'a> Lower<'a> {
                         "toUInt32" => Some(Type::UInt32),
                         "toUInt64" => Some(Type::UInt64),
                         "toFloat32" => Some(Type::Float32),
+                        // Closure 26-a: wide conversions were
+                        // missing here, so `toInt128(7) + 1i128`
+                        // fell through to a checked pointer add
+                        // and the assembler rejected the
+                        // Int128::MAX comparison it emitted.
+                        "toInt128" => Some(Type::Int128),
+                        "toUInt128" => Some(Type::UInt128),
+                        "toFloat16" => Some(Type::Float16),
                         "toChar" => Some(Type::Char),
                         "cancel_token" => Some(Type::Named("CancelToken".to_string())),
+                        "__yev_recover_new" | "__yev_recover_arm" => Some(Type::Int),
+                        "__yev_recover_kill" => Some(Type::Bool),
+                        "__yev_recover_message" => Some(Type::Str),
+                        "__yev_recover_disarm"
+                        | "__yev_recover_set_reply"
+                        | "__yev_recover_close_reply" => Some(Type::Unit),
                         "sleep_cancellable" => Some(Type::Bool),
                         _ if crate::checker::io_builtin(name).is_some() => {
                             crate::checker::io_builtin(name)
@@ -5142,6 +5281,194 @@ impl<'a> Lower<'a> {
     fn borrow_of(&mut self, inner: &Expr) -> (Temp, Type) {
         let (t, ty) = self.expr_borrowed(inner);
         (t, ty.deref_ty())
+    }
+
+    /// Structural equality of two temps of type `ty`
+    /// (`==` on List/Array/Option/Result/Tuple and on
+    /// containers of derive-Eq named types). Scalars and
+    /// String keep their existing comparisons; a named
+    /// type dispatches to its `eq` method.
+    fn deep_eq(&mut self, lt: Temp, rt: Temp, ty: &Type) -> Temp {
+        match ty.deref_ty() {
+            Type::Str => {
+                let t = self.temp(Type::Bool);
+                self.emit(Inst::RtCall(
+                    t,
+                    "yev_rt_string_eq",
+                    vec![lt, rt],
+                    Type::Bool,
+                ));
+                t
+            }
+            Type::Int128 | Type::UInt128 => self.i128_binary(BinOp::Eq, lt, rt, ty.deref_ty()).0,
+            Type::Float16 => self.f16_binary(BinOp::Eq, lt, rt).0,
+            Type::List(elem) | Type::Array(elem, _) => {
+                let elem = (*elem).clone();
+                let list_ty = ty.deref_ty();
+                let result_id = self.new_local(Type::Bool);
+                let llen = self.temp(Type::Int);
+                self.emit(Inst::RtCall(llen, "yev_rt_list_len", vec![lt], Type::Int));
+                let rlen = self.temp(Type::Int);
+                self.emit(Inst::RtCall(rlen, "yev_rt_list_len", vec![rt], Type::Int));
+                let same_len = self.temp(Type::Bool);
+                self.emit(Inst::Bin(same_len, BinOp::Eq, llen, rlen, Type::Int));
+                self.emit(Inst::StoreLocal(result_id, same_len));
+                let idx_id = self.new_local(Type::Int);
+                let zero = self.const_int(0);
+                self.emit(Inst::StoreLocal(idx_id, zero));
+                let l_id = self.new_local(list_ty.clone());
+                self.emit(Inst::StoreLocal(l_id, lt));
+                let r_id = self.new_local(list_ty.clone());
+                self.emit(Inst::StoreLocal(r_id, rt));
+                let cond_l = self.label("deep_eq_cond");
+                let body_l = self.label("deep_eq_body");
+                let end_l = self.label("deep_eq_end");
+                self.emit(Inst::Br(cond_l.clone()));
+                self.emit(Inst::Label(cond_l.clone()));
+                let ok = self.temp(Type::Bool);
+                self.emit(Inst::LoadLocal(ok, result_id));
+                let idx = self.temp(Type::Int);
+                self.emit(Inst::LoadLocal(idx, idx_id));
+                let l_now = self.temp(list_ty.clone());
+                self.emit(Inst::LoadLocal(l_now, l_id));
+                let len_now = self.temp(Type::Int);
+                self.emit(Inst::RtCall(
+                    len_now,
+                    "yev_rt_list_len",
+                    vec![l_now],
+                    Type::Int,
+                ));
+                let in_range = self.temp(Type::Bool);
+                self.emit(Inst::Bin(in_range, BinOp::Lt, idx, len_now, Type::Int));
+                // Short-circuit: only enter the body when
+                // still equal and in range.
+                let check_l = self.label("deep_eq_check");
+                self.emit(Inst::BrCond(ok, check_l.clone(), end_l.clone()));
+                self.emit(Inst::Label(check_l));
+                self.emit(Inst::BrCond(in_range, body_l.clone(), end_l.clone()));
+                self.emit(Inst::Label(body_l));
+                let idx = self.temp(Type::Int);
+                self.emit(Inst::LoadLocal(idx, idx_id));
+                let l_now = self.temp(list_ty.clone());
+                self.emit(Inst::LoadLocal(l_now, l_id));
+                let le = self.temp(elem.clone());
+                self.emit(Inst::RtCall(
+                    le,
+                    "yev_rt_list_get",
+                    vec![l_now, idx],
+                    elem.clone(),
+                ));
+                let idx2 = self.temp(Type::Int);
+                self.emit(Inst::LoadLocal(idx2, idx_id));
+                let r_now = self.temp(list_ty.clone());
+                self.emit(Inst::LoadLocal(r_now, r_id));
+                let re = self.temp(elem.clone());
+                self.emit(Inst::RtCall(
+                    re,
+                    "yev_rt_list_get",
+                    vec![r_now, idx2],
+                    elem.clone(),
+                ));
+                let eq = self.deep_eq(le, re, &elem);
+                self.emit(Inst::StoreLocal(result_id, eq));
+                let idx = self.temp(Type::Int);
+                self.emit(Inst::LoadLocal(idx, idx_id));
+                let one = self.const_int(1);
+                let next = self.temp(Type::Int);
+                self.emit(Inst::Bin(next, BinOp::Add, idx, one, Type::Int));
+                self.emit(Inst::StoreLocal(idx_id, next));
+                self.emit(Inst::Br(cond_l));
+                self.emit(Inst::Label(end_l));
+                let t = self.temp(Type::Bool);
+                self.emit(Inst::LoadLocal(t, result_id));
+                t
+            }
+            Type::Option(elem) => {
+                let elem = (*elem).clone();
+                self.tagged_eq(lt, rt, &[(1, elem)])
+            }
+            Type::Result(ok, err) => {
+                let (ok, err) = ((*ok).clone(), (*err).clone());
+                self.tagged_eq(lt, rt, &[(0, ok), (1, err)])
+            }
+            Type::Tuple(ts) => {
+                let result_id = self.new_local(Type::Bool);
+                let yes = self.const_bool(true);
+                self.emit(Inst::StoreLocal(result_id, yes));
+                for (i, elem) in ts.iter().enumerate() {
+                    let le = self.temp(elem.clone());
+                    self.emit(Inst::FieldLoad(le, lt, i, elem.clone()));
+                    let re = self.temp(elem.clone());
+                    self.emit(Inst::FieldLoad(re, rt, i, elem.clone()));
+                    let eq = self.deep_eq(le, re, elem);
+                    let cur = self.temp(Type::Bool);
+                    self.emit(Inst::LoadLocal(cur, result_id));
+                    let both = self.temp(Type::Bool);
+                    self.emit(Inst::Bin(both, BinOp::BitAnd, cur, eq, Type::Bool));
+                    self.emit(Inst::StoreLocal(result_id, both));
+                }
+                let t = self.temp(Type::Bool);
+                self.emit(Inst::LoadLocal(t, result_id));
+                t
+            }
+            Type::Named(owner) => {
+                match self.method_call_temp(lt, &Type::Named(owner.clone()), "eq", vec![rt]) {
+                    Some((t, _)) => t,
+                    None => {
+                        let t = self.temp(Type::Bool);
+                        self.emit(Inst::Bin(t, BinOp::Eq, lt, rt, Type::Named(owner)));
+                        t
+                    }
+                }
+            }
+            other => {
+                let t = self.temp(Type::Bool);
+                self.emit(Inst::Bin(t, BinOp::Eq, lt, rt, other));
+                t
+            }
+        }
+    }
+
+    /// Equality of tagged boxes (Option/Result): tags
+    /// must match, and the payload of the present variant
+    /// must be structurally equal.
+    fn tagged_eq(&mut self, lt: Temp, rt: Temp, variants: &[(i64, Type)]) -> Temp {
+        let result_id = self.new_local(Type::Bool);
+        let ltag = self.temp(Type::Int);
+        self.emit(Inst::FieldLoad(ltag, lt, 0, Type::Int));
+        let rtag = self.temp(Type::Int);
+        self.emit(Inst::FieldLoad(rtag, rt, 0, Type::Int));
+        let same = self.temp(Type::Bool);
+        self.emit(Inst::Bin(same, BinOp::Eq, ltag, rtag, Type::Int));
+        self.emit(Inst::StoreLocal(result_id, same));
+        let end_l = self.label("tagged_eq_end");
+        for (tag, elem) in variants {
+            let ltag = self.temp(Type::Int);
+            self.emit(Inst::FieldLoad(ltag, lt, 0, Type::Int));
+            let want = self.const_int(*tag);
+            let is_it = self.temp(Type::Bool);
+            self.emit(Inst::Bin(is_it, BinOp::Eq, ltag, want, Type::Int));
+            let arm_l = self.label("tagged_eq_arm");
+            let next_l = self.label("tagged_eq_next");
+            self.emit(Inst::BrCond(is_it, arm_l.clone(), next_l.clone()));
+            self.emit(Inst::Label(arm_l));
+            let le = self.temp(elem.clone());
+            self.emit(Inst::FieldLoad(le, lt, 1, elem.clone()));
+            let re = self.temp(elem.clone());
+            self.emit(Inst::FieldLoad(re, rt, 1, elem.clone()));
+            let eq = self.deep_eq(le, re, elem);
+            let cur = self.temp(Type::Bool);
+            self.emit(Inst::LoadLocal(cur, result_id));
+            let both = self.temp(Type::Bool);
+            self.emit(Inst::Bin(both, BinOp::BitAnd, cur, eq, Type::Bool));
+            self.emit(Inst::StoreLocal(result_id, both));
+            self.emit(Inst::Br(end_l.clone()));
+            self.emit(Inst::Label(next_l));
+        }
+        self.emit(Inst::Label(end_l));
+        let t = self.temp(Type::Bool);
+        self.emit(Inst::LoadLocal(t, result_id));
+        t
     }
 
     fn binary(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr) -> (Temp, Type) {
@@ -5184,7 +5511,25 @@ impl<'a> Lower<'a> {
                 let (lt, lty) = self.expr_borrowed(lhs);
                 let (rt, _) = self.expr_borrowed(rhs);
                 let operand_ty = lty.deref_ty();
-                if operand_ty == Type::Str
+                if matches!(op, BinOp::Eq | BinOp::NotEq)
+                    && matches!(
+                        operand_ty,
+                        Type::List(_)
+                            | Type::Array(_, _)
+                            | Type::Option(_)
+                            | Type::Result(_, _)
+                            | Type::Tuple(_)
+                    )
+                {
+                    let eq = self.deep_eq(lt, rt, &operand_ty);
+                    if op == BinOp::Eq {
+                        (eq, Type::Bool)
+                    } else {
+                        let t = self.temp(Type::Bool);
+                        self.emit(Inst::Not(t, eq));
+                        (t, Type::Bool)
+                    }
+                } else if operand_ty == Type::Str
                     && matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
                 {
                     let cmp = self.temp(Type::Int);
@@ -5418,6 +5763,16 @@ impl<'a> Lower<'a> {
                 return (t, ty);
             }
             if let Some((ty, value)) = associated_const(owner, variant) {
+                // Int128/UInt128 constants are boxed
+                // [lo, hi] like every wide value (closure
+                // 26-a); a truncated ConstInt segfaulted.
+                if matches!(ty, Type::Int128 | Type::UInt128) {
+                    if let AssocConst::Int(v) = value {
+                        let lo = self.const_int(v as i64);
+                        let hi = self.const_int((v >> 64) as i64);
+                        return (self.box128(lo, hi, ty.clone()), ty);
+                    }
+                }
                 let t = self.temp(ty.clone());
                 match value {
                     AssocConst::Int(v) => self.emit(Inst::ConstInt(t, v as i64)),
@@ -6606,6 +6961,23 @@ impl<'a> Lower<'a> {
             .get(&(span.line, span.col, name.to_string()))
             .cloned()
             .unwrap_or_else(|| (name.to_string(), Vec::new()));
+        // Closure29-d: a generic trait method called
+        // through a bound with explicit type arguments
+        // records a `$trait$Trait$method` template; the
+        // concrete owner is the receiver's type here.
+        let template = if template.starts_with("$trait$") {
+            let method = template.rsplit('$').next().unwrap_or("").to_string();
+            match args
+                .first()
+                .and_then(|a| self.guess_ty(a))
+                .map(|t| t.deref_ty())
+            {
+                Some(Type::Named(owner)) => format!("{owner}${method}"),
+                _ => template,
+            }
+        } else {
+            template
+        };
         if name == "$reflect$typecheck" {
             // Closure24: the wrapper only carried
             // reflection type arguments for the
@@ -7225,6 +7597,143 @@ impl<'a> Lower<'a> {
         self.emit(Inst::Bin(t, op, a, b, ty));
         t
     }
+    /// High word sign-extending the signed 64-bit value in
+    /// `i` to 128 bits: all-ones when negative, else zero.
+    /// Used by float/integer -> Int128/UInt128 conversions
+    /// (a negative float wraps modulo 2^128 for UInt128).
+    fn sign_extend_hi(&mut self, i: Temp) -> Temp {
+        let sign = self.cmp64_c(BinOp::Lt, i, 0, true);
+        let neg = self.const_int(-1);
+        let zero = self.const_int(0);
+        let hi_id = self.new_local(Type::UInt64);
+        self.emit(Inst::StoreLocal(hi_id, zero));
+        let neg_l = self.label("conv128_neg");
+        let end_l = self.label("conv128_end");
+        self.emit(Inst::BrCond(sign, neg_l.clone(), end_l.clone()));
+        self.emit(Inst::Label(neg_l));
+        self.emit(Inst::StoreLocal(hi_id, neg));
+        self.emit(Inst::Br(end_l.clone()));
+        self.emit(Inst::Label(end_l));
+        let h = self.temp(Type::UInt64);
+        self.emit(Inst::LoadLocal(h, hi_id));
+        h
+    }
+    fn bool_bin(&mut self, op: BinOp, a: Temp, b: Temp) -> Temp {
+        let t = self.temp(Type::Bool);
+        self.emit(Inst::Bin(t, op, a, b, Type::Bool));
+        t
+    }
+
+    /// Closure29-d: direct `Float` -> `Int128`/`UInt128`
+    /// conversion. The old path converted through the
+    /// checked 64-bit `Int` conversion first, so a value
+    /// beyond `Int` magnitude (but well inside 128 bits,
+    /// e.g. `1.0e30`) panicked with conversion overflow.
+    /// A `Float` temp holds its IEEE 754 bit pattern, so
+    /// decompose it exactly: value = mantissa * 2^(exp -
+    /// 1075) with a 53-bit mantissa, shifted in 128 bits.
+    /// Semantics match the other checked conversions
+    /// (decision D5): truncation toward zero, overflow /
+    /// NaN / infinity panic `conversion overflow`. A
+    /// negative value converting to `UInt128` wraps
+    /// modulo 2^128, as before (closure28-e), now for
+    /// every magnitude below 2^128.
+    fn float_to_wide(&mut self, f: Temp, target: Type) -> Temp {
+        let signed_target = target == Type::Int128;
+        let neg = self.cmp64_c(BinOp::Lt, f, 0, true);
+        let exp_shifted = self.wbin_c(BinOp::Shr, f, 52);
+        let exp = self.wbin_c(BinOp::BitAnd, exp_shifted, 0x7ff);
+        let bad_exp = self.cmp64_c(BinOp::Eq, exp, 0x7ff, false);
+        self.panic_if(bad_exp, "conversion overflow");
+        let frac_mask = self.const_int((1i64 << 52) - 1);
+        let frac = self.wbin(BinOp::BitAnd, f, frac_mask);
+        let implicit = self.const_int(1i64 << 52);
+        let mantissa = self.wbin(BinOp::BitOr, frac, implicit);
+        // Shift amount s = exp - 1075 (signed).
+        let s = self.wbin_c(BinOp::Sub, exp, 1075);
+        // Magnitude overflow: mantissa is in [2^52, 2^53),
+        // so s > 75 always reaches 2^128. For Int128,
+        // s == 75 reaches 2^127: only exactly -2^127
+        // (mantissa == 2^52, negative) is in range.
+        let s_gt75 = self.cmp64_c(BinOp::Gt, s, 75, true);
+        let bad = if signed_target {
+            let s_eq75 = self.cmp64_c(BinOp::Eq, s, 75, true);
+            let m_ne = self.cmp64(BinOp::NotEq, mantissa, implicit, false);
+            let false_t = self.const_bool(false);
+            let not_neg = self.bool_bin(BinOp::Eq, neg, false_t);
+            let edge_bad = self.bool_bin(BinOp::Or, m_ne, not_neg);
+            let edge = self.bool_bin(BinOp::And, s_eq75, edge_bad);
+            self.bool_bin(BinOp::Or, s_gt75, edge)
+        } else {
+            s_gt75
+        };
+        self.panic_if(bad, "conversion overflow");
+        let lo_id = self.new_local(Type::UInt64);
+        let hi_id = self.new_local(Type::UInt64);
+        let zero = self.const_int(0);
+        self.emit(Inst::StoreLocal(lo_id, zero));
+        self.emit(Inst::StoreLocal(hi_id, zero));
+        let end_l = self.label("f2wide_end");
+        let normal_l = self.label("f2wide_normal");
+        let is_zero_exp = self.cmp64_c(BinOp::Eq, exp, 0, false);
+        // Zero / subnormal: magnitude below 1, truncates
+        // to zero (the locals already hold zero).
+        self.emit(Inst::BrCond(is_zero_exp, end_l.clone(), normal_l.clone()));
+        self.emit(Inst::Label(normal_l));
+        let left_l = self.label("f2wide_left");
+        let right_l = self.label("f2wide_right");
+        let s_nonneg = self.cmp64_c(BinOp::Ge, s, 0, true);
+        self.emit(Inst::BrCond(s_nonneg, left_l.clone(), right_l.clone()));
+        self.emit(Inst::Label(left_l));
+        {
+            let m_box = self.box128(mantissa, zero, Type::UInt128);
+            let c_box = self.box128(s, zero, Type::UInt128);
+            let (shifted, _) = self.i128_binary(BinOp::Shl, m_box, c_box, Type::UInt128);
+            let (lo, hi) = self.unbox128(shifted);
+            self.emit(Inst::StoreLocal(lo_id, lo));
+            self.emit(Inst::StoreLocal(hi_id, hi));
+        }
+        self.emit(Inst::Br(end_l.clone()));
+        self.emit(Inst::Label(right_l));
+        {
+            // s < 0: magnitude = mantissa >> -s, which is
+            // zero once -s reaches 53 (mantissa < 2^53).
+            let shift_l = self.label("f2wide_rshift");
+            let too_far = self.cmp64_c(BinOp::Le, s, -53, true);
+            self.emit(Inst::BrCond(too_far, end_l.clone(), shift_l.clone()));
+            self.emit(Inst::Label(shift_l));
+            let count = self.wbin(BinOp::Sub, zero, s);
+            let m_box = self.box128(mantissa, zero, Type::UInt128);
+            let c_box = self.box128(count, zero, Type::UInt128);
+            let (shifted, _) = self.i128_binary(BinOp::Shr, m_box, c_box, Type::UInt128);
+            let (lo, hi) = self.unbox128(shifted);
+            self.emit(Inst::StoreLocal(lo_id, lo));
+            self.emit(Inst::StoreLocal(hi_id, hi));
+            self.emit(Inst::Br(end_l.clone()));
+        }
+        self.emit(Inst::Label(end_l));
+        let lo = self.temp(Type::UInt64);
+        self.emit(Inst::LoadLocal(lo, lo_id));
+        let hi = self.temp(Type::UInt64);
+        self.emit(Inst::LoadLocal(hi, hi_id));
+        // Apply the sign modulo 2^128 (exact for Int128
+        // in range, wrapping for UInt128 as before).
+        let neg_l = self.label("f2wide_neg");
+        let done_l = self.label("f2wide_done");
+        self.emit(Inst::BrCond(neg, neg_l.clone(), done_l.clone()));
+        self.emit(Inst::Label(neg_l));
+        let (nlo, nhi) = self.sub128((zero, zero), (lo, hi));
+        self.emit(Inst::StoreLocal(lo_id, nlo));
+        self.emit(Inst::StoreLocal(hi_id, nhi));
+        self.emit(Inst::Br(done_l.clone()));
+        self.emit(Inst::Label(done_l));
+        let lo = self.temp(Type::UInt64);
+        self.emit(Inst::LoadLocal(lo, lo_id));
+        let hi = self.temp(Type::UInt64);
+        self.emit(Inst::LoadLocal(hi, hi_id));
+        self.box128(lo, hi, target)
+    }
+
     fn box128(&mut self, lo: Temp, hi: Temp, ty: Type) -> Temp {
         let b = self.temp(ty);
         self.emit(Inst::AllocBox(b, 2));
@@ -7714,6 +8223,340 @@ impl<'a> Lower<'a> {
             }
         }
     }
+
+    // Closure27-e: debug_render(value) lowering. The concrete
+    // type is known here (monomorphization substituted it),
+    // so a generic value renders its real contents. Bounded:
+    // depth cap 4, at most 16 list elements; handles render
+    // as `<Type>`.
+    fn render_const_str(&mut self, text: &str) -> Temp {
+        let t = self.temp(Type::Str);
+        self.emit(Inst::ConstStr(t, text.to_string()));
+        t
+    }
+    fn render_concat(&mut self, a: Temp, b: Temp) -> Temp {
+        let t = self.temp(Type::Str);
+        self.emit(Inst::RtCall(
+            t,
+            "yev_rt_string_concat",
+            vec![a, b],
+            Type::Str,
+        ));
+        t
+    }
+    fn render_join(&mut self, parts: Vec<Temp>) -> Temp {
+        let mut it = parts.into_iter();
+        let mut acc = match it.next() {
+            Some(first) => first,
+            None => self.render_const_str(""),
+        };
+        for part in it {
+            acc = self.render_concat(acc, part);
+        }
+        acc
+    }
+    fn render_scalar(&mut self, v: Temp, ty: &Type) -> Temp {
+        if *ty == Type::Int128 || *ty == Type::UInt128 {
+            return self.i128_to_string(v, *ty == Type::Int128);
+        }
+        if *ty == Type::Float16 {
+            let f = self.f16_to_float(v);
+            let t = self.temp(Type::Str);
+            self.emit(Inst::RtCall(
+                t,
+                "yev_rt_float_to_string",
+                vec![f],
+                Type::Str,
+            ));
+            return t;
+        }
+        let v = if *ty == Type::Float32 {
+            let w = self.temp(Type::Float);
+            self.emit(Inst::Convert(w, v, Type::Float32, Type::Float));
+            w
+        } else {
+            v
+        };
+        let rt = match ty {
+            Type::UInt64 => "yev_rt_uint_to_string",
+            Type::Float | Type::Float32 => "yev_rt_float_to_string",
+            Type::Bool => "yev_rt_bool_to_string",
+            Type::Char => "yev_rt_char_string",
+            t if t.is_integer() => "yev_rt_int_to_string",
+            _ => "yev_rt_string_clone",
+        };
+        let t = self.temp(Type::Str);
+        self.emit(Inst::RtCall(t, rt, vec![v], Type::Str));
+        t
+    }
+    fn render_value(&mut self, v: Temp, ty: &Type, depth: usize) -> Temp {
+        let ty = crate::checker::subst_type(ty, &self.subst);
+        if depth > 4 {
+            return self.render_const_str(&format!("<{}>", ty.display()));
+        }
+        match &ty {
+            Type::Ref(_, inner) => {
+                let inner = (**inner).clone();
+                self.render_value(v, &inner, depth)
+            }
+            Type::Str => {
+                let quote = self.render_const_str("\"");
+                let cloned = self.render_scalar(v, &ty);
+                let quote2 = self.render_const_str("\"");
+                self.render_join(vec![quote, cloned, quote2])
+            }
+            Type::Unit => self.render_const_str("()"),
+            t if t.is_numeric() || matches!(t, Type::Bool | Type::Char) => {
+                self.render_scalar(v, &ty)
+            }
+            Type::List(elem) | Type::Array(elem, _) => {
+                let elem = (**elem).clone();
+                let acc = self.new_local(Type::Str);
+                let open = self.render_const_str("[");
+                self.emit(Inst::StoreLocal(acc, open));
+                let idx = self.new_local(Type::Int);
+                let zero = self.const_int(0);
+                self.emit(Inst::StoreLocal(idx, zero));
+                let len_t = self.temp(Type::Int);
+                self.emit(Inst::RtCall(len_t, "yev_rt_list_len", vec![v], Type::Int));
+                let len_id = self.new_local(Type::Int);
+                self.emit(Inst::StoreLocal(len_id, len_t));
+                let loop_l = self.label("render_list_loop");
+                let body_l = self.label("render_list_body");
+                let end_l = self.label("render_list_end");
+                self.emit(Inst::Br(loop_l.clone()));
+                self.emit(Inst::Label(loop_l.clone()));
+                let i = self.temp(Type::Int);
+                self.emit(Inst::LoadLocal(i, idx));
+                let len_now = self.temp(Type::Int);
+                self.emit(Inst::LoadLocal(len_now, len_id));
+                let cap = self.const_int(16);
+                let under_len = self.temp(Type::Bool);
+                self.emit(Inst::Bin(under_len, BinOp::Lt, i, len_now, Type::Int));
+                let under_cap = self.temp(Type::Bool);
+                self.emit(Inst::Bin(under_cap, BinOp::Lt, i, cap, Type::Int));
+                let cont = self.temp(Type::Bool);
+                self.emit(Inst::Bin(
+                    cont,
+                    BinOp::And,
+                    under_len,
+                    under_cap,
+                    Type::Bool,
+                ));
+                self.emit(Inst::BrCond(cont, body_l.clone(), end_l.clone()));
+                self.emit(Inst::Label(body_l));
+                let i2 = self.temp(Type::Int);
+                self.emit(Inst::LoadLocal(i2, idx));
+                let sep_l = self.label("render_list_sep");
+                let elem_l = self.label("render_list_elem");
+                let is_first = self.temp(Type::Bool);
+                let zero2 = self.const_int(0);
+                self.emit(Inst::Bin(is_first, BinOp::Eq, i2, zero2, Type::Int));
+                self.emit(Inst::BrCond(is_first, elem_l.clone(), sep_l.clone()));
+                self.emit(Inst::Label(sep_l));
+                let cur = self.temp(Type::Str);
+                self.emit(Inst::LoadLocal(cur, acc));
+                let comma = self.render_const_str(", ");
+                let joined = self.render_concat(cur, comma);
+                self.emit(Inst::StoreLocal(acc, joined));
+                self.emit(Inst::Br(elem_l.clone()));
+                self.emit(Inst::Label(elem_l));
+                let i3 = self.temp(Type::Int);
+                self.emit(Inst::LoadLocal(i3, idx));
+                let elem_t = self.temp(elem.clone());
+                self.emit(Inst::RtCall(
+                    elem_t,
+                    "yev_rt_list_get",
+                    vec![v, i3],
+                    elem.clone(),
+                ));
+                let rendered = self.render_value(elem_t, &elem, depth + 1);
+                let cur2 = self.temp(Type::Str);
+                self.emit(Inst::LoadLocal(cur2, acc));
+                let joined2 = self.render_concat(cur2, rendered);
+                self.emit(Inst::StoreLocal(acc, joined2));
+                let i4 = self.temp(Type::Int);
+                self.emit(Inst::LoadLocal(i4, idx));
+                let one = self.const_int(1);
+                let next = self.temp(Type::Int);
+                self.emit(Inst::Bin(next, BinOp::Add, i4, one, Type::Int));
+                self.emit(Inst::StoreLocal(idx, next));
+                self.emit(Inst::Br(loop_l));
+                self.emit(Inst::Label(end_l));
+                let len_end = self.temp(Type::Int);
+                self.emit(Inst::LoadLocal(len_end, len_id));
+                let cap2 = self.const_int(16);
+                let truncated = self.temp(Type::Bool);
+                self.emit(Inst::Bin(truncated, BinOp::Gt, len_end, cap2, Type::Int));
+                let trunc_l = self.label("render_list_trunc");
+                let close_l = self.label("render_list_close");
+                self.emit(Inst::BrCond(truncated, trunc_l.clone(), close_l.clone()));
+                self.emit(Inst::Label(trunc_l));
+                let cur3 = self.temp(Type::Str);
+                self.emit(Inst::LoadLocal(cur3, acc));
+                let note = self.render_const_str(", ... len=");
+                let len_str = self.render_scalar(len_end, &Type::Int);
+                let joined3 = self.render_join(vec![cur3, note, len_str]);
+                self.emit(Inst::StoreLocal(acc, joined3));
+                self.emit(Inst::Br(close_l.clone()));
+                self.emit(Inst::Label(close_l));
+                let cur4 = self.temp(Type::Str);
+                self.emit(Inst::LoadLocal(cur4, acc));
+                let close = self.render_const_str("]");
+                self.render_concat(cur4, close)
+            }
+            Type::Option(elem) => {
+                let elem = (**elem).clone();
+                let out = self.new_local(Type::Str);
+                let tag = self.temp(Type::Int);
+                self.emit(Inst::FieldLoad(tag, v, 0, Type::Int));
+                let one = self.const_int(1);
+                let is_some = self.temp(Type::Bool);
+                self.emit(Inst::Bin(is_some, BinOp::Eq, tag, one, Type::Int));
+                let some_l = self.label("render_some");
+                let none_l = self.label("render_none");
+                let end_l = self.label("render_option_end");
+                self.emit(Inst::BrCond(is_some, some_l.clone(), none_l.clone()));
+                self.emit(Inst::Label(some_l));
+                let payload = self.temp(elem.clone());
+                self.emit(Inst::FieldLoad(payload, v, 1, elem.clone()));
+                let rendered = self.render_value(payload, &elem, depth + 1);
+                let open = self.render_const_str("Some(");
+                let close = self.render_const_str(")");
+                let joined = self.render_join(vec![open, rendered, close]);
+                self.emit(Inst::StoreLocal(out, joined));
+                self.emit(Inst::Br(end_l.clone()));
+                self.emit(Inst::Label(none_l));
+                let none = self.render_const_str("None");
+                self.emit(Inst::StoreLocal(out, none));
+                self.emit(Inst::Br(end_l.clone()));
+                self.emit(Inst::Label(end_l));
+                let result = self.temp(Type::Str);
+                self.emit(Inst::LoadLocal(result, out));
+                result
+            }
+            Type::Result(ok_ty, err_ty) => {
+                let ok_ty = (**ok_ty).clone();
+                let err_ty = (**err_ty).clone();
+                let out = self.new_local(Type::Str);
+                let tag = self.temp(Type::Int);
+                self.emit(Inst::FieldLoad(tag, v, 0, Type::Int));
+                // Result tags: Ok = 0, Err = 1.
+                let zero = self.const_int(0);
+                let is_ok = self.temp(Type::Bool);
+                self.emit(Inst::Bin(is_ok, BinOp::Eq, tag, zero, Type::Int));
+                let ok_l = self.label("render_ok");
+                let err_l = self.label("render_err");
+                let end_l = self.label("render_result_end");
+                self.emit(Inst::BrCond(is_ok, ok_l.clone(), err_l.clone()));
+                self.emit(Inst::Label(ok_l));
+                let payload = self.temp(ok_ty.clone());
+                self.emit(Inst::FieldLoad(payload, v, 1, ok_ty.clone()));
+                let rendered = self.render_value(payload, &ok_ty, depth + 1);
+                let open = self.render_const_str("Ok(");
+                let close = self.render_const_str(")");
+                let joined = self.render_join(vec![open, rendered, close]);
+                self.emit(Inst::StoreLocal(out, joined));
+                self.emit(Inst::Br(end_l.clone()));
+                self.emit(Inst::Label(err_l));
+                let payload = self.temp(err_ty.clone());
+                self.emit(Inst::FieldLoad(payload, v, 1, err_ty.clone()));
+                let rendered = self.render_value(payload, &err_ty, depth + 1);
+                let open = self.render_const_str("Err(");
+                let close = self.render_const_str(")");
+                let joined = self.render_join(vec![open, rendered, close]);
+                self.emit(Inst::StoreLocal(out, joined));
+                self.emit(Inst::Br(end_l.clone()));
+                self.emit(Inst::Label(end_l));
+                let result = self.temp(Type::Str);
+                self.emit(Inst::LoadLocal(result, out));
+                result
+            }
+            Type::Tuple(elems) => {
+                let elems = elems.clone();
+                let mut parts = vec![self.render_const_str("(")];
+                for (i, elem) in elems.iter().enumerate() {
+                    if i > 0 {
+                        parts.push(self.render_const_str(", "));
+                    }
+                    let field = self.temp(elem.clone());
+                    self.emit(Inst::FieldLoad(field, v, i, elem.clone()));
+                    parts.push(self.render_value(field, elem, depth + 1));
+                }
+                parts.push(self.render_const_str(")"));
+                self.render_join(parts)
+            }
+            Type::Named(name) => {
+                let name = name.clone();
+                self.ensure_instance(&ty);
+                if let Some(info) = self.checker.structs.get(&name).cloned() {
+                    let display = ty.display();
+                    let base = display.split('<').next().unwrap_or(&display).to_string();
+                    let mut parts = vec![self.render_const_str(&format!("{base}{{"))];
+                    let mut first = true;
+                    for (i, (fname, fty)) in info.fields.iter().enumerate() {
+                        if fname.starts_with('$') {
+                            continue;
+                        }
+                        if !first {
+                            parts.push(self.render_const_str(", "));
+                        }
+                        first = false;
+                        parts.push(self.render_const_str(&format!("{fname}=")));
+                        let field = self.temp(fty.clone());
+                        self.emit(Inst::FieldLoad(field, v, i, fty.clone()));
+                        parts.push(self.render_value(field, fty, depth + 1));
+                    }
+                    parts.push(self.render_const_str("}"));
+                    return self.render_join(parts);
+                }
+                if let Some(info) = self.checker.enums.get(&name).cloned() {
+                    let out = self.new_local(Type::Str);
+                    let tag = self.temp(Type::Int);
+                    self.emit(Inst::FieldLoad(tag, v, 0, Type::Int));
+                    let end_l = self.label("render_enum_end");
+                    for (vi, (vname, payload_tys)) in info.variants.iter().enumerate() {
+                        let case_l = self.label("render_enum_case");
+                        let next_l = self.label("render_enum_next");
+                        let want = self.const_int(vi as i64);
+                        let is_case = self.temp(Type::Bool);
+                        self.emit(Inst::Bin(is_case, BinOp::Eq, tag, want, Type::Int));
+                        self.emit(Inst::BrCond(is_case, case_l.clone(), next_l.clone()));
+                        self.emit(Inst::Label(case_l));
+                        if payload_tys.is_empty() {
+                            let text = self.render_const_str(vname);
+                            self.emit(Inst::StoreLocal(out, text));
+                        } else {
+                            let mut parts = vec![self.render_const_str(&format!("{vname}("))];
+                            for (pi, pty) in payload_tys.iter().enumerate() {
+                                if pi > 0 {
+                                    parts.push(self.render_const_str(", "));
+                                }
+                                let field = self.temp(pty.clone());
+                                self.emit(Inst::FieldLoad(field, v, pi + 1, pty.clone()));
+                                parts.push(self.render_value(field, pty, depth + 1));
+                            }
+                            parts.push(self.render_const_str(")"));
+                            let joined = self.render_join(parts);
+                            self.emit(Inst::StoreLocal(out, joined));
+                        }
+                        self.emit(Inst::Br(end_l.clone()));
+                        self.emit(Inst::Label(next_l));
+                    }
+                    let unknown = self.render_const_str(&format!("<{}>", ty.display()));
+                    self.emit(Inst::StoreLocal(out, unknown));
+                    self.emit(Inst::Br(end_l.clone()));
+                    self.emit(Inst::Label(end_l));
+                    let result = self.temp(Type::Str);
+                    self.emit(Inst::LoadLocal(result, out));
+                    return result;
+                }
+                self.render_const_str(&format!("<{}>", ty.display()))
+            }
+            _ => self.render_const_str(&format!("<{}>", ty.display())),
+        }
+    }
+
     fn i128_to_string(&mut self, v: Temp, signed: bool) -> Temp {
         let parts = self.unbox128(v);
         let zero = self.const_int(0);
@@ -8258,13 +9101,17 @@ impl<'a> Lower<'a> {
             // The receiver is evaluated exactly once; dispatch uses
             // its actual type.
             let (base_t, base_ty) = self.expr_borrowed(base);
-            if let Type::Dyn(trait_name) = base_ty.deref_ty() {
-                if let Some(sig) = self.checker.dyn_operator_sig(&trait_name, method) {
+            if let Type::Dyn(trait_name, _dyn_binds) = base_ty.deref_ty() {
+                if let Some(sig) = self
+                    .checker
+                    .dyn_operator_sig(&trait_name, &_dyn_binds, method)
+                {
                     let mut dyn_args: Vec<(Temp, Type)> = Vec::new();
                     for (arg, pty) in args.iter().zip(sig.params.iter().skip(1)) {
                         dyn_args.push(self.expr(arg, Some(pty)));
                     }
-                    if let Some(result) = self.dyn_call_temp(base_t, &trait_name, method, dyn_args)
+                    if let Some(result) =
+                        self.dyn_call_temp(base_t, &trait_name, &_dyn_binds, method, dyn_args)
                     {
                         return result;
                     }
@@ -8349,12 +9196,30 @@ impl<'a> Lower<'a> {
                             format!("{decl_owner}${method}")
                         };
                         if self.checker.generic_fns.contains_key(&template_key) {
-                            if let Some((template, arg_tys)) = self
+                            // A generic trait method called
+                            // through a bound records its
+                            // instantiation under a trait
+                            // key (the concrete owner was
+                            // unknown at check time); find
+                            // it by call span and retarget
+                            // it to this owner.
+                            let recorded = self
                                 .checker
                                 .call_instantiations
                                 .get(&(span.line, span.col, template_key.clone()))
                                 .cloned()
-                            {
+                                .or_else(|| {
+                                    self.checker
+                                        .call_instantiations
+                                        .iter()
+                                        .find(|((l, c, k), _)| {
+                                            *l == span.line
+                                                && *c == span.col
+                                                && k.starts_with("$trait$")
+                                        })
+                                        .map(|(_, (_, tys))| (template_key.clone(), tys.clone()))
+                                });
+                            if let Some((template, arg_tys)) = recorded {
                                 let concrete_tys: Vec<Type> = arg_tys
                                     .iter()
                                     .map(|t| crate::checker::subst_type(t, &self.subst))
@@ -9014,9 +9879,15 @@ impl<'a> Lower<'a> {
             }
             match name.as_str() {
                 "class_name" | "class_parent_name" | "class_ancestors" | "class_depth"
-                | "class_is_abstract" | "class_is_final" | "class_is_sealed" | "class_fields"
-                | "class_methods" | "class_traits" | "class_subclasses" | "class_metadata" => {
+                | "class_id" | "class_is_abstract" | "class_is_final" | "class_is_sealed"
+                | "class_fields" | "class_methods" | "class_traits" | "class_subclasses"
+                | "class_metadata" => {
                     return self.class_name_builtin(args, name);
+                }
+                "debug_render" => {
+                    let (at, aty) = self.expr_borrowed(&args[0]);
+                    let rendered = self.render_value(at, &aty, 0);
+                    return (rendered, Type::Str);
                 }
                 "to_string" => {
                     let (at, aty) = self.expr_borrowed(&args[0]);
@@ -9176,56 +10047,26 @@ impl<'a> Lower<'a> {
                         }
                         if from == Type::Float16 {
                             let f = self.f16_to_float(at);
-                            let i = self.temp(Type::Int);
-                            self.emit(Inst::Convert(i, f, Type::Float, Type::Int));
-                            let hi = self.wbin_c(BinOp::Shr, i, 63);
-                            // arithmetic sign extension for
-                            // signed source value in i
-                            let hi = if target == Type::Int128 {
-                                let sign = self.cmp64_c(BinOp::Lt, i, 0, true);
-                                let neg = self.const_int(-1);
-                                let zero = self.const_int(0);
-                                let hi_id = self.new_local(Type::UInt64);
-                                self.emit(Inst::StoreLocal(hi_id, zero));
-                                let neg_l = self.label("conv128_neg");
-                                let end_l = self.label("conv128_end");
-                                self.emit(Inst::BrCond(sign, neg_l.clone(), end_l.clone()));
-                                self.emit(Inst::Label(neg_l));
-                                self.emit(Inst::StoreLocal(hi_id, neg));
-                                self.emit(Inst::Br(end_l.clone()));
-                                self.emit(Inst::Label(end_l));
-                                let h = self.temp(Type::UInt64);
-                                self.emit(Inst::LoadLocal(h, hi_id));
-                                h
-                            } else {
-                                hi
-                            };
-                            return (self.box128(i, hi, target.clone()), target);
+                            return (self.float_to_wide(f, target.clone()), target);
                         }
                         if from.is_float() {
-                            let i = self.temp(Type::Int);
-                            self.emit(Inst::Convert(i, at, from.clone(), Type::Int));
-                            let zero = self.const_int(0);
-                            return (self.box128(i, zero, target.clone()), target);
+                            // Closure29-d: widen Float32 to
+                            // Float first, then convert
+                            // directly in 128 bits (never
+                            // through the 64-bit Int range).
+                            let f = if from == Type::Float32 {
+                                let w = self.temp(Type::Float);
+                                self.emit(Inst::Convert(w, at, Type::Float32, Type::Float));
+                                w
+                            } else {
+                                at
+                            };
+                            return (self.float_to_wide(f, target.clone()), target);
                         }
                         // integer source: sign-extend signed,
                         // zero-extend unsigned.
                         let hi = if from.is_signed_int() || from == Type::Char {
-                            let sign = self.cmp64_c(BinOp::Lt, at, 0, true);
-                            let neg = self.const_int(-1);
-                            let zero = self.const_int(0);
-                            let hi_id = self.new_local(Type::UInt64);
-                            self.emit(Inst::StoreLocal(hi_id, zero));
-                            let neg_l = self.label("conv128_neg");
-                            let end_l = self.label("conv128_end");
-                            self.emit(Inst::BrCond(sign, neg_l.clone(), end_l.clone()));
-                            self.emit(Inst::Label(neg_l));
-                            self.emit(Inst::StoreLocal(hi_id, neg));
-                            self.emit(Inst::Br(end_l.clone()));
-                            self.emit(Inst::Label(end_l));
-                            let h = self.temp(Type::UInt64);
-                            self.emit(Inst::LoadLocal(h, hi_id));
-                            h
+                            self.sign_extend_hi(at)
                         } else {
                             self.const_int(0)
                         };
@@ -9379,6 +10220,49 @@ impl<'a> Lower<'a> {
                         _ => Type::Int,
                     };
                     return self.spawn_box(ct, ret);
+                }
+                "__yev_recover_new" => {
+                    let t = self.temp(Type::Int);
+                    self.emit(Inst::RtCall(t, "yev_rt_recover_new", vec![], Type::Int));
+                    return (t, Type::Int);
+                }
+                "__yev_recover_arm"
+                | "__yev_recover_disarm"
+                | "__yev_recover_kill"
+                | "__yev_recover_message" => {
+                    let at = self.expr(&args[0], Some(&Type::Int)).0;
+                    let (rt, ty) = match name.as_str() {
+                        "__yev_recover_arm" => ("yev_rt_recover_arm", Type::Int),
+                        "__yev_recover_kill" => ("yev_rt_recover_kill", Type::Bool),
+                        "__yev_recover_message" => ("yev_rt_recover_message", Type::Str),
+                        _ => ("yev_rt_recover_disarm", Type::Unit),
+                    };
+                    let t = self.temp(ty.clone());
+                    self.emit(Inst::RtCall(t, rt, vec![at], ty.clone()));
+                    return (t, ty);
+                }
+                "__yev_recover_set_reply" => {
+                    let at = self.expr(&args[0], Some(&Type::Int)).0;
+                    let bt = self.expr_borrowed(&args[1]).0;
+                    let t = self.temp(Type::Unit);
+                    self.emit(Inst::RtCall(
+                        t,
+                        "yev_rt_recover_set_reply",
+                        vec![at, bt],
+                        Type::Unit,
+                    ));
+                    return (t, Type::Unit);
+                }
+                "__yev_recover_close_reply" => {
+                    let at = self.expr(&args[0], Some(&Type::Int)).0;
+                    let t = self.temp(Type::Unit);
+                    self.emit(Inst::RtCall(
+                        t,
+                        "yev_rt_recover_close_reply",
+                        vec![at],
+                        Type::Unit,
+                    ));
+                    return (t, Type::Unit);
                 }
                 "cancel_token" => {
                     // A token is a capacity-1 channel that is only

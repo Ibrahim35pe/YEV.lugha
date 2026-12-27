@@ -91,6 +91,13 @@ pub struct Parser {
     /// source-preserving parse rejects exactly what a normal
     /// parse rejects. Checking/codegen never see this AST.
     preserve_source: bool,
+    /// Closure28-c: formatter validation only. The
+    /// file imports something that does not resolve
+    /// on disk, so an unknown macro / reflection
+    /// type may come from that import: formatting
+    /// preserves it as written instead of refusing.
+    /// Compilation never sets this.
+    tolerate_unknown_meta: bool,
     /// Identity of this source file for `sealed` classes: one
     /// id per parser (imports are parsed by their own parsers).
     file_id: u64,
@@ -816,6 +823,7 @@ impl Parser {
             let_pattern_depth: 0,
             meta_expanded: false,
             preserve_source: false,
+            tolerate_unknown_meta: false,
             file_id: NEXT_FILE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             source_name: String::new(),
             contract_registry: std::collections::HashMap::new(),
@@ -844,6 +852,11 @@ impl Parser {
     pub fn for_formatting(mut self) -> Self {
         self.preserve_source = true;
         self
+    }
+
+    /// Closure28-c: see `tolerate_unknown_meta`.
+    pub fn tolerate_unknown_meta(&mut self) {
+        self.tolerate_unknown_meta = true;
     }
 
     /// Seed macros exported by this file's imports (loader).
@@ -1309,6 +1322,7 @@ impl Parser {
             // compiling it does.
             validator.seed_macros(self.seeded_macros.clone());
             validator.seed_contracts(&self.contract_seed());
+            validator.tolerate_unknown_meta = self.tolerate_unknown_meta;
             validator.parse_program()?;
         }
         let mut items = Vec::new();
@@ -2516,8 +2530,19 @@ impl Parser {
     /// `std/supervision.yev` over the generic `GenActor<S, M>`
     /// runtime (a mailbox that survives restart); a handler that
     /// blocks forever blocks the actor (and `join`): `stop`
-    /// drains, it does not preempt, and a handler `panic` exits
-    /// the whole process, as everywhere in YEV.
+    /// drains, it does not preempt. Closure batch 27-a: a
+    /// handler `panic` (or runtime failure) no longer exits
+    /// the process -- the actor loop recovers into its
+    /// recover control, closes the mailbox, closes the
+    /// in-flight and queued ask reply channels (askers wake
+    /// and panic naming the stopped actor), records the
+    /// message for `failure_message()`, and `join` yields
+    /// the state as the handler left it. `brutal_kill()`
+    /// requests the same death preemptively at the next
+    /// safepoint (loop iteration, function entry, interrupted
+    /// sleep, or the idle mailbox wait via the close), for a
+    /// handler that ignores `stop`. Destructors/defers in
+    /// abandoned handler frames do not run.
     ///
     /// Generic-actor limit, shared with generic structs: there is
     /// no `Copy` bound in the language, so a handler cannot move
@@ -2650,6 +2675,8 @@ impl Parser {
             "is_stopped",
             "mailbox_len",
             "mailbox_capacity",
+            "brutal_kill",
+            "failure_message",
         ];
         for (i, method) in methods.iter().enumerate() {
             if RESERVED.contains(&method.name.as_str()) {
@@ -3466,6 +3493,75 @@ impl Parser {
                 },
             });
         }
+        // `brutal_kill() -> Bool`: request immediate actor
+        // death at the next safepoint (closure batch 27-a);
+        // the mailbox close wakes an idle actor at once.
+        // `failure_message() -> String`: the panic message
+        // (or "brutal_kill") that killed the actor, "" while
+        // it is alive or after a graceful stop.
+        for (lname, ret_name, body) in [
+            (
+                "brutal_kill",
+                "Bool",
+                Block {
+                    stmts: vec![
+                        Stmt::Let {
+                            name: "$killed".to_string(),
+                            span,
+                            mutable: false,
+                            ty: None,
+                            value: call_ex(
+                                name_ex("__yev_recover_kill", span),
+                                vec![field_ex(name_ex("self", span), "$control", span)],
+                                span,
+                            ),
+                        },
+                        Stmt::Expr(method_ex(mailbox(span), "close", Vec::new(), span)),
+                    ],
+                    tail: Some(Box::new(name_ex("$killed", span))),
+                    span,
+                },
+            ),
+            (
+                "failure_message",
+                "String",
+                Block {
+                    stmts: Vec::new(),
+                    tail: Some(Box::new(call_ex(
+                        name_ex("__yev_recover_message", span),
+                        vec![field_ex(name_ex("self", span), "$control", span)],
+                        span,
+                    ))),
+                    span,
+                },
+            ),
+        ] {
+            handle_methods.push(FnDecl {
+                annotations: Vec::new(),
+                defaults: Vec::new(),
+                variadic: false,
+                is_pure: false,
+                is_inline: false,
+                is_noinline: false,
+                is_tailrec: false,
+                is_static: false,
+                requires: Vec::new(),
+                ensures: Vec::new(),
+                generator: GeneratorKind::None,
+                vis: None,
+                is_final: false,
+                is_override: false,
+                name: lname.to_string(),
+                is_async: false,
+                async_postfix: false,
+                is_init: false,
+                span,
+                type_params: Vec::new(),
+                params: vec![self_ref(span)],
+                ret: named_ty(ret_name, span),
+                body,
+            });
+        }
         // Associated `spawn(capacity, field...) -> (Name, Task<State>)`.
         let mut spawn_params: Vec<(String, TypeExpr, Span)> =
             vec![("$capacity".to_string(), named_ty("Int", span), span)];
@@ -3531,6 +3627,13 @@ impl Parser {
                         ),
                     },
                     Stmt::Let {
+                        name: "$control".to_string(),
+                        span,
+                        mutable: false,
+                        ty: None,
+                        value: call_ex(name_ex("__yev_recover_new", span), Vec::new(), span),
+                    },
+                    Stmt::Let {
                         name: "$state".to_string(),
                         span,
                         mutable: false,
@@ -3556,6 +3659,7 @@ impl Parser {
                                                 vec![
                                                     name_ex("$state", span),
                                                     name_ex("$mailbox", span),
+                                                    name_ex("$control", span),
                                                 ],
                                                 span,
                                             ))),
@@ -3575,11 +3679,18 @@ impl Parser {
                                 ex(
                                     ExprKind::StructLit(
                                         name.clone(),
-                                        vec![(
-                                            "$mailbox".to_string(),
-                                            name_ex("$mailbox", span),
-                                            span,
-                                        )],
+                                        vec![
+                                            (
+                                                "$mailbox".to_string(),
+                                                name_ex("$mailbox", span),
+                                                span,
+                                            ),
+                                            (
+                                                "$control".to_string(),
+                                                name_ex("$control", span),
+                                                span,
+                                            ),
+                                        ],
                                     ),
                                     span,
                                 ),
@@ -3618,14 +3729,66 @@ impl Parser {
                 vec![Stmt::Expr(handler_call)]
             } else {
                 bindings.push("$reply".to_string());
+                vec![
+                    Stmt::Expr(call_ex(
+                        name_ex("__yev_recover_set_reply", mspan),
+                        vec![name_ex("$control", mspan), name_ex("$reply", mspan)],
+                        mspan,
+                    )),
+                    Stmt::Expr(method_ex(
+                        name_ex("$reply", mspan),
+                        "send",
+                        vec![handler_call],
+                        mspan,
+                    )),
+                    Stmt::Expr(call_ex(
+                        name_ex("__yev_recover_set_reply", mspan),
+                        vec![name_ex("$control", mspan), ex(ExprKind::Int(0), mspan)],
+                        mspan,
+                    )),
+                ]
+            };
+            arms.push(Arm {
+                pattern: Pattern::Variant(format!("$msg${}", method.name), bindings),
+                guard: None,
+                body: ArmBody::Block(Block {
+                    stmts: arm_stmts,
+                    tail: None,
+                    span: mspan,
+                }),
+                span: mspan,
+            });
+        }
+        // Arms that close a queued ask's reply channel when
+        // the actor dies with messages still in the mailbox,
+        // so queued askers wake instead of blocking forever.
+        let mut close_arms: Vec<Arm> = vec![Arm {
+            pattern: Pattern::Variant("$actor$noop".to_string(), Vec::new()),
+            guard: None,
+            body: ArmBody::Block(Block {
+                stmts: Vec::new(),
+                tail: None,
+                span,
+            }),
+            span,
+        }];
+        for method in &methods {
+            let mspan = method.span;
+            let mut bindings: Vec<String> = (0..method.params.len() - 1)
+                .map(|i| format!("$arg{i}"))
+                .collect();
+            let arm_stmts = if is_tell(method) {
+                Vec::new()
+            } else {
+                bindings.push("$reply".to_string());
                 vec![Stmt::Expr(method_ex(
                     name_ex("$reply", mspan),
-                    "send",
-                    vec![handler_call],
+                    "close",
+                    Vec::new(),
                     mspan,
                 ))]
             };
-            arms.push(Arm {
+            close_arms.push(Arm {
                 pattern: Pattern::Variant(format!("$msg${}", method.name), bindings),
                 guard: None,
                 body: ArmBody::Block(Block {
@@ -3672,6 +3835,7 @@ impl Parser {
                     ),
                     span,
                 ),
+                ("$control".to_string(), named_ty("Int", span), span),
             ],
             ret: applied_ty(&state_name, &type_params, span),
             body: Block {
@@ -3683,62 +3847,240 @@ impl Parser {
                         ty: None,
                         value: name_ex("$state", span),
                     },
+                    Stmt::Let {
+                        name: "$dead".to_string(),
+                        span,
+                        mutable: true,
+                        ty: None,
+                        value: ex(ExprKind::Bool(false), span),
+                    },
+                    // Arm the recover control each iteration:
+                    // a handler panic (code 1) or brutal_kill
+                    // safepoint (code 2) longjmps back here
+                    // with $current holding the state as the
+                    // handler left it, instead of exiting the
+                    // process (closure batch 27-a).
                     Stmt::While {
                         is_loop: false,
                         invariants: Vec::new(),
                         variant: None,
                         cond: ex(ExprKind::Bool(true), span),
                         body: Block {
-                            stmts: vec![Stmt::Expr(ex(
-                                ExprKind::Match(
-                                    Box::new(method_ex(
-                                        name_ex("$mailbox", span),
-                                        "recv",
-                                        Vec::new(),
+                            stmts: vec![
+                                Stmt::Let {
+                                    name: "$code".to_string(),
+                                    span,
+                                    mutable: false,
+                                    ty: None,
+                                    value: call_ex(
+                                        name_ex("__yev_recover_arm", span),
+                                        vec![name_ex("$control", span)],
                                         span,
-                                    )),
-                                    vec![
-                                        Arm {
-                                            pattern: Pattern::Variant(
-                                                "Some".to_string(),
-                                                vec!["$msg".to_string()],
-                                            ),
-                                            guard: None,
-                                            body: ArmBody::Block(Block {
-                                                stmts: vec![Stmt::Expr(ex(
-                                                    ExprKind::Match(
-                                                        Box::new(name_ex("$msg", span)),
-                                                        arms,
-                                                    ),
+                                    ),
+                                },
+                                Stmt::If {
+                                    cond: ex(
+                                        ExprKind::Binary(
+                                            BinOp::NotEq,
+                                            Box::new(name_ex("$code", span)),
+                                            Box::new(ex(ExprKind::Int(0), span)),
+                                        ),
+                                        span,
+                                    ),
+                                    then: Block {
+                                        stmts: vec![
+                                            Stmt::Assign {
+                                                place: name_ex("$dead", span),
+                                                value: ex(ExprKind::Bool(true), span),
+                                                span,
+                                                compound: None,
+                                            },
+                                            Stmt::Break(None, span),
+                                        ],
+                                        tail: None,
+                                        span,
+                                    },
+                                    els: None,
+                                    span,
+                                },
+                                Stmt::Expr(ex(
+                                    ExprKind::Match(
+                                        Box::new(method_ex(
+                                            name_ex("$mailbox", span),
+                                            "recv",
+                                            Vec::new(),
+                                            span,
+                                        )),
+                                        vec![
+                                            Arm {
+                                                pattern: Pattern::Variant(
+                                                    "Some".to_string(),
+                                                    vec!["$msg".to_string()],
+                                                ),
+                                                guard: None,
+                                                body: ArmBody::Block(Block {
+                                                    stmts: vec![Stmt::Expr(ex(
+                                                        ExprKind::Match(
+                                                            Box::new(name_ex("$msg", span)),
+                                                            arms,
+                                                        ),
+                                                        span,
+                                                    ))],
+                                                    tail: None,
                                                     span,
-                                                ))],
-                                                tail: None,
+                                                }),
                                                 span,
-                                            }),
-                                            span,
-                                        },
-                                        Arm {
-                                            pattern: Pattern::Variant(
-                                                "None".to_string(),
-                                                Vec::new(),
-                                            ),
-                                            guard: None,
-                                            body: ArmBody::Block(Block {
-                                                stmts: vec![Stmt::Break(None, span)],
-                                                tail: None,
+                                            },
+                                            Arm {
+                                                pattern: Pattern::Variant(
+                                                    "None".to_string(),
+                                                    Vec::new(),
+                                                ),
+                                                guard: None,
+                                                body: ArmBody::Block(Block {
+                                                    stmts: vec![Stmt::Break(None, span)],
+                                                    tail: None,
+                                                    span,
+                                                }),
                                                 span,
-                                            }),
-                                            span,
-                                        },
-                                    ],
-                                ),
-                                span,
-                            ))],
+                                            },
+                                        ],
+                                    ),
+                                    span,
+                                )),
+                            ],
                             tail: None,
                             span,
                         },
                         span,
                         label: None,
+                    },
+                    Stmt::Expr(call_ex(
+                        name_ex("__yev_recover_disarm", span),
+                        vec![name_ex("$control", span)],
+                        span,
+                    )),
+                    // Death path (panic, brutal_kill safepoint,
+                    // or brutal_kill while idle in recv, which
+                    // the mailbox close wakes with a recorded
+                    // message): close the mailbox first so no
+                    // new message can enqueue, close the
+                    // in-flight ask reply, then drain queued
+                    // asks closing their replies. Queued tells
+                    // are dropped, as with Erlang's kill.
+                    Stmt::If {
+                        cond: ex(
+                            ExprKind::Binary(
+                                BinOp::Or,
+                                Box::new(name_ex("$dead", span)),
+                                Box::new(ex(
+                                    ExprKind::Binary(
+                                        BinOp::NotEq,
+                                        Box::new(call_ex(
+                                            name_ex("__yev_recover_message", span),
+                                            vec![name_ex("$control", span)],
+                                            span,
+                                        )),
+                                        Box::new(str_ex("", span)),
+                                    ),
+                                    span,
+                                )),
+                            ),
+                            span,
+                        ),
+                        then: Block {
+                            stmts: vec![
+                                Stmt::Expr(method_ex(
+                                    name_ex("$mailbox", span),
+                                    "close",
+                                    Vec::new(),
+                                    span,
+                                )),
+                                Stmt::Expr(call_ex(
+                                    name_ex("__yev_recover_close_reply", span),
+                                    vec![name_ex("$control", span)],
+                                    span,
+                                )),
+                                Stmt::Let {
+                                    name: "$draining".to_string(),
+                                    span,
+                                    mutable: true,
+                                    ty: None,
+                                    value: ex(ExprKind::Bool(true), span),
+                                },
+                                Stmt::While {
+                                    is_loop: false,
+                                    invariants: Vec::new(),
+                                    variant: None,
+                                    cond: name_ex("$draining", span),
+                                    body: Block {
+                                        stmts: vec![Stmt::Expr(ex(
+                                            ExprKind::Match(
+                                                Box::new(method_ex(
+                                                    name_ex("$mailbox", span),
+                                                    "try_recv",
+                                                    Vec::new(),
+                                                    span,
+                                                )),
+                                                vec![
+                                                    Arm {
+                                                        pattern: Pattern::Variant(
+                                                            "Some".to_string(),
+                                                            vec!["$queued".to_string()],
+                                                        ),
+                                                        guard: None,
+                                                        body: ArmBody::Block(Block {
+                                                            stmts: vec![Stmt::Expr(ex(
+                                                                ExprKind::Match(
+                                                                    Box::new(name_ex(
+                                                                        "$queued", span,
+                                                                    )),
+                                                                    close_arms,
+                                                                ),
+                                                                span,
+                                                            ))],
+                                                            tail: None,
+                                                            span,
+                                                        }),
+                                                        span,
+                                                    },
+                                                    Arm {
+                                                        pattern: Pattern::Variant(
+                                                            "None".to_string(),
+                                                            Vec::new(),
+                                                        ),
+                                                        guard: None,
+                                                        body: ArmBody::Block(Block {
+                                                            stmts: vec![Stmt::Assign {
+                                                                place: name_ex("$draining", span),
+                                                                value: ex(
+                                                                    ExprKind::Bool(false),
+                                                                    span,
+                                                                ),
+                                                                span,
+                                                                compound: None,
+                                                            }],
+                                                            tail: None,
+                                                            span,
+                                                        }),
+                                                        span,
+                                                    },
+                                                ],
+                                            ),
+                                            span,
+                                        ))],
+                                        tail: None,
+                                        span,
+                                    },
+                                    span,
+                                    label: None,
+                                },
+                            ],
+                            tail: None,
+                            span,
+                        },
+                        els: None,
+                        span,
                     },
                 ],
                 tail: Some(Box::new(name_ex("$current", span))),
@@ -3773,15 +4115,18 @@ impl Parser {
                 name: name.clone(),
                 span,
                 type_params: type_params.clone(),
-                fields: vec![(
-                    "$mailbox".to_string(),
-                    TypeExpr::Generic(
-                        "Channel".to_string(),
-                        vec![applied_ty(&msg_name, &type_params, span)],
+                fields: vec![
+                    (
+                        "$mailbox".to_string(),
+                        TypeExpr::Generic(
+                            "Channel".to_string(),
+                            vec![applied_ty(&msg_name, &type_params, span)],
+                            span,
+                        ),
                         span,
                     ),
-                    span,
-                )],
+                    ("$control".to_string(), named_ty("Int", span), span),
+                ],
                 special_fields: Vec::new(),
                 member_annotations: Vec::new(),
             }),
@@ -3823,13 +4168,6 @@ impl Parser {
             ImportKind::All
         };
         if self.eat_ident("as") {
-            if reexport {
-                return Err(Diagnostic::new(
-                    span,
-                    "E002",
-                    "`pub import` cannot take an alias; re-export brings the names themselves",
-                ));
-            }
             // Closure23: the alias may be hyphenated
             // (`as core-lib`), matching a hyphenated
             // package qualifier; stored as written.
@@ -3840,7 +4178,11 @@ impl Parser {
                 alias.push('-');
                 alias.push_str(&segment);
             }
-            kind = ImportKind::Alias(alias);
+            kind = if reexport {
+                ImportKind::ReexportAlias(alias)
+            } else {
+                ImportKind::Alias(alias)
+            };
         } else if self.eat(&Tok::LBrace) {
             let mut names = Vec::new();
             loop {
@@ -3952,6 +4294,38 @@ impl Parser {
                 let mut items = vec![Item::Trait(decl.clone())];
                 if !self.preserve_source {
                     items.extend(deprecated_type_items(&anns, &decl.name)?);
+                    // Closure28-c: trait-method
+                    // annotations record under
+                    // `Trait$method`, the key dyn/bound
+                    // dispatch already enforces.
+                    // `@allow(deprecated)` has no body
+                    // to exempt here, so it is refused.
+                    for m in &decl.methods {
+                        for ann in &m.annotations {
+                            if ann.name == "allow" {
+                                return Err(Diagnostic::new(
+                                    ann.span,
+                                    "E205",
+                                    "`@allow(deprecated)` cannot annotate a trait method; annotate the calling function",
+                                ));
+                            }
+                        }
+                        items.extend(fn_annotation_items(
+                            &m.annotations,
+                            &format!("{}${}", decl.name, m.name),
+                            &m.name,
+                        )?);
+                    }
+                } else {
+                    // Formatter validation still rejects
+                    // unknown/misplaced annotations.
+                    for m in &decl.methods {
+                        let _ = fn_annotation_items(
+                            &m.annotations,
+                            &format!("{}${}", decl.name, m.name),
+                            &m.name,
+                        )?;
+                    }
                 }
                 Ok(items)
             }
@@ -4002,23 +4376,26 @@ impl Parser {
     /// A preserving parse never reaches the checker, so the
     /// checker's encoded identity is unchanged.
     fn parse_trait_use(&mut self) -> PResult<(String, Span)> {
-        // Closure23: an import-qualified trait
-        // (`b::Show`, `core-lib::Show`) is stored as
-        // written; the loader rewrites it through its
-        // alias maps like a qualified parent.
-        let (name, span) = self.parse_qualified_path_name()?;
-        if !self.eat(&Tok::Lt) {
-            return Ok((name, span));
+        let (name, args, assoc, span) = self.parse_trait_use_parts()?;
+        if let Some((aname, _, aspan)) = assoc.first() {
+            return Err(Diagnostic::new(
+                *aspan,
+                "E002",
+                format!(
+                    "associated-type binding `{aname} = ...` is only supported in `dyn Trait<...>` and in a supertrait (`trait B: Trait<{aname} = ...>`), not in a bound or `impl` header"
+                ),
+            ));
         }
-        let mut args = Vec::new();
-        loop {
-            args.push(self.parse_type()?);
-            if !self.eat(&Tok::Comma) {
-                break;
-            }
+        Ok((self.encode_trait_use(name, &args), span))
+    }
+
+    /// Encoded identity of a trait use (`Conv<Int>` ->
+    /// `Conv$Int`; display form in a preserving parse).
+    fn encode_trait_use(&self, name: String, args: &[TypeExpr]) -> String {
+        if args.is_empty() {
+            return name;
         }
-        self.expect_gt()?;
-        let encoded = if self.preserve_source {
+        if self.preserve_source {
             format!(
                 "{name}<{}>",
                 args.iter()
@@ -4028,13 +4405,50 @@ impl Parser {
             )
         } else {
             let mut encoded = name;
-            for arg in &args {
+            for arg in args {
                 encoded.push('$');
                 encoded.push_str(&encode_type_expr(arg));
             }
             encoded
-        };
-        Ok((encoded, span.with_end(self.prev_span())))
+        }
+    }
+
+    /// A trait use with its parts separated: the
+    /// (possibly import-qualified) name, type arguments,
+    /// and associated-type bindings (`Iter<Item = Int>`,
+    /// closure29-d). Bindings may follow the type
+    /// arguments (`Conv<Int, Out = String>`).
+    fn parse_trait_use_parts(
+        &mut self,
+    ) -> PResult<(String, Vec<TypeExpr>, Vec<(String, TypeExpr, Span)>, Span)> {
+        // Closure23: an import-qualified trait
+        // (`b::Show`, `core-lib::Show`) is stored as
+        // written; the loader rewrites it through its
+        // alias maps like a qualified parent.
+        let (name, span) = self.parse_qualified_path_name()?;
+        if !self.eat(&Tok::Lt) {
+            return Ok((name, Vec::new(), Vec::new(), span));
+        }
+        let mut args = Vec::new();
+        let mut assoc = Vec::new();
+        loop {
+            if matches!(self.peek(), Tok::Ident(_)) && *self.peek_at(1) == Tok::Eq {
+                let (aname, aspan) = self.ident()?;
+                self.expect(&Tok::Eq, "`=`")?;
+                let ty = self.parse_type()?;
+                assoc.push((aname, ty, aspan));
+            } else {
+                args.push(self.parse_type()?);
+            }
+            if !self.eat(&Tok::Comma) {
+                break;
+            }
+            if *self.peek() == Tok::Gt {
+                break;
+            }
+        }
+        self.expect_gt()?;
+        Ok((name, args, assoc, span.with_end(self.prev_span())))
     }
 
     fn parse_type_params(&mut self) -> PResult<Vec<(String, Option<String>)>> {
@@ -5639,19 +6053,35 @@ impl Parser {
                 _ => n,
             })
             .collect();
+        // Closure29-d: supertraits (`trait B: A + C`).
+        let mut supertraits = Vec::new();
+        if self.eat(&Tok::Colon) {
+            loop {
+                let (sname, sargs, sassoc, sspan) = self.parse_trait_use_parts()?;
+                supertraits.push(Supertrait {
+                    name: sname,
+                    args: sargs,
+                    assoc: sassoc,
+                    span: sspan,
+                });
+                if !self.eat(&Tok::Plus) {
+                    break;
+                }
+            }
+        }
         self.expect(&Tok::LBrace, "`{`")?;
         let mut methods = Vec::new();
         let mut assoc_types = Vec::new();
         while *self.peek() != Tok::RBrace {
             let manns = self.parse_annotations()?;
-            if !manns.is_empty() {
-                return Err(Diagnostic::new(
-                    manns[0].span,
-                    "E205",
-                    "annotations on trait methods are not supported; annotate the implementation method",
-                ));
-            }
             if *self.peek() == Tok::Type {
+                if !manns.is_empty() {
+                    return Err(Diagnostic::new(
+                        manns[0].span,
+                        "E205",
+                        "annotations on an associated type are not supported",
+                    ));
+                }
                 let aspan = self.bump().span;
                 let (aname, _) = self.ident()?;
                 let default = if self.eat(&Tok::Eq) {
@@ -5663,6 +6093,19 @@ impl Parser {
                 assoc_types.push((aname, default, aspan));
                 continue;
             }
+            // Closure28-c: `pure fn` / `pure async fn`
+            // trait method.
+            let pure_span = if matches!(self.peek(), Tok::Ident(n) if n == "pure")
+                && matches!(self.peek2(), Tok::Fn | Tok::Async)
+            {
+                Some(self.span())
+            } else {
+                None
+            };
+            let is_pure = pure_span.is_some();
+            if is_pure {
+                self.bump(); // `pure`
+            }
             let async_span = if *self.peek() == Tok::Async {
                 Some(self.span())
             } else {
@@ -5673,11 +6116,14 @@ impl Parser {
             // Preserving parse: the span starts at
             // `async` when written (closure23 round 2).
             let mspan = if self.preserve_source {
-                async_span.unwrap_or(mspan)
+                pure_span.or(async_span).unwrap_or(mspan)
             } else {
                 mspan
             };
             let (mname, _) = self.ident()?;
+            // Closure29-d: generic trait method
+            // (`fn pick<U: Named>(...)`).
+            let mut mtype_params = self.parse_type_params()?;
             self.expect(&Tok::LParen, "`(`")?;
             let mut params = Vec::new();
             if *self.peek() != Tok::RParen {
@@ -5709,6 +6155,7 @@ impl Parser {
             }
             self.expect(&Tok::Arrow, "`->`")?;
             let ret = self.parse_type()?;
+            self.parse_where_bounds(&mut mtype_params)?;
             // A trait method may declare the contract every
             // implementation must honor (merged into each
             // `impl Trait for Type` later in this file).
@@ -5754,7 +6201,10 @@ impl Parser {
                 requires: written.0,
                 ensures: written.1,
                 name: mname,
+                type_params: mtype_params,
                 is_async: async_prefix || async_postfix,
+                is_pure,
+                annotations: manns,
                 async_postfix,
                 span: mspan.with_end(self.prev_span()),
                 params,
@@ -5768,6 +6218,7 @@ impl Parser {
             type_params,
             methods,
             assoc_types,
+            supertraits,
             is_interface,
             annotations: if self.preserve_source {
                 anns
@@ -5825,6 +6276,23 @@ impl Parser {
 
     fn parse_type_inner(&mut self) -> PResult<TypeExpr> {
         let span = self.span();
+        // Closure28-c: `pure fn(A) -> R`, a closure
+        // parameter whose purity is tracked. Encoded
+        // like `$async_fn`; checker/fmt/yir decode it.
+        if matches!(self.peek(), Tok::Ident(n) if n == "pure") && *self.peek2() == Tok::Fn {
+            let span = self.bump().span; // `pure`
+            let inner = self.parse_type()?;
+            return match inner {
+                TypeExpr::Fn(..) => {
+                    Ok(TypeExpr::Generic("$pure_fn".to_string(), vec![inner], span))
+                }
+                _ => Err(Diagnostic::new(
+                    span,
+                    "E002",
+                    "`pure` in a type must precede `fn`, as in `pure fn(Int) -> Int`",
+                )),
+            };
+        }
         if self.eat(&Tok::Async) {
             // `async fn(A) -> R`: a callable whose call returns
             // `Task<R>`. Encoded with a `$`-name user code cannot
@@ -5889,10 +6357,22 @@ impl Parser {
             && matches!(self.peek2(), Tok::Ident(_))
         {
             self.bump(); // `dyn`
-            let (trait_name, trait_span) = self.parse_trait_use()?;
+                         // Closure29-d: associated-type bindings
+                         // (`dyn Iter<Item = Int>`) ride after the
+                         // trait name as `$assoc_bind` arguments.
+            let (tname, targs, tassoc, trait_span) = self.parse_trait_use_parts()?;
+            let trait_name = self.encode_trait_use(tname, &targs);
+            let mut dyn_args = vec![TypeExpr::Named(trait_name, trait_span)];
+            for (aname, aty, aspan) in tassoc {
+                dyn_args.push(TypeExpr::Generic(
+                    "$assoc_bind".to_string(),
+                    vec![TypeExpr::Named(aname, aspan), aty],
+                    aspan,
+                ));
+            }
             return Ok(TypeExpr::Generic(
                 "$dyn".to_string(),
-                vec![TypeExpr::Named(trait_name, trait_span)],
+                dyn_args,
                 span.with_end(self.prev_span()),
             ));
         }
@@ -5903,7 +6383,7 @@ impl Parser {
             None => self.ident()?,
         };
         match name.as_str() {
-            "Array" => {
+            "Array" if *self.peek() == Tok::Lt => {
                 self.expect(&Tok::Lt, "`<`")?;
                 let inner = self.parse_type()?;
                 self.expect(&Tok::Comma, "`,`")?;
@@ -5927,13 +6407,13 @@ impl Parser {
                     span,
                 ))
             }
-            "Option" => {
+            "Option" if *self.peek() == Tok::Lt => {
                 self.expect(&Tok::Lt, "`<`")?;
                 let inner = self.parse_type()?;
                 self.expect_gt()?;
                 Ok(TypeExpr::Option(Box::new(inner), span))
             }
-            "Result" => {
+            "Result" if *self.peek() == Tok::Lt => {
                 self.expect(&Tok::Lt, "`<`")?;
                 let ok = self.parse_type()?;
                 self.expect(&Tok::Comma, "`,`")?;
@@ -5941,7 +6421,7 @@ impl Parser {
                 self.expect_gt()?;
                 Ok(TypeExpr::Result(Box::new(ok), Box::new(err), span))
             }
-            "List" => {
+            "List" if *self.peek() == Tok::Lt => {
                 self.expect(&Tok::Lt, "`<`")?;
                 let inner = self.parse_type()?;
                 self.expect_gt()?;
@@ -5960,7 +6440,16 @@ impl Parser {
                     name
                 };
                 if self.eat(&Tok::ColonColon) {
-                    let (assoc, _) = self.ident()?;
+                    let (mut assoc, _) = self.ident()?;
+                    // Closure28-c: chained qualifier
+                    // (`m::lib::Thing`): the member
+                    // carries the rest of the path, the
+                    // loader binds the longest key.
+                    while *self.peek() == Tok::ColonColon && matches!(self.peek2(), Tok::Ident(_)) {
+                        self.bump(); // `::`
+                        let (next, _) = self.ident()?;
+                        assoc = format!("{assoc}::{next}");
+                    }
                     let mut args = vec![TypeExpr::Named(name, span), TypeExpr::Named(assoc, span)];
                     if self.eat(&Tok::Lt) {
                         loop {
@@ -5982,6 +6471,21 @@ impl Parser {
                         }
                     }
                     self.expect_gt()?;
+                    // `Box<Int>::Item`: associated type
+                    // of a generic owner, encoded
+                    // `$assoc_owner` so it cannot be
+                    // confused with `alias::Box<Int>`.
+                    if self.eat(&Tok::ColonColon) {
+                        let (assoc, _) = self.ident()?;
+                        return Ok(TypeExpr::Generic(
+                            "$assoc_owner".to_string(),
+                            vec![
+                                TypeExpr::Generic(name, args, span),
+                                TypeExpr::Named(assoc, span),
+                            ],
+                            span,
+                        ));
+                    }
                     Ok(TypeExpr::Generic(name, args, span))
                 } else {
                     Ok(TypeExpr::Named(name, span))
@@ -8280,6 +8784,50 @@ impl Parser {
                         });
                     }
                     return self.parse_qualified_tail(vec![qualifier, member], span);
+                }
+                // Closure28-c: chained alias macro
+                // `m::lib::name!(args)` through an alias
+                // re-export. Exact shape only:
+                // ident (::ident)+ ! ( with 3+ parts.
+                {
+                    let mut parts = vec![name.clone()];
+                    let mut at = 1usize;
+                    while *self.peek_at(at) == Tok::ColonColon
+                        && matches!(self.peek_at(at + 1), Tok::Ident(_))
+                    {
+                        if let Tok::Ident(part) = self.peek_at(at + 1).clone() {
+                            parts.push(part);
+                        }
+                        at += 2;
+                    }
+                    if parts.len() >= 3
+                        && *self.peek_at(at) == Tok::Bang
+                        && *self.peek_at(at + 1) == Tok::LParen
+                    {
+                        self.meta_expanded = true;
+                        for _ in 0..at {
+                            self.bump();
+                        }
+                        self.bump(); // !
+                        let args = self.parse_call_args()?;
+                        let qname = parts.join("::");
+                        if self.preserve_source {
+                            return Ok(Expr {
+                                kind: ExprKind::MacroCall(qname, args),
+                                span: span.with_end(self.prev_span()),
+                            });
+                        }
+                        return Ok(Expr {
+                            kind: ExprKind::Call(
+                                Box::new(Expr {
+                                    kind: ExprKind::Name(format!("$macro${qname}")),
+                                    span,
+                                }),
+                                args,
+                            ),
+                            span,
+                        });
+                    }
                 }
                 // Alias-imported macro: alias::name!(args)
                 // (closure16-e). Only this exact shape is
@@ -11635,7 +12183,10 @@ fn is_primitive(ty: &TypeExpr) -> bool {
 
 /// Expression rendering `value` (of type `ty`) for `@derive(Debug)`.
 /// `value` must be a pure place expression: it may be duplicated.
-fn debug_value(value: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<Expr> {
+fn debug_value(value: Expr, ty: &TypeExpr, span: Span, what: &str, depth: usize) -> PResult<Expr> {
+    let i_name = format!("$i{depth}");
+    let out_name = format!("$out{depth}");
+    let v_name = format!("$v{depth}");
     match ty {
         TypeExpr::Named(n, _)
             if [
@@ -11651,7 +12202,11 @@ fn debug_value(value: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<Ex
             let some = concat_ex(
                 vec![
                     str_ex("Some(", span),
-                    call_ex(name_ex("to_string", span), vec![name_ex("$v", span)], span),
+                    call_ex(
+                        name_ex("to_string", span),
+                        vec![name_ex(&v_name, span)],
+                        span,
+                    ),
                     str_ex(")", span),
                 ],
                 span,
@@ -11661,7 +12216,7 @@ fn debug_value(value: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<Ex
                     Box::new(value),
                     vec![
                         Arm {
-                            pattern: Pattern::Variant("Some".to_string(), vec!["$v".to_string()]),
+                            pattern: Pattern::Variant("Some".to_string(), vec![v_name.clone()]),
                             guard: None,
                             body: ArmBody::Expr(some),
                             span,
@@ -11686,24 +12241,25 @@ fn debug_value(value: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<Ex
             //   $out + "]" }
             let elem = debug_value(
                 ex(
-                    ExprKind::Index(Box::new(value.clone()), Box::new(name_ex("$i", span))),
+                    ExprKind::Index(Box::new(value.clone()), Box::new(name_ex(&i_name, span))),
                     span,
                 ),
                 inner,
                 span,
                 what,
+                depth + 1,
             )?;
             let body = Block {
                 stmts: vec![
                     Stmt::Let {
-                        name: "$out".to_string(),
+                        name: out_name.clone(),
                         span,
                         mutable: true,
                         ty: Some(named_ty("String", span)),
                         value: str_ex("[", span),
                     },
                     Stmt::Let {
-                        name: "$i".to_string(),
+                        name: i_name.clone(),
                         span,
                         mutable: true,
                         ty: Some(named_ty("Int", span)),
@@ -11717,7 +12273,7 @@ fn debug_value(value: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<Ex
                         cond: ex(
                             ExprKind::Binary(
                                 BinOp::Lt,
-                                Box::new(name_ex("$i", span)),
+                                Box::new(name_ex(&i_name, span)),
                                 Box::new(method_ex(value, "len", Vec::new(), span)),
                             ),
                             span,
@@ -11728,14 +12284,14 @@ fn debug_value(value: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<Ex
                                     cond: ex(
                                         ExprKind::Binary(
                                             BinOp::Gt,
-                                            Box::new(name_ex("$i", span)),
+                                            Box::new(name_ex(&i_name, span)),
                                             Box::new(ex(ExprKind::Int(0), span)),
                                         ),
                                         span,
                                     ),
                                     then: Block {
                                         stmts: vec![Stmt::Assign {
-                                            place: name_ex("$out", span),
+                                            place: name_ex(&out_name, span),
                                             value: str_ex(", ", span),
                                             span,
                                             compound: Some(BinOp::Add),
@@ -11747,13 +12303,13 @@ fn debug_value(value: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<Ex
                                     span,
                                 },
                                 Stmt::Assign {
-                                    place: name_ex("$out", span),
+                                    place: name_ex(&out_name, span),
                                     value: elem,
                                     span,
                                     compound: Some(BinOp::Add),
                                 },
                                 Stmt::Assign {
-                                    place: name_ex("$i", span),
+                                    place: name_ex(&i_name, span),
                                     value: ex(ExprKind::Int(1), span),
                                     span,
                                     compound: Some(BinOp::Add),
@@ -11766,7 +12322,7 @@ fn debug_value(value: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<Ex
                     },
                 ],
                 tail: Some(Box::new(concat_ex(
-                    vec![name_ex("$out", span), str_ex("]", span)],
+                    vec![name_ex(&out_name, span), str_ex("]", span)],
                     span,
                 ))),
                 span,
@@ -11784,6 +12340,7 @@ fn debug_value(value: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<Ex
                     elem_ty,
                     span,
                     what,
+                    depth + 1,
                 )?);
             }
             parts.push(str_ex(")", span));
@@ -11791,12 +12348,16 @@ fn debug_value(value: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<Ex
         }
         TypeExpr::Result(ok, err, _) if is_primitive(ok) && is_primitive(err) => {
             let arm = |variant: &str, label: &str| Arm {
-                pattern: Pattern::Variant(variant.to_string(), vec!["$v".to_string()]),
+                pattern: Pattern::Variant(variant.to_string(), vec![v_name.clone()]),
                 guard: None,
                 body: ArmBody::Expr(concat_ex(
                     vec![
                         str_ex(&format!("{label}("), span),
-                        call_ex(name_ex("to_string", span), vec![name_ex("$v", span)], span),
+                        call_ex(
+                            name_ex("to_string", span),
+                            vec![name_ex(&v_name, span)],
+                            span,
+                        ),
                         str_ex(")", span),
                     ],
                     span,
@@ -11814,7 +12375,18 @@ fn debug_value(value: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<Ex
 
 /// Expression comparing `a` and `b` (both of type `ty`) for
 /// `@derive(Eq)`. Both must be pure place expressions.
-fn eq_value(a: Expr, b: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<Expr> {
+fn eq_value(
+    a: Expr,
+    b: Expr,
+    ty: &TypeExpr,
+    span: Span,
+    what: &str,
+    depth: usize,
+) -> PResult<Expr> {
+    let i_name = format!("$i{depth}");
+    let ok_name = format!("$ok{depth}");
+    let a_name = format!("$a{depth}");
+    let b_name = format!("$b{depth}");
     match ty {
         TypeExpr::Named(n, _)
             if [
@@ -11845,13 +12417,13 @@ fn eq_value(a: Expr, b: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<
                     Box::new(b),
                     vec![
                         Arm {
-                            pattern: Pattern::Variant("Some".to_string(), vec!["$b".to_string()]),
+                            pattern: Pattern::Variant("Some".to_string(), vec![b_name.clone()]),
                             guard: None,
                             body: ArmBody::Expr(ex(
                                 ExprKind::Binary(
                                     BinOp::Eq,
-                                    Box::new(name_ex("$a", span)),
-                                    Box::new(name_ex("$b", span)),
+                                    Box::new(name_ex(&a_name, span)),
+                                    Box::new(name_ex(&b_name, span)),
                                 ),
                                 span,
                             )),
@@ -11892,7 +12464,7 @@ fn eq_value(a: Expr, b: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<
                     Box::new(a),
                     vec![
                         Arm {
-                            pattern: Pattern::Variant("Some".to_string(), vec!["$a".to_string()]),
+                            pattern: Pattern::Variant("Some".to_string(), vec![a_name.clone()]),
                             guard: None,
                             body: ArmBody::Expr(some_arm),
                             span,
@@ -11920,21 +12492,22 @@ fn eq_value(a: Expr, b: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<
             //   $ok }
             let elem = eq_value(
                 ex(
-                    ExprKind::Index(Box::new(a.clone()), Box::new(name_ex("$i", span))),
+                    ExprKind::Index(Box::new(a.clone()), Box::new(name_ex(&i_name, span))),
                     span,
                 ),
                 ex(
-                    ExprKind::Index(Box::new(b.clone()), Box::new(name_ex("$i", span))),
+                    ExprKind::Index(Box::new(b.clone()), Box::new(name_ex(&i_name, span))),
                     span,
                 ),
                 inner,
                 span,
                 what,
+                depth + 1,
             )?;
             let body = Block {
                 stmts: vec![
                     Stmt::Let {
-                        name: "$ok".to_string(),
+                        name: ok_name.clone(),
                         span,
                         mutable: true,
                         ty: Some(named_ty("Bool", span)),
@@ -11948,7 +12521,7 @@ fn eq_value(a: Expr, b: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<
                         ),
                     },
                     Stmt::Let {
-                        name: "$i".to_string(),
+                        name: i_name.clone(),
                         span,
                         mutable: true,
                         ty: Some(named_ty("Int", span)),
@@ -11962,11 +12535,11 @@ fn eq_value(a: Expr, b: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<
                         cond: ex(
                             ExprKind::Binary(
                                 BinOp::And,
-                                Box::new(name_ex("$ok", span)),
+                                Box::new(name_ex(&ok_name, span)),
                                 Box::new(ex(
                                     ExprKind::Binary(
                                         BinOp::Lt,
-                                        Box::new(name_ex("$i", span)),
+                                        Box::new(name_ex(&i_name, span)),
                                         Box::new(method_ex(a, "len", Vec::new(), span)),
                                     ),
                                     span,
@@ -11977,13 +12550,13 @@ fn eq_value(a: Expr, b: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<
                         body: Block {
                             stmts: vec![
                                 Stmt::Assign {
-                                    place: name_ex("$ok", span),
+                                    place: name_ex(&ok_name, span),
                                     value: elem,
                                     span,
                                     compound: None,
                                 },
                                 Stmt::Assign {
-                                    place: name_ex("$i", span),
+                                    place: name_ex(&i_name, span),
                                     value: ex(ExprKind::Int(1), span),
                                     span,
                                     compound: Some(BinOp::Add),
@@ -11995,7 +12568,7 @@ fn eq_value(a: Expr, b: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<
                         span,
                     },
                 ],
-                tail: Some(Box::new(name_ex("$ok", span))),
+                tail: Some(Box::new(name_ex(&ok_name, span))),
                 span,
             };
             Ok(ex(ExprKind::Block(body), span))
@@ -12009,6 +12582,7 @@ fn eq_value(a: Expr, b: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<
                     elem_ty,
                     span,
                     what,
+                    depth + 1,
                 )?;
                 body = ex(
                     ExprKind::Binary(BinOp::And, Box::new(body), Box::new(cmp)),
@@ -12020,7 +12594,7 @@ fn eq_value(a: Expr, b: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<
         TypeExpr::Result(ok, err, _) if is_primitive(ok) && is_primitive(err) => {
             let b_again = b.clone();
             let arm = |variant: &str, other: Expr| Arm {
-                pattern: Pattern::Variant(variant.to_string(), vec!["$a".to_string()]),
+                pattern: Pattern::Variant(variant.to_string(), vec![a_name.clone()]),
                 guard: None,
                 body: ArmBody::Expr(ex(
                     ExprKind::Match(
@@ -12029,14 +12603,14 @@ fn eq_value(a: Expr, b: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<
                             Arm {
                                 pattern: Pattern::Variant(
                                     variant.to_string(),
-                                    vec!["$b".to_string()],
+                                    vec![b_name.clone()],
                                 ),
                                 guard: None,
                                 body: ArmBody::Expr(ex(
                                     ExprKind::Binary(
                                         BinOp::Eq,
-                                        Box::new(name_ex("$a", span)),
-                                        Box::new(name_ex("$b", span)),
+                                        Box::new(name_ex(&a_name, span)),
+                                        Box::new(name_ex(&b_name, span)),
                                     ),
                                     span,
                                 )),
@@ -12066,7 +12640,10 @@ fn eq_value(a: Expr, b: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<
 /// Expression producing an independent copy of `value` (of type
 /// `ty`) for `@derive(Clone)`. `value` must be a pure place
 /// expression: it may be duplicated.
-fn clone_value(value: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<Expr> {
+fn clone_value(value: Expr, ty: &TypeExpr, span: Span, what: &str, depth: usize) -> PResult<Expr> {
+    let i_name = format!("$i{depth}");
+    let out_name = format!("$out{depth}");
+    let v_name = format!("$v{depth}");
     match ty {
         TypeExpr::Named(n, _)
             if [
@@ -12093,24 +12670,25 @@ fn clone_value(value: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<Ex
             //   $out }
             let elem = clone_value(
                 ex(
-                    ExprKind::Index(Box::new(value.clone()), Box::new(name_ex("$i", span))),
+                    ExprKind::Index(Box::new(value.clone()), Box::new(name_ex(&i_name, span))),
                     span,
                 ),
                 inner,
                 span,
                 what,
+                depth + 1,
             )?;
             let body = Block {
                 stmts: vec![
                     Stmt::Let {
-                        name: "$out".to_string(),
+                        name: out_name.clone(),
                         span,
                         mutable: true,
                         ty: Some(ty.clone()),
                         value: ex(ExprKind::ListLit(Vec::new()), span),
                     },
                     Stmt::Let {
-                        name: "$i".to_string(),
+                        name: i_name.clone(),
                         span,
                         mutable: true,
                         ty: Some(named_ty("Int", span)),
@@ -12124,7 +12702,7 @@ fn clone_value(value: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<Ex
                         cond: ex(
                             ExprKind::Binary(
                                 BinOp::Lt,
-                                Box::new(name_ex("$i", span)),
+                                Box::new(name_ex(&i_name, span)),
                                 Box::new(method_ex(value, "len", Vec::new(), span)),
                             ),
                             span,
@@ -12132,13 +12710,13 @@ fn clone_value(value: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<Ex
                         body: Block {
                             stmts: vec![
                                 Stmt::Expr(method_ex(
-                                    name_ex("$out", span),
+                                    name_ex(&out_name, span),
                                     "push",
                                     vec![elem],
                                     span,
                                 )),
                                 Stmt::Assign {
-                                    place: name_ex("$i", span),
+                                    place: name_ex(&i_name, span),
                                     value: ex(ExprKind::Int(1), span),
                                     span,
                                     compound: Some(BinOp::Add),
@@ -12150,7 +12728,7 @@ fn clone_value(value: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<Ex
                         span,
                     },
                 ],
-                tail: Some(Box::new(name_ex("$out", span))),
+                tail: Some(Box::new(name_ex(&out_name, span))),
                 span,
             };
             Ok(ex(ExprKind::Block(body), span))
@@ -12160,14 +12738,14 @@ fn clone_value(value: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<Ex
                 Box::new(value),
                 vec![
                     Arm {
-                        pattern: Pattern::Variant("Some".to_string(), vec!["$v".to_string()]),
+                        pattern: Pattern::Variant("Some".to_string(), vec![v_name.clone()]),
                         guard: None,
                         body: ArmBody::Expr(call_ex(
                             ex(
                                 ExprKind::Qualified(vec!["Option".to_string(), "Some".to_string()]),
                                 span,
                             ),
-                            vec![name_ex("$v", span)],
+                            vec![name_ex(&v_name, span)],
                             span,
                         )),
                         span,
@@ -12194,20 +12772,21 @@ fn clone_value(value: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<Ex
                     elem_ty,
                     span,
                     what,
+                    depth + 1,
                 )?);
             }
             Ok(ex(ExprKind::TupleLit(items), span))
         }
         TypeExpr::Result(ok, err, _) if is_primitive(ok) && is_primitive(err) => {
             let arm = |variant: &str| Arm {
-                pattern: Pattern::Variant(variant.to_string(), vec!["$v".to_string()]),
+                pattern: Pattern::Variant(variant.to_string(), vec![v_name.clone()]),
                 guard: None,
                 body: ArmBody::Expr(call_ex(
                     ex(
                         ExprKind::Qualified(vec!["Result".to_string(), variant.to_string()]),
                         span,
                     ),
-                    vec![name_ex("$v", span)],
+                    vec![name_ex(&v_name, span)],
                     span,
                 )),
                 span,
@@ -13131,6 +13710,12 @@ fn data_struct_schema(decl: &StructDecl, span: Span, prefix: &str) -> PResult<Ex
         span,
     );
     for (fname, fty, _) in &decl.fields {
+        // Lazy cache fields are derived state, not data
+        // (closure 26-a): they never appear in the schema,
+        // the encoded form, or the accepted input.
+        if fname.starts_with("$lazy$") {
+            continue;
+        }
         let required = !matches!(fty, TypeExpr::Option(_, _));
         schema = call_ex(
             name_ex("data_schema_field", span),
@@ -13158,7 +13743,14 @@ fn data_derive_struct(decl: &StructDecl, derive: &str, span: Span) -> PResult<It
             span,
         )];
         let mut pattern_fields = Vec::new();
+        let has_lazy = decl
+            .fields
+            .iter()
+            .any(|(fname, _, _)| fname.starts_with("$lazy$"));
         for (fname, fty, _) in &decl.fields {
+            if fname.starts_with("$lazy$") {
+                continue;
+            }
             let bind = format!("$f_{fname}");
             pattern_fields.push((fname.clone(), Pattern::Binding(bind.clone())));
             let encoded = data_encode_expr(
@@ -13188,7 +13780,7 @@ fn data_derive_struct(decl: &StructDecl, derive: &str, span: Span) -> PResult<It
                     pattern: Pattern::Struct {
                         name: decl.name.clone(),
                         fields: pattern_fields,
-                        rest: false,
+                        rest: has_lazy,
                     },
                     guard: None,
                     body: ArmBody::Block(Block {
@@ -13219,6 +13811,7 @@ fn data_derive_struct(decl: &StructDecl, derive: &str, span: Span) -> PResult<It
         let allowed: Vec<Expr> = decl
             .fields
             .iter()
+            .filter(|(fname, _, _)| !fname.starts_with("$lazy$"))
             .map(|(fname, _, _)| str_ex(fname, span))
             .collect();
         let mut stmts = vec![Stmt::Expr(data_try_ex(
@@ -13235,6 +13828,12 @@ fn data_derive_struct(decl: &StructDecl, derive: &str, span: Span) -> PResult<It
         ))];
         let mut fields = Vec::new();
         for (fname, fty, _) in &decl.fields {
+            if fname.starts_with("$lazy$") {
+                // Reconstructed with an empty cache; the
+                // initializer runs on first access.
+                fields.push((fname.clone(), ex(ExprKind::ListLit(Vec::new()), span), span));
+                continue;
+            }
             let local = format!("$f_{fname}");
             let decoded = match fty {
                 TypeExpr::Option(inner, _) => {
@@ -13856,6 +14455,7 @@ fn derive_items_struct(decl: &StructDecl, anns: &[Annotation]) -> PResult<Vec<It
                         fty,
                         span,
                         &format!("field `{fname}`"),
+                        0,
                     )?);
                 }
                 if decl.fields.is_empty() {
@@ -13880,6 +14480,7 @@ fn derive_items_struct(decl: &StructDecl, anns: &[Annotation]) -> PResult<Vec<It
                         fty,
                         span,
                         &format!("field `{fname}`"),
+                        0,
                     )?;
                     body = ex(
                         ExprKind::Binary(BinOp::And, Box::new(body), Box::new(cmp)),
@@ -13905,6 +14506,7 @@ fn derive_items_struct(decl: &StructDecl, anns: &[Annotation]) -> PResult<Vec<It
                         fty,
                         span,
                         &format!("field `{fname}`"),
+                        0,
                     )?;
                     fields.push((fname.clone(), value, span));
                 }
@@ -14912,6 +15514,7 @@ fn rename_pattern(pattern: &mut Pattern, subst: &mut Subst) {
 // ---- expansion driver ----
 
 struct Expander {
+    tolerate_unknown_meta: bool,
     macros: std::collections::HashMap<String, MacroDecl>,
     structs: std::collections::HashMap<String, Vec<String>>,
     enums: std::collections::HashMap<String, Vec<String>>,
@@ -14953,6 +15556,13 @@ impl Expander {
         }
         let decl = match self.macros.get(&name) {
             Some(decl) => decl.clone(),
+            None if self.tolerate_unknown_meta => {
+                // Closure28-c: formatting a file whose
+                // import does not resolve; the macro
+                // may come from it. Preserve as
+                // written (validator result discarded).
+                return Ok(());
+            }
             None => {
                 return Err(Diagnostic::new(
                     span,
@@ -15122,6 +15732,23 @@ impl Expander {
         };
         let fields = self.structs.get(&type_name);
         let variants = self.enums.get(&type_name);
+        // Closure28-c: the plain form on a generic
+        // type is no longer accepted without
+        // type-argument checking; the written
+        // instantiation is required (and checked
+        // below plus by the checker wrapper).
+        if written_arity.is_none() && (fields.is_some() || variants.is_some()) {
+            let declared = self.arities.get(&type_name).copied().unwrap_or(0);
+            if declared > 0 {
+                return Err(Diagnostic::new(
+                    span,
+                    "E205",
+                    format!(
+                        "`{display_name}` is a generic type taking {declared} type argument(s); write `{form}!({display_name}<...>)` with its type arguments"
+                    ),
+                ));
+            }
+        }
         if let Some(written) = written_arity {
             if fields.is_some() || variants.is_some() {
                 let declared = self.arities.get(&type_name).copied().unwrap_or(0);
@@ -15149,6 +15776,12 @@ impl Expander {
                     ));
                 }
             }
+        }
+        if self.tolerate_unknown_meta && fields.is_none() && variants.is_none() {
+            // Closure28-c: reflection type may come
+            // from an unresolved import; formatting
+            // preserves the form as written.
+            return Ok(str_ex("", span));
         }
         let unknown = || {
             Diagnostic::new(
@@ -16293,6 +16926,7 @@ impl Parser {
             }
         }
         let mut expander = Expander {
+            tolerate_unknown_meta: self.tolerate_unknown_meta,
             macros,
             structs,
             enums,
@@ -16412,11 +17046,15 @@ impl Parser {
                     // resolves it.
                     Ok(())
                 }
-                ExprKind::Name(name) if name.starts_with("$macro$") => Err(Diagnostic::new(
-                    node.span,
-                    "E205",
-                    "unexpanded macro invocation",
-                )),
+                ExprKind::Name(name)
+                    if name.starts_with("$macro$") && !self.tolerate_unknown_meta =>
+                {
+                    Err(Diagnostic::new(
+                        node.span,
+                        "E205",
+                        "unexpanded macro invocation",
+                    ))
+                }
                 _ => Ok(()),
             }
         })?;
