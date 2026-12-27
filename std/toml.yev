@@ -16,7 +16,9 @@
 //     instead of becoming a structured datetime; the text is
 //     range-validated (month/day incl. leap years, hour/minute/
 //     second, offset).
-//   * Integers must fit in Int (tomllib accepts arbitrary size).
+//   * Integers must fit in Int in toml_parse (tomllib accepts
+//     arbitrary size); closure21-c's toml_parse_with_bigints
+//     keeps overflow integers exactly as TOML_BIGINT.
 //   * Nesting depth is capped at 128.
 //   * Inline tables follow TOML 1.0: no newlines between braces
 //     (newlines inside a nested array value are still allowed).
@@ -33,6 +35,10 @@ const TOML_BOOL: Int = 3;
 const TOML_ARRAY: Int = 4;
 const TOML_TABLE: Int = 5;
 const TOML_DATETIME: Int = 6;
+// closure21-c: integer outside Int range, canonical decimal
+// text in `s` (only produced by toml_parse_with_bigints or
+// the toml_bigint builder; toml_parse still refuses overflow).
+const TOML_BIGINT: Int = 7;
 
 // `defined` tracks how a table/array came to exist, for the
 // redefinition rules: 0 implicit super-table, 1 [header] table,
@@ -108,6 +114,7 @@ fn toml_kind_name(kind: Int) -> String {
     if kind == TOML_ARRAY { return "array"; }
     if kind == TOML_TABLE { return "table"; }
     if kind == TOML_DATETIME { return "datetime"; }
+    if kind == TOML_BIGINT { return "bigint"; }
     return "unknown";
 }
 fn toml_table_index(v: &TomlValue, key: &String) -> Int {
@@ -192,6 +199,16 @@ fn toml_as_string(v: &TomlValue) -> Option<String> {
     return Option::Some(v.s.slice(0, v.s.len()));
 }
 fn toml_as_int(v: &TomlValue) -> Option<Int> {
+    if v.kind == TOML_BIGINT {
+        // Some only when the exact value fits in Int.
+        var digits = v.s.slice(0, v.s.len());
+        var negative = false;
+        if digits.len() > 0 && digits.byte_at(0) == 45 {
+            negative = true;
+            digits = digits.slice(1, digits.len());
+        }
+        return toml_digits_value(&digits, 10, negative);
+    }
     if v.kind != TOML_INTEGER {
         return Option::None;
     }
@@ -203,6 +220,19 @@ fn toml_as_float(v: &TomlValue) -> Option<Float> {
     }
     if v.kind == TOML_INTEGER {
         return Option::Some(toFloat(v.i));
+    }
+    if v.kind == TOML_BIGINT {
+        var digits = v.s.slice(0, v.s.len());
+        var negative = false;
+        if digits.len() > 0 && digits.byte_at(0) == 45 {
+            negative = true;
+            digits = digits.slice(1, digits.len());
+        }
+        var value = text_decimal_to_float(&digits, 0, false);
+        if negative {
+            value = (0.0 - 1.0) * value;
+        }
+        return Option::Some(value);
     }
     return Option::None;
 }
@@ -221,6 +251,9 @@ fn toml_deep_equal(a: &TomlValue, b: &TomlValue) -> Bool {
     }
     if a.kind == TOML_INTEGER {
         return a.i == b.i;
+    }
+    if a.kind == TOML_BIGINT {
+        return a.s == b.s;
     }
     if a.kind == TOML_FLOAT {
         return a.f == b.f || (a.f != a.f && b.f != b.f);
@@ -261,12 +294,13 @@ struct TomlParser {
     pos: Int,
     failed: Bool,
     error: String,
-    depth: Int
+    depth: Int,
+    allow_bigint: Bool
 }
 fn toml_parser_new(src: &String) -> TomlParser {
     return TomlParser {
         src: src.slice(0, src.len()), pos: 0, failed: false,
-        error: "", depth: 0
+        error: "", depth: 0, allow_bigint: false
     };
 }
 fn toml_fail(p: &mut TomlParser, message: &String) -> Unit {
@@ -786,7 +820,8 @@ fn toml_parse_bare(p: &mut TomlParser, token: &String) -> TomlValue {
         }
         return match toml_digits_value(&digits, base, false) {
             Some(n) => toml_integer(n),
-            None => toml_integer_overflow(p)
+            None => toml_integer_overflow_digits(
+                p, &digits, base, false)
         };
     }
     // Decimal integer or float.
@@ -864,7 +899,8 @@ fn toml_parse_bare(p: &mut TomlParser, token: &String) -> TomlValue {
     if !has_dot && !has_exponent {
         return match toml_digits_value(&int_digits, 10, negative) {
             Some(n) => toml_integer(n),
-            None => toml_integer_overflow(p)
+            None => toml_integer_overflow_digits(
+                p, &int_digits, 10, negative)
         };
     }
     var frac_digits = "";
@@ -1218,7 +1254,21 @@ fn toml_define_header(root: TomlValue, path: &List<String>, idx: Int,
 // Parse a whole TOML document. Ok(root table) or Err(message with
 // line number).
 fn toml_parse(src: &String) -> Result<TomlValue, String> {
+    return toml_parse_impl(src, false);
+}
+// Like toml_parse, except an integer outside Int range (any
+// base) becomes a TOML_BIGINT holding its exact canonical
+// decimal text, as tomllib's arbitrary-precision integers do.
+// Everything else, including all redefinition rules, is the
+// same parser.
+fn toml_parse_with_bigints(src: &String)
+        -> Result<TomlValue, String> {
+    return toml_parse_impl(src, true);
+}
+fn toml_parse_impl(src: &String, allow_bigint: Bool)
+        -> Result<TomlValue, String> {
     var p = toml_parser_new(src);
+    p.allow_bigint = allow_bigint;
     var root = toml_make(TOML_TABLE);
     root.defined = 1;
     var current_path: List<String> = [];
@@ -1399,6 +1449,9 @@ fn toml_format_value(v: &TomlValue) -> String {
     }
     if v.kind == TOML_INTEGER {
         return to_string(v.i);
+    }
+    if v.kind == TOML_BIGINT {
+        return v.s.slice(0, v.s.len());
     }
     if v.kind == TOML_FLOAT {
         return toml_format_float(v.f);
@@ -1718,6 +1771,9 @@ fn toml_value_valid(v: &TomlValue) -> Bool {
         }
         return true;
     }
+    if v.kind == TOML_BIGINT {
+        return toml_bigint_canonical_ok(&v.s);
+    }
     return v.kind >= 0 && v.kind <= 6;
 }
 fn toml_stringify_checked(v: &TomlValue) -> Option<String> {
@@ -1725,4 +1781,2534 @@ fn toml_stringify_checked(v: &TomlValue) -> Option<String> {
         return Option::None;
     }
     return Option::Some(toml_stringify(v));
+}
+
+// ---------- closure21-c: big integers ----------
+// Exact digit-string conversion: value = value * base + digit
+// over a decimal digit string, so hex/octal/binary literals of
+// any size canonicalise exactly (tomllib parity).
+fn toml_decimal_mul_add(digits: &String, base: Int,
+        add: Int) -> String {
+    var carry = add;
+    var rev = "";
+    var i = digits.len() - 1;
+    while i >= 0 {
+        let cur = (digits.byte_at(i) - 48) * base + carry;
+        rev = rev + byte_string(48 + cur % 10);
+        carry = cur / 10;
+        i = i - 1;
+    }
+    while carry > 0 {
+        rev = rev + byte_string(48 + carry % 10);
+        carry = carry / 10;
+    }
+    var out = "";
+    i = rev.len() - 1;
+    while i >= 0 {
+        out = out + rev.slice(i, i + 1);
+        i = i - 1;
+    }
+    var start = 0;
+    while start + 1 < out.len() && out.byte_at(start) == 48 {
+        start = start + 1;
+    }
+    return out.slice(start, out.len());
+}
+fn toml_digits_to_decimal_string(digits: &String, base: Int,
+        negative: Bool) -> String {
+    var value = "0";
+    var i = 0;
+    while i < digits.len() {
+        value = toml_decimal_mul_add(
+            &value, base, toml_hex_value(digits.byte_at(i)));
+        i = i + 1;
+    }
+    if negative && value != "0" {
+        return "-" + value;
+    }
+    return value;
+}
+fn toml_integer_overflow_digits(p: &mut TomlParser,
+        digits: &String, base: Int, negative: Bool) -> TomlValue {
+    if !p.allow_bigint {
+        return toml_integer_overflow(p);
+    }
+    var v = toml_make(TOML_BIGINT);
+    v.s = toml_digits_to_decimal_string(digits, base, negative);
+    return v;
+}
+// Canonical form: optional '-', digits, no leading zero unless
+// the value is exactly "0" (never "-0").
+fn toml_bigint_canonical_ok(s: &String) -> Bool {
+    if s.len() == 0 {
+        return false;
+    }
+    var start = 0;
+    if s.byte_at(0) == 45 {
+        start = 1;
+        if s.len() == 1 {
+            return false;
+        }
+    }
+    if s.len() - start > 1 && s.byte_at(start) == 48 {
+        return false;
+    }
+    if start == 1 && s.len() == 2 && s.byte_at(1) == 48 {
+        return false;
+    }
+    var i = start;
+    while i < s.len() {
+        if s.byte_at(i) < 48 || s.byte_at(i) > 57 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// Builder: any TOML integer literal text (decimal with optional
+// sign, or 0x/0o/0b, underscores as in documents) becomes a
+// TOML_BIGINT with canonical decimal text. None when invalid.
+fn toml_bigint(text: &String) -> Option<TomlValue> {
+    var rest = text.slice(0, text.len());
+    var negative = false;
+    var signed = false;
+    if rest.len() > 0 && (rest.byte_at(0) == 43
+        || rest.byte_at(0) == 45) {
+        signed = true;
+        negative = rest.byte_at(0) == 45;
+        rest = rest.slice(1, rest.len());
+    }
+    var base = 10;
+    var digits_text = rest.slice(0, rest.len());
+    if !signed && rest.len() > 2 && rest.byte_at(0) == 48
+        && (rest.byte_at(1) == 120 || rest.byte_at(1) == 111
+            || rest.byte_at(1) == 98) {
+        if rest.byte_at(1) == 120 {
+            base = 16;
+        } else if rest.byte_at(1) == 111 {
+            base = 8;
+        } else {
+            base = 2;
+        }
+        digits_text = rest.slice(2, rest.len());
+    }
+    let digits = toml_clean_digits(&digits_text, base);
+    if digits.len() == 0 {
+        return Option::None;
+    }
+    if base == 10 && digits.len() > 1
+        && digits.byte_at(0) == 48 {
+        return Option::None;
+    }
+    var v = toml_make(TOML_BIGINT);
+    v.s = toml_digits_to_decimal_string(&digits, base, negative);
+    return Option::Some(v);
+}
+// Exact decimal text for an integer or bigint value.
+fn toml_as_bigint_string(v: &TomlValue) -> Option<String> {
+    if v.kind == TOML_INTEGER {
+        return Option::Some(to_string(v.i));
+    }
+    if v.kind == TOML_BIGINT {
+        return Option::Some(v.s.slice(0, v.s.len()));
+    }
+    return Option::None;
+}
+fn toml_bigint_fits_int(v: &TomlValue) -> Bool {
+    if v.kind == TOML_INTEGER {
+        return true;
+    }
+    if v.kind != TOML_BIGINT {
+        return false;
+    }
+    return match toml_as_int(v) {
+        Some(n) => true,
+        None => false
+    };
+}
+// -1/0/1 across integer and bigint values; None when either
+// side is not an integer kind.
+fn toml_integer_compare(a: &TomlValue, b: &TomlValue)
+        -> Option<Int> {
+    let left = match toml_as_bigint_string(a) {
+        Some(text) => text,
+        None => { return Option::None; }
+    };
+    let right = match toml_as_bigint_string(b) {
+        Some(text) => text,
+        None => { return Option::None; }
+    };
+    let left_neg = left.len() > 0 && left.byte_at(0) == 45;
+    let right_neg = right.len() > 0 && right.byte_at(0) == 45;
+    if left_neg != right_neg {
+        if left_neg {
+            return Option::Some(0 - 1);
+        }
+        return Option::Some(1);
+    }
+    var left_digits = left.slice(0, left.len());
+    var right_digits = right.slice(0, right.len());
+    if left_neg {
+        left_digits = left.slice(1, left.len());
+    }
+    if right_neg {
+        right_digits = right.slice(1, right.len());
+    }
+    var cmp = 0;
+    if left_digits.len() != right_digits.len() {
+        if left_digits.len() < right_digits.len() {
+            cmp = 0 - 1;
+        } else {
+            cmp = 1;
+        }
+    } else if left_digits != right_digits {
+        var i = 0;
+        while i < left_digits.len() && cmp == 0 {
+            if left_digits.byte_at(i) < right_digits.byte_at(i) {
+                cmp = 0 - 1;
+            } else if left_digits.byte_at(i)
+                > right_digits.byte_at(i) {
+                cmp = 1;
+            }
+            i = i + 1;
+        }
+    }
+    if left_neg {
+        cmp = 0 - cmp;
+    }
+    return Option::Some(cmp);
+}
+
+// ---------- closure22-d: bigint arithmetic ----------
+// Exact signed arithmetic on integer/bigint values, digit-string
+// based so any size works. Results are always TOML_BIGINT with
+// canonical decimal text (even when they would fit in Int; use
+// toml_as_int to narrow). None when an operand is not an
+// integer kind, on division by zero, or on a negative/huge
+// exponent. Division is Python-style floor division: the
+// remainder takes the divisor's sign.
+struct TomlBigIntDivMod {
+    quotient: TomlValue,
+    remainder: TomlValue
+}
+fn toml_bigint_parts(v: &TomlValue) -> Option<String> {
+    return toml_as_bigint_string(v);
+}
+fn toml_bigint_from_canonical(text: &String) -> TomlValue {
+    var out = toml_make(TOML_BIGINT);
+    out.s = text.slice(0, text.len());
+    return out;
+}
+fn toml_mag_strip(digits: &String) -> String {
+    var i = 0;
+    while i + 1 < digits.len() && digits.byte_at(i) == 48 {
+        i = i + 1;
+    }
+    return digits.slice(i, digits.len());
+}
+fn toml_mag_cmp(a: &String, b: &String) -> Int {
+    if a.len() != b.len() {
+        if a.len() < b.len() { return 0 - 1; }
+        return 1;
+    }
+    var i = 0;
+    while i < a.len() {
+        if a.byte_at(i) != b.byte_at(i) {
+            if a.byte_at(i) < b.byte_at(i) { return 0 - 1; }
+            return 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+fn toml_mag_add(a: &String, b: &String) -> String {
+    var rev = "";
+    var carry = 0;
+    var i = a.len() - 1;
+    var j = b.len() - 1;
+    while i >= 0 || j >= 0 || carry > 0 {
+        var sum = carry;
+        if i >= 0 { sum = sum + a.byte_at(i) - 48; }
+        if j >= 0 { sum = sum + b.byte_at(j) - 48; }
+        rev = rev + byte_string(48 + sum % 10);
+        carry = sum / 10;
+        i = i - 1;
+        j = j - 1;
+    }
+    var out = "";
+    var k = rev.len() - 1;
+    while k >= 0 {
+        out = out + rev.slice(k, k + 1);
+        k = k - 1;
+    }
+    return toml_mag_strip(&out);
+}
+// a - b for magnitudes with a >= b.
+fn toml_mag_sub(a: &String, b: &String) -> String {
+    var rev = "";
+    var borrow = 0;
+    var i = a.len() - 1;
+    var j = b.len() - 1;
+    while i >= 0 {
+        var diff = a.byte_at(i) - 48 - borrow;
+        if j >= 0 { diff = diff - (b.byte_at(j) - 48); }
+        if diff < 0 {
+            diff = diff + 10;
+            borrow = 1;
+        } else {
+            borrow = 0;
+        }
+        rev = rev + byte_string(48 + diff);
+        i = i - 1;
+        j = j - 1;
+    }
+    var out = "";
+    var k = rev.len() - 1;
+    while k >= 0 {
+        out = out + rev.slice(k, k + 1);
+        k = k - 1;
+    }
+    return toml_mag_strip(&out);
+}
+fn toml_mag_mul(a: &String, b: &String) -> String {
+    if a == "0" || b == "0" {
+        return "0";
+    }
+    var acc: List<Int> = [];
+    var i = 0;
+    while i < a.len() + b.len() {
+        acc.push(0);
+        i = i + 1;
+    }
+    i = a.len() - 1;
+    while i >= 0 {
+        var carry = 0;
+        var j = b.len() - 1;
+        while j >= 0 {
+            let at = i + j + 1;
+            let cur = acc[at] + (a.byte_at(i) - 48)
+                * (b.byte_at(j) - 48) + carry;
+            acc[at] = cur % 10;
+            carry = cur / 10;
+            j = j - 1;
+        }
+        acc[i] = acc[i] + carry;
+        i = i - 1;
+    }
+    var out = "";
+    i = 0;
+    while i < acc.len() {
+        out = out + byte_string(48 + acc[i]);
+        i = i + 1;
+    }
+    return toml_mag_strip(&out);
+}
+// Magnitude divmod by long division; b must not be "0".
+// Returns [quotient, remainder] as canonical magnitudes.
+fn toml_mag_divmod(a: &String, b: &String) -> List<String> {
+    if toml_mag_cmp(a, b) < 0 {
+        return ["0", a.slice(0, a.len())];
+    }
+    var quotient = "";
+    var rem = "0";
+    var i = 0;
+    while i < a.len() {
+        rem = toml_mag_strip(&(rem + a.slice(i, i + 1)));
+        var digit = 0;
+        while toml_mag_cmp(&rem, b) >= 0 {
+            rem = toml_mag_sub(&rem, b);
+            digit = digit + 1;
+        }
+        quotient = quotient + byte_string(48 + digit);
+        i = i + 1;
+    }
+    return [toml_mag_strip(&quotient), rem];
+}
+fn toml_signed_split(text: &String) -> List<String> {
+    if text.len() > 0 && text.byte_at(0) == 45 {
+        return ["-", text.slice(1, text.len())];
+    }
+    return ["", text.slice(0, text.len())];
+}
+fn toml_signed_join(negative: Bool, magnitude: &String) -> String {
+    let mag = toml_mag_strip(magnitude);
+    if negative && mag != "0" {
+        return "-" + mag;
+    }
+    return mag;
+}
+fn toml_bigint_neg(a: &TomlValue) -> Option<TomlValue> {
+    let text = match toml_bigint_parts(a) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    let parts = toml_signed_split(&text);
+    return Option::Some(toml_bigint_from_canonical(
+        &toml_signed_join(parts[0] != "-", &parts[1])));
+}
+fn toml_bigint_abs(a: &TomlValue) -> Option<TomlValue> {
+    let text = match toml_bigint_parts(a) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    let parts = toml_signed_split(&text);
+    return Option::Some(toml_bigint_from_canonical(&parts[1]));
+}
+fn toml_bigint_add(a: &TomlValue, b: &TomlValue)
+        -> Option<TomlValue> {
+    let left = match toml_bigint_parts(a) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    let right = match toml_bigint_parts(b) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    let lp = toml_signed_split(&left);
+    let rp = toml_signed_split(&right);
+    if lp[0] == rp[0] {
+        return Option::Some(toml_bigint_from_canonical(
+            &toml_signed_join(lp[0] == "-",
+                &toml_mag_add(&lp[1], &rp[1]))));
+    }
+    let cmp = toml_mag_cmp(&lp[1], &rp[1]);
+    if cmp == 0 {
+        return Option::Some(toml_bigint_from_canonical(&"0"));
+    }
+    if cmp > 0 {
+        return Option::Some(toml_bigint_from_canonical(
+            &toml_signed_join(lp[0] == "-",
+                &toml_mag_sub(&lp[1], &rp[1]))));
+    }
+    return Option::Some(toml_bigint_from_canonical(
+        &toml_signed_join(rp[0] == "-",
+            &toml_mag_sub(&rp[1], &lp[1]))));
+}
+fn toml_bigint_sub(a: &TomlValue, b: &TomlValue)
+        -> Option<TomlValue> {
+    let negated = match toml_bigint_neg(b) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    return toml_bigint_add(a, &negated);
+}
+fn toml_bigint_mul(a: &TomlValue, b: &TomlValue)
+        -> Option<TomlValue> {
+    let left = match toml_bigint_parts(a) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    let right = match toml_bigint_parts(b) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    let lp = toml_signed_split(&left);
+    let rp = toml_signed_split(&right);
+    return Option::Some(toml_bigint_from_canonical(
+        &toml_signed_join(lp[0] != rp[0],
+            &toml_mag_mul(&lp[1], &rp[1]))));
+}
+// Floor divmod (Python divmod): q = floor(a/b), r has b's sign.
+fn toml_bigint_divmod(a: &TomlValue, b: &TomlValue)
+        -> Option<TomlBigIntDivMod> {
+    let left = match toml_bigint_parts(a) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    let right = match toml_bigint_parts(b) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    let lp = toml_signed_split(&left);
+    let rp = toml_signed_split(&right);
+    if rp[1] == "0" {
+        return Option::None;
+    }
+    let qr = toml_mag_divmod(&lp[1], &rp[1]);
+    var q_mag = qr[0];
+    var r_mag = qr[1];
+    let q_negative = lp[0] != rp[0];
+    if q_negative && r_mag != "0" {
+        // Truncation rounded toward zero; floor needs one more.
+        q_mag = toml_mag_add(&q_mag, &"1");
+        r_mag = toml_mag_sub(&rp[1], &r_mag);
+    }
+    return Option::Some(TomlBigIntDivMod {
+        quotient: toml_bigint_from_canonical(
+            &toml_signed_join(q_negative, &q_mag)),
+        remainder: toml_bigint_from_canonical(
+            &toml_signed_join(rp[0] == "-", &r_mag))
+    });
+}
+fn toml_bigint_mod(a: &TomlValue, b: &TomlValue)
+        -> Option<TomlValue> {
+    return match toml_bigint_divmod(a, b) {
+        Some(dm) => Option::Some(dm.remainder),
+        None => Option::None
+    };
+}
+fn toml_bigint_div(a: &TomlValue, b: &TomlValue)
+        -> Option<TomlValue> {
+    return match toml_bigint_divmod(a, b) {
+        Some(dm) => Option::Some(dm.quotient),
+        None => Option::None
+    };
+}
+// a ** n for n in 0..10000 (0**0 is 1, as in Python).
+fn toml_bigint_pow(a: &TomlValue, n: Int) -> Option<TomlValue> {
+    if n < 0 || n > 10000 {
+        return Option::None;
+    }
+    var result = toml_bigint_from_canonical(&"1");
+    var base = match toml_bigint_abs(a) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    // Sign applied at the end for odd exponents.
+    let text = match toml_bigint_parts(a) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    let negative = text.len() > 0 && text.byte_at(0) == 45
+        && n % 2 == 1;
+    var e = n;
+    while e > 0 {
+        if e % 2 == 1 {
+            match toml_bigint_mul(&result, &base) {
+                Some(v) => { result = v; },
+                None => { return Option::None; }
+            };
+        }
+        e = e / 2;
+        if e > 0 {
+            match toml_bigint_mul(&base, &base) {
+                Some(v) => { base = v; },
+                None => { return Option::None; }
+            };
+        }
+    }
+    if negative {
+        return toml_bigint_neg(&result);
+    }
+    return Option::Some(result);
+}
+fn toml_bigint_gcd(a: &TomlValue, b: &TomlValue)
+        -> Option<TomlValue> {
+    var x = match toml_bigint_abs(a) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    var y = match toml_bigint_abs(b) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    var steps = 0;
+    while true {
+        let y_text = match toml_as_bigint_string(&y) {
+            Some(t) => t,
+            None => { return Option::None; }
+        };
+        if y_text == "0" || steps > 100000 {
+            return Option::Some(toml_clone(&x));
+        }
+        let r = match toml_bigint_mod(&x, &y) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+        x = y;
+        y = r;
+        steps = steps + 1;
+    }
+    return Option::Some(x);
+}
+
+// ---------- closure23-d: bigint pow cap, modular inverse,
+// shifts, bitwise ----------
+// toml_bigint_pow above is unchanged (exponent 0..10000).
+// The *_ext forms replace the exponent cap with a cap on the
+// result size in decimal digits, chosen by the caller
+// (1..10000000): an exponent of any size is accepted when
+// the result fits (trivial bases -1/0/1 always fit), and a
+// result that would exceed the digit cap answers None
+// without materialising it. Modular forms follow Python's
+// three-argument pow / pow(a, -1, m): the result takes the
+// modulus's sign, a negative exponent means the modular
+// inverse, and a non-invertible base answers None. Shifts
+// follow Python: left shift multiplies by 2**n, right shift
+// is floor division by 2**n (so -1 >> n is -1). Bitwise
+// forms use infinite two's-complement semantics, as Python.
+fn toml_bigint_digits_of(v: &TomlValue) -> Int {
+    return match toml_as_bigint_string(v) {
+        Some(t) => {
+            var n = t.len();
+            if n > 0 && t.byte_at(0) == 45 {
+                n = n - 1;
+            }
+            n
+        },
+        None => 0 - 1
+    };
+}
+fn toml_bigint_mul_capped(a: &TomlValue, b: &TomlValue,
+        max_digits: Int) -> Option<TomlValue> {
+    let da = toml_bigint_digits_of(a);
+    let db = toml_bigint_digits_of(b);
+    if da < 0 || db < 0 {
+        return Option::None;
+    }
+    // Product has da+db or da+db-1 digits.
+    if da + db - 1 > max_digits {
+        return Option::None;
+    }
+    let product = match toml_bigint_mul(a, b) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    if toml_bigint_digits_of(&product) > max_digits {
+        return Option::None;
+    }
+    return Option::Some(product);
+}
+fn toml_bigint_pow_ext(a: &TomlValue, n: Int,
+        max_digits: Int) -> Option<TomlValue> {
+    if n < 0 || max_digits < 1 || max_digits > 10000000 {
+        return Option::None;
+    }
+    let text = match toml_bigint_parts(a) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    if text == "0" {
+        if n == 0 {
+            return Option::Some(
+                toml_bigint_from_canonical(&"1"));
+        }
+        return Option::Some(toml_bigint_from_canonical(&"0"));
+    }
+    if text == "1" {
+        return Option::Some(toml_bigint_from_canonical(&"1"));
+    }
+    if text == "-1" {
+        if n % 2 == 1 {
+            return Option::Some(
+                toml_bigint_from_canonical(&"-1"));
+        }
+        return Option::Some(toml_bigint_from_canonical(&"1"));
+    }
+    var result = toml_bigint_from_canonical(&"1");
+    var base = match toml_bigint_abs(a) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    let negative = text.byte_at(0) == 45 && n % 2 == 1;
+    var e = n;
+    while e > 0 {
+        if e % 2 == 1 {
+            result = match toml_bigint_mul_capped(
+                    &result, &base, max_digits) {
+                Some(v) => v,
+                None => { return Option::None; }
+            };
+        }
+        e = e / 2;
+        if e > 0 {
+            base = match toml_bigint_mul_capped(
+                    &base, &base, max_digits) {
+                Some(v) => v,
+                None => { return Option::None; }
+            };
+        }
+    }
+    if negative {
+        return toml_bigint_neg(&result);
+    }
+    return Option::Some(result);
+}
+// Exponent as a bigint value: any size for trivial bases,
+// otherwise bounded only by the result digit cap.
+fn toml_bigint_pow_big(a: &TomlValue, exponent: &TomlValue,
+        max_digits: Int) -> Option<TomlValue> {
+    if max_digits < 1 || max_digits > 10000000 {
+        return Option::None;
+    }
+    let base_text = match toml_bigint_parts(a) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    let exp_text = match toml_bigint_parts(exponent) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    if exp_text.len() > 0 && exp_text.byte_at(0) == 45 {
+        return Option::None;
+    }
+    let exp_odd = (exp_text.byte_at(exp_text.len() - 1) - 48)
+        % 2 == 1;
+    if base_text == "0" {
+        if exp_text == "0" {
+            return Option::Some(
+                toml_bigint_from_canonical(&"1"));
+        }
+        return Option::Some(toml_bigint_from_canonical(&"0"));
+    }
+    if base_text == "1" {
+        return Option::Some(toml_bigint_from_canonical(&"1"));
+    }
+    if base_text == "-1" {
+        if exp_odd {
+            return Option::Some(
+                toml_bigint_from_canonical(&"-1"));
+        }
+        return Option::Some(toml_bigint_from_canonical(&"1"));
+    }
+    // |base| >= 2: result digits exceed exponent * log10(2),
+    // so an exponent past 4*max_digits cannot fit; such an
+    // exponent also always fits in Int once bounded here.
+    if exp_text.len() > 8 {
+        return Option::None;
+    }
+    var e = 0;
+    var i = 0;
+    while i < exp_text.len() {
+        e = e * 10 + exp_text.byte_at(i) - 48;
+        i = i + 1;
+    }
+    if e > 4 * max_digits {
+        return Option::None;
+    }
+    return toml_bigint_pow_ext(a, e, max_digits);
+}
+fn toml_bigint_one() -> TomlValue {
+    return toml_bigint_from_canonical(&"1");
+}
+fn toml_bigint_zero_value() -> TomlValue {
+    return toml_bigint_from_canonical(&"0");
+}
+// Modular inverse: the x with a*x == 1 (mod modulus), in
+// Python's representative (sign of the modulus). None for a
+// zero modulus or a base not coprime to the modulus;
+// modulus 1 or -1 answers 0, as Python does.
+fn toml_bigint_mod_inverse(a: &TomlValue,
+        modulus: &TomlValue) -> Option<TomlValue> {
+    let mod_text = match toml_bigint_parts(modulus) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    if mod_text == "0" {
+        return Option::None;
+    }
+    if mod_text == "1" || mod_text == "-1" {
+        // Python still requires the base to be an integer;
+        // it is, by the parts check on a below.
+        match toml_bigint_parts(a) {
+            Some(t) => { },
+            None => { return Option::None; }
+        };
+        return Option::Some(toml_bigint_zero_value());
+    }
+    let m_abs = match toml_bigint_abs(modulus) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    var old_r = match toml_bigint_mod(a, &m_abs) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    var r = toml_clone(&m_abs);
+    var old_s = toml_bigint_one();
+    var s = toml_bigint_zero_value();
+    var steps = 0;
+    while true {
+        let r_text = match toml_as_bigint_string(&r) {
+            Some(t) => t,
+            None => { return Option::None; }
+        };
+        if r_text == "0" || steps > 1000000 {
+            if r_text != "0" {
+                return Option::None;
+            }
+            let gcd_text = match toml_as_bigint_string(&old_r) {
+                Some(t) => t,
+                None => { return Option::None; }
+            };
+            if gcd_text != "1" {
+                return Option::None;
+            }
+            var inv = match toml_bigint_mod(&old_s, &m_abs) {
+                Some(v) => v,
+                None => { return Option::None; }
+            };
+            if mod_text.byte_at(0) == 45 {
+                let inv_text = match toml_as_bigint_string(&inv) {
+                    Some(t) => t,
+                    None => { return Option::None; }
+                };
+                if inv_text != "0" {
+                    inv = match toml_bigint_sub(&inv, &m_abs) {
+                        Some(v) => v,
+                        None => { return Option::None; }
+                    };
+                }
+            }
+            return Option::Some(inv);
+        }
+        let q = match toml_bigint_div(&old_r, &r) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+        let next_r = match toml_bigint_sub(&old_r,
+                &match toml_bigint_mul(&q, &r) {
+                    Some(v) => v,
+                    None => { return Option::None; }
+                }) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+        let next_s = match toml_bigint_sub(&old_s,
+                &match toml_bigint_mul(&q, &s) {
+                    Some(v) => v,
+                    None => { return Option::None; }
+                }) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+        old_r = r;
+        r = next_r;
+        old_s = s;
+        s = next_s;
+        steps = steps + 1;
+    }
+    return Option::None;
+}
+// Magnitude bits, least significant first.
+fn toml_mag_to_bits(magnitude: &String) -> List<Int> {
+    var bits: List<Int> = [];
+    var digits = toml_mag_strip(magnitude);
+    while digits != "0" {
+        // Divide the decimal string by 2 in place.
+        var next = "";
+        var carry = 0;
+        var i = 0;
+        while i < digits.len() {
+            let cur = carry * 10 + digits.byte_at(i) - 48;
+            next = next + byte_string(48 + cur / 2);
+            carry = cur % 2;
+            i = i + 1;
+        }
+        bits.push(carry);
+        digits = toml_mag_strip(&next);
+    }
+    return bits;
+}
+fn toml_mag_mul_small(magnitude: &String, m: Int) -> String {
+    if magnitude == "0" || m == 0 {
+        return "0";
+    }
+    var rev = "";
+    var carry = 0;
+    var i = magnitude.len() - 1;
+    while i >= 0 {
+        let cur = (magnitude.byte_at(i) - 48) * m + carry;
+        rev = rev + byte_string(48 + cur % 10);
+        carry = cur / 10;
+        i = i - 1;
+    }
+    while carry > 0 {
+        rev = rev + byte_string(48 + carry % 10);
+        carry = carry / 10;
+    }
+    var out = "";
+    var k = rev.len() - 1;
+    while k >= 0 {
+        out = out + rev.slice(k, k + 1);
+        k = k - 1;
+    }
+    return toml_mag_strip(&out);
+}
+fn toml_mag_add_small(magnitude: &String, add: Int) -> String {
+    var rev = "";
+    var carry = add;
+    var i = magnitude.len() - 1;
+    while i >= 0 || carry > 0 {
+        var cur = carry;
+        if i >= 0 {
+            cur = cur + magnitude.byte_at(i) - 48;
+        }
+        rev = rev + byte_string(48 + cur % 10);
+        carry = cur / 10;
+        i = i - 1;
+    }
+    var out = "";
+    var k = rev.len() - 1;
+    while k >= 0 {
+        out = out + rev.slice(k, k + 1);
+        k = k - 1;
+    }
+    return toml_mag_strip(&out);
+}
+// Python int.bit_length: bits in the magnitude, 0 for zero.
+fn toml_bigint_bit_length(a: &TomlValue) -> Option<Int> {
+    let text = match toml_bigint_parts(a) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    let parts = toml_signed_split(&text);
+    return Option::Some(toml_mag_to_bits(&parts[1]).len());
+}
+// Three-argument modular power, Python pow(a, e, modulus):
+// e may be negative (via the modular inverse), modulus may
+// be negative (result takes its sign), modulus 0 is None,
+// modulus 1/-1 answers 0. The exponent may have up to
+// 30000 decimal digits (about 100000 bits of work).
+fn toml_bigint_pow_mod(a: &TomlValue, exponent: &TomlValue,
+        modulus: &TomlValue) -> Option<TomlValue> {
+    let mod_text = match toml_bigint_parts(modulus) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    if mod_text == "0" {
+        return Option::None;
+    }
+    let exp_text = match toml_bigint_parts(exponent) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    match toml_bigint_parts(a) {
+        Some(t) => { },
+        None => { return Option::None; }
+    };
+    if mod_text == "1" || mod_text == "-1" {
+        return Option::Some(toml_bigint_zero_value());
+    }
+    let exp_parts = toml_signed_split(&exp_text);
+    if exp_parts[1].len() > 30000 {
+        return Option::None;
+    }
+    var base = toml_clone(a);
+    if exp_parts[0] == "-" {
+        base = match toml_bigint_mod_inverse(a, modulus) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+    }
+    base = match toml_bigint_mod(&base, modulus) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    let bits = toml_mag_to_bits(&exp_parts[1]);
+    var result = match toml_bigint_mod(
+            &toml_bigint_one(), modulus) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    var i = 0;
+    while i < bits.len() {
+        if bits[i] == 1 {
+            let product = match toml_bigint_mul(&result, &base) {
+                Some(v) => v,
+                None => { return Option::None; }
+            };
+            result = match toml_bigint_mod(&product, modulus) {
+                Some(v) => v,
+                None => { return Option::None; }
+            };
+        }
+        i = i + 1;
+        if i < bits.len() {
+            let square = match toml_bigint_mul(&base, &base) {
+                Some(v) => v,
+                None => { return Option::None; }
+            };
+            base = match toml_bigint_mod(&square, modulus) {
+                Some(v) => v,
+                None => { return Option::None; }
+            };
+        }
+    }
+    return Option::Some(result);
+}
+fn toml_bigint_pow_mod_int(a: &TomlValue, n: Int,
+        modulus: &TomlValue) -> Option<TomlValue> {
+    return toml_bigint_pow_mod(a, &toml_integer(n), modulus);
+}
+// Left shift by n bits, result capped at max_digits decimal
+// digits (None past the cap, or for n < 0).
+fn toml_bigint_shl_ext(a: &TomlValue, n: Int,
+        max_digits: Int) -> Option<TomlValue> {
+    if n < 0 || max_digits < 1 || max_digits > 10000000 {
+        return Option::None;
+    }
+    let text = match toml_bigint_parts(a) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    if text == "0" {
+        return Option::Some(toml_bigint_zero_value());
+    }
+    if n > 4 * max_digits {
+        return Option::None;
+    }
+    let factor = match toml_bigint_pow_ext(
+            &toml_integer(2), n, max_digits) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    return toml_bigint_mul_capped(a, &factor, max_digits);
+}
+fn toml_bigint_shl(a: &TomlValue, n: Int)
+        -> Option<TomlValue> {
+    return toml_bigint_shl_ext(a, n, 1000000);
+}
+// Right shift by n bits: floor division by 2**n, so a
+// negative value shifts toward -1, never to 0. Any n >= 0.
+fn toml_bigint_shr(a: &TomlValue, n: Int)
+        -> Option<TomlValue> {
+    if n < 0 {
+        return Option::None;
+    }
+    let text = match toml_bigint_parts(a) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    if text == "0" || n == 0 {
+        return Option::Some(toml_bigint_from_canonical(&text));
+    }
+    let parts = toml_signed_split(&text);
+    if n > 4 * parts[1].len() + 4 {
+        if parts[0] == "-" {
+            return Option::Some(
+                toml_bigint_from_canonical(&"-1"));
+        }
+        return Option::Some(toml_bigint_zero_value());
+    }
+    let divisor = match toml_bigint_pow_ext(
+            &toml_integer(2), n, 10000000) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    return toml_bigint_div(a, &divisor);
+}
+// Shift counts as bigint values.
+fn toml_bigint_shl_big(a: &TomlValue, count: &TomlValue,
+        max_digits: Int) -> Option<TomlValue> {
+    let count_text = match toml_bigint_parts(count) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    if count_text.len() > 0 && count_text.byte_at(0) == 45 {
+        return Option::None;
+    }
+    let text = match toml_bigint_parts(a) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    if text == "0" {
+        if max_digits < 1 || max_digits > 10000000 {
+            return Option::None;
+        }
+        return Option::Some(toml_bigint_zero_value());
+    }
+    if count_text.len() > 8 {
+        return Option::None;
+    }
+    var n = 0;
+    var i = 0;
+    while i < count_text.len() {
+        n = n * 10 + count_text.byte_at(i) - 48;
+        i = i + 1;
+    }
+    return toml_bigint_shl_ext(a, n, max_digits);
+}
+fn toml_bigint_shr_big(a: &TomlValue, count: &TomlValue)
+        -> Option<TomlValue> {
+    let count_text = match toml_bigint_parts(count) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    if count_text.len() > 0 && count_text.byte_at(0) == 45 {
+        return Option::None;
+    }
+    let text = match toml_bigint_parts(a) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    if count_text.len() > 8 {
+        if text.len() > 0 && text.byte_at(0) == 45 {
+            return Option::Some(
+                toml_bigint_from_canonical(&"-1"));
+        }
+        return Option::Some(toml_bigint_zero_value());
+    }
+    var n = 0;
+    var i = 0;
+    while i < count_text.len() {
+        n = n * 10 + count_text.byte_at(i) - 48;
+        i = i + 1;
+    }
+    return toml_bigint_shr(a, n);
+}
+// Two's-complement bit pattern of width bits, LSB first.
+fn toml_bigint_twos_bits(text: &String,
+        width: Int) -> List<Int> {
+    let parts = toml_signed_split(text);
+    var bits = toml_mag_to_bits(&parts[1]);
+    while bits.len() < width {
+        bits.push(0);
+    }
+    if parts[0] == "-" {
+        var i = 0;
+        while i < width {
+            bits[i] = 1 - bits[i];
+            i = i + 1;
+        }
+        var carry = 1;
+        i = 0;
+        while i < width && carry > 0 {
+            let cur = bits[i] + carry;
+            bits[i] = cur % 2;
+            carry = cur / 2;
+            i = i + 1;
+        }
+    }
+    return bits;
+}
+fn toml_bigint_from_twos_bits(bits: &List<Int>) -> TomlValue {
+    let width = bits.len();
+    let negative = width > 0 && bits[width - 1] == 1;
+    var work: List<Int> = [];
+    var i = 0;
+    while i < width {
+        work.push(bits[i]);
+        i = i + 1;
+    }
+    if negative {
+        i = 0;
+        while i < width {
+            work[i] = 1 - work[i];
+            i = i + 1;
+        }
+        var carry = 1;
+        i = 0;
+        while i < width && carry > 0 {
+            let cur = work[i] + carry;
+            work[i] = cur % 2;
+            carry = cur / 2;
+            i = i + 1;
+        }
+    }
+    var magnitude = "0";
+    i = width - 1;
+    while i >= 0 {
+        magnitude = toml_mag_add_small(
+            &toml_mag_mul_small(&magnitude, 2), work[i]);
+        i = i - 1;
+    }
+    return toml_bigint_from_canonical(
+        &toml_signed_join(negative, &magnitude));
+}
+// op: 0 and, 1 or, 2 xor. Width is two bits past the
+// larger magnitude, so sign extension is exact.
+fn toml_bigint_bitwise(a: &TomlValue, b: &TomlValue,
+        op: Int) -> Option<TomlValue> {
+    let left = match toml_bigint_parts(a) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    let right = match toml_bigint_parts(b) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    let lp = toml_signed_split(&left);
+    let rp = toml_signed_split(&right);
+    var width = toml_mag_to_bits(&lp[1]).len();
+    let right_width = toml_mag_to_bits(&rp[1]).len();
+    if right_width > width {
+        width = right_width;
+    }
+    width = width + 2;
+    let lb = toml_bigint_twos_bits(&left, width);
+    let rb = toml_bigint_twos_bits(&right, width);
+    var out: List<Int> = [];
+    var i = 0;
+    while i < width {
+        var bit = 0;
+        if op == 0 {
+            bit = lb[i] & rb[i];
+        } else if op == 1 {
+            bit = lb[i] | rb[i];
+        } else {
+            bit = lb[i] ^ rb[i];
+        }
+        out.push(bit);
+        i = i + 1;
+    }
+    return Option::Some(toml_bigint_from_twos_bits(&out));
+}
+fn toml_bigint_and(a: &TomlValue, b: &TomlValue)
+        -> Option<TomlValue> {
+    return toml_bigint_bitwise(a, b, 0);
+}
+fn toml_bigint_or(a: &TomlValue, b: &TomlValue)
+        -> Option<TomlValue> {
+    return toml_bigint_bitwise(a, b, 1);
+}
+fn toml_bigint_xor(a: &TomlValue, b: &TomlValue)
+        -> Option<TomlValue> {
+    return toml_bigint_bitwise(a, b, 2);
+}
+// Bitwise not: ~a is -a-1.
+fn toml_bigint_not(a: &TomlValue) -> Option<TomlValue> {
+    let negated = match toml_bigint_neg(a) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    return toml_bigint_sub(&negated, &toml_bigint_one());
+}
+fn toml_bigint_lcm(a: &TomlValue, b: &TomlValue)
+        -> Option<TomlValue> {
+    let left = match toml_bigint_parts(a) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    let right = match toml_bigint_parts(b) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    if left == "0" || right == "0" {
+        return Option::Some(toml_bigint_zero_value());
+    }
+    let g = match toml_bigint_gcd(a, b) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    let reduced = match toml_bigint_div(a, &g) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    let product = match toml_bigint_mul(&reduced, b) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    return toml_bigint_abs(&product);
+}
+// Floor of the square root (Python math.isqrt); None for a
+// negative value.
+fn toml_bigint_isqrt(a: &TomlValue) -> Option<TomlValue> {
+    let text = match toml_bigint_parts(a) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    if text.len() > 0 && text.byte_at(0) == 45 {
+        return Option::None;
+    }
+    if text == "0" || text == "1" {
+        return Option::Some(toml_bigint_from_canonical(&text));
+    }
+    var guess_text = "1";
+    var i = 0;
+    while i < (text.len() + 1) / 2 {
+        guess_text = guess_text + "0";
+        i = i + 1;
+    }
+    var x = toml_bigint_from_canonical(&guess_text);
+    var steps = 0;
+    while steps < 100000 {
+        let quotient = match toml_bigint_div(a, &x) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+        let sum = match toml_bigint_add(&x, &quotient) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+        let y = match toml_bigint_div(&sum, &toml_integer(2)) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+        let cmp = match toml_integer_compare(&y, &x) {
+            Some(c) => c,
+            None => { return Option::None; }
+        };
+        if cmp >= 0 {
+            return Option::Some(x);
+        }
+        x = y;
+        steps = steps + 1;
+    }
+    return Option::None;
+}
+// n! with the result capped at max_digits decimal digits.
+fn toml_bigint_factorial_ext(n: Int, max_digits: Int)
+        -> Option<TomlValue> {
+    if n < 0 || max_digits < 1 || max_digits > 10000000 {
+        return Option::None;
+    }
+    var result = toml_bigint_one();
+    var i = 2;
+    while i <= n {
+        result = match toml_bigint_mul_capped(
+                &result, &toml_integer(i), max_digits) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+        i = i + 1;
+    }
+    return Option::Some(result);
+}
+// Base 2..36 rendering (lowercase digits, Python format
+// with the b/o/x specifiers agrees for 2/8/16) and parsing
+// (optional sign, case-insensitive digits, single
+// underscores between digits as in Python int(text, base)).
+fn toml_bigint_to_string_base(a: &TomlValue, base: Int)
+        -> Option<String> {
+    if base < 2 || base > 36 {
+        return Option::None;
+    }
+    let text = match toml_bigint_parts(a) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    let parts = toml_signed_split(&text);
+    if parts[1] == "0" {
+        return Option::Some("0");
+    }
+    let alphabet = "0123456789abcdefghijklmnopqrstuvwxyz";
+    var magnitude = parts[1].slice(0, parts[1].len());
+    var rev = "";
+    while magnitude != "0" {
+        let qr = toml_mag_divmod(&magnitude, &to_string(base));
+        var rem = 0;
+        var i = 0;
+        while i < qr[1].len() {
+            rem = rem * 10 + qr[1].byte_at(i) - 48;
+            i = i + 1;
+        }
+        rev = rev + alphabet.slice(rem, rem + 1);
+        magnitude = qr[0].slice(0, qr[0].len());
+    }
+    var out = "";
+    if parts[0] == "-" {
+        out = "-";
+    }
+    var k = rev.len() - 1;
+    while k >= 0 {
+        out = out + rev.slice(k, k + 1);
+        k = k - 1;
+    }
+    return Option::Some(out);
+}
+fn toml_bigint_from_string_base(text: &String, base: Int)
+        -> Option<TomlValue> {
+    if base < 2 || base > 36 || text.len() == 0 {
+        return Option::None;
+    }
+    var start = 0;
+    var negative = false;
+    if text.byte_at(0) == 43 || text.byte_at(0) == 45 {
+        negative = text.byte_at(0) == 45;
+        start = 1;
+        if text.len() == 1 {
+            return Option::None;
+        }
+    }
+    var magnitude = "0";
+    var digits = 0;
+    var previous_digit = false;
+    var i = start;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if b == 95 {
+            if !previous_digit || i + 1 >= text.len() {
+                return Option::None;
+            }
+            previous_digit = false;
+            i = i + 1;
+        } else {
+            var digit = 0 - 1;
+            if b >= 48 && b <= 57 {
+                digit = b - 48;
+            } else if b >= 97 && b <= 122 {
+                digit = b - 87;
+            } else if b >= 65 && b <= 90 {
+                digit = b - 55;
+            }
+            if digit < 0 || digit >= base {
+                return Option::None;
+            }
+            magnitude = toml_mag_add_small(
+                &toml_mag_mul_small(&magnitude, base), digit);
+            digits = digits + 1;
+            previous_digit = true;
+            i = i + 1;
+        }
+    }
+    if digits == 0 || !previous_digit {
+        return Option::None;
+    }
+    return Option::Some(toml_bigint_from_canonical(
+        &toml_signed_join(negative, &magnitude)));
+}
+
+// ---------- closure23r2-d: to_bytes/from_bytes, bit_count,
+// caller-capped materialisation ----------
+// Everything above is unchanged: toml_bigint_pow still caps
+// its exponent at 10000, the *_ext forms still cap the
+// caller digit cap at 10000000, toml_bigint_pow_mod still
+// caps the exponent at 30000 digits, and the internal step
+// caps in gcd/mod_inverse/isqrt are as they were. The forms
+// below are explicit opt-ins where the caller chooses the
+// materialisation cap (digit caps up to 100000000, byte caps
+// up to 100000000, step caps up to 100000000): a result past
+// the caller's cap answers None, refused from size bounds
+// before materialising past the cap where a bound exists.
+// Byte conversion follows Python int.to_bytes/from_bytes:
+// byteorder is "big" or "little", signed selects two's
+// complement, a value that does not fit answers None (Python
+// raises OverflowError), length 0 fits only zero, and
+// from_bytes of no bytes is zero. Bytes are List<Int> of
+// 0..255 (the std byte convention); the *_byte_string forms
+// carry the same bytes in a String, NUL bytes included.
+// bit_count follows Python: ones in the magnitude, so
+// (-13).bit_count() is 3.
+
+// Python int.bit_count.
+fn toml_bigint_bit_count(a: &TomlValue) -> Option<Int> {
+    let text = match toml_bigint_parts(a) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    let parts = toml_signed_split(&text);
+    let bits = toml_mag_to_bits(&parts[1]);
+    var count = 0;
+    var i = 0;
+    while i < bits.len() {
+        count = count + bits[i];
+        i = i + 1;
+    }
+    return Option::Some(count);
+}
+// Remaining Python int surface: an integer is its own real
+// part, numerator and conjugate; the imaginary part is 0,
+// the denominator 1, and as_integer_ratio is (value, 1).
+fn toml_bigint_is_integer(a: &TomlValue) -> Bool {
+    return match toml_bigint_parts(a) {
+        Some(t) => true,
+        None => false
+    };
+}
+fn toml_bigint_real(a: &TomlValue) -> Option<TomlValue> {
+    let text = match toml_bigint_parts(a) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    return Option::Some(toml_bigint_from_canonical(&text));
+}
+fn toml_bigint_conjugate(a: &TomlValue) -> Option<TomlValue> {
+    return toml_bigint_real(a);
+}
+fn toml_bigint_numerator(a: &TomlValue) -> Option<TomlValue> {
+    return toml_bigint_real(a);
+}
+fn toml_bigint_imag(a: &TomlValue) -> Option<TomlValue> {
+    return match toml_bigint_parts(a) {
+        Some(t) => Option::Some(toml_bigint_zero_value()),
+        None => Option::None
+    };
+}
+fn toml_bigint_denominator(a: &TomlValue)
+        -> Option<TomlValue> {
+    return match toml_bigint_parts(a) {
+        Some(t) => Option::Some(toml_bigint_one()),
+        None => Option::None
+    };
+}
+struct TomlBigIntRatio {
+    numerator: TomlValue,
+    denominator: TomlValue
+}
+fn toml_bigint_as_integer_ratio(a: &TomlValue)
+        -> Option<TomlBigIntRatio> {
+    let text = match toml_bigint_parts(a) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    return Option::Some(TomlBigIntRatio {
+        numerator: toml_bigint_from_canonical(&text),
+        denominator: toml_bigint_one()
+    });
+}
+fn toml_bigint_byte_order_ok(order: &String) -> Bool {
+    return order == "big" || order == "little";
+}
+// Python int.to_bytes(length, byteorder, signed=signed),
+// with the caller's byte cap: length must not exceed
+// max_bytes (0..100000000). None when the value does not
+// fit in length bytes under the signedness, for a negative
+// length, or for a byteorder other than "big"/"little".
+fn toml_bigint_to_bytes_ext(a: &TomlValue, length: Int,
+        order: &String, signed: Bool, max_bytes: Int)
+        -> Option<List<Int>> {
+    if !toml_bigint_byte_order_ok(order) || length < 0
+        || max_bytes < 0 || max_bytes > 100000000
+        || length > max_bytes {
+        return Option::None;
+    }
+    let text = match toml_bigint_parts(a) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    let parts = toml_signed_split(&text);
+    let negative = parts[0] == "-";
+    if negative && !signed {
+        return Option::None;
+    }
+    if length == 0 {
+        if parts[1] == "0" {
+            let empty: List<Int> = [];
+            return Option::Some(empty);
+        }
+        return Option::None;
+    }
+    // Fit check from bit lengths, before materialising.
+    if !signed {
+        if toml_mag_to_bits(&parts[1]).len() > 8 * length {
+            return Option::None;
+        }
+    } else if negative {
+        // -2**(8*length-1) is the smallest fit: the
+        // magnitude minus one must fit in 8*length-1 bits.
+        let below = toml_mag_sub(&parts[1], &"1");
+        if toml_mag_to_bits(&below).len() > 8 * length - 1 {
+            return Option::None;
+        }
+    } else if toml_mag_to_bits(&parts[1]).len()
+        > 8 * length - 1 {
+        return Option::None;
+    }
+    let bits = toml_bigint_twos_bits(&text, 8 * length);
+    var little: List<Int> = [];
+    var i = 0;
+    while i < length {
+        var byte = 0;
+        var place = 1;
+        var k = 0;
+        while k < 8 {
+            byte = byte + bits[8 * i + k] * place;
+            place = place * 2;
+            k = k + 1;
+        }
+        little.push(byte);
+        i = i + 1;
+    }
+    var out: List<Int> = [];
+    i = 0;
+    while i < length {
+        if order == "little" {
+            out.push(little[i]);
+        } else {
+            out.push(little[length - 1 - i]);
+        }
+        i = i + 1;
+    }
+    return Option::Some(out);
+}
+// to_bytes with the plain 1000000-byte cap.
+fn toml_bigint_to_bytes(a: &TomlValue, length: Int,
+        order: &String, signed: Bool) -> Option<List<Int>> {
+    return toml_bigint_to_bytes_ext(
+        a, length, order, signed, 1000000);
+}
+// Smallest length (at least 1) that fits, then to_bytes:
+// 0 is one zero byte, 128 signed is two bytes, -128 signed
+// is one. None for an unsigned negative or a bad byteorder.
+fn toml_bigint_to_bytes_minimal(a: &TomlValue,
+        order: &String, signed: Bool) -> Option<List<Int>> {
+    if !toml_bigint_byte_order_ok(order) {
+        return Option::None;
+    }
+    let text = match toml_bigint_parts(a) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    let parts = toml_signed_split(&text);
+    if parts[0] == "-" && !signed {
+        return Option::None;
+    }
+    var length = 1;
+    if !signed {
+        let bitlen = toml_mag_to_bits(&parts[1]).len();
+        length = (bitlen + 7) / 8;
+    } else if parts[0] == "-" {
+        let below = toml_mag_sub(&parts[1], &"1");
+        let bitlen = toml_mag_to_bits(&below).len();
+        length = (bitlen + 8) / 8;
+    } else {
+        let bitlen = toml_mag_to_bits(&parts[1]).len();
+        length = (bitlen + 8) / 8;
+    }
+    if length < 1 {
+        length = 1;
+    }
+    return toml_bigint_to_bytes_ext(
+        a, length, order, signed, 100000000);
+}
+// Python int.from_bytes(bytes, byteorder, signed=signed),
+// with the caller's byte cap on the input length. None for
+// a byte outside 0..255 or a bad byteorder; empty is zero.
+fn toml_bigint_from_bytes_ext(bytes: &List<Int>,
+        order: &String, signed: Bool, max_bytes: Int)
+        -> Option<TomlValue> {
+    if !toml_bigint_byte_order_ok(order) || max_bytes < 0
+        || max_bytes > 100000000
+        || bytes.len() > max_bytes {
+        return Option::None;
+    }
+    var i = 0;
+    while i < bytes.len() {
+        if bytes[i] < 0 || bytes[i] > 255 {
+            return Option::None;
+        }
+        i = i + 1;
+    }
+    if bytes.len() == 0 {
+        return Option::Some(toml_bigint_zero_value());
+    }
+    if signed {
+        var bits: List<Int> = [];
+        var index = 0;
+        while index < bytes.len() {
+            var byte = 0;
+            if order == "little" {
+                byte = bytes[index];
+            } else {
+                byte = bytes[bytes.len() - 1 - index];
+            }
+            var k = 0;
+            while k < 8 {
+                bits.push((byte / (1 << k)) % 2);
+                k = k + 1;
+            }
+            index = index + 1;
+        }
+        return Option::Some(toml_bigint_from_twos_bits(&bits));
+    }
+    var magnitude = "0";
+    i = 0;
+    while i < bytes.len() {
+        var byte = 0;
+        if order == "big" {
+            byte = bytes[i];
+        } else {
+            byte = bytes[bytes.len() - 1 - i];
+        }
+        magnitude = toml_mag_add_small(
+            &toml_mag_mul_small(&magnitude, 256), byte);
+        i = i + 1;
+    }
+    return Option::Some(
+        toml_bigint_from_canonical(&magnitude));
+}
+// from_bytes with the plain 1000000-byte cap.
+fn toml_bigint_from_bytes(bytes: &List<Int>,
+        order: &String, signed: Bool)
+        -> Option<TomlValue> {
+    return toml_bigint_from_bytes_ext(
+        bytes, order, signed, 1000000);
+}
+// The same conversions with the bytes carried in a String.
+fn toml_bigint_to_byte_string_ext(a: &TomlValue,
+        length: Int, order: &String, signed: Bool,
+        max_bytes: Int) -> Option<String> {
+    let bytes = match toml_bigint_to_bytes_ext(
+            a, length, order, signed, max_bytes) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    var out = "";
+    var i = 0;
+    while i < bytes.len() {
+        out = out + byte_string(bytes[i]);
+        i = i + 1;
+    }
+    return Option::Some(out);
+}
+fn toml_bigint_to_byte_string(a: &TomlValue, length: Int,
+        order: &String, signed: Bool) -> Option<String> {
+    return toml_bigint_to_byte_string_ext(
+        a, length, order, signed, 1000000);
+}
+fn toml_bigint_from_byte_string_ext(text: &String,
+        order: &String, signed: Bool, max_bytes: Int)
+        -> Option<TomlValue> {
+    var bytes: List<Int> = [];
+    var i = 0;
+    while i < text.len() {
+        bytes.push(text.byte_at(i));
+        i = i + 1;
+    }
+    return toml_bigint_from_bytes_ext(
+        &bytes, order, signed, max_bytes);
+}
+fn toml_bigint_from_byte_string(text: &String,
+        order: &String, signed: Bool)
+        -> Option<TomlValue> {
+    return toml_bigint_from_byte_string_ext(
+        text, order, signed, 1000000);
+}
+// Caller-chosen digit cap for the *_capped forms: ten times
+// the *_ext ceiling. The cap is the caller's materialisation
+// decision; work and memory follow the cap actually used.
+fn toml_bigint_digit_cap_ok(max_digits: Int) -> Bool {
+    return max_digits >= 1 && max_digits <= 100000000;
+}
+fn toml_bigint_mul_ext(a: &TomlValue, b: &TomlValue,
+        max_digits: Int) -> Option<TomlValue> {
+    if !toml_bigint_digit_cap_ok(max_digits) {
+        return Option::None;
+    }
+    return toml_bigint_mul_capped(a, b, max_digits);
+}
+// pow_ext with the caller digit cap up to 100000000.
+fn toml_bigint_pow_capped(a: &TomlValue, n: Int,
+        max_digits: Int) -> Option<TomlValue> {
+    if n < 0 || !toml_bigint_digit_cap_ok(max_digits) {
+        return Option::None;
+    }
+    let text = match toml_bigint_parts(a) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    if text == "0" {
+        if n == 0 {
+            return Option::Some(toml_bigint_one());
+        }
+        return Option::Some(toml_bigint_zero_value());
+    }
+    if text == "1" {
+        return Option::Some(toml_bigint_one());
+    }
+    if text == "-1" {
+        if n % 2 == 1 {
+            return Option::Some(
+                toml_bigint_from_canonical(&"-1"));
+        }
+        return Option::Some(toml_bigint_one());
+    }
+    var result = toml_bigint_one();
+    var base = match toml_bigint_abs(a) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    let negative = text.byte_at(0) == 45 && n % 2 == 1;
+    var e = n;
+    while e > 0 {
+        if e % 2 == 1 {
+            result = match toml_bigint_mul_capped(
+                    &result, &base, max_digits) {
+                Some(v) => v,
+                None => { return Option::None; }
+            };
+        }
+        e = e / 2;
+        if e > 0 {
+            base = match toml_bigint_mul_capped(
+                    &base, &base, max_digits) {
+                Some(v) => v,
+                None => { return Option::None; }
+            };
+        }
+    }
+    if negative {
+        return toml_bigint_neg(&result);
+    }
+    return Option::Some(result);
+}
+// pow_big with the caller digit cap up to 100000000.
+fn toml_bigint_pow_big_capped(a: &TomlValue,
+        exponent: &TomlValue, max_digits: Int)
+        -> Option<TomlValue> {
+    if !toml_bigint_digit_cap_ok(max_digits) {
+        return Option::None;
+    }
+    let base_text = match toml_bigint_parts(a) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    let exp_text = match toml_bigint_parts(exponent) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    if exp_text.len() > 0 && exp_text.byte_at(0) == 45 {
+        return Option::None;
+    }
+    let exp_odd = (exp_text.byte_at(exp_text.len() - 1) - 48)
+        % 2 == 1;
+    if base_text == "0" {
+        if exp_text == "0" {
+            return Option::Some(toml_bigint_one());
+        }
+        return Option::Some(toml_bigint_zero_value());
+    }
+    if base_text == "1" {
+        return Option::Some(toml_bigint_one());
+    }
+    if base_text == "-1" {
+        if exp_odd {
+            return Option::Some(
+                toml_bigint_from_canonical(&"-1"));
+        }
+        return Option::Some(toml_bigint_one());
+    }
+    if exp_text.len() > 9 {
+        return Option::None;
+    }
+    var e = 0;
+    var i = 0;
+    while i < exp_text.len() {
+        e = e * 10 + exp_text.byte_at(i) - 48;
+        i = i + 1;
+    }
+    if e > 4 * max_digits {
+        return Option::None;
+    }
+    return toml_bigint_pow_capped(a, e, max_digits);
+}
+// shl_ext with the caller digit cap up to 100000000.
+fn toml_bigint_shl_capped(a: &TomlValue, n: Int,
+        max_digits: Int) -> Option<TomlValue> {
+    if n < 0 || !toml_bigint_digit_cap_ok(max_digits) {
+        return Option::None;
+    }
+    let text = match toml_bigint_parts(a) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    if text == "0" {
+        return Option::Some(toml_bigint_zero_value());
+    }
+    if n > 4 * max_digits {
+        return Option::None;
+    }
+    let factor = match toml_bigint_pow_capped(
+            &toml_integer(2), n, max_digits) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    return toml_bigint_mul_capped(a, &factor, max_digits);
+}
+// shl_big with the caller digit cap up to 100000000.
+fn toml_bigint_shl_big_capped(a: &TomlValue,
+        count: &TomlValue, max_digits: Int)
+        -> Option<TomlValue> {
+    if !toml_bigint_digit_cap_ok(max_digits) {
+        return Option::None;
+    }
+    let count_text = match toml_bigint_parts(count) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    if count_text.len() > 0 && count_text.byte_at(0) == 45 {
+        return Option::None;
+    }
+    let text = match toml_bigint_parts(a) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    if text == "0" {
+        return Option::Some(toml_bigint_zero_value());
+    }
+    if count_text.len() > 9 {
+        return Option::None;
+    }
+    var n = 0;
+    var i = 0;
+    while i < count_text.len() {
+        n = n * 10 + count_text.byte_at(i) - 48;
+        i = i + 1;
+    }
+    return toml_bigint_shl_capped(a, n, max_digits);
+}
+// factorial_ext with the caller digit cap up to 100000000.
+// A size bound refuses first: n! has at least n-8 digits
+// for n >= 10 (the factors 10..n contribute a digit each).
+fn toml_bigint_factorial_capped(n: Int, max_digits: Int)
+        -> Option<TomlValue> {
+    if n < 0 || !toml_bigint_digit_cap_ok(max_digits) {
+        return Option::None;
+    }
+    if n >= 10 && n - 8 > max_digits {
+        return Option::None;
+    }
+    var result = toml_bigint_one();
+    var i = 2;
+    while i <= n {
+        result = match toml_bigint_mul_capped(
+                &result, &toml_integer(i), max_digits) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+        i = i + 1;
+    }
+    return Option::Some(result);
+}
+// n! with the plain 1000000-digit cap.
+fn toml_bigint_factorial(n: Int) -> Option<TomlValue> {
+    return toml_bigint_factorial_ext(n, 1000000);
+}
+// pow_mod with the caller's cap on exponent digits
+// (1..1000000, against the plain form's 30000). The
+// exponent is consumed decimal digit by decimal digit
+// (result = result**10 * base**digit, modulo the modulus),
+// so an exponent past the plain cap stays proportional to
+// its digit count instead of needing a decimal-to-bits
+// conversion of the whole exponent.
+fn toml_bigint_mul_mod(a: &TomlValue, b: &TomlValue,
+        modulus: &TomlValue) -> Option<TomlValue> {
+    let product = match toml_bigint_mul(a, b) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    return toml_bigint_mod(&product, modulus);
+}
+fn toml_bigint_pow_mod_ext(a: &TomlValue,
+        exponent: &TomlValue, modulus: &TomlValue,
+        max_exp_digits: Int) -> Option<TomlValue> {
+    if max_exp_digits < 1 || max_exp_digits > 1000000 {
+        return Option::None;
+    }
+    let mod_text = match toml_bigint_parts(modulus) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    if mod_text == "0" {
+        return Option::None;
+    }
+    let exp_text = match toml_bigint_parts(exponent) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    match toml_bigint_parts(a) {
+        Some(t) => { },
+        None => { return Option::None; }
+    };
+    if mod_text == "1" || mod_text == "-1" {
+        return Option::Some(toml_bigint_zero_value());
+    }
+    let exp_parts = toml_signed_split(&exp_text);
+    if exp_parts[1].len() > max_exp_digits {
+        return Option::None;
+    }
+    var base = toml_clone(a);
+    if exp_parts[0] == "-" {
+        base = match toml_bigint_mod_inverse_ext(
+                a, modulus, 100000000) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+    }
+    base = match toml_bigint_mod(&base, modulus) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    var result = match toml_bigint_mod(
+            &toml_bigint_one(), modulus) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    // base**digit for digit 0..9, once.
+    var digit_powers: List<TomlValue> = [];
+    digit_powers.push(toml_clone(&result));
+    var d = 1;
+    while d < 10 {
+        let next = match toml_bigint_mul_mod(
+                &digit_powers[d - 1], &base, modulus) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+        digit_powers.push(next);
+        d = d + 1;
+    }
+    var i = 0;
+    while i < exp_parts[1].len() {
+        let digit = exp_parts[1].byte_at(i) - 48;
+        // result = result**10 * base**digit (mod modulus):
+        // result**2, **4, **8, then **8 * **2.
+        let r2 = match toml_bigint_mul_mod(
+                &result, &result, modulus) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+        let r4 = match toml_bigint_mul_mod(
+                &r2, &r2, modulus) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+        let r8 = match toml_bigint_mul_mod(
+                &r4, &r4, modulus) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+        let r10 = match toml_bigint_mul_mod(
+                &r8, &r2, modulus) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+        result = match toml_bigint_mul_mod(
+                &r10, &digit_powers[digit], modulus) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+        i = i + 1;
+    }
+    return Option::Some(result);
+}
+// gcd/lcm/mod_inverse/isqrt with the caller's step cap
+// (1..100000000) in place of the internal caps above.
+// Exceeding the caller's cap answers None, never a partial
+// result (the plain gcd's silent cap return is unchanged).
+fn toml_bigint_step_cap_ok(max_steps: Int) -> Bool {
+    return max_steps >= 1 && max_steps <= 100000000;
+}
+fn toml_bigint_gcd_ext(a: &TomlValue, b: &TomlValue,
+        max_steps: Int) -> Option<TomlValue> {
+    if !toml_bigint_step_cap_ok(max_steps) {
+        return Option::None;
+    }
+    var x = match toml_bigint_abs(a) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    var y = match toml_bigint_abs(b) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    var steps = 0;
+    while true {
+        let y_text = match toml_as_bigint_string(&y) {
+            Some(t) => t,
+            None => { return Option::None; }
+        };
+        if y_text == "0" {
+            return Option::Some(toml_clone(&x));
+        }
+        if steps >= max_steps {
+            return Option::None;
+        }
+        let r = match toml_bigint_mod(&x, &y) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+        x = y;
+        y = r;
+        steps = steps + 1;
+    }
+    return Option::Some(x);
+}
+fn toml_bigint_lcm_ext(a: &TomlValue, b: &TomlValue,
+        max_steps: Int) -> Option<TomlValue> {
+    if !toml_bigint_step_cap_ok(max_steps) {
+        return Option::None;
+    }
+    let left = match toml_bigint_parts(a) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    let right = match toml_bigint_parts(b) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    if left == "0" || right == "0" {
+        return Option::Some(toml_bigint_zero_value());
+    }
+    let g = match toml_bigint_gcd_ext(a, b, max_steps) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    let reduced = match toml_bigint_div(a, &g) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    let product = match toml_bigint_mul(&reduced, b) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    return toml_bigint_abs(&product);
+}
+fn toml_bigint_mod_inverse_ext(a: &TomlValue,
+        modulus: &TomlValue, max_steps: Int)
+        -> Option<TomlValue> {
+    if !toml_bigint_step_cap_ok(max_steps) {
+        return Option::None;
+    }
+    let mod_text = match toml_bigint_parts(modulus) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    if mod_text == "0" {
+        return Option::None;
+    }
+    if mod_text == "1" || mod_text == "-1" {
+        match toml_bigint_parts(a) {
+            Some(t) => { },
+            None => { return Option::None; }
+        };
+        return Option::Some(toml_bigint_zero_value());
+    }
+    let m_abs = match toml_bigint_abs(modulus) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    var old_r = match toml_bigint_mod(a, &m_abs) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    var r = toml_clone(&m_abs);
+    var old_s = toml_bigint_one();
+    var s = toml_bigint_zero_value();
+    var steps = 0;
+    while true {
+        let r_text = match toml_as_bigint_string(&r) {
+            Some(t) => t,
+            None => { return Option::None; }
+        };
+        if r_text == "0" {
+            let gcd_text = match toml_as_bigint_string(
+                    &old_r) {
+                Some(t) => t,
+                None => { return Option::None; }
+            };
+            if gcd_text != "1" {
+                return Option::None;
+            }
+            var inv = match toml_bigint_mod(&old_s, &m_abs) {
+                Some(v) => v,
+                None => { return Option::None; }
+            };
+            if mod_text.byte_at(0) == 45 {
+                let inv_text = match toml_as_bigint_string(
+                        &inv) {
+                    Some(t) => t,
+                    None => { return Option::None; }
+                };
+                if inv_text != "0" {
+                    inv = match toml_bigint_sub(&inv, &m_abs) {
+                        Some(v) => v,
+                        None => { return Option::None; }
+                    };
+                }
+            }
+            return Option::Some(inv);
+        }
+        if steps >= max_steps {
+            return Option::None;
+        }
+        let q = match toml_bigint_div(&old_r, &r) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+        let next_r = match toml_bigint_sub(&old_r,
+                &match toml_bigint_mul(&q, &r) {
+                    Some(v) => v,
+                    None => { return Option::None; }
+                }) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+        let next_s = match toml_bigint_sub(&old_s,
+                &match toml_bigint_mul(&q, &s) {
+                    Some(v) => v,
+                    None => { return Option::None; }
+                }) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+        old_r = r;
+        r = next_r;
+        old_s = s;
+        s = next_s;
+        steps = steps + 1;
+    }
+    return Option::None;
+}
+fn toml_bigint_isqrt_ext(a: &TomlValue, max_steps: Int)
+        -> Option<TomlValue> {
+    if !toml_bigint_step_cap_ok(max_steps) {
+        return Option::None;
+    }
+    let text = match toml_bigint_parts(a) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    if text.len() > 0 && text.byte_at(0) == 45 {
+        return Option::None;
+    }
+    if text == "0" || text == "1" {
+        return Option::Some(toml_bigint_from_canonical(&text));
+    }
+    var guess_text = "1";
+    var i = 0;
+    while i < (text.len() + 1) / 2 {
+        guess_text = guess_text + "0";
+        i = i + 1;
+    }
+    var x = toml_bigint_from_canonical(&guess_text);
+    var steps = 0;
+    while steps < max_steps {
+        let quotient = match toml_bigint_div(a, &x) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+        let sum = match toml_bigint_add(&x, &quotient) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+        let y = match toml_bigint_div(&sum, &toml_integer(2)) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+        let cmp = match toml_integer_compare(&y, &x) {
+            Some(c) => c,
+            None => { return Option::None; }
+        };
+        if cmp >= 0 {
+            return Option::Some(x);
+        }
+        x = y;
+        steps = steps + 1;
+    }
+    return Option::None;
+}
+
+// Canonical decimal text builder: validated in one pass,
+// for values already in canonical form (optional '-',
+// digits, no leading zero unless exactly "0", never "-0").
+// toml_bigint above converts digit by digit, which is
+// needlessly slow for a huge value already canonical --
+// an exponent past the plain pow_mod cap, say. None when
+// the text is not canonical.
+fn toml_bigint_canonical(text: &String)
+        -> Option<TomlValue> {
+    if !toml_bigint_canonical_ok(text) {
+        return Option::None;
+    }
+    return Option::Some(toml_bigint_from_canonical(text));
+}
+
+// ---------- closure24-c: streamed / raised caps ----------
+// Everything above is unchanged. Where a cap guarded only
+// work proportional to an already-materialised input, the
+// forms below remove or raise it; where a result is
+// materialised (pow/shl/factorial/mul digit caps and
+// to_bytes length, all caller-chosen up to 100000000) the
+// cap remains the caller's materialisation decision and
+// is declared as such in docs/closure24-c.md. Step caps
+// (gcd/lcm/mod_inverse/isqrt, up to 100000000) likewise
+// remain: actual steps are proportional to the input
+// digit count, so the ceiling binds only a caller who
+// asks for more steps than the inputs can need.
+//
+// Modular power with the exponent streamed as decimal
+// digit chunks: no exponent cap at all, memory follows
+// the modulus, work is one modular multiply chain per
+// digit. A negative exponent is chosen at init (the
+// modular inverse of the base, None when it does not
+// exist); chunks must be decimal digits (empty chunks
+// are allowed, leading zeros are fine); finish answers
+// None when no digit was ever fed or a chunk was bad.
+struct TomlPowModStream {
+    modulus: TomlValue,
+    result: TomlValue,
+    digit_powers: List<TomlValue>,
+    digits: Int,
+    failed: Bool
+}
+fn toml_bigint_pow_mod_stream_new(a: &TomlValue,
+        negative_exponent: Bool, modulus: &TomlValue)
+        -> Option<TomlPowModStream> {
+    let mod_text = match toml_bigint_parts(modulus) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    if mod_text == "0" {
+        return Option::None;
+    }
+    match toml_bigint_parts(a) {
+        Some(t) => { },
+        None => { return Option::None; }
+    };
+    var base = toml_clone(a);
+    if negative_exponent {
+        base = match toml_bigint_mod_inverse_ext(
+                a, modulus, 100000000) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+    }
+    base = match toml_bigint_mod(&base, modulus) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    let result = match toml_bigint_mod(
+            &toml_bigint_one(), modulus) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    var digit_powers: List<TomlValue> = [];
+    digit_powers.push(toml_clone(&result));
+    var d = 1;
+    while d < 10 {
+        let next = match toml_bigint_mul_mod(
+                &digit_powers[d - 1], &base, modulus) {
+            Some(v) => v,
+            None => { return Option::None; }
+        };
+        digit_powers.push(next);
+        d = d + 1;
+    }
+    return Option::Some(TomlPowModStream {
+        modulus: toml_clone(modulus), result: result,
+        digit_powers: digit_powers, digits: 0,
+        failed: false
+    });
+}
+fn toml_bigint_pow_mod_stream_update(
+        stream: &mut TomlPowModStream, chunk: &String)
+        -> Bool {
+    if stream.failed {
+        return false;
+    }
+    var i = 0;
+    while i < chunk.len() {
+        let b = chunk.byte_at(i);
+        if b < 48 || b > 57 {
+            stream.failed = true;
+            return false;
+        }
+        let digit = b - 48;
+        let r2 = match toml_bigint_mul_mod(
+                &stream.result, &stream.result,
+                &stream.modulus) {
+            Some(v) => v,
+            None => {
+                stream.failed = true;
+                return false;
+            }
+        };
+        let r4 = match toml_bigint_mul_mod(
+                &r2, &r2, &stream.modulus) {
+            Some(v) => v,
+            None => {
+                stream.failed = true;
+                return false;
+            }
+        };
+        let r8 = match toml_bigint_mul_mod(
+                &r4, &r4, &stream.modulus) {
+            Some(v) => v,
+            None => {
+                stream.failed = true;
+                return false;
+            }
+        };
+        let r10 = match toml_bigint_mul_mod(
+                &r8, &r2, &stream.modulus) {
+            Some(v) => v,
+            None => {
+                stream.failed = true;
+                return false;
+            }
+        };
+        stream.result = match toml_bigint_mul_mod(
+                &r10, &stream.digit_powers[digit],
+                &stream.modulus) {
+            Some(v) => v,
+            None => {
+                stream.failed = true;
+                return false;
+            }
+        };
+        stream.digits = stream.digits + 1;
+        i = i + 1;
+    }
+    return true;
+}
+fn toml_bigint_pow_mod_stream_finish(
+        stream: &TomlPowModStream) -> Option<TomlValue> {
+    if stream.failed || stream.digits == 0 {
+        return Option::None;
+    }
+    return Option::Some(toml_clone(&stream.result));
+}
+// Modular power with the exponent as decimal text
+// (optional leading '-' or '+', at least one digit):
+// streamed digit by digit, so no exponent-length cap.
+fn toml_bigint_pow_mod_text(a: &TomlValue,
+        exponent_text: &String, modulus: &TomlValue)
+        -> Option<TomlValue> {
+    var negative = false;
+    var start = 0;
+    if exponent_text.len() > 0
+        && (exponent_text.byte_at(0) == 45
+            || exponent_text.byte_at(0) == 43) {
+        negative = exponent_text.byte_at(0) == 45;
+        start = 1;
+    }
+    if start >= exponent_text.len() {
+        return Option::None;
+    }
+    var stream = match toml_bigint_pow_mod_stream_new(
+            a, negative, modulus) {
+        Some(v) => v,
+        None => { return Option::None; }
+    };
+    let digits = exponent_text.slice(
+        start, exponent_text.len());
+    if !toml_bigint_pow_mod_stream_update(
+            &mut stream, &digits) {
+        return Option::None;
+    }
+    return toml_bigint_pow_mod_stream_finish(&stream);
+}
+// pow_mod_ext with the caller exponent-digit cap raised
+// to 100000000 (from 1000000); the exponent is streamed,
+// so work stays proportional to its digit count.
+fn toml_bigint_pow_mod_capped(a: &TomlValue,
+        exponent: &TomlValue, modulus: &TomlValue,
+        max_exp_digits: Int) -> Option<TomlValue> {
+    if max_exp_digits < 1 || max_exp_digits > 100000000 {
+        return Option::None;
+    }
+    let exp_text = match toml_bigint_parts(exponent) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    let parts = toml_signed_split(&exp_text);
+    if parts[1].len() > max_exp_digits {
+        return Option::None;
+    }
+    return toml_bigint_pow_mod_text(a, &exp_text, modulus);
+}
+// from_bytes with no byte cap: the input list is already
+// materialised and the result is proportional to it.
+fn toml_bigint_from_bytes_unbounded(bytes: &List<Int>,
+        order: &String, signed: Bool)
+        -> Option<TomlValue> {
+    if !toml_bigint_byte_order_ok(order) {
+        return Option::None;
+    }
+    var i = 0;
+    while i < bytes.len() {
+        if bytes[i] < 0 || bytes[i] > 255 {
+            return Option::None;
+        }
+        i = i + 1;
+    }
+    if bytes.len() == 0 {
+        return Option::Some(toml_bigint_zero_value());
+    }
+    if signed {
+        var bits: List<Int> = [];
+        var index = 0;
+        while index < bytes.len() {
+            var byte = 0;
+            if order == "little" {
+                byte = bytes[index];
+            } else {
+                byte = bytes[bytes.len() - 1 - index];
+            }
+            var k = 0;
+            while k < 8 {
+                bits.push((byte / (1 << k)) % 2);
+                k = k + 1;
+            }
+            index = index + 1;
+        }
+        return Option::Some(toml_bigint_from_twos_bits(&bits));
+    }
+    var magnitude = "0";
+    i = 0;
+    while i < bytes.len() {
+        var byte = 0;
+        if order == "big" {
+            byte = bytes[i];
+        } else {
+            byte = bytes[bytes.len() - 1 - i];
+        }
+        magnitude = toml_mag_add_small(
+            &toml_mag_mul_small(&magnitude, 256), byte);
+        i = i + 1;
+    }
+    return Option::Some(
+        toml_bigint_from_canonical(&magnitude));
+}
+fn toml_bigint_from_byte_string_unbounded(
+        text: &String, order: &String, signed: Bool)
+        -> Option<TomlValue> {
+    var bytes: List<Int> = [];
+    var i = 0;
+    while i < text.len() {
+        bytes.push(text.byte_at(i));
+        i = i + 1;
+    }
+    return toml_bigint_from_bytes_unbounded(
+        &bytes, order, signed);
+}
+// to_bytes_minimal with no byte cap: the length is
+// derived from the already-materialised value, so the
+// output is proportional to the input.
+fn toml_bigint_to_bytes_minimal_unbounded(
+        a: &TomlValue, order: &String, signed: Bool)
+        -> Option<List<Int>> {
+    if !toml_bigint_byte_order_ok(order) {
+        return Option::None;
+    }
+    let text = match toml_bigint_parts(a) {
+        Some(t) => t,
+        None => { return Option::None; }
+    };
+    let parts = toml_signed_split(&text);
+    if parts[0] == "-" && !signed {
+        return Option::None;
+    }
+    var length = 1;
+    if !signed {
+        let bitlen = toml_mag_to_bits(&parts[1]).len();
+        length = (bitlen + 7) / 8;
+    } else if parts[0] == "-" {
+        let below = toml_mag_sub(&parts[1], &"1");
+        let bitlen = toml_mag_to_bits(&below).len();
+        length = (bitlen + 8) / 8;
+    } else {
+        let bitlen = toml_mag_to_bits(&parts[1]).len();
+        length = (bitlen + 8) / 8;
+    }
+    if length < 1 {
+        length = 1;
+    }
+    let bits = toml_bigint_twos_bits(&text, 8 * length);
+    var little: List<Int> = [];
+    var i = 0;
+    while i < length {
+        var byte = 0;
+        var place = 1;
+        var k = 0;
+        while k < 8 {
+            byte = byte + bits[8 * i + k] * place;
+            place = place * 2;
+            k = k + 1;
+        }
+        little.push(byte);
+        i = i + 1;
+    }
+    var out: List<Int> = [];
+    i = 0;
+    while i < length {
+        if order == "little" {
+            out.push(little[i]);
+        } else {
+            out.push(little[length - 1 - i]);
+        }
+        i = i + 1;
+    }
+    return Option::Some(out);
 }

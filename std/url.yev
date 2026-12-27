@@ -1511,7 +1511,7 @@ fn url_whatwg_normalize(s: &String) -> Option<String> {
         Some(parsed) => {
             var u = parsed;
             if u.host.len() > 0 && u.host.byte_at(0) != 91 {
-                match url_host_to_ascii(&u.host) {
+                match url_host_canonicalize_whatwg(&u.host) {
                     Some(ascii) => { u.host = ascii; },
                     None => { return Option::None; }
                 };
@@ -1525,5 +1525,1169 @@ fn url_whatwg_normalize(s: &String) -> Option<String> {
             return Option::Some(url_to_string(&u));
         },
         None => { return Option::None; }
+    };
+}
+
+// ---------- closure21-c: WHATWG IPv4 host parsing ----------
+// Browsers accept far more than dotted decimal: 0x7f.1,
+// 0177.0.0.1, 2130706433 and 127.1 all mean 127.0.0.1, and
+// 256.1.1.1 is an error rather than a hostname. This is the
+// WHATWG URL Standard IPv4 parser/serializer, additive: the
+// strict RFC 3986 parser above is unchanged, and
+// url_whatwg_normalize now canonicalises an IPv4 host through
+// it. A trailing empty part ("127.0.0.1.") is dropped, as in
+// WHATWG; overflow of the final part's range is an error.
+fn url_ipv4_number(part: &String) -> Option<Int> {
+    if part.len() == 0 {
+        return Option::None;
+    }
+    var base = 10;
+    var digits = part.slice(0, part.len());
+    if digits.len() >= 2 && digits.byte_at(0) == 48
+        && (digits.byte_at(1) == 120 || digits.byte_at(1) == 88) {
+        base = 16;
+        digits = digits.slice(2, digits.len());
+    } else if digits.len() >= 2 && digits.byte_at(0) == 48 {
+        base = 8;
+        digits = digits.slice(1, digits.len());
+    }
+    if digits.len() == 0 {
+        return Option::Some(0);
+    }
+    var value = 0;
+    var i = 0;
+    while i < digits.len() {
+        let digit = url_hex_value(digits.byte_at(i));
+        if digit < 0 || digit >= base {
+            return Option::None;
+        }
+        value = value * base + digit;
+        if value > 4294967295 {
+            return Option::None;
+        }
+        i = i + 1;
+    }
+    return Option::Some(value);
+}
+// True when WHATWG would treat the host as an IPv4 attempt:
+// the last part is numeric (decimal/octal/hex) or empty after
+// a numeric part. Such hosts must parse as IPv4 or fail.
+fn url_host_ends_in_number(host: &String) -> Bool {
+    var parts: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i <= host.len() {
+        if i == host.len() || host.byte_at(i) == 46 {
+            parts.push(host.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    var last = parts[parts.len() - 1];
+    if last.len() == 0 && parts.len() > 1 {
+        last = parts[parts.len() - 2];
+    }
+    if last.len() == 0 {
+        return false;
+    }
+    match url_ipv4_number(&last) {
+        Some(v) => { return true; },
+        None => { }
+    };
+    var j = 0;
+    while j < last.len() {
+        if !url_is_digit(last.byte_at(j)) {
+            return false;
+        }
+        j = j + 1;
+    }
+    return true;
+}
+// Canonical dotted-decimal form, or None when the host is not
+// a valid WHATWG IPv4 address.
+fn url_ipv4_parse_whatwg(host: &String) -> Option<String> {
+    var parts: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i <= host.len() {
+        if i == host.len() || host.byte_at(i) == 46 {
+            parts.push(host.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if parts.len() > 1 && parts[parts.len() - 1].len() == 0 {
+        var kept: List<String> = [];
+        i = 0;
+        while i < parts.len() - 1 {
+            kept.push(parts[i].slice(0, parts[i].len()));
+            i = i + 1;
+        }
+        parts = kept;
+    }
+    if parts.len() == 0 || parts.len() > 4 {
+        return Option::None;
+    }
+    var numbers: List<Int> = [];
+    i = 0;
+    while i < parts.len() {
+        match url_ipv4_number(&parts[i]) {
+            Some(v) => { numbers.push(v); },
+            None => { return Option::None; }
+        };
+        i = i + 1;
+    }
+    i = 0;
+    while i < numbers.len() - 1 {
+        if numbers[i] > 255 {
+            return Option::None;
+        }
+        i = i + 1;
+    }
+    var limit = 1;
+    var power = 5 - numbers.len();
+    while power > 0 {
+        limit = limit * 256;
+        power = power - 1;
+    }
+    if numbers[numbers.len() - 1] >= limit {
+        return Option::None;
+    }
+    var value = numbers[numbers.len() - 1];
+    i = 0;
+    while i < numbers.len() - 1 {
+        var place = 1;
+        var e = 3 - i;
+        while e > 0 {
+            place = place * 256;
+            e = e - 1;
+        }
+        value = value + numbers[i] * place;
+        i = i + 1;
+    }
+    return Option::Some(to_string(value / 16777216) + "."
+        + to_string((value / 65536) % 256) + "."
+        + to_string((value / 256) % 256) + "."
+        + to_string(value % 256));
+}
+// Canonicalise a special-scheme host: an IPv4 attempt must
+// parse as IPv4 (None on failure, e.g. "256.1.1.1"), anything
+// else goes through IDNA host-to-ASCII as before.
+fn url_host_canonicalize_whatwg(host: &String) -> Option<String> {
+    if host.len() > 0 && host.byte_at(0) == 91 {
+        return Option::Some(host.slice(0, host.len()));
+    }
+    if url_host_ends_in_number(host) {
+        return url_ipv4_parse_whatwg(host);
+    }
+    return url_host_to_ascii(host);
+}
+
+// ---------- closure22-d: fuller WHATWG URL parsing ----------
+// Absolute URLs only (relative resolution stays url_resolve).
+// Covers what closure21-c named: opaque hosts for non-special
+// schemes (case preserved, forbidden host code points refused,
+// C0/non-ASCII percent-encoded), credentials (last '@' splits,
+// first ':' splits username/password, userinfo percent-encode
+// set, empty password dropped on serialise), file URLs
+// (localhost folds to empty host, drive letters c: / c|,
+// credentials and ports refused), special-scheme slash and
+// backslash leniency, default-port removal, dot-segment
+// removal including %2e forms, and the WHATWG percent-encode
+// sets per component. IPv6 literals are validated and kept as
+// written (lower-cased), not re-compressed. The strict RFC
+// 3986 parser above is unchanged.
+const URL_ENCODE_C0: Int = 0;
+const URL_ENCODE_FRAGMENT: Int = 1;
+const URL_ENCODE_QUERY: Int = 2;
+const URL_ENCODE_SPECIAL_QUERY: Int = 3;
+const URL_ENCODE_PATH: Int = 4;
+const URL_ENCODE_USERINFO: Int = 5;
+const URL_ENCODE_COMPONENT: Int = 6;
+const URL_ENCODE_FORM: Int = 7;
+const URL_ENCODE_OPAQUE_HOST: Int = 8;
+
+struct UrlWhatwg {
+    scheme: String,
+    username: String,
+    password: String,
+    has_password: Bool,
+    has_authority: Bool,
+    host: String,
+    port: Int,
+    path: String,
+    opaque_path: Bool,
+    has_query: Bool,
+    query: String,
+    has_fragment: Bool,
+    fragment: String
+}
+fn url_whatwg_encode_byte(b: Int, set_kind: Int) -> Bool {
+    if set_kind == URL_ENCODE_FORM {
+        // application/x-www-form-urlencoded: everything except
+        // alphanumerics and * - . _ (space becomes '+').
+        return !(url_is_alpha(b) || url_is_digit(b)
+            || b == 42 || b == 45 || b == 46 || b == 95);
+    }
+    if b <= 31 || b > 126 {
+        return true;
+    }
+    if set_kind == URL_ENCODE_C0
+        || set_kind == URL_ENCODE_OPAQUE_HOST {
+        return false;
+    }
+    // Fragment set: space " < > `
+    if b == 32 || b == 34 || b == 60 || b == 62 {
+        return true;
+    }
+    if set_kind == URL_ENCODE_FRAGMENT {
+        return b == 96;
+    }
+    // Query set adds #; special-query adds '.
+    if b == 35 {
+        return true;
+    }
+    if set_kind == URL_ENCODE_QUERY {
+        return false;
+    }
+    if set_kind == URL_ENCODE_SPECIAL_QUERY {
+        return b == 39;
+    }
+    // Path set adds ? ` ^ { }
+    if b == 63 || b == 96 || b == 94 || b == 123 || b == 125 {
+        return true;
+    }
+    if set_kind == URL_ENCODE_PATH {
+        return false;
+    }
+    // Userinfo set adds / : ; = @ [ \ ] ^ |
+    if b == 47 || b == 58 || b == 59 || b == 61 || b == 64
+        || b == 91 || b == 92 || b == 93 || b == 124 {
+        return true;
+    }
+    if set_kind == URL_ENCODE_USERINFO {
+        return false;
+    }
+    // Component set adds $ & + ,
+    return b == 36 || b == 38 || b == 43 || b == 44;
+}
+fn url_whatwg_percent_encode(s: &String, set_kind: Int) -> String {
+    let hex = "0123456789ABCDEF";
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if set_kind == URL_ENCODE_FORM && b == 32 {
+            out = out + "+";
+        } else if url_whatwg_encode_byte(b, set_kind) {
+            out = out + "%" + hex.slice(b / 16, b / 16 + 1)
+                + hex.slice(b % 16, b % 16 + 1);
+        } else {
+            out = out + s.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn url_whatwg_is_drive_letter(s: &String) -> Bool {
+    return s.len() == 2 && url_is_alpha(s.byte_at(0))
+        && (s.byte_at(1) == 58 || s.byte_at(1) == 124);
+}
+fn url_whatwg_dot_kind(segment: &String) -> Int {
+    // 1 = single-dot, 2 = double-dot (incl. %2e spellings).
+    let lowered = url_lower(segment);
+    if lowered == "." || lowered == "%2e" {
+        return 1;
+    }
+    if lowered == ".." || lowered == ".%2e"
+        || lowered == "%2e." || lowered == "%2e%2e" {
+        return 2;
+    }
+    return 0;
+}
+// Dot-segment removal over a '/'-separated path that starts
+// with '/' (or is empty), WHATWG style.
+fn url_whatwg_normalize_path(path: &String) -> String {
+    if path.len() == 0 {
+        return "";
+    }
+    var segments: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i <= path.len() {
+        if i == path.len() || path.byte_at(i) == 47 {
+            segments.push(path.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    var out: List<String> = [];
+    var trailing_slash = false;
+    i = 0;
+    while i < segments.len() {
+        let segment = segments[i];
+        let dot = url_whatwg_dot_kind(&segment);
+        if i == 0 && segment.len() == 0 {
+            // Leading slash marker.
+        } else if dot == 1 {
+            trailing_slash = true;
+        } else if dot == 2 {
+            // A file drive letter segment is never popped.
+            if out.len() > 0
+                && !(out.len() == 1
+                    && url_whatwg_is_drive_letter(&out[0])) {
+                var kept: List<String> = [];
+                var k = 0;
+                while k + 1 < out.len() {
+                    kept.push(out[k].slice(0, out[k].len()));
+                    k = k + 1;
+                }
+                out = kept;
+            }
+            trailing_slash = true;
+        } else {
+            out.push(segment.slice(0, segment.len()));
+            trailing_slash = segment.len() == 0;
+        }
+        i = i + 1;
+    }
+    var result = "";
+    i = 0;
+    while i < out.len() {
+        result = result + "/" + &out[i];
+        i = i + 1;
+    }
+    if result.len() == 0 {
+        return "/";
+    }
+    if trailing_slash
+        && result.byte_at(result.len() - 1) != 47 {
+        result = result + "/";
+    }
+    return result;
+}
+fn url_whatwg_forbidden_host_byte(b: Int) -> Bool {
+    return b <= 32 || b == 127 || b == 35 || b == 47
+        || b == 58 || b == 60 || b == 62 || b == 63 || b == 64
+        || b == 91 || b == 92 || b == 93 || b == 94 || b == 124;
+}
+// Percent-decode a special-scheme host before domain parsing
+// ("%65xample.com" is example.com); None on a bad escape or a
+// forbidden domain code point in the decoded text.
+fn url_whatwg_decode_host(host: &String) -> Option<String> {
+    var out = "";
+    var i = 0;
+    while i < host.len() {
+        let b = host.byte_at(i);
+        if b == 37 {
+            if i + 2 >= host.len() {
+                return Option::None;
+            }
+            let hi = url_hex_value(host.byte_at(i + 1));
+            let lo = url_hex_value(host.byte_at(i + 2));
+            if hi < 0 || lo < 0 {
+                return Option::None;
+            }
+            out = out + byte_string(hi * 16 + lo);
+            i = i + 3;
+        } else {
+            out = out + host.slice(i, i + 1);
+            i = i + 1;
+        }
+    }
+    i = 0;
+    while i < out.len() {
+        let b = out.byte_at(i);
+        if b < 128 && (url_whatwg_forbidden_host_byte(b)
+            || b == 37) {
+            return Option::None;
+        }
+        i = i + 1;
+    }
+    return Option::Some(out);
+}
+fn url_whatwg_parse(s: &String) -> Option<UrlWhatwg> {
+    // Strip leading/trailing C0-or-space; remove tab/LF/CR.
+    var text = "";
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b != 9 && b != 10 && b != 13 {
+            text = text + s.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    var lo = 0;
+    var hi = text.len();
+    while lo < hi && text.byte_at(lo) <= 32 {
+        lo = lo + 1;
+    }
+    while hi > lo && text.byte_at(hi - 1) <= 32 {
+        hi = hi - 1;
+    }
+    text = text.slice(lo, hi);
+    var out = UrlWhatwg {
+        scheme: "", username: "", password: "",
+        has_password: false, has_authority: false, host: "",
+        port: 0 - 1, path: "", opaque_path: false,
+        has_query: false, query: "", has_fragment: false,
+        fragment: ""
+    };
+    // Fragment first (backslashes there stay literal).
+    let hash = url_index_of(&text, 35, 0);
+    if hash >= 0 {
+        out.has_fragment = true;
+        out.fragment = url_whatwg_percent_encode(
+            &text.slice(hash + 1, text.len()),
+            URL_ENCODE_FRAGMENT);
+        text = text.slice(0, hash);
+    }
+    // Scheme.
+    var colon = 0 - 1;
+    i = 0;
+    while i < text.len() && colon < 0 {
+        let b = text.byte_at(i);
+        if b == 58 {
+            colon = i;
+        } else if !(url_is_alpha(b) || url_is_digit(b)
+            || b == 43 || b == 45 || b == 46) {
+            return Option::None;
+        }
+        i = i + 1;
+    }
+    if colon <= 0 || !url_is_alpha(text.byte_at(0)) {
+        return Option::None;
+    }
+    out.scheme = url_lower(&text.slice(0, colon));
+    var rest = text.slice(colon + 1, text.len());
+    let special = url_is_special_scheme(&out.scheme);
+    let is_file = out.scheme == "file";
+    // Split query off the remainder first: a backslash in the
+    // query stays literal (closure23-e; only the authority/path
+    // part of a special-scheme URL treats it as a slash).
+    var query_text = "";
+    let qmark = url_index_of(&rest, 63, 0);
+    if qmark >= 0 {
+        out.has_query = true;
+        query_text = rest.slice(qmark + 1, rest.len());
+        rest = rest.slice(0, qmark);
+    }
+    if special {
+        var fixed = "";
+        i = 0;
+        while i < rest.len() {
+            if rest.byte_at(i) == 92 {
+                fixed = fixed + "/";
+            } else {
+                fixed = fixed + rest.slice(i, i + 1);
+            }
+            i = i + 1;
+        }
+        rest = fixed;
+    }
+    var path_text = "";
+    if is_file {
+        out.has_authority = true;
+        // file://host/path, file:///path, file:/path, file:path
+        // and drive-letter forms.
+        if rest.len() >= 2 && rest.byte_at(0) == 47
+            && rest.byte_at(1) == 47 {
+            let after = rest.slice(2, rest.len());
+            let slash = url_index_of(&after, 47, 0);
+            var authority = after.slice(0, after.len());
+            path_text = "";
+            if slash >= 0 {
+                authority = after.slice(0, slash);
+                path_text = after.slice(slash, after.len());
+            }
+            if url_whatwg_is_drive_letter(&authority) {
+                // file://c:/x is file:///c:/x.
+                path_text = "/" + authority.slice(0, 1) + ":"
+                    + path_text;
+                authority = "";
+            }
+            if url_index_of(&authority, 64, 0) >= 0 {
+                return Option::None;
+            }
+            if authority.len() > 0
+                && authority.byte_at(0) == 91 {
+                // Canonical compression (closure23-e); a zone
+                // id is refused, as WHATWG refuses it.
+                match url_whatwg_ipv6_canonical(&authority) {
+                    Some(h) => { out.host = h; },
+                    None => { return Option::None; }
+                };
+            } else if authority.len() > 0 {
+                if url_index_of(&authority, 58, 0) >= 0 {
+                    return Option::None;
+                }
+                let decoded = match url_whatwg_decode_host(
+                        &authority) {
+                    Some(d) => d,
+                    None => { return Option::None; }
+                };
+                match url_host_canonicalize_whatwg(&decoded) {
+                    Some(h) => { out.host = h; },
+                    None => { return Option::None; }
+                };
+                if out.host == "localhost" {
+                    out.host = "";
+                }
+            }
+        } else {
+            path_text = rest.slice(0, rest.len());
+        }
+        if path_text.len() == 0 {
+            path_text = "/";
+        } else if path_text.byte_at(0) != 47 {
+            path_text = "/" + path_text;
+        }
+        // Drive letter: /c|/x -> /c:/x, bare /c| -> /c:
+        if path_text.len() >= 3
+            && url_is_alpha(path_text.byte_at(1))
+            && path_text.byte_at(2) == 124
+            && (path_text.len() == 3
+                || path_text.byte_at(3) == 47) {
+            path_text = "/" + path_text.slice(1, 2) + ":"
+                + path_text.slice(3, path_text.len());
+        }
+        out.path = url_whatwg_percent_encode(
+            &url_whatwg_normalize_path(&path_text),
+            URL_ENCODE_PATH);
+    } else if special
+        || (rest.len() >= 2 && rest.byte_at(0) == 47
+            && rest.byte_at(1) == 47) {
+        out.has_authority = true;
+        var after = rest.slice(0, rest.len());
+        if special {
+            // Special schemes tolerate missing/extra slashes:
+            // http:example.com and http:///path both parse.
+            var skip = 0;
+            while skip < after.len()
+                && after.byte_at(skip) == 47 {
+                skip = skip + 1;
+            }
+            after = after.slice(skip, after.len());
+        } else {
+            after = after.slice(2, after.len());
+        }
+        let slash = url_index_of(&after, 47, 0);
+        var authority = after.slice(0, after.len());
+        path_text = "";
+        if slash >= 0 {
+            authority = after.slice(0, slash);
+            path_text = after.slice(slash, after.len());
+        }
+        // Credentials: last '@' wins, earlier ones encode.
+        let at = url_last_index_of(&authority, 64);
+        var hostport = authority.slice(0, authority.len());
+        if at >= 0 {
+            let credentials = authority.slice(0, at);
+            hostport = authority.slice(at + 1, authority.len());
+            let split = url_index_of(&credentials, 58, 0);
+            if split >= 0 {
+                out.username = url_whatwg_percent_encode(
+                    &credentials.slice(0, split),
+                    URL_ENCODE_USERINFO);
+                out.password = url_whatwg_percent_encode(
+                    &credentials.slice(split + 1,
+                        credentials.len()),
+                    URL_ENCODE_USERINFO);
+                out.has_password = out.password.len() > 0;
+            } else {
+                out.username = url_whatwg_percent_encode(
+                    &credentials, URL_ENCODE_USERINFO);
+            }
+        }
+        // Host and port.
+        var host_text = hostport.slice(0, hostport.len());
+        if hostport.len() > 0 && hostport.byte_at(0) == 91 {
+            let close = url_index_of(&hostport, 93, 0);
+            if close < 0 {
+                return Option::None;
+            }
+            host_text = hostport.slice(0, close + 1);
+            let tail = hostport.slice(close + 1,
+                hostport.len());
+            if tail.len() > 0 {
+                if tail.byte_at(0) != 58 {
+                    return Option::None;
+                }
+                let port_text = tail.slice(1, tail.len());
+                if port_text.len() > 0 {
+                    let port = url_parse_port(&port_text);
+                    if port < 0 {
+                        return Option::None;
+                    }
+                    out.port = port;
+                }
+            }
+            match url_whatwg_ipv6_canonical(&host_text) {
+                Some(h) => { out.host = h; },
+                None => { return Option::None; }
+            };
+        } else {
+            let pcolon = url_last_index_of(&hostport, 58);
+            if pcolon >= 0 {
+                host_text = hostport.slice(0, pcolon);
+                let port_text = hostport.slice(pcolon + 1,
+                    hostport.len());
+                if port_text.len() > 0 {
+                    let port = url_parse_port(&port_text);
+                    if port < 0 {
+                        return Option::None;
+                    }
+                    out.port = port;
+                }
+            }
+            if special {
+                if host_text.len() == 0 {
+                    return Option::None;
+                }
+                let decoded = match url_whatwg_decode_host(
+                        &host_text) {
+                    Some(d) => d,
+                    None => { return Option::None; }
+                };
+                match url_host_canonicalize_whatwg(&decoded) {
+                    Some(h) => { out.host = h; },
+                    None => { return Option::None; }
+                };
+            } else {
+                // Opaque host: forbidden code points refused,
+                // case preserved, C0/non-ASCII encoded. An
+                // empty host is allowed (custom:///p) but a
+                // port with no host is not.
+                if host_text.len() == 0 && out.port >= 0 {
+                    return Option::None;
+                }
+                var k = 0;
+                while k < host_text.len() {
+                    let b = host_text.byte_at(k);
+                    if b < 128
+                        && url_whatwg_forbidden_host_byte(b) {
+                        return Option::None;
+                    }
+                    k = k + 1;
+                }
+                out.host = url_whatwg_percent_encode(
+                    &host_text, URL_ENCODE_OPAQUE_HOST);
+            }
+        }
+        if out.port == url_whatwg_default_port(&out.scheme) {
+            out.port = 0 - 1;
+        }
+        if path_text.len() == 0 && special {
+            path_text = "/";
+        }
+        if path_text.len() > 0 {
+            out.path = url_whatwg_percent_encode(
+                &url_whatwg_normalize_path(&path_text),
+                URL_ENCODE_PATH);
+        }
+    } else if rest.len() > 0 && rest.byte_at(0) == 47 {
+        // Non-special absolute path (no authority).
+        out.path = url_whatwg_percent_encode(
+            &url_whatwg_normalize_path(&rest), URL_ENCODE_PATH);
+    } else {
+        // Opaque path: only the C0 set encodes (a space in
+        // data:text/plain,hello world stays a space).
+        out.opaque_path = true;
+        out.path = url_whatwg_percent_encode(
+            &rest, URL_ENCODE_C0);
+    }
+    if out.has_query {
+        if special {
+            out.query = url_whatwg_percent_encode(
+                &query_text, URL_ENCODE_SPECIAL_QUERY);
+        } else {
+            out.query = url_whatwg_percent_encode(
+                &query_text, URL_ENCODE_QUERY);
+        }
+    }
+    return Option::Some(out);
+}
+fn url_whatwg_to_string(u: &UrlWhatwg) -> String {
+    var out = u.scheme + ":";
+    if u.has_authority {
+        out = out + "//";
+        if u.username.len() > 0 || u.has_password {
+            out = out + &u.username;
+            if u.has_password {
+                out = out + ":" + &u.password;
+            }
+            out = out + "@";
+        }
+        out = out + &u.host;
+        if u.port >= 0 {
+            out = out + ":" + to_string(u.port);
+        }
+    }
+    out = out + &u.path;
+    if u.has_query {
+        out = out + "?" + &u.query;
+    }
+    if u.has_fragment {
+        out = out + "#" + &u.fragment;
+    }
+    return out;
+}
+// Parse + serialise in one step (the browser href form).
+fn url_whatwg_parse_string(s: &String) -> Option<String> {
+    return match url_whatwg_parse(s) {
+        Some(u) => Option::Some(url_whatwg_to_string(&u)),
+        None => Option::None
+    };
+}
+
+// ---------- closure23-e: IPv6 canonical form + base resolution ----
+// WHATWG IPv6 serialisation: lowercase hex, no leading zeros, the
+// longest run of two or more zero groups (the first such run on a
+// tie) compressed to "::", an IPv4 tail written as two hex groups
+// ("[::ffff:192.0.2.1]" -> "[::ffff:c000:201]"). A zone id is not
+// WHATWG: "[fe80::1%25eth0]" is refused here and by
+// url_whatwg_parse (the RFC 3986 url_parse still accepts it).
+// url_whatwg_ipv6_canonical takes the bracketed host form as it
+// appears in a URL (a bare address without brackets is also
+// accepted) and returns the bracketed canonical form.
+fn url_ipv6_group_values(inner: &String)
+        -> Option<List<Int> > {
+    if url_index_of(inner, 37, 0) >= 0 {
+        return Option::None;
+    }
+    var tokens: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i <= inner.len() {
+        if i == inner.len() || inner.byte_at(i) == 58 {
+            tokens.push(inner.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    var empties = 0;
+    i = 0;
+    while i < tokens.len() {
+        if tokens[i].len() == 0 {
+            empties = empties + 1;
+        }
+        i = i + 1;
+    }
+    // compress_at: token index where "::" stands, -1 for none.
+    var compress_at = 0 - 1;
+    if empties == 0 {
+        // Plain form.
+    } else if tokens.len() == 3 && empties == 3 {
+        compress_at = 0;
+    } else if empties == 2 && tokens[0].len() == 0
+        && tokens[1].len() == 0 {
+        compress_at = 0;
+    } else if empties == 2
+        && tokens[tokens.len() - 1].len() == 0
+        && tokens[tokens.len() - 2].len() == 0 {
+        compress_at = tokens.len() - 2;
+    } else if empties == 1 && tokens[0].len() > 0
+        && tokens[tokens.len() - 1].len() > 0 {
+        i = 0;
+        while i < tokens.len() {
+            if tokens[i].len() == 0 {
+                compress_at = i;
+            }
+            i = i + 1;
+        }
+    } else {
+        return Option::None;
+    }
+    var head: List<Int> = [];
+    var tail: List<Int> = [];
+    i = 0;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if token.len() > 0 {
+            var values: List<Int> = [];
+            if url_index_of(token, 46, 0) >= 0 {
+                if i != tokens.len() - 1
+                    || !url_ipv4_tail_ok(token) {
+                    return Option::None;
+                }
+                var octets: List<Int> = [];
+                var ostart = 0;
+                var oi = 0;
+                while oi <= token.len() {
+                    if oi == token.len()
+                        || token.byte_at(oi) == 46 {
+                        var octet = 0;
+                        var oj = ostart;
+                        while oj < oi {
+                            octet = octet * 10
+                                + (token.byte_at(oj) - 48);
+                            oj = oj + 1;
+                        }
+                        octets.push(octet);
+                        ostart = oi + 1;
+                    }
+                    oi = oi + 1;
+                }
+                values.push(octets[0] * 256 + octets[1]);
+                values.push(octets[2] * 256 + octets[3]);
+            } else {
+                if token.len() > 4 {
+                    return Option::None;
+                }
+                var value = 0;
+                var j = 0;
+                while j < token.len() {
+                    let digit = url_hex_value(token.byte_at(j));
+                    if digit < 0 {
+                        return Option::None;
+                    }
+                    value = value * 16 + digit;
+                    j = j + 1;
+                }
+                values.push(value);
+            }
+            var v = 0;
+            while v < values.len() {
+                if compress_at < 0 || i < compress_at {
+                    head.push(values[v]);
+                } else {
+                    tail.push(values[v]);
+                }
+                v = v + 1;
+            }
+        }
+        i = i + 1;
+    }
+    let present = head.len() + tail.len();
+    if compress_at < 0 {
+        if present != 8 {
+            return Option::None;
+        }
+        var plain: List<Int> = [];
+        i = 0;
+        while i < head.len() {
+            plain.push(head[i]);
+            i = i + 1;
+        }
+        return Option::Some(plain);
+    }
+    if present > 7 {
+        return Option::None;
+    }
+    var groups: List<Int> = [];
+    i = 0;
+    while i < head.len() {
+        groups.push(head[i]);
+        i = i + 1;
+    }
+    while groups.len() + tail.len() < 8 {
+        groups.push(0);
+    }
+    i = 0;
+    while i < tail.len() {
+        groups.push(tail[i]);
+        i = i + 1;
+    }
+    return Option::Some(groups);
+}
+fn url_whatwg_ipv6_canonical(host: &String)
+        -> Option<String> {
+    var inner = host.slice(0, host.len());
+    if inner.len() >= 2 && inner.byte_at(0) == 91 {
+        if inner.byte_at(inner.len() - 1) != 93 {
+            return Option::None;
+        }
+        inner = inner.slice(1, inner.len() - 1);
+    }
+    let groups = match url_ipv6_group_values(&inner) {
+        Some(g) => g,
+        None => { return Option::None; }
+    };
+    // Longest zero run of length >= 2, first on a tie.
+    var best_at = 0 - 1;
+    var best_len = 0;
+    var i = 0;
+    while i < 8 {
+        if groups[i] == 0 {
+            var run = 0;
+            while i + run < 8 && groups[i + run] == 0 {
+                run = run + 1;
+            }
+            if run >= 2 && run > best_len {
+                best_at = i;
+                best_len = run;
+            }
+            i = i + run;
+        } else {
+            i = i + 1;
+        }
+    }
+    let hex = "0123456789abcdef";
+    var out = "[";
+    i = 0;
+    while i < 8 {
+        if i == best_at {
+            out = out + "::";
+            i = i + best_len;
+            if i >= 8 {
+                return Option::Some(out + "]");
+            }
+        } else {
+            if i > 0 && out.byte_at(out.len() - 1) != 58 {
+                out = out + ":";
+            }
+            let value = groups[i];
+            if value == 0 {
+                out = out + "0";
+            } else {
+                var digits = "";
+                var rest = value;
+                while rest > 0 {
+                    digits = hex.slice(rest % 16, rest % 16 + 1)
+                        + digits;
+                    rest = rest / 16;
+                }
+                out = out + digits;
+            }
+            i = i + 1;
+        }
+    }
+    return Option::Some(out + "]");
+}
+// WHATWG base-URL resolution: url_whatwg_resolve(base, ref) is
+// the browser's new URL(ref, base). The base must parse as an
+// absolute WHATWG URL; the reference may be absolute, scheme-
+// relative ("//host/path"), absolute-path, relative-path, query-
+// only, fragment-only or empty, with the special-scheme rules
+// (backslash as slash, same-scheme "http:g" resolving against the
+// base, file drive letters "c|/x") and the opaque-path rule (a
+// base like "data:text/plain,hi" accepts only a fragment
+// reference, or an absolute one). None is the browser's throw.
+fn url_whatwg_clean_ref(s: &String) -> String {
+    var text = "";
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b != 9 && b != 10 && b != 13 {
+            text = text + s.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    var lo = 0;
+    var hi = text.len();
+    while lo < hi && text.byte_at(lo) <= 32 {
+        lo = lo + 1;
+    }
+    while hi > lo && text.byte_at(hi - 1) <= 32 {
+        hi = hi - 1;
+    }
+    return text.slice(lo, hi);
+}
+fn url_whatwg_ref_scheme(text: &String) -> String {
+    if text.len() == 0 || !url_is_alpha(text.byte_at(0)) {
+        return "";
+    }
+    var i = 1;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if b == 58 {
+            return url_lower(&text.slice(0, i));
+        }
+        if !(url_is_alpha(b) || url_is_digit(b) || b == 43
+            || b == 45 || b == 46) {
+            return "";
+        }
+        i = i + 1;
+    }
+    return "";
+}
+fn url_whatwg_clone(u: &UrlWhatwg) -> UrlWhatwg {
+    return UrlWhatwg {
+        scheme: u.scheme.slice(0, u.scheme.len()),
+        username: u.username.slice(0, u.username.len()),
+        password: u.password.slice(0, u.password.len()),
+        has_password: u.has_password,
+        has_authority: u.has_authority,
+        host: u.host.slice(0, u.host.len()),
+        port: u.port,
+        path: u.path.slice(0, u.path.len()),
+        opaque_path: u.opaque_path,
+        has_query: u.has_query,
+        query: u.query.slice(0, u.query.len()),
+        has_fragment: u.has_fragment,
+        fragment: u.fragment.slice(0, u.fragment.len())
+    };
+}
+// Resolve a reference with no scheme of its own against base.
+fn url_whatwg_resolve_relative(base: &UrlWhatwg,
+        text: &String) -> Option<UrlWhatwg> {
+    let special = url_is_special_scheme(&base.scheme);
+    let is_file = base.scheme == "file";
+    // Fragment, then query, come off first.
+    var rest = text.slice(0, text.len());
+    var has_fragment = false;
+    var fragment = "";
+    let hash = url_index_of(&rest, 35, 0);
+    if hash >= 0 {
+        has_fragment = true;
+        fragment = url_whatwg_percent_encode(
+            &rest.slice(hash + 1, rest.len()),
+            URL_ENCODE_FRAGMENT);
+        rest = rest.slice(0, hash);
+    }
+    if base.opaque_path {
+        // Only "#fragment" resolves against an opaque base.
+        if rest.len() > 0 || !has_fragment {
+            return Option::None;
+        }
+        var only = url_whatwg_clone(base);
+        only.has_fragment = true;
+        only.fragment = fragment.slice(0, fragment.len());
+        return Option::Some(only);
+    }
+    var has_query = false;
+    var query_text = "";
+    let qmark = url_index_of(&rest, 63, 0);
+    if qmark >= 0 {
+        has_query = true;
+        query_text = rest.slice(qmark + 1, rest.len());
+        rest = rest.slice(0, qmark);
+    }
+    var query = "";
+    if has_query {
+        if special {
+            query = url_whatwg_percent_encode(
+                &query_text, URL_ENCODE_SPECIAL_QUERY);
+        } else {
+            query = url_whatwg_percent_encode(
+                &query_text, URL_ENCODE_QUERY);
+        }
+    }
+    // Authority-relative: "//host/path" (special schemes also
+    // take the backslash spellings). Re-parsing the candidate
+    // gives the authority rules (credentials, opaque host, file
+    // localhost folding) exactly as the absolute form.
+    var authority_relative = false;
+    if rest.len() >= 2 && rest.byte_at(0) == 47
+        && rest.byte_at(1) == 47 {
+        authority_relative = true;
+    }
+    if special && rest.len() >= 2
+        && (rest.byte_at(0) == 47 || rest.byte_at(0) == 92)
+        && (rest.byte_at(1) == 47 || rest.byte_at(1) == 92) {
+        authority_relative = true;
+    }
+    if authority_relative {
+        var candidate = base.scheme + ":" + rest;
+        if has_query {
+            candidate = candidate + "?" + query_text;
+        }
+        if has_fragment {
+            candidate = candidate + "#"
+                + text.slice(hash + 1, text.len());
+        }
+        return url_whatwg_parse(&candidate);
+    }
+    var out = url_whatwg_clone(base);
+    out.has_fragment = has_fragment;
+    out.fragment = fragment.slice(0, fragment.len());
+    if rest.len() == 0 {
+        // "" keeps the base query, "?q" replaces it; the base
+        // fragment is dropped either way.
+        if has_query {
+            out.has_query = true;
+            out.query = query.slice(0, query.len());
+        }
+        return Option::Some(url_whatwg_clone(&out));
+    }
+    var path_text = rest.slice(0, rest.len());
+    if special {
+        var fixed = "";
+        var i = 0;
+        while i < path_text.len() {
+            if path_text.byte_at(i) == 92 {
+                fixed = fixed + "/";
+            } else {
+                fixed = fixed + path_text.slice(i, i + 1);
+            }
+            i = i + 1;
+        }
+        path_text = fixed;
+    }
+    out.has_query = has_query;
+    out.query = query.slice(0, query.len());
+    if is_file && path_text.len() >= 2
+        && url_is_alpha(path_text.byte_at(0))
+        && path_text.byte_at(1) == 124
+        && (path_text.len() == 2
+            || path_text.byte_at(2) == 47) {
+        // Windows drive letter reference: "c|/x" is "/c:/x".
+        path_text = "/" + path_text.slice(0, 1) + ":"
+            + path_text.slice(2, path_text.len());
+    }
+    var merged = "";
+    if path_text.byte_at(0) == 47 {
+        merged = path_text.slice(0, path_text.len());
+        if is_file && merged.len() >= 4
+            && url_is_alpha(merged.byte_at(1))
+            && merged.byte_at(2) == 124
+            && (merged.len() == 3
+                || merged.byte_at(3) == 47) {
+            merged = "/" + merged.slice(1, 2) + ":"
+                + merged.slice(3, merged.len());
+        }
+    } else if base.path.len() == 0 {
+        merged = "/" + path_text;
+    } else {
+        // Merge into the base path's directory.
+        var cut = 0;
+        var i = 0;
+        while i < base.path.len() {
+            if base.path.byte_at(i) == 47 {
+                cut = i + 1;
+            }
+            i = i + 1;
+        }
+        merged = base.path.slice(0, cut) + path_text;
+    }
+    out.path = url_whatwg_percent_encode(
+        &url_whatwg_normalize_path(&merged), URL_ENCODE_PATH);
+    out.opaque_path = false;
+    return Option::Some(out);
+}
+fn url_whatwg_resolve(base: &String, ref: &String)
+        -> Option<UrlWhatwg> {
+    let parsed_base = match url_whatwg_parse(base) {
+        Some(b) => b,
+        None => { return Option::None; }
+    };
+    let text = url_whatwg_clean_ref(ref);
+    let scheme = url_whatwg_ref_scheme(&text);
+    if scheme.len() == 0 {
+        return url_whatwg_resolve_relative(&parsed_base, &text);
+    }
+    if scheme == parsed_base.scheme
+        && url_is_special_scheme(&scheme) {
+        // Same special scheme: "http:g" and "http:/g" resolve
+        // against the base; "http://g" is a fresh authority.
+        let rest = text.slice(scheme.len() + 1, text.len());
+        var fresh = false;
+        if rest.len() >= 2
+            && (rest.byte_at(0) == 47 || rest.byte_at(0) == 92)
+            && (rest.byte_at(1) == 47 || rest.byte_at(1) == 92) {
+            fresh = true;
+        }
+        if !fresh {
+            return url_whatwg_resolve_relative(
+                &parsed_base, &rest);
+        }
+    }
+    return url_whatwg_parse(&text);
+}
+fn url_whatwg_resolve_string(base: &String, ref: &String)
+        -> Option<String> {
+    return match url_whatwg_resolve(base, ref) {
+        Some(u) => Option::Some(url_whatwg_to_string(&u)),
+        None => Option::None
     };
 }

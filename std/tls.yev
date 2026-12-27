@@ -5420,17 +5420,11 @@ fn tls_key_matches_leaf(key: &X509PrivateKey, leaf: &X509Certificate) -> Bool {
     }
     if key.kind == X509_KEY_EC_P256 {
         let generator = crypto_p256_generator();
-        let point = crypto_p256_scalar_mul(&key.ec_private, &generator);
-        if crypto_p256_is_infinity(&point) {
+        let point = crypto_ec_scalar_mul_affine_ct(&key.ec_private, &generator, &crypto_p256_p(), &crypto_p256_b(), 256);
+        if crypto_ct_is_zero_bit(&point.z) == 1 {
             return false;
         }
-        let p = crypto_p256_p();
-        let z_inv = crypto_bn_modinv_prime(&point.z, &p);
-        let z_inv_sq = crypto_bn_modmul(&z_inv, &z_inv, &p);
-        let z_inv_cu = crypto_bn_modmul(&z_inv_sq, &z_inv, &p);
-        let qx = crypto_bn_modmul(&point.x, &z_inv_sq, &p);
-        let qy = crypto_bn_modmul(&point.y, &z_inv_cu, &p);
-        return crypto_bn_cmp(&qx, &leaf.ec_x) == 0 && crypto_bn_cmp(&qy, &leaf.ec_y) == 0;
+        return crypto_ct_eq_bit(&point.x, &crypto_ct_pad(&leaf.ec_x, 16)) == 1 && crypto_ct_eq_bit(&point.y, &crypto_ct_pad(&leaf.ec_y, 16)) == 1;
     }
     return false;
 }
