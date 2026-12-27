@@ -17,13 +17,22 @@
 //
 // Semantics that matter:
 //   * A child reports failure by returning ChildExit::Failed.
-//     A YEV panic exits the whole process and cannot be
-//     supervised; there is no exception unwinding to catch.
+//     Since closure batch 27-a a child that panics (or hits a
+//     runtime failure) is recovered by the wrapper and
+//     reported as Failed("panic: <message>"), so it restarts
+//     under the same rules instead of exiting the process.
 //   * Shutdown is cooperative: the child's CancelToken is
 //     cancelled and the supervisor waits shutdown_ms. A child
 //     that ignores its token is reported timed out and
-//     abandoned (its late exit is ignored); threads cannot be
-//     killed in YEV, so there is no brutal_kill.
+//     abandoned (its late exit is ignored). A
+//     child_spec_brutal_kill child instead gets Erlang's
+//     brutal_kill: no grace period, the child thread is
+//     terminated at its next safepoint (loop iteration,
+//     function entry, interrupted sleep) and reported as
+//     Failed("brutal_kill"); the supervisor waits up to
+//     5000 ms for that exit before counting it timed out
+//     (a child blocked in a channel/socket/file call is
+//     killed when the call returns).
 //   * Restart intensity: more than max_restarts child restarts
 //     within period_ms escalates -- all children are terminated
 //     and the supervisor itself terminates with outcome
@@ -107,6 +116,9 @@ struct ChildSpec {
     factory: Channel<fn(CancelToken) -> ChildExit>,
     restart_code: Int,
     shutdown_ms: Int,
+    // Erlang shutdown = brutal_kill (closure batch 27-a):
+    // terminate at the next safepoint, no grace period.
+    brutal_kill: Bool,
     // OTP significant child: its permanent termination can
     // auto-shut-down the supervisor (see auto_shutdown).
     // Significant children must be Transient or Temporary.
@@ -174,7 +186,7 @@ fn child_spec(id: String, start: fn(CancelToken) -> ChildExit, restart: RestartT
             code = SUP_RESTART_TEMPORARY;
         },
     };
-    return ChildSpec { id: id, factory: factory, restart_code: code, shutdown_ms: shutdown_ms, significant: false };
+    return ChildSpec { id: id, factory: factory, restart_code: code, shutdown_ms: shutdown_ms, brutal_kill: false, significant: false };
 }
 
 fn supervisor_config(strategy: RestartStrategy, max_restarts: Int, period_ms: Int) -> SupervisorConfig {
@@ -218,6 +230,9 @@ struct SupChild {
     consecutive_failures: Int,
     token: CancelToken,
     restart_due_ms: Int,
+    // Recover control of the current incarnation (closure
+    // batch 27-a): panic recovery + brutal_kill target.
+    control: Int,
 }
 
 struct SupState {
@@ -278,6 +293,8 @@ fn sup_start_child(state: &mut SupState, i: Int) -> Unit {
     state.children[i].running = true;
     let token = cancel_token();
     state.children[i].token = token;
+    let control = __yev_recover_new();
+    state.children[i].control = control;
     let factory = state.children[i].spec.factory;
     let id = sup_clone_string(&state.children[i].spec.id);
     let generation = state.children[i].generation;
@@ -285,7 +302,22 @@ fn sup_start_child(state: &mut SupState, i: Int) -> Unit {
     spawn(|| -> Int {
         match factory.recv() {
             Some(start) => {
-                let exit = start(token);
+                // Arm panic/brutal_kill recovery (closure
+                // batch 27-a): a panicking child reports
+                // Failed("panic: ...") and restarts under
+                // the usual rules instead of exiting the
+                // process; a brutal_kill reports
+                // Failed("brutal_kill").
+                let code = __yev_recover_arm(control);
+                var exit: ChildExit = ChildExit::Normal;
+                if code == 0 {
+                    exit = start(token);
+                    __yev_recover_disarm(control);
+                } else if code == 1 {
+                    exit = ChildExit::Failed("panic: " + __yev_recover_message(control));
+                } else {
+                    exit = ChildExit::Failed("brutal_kill");
+                }
                 factory.send(start);
                 match exit {
                     Normal => {
@@ -316,7 +348,16 @@ fn sup_terminate_child(state: &mut SupState, i: Int) -> Bool {
         return true;
     }
     state.children[i].token.cancel();
-    let deadline = monotonic_ms() + state.children[i].spec.shutdown_ms;
+    var grace_ms: Int = state.children[i].spec.shutdown_ms;
+    if state.children[i].spec.brutal_kill {
+        // Erlang brutal_kill: no grace period; kill at the
+        // next safepoint and wait (bounded) for the exit
+        // report so a child blocked in an uninterruptible
+        // call is counted timed out, not waited on forever.
+        __yev_recover_kill(state.children[i].control);
+        grace_ms = 5000;
+    }
+    let deadline = monotonic_ms() + grace_ms;
     var exited: Bool = false;
     var waiting: Bool = true;
     while waiting {
@@ -555,7 +596,7 @@ fn sup_loop(config: SupervisorConfig, specs: List<ChildSpec>, control: Channel<S
     while rest.len() > 0 {
         match rest.remove(0) {
             Some(spec) => {
-                state.children.push(SupChild { spec: spec, running: false, generation: 0, restarts: 0, consecutive_failures: 0, token: cancel_token(), restart_due_ms: 0 });
+                state.children.push(SupChild { spec: spec, running: false, generation: 0, restarts: 0, consecutive_failures: 0, token: cancel_token(), restart_due_ms: 0, control: 0 });
             },
             None => {},
         };
@@ -606,7 +647,7 @@ fn sup_loop(config: SupervisorConfig, specs: List<ChildSpec>, control: Channel<S
                                 ok = false;
                             }
                             if ok {
-                                state.children.push(SupChild { spec: spec, running: false, generation: 0, restarts: 0, consecutive_failures: 0, token: cancel_token(), restart_due_ms: 0 });
+                                state.children.push(SupChild { spec: spec, running: false, generation: 0, restarts: 0, consecutive_failures: 0, token: cancel_token(), restart_due_ms: 0, control: 0 });
                                 sup_start_child(&mut state, state.children.len() - 1);
                             }
                             reply.send(ok);
@@ -1129,6 +1170,20 @@ fn gen_actor_loop<S, M>(mailbox: Channel<M>, token: CancelToken, init: fn() -> S
 }
 
 fn gen_actor_loop_counted<S, M>(mailbox: Channel<M>, token: CancelToken, init: fn() -> S, handler: fn(&mut S, M) -> ActorFlow, handled: Mutex<Int>) -> ChildExit {
+    // Handler/init panic recovery (closure batch 27-a): a
+    // panic is a crash (Failed), not a process exit, so a
+    // supervisor restarts the actor with fresh state and
+    // the mailbox survives; unsupervised, join yields the
+    // Failed exit. The in-flight message is consumed, as
+    // with Crash.
+    let control = __yev_recover_new();
+    let code = __yev_recover_arm(control);
+    if code == 1 {
+        return ChildExit::Failed("panic: " + __yev_recover_message(control));
+    }
+    if code == 2 {
+        return ChildExit::Failed("brutal_kill");
+    }
     var state: S = init();
     var running: Bool = true;
     var exit: ChildExit = ChildExit::Normal;
@@ -1166,6 +1221,7 @@ fn gen_actor_loop_counted<S, M>(mailbox: Channel<M>, token: CancelToken, init: f
             };
         }
     }
+    __yev_recover_disarm(control);
     return exit;
 }
 
@@ -1179,6 +1235,17 @@ fn gen_actor_child<S, M>(actor: GenActor<M>, init: fn() -> S, handler: fn(&mut S
     // may be called on every incarnation but cannot be moved
     // out of the closure into another call.
     return |token: CancelToken| -> ChildExit {
+        // Panic recovery as in gen_actor_loop_counted; the
+        // supervisor wrapper's own control stays armed
+        // outside this one for brutal_kill.
+        let control = __yev_recover_new();
+        let code = __yev_recover_arm(control);
+        if code == 1 {
+            return ChildExit::Failed("panic: " + __yev_recover_message(control));
+        }
+        if code == 2 {
+            return ChildExit::Failed("brutal_kill");
+        }
         var state: S = init();
         var running: Bool = true;
         var exit: ChildExit = ChildExit::Normal;
@@ -1211,6 +1278,7 @@ fn gen_actor_child<S, M>(actor: GenActor<M>, init: fn() -> S, handler: fn(&mut S
                 };
             }
         }
+        __yev_recover_disarm(control);
         return exit;
     };
 }
@@ -1237,6 +1305,19 @@ fn gen_actor_spawn<S, M>(capacity: Int, init: fn() -> S, handler: fn(&mut S, M) 
 fn child_spec_significant(id: String, start: fn(CancelToken) -> ChildExit, restart: RestartType, shutdown_ms: Int) -> ChildSpec {
     var spec = child_spec(id, start, restart, shutdown_ms);
     spec.significant = true;
+    return spec;
+}
+
+// A brutal_kill child (OTP shutdown = brutal_kill,
+// closure batch 27-a): on termination the supervisor
+// cancels the token and kills the child thread at its
+// next safepoint instead of waiting a grace period. The
+// exit is reported as Failed("brutal_kill"), so restart
+// rules apply exactly as for a crash when a strategy
+// restarts the child.
+fn child_spec_brutal_kill(id: String, start: fn(CancelToken) -> ChildExit, restart: RestartType) -> ChildSpec {
+    var spec = child_spec(id, start, restart, 0);
+    spec.brutal_kill = true;
     return spec;
 }
 

@@ -133,9 +133,10 @@
 // Closure batch 11 (stage 4) adds virtual tables:
 // rtree/rtree_i32 full DML in SQLite's shadow format,
 // fts5/fts4/fts3 and dbstat creation with exact shadow
-// schema (SQLite then performs MATCH/DML), drop, rename
-// and VACUUM for all of them; FTS index DML through
-// this writer is refused by name, and dbstat rows are
+// schema, drop, rename and VACUUM for all of them;
+// closure batch 28 adds FTS index DML through this
+// writer (insert/update/delete maintain the segment
+// format SQLite MATCHes on), and dbstat rows are
 // computed from the page image (closure batch 18; see
 // the virtual-table section at the end of this unit).
 //
@@ -152,20 +153,35 @@
 // and main-file writes are fsynced in commit order and the
 // containing directory is fsynced after journal/WAL creation
 // and deletion, and every persist/checkpoint/journal-mode
-// change/recovery runs under an exclusive non-blocking flock
-// on "<path>-yevlock" (a contended writer fails fast with
-// "database is locked by another writer" instead of
-// interleaving file writes). WAL commits/checkpoints also
+// change/recovery runs under an exclusive flock
+// on "<path>-yevlock" (closure batch 28: it waits up to
+// the handle's busy timeout, sqlitew_set_busy_timeout,
+// then fails with "database is locked by another writer"
+// instead of interleaving file writes). WAL commits/checkpoints also
 // take SQLite's own POSIX byte-range locks on the -shm
-// wal-index (see 8). The page image is
-// held in memory; rollback
-// mode rewrites the whole file per commit and WAL checkpoint
-// rewrites the main file, so this is not yet a
-// large-database/high-throughput writer; batch bulk work in
-// one transaction or insert_many. Rowid auto-assignment at
+// wal-index (see 8). Closure batch 28 makes
+// rollback-mode commits and WAL checkpoints write only
+// changed pages when the on-disk image still matches the
+// handle's committed state (sqlitew_last_persist_pages/
+// bytes report what was written), falling back to a
+// whole-file rewrite otherwise. Closure batch 29 closes
+// the read half of the whole-image item: the paged/lazy
+// reader in db.yev (SqliteLazyDb, sqlitew_open_lazy /
+// sqlitew_open_lazy_reader below) opens without reading
+// the whole main file or WAL, keeps a bounded LRU page
+// cache, and looks pages up in a WAL frame index built
+// from frame headers. The writer handle itself still
+// materialises its page image for mutation
+// (sqlitew_lazy_to_writer does so explicitly from a lazy
+// handle), so this is not yet a large-database/
+// high-throughput writer; batch bulk work in one
+// transaction or insert_many. Rowid auto-assignment at
 // the i64 maximum errors instead of picking a random rowid.
 
 import "db.yev";
+// Closure batch 28: FTS tokenizers need Unicode
+// categories, case folding and NFD (unicode61).
+import "text.yev";
 
 // Extra predicate operators (DB_OP_* from db.yev also apply).
 const SQLITEW_OP_IS_NULL: Int = 10;
@@ -3878,6 +3894,11 @@ struct SqliteWDb {
     // RAISE() outcome of the innermost trigger program:
     // "", "ignore", "fail", "abort" or "rollback".
     raise_kind: String,
+    // PRAGMA busy_timeout equivalent (closure 26-a):
+    // milliseconds to retry a contended -shm write/
+    // checkpoint/recover lock before the named busy
+    // refusal. 0 (default, as in SQLite) fails fast.
+    busy_timeout_ms: Int,
     // Explicit conflict algorithm of the outermost
     // INSERT/UPDATE statement currently executing
     // ("ignore"/"replace"/"abort"/"fail"/"rollback"), or
@@ -3889,7 +3910,22 @@ struct SqliteWDb {
     // otherwise lets trigger-body clauses apply. An
     // upsert tail is not a conflict algorithm and always
     // applies to its own statement.
-    conflict_mode: String
+    conflict_mode: String,
+    // Closure batch 28: recursive-CTE row limit
+    // (0 = no limit, as in SQLite; the previous fixed
+    // 1,000,000-row cap is now opt-in via
+    // sqlitew_set_recursive_cte_limit).
+    recursive_cte_limit: Int,
+    // Registered WAL read mark held by this handle
+    // (sqlitew_open_reader): -shm fd and reader slot,
+    // -1 when none. Released by sqlitew_close.
+    reader_fd: Int,
+    reader_slot: Int,
+    // Pages/bytes actually written by the last persist
+    // or checkpoint (incremental page writes, closure
+    // batch 28; observability for the whole-image item).
+    last_persist_pages: Int,
+    last_persist_bytes: Int
 }
 fn sqlitew_empty_snapshot() -> SqliteWSnapshot {
     return SqliteWSnapshot {
@@ -3940,7 +3976,10 @@ fn sqlitew_db_error(path: &String,
         foreign_keys: false, recursive_triggers: false,
         trigger_depth: 0, trigger_stack: [], fk_depth: 0,
         raise_kind: "",
-        conflict_mode: ""
+        busy_timeout_ms: 0, conflict_mode: "",
+        recursive_cte_limit: 0, reader_fd: 0 - 1,
+        reader_slot: 0 - 1, last_persist_pages: 0,
+        last_persist_bytes: 0
     };
 }
 fn sqlitew_fail(db: &mut SqliteWDb, message: &String) -> Bool {
@@ -4168,6 +4207,26 @@ fn sqlitew_try_lock(path: &String) -> Int {
     let lock_path = path.slice(0, path.len()) + "-yevlock";
     return file_try_lock(&lock_path);
 }
+// Closure batch 28: the writer flock also honours the
+// busy timeout (retry every 1 ms until the deadline),
+// completing the busy-timeout surface beside the -shm
+// locks of closure 26-a.
+fn sqlitew_try_lock_wait(path: &String,
+                         timeout_ms: Int) -> Int {
+    var handle = sqlitew_try_lock(path);
+    if handle >= 0 || timeout_ms <= 0 {
+        return handle;
+    }
+    let deadline = time_ms() + timeout_ms;
+    while time_ms() < deadline {
+        sleep_ms(1);
+        handle = sqlitew_try_lock(path);
+        if handle >= 0 {
+            return handle;
+        }
+    }
+    return handle;
+}
 
 // ---- rollback journal ----
 
@@ -4250,11 +4309,17 @@ fn sqlitew_write_rollback_journal(db: &mut SqliteWDb) -> Bool {
 // magic or checksum is not hot and is simply removed.
 // Returns false only on an I/O failure during recovery.
 fn sqlitew_recover_journal(path: &String) -> Bool {
+    return sqlitew_recover_journal_wait(path, 0);
+}
+fn sqlitew_recover_journal_wait(path: &String,
+                                timeout_ms: Int)
+        -> Bool {
     // Recovery rewrites the database file: never race a live
     // writer's commit. A contended lock means another process
-    // is mid-persist, so opening fails instead of "recovering"
-    // its in-flight journal.
-    let handle = sqlitew_try_lock(path);
+    // is mid-persist, so opening waits up to the busy
+    // timeout (closure batch 28) and then fails instead of
+    // "recovering" its in-flight journal.
+    let handle = sqlitew_try_lock_wait(path, timeout_ms);
     if handle < 0 {
         return false;
     }
@@ -4368,7 +4433,8 @@ fn sqlitew_recover_journal_unlocked(path: &String) -> Bool {
 // append commit frames to the -wal file and leave the main
 // file untouched until checkpoint. Bumps the change counter.
 fn sqlitew_persist(db: &mut SqliteWDb) -> Bool {
-    let handle = sqlitew_try_lock(&db.path);
+    let handle = sqlitew_try_lock_wait(
+        &db.path, db.busy_timeout_ms);
     if handle < 0 {
         return sqlitew_fail(db,
             &"database is locked by another writer");
@@ -4412,7 +4478,64 @@ fn sqlitew_persist(db: &mut SqliteWDb) -> Bool {
     file_unlock(handle);
     return ok;
 }
+
+// Closure batch 28: incremental page writes. Only pages
+// that differ from `base` (the image currently in the
+// file) are pwrite()n, then the file is truncated to the
+// new size and fsynced -- the rollback commit and the
+// WAL checkpoint no longer rewrite the whole file.
+// last_persist_pages/bytes record what was written.
+fn sqlitew_pwrite_changed_pages(db: &mut SqliteWDb,
+                                fd: Int,
+                                image: &String,
+                                base: &String) -> Bool {
+    var written_pages = 0;
+    var written_bytes = 0;
+    let pages = (image.len() + db.page_size - 1)
+        / db.page_size;
+    var pg = 0;
+    while pg < pages {
+        let at = pg * db.page_size;
+        var end = at + db.page_size;
+        if end > image.len() {
+            end = image.len();
+        }
+        let page = image.slice(at, end);
+        var same = false;
+        if end <= base.len()
+                && base.slice(at, end) == page {
+            same = true;
+        }
+        if !same {
+            if io_pwrite(fd, at, &page) != 0 {
+                return false;
+            }
+            written_pages = written_pages + 1;
+            written_bytes = written_bytes + page.len();
+        }
+        pg = pg + 1;
+    }
+    if io_ftruncate(fd, image.len()) != 0 {
+        return false;
+    }
+    if io_fsync_fd(fd) != 0 {
+        return false;
+    }
+    db.last_persist_pages = written_pages;
+    db.last_persist_bytes = written_bytes;
+    return true;
+}
+fn sqlitew_last_persist_pages(db: &SqliteWDb) -> Int {
+    return db.last_persist_pages;
+}
+fn sqlitew_last_persist_bytes(db: &SqliteWDb) -> Int {
+    return db.last_persist_bytes;
+}
 fn sqlitew_persist_unlocked(db: &mut SqliteWDb) -> Bool {
+    if db.reader_fd >= 0 {
+        return sqlitew_fail(db,
+            &"reader handle holds a registered WAL read mark: release it before writing");
+    }
     if db.journal_mode == "wal" {
         return sqlitew_persist_wal(db);
     }
@@ -4426,13 +4549,42 @@ fn sqlitew_persist_unlocked(db: &mut SqliteWDb) -> Bool {
     }
     let image = sqlitew_join_pieces(
         sqlitew_copy_pages(&db.pages));
-    if !write_file(&db.path, &image) {
-        // Journal stays in place for recovery on next open.
-        return sqlitew_fail(db, &"cannot write database file");
+    // Incremental write when the file still holds the
+    // committed image (size + change counter match):
+    // only changed pages reach the disk. Otherwise the
+    // whole image is written, as before.
+    var wrote = false;
+    if db.committed_exists
+            && db.committed_pages.len() > 0 {
+        let stat = io_stat(&db.path, false);
+        if stat.len() >= 3 && stat[0] == 0
+                && stat[2] == db.committed_pages.len()
+                    * db.page_size
+                && sqlitew_main_file_counter(db)
+                    == db.main_change_counter {
+            let fd = io_open_rw(&db.path, false);
+            if fd >= 0 {
+                let base = sqlitew_join_pieces(
+                    sqlitew_copy_pages(
+                        &db.committed_pages));
+                wrote = sqlitew_pwrite_changed_pages(
+                    db, fd, &image, &base);
+                io_close_fd(fd);
+            }
+        }
     }
-    if !fsync_file(&db.path) {
-        // Journal stays in place for recovery on next open.
-        return sqlitew_fail(db, &"cannot fsync database file");
+    if !wrote {
+        if !write_file(&db.path, &image) {
+            // Journal stays in place for recovery.
+            return sqlitew_fail(db,
+                &"cannot write database file");
+        }
+        if !fsync_file(&db.path) {
+            return sqlitew_fail(db,
+                &"cannot fsync database file");
+        }
+        db.last_persist_pages = db.pages.len();
+        db.last_persist_bytes = image.len();
     }
     remove_file(&sqlitew_journal_path(&db.path));
     if !sqlitew_sync_dir_of(&db.path) {
@@ -4625,7 +4777,12 @@ struct SqliteWalShmLive {
     salt1: Int,
     salt2: Int,
     marks: List<Int>,
-    recover_held: Bool
+    recover_held: Bool,
+    // Closure batch 28: the index's native endianness.
+    // A big-endian index (left by a big-endian machine)
+    // is maintained in place in big-endian instead of
+    // being rebuilt little-endian.
+    big_endian: Bool
 }
 
 fn sqlitew_shm_path(path: &String) -> String {
@@ -4641,6 +4798,20 @@ fn sqlitew_u16le_bytes(v: Int) -> String {
     return byte_string(v & 255)
         + byte_string((v >> 8) & 255);
 }
+fn sqlitew_u32_native_bytes(v: Int,
+                            big_endian: Bool) -> String {
+    if big_endian {
+        return sqlitew_u32be_bytes(v);
+    }
+    return sqlitew_u32le_bytes(v);
+}
+fn sqlitew_u16_native_bytes(v: Int,
+                            big_endian: Bool) -> String {
+    if big_endian {
+        return sqlitew_u16be_bytes(v);
+    }
+    return sqlitew_u16le_bytes(v);
+}
 fn sqlitew_bswap32(v: Int) -> Int {
     return ((v & 255) << 24) + (((v >> 8) & 255) << 16)
         + (((v >> 16) & 255) << 8) + ((v >> 24) & 255);
@@ -4654,7 +4825,7 @@ fn sqlitew_shm_live_error(message: &String, busy: Bool)
         change: 0, big_file_ckpt: 0, mx_frame: 0, n_page: 0,
         frame_ck1: 0, frame_ck2: 0, salt1: 0, salt2: 0,
         marks: [0, 0, 0, 4294967295, 4294967295, 4294967295],
-        recover_held: false
+        recover_held: false, big_endian: false
     };
 }
 // Positioned read on the held fd; "" on error. Short reads
@@ -4677,26 +4848,39 @@ fn sqlitew_shm_header_bytes(db: &SqliteWDb, change: Int,
                             mx_frame: Int, n_page: Int,
                             frame_ck1: Int, frame_ck2: Int,
                             salt1_native: Int,
-                            salt2_native: Int) -> String {
+                            salt2_native: Int,
+                            big_endian: Bool) -> String {
     var sz_page = db.page_size;
     if sz_page == 65536 {
         sz_page = 1;
     }
-    var header = sqlitew_u32le_bytes(3007000);
-    header += sqlitew_u32le_bytes(0);
-    header += sqlitew_u32le_bytes(change & 4294967295);
+    var header = sqlitew_u32_native_bytes(
+        3007000, big_endian);
+    header += sqlitew_u32_native_bytes(0, big_endian);
+    header += sqlitew_u32_native_bytes(
+        change & 4294967295, big_endian);
     header += byte_string(1);
     header += byte_string(big_file_ckpt & 255);
-    header += sqlitew_u16le_bytes(sz_page);
-    header += sqlitew_u32le_bytes(mx_frame);
-    header += sqlitew_u32le_bytes(n_page);
-    header += sqlitew_u32le_bytes(frame_ck1);
-    header += sqlitew_u32le_bytes(frame_ck2);
-    header += sqlitew_u32le_bytes(salt1_native);
-    header += sqlitew_u32le_bytes(salt2_native);
-    let ck = sqlite_wal_checksum(&header, 0, 40, false, 0, 0);
-    header += sqlitew_u32le_bytes(ck.s1);
-    header += sqlitew_u32le_bytes(ck.s2);
+    header += sqlitew_u16_native_bytes(
+        sz_page, big_endian);
+    header += sqlitew_u32_native_bytes(
+        mx_frame, big_endian);
+    header += sqlitew_u32_native_bytes(
+        n_page, big_endian);
+    header += sqlitew_u32_native_bytes(
+        frame_ck1, big_endian);
+    header += sqlitew_u32_native_bytes(
+        frame_ck2, big_endian);
+    header += sqlitew_u32_native_bytes(
+        salt1_native, big_endian);
+    header += sqlitew_u32_native_bytes(
+        salt2_native, big_endian);
+    let ck = sqlite_wal_checksum(
+        &header, 0, 40, big_endian, 0, 0);
+    header += sqlitew_u32_native_bytes(
+        ck.s1, big_endian);
+    header += sqlitew_u32_native_bytes(
+        ck.s2, big_endian);
     return header;
 }
 // Publish the header: duplicate copy first, then the first
@@ -4708,7 +4892,7 @@ fn sqlitew_live_publish_header(db: &SqliteWDb,
     let header = sqlitew_shm_header_bytes(
         db, live.change, live.big_file_ckpt, live.mx_frame,
         live.n_page, live.frame_ck1, live.frame_ck2,
-        live.salt1, live.salt2);
+        live.salt1, live.salt2, live.big_endian);
     if !sqlitew_live_write(live.fd, 48, &header) {
         return false;
     }
@@ -4719,7 +4903,8 @@ fn sqlitew_live_publish_marks(live: &SqliteWalShmLive)
     var bytes = "";
     var i = 0;
     while i < 6 {
-        bytes += sqlitew_u32le_bytes(live.marks[i]);
+        bytes += sqlitew_u32_native_bytes(
+            live.marks[i], live.big_endian);
         i = i + 1;
     }
     if !sqlitew_live_write(live.fd, 96, &bytes) {
@@ -4728,17 +4913,33 @@ fn sqlitew_live_publish_marks(live: &SqliteWalShmLive)
     // The u32 at 128 mirrors the checkpoint mark (observed
     // in SQLite recovery/checkpoint; kept in step here).
     return sqlitew_live_write(live.fd, 128,
-        &sqlitew_u32le_bytes(live.marks[0]));
+        &sqlitew_u32_native_bytes(
+            live.marks[0], live.big_endian));
 }
 // Parse the header area already read into live (marks and
 // the preferred valid header copy). Returns header validity.
 fn sqlitew_live_parse(live: &mut SqliteWalShmLive,
                       data: &String) -> Bool {
+    // Endianness is the creating machine's native order;
+    // the header checksum decides which (closure 28:
+    // a big-endian index is then maintained in place).
+    var little = true;
+    var first_ok = sqlitew_shm_header_ok(data, 0, true);
+    var dup_ok = sqlitew_shm_header_ok(data, 48, true);
+    if !first_ok && !dup_ok {
+        first_ok = sqlitew_shm_header_ok(data, 0, false);
+        dup_ok = sqlitew_shm_header_ok(data, 48, false);
+        if first_ok || dup_ok {
+            little = false;
+        }
+    }
+    live.big_endian = !little;
     var marks: List<Int> = [];
     var i = 0;
     while i < 6 {
         if data.len() >= 100 + i * 4 {
-            marks.push(sqlitew_shm_u32(data, 96 + i * 4, true));
+            marks.push(sqlitew_shm_u32(
+                data, 96 + i * 4, little));
         } else if i < 3 {
             marks.push(0);
         } else {
@@ -4747,25 +4948,67 @@ fn sqlitew_live_parse(live: &mut SqliteWalShmLive,
         i = i + 1;
     }
     live.marks = marks;
-    let first_ok = sqlitew_shm_header_ok(data, 0, true);
-    let dup_ok = sqlitew_shm_header_ok(data, 48, true);
     live.header_valid = first_ok || dup_ok;
     if !live.header_valid {
+        live.big_endian = false;
         return false;
     }
     var at = 0;
     if !first_ok {
         at = 48;
     }
-    live.change = sqlitew_shm_u32(data, at + 8, true);
+    live.change = sqlitew_shm_u32(data, at + 8, little);
     live.big_file_ckpt = data.byte_at(at + 13);
-    live.mx_frame = sqlitew_shm_u32(data, at + 16, true);
-    live.n_page = sqlitew_shm_u32(data, at + 20, true);
-    live.frame_ck1 = sqlitew_shm_u32(data, at + 24, true);
-    live.frame_ck2 = sqlitew_shm_u32(data, at + 28, true);
-    live.salt1 = sqlitew_shm_u32(data, at + 32, true);
-    live.salt2 = sqlitew_shm_u32(data, at + 36, true);
+    live.mx_frame = sqlitew_shm_u32(data, at + 16, little);
+    live.n_page = sqlitew_shm_u32(data, at + 20, little);
+    live.frame_ck1 = sqlitew_shm_u32(data, at + 24, little);
+    live.frame_ck2 = sqlitew_shm_u32(data, at + 28, little);
+    live.salt1 = sqlitew_shm_u32(data, at + 32, little);
+    live.salt2 = sqlitew_shm_u32(data, at + 36, little);
     return true;
+}
+// Salt comparison/set in the index's endianness: the
+// stored native value equals the WAL salt read in that
+// order (db.wal_salt* are the big-endian WAL values).
+fn sqlitew_live_salts_match(live: &SqliteWalShmLive,
+                            salt1: Int,
+                            salt2: Int) -> Bool {
+    if live.big_endian {
+        return live.salt1 == salt1 && live.salt2 == salt2;
+    }
+    return sqlitew_bswap32(live.salt1) == salt1
+        && sqlitew_bswap32(live.salt2) == salt2;
+}
+fn sqlitew_live_set_salts(live: &mut SqliteWalShmLive,
+                          salt1: Int, salt2: Int) -> Unit {
+    if live.big_endian {
+        live.salt1 = salt1;
+        live.salt2 = salt2;
+    } else {
+        live.salt1 = sqlitew_bswap32(salt1);
+        live.salt2 = sqlitew_bswap32(salt2);
+    }
+}
+// Take a byte-range lock, retrying until the busy timeout
+// (closure 26-a; PRAGMA busy_timeout semantics). timeout_ms
+// <= 0 is one non-blocking attempt, the previous behaviour.
+// Sleeps 1ms between attempts; returns the io_lock_range
+// result of the final attempt.
+fn sqlitew_lock_wait(fd: Int, byte: Int, exclusive: Bool,
+                     timeout_ms: Int) -> Int {
+    var result = io_lock_range(fd, byte, 1, exclusive);
+    if result == 0 || timeout_ms <= 0 {
+        return result;
+    }
+    let deadline = time_ms() + timeout_ms;
+    while time_ms() < deadline {
+        sleep_ms(1);
+        result = io_lock_range(fd, byte, 1, exclusive);
+        if result == 0 {
+            return 0;
+        }
+    }
+    return result;
 }
 // Open the -shm (creating it), take the DMS shared lock and
 // the requested exclusive locks, and read the header area.
@@ -4790,16 +5033,16 @@ fn sqlitew_shm_live_acquire(db: &SqliteWDb, need_write: Bool,
             true);
     }
     if need_write
-        && io_lock_range(fd, SQLITEW_SHM_LOCK_WRITE, 1, true)
-            != 0 {
+        && sqlitew_lock_wait(fd, SQLITEW_SHM_LOCK_WRITE, true,
+            db.busy_timeout_ms) != 0 {
         io_close_fd(fd);
         return sqlitew_shm_live_error(
             &"database is locked by another SQLite writer (-shm write lock)",
             true);
     }
     if need_ckpt
-        && io_lock_range(fd, SQLITEW_SHM_LOCK_CKPT, 1, true)
-            != 0 {
+        && sqlitew_lock_wait(fd, SQLITEW_SHM_LOCK_CKPT, true,
+            db.busy_timeout_ms) != 0 {
         io_close_fd(fd);
         return sqlitew_shm_live_error(
             &"WAL checkpoint is locked by another SQLite connection (-shm checkpoint lock)",
@@ -4910,13 +5153,14 @@ fn sqlitew_live_ckpt_upto(live: &SqliteWalShmLive,
     }
     return upto;
 }
-fn sqlitew_live_take_recover(live: &mut SqliteWalShmLive)
+fn sqlitew_live_take_recover(db: &SqliteWDb,
+                             live: &mut SqliteWalShmLive)
         -> Bool {
     if live.recover_held {
         return true;
     }
-    if io_lock_range(live.fd, SQLITEW_SHM_LOCK_RECOVER, 1, true)
-            != 0 {
+    if sqlitew_lock_wait(live.fd, SQLITEW_SHM_LOCK_RECOVER,
+            true, db.busy_timeout_ms) != 0 {
         return false;
     }
     live.recover_held = true;
@@ -4959,7 +5203,8 @@ fn sqlitew_live_insert_frames(live: &mut SqliteWalShmLive,
         var pgno_bytes = "";
         var j = 0;
         while j < chunk {
-            pgno_bytes += sqlitew_u32le_bytes(pages[done + j]);
+            pgno_bytes += sqlitew_u32_native_bytes(
+                pages[done + j], live.big_endian);
             j = j + 1;
         }
         if !sqlitew_live_write(live.fd,
@@ -4981,8 +5226,14 @@ fn sqlitew_live_insert_frames(live: &mut SqliteWalShmLive,
                 & (SQLITEW_SHM_HASH_SIZE - 1);
             var probes = 0;
             while probes < SQLITEW_SHM_HASH_SIZE {
-                let existing = hash.byte_at(slot * 2)
-                    + (hash.byte_at(slot * 2 + 1) << 8);
+                let existing = if live.big_endian {
+                    (hash.byte_at(slot * 2) << 8)
+                        + hash.byte_at(slot * 2 + 1)
+                } else {
+                    hash.byte_at(slot * 2)
+                        + (hash.byte_at(slot * 2 + 1)
+                            << 8)
+                };
                 if existing == 0 {
                     break;
                 }
@@ -4995,7 +5246,8 @@ fn sqlitew_live_insert_frames(live: &mut SqliteWalShmLive,
             }
             let in_region = first_in_region + j;
             hash = sqlitew_splice(&hash, slot * 2,
-                &sqlitew_u16le_bytes(in_region));
+                &sqlitew_u16_native_bytes(
+                    in_region, live.big_endian));
             j = j + 1;
         }
         if !sqlitew_live_write(live.fd, hash_base, &hash) {
@@ -5072,8 +5324,8 @@ fn sqlitew_wal_frame_pages(db: &SqliteWDb, first: Int,
 fn sqlitew_live_prepare(db: &mut SqliteWDb,
                         live: &mut SqliteWalShmLive) -> Bool {
     let salts_match = live.header_valid
-        && sqlitew_bswap32(live.salt1) == db.wal_salt1
-        && sqlitew_bswap32(live.salt2) == db.wal_salt2;
+        && sqlitew_live_salts_match(
+            &live, db.wal_salt1, db.wal_salt2);
     if salts_match && live.mx_frame == db.wal_frames {
         return true;
     }
@@ -5112,7 +5364,7 @@ fn sqlitew_live_prepare(db: &mut SqliteWDb,
         return sqlitew_fail(db,
             &"WAL -shm wal-index is stale while a SQLite reader is active: close it before writing");
     }
-    if !sqlitew_live_take_recover(live) {
+    if !sqlitew_live_take_recover(db, live) {
         return sqlitew_fail(db,
             &"database is locked by another SQLite connection (-shm recover lock)");
     }
@@ -5136,15 +5388,16 @@ fn sqlitew_live_prepare(db: &mut SqliteWDb,
     live.n_page = db.committed_pages.len();
     live.frame_ck1 = db.wal_checksum1;
     live.frame_ck2 = db.wal_checksum2;
-    live.salt1 = sqlitew_bswap32(db.wal_salt1);
-    live.salt2 = sqlitew_bswap32(db.wal_salt2);
+    sqlitew_live_set_salts(
+        &mut live, db.wal_salt1, db.wal_salt2);
     live.change = (live.change + 1) & 4294967295;
     live.header_valid = true;
     // Recovery publishes the frame count at offset 128.
     live.marks[0] = 0;
     if !sqlitew_live_publish_marks(live)
         || !sqlitew_live_write(live.fd, 128,
-            &sqlitew_u32le_bytes(live.mx_frame))
+            &sqlitew_u32_native_bytes(
+                live.mx_frame, live.big_endian))
         || !sqlitew_live_publish_header(db, live) {
         return sqlitew_fail(db,
             &"cannot rebuild WAL -shm wal-index header");
@@ -5220,9 +5473,8 @@ fn sqlitew_live_checkpoint_copy(db: &mut SqliteWDb,
             return sqlitew_fail(db,
                 &"cannot open database file at checkpoint");
         }
-        var ok = io_pwrite(main_fd, 0, &image) == 0
-            && io_ftruncate(main_fd, image.len()) == 0
-            && io_fsync_fd(main_fd) == 0;
+        var ok = sqlitew_pwrite_changed_pages(
+            db, main_fd, &image, &main);
         io_close_fd(main_fd);
         if !ok {
             return sqlitew_fail(db,
@@ -5297,7 +5549,7 @@ fn sqlitew_persist_wal(db: &mut SqliteWDb) -> Bool {
         }
     }
     if reset_generation
-        && !sqlitew_live_take_recover(&mut live) {
+        && !sqlitew_live_take_recover(db, &mut live) {
         sqlitew_shm_live_close(&mut live);
         return sqlitew_fail(db,
             &"database is locked by another SQLite connection (-shm recover lock)");
@@ -5480,8 +5732,8 @@ fn sqlitew_persist_wal(db: &mut SqliteWDb) -> Bool {
         live.n_page = db.pages.len();
         live.frame_ck1 = s1;
         live.frame_ck2 = s2;
-        live.salt1 = sqlitew_bswap32(db.wal_salt1);
-        live.salt2 = sqlitew_bswap32(db.wal_salt2);
+        sqlitew_live_set_salts(
+            &mut live, db.wal_salt1, db.wal_salt2);
         live.change = (live.change + 1) & 4294967295;
         live.header_valid = true;
         published = sqlitew_live_publish_header(db, &mut live);
@@ -5513,7 +5765,8 @@ fn sqlitew_wal_checkpoint(db: &mut SqliteWDb) -> Int {
     if db.ok && db.journal_mode != "wal" {
         return 0;
     }
-    let handle = sqlitew_try_lock(&db.path);
+    let handle = sqlitew_try_lock_wait(
+        &db.path, db.busy_timeout_ms);
     if handle < 0 {
         sqlitew_fail(db,
             &"database is locked by another writer");
@@ -5659,7 +5912,8 @@ fn sqlitew_wal_checkpoint_mode(db: &mut SqliteWDb,
         return SqliteWCheckpoint { busy: 0, log_frames: 0,
             checkpointed: 0, error: "" };
     }
-    let handle = sqlitew_try_lock(&db.path);
+    let handle = sqlitew_try_lock_wait(
+        &db.path, db.busy_timeout_ms);
     if handle < 0 {
         return SqliteWCheckpoint { busy: 1, log_frames: 0,
             checkpointed: 0,
@@ -5703,16 +5957,17 @@ fn sqlitew_wal_checkpoint_mode(db: &mut SqliteWDb,
     var mx = live.mx_frame;
     if db_matches {
         let salts_match = live.header_valid
-            && sqlitew_bswap32(live.salt1) == db.wal_salt1
-            && sqlitew_bswap32(live.salt2) == db.wal_salt2;
+            && sqlitew_live_salts_match(
+                &live, db.wal_salt1, db.wal_salt2);
         if !salts_match || live.mx_frame != db.wal_frames {
             // Index needs repair, which needs the write
             // lock. PASSIVE/FULL without it checkpoint up
             // to the index's mxFrame and report busy.
             var can_repair = need_write;
             if !can_repair
-                && io_lock_range(live.fd,
-                    SQLITEW_SHM_LOCK_WRITE, 1, true) == 0 {
+                && sqlitew_lock_wait(live.fd,
+                    SQLITEW_SHM_LOCK_WRITE, true,
+                    db.busy_timeout_ms) == 0 {
                 can_repair = true;
             }
             if can_repair {
@@ -5745,8 +6000,8 @@ fn sqlitew_wal_checkpoint_mode(db: &mut SqliteWDb,
         let replay = sqlite_wal_replay(&"", &wal);
         let index_current = live.header_valid
             && replay.header_valid
-            && sqlitew_bswap32(live.salt1) == replay.salt1
-            && sqlitew_bswap32(live.salt2) == replay.salt2
+            && sqlitew_live_salts_match(
+                &live, replay.salt1, replay.salt2)
             && live.mx_frame <= replay.valid_frames;
         if need_write || !index_current {
             out.busy = 1;
@@ -5801,8 +6056,8 @@ fn sqlitew_wal_checkpoint_mode(db: &mut SqliteWDb,
                 live.n_page = db.committed_pages.len();
                 live.frame_ck1 = ck.s1;
                 live.frame_ck2 = ck.s2;
-                live.salt1 = sqlitew_bswap32(db.wal_salt1);
-                live.salt2 = sqlitew_bswap32(db.wal_salt2);
+                sqlitew_live_set_salts(&mut live,
+                    db.wal_salt1, db.wal_salt2);
                 live.change = (live.change + 1) & 4294967295;
                 reset = sqlitew_live_publish_header(
                     db, &mut live);
@@ -5877,13 +6132,157 @@ fn sqlitew_set_wal_autocheckpoint(db: &mut SqliteWDb,
     db.error = "";
     return true;
 }
+// PRAGMA busy_timeout equivalent (closure 26-a): how long
+// a contended -shm write/checkpoint/recover lock is retried
+// before the named busy refusal. 0 fails fast (SQLite's
+// default); negative is refused.
+fn sqlitew_set_busy_timeout(db: &mut SqliteWDb,
+                            ms: Int) -> Bool {
+    if ms < 0 {
+        return sqlitew_fail(db,
+            &"busy_timeout must not be negative");
+    }
+    db.busy_timeout_ms = ms;
+    db.error = "";
+    return true;
+}
+fn sqlitew_busy_timeout(db: &SqliteWDb) -> Int {
+    return db.busy_timeout_ms;
+}
+// Recursive-CTE row limit (closure batch 28): 0 (the
+// default) is no limit, as in SQLite; a positive value
+// caps recursive CTE output rows with a named error.
+fn sqlitew_set_recursive_cte_limit(db: &mut SqliteWDb,
+                                   limit: Int) -> Bool {
+    if limit < 0 {
+        return sqlitew_fail(db,
+            &"recursive CTE limit must not be negative");
+    }
+    db.recursive_cte_limit = limit;
+    db.error = "";
+    return true;
+}
+fn sqlitew_recursive_cte_limit(db: &SqliteWDb) -> Int {
+    return db.recursive_cte_limit;
+}
+
+// A registered WAL reader (closure 26-a): holds the DMS
+// shared lock plus one reader-slot shared lock on the -shm,
+// with its read mark published at the index's mxFrame, so a
+// foreign SQLite connection's checkpoint/restart/truncate
+// respects this snapshot exactly as it respects its own
+// readers. The handle's page image is already a snapshot;
+// registration is what makes the snapshot visible to other
+// connections. POSIX locks are per-process: while a reader
+// is registered, this process must not open the -shm by path
+// (a writer commit in the same process would drop these
+// locks on close) — write from another process, or release
+// first. Release drops the locks; the stale mark left behind
+// is ignored by lock-probing checkpointers, as SQLite's is.
+struct SqliteWalReader {
+    ok: Bool,
+    error: String,
+    fd: Int,
+    slot: Int,
+    mark: Int
+}
+fn sqlitew_reader_error(msg: String) -> SqliteWalReader {
+    return SqliteWalReader {
+        ok: false, error: msg, fd: 0 - 1, slot: 0 - 1,
+        mark: 0
+    };
+}
+fn sqlitew_wal_reader_register(db: &SqliteWDb)
+        -> SqliteWalReader {
+    if db.journal_mode != "wal" {
+        return sqlitew_reader_error(
+            "reader registration needs WAL mode");
+    }
+    return sqlitew_wal_reader_register_path(
+        &db.path, db.busy_timeout_ms);
+}
+// Register by path without opening a writer handle (a
+// writer open may checkpoint the WAL first). busy_ms
+// bounds the wait for the wal-index locks.
+fn sqlitew_wal_reader_register_path(path: &String,
+        busy_ms: Int) -> SqliteWalReader {
+    let shm_path = sqlitew_shm_path(path);
+    let fd = io_open_rw(&shm_path, false);
+    if fd < 0 {
+        return sqlitew_reader_error("cannot open WAL -shm wal-index");
+    }
+    if sqlitew_lock_wait(fd, SQLITEW_SHM_LOCK_DMS, false,
+            busy_ms) != 0 {
+        io_close_fd(fd);
+        return sqlitew_reader_error("WAL -shm wal-index is locked by another SQLite connection");
+    }
+    let data = sqlitew_live_read(fd, 0, 136);
+    if data.len() < 136 {
+        io_close_fd(fd);
+        return sqlitew_reader_error("cannot read WAL -shm wal-index");
+    }
+    var live = sqlitew_shm_live_error(&"", false);
+    live.fd = fd;
+    if !sqlitew_live_parse(&mut live, &data) {
+        io_close_fd(fd);
+        return sqlitew_reader_error("WAL -shm wal-index header is not valid");
+    }
+    // Reader slots 2..5 first (SQLite's own first reader
+    // takes slot 2), then the empty-snapshot slot 1.
+    var slot = 2;
+    var taken = 0 - 1;
+    while slot <= 5 && taken < 0 {
+        if io_lock_range(fd, 123 + slot, 1, false) == 0 {
+            // A shared lock would succeed beside another
+            // reader, so claim the slot by first taking it
+            // exclusively (proving it free), then downgrade
+            // to shared; fcntl replaces the lock type.
+            io_unlock_range(fd, 123 + slot, 1);
+            if io_lock_range(fd, 123 + slot, 1, true) == 0 {
+                // Nobody else holds this slot: downgrade to
+                // shared (fcntl replaces the lock type).
+                if io_lock_range(fd, 123 + slot, 1, false)
+                        == 0 {
+                    taken = slot;
+                } else {
+                    io_unlock_range(fd, 123 + slot, 1);
+                }
+            }
+        }
+        slot = slot + 1;
+    }
+    if taken < 0 {
+        io_close_fd(fd);
+        return sqlitew_reader_error("no free WAL reader slot (-shm read marks full)");
+    }
+    let mark = live.mx_frame;
+    if !sqlitew_live_write(fd, 96 + taken * 4,
+            &sqlitew_u32_native_bytes(
+                mark, live.big_endian)) {
+        io_close_fd(fd);
+        return sqlitew_reader_error("cannot publish WAL read mark");
+    }
+    return SqliteWalReader {
+        ok: true, error: "", fd: fd, slot: taken,
+        mark: mark
+    };
+}
+fn sqlitew_wal_reader_release(reader: &mut SqliteWalReader)
+        -> Unit {
+    if reader.fd >= 0 {
+        io_close_fd(reader.fd);
+        reader.fd = 0 - 1;
+    }
+    reader.ok = false;
+}
 // PRAGMA journal_mode equivalent: "wal" or "delete".
 // Switching bumps the change counter and rewrites the header
 // format version, as SQLite does; switching to delete
 // checkpoints first and removes the -wal file.
 fn sqlitew_set_journal_mode(db: &mut SqliteWDb,
                             mode: &String) -> Bool {
-    let handle = sqlitew_try_lock(&db.path);
+    let handle = sqlitew_try_lock_wait(
+        &db.path, db.busy_timeout_ms);
     if handle < 0 {
         return sqlitew_fail(db,
             &"database is locked by another writer");
@@ -6014,7 +6413,10 @@ fn sqlitew_new_db(path: &String, page_size: Int,
         foreign_keys: false, recursive_triggers: false,
         trigger_depth: 0, trigger_stack: [], fk_depth: 0,
         raise_kind: "",
-        conflict_mode: ""
+        busy_timeout_ms: 0, conflict_mode: "",
+        recursive_cte_limit: 0, reader_fd: 0 - 1,
+        reader_slot: 0 - 1, last_persist_pages: 0,
+        last_persist_bytes: 0
     };
     let page1 = sqlitew_empty_leaf_page(&db, 1);
     db.pages.push(page1);
@@ -6150,7 +6552,14 @@ fn sqlitew_set_encoding(db: &mut SqliteWDb,
 // (4096-byte pages) when the file is missing or empty, like
 // sqlite3.connect. A hot rollback journal is recovered first.
 fn sqlitew_open(path: &String) -> SqliteWDb {
-    if !sqlitew_recover_journal(path) {
+    return sqlitew_open_busy(path, 0);
+}
+// Open with a busy timeout: journal recovery and every
+// later persist/checkpoint wait up to busy_ms for the
+// writer flock instead of failing fast.
+fn sqlitew_open_busy(path: &String,
+                     busy_ms: Int) -> SqliteWDb {
+    if !sqlitew_recover_journal_wait(path, busy_ms) {
         return sqlitew_db_error(path,
             &"rollback journal recovery failed");
     }
@@ -6186,7 +6595,12 @@ fn sqlitew_open(path: &String) -> SqliteWDb {
             }
         }
         if content.len() == 0 {
-            return sqlitew_new_db(path, 4096, main_exists);
+            var fresh = sqlitew_new_db(
+                path, 4096, main_exists);
+            if busy_ms > 0 {
+                fresh.busy_timeout_ms = busy_ms;
+            }
+            return fresh;
         }
     }
     var header = sqlite_parse_header(&content);
@@ -6304,13 +6718,65 @@ fn sqlitew_open(path: &String) -> SqliteWDb {
             db.wal_frames = 0;
         }
     }
+    if busy_ms > 0 {
+        db.busy_timeout_ms = busy_ms;
+    }
     return db;
 }
 // Close: an open transaction is rolled back, as in SQLite.
 // A WAL database is checkpointed (the last-connection
 // behaviour); checkpoint failure is reported in db.error
 // but the handle still closes.
+
+// Open a reader handle (closure batch 28): like
+// sqlitew_open, but a WAL database's snapshot is
+// registered in the -shm wal-index (read mark + reader
+// slot + DMS shared lock held by the handle) so foreign
+// checkpoint/restart/truncate respect it, exactly as a
+// SQLite read transaction's snapshot is respected.
+// sqlitew_close releases the registration. Writing
+// through a registered reader handle is refused by
+// name; release first with
+// sqlitew_reader_release_handle. busy_ms bounds the
+// wait for the wal-index locks (also the handle's busy
+// timeout). A non-WAL database opens unregistered.
+fn sqlitew_open_reader(path: &String,
+                       busy_ms: Int) -> SqliteWDb {
+    var db = sqlitew_open(path);
+    if !db.ok {
+        let open_error = db.error.slice(
+            0, db.error.len());
+        return sqlitew_db_error(path, &open_error);
+    }
+    db.busy_timeout_ms = if busy_ms > 0 {
+        busy_ms
+    } else {
+        0
+    };
+    if db.journal_mode == "wal" {
+        let reader = sqlitew_wal_reader_register_path(
+            path, db.busy_timeout_ms);
+        if !reader.ok {
+            return sqlitew_db_error(path, &reader.error);
+        }
+        db.reader_fd = reader.fd;
+        db.reader_slot = reader.slot;
+    }
+    return db;
+}
+fn sqlitew_reader_slot(db: &SqliteWDb) -> Int {
+    return db.reader_slot;
+}
+fn sqlitew_reader_release_handle(db: &mut SqliteWDb)
+        -> Unit {
+    if db.reader_fd >= 0 {
+        io_close_fd(db.reader_fd);
+        db.reader_fd = 0 - 1;
+        db.reader_slot = 0 - 1;
+    }
+}
 fn sqlitew_close(db: &mut SqliteWDb) -> Bool {
+    sqlitew_reader_release_handle(db);
     sqlitew_clear_cache(db);
     if db.in_transaction {
         let snap = sqlitew_copy_snapshot(&db.txn_snapshot);
@@ -9992,7 +10458,9 @@ fn sqlitew_check_writable_inner(db: &mut SqliteWDb,
     }
     if table.virtual {
         let vtab = sqlitew_vtab_of(table);
-        if sqlitew_vtab_is_rtree(&vtab.module_name) {
+        if sqlitew_vtab_is_rtree(&vtab.module_name)
+                || sqlitew_vtab_is_fts(
+                    &vtab.module_name) {
             db.error = "";
             return true;
         }
@@ -11119,7 +11587,10 @@ struct SqliteWExprCtx {
     // item / ORDER BY expression for one output row
     // (closure batch 18): __yev_win_<n> resolves to
     // win_values[n].
-    win_values: List<SqliteValue>
+    win_values: List<SqliteValue>,
+    // Recursive-CTE row limit for this evaluation
+    // (0 = unlimited; closure batch 28).
+    recursive_cte_limit: Int
 }
 fn sqlitew_expr_ctx(table: &SqliteWTable,
                     row_values: &List<SqliteValue>,
@@ -11136,7 +11607,8 @@ fn sqlitew_expr_ctx(table: &SqliteWTable,
         snapshot: [], has_snapshot: false,
         outer_rows: [], subquery_depth: 0, encoding: 1,
         forbid_subquery: "", agg_values: [],
-        join_factors: 0, using_cols: [], win_values: []
+        join_factors: 0, using_cols: [], win_values: [],
+        recursive_cte_limit: 0
     };
 }
 fn sqlitew_copy_expr_ctx(ctx: &SqliteWExprCtx)
@@ -11182,7 +11654,8 @@ fn sqlitew_copy_expr_ctx(ctx: &SqliteWExprCtx)
         agg_values: sqlitew_copy_values(&ctx.agg_values),
         join_factors: ctx.join_factors,
         using_cols: sqlitew_copy_strings(&ctx.using_cols),
-        win_values: sqlitew_copy_values(&ctx.win_values)
+        win_values: sqlitew_copy_values(&ctx.win_values),
+        recursive_cte_limit: ctx.recursive_cte_limit
     };
 }
 struct SqliteWExprResult {
@@ -11717,6 +12190,99 @@ fn sqlitew_copy_subquery_snapshot(
     }
     return out;
 }
+
+// Closure batch 28: identifiers named in SQL text
+// (bare and quoted; string literals skipped), for
+// demand-driven snapshot materialisation: a subquery
+// snapshot now contains only the tables/views the
+// statement actually references (plus, transitively,
+// what referenced views reference), instead of
+// materialising every table and view in the schema.
+fn sqlitew_sql_identifiers(text: &String)
+        -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if b == 39 {
+            i = i + 1;
+            while i < text.len() {
+                if text.byte_at(i) == 39 {
+                    if i + 1 < text.len()
+                            && text.byte_at(i + 1)
+                                == 39 {
+                        i = i + 2;
+                    } else {
+                        i = i + 1;
+                        break;
+                    }
+                } else {
+                    i = i + 1;
+                }
+            }
+            continue;
+        }
+        if b == 34 || b == 96 || b == 91 {
+            let close = if b == 91 { 93 } else { b };
+            var j = i + 1;
+            while j < text.len()
+                    && text.byte_at(j) != close {
+                j = j + 1;
+            }
+            if j > i + 1 {
+                out.push(text.slice(i + 1, j));
+            }
+            i = j + 1;
+            continue;
+        }
+        if (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+                || b == 95 || b >= 128 {
+            var j = i;
+            while j < text.len() {
+                let c = text.byte_at(j);
+                if (c >= 65 && c <= 90)
+                        || (c >= 97 && c <= 122)
+                        || (c >= 48 && c <= 57)
+                        || c == 95 || c == 36
+                        || c >= 128 {
+                    j = j + 1;
+                } else {
+                    j = text.len();
+                }
+            }
+            // j was forced to len to break; recompute end
+            j = i;
+            while j < text.len() {
+                let c = text.byte_at(j);
+                if (c >= 65 && c <= 90)
+                        || (c >= 97 && c <= 122)
+                        || (c >= 48 && c <= 57)
+                        || c == 95 || c == 36
+                        || c >= 128 {
+                    j = j + 1;
+                } else {
+                    break;
+                }
+            }
+            out.push(text.slice(i, j));
+            i = j;
+            continue;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn sqlitew_name_list_contains(names: &List<String>,
+                              name: &String) -> Bool {
+    var i = 0;
+    while i < names.len() {
+        if sqlitew_name_eq(&names[i], name) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
 // Snapshot every real table, readable virtual table
 // (rtree / FTS content / dbstat; contentless FTS
 // stays refused by name) and view (closure batch 17:
@@ -11727,6 +12293,50 @@ fn sqlitew_copy_subquery_snapshot(
 // circular-definition message for view cycles).
 fn sqlitew_snapshot_build(db: &mut SqliteWDb)
         -> List<SqliteWSubqueryTable> {
+    var all_names: List<String> = [];
+    return sqlitew_snapshot_build_filtered(
+        db, &all_names, true);
+}
+// Snapshot for one statement text: only referenced
+// tables/views (transitively through views).
+fn sqlitew_snapshot_build_for(db: &mut SqliteWDb,
+                              text: &String)
+        -> List<SqliteWSubqueryTable> {
+    var wanted = sqlitew_sql_identifiers(text);
+    // Transitive view dependencies.
+    let entries = sqlitew_schema_entries(db);
+    var changed = true;
+    while changed {
+        changed = false;
+        var i = 0;
+        while i < entries.len() {
+            if entries[i].kind == "view"
+                    && entries[i].has_sql
+                    && sqlitew_name_list_contains(
+                        &wanted, &entries[i].name) {
+                let deps = sqlitew_sql_identifiers(
+                    &entries[i].sql);
+                var d = 0;
+                while d < deps.len() {
+                    if !sqlitew_name_list_contains(
+                            &wanted, &deps[d]) {
+                        wanted.push(deps[d].slice(
+                            0, deps[d].len()));
+                        changed = true;
+                    }
+                    d = d + 1;
+                }
+            }
+            i = i + 1;
+        }
+    }
+    db.error = "";
+    return sqlitew_snapshot_build_filtered(
+        db, &wanted, false);
+}
+fn sqlitew_snapshot_build_filtered(
+        db: &mut SqliteWDb, wanted: &List<String>,
+        all: Bool) -> List<SqliteWSubqueryTable> {
     var out: List<SqliteWSubqueryTable> = [];
     db.error = "";
     let entries = sqlitew_schema_entries(db);
@@ -11736,7 +12346,9 @@ fn sqlitew_snapshot_build(db: &mut SqliteWDb)
     }
     var i = 0;
     while i < entries.len() {
-        if entries[i].kind == "table" {
+        if entries[i].kind == "table"
+                && (all || sqlitew_name_list_contains(
+                    wanted, &entries[i].name)) {
             let table = sqlitew_load_table(
                 db, &entries[i].name);
             if table.ok {
@@ -11847,7 +12459,9 @@ fn sqlitew_snapshot_build(db: &mut SqliteWDb)
     i = 0;
     while i < entries.len() {
         if entries[i].kind == "view"
-                && entries[i].has_sql {
+                && entries[i].has_sql
+                && (all || sqlitew_name_list_contains(
+                    wanted, &entries[i].name)) {
             pending_names.push(entries[i].name.slice(
                 0, entries[i].name.len()));
             pending_sql.push(entries[i].sql.slice(
@@ -11885,6 +12499,8 @@ fn sqlitew_snapshot_build(db: &mut SqliteWDb)
                 &out);
             view_ctx.has_snapshot = true;
             view_ctx.encoding = db.text_encoding;
+            view_ctx.recursive_cte_limit =
+                db.recursive_cte_limit;
             let evaluated = sqlitew_eval_select_text(
                 &parsed.select_text, &view_ctx);
             if evaluated.ok {
@@ -11989,9 +12605,11 @@ fn sqlitew_ctx_attach(db: &mut SqliteWDb,
                       ctx: &mut SqliteWExprCtx,
                       text: &String) -> Unit {
     ctx.encoding = db.text_encoding;
+    ctx.recursive_cte_limit = db.recursive_cte_limit;
     if !ctx.has_snapshot
             && sqlitew_expr_has_subquery(text) {
-        ctx.snapshot = sqlitew_snapshot_build(db);
+        ctx.snapshot = sqlitew_snapshot_build_for(
+            db, text);
         ctx.has_snapshot = true;
     }
 }
@@ -17849,9 +18467,13 @@ fn sqlitew_eval_cte_body(name: &String,
         ri = ri + 1;
     }
     while working.len() > 0 {
-        if all_rows.len() > 1000000 {
+        if ctx.recursive_cte_limit > 0
+                && all_rows.len()
+                    > ctx.recursive_cte_limit {
             return sqlitew_select_error(
-                &"recursive CTE row limit exceeded (1000000 rows)");
+                &("recursive CTE row limit exceeded ("
+                    + to_string(ctx.recursive_cte_limit)
+                    + " rows)"));
         }
         var rec_ctx = sqlitew_copy_expr_ctx(ctx);
         var replaced = false;
@@ -21506,12 +22128,18 @@ fn sqlitew_insert(db: &mut SqliteWDb, table_name: &String,
     }
     if table.virtual {
         let vtab = sqlitew_vtab_of(&table);
+        var vno_names: List<String> = [];
+        if sqlitew_vtab_is_fts(&vtab.module_name) {
+            let vresult = sqlitew_fts_insert_inner(
+                db, &vtab, &vno_names, &row, true);
+            return sqlitew_finish_view_result(
+                db, &vresult);
+        }
         if !sqlitew_vtab_is_rtree(&vtab.module_name) {
             sqlitew_rollback_statement(db);
             return sqlitew_result_error(
                 &sqlitew_vtab_write_refusal(&vtab));
         }
-        var vno_names: List<String> = [];
         let vresult = sqlitew_rtree_insert_inner(
             db, &vtab, &vno_names, &row, true);
         return sqlitew_finish_view_result(db, &vresult);
@@ -21555,6 +22183,12 @@ fn sqlitew_insert_cols(db: &mut SqliteWDb, table_name: &String,
     }
     if table.virtual {
         let vtab = sqlitew_vtab_of(&table);
+        if sqlitew_vtab_is_fts(&vtab.module_name) {
+            let vresult = sqlitew_fts_insert_inner(
+                db, &vtab, &col_names, &values, false);
+            return sqlitew_finish_view_result(
+                db, &vresult);
+        }
         if !sqlitew_vtab_is_rtree(&vtab.module_name) {
             sqlitew_rollback_statement(db);
             return sqlitew_result_error(
@@ -21620,10 +22254,30 @@ fn sqlitew_insert_many(db: &mut SqliteWDb, table_name: &String,
     }
     if table.virtual {
         let vtab = sqlitew_vtab_of(&table);
-        if !sqlitew_vtab_is_rtree(&vtab.module_name) {
+        if !sqlitew_vtab_is_rtree(&vtab.module_name)
+                && !sqlitew_vtab_is_fts(
+                    &vtab.module_name) {
             sqlitew_rollback_statement(db);
             return sqlitew_result_error(
                 &sqlitew_vtab_write_refusal(&vtab));
+        }
+        if sqlitew_vtab_is_fts(&vtab.module_name) {
+            let vresult = sqlitew_fts_insert_many_inner(
+                db, &vtab, &rows);
+            if !vresult.ok {
+                sqlitew_statement_failed(
+                    db, &vresult.error);
+                return sqlitew_copy_result(&vresult);
+            }
+            if rows.len() > 0 {
+                if !sqlitew_finish_statement(db, true) {
+                    return sqlitew_result_error(
+                        &db.error);
+                }
+            } else {
+                sqlitew_end_statement(db);
+            }
+            return sqlitew_copy_result(&vresult);
         }
         var vno_names: List<String> = [];
         var vlast = 0;
@@ -22079,6 +22733,13 @@ fn sqlitew_update_where(db: &mut SqliteWDb,
     }
     if table.virtual {
         let vtab = sqlitew_vtab_of(&table);
+        if sqlitew_vtab_is_fts(&vtab.module_name) {
+            let vresult = sqlitew_fts_modify_inner(
+                db, &vtab, where_col, op, &where_value,
+                &set_cols, &set_values, false);
+            return sqlitew_finish_view_result(
+                db, &vresult);
+        }
         if !sqlitew_vtab_is_rtree(&vtab.module_name) {
             sqlitew_rollback_statement(db);
             return sqlitew_result_error(
@@ -22174,13 +22835,20 @@ fn sqlitew_delete_where(db: &mut SqliteWDb,
     }
     if table.virtual {
         let vtab = sqlitew_vtab_of(&table);
+        var vno_cols: List<String> = [];
+        var vno_values: List<SqliteValue> = [];
+        if sqlitew_vtab_is_fts(&vtab.module_name) {
+            let vresult = sqlitew_fts_modify_inner(
+                db, &vtab, where_col, op, &where_value,
+                &vno_cols, &vno_values, true);
+            return sqlitew_finish_view_result(
+                db, &vresult);
+        }
         if !sqlitew_vtab_is_rtree(&vtab.module_name) {
             sqlitew_rollback_statement(db);
             return sqlitew_result_error(
                 &sqlitew_vtab_write_refusal(&vtab));
         }
-        var vno_cols: List<String> = [];
-        var vno_values: List<SqliteValue> = [];
         let vresult = sqlitew_rtree_modify_inner(
             db, &vtab, where_col, op, &where_value,
             &vno_cols, &vno_values, true);
@@ -22263,20 +22931,18 @@ fn sqlitew_update_rowid(db: &mut SqliteWDb,
     }
     if table.virtual {
         let vtab = sqlitew_vtab_of(&table);
+        if sqlitew_vtab_is_fts(&vtab.module_name) {
+            let vresult = sqlitew_fts_modify_inner(
+                db, &vtab, &"rowid", DB_OP_EQ,
+                &sqlitew_int(rowid), &set_cols,
+                &set_values, false);
+            return sqlitew_finish_view_result(
+                db, &vresult);
+        }
         let vresult = sqlitew_rtree_modify_inner(
             db, &vtab, &vtab.columns[0], DB_OP_EQ,
             &sqlitew_int(rowid), &set_cols, &set_values,
             false);
-        return sqlitew_finish_view_result(db, &vresult);
-    }
-    if table.virtual {
-        let vtab = sqlitew_vtab_of(&table);
-        var vno_cols: List<String> = [];
-        var vno_values: List<SqliteValue> = [];
-        let vresult = sqlitew_rtree_modify_inner(
-            db, &vtab, &vtab.columns[0], DB_OP_EQ,
-            &sqlitew_int(rowid), &vno_cols, &vno_values,
-            true);
         return sqlitew_finish_view_result(db, &vresult);
     }
     if table.without_rowid {
@@ -22331,6 +22997,24 @@ fn sqlitew_delete_rowid(db: &mut SqliteWDb,
         sqlitew_rollback_statement(db);
         db.error = message.slice(0, message.len());
         return sqlitew_result_error(&message);
+    }
+    if table.virtual {
+        let vtab = sqlitew_vtab_of(&table);
+        var vno_cols: List<String> = [];
+        var vno_values: List<SqliteValue> = [];
+        if sqlitew_vtab_is_fts(&vtab.module_name) {
+            let vresult = sqlitew_fts_modify_inner(
+                db, &vtab, &"rowid", DB_OP_EQ,
+                &sqlitew_int(rowid), &vno_cols,
+                &vno_values, true);
+            return sqlitew_finish_view_result(
+                db, &vresult);
+        }
+        let vresult = sqlitew_rtree_modify_inner(
+            db, &vtab, &vtab.columns[0], DB_OP_EQ,
+            &sqlitew_int(rowid), &vno_cols, &vno_values,
+            true);
+        return sqlitew_finish_view_result(db, &vresult);
     }
     if table.without_rowid {
         sqlitew_rollback_statement(db);
@@ -24170,7 +24854,8 @@ fn sqlitew_exec_trigger_insert(db: &mut SqliteWDb,
             &select_text);
         if !select_ctx.has_snapshot {
             select_ctx.snapshot =
-                sqlitew_snapshot_build(db);
+                sqlitew_snapshot_build_for(
+                    db, &select_text);
             select_ctx.has_snapshot = true;
         }
         let evaluated = sqlitew_eval_select_text(
@@ -26070,7 +26755,8 @@ fn sqlitew_load_view(db: &mut SqliteWDb,
         if columns_known {
             return sqlitew_copy_view(&view);
         }
-        let snapshot = sqlitew_snapshot_build(db);
+        let snapshot = sqlitew_snapshot_build_for(
+            db, name);
         i = 0;
         while i < snapshot.len() {
             if sqlitew_name_eq(
@@ -26322,7 +27008,8 @@ fn sqlitew_view_rows_snapshot(db: &mut SqliteWDb,
     var out = SqliteWViewRows {
         ok: false, error: "", rows: []
     };
-    let snapshot = sqlitew_snapshot_build(db);
+    let snapshot = sqlitew_snapshot_build_for(
+        db, &view.name);
     var i = 0;
     while i < snapshot.len() {
         if sqlitew_name_eq(&snapshot[i].table.name,
@@ -26383,20 +27070,19 @@ fn sqlitew_view_rows(db: &mut SqliteWDb,
     }
     var view_snapshot: List<SqliteWSubqueryTable> = [];
     var view_has_snapshot = false;
-    if sqlitew_expr_has_subquery(&view.where_expr) {
-        view_snapshot = sqlitew_snapshot_build(db);
+    var view_text = view.where_expr.slice(
+        0, view.where_expr.len());
+    var vti = 0;
+    while vti < view.select_exprs.len() {
+        view_text += " ";
+        view_text += view.select_exprs[vti].slice(
+            0, view.select_exprs[vti].len());
+        vti = vti + 1;
+    }
+    if sqlitew_expr_has_subquery(&view_text) {
+        view_snapshot = sqlitew_snapshot_build_for(
+            db, &view_text);
         view_has_snapshot = true;
-    } else {
-        var vi = 0;
-        while vi < view.select_exprs.len() {
-            if sqlitew_expr_has_subquery(
-                    &view.select_exprs[vi]) {
-                view_snapshot =
-                    sqlitew_snapshot_build(db);
-                view_has_snapshot = true;
-            }
-            vi = vi + 1;
-        }
     }
     var r = 0;
     while r < rows.len() {
@@ -26405,6 +27091,8 @@ fn sqlitew_view_rows(db: &mut SqliteWDb,
         var ctx = sqlitew_expr_ctx(
             &base, &base_values, rows[r].rowid);
         ctx.encoding = db.text_encoding;
+        ctx.recursive_cte_limit =
+            db.recursive_cte_limit;
         if view_has_snapshot {
             var snap_copy: List<SqliteWSubqueryTable> = [];
             var si = 0;
@@ -28411,19 +29099,38 @@ fn sqlitew_vtab_shadow_suffixes(vtab: &SqliteWVtab)
         return ["_rowid", "_node", "_parent"];
     }
     if module_upper == "FTS5" {
+        // columnsize=0 has no _docsize shadow.
+        let options = sqlitew_fts_parse_options(vtab);
         if vtab.content_table.len() == 0 {
+            if options.has_docsize {
+                return ["_data", "_idx", "_content",
+                    "_docsize", "_config"];
+            }
             return ["_data", "_idx", "_content",
-                "_docsize", "_config"];
+                "_config"];
         }
-        return ["_data", "_idx", "_docsize", "_config"];
+        if options.has_docsize {
+            return ["_data", "_idx", "_docsize",
+                "_config"];
+        }
+        return ["_data", "_idx", "_config"];
     }
     if module_upper == "FTS4" {
+        // matchinfo=fts3 has no _docsize shadow.
+        let options = sqlitew_fts_parse_options(vtab);
         if vtab.content_table.len() == 0 {
+            if options.has_docsize {
+                return ["_content", "_segments",
+                    "_segdir", "_docsize", "_stat"];
+            }
             return ["_content", "_segments", "_segdir",
-                "_docsize", "_stat"];
+                "_stat"];
         }
-        return ["_segments", "_segdir", "_docsize",
-            "_stat"];
+        if options.has_docsize {
+            return ["_segments", "_segdir", "_docsize",
+                "_stat"];
+        }
+        return ["_segments", "_segdir", "_stat"];
     }
     if module_upper == "FTS3" {
         if vtab.content_table.len() == 0 {
@@ -30053,6 +30760,3023 @@ fn sqlitew_vtab_rows(db: &mut SqliteWDb,
     return [];
 }
 
+
+// ---- FTS index DML (closure batch 28) ----
+//
+// Insert/update/delete into fts5/fts4/fts3 tables,
+// maintaining SQLite's own shadow format so SQLite
+// MATCH, integrity-check and further DML all work on
+// the result (verified against Python sqlite3):
+//
+//   * Normal content: the index is rebuilt from the
+//     content rows on every mutation (the R*Tree
+//     pattern). FTS5 gets one level of segments, each
+//     a single b-tree leaf (entries packed to a leaf
+//     budget; a term whose doclist alone exceeds the
+//     budget is split across segments at a document
+//     boundary, which MATCH merges). FTS4/FTS3 get a
+//     single root segment in _segdir (plus one root
+//     segment per prefix length in its own level).
+//   * External content and contentless FTS5, and
+//     external FTS4/FTS3: the mutation is appended as
+//     a new segment (insert entries, or delete-marker
+//     entries for the old row), exactly as SQLite's
+//     own xUpdate does, so an index that has diverged
+//     from the content table keeps its divergence.
+//     The FTS5 structure record is rewritten as one
+//     level listing every segment (levels only guide
+//     SQLite's merge policy).
+//   * Tokenizers: unicode61 (remove_diacritics,
+//     tokenchars, separators), ascii, simple, porter
+//     (over unicode61/ascii/simple), trigram
+//     (case_sensitive). detail=full/column/none,
+//     columnsize, prefix indexes and UNINDEXED /
+//     NOTINDEXED columns are honoured.
+//   * Named refusals: FTS4 languageid / compress /
+//     uncompress / order options, unicode61
+//     categories other than the default, contentless
+//     UPDATE/DELETE (SQLite refuses those too), and
+//     the FTS5 'delete' special insert is handled by
+//     the SQL layer only where it already parses.
+
+struct SqliteWFtsOptions {
+    ok: Bool,
+    error: String,
+    detail: String,
+    columnsize: Bool,
+    has_docsize: Bool,
+    tokenizer: String,
+    base_tokenizer: String,
+    remove_diacritics: Int,
+    tokenchars: String,
+    separators: String,
+    case_sensitive: Bool,
+    prefix: List<Int>,
+    unindexed: List<Bool>
+}
+fn sqlitew_fts_options_error(message: &String)
+        -> SqliteWFtsOptions {
+    return SqliteWFtsOptions {
+        ok: false, error: message.slice(0, message.len()),
+        detail: "full", columnsize: true,
+        has_docsize: true, tokenizer: "", base_tokenizer: "",
+        remove_diacritics: 1, tokenchars: "",
+        separators: "", case_sensitive: false,
+        prefix: [], unindexed: []
+    };
+}
+fn sqlitew_fts_copy_options(o: &SqliteWFtsOptions)
+        -> SqliteWFtsOptions {
+    var prefix: List<Int> = [];
+    var i = 0;
+    while i < o.prefix.len() {
+        prefix.push(o.prefix[i]);
+        i = i + 1;
+    }
+    var unindexed: List<Bool> = [];
+    i = 0;
+    while i < o.unindexed.len() {
+        unindexed.push(o.unindexed[i]);
+        i = i + 1;
+    }
+    return SqliteWFtsOptions {
+        ok: o.ok, error: o.error.slice(0, o.error.len()),
+        detail: o.detail.slice(0, o.detail.len()),
+        columnsize: o.columnsize,
+        has_docsize: o.has_docsize,
+        tokenizer: o.tokenizer.slice(
+            0, o.tokenizer.len()),
+        base_tokenizer: o.base_tokenizer.slice(
+            0, o.base_tokenizer.len()),
+        remove_diacritics: o.remove_diacritics,
+        tokenchars: o.tokenchars.slice(
+            0, o.tokenchars.len()),
+        separators: o.separators.slice(
+            0, o.separators.len()),
+        case_sensitive: o.case_sensitive,
+        prefix: prefix, unindexed: unindexed
+    };
+}
+// Words of a tokenize= value, honouring single-quoted
+// spans (tokenchars '-_' etc.).
+fn sqlitew_fts_tokenize_words(value: &String)
+        -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < value.len() {
+        while i < value.len()
+                && (value.byte_at(i) == 32
+                    || value.byte_at(i) == 9) {
+            i = i + 1;
+        }
+        if i >= value.len() {
+            break;
+        }
+        if value.byte_at(i) == 39 {
+            var j = i + 1;
+            var word = "";
+            while j < value.len() {
+                if value.byte_at(j) == 39 {
+                    if j + 1 < value.len()
+                            && value.byte_at(j + 1) == 39 {
+                        word += "'";
+                        j = j + 2;
+                    } else {
+                        j = j + 1;
+                        break;
+                    }
+                } else {
+                    word += value.slice(j, j + 1);
+                    j = j + 1;
+                }
+            }
+            out.push(word.slice(0, word.len()));
+            i = j;
+        } else {
+            var j = i;
+            while j < value.len()
+                    && value.byte_at(j) != 32
+                    && value.byte_at(j) != 9 {
+                j = j + 1;
+            }
+            out.push(value.slice(i, j));
+            i = j;
+        }
+    }
+    var copied: List<String> = [];
+    i = 0;
+    while i < out.len() {
+        copied.push(out[i].slice(0, out[i].len()));
+        i = i + 1;
+    }
+    return copied;
+}
+fn sqlitew_fts_parse_options(vtab: &SqliteWVtab)
+        -> SqliteWFtsOptions {
+    let module_upper = sqlitew_sql_upper(&vtab.module_name);
+    var out = sqlitew_fts_options_error(&"");
+    out.ok = true;
+    if module_upper == "FTS5" {
+        out.tokenizer = "unicode61";
+        out.base_tokenizer = "unicode61";
+    } else {
+        out.tokenizer = "simple";
+        out.base_tokenizer = "simple";
+        if module_upper == "FTS3" {
+            out.has_docsize = false;
+        }
+    }
+    var i = 0;
+    while i < vtab.columns.len() {
+        out.unindexed.push(false);
+        i = i + 1;
+    }
+    var column_at = 0;
+    i = 0;
+    while i < vtab.args.len() {
+        let arg = vtab.args[i].slice(0, vtab.args[i].len());
+        let key = sqlitew_vtab_option_key(&arg);
+        if key.len() == 0 {
+            // Column definition; UNINDEXED/NOTINDEXED
+            // may follow the name.
+            let upper = sqlitew_sql_upper(&arg);
+            if column_at < out.unindexed.len()
+                    && (sqlitew_sql_contains(
+                            &upper, &"UNINDEXED")
+                        || sqlitew_sql_contains(
+                            &upper, &"NOTINDEXED")) {
+                out.unindexed[column_at] = true;
+            }
+            column_at = column_at + 1;
+        } else if key == "DETAIL" {
+            out.detail = sqlitew_sql_upper(
+                &sqlitew_vtab_option(&arg, &"detail"));
+            // stored lower-case below
+            if out.detail == "NONE" {
+                out.detail = "none";
+            } else if out.detail == "COLUMN" {
+                out.detail = "column";
+            } else {
+                out.detail = "full";
+            }
+        } else if key == "COLUMNSIZE" {
+            out.columnsize =
+                sqlitew_vtab_option(&arg, &"columnsize")
+                    != "0";
+            out.has_docsize = out.columnsize;
+        } else if key == "MATCHINFO" {
+            if sqlitew_sql_upper(&sqlitew_vtab_option(
+                    &arg, &"matchinfo")) == "FTS3" {
+                out.has_docsize = false;
+            }
+        } else if key == "PREFIX" {
+            let value = sqlitew_vtab_option(
+                &arg, &"prefix");
+            var j = 0;
+            while j < value.len() {
+                let b = value.byte_at(j);
+                if b >= 48 && b <= 57 {
+                    var n = 0;
+                    while j < value.len()
+                            && value.byte_at(j) >= 48
+                            && value.byte_at(j) <= 57 {
+                        n = n * 10
+                            + (value.byte_at(j) - 48);
+                        j = j + 1;
+                    }
+                    if n > 0 {
+                        out.prefix.push(n);
+                    }
+                } else {
+                    j = j + 1;
+                }
+            }
+        } else if key == "TOKENIZE" {
+            let value = sqlitew_vtab_option(
+                &arg, &"tokenize");
+            let words = sqlitew_fts_tokenize_words(&value);
+            if words.len() == 0 {
+                return sqlitew_fts_options_error(
+                    &"empty tokenize option");
+            }
+            var at = 0;
+            let first = sqlitew_sql_upper(&words[0]);
+            if first == "PORTER" {
+                out.tokenizer = "porter";
+                at = 1;
+                if module_upper == "FTS5" {
+                    out.base_tokenizer = "unicode61";
+                } else {
+                    out.base_tokenizer = "simple";
+                }
+                if words.len() > 1 {
+                    let base = sqlitew_sql_upper(&words[1]);
+                    if base == "UNICODE61"
+                            || base == "ASCII"
+                            || base == "SIMPLE" {
+                        if base == "UNICODE61" {
+                            out.base_tokenizer = "unicode61";
+                        } else if base == "ASCII" {
+                            out.base_tokenizer = "ascii";
+                        } else {
+                            out.base_tokenizer = "simple";
+                        }
+                        at = 2;
+                    }
+                }
+            } else if first == "UNICODE61"
+                    || first == "ASCII"
+                    || first == "SIMPLE"
+                    || first == "TRIGRAM" {
+                if first == "UNICODE61" {
+                    out.tokenizer = "unicode61";
+                } else if first == "ASCII" {
+                    out.tokenizer = "ascii";
+                } else if first == "SIMPLE" {
+                    out.tokenizer = "simple";
+                } else {
+                    out.tokenizer = "trigram";
+                }
+                out.base_tokenizer =
+                    out.tokenizer.slice(
+                        0, out.tokenizer.len());
+                at = 1;
+            } else {
+                return sqlitew_fts_options_error(
+                    &("no such tokenizer: " + words[0]));
+            }
+            while at < words.len() {
+                let word = sqlitew_sql_upper(&words[at]);
+                if word == "REMOVE_DIACRITICS"
+                        && at + 1 < words.len() {
+                    if words[at + 1] == "0" {
+                        out.remove_diacritics = 0;
+                    } else if words[at + 1] == "2" {
+                        out.remove_diacritics = 2;
+                    } else {
+                        out.remove_diacritics = 1;
+                    }
+                    at = at + 2;
+                } else if word == "TOKENCHARS"
+                        && at + 1 < words.len() {
+                    out.tokenchars = words[at + 1].slice(
+                        0, words[at + 1].len());
+                    at = at + 2;
+                } else if word == "SEPARATORS"
+                        && at + 1 < words.len() {
+                    out.separators = words[at + 1].slice(
+                        0, words[at + 1].len());
+                    at = at + 2;
+                } else if word == "CASE_SENSITIVE"
+                        && at + 1 < words.len() {
+                    out.case_sensitive =
+                        words[at + 1] != "0";
+                    at = at + 2;
+                } else if word == "CATEGORIES" {
+                    return sqlitew_fts_options_error(
+                        &("FTS unicode61 categories option "
+                            + "is not supported by this "
+                            + "writer: " + vtab.name));
+                } else {
+                    return sqlitew_fts_options_error(
+                        &("unrecognized tokenizer option: "
+                            + words[at]));
+                }
+            }
+        } else if key == "LANGUAGEID"
+                || key == "COMPRESS"
+                || key == "UNCOMPRESS"
+                || key == "ORDER" {
+            return sqlitew_fts_options_error(
+                &("FTS option is not supported by this "
+                    + "writer: "
+                    + sqlitew_sql_upper(&key)
+                    + " on " + vtab.name));
+        }
+        i = i + 1;
+    }
+    return sqlitew_fts_copy_options(&out);
+}
+fn sqlitew_sql_contains(text: &String,
+                        needle: &String) -> Bool {
+    if needle.len() == 0 || needle.len() > text.len() {
+        return false;
+    }
+    var i = 0;
+    while i + needle.len() <= text.len() {
+        if &text.slice(i, i + needle.len()) == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// ---- tokenizers ----
+
+fn sqlitew_fts_is_token_cp(cp: Int) -> Bool {
+    if cp >= 768 && cp <= 879 {
+        // Combining diacritical marks join the token
+        // (unicode61), then diacritic removal may
+        // strip them.
+        return true;
+    }
+    let category = text_general_category(cp);
+    let first = category.byte_at(0);
+    return first == 76 || first == 78
+        || category == "Co";
+}
+fn sqlitew_fts_cp_in(cp: Int, chars: &String) -> Bool {
+    let cps = text_to_codepoints(chars);
+    var i = 0;
+    while i < cps.len() {
+        if cps[i] == cp {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+// Lowercase one codepoint (simple mapping, no final
+// sigma), as unicode61 does.
+fn sqlitew_fts_lower_cp(cp: Int) -> String {
+    var single: List<Int> = [];
+    single.push(cp);
+    return toLower(&text_from_codepoints(&single),
+        Option::None);
+}
+fn sqlitew_fts_unicode61_token(
+        options: &SqliteWFtsOptions,
+        raw: &String) -> String {
+    // Lowercase per codepoint, NFD, optionally strip
+    // diacritics (Latin bases for remove_diacritics
+    // 1 and 2, as in SQLite).
+    let cps = text_to_codepoints(raw);
+    var lowered = "";
+    var i = 0;
+    while i < cps.len() {
+        lowered += sqlitew_fts_lower_cp(cps[i]);
+        i = i + 1;
+    }
+    if options.remove_diacritics == 0 {
+        return lowered.slice(0, lowered.len());
+    }
+    let decomposed = normalize(&lowered, UnicodeForm::NFD);
+    let dcps = text_to_codepoints(&decomposed);
+    var kept: List<Int> = [];
+    var last_base = 0;
+    i = 0;
+    while i < dcps.len() {
+        let category = text_general_category(dcps[i]);
+        if category == "Mn" && last_base > 0
+                && last_base < 592 {
+            // Diacritic on a Latin base: dropped.
+        } else {
+            kept.push(dcps[i]);
+            if category != "Mn" {
+                last_base = dcps[i];
+            }
+        }
+        i = i + 1;
+    }
+    return text_from_codepoints(&kept);
+}
+fn sqlitew_fts_tokenize_unicode61(
+        options: &SqliteWFtsOptions,
+        text: &String) -> List<String> {
+    var out: List<String> = [];
+    let cps = text_to_codepoints(text);
+    var current: List<Int> = [];
+    var i = 0;
+    while i <= cps.len() {
+        var is_token = false;
+        if i < cps.len() {
+            let cp = cps[i];
+            is_token = sqlitew_fts_is_token_cp(cp)
+                || sqlitew_fts_cp_in(
+                    cp, &options.tokenchars);
+            if sqlitew_fts_cp_in(
+                    cp, &options.separators) {
+                is_token = false;
+            }
+        }
+        if is_token {
+            current.push(cps[i]);
+        } else if current.len() > 0 {
+            let raw = text_from_codepoints(&current);
+            let token = sqlitew_fts_unicode61_token(
+                options, &raw);
+            if token.len() > 0 {
+                out.push(token.slice(0, token.len()));
+            }
+            current = [];
+        }
+        i = i + 1;
+    }
+    var copied: List<String> = [];
+    i = 0;
+    while i < out.len() {
+        copied.push(out[i].slice(0, out[i].len()));
+        i = i + 1;
+    }
+    return copied;
+}
+// ascii / simple: ASCII alphanumerics and bytes >= 128
+// are token bytes; ASCII letters fold to lower case.
+// The FTS4 porter tokenizer also keeps '_'.
+fn sqlitew_fts_tokenize_ascii(text: &String,
+                              keep_underscore: Bool)
+        -> List<String> {
+    var out: List<String> = [];
+    var current = "";
+    var i = 0;
+    while i <= text.len() {
+        var is_token = false;
+        var b = 0;
+        if i < text.len() {
+            b = text.byte_at(i);
+            is_token = (b >= 48 && b <= 57)
+                || (b >= 65 && b <= 90)
+                || (b >= 97 && b <= 122)
+                || b >= 128
+                || (keep_underscore && b == 95);
+        }
+        if is_token {
+            if b >= 65 && b <= 90 {
+                b = b + 32;
+            }
+            current += byte_string(b);
+        } else if current.len() > 0 {
+            out.push(current.slice(0, current.len()));
+            current = "";
+        }
+        i = i + 1;
+    }
+    var copied: List<String> = [];
+    i = 0;
+    while i < out.len() {
+        copied.push(out[i].slice(0, out[i].len()));
+        i = i + 1;
+    }
+    return copied;
+}
+fn sqlitew_fts_tokenize_trigram(
+        options: &SqliteWFtsOptions,
+        text: &String) -> List<String> {
+    var folded = text.slice(0, text.len());
+    if !options.case_sensitive {
+        let cps0 = text_to_codepoints(text);
+        folded = "";
+        var i0 = 0;
+        while i0 < cps0.len() {
+            folded += sqlitew_fts_lower_cp(cps0[i0]);
+            i0 = i0 + 1;
+        }
+    }
+    let cps = text_to_codepoints(&folded);
+    var out: List<String> = [];
+    var i = 0;
+    while i + 3 <= cps.len() {
+        var tri: List<Int> = [];
+        tri.push(cps[i]);
+        tri.push(cps[i + 1]);
+        tri.push(cps[i + 2]);
+        out.push(text_from_codepoints(&tri));
+        i = i + 1;
+    }
+    var copied: List<String> = [];
+    i = 0;
+    while i < out.len() {
+        copied.push(out[i].slice(0, out[i].len()));
+        i = i + 1;
+    }
+    return copied;
+}
+fn sqlitew_fts_tokenize(options: &SqliteWFtsOptions,
+                        module_name: &String,
+                        text: &String) -> List<String> {
+    var tokens: List<String> = [];
+    if options.tokenizer == "trigram" {
+        tokens = sqlitew_fts_tokenize_trigram(
+            options, text);
+    } else if options.base_tokenizer == "unicode61" {
+        tokens = sqlitew_fts_tokenize_unicode61(
+            options, text);
+    } else {
+        let keep_underscore =
+            options.tokenizer == "porter"
+            && sqlitew_sql_upper(module_name) != "FTS5";
+        tokens = sqlitew_fts_tokenize_ascii(
+            text, keep_underscore);
+    }
+    if options.tokenizer == "porter" {
+        var stemmed: List<String> = [];
+        var i = 0;
+        while i < tokens.len() {
+            stemmed.push(sqlitew_porter_stem(&tokens[i]));
+            i = i + 1;
+        }
+        return stemmed;
+    }
+    var copied: List<String> = [];
+    var i = 0;
+    while i < tokens.len() {
+        copied.push(tokens[i].slice(0, tokens[i].len()));
+        i = i + 1;
+    }
+    return copied;
+}
+
+// Porter stemming (Porter 1980), as SQLite's porter
+// tokenizer applies it to each token. Non-ASCII bytes
+// are treated as consonants and never stripped.
+fn sqlitew_porter_is_consonant(word: &String,
+                               at: Int) -> Bool {
+    let b = word.byte_at(at);
+    if b == 97 || b == 101 || b == 105 || b == 111
+            || b == 117 {
+        return false;
+    }
+    if b == 121 {
+        if at == 0 {
+            return true;
+        }
+        return !sqlitew_porter_is_consonant(word, at - 1);
+    }
+    return true;
+}
+fn sqlitew_porter_measure(word: &String,
+                          end: Int) -> Int {
+    var measure = 0;
+    var i = 0;
+    while i < end && sqlitew_porter_is_consonant(word, i) {
+        i = i + 1;
+    }
+    while i < end {
+        while i < end
+                && !sqlitew_porter_is_consonant(word, i) {
+            i = i + 1;
+        }
+        if i >= end {
+            break;
+        }
+        measure = measure + 1;
+        while i < end
+                && sqlitew_porter_is_consonant(word, i) {
+            i = i + 1;
+        }
+    }
+    return measure;
+}
+fn sqlitew_porter_has_vowel(word: &String,
+                            end: Int) -> Bool {
+    var i = 0;
+    while i < end {
+        if !sqlitew_porter_is_consonant(word, i) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+fn sqlitew_porter_ends(word: &String,
+                       suffix: &String) -> Bool {
+    if suffix.len() > word.len() {
+        return false;
+    }
+    return &word.slice(word.len() - suffix.len(),
+        word.len()) == suffix;
+}
+fn sqlitew_porter_double_consonant(word: &String)
+        -> Bool {
+    if word.len() < 2 {
+        return false;
+    }
+    return word.byte_at(word.len() - 1)
+            == word.byte_at(word.len() - 2)
+        && sqlitew_porter_is_consonant(
+            word, word.len() - 1);
+}
+fn sqlitew_porter_cvc(word: &String, end: Int) -> Bool {
+    if end < 3 {
+        return false;
+    }
+    if !sqlitew_porter_is_consonant(word, end - 3)
+            || sqlitew_porter_is_consonant(word, end - 2)
+            || !sqlitew_porter_is_consonant(word, end - 1) {
+        return false;
+    }
+    let b = word.byte_at(end - 1);
+    return b != 119 && b != 120 && b != 121;
+}
+// One suffix rule: when word ends with suffix and the
+// stem before it has measure > min_measure, replace
+// the suffix. Returns the (possibly unchanged) word
+// and whether it matched.
+struct SqliteWPorterRule {
+    word: String,
+    matched: Bool
+}
+fn sqlitew_porter_rule(word: &String, suffix: &String,
+                       replacement: &String,
+                       min_measure: Int)
+        -> SqliteWPorterRule {
+    if sqlitew_porter_ends(word, suffix) {
+        let stem_end = word.len() - suffix.len();
+        if sqlitew_porter_measure(word, stem_end)
+                > min_measure {
+            return SqliteWPorterRule {
+                word: word.slice(0, stem_end)
+                    + replacement.slice(
+                        0, replacement.len()),
+                matched: true
+            };
+        }
+        return SqliteWPorterRule {
+            word: word.slice(0, word.len()),
+            matched: true
+        };
+    }
+    return SqliteWPorterRule {
+        word: word.slice(0, word.len()), matched: false
+    };
+}
+fn sqlitew_porter_stem(token: &String) -> String {
+    var word = token.slice(0, token.len());
+    if word.len() <= 2 {
+        return word.slice(0, word.len());
+    }
+    // Step 1a.
+    if sqlitew_porter_ends(&word, &"sses") {
+        word = word.slice(0, word.len() - 2);
+    } else if sqlitew_porter_ends(&word, &"ies") {
+        word = word.slice(0, word.len() - 2);
+    } else if sqlitew_porter_ends(&word, &"ss") {
+    } else if sqlitew_porter_ends(&word, &"s") {
+        word = word.slice(0, word.len() - 1);
+    }
+    // Step 1b.
+    var step1b_done = false;
+    if sqlitew_porter_ends(&word, &"eed") {
+        if sqlitew_porter_measure(
+                &word, word.len() - 3) > 0 {
+            word = word.slice(0, word.len() - 1);
+        }
+        step1b_done = true;
+    }
+    if !step1b_done {
+        var trimmed = false;
+        if sqlitew_porter_ends(&word, &"ed")
+                && sqlitew_porter_has_vowel(
+                    &word, word.len() - 2) {
+            word = word.slice(0, word.len() - 2);
+            trimmed = true;
+        } else if sqlitew_porter_ends(&word, &"ing")
+                && sqlitew_porter_has_vowel(
+                    &word, word.len() - 3) {
+            word = word.slice(0, word.len() - 3);
+            trimmed = true;
+        }
+        if trimmed {
+            if sqlitew_porter_ends(&word, &"at")
+                    || sqlitew_porter_ends(&word, &"bl")
+                    || sqlitew_porter_ends(&word, &"iz") {
+                word += "e";
+            } else if sqlitew_porter_double_consonant(
+                    &word) {
+                let b = word.byte_at(word.len() - 1);
+                if b != 108 && b != 115 && b != 122 {
+                    word = word.slice(0, word.len() - 1);
+                }
+            } else if sqlitew_porter_measure(
+                        &word, word.len()) == 1
+                    && sqlitew_porter_cvc(
+                        &word, word.len()) {
+                word += "e";
+            }
+        }
+    }
+    // Step 1c.
+    if sqlitew_porter_ends(&word, &"y")
+            && sqlitew_porter_has_vowel(
+                &word, word.len() - 1) {
+        word = word.slice(0, word.len() - 1) + "i";
+    }
+    // Step 2.
+    let step2_suffixes: List<String> = [
+        "ational", "tional", "enci", "anci", "izer",
+        "bli", "alli", "entli", "eli", "ousli",
+        "ization", "ation", "ator", "alism", "iveness",
+        "fulness", "ousness", "aliti", "iviti",
+        "biliti", "logi"
+    ];
+    let step2_replacements: List<String> = [
+        "ate", "tion", "ence", "ance", "ize",
+        "ble", "al", "ent", "e", "ous",
+        "ize", "ate", "ate", "al", "ive",
+        "ful", "ous", "al", "ive",
+        "ble", "log"
+    ];
+    var i = 0;
+    var matched = false;
+    while i < step2_suffixes.len() && !matched {
+        let rule = sqlitew_porter_rule(&word,
+            &step2_suffixes[i], &step2_replacements[i], 0);
+        if rule.matched {
+            word = rule.word.slice(0, rule.word.len());
+            matched = true;
+        }
+        i = i + 1;
+    }
+    // Step 3.
+    let step3_suffixes: List<String> = [
+        "icate", "ative", "alize", "iciti", "ical",
+        "ful", "ness"
+    ];
+    let step3_replacements: List<String> = [
+        "ic", "", "al", "ic", "ic", "", ""
+    ];
+    i = 0;
+    matched = false;
+    while i < step3_suffixes.len() && !matched {
+        let rule = sqlitew_porter_rule(&word,
+            &step3_suffixes[i], &step3_replacements[i], 0);
+        if rule.matched {
+            word = rule.word.slice(0, rule.word.len());
+            matched = true;
+        }
+        i = i + 1;
+    }
+    // Step 4.
+    let step4_suffixes: List<String> = [
+        "al", "ance", "ence", "er", "ic", "able",
+        "ible", "ant", "ement", "ment", "ent", "ion",
+        "ism", "ate", "iti", "ous", "ive", "ize"
+    ];
+    i = 0;
+    matched = false;
+    while i < step4_suffixes.len() && !matched {
+        let suffix = step4_suffixes[i].slice(
+            0, step4_suffixes[i].len());
+        if sqlitew_porter_ends(&word, &suffix) {
+            let stem_end = word.len() - suffix.len();
+            var applies = sqlitew_porter_measure(
+                &word, stem_end) > 1;
+            if suffix == "ion" {
+                applies = applies && stem_end > 0
+                    && (word.byte_at(stem_end - 1) == 115
+                        || word.byte_at(stem_end - 1)
+                            == 116);
+            }
+            if applies {
+                word = word.slice(0, stem_end);
+            }
+            matched = true;
+        }
+        i = i + 1;
+    }
+    // Step 5a.
+    if sqlitew_porter_ends(&word, &"e") {
+        let stem_end = word.len() - 1;
+        let measure = sqlitew_porter_measure(
+            &word, stem_end);
+        if measure > 1
+                || (measure == 1
+                    && !sqlitew_porter_cvc(
+                        &word, stem_end)) {
+            word = word.slice(0, stem_end);
+        }
+    }
+    // Step 5b.
+    if sqlitew_porter_measure(&word, word.len()) > 1
+            && sqlitew_porter_double_consonant(&word)
+            && word.byte_at(word.len() - 1) == 108 {
+        word = word.slice(0, word.len() - 1);
+    }
+    return word.slice(0, word.len());
+}
+
+// ---- FTS documents and entries ----
+
+struct SqliteWFtsDoc {
+    rowid: Int,
+    values: List<SqliteValue>
+}
+fn sqlitew_fts_copy_doc(doc: &SqliteWFtsDoc)
+        -> SqliteWFtsDoc {
+    return SqliteWFtsDoc {
+        rowid: doc.rowid,
+        values: sqlitew_copy_values(&doc.values)
+    };
+}
+struct SqliteWFtsDocs {
+    ok: Bool,
+    error: String,
+    docs: List<SqliteWFtsDoc>
+}
+fn sqlitew_fts_docs_error(message: &String)
+        -> SqliteWFtsDocs {
+    return SqliteWFtsDocs {
+        ok: false, error: message.slice(0, message.len()),
+        docs: []
+    };
+}
+fn sqlitew_fts_copy_docs(read: &SqliteWFtsDocs)
+        -> SqliteWFtsDocs {
+    var docs: List<SqliteWFtsDoc> = [];
+    var i = 0;
+    while i < read.docs.len() {
+        docs.push(sqlitew_fts_copy_doc(&read.docs[i]));
+        i = i + 1;
+    }
+    return SqliteWFtsDocs {
+        ok: read.ok,
+        error: read.error.slice(0, read.error.len()),
+        docs: docs
+    };
+}
+// Documents from the content shadow (normal) or the
+// external content table. Contentless tables have no
+// readable documents.
+fn sqlitew_fts_read_docs(db: &mut SqliteWDb,
+                         vtab: &SqliteWVtab)
+        -> SqliteWFtsDocs {
+    var docs: List<SqliteWFtsDoc> = [];
+    if vtab.content_table == "-" {
+        return sqlitew_fts_docs_error(
+            &("contentless FTS table stores no content: "
+                + vtab.name));
+    }
+    if vtab.content_table.len() > 0 {
+        var external_docs: List<SqliteWFtsDoc> = [];
+        var content = sqlitew_load_table(
+            db, &vtab.content_table);
+        if !content.ok {
+            return sqlitew_fts_docs_error(&content.error);
+        }
+        db.error = "";
+        let rows = sqlitew_scan_rows(db, &content);
+        if db.error.len() > 0 {
+            return sqlitew_fts_docs_error(&db.error);
+        }
+        var i = 0;
+        while i < rows.len() {
+            let row_values = sqlitew_row_values(
+                &content, &rows[i]);
+            var values: List<SqliteValue> = [];
+            var k = 0;
+            while k < vtab.columns.len() {
+                let at = sqlitew_column_index(
+                    &content, &vtab.columns[k]);
+                if at >= 0 {
+                    values.push(sqlitew_copy_value(
+                        &row_values[at]));
+                } else {
+                    values.push(sqlitew_null());
+                }
+                k = k + 1;
+            }
+            var rowid = rows[i].rowid;
+            if vtab.content_rowid.len() > 0 {
+                let at = sqlitew_column_index(
+                    &content, &vtab.content_rowid);
+                if at >= 0
+                        && &row_values[at].kind == &"int" {
+                    rowid = row_values[at].i;
+                }
+            }
+            external_docs.push(SqliteWFtsDoc {
+                rowid: rowid, values: values
+            });
+            i = i + 1;
+        }
+        var result = SqliteWFtsDocs {
+            ok: true, error: "", docs: external_docs
+        };
+        return sqlitew_fts_copy_docs(&result);
+    }
+    let content = sqlitew_load_table(
+        db, &(vtab.name + "_content"));
+    if !content.ok {
+        return sqlitew_fts_docs_error(
+            &("FTS shadow table missing: "
+                + vtab.name + "_content"));
+    }
+    db.error = "";
+    let rows = sqlitew_scan_table(db, content.root_page);
+    if db.error.len() > 0 {
+        return sqlitew_fts_docs_error(&db.error);
+    }
+    var i = 0;
+    while i < rows.len() {
+        var values: List<SqliteValue> = [];
+        var k = 0;
+        while k < vtab.columns.len() {
+            if 1 + k < rows[i].values.len() {
+                values.push(sqlitew_copy_value(
+                    &rows[i].values[1 + k]));
+            } else {
+                values.push(sqlitew_null());
+            }
+            k = k + 1;
+        }
+        docs.push(SqliteWFtsDoc {
+            rowid: rows[i].rowid, values: values
+        });
+        i = i + 1;
+    }
+    var result = SqliteWFtsDocs {
+        ok: true, error: "", docs: docs
+    };
+    return sqlitew_fts_copy_docs(&result);
+}
+// Token counts per column (0 for UNINDEXED) and the
+// joined-token text length FTS4's _stat records.
+struct SqliteWFtsDocInfo {
+    sizes: List<Int>,
+    text_len: Int,
+    tokens: List<List<String>>
+}
+fn sqlitew_fts_doc_info(options: &SqliteWFtsOptions,
+                        vtab: &SqliteWVtab,
+                        doc: &SqliteWFtsDoc)
+        -> SqliteWFtsDocInfo {
+    var sizes: List<Int> = [];
+    var tokens: List<List<String>> = [];
+    var text_len = 0;
+    var k = 0;
+    while k < vtab.columns.len() {
+        if k < options.unindexed.len()
+                && options.unindexed[k] {
+            sizes.push(0);
+            var none: List<String> = [];
+            tokens.push(none);
+        } else {
+            let text = sqlitew_value_to_text(
+                &doc.values[k]);
+            let col_tokens = sqlitew_fts_tokenize(
+                options, &vtab.module_name, &text);
+            sizes.push(col_tokens.len());
+            if col_tokens.len() > 0 {
+                var joined = col_tokens.len() - 1;
+                var t = 0;
+                while t < col_tokens.len() {
+                    joined = joined
+                        + col_tokens[t].len();
+                    t = t + 1;
+                }
+                text_len = text_len + joined;
+            }
+            var copied: List<String> = [];
+            var t = 0;
+            while t < col_tokens.len() {
+                copied.push(col_tokens[t].slice(
+                    0, col_tokens[t].len()));
+                t = t + 1;
+            }
+            tokens.push(copied);
+        }
+        k = k + 1;
+    }
+    return SqliteWFtsDocInfo {
+        sizes: sizes, text_len: text_len, tokens: tokens
+    };
+}
+struct SqliteWFtsPosting {
+    key: String,
+    rowid: Int,
+    col: Int,
+    pos: Int
+}
+fn sqlitew_fts_copy_posting(p: &SqliteWFtsPosting)
+        -> SqliteWFtsPosting {
+    return SqliteWFtsPosting {
+        key: p.key.slice(0, p.key.len()), rowid: p.rowid,
+        col: p.col, pos: p.pos
+    };
+}
+fn sqlitew_fts_posting_compare(a: &SqliteWFtsPosting,
+                               b: &SqliteWFtsPosting)
+        -> Int {
+    let key_cmp = sqlitew_fts_bytes_compare(&a.key, &b.key);
+    if key_cmp != 0 {
+        return key_cmp;
+    }
+    if a.rowid != b.rowid {
+        return if a.rowid < b.rowid { 0 - 1 } else { 1 };
+    }
+    if a.col != b.col {
+        return if a.col < b.col { 0 - 1 } else { 1 };
+    }
+    if a.pos != b.pos {
+        return if a.pos < b.pos { 0 - 1 } else { 1 };
+    }
+    return 0;
+}
+fn sqlitew_fts_bytes_compare(a: &String,
+                             b: &String) -> Int {
+    var i = 0;
+    while i < a.len() && i < b.len() {
+        if a.byte_at(i) != b.byte_at(i) {
+            return if a.byte_at(i) < b.byte_at(i) {
+                0 - 1
+            } else {
+                1
+            };
+        }
+        i = i + 1;
+    }
+    if a.len() == b.len() {
+        return 0;
+    }
+    return if a.len() < b.len() { 0 - 1 } else { 1 };
+}
+fn sqlitew_fts_sort_postings(
+        postings: &mut List<SqliteWFtsPosting>,
+        lo: Int, hi: Int) -> Unit {
+    if hi - lo < 2 {
+        return;
+    }
+    let pivot = sqlitew_fts_copy_posting(
+        &postings[(lo + hi) / 2]);
+    var i = lo;
+    var j = hi - 1;
+    while i <= j {
+        while sqlitew_fts_posting_compare(
+                &postings[i], &pivot) < 0 {
+            i = i + 1;
+        }
+        while sqlitew_fts_posting_compare(
+                &postings[j], &pivot) > 0 {
+            j = j - 1;
+        }
+        if i <= j {
+            let tmp = sqlitew_fts_copy_posting(
+                &postings[i]);
+            postings[i] = sqlitew_fts_copy_posting(
+                &postings[j]);
+            postings[j] = tmp;
+            i = i + 1;
+            j = j - 1;
+        }
+    }
+    if lo < j {
+        sqlitew_fts_sort_postings(postings, lo, j + 1);
+    }
+    if i < hi {
+        sqlitew_fts_sort_postings(postings, i, hi);
+    }
+}
+// First `count` codepoints of a token (prefix index
+// key), "" when the token has fewer.
+fn sqlitew_fts_prefix_of(token: &String,
+                         count: Int) -> String {
+    let cps = text_to_codepoints(token);
+    if cps.len() < count {
+        return "";
+    }
+    var head: List<Int> = [];
+    var i = 0;
+    while i < count {
+        head.push(cps[i]);
+        i = i + 1;
+    }
+    return text_from_codepoints(&head);
+}
+// Postings for a set of documents. key_prefix is the
+// FTS5 term-class digit ("0" ordinary, "1"/"2"/...
+// prefix indexes) or "" for FTS4. prefix_len > 0
+// builds a prefix-index posting set instead.
+fn sqlitew_fts_postings(options: &SqliteWFtsOptions,
+                        vtab: &SqliteWVtab,
+                        docs: &List<SqliteWFtsDoc>,
+                        key_prefix: &String,
+                        prefix_len: Int)
+        -> List<SqliteWFtsPosting> {
+    var postings: List<SqliteWFtsPosting> = [];
+    var d = 0;
+    while d < docs.len() {
+        let info = sqlitew_fts_doc_info(
+            options, vtab, &docs[d]);
+        var col = 0;
+        while col < info.tokens.len() {
+            var pos = 0;
+            while pos < info.tokens[col].len() {
+                let token = info.tokens[col][pos].slice(
+                    0, info.tokens[col][pos].len());
+                var key = "";
+                if prefix_len > 0 {
+                    let head = sqlitew_fts_prefix_of(
+                        &token, prefix_len);
+                    if head.len() > 0 {
+                        key = key_prefix.slice(
+                            0, key_prefix.len()) + head;
+                    }
+                } else {
+                    key = key_prefix.slice(
+                        0, key_prefix.len()) + token;
+                }
+                if key.len() > 0 {
+                    postings.push(SqliteWFtsPosting {
+                        key: key,
+                        rowid: docs[d].rowid,
+                        col: col, pos: pos
+                    });
+                }
+                pos = pos + 1;
+            }
+            col = col + 1;
+        }
+        d = d + 1;
+    }
+    sqlitew_fts_sort_postings(
+        &mut postings, 0, postings.len());
+    var copied: List<SqliteWFtsPosting> = [];
+    var i = 0;
+    while i < postings.len() {
+        copied.push(sqlitew_fts_copy_posting(
+            &postings[i]));
+        i = i + 1;
+    }
+    return copied;
+}
+// One index entry: a key plus per-document doclist
+// elements (element excludes the rowid delta, so an
+// entry can be split across segments at a document
+// boundary and re-deltaed).
+struct SqliteWFtsEntry {
+    key: String,
+    rowids: List<Int>,
+    elements: List<String>
+}
+fn sqlitew_fts_copy_entry(entry: &SqliteWFtsEntry)
+        -> SqliteWFtsEntry {
+    var rowids: List<Int> = [];
+    var elements: List<String> = [];
+    var i = 0;
+    while i < entry.rowids.len() {
+        rowids.push(entry.rowids[i]);
+        elements.push(entry.elements[i].slice(
+            0, entry.elements[i].len()));
+        i = i + 1;
+    }
+    return SqliteWFtsEntry {
+        key: entry.key.slice(0, entry.key.len()),
+        rowids: rowids, elements: elements
+    };
+}
+// Position-list bytes for one document's postings of
+// one term (sorted by col, pos), FTS5 detail modes
+// and the FTS4 form (terminated by 0).
+fn sqlitew_fts_position_list(
+        postings: &List<SqliteWFtsPosting>,
+        detail: &String, fts4_form: Bool) -> String {
+    var pieces: List<String> = [];
+    if detail == "none" && !fts4_form {
+        return "";
+    }
+    var current_col = 0;
+    var last_pos = 0;
+    var first = true;
+    var i = 0;
+    while i < postings.len() {
+        let col = postings[i].col;
+        let pos = postings[i].pos;
+        if detail == "column" && !fts4_form {
+            if first || col != current_col {
+                pieces.push(sqlitew_varint_bytes(col + 2));
+                current_col = col;
+                first = false;
+            }
+        } else {
+            if first {
+                if col != 0 {
+                    pieces.push(sqlitew_varint_bytes(1));
+                    pieces.push(
+                        sqlitew_varint_bytes(col));
+                }
+                pieces.push(
+                    sqlitew_varint_bytes(pos + 2));
+                current_col = col;
+                last_pos = pos;
+                first = false;
+            } else if col != current_col {
+                pieces.push(sqlitew_varint_bytes(1));
+                pieces.push(sqlitew_varint_bytes(col));
+                pieces.push(
+                    sqlitew_varint_bytes(pos + 2));
+                current_col = col;
+                last_pos = pos;
+            } else {
+                pieces.push(sqlitew_varint_bytes(
+                    pos - last_pos + 2));
+                last_pos = pos;
+            }
+        }
+        i = i + 1;
+    }
+    if fts4_form {
+        pieces.push(byte_string(0));
+    }
+    return sqlitew_join_pieces(pieces);
+}
+fn sqlitew_fts_entries_from_postings(
+        postings: &List<SqliteWFtsPosting>,
+        detail: &String, fts4_form: Bool,
+        delete_markers: Bool) -> List<SqliteWFtsEntry> {
+    var entries: List<SqliteWFtsEntry> = [];
+    var i = 0;
+    while i < postings.len() {
+        let key = postings[i].key.slice(
+            0, postings[i].key.len());
+        var rowids: List<Int> = [];
+        var elements: List<String> = [];
+        while i < postings.len()
+                && &postings[i].key == &key {
+            let rowid = postings[i].rowid;
+            var doc_postings: List<SqliteWFtsPosting> = [];
+            while i < postings.len()
+                    && &postings[i].key == &key
+                    && postings[i].rowid == rowid {
+                doc_postings.push(
+                    sqlitew_fts_copy_posting(
+                        &postings[i]));
+                i = i + 1;
+            }
+            rowids.push(rowid);
+            if delete_markers {
+                if fts4_form {
+                    elements.push(byte_string(0));
+                } else {
+                    elements.push(
+                        sqlitew_varint_bytes(1));
+                }
+            } else if fts4_form {
+                elements.push(sqlitew_fts_position_list(
+                    &doc_postings, &"full", true));
+            } else if detail == "none" {
+                elements.push("");
+            } else {
+                let pos_list = sqlitew_fts_position_list(
+                    &doc_postings, detail, false);
+                elements.push(
+                    sqlitew_varint_bytes(
+                        pos_list.len() * 2)
+                    + pos_list);
+            }
+        }
+        entries.push(SqliteWFtsEntry {
+            key: key, rowids: rowids, elements: elements
+        });
+    }
+    var copied: List<SqliteWFtsEntry> = [];
+    i = 0;
+    while i < entries.len() {
+        copied.push(sqlitew_fts_copy_entry(&entries[i]));
+        i = i + 1;
+    }
+    return copied;
+}
+// Doclist bytes for entry documents [from, to).
+fn sqlitew_fts_doclist(entry: &SqliteWFtsEntry,
+                        from: Int, to: Int) -> String {
+    var pieces: List<String> = [];
+    var previous = 0;
+    var i = from;
+    while i < to {
+        pieces.push(sqlitew_varint_bytes(
+            entry.rowids[i] - previous));
+        pieces.push(entry.elements[i].slice(
+            0, entry.elements[i].len()));
+        previous = entry.rowids[i];
+        i = i + 1;
+    }
+    return sqlitew_join_pieces(pieces);
+}
+fn sqlitew_fts_entry_doclist_len(
+        entry: &SqliteWFtsEntry) -> Int {
+    var total = 0;
+    var previous = 0;
+    var i = 0;
+    while i < entry.rowids.len() {
+        total = total
+            + sqlitew_varint_bytes(
+                entry.rowids[i] - previous).len()
+            + entry.elements[i].len();
+        previous = entry.rowids[i];
+        i = i + 1;
+    }
+    return total;
+}
+
+// ---- shadow-table helpers ----
+
+fn sqlitew_fts_shadow_table(db: &mut SqliteWDb,
+                            vtab: &SqliteWVtab,
+                            suffix: &String)
+        -> SqliteWTable {
+    return sqlitew_load_table(db, &(vtab.name + suffix));
+}
+fn sqlitew_fts_clear_shadow(db: &mut SqliteWDb,
+                            vtab: &SqliteWVtab,
+                            suffix: &String) -> Bool {
+    let shadow = sqlitew_fts_shadow_table(db, vtab, suffix);
+    if !shadow.ok {
+        return sqlitew_fail(db,
+            &("FTS shadow table missing: "
+                + vtab.name + suffix));
+    }
+    db.error = "";
+    let rows = sqlitew_scan_rows(db, &shadow);
+    if db.error.len() > 0 {
+        return false;
+    }
+    var i = 0;
+    while i < rows.len() {
+        if !sqlitew_delete_row(db, &shadow, &rows[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    db.error = "";
+    return true;
+}
+fn sqlitew_fts_insert_shadow(db: &mut SqliteWDb,
+                             vtab: &SqliteWVtab,
+                             suffix: &String,
+                             values: &List<SqliteValue>)
+        -> Bool {
+    let shadow = sqlitew_fts_shadow_table(db, vtab, suffix);
+    if !shadow.ok {
+        return sqlitew_fail(db,
+            &("FTS shadow table missing: "
+                + vtab.name + suffix));
+    }
+    var no_names: List<String> = [];
+    let result = sqlitew_insert_inner(
+        db, &shadow, &no_names, values, true);
+    if !result.ok {
+        return sqlitew_fail(db, &result.error);
+    }
+    db.error = "";
+    return true;
+}
+fn sqlitew_fts_shadow_exists(db: &mut SqliteWDb,
+                             vtab: &SqliteWVtab,
+                             suffix: &String) -> Bool {
+    let shadow = sqlitew_fts_shadow_table(db, vtab, suffix);
+    db.error = "";
+    return shadow.ok;
+}
+// Delete one shadow row by its first-column integer
+// key (docsize id/docid), when present.
+fn sqlitew_fts_delete_shadow_key(db: &mut SqliteWDb,
+                                 vtab: &SqliteWVtab,
+                                 suffix: &String,
+                                 key: Int) -> Bool {
+    let shadow = sqlitew_fts_shadow_table(db, vtab, suffix);
+    if !shadow.ok {
+        db.error = "";
+        return true;
+    }
+    db.error = "";
+    let rows = sqlitew_scan_rows(db, &shadow);
+    if db.error.len() > 0 {
+        return false;
+    }
+    var i = 0;
+    while i < rows.len() {
+        if rows[i].rowid == key {
+            return sqlitew_delete_row(
+                db, &shadow, &rows[i]);
+        }
+        i = i + 1;
+    }
+    db.error = "";
+    return true;
+}
+fn sqlitew_fts_docsize_blob(sizes: &List<Int>,
+                            fts4_form: Bool) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < sizes.len() {
+        if fts4_form {
+            pieces.push(sqlitew_fts_le_varint(sizes[i]));
+        } else {
+            pieces.push(sqlitew_varint_bytes(sizes[i]));
+        }
+        i = i + 1;
+    }
+    return sqlitew_join_pieces(pieces);
+}
+// Little-endian 7-bit varint (FTS4 _docsize/_stat).
+fn sqlitew_fts_le_varint(value: Int) -> String {
+    var v = value;
+    var out = "";
+    loop {
+        var b = v & 127;
+        v = v >> 7;
+        if v != 0 {
+            b = b | 128;
+        }
+        out += byte_string(b);
+        if v == 0 {
+            break;
+        }
+    }
+    return out.slice(0, out.len());
+}
+fn sqlitew_fts_read_le_varints(text: &String)
+        -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < text.len() {
+        var value = 0;
+        var shift = 0;
+        while i < text.len() {
+            let b = text.byte_at(i);
+            i = i + 1;
+            value = value | ((b & 127) << shift);
+            shift = shift + 7;
+            if (b & 128) == 0 {
+                break;
+            }
+        }
+        out.push(value);
+    }
+    var copied: List<Int> = [];
+    i = 0;
+    while i < out.len() {
+        copied.push(out[i]);
+        i = i + 1;
+    }
+    return copied;
+}
+fn sqlitew_fts_read_varints(text: &String) -> List<Int> {
+    var out: List<Int> = [];
+    var pos = 0;
+    while pos < text.len() {
+        let parsed = sqlite_varint(text, pos);
+        if !parsed.ok {
+            break;
+        }
+        out.push(parsed.value);
+        pos = pos + parsed.length;
+    }
+    var copied: List<Int> = [];
+    var i = 0;
+    while i < out.len() {
+        copied.push(out[i]);
+        i = i + 1;
+    }
+    return copied;
+}
+
+// ---- FTS5 segment leaves ----
+
+// One segment leaf blob from entries (each entry is
+// a whole doclist chunk).
+fn sqlitew_fts5_leaf(entries: &List<SqliteWFtsEntry>)
+        -> String {
+    var body_pieces: List<String> = [];
+    var offsets: List<Int> = [];
+    var body_len = 0;
+    var previous_key = "";
+    var i = 0;
+    while i < entries.len() {
+        offsets.push(4 + body_len);
+        let doclist = sqlitew_fts_doclist(
+            &entries[i], 0, entries[i].rowids.len());
+        var piece = "";
+        if i == 0 {
+            piece = sqlitew_varint_bytes(
+                    entries[i].key.len())
+                + entries[i].key + doclist;
+        } else {
+            var shared = 0;
+            while shared < previous_key.len()
+                    && shared < entries[i].key.len()
+                    && previous_key.byte_at(shared)
+                        == entries[i].key.byte_at(shared) {
+                shared = shared + 1;
+            }
+            piece = sqlitew_varint_bytes(shared)
+                + sqlitew_varint_bytes(
+                    entries[i].key.len() - shared)
+                + entries[i].key.slice(
+                    shared, entries[i].key.len())
+                + doclist;
+        }
+        body_len = body_len + piece.len();
+        body_pieces.push(piece.slice(0, piece.len()));
+        previous_key = entries[i].key.slice(
+            0, entries[i].key.len());
+        i = i + 1;
+    }
+    var trailer_pieces: List<String> = [];
+    var last = 0;
+    i = 0;
+    while i < offsets.len() {
+        trailer_pieces.push(sqlitew_varint_bytes(
+            offsets[i] - last));
+        last = offsets[i];
+        i = i + 1;
+    }
+    return byte_string(0) + byte_string(0)
+        + sqlitew_u16be_bytes(4 + body_len)
+        + sqlitew_join_pieces(body_pieces)
+        + sqlitew_join_pieces(trailer_pieces);
+}
+// Pack entries into segment leaves under a body
+// budget, splitting a long doclist across segments
+// at document boundaries.
+fn sqlitew_fts5_pack(entries: &List<SqliteWFtsEntry>)
+        -> List<List<SqliteWFtsEntry>> {
+    let budget = 40000;
+    var segments: List<List<SqliteWFtsEntry>> = [];
+    var current: List<SqliteWFtsEntry> = [];
+    var current_len = 0;
+    var i = 0;
+    while i < entries.len() {
+        var from = 0;
+        while from < entries[i].rowids.len() {
+            // Largest chunk of this entry that fits.
+            var to = from;
+            var chunk_len = entries[i].key.len() + 16;
+            while to < entries[i].rowids.len() {
+                let delta = if to == from {
+                    entries[i].rowids[to]
+                } else {
+                    entries[i].rowids[to]
+                        - entries[i].rowids[to - 1]
+                };
+                let element_len =
+                    sqlitew_varint_bytes(delta).len()
+                    + entries[i].elements[to].len();
+                if to > from
+                        && current_len + chunk_len
+                            + element_len > budget {
+                    break;
+                }
+                chunk_len = chunk_len + element_len;
+                to = to + 1;
+                if current_len + chunk_len > budget {
+                    break;
+                }
+            }
+            if to == from {
+                to = from + 1;
+            }
+            var rowids: List<Int> = [];
+            var elements: List<String> = [];
+            var k = from;
+            while k < to {
+                rowids.push(entries[i].rowids[k]);
+                elements.push(entries[i].elements[k]
+                    .slice(0, entries[i].elements[k]
+                        .len()));
+                k = k + 1;
+            }
+            current.push(SqliteWFtsEntry {
+                key: entries[i].key.slice(
+                    0, entries[i].key.len()),
+                rowids: rowids, elements: elements
+            });
+            current_len = current_len + chunk_len;
+            from = to;
+            if current_len >= budget
+                    || from < entries[i].rowids.len() {
+                segments.push(current);
+                current = [];
+                current_len = 0;
+            }
+        }
+        i = i + 1;
+    }
+    if current.len() > 0 {
+        segments.push(current);
+    }
+    return segments;
+}
+fn sqlitew_fts5_structure(counter: Int,
+                          segids: &List<Int>,
+                          pages: &List<Int>) -> String {
+    if segids.len() == 0 {
+        return sqlitew_zeros(7);
+    }
+    var pieces: List<String> = [];
+    pieces.push(sqlitew_u32be_bytes(counter));
+    pieces.push(sqlitew_varint_bytes(1));
+    pieces.push(sqlitew_varint_bytes(segids.len()));
+    var total_pages = 0;
+    var i = 0;
+    while i < pages.len() {
+        total_pages = total_pages + pages[i];
+        i = i + 1;
+    }
+    pieces.push(sqlitew_varint_bytes(total_pages));
+    pieces.push(sqlitew_varint_bytes(0));
+    pieces.push(sqlitew_varint_bytes(segids.len()));
+    i = 0;
+    while i < segids.len() {
+        pieces.push(sqlitew_varint_bytes(segids[i]));
+        pieces.push(sqlitew_varint_bytes(1));
+        pieces.push(sqlitew_varint_bytes(pages[i]));
+        i = i + 1;
+    }
+    return sqlitew_join_pieces(pieces);
+}
+// Existing FTS5 segments: (segids, leaf counts,
+// write counter) from _data.
+struct SqliteWFts5Segments {
+    segids: List<Int>,
+    pages: List<Int>,
+    counter: Int
+}
+fn sqlitew_fts5_existing_segments(
+        db: &mut SqliteWDb, vtab: &SqliteWVtab)
+        -> SqliteWFts5Segments {
+    var segids: List<Int> = [];
+    var pages: List<Int> = [];
+    var counter = 0;
+    let data = sqlitew_fts_shadow_table(db, vtab, &"_data");
+    if !data.ok {
+        db.error = "";
+        var no_segids: List<Int> = [];
+        var no_pages: List<Int> = [];
+        return SqliteWFts5Segments {
+            segids: no_segids, pages: no_pages,
+            counter: 0
+        };
+    }
+    db.error = "";
+    let rows = sqlitew_scan_rows(db, &data);
+    var i = 0;
+    while i < rows.len() {
+        let id = rows[i].rowid;
+        if id == 10 && rows[i].values.len() > 1
+                && rows[i].values[1].s.len() >= 4 {
+            let block = rows[i].values[1].s.slice(
+                0, rows[i].values[1].s.len());
+            counter = (block.byte_at(0) << 24)
+                | (block.byte_at(1) << 16)
+                | (block.byte_at(2) << 8)
+                | block.byte_at(3);
+        }
+        if id > 100 {
+            let segid = id >> 37;
+            let low = id - (segid << 37);
+            if segid > 0 && low < (1 << 36) {
+                var at = 0 - 1;
+                var k = 0;
+                while k < segids.len() {
+                    if segids[k] == segid {
+                        at = k;
+                    }
+                    k = k + 1;
+                }
+                if at < 0 {
+                    segids.push(segid);
+                    pages.push(1);
+                } else {
+                    pages[at] = pages[at] + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    db.error = "";
+    return SqliteWFts5Segments {
+        segids: segids, pages: pages, counter: counter
+    };
+}
+// Write packed segments as new FTS5 segments and
+// rewrite the structure record listing every segment.
+fn sqlitew_fts5_append_segments(
+        db: &mut SqliteWDb, vtab: &SqliteWVtab,
+        packed: &List<List<SqliteWFtsEntry>>) -> Bool {
+    let existing = sqlitew_fts5_existing_segments(
+        db, vtab);
+    var segids: List<Int> = [];
+    var pages: List<Int> = [];
+    var max_segid = 0;
+    var i = 0;
+    while i < existing.segids.len() {
+        segids.push(existing.segids[i]);
+        pages.push(existing.pages[i]);
+        if existing.segids[i] > max_segid {
+            max_segid = existing.segids[i];
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < packed.len() {
+        max_segid = max_segid + 1;
+        let leaf = sqlitew_fts5_leaf(&packed[i]);
+        var values: List<SqliteValue> = [];
+        values.push(sqlitew_int((max_segid << 37) + 1));
+        values.push(sqlitew_blob(&leaf));
+        if !sqlitew_fts_insert_shadow(
+                db, vtab, &"_data", &values) {
+            return false;
+        }
+        var idx_values: List<SqliteValue> = [];
+        idx_values.push(sqlitew_int(max_segid));
+        idx_values.push(sqlitew_blob(&""));
+        idx_values.push(sqlitew_int(2));
+        if !sqlitew_fts_insert_shadow(
+                db, vtab, &"_idx", &idx_values) {
+            return false;
+        }
+        segids.push(max_segid);
+        pages.push(1);
+        i = i + 1;
+    }
+    // Rewrite the structure record (id 10).
+    if !sqlitew_fts_delete_shadow_key(
+            db, vtab, &"_data", 10) {
+        return false;
+    }
+    var structure_values: List<SqliteValue> = [];
+    structure_values.push(sqlitew_int(10));
+    structure_values.push(sqlitew_blob(
+        &sqlitew_fts5_structure(
+            existing.counter + 1, &segids, &pages)));
+    return sqlitew_fts_insert_shadow(
+        db, vtab, &"_data", &structure_values);
+}
+// Adjust the averages record (id 1): document count
+// and per-column token totals.
+fn sqlitew_fts5_adjust_averages(
+        db: &mut SqliteWDb, vtab: &SqliteWVtab,
+        doc_delta: Int, size_deltas: &List<Int>)
+        -> Bool {
+    let data = sqlitew_fts_shadow_table(db, vtab, &"_data");
+    if !data.ok {
+        return sqlitew_fail(db,
+            &("FTS shadow table missing: "
+                + vtab.name + "_data"));
+    }
+    db.error = "";
+    let rows = sqlitew_scan_rows(db, &data);
+    if db.error.len() > 0 {
+        return false;
+    }
+    var totals: List<Int> = [];
+    var i = 0;
+    while i < vtab.columns.len() + 1 {
+        totals.push(0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < rows.len() {
+        if rows[i].rowid == 1 && rows[i].values.len() > 1 {
+            let parsed = sqlitew_fts_read_varints(
+                &rows[i].values[1].s);
+            var k = 0;
+            while k < parsed.len()
+                    && k < totals.len() {
+                totals[k] = parsed[k];
+                k = k + 1;
+            }
+        }
+        i = i + 1;
+    }
+    totals[0] = totals[0] + doc_delta;
+    if totals[0] < 0 {
+        totals[0] = 0;
+    }
+    i = 0;
+    while i < size_deltas.len()
+            && i + 1 < totals.len() {
+        totals[i + 1] = totals[i + 1] + size_deltas[i];
+        if totals[i + 1] < 0 {
+            totals[i + 1] = 0;
+        }
+        i = i + 1;
+    }
+    if !sqlitew_fts_delete_shadow_key(
+            db, vtab, &"_data", 1) {
+        return false;
+    }
+    var pieces: List<String> = [];
+    i = 0;
+    while i < totals.len() {
+        pieces.push(sqlitew_varint_bytes(totals[i]));
+        i = i + 1;
+    }
+    var values: List<SqliteValue> = [];
+    values.push(sqlitew_int(1));
+    values.push(sqlitew_blob(
+        &sqlitew_join_pieces(pieces)));
+    return sqlitew_fts_insert_shadow(
+        db, vtab, &"_data", &values);
+}
+// All entries for a document set, FTS5 (ordinary +
+// prefix classes) or FTS4 ordinary.
+fn sqlitew_fts5_entries(options: &SqliteWFtsOptions,
+                        vtab: &SqliteWVtab,
+                        docs: &List<SqliteWFtsDoc>,
+                        delete_markers: Bool)
+        -> List<SqliteWFtsEntry> {
+    var entries = sqlitew_fts_entries_from_postings(
+        &sqlitew_fts_postings(
+            options, vtab, docs, &"0", 0),
+        &options.detail, false, delete_markers);
+    var i = 0;
+    while i < options.prefix.len() {
+        let digit = to_string(i + 1);
+        let prefix_entries =
+            sqlitew_fts_entries_from_postings(
+                &sqlitew_fts_postings(options, vtab, docs,
+                    &digit, options.prefix[i]),
+                &options.detail, false, delete_markers);
+        var k = 0;
+        while k < prefix_entries.len() {
+            entries.push(sqlitew_fts_copy_entry(
+                &prefix_entries[k]));
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    // Entries are already key-ordered: "0..." then
+    // "1..." etc., each class sorted internally.
+    var copied: List<SqliteWFtsEntry> = [];
+    i = 0;
+    while i < entries.len() {
+        copied.push(sqlitew_fts_copy_entry(&entries[i]));
+        i = i + 1;
+    }
+    return copied;
+}
+// Rebuild the whole FTS5 index from documents.
+fn sqlitew_fts5_rebuild(db: &mut SqliteWDb,
+                        vtab: &SqliteWVtab,
+                        options: &SqliteWFtsOptions,
+                        docs: &List<SqliteWFtsDoc>)
+        -> Bool {
+    if !sqlitew_fts_clear_shadow(db, vtab, &"_data")
+            || !sqlitew_fts_clear_shadow(
+                db, vtab, &"_idx") {
+        return false;
+    }
+    if sqlitew_fts_shadow_exists(db, vtab, &"_docsize") {
+        if !sqlitew_fts_clear_shadow(
+                db, vtab, &"_docsize") {
+            return false;
+        }
+    }
+    // Averages + docsize.
+    var totals: List<Int> = [];
+    var i = 0;
+    while i < vtab.columns.len() {
+        totals.push(0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < docs.len() {
+        let info = sqlitew_fts_doc_info(
+            options, vtab, &docs[i]);
+        var k = 0;
+        while k < totals.len() {
+            totals[k] = totals[k] + info.sizes[k];
+            k = k + 1;
+        }
+        if options.has_docsize
+                && sqlitew_fts_shadow_exists(
+                    db, vtab, &"_docsize") {
+            var values: List<SqliteValue> = [];
+            values.push(sqlitew_int(docs[i].rowid));
+            values.push(sqlitew_blob(
+                &sqlitew_fts_docsize_blob(
+                    &info.sizes, false)));
+            if !sqlitew_fts_insert_shadow(
+                    db, vtab, &"_docsize", &values) {
+                return false;
+            }
+        }
+        i = i + 1;
+    }
+    var pieces: List<String> = [];
+    pieces.push(sqlitew_varint_bytes(docs.len()));
+    i = 0;
+    while i < totals.len() {
+        pieces.push(sqlitew_varint_bytes(totals[i]));
+        i = i + 1;
+    }
+    var average_values: List<SqliteValue> = [];
+    average_values.push(sqlitew_int(1));
+    average_values.push(sqlitew_blob(
+        &sqlitew_join_pieces(pieces)));
+    if !sqlitew_fts_insert_shadow(
+            db, vtab, &"_data", &average_values) {
+        return false;
+    }
+    let entries = sqlitew_fts5_entries(
+        options, vtab, docs, false);
+    let packed = sqlitew_fts5_pack(&entries);
+    return sqlitew_fts5_append_segments(db, vtab, &packed);
+}
+
+// ---- FTS4/FTS3 segments ----
+
+fn sqlitew_fts4_segment(entries: &List<SqliteWFtsEntry>)
+        -> String {
+    var pieces: List<String> = [];
+    var previous_key = "";
+    var i = 0;
+    while i < entries.len() {
+        var shared = 0;
+        while shared < previous_key.len()
+                && shared < entries[i].key.len()
+                && previous_key.byte_at(shared)
+                    == entries[i].key.byte_at(shared) {
+            shared = shared + 1;
+        }
+        let doclist = sqlitew_fts_doclist(
+            &entries[i], 0, entries[i].rowids.len());
+        pieces.push(sqlitew_varint_bytes(shared));
+        pieces.push(sqlitew_varint_bytes(
+            entries[i].key.len() - shared));
+        pieces.push(entries[i].key.slice(
+            shared, entries[i].key.len()));
+        pieces.push(sqlitew_varint_bytes(doclist.len()));
+        pieces.push(doclist.slice(0, doclist.len()));
+        previous_key = entries[i].key.slice(
+            0, entries[i].key.len());
+        i = i + 1;
+    }
+    return sqlitew_join_pieces(pieces);
+}
+fn sqlitew_fts4_insert_segdir(db: &mut SqliteWDb,
+                              vtab: &SqliteWVtab,
+                              level: Int, idx: Int,
+                              root: &String) -> Bool {
+    var values: List<SqliteValue> = [];
+    values.push(sqlitew_int(level));
+    values.push(sqlitew_int(idx));
+    values.push(sqlitew_int(0));
+    values.push(sqlitew_int(0));
+    values.push(sqlitew_text(
+        &("0 " + to_string(root.len()))));
+    values.push(sqlitew_blob(root));
+    return sqlitew_fts_insert_shadow(
+        db, vtab, &"_segdir", &values);
+}
+// Next segdir idx at a level.
+fn sqlitew_fts4_next_idx(db: &mut SqliteWDb,
+                         vtab: &SqliteWVtab,
+                         level: Int) -> Int {
+    let segdir = sqlitew_fts_shadow_table(
+        db, vtab, &"_segdir");
+    if !segdir.ok {
+        db.error = "";
+        return 0;
+    }
+    db.error = "";
+    let rows = sqlitew_scan_rows(db, &segdir);
+    var next = 0;
+    var i = 0;
+    while i < rows.len() {
+        let values = sqlitew_row_values(&segdir, &rows[i]);
+        if values.len() > 1
+                && &values[0].kind == &"int"
+                && values[0].i == level
+                && &values[1].kind == &"int"
+                && values[1].i >= next {
+            next = values[1].i + 1;
+        }
+        i = i + 1;
+    }
+    db.error = "";
+    return next;
+}
+// Adjust FTS4 _stat (document count, column totals,
+// joined-token text length), creating it if needed.
+fn sqlitew_fts4_adjust_stat(db: &mut SqliteWDb,
+                            vtab: &SqliteWVtab,
+                            doc_delta: Int,
+                            size_deltas: &List<Int>,
+                            text_delta: Int) -> Bool {
+    if !sqlitew_fts_shadow_exists(db, vtab, &"_stat") {
+        return true;
+    }
+    let stat = sqlitew_fts_shadow_table(db, vtab, &"_stat");
+    db.error = "";
+    let rows = sqlitew_scan_rows(db, &stat);
+    if db.error.len() > 0 {
+        return false;
+    }
+    var totals: List<Int> = [];
+    var i = 0;
+    while i < vtab.columns.len() + 2 {
+        totals.push(0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < rows.len() {
+        if rows[i].rowid == 0 && rows[i].values.len() > 1 {
+            let parsed = sqlitew_fts_read_le_varints(
+                &rows[i].values[1].s);
+            var k = 0;
+            while k < parsed.len()
+                    && k < totals.len() {
+                totals[k] = parsed[k];
+                k = k + 1;
+            }
+        }
+        i = i + 1;
+    }
+    totals[0] = totals[0] + doc_delta;
+    i = 0;
+    while i < size_deltas.len()
+            && i + 1 < totals.len() - 1 {
+        totals[i + 1] = totals[i + 1] + size_deltas[i];
+        i = i + 1;
+    }
+    totals[totals.len() - 1] =
+        totals[totals.len() - 1] + text_delta;
+    i = 0;
+    while i < totals.len() {
+        if totals[i] < 0 {
+            totals[i] = 0;
+        }
+        i = i + 1;
+    }
+    if !sqlitew_fts_delete_shadow_key(
+            db, vtab, &"_stat", 0) {
+        return false;
+    }
+    var pieces: List<String> = [];
+    i = 0;
+    while i < totals.len() {
+        pieces.push(sqlitew_fts_le_varint(totals[i]));
+        i = i + 1;
+    }
+    var values: List<SqliteValue> = [];
+    values.push(sqlitew_int(0));
+    values.push(sqlitew_blob(
+        &sqlitew_join_pieces(pieces)));
+    return sqlitew_fts_insert_shadow(
+        db, vtab, &"_stat", &values);
+}
+// Append one segment (ordinary + prefix levels) for
+// a document set, FTS4 form.
+fn sqlitew_fts4_append(db: &mut SqliteWDb,
+                       vtab: &SqliteWVtab,
+                       options: &SqliteWFtsOptions,
+                       docs: &List<SqliteWFtsDoc>,
+                       delete_markers: Bool) -> Bool {
+    let entries = sqlitew_fts_entries_from_postings(
+        &sqlitew_fts_postings(options, vtab, docs, &"", 0),
+        &"full", true, delete_markers);
+    if entries.len() > 0 {
+        let root = sqlitew_fts4_segment(&entries);
+        let idx = sqlitew_fts4_next_idx(db, vtab, 0);
+        if !sqlitew_fts4_insert_segdir(
+                db, vtab, 0, idx, &root) {
+            return false;
+        }
+    }
+    var i = 0;
+    while i < options.prefix.len() {
+        let prefix_entries =
+            sqlitew_fts_entries_from_postings(
+                &sqlitew_fts_postings(options, vtab, docs,
+                    &"", options.prefix[i]),
+                &"full", true, delete_markers);
+        if prefix_entries.len() > 0 {
+            let root = sqlitew_fts4_segment(
+                &prefix_entries);
+            // Prefix levels are 1024, 2048, ... in
+            // prefix-option order (not by length).
+            let level = (i + 1) * 1024;
+            let idx = sqlitew_fts4_next_idx(
+                db, vtab, level);
+            if !sqlitew_fts4_insert_segdir(
+                    db, vtab, level, idx, &root) {
+                return false;
+            }
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// Rebuild the whole FTS4/FTS3 index from documents.
+fn sqlitew_fts4_rebuild(db: &mut SqliteWDb,
+                        vtab: &SqliteWVtab,
+                        options: &SqliteWFtsOptions,
+                        docs: &List<SqliteWFtsDoc>)
+        -> Bool {
+    if !sqlitew_fts_clear_shadow(db, vtab, &"_segdir")
+            || !sqlitew_fts_clear_shadow(
+                db, vtab, &"_segments") {
+        return false;
+    }
+    if sqlitew_fts_shadow_exists(db, vtab, &"_docsize") {
+        if !sqlitew_fts_clear_shadow(
+                db, vtab, &"_docsize") {
+            return false;
+        }
+    }
+    if sqlitew_fts_shadow_exists(db, vtab, &"_stat") {
+        if !sqlitew_fts_clear_shadow(db, vtab, &"_stat") {
+            return false;
+        }
+    }
+    var totals: List<Int> = [];
+    var i = 0;
+    while i < vtab.columns.len() {
+        totals.push(0);
+        i = i + 1;
+    }
+    var text_total = 0;
+    i = 0;
+    while i < docs.len() {
+        let info = sqlitew_fts_doc_info(
+            options, vtab, &docs[i]);
+        var k = 0;
+        while k < totals.len() {
+            totals[k] = totals[k] + info.sizes[k];
+            k = k + 1;
+        }
+        text_total = text_total + info.text_len;
+        if options.has_docsize
+                && sqlitew_fts_shadow_exists(
+                    db, vtab, &"_docsize") {
+            var values: List<SqliteValue> = [];
+            values.push(sqlitew_int(docs[i].rowid));
+            values.push(sqlitew_blob(
+                &sqlitew_fts_docsize_blob(
+                    &info.sizes, true)));
+            if !sqlitew_fts_insert_shadow(
+                    db, vtab, &"_docsize", &values) {
+                return false;
+            }
+        }
+        i = i + 1;
+    }
+    if sqlitew_fts_shadow_exists(db, vtab, &"_stat") {
+        var pieces: List<String> = [];
+        pieces.push(sqlitew_fts_le_varint(docs.len()));
+        i = 0;
+        while i < totals.len() {
+            pieces.push(sqlitew_fts_le_varint(totals[i]));
+            i = i + 1;
+        }
+        pieces.push(sqlitew_fts_le_varint(text_total));
+        var values: List<SqliteValue> = [];
+        values.push(sqlitew_int(0));
+        values.push(sqlitew_blob(
+            &sqlitew_join_pieces(pieces)));
+        if !sqlitew_fts_insert_shadow(
+                db, vtab, &"_stat", &values) {
+            return false;
+        }
+    }
+    return sqlitew_fts4_append(
+        db, vtab, options, docs, false);
+}
+
+// ---- FTS DML ----
+
+// Build a document from insert values; rowid_missing
+// reports an auto-assigned rowid is needed. The
+// table name itself as a column is the FTS5 special
+// insert column ('delete' / 'rebuild' / ...), which
+// this structured API refuses by name.
+struct SqliteWFtsBuilt {
+    ok: Bool,
+    error: String,
+    doc: SqliteWFtsDoc,
+    rowid_missing: Bool
+}
+fn sqlitew_fts_copy_built(built: &SqliteWFtsBuilt)
+        -> SqliteWFtsBuilt {
+    return SqliteWFtsBuilt {
+        ok: built.ok,
+        error: built.error.slice(0, built.error.len()),
+        doc: sqlitew_fts_copy_doc(&built.doc),
+        rowid_missing: built.rowid_missing
+    };
+}
+fn sqlitew_fts_build_doc(vtab: &SqliteWVtab,
+                         col_names: &List<String>,
+                         values: &List<SqliteValue>,
+                         full_row: Bool)
+        -> SqliteWFtsBuilt {
+    var out = SqliteWFtsBuilt {
+        ok: false, error: "",
+        doc: SqliteWFtsDoc { rowid: 0, values: [] },
+        rowid_missing: true
+    };
+    var slots: List<SqliteValue> = [];
+    var present: List<Bool> = [];
+    var i = 0;
+    while i < vtab.columns.len() {
+        slots.push(sqlitew_null());
+        present.push(false);
+        i = i + 1;
+    }
+    if full_row {
+        if values.len() != vtab.columns.len() {
+            out.error = "table " + vtab.name + " has "
+                + to_string(vtab.columns.len())
+                + " columns but "
+                + to_string(values.len())
+                + " values were supplied";
+            return sqlitew_fts_copy_built(&out);
+        }
+        i = 0;
+        while i < values.len() {
+            slots[i] = sqlitew_copy_value(&values[i]);
+            present[i] = true;
+            i = i + 1;
+        }
+    } else {
+        if col_names.len() != values.len() {
+            out.error = "column count does not match "
+                + "value count";
+            return sqlitew_fts_copy_built(&out);
+        }
+        i = 0;
+        while i < col_names.len() {
+            if sqlitew_name_eq(&col_names[i], &vtab.name) {
+                out.error = "FTS special insert into "
+                    + vtab.name
+                    + " is not supported by this writer";
+                return sqlitew_fts_copy_built(&out);
+            }
+            var at = 0 - 1;
+            var k = 0;
+            while k < vtab.columns.len() {
+                if sqlitew_name_eq(&col_names[i],
+                        &vtab.columns[k]) {
+                    at = k;
+                }
+                k = k + 1;
+            }
+            if at >= 0 {
+                if present[at] {
+                    out.error = "duplicate column: "
+                        + col_names[i];
+                    return sqlitew_fts_copy_built(&out);
+                }
+                present[at] = true;
+                slots[at] = sqlitew_copy_value(&values[i]);
+            } else if sqlitew_name_eq(
+                    &col_names[i], &"rowid")
+                    || sqlitew_name_eq(
+                        &col_names[i], &"docid") {
+                if !out.rowid_missing {
+                    out.error = "duplicate column: "
+                        + col_names[i];
+                    return sqlitew_fts_copy_built(&out);
+                }
+                if sqlitew_is_null(&values[i]) {
+                    // NULL rowid auto-assigns, as in
+                    // SQLite.
+                } else if &values[i].kind == &"int" {
+                    out.doc.rowid = values[i].i;
+                    out.rowid_missing = false;
+                } else {
+                    out.error = "datatype mismatch";
+                    return sqlitew_fts_copy_built(&out);
+                }
+            } else {
+                out.error = "table " + vtab.name
+                    + " has no column named "
+                    + col_names[i];
+                return sqlitew_fts_copy_built(&out);
+            }
+            i = i + 1;
+        }
+    }
+    out.doc.values = slots;
+    out.ok = true;
+    return SqliteWFtsBuilt {
+        ok: true, error: "",
+        doc: sqlitew_fts_copy_doc(&out.doc),
+        rowid_missing: out.rowid_missing
+    };
+}
+// Largest rowid in the docsize shadow (external /
+// contentless auto-assign + duplicate detection);
+// found=false when there is no docsize shadow.
+struct SqliteWFtsRowidScan {
+    found: Bool,
+    max_rowid: Int,
+    exists: Bool
+}
+fn sqlitew_fts_docsize_scan(db: &mut SqliteWDb,
+                            vtab: &SqliteWVtab,
+                            rowid: Int)
+        -> SqliteWFtsRowidScan {
+    var out = SqliteWFtsRowidScan {
+        found: false, max_rowid: 0, exists: false
+    };
+    if !sqlitew_fts_shadow_exists(db, vtab, &"_docsize") {
+        return out;
+    }
+    let shadow = sqlitew_fts_shadow_table(
+        db, vtab, &"_docsize");
+    db.error = "";
+    let rows = sqlitew_scan_rows(db, &shadow);
+    if db.error.len() > 0 {
+        return out;
+    }
+    out.found = true;
+    var i = 0;
+    while i < rows.len() {
+        if i == 0 || rows[i].rowid > out.max_rowid {
+            out.max_rowid = rows[i].rowid;
+        }
+        if rows[i].rowid == rowid {
+            out.exists = true;
+        }
+        i = i + 1;
+    }
+    if rows.len() == 0 {
+        out.max_rowid = 0;
+    }
+    db.error = "";
+    return out;
+}
+fn sqlitew_fts_insert_inner(db: &mut SqliteWDb,
+                            vtab: &SqliteWVtab,
+                            col_names: &List<String>,
+                            values: &List<SqliteValue>,
+                            full_row: Bool)
+        -> SqliteWResult {
+    let options = sqlitew_fts_parse_options(vtab);
+    if !options.ok {
+        return sqlitew_result_error(&options.error);
+    }
+    let built = sqlitew_fts_build_doc(
+        vtab, col_names, values, full_row);
+    if !built.ok {
+        return sqlitew_result_error(&built.error);
+    }
+    var doc = sqlitew_fts_copy_doc(&built.doc);
+    let module_upper = sqlitew_sql_upper(&vtab.module_name);
+    if vtab.content_table.len() == 0 {
+        // Normal content: mutate + rebuild.
+        let read = sqlitew_fts_read_docs(db, vtab);
+        if !read.ok {
+            return sqlitew_result_error(&read.error);
+        }
+        var docs: List<SqliteWFtsDoc> = [];
+        var max_rowid = 0;
+        var i = 0;
+        while i < read.docs.len() {
+            docs.push(sqlitew_fts_copy_doc(
+                &read.docs[i]));
+            if i == 0
+                    || read.docs[i].rowid > max_rowid {
+                max_rowid = read.docs[i].rowid;
+            }
+            if !built.rowid_missing
+                    && read.docs[i].rowid == doc.rowid {
+                return sqlitew_result_error(
+                    &"constraint failed");
+            }
+            i = i + 1;
+        }
+        if built.rowid_missing {
+            doc.rowid = if docs.len() == 0 {
+                1
+            } else {
+                max_rowid + 1
+            };
+        }
+        var content_values: List<SqliteValue> = [];
+        content_values.push(sqlitew_int(doc.rowid));
+        i = 0;
+        while i < doc.values.len() {
+            content_values.push(sqlitew_copy_value(
+                &doc.values[i]));
+            i = i + 1;
+        }
+        if !sqlitew_fts_insert_shadow(
+                db, vtab, &"_content", &content_values) {
+            return sqlitew_result_error(&db.error);
+        }
+        docs.push(sqlitew_fts_copy_doc(&doc));
+        let rebuilt = if module_upper == "FTS5" {
+            sqlitew_fts5_rebuild(
+                db, vtab, &options, &docs)
+        } else {
+            sqlitew_fts4_rebuild(
+                db, vtab, &options, &docs)
+        };
+        if !rebuilt {
+            return sqlitew_result_error(&db.error);
+        }
+        return sqlitew_result_ok(doc.rowid, 1);
+    }
+    // External content / contentless: append a segment.
+    let scan = sqlitew_fts_docsize_scan(
+        db, vtab, doc.rowid);
+    if built.rowid_missing {
+        doc.rowid = scan.max_rowid + 1;
+        if scan.max_rowid == 0 {
+            doc.rowid = 1;
+        }
+    } else if scan.exists {
+        return sqlitew_result_error(&"constraint failed");
+    }
+    var docs: List<SqliteWFtsDoc> = [];
+    docs.push(sqlitew_fts_copy_doc(&doc));
+    let info = sqlitew_fts_doc_info(&options, vtab, &doc);
+    if module_upper == "FTS5" {
+        let entries = sqlitew_fts5_entries(
+            &options, vtab, &docs, false);
+        let packed = sqlitew_fts5_pack(&entries);
+        if !sqlitew_fts5_append_segments(
+                db, vtab, &packed) {
+            return sqlitew_result_error(&db.error);
+        }
+        if !sqlitew_fts5_adjust_averages(
+                db, vtab, 1, &info.sizes) {
+            return sqlitew_result_error(&db.error);
+        }
+    } else {
+        if !sqlitew_fts4_append(
+                db, vtab, &options, &docs, false) {
+            return sqlitew_result_error(&db.error);
+        }
+        if !sqlitew_fts4_adjust_stat(db, vtab, 1,
+                &info.sizes, info.text_len) {
+            return sqlitew_result_error(&db.error);
+        }
+    }
+    if options.has_docsize
+            && sqlitew_fts_shadow_exists(
+                db, vtab, &"_docsize") {
+        var docsize_values: List<SqliteValue> = [];
+        docsize_values.push(sqlitew_int(doc.rowid));
+        docsize_values.push(sqlitew_blob(
+            &sqlitew_fts_docsize_blob(&info.sizes,
+                module_upper != "FTS5")));
+        if !sqlitew_fts_insert_shadow(
+                db, vtab, &"_docsize", &docsize_values) {
+            return sqlitew_result_error(&db.error);
+        }
+    }
+    return sqlitew_result_ok(doc.rowid, 1);
+}
+
+// Batch insert (sqlitew_insert_many): one rebuild /
+// one appended segment for the whole statement instead
+// of one per row, so bulk FTS loads are not quadratic.
+fn sqlitew_fts_insert_many_inner(
+        db: &mut SqliteWDb, vtab: &SqliteWVtab,
+        rows: &List<List<SqliteValue>>)
+        -> SqliteWResult {
+    let options = sqlitew_fts_parse_options(vtab);
+    if !options.ok {
+        return sqlitew_result_error(&options.error);
+    }
+    var no_names: List<String> = [];
+    var docs: List<SqliteWFtsDoc> = [];
+    var missing: List<Bool> = [];
+    var i = 0;
+    while i < rows.len() {
+        let built = sqlitew_fts_build_doc(
+            vtab, &no_names, &rows[i], true);
+        if !built.ok {
+            return sqlitew_result_error(&built.error);
+        }
+        docs.push(sqlitew_fts_copy_doc(&built.doc));
+        missing.push(built.rowid_missing);
+        i = i + 1;
+    }
+    if docs.len() == 0 {
+        return sqlitew_result_ok(0, 0);
+    }
+    let module_upper = sqlitew_sql_upper(
+        &vtab.module_name);
+    if vtab.content_table.len() == 0 {
+        let read = sqlitew_fts_read_docs(db, vtab);
+        if !read.ok {
+            return sqlitew_result_error(&read.error);
+        }
+        var all: List<SqliteWFtsDoc> = [];
+        var max_rowid = 0;
+        var have_max = false;
+        i = 0;
+        while i < read.docs.len() {
+            all.push(sqlitew_fts_copy_doc(
+                &read.docs[i]));
+            if !have_max
+                    || read.docs[i].rowid > max_rowid {
+                max_rowid = read.docs[i].rowid;
+                have_max = true;
+            }
+            i = i + 1;
+        }
+        i = 0;
+        while i < docs.len() {
+            if missing[i] {
+                if have_max {
+                    docs[i].rowid = max_rowid + 1;
+                } else {
+                    docs[i].rowid = 1;
+                }
+            } else {
+                var j = 0;
+                while j < all.len() {
+                    if all[j].rowid == docs[i].rowid {
+                        return sqlitew_result_error(
+                            &"constraint failed");
+                    }
+                    j = j + 1;
+                }
+            }
+            if !have_max || docs[i].rowid > max_rowid {
+                max_rowid = docs[i].rowid;
+                have_max = true;
+            }
+            var content_values: List<SqliteValue> = [];
+            content_values.push(
+                sqlitew_int(docs[i].rowid));
+            var c = 0;
+            while c < docs[i].values.len() {
+                content_values.push(sqlitew_copy_value(
+                    &docs[i].values[c]));
+                c = c + 1;
+            }
+            if !sqlitew_fts_insert_shadow(db, vtab,
+                    &"_content", &content_values) {
+                return sqlitew_result_error(&db.error);
+            }
+            all.push(sqlitew_fts_copy_doc(&docs[i]));
+            i = i + 1;
+        }
+        let rebuilt = if module_upper == "FTS5" {
+            sqlitew_fts5_rebuild(
+                db, vtab, &options, &all)
+        } else {
+            sqlitew_fts4_rebuild(
+                db, vtab, &options, &all)
+        };
+        if !rebuilt {
+            return sqlitew_result_error(&db.error);
+        }
+        return sqlitew_result_ok(
+            docs[docs.len() - 1].rowid, docs.len());
+    }
+    // External / contentless: one appended segment.
+    var existing: List<Int> = [];
+    var max_rowid = 0;
+    if sqlitew_fts_shadow_exists(db, vtab, &"_docsize") {
+        let shadow = sqlitew_fts_shadow_table(
+            db, vtab, &"_docsize");
+        db.error = "";
+        let shadow_rows = sqlitew_scan_rows(db, &shadow);
+        if db.error.len() > 0 {
+            return sqlitew_result_error(&db.error);
+        }
+        i = 0;
+        while i < shadow_rows.len() {
+            existing.push(shadow_rows[i].rowid);
+            if i == 0
+                    || shadow_rows[i].rowid > max_rowid {
+                max_rowid = shadow_rows[i].rowid;
+            }
+            i = i + 1;
+        }
+        db.error = "";
+    }
+    i = 0;
+    while i < docs.len() {
+        if missing[i] {
+            docs[i].rowid = max_rowid + 1;
+            if max_rowid == 0 && existing.len() == 0 {
+                docs[i].rowid = 1;
+            }
+        } else {
+            var j = 0;
+            while j < existing.len() {
+                if existing[j] == docs[i].rowid {
+                    return sqlitew_result_error(
+                        &"constraint failed");
+                }
+                j = j + 1;
+            }
+        }
+        existing.push(docs[i].rowid);
+        if docs[i].rowid > max_rowid {
+            max_rowid = docs[i].rowid;
+        }
+        i = i + 1;
+    }
+    var size_totals: List<Int> = [];
+    i = 0;
+    while i < vtab.columns.len() {
+        size_totals.push(0);
+        i = i + 1;
+    }
+    var text_total = 0;
+    var infos: List<SqliteWFtsDocInfo> = [];
+    i = 0;
+    while i < docs.len() {
+        let info = sqlitew_fts_doc_info(
+            &options, vtab, &docs[i]);
+        var c = 0;
+        while c < size_totals.len() {
+            size_totals[c] =
+                size_totals[c] + info.sizes[c];
+            c = c + 1;
+        }
+        text_total = text_total + info.text_len;
+        infos.push(info);
+        i = i + 1;
+    }
+    if module_upper == "FTS5" {
+        let entries = sqlitew_fts5_entries(
+            &options, vtab, &docs, false);
+        let packed = sqlitew_fts5_pack(&entries);
+        if !sqlitew_fts5_append_segments(
+                db, vtab, &packed) {
+            return sqlitew_result_error(&db.error);
+        }
+        if !sqlitew_fts5_adjust_averages(
+                db, vtab, docs.len(), &size_totals) {
+            return sqlitew_result_error(&db.error);
+        }
+    } else {
+        if !sqlitew_fts4_append(
+                db, vtab, &options, &docs, false) {
+            return sqlitew_result_error(&db.error);
+        }
+        if !sqlitew_fts4_adjust_stat(db, vtab,
+                docs.len(), &size_totals, text_total) {
+            return sqlitew_result_error(&db.error);
+        }
+    }
+    if options.has_docsize
+            && sqlitew_fts_shadow_exists(
+                db, vtab, &"_docsize") {
+        i = 0;
+        while i < docs.len() {
+            var docsize_values: List<SqliteValue> = [];
+            docsize_values.push(
+                sqlitew_int(docs[i].rowid));
+            docsize_values.push(sqlitew_blob(
+                &sqlitew_fts_docsize_blob(
+                    &infos[i].sizes,
+                    module_upper != "FTS5")));
+            if !sqlitew_fts_insert_shadow(db, vtab,
+                    &"_docsize", &docsize_values) {
+                return sqlitew_result_error(&db.error);
+            }
+            i = i + 1;
+        }
+    }
+    return sqlitew_result_ok(
+        docs[docs.len() - 1].rowid, docs.len());
+}
+fn sqlitew_fts_doc_matches(vtab: &SqliteWVtab,
+                           doc: &SqliteWFtsDoc,
+                           where_at: Int, op: Int,
+                           where_value: &SqliteValue,
+                           encoding: Int) -> Bool {
+    var value = sqlitew_int(doc.rowid);
+    if where_at >= 0 {
+        value = sqlitew_copy_value(&doc.values[where_at]);
+    }
+    if op == SQLITEW_OP_IS_NULL {
+        return sqlitew_is_null(&value);
+    }
+    if op == SQLITEW_OP_IS_NOT_NULL {
+        return !sqlitew_is_null(&value);
+    }
+    if sqlitew_is_null(&value)
+            || sqlitew_is_null(where_value) {
+        return false;
+    }
+    if op == DB_OP_CONTAINS {
+        return &value.kind == &"text"
+            && &where_value.kind == &"text"
+            && db_contains(&value.s, &where_value.s);
+    }
+    let cmp = sqlitew_value_compare_encoding(
+        &value, where_value, &"", encoding);
+    if op == DB_OP_EQ { return cmp == 0; }
+    if op == DB_OP_NE { return cmp != 0; }
+    if op == DB_OP_LT { return cmp < 0; }
+    if op == DB_OP_LE { return cmp <= 0; }
+    if op == DB_OP_GT { return cmp > 0; }
+    if op == DB_OP_GE { return cmp >= 0; }
+    return false;
+}
+fn sqlitew_fts_modify_inner(db: &mut SqliteWDb,
+                            vtab: &SqliteWVtab,
+                            where_col: &String, op: Int,
+                            where_value: &SqliteValue,
+                            set_cols: &List<String>,
+                            set_values: &List<SqliteValue>,
+                            is_delete: Bool)
+        -> SqliteWResult {
+    let options = sqlitew_fts_parse_options(vtab);
+    if !options.ok {
+        return sqlitew_result_error(&options.error);
+    }
+    let module_upper = sqlitew_sql_upper(&vtab.module_name);
+    if vtab.content_table == "-" {
+        return sqlitew_result_error(
+            &((if is_delete {
+                    "cannot DELETE from contentless "
+                } else {
+                    "cannot UPDATE contentless "
+                })
+                + sqlitew_sql_upper(&vtab.module_name)
+                    .slice(0, 4)
+                + " table: " + vtab.name));
+    }
+    var where_at = 0 - 2;
+    var k = 0;
+    while k < vtab.columns.len() {
+        if sqlitew_name_eq(where_col, &vtab.columns[k]) {
+            where_at = k;
+        }
+        k = k + 1;
+    }
+    if where_at == 0 - 2
+            && !sqlitew_name_eq(where_col, &"rowid")
+            && !sqlitew_name_eq(where_col, &"docid") {
+        return sqlitew_result_error(
+            &("no such column: "
+                + where_col.slice(0, where_col.len())));
+    }
+    // Resolve set columns (rowid/docid = -2).
+    var set_at: List<Int> = [];
+    k = 0;
+    while k < set_cols.len() {
+        var at = 0 - 1;
+        var m = 0;
+        while m < vtab.columns.len() {
+            if sqlitew_name_eq(&set_cols[k],
+                    &vtab.columns[m]) {
+                at = m;
+            }
+            m = m + 1;
+        }
+        if at < 0 && (sqlitew_name_eq(&set_cols[k], &"rowid")
+                || sqlitew_name_eq(
+                    &set_cols[k], &"docid")) {
+            at = 0 - 2;
+        }
+        if at == 0 - 1 {
+            return sqlitew_result_error(
+                &("table " + vtab.name
+                    + " has no column named "
+                    + set_cols[k]));
+        }
+        set_at.push(at);
+        k = k + 1;
+    }
+    let read = sqlitew_fts_read_docs(db, vtab);
+    if !read.ok {
+        return sqlitew_result_error(&read.error);
+    }
+    var kept: List<SqliteWFtsDoc> = [];
+    var removed: List<SqliteWFtsDoc> = [];
+    var added: List<SqliteWFtsDoc> = [];
+    var changes = 0;
+    var i = 0;
+    while i < read.docs.len() {
+        var doc = sqlitew_fts_copy_doc(&read.docs[i]);
+        if sqlitew_fts_doc_matches(vtab, &doc, where_at,
+                op, where_value, db.text_encoding) {
+            changes = changes + 1;
+            removed.push(sqlitew_fts_copy_doc(&doc));
+            if !is_delete {
+                var s = 0;
+                while s < set_at.len() {
+                    if set_at[s] == 0 - 2 {
+                        if sqlitew_is_null(
+                                &set_values[s])
+                                || &set_values[s].kind
+                                    != &"int" {
+                            return sqlitew_result_error(
+                                &"datatype mismatch");
+                        }
+                        doc.rowid = set_values[s].i;
+                    } else {
+                        doc.values[set_at[s]] =
+                            sqlitew_copy_value(
+                                &set_values[s]);
+                    }
+                    s = s + 1;
+                }
+                added.push(sqlitew_fts_copy_doc(&doc));
+                kept.push(sqlitew_fts_copy_doc(&doc));
+            }
+        } else {
+            kept.push(sqlitew_fts_copy_doc(&doc));
+        }
+        i = i + 1;
+    }
+    if changes == 0 {
+        return sqlitew_result_ok(0, 0);
+    }
+    // Duplicate rowids after an update.
+    i = 0;
+    while i < kept.len() {
+        var j = i + 1;
+        while j < kept.len() {
+            if kept[i].rowid == kept[j].rowid {
+                return sqlitew_result_error(
+                    &"constraint failed");
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    if vtab.content_table.len() == 0 {
+        // Normal content: rewrite changed content rows
+        // and rebuild.
+        i = 0;
+        while i < removed.len() {
+            if !sqlitew_fts_delete_shadow_key(db, vtab,
+                    &"_content", removed[i].rowid) {
+                return sqlitew_result_error(&db.error);
+            }
+            i = i + 1;
+        }
+        i = 0;
+        while i < added.len() {
+            var content_values: List<SqliteValue> = [];
+            content_values.push(
+                sqlitew_int(added[i].rowid));
+            var c = 0;
+            while c < added[i].values.len() {
+                content_values.push(sqlitew_copy_value(
+                    &added[i].values[c]));
+                c = c + 1;
+            }
+            if !sqlitew_fts_insert_shadow(db, vtab,
+                    &"_content", &content_values) {
+                return sqlitew_result_error(&db.error);
+            }
+            i = i + 1;
+        }
+        let rebuilt = if module_upper == "FTS5" {
+            sqlitew_fts5_rebuild(
+                db, vtab, &options, &kept)
+        } else {
+            sqlitew_fts4_rebuild(
+                db, vtab, &options, &kept)
+        };
+        if !rebuilt {
+            return sqlitew_result_error(&db.error);
+        }
+        return sqlitew_result_ok(0, changes);
+    }
+    // External content: delete-marker segment for the
+    // old rows, insert segment for the new rows.
+    var size_deltas: List<Int> = [];
+    i = 0;
+    while i < vtab.columns.len() {
+        size_deltas.push(0);
+        i = i + 1;
+    }
+    var text_delta = 0;
+    i = 0;
+    while i < removed.len() {
+        let info = sqlitew_fts_doc_info(
+            &options, vtab, &removed[i]);
+        var c = 0;
+        while c < size_deltas.len() {
+            size_deltas[c] =
+                size_deltas[c] - info.sizes[c];
+            c = c + 1;
+        }
+        text_delta = text_delta - info.text_len;
+        i = i + 1;
+    }
+    i = 0;
+    while i < added.len() {
+        let info = sqlitew_fts_doc_info(
+            &options, vtab, &added[i]);
+        var c = 0;
+        while c < size_deltas.len() {
+            size_deltas[c] =
+                size_deltas[c] + info.sizes[c];
+            c = c + 1;
+        }
+        text_delta = text_delta + info.text_len;
+        i = i + 1;
+    }
+    if module_upper == "FTS5" {
+        let delete_entries = sqlitew_fts5_entries(
+            &options, vtab, &removed, true);
+        if !sqlitew_fts5_append_segments(db, vtab,
+                &sqlitew_fts5_pack(&delete_entries)) {
+            return sqlitew_result_error(&db.error);
+        }
+        if added.len() > 0 {
+            let entries = sqlitew_fts5_entries(
+                &options, vtab, &added, false);
+            if !sqlitew_fts5_append_segments(db, vtab,
+                    &sqlitew_fts5_pack(&entries)) {
+                return sqlitew_result_error(&db.error);
+            }
+        }
+        let doc_delta = added.len() - removed.len();
+        if !sqlitew_fts5_adjust_averages(
+                db, vtab, doc_delta, &size_deltas) {
+            return sqlitew_result_error(&db.error);
+        }
+    } else {
+        if !sqlitew_fts4_append(db, vtab, &options,
+                &removed, true) {
+            return sqlitew_result_error(&db.error);
+        }
+        if added.len() > 0
+                && !sqlitew_fts4_append(db, vtab,
+                    &options, &added, false) {
+            return sqlitew_result_error(&db.error);
+        }
+        let doc_delta = added.len() - removed.len();
+        if !sqlitew_fts4_adjust_stat(db, vtab, doc_delta,
+                &size_deltas, text_delta) {
+            return sqlitew_result_error(&db.error);
+        }
+    }
+    // Docsize rows follow the documents.
+    i = 0;
+    while i < removed.len() {
+        if !sqlitew_fts_delete_shadow_key(db, vtab,
+                &"_docsize", removed[i].rowid) {
+            return sqlitew_result_error(&db.error);
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < added.len() {
+        if options.has_docsize
+                && sqlitew_fts_shadow_exists(
+                    db, vtab, &"_docsize") {
+            let info = sqlitew_fts_doc_info(
+                &options, vtab, &added[i]);
+            var values: List<SqliteValue> = [];
+            values.push(sqlitew_int(added[i].rowid));
+            values.push(sqlitew_blob(
+                &sqlitew_fts_docsize_blob(&info.sizes,
+                    module_upper != "FTS5")));
+            if !sqlitew_fts_insert_shadow(db, vtab,
+                    &"_docsize", &values) {
+                return sqlitew_result_error(&db.error);
+            }
+        }
+        i = i + 1;
+    }
+    return sqlitew_result_ok(0, changes);
+}
+
 // ---- virtual table DDL ----
 
 fn sqlitew_vtab_shadow_create(db: &mut SqliteWDb,
@@ -30167,6 +33891,13 @@ fn sqlitew_vtab_validate_create(vtab: &SqliteWVtab)
         if vtab.columns.len() == 0 {
             return "vtable constructor failed: "
                 + vtab.name;
+        }
+        // content_rowid is an FTS5-only parameter;
+        // SQLite refuses it for fts4/fts3.
+        if vtab.content_rowid.len() > 0 {
+            return "unrecognized parameter: "
+                + "content_rowid='"
+                + vtab.content_rowid + "'";
         }
         return "";
     }
@@ -30340,14 +34071,18 @@ fn sqlitew_create_virtual_inner(db: &mut SqliteWDb,
                 return false;
             }
         }
-        var docsize_cols: List<SqliteWColumn> = [];
-        docsize_cols.push(sqlitew_vtab_pk_column(
-            &"id", &"INTEGER"));
-        docsize_cols.push(sqlitew_column(&"sz", &"BLOB"));
-        if !sqlitew_vtab_shadow_create(db,
-                &(name.slice(0, name.len()) + "_docsize"),
-                docsize_cols, &no_pk, false) {
-            return false;
+        if sqlitew_fts_parse_options(&vtab).has_docsize {
+            var docsize_cols: List<SqliteWColumn> = [];
+            docsize_cols.push(sqlitew_vtab_pk_column(
+                &"id", &"INTEGER"));
+            docsize_cols.push(sqlitew_column(
+                &"sz", &"BLOB"));
+            if !sqlitew_vtab_shadow_create(db,
+                    &(name.slice(0, name.len())
+                        + "_docsize"),
+                    docsize_cols, &no_pk, false) {
+                return false;
+            }
         }
         var config_cols: List<SqliteWColumn> = [];
         config_cols.push(sqlitew_column(&"k", &""));
@@ -30443,16 +34178,19 @@ fn sqlitew_create_virtual_inner(db: &mut SqliteWDb,
             return false;
         }
         if module_upper == "FTS4" {
-            var docsize_cols: List<SqliteWColumn> = [];
-            docsize_cols.push(sqlitew_vtab_pk_column(
-                &"docid", &"INTEGER"));
-            docsize_cols.push(sqlitew_column(
-                &"size", &"BLOB"));
-            if !sqlitew_vtab_shadow_create(db,
-                    &(name.slice(0, name.len())
-                        + "_docsize"),
-                    docsize_cols, &no_pk, false) {
-                return false;
+            if sqlitew_fts_parse_options(
+                    &vtab).has_docsize {
+                var docsize_cols: List<SqliteWColumn> = [];
+                docsize_cols.push(sqlitew_vtab_pk_column(
+                    &"docid", &"INTEGER"));
+                docsize_cols.push(sqlitew_column(
+                    &"size", &"BLOB"));
+                if !sqlitew_vtab_shadow_create(db,
+                        &(name.slice(0, name.len())
+                            + "_docsize"),
+                        docsize_cols, &no_pk, false) {
+                    return false;
+                }
             }
             var stat_cols: List<SqliteWColumn> = [];
             stat_cols.push(sqlitew_vtab_pk_column(
@@ -30917,4 +34655,172 @@ fn sqlitew_wal_shm_recover_stale(path: &String) -> String {
     }
     return info.classification.slice(
         0, info.classification.len());
+}
+
+// ---- closure batch 29: paged/lazy reader bridge ----
+//
+// The lazy reader itself lives in db.yev (SqliteLazyDb):
+// open reads only headers, pages are fetched on demand
+// through a bounded LRU cache, and WAL pages are found
+// through a frame index built from frame headers (the
+// checksum chain streams once, discarding pages, before
+// the first page is served). These bridges connect it to
+// the writer: a registered reader variant holding a -shm
+// read mark, and explicit materialisation into a writer
+// handle when mutation is wanted. Existing open paths
+// are unchanged.
+
+// Lazy reader handle with a page cache of
+// `cache_capacity` pages (0 = no cache). Unregistered:
+// a foreign WAL checkpoint/truncate can invalidate the
+// frame offsets of a WAL snapshot.
+fn sqlitew_open_lazy(path: &String,
+                     cache_capacity: Int) -> SqliteLazyDb {
+    return sqlite_lazy_open_cache(path, cache_capacity);
+}
+// Lazy reader that first registers a WAL read mark/slot
+// in the live -shm wal-index (held in the handle,
+// released by sqlite_lazy_close), so foreign
+// checkpoint/restart/truncate respect the snapshot --
+// the lazy counterpart of sqlitew_open_reader. A WAL
+// database with no live wal-index is refused by name, as
+// sqlitew_open_reader refuses it; a non-WAL database
+// opens unregistered. busy_ms bounds the wal-index lock
+// wait. Registration happens before the lazy open so the
+// snapshot the index is built from cannot be truncated
+// away underneath it.
+fn sqlitew_open_lazy_reader(path: &String,
+                            cache_capacity: Int,
+                            busy_ms: Int) -> SqliteLazyDb {
+    var wal_mode = false;
+    let stat = io_stat(path, true);
+    if stat.len() >= 3 && stat[0] == 0 && stat[2] >= 20 {
+        match io_read_range(path, 18, 2) {
+            Ok(versions) => {
+                if versions.len() == 2
+                        && versions.byte_at(0) == 2
+                        && versions.byte_at(1) == 2 {
+                    wal_mode = true;
+                }
+            },
+            Err(errno) => {
+                return sqlite_lazy_error(path,
+                    &"cannot read database header");
+            }
+        };
+    } else {
+        let wal_path = path.slice(0, path.len()) + "-wal";
+        let wal_stat = io_stat(&wal_path, true);
+        if wal_stat.len() >= 3 && wal_stat[0] == 0
+                && wal_stat[2] > 0 {
+            wal_mode = true;
+        }
+    }
+    var reader_fd = 0 - 1;
+    var reader_slot = 0 - 1;
+    if wal_mode {
+        let reader = sqlitew_wal_reader_register_path(
+            path, busy_ms);
+        if !reader.ok {
+            return sqlite_lazy_error(path, &reader.error);
+        }
+        reader_fd = reader.fd;
+        reader_slot = reader.slot;
+    }
+    var db = sqlite_lazy_open_cache(path, cache_capacity);
+    if db.ok {
+        db.reader_fd = reader_fd;
+        db.reader_slot = reader_slot;
+    } else if reader_fd >= 0 {
+        io_close_fd(reader_fd);
+    }
+    return db;
+}
+// Release a lazy handle's registered read mark early
+// (sqlite_lazy_close also releases it).
+fn sqlitew_lazy_release_reader(db: &mut SqliteLazyDb)
+        -> Unit {
+    if db.reader_fd >= 0 {
+        io_close_fd(db.reader_fd);
+        db.reader_fd = 0 - 1;
+        db.reader_slot = 0 - 1;
+    }
+}
+// Materialise a lazy handle into a writer handle: every
+// page is fetched through the lazy cache (this is the
+// explicit whole-image step, counted in the lazy
+// handle's counters), the WAL is verified first, and any
+// registered read mark is released -- the writer handle
+// then behaves exactly like sqlitew_open's, including
+// WAL salts/checksums/valid bytes for the next commit
+// and the main-file change counter for stale-WAL
+// detection.
+fn sqlitew_lazy_to_writer(lazy: &mut SqliteLazyDb)
+        -> SqliteWDb {
+    let path = lazy.path.slice(0, lazy.path.len());
+    if lazy.closed || !lazy.ok {
+        let message = if lazy.error.len() > 0 {
+            lazy.error.slice(0, lazy.error.len())
+        } else {
+            "lazy database is not open"
+        };
+        return sqlitew_db_error(&path, &message);
+    }
+    if !sqlite_lazy_verify_wal(lazy) {
+        let message = lazy.error.slice(
+            0, lazy.error.len());
+        return sqlitew_db_error(&path, &message);
+    }
+    var pages: List<String> = [];
+    var pgno = 1;
+    while pgno <= lazy.page_count {
+        let page = sqlite_lazy_page(lazy, pgno);
+        if page.len() != lazy.page_size {
+            let message = lazy.error.slice(
+                0, lazy.error.len());
+            return sqlitew_db_error(&path, &message);
+        }
+        pages.push(page.slice(0, page.len()));
+        pgno = pgno + 1;
+    }
+    sqlitew_lazy_release_reader(lazy);
+    var db = sqlitew_db_error(&path, &"");
+    db.ok = true;
+    db.error = "";
+    db.page_size = lazy.page_size;
+    db.reserved = lazy.reserved;
+    db.pages = pages;
+    db.committed_pages = sqlitew_copy_pages(&db.pages);
+    db.committed_exists = true;
+    db.change_counter = lazy.header.change_counter;
+    db.schema_cookie = lazy.header.schema_cookie;
+    db.freelist_trunk = lazy.header.freelist_trunk_page;
+    db.freelist_count = lazy.header.freelist_count;
+    db.user_version = lazy.header.user_version;
+    db.application_id = lazy.header.application_id;
+    db.text_encoding = lazy.header.text_encoding;
+    db.largest_root_page = lazy.header.largest_root_page;
+    db.auto_vacuum = 0;
+    if lazy.header.incremental_vacuum != 0 {
+        db.auto_vacuum = 2;
+    } else if lazy.header.largest_root_page != 0 {
+        db.auto_vacuum = 1;
+    }
+    db.main_change_counter = lazy.main_change_counter;
+    if lazy.wal_mode {
+        db.journal_mode = "wal";
+        db.wal_salt1 = lazy.wal_salt1;
+        db.wal_salt2 = lazy.wal_salt2;
+        db.wal_checkpoint_seq = lazy.wal_checkpoint_seq;
+        db.wal_checksum1 = lazy.wal_checksum1;
+        db.wal_checksum2 = lazy.wal_checksum2;
+        db.wal_valid_bytes = lazy.wal_valid_bytes;
+        db.wal_frames = lazy.wal_valid_frames;
+        db.wal_big_endian = lazy.wal_big_endian;
+        if !lazy.wal_header_valid {
+            db.wal_valid_bytes = 0;
+            db.wal_frames = 0;
+        }
+    }
+    return db;
 }
