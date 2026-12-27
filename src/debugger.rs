@@ -24,10 +24,9 @@
 //! arguments and return values too.
 //!
 //! Boundaries (documented in docs/deepen8-debugger.md):
-//! reference-returning, generator and variadic functions,
-//! generator methods, and generic functions whose type
-//! parameter appears only in the return type are reported
-//! as skipped.
+//! reference-returning and variadic free functions are
+//! reported as skipped (closure27-e closed the generator,
+//! generator-method and return-only-generic cases below).
 //! Closure11: `set` also works on parameters (shadowed by
 //! mutable copies in the instrumented body, since YEV
 //! parameters are immutable) and on scalar/String fields
@@ -41,8 +40,11 @@
 //! trick), and DAP `setVariable` on top of the same
 //! settable registry the REPL uses. Values render for scalars,
 //! String, Char, List<scalar>, Option<scalar>, tuples of
-//! renderable elements and structs one field level deep —
-//! anything else renders as `<Type>` rather than a fake value.
+//! renderable elements and structs one field level deep;
+//! closure27-e renders generic/enum/class/container values
+//! concretely through the `debug_render` builtin (decided at
+//! monomorphization, depth-capped, `<Type>` only for handles
+//! and other opaque values) rather than a fake `<T>`.
 //! Closure15: the event stream is serialized across threads.
 //! Every marker emission (and, in debug mode, the wait for the
 //! host's `go`) runs under a token-channel lock spliced into
@@ -50,17 +52,19 @@
 //! cannot interleave on a line or race reading the host
 //! command channel; a paused thread holds the lock, so other
 //! threads stop at their next event (all-threads-stopped at
-//! event boundaries, as DAP reports). There is still no
-//! per-thread identity in events (the language has no
-//! thread-id surface), so the host stack is the serialized
-//! event order, not a per-thread stack, and non-instrumented
-//! program output can still interleave with markers. Remote
+//! event boundaries, as DAP reports). Closure27-e: every
+//! event carries the OS thread id (`io_thread_id()`, gettid),
+//! and the REPL/DAP/trace hosts keep per-thread stacks, so
+//! frames, stepping depth and DAP thread ids are per-thread;
+//! non-instrumented program output can still interleave with
+//! markers. Remote
 //! debugging is DAP over TCP on loopback only
 //! (`yevc dap --listen 127.0.0.1:<port>`); device debugging
 //! stays with the final phone stage. Closure16: generic
 //! (type parameters inferable from parameters) and async
 //! free functions wrap like plain ones (generic values
-//! render as `<T>`); methods instrument in place in debug
+//! rendered as `<T>` until closure27-e); methods instrument
+//! in place in debug
 //! mode (enter + line events, no exit -- the host
 //! reconciles its stack when the caller resumes, and a
 //! recursive method's depth is its outer call's);
@@ -72,12 +76,27 @@
 //! methods in place too -- enter event, then a deferred
 //! exit event (defer runs on every return path, so
 //! call counts and inclusive times are exact, recursive
-//! methods included; the exit carries no return value,
-//! which a defer cannot see). Closure18: generic, async,
-//! reference-returning and variadic methods instrument
-//! in place in debug and trace/profile like plain
-//! methods (no wrapper, so no calling convention to
-//! reproduce); generator methods stay skipped by name.
+//! methods included; the exit carried no return value
+//! until closure27-e captured it at each return site).
+//! Closure18: generic, async, reference-returning and
+//! variadic methods instrument in place in debug and
+//! trace/profile like plain methods (no wrapper, so no
+//! calling convention to reproduce); generator methods
+//! stayed skipped until closure27-e. Closure27-e: eager
+//! generator methods/functions instrument like plain ones
+//! and lazy ones instrument their producer under the
+//! generator's name (the pause parks the producer while
+//! the consumer blocks in `next()`, serialized by the
+//! event lock); generic free functions whose type
+//! parameter appears only in the return type wrap by
+//! passing explicit type arguments to the original;
+//! `set` reaches `self`/reference-parameter fields
+//! (write-through for `&mut`, a shadow copy for owned
+//! `self` and scalar/String reference parameters, whose
+//! caller variable the language ABI cannot write through;
+//! shared `&self`/`&param` fields stay unsettable); trace
+//! method exits carry the rendered return value captured
+//! at return/tail/`?` sites.
 
 use crate::ast::*;
 use crate::diag::Span;
@@ -127,6 +146,11 @@ struct Ctx {
     enums: HashMap<String, (Vec<String>, Vec<(String, Vec<TypeExpr>)>)>,
     lines: Vec<(usize, String, usize)>,
     settable: HashMap<(usize, String, usize), Vec<(String, String)>>,
+    /// Type parameters of the function/method currently
+    /// being instrumented (closure27-e): a value whose
+    /// type mentions one renders through `debug_render`,
+    /// which monomorphization resolves concretely.
+    generic_params: HashSet<String>,
 }
 
 #[derive(Clone)]
@@ -134,6 +158,9 @@ struct VarInfo {
     name: String,
     ty: Option<TypeExpr>,
     mutable: bool,
+    /// Assignment/render place when it differs from the
+    /// display name (owned `self` shadow, closure27-e).
+    place: Option<String>,
 }
 
 fn named(name: &str, span: Span) -> TypeExpr {
@@ -393,6 +420,330 @@ fn concat(span: Span, parts: Vec<Expr>) -> Expr {
     acc
 }
 
+/// Give every synthetic expression node a distinct
+/// column on the same line. Marker/render expressions
+/// are built with the enclosing function span for every
+/// node; sharing that span across literals, calls and
+/// field accesses corrupts a lazy-generator producer
+/// frame (closure27-e), while the same code written in
+/// source (distinct spans) runs correctly.
+fn uniquify_type(ty: &mut TypeExpr, base: Span, next: &mut usize) {
+    let span = Span::new(base.line, base.col + *next);
+    *next += 1;
+    match ty {
+        TypeExpr::Named(_, s) => *s = span,
+        TypeExpr::Option(inner, s) | TypeExpr::List(inner, s) => {
+            *s = span;
+            uniquify_type(inner, base, next);
+        }
+        TypeExpr::Result(a, b, s) => {
+            *s = span;
+            uniquify_type(a, base, next);
+            uniquify_type(b, base, next);
+        }
+        TypeExpr::Tuple(elems, s) => {
+            *s = span;
+            for elem in elems {
+                uniquify_type(elem, base, next);
+            }
+        }
+        TypeExpr::Generic(_, args, s) => {
+            *s = span;
+            for arg in args {
+                uniquify_type(arg, base, next);
+            }
+        }
+        TypeExpr::Fn(params, ret, s) => {
+            *s = span;
+            for param in params {
+                uniquify_type(param, base, next);
+            }
+            uniquify_type(ret, base, next);
+        }
+        TypeExpr::Ref(_, inner, s) => {
+            *s = span;
+            uniquify_type(inner, base, next);
+        }
+    }
+}
+
+fn uniquify_block(block: &mut Block, base: Span, next: &mut usize) {
+    block.span = Span::new(base.line, base.col + *next);
+    *next += 1;
+    for stmt in &mut block.stmts {
+        uniquify_stmt(stmt, base, next);
+    }
+    if let Some(tail) = &mut block.tail {
+        uniquify_expr(tail, base, next);
+    }
+}
+
+fn uniquify_stmt(stmt: &mut Stmt, base: Span, next: &mut usize) {
+    let span = Span::new(base.line, base.col + *next);
+    *next += 1;
+    match stmt {
+        Stmt::Let {
+            span: s, ty, value, ..
+        } => {
+            *s = span;
+            if let Some(ty) = ty {
+                uniquify_type(ty, base, next);
+            }
+            uniquify_expr(value, base, next);
+        }
+        Stmt::Assign {
+            place,
+            value,
+            span: s,
+            ..
+        } => {
+            *s = span;
+            uniquify_expr(place, base, next);
+            uniquify_expr(value, base, next);
+        }
+        Stmt::Return(value, s) => {
+            *s = span;
+            if let Some(value) = value {
+                uniquify_expr(value, base, next);
+            }
+        }
+        Stmt::Break(_, s) | Stmt::Continue(_, s) => *s = span,
+        Stmt::Expr(e) => uniquify_expr(e, base, next),
+        Stmt::If {
+            cond,
+            then,
+            els,
+            span: s,
+        } => {
+            *s = span;
+            uniquify_expr(cond, base, next);
+            uniquify_block(then, base, next);
+            if let Some(els) = els {
+                match &mut **els {
+                    StmtOrBlock::Block(b) => uniquify_block(b, base, next),
+                    StmtOrBlock::If(stmt) => uniquify_stmt(stmt, base, next),
+                }
+            }
+        }
+        Stmt::While {
+            cond,
+            body,
+            span: s,
+            invariants,
+            variant,
+            ..
+        } => {
+            *s = span;
+            uniquify_expr(cond, base, next);
+            for invariant in invariants {
+                uniquify_expr(invariant, base, next);
+            }
+            if let Some(variant) = variant {
+                uniquify_expr(variant, base, next);
+            }
+            uniquify_block(body, base, next);
+        }
+        Stmt::For {
+            span: s,
+            from,
+            to,
+            body,
+            invariants,
+            variant,
+            ..
+        } => {
+            *s = span;
+            uniquify_expr(from, base, next);
+            uniquify_expr(to, base, next);
+            for invariant in invariants {
+                uniquify_expr(invariant, base, next);
+            }
+            if let Some(variant) = variant {
+                uniquify_expr(variant, base, next);
+            }
+            uniquify_block(body, base, next);
+        }
+        Stmt::ForEach {
+            span: s,
+            iter,
+            body,
+            invariants,
+            variant,
+            ..
+        } => {
+            *s = span;
+            uniquify_expr(iter, base, next);
+            for invariant in invariants {
+                uniquify_expr(invariant, base, next);
+            }
+            if let Some(variant) = variant {
+                uniquify_expr(variant, base, next);
+            }
+            uniquify_block(body, base, next);
+        }
+        Stmt::LetTuple { span: s, value, .. } => {
+            *s = span;
+            uniquify_expr(value, base, next);
+        }
+        _ => {}
+    }
+}
+
+fn uniquify_expr(e: &mut Expr, base: Span, next: &mut usize) {
+    e.span = Span::new(base.line, base.col + *next);
+    *next += 1;
+    match &mut e.kind {
+        ExprKind::Unary(_, inner)
+        | ExprKind::Field(inner, _)
+        | ExprKind::Try(inner)
+        | ExprKind::Await(inner)
+        | ExprKind::Yield(inner)
+        | ExprKind::YieldFrom(inner)
+        | ExprKind::DeferExpr(inner)
+        | ExprKind::NamedArg(_, inner)
+        | ExprKind::Spread(inner) => uniquify_expr(inner, base, next),
+        ExprKind::Binary(_, a, b)
+        | ExprKind::Index(a, b)
+        | ExprKind::Coalesce(a, b)
+        | ExprKind::Pipeline(a, b) => {
+            uniquify_expr(a, base, next);
+            uniquify_expr(b, base, next);
+        }
+        ExprKind::Call(callee, args) => {
+            uniquify_expr(callee, base, next);
+            for arg in args {
+                uniquify_expr(arg, base, next);
+            }
+        }
+        ExprKind::StructLit(_, fields) => {
+            for (_, value, fspan) in fields {
+                *fspan = Span::new(base.line, base.col + *next);
+                *next += 1;
+                uniquify_expr(value, base, next);
+            }
+        }
+        ExprKind::ListLit(elems) | ExprKind::TupleLit(elems) | ExprKind::SpreadList(elems) => {
+            for elem in elems {
+                uniquify_expr(elem, base, next);
+            }
+        }
+        ExprKind::GenericCall(_, type_args, args) => {
+            for ty in type_args {
+                uniquify_type(ty, base, next);
+            }
+            for arg in args {
+                uniquify_expr(arg, base, next);
+            }
+        }
+        ExprKind::Lambda { params, ret, body } | ExprKind::AsyncLambda { params, ret, body } => {
+            for (_, ty, pspan) in params {
+                *pspan = Span::new(base.line, base.col + *next);
+                *next += 1;
+                if let Some(ty) = ty {
+                    uniquify_type(ty, base, next);
+                }
+            }
+            if let Some(ret) = ret {
+                uniquify_type(ret, base, next);
+            }
+            uniquify_expr(body, base, next);
+        }
+        ExprKind::Defer(block) | ExprKind::Block(block) => uniquify_block(block, base, next),
+        ExprKind::Guard { cond, els } => {
+            uniquify_expr(cond, base, next);
+            uniquify_block(els, base, next);
+        }
+        ExprKind::MacroCall(_, args) => {
+            for arg in args {
+                uniquify_expr(arg, base, next);
+            }
+        }
+        ExprKind::SafeNav(inner, _, args) => {
+            uniquify_expr(inner, base, next);
+            if let Some(args) = args {
+                for arg in args {
+                    uniquify_expr(arg, base, next);
+                }
+            }
+        }
+        ExprKind::If(cond, then, els) => {
+            uniquify_expr(cond, base, next);
+            uniquify_block(then, base, next);
+            uniquify_block(els, base, next);
+        }
+        ExprKind::Match(scrut, arms) | ExprKind::When(scrut, arms) => {
+            uniquify_expr(scrut, base, next);
+            for arm in arms {
+                arm.span = Span::new(base.line, base.col + *next);
+                *next += 1;
+                if let Some(guard) = &mut arm.guard {
+                    uniquify_expr(guard, base, next);
+                }
+                match &mut arm.body {
+                    ArmBody::Expr(e) => uniquify_expr(e, base, next),
+                    ArmBody::Block(b) => uniquify_block(b, base, next),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Emit a marker line piecewise (`print` each part,
+/// then a newline) under the event lock, with every
+/// part first bound to a local. Binding first keeps
+/// nested render/helper temporaries (e.g.
+/// `esc(&to_string(self.field))`) alive in named
+/// slots; evaluating them inline in the print calls
+/// corrupts a lazy-generator producer frame
+/// (closure27-e).
+fn marker_parts_stmt(span: Span, parts: Vec<Expr>) -> Stmt {
+    // Synthetic statements get distinct columns on the
+    // same line: sharing the function span for every
+    // synthetic local/call corrupts a lazy-generator
+    // producer frame (closure27-e).
+    let at = |offset: usize| Span::new(span.line, span.col + 1000 + offset);
+    let mut stmts: Vec<Stmt> = Vec::new();
+    let mut locals: Vec<String> = Vec::new();
+    let mut next_span = 10000usize;
+    for (i, mut part) in parts.into_iter().enumerate() {
+        uniquify_expr(&mut part, span, &mut next_span);
+        let name = format!("__yev_dbg_part_{}_{}_{i}", span.line, span.col);
+        let local_span = at(i * 10);
+        stmts.push(Stmt::Let {
+            name: name.clone(),
+            span: local_span,
+            mutable: false,
+            ty: Some(named("String", local_span)),
+            value: part,
+        });
+        locals.push(name);
+    }
+    for (i, name) in locals.iter().enumerate() {
+        let print_span = at(500 + i * 10);
+        stmts.push(Stmt::Expr(call(
+            print_span,
+            "print",
+            vec![name_expr(print_span, name)],
+        )));
+    }
+    let newline_span = at(900);
+    stmts.push(Stmt::Expr(call(
+        newline_span,
+        "println",
+        vec![str_expr(newline_span, String::new())],
+    )));
+    let block_span = at(999);
+    Stmt::Expr(expr(
+        block_span,
+        ExprKind::Block(Block {
+            stmts,
+            tail: None,
+            span: block_span,
+        }),
+    ))
+}
+
 impl Ctx {
     /// Expression rendering `base` (of type `ty`) to a String.
     /// `base_is_ref` says `base` already has reference type, so
@@ -400,6 +751,18 @@ impl Ctx {
     /// moves the value: Strings/lists/options go through `&`.
     fn render(&self, span: Span, base: Expr, ty: &TypeExpr, base_is_ref: bool) -> Expr {
         let p = &self.prefix;
+        // Closure27-e: generic-containing types render
+        // concretely via debug_render (the concrete type is
+        // known at monomorphization), escaped like every
+        // other rendered value so tabs/newlines inside a
+        // String field cannot break the marker protocol.
+        if mentions_param(ty, &self.generic_params) {
+            return call(
+                span,
+                &format!("{p}esc"),
+                vec![ref_expr(span, call(span, "debug_render", vec![base]))],
+            );
+        }
         let by_ref = |e: Expr| if base_is_ref { e } else { ref_expr(span, e) };
         match ty {
             TypeExpr::Ref(_, inner, _) => self.render(span, base, inner, true),
@@ -435,7 +798,14 @@ impl Ctx {
                     parts.push(str_expr(span, "}".into()));
                     concat(span, parts)
                 }
-                None => str_expr(span, format!("<{n}>")),
+                // Enum/class/handle/other named types render
+                // concretely through debug_render (handles
+                // stay `<Type>` there, honestly opaque).
+                None => call(
+                    span,
+                    &format!("{p}esc"),
+                    vec![ref_expr(span, call(span, "debug_render", vec![base]))],
+                ),
             },
             TypeExpr::List(elem, _) => {
                 let helper = match &**elem {
@@ -447,7 +817,11 @@ impl Ctx {
                 };
                 match helper {
                     Some(h) => call(span, &format!("{p}{h}"), vec![by_ref(base)]),
-                    None => str_expr(span, format!("<{}>", type_name(ty))),
+                    None => call(
+                        span,
+                        &format!("{p}esc"),
+                        vec![ref_expr(span, call(span, "debug_render", vec![base]))],
+                    ),
                 }
             }
             TypeExpr::Option(elem, _) => {
@@ -460,7 +834,11 @@ impl Ctx {
                 };
                 match helper {
                     Some(h) => call(span, &format!("{p}{h}"), vec![by_ref(base)]),
-                    None => str_expr(span, format!("<{}>", type_name(ty))),
+                    None => call(
+                        span,
+                        &format!("{p}esc"),
+                        vec![ref_expr(span, call(span, "debug_render", vec![base]))],
+                    ),
                 }
             }
             TypeExpr::Tuple(elems, _) => {
@@ -475,30 +853,44 @@ impl Ctx {
                 parts.push(str_expr(span, ")".into()));
                 concat(span, parts)
             }
-            _ => str_expr(span, format!("<{}>", type_name(ty))),
+            // Result, generic instances (Box<Int>), fn types:
+            // debug_render decides concretely at
+            // monomorphization (fn/handle values stay
+            // `<Type>` there).
+            _ => call(
+                span,
+                &format!("{p}esc"),
+                vec![ref_expr(span, call(span, "debug_render", vec![base]))],
+            ),
         }
     }
 
-    /// Render a struct field / tuple element: one level only, so
-    /// nested structs and containers-of-structs stay `<Type>`
-    /// instead of recursing (and instead of moving a field out).
+    /// Render a struct field / tuple element. Closure27-e:
+    /// nested values render concretely too (debug_render
+    /// borrows its argument and depth-caps, so no field is
+    /// moved out and recursive types terminate).
     fn render_field(&self, span: Span, base: Expr, ty: &TypeExpr) -> Expr {
-        match ty {
-            TypeExpr::Named(n, _) if !is_scalar(ty) && n != "String" && n != "Unit" => {
-                str_expr(span, format!("<{n}>"))
-            }
-            _ => self.render(span, base, ty, false),
-        }
+        self.render(span, base, ty, false)
     }
 
     fn render_var(&self, span: Span, var: &VarInfo) -> Expr {
         match &var.ty {
-            Some(ty) => self.render(span, name_expr(span, &var.name), ty, false),
+            Some(ty) => self.render(
+                span,
+                name_expr(span, var.place.as_deref().unwrap_or(&var.name)),
+                ty,
+                false,
+            ),
             None => str_expr(span, "?".into()),
         }
     }
 
-    /// `println("<marker>\t<kind>\t<fn>\t<line>\t<fileidx>[\t<name>=<val>...]")`
+    fn marker_parts_stmt(&self, span: Span, parts: Vec<Expr>) -> Stmt {
+        marker_parts_stmt(span, parts)
+    }
+
+    /// `println("<marker>\t<kind>\t<fn>\t<line>\t<fileidx>\ttid=<os-thread-id>[\t<name>=<val>...]")`
+    /// (closure27-e per-thread identity).
     #[allow(clippy::too_many_arguments)]
     fn marker_stmt(
         &self,
@@ -510,15 +902,22 @@ impl Ctx {
         file_idx: usize,
         vars: &[VarInfo],
     ) -> Stmt {
-        let mut parts = vec![str_expr(
-            span,
-            format!("{marker}\t{kind}\t{fn_name}\t{line}\t{file_idx}"),
-        )];
+        let mut parts = vec![
+            str_expr(
+                span,
+                format!("{marker}\t{kind}\t{fn_name}\t{line}\t{file_idx}\ttid="),
+            ),
+            call(
+                span,
+                "to_string",
+                vec![call(span, "io_thread_id", Vec::new())],
+            ),
+        ];
         for var in vars {
             parts.push(str_expr(span, format!("\t{}=", var.name)));
             parts.push(self.render_var(span, var));
         }
-        Stmt::Expr(call(span, "println", vec![concat(span, parts)]))
+        marker_parts_stmt(span, parts)
     }
 
     /// Event-stream lock (closure15): marker emission and the
@@ -526,9 +925,11 @@ impl Ctx {
     /// held around the marker/wait pair, never across user
     /// code, so nested events cannot deadlock on it.
     fn lock_stmt(&self, span: Span) -> Stmt {
+        let span = Span::new(span.line, span.col + 2000);
         Stmt::Expr(call(span, &format!("{}lock", self.prefix), Vec::new()))
     }
     fn unlock_stmt(&self, span: Span) -> Stmt {
+        let span = Span::new(span.line, span.col + 2001);
         Stmt::Expr(call(span, &format!("{}unlock", self.prefix), Vec::new()))
     }
 
@@ -581,8 +982,9 @@ impl Ctx {
                         // field; a plain name assigns the
                         // local/parameter.
                         place: {
-                            let mut parts = var.name.split('.');
-                            let base = parts.next().unwrap_or(&var.name);
+                            let place_name = var.place.as_deref().unwrap_or(&var.name);
+                            let mut parts = place_name.split('.');
+                            let base = parts.next().unwrap_or(place_name);
                             let mut place = name_expr(span, base);
                             for field in parts {
                                 place =
@@ -632,7 +1034,7 @@ impl Ctx {
         // Wrapped in `if true { ... }` for a fresh scope: YEV
         // rejects shadowing, and every line event declares its
         // own reply variable in the same enclosing block.
-        vec![Stmt::If {
+        let mut wait = vec![Stmt::If {
             cond: expr(span, ExprKind::Bool(true)),
             then: Block {
                 stmts: vec![
@@ -662,7 +1064,12 @@ impl Ctx {
             },
             els: None,
             span,
-        }]
+        }];
+        let mut next_span = 20000usize;
+        for stmt in &mut wait {
+            uniquify_stmt(stmt, span, &mut next_span);
+        }
+        wait
     }
 }
 
@@ -735,10 +1142,9 @@ impl Ctx {
                         return Some(ret.clone());
                     }
                     match n.as_str() {
-                        "to_string" | "input" | "arg" | "char_string" | "byte_string" => {
-                            Some(named("String", span))
-                        }
-                        "arg_count" | "time_ms" | "monotonic_ms" | "toInt" => {
+                        "to_string" | "debug_render" | "input" | "arg" | "char_string"
+                        | "byte_string" => Some(named("String", span)),
+                        "arg_count" | "time_ms" | "monotonic_ms" | "io_thread_id" | "toInt" => {
                             Some(named("Int", span))
                         }
                         "toFloat" => Some(named("Float", span)),
@@ -1060,25 +1466,68 @@ impl Ctx {
             ctx: &Ctx,
             out: &mut Vec<VarInfo>,
             prefix: &str,
+            place_prefix: &str,
             ty: &Option<TypeExpr>,
             depth: usize,
         ) {
             if depth > 4 {
                 return;
             }
-            if let Some(TypeExpr::Named(struct_name, _)) = ty {
-                if let Some(fields) = ctx.structs.get(struct_name) {
-                    for (field, field_ty) in fields {
-                        let name = format!("{prefix}.{field}");
-                        if is_settable_ty(&Some(field_ty.clone())) {
-                            out.push(VarInfo {
-                                name: name.clone(),
-                                ty: Some(field_ty.clone()),
-                                mutable: true,
-                            });
-                        }
-                        expand(ctx, out, &name, &Some(field_ty.clone()), depth + 1);
+            // Closure27-e: expand through references and
+            // generic struct/class instances too, with the
+            // instance's type arguments substituted, so
+            // `self.field` / `p.field` (and concrete fields
+            // of a generic owner) are settable. A field
+            // whose type still mentions a type parameter is
+            // not a concrete scalar/String and stays out.
+            let fields: Option<Vec<(String, TypeExpr)>> = match ty {
+                Some(TypeExpr::Ref(_, inner, _)) => {
+                    expand(
+                        ctx,
+                        out,
+                        prefix,
+                        place_prefix,
+                        &Some((**inner).clone()),
+                        depth,
+                    );
+                    None
+                }
+                Some(TypeExpr::Named(struct_name, _)) => {
+                    ctx.structs.get(struct_name).cloned().or_else(|| {
+                        ctx.generic_structs
+                            .get(struct_name)
+                            .map(|(_, fields)| fields.clone())
+                    })
+                }
+                Some(TypeExpr::Generic(struct_name, args, _)) => ctx
+                    .generic_structs
+                    .get(struct_name)
+                    .map(|(params, fields)| {
+                        let map: HashMap<String, TypeExpr> =
+                            params.iter().cloned().zip(args.iter().cloned()).collect();
+                        fields
+                            .iter()
+                            .map(|(field, field_ty)| (field.clone(), substitute_ty(field_ty, &map)))
+                            .collect()
+                    }),
+                _ => None,
+            };
+            if let Some(fields) = fields {
+                for (field, field_ty) in fields {
+                    if field.starts_with('$') {
+                        continue;
                     }
+                    let name = format!("{prefix}.{field}");
+                    let place = format!("{place_prefix}.{field}");
+                    if is_settable_ty(&Some(field_ty.clone())) {
+                        out.push(VarInfo {
+                            name: name.clone(),
+                            ty: Some(field_ty.clone()),
+                            mutable: true,
+                            place: Some(place.clone()),
+                        });
+                    }
+                    expand(ctx, out, &name, &place, &Some(field_ty.clone()), depth + 1);
                 }
             }
         }
@@ -1090,7 +1539,14 @@ impl Ctx {
             if is_settable_ty(&var.ty) {
                 out.push(var.clone());
             }
-            expand(self, &mut out, &var.name, &var.ty, 1);
+            expand(
+                self,
+                &mut out,
+                &var.name,
+                var.place.as_deref().unwrap_or(&var.name),
+                &var.ty,
+                1,
+            );
         }
         out
     }
@@ -1157,6 +1613,7 @@ impl Ctx {
                             name: name.clone(),
                             ty: inferred,
                             mutable: *mutable,
+                            place: None,
                         });
                     }
                     Stmt::LetTuple { names, mutable, .. } => {
@@ -1165,6 +1622,7 @@ impl Ctx {
                                 name: n.clone(),
                                 ty: None,
                                 mutable: *mutable,
+                                place: None,
                             });
                         }
                     }
@@ -1213,6 +1671,7 @@ impl Ctx {
                         name: name.clone(),
                         ty: inferred,
                         mutable: *mutable,
+                        place: None,
                     });
                 }
                 Stmt::LetTuple { names, mutable, .. } => {
@@ -1221,6 +1680,7 @@ impl Ctx {
                             name: n.clone(),
                             ty: None,
                             mutable: *mutable,
+                            place: None,
                         });
                     }
                 }
@@ -1331,6 +1791,7 @@ impl Ctx {
                     name: name.clone(),
                     ty: Some(named("Int", *span)),
                     mutable: false,
+                    place: None,
                 }]);
                 let body = self.instrument_block(body, fn_name, file_idx, scope);
                 scope.pop();
@@ -1367,6 +1828,7 @@ impl Ctx {
                     name: name.clone(),
                     ty: elem_ty,
                     mutable: false,
+                    place: None,
                 }]);
                 let body = self.instrument_block(body, fn_name, file_idx, scope);
                 scope.pop();
@@ -1517,7 +1979,12 @@ impl Ctx {
                             && (is_settable_ty(&ty)
                                 || matches!(&ty, Some(TypeExpr::Named(n, _))
                                     if self.structs.contains_key(n)));
-                        frame.push(VarInfo { name, ty, mutable });
+                        frame.push(VarInfo {
+                            name,
+                            ty,
+                            mutable,
+                            place: None,
+                        });
                     }
                     let shadow_decls: Vec<Stmt> = frame
                         .iter()
@@ -1584,30 +2051,39 @@ impl Ctx {
                 // are shadowed by mutable copies (same trick
                 // as function parameters), so `set <param>`
                 // and `set <param>.field` work at pauses
-                // inside the closure. Reference parameters
-                // keep their name and stay unsettable.
+                // inside the closure. Closure27-e: reference
+                // parameters classify like function ones.
                 let debug = self.mode == Mode::Debug;
-                let shadowed =
-                    |ty: &Option<TypeExpr>| debug && !matches!(ty, Some(TypeExpr::Ref(..)));
-                scope.push(
-                    params
-                        .iter()
-                        .map(|(name, ty, _)| VarInfo {
-                            name: name.clone(),
-                            ty: ty.clone(),
-                            mutable: shadowed(ty),
-                        })
-                        .collect(),
-                );
-                let shadow_decls: Vec<Stmt> = params
+                let classified: Vec<(VarInfo, Shadow)> = params
                     .iter()
-                    .filter(|(_, ty, _)| shadowed(ty))
-                    .map(|(name, ty, _)| Stmt::Let {
-                        name: name.clone(),
+                    .map(|(name, ty, _)| match ty {
+                        Some(ty) => self.param_info(name, ty, None, debug),
+                        None => (
+                            VarInfo {
+                                name: name.clone(),
+                                ty: None,
+                                mutable: false,
+                                place: None,
+                            },
+                            Shadow::None,
+                        ),
+                    })
+                    .collect();
+                let shadowed = |name: &str| {
+                    classified
+                        .iter()
+                        .any(|(var, shadow)| var.name == name && *shadow == Shadow::Copy)
+                };
+                scope.push(classified.iter().map(|(var, _)| var.clone()).collect());
+                let shadow_decls: Vec<Stmt> = classified
+                    .iter()
+                    .filter(|(_, shadow)| *shadow == Shadow::Copy)
+                    .map(|(var, _)| Stmt::Let {
+                        name: var.name.clone(),
                         span,
                         mutable: true,
-                        ty: ty.clone(),
-                        value: name_expr(span, &format!("{}param_{name}", self.prefix)),
+                        ty: var.ty.clone(),
+                        value: name_expr(span, &format!("{}param_{}", self.prefix, var.name)),
                     })
                     .collect();
                 let new_body = match &body.kind {
@@ -1642,7 +2118,7 @@ impl Ctx {
                     params: params
                         .iter()
                         .map(|(name, ty, pspan)| {
-                            if shadowed(ty) {
+                            if shadowed(name) {
                                 (format!("{}param_{name}", self.prefix), ty.clone(), *pspan)
                             } else {
                                 (name.clone(), ty.clone(), *pspan)
@@ -1732,6 +2208,831 @@ impl Ctx {
     }
 }
 
+// ---------- closure27-e: parameter classification ----------
+
+fn owner_base(owner: &str) -> String {
+    owner.split('<').next().unwrap_or(owner).trim().to_string()
+}
+
+/// Replace `Self` in a method parameter/return type with
+/// the owning type's base name, so rendering and field
+/// expansion know the concrete owner.
+fn resolve_self_ty(ty: &TypeExpr, owner: Option<&str>) -> TypeExpr {
+    let Some(owner) = owner else {
+        return ty.clone();
+    };
+    match ty {
+        TypeExpr::Named(n, span) if n == "Self" => TypeExpr::Named(owner_base(owner), *span),
+        TypeExpr::Ref(m, inner, span) => {
+            TypeExpr::Ref(*m, Box::new(resolve_self_ty(inner, Some(owner))), *span)
+        }
+        TypeExpr::Option(inner, span) => {
+            TypeExpr::Option(Box::new(resolve_self_ty(inner, Some(owner))), *span)
+        }
+        TypeExpr::List(inner, span) => {
+            TypeExpr::List(Box::new(resolve_self_ty(inner, Some(owner))), *span)
+        }
+        TypeExpr::Result(a, b, span) => TypeExpr::Result(
+            Box::new(resolve_self_ty(a, Some(owner))),
+            Box::new(resolve_self_ty(b, Some(owner))),
+            *span,
+        ),
+        TypeExpr::Tuple(elems, span) => TypeExpr::Tuple(
+            elems
+                .iter()
+                .map(|t| resolve_self_ty(t, Some(owner)))
+                .collect(),
+            *span,
+        ),
+        TypeExpr::Generic(name, args, span) => TypeExpr::Generic(
+            if name == "Self" {
+                owner_base(owner)
+            } else {
+                name.clone()
+            },
+            args.iter()
+                .map(|t| resolve_self_ty(t, Some(owner)))
+                .collect(),
+            *span,
+        ),
+        _ => ty.clone(),
+    }
+}
+
+/// How a parameter is made `set`-able in debug mode.
+#[derive(Clone, Copy, PartialEq)]
+enum Shadow {
+    /// Keep the parameter name; fields assign through it
+    /// (`&mut` struct/class/`self`), or it stays unsettable
+    /// (shared reference, opaque type).
+    None,
+    /// Rename the parameter to `<prefix>param_<name>` and
+    /// declare a mutable copy under the original name.
+    Copy,
+    /// Owned `self`: the parameter cannot be renamed (the
+    /// checker requires the name `self`), so declare a
+    /// mutable copy `<prefix>self` and rewrite body
+    /// references to it; display/set keep the name `self`.
+    SelfCopy,
+}
+
+impl Ctx {
+    /// Classify one parameter for display/`set`
+    /// (closure27-e): returns its VarInfo and shadow kind.
+    /// `&mut` struct/class/`self` fields write through the
+    /// heap object; owned `self` and scalar/String
+    /// reference parameters get a shadow copy (execution
+    /// inside the function sees `set`; a scalar/String
+    /// reference's caller variable cannot be written
+    /// through, matching the language ABI); shared
+    /// `&self`/`&param` fields stay unsettable.
+    fn param_info(
+        &self,
+        name: &str,
+        ty: &TypeExpr,
+        owner: Option<&str>,
+        debug: bool,
+    ) -> (VarInfo, Shadow) {
+        let resolved = resolve_self_ty(ty, owner);
+        if name == "$out" {
+            return (
+                VarInfo {
+                    name: name.to_string(),
+                    ty: Some(resolved),
+                    mutable: false,
+                    place: None,
+                },
+                Shadow::None,
+            );
+        }
+        if let TypeExpr::Ref(mutable_ref, inner, _) = &resolved {
+            let inner = (**inner).clone();
+            let heap = matches!(&inner, TypeExpr::Named(n, _)
+                if self.structs.contains_key(n) || self.generic_structs.contains_key(n))
+                || matches!(&inner, TypeExpr::Generic(n, _, _)
+                    if self.generic_structs.contains_key(n));
+            if heap {
+                return (
+                    VarInfo {
+                        name: name.to_string(),
+                        ty: Some(inner),
+                        mutable: debug && *mutable_ref,
+                        place: None,
+                    },
+                    Shadow::None,
+                );
+            }
+            if debug && is_settable_ty(&Some(inner.clone())) {
+                return (
+                    VarInfo {
+                        name: name.to_string(),
+                        ty: Some(inner),
+                        mutable: true,
+                        place: None,
+                    },
+                    Shadow::Copy,
+                );
+            }
+            return (
+                VarInfo {
+                    name: name.to_string(),
+                    ty: Some(resolved),
+                    mutable: false,
+                    place: None,
+                },
+                Shadow::None,
+            );
+        }
+        if debug && name == "self" && owner.is_some() {
+            return (
+                VarInfo {
+                    name: name.to_string(),
+                    ty: Some(resolved),
+                    mutable: true,
+                    place: Some(format!("{}self", self.prefix)),
+                },
+                Shadow::SelfCopy,
+            );
+        }
+        if debug {
+            return (
+                VarInfo {
+                    name: name.to_string(),
+                    ty: Some(resolved),
+                    mutable: true,
+                    place: None,
+                },
+                Shadow::Copy,
+            );
+        }
+        (
+            VarInfo {
+                name: name.to_string(),
+                ty: Some(resolved),
+                mutable: false,
+                place: None,
+            },
+            Shadow::None,
+        )
+    }
+
+    // ---------- closure27-e: trace return capture ----------
+
+    /// Rewrite a method body so every return path first
+    /// renders its value into `ret_var` (a String local):
+    /// `return e;`, the tail expression, and `?`
+    /// propagation (rewritten to a match whose error arm
+    /// returns through the same capture). Nested lambda /
+    /// async-lambda / local-function / defer bodies are
+    /// not descended into: their returns are not this
+    /// method's. The rendered string is captured before
+    /// user defers run, so a defer mutating a returned
+    /// heap object afterwards is not reflected.
+    fn capture_returns_block(&self, block: &Block, ret_ty: &TypeExpr, ret_var: &str) -> Block {
+        let stmts: Vec<Stmt> = block
+            .stmts
+            .iter()
+            .flat_map(|stmt| self.capture_returns_stmt(stmt, ret_ty, ret_var))
+            .collect();
+        let tail = block.tail.as_ref().map(|tail| {
+            let span = tail.span;
+            let value = self.capture_returns_expr(tail, ret_ty, ret_var);
+            let retv = format!("{}retv_{}_{}", self.prefix, span.line, span.col);
+            Box::new(expr(
+                span,
+                ExprKind::Block(Block {
+                    stmts: vec![
+                        Stmt::Let {
+                            name: retv.clone(),
+                            span,
+                            mutable: false,
+                            ty: Some(ret_ty.clone()),
+                            value,
+                        },
+                        Stmt::Assign {
+                            place: name_expr(span, ret_var),
+                            value: self.render(span, name_expr(span, &retv), ret_ty, false),
+                            span,
+                            compound: None,
+                        },
+                    ],
+                    tail: Some(Box::new(name_expr(span, &retv))),
+                    span,
+                }),
+            ))
+        });
+        Block {
+            stmts,
+            tail,
+            span: block.span,
+        }
+    }
+
+    fn capture_return_stmts(
+        &self,
+        value: Expr,
+        span: Span,
+        ret_ty: &TypeExpr,
+        ret_var: &str,
+    ) -> Vec<Stmt> {
+        let retv = format!("{}retv_{}_{}", self.prefix, span.line, span.col);
+        vec![
+            Stmt::Let {
+                name: retv.clone(),
+                span,
+                mutable: false,
+                ty: Some(ret_ty.clone()),
+                value,
+            },
+            Stmt::Assign {
+                place: name_expr(span, ret_var),
+                value: self.render(span, name_expr(span, &retv), ret_ty, false),
+                span,
+                compound: None,
+            },
+            Stmt::Return(Some(name_expr(span, &retv)), span),
+        ]
+    }
+
+    fn capture_returns_stmt(&self, stmt: &Stmt, ret_ty: &TypeExpr, ret_var: &str) -> Vec<Stmt> {
+        if let Stmt::Return(Some(value), span) = stmt {
+            let value = self.capture_returns_expr(value, ret_ty, ret_var);
+            return self.capture_return_stmts(value, *span, ret_ty, ret_var);
+        }
+        vec![match stmt {
+            Stmt::If {
+                cond,
+                then,
+                els,
+                span,
+            } => Stmt::If {
+                cond: self.capture_returns_expr(cond, ret_ty, ret_var),
+                then: self.capture_returns_block(then, ret_ty, ret_var),
+                els: els.as_ref().map(|e| {
+                    Box::new(match &**e {
+                        StmtOrBlock::Block(b) => {
+                            StmtOrBlock::Block(self.capture_returns_block(b, ret_ty, ret_var))
+                        }
+                        StmtOrBlock::If(inner) => StmtOrBlock::Block(Block {
+                            stmts: self.capture_returns_stmt(inner, ret_ty, ret_var),
+                            tail: None,
+                            span: *span,
+                        }),
+                    })
+                }),
+                span: *span,
+            },
+            Stmt::While {
+                is_loop,
+                invariants,
+                variant,
+                cond,
+                body,
+                span,
+                label,
+            } => Stmt::While {
+                is_loop: *is_loop,
+                invariants: invariants.clone(),
+                variant: variant.clone(),
+                cond: self.capture_returns_expr(cond, ret_ty, ret_var),
+                body: self.capture_returns_block(body, ret_ty, ret_var),
+                span: *span,
+                label: label.clone(),
+            },
+            Stmt::For {
+                name,
+                span,
+                from,
+                to,
+                inclusive,
+                body,
+                label,
+                invariants,
+                variant,
+            } => Stmt::For {
+                name: name.clone(),
+                span: *span,
+                from: self.capture_returns_expr(from, ret_ty, ret_var),
+                to: self.capture_returns_expr(to, ret_ty, ret_var),
+                inclusive: *inclusive,
+                body: self.capture_returns_block(body, ret_ty, ret_var),
+                label: label.clone(),
+                invariants: invariants.clone(),
+                variant: variant.clone(),
+            },
+            Stmt::ForEach {
+                name,
+                span,
+                iter,
+                body,
+                label,
+                invariants,
+                variant,
+            } => Stmt::ForEach {
+                name: name.clone(),
+                span: *span,
+                iter: self.capture_returns_expr(iter, ret_ty, ret_var),
+                body: self.capture_returns_block(body, ret_ty, ret_var),
+                label: label.clone(),
+                invariants: invariants.clone(),
+                variant: variant.clone(),
+            },
+            Stmt::Let {
+                name,
+                span,
+                mutable,
+                ty,
+                value,
+            } => Stmt::Let {
+                name: name.clone(),
+                span: *span,
+                mutable: *mutable,
+                ty: ty.clone(),
+                value: self.capture_returns_expr(value, ret_ty, ret_var),
+            },
+            Stmt::LetTuple {
+                names,
+                span,
+                mutable,
+                value,
+            } => Stmt::LetTuple {
+                names: names.clone(),
+                span: *span,
+                mutable: *mutable,
+                value: self.capture_returns_expr(value, ret_ty, ret_var),
+            },
+            Stmt::Assign {
+                place,
+                value,
+                span,
+                compound,
+            } => Stmt::Assign {
+                place: place.clone(),
+                value: self.capture_returns_expr(value, ret_ty, ret_var),
+                span: *span,
+                compound: *compound,
+            },
+            Stmt::Expr(e) => Stmt::Expr(self.capture_returns_expr(e, ret_ty, ret_var)),
+            // LocalFn returns are the local function's;
+            // formatter-only let-chain forms are desugared
+            // before instrumentation in a normal parse.
+            other => other.clone(),
+        }]
+    }
+
+    fn capture_returns_expr(&self, e: &Expr, ret_ty: &TypeExpr, ret_var: &str) -> Expr {
+        let span = e.span;
+        let kind = match &e.kind {
+            ExprKind::Try(inner) => {
+                let inner = self.capture_returns_expr(inner, ret_ty, ret_var);
+                // Rewrite `inner?` to a match whose
+                // propagated arm returns through capture.
+                // The method's return type decides Result
+                // vs Option; anything else stays as-is.
+                match ret_ty {
+                    TypeExpr::Result(_, _, _) => {
+                        let v = format!("{}tryv", self.prefix);
+                        let err = format!("{}trye", self.prefix);
+                        let propagated = expr(
+                            span,
+                            ExprKind::Call(
+                                Box::new(expr(
+                                    span,
+                                    ExprKind::Qualified(vec![
+                                        "Result".to_string(),
+                                        "Err".to_string(),
+                                    ]),
+                                )),
+                                vec![name_expr(span, &err)],
+                            ),
+                        );
+                        ExprKind::Match(
+                            Box::new(inner),
+                            vec![
+                                Arm {
+                                    pattern: Pattern::Variant("Ok".to_string(), vec![v.clone()]),
+                                    guard: None,
+                                    body: ArmBody::Expr(name_expr(span, &v)),
+                                    span,
+                                },
+                                Arm {
+                                    pattern: Pattern::Variant("Err".to_string(), vec![err.clone()]),
+                                    guard: None,
+                                    body: ArmBody::Block(Block {
+                                        stmts: self.capture_return_stmts(
+                                            propagated, span, ret_ty, ret_var,
+                                        ),
+                                        tail: None,
+                                        span,
+                                    }),
+                                    span,
+                                },
+                            ],
+                        )
+                    }
+                    TypeExpr::Option(_, _) => {
+                        let v = format!("{}tryv", self.prefix);
+                        let propagated = expr(
+                            span,
+                            ExprKind::Qualified(vec!["Option".to_string(), "None".to_string()]),
+                        );
+                        ExprKind::Match(
+                            Box::new(inner),
+                            vec![
+                                Arm {
+                                    pattern: Pattern::Variant("Some".to_string(), vec![v.clone()]),
+                                    guard: None,
+                                    body: ArmBody::Expr(name_expr(span, &v)),
+                                    span,
+                                },
+                                Arm {
+                                    pattern: Pattern::Variant("None".to_string(), Vec::new()),
+                                    guard: None,
+                                    body: ArmBody::Block(Block {
+                                        stmts: self.capture_return_stmts(
+                                            propagated, span, ret_ty, ret_var,
+                                        ),
+                                        tail: None,
+                                        span,
+                                    }),
+                                    span,
+                                },
+                            ],
+                        )
+                    }
+                    _ => ExprKind::Try(Box::new(inner)),
+                }
+            }
+            ExprKind::Match(scrut, arms) => ExprKind::Match(
+                Box::new(self.capture_returns_expr(scrut, ret_ty, ret_var)),
+                arms.iter()
+                    .map(|arm| Arm {
+                        pattern: arm.pattern.clone(),
+                        guard: arm
+                            .guard
+                            .as_ref()
+                            .map(|g| self.capture_returns_expr(g, ret_ty, ret_var)),
+                        body: match &arm.body {
+                            ArmBody::Expr(body) => {
+                                ArmBody::Expr(self.capture_returns_expr(body, ret_ty, ret_var))
+                            }
+                            ArmBody::Block(block) => {
+                                ArmBody::Block(self.capture_returns_block(block, ret_ty, ret_var))
+                            }
+                        },
+                        span: arm.span,
+                    })
+                    .collect(),
+            ),
+            ExprKind::Block(block) => {
+                // A block expression's tail is not the
+                // method's return; only its statements can
+                // return from the method.
+                let mut inner = self.capture_returns_block(
+                    &Block {
+                        stmts: block.stmts.clone(),
+                        tail: None,
+                        span: block.span,
+                    },
+                    ret_ty,
+                    ret_var,
+                );
+                inner.tail = block
+                    .tail
+                    .as_ref()
+                    .map(|tail| Box::new(self.capture_returns_expr(tail, ret_ty, ret_var)));
+                ExprKind::Block(inner)
+            }
+            ExprKind::If(cond, then, els) => {
+                let capture_branch = |ctx: &Ctx, block: &Block| {
+                    let mut inner = ctx.capture_returns_block(
+                        &Block {
+                            stmts: block.stmts.clone(),
+                            tail: None,
+                            span: block.span,
+                        },
+                        ret_ty,
+                        ret_var,
+                    );
+                    inner.tail = block
+                        .tail
+                        .as_ref()
+                        .map(|tail| Box::new(ctx.capture_returns_expr(tail, ret_ty, ret_var)));
+                    inner
+                };
+                ExprKind::If(
+                    Box::new(self.capture_returns_expr(cond, ret_ty, ret_var)),
+                    capture_branch(self, then),
+                    capture_branch(self, els),
+                )
+            }
+            ExprKind::Guard { cond, els } => ExprKind::Guard {
+                cond: Box::new(self.capture_returns_expr(cond, ret_ty, ret_var)),
+                els: self.capture_returns_block(els, ret_ty, ret_var),
+            },
+            ExprKind::Call(callee, args) => ExprKind::Call(
+                Box::new(self.capture_returns_expr(callee, ret_ty, ret_var)),
+                args.iter()
+                    .map(|a| self.capture_returns_expr(a, ret_ty, ret_var))
+                    .collect(),
+            ),
+            ExprKind::GenericCall(name, type_args, args) => ExprKind::GenericCall(
+                name.clone(),
+                type_args.clone(),
+                args.iter()
+                    .map(|a| self.capture_returns_expr(a, ret_ty, ret_var))
+                    .collect(),
+            ),
+            ExprKind::Binary(op, a, b) => ExprKind::Binary(
+                *op,
+                Box::new(self.capture_returns_expr(a, ret_ty, ret_var)),
+                Box::new(self.capture_returns_expr(b, ret_ty, ret_var)),
+            ),
+            ExprKind::Unary(op, inner) => ExprKind::Unary(
+                *op,
+                Box::new(self.capture_returns_expr(inner, ret_ty, ret_var)),
+            ),
+            ExprKind::Field(base, field) => ExprKind::Field(
+                Box::new(self.capture_returns_expr(base, ret_ty, ret_var)),
+                field.clone(),
+            ),
+            ExprKind::Index(base, index) => ExprKind::Index(
+                Box::new(self.capture_returns_expr(base, ret_ty, ret_var)),
+                Box::new(self.capture_returns_expr(index, ret_ty, ret_var)),
+            ),
+            ExprKind::StructLit(name, fields) => ExprKind::StructLit(
+                name.clone(),
+                fields
+                    .iter()
+                    .map(|(field, value, fspan)| {
+                        (
+                            field.clone(),
+                            self.capture_returns_expr(value, ret_ty, ret_var),
+                            *fspan,
+                        )
+                    })
+                    .collect(),
+            ),
+            ExprKind::ListLit(items) => ExprKind::ListLit(
+                items
+                    .iter()
+                    .map(|item| self.capture_returns_expr(item, ret_ty, ret_var))
+                    .collect(),
+            ),
+            ExprKind::TupleLit(items) => ExprKind::TupleLit(
+                items
+                    .iter()
+                    .map(|item| self.capture_returns_expr(item, ret_ty, ret_var))
+                    .collect(),
+            ),
+            ExprKind::Await(inner) => {
+                ExprKind::Await(Box::new(self.capture_returns_expr(inner, ret_ty, ret_var)))
+            }
+            // Lambda/AsyncLambda/Defer bodies return from
+            // themselves, not from this method.
+            other => other.clone(),
+        };
+        Expr { kind, span }
+    }
+}
+
+// ---------- closure27-e: owned-self shadow rewrite ----------
+
+fn rename_self_block(block: &Block, to: &str) -> Block {
+    Block {
+        stmts: block
+            .stmts
+            .iter()
+            .map(|stmt| rename_self_stmt(stmt, to))
+            .collect(),
+        tail: block
+            .tail
+            .as_ref()
+            .map(|tail| Box::new(rename_self_expr(tail, to))),
+        span: block.span,
+    }
+}
+
+fn rename_self_stmt(stmt: &Stmt, to: &str) -> Stmt {
+    match stmt {
+        Stmt::Let {
+            name,
+            span,
+            mutable,
+            ty,
+            value,
+        } => Stmt::Let {
+            name: name.clone(),
+            span: *span,
+            mutable: *mutable,
+            ty: ty.clone(),
+            value: rename_self_expr(value, to),
+        },
+        Stmt::LetTuple {
+            names,
+            span,
+            mutable,
+            value,
+        } => Stmt::LetTuple {
+            names: names.clone(),
+            span: *span,
+            mutable: *mutable,
+            value: rename_self_expr(value, to),
+        },
+        Stmt::Assign {
+            place,
+            value,
+            span,
+            compound,
+        } => Stmt::Assign {
+            place: rename_self_expr(place, to),
+            value: rename_self_expr(value, to),
+            span: *span,
+            compound: *compound,
+        },
+        Stmt::Return(value, span) => {
+            Stmt::Return(value.as_ref().map(|v| rename_self_expr(v, to)), *span)
+        }
+        Stmt::If {
+            cond,
+            then,
+            els,
+            span,
+        } => Stmt::If {
+            cond: rename_self_expr(cond, to),
+            then: rename_self_block(then, to),
+            els: els.as_ref().map(|e| {
+                Box::new(match &**e {
+                    StmtOrBlock::Block(b) => StmtOrBlock::Block(rename_self_block(b, to)),
+                    StmtOrBlock::If(inner) => {
+                        StmtOrBlock::If(Box::new(rename_self_stmt(inner, to)))
+                    }
+                })
+            }),
+            span: *span,
+        },
+        Stmt::While {
+            is_loop,
+            invariants,
+            variant,
+            cond,
+            body,
+            span,
+            label,
+        } => Stmt::While {
+            is_loop: *is_loop,
+            invariants: invariants.iter().map(|e| rename_self_expr(e, to)).collect(),
+            variant: variant.as_ref().map(|e| Box::new(rename_self_expr(e, to))),
+            cond: rename_self_expr(cond, to),
+            body: rename_self_block(body, to),
+            span: *span,
+            label: label.clone(),
+        },
+        Stmt::For {
+            name,
+            span,
+            from,
+            to: end,
+            inclusive,
+            body,
+            label,
+            invariants,
+            variant,
+        } => Stmt::For {
+            name: name.clone(),
+            span: *span,
+            from: rename_self_expr(from, to),
+            to: rename_self_expr(end, to),
+            inclusive: *inclusive,
+            body: rename_self_block(body, to),
+            label: label.clone(),
+            invariants: invariants.iter().map(|e| rename_self_expr(e, to)).collect(),
+            variant: variant.as_ref().map(|e| Box::new(rename_self_expr(e, to))),
+        },
+        Stmt::ForEach {
+            name,
+            span,
+            iter,
+            body,
+            label,
+            invariants,
+            variant,
+        } => Stmt::ForEach {
+            name: name.clone(),
+            span: *span,
+            iter: rename_self_expr(iter, to),
+            body: rename_self_block(body, to),
+            label: label.clone(),
+            invariants: invariants.iter().map(|e| rename_self_expr(e, to)).collect(),
+            variant: variant.as_ref().map(|e| Box::new(rename_self_expr(e, to))),
+        },
+        Stmt::Expr(e) => Stmt::Expr(rename_self_expr(e, to)),
+        // LocalFn has its own scope; formatter-only forms
+        // are desugared before instrumentation.
+        other => other.clone(),
+    }
+}
+
+fn rename_self_expr(e: &Expr, to: &str) -> Expr {
+    let span = e.span;
+    let kind = match &e.kind {
+        ExprKind::Name(name) if name == "self" => ExprKind::Name(to.to_string()),
+        ExprKind::Unary(op, inner) => ExprKind::Unary(*op, Box::new(rename_self_expr(inner, to))),
+        ExprKind::Binary(op, a, b) => ExprKind::Binary(
+            *op,
+            Box::new(rename_self_expr(a, to)),
+            Box::new(rename_self_expr(b, to)),
+        ),
+        ExprKind::Call(callee, args) => ExprKind::Call(
+            Box::new(rename_self_expr(callee, to)),
+            args.iter().map(|a| rename_self_expr(a, to)).collect(),
+        ),
+        ExprKind::GenericCall(name, type_args, args) => ExprKind::GenericCall(
+            name.clone(),
+            type_args.clone(),
+            args.iter().map(|a| rename_self_expr(a, to)).collect(),
+        ),
+        ExprKind::Field(base, field) => {
+            ExprKind::Field(Box::new(rename_self_expr(base, to)), field.clone())
+        }
+        ExprKind::Index(base, index) => ExprKind::Index(
+            Box::new(rename_self_expr(base, to)),
+            Box::new(rename_self_expr(index, to)),
+        ),
+        ExprKind::StructLit(name, fields) => ExprKind::StructLit(
+            name.clone(),
+            fields
+                .iter()
+                .map(|(field, value, fspan)| (field.clone(), rename_self_expr(value, to), *fspan))
+                .collect(),
+        ),
+        ExprKind::ListLit(items) => ExprKind::ListLit(
+            items
+                .iter()
+                .map(|item| rename_self_expr(item, to))
+                .collect(),
+        ),
+        ExprKind::TupleLit(items) => ExprKind::TupleLit(
+            items
+                .iter()
+                .map(|item| rename_self_expr(item, to))
+                .collect(),
+        ),
+        ExprKind::Try(inner) => ExprKind::Try(Box::new(rename_self_expr(inner, to))),
+        ExprKind::Await(inner) => ExprKind::Await(Box::new(rename_self_expr(inner, to))),
+        ExprKind::Yield(inner) => ExprKind::Yield(Box::new(rename_self_expr(inner, to))),
+        ExprKind::Match(scrut, arms) => ExprKind::Match(
+            Box::new(rename_self_expr(scrut, to)),
+            arms.iter()
+                .map(|arm| Arm {
+                    pattern: arm.pattern.clone(),
+                    guard: arm.guard.as_ref().map(|g| rename_self_expr(g, to)),
+                    body: match &arm.body {
+                        ArmBody::Expr(body) => ArmBody::Expr(rename_self_expr(body, to)),
+                        ArmBody::Block(block) => ArmBody::Block(rename_self_block(block, to)),
+                    },
+                    span: arm.span,
+                })
+                .collect(),
+        ),
+        ExprKind::Block(block) => ExprKind::Block(rename_self_block(block, to)),
+        ExprKind::If(cond, then, els) => ExprKind::If(
+            Box::new(rename_self_expr(cond, to)),
+            rename_self_block(then, to),
+            rename_self_block(els, to),
+        ),
+        ExprKind::Guard { cond, els } => ExprKind::Guard {
+            cond: Box::new(rename_self_expr(cond, to)),
+            els: rename_self_block(els, to),
+        },
+        ExprKind::Defer(block) => ExprKind::Defer(rename_self_block(block, to)),
+        ExprKind::Lambda { params, ret, body } => {
+            if params.iter().any(|(name, _, _)| name == "self") {
+                e.kind.clone()
+            } else {
+                ExprKind::Lambda {
+                    params: params.clone(),
+                    ret: ret.clone(),
+                    body: Box::new(rename_self_expr(body, to)),
+                }
+            }
+        }
+        ExprKind::AsyncLambda { params, ret, body } => {
+            if params.iter().any(|(name, _, _)| name == "self") {
+                e.kind.clone()
+            } else {
+                ExprKind::AsyncLambda {
+                    params: params.clone(),
+                    ret: ret.clone(),
+                    body: Box::new(rename_self_expr(body, to)),
+                }
+            }
+        }
+        other => other.clone(),
+    };
+    Expr { kind, span }
+}
+
 /// Instrument a checked program for trace/profile (`Mode::Trace`)
 /// or the debugger (`Mode::Debug`). With `root_only`, only
 /// functions from the root file (span line below `line_offset`)
@@ -1789,6 +3090,32 @@ pub fn instrument(
                     ),
                 );
             }
+            // Closure27-e: class fields join the struct
+            // field map so `self.field` renders and is
+            // settable like a struct field (inherited
+            // fields are not flattened here; debug_render
+            // still renders the whole object concretely).
+            Item::Class(c) if c.type_params.is_empty() => {
+                structs.entry(c.name.clone()).or_insert_with(|| {
+                    c.fields
+                        .iter()
+                        .filter(|field| !field.name.starts_with('$'))
+                        .map(|field| (field.name.clone(), field.ty.clone()))
+                        .collect()
+                });
+            }
+            Item::Class(c) => {
+                generic_structs.entry(c.name.clone()).or_insert_with(|| {
+                    (
+                        c.type_params.iter().map(|(n, _)| n.clone()).collect(),
+                        c.fields
+                            .iter()
+                            .filter(|field| !field.name.starts_with('$'))
+                            .map(|field| (field.name.clone(), field.ty.clone()))
+                            .collect(),
+                    )
+                });
+            }
             Item::Enum(e) => {
                 enums.insert(
                     e.name.clone(),
@@ -1814,6 +3141,7 @@ pub fn instrument(
         enums,
         lines: Vec::new(),
         settable: HashMap::new(),
+        generic_params: HashSet::new(),
     };
     let mut items: Vec<Item> = Vec::new();
     let mut traced = Vec::new();
@@ -1841,19 +3169,30 @@ pub fn instrument(
                                      skipped: &mut Vec<String>,
                                      owner: &str,
                                      f: &FnDecl|
-             -> FnDecl {
+             -> Vec<FnDecl> {
                 let mut covered = f.clone();
-                let label = format!("{owner}::{}", f.name);
-                let wanted = only.is_none_or(|set| set.contains(&label) || set.contains(&f.name));
+                // Closure27-e generator methods: a lazy
+                // generator's producer (`$lazy$<name>`) is
+                // instrumented under the generator's name;
+                // the wrapper that spawns it is not (it
+                // would pause at creation, not production).
+                // Eager generators run synchronously and
+                // instrument like plain methods.
+                let producer = f.name.strip_prefix("$lazy$");
+                let display_name = producer.unwrap_or(&f.name);
+                let label = format!("{owner}::{display_name}");
+                let wanted = only.is_none_or(|set| {
+                    set.contains(&label) || set.contains(display_name) || set.contains(&f.name)
+                });
                 if !wanted || f.name.starts_with("__yev") {
-                    return covered;
+                    return vec![covered];
                 }
                 let file_idx = f.span.line / line_offset.max(1);
                 if root_only && file_idx != 0 {
-                    return covered;
+                    return vec![covered];
                 }
                 if f.body.stmts.is_empty() && f.body.tail.is_none() {
-                    return covered;
+                    return vec![covered];
                 }
                 let debug = mode == Mode::Debug;
                 // Coverage instruments the body in place.
@@ -1862,50 +3201,123 @@ pub fn instrument(
                 // variadic methods -- in-place
                 // instrumentation needs no wrapper, so
                 // none of those calling conventions has to
-                // be reproduced (generic values render as
-                // `<T>`, an async method's enter/line
-                // events fire when its body runs, a
-                // variadic parameter renders as its list).
-                // Generator methods stay skipped by name:
-                // their body runs on the generator thread
-                // across yields, so a debug wait there
-                // would park the producer while the host
-                // waits for the consumer.
-                if f.name.starts_with("__yev")
-                    || ((debug || trace) && f.generator != GeneratorKind::None)
-                {
-                    if (debug || trace) && !f.name.starts_with("__yev") {
-                        skipped.push(label);
+                // be reproduced (an async method's
+                // enter/line events fire when its body
+                // runs, a variadic parameter renders as
+                // its list). Closure27-e: generator
+                // methods instrument too (see producer
+                // note above); only the lazy wrapper is
+                // left alone, and it is not skipped -- its
+                // producer carries the label.
+                if (debug || trace) && f.generator == GeneratorKind::Lazy {
+                    if matches!(f.ret, TypeExpr::List(..)) {
+                        // A class `lazy generator fn` method
+                        // keeps the eager List-accumulating
+                        // body (the parser's class form has
+                        // no producer thread; its return type
+                        // is List<T>), so it instruments like
+                        // an eager generator method.
+                        covered.generator = GeneratorKind::None;
+                    } else {
+                        // The wrapper body is already the
+                        // channel/spawn wrapper the parser
+                        // generated; leaving
+                        // GeneratorKind::Lazy set makes
+                        // checker/YIR treat that body as a
+                        // generator body again and corrupts
+                        // the producer thread. The producer
+                        // carries the instrumentation.
+                        covered.generator = GeneratorKind::None;
+                        return vec![covered];
                     }
-                    return covered;
                 }
+                if f.name.starts_with("__yev") {
+                    return vec![covered];
+                }
+                let _ = skipped;
                 let prefix = ctx.prefix.clone();
-                let shadowed = |name: &str, ty: &TypeExpr| {
-                    debug && name != "self" && !matches!(ty, TypeExpr::Ref(..))
-                };
-                let param_vars: Vec<VarInfo> = f
+                // Generic values render concretely: the
+                // method's and owner's type parameters.
+                ctx.generic_params = f.type_params.iter().map(|(name, _)| name.clone()).collect();
+                if let Some(open) = owner.find('<') {
+                    for param in owner[open + 1..].trim_end_matches('>').split(',') {
+                        let param = param.trim();
+                        if !param.is_empty() {
+                            ctx.generic_params.insert(param.to_string());
+                        }
+                    }
+                }
+                let classified: Vec<(VarInfo, Shadow)> = f
                     .params
                     .iter()
-                    .map(|(name, ty, _)| VarInfo {
-                        name: name.clone(),
-                        ty: Some(ty.clone()),
-                        mutable: shadowed(name, ty),
-                    })
+                    .map(|(name, ty, _)| ctx.param_info(name, ty, Some(owner), debug))
                     .collect();
+                let param_vars: Vec<VarInfo> = classified
+                    .iter()
+                    .filter(|(var, _)| var.name != "$out")
+                    .map(|(var, _)| var.clone())
+                    .collect();
+                let shadowed = |name: &str| {
+                    classified
+                        .iter()
+                        .any(|(var, shadow)| var.name == name && *shadow == Shadow::Copy)
+                };
                 let mut scope: Vec<Vec<VarInfo>> = vec![param_vars.clone()];
-                let mut body = if trace {
-                    f.body.clone()
+                // Closure27-e producer: keep the parser's
+                // `defer $out.close()` as the very first
+                // statement and instrument after it, so the
+                // consumer observes exhaustion only after
+                // the producer's own defers (including the
+                // trace exit marker) have run.
+                let (producer_head, producer_rest) = if producer.is_some()
+                    && matches!(
+                        f.body.stmts.first(),
+                        Some(Stmt::Expr(e))
+                            if matches!(e.kind, ExprKind::Defer(_))
+                    ) {
+                    (
+                        vec![f.body.stmts[0].clone()],
+                        Block {
+                            stmts: f.body.stmts[1..].to_vec(),
+                            tail: f.body.tail.clone(),
+                            span: f.body.span,
+                        },
+                    )
                 } else {
-                    ctx.instrument_block(&f.body, &label, file_idx, &mut scope)
+                    (Vec::new(), f.body.clone())
+                };
+                let mut body = if trace {
+                    producer_rest
+                } else {
+                    ctx.instrument_block(&producer_rest, &label, file_idx, &mut scope)
                 };
                 if trace {
                     // Enter now, exit deferred: defer runs
                     // on early return and tail expression
                     // alike, so every enter pairs with an
-                    // exit. No return value (a defer
-                    // cannot see it) and no wait.
+                    // exit. Closure27-e: the exit carries
+                    // the rendered return value, captured
+                    // into a String local at each
+                    // return/tail/`?` site (a defer alone
+                    // cannot see it).
                     let def_line = f.span.line % line_offset.max(1);
+                    let ret_ty = resolve_self_ty(&f.ret, Some(owner));
+                    let is_unit = matches!(&ret_ty, TypeExpr::Named(n, _) if n == "Unit");
+                    let ret_var = format!("{prefix}ret");
+                    if !is_unit {
+                        body = ctx.capture_returns_block(&body, &ret_ty, &ret_var);
+                    }
                     let mut stmts: Vec<Stmt> = Vec::new();
+                    if !is_unit {
+                        stmts.push(Stmt::Let {
+                            name: ret_var.clone(),
+                            span: f.span,
+                            mutable: true,
+                            ty: Some(named("String", f.span)),
+                            value: str_expr(f.span, String::new()),
+                        });
+                    }
+                    stmts.extend(producer_head.iter().cloned());
                     stmts.push(ctx.lock_stmt(f.span));
                     stmts.push(ctx.marker_stmt(
                         f.span,
@@ -1917,24 +3329,52 @@ pub fn instrument(
                         &param_vars,
                     ));
                     stmts.push(ctx.unlock_stmt(f.span));
-                    stmts.push(Stmt::Expr(expr(
-                        f.span,
-                        ExprKind::Defer(Block {
-                            stmts: vec![
-                                ctx.lock_stmt(f.span),
-                                ctx.marker_stmt(
+                    let exit_stmt = if is_unit {
+                        ctx.marker_stmt(
+                            f.span,
+                            TRACE_MARKER,
+                            "exit",
+                            &label,
+                            def_line,
+                            file_idx,
+                            &[],
+                        )
+                    } else {
+                        ctx.marker_parts_stmt(
+                            f.span,
+                            vec![
+                                str_expr(
                                     f.span,
-                                    TRACE_MARKER,
-                                    "exit",
-                                    &label,
-                                    def_line,
-                                    file_idx,
-                                    &[],
+                                    format!(
+                                        "{TRACE_MARKER}\texit\t{label}\t{def_line}\t{file_idx}\ttid="
+                                    ),
                                 ),
-                                ctx.unlock_stmt(f.span),
+                                call(
+                                    f.span,
+                                    "to_string",
+                                    vec![call(f.span, "io_thread_id", Vec::new())],
+                                ),
+                                str_expr(f.span, "\treturn=".to_string()),
+                                // Borrow, do not move: a defer
+                                // may not move a scope local.
+                                call(
+                                    f.span,
+                                    &format!("{prefix}esc"),
+                                    vec![ref_expr(
+                                        f.span,
+                                        name_expr(f.span, &ret_var),
+                                    )],
+                                ),
                             ],
+                        )
+                    };
+                    let defer_span = Span::new(f.span.line, f.span.col + 3000);
+                    stmts.push(Stmt::Expr(expr(
+                        defer_span,
+                        ExprKind::Defer(Block {
+                            stmts: vec![ctx.lock_stmt(f.span), exit_stmt, ctx.unlock_stmt(f.span)],
                             tail: None,
-                            span: f.span,
+                            span: defer_span,
                         }),
                     )));
                     stmts.extend(body.stmts);
@@ -1946,7 +3386,7 @@ pub fn instrument(
                         .params
                         .iter()
                         .map(|(name, ty, pspan)| {
-                            if shadowed(name, ty) {
+                            if shadowed(name) {
                                 (format!("{prefix}param_{name}"), ty.clone(), *pspan)
                             } else {
                                 (name.clone(), ty.clone(), *pspan)
@@ -1954,18 +3394,34 @@ pub fn instrument(
                         })
                         .collect();
                     let def_line = f.span.line % line_offset.max(1);
-                    let mut stmts: Vec<Stmt> = f
-                        .params
+                    let mut stmts: Vec<Stmt> = classified
                         .iter()
-                        .filter(|(name, ty, _)| shadowed(name, ty))
-                        .map(|(name, ty, _)| Stmt::Let {
-                            name: name.clone(),
+                        .filter(|(_, shadow)| *shadow != Shadow::None)
+                        .map(|(var, shadow)| Stmt::Let {
+                            name: if *shadow == Shadow::SelfCopy {
+                                format!("{prefix}self")
+                            } else {
+                                var.name.clone()
+                            },
                             span: f.span,
                             mutable: true,
-                            ty: Some(ty.clone()),
-                            value: name_expr(f.span, &format!("{prefix}param_{name}")),
+                            ty: var.ty.clone(),
+                            value: name_expr(
+                                f.span,
+                                &if *shadow == Shadow::SelfCopy {
+                                    "self".to_string()
+                                } else {
+                                    format!("{prefix}param_{}", var.name)
+                                },
+                            ),
                         })
                         .collect();
+                    if classified
+                        .iter()
+                        .any(|(_, shadow)| *shadow == Shadow::SelfCopy)
+                    {
+                        body = rename_self_block(&body, &format!("{prefix}self"));
+                    }
                     stmts.push(ctx.lock_stmt(f.span));
                     stmts.push(ctx.marker_stmt(
                         f.span,
@@ -1997,12 +3453,19 @@ pub fn instrument(
                     }
                     stmts.extend(ctx.wait_stmts(f.span, &settable));
                     stmts.push(ctx.unlock_stmt(f.span));
+                    stmts.extend(producer_head.iter().cloned());
                     stmts.extend(body.stmts);
                     body.stmts = stmts;
-                    traced.push(label);
+                    traced.push(label.clone());
                 }
                 covered.body = body;
-                covered
+                if producer.is_some() {
+                    // The producer body is already the plain
+                    // Unit producer (yield lowered to
+                    // $out.send); keep it a plain method.
+                    covered.generator = GeneratorKind::None;
+                }
+                vec![covered]
             };
             match item {
                 Item::Impl(impl_decl) => {
@@ -2010,7 +3473,7 @@ pub fn instrument(
                     covered.methods = impl_decl
                         .methods
                         .iter()
-                        .map(|m| {
+                        .flat_map(|m| {
                             instrument_method(
                                 &mut ctx,
                                 &mut traced,
@@ -2025,17 +3488,25 @@ pub fn instrument(
                 }
                 Item::Class(class_decl) => {
                     let mut covered = class_decl.clone();
-                    for method in covered.methods.iter_mut() {
-                        if !method.is_abstract {
-                            method.decl = instrument_method(
+                    let mut methods = Vec::new();
+                    for method in covered.methods.iter() {
+                        if method.is_abstract {
+                            methods.push(method.clone());
+                        } else {
+                            for decl in instrument_method(
                                 &mut ctx,
                                 &mut traced,
                                 &mut skipped,
                                 &class_decl.name,
                                 &method.decl.clone(),
-                            );
+                            ) {
+                                let mut extra = method.clone();
+                                extra.decl = decl;
+                                methods.push(extra);
+                            }
                         }
                     }
+                    covered.methods = methods;
                     items.push(Item::Class(covered));
                     continue;
                 }
@@ -2046,7 +3517,12 @@ pub fn instrument(
             items.push(item.clone());
             continue;
         };
-        let wanted = only.is_none_or(|set| set.contains(&f.name));
+        let wanted = only.is_none_or(|set| {
+            set.contains(&f.name)
+                || f.name
+                    .strip_prefix("$lazy$")
+                    .is_some_and(|display| set.contains(display))
+        });
         let in_root = !root_only || f.span.line < line_offset;
         if !wanted || !in_root {
             items.push(item.clone());
@@ -2069,8 +3545,10 @@ pub fn instrument(
                     name: name.clone(),
                     ty: Some(ty.clone()),
                     mutable: false,
+                    place: None,
                 })
                 .collect();
+            ctx.generic_params = f.type_params.iter().map(|(name, _)| name.clone()).collect();
             let mut covered = f.clone();
             let mut scope: Vec<Vec<VarInfo>> = vec![param_vars];
             covered.body = ctx.instrument_block(&f.body, &f.name, file_idx, &mut scope);
@@ -2078,27 +3556,174 @@ pub fn instrument(
             traced.push(f.name.clone());
             continue;
         }
+        ctx.generic_params = f.type_params.iter().map(|(name, _)| name.clone()).collect();
+        // Closure27-e generator functions: the lazy
+        // wrapper is left alone (its producer carries the
+        // label); the producer instruments in place like a
+        // method; eager generators wrap like plain
+        // functions below (their body already accumulates
+        // a List).
+        if f.generator == GeneratorKind::Lazy {
+            // See method wrapper note: body is already
+            // the generated channel/spawn wrapper.
+            let mut wrapper = f.clone();
+            wrapper.generator = GeneratorKind::None;
+            items.push(Item::Fn(wrapper));
+            continue;
+        }
+        if let Some(display_name) = f.name.strip_prefix("$lazy$") {
+            let label = display_name.to_string();
+            let span = f.span;
+            let file_idx = span.line / line_offset.max(1);
+            let def_line = span.line % line_offset.max(1);
+            let debug = mode == Mode::Debug;
+            let classified: Vec<(VarInfo, Shadow)> = f
+                .params
+                .iter()
+                .map(|(name, ty, _)| ctx.param_info(name, ty, None, debug))
+                .collect();
+            let param_vars: Vec<VarInfo> = classified
+                .iter()
+                .filter(|(var, _)| var.name != "$out")
+                .map(|(var, _)| var.clone())
+                .collect();
+            let mut covered = f.clone();
+            covered.generator = GeneratorKind::None;
+            // Keep `defer $out.close()` first (see method
+            // producer note).
+            let (producer_head, producer_rest) = if matches!(
+                f.body.stmts.first(),
+                Some(Stmt::Expr(e))
+                    if matches!(e.kind, ExprKind::Defer(_))
+            ) {
+                (
+                    vec![f.body.stmts[0].clone()],
+                    Block {
+                        stmts: f.body.stmts[1..].to_vec(),
+                        tail: f.body.tail.clone(),
+                        span: f.body.span,
+                    },
+                )
+            } else {
+                (Vec::new(), f.body.clone())
+            };
+            if debug {
+                covered.params = f
+                    .params
+                    .iter()
+                    .map(|(name, ty, pspan)| {
+                        if classified
+                            .iter()
+                            .any(|(var, shadow)| var.name == *name && *shadow == Shadow::Copy)
+                        {
+                            (format!("{prefix}param_{name}"), ty.clone(), *pspan)
+                        } else {
+                            (name.clone(), ty.clone(), *pspan)
+                        }
+                    })
+                    .collect();
+                let mut scope: Vec<Vec<VarInfo>> = vec![param_vars.clone()];
+                let mut body = ctx.instrument_block(&producer_rest, &label, file_idx, &mut scope);
+                let mut stmts: Vec<Stmt> = classified
+                    .iter()
+                    .filter(|(_, shadow)| *shadow == Shadow::Copy)
+                    .map(|(var, _)| Stmt::Let {
+                        name: var.name.clone(),
+                        span,
+                        mutable: true,
+                        ty: var.ty.clone(),
+                        value: name_expr(span, &format!("{prefix}param_{}", var.name)),
+                    })
+                    .collect();
+                stmts.push(ctx.lock_stmt(span));
+                stmts.push(ctx.marker_stmt(
+                    span,
+                    TRACE_MARKER,
+                    "enter",
+                    &label,
+                    def_line,
+                    file_idx,
+                    &param_vars,
+                ));
+                let settable = ctx.settable_vars(&[param_vars.clone()]);
+                if !settable.is_empty() {
+                    let entry = ctx
+                        .settable
+                        .entry((file_idx, label.clone(), def_line))
+                        .or_default();
+                    for v in &settable {
+                        let kind = match &v.ty {
+                            Some(TypeExpr::Named(n, _)) if n == "Int" => "int",
+                            Some(TypeExpr::Named(n, _)) if n == "Bool" => "bool",
+                            Some(TypeExpr::Named(n, _)) if n == "Float" => "float",
+                            _ => "string",
+                        };
+                        let pair = (v.name.clone(), kind.to_string());
+                        if !entry.contains(&pair) {
+                            entry.push(pair);
+                        }
+                    }
+                }
+                stmts.extend(ctx.wait_stmts(span, &settable));
+                stmts.push(ctx.unlock_stmt(span));
+                stmts.extend(producer_head.iter().cloned());
+                stmts.extend(body.stmts);
+                body.stmts = stmts;
+                covered.body = body;
+            } else {
+                let mut stmts: Vec<Stmt> = producer_head.iter().cloned().collect();
+                stmts.push(ctx.lock_stmt(span));
+                stmts.push(ctx.marker_stmt(
+                    span,
+                    TRACE_MARKER,
+                    "enter",
+                    &label,
+                    def_line,
+                    file_idx,
+                    &param_vars,
+                ));
+                stmts.push(ctx.unlock_stmt(span));
+                stmts.push(Stmt::Expr(expr(
+                    span,
+                    ExprKind::Defer(Block {
+                        stmts: vec![
+                            ctx.lock_stmt(span),
+                            ctx.marker_stmt(
+                                span,
+                                TRACE_MARKER,
+                                "exit",
+                                &label,
+                                def_line,
+                                file_idx,
+                                &[],
+                            ),
+                            ctx.unlock_stmt(span),
+                        ],
+                        tail: None,
+                        span,
+                    }),
+                )));
+                stmts.extend(producer_rest.stmts.iter().cloned());
+                covered.body = Block {
+                    stmts,
+                    tail: producer_rest.tail.clone(),
+                    span: f.body.span,
+                };
+            }
+            items.push(Item::Fn(covered));
+            traced.push(label);
+            continue;
+        }
         let orig_name = format!("{prefix}orig_{}", f.name);
         // Closure16: generic and async free functions wrap
-        // too. The wrapper carries the same type
-        // parameters and calls the renamed original, whose
-        // type arguments infer from the wrapper's
-        // parameters -- so a type parameter that appears
-        // only in the return type cannot infer and stays
-        // skipped, by name. An async wrapper awaits the
-        // original. Reference-returning, generator and
+        // too. Closure27-e: the wrapper passes its type
+        // parameters explicitly to the renamed original,
+        // so a type parameter appearing only in the return
+        // type wraps like any other. An async wrapper
+        // awaits the original. Reference-returning and
         // variadic functions stay skipped: the wrapper
         // cannot reproduce their calling convention.
-        let generic_inferable = f.type_params.iter().all(|(name, _)| {
-            let one: HashSet<String> = [name.clone()].into_iter().collect();
-            f.params.iter().any(|(_, ty, _)| mentions_param(ty, &one))
-        });
-        if !generic_inferable
-            || matches!(f.ret, TypeExpr::Ref(..))
-            || f.name.starts_with("__yev")
-            || f.generator != GeneratorKind::None
-            || f.variadic
-        {
+        if matches!(f.ret, TypeExpr::Ref(..)) || f.name.starts_with("__yev") || f.variadic {
             skipped.push(f.name.clone());
             items.push(item.clone());
             continue;
@@ -2109,23 +3734,27 @@ pub fn instrument(
         // Closure11: in debug mode parameters are shadowed
         // by mutable copies (YEV parameters are immutable),
         // so `set <param> <value>` works at the entry and
-        // line pauses. Reference parameters keep their
-        // name and are not settable.
+        // line pauses. Closure27-e: reference parameters
+        // classify through param_info (`&mut` struct fields
+        // write through; scalar/String references get a
+        // shadow copy).
         let debug = mode == Mode::Debug;
-        let param_vars: Vec<VarInfo> = f
+        let classified: Vec<(VarInfo, Shadow)> = f
             .params
             .iter()
-            .map(|(name, ty, _)| VarInfo {
-                name: name.clone(),
-                ty: Some(ty.clone()),
-                mutable: debug && !matches!(ty, TypeExpr::Ref(..)),
-            })
+            .map(|(name, ty, _)| ctx.param_info(name, ty, None, debug))
             .collect();
+        let param_vars: Vec<VarInfo> = classified.iter().map(|(var, _)| var.clone()).collect();
+        let is_shadowed = |name: &str| {
+            classified
+                .iter()
+                .any(|(var, shadow)| var.name == name && *shadow == Shadow::Copy)
+        };
         let shadow_params = |f: &FnDecl| -> Vec<(String, TypeExpr, Span)> {
             f.params
                 .iter()
                 .map(|(name, ty, pspan)| {
-                    if debug && !matches!(ty, TypeExpr::Ref(..)) {
+                    if is_shadowed(name) {
                         (format!("{prefix}param_{name}"), ty.clone(), *pspan)
                     } else {
                         (name.clone(), ty.clone(), *pspan)
@@ -2133,19 +3762,19 @@ pub fn instrument(
                 })
                 .collect()
         };
-        let shadow_decls = |f: &FnDecl| -> Vec<Stmt> {
+        let shadow_decls = |_f: &FnDecl| -> Vec<Stmt> {
             if !debug {
                 return Vec::new();
             }
-            f.params
+            classified
                 .iter()
-                .filter(|(_, ty, _)| !matches!(ty, TypeExpr::Ref(..)))
-                .map(|(name, ty, _)| Stmt::Let {
-                    name: name.clone(),
+                .filter(|(_, shadow)| *shadow == Shadow::Copy)
+                .map(|(var, _)| Stmt::Let {
+                    name: var.name.clone(),
                     span,
                     mutable: true,
-                    ty: Some(ty.clone()),
-                    value: name_expr(span, &format!("{prefix}param_{name}")),
+                    ty: var.ty.clone(),
+                    value: name_expr(span, &format!("{prefix}param_{}", var.name)),
                 })
                 .collect()
         };
@@ -2153,6 +3782,9 @@ pub fn instrument(
         // Original body, line-instrumented in debug mode.
         let mut orig = f.clone();
         orig.name = orig_name.clone();
+        // An eager generator's body already accumulates a
+        // List; the renamed original is a plain function.
+        orig.generator = GeneratorKind::None;
         if debug {
             orig.params = shadow_params(f);
             let mut scope: Vec<Vec<VarInfo>> = vec![param_vars.clone()];
@@ -2202,10 +3834,45 @@ pub fn instrument(
         let args: Vec<Expr> = f
             .params
             .iter()
-            .map(|(name, _, _)| name_expr(span, name))
+            .map(|(name, ty, _)| match ty {
+                // A shadow-copied scalar/String reference
+                // parameter: pass a reference to the shadow
+                // so the original sees `set` at the entry
+                // pause (the caller's variable is not
+                // written through; see param_info).
+                TypeExpr::Ref(mutable_ref, _, _) if is_shadowed(name) => expr(
+                    span,
+                    ExprKind::Unary(
+                        if *mutable_ref {
+                            UnOp::RefMut
+                        } else {
+                            UnOp::Ref
+                        },
+                        Box::new(name_expr(span, name)),
+                    ),
+                ),
+                _ => name_expr(span, name),
+            })
             .collect();
         let result_name = format!("{prefix}result");
-        let call_expr = call(span, &orig_name, args);
+        // Closure27-e: explicit type arguments, so a
+        // return-only type parameter is supplied by the
+        // wrapper's instantiation instead of inferred.
+        let call_expr = if f.type_params.is_empty() {
+            call(span, &orig_name, args)
+        } else {
+            expr(
+                span,
+                ExprKind::GenericCall(
+                    orig_name.clone(),
+                    f.type_params
+                        .iter()
+                        .map(|(name, _)| named(name, span))
+                        .collect(),
+                    args,
+                ),
+            )
+        };
         stmts.push(Stmt::Let {
             name: result_name.clone(),
             span,
@@ -2227,25 +3894,32 @@ pub fn instrument(
                 name: "return".to_string(),
                 ty: Some(f.ret.clone()),
                 mutable: false,
+                place: None,
             }]
         };
         // The exit marker renders a variable named `return`; bind
         // it by rendering the result variable under that label.
-        let mut exit_parts = vec![str_expr(
-            span,
-            format!("{TRACE_MARKER}\texit\t{}\t{def_line}\t{file_idx}", f.name),
-        )];
+        let mut exit_parts = vec![
+            str_expr(
+                span,
+                format!(
+                    "{TRACE_MARKER}\texit\t{}\t{def_line}\t{file_idx}\ttid=",
+                    f.name
+                ),
+            ),
+            call(
+                span,
+                "to_string",
+                vec![call(span, "io_thread_id", Vec::new())],
+            ),
+        ];
         if !is_unit {
             exit_parts.push(str_expr(span, "\treturn=".into()));
             exit_parts.push(ctx.render(span, name_expr(span, &result_name), &f.ret, false));
         }
         let _ = exit_vars;
         stmts.push(ctx.lock_stmt(span));
-        stmts.push(Stmt::Expr(call(
-            span,
-            "println",
-            vec![concat(span, exit_parts)],
-        )));
+        stmts.push(ctx.marker_parts_stmt(span, exit_parts));
         if mode == Mode::Debug {
             stmts.extend(ctx.wait_stmts(span, &[]));
         }
@@ -2280,7 +3954,13 @@ pub fn instrument(
         }));
         traced.push(f.name.clone());
     }
-    items.extend(parse_helpers(&prefix));
+    // Helpers first: the event-lock static channel must
+    // initialize before any user thread can emit an event
+    // (a lazy-generator producer thread is spawned from
+    // user code and locks immediately).
+    let mut with_helpers = parse_helpers(&prefix);
+    with_helpers.extend(items);
+    let items = with_helpers;
     let mut lines = ctx.lines;
     lines.sort();
     lines.dedup();
@@ -2311,6 +3991,9 @@ pub struct Event {
     pub fn_name: String,
     pub line: usize,
     pub file_idx: usize,
+    /// OS thread id (gettid) of the emitting thread
+    /// (closure27-e); 1 for markers without one.
+    pub thread_id: i64,
     pub vars: Vec<(String, String)>,
 }
 
@@ -2353,17 +4036,24 @@ pub fn parse_event(line: &str) -> Option<Event> {
     let fn_name = parts.next()?.to_string();
     let line_no: usize = parts.next()?.parse().ok()?;
     let file_idx: usize = parts.next()?.parse().ok()?;
-    let vars = parts
-        .filter_map(|p| {
-            let (k, v) = p.split_once('=')?;
-            Some((k.to_string(), unescape(v)))
-        })
-        .collect();
+    let mut thread_id = 1i64;
+    let mut vars = Vec::new();
+    for part in parts {
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        if k == "tid" {
+            thread_id = v.parse().unwrap_or(1);
+        } else {
+            vars.push((k.to_string(), unescape(v)));
+        }
+    }
     Some(Event {
         kind,
         fn_name,
         line: line_no,
         file_idx,
+        thread_id,
         vars,
     })
 }
@@ -2424,16 +4114,18 @@ impl Breakpoint {
 enum RunMode {
     Continue,
     Step,
-    /// Pause at the next line event at depth <= this, or on exit
-    /// from this depth.
-    Next(usize),
-    /// Pause on exit from this depth (return value shown).
-    Finish(usize),
+    /// Pause at the next line event on this thread at
+    /// depth <= this, or on exit from this depth.
+    Next(i64, usize),
+    /// Pause on exit from this depth on this thread
+    /// (return value shown).
+    Finish(i64, usize),
     Initial,
 }
 
 struct Frame {
     id: usize,
+    thread_id: i64,
     name: String,
     file_idx: usize,
     def_line: usize,
@@ -2444,7 +4136,10 @@ struct Frame {
 }
 
 /// Apply one event to the host frame stack, returning
-/// (depth, entered_inferred). Free functions emit
+/// (depth on the event's thread, entered_inferred).
+/// Frames carry their OS thread id (closure27-e), so
+/// reconciliation only ever pops frames of the event's
+/// own thread. Free functions emit
 /// enter/exit pairs; methods emit enter + line events
 /// with no exit (closure16, in-place instrumentation),
 /// so a line event naming a function that is not the top
@@ -2456,12 +4151,42 @@ struct Frame {
 /// share one frame name, so their depth is the outer
 /// call's -- named honestly in the docs; locals still
 /// track the innermost execution.
+fn thread_depth(stack: &[Frame], thread_id: i64) -> usize {
+    stack.iter().filter(|f| f.thread_id == thread_id).count()
+}
+
+fn thread_top_idx(stack: &[Frame], thread_id: i64) -> Option<usize> {
+    stack.iter().rposition(|f| f.thread_id == thread_id)
+}
+
+fn thread_frame_indices(stack: &[Frame], thread_id: i64) -> Vec<usize> {
+    stack
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.thread_id == thread_id)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Remove the exiting frame of `ev`'s thread (the top
+/// frame of that thread with that name), leaving other
+/// threads' frames untouched.
+fn pop_exit_frame(stack: &mut Vec<Frame>, thread_id: i64, fn_name: &str) {
+    if let Some(pos) = stack
+        .iter()
+        .rposition(|f| f.thread_id == thread_id && f.name == fn_name)
+    {
+        stack.remove(pos);
+    }
+}
+
 fn apply_event(stack: &mut Vec<Frame>, next_frame_id: &mut usize, ev: &Event) -> (usize, bool) {
     let mut entered_inferred = false;
     match ev.kind {
         EventKind::Enter => {
             stack.push(Frame {
                 id: *next_frame_id,
+                thread_id: ev.thread_id,
                 name: ev.fn_name.clone(),
                 file_idx: ev.file_idx,
                 def_line: ev.line,
@@ -2473,12 +4198,25 @@ fn apply_event(stack: &mut Vec<Frame>, next_frame_id: &mut usize, ev: &Event) ->
             *next_frame_id += 1;
         }
         EventKind::Line => {
-            if stack.last().is_none_or(|frame| frame.name != ev.fn_name) {
-                if let Some(pos) = stack.iter().rposition(|frame| frame.name == ev.fn_name) {
-                    stack.truncate(pos + 1);
+            let top_matches =
+                thread_top_idx(stack, ev.thread_id).is_some_and(|i| stack[i].name == ev.fn_name);
+            if !top_matches {
+                if let Some(pos) = stack
+                    .iter()
+                    .rposition(|f| f.thread_id == ev.thread_id && f.name == ev.fn_name)
+                {
+                    // Methods of this thread that returned
+                    // pop; other threads keep their frames.
+                    let mut index = 0usize;
+                    stack.retain(|f| {
+                        let keep = f.thread_id != ev.thread_id || index <= pos;
+                        index += 1;
+                        keep
+                    });
                 } else {
                     stack.push(Frame {
                         id: *next_frame_id,
+                        thread_id: ev.thread_id,
                         name: ev.fn_name.clone(),
                         file_idx: ev.file_idx,
                         def_line: ev.line,
@@ -2491,15 +4229,25 @@ fn apply_event(stack: &mut Vec<Frame>, next_frame_id: &mut usize, ev: &Event) ->
                     entered_inferred = true;
                 }
             }
-            if let Some(frame) = stack.last_mut() {
-                frame.cur_line = ev.line;
-                frame.locals = ev.vars.clone();
+            if let Some(i) = thread_top_idx(stack, ev.thread_id) {
+                stack[i].cur_line = ev.line;
+                stack[i].locals = ev.vars.clone();
             }
         }
         EventKind::Exit => {
-            if stack.last().is_none_or(|frame| frame.name != ev.fn_name) {
-                if let Some(pos) = stack.iter().rposition(|frame| frame.name == ev.fn_name) {
-                    stack.truncate(pos + 1);
+            let top_matches =
+                thread_top_idx(stack, ev.thread_id).is_some_and(|i| stack[i].name == ev.fn_name);
+            if !top_matches {
+                if let Some(pos) = stack
+                    .iter()
+                    .rposition(|f| f.thread_id == ev.thread_id && f.name == ev.fn_name)
+                {
+                    let mut index = 0usize;
+                    stack.retain(|f| {
+                        let keep = f.thread_id != ev.thread_id || index <= pos;
+                        index += 1;
+                        keep
+                    });
                 }
             }
             let ret = ev
@@ -2507,12 +4255,14 @@ fn apply_event(stack: &mut Vec<Frame>, next_frame_id: &mut usize, ev: &Event) ->
                 .iter()
                 .find(|(n, _)| n == "return")
                 .map(|(_, v)| v.clone());
-            if let Some(frame) = stack.last_mut() {
-                frame.return_value = ret;
+            if let Some(i) = thread_top_idx(stack, ev.thread_id) {
+                if stack[i].name == ev.fn_name {
+                    stack[i].return_value = ret;
+                }
             }
         }
     }
-    (stack.len(), entered_inferred)
+    (thread_depth(stack, ev.thread_id), entered_inferred)
 }
 
 fn eval_condition(cond: &(String, String, String), vars: &[(String, String)]) -> bool {
@@ -3069,7 +4819,7 @@ pub fn run_session(bin: &std::path::Path, prog_args: &[String], info: SessionInf
     }
     if !info.skipped.is_empty() {
         eprintln!(
-            "yevc: not traced (reference-returning/generator/variadic, generic methods, return-only type parameters): {}",
+            "yevc: not traced (reference-returning/variadic free functions): {}",
             info.skipped.join(", ")
         );
     }
@@ -3081,6 +4831,10 @@ pub fn run_session(bin: &std::path::Path, prog_args: &[String], info: SessionInf
     };
     let mut stack: Vec<Frame> = Vec::new();
     let mut next_frame_id = 1usize;
+    // First event's thread is the main thread; program
+    // output indents by its depth, not by frames parked
+    // on other threads (closure27-e per-thread stacks).
+    let mut main_thread: Option<i64> = None;
     // watchpoints: var name -> last seen (frame id, value)
     let mut watches: Vec<(String, Option<(usize, String)>)> = Vec::new();
     let mut quit = false;
@@ -3113,25 +4867,33 @@ pub fn run_session(bin: &std::path::Path, prog_args: &[String], info: SessionInf
     for raw in std::io::BufReader::new(child_out).lines() {
         let Ok(raw) = raw else { break };
         let Some(ev) = parse_event(&raw) else {
-            println!("{}{raw}", "  ".repeat(stack.len()));
+            let depth = main_thread
+                .map(|tid| thread_depth(&stack, tid))
+                .unwrap_or(stack.len());
+            println!("{}{raw}", "  ".repeat(depth));
             continue;
         };
+        if main_thread.is_none() {
+            main_thread = Some(ev.thread_id);
+        }
         // Apply the event to the frame stack (closure16:
         // shared reconciliation, so method frames without
         // an exit event pop when the caller resumes).
         if ev.kind == EventKind::Enter {
             println!(
-                "{}> {}({}) ({}:{})",
-                "  ".repeat(stack.len()),
+                "{}> {}({}) ({}:{}, thread {})",
+                "  ".repeat(thread_depth(&stack, ev.thread_id)),
                 ev.fn_name,
                 fmt_vars(&ev.vars),
                 file_label(ev.file_idx),
-                ev.line
+                ev.line,
+                ev.thread_id
             );
         }
         let (depth, entered_inferred) = apply_event(&mut stack, &mut next_frame_id, &ev);
         if ev.kind == EventKind::Exit {
-            let ret = stack.last().and_then(|f| f.return_value.clone());
+            let ret =
+                thread_top_idx(&stack, ev.thread_id).and_then(|i| stack[i].return_value.clone());
             println!(
                 "{}< {}{}",
                 "  ".repeat(depth.saturating_sub(1)),
@@ -3147,20 +4909,21 @@ pub fn run_session(bin: &std::path::Path, prog_args: &[String], info: SessionInf
         let mut reason: Option<String> = None;
         if !eof && !quit {
             // Breakpoints.
-            let frame_vars: Vec<(String, String)> = match stack.last() {
-                Some(f) => {
-                    let mut v = f.args.clone();
-                    for (n, val) in &f.locals {
-                        if let Some(slot) = v.iter_mut().find(|(an, _)| an == n) {
-                            slot.1 = val.clone();
-                        } else {
-                            v.push((n.clone(), val.clone()));
+            let frame_vars: Vec<(String, String)> =
+                match thread_top_idx(&stack, ev.thread_id).map(|i| &stack[i]) {
+                    Some(f) => {
+                        let mut v = f.args.clone();
+                        for (n, val) in &f.locals {
+                            if let Some(slot) = v.iter_mut().find(|(an, _)| an == n) {
+                                slot.1 = val.clone();
+                            } else {
+                                v.push((n.clone(), val.clone()));
+                            }
                         }
+                        v
                     }
-                    v
-                }
-                None => Vec::new(),
-            };
+                    None => Vec::new(),
+                };
             for bp in breakpoints.iter_mut() {
                 if !bp.enabled {
                     continue;
@@ -3192,7 +4955,7 @@ pub fn run_session(bin: &std::path::Path, prog_args: &[String], info: SessionInf
             }
             // Watchpoints (checked at statement boundaries).
             if reason.is_none() && ev.kind == EventKind::Line {
-                if let Some(frame) = stack.last() {
+                if let Some(frame) = thread_top_idx(&stack, ev.thread_id).map(|i| &stack[i]) {
                     for (name, last) in watches.iter_mut() {
                         let cur = frame
                             .locals
@@ -3221,11 +4984,19 @@ pub fn run_session(bin: &std::path::Path, prog_args: &[String], info: SessionInf
                 reason = match (mode, &ev.kind) {
                     (RunMode::Initial, EventKind::Enter) => Some("initial pause".to_string()),
                     (RunMode::Step, _) => Some("step".to_string()),
-                    (RunMode::Next(d), EventKind::Line) if depth <= d => Some("next".to_string()),
-                    (RunMode::Next(d), EventKind::Exit) if depth == d => {
+                    (RunMode::Next(tid, d), EventKind::Line)
+                        if ev.thread_id == tid && depth <= d =>
+                    {
+                        Some("next".to_string())
+                    }
+                    (RunMode::Next(tid, d), EventKind::Exit)
+                        if ev.thread_id == tid && depth == d =>
+                    {
                         Some("next (returning)".to_string())
                     }
-                    (RunMode::Finish(d), EventKind::Exit) if depth == d => {
+                    (RunMode::Finish(tid, d), EventKind::Exit)
+                        if ev.thread_id == tid && depth == d =>
+                    {
                         Some("finish".to_string())
                     }
                     _ => None,
@@ -3241,16 +5012,21 @@ pub fn run_session(bin: &std::path::Path, prog_args: &[String], info: SessionInf
         }
         let mut pending_sets: Vec<(String, String)> = Vec::new();
         if let Some(reason) = reason {
-            let (cur_fn, cur_line, cur_file) = match stack.last() {
-                Some(f) => (f.name.clone(), f.cur_line, f.file_idx),
-                None => (ev.fn_name.clone(), ev.line, ev.file_idx),
-            };
-            let ret_note = match (&ev.kind, stack.last().and_then(|f| f.return_value.clone())) {
+            let cur_thread = ev.thread_id;
+            let (cur_fn, cur_line, cur_file) =
+                match thread_top_idx(&stack, cur_thread).map(|i| &stack[i]) {
+                    Some(f) => (f.name.clone(), f.cur_line, f.file_idx),
+                    None => (ev.fn_name.clone(), ev.line, ev.file_idx),
+                };
+            let ret_note = match (
+                &ev.kind,
+                thread_top_idx(&stack, cur_thread).and_then(|i| stack[i].return_value.clone()),
+            ) {
                 (EventKind::Exit, Some(v)) => format!(", return value = {v}"),
                 _ => String::new(),
             };
             println!(
-                "paused at {cur_fn} ({}:{cur_line}) depth {depth} — {reason}{ret_note}",
+                "paused at {cur_fn} ({}:{cur_line}) thread {cur_thread} depth {depth} — {reason}{ret_note}",
                 file_label(cur_file)
             );
             if cur_file == 0 {
@@ -3258,7 +5034,9 @@ pub fn run_session(bin: &std::path::Path, prog_args: &[String], info: SessionInf
                     println!("  {cur_line}: {}", src.trim());
                 }
             }
-            let mut selected = stack.len().saturating_sub(1);
+            let mut selected = thread_frame_indices(&stack, cur_thread)
+                .len()
+                .saturating_sub(1);
             'repl: loop {
                 print!("(yev-debug) paused at {cur_fn} depth {depth}> ");
                 let _ = std::io::stdout().flush();
@@ -3274,7 +5052,8 @@ pub fn run_session(bin: &std::path::Path, prog_args: &[String], info: SessionInf
                     Ok(_) => {}
                 }
                 let parts: Vec<&str> = command.split_whitespace().collect();
-                let frame = stack.get(selected);
+                let thread_indices = thread_frame_indices(&stack, cur_thread);
+                let frame = thread_indices.get(selected).map(|&i| &stack[i]);
                 match parts.first().copied() {
                     Some("c" | "continue") => {
                         mode = RunMode::Continue;
@@ -3288,14 +5067,14 @@ pub fn run_session(bin: &std::path::Path, prog_args: &[String], info: SessionInf
                         break 'repl;
                     }
                     Some("n" | "next") => {
-                        mode = RunMode::Next(depth);
+                        mode = RunMode::Next(cur_thread, depth);
                         if ev.kind == EventKind::Enter {
                             skip_first_line = Some((cur_fn.clone(), cur_line));
                         }
                         break 'repl;
                     }
                     Some("fin" | "finish") => {
-                        mode = RunMode::Finish(depth);
+                        mode = RunMode::Finish(cur_thread, depth);
                         break 'repl;
                     }
                     Some("b" | "break") => match parts.get(1) {
@@ -3454,22 +5233,59 @@ pub fn run_session(bin: &std::path::Path, prog_args: &[String], info: SessionInf
                         }
                     }
                     Some("stack" | "bt" | "backtrace") => {
-                        for (i, f) in stack.iter().enumerate() {
+                        let mut seen_threads: Vec<i64> = Vec::new();
+                        for f in &stack {
+                            if !seen_threads.contains(&f.thread_id) {
+                                seen_threads.push(f.thread_id);
+                            }
+                        }
+                        for tid in seen_threads {
                             println!(
-                                "  #{i} {}({}) at {}:{}{}",
-                                f.name,
-                                fmt_vars(&f.args),
-                                file_label(f.file_idx),
-                                f.cur_line,
-                                if i == selected { "  <- selected" } else { "" }
+                                "  thread {tid}{}:",
+                                if tid == cur_thread { " (paused)" } else { "" }
+                            );
+                            for (i, &idx) in thread_frame_indices(&stack, tid).iter().enumerate() {
+                                let f = &stack[idx];
+                                println!(
+                                    "    #{i} {}({}) at {}:{}{}",
+                                    f.name,
+                                    fmt_vars(&f.args),
+                                    file_label(f.file_idx),
+                                    f.cur_line,
+                                    if tid == cur_thread && i == selected {
+                                        "  <- selected"
+                                    } else {
+                                        ""
+                                    }
+                                );
+                            }
+                        }
+                    }
+                    Some("threads") => {
+                        let mut seen_threads: Vec<i64> = Vec::new();
+                        for f in &stack {
+                            if !seen_threads.contains(&f.thread_id) {
+                                seen_threads.push(f.thread_id);
+                            }
+                        }
+                        if seen_threads.is_empty() {
+                            println!("  thread {cur_thread} (paused, no frames)");
+                        }
+                        for tid in seen_threads {
+                            let top = thread_top_idx(&stack, tid).map(|i| &stack[i]);
+                            println!(
+                                "  thread {tid}{} depth {} top {}",
+                                if tid == cur_thread { " (paused)" } else { "" },
+                                thread_depth(&stack, tid),
+                                top.map(|f| f.name.as_str()).unwrap_or("-")
                             );
                         }
                     }
                     Some("up") => {
-                        if selected + 1 < stack.len() {
+                        if selected + 1 < thread_indices.len() {
                             selected += 1;
                         }
-                        if let Some(f) = stack.get(selected) {
+                        if let Some(f) = thread_indices.get(selected).map(|&i| &stack[i]) {
                             println!(
                                 "frame #{selected} {} at {}:{}",
                                 f.name,
@@ -3480,7 +5296,7 @@ pub fn run_session(bin: &std::path::Path, prog_args: &[String], info: SessionInf
                     }
                     Some("down") => {
                         selected = selected.saturating_sub(1);
-                        if let Some(f) = stack.get(selected) {
+                        if let Some(f) = thread_indices.get(selected).map(|&i| &stack[i]) {
                             println!(
                                 "frame #{selected} {} at {}:{}",
                                 f.name,
@@ -3490,9 +5306,9 @@ pub fn run_session(bin: &std::path::Path, prog_args: &[String], info: SessionInf
                         }
                     }
                     Some("frame") => match parts.get(1).and_then(|s| s.parse::<usize>().ok()) {
-                        Some(i) if i < stack.len() => {
+                        Some(i) if i < thread_indices.len() => {
                             selected = i;
-                            let f = &stack[i];
+                            let f = &stack[thread_indices[i]];
                             println!(
                                 "frame #{i} {} at {}:{}",
                                 f.name,
@@ -3557,7 +5373,7 @@ pub fn run_session(bin: &std::path::Path, prog_args: &[String], info: SessionInf
                     Some("help" | "h" | "?") => {
                         println!("continue (c), step (s) to next statement/call, next (n) over calls, finish (fin) to return");
                         println!("break (b) <fn|line> [if <var> <op> <value>], delete/disable/enable/ignore <id> [count], info breakpoints");
-                        println!("print (p) <var>, locals, args, stack (bt), up/down/frame <i>, list [line], watch <var>, set <var> <value>, quit (q)");
+                        println!("print (p) <var>, locals, args, stack (bt), threads, up/down/frame <i>, list [line], watch <var>, set <var> <value>, quit (q)");
                     }
                     Some(other) => {
                         println!("unknown command `{other}` (help for list)")
@@ -3580,7 +5396,7 @@ pub fn run_session(bin: &std::path::Path, prog_args: &[String], info: SessionInf
         }
         let _ = child_in.flush();
         if ev.kind == EventKind::Exit {
-            stack.pop();
+            pop_exit_frame(&mut stack, ev.thread_id, &ev.fn_name);
         }
     }
     drop(child_in);
@@ -3972,6 +5788,9 @@ pub fn run_dap_session(
     // release, validated against the same settable registry
     // the REPL `set` command uses.
     let mut paused_at: Option<(usize, String, usize, bool)> = None;
+    // Closure27-e per-thread identity.
+    let mut seen_threads: Vec<i64> = Vec::new();
+    let mut paused_thread: i64 = 1;
     let mut pending_sets: Vec<(String, String)> = Vec::new();
 
     let file_label = |idx: usize| -> String {
@@ -3996,23 +5815,27 @@ pub fn run_dap_session(
                 );
                 continue;
             };
+            if !seen_threads.contains(&ev.thread_id) {
+                seen_threads.push(ev.thread_id);
+            }
             let (depth, entered_inferred) = apply_event(&mut stack, &mut next_frame_id, &ev);
             // Pause decision, same rules as the REPL host.
             let mut reason: Option<&str> = None;
-            let frame_vars: Vec<(String, String)> = match stack.last() {
-                Some(f) => {
-                    let mut v = f.args.clone();
-                    for (n, val) in &f.locals {
-                        if let Some(slot) = v.iter_mut().find(|(an, _)| an == n) {
-                            slot.1 = val.clone();
-                        } else {
-                            v.push((n.clone(), val.clone()));
+            let frame_vars: Vec<(String, String)> =
+                match thread_top_idx(&stack, ev.thread_id).map(|i| &stack[i]) {
+                    Some(f) => {
+                        let mut v = f.args.clone();
+                        for (n, val) in &f.locals {
+                            if let Some(slot) = v.iter_mut().find(|(an, _)| an == n) {
+                                slot.1 = val.clone();
+                            } else {
+                                v.push((n.clone(), val.clone()));
+                            }
                         }
+                        v
                     }
-                    v
-                }
-                None => Vec::new(),
-            };
+                    None => Vec::new(),
+                };
             for bp in breakpoints.iter_mut() {
                 if !bp.enabled {
                     continue;
@@ -4050,9 +5873,21 @@ pub fn run_dap_session(
                 reason = match (mode, &ev.kind) {
                     (RunMode::Initial, EventKind::Enter) => Some("entry"),
                     (RunMode::Step, _) => Some("step"),
-                    (RunMode::Next(d), EventKind::Line) if depth <= d => Some("step"),
-                    (RunMode::Next(d), EventKind::Exit) if depth == d => Some("step"),
-                    (RunMode::Finish(d), EventKind::Exit) if depth == d => Some("step"),
+                    (RunMode::Next(tid, d), EventKind::Line)
+                        if ev.thread_id == tid && depth <= d =>
+                    {
+                        Some("step")
+                    }
+                    (RunMode::Next(tid, d), EventKind::Exit)
+                        if ev.thread_id == tid && depth == d =>
+                    {
+                        Some("step")
+                    }
+                    (RunMode::Finish(tid, d), EventKind::Exit)
+                        if ev.thread_id == tid && depth == d =>
+                    {
+                        Some("step")
+                    }
                     _ => None,
                 };
             }
@@ -4061,10 +5896,12 @@ pub fn run_dap_session(
             }
             if let Some(reason) = reason {
                 paused = true;
+                paused_thread = ev.thread_id;
                 writer.event(
                     "stopped",
                     &format!(
-                        "{{\"reason\":\"{reason}\",\"threadId\":1,\"allThreadsStopped\":true}}"
+                        "{{\"reason\":\"{reason}\",\"threadId\":{},\"allThreadsStopped\":true}}",
+                        ev.thread_id
                     ),
                 );
                 // Do not release the child until the client
@@ -4084,7 +5921,7 @@ pub fn run_dap_session(
                     let _ = stdin.flush();
                 }
                 if ev.kind == EventKind::Exit {
-                    stack.pop();
+                    pop_exit_frame(&mut stack, ev.thread_id, &ev.fn_name);
                 }
             }
             let _ = depth;
@@ -4331,16 +6168,49 @@ pub fn run_dap_session(
                         }
                     }
                     "threads" => {
+                        let threads: Vec<String> = if seen_threads.is_empty() {
+                            vec!["{\"id\":1,\"name\":\"main\"}".to_string()]
+                        } else {
+                            seen_threads
+                                .iter()
+                                .enumerate()
+                                .map(|(i, tid)| {
+                                    format!(
+                                        "{{\"id\":{tid},\"name\":\"{}\"}}",
+                                        if i == 0 {
+                                            "main".to_string()
+                                        } else {
+                                            format!("thread-{tid}")
+                                        }
+                                    )
+                                })
+                                .collect()
+                        };
                         writer.response(
                             request_seq,
                             &command,
                             true,
-                            "{\"threads\":[{\"id\":1,\"name\":\"main\"}]}",
+                            &format!("{{\"threads\":[{}]}}", threads.join(",")),
                         );
                     }
                     "stackTrace" => {
+                        let requested_thread = args
+                            .get("threadId")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(paused_thread);
+                        // Compatibility: threadId 1 named the
+                        // main thread before per-thread ids
+                        // (closure27-e); map it to the first
+                        // seen thread when no OS thread has
+                        // id 1.
+                        let want_thread = if requested_thread == 1 && !seen_threads.contains(&1) {
+                            seen_threads.first().copied().unwrap_or(paused_thread)
+                        } else {
+                            requested_thread
+                        };
                         let frames: Vec<String> = stack
                             .iter()
+                            .filter(|f| f.thread_id == want_thread)
                             .rev()
                             .map(|f| {
                                 format!(
@@ -4423,7 +6293,7 @@ pub fn run_dap_session(
                         let frame_id = args.get("frameId").and_then(|v| v.as_i64());
                         let frame = frame_id
                             .and_then(|id| stack.iter().find(|f| f.id as i64 == id))
-                            .or_else(|| stack.last());
+                            .or_else(|| thread_top_idx(&stack, paused_thread).map(|i| &stack[i]));
                         match frame {
                             Some(f) => match eval_debug_expr(&expr, &f.args, &f.locals) {
                                 Ok(value) => writer.response(
@@ -4530,16 +6400,18 @@ pub fn run_dap_session(
                         }
                     }
                     "continue" | "next" | "stepIn" | "stepOut" | "pause" => {
-                        let depth = stack.len();
+                        let depth = thread_depth(&stack, paused_thread);
                         mode = match command.as_str() {
                             "continue" => RunMode::Continue,
-                            "next" => RunMode::Next(depth),
+                            "next" => RunMode::Next(paused_thread, depth),
                             "stepIn" => RunMode::Step,
-                            "stepOut" => RunMode::Finish(depth),
+                            "stepOut" => RunMode::Finish(paused_thread, depth),
                             _ => RunMode::Step,
                         };
                         if matches!(command.as_str(), "next" | "stepIn") {
-                            if let Some(f) = stack.last() {
+                            if let Some(f) =
+                                thread_top_idx(&stack, paused_thread).map(|i| &stack[i])
+                            {
                                 if f.locals.is_empty() {
                                     skip_first_line = Some((f.name.clone(), f.cur_line));
                                 }
@@ -4556,7 +6428,9 @@ pub fn run_dap_session(
                             pending_release = false;
                             writer.event(
                                 "continued",
-                                "{\"threadId\":1,\"allThreadsContinued\":true}",
+                                &format!(
+                                    "{{\"threadId\":{paused_thread},\"allThreadsContinued\":true}}"
+                                ),
                             );
                             if let Some(stdin) = child_in.as_mut() {
                                 for (name, value) in &pending_sets {
@@ -4566,11 +6440,14 @@ pub fn run_dap_session(
                                 let _ = stdin.flush();
                             }
                             pending_sets.clear();
-                            paused_at = None;
                             if paused_on_exit {
                                 paused_on_exit = false;
-                                stack.pop();
+                                if let Some((_, fn_name, _, _)) = &paused_at {
+                                    let fn_name = fn_name.clone();
+                                    pop_exit_frame(&mut stack, paused_thread, &fn_name);
+                                }
                             }
+                            paused_at = None;
                         }
                     }
                     "disconnect" | "terminate" => {
@@ -4625,6 +6502,11 @@ mod tests {
         assert_eq!(ev.vars[1].1, "\"a\tb\"");
         let ev = parse_event("@@YEVDBG@@\tline\tf\t7\t0\ttotal=42").unwrap();
         assert_eq!(ev.kind, EventKind::Line);
+        assert_eq!(ev.thread_id, 1);
+        // Closure27-e: tid is identity, not a variable.
+        let ev = parse_event("@@YEVTRACE@@\tenter\twork\t3\t0\ttid=4242\tn=20").unwrap();
+        assert_eq!(ev.thread_id, 4242);
+        assert_eq!(ev.vars, vec![("n".to_string(), "20".to_string())]);
         assert!(parse_event("ordinary output").is_none());
         assert!(parse_event("@@YEVTRACE@@ enter f 1").is_none());
     }

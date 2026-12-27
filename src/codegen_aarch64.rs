@@ -581,6 +581,19 @@ yev_rt_channel_close:
     ldr x20, [sp, 24]
     ldp x29, x30, [sp], 32
     ret
+// recover close reply: x0 = recover control. Close the
+// in-flight ask reply channel recorded by
+// yev_rt_recover_set_reply (closure batch 27-a).
+    .globl yev_rt_recover_close_reply
+yev_rt_recover_close_reply:
+    ldr x9, [x0, 160]
+    cbz x9, .Lrecover_close_reply_done
+    str xzr, [x0, 160]
+    mov x0, x9
+    b yev_rt_channel_close
+.Lrecover_close_reply_done:
+    mov x0, 0
+    ret
 // field reads under the lock
     .globl yev_rt_channel_is_closed
 yev_rt_channel_is_closed:

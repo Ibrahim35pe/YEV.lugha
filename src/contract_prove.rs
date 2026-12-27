@@ -35,6 +35,27 @@
 //! sign-only products. Constant division/remainder
 //! folds exactly (truncating, as in YEV).
 //!
+//! Closure batch 27 (stage 7) adds loop/invariant
+//! proving: a `while`/`loop`/`for` with `invariant`
+//! clauses is proven Hoare-style -- initiation (the
+//! invariant holds on entry), preservation (one
+//! iteration from an arbitrary state satisfying the
+//! invariant and the loop condition re-establishes
+//! it, on normal, `continue`, `break`, `return` and
+//! outer-label exits alike) and, with a `variant`,
+//! non-negativity plus strict decrease per iteration.
+//! After the loop the modified variables are havoced
+//! and the invariant plus the negated condition are
+//! assumed, so `ensures` clauses can use them; a
+//! loop without invariants havocs its modified
+//! variables and assumes only the negated condition.
+//! Class invariants are assumed on method entry and
+//! proven on every exit, with integer `self.field`
+//! places in the model. An `ensures` verdict is only
+//! `proven` when every loop/class obligation it
+//! relied on is proven too. Overflow stays unmodelled
+//! and runtime checks stay in place.
+//!
 //! Closure batch 19 strengthens the relaxation: product
 //! auxiliaries also carry magnitude bounds (a non-zero
 //! integer factor has magnitude at least 1, so
@@ -298,15 +319,45 @@ struct Path {
     aux_conds: Vec<(Expr, BTreeMap<String, Lin>)>,
     ret: Option<Lin>,
     done: bool,
+    // 0 normal, 1 return, 2 break, 3 continue
+    // (closure batch 27 loop proving).
+    flow: u8,
+    flow_label: Option<String>,
     // A non-linear / division relaxation auxiliary was
     // introduced on this path: `proven` stays sound,
     // but a satisfiable negation is only `unproven`.
     relaxed: bool,
 }
 
+/// One proof obligation recorded while symbolically
+/// executing (loop initiation/preservation, variant
+/// decrease, class invariant on exit): the hypotheses
+/// in force and the goal that must follow.
+#[derive(Clone)]
+struct Obligation {
+    kind: &'static str,
+    index: usize,
+    conds: Vec<(Expr, BTreeMap<String, Lin>)>,
+    aux_conds: Vec<(Expr, BTreeMap<String, Lin>)>,
+    goal: ObligationGoal,
+    relaxed: bool,
+}
+
+#[derive(Clone)]
+enum ObligationGoal {
+    Expr(Expr, BTreeMap<String, Lin>),
+    // goal is `a < b`
+    Lt(Lin, Lin),
+    // goal is `a >= 0`
+    Ge0(Lin),
+}
+
 struct Prover {
     aux_counter: usize,
     unsupported: Option<String>,
+    requires: Vec<Expr>,
+    obligations: Vec<Obligation>,
+    havoc_counter: usize,
 }
 
 impl Prover {
@@ -357,6 +408,20 @@ impl Prover {
                 Some(v) => Some(v.clone()),
                 None => self.fail(&format!("unknown name `{name}` in linear model")),
             },
+            ExprKind::Field(base, field) => {
+                // Integer `self.field` places (class
+                // invariant proving, closure batch 27).
+                if let ExprKind::Name(name) = &base.kind {
+                    if name == "self" {
+                        let key = format!("self.{field}");
+                        return match env.get(&key) {
+                            Some(v) => Some(v.clone()),
+                            None => self.fail(&format!("field `{key}` outside the linear model")),
+                        };
+                    }
+                }
+                self.fail("field access outside the linear model")
+            }
             ExprKind::Unary(UnOp::Neg, inner) => self
                 .lin(inner, env, initial, path)?
                 .neg()
@@ -627,7 +692,7 @@ impl Prover {
         for stmt in &block.stmts {
             let mut next = Vec::new();
             for path in paths {
-                if path.done {
+                if path.flow != 0 {
                     next.push(path);
                 } else {
                     next.extend(self.exec_stmt(stmt, initial, path)?);
@@ -641,7 +706,7 @@ impl Prover {
         if let Some(tail) = &block.tail {
             let mut next = Vec::new();
             for mut path in paths {
-                if !path.done {
+                if path.flow == 0 {
                     let env = path.env.clone();
                     let value = self.lin(tail, &env, initial, &mut path)?;
                     path.ret = Some(value);
@@ -675,6 +740,10 @@ impl Prover {
             } => {
                 let name = match &place.kind {
                     ExprKind::Name(n) => n.clone(),
+                    ExprKind::Field(base, field) if matches!(&base.kind, ExprKind::Name(n) if n == "self") =>
+                    {
+                        format!("self.{field}")
+                    }
                     _ => return self.fail("assignment to a non-local place"),
                 };
                 let env = path.env.clone();
@@ -717,6 +786,7 @@ impl Prover {
                     None => path.ret = Some(Lin::constant(0)),
                 }
                 path.done = true;
+                path.flow = 1;
                 Some(vec![path])
             }
             Stmt::If {
@@ -752,7 +822,7 @@ impl Prover {
                     // The else block must diverge; keep
                     // only paths that finished inside it.
                     for else_done in self.exec_block(els, initial, vec![else_path])? {
-                        if else_done.done {
+                        if else_done.flow == 1 {
                             out.push(else_done);
                         }
                     }
@@ -760,9 +830,391 @@ impl Prover {
                 }
                 self.fail("expression statement outside the linear model")
             }
+            Stmt::Break(label, _) => {
+                path.flow = 2;
+                path.flow_label = label.clone();
+                Some(vec![path])
+            }
+            Stmt::Continue(label, _) => {
+                path.flow = 3;
+                path.flow_label = label.clone();
+                Some(vec![path])
+            }
+            Stmt::While {
+                cond,
+                body,
+                label,
+                is_loop,
+                invariants,
+                variant,
+                ..
+            } => self.exec_loop(
+                cond.clone(),
+                *is_loop,
+                None,
+                body,
+                label.as_deref(),
+                invariants,
+                variant.as_deref(),
+                initial,
+                path,
+            ),
+            Stmt::For {
+                name,
+                from,
+                to,
+                inclusive,
+                body,
+                label,
+                invariants,
+                variant,
+                ..
+            } => {
+                // `for i in from..to`: i starts at
+                // `from`, condition i < to (i <= to
+                // inclusive), i += 1 per iteration.
+                let env = path.env.clone();
+                let from_lin = self.lin(from, &env, initial, &mut path)?;
+                let env = path.env.clone();
+                let to_lin = self.lin(to, &env, initial, &mut path)?;
+                self.aux_counter += 1;
+                let to_name = format!("$for_to{}", self.aux_counter);
+                path.env.insert(to_name.clone(), to_lin);
+                let cond = bin(
+                    if *inclusive { BinOp::Le } else { BinOp::Lt },
+                    name_expr(name),
+                    name_expr(&to_name),
+                );
+                self.exec_loop(
+                    cond,
+                    false,
+                    Some((name.clone(), from_lin)),
+                    body,
+                    label.as_deref(),
+                    invariants,
+                    variant.as_deref(),
+                    initial,
+                    path,
+                )
+            }
+            Stmt::ForEach { .. } => self.fail("for-each loop outside the linear model"),
             _ => self.fail("statement outside the linear model"),
         }
     }
+
+    /// Record an obligation under the hypotheses in
+    /// force on `path` (requires + path conditions +
+    /// auxiliary conditions).
+    fn obligation(
+        &mut self,
+        kind: &'static str,
+        index: usize,
+        initial: &BTreeMap<String, Lin>,
+        path: &Path,
+        goal: ObligationGoal,
+    ) {
+        let mut conds: Vec<(Expr, BTreeMap<String, Lin>)> = self
+            .requires
+            .iter()
+            .map(|e| (e.clone(), initial.clone()))
+            .collect();
+        conds.extend(path.conds.iter().cloned());
+        self.obligations.push(Obligation {
+            kind,
+            index,
+            conds,
+            aux_conds: path.aux_conds.clone(),
+            goal,
+            relaxed: path.relaxed,
+        });
+    }
+
+    /// Hoare-style loop proving (closure batch 27).
+    /// `for_var` is `Some((name, from))` for a `for`
+    /// loop: initiation reads the invariant with the
+    /// loop variable at `from`, preservation increments
+    /// it before re-checking the invariant.
+    #[allow(clippy::too_many_arguments)]
+    fn exec_loop(
+        &mut self,
+        cond: Expr,
+        is_loop: bool,
+        for_var: Option<(String, Lin)>,
+        body: &Block,
+        label: Option<&str>,
+        invariants: &[Expr],
+        variant: Option<&Expr>,
+        initial: &BTreeMap<String, Lin>,
+        path: Path,
+    ) -> Option<Vec<Path>> {
+        let mut modified = Vec::new();
+        collect_assigned_block(body, &mut modified);
+        if let Some((name, _)) = &for_var {
+            if !modified.contains(name) {
+                modified.push(name.clone());
+            }
+        }
+        // Initiation.
+        let mut entry = path.clone();
+        if let Some((name, from)) = &for_var {
+            entry.env.insert(name.clone(), from.clone());
+        }
+        for (i, inv) in invariants.iter().enumerate() {
+            let env = entry.env.clone();
+            self.obligation(
+                "loop-invariant",
+                i,
+                initial,
+                &entry,
+                ObligationGoal::Expr(inv.clone(), env),
+            );
+        }
+        if let Some(variant) = variant {
+            let env = entry.env.clone();
+            let mut probe = entry.clone();
+            if let Some(v) = self.lin(variant, &env, initial, &mut probe) {
+                self.obligation("variant", 0, initial, &probe, ObligationGoal::Ge0(v));
+            } else {
+                return None;
+            }
+        }
+        // Preservation: one iteration from an arbitrary
+        // state satisfying invariant + condition. Skipped
+        // only when nothing can exit the body early and
+        // there is no invariant/variant to preserve.
+        let mut exits: Vec<Path> = Vec::new();
+        let need_body = !invariants.is_empty() || variant.is_some() || block_has_exit(body);
+        if need_body {
+            let mut iter = path.clone();
+            for name in &modified {
+                self.havoc_counter += 1;
+                let fresh = format!("$havoc{}_{}", self.havoc_counter, name.replace('.', "_"));
+                iter.env.insert(name.clone(), Lin::var(&fresh));
+            }
+            for inv in invariants {
+                let snapshot = iter.env.clone();
+                iter.conds.push((inv.clone(), snapshot));
+            }
+            if !is_loop {
+                let snapshot = iter.env.clone();
+                iter.conds.push((cond.clone(), snapshot));
+            }
+            let variant_start = match variant {
+                Some(variant) => {
+                    let env = iter.env.clone();
+                    let v = self.lin(variant, &env, initial, &mut iter)?;
+                    // Variant non-negative at iteration
+                    // start (under invariant + condition).
+                    self.obligation("variant", 0, initial, &iter, ObligationGoal::Ge0(v.clone()));
+                    Some(v)
+                }
+                None => None,
+            };
+            let body_paths = self.exec_block(body, initial, vec![iter])?;
+            for mut bp in body_paths {
+                let flow = bp.flow;
+                let flow_label = bp.flow_label.clone();
+                let own_exit =
+                    flow == 2 && (flow_label.is_none() || flow_label.as_deref() == label);
+                let own_continue =
+                    flow == 3 && (flow_label.is_none() || flow_label.as_deref() == label);
+                if flow == 0 || own_continue {
+                    if let Some((name, _)) = &for_var {
+                        let cur = bp.env.get(name).cloned()?;
+                        let next = cur
+                            .add(&Lin::constant(1))
+                            .or_else(|| self.fail("overflow in linear model"))?;
+                        bp.env.insert(name.clone(), next);
+                    }
+                }
+                // The invariant must hold at every exit
+                // of the iteration, however it leaves.
+                for (i, inv) in invariants.iter().enumerate() {
+                    let env = bp.env.clone();
+                    self.obligation(
+                        "loop-invariant",
+                        i,
+                        initial,
+                        &bp,
+                        ObligationGoal::Expr(inv.clone(), env),
+                    );
+                }
+                if flow == 0 || own_continue {
+                    if let (Some(variant), Some(start)) = (variant, &variant_start) {
+                        let env = bp.env.clone();
+                        let end = self.lin(variant, &env, initial, &mut bp)?;
+                        self.obligation(
+                            "variant",
+                            0,
+                            initial,
+                            &bp,
+                            ObligationGoal::Lt(end, start.clone()),
+                        );
+                    }
+                }
+                if own_exit {
+                    bp.flow = 0;
+                    bp.flow_label = None;
+                    exits.push(bp);
+                } else if flow != 0 && !own_continue {
+                    // return, or break/continue of an
+                    // outer loop: propagates.
+                    exits.push(bp);
+                }
+            }
+        }
+        // Fall-through exit: havoc modified variables,
+        // assume invariant + negated condition. A
+        // `loop {}` falls through only via `break`
+        // (collected above), never by condition.
+        if !is_loop {
+            let mut exit = path;
+            for name in &modified {
+                self.havoc_counter += 1;
+                let fresh = format!("$havoc{}_{}", self.havoc_counter, name.replace('.', "_"));
+                exit.env.insert(name.clone(), Lin::var(&fresh));
+            }
+            for inv in invariants {
+                let snapshot = exit.env.clone();
+                exit.conds.push((inv.clone(), snapshot));
+            }
+            let snapshot = exit.env.clone();
+            exit.conds.push((negate_expr(&cond), snapshot));
+            exits.push(exit);
+        }
+        if exits.len() > MAX_PATHS {
+            return self.fail("path cap exceeded");
+        }
+        Some(exits)
+    }
+}
+
+/// Names assigned anywhere in a block (including
+/// nested loops and `self.field` places).
+fn collect_assigned_block(block: &Block, out: &mut Vec<String>) {
+    for stmt in &block.stmts {
+        collect_assigned_stmt(stmt, out);
+    }
+}
+
+fn collect_assigned_stmt(stmt: &Stmt, out: &mut Vec<String>) {
+    match stmt {
+        Stmt::Assign { place, .. } => {
+            let name = match &place.kind {
+                ExprKind::Name(n) => Some(n.clone()),
+                ExprKind::Field(base, field) if matches!(&base.kind, ExprKind::Name(n) if n == "self") => {
+                    Some(format!("self.{field}"))
+                }
+                _ => None,
+            };
+            if let Some(name) = name {
+                if !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+        }
+        Stmt::If { then, els, .. } => {
+            collect_assigned_block(then, out);
+            match els.as_deref() {
+                Some(StmtOrBlock::Block(block)) => collect_assigned_block(block, out),
+                Some(StmtOrBlock::If(stmt)) => collect_assigned_stmt(stmt, out),
+                None => {}
+            }
+        }
+        Stmt::While { body, .. }
+        | Stmt::For { body, .. }
+        | Stmt::ForEach { body, .. }
+        | Stmt::WhileLet { body, .. } => collect_assigned_block(body, out),
+        _ => {}
+    }
+}
+
+/// Whether a block can leave its loop/function early
+/// (`break`/`continue`/`return` at any nesting that
+/// still belongs to this loop or the function).
+fn block_has_exit(block: &Block) -> bool {
+    block.stmts.iter().any(stmt_has_exit)
+}
+
+fn stmt_has_exit(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Break(..) | Stmt::Continue(..) | Stmt::Return(..) => true,
+        Stmt::If { then, els, .. } => {
+            block_has_exit(then)
+                || match els.as_deref() {
+                    Some(StmtOrBlock::Block(block)) => block_has_exit(block),
+                    Some(StmtOrBlock::If(stmt)) => stmt_has_exit(stmt),
+                    None => false,
+                }
+        }
+        // A nested loop's break/continue is its own;
+        // a return inside it still leaves.
+        Stmt::While { body, .. } | Stmt::For { body, .. } | Stmt::ForEach { body, .. } => {
+            block_has_return(body)
+        }
+        _ => false,
+    }
+}
+
+fn block_has_return(block: &Block) -> bool {
+    block.stmts.iter().any(|stmt| match stmt {
+        Stmt::Return(..) => true,
+        Stmt::If { then, els, .. } => {
+            block_has_return(then)
+                || match els.as_deref() {
+                    Some(StmtOrBlock::Block(block)) => block_has_return(block),
+                    Some(StmtOrBlock::If(stmt)) => block_has_return(&Block {
+                        stmts: vec![(**stmt).clone()],
+                        tail: None,
+                        span: crate::diag::Span::new(0, 0),
+                    }),
+                    None => false,
+                }
+        }
+        Stmt::While { body, .. } | Stmt::For { body, .. } | Stmt::ForEach { body, .. } => {
+            block_has_return(body)
+        }
+        _ => false,
+    })
+}
+
+/// Whether a block contains a loop carrying contract
+/// clauses (so a function with no `ensures` still gets
+/// its loop obligations proven).
+fn block_has_loop_contracts(block: &Block) -> bool {
+    block.stmts.iter().any(|stmt| match stmt {
+        Stmt::While {
+            body,
+            invariants,
+            variant,
+            ..
+        } => !invariants.is_empty() || variant.is_some() || block_has_loop_contracts(body),
+        Stmt::For {
+            body,
+            invariants,
+            variant,
+            ..
+        }
+        | Stmt::ForEach {
+            body,
+            invariants,
+            variant,
+            ..
+        } => !invariants.is_empty() || variant.is_some() || block_has_loop_contracts(body),
+        Stmt::If { then, els, .. } => {
+            block_has_loop_contracts(then)
+                || match els.as_deref() {
+                    Some(StmtOrBlock::Block(block)) => block_has_loop_contracts(block),
+                    Some(StmtOrBlock::If(stmt)) => block_has_loop_contracts(&Block {
+                        stmts: vec![(**stmt).clone()],
+                        tail: None,
+                        span: crate::diag::Span::new(0, 0),
+                    }),
+                    None => false,
+                }
+        }
+        _ => false,
+    })
 }
 
 fn negate_expr(expr: &Expr) -> Expr {
@@ -1155,6 +1607,9 @@ pub enum Verdict {
 #[derive(Clone, Debug)]
 pub struct ClauseVerdict {
     pub owner: String,
+    // "ensures", "loop-invariant", "variant" or
+    // "invariant" (class invariant).
+    pub kind: &'static str,
     pub clause: usize,
     pub verdict: Verdict,
 }
@@ -1180,13 +1635,194 @@ fn is_int_type(ty: &TypeExpr) -> bool {
     )
 }
 
-fn prove_fn(owner: &str, decl: &FnDecl, out: &mut Vec<ClauseVerdict>) {
-    if decl.ensures.is_empty() {
+/// Class context for invariant proving: integer
+/// fields (modelled as `self.<field>`) and the class
+/// invariant clauses (own plus ancestors in the same
+/// program).
+struct ClassContext {
+    int_fields: Vec<String>,
+    invariants: Vec<Expr>,
+}
+
+/// Decide one obligation: hypotheses (conditions +
+/// auxiliary conditions) imply the goal. A
+/// satisfiable negation is `refuted` only when no
+/// relaxation was involved.
+fn eval_obligation(
+    ob: &Obligation,
+    initial: &BTreeMap<String, Lin>,
+    aux_counter: usize,
+) -> Verdict {
+    let mut prover = Prover {
+        aux_counter,
+        unsupported: None,
+        requires: Vec::new(),
+        obligations: Vec::new(),
+        havoc_counter: 0,
+    };
+    let mut work = Path {
+        env: BTreeMap::new(),
+        conds: Vec::new(),
+        aux_conds: ob.aux_conds.clone(),
+        ret: None,
+        done: false,
+        flow: 0,
+        flow_label: None,
+        relaxed: ob.relaxed,
+    };
+    let mut branches: Vec<Vec<Constraint>> = vec![Vec::new()];
+    let mut queue: Vec<(Expr, BTreeMap<String, Lin>)> = ob
+        .conds
+        .iter()
+        .cloned()
+        .chain(ob.aux_conds.iter().cloned())
+        .collect();
+    let mut known_aux = work.aux_conds.len();
+    let mut qi = 0;
+    while qi < queue.len() {
+        let (hyp, hyp_env) = queue[qi].clone();
+        qi += 1;
+        match prover.dnf(&hyp, &hyp_env, initial, &mut work, false) {
+            Some(hyp_branches) => match prover.cross(std::mem::take(&mut branches), hyp_branches) {
+                Some(crossed) => branches = crossed,
+                None => {
+                    return Verdict::Unproven(
+                        prover
+                            .unsupported
+                            .unwrap_or_else(|| "unsupported hypothesis".to_string()),
+                    )
+                }
+            },
+            None => {
+                return Verdict::Unproven(
+                    prover
+                        .unsupported
+                        .unwrap_or_else(|| "unsupported hypothesis".to_string()),
+                )
+            }
+        }
+        while known_aux < work.aux_conds.len() {
+            queue.push(work.aux_conds[known_aux].clone());
+            known_aux += 1;
+        }
+    }
+    // Negated goal branches.
+    let negated: Vec<Vec<Constraint>> = match &ob.goal {
+        ObligationGoal::Expr(goal, goal_env) => {
+            match prover.dnf(goal, goal_env, initial, &mut work, true) {
+                Some(negated) => negated,
+                None => {
+                    return Verdict::Unproven(
+                        prover
+                            .unsupported
+                            .unwrap_or_else(|| "unsupported goal".to_string()),
+                    )
+                }
+            }
+        }
+        ObligationGoal::Lt(a, b) => {
+            // !(a < b) <=> b - a <= 0
+            match b.sub(a) {
+                Some(diff) => vec![vec![diff]],
+                None => return Verdict::Unproven("overflow in linear model".to_string()),
+            }
+        }
+        ObligationGoal::Ge0(a) => {
+            // !(a >= 0) <=> a + 1 <= 0
+            match a.add(&Lin::constant(1)) {
+                Some(shifted) => vec![vec![shifted]],
+                None => return Verdict::Unproven("overflow in linear model".to_string()),
+            }
+        }
+    };
+    // Auxiliary conditions introduced reading the goal.
+    let mut extra_branches: Vec<Vec<Constraint>> = vec![Vec::new()];
+    let mut extra_queue: Vec<(Expr, BTreeMap<String, Lin>)> = Vec::new();
+    while known_aux < work.aux_conds.len() {
+        extra_queue.push(work.aux_conds[known_aux].clone());
+        known_aux += 1;
+    }
+    let mut ei = 0;
+    while ei < extra_queue.len() {
+        let (hyp, hyp_env) = extra_queue[ei].clone();
+        ei += 1;
+        match prover.dnf(&hyp, &hyp_env, initial, &mut work, false) {
+            Some(hb) => match prover.cross(std::mem::take(&mut extra_branches), hb) {
+                Some(c) => extra_branches = c,
+                None => {
+                    return Verdict::Unproven(
+                        prover
+                            .unsupported
+                            .unwrap_or_else(|| "unsupported goal".to_string()),
+                    )
+                }
+            },
+            None => {
+                return Verdict::Unproven(
+                    prover
+                        .unsupported
+                        .unwrap_or_else(|| "unsupported goal".to_string()),
+                )
+            }
+        }
+        while known_aux < work.aux_conds.len() {
+            extra_queue.push(work.aux_conds[known_aux].clone());
+            known_aux += 1;
+        }
+    }
+    let mut undecided = false;
+    for branch in &branches {
+        for neg in &negated {
+            for extra in &extra_branches {
+                let mut all = branch.clone();
+                all.extend(neg.iter().cloned());
+                all.extend(extra.iter().cloned());
+                match satisfiable(&all) {
+                    Some(true) => {
+                        return if work.relaxed {
+                            Verdict::Unproven(
+                                "non-linear/division relaxation does not decide this clause"
+                                    .to_string(),
+                            )
+                        } else {
+                            Verdict::Refuted
+                        };
+                    }
+                    Some(false) => {}
+                    None => undecided = true,
+                }
+            }
+        }
+    }
+    if undecided {
+        Verdict::Unproven("decision cap exceeded".to_string())
+    } else {
+        Verdict::Proven
+    }
+}
+
+fn prove_fn(
+    owner: &str,
+    decl: &FnDecl,
+    class: Option<&ClassContext>,
+    out: &mut Vec<ClauseVerdict>,
+) {
+    let class_invariants: &[Expr] = match class {
+        Some(ctx) if !decl.is_static && !decl.is_init => &ctx.invariants,
+        _ => &[],
+    };
+    if decl.ensures.is_empty()
+        && class_invariants.is_empty()
+        && !block_has_loop_contracts(&decl.body)
+    {
         return;
     }
     let mut prover = Prover {
         aux_counter: 0,
         unsupported: None,
+        requires: decl.requires.clone(),
+        obligations: Vec::new(),
+        havoc_counter: 0,
     };
     let mut initial: BTreeMap<String, Lin> = BTreeMap::new();
     for (name, ty, _) in &decl.params {
@@ -1197,17 +1833,96 @@ fn prove_fn(owner: &str, decl: &FnDecl, out: &mut Vec<ClauseVerdict>) {
             initial.insert(name.clone(), Lin::var(name));
         }
     }
-    let base = Path {
+    if let Some(ctx) = class {
+        for field in &ctx.int_fields {
+            let key = format!("self.{field}");
+            initial.insert(key.clone(), Lin::var(&key));
+        }
+    }
+    let mut base = Path {
         env: initial.clone(),
         conds: Vec::new(),
         aux_conds: Vec::new(),
         ret: None,
         done: false,
+        flow: 0,
+        flow_label: None,
         relaxed: false,
     };
+    // Class invariants hold on entry.
+    for inv in class_invariants {
+        base.conds.push((inv.clone(), initial.clone()));
+    }
     let paths = prover.exec_block(&decl.body, &initial, vec![base]);
+    // Class invariants must hold on every exit.
+    if let Some(paths) = &paths {
+        for path in paths {
+            for (i, inv) in class_invariants.iter().enumerate() {
+                let env = path.env.clone();
+                prover.obligation(
+                    "invariant",
+                    i,
+                    &initial,
+                    path,
+                    ObligationGoal::Expr(inv.clone(), env),
+                );
+            }
+        }
+    }
+    // Obligation verdicts, grouped by (kind, index):
+    // refuted beats unproven beats proven.
+    let mut obligation_verdicts: Vec<ClauseVerdict> = Vec::new();
+    if paths.is_none() && (!class_invariants.is_empty() || block_has_loop_contracts(&decl.body)) {
+        obligation_verdicts.push(ClauseVerdict {
+            owner: owner.to_string(),
+            kind: if class_invariants.is_empty() {
+                "loop-invariant"
+            } else {
+                "invariant"
+            },
+            clause: 0,
+            verdict: Verdict::Unproven(
+                prover
+                    .unsupported
+                    .clone()
+                    .unwrap_or_else(|| "unsupported body".to_string()),
+            ),
+        });
+    } else {
+        for ob in &prover.obligations {
+            let verdict = eval_obligation(ob, &initial, prover.aux_counter);
+            match obligation_verdicts
+                .iter_mut()
+                .find(|v| v.kind == ob.kind && v.clause == ob.index)
+            {
+                Some(existing) => {
+                    let rank = |v: &Verdict| match v {
+                        Verdict::Proven => 0,
+                        Verdict::Unproven(_) => 1,
+                        Verdict::Refuted => 2,
+                    };
+                    if rank(&verdict) > rank(&existing.verdict) {
+                        existing.verdict = verdict;
+                    }
+                }
+                None => obligation_verdicts.push(ClauseVerdict {
+                    owner: owner.to_string(),
+                    kind: ob.kind,
+                    clause: ob.index,
+                    verdict,
+                }),
+            }
+        }
+    }
+    let obligation_refuted = obligation_verdicts
+        .iter()
+        .any(|v| v.verdict == Verdict::Refuted);
+    let obligation_unproven = obligation_verdicts.iter().find_map(|v| match &v.verdict {
+        Verdict::Unproven(why) => Some(why.clone()),
+        _ => None,
+    });
     for (index, clause) in decl.ensures.iter().enumerate() {
-        let verdict = match &paths {
+        let mut verdict = match &paths {
             None => Verdict::Unproven(
                 prover
                     .unsupported
@@ -1223,152 +1938,49 @@ fn prove_fn(owner: &str, decl: &FnDecl, out: &mut Vec<ClauseVerdict>) {
                     };
                     let mut env = path.env.clone();
                     env.insert("result".to_string(), ret.clone());
-                    let mut clause_prover = Prover {
-                        aux_counter: prover.aux_counter,
-                        unsupported: None,
-                    };
-                    let mut work = path.clone();
-                    // Hypotheses: requires + path + aux.
-                    // Reading a hypothesis can itself
-                    // introduce auxiliaries (the product
-                    // inside a variable-divisor equation);
-                    // absorb those conditions too, to a
-                    // fixed point (closure batch 19).
-                    let mut branches: Vec<Vec<Constraint>> = vec![Vec::new()];
-                    let mut failed = false;
-                    let mut queue: Vec<(Expr, BTreeMap<String, Lin>)> = decl
+                    let mut conds: Vec<(Expr, BTreeMap<String, Lin>)> = decl
                         .requires
                         .iter()
                         .map(|e| (e.clone(), initial.clone()))
-                        .chain(path.conds.iter().cloned())
-                        .chain(path.aux_conds.iter().cloned())
                         .collect();
-                    let mut known_aux = path.aux_conds.len();
-                    let mut qi = 0;
-                    while qi < queue.len() && !failed {
-                        let (hyp, hyp_env) = queue[qi].clone();
-                        qi += 1;
-                        match clause_prover.dnf(&hyp, &hyp_env, &initial, &mut work, false) {
-                            Some(hyp_branches) => {
-                                match clause_prover
-                                    .cross(std::mem::take(&mut branches), hyp_branches)
-                                {
-                                    Some(crossed) => branches = crossed,
-                                    None => failed = true,
-                                }
-                            }
-                            None => failed = true,
-                        }
-                        while known_aux < work.aux_conds.len() {
-                            queue.push(work.aux_conds[known_aux].clone());
-                            known_aux += 1;
-                        }
-                    }
-                    if failed {
-                        result = Verdict::Unproven(
-                            clause_prover
-                                .unsupported
-                                .clone()
-                                .unwrap_or_else(|| "unsupported hypothesis".to_string()),
-                        );
-                        break;
-                    }
-                    // Goal negation under the exit env.
-                    let negated = clause_prover.dnf(clause, &env, &initial, &mut work, true);
-                    let Some(negated) = negated else {
-                        result = Verdict::Unproven(
-                            clause_prover
-                                .unsupported
-                                .clone()
-                                .unwrap_or_else(|| "unsupported ensures clause".to_string()),
-                        );
-                        break;
+                    conds.extend(path.conds.iter().cloned());
+                    let ob = Obligation {
+                        kind: "ensures",
+                        index,
+                        conds,
+                        aux_conds: path.aux_conds.clone(),
+                        goal: ObligationGoal::Expr(clause.clone(), env),
+                        relaxed: path.relaxed,
                     };
-                    // Aux conditions introduced while
-                    // reading the goal itself, absorbed
-                    // to a fixed point like hypotheses.
-                    let mut extra_queue: Vec<(Expr, BTreeMap<String, Lin>)> = Vec::new();
-                    while known_aux < work.aux_conds.len() {
-                        extra_queue.push(work.aux_conds[known_aux].clone());
-                        known_aux += 1;
-                    }
-                    let mut extra_branches: Vec<Vec<Constraint>> = vec![Vec::new()];
-                    let mut ei = 0;
-                    while ei < extra_queue.len() && !failed {
-                        let (hyp, hyp_env) = extra_queue[ei].clone();
-                        ei += 1;
-                        match clause_prover.dnf(&hyp, &hyp_env, &initial, &mut work, false) {
-                            Some(hb) => {
-                                match clause_prover.cross(std::mem::take(&mut extra_branches), hb) {
-                                    Some(c) => extra_branches = c,
-                                    None => failed = true,
-                                }
-                            }
-                            None => failed = true,
+                    match eval_obligation(&ob, &initial, prover.aux_counter) {
+                        Verdict::Proven => {}
+                        other => {
+                            result = other;
+                            break;
                         }
-                        while known_aux < work.aux_conds.len() {
-                            extra_queue.push(work.aux_conds[known_aux].clone());
-                            known_aux += 1;
-                        }
-                    }
-                    if failed {
-                        result = Verdict::Unproven(
-                            clause_prover
-                                .unsupported
-                                .clone()
-                                .unwrap_or_else(|| "unsupported ensures clause".to_string()),
-                        );
-                        break;
-                    }
-                    let mut undecided = false;
-                    let mut refuted = false;
-                    'outer: for branch in &branches {
-                        for neg in &negated {
-                            for extra in &extra_branches {
-                                let mut all = branch.clone();
-                                all.extend(neg.iter().cloned());
-                                all.extend(extra.iter().cloned());
-                                match satisfiable(&all) {
-                                    Some(true) => {
-                                        refuted = true;
-                                        break 'outer;
-                                    }
-                                    Some(false) => {}
-                                    None => undecided = true,
-                                }
-                            }
-                        }
-                    }
-                    if refuted {
-                        result = if work.relaxed {
-                            // The relaxation admits
-                            // fractional quotients and
-                            // sign-only products, so a
-                            // satisfiable negation is
-                            // not a counterexample.
-                            Verdict::Unproven(
-                                "non-linear/division relaxation does not decide this clause"
-                                    .to_string(),
-                            )
-                        } else {
-                            Verdict::Refuted
-                        };
-                        break;
-                    }
-                    if undecided {
-                        result = Verdict::Unproven("decision cap exceeded".to_string());
-                        break;
                     }
                 }
                 result
             }
         };
+        // An ensures clause is only as proven as the
+        // loop/class obligations its proof assumed.
+        if obligation_refuted {
+            verdict = Verdict::Refuted;
+        } else if verdict == Verdict::Proven {
+            if let Some(why) = &obligation_unproven {
+                verdict =
+                    Verdict::Unproven(format!("loop/class invariant obligation unproven ({why})"));
+            }
+        }
         out.push(ClauseVerdict {
             owner: owner.to_string(),
+            kind: "ensures",
             clause: index,
             verdict,
         });
     }
+    out.extend(obligation_verdicts);
 }
 
 /// Prove every `ensures` clause declared in the root
@@ -1377,22 +1989,52 @@ pub fn prove_program(prog: &Program) -> Vec<ClauseVerdict> {
     let mut out = Vec::new();
     for item in &prog.items {
         match item {
-            Item::Fn(decl) => prove_fn(&decl.name, decl, &mut out),
+            Item::Fn(decl) => prove_fn(&decl.name, decl, None, &mut out),
             Item::Impl(impl_decl) => {
                 for decl in &impl_decl.methods {
                     prove_fn(
                         &format!("{}.{}", impl_decl.type_name, decl.name),
                         decl,
+                        None,
                         &mut out,
                     );
                 }
             }
             Item::Class(class) => {
+                // Own + ancestor integer fields and
+                // invariants (ancestors in this program).
+                let mut ctx = ClassContext {
+                    int_fields: Vec::new(),
+                    invariants: Vec::new(),
+                };
+                let mut cur = Some(class);
+                let mut depth = 0;
+                while let Some(c) = cur {
+                    depth += 1;
+                    if depth > 32 {
+                        break;
+                    }
+                    for field in &c.fields {
+                        if is_int_type(&field.ty) && !ctx.int_fields.contains(&field.name) {
+                            ctx.int_fields.push(field.name.clone());
+                        }
+                    }
+                    for inv in &c.invariants {
+                        ctx.invariants.push(inv.clone());
+                    }
+                    cur = c.parent.as_ref().and_then(|(parent, _)| {
+                        prog.items.iter().find_map(|item| match item {
+                            Item::Class(other) if &other.name == parent => Some(other),
+                            _ => None,
+                        })
+                    });
+                }
                 for method in &class.methods {
                     if !method.is_abstract {
                         prove_fn(
                             &format!("{}.{}", class.name, method.decl.name),
                             &method.decl,
+                            Some(&ctx),
                             &mut out,
                         );
                     }
@@ -1531,5 +2173,87 @@ mod tests {
             Verdict::Unproven(why) => assert!(why.contains("relaxation"), "{why}"),
             other => panic!("expected unproven, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn proves_loop_invariant_and_variant() {
+        // Closure batch 27: initiation, preservation
+        // and variant decrease, then the invariant plus
+        // the negated condition prove the ensures.
+        let verdicts = prove(
+            "fn count(n: Int) -> Int requires n >= 0 ensures result == n {\n\
+                 var i = 0;\n\
+                 while i < n invariant i >= 0 && i <= n variant n - i {\n\
+                     i = i + 1;\n\
+                 }\n\
+                 return i;\n\
+             }\n\
+             fn main() -> Int { return count(3); }",
+        );
+        assert!(
+            verdicts.iter().all(|v| v.verdict == Verdict::Proven),
+            "{verdicts:?}"
+        );
+        assert!(verdicts.iter().any(|v| v.kind == "loop-invariant"));
+        assert!(verdicts.iter().any(|v| v.kind == "variant"));
+    }
+
+    #[test]
+    fn refutes_false_loop_invariant() {
+        // i <= n is not preserved when the loop runs
+        // past n: the invariant obligation is refuted
+        // and the ensures verdict follows it.
+        let verdicts = prove(
+            "fn f(n: Int) -> Int requires n >= 0 ensures result >= 0 {\n\
+                 var i = 0;\n\
+                 while i < n + 5 invariant i <= n {\n\
+                     i = i + 1;\n\
+                 }\n\
+                 return i;\n\
+             }\n\
+             fn main() -> Int { return f(3); }",
+        );
+        assert!(
+            verdicts
+                .iter()
+                .any(|v| v.kind == "loop-invariant" && v.verdict == Verdict::Refuted),
+            "{verdicts:?}"
+        );
+        assert!(
+            verdicts
+                .iter()
+                .any(|v| v.kind == "ensures" && v.verdict == Verdict::Refuted),
+            "{verdicts:?}"
+        );
+    }
+
+    #[test]
+    fn proves_for_loop_and_class_invariant() {
+        let verdicts = prove(
+            "fn sum(n: Int) -> Int requires n >= 0 ensures result >= 0 {\n\
+                 var total = 0;\n\
+                 for i in 0..n invariant total >= 0 && i >= 0 {\n\
+                     total = total + i;\n\
+                 }\n\
+                 return total;\n\
+             }\n\
+             class Account {\n\
+                 balance: Int,\n\
+                 invariant self.balance >= 0\n\
+                 fn deposit(self: &mut Self, amount: Int) -> Int\n\
+                     requires amount > 0\n\
+                     ensures result == old(self.balance) + amount\n\
+                 {\n\
+                     self.balance = self.balance + amount;\n\
+                     return self.balance;\n\
+                 }\n\
+             }\n\
+             fn main() -> Int { return sum(3); }",
+        );
+        assert!(
+            verdicts.iter().all(|v| v.verdict == Verdict::Proven),
+            "{verdicts:?}"
+        );
+        assert!(verdicts.iter().any(|v| v.kind == "invariant"));
     }
 }
