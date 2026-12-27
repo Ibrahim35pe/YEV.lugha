@@ -3221,7 +3221,7 @@ fn fn_signature(f: &FnDecl) -> String {
             f.type_params
                 .iter()
                 .map(|(n, b)| match b {
-                    Some(bound) => format!("{n}: {bound}"),
+                    Some(bound) => format!("{n}: {}", crate::ast::display_bound(bound)),
                     None => n.clone(),
                 })
                 .collect::<Vec<_>>()

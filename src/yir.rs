@@ -3981,12 +3981,156 @@ impl<'a> Lower<'a> {
 
     fn expr(&mut self, e: &Expr, expected: Option<&Type>) -> (Temp, Type) {
         let (t, ty) = self.expr_inner(e, expected);
-        if let Some(Type::Dyn(trait_name, _dyn_binds)) = expected {
-            if let Type::Named(owner) = &ty {
-                return self.wrap_dyn(t, owner, trait_name, _dyn_binds);
+        if let Some(expected) = expected {
+            if let Some(coerced) = self.coerce_dyn(t, &ty, expected) {
+                return coerced;
             }
         }
         (t, ty)
+    }
+
+    /// Trait-object coercion at an expected-type position
+    /// (let/return/argument/assignment and every other
+    /// position that lowers through `expr` with an
+    /// expected type): a concrete value boxes as
+    /// `dyn Trait` (`wrap_dyn`, as before), and
+    /// (closure30-b) a `dyn B` upcasts to `dyn A` when
+    /// `A` is a supertrait of `B` by rebuilding the box
+    /// in `A`'s vtable layout (`upcast_dyn`). The same
+    /// applies under a reference: `&S` / `&dyn B` /
+    /// a `&dyn B` variable where `&dyn A` (or `&mut`
+    /// forms the checker accepts) is expected builds the
+    /// `dyn A` box and passes its pointer, which is how
+    /// a reference to a heap value is represented. The
+    /// checker has already accepted the coercion
+    /// (`is_subtype`, including associated-type binding
+    /// compatibility); the guard is repeated here so a
+    /// downcast or unrelated trait never rebuilds a box
+    /// with the wrong layout. Identity (`dyn B` where
+    /// `dyn B` is expected, same bindings) returns None
+    /// and the value passes through untouched.
+    fn coerce_dyn(&mut self, t: Temp, ty: &Type, expected: &Type) -> Option<(Temp, Type)> {
+        match expected {
+            Type::Dyn(trait_name, binds) => match ty {
+                Type::Named(owner) => Some(self.wrap_dyn(t, owner, trait_name, binds)),
+                Type::Dyn(sub_t, sub_binds)
+                    if ty != expected && self.checker.is_subtype(ty, expected) =>
+                {
+                    Some(self.upcast_dyn(t, sub_t, sub_binds, trait_name, binds))
+                }
+                _ => None,
+            },
+            Type::Ref(_, inner) => {
+                let Type::Dyn(trait_name, binds) = &**inner else {
+                    return None;
+                };
+                // `&value` lowers to the value temp with
+                // the value's own type; a reference
+                // variable keeps its `Ref` type. Both
+                // name the same box pointer.
+                let source = ty.deref_ty();
+                if source == **inner {
+                    return None;
+                }
+                if !self.checker.is_subtype(&source, inner) {
+                    return None;
+                }
+                let (box_t, _) = match &source {
+                    Type::Named(owner) => self.wrap_dyn(t, owner, trait_name, binds),
+                    Type::Dyn(sub_t, sub_binds) => {
+                        self.upcast_dyn(t, sub_t, sub_binds, trait_name, binds)
+                    }
+                    _ => return None,
+                };
+                Some((box_t, expected.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Upcast a `dyn B` box to `dyn A` (`A` a supertrait
+    /// of `B`, closure30-b): a fresh box holding the
+    /// same concrete value in slot 0 and, for each of
+    /// `A`'s dispatchable methods in `A`'s layout order,
+    /// the function pointer copied from that method's
+    /// slot in the `dyn B` box. The layouts differ in
+    /// general (`dyn B` lays `B`'s own methods out
+    /// before its supertraits'), so reusing the box
+    /// would dispatch the wrong method; copying by name
+    /// also handles diamond inheritance and generic
+    /// supertraits, whose method sets are already
+    /// deduplicated in both layouts. The source box is
+    /// abandoned, not freed: the value was moved (or
+    /// borrowed, under `&dyn`), and the concrete value
+    /// in slot 0 is shared, never duplicated.
+    fn upcast_dyn(
+        &mut self,
+        value_t: Temp,
+        sub_t: &str,
+        _sub_binds: &[(String, Type)],
+        sup_t: &str,
+        sup_binds: &[(String, Type)],
+    ) -> (Temp, Type) {
+        let sub_methods = self.checker.dyn_trait_methods(sub_t);
+        let sup_methods = self.checker.dyn_trait_methods(sup_t);
+        let dyn_ty = Type::Dyn(sup_t.to_string(), sup_binds.to_vec());
+        let box_t = self.temp(dyn_ty.clone());
+        self.emit(Inst::AllocBox(box_t, sup_methods.len() + 1));
+        let concrete = self.temp(Type::Int);
+        self.emit(Inst::FieldLoad(concrete, value_t, 0, Type::Int));
+        self.emit(Inst::FieldStore(box_t, 0, concrete));
+        for (i, method) in sup_methods.iter().enumerate() {
+            match sub_methods.iter().position(|m| m == method) {
+                Some(idx) => {
+                    let slot = self.temp(Type::Int);
+                    self.emit(Inst::FieldLoad(slot, value_t, idx + 1, Type::Int));
+                    self.emit(Inst::FieldStore(box_t, i + 1, slot));
+                }
+                // Unreachable for a checker-accepted
+                // upcast (every supertrait method is in
+                // the subtrait's layout); keep lowering
+                // total for rejected programs.
+                None => {
+                    let zero = self.const_int(0);
+                    self.emit(Inst::FieldStore(box_t, i + 1, zero));
+                }
+            }
+        }
+        (box_t, dyn_ty)
+    }
+
+    /// Least upper bound of guessed branch/arm types,
+    /// when it is a trait object (or reference to one):
+    /// the expected type to lower every branch against
+    /// so each branch value is boxed/upcast into that
+    /// layout before it is stored (closure30-b). Without
+    /// it, `if c { dyn_b } else { dyn_a }` stored the
+    /// `dyn B` box raw and dispatched it through `A`'s
+    /// layout (the same hazard the concrete/`dyn` mix
+    /// already had). Restricted to `dyn` bounds: class
+    /// layout is a prefix and needs no adjustment, and
+    /// passing an expected type the checker did not use
+    /// could otherwise change nested inference. A
+    /// branch whose type cannot be guessed contributes
+    /// nothing; if the bound then misses a wider
+    /// branch, that branch stores raw exactly as before
+    /// this change.
+    fn dyn_lub_expected(&self, tys: &[Option<Type>]) -> Option<Type> {
+        let mut acc: Option<Type> = None;
+        for ty in tys.iter().flatten() {
+            if *ty == Type::Never {
+                continue;
+            }
+            acc = Some(match acc {
+                None => ty.clone(),
+                Some(prev) => self.checker.lub_type(&prev, ty)?,
+            });
+        }
+        match &acc {
+            Some(Type::Dyn(..)) => acc,
+            Some(Type::Ref(_, inner)) if matches!(**inner, Type::Dyn(..)) => acc,
+            _ => None,
+        }
     }
 
     /// Box a concrete value as `dyn Trait`:
@@ -4824,13 +4968,25 @@ impl<'a> Lower<'a> {
                 self.emit(Inst::ConstInt(zero, 0));
                 self.emit(Inst::StoreLocal(result_id, zero));
                 let (c, _) = self.expr(cond, Some(&Type::Bool));
+                // Closure30-b: with no expected type, a
+                // `dyn` least upper bound of the branches
+                // is the expected type for both, so a
+                // `dyn B` branch upcasts before storing.
+                let lub_expected = match expected {
+                    Some(_) => None,
+                    None => {
+                        let guesses = [self.guess_block_ty(then), self.guess_block_ty(els)];
+                        self.dyn_lub_expected(&guesses)
+                    }
+                };
+                let branch_expected = expected.cloned().or(lub_expected);
                 let then_l = self.label("if_then");
                 let else_l = self.label("if_else");
                 let end_l = self.label("if_end");
                 self.emit(Inst::BrCond(c, then_l.clone(), else_l.clone()));
                 let before = self.snapshot_moved();
                 self.emit(Inst::Label(then_l));
-                let (then_t, then_ty) = self.block_with_ty(then, expected);
+                let (then_t, then_ty) = self.block_with_ty(then, branch_expected.as_ref());
                 if let Some(t) = then_t {
                     self.emit(Inst::StoreLocal(result_id, t));
                 }
@@ -4840,7 +4996,7 @@ impl<'a> Lower<'a> {
                 self.emit(Inst::Label(else_l));
                 // Without an expected type, the then-branch's actual
                 // type is the result type (unless it diverges).
-                let else_expected = match expected {
+                let else_expected = match &branch_expected {
                     Some(t) => Some(t.clone()),
                     None if then_ty != Type::Never => Some(then_ty.clone()),
                     None => None,
@@ -9642,6 +9798,16 @@ impl<'a> Lower<'a> {
                 }
             }
             match method.as_str() {
+                // Closure30-a: a bound method on a type
+                // parameter (`x.get()` where `U:
+                // Iter<Item = Int>`) is not a builtin
+                // list/string method. The template body
+                // of a generic method lowers with the
+                // parameter unresolved and must not
+                // panic here; the instantiation lowers
+                // with the concrete receiver and
+                // dispatches to the impl above.
+                _ if matches!(base_ty.deref_ty(), Type::Param(_)) => {}
                 "push" => {
                     let elem = match base_ty.deref_ty() {
                         Type::List(e) => *e,
@@ -11018,7 +11184,52 @@ impl<'a> Lower<'a> {
         let variants = self.variants_of_ty(&scrut_ty);
         let before = self.snapshot_moved();
         let mut arm_states = Vec::new();
-        let mut result_ty: Option<Type> = expected.cloned();
+        // Closure30-b: with no expected type, a `dyn`
+        // least upper bound of the arms is the expected
+        // type for every arm, so a `dyn B` arm upcasts
+        // before storing (see `dyn_lub_expected`). Arm
+        // types are guessed with the pattern bindings in
+        // a throwaway scope, so `Some(v) => v` guesses
+        // the payload type.
+        let lub_expected = match expected {
+            Some(_) => None,
+            None => {
+                let mut guesses = Vec::new();
+                for arm in arms {
+                    let mut binding_types = Vec::new();
+                    self.pattern_binding_types(
+                        &arm.pattern,
+                        &scrut_ty,
+                        &variants,
+                        &mut binding_types,
+                    );
+                    self.scopes.push(HashMap::new());
+                    for (name, ty) in &binding_types {
+                        let local_ty = if borrowed && !self.checker.is_copy(ty) {
+                            Type::Ref(false, Box::new(ty.clone()))
+                        } else {
+                            ty.clone()
+                        };
+                        self.scopes.last_mut().unwrap().insert(
+                            name.clone(),
+                            LocalInfo {
+                                id: usize::MAX,
+                                ty: local_ty,
+                                moved: false,
+                                drop_owned: false,
+                            },
+                        );
+                    }
+                    guesses.push(match &arm.body {
+                        ArmBody::Expr(e) => self.guess_ty(e),
+                        ArmBody::Block(b) => self.guess_block_ty(b),
+                    });
+                    self.scopes.pop();
+                }
+                self.dyn_lub_expected(&guesses)
+            }
+        };
+        let mut result_ty: Option<Type> = expected.cloned().or(lub_expected);
         for arm in arms {
             self.restore_moved(&before);
             let arm_l = self.label("arm");
