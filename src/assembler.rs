@@ -66,6 +66,19 @@ fn reg_code(name: &str) -> Option<(u8, u8)> {
         "cl" => (1, 1),
         "dl" => (2, 1),
         "bl" => (3, 1),
+        // Extended byte registers (self-host codegen emits
+        // `mov r9b, [mem]`); REX.R/B carries the high bit.
+        // spl/bpl/sil/dil are not listed: without a forced
+        // REX byte they would encode as ah/ch/dh/bh, so
+        // they error instead of mis-encoding.
+        "r8b" => (8, 1),
+        "r9b" => (9, 1),
+        "r10b" => (10, 1),
+        "r11b" => (11, 1),
+        "r12b" => (12, 1),
+        "r13b" => (13, 1),
+        "r14b" => (14, 1),
+        "r15b" => (15, 1),
         _ => return None,
     };
     Some((code, size))
@@ -410,12 +423,30 @@ fn split_operands(s: &str) -> Vec<String> {
 
 fn assemble_line(asm: &mut Asm, line: &str) -> Result<(), String> {
     // `lock` prefix (atomic inc/dec for the call-depth guard)
+    // and `rep`/`repe`/`repne` prefixes (the self-host
+    // compiler's runtime copies with `rep movsb`; closure36-e
+    // assembling self-host output exposed the gap).
     let line = match line.strip_prefix("lock ") {
         Some(rest) => {
             asm.emit1(0xF0);
             rest.trim_start()
         }
         None => line,
+    };
+    let line = if let Some(rest) = line
+        .strip_prefix("rep ")
+        .or_else(|| line.strip_prefix("repe "))
+    {
+        asm.emit1(0xF3);
+        rest.trim_start()
+    } else if let Some(rest) = line
+        .strip_prefix("repne ")
+        .or_else(|| line.strip_prefix("repnz "))
+    {
+        asm.emit1(0xF2);
+        rest.trim_start()
+    } else {
+        line
     };
     let (mnemonic, operand_str) = match line.split_once(|c: char| c.is_whitespace()) {
         Some((m, rest)) => (m, rest.trim()),
@@ -450,7 +481,27 @@ fn assemble_line(asm: &mut Asm, line: &str) -> Result<(), String> {
             asm.emit1(0);
             return Ok(());
         }
-        ".zero" | ".space" => {
+        ".ascii" => {
+            let s = parse_string_literal(operand_str)?;
+            asm.emit(s.as_bytes());
+            return Ok(());
+        }
+        ".quad" | ".long" | ".word" => {
+            // Immediate data (self-host runtime string headers
+            // are `.quad <len>`); label operands would need an
+            // absolute-64 fixup this assembler does not have.
+            let width = match mnemonic {
+                ".quad" => 8,
+                ".long" => 4,
+                _ => 2,
+            };
+            for part in split_operands(operand_str) {
+                let n = parse_imm(&part).ok_or_else(|| format!("bad {mnemonic} `{part}`"))?;
+                asm.emit(&n.to_le_bytes()[..width]);
+            }
+            return Ok(());
+        }
+        ".zero" | ".space" | ".skip" => {
             let n = parse_imm(operand_str).ok_or("bad .zero")? as usize;
             for _ in 0..n {
                 asm.emit1(0);
@@ -508,6 +559,19 @@ fn encode(asm: &mut Asm, mnemonic: &str, ops: &[Operand]) -> Result<(), String> 
         "leave" => asm.emit1(0xC9),
         "syscall" => asm.emit(&[0x0F, 0x05]),
         "cqo" => asm.emit(&[0x48, 0x99]),
+        // String operations (no operands in Intel syntax as
+        // emitted by the self-host runtime).
+        "movsb" if ops.is_empty() => asm.emit1(0xA4),
+        "movsw" if ops.is_empty() => asm.emit(&[0x66, 0xA5]),
+        "movsd" if ops.is_empty() => asm.emit1(0xA5),
+        "movsq" if ops.is_empty() => asm.emit(&[0x48, 0xA5]),
+        "stosb" if ops.is_empty() => asm.emit1(0xAA),
+        "stosq" if ops.is_empty() => asm.emit(&[0x48, 0xAB]),
+        "lodsb" if ops.is_empty() => asm.emit1(0xAC),
+        "cmpsb" if ops.is_empty() => asm.emit1(0xA6),
+        "scasb" if ops.is_empty() => asm.emit1(0xAE),
+        "cld" if ops.is_empty() => asm.emit1(0xFC),
+        "std" if ops.is_empty() => asm.emit1(0xFD),
         "push" => match &ops[0] {
             Operand::Reg(code, _) => {
                 if *code >= 8 {
@@ -515,7 +579,22 @@ fn encode(asm: &mut Asm, mnemonic: &str, ops: &[Operand]) -> Result<(), String> 
                 }
                 asm.emit1(0x50 + (code & 7));
             }
-            _ => return Err("push needs register".into()),
+            Operand::Mem(mem) => {
+                let x = mem.index.map(|(c, _)| c).unwrap_or(0);
+                let b = mem.base.unwrap_or(0);
+                asm.rex(false, 0, x, b);
+                asm.emit1(0xFF);
+                asm.modrm_mem(6, mem);
+            }
+            Operand::Imm(n) => {
+                if (-128..=127).contains(n) {
+                    asm.emit(&[0x6A, *n as i8 as u8]);
+                } else {
+                    asm.emit1(0x68);
+                    asm.emit(&(*n as i32).to_le_bytes());
+                }
+            }
+            _ => return Err("unsupported push".into()),
         },
         "pop" => match &ops[0] {
             Operand::Reg(code, _) => {
@@ -524,7 +603,14 @@ fn encode(asm: &mut Asm, mnemonic: &str, ops: &[Operand]) -> Result<(), String> 
                 }
                 asm.emit1(0x58 + (code & 7));
             }
-            _ => return Err("pop needs register".into()),
+            Operand::Mem(mem) => {
+                let x = mem.index.map(|(c, _)| c).unwrap_or(0);
+                let b = mem.base.unwrap_or(0);
+                asm.rex(false, 0, x, b);
+                asm.emit1(0x8F);
+                asm.modrm_mem(0, mem);
+            }
+            _ => return Err("unsupported pop".into()),
         },
         "call" => match &ops[0] {
             Operand::Label(l) => {
@@ -538,14 +624,35 @@ fn encode(asm: &mut Asm, mnemonic: &str, ops: &[Operand]) -> Result<(), String> 
                 asm.emit1(0xFF);
                 asm.emit1(0xD0 + (code & 7));
             }
-            _ => return Err("call needs label or register".into()),
+            Operand::Mem(mem) => {
+                let x = mem.index.map(|(c, _)| c).unwrap_or(0);
+                let b = mem.base.unwrap_or(0);
+                asm.rex(false, 0, x, b);
+                asm.emit1(0xFF);
+                asm.modrm_mem(2, mem);
+            }
+            _ => return Err("unsupported call".into()),
         },
         "jmp" => match &ops[0] {
             Operand::Label(l) => {
                 asm.emit1(0xE9);
                 asm.rel32(l);
             }
-            _ => return Err("jmp needs label".into()),
+            Operand::Reg(code, _) => {
+                if *code >= 8 {
+                    asm.emit1(0x41);
+                }
+                asm.emit1(0xFF);
+                asm.emit1(0xE0 + (code & 7));
+            }
+            Operand::Mem(mem) => {
+                let x = mem.index.map(|(c, _)| c).unwrap_or(0);
+                let b = mem.base.unwrap_or(0);
+                asm.rex(false, 0, x, b);
+                asm.emit1(0xFF);
+                asm.modrm_mem(4, mem);
+            }
+            _ => return Err("unsupported jmp".into()),
         },
         _ if mnemonic.starts_with('j') => {
             let cc = match mnemonic {
@@ -737,12 +844,17 @@ fn encode(asm: &mut Asm, mnemonic: &str, ops: &[Operand]) -> Result<(), String> 
                 _ => return Err(format!("unsupported {mnemonic}")),
             }
         }
-        "comisd" | "comiss" => match (&ops[0], &ops[1]) {
+        "comisd" | "comiss" | "ucomisd" | "ucomiss" => match (&ops[0], &ops[1]) {
             (Operand::Xmm(dst), Operand::Xmm(src)) => {
-                if mnemonic == "comisd" {
-                    asm.emit(&[0x66, 0x0F, 0x2F]);
+                let op = if mnemonic.starts_with('u') {
+                    0x2E
                 } else {
-                    asm.emit(&[0x0F, 0x2F]);
+                    0x2F
+                };
+                if mnemonic.ends_with("sd") {
+                    asm.emit(&[0x66, 0x0F, op]);
+                } else {
+                    asm.emit(&[0x0F, op]);
                 }
                 asm.modrm_reg(*dst, *src);
             }
@@ -772,13 +884,17 @@ fn encode(asm: &mut Asm, mnemonic: &str, ops: &[Operand]) -> Result<(), String> 
             }
             _ => return Err(format!("unsupported {mnemonic}")),
         },
-        "roundsd" => match (&ops[0], &ops[1], &ops[2]) {
+        "roundsd" | "roundss" => match (&ops[0], &ops[1], &ops[2]) {
             (Operand::Xmm(dst), Operand::Xmm(src), Operand::Imm(mode)) => {
-                asm.emit(&[0x66, 0x0F, 0x3A, 0x0B]);
+                if mnemonic == "roundsd" {
+                    asm.emit(&[0x66, 0x0F, 0x3A, 0x0B]);
+                } else {
+                    asm.emit(&[0xF3, 0x0F, 0x3A, 0x0A]);
+                }
                 asm.modrm_reg(*dst, *src);
                 asm.emit1(*mode as u8);
             }
-            _ => return Err("unsupported roundsd".into()),
+            _ => return Err(format!("unsupported {mnemonic}")),
         },
         "cvtsi2sd" | "cvtsi2ss" => match (&ops[0], &ops[1]) {
             (Operand::Xmm(dst), Operand::Reg(src, _)) => {
@@ -819,12 +935,24 @@ fn encode(asm: &mut Asm, mnemonic: &str, ops: &[Operand]) -> Result<(), String> 
             }
             _ => return Err("unsupported imul".into()),
         },
-        "idiv" | "div" | "mul" | "neg" | "inc" | "dec" => {
+        // Three-operand imul reg, reg, imm (self-host runtime
+        // time conversions: `imul rax, rax, 1000`).
+        "imul" if ops.len() == 3 => match (&ops[0], &ops[1], &ops[2]) {
+            (Operand::Reg(dst, _), Operand::Reg(src, _), Operand::Imm(n)) => {
+                asm.rex(true, *dst, 0, *src);
+                asm.emit1(0x69);
+                asm.modrm_reg(*dst, *src);
+                asm.emit(&(*n as i32).to_le_bytes());
+            }
+            _ => return Err("unsupported imul".into()),
+        },
+        "idiv" | "div" | "mul" | "neg" | "not" | "inc" | "dec" => {
             let ext = match mnemonic {
                 "idiv" => 7,
                 "div" => 6,
                 "mul" => 4,
                 "neg" => 3,
+                "not" => 2,
                 "inc" => 0,
                 _ => 1,
             };
@@ -945,7 +1073,11 @@ fn encode_mov(asm: &mut Asm, dst: &Operand, src: &Operand) -> Result<(), String>
                 asm.modrm_mem_trailing(0, mem, 1);
                 asm.emit1(*n as u8);
             } else {
-                asm.rex(true, 0, x, b);
+                // dword ptr is a 4-byte store (no REX.W);
+                // qword/unsized is 8 bytes. Encoding dword
+                // as qword overwrote the following field
+                // (closure34-a named this mis-encode).
+                asm.rex(mem.size != 4, 0, x, b);
                 asm.emit1(0xC7);
                 asm.modrm_mem_trailing(0, mem, 4);
                 asm.emit(&(*n as i32).to_le_bytes());
@@ -1674,6 +1806,7 @@ pub fn link_elf_opts(
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
 
