@@ -38,16 +38,16 @@
 /tmp/checker tests/deep/01_language.yev       # ok: ...
 /tmp/checker std/math.yev --lib               # مكتبة: بلا شرط main
 /tmp/compiler examples/fibonacci.yev /tmp/fib.s
-cc -nostdlib -static /tmp/fib.s -o /tmp/fib && /tmp/fib   # 55
-# أو: as /tmp/fib.s -o /tmp/fib.o && ld /tmp/fib.o -o /tmp/fib
+./target/debug/yevc assemble /tmp/fib.s -o /tmp/fib && /tmp/fib   # 55
+# أو خارجيًا: cc -nostdlib -static /tmp/fib.s -o /tmp/fib
 /tmp/compiler examples/hello.yev              # Assembly على stdout
 ```
 
 الـAssembly المولّد بصيغة Intel مثل مخرجات `yevc emit-asm`، وفيه
-`_start` وروتينات طباعة خاصة به (syscall فقط، بلا libc). ملحوظة
-صريحة: `yevc` لا يعرض CLI لتجميع ملفات `.s` عشوائية (المجمّع
-داخلي)، لذا التجميع يتم بـ`cc`/`as`+`ld` كما أعلاه، لا بأداة من
-المشروع مباشرة.
+`_start` وروتينات طباعة خاصة به (syscall فقط، بلا libc). منذ
+دفعة الإغلاق 36 يعرض `yevc assemble <file.s> -o <output>` مجمّع
+YEV ورابطها مباشرة، فلا حاجة إلى `cc`/`as`+`ld` لتجميع مخرجات
+المترجم الذاتي على x86-64 (AArch64 ما زال خارجيًا).
 
 ## parser.yev
 

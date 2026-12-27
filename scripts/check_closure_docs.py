@@ -104,6 +104,7 @@ def build_and_run(job):
             return label, "compile", r.returncode, "", r.stdout + r.stderr
         try:
             r2 = subprocess.run([str(exe)], capture_output=True, text=True,
+                                errors="replace",
                                 timeout=timeout, cwd=cwd or td)
             return label, "run", r2.returncode, r2.stdout, r2.stderr
         except subprocess.TimeoutExpired:
@@ -127,7 +128,7 @@ def main():
         check((ROOT / f"examples/std/{unit}.yev").exists(),
               f"examples/std/{unit}.yev missing")
         check(f"({unit}.md)" in index, f"std index lacks {unit}")
-    check(len(units) == 103, f"expected 103 std units, found {len(units)}")
+    check(len(units) == 118, f"expected 118 std units, found {len(units)}")
 
     # Guide chapters exist and index links resolve.
     guide = ROOT / "docs/guide"
@@ -158,8 +159,8 @@ def main():
             tmp_files.append(tmp)
             jobs.append((label, tmp, None, 30))
             expected[label] = out
-    check(len(jobs) >= 103 + 13,
-          f"expected >=111 documented examples, found {len(jobs)}")
+    check(len(jobs) >= 118 + 13,
+          f"expected >=131 documented examples, found {len(jobs)}")
 
     # Pre-existing examples: compile all, run with documented
     # behaviour. Argument examples exit 2 with usage; gfx_demo
