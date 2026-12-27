@@ -2269,7 +2269,73 @@ impl Checker {
     /// call the method on an already-evaluated receiver temp
     /// instead of going through a source-level method call.
     pub fn method_sig_for(&self, owner: &str, method: &str) -> Option<(String, FnSig)> {
-        let (decl_owner, key, has_self) = self.lookup_method(owner, method)?;
+        self.method_sig_for_args(owner, method, &[])
+            .map(|(decl, sig, _)| (decl, sig))
+    }
+
+    /// `method_sig_for` choosing among same-name operator
+    /// overloads by argument types (closure32-a: compound
+    /// assignment and index `get`/`set` used the method-table
+    /// entry, so `v += "x"` / `g["k"] = v` were rejected or
+    /// misdirected when the matching overload was not first).
+    /// `arg_tys` are the non-self argument types when known
+    /// (`None` = unknown, neutral). Exact match beats subtype;
+    /// when no candidate matches, the first candidate is
+    /// returned so the caller reports against it as before.
+    /// Returns the declaring owner, substituted signature and
+    /// the chosen overload's function key.
+    pub fn method_sig_for_args(
+        &self,
+        owner: &str,
+        method: &str,
+        arg_tys: &[Option<Type>],
+    ) -> Option<(String, FnSig, String)> {
+        let candidates: Vec<(String, String, bool)> = self
+            .method_candidates(owner, method)
+            .into_iter()
+            .filter(|(_, _, has_self)| *has_self)
+            .collect();
+        let (decl_owner, key, has_self) = if candidates.len() > 1 && !arg_tys.is_empty() {
+            let mut best: Option<(i64, String, String)> = None;
+            for (cand_owner, cand_key, _) in &candidates {
+                let Some(raw) = self.fns.get(cand_key) else {
+                    continue;
+                };
+                if raw.params.len() != arg_tys.len() + 1 {
+                    continue;
+                }
+                let mut score: i64 = 0;
+                let mut ok = true;
+                for (guess, pty) in arg_tys.iter().zip(raw.params.iter().skip(1)) {
+                    match guess {
+                        None => {}
+                        Some(g) => {
+                            let g = g.deref();
+                            let p = pty.deref();
+                            if g == p {
+                                score += 4;
+                            } else if self.is_subtype(&g, &p) {
+                                score += 2;
+                            } else if matches!(g, Type::Error) {
+                                score += 1;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if ok && best.as_ref().map(|(s, _, _)| score > *s).unwrap_or(true) {
+                    best = Some((score, cand_owner.clone(), cand_key.clone()));
+                }
+            }
+            match best {
+                Some((_, o, k)) => (o, k, true),
+                None => self.lookup_method(owner, method)?,
+            }
+        } else {
+            self.lookup_method(owner, method)?
+        };
         if !has_self {
             return None;
         }
@@ -2294,7 +2360,7 @@ impl Checker {
         } else {
             raw
         };
-        Some((decl_owner, sig))
+        Some((decl_owner, sig, key))
     }
 
     /// Function key assigned to one method declaration
@@ -4154,13 +4220,14 @@ impl Checker {
                     _ => self.readable_field_type(&bt, field),
                 }
             }
-            ExprKind::Index(base, _) => match self.guess_type(base)?.deref() {
+            ExprKind::Index(base, idx) => match self.guess_type(base)?.deref() {
                 Type::List(elem) | Type::Array(elem, _) => Some(*elem),
                 // Closure19-e: index read on a user type
                 // guesses the `get` return type, so an
                 // operator on the result dispatches.
                 Type::Named(owner) => self
-                    .method_sig_for(&owner, "get")
+                    .method_sig_for_args(&owner, "get", &[self.guess_type(idx)])
+                    .map(|(decl, sig, _)| (decl, sig))
                     .filter(|(_, sig)| sig.params.len() == 2 && !sig.is_async)
                     .map(|(_, sig)| sig.ret),
                 // Closure19-e: index read through a trait
@@ -13304,7 +13371,8 @@ impl Checker {
                 span,
                 compound,
             } => {
-                let place_ty = self.check_place(place, *span, compound.is_some());
+                let place_ty =
+                    self.check_place(place, *span, compound.is_some(), self.guess_type(value));
                 if compound.is_some() {
                     if let ExprKind::Field(base, field) = &place.kind {
                         if let Some(bt) = self.guess_type(base) {
@@ -13337,8 +13405,8 @@ impl Checker {
                     Some(op) => match place_ty.deref() {
                         Type::Named(owner) => operator_method_name(*op)
                             .and_then(|method| {
-                                self.method_sig_for(&owner, method)
-                                    .map(|(decl, sig)| (decl, method.to_string(), sig))
+                                self.method_sig_for_args(&owner, method, &[self.guess_type(value)])
+                                    .map(|(decl, sig, _)| (decl, method.to_string(), sig))
                             })
                             .filter(|(_, _, sig)| sig.params.len() == 2),
                         // Closure18-e: compound assignment
@@ -13879,7 +13947,13 @@ impl Checker {
         }
     }
 
-    fn check_place(&mut self, place: &Expr, span: Span, compound: bool) -> Type {
+    fn check_place(
+        &mut self,
+        place: &Expr,
+        span: Span,
+        compound: bool,
+        value_guess: Option<Type>,
+    ) -> Type {
         match &place.kind {
             ExprKind::Qualified(parts) if parts.len() == 2 => {
                 if let Some((_, _, ty, _)) = self
@@ -13986,8 +14060,12 @@ impl Checker {
                 // substituted by the parameter.
                 let set_candidate: Option<(Option<String>, FnSig)> = match bt.deref() {
                     Type::Named(owner) => self
-                        .method_sig_for(&owner, "set")
-                        .map(|(decl, sig)| (Some(decl), sig)),
+                        .method_sig_for_args(
+                            &owner,
+                            "set",
+                            &[self.guess_type(idx), value_guess.clone()],
+                        )
+                        .map(|(decl, sig, _)| (Some(decl), sig)),
                     Type::Param(pname) => self
                         .bound_operator_sig(&pname, "set")
                         .map(|sig| (None, sig)),
@@ -14044,8 +14122,8 @@ impl Checker {
                     if compound {
                         let get_candidate: Option<(Option<String>, FnSig)> = match bt.deref() {
                             Type::Named(owner) => self
-                                .method_sig_for(&owner, "get")
-                                .map(|(decl, sig)| (Some(decl), sig)),
+                                .method_sig_for_args(&owner, "get", &[Some(idx_ty.clone())])
+                                .map(|(decl, sig, _)| (Some(decl), sig)),
                             Type::Param(pname) => self
                                 .bound_operator_sig(&pname, "get")
                                 .map(|sig| (None, sig)),
@@ -15759,9 +15837,8 @@ impl Checker {
                 let rhs_ref;
                 let wants_ref = match self.guess_type(lhs).map(|t| t.deref()) {
                     Some(Type::Named(owner)) => self
-                        .lookup_method(&owner, method)
-                        .and_then(|(_, key, _)| self.fns.get(&key).cloned())
-                        .map(|sig| matches!(sig.params.get(1), Some(Type::Ref(_, _))))
+                        .method_sig_for_args(&owner, method, &[self.guess_type(rhs)])
+                        .map(|(_, sig, _)| matches!(sig.params.get(1), Some(Type::Ref(_, _))))
                         .unwrap_or(false),
                     Some(Type::Param(pname)) => self
                         .bound_operator_sig(&pname, method)
