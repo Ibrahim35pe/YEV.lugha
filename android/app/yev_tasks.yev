@@ -116,6 +116,8 @@ struct YevTasksApp {
     broker: MobPermissionBroker,
     tasks: List<String>,
     done: List<Int>,
+    notes: List<String>,
+    note_ids: List<Int>,
     tab: Int,
     dark: Bool,
     draft: String,
@@ -219,6 +221,19 @@ fn yev_serialize(app: &YevTasksApp) -> String {
         pieces.push("\n");
         i = i + 1;
     }
+    // Closure34: notes section. Optional on read, so state
+    // files written before notes existed still restore.
+    pieces.push("NOTES\n");
+    pieces.push(to_string(app.notes.len()));
+    pieces.push("\n");
+    var k = 0;
+    while k < app.notes.len() {
+        pieces.push(to_string(app.notes[k].len()));
+        pieces.push("\n");
+        pieces.push(yev_copy(&app.notes[k]));
+        pieces.push("\n");
+        k = k + 1;
+    }
     let body = mob_join_pieces(pieces);
     return body + "#" + to_string(mob_checksum(&body));
 }
@@ -306,7 +321,7 @@ fn yev_restore_text(app: &mut YevTasksApp,
     }
     var at = header.len();
     let tab = yev_parse_uint(&body, at);
-    if !tab.ok || tab.value > 2 || !yev_expect(&body, tab.next, 10) {
+    if !tab.ok || tab.value > 3 || !yev_expect(&body, tab.next, 10) {
         app.corrupt_recovered = app.corrupt_recovered + 1;
         return 0 - 1;
     }
@@ -353,6 +368,44 @@ fn yev_restore_text(app: &mut YevTasksApp,
             }
         }
     }
+    var notes: List<String> = [];
+    if valid && at < body.len() {
+        // Optional NOTES section (closure34).
+        if body.len() - at < 6
+            || body.slice(at, at + 6) != "NOTES\n" {
+            valid = false;
+        } else {
+            at = at + 6;
+            let ncount = yev_parse_uint(&body, at);
+            if !ncount.ok || ncount.value > YEV_TASKS_MAX
+                || !yev_expect(&body, ncount.next, 10) {
+                valid = false;
+            } else {
+                at = ncount.next + 1;
+                var m = 0;
+                while valid && m < ncount.value {
+                    let nlen = yev_parse_uint(&body, at);
+                    if !nlen.ok
+                        || nlen.value > YEV_TASK_MAX_LEN * 4
+                        || !yev_expect(&body, nlen.next, 10) {
+                        valid = false;
+                    } else {
+                        let nstart = nlen.next + 1;
+                        let nstop = nstart + nlen.value;
+                        if nstop >= body.len()
+                            || body.byte_at(nstop) != 10 {
+                            valid = false;
+                        } else {
+                            notes.push(
+                                body.slice(nstart, nstop));
+                            at = nstop + 1;
+                            m = m + 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
     if !valid || at != body.len() {
         app.corrupt_recovered = app.corrupt_recovered + 1;
         return 0 - 1;
@@ -361,6 +414,7 @@ fn yev_restore_text(app: &mut YevTasksApp,
     app.dark = dark.value == 1;
     app.tasks = tasks;
     app.done = done;
+    app.notes = notes;
     app.restored = count.value;
     return 1;
 }
@@ -440,12 +494,23 @@ fn yev_rebuild(app: &mut YevTasksApp) -> Unit {
     let root = mui_root(&ui);
     let _bar = mui_app_bar(&mut ui, root, &"مهامي");
     let (open, finished) = yev_counts(app);
+    var progress = 0;
+    if open + finished > 0 {
+        progress = finished * 100 / (open + finished);
+    }
     let summary = "المتبقية: " + to_string(open)
-        + "   المنجزة: " + to_string(finished);
+        + "  المنجزة: " + to_string(finished)
+        + "  التقدم: " + to_string(progress) + "%";
     let _summary = mui_text(&mut ui, root, &summary);
     let row = mui_row(&mut ui, root);
-    app.input_id = mui_input(&mut ui, row, &"مهمة جديدة",
-                             &"اكتب المهمة هنا");
+    var input_label = "مهمة جديدة";
+    var input_hint = "اكتب المهمة هنا";
+    if app.tab == 3 {
+        input_label = "ملاحظة جديدة";
+        input_hint = "اكتب الملاحظة هنا";
+    }
+    app.input_id = mui_input(&mut ui, row, &input_label,
+                             &input_hint);
     mui_set_text(&mut ui, app.input_id, &app.draft);
     app.add_id = mui_button(&mut ui, row, &"إضافة");
     app.tabbar_id = mui_tab_bar(&mut ui, root);
@@ -455,14 +520,37 @@ fn yev_rebuild(app: &mut YevTasksApp) -> Unit {
                       MUI_ICON_CLOCK);
     let _t2 = mui_tab(&mut ui, app.tabbar_id, &"المنجزة",
                       MUI_ICON_CHECK);
+    let _t3 = mui_tab(&mut ui, app.tabbar_id, &"ملاحظات",
+                      MUI_ICON_STAR);
     let _sel = mui_select_tab(&mut ui, app.tabbar_id, app.tab);
     let scroll = mui_scroll(&mut ui, root);
+    // Bound the list height: an unbounded Scroll measures the
+    // full screen and pushes the controls below it off-screen
+    // (seen in the closure34 screenshot).
+    mui_set_pref_size(&mut ui, scroll, 0,
+                      app.screen_h_dp * 34 / 100);
     app.row_ids = [];
     app.row_task = [];
+    app.note_ids = [];
+    if app.tab == 3 {
+        var ni = 0;
+        while ni < app.notes.len() {
+            let nlabel = "ملاحظة: " + app.notes[ni]
+                + "   (اضغط للحذف)";
+            let nid = mui_button(&mut ui, scroll, &nlabel);
+            app.note_ids.push(nid);
+            ni = ni + 1;
+        }
+        if app.notes.len() == 0 {
+            let _empty_notes = mui_empty_state(
+                &mut ui, scroll, &"لا ملاحظات بعد",
+                &"اكتب ملاحظة من الأعلى واضغط إضافة");
+        }
+    }
     var shown = 0;
     var i = 0;
     while i < app.tasks.len() {
-        if yev_visible(app, i) {
+        if app.tab != 3 && yev_visible(app, i) {
             let id = mui_checkbox(&mut ui, scroll, &app.tasks[i],
                                   app.done[i] == 1);
             app.row_ids.push(id);
@@ -471,7 +559,7 @@ fn yev_rebuild(app: &mut YevTasksApp) -> Unit {
         }
         i = i + 1;
     }
-    if shown == 0 {
+    if shown == 0 && app.tab != 3 {
         let _empty = mui_empty_state(&mut ui, scroll,
                                      &"لا مهام هنا",
                                      &"أضف أول مهمة من الأعلى");
@@ -595,6 +683,8 @@ fn yev_android_create(state_path: &String, w_dp: Int, h_dp: Int,
         broker: broker,
         tasks: [],
         done: [],
+        notes: [],
+        note_ids: [],
         tab: 0,
         dark: system_dark != 0,
         draft: "",
@@ -657,6 +747,7 @@ fn yev_android_create(state_path: &String, w_dp: Int, h_dp: Int,
         app.done.push(0);
         app.tasks.push("اضغط على مهمة لإنجازها");
         app.done.push(0);
+        app.notes.push("ملاحظاتك ومهامك تُحفظ على جهازك فقط");
     }
     yev_rebuild(&mut app);
     return app;
@@ -677,7 +768,7 @@ fn yev_android_resize(app: &mut YevTasksApp, w_dp: Int,
 fn yev_add_task(app: &mut YevTasksApp) -> Int {
     let text = yev_trim(&mui_get_text(&app.ui, app.input_id));
     if text.len() == 0 {
-        yev_toast(app, &"اكتب نص المهمة أولًا");
+        yev_toast(app, &"اكتب النص أولًا");
         return YEV_FLAG_REDRAW;
     }
     if app.tasks.len() >= YEV_TASKS_MAX {
@@ -688,12 +779,24 @@ fn yev_add_task(app: &mut YevTasksApp) -> Int {
     if stored.len() > YEV_TASK_MAX_LEN {
         stored = stored.slice(0, YEV_TASK_MAX_LEN);
     }
-    app.tasks.push(stored);
-    app.done.push(0);
+    if app.tab == 3 {
+        if app.notes.len() >= YEV_TASKS_MAX {
+            yev_toast(app, &"وصلت للحد الأقصى للملاحظات");
+            return YEV_FLAG_REDRAW;
+        }
+        app.notes.push(stored);
+    } else {
+        app.tasks.push(stored);
+        app.done.push(0);
+    }
     app.draft = "";
     app.haptic_pattern = YEV_HAPTIC_SUCCESS;
     yev_rebuild(app);
-    yev_toast(app, &"أُضيفت المهمة");
+    if app.tab == 3 {
+        yev_toast(app, &"أُضيفت الملاحظة");
+    } else {
+        yev_toast(app, &"أُضيفت المهمة");
+    }
     let saved = yev_android_save(app);
     var flags = YEV_FLAG_REDRAW + YEV_FLAG_HAPTIC;
     if saved == 1 {
@@ -727,6 +830,34 @@ fn yev_kb_tap(app: &mut YevTasksApp, node_id: Int) -> Bool {
             }
             yev_rebuild(app);
             mui_set_focus(&mut app.ui, app.input_id);
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Tap a note row to delete it (closure34). Returns true when
+// the tap hit a note; state is saved immediately.
+fn yev_delete_note(app: &mut YevTasksApp,
+                   node_id: Int) -> Bool {
+    var i = 0;
+    while i < app.note_ids.len() {
+        if app.note_ids[i] == node_id {
+            var kept: List<String> = [];
+            var j = 0;
+            while j < app.notes.len() {
+                if j != i {
+                    kept.push(yev_copy(&app.notes[j]));
+                }
+                j = j + 1;
+            }
+            app.notes = kept;
+            app.draft = mui_get_text(&app.ui, app.input_id);
+            app.haptic_pattern = YEV_HAPTIC_WARNING;
+            yev_rebuild(app);
+            yev_toast(app, &"حُذفت الملاحظة");
+            let _saved = yev_android_save(app);
             return true;
         }
         i = i + 1;
@@ -827,9 +958,14 @@ fn yev_drain_events(app: &mut YevTasksApp) -> Int {
                     }
                     flags = flags | YEV_FLAG_REDRAW
                         | YEV_FLAG_SENSORS_CHANGED;
+                } else if ev.kind == MUI_EVENT_TAP
+                    && app.tab == 3
+                    && yev_delete_note(app, ev.node_id) {
+                    flags = flags | YEV_FLAG_REDRAW
+                        | YEV_FLAG_HAPTIC;
                 } else if ev.kind == MUI_EVENT_SELECT
                     && ev.node_id == app.tabbar_id {
-                    if ev.value >= 0 && ev.value <= 2
+                    if ev.value >= 0 && ev.value <= 3
                         && ev.value != app.tab {
                         app.tab = ev.value;
                         app.draft = mui_get_text(&app.ui,
@@ -922,10 +1058,13 @@ fn yev_android_text(app: &mut YevTasksApp,
     if mui_focused(&app.ui) != app.input_id {
         mui_set_focus(&mut app.ui, app.input_id);
     }
+    // mui_insert_text takes Unicode codepoints, not UTF-8
+    // bytes: passing bytes mangled Arabic IME text into
+    // Latin-1 mojibake (closure34 fix; 5 host checks).
+    let cps = gfx_utf8_decode(text);
     var i = 0;
-    while i < text.len() {
-        mui_insert_text(&mut app.ui, app.input_id,
-                        text.byte_at(i));
+    while i < cps.len() {
+        mui_insert_text(&mut app.ui, app.input_id, cps[i]);
         i = i + 1;
     }
     let _flags = yev_drain_events(app);
@@ -1046,8 +1185,18 @@ fn yev_android_frame(app: &mut YevTasksApp, w_px: Int,
         return [];
     }
     mui_tick(&mut app.ui, 16);
+    // Render at the frame's effective density so layout dp
+    // maps onto the (possibly capped) canvas exactly; using
+    // the true panel density here cropped the UI to the
+    // top-left corner on high-resolution phones (closure35).
+    let saved_density = app.ui.density_milli;
+    if app.screen_w_dp > 0 {
+        mui_set_density_milli(&mut app.ui,
+                              w_px * 1000 / app.screen_w_dp);
+    }
     var canvas = gfx_canvas_new(w_px, h_px, 0);
     mui_render(&mut app.ui, &mut canvas);
+    mui_set_density_milli(&mut app.ui, saved_density);
     return canvas.pixels;
 }
 
@@ -2173,6 +2322,55 @@ fn main() -> Int {
           app4.adapter_facts == (2048 | 4096));
     check(&mut c, &"no bluetooth permission bit implied",
           (app4.adapter_facts & (8192 | 16384)) == 0);
+
+    // Closure34: notes screen — add, persist, restore, delete.
+    app4.tab = 3;
+    yev_rebuild(&mut app4);
+    let notes_before = app4.notes.len();
+    let _typed_note = yev_android_text(&mut app4,
+                                       &"ملاحظة اختبار");
+    let _add_note = tap_node(&mut app4, app4.add_id);
+    check(&mut c, &"note added on notes tab",
+          app4.notes.len() == notes_before + 1
+              && app4.notes[app4.notes.len() - 1]
+                  == "ملاحظة اختبار");
+    let _save_notes = yev_android_save(&mut app4);
+    var app5 = yev_android_create(&path4, 360, 640, 2000, 1, 0);
+    check(&mut c, &"notes survive restart",
+          app5.notes.len() == notes_before + 1
+              && app5.tab == 3);
+    check(&mut c, &"note rows rendered",
+          app5.note_ids.len() == app5.notes.len());
+    let _del_note = tap_node(&mut app5,
+                             app5.note_ids[app5.note_ids.len() - 1]);
+    check(&mut c, &"note deleted by tap",
+          app5.notes.len() == notes_before);
+    // Old state files (no NOTES section) still restore.
+    let old_body = "YEVTASKS1\n0\n0\n1\n0 3\nabc\n";
+    let old_text = old_body + "#"
+        + to_string(mob_checksum(&old_body));
+    check(&mut c, &"pre-notes state file restores",
+          yev_restore_text(&mut app5, &old_text) == 1
+              && app5.tasks.len() == 1
+              && app5.notes.len() == 0);
+
+    // Closure34 screenshot proof: render the real app UI
+    // (same mui_render path the Android bridge blits) with
+    // realistic Arabic data to a PPM; the build script
+    // converts it to PNG. Not an emulator capture.
+    let shot_path = "/tmp/yev-app-screenshot-state.txt";
+    let _rm_shot = remove_file(&shot_path);
+    var shot = yev_android_create(&shot_path, 390, 844,
+                                  2000, 1, 0);
+    shot.tasks = ["شراء حليب وخبز", "مراجعة درس البرمجة",
+                  "الاتصال بالعائلة", "تمرين المشي المسائي"];
+    shot.done = [1, 0, 0, 1];
+    shot.notes = ["موعد الطبيب يوم الخميس"];
+    shot.tab = 0;
+    yev_rebuild(&mut shot);
+    check(&mut c, &"screenshot ppm rendered",
+          mui_render_to_ppm(&mut shot.ui,
+                            &"/tmp/yev-app-screenshot.ppm"));
 
     print("CHECKS passed=");
     print(c.passed);

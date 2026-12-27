@@ -253,7 +253,7 @@ yev.net runtime وyev.device/media.
 | 20.11 `yev.storage`/`yev.db` | مكتمل عدا إثبات الجهاز/الخارج | `std/storage.yev`: الأنواع الـ9 والدوال الـ13، 3 محركات (sqlite/memory/yevdb) بنفس SQL، معاملات/ترحيلات/ALTER، تفضيلات/كاش/SecureStore؛ محوّل keystore وإثبات الجهاز ومحركات خوادم خارجية مؤجلة — `docs/closure-storage.md` |
 | 20.12 `yev.ui` | جزئي | `std/ui.yev` + `std/gfx.yev` بلا نافذة |
 | 20.13 `yev.graphics` | جزئي | gfx برمجي؛ 3D بالتوازي |
-| 20.14 `yev.device`/`yev.media` | جزئي | `std/device.yev` (قراءة جهاز حقيقي من /proc) + `std/media.yev`؛ محوّلات حساسات/كاميرا جهاز مؤجلة |
+| 20.14 `yev.device`/`yev.media` | مكتمل منطقًا عدا إثبات الجهاز وبقايا مسماة | كتالوج الواجهات الـ17 ووسيط الأذونات ودورة الحياة في `std/device_adapters.yev` (`dm34_*`)، كودكات JPEG/PNG/BMP/GIF في `std/media.yev`، جلسات/نماذج كاميرا/موقع/حساسات/لمس/حيوية/وسائط، محوّل Android (تشغيل/تسجيل/منتقي/حافظة/اهتزاز/حساسات/معلومات جهاز) في `YevHardwareSessions.java`؛ البقايا المسماة وإثبات الجهاز في `docs/closure34-b.md` |
 | 20.15 `yev.log`/`yev.test` | مكتمل عدا إثبات الجهاز | `std/log.yev` (Logger/Metrics/Trace/Diagnostics) + `std/test.yev` (الدوال الـ13 كلها)؛ الأدلة والحدود في `docs/closure-logtest.md` |
 | 20.16 `yev.localization` | مكتمل | `std/localization.yev` (184 دالة) + بيانات CLDR مضمّنة لـ105 لغة (`std/locdata.yev`) + إتاحة عربية وتشكيل عربي موسّع؛ إثبات الجهاز مؤجل — `docs/closure-localization.md` |
 | 20.17 حزم مستقبلية ai/ml/game/audio/video/geo/vision/server/cloud | جزئي | `std/db/geo/game/audio/vision/server/ml/cloud.yev` موجة الإكمال + `std/ai.yev` و`std/video.yev` موجة المحركات (`docs/ENGINES_WAVE.md`) | — |

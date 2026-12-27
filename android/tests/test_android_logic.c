@@ -129,6 +129,9 @@ int main(void) {
           yev_a11y_action_from_android(999999) == 0);
 
     /* File caps and permission outcomes. */
+    CHECK("SAF cap is 16 MiB, secure cap stays 256 KiB",
+          YEV_FILE_MAX_BYTES == 16777216 &&
+          YEV_SECURE_MAX_BYTES == 262144);
     CHECK("file size outcomes",
           yev_file_size_outcome(0) == YEV_OUTCOME_OK &&
           yev_file_size_outcome(YEV_FILE_MAX_BYTES) ==

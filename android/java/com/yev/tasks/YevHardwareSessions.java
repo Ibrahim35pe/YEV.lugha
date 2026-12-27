@@ -22,13 +22,28 @@ import android.location.LocationListener;
 import android.location.LocationManager;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
+import android.media.AudioAttributes;
+import android.media.AudioManager;
+import android.media.AudioTrack;
+import android.media.MediaPlayer;
 import android.media.MediaRecorder;
 import android.nfc.NfcAdapter;
 import android.nfc.Tag;
 import android.os.Build;
 import android.os.CancellationSignal;
 import android.os.Handler;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Intent;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
+import android.net.Uri;
 import android.os.Looper;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.provider.MediaStore;
 import android.view.Surface;
 
 import java.util.Collections;
@@ -52,6 +67,16 @@ import java.util.concurrent.Executor;
  * Device proof is the final phone stage; this code is
  * compile-verified against android.jar (API 34) in
  * scripts/check_closure_stage1213.py.
+ *
+ * Wiring status (closure36-c, stated plainly): NOTHING
+ * instantiates or calls this class yet -- YevActivity and
+ * the C bridge do not reference it, and the Tasks manifest
+ * declares none of the camera/location/biometric/bluetooth/
+ * NFC permissions these sessions need. The wired hardware
+ * paths in the shipped app are the C bridge's NDK sensors,
+ * Vibrator haptics and Keystore storage. This class is the
+ * compile-verified adapter awaiting a generic YEV-facing
+ * channel; do not read its presence as a working feature.
  */
 final class YevHardwareSessions {
     // Outcome codes mirror hs_outcome_name in
@@ -73,6 +98,11 @@ final class YevHardwareSessions {
     private LocationListener locationListener;
     private ScanCallback scanCallback;
     private CancellationSignal biometricCancel;
+    private AudioTrack audioTrack;
+    private MediaPlayer mediaPlayer;
+    private MediaRecorder videoRecorder;
+    private SensorEventListener sensorListener;
+    private int sensorType = -1;
 
     YevHardwareSessions(Activity activity) {
         this.activity = activity;
@@ -533,6 +563,469 @@ final class YevHardwareSessions {
         }
     }
 
+
+    // ---- Audio playback (AudioPlayer, section 20.14) ----
+
+    interface PlaybackCallback {
+        void onOutcome(int outcome);
+    }
+
+    /** Play PCM16 mono samples through AudioTrack. */
+    int playPcm(short[] samples, int sampleRateHz,
+                PlaybackCallback callback) {
+        if (samples == null || samples.length == 0
+                || sampleRateHz < 8000
+                || sampleRateHz > 192000) {
+            return OUT_ERROR;
+        }
+        stopPlayback();
+        int minBuffer = AudioTrack.getMinBufferSize(
+                sampleRateHz, AudioFormat.CHANNEL_OUT_MONO,
+                AudioFormat.ENCODING_PCM_16BIT);
+        if (minBuffer <= 0) {
+            return OUT_UNAVAILABLE;
+        }
+        try {
+            audioTrack = new AudioTrack.Builder()
+                    .setAudioAttributes(
+                            new AudioAttributes.Builder()
+                                    .setUsage(AudioAttributes
+                                            .USAGE_MEDIA)
+                                    .setContentType(
+                                            AudioAttributes
+                                                    .CONTENT_TYPE_MUSIC)
+                                    .build())
+                    .setAudioFormat(new AudioFormat.Builder()
+                            .setSampleRate(sampleRateHz)
+                            .setChannelMask(AudioFormat
+                                    .CHANNEL_OUT_MONO)
+                            .setEncoding(AudioFormat
+                                    .ENCODING_PCM_16BIT)
+                            .build())
+                    .setBufferSizeInBytes(Math.max(minBuffer,
+                            samples.length * 2))
+                    .setTransferMode(AudioTrack.MODE_STATIC)
+                    .build();
+        } catch (IllegalArgumentException
+                | UnsupportedOperationException e) {
+            audioTrack = null;
+            return OUT_ERROR;
+        }
+        if (audioTrack.getState()
+                != AudioTrack.STATE_INITIALIZED) {
+            audioTrack.release();
+            audioTrack = null;
+            return OUT_ERROR;
+        }
+        audioTrack.write(samples, 0, samples.length);
+        audioTrack.setNotificationMarkerPosition(
+                samples.length);
+        audioTrack.setPlaybackPositionUpdateListener(
+                new AudioTrack
+                        .OnPlaybackPositionUpdateListener() {
+                    @Override
+                    public void onMarkerReached(
+                            AudioTrack track) {
+                        callback.onOutcome(OUT_OK);
+                    }
+
+                    @Override
+                    public void onPeriodicNotification(
+                            AudioTrack track) {
+                    }
+                }, mainHandler);
+        audioTrack.play();
+        return OUT_OK;
+    }
+
+    void pausePlayback() {
+        if (audioTrack != null) {
+            audioTrack.pause();
+        }
+        if (mediaPlayer != null) {
+            try {
+                mediaPlayer.pause();
+            } catch (IllegalStateException ignored) {
+            }
+        }
+    }
+
+    void resumePlayback() {
+        if (audioTrack != null) {
+            audioTrack.play();
+        }
+        if (mediaPlayer != null) {
+            try {
+                mediaPlayer.start();
+            } catch (IllegalStateException ignored) {
+            }
+        }
+    }
+
+    void stopPlayback() {
+        if (audioTrack != null) {
+            try {
+                audioTrack.stop();
+            } catch (IllegalStateException ignored) {
+            }
+            audioTrack.release();
+            audioTrack = null;
+        }
+        if (mediaPlayer != null) {
+            mediaPlayer.release();
+            mediaPlayer = null;
+        }
+    }
+
+    // ---- File playback (VideoPlayer/AudioPlayer) ----
+
+    int openMedia(Uri uri, Surface surface,
+                  PlaybackCallback callback) {
+        if (uri == null) {
+            return OUT_ERROR;
+        }
+        stopPlayback();
+        mediaPlayer = new MediaPlayer();
+        try {
+            mediaPlayer.setDataSource(activity, uri);
+            if (surface != null) {
+                mediaPlayer.setSurface(surface);
+            }
+            mediaPlayer.setAudioAttributes(
+                    new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes
+                                    .USAGE_MEDIA)
+                            .setContentType(AudioAttributes
+                                    .CONTENT_TYPE_MOVIE)
+                            .build());
+            mediaPlayer.setOnPreparedListener(mp -> {
+                mp.start();
+                callback.onOutcome(OUT_OK);
+            });
+            mediaPlayer.setOnCompletionListener(
+                    mp -> callback.onOutcome(OUT_OK));
+            mediaPlayer.setOnErrorListener((mp, what, extra) -> {
+                callback.onOutcome(OUT_ERROR);
+                return true;
+            });
+            mediaPlayer.prepareAsync();
+            return OUT_OK;
+        } catch (java.io.IOException
+                | IllegalArgumentException
+                | SecurityException e) {
+            stopPlayback();
+            return OUT_ERROR;
+        }
+    }
+
+    int seekMedia(int positionMs) {
+        if (mediaPlayer == null || positionMs < 0) {
+            return OUT_ERROR;
+        }
+        try {
+            mediaPlayer.seekTo(positionMs);
+            return OUT_OK;
+        } catch (IllegalStateException e) {
+            return OUT_ERROR;
+        }
+    }
+
+    int mediaPositionMs() {
+        if (mediaPlayer == null) {
+            return -1;
+        }
+        try {
+            return mediaPlayer.getCurrentPosition();
+        } catch (IllegalStateException e) {
+            return -1;
+        }
+    }
+
+    int mediaDurationMs() {
+        if (mediaPlayer == null) {
+            return -1;
+        }
+        try {
+            return mediaPlayer.getDuration();
+        } catch (IllegalStateException e) {
+            return -1;
+        }
+    }
+
+    // ---- Video encode (VideoEncoder / Camera video) ----
+
+    int prepareVideoRecording(
+                            String outputPath,
+                            int width, int height,
+                            int bitRate, int frameRate) {
+        if (!granted(Manifest.permission.CAMERA)
+                || !granted(Manifest.permission
+                        .RECORD_AUDIO)) {
+            return OUT_PERMISSION_DENIED;
+        }
+        if (videoRecorder != null) {
+            return OUT_BUSY;
+        }
+        if (outputPath == null
+                || width <= 0 || height <= 0) {
+            return OUT_ERROR;
+        }
+        videoRecorder = new MediaRecorder(activity);
+        try {
+            videoRecorder.setAudioSource(
+                    MediaRecorder.AudioSource.MIC);
+            videoRecorder.setVideoSource(
+                    MediaRecorder.VideoSource.SURFACE);
+            videoRecorder.setOutputFormat(
+                    MediaRecorder.OutputFormat.MPEG_4);
+            videoRecorder.setOutputFile(outputPath);
+            videoRecorder.setVideoSize(width, height);
+            videoRecorder.setVideoFrameRate(frameRate);
+            videoRecorder.setVideoEncodingBitRate(bitRate);
+            videoRecorder.setVideoEncoder(
+                    MediaRecorder.VideoEncoder.H264);
+            videoRecorder.setAudioEncoder(
+                    MediaRecorder.AudioEncoder.AAC);
+            videoRecorder.prepare();
+            // Caller now targets videoRecorderSurface()
+            // from the camera session, then calls
+            // startVideoRecording().
+            return OUT_OK;
+        } catch (java.io.IOException
+                | IllegalStateException e) {
+            stopVideoRecording();
+            return OUT_ERROR;
+        }
+    }
+
+    int startVideoRecording() {
+        if (videoRecorder == null) {
+            return OUT_ERROR;
+        }
+        try {
+            videoRecorder.start();
+            return OUT_OK;
+        } catch (IllegalStateException e) {
+            return OUT_ERROR;
+        }
+    }
+
+    Surface videoRecorderSurface() {
+        return videoRecorder == null ? null
+                : videoRecorder.getSurface();
+    }
+
+    int stopVideoRecording() {
+        if (videoRecorder == null) {
+            return OUT_OK;
+        }
+        int outcome = OUT_OK;
+        try {
+            videoRecorder.stop();
+        } catch (IllegalStateException e) {
+            // Too-short recording: file is invalid, named.
+            outcome = OUT_ERROR;
+        }
+        videoRecorder.release();
+        videoRecorder = null;
+        return outcome;
+    }
+
+    // ---- Media picker / share / clipboard ----
+
+    /** System photo picker intent (API 33+), SAF below. */
+    Intent mediaPickerIntent(boolean allowVideo,
+                             int maxItems) {
+        if (Build.VERSION.SDK_INT >= 33) {
+            Intent intent = new Intent(
+                    MediaStore.ACTION_PICK_IMAGES);
+            if (allowVideo) {
+                intent.setType("*/*");
+                intent.putExtra(Intent.EXTRA_MIME_TYPES,
+                        new String[] {"image/*", "video/*"});
+            }
+            if (maxItems > 1) {
+                int cap = MediaStore
+                        .getPickImagesMaxLimit();
+                intent.putExtra(
+                        MediaStore.EXTRA_PICK_IMAGES_MAX,
+                        Math.min(maxItems, cap));
+            }
+            return intent;
+        }
+        Intent intent = new Intent(
+                Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType(allowVideo ? "*/*" : "image/*");
+        if (allowVideo) {
+            intent.putExtra(Intent.EXTRA_MIME_TYPES,
+                    new String[] {"image/*", "video/*"});
+        }
+        if (maxItems > 1) {
+            intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE,
+                    true);
+        }
+        return intent;
+    }
+
+    int clipboardWrite(String label, String text,
+                       boolean sensitive) {
+        ClipboardManager manager = (ClipboardManager)
+                activity.getSystemService(
+                        Context.CLIPBOARD_SERVICE);
+        if (manager == null || text == null) {
+            return OUT_UNAVAILABLE;
+        }
+        ClipData clip = ClipData.newPlainText(label, text);
+        if (sensitive && Build.VERSION.SDK_INT >= 33) {
+            android.os.PersistableBundle extras =
+                    new android.os.PersistableBundle();
+            extras.putBoolean(
+                    "android.content.extra.IS_SENSITIVE",
+                    true);
+            clip.getDescription().setExtras(extras);
+        }
+        manager.setPrimaryClip(clip);
+        return OUT_OK;
+    }
+
+    /** Null when empty or unreadable (focus rules apply). */
+    String clipboardRead() {
+        ClipboardManager manager = (ClipboardManager)
+                activity.getSystemService(
+                        Context.CLIPBOARD_SERVICE);
+        if (manager == null || !manager.hasPrimaryClip()) {
+            return null;
+        }
+        ClipData clip = manager.getPrimaryClip();
+        if (clip == null || clip.getItemCount() == 0) {
+            return null;
+        }
+        CharSequence text = clip.getItemAt(0)
+                .coerceToText(activity);
+        return text == null ? null : text.toString();
+    }
+
+    // ---- Haptics / sensors / device info ----
+
+    int vibrate(long[] patternMs, int[] amplitudes) {
+        Vibrator vibrator = (Vibrator) activity
+                .getSystemService(Context.VIBRATOR_SERVICE);
+        if (vibrator == null || !vibrator.hasVibrator()
+                || patternMs == null
+                || patternMs.length == 0) {
+            return OUT_UNAVAILABLE;
+        }
+        if (amplitudes != null
+                && amplitudes.length == patternMs.length
+                && vibrator.hasAmplitudeControl()) {
+            vibrator.vibrate(VibrationEffect.createWaveform(
+                    patternMs, amplitudes, -1));
+        } else {
+            vibrator.vibrate(VibrationEffect.createWaveform(
+                    patternMs, -1));
+        }
+        return OUT_OK;
+    }
+
+    void cancelVibration() {
+        Vibrator vibrator = (Vibrator) activity
+                .getSystemService(Context.VIBRATOR_SERVICE);
+        if (vibrator != null) {
+            vibrator.cancel();
+        }
+    }
+
+    interface SensorCallback {
+        void onSample(float[] values, long timestampNs);
+
+        void onOutcome(int outcome);
+    }
+
+    int startSensor(int type, int delayUs,
+                    SensorCallback callback) {
+        SensorManager manager = (SensorManager) activity
+                .getSystemService(Context.SENSOR_SERVICE);
+        if (manager == null) {
+            return OUT_UNAVAILABLE;
+        }
+        Sensor sensor = manager.getDefaultSensor(type);
+        if (sensor == null) {
+            return OUT_UNAVAILABLE;
+        }
+        stopSensor();
+        sensorType = type;
+        sensorListener = new SensorEventListener() {
+            @Override
+            public void onSensorChanged(SensorEvent event) {
+                callback.onSample(event.values.clone(),
+                        event.timestamp);
+            }
+
+            @Override
+            public void onAccuracyChanged(Sensor s,
+                                          int accuracy) {
+            }
+        };
+        boolean ok = manager.registerListener(sensorListener,
+                sensor, delayUs, mainHandler);
+        if (!ok) {
+            sensorListener = null;
+            sensorType = -1;
+            return OUT_ERROR;
+        }
+        return OUT_OK;
+    }
+
+    void stopSensor() {
+        if (sensorListener != null) {
+            SensorManager manager = (SensorManager) activity
+                    .getSystemService(Context.SENSOR_SERVICE);
+            if (manager != null) {
+                manager.unregisterListener(sensorListener);
+            }
+            sensorListener = null;
+            sensorType = -1;
+        }
+    }
+
+    /** device.info facts; no identifiers, no serial. */
+    java.util.Map<String, String> deviceInfo() {
+        java.util.HashMap<String, String> info =
+                new java.util.HashMap<>();
+        info.put("manufacturer", Build.MANUFACTURER);
+        info.put("model", Build.MODEL);
+        info.put("sdk", Integer.toString(
+                Build.VERSION.SDK_INT));
+        info.put("release", Build.VERSION.RELEASE);
+        info.put("abi", Build.SUPPORTED_ABIS.length > 0
+                ? Build.SUPPORTED_ABIS[0] : "");
+        PackageManager pm = activity.getPackageManager();
+        info.put("has_camera", Boolean.toString(pm
+                .hasSystemFeature(
+                        PackageManager.FEATURE_CAMERA_ANY)));
+        info.put("has_microphone", Boolean.toString(pm
+                .hasSystemFeature(
+                        PackageManager.FEATURE_MICROPHONE)));
+        info.put("has_bluetooth_le", Boolean.toString(pm
+                .hasSystemFeature(PackageManager
+                        .FEATURE_BLUETOOTH_LE)));
+        info.put("has_nfc", Boolean.toString(pm
+                .hasSystemFeature(
+                        PackageManager.FEATURE_NFC)));
+        info.put("has_fingerprint", Boolean.toString(pm
+                .hasSystemFeature(PackageManager
+                        .FEATURE_FINGERPRINT)));
+        AudioManager audio = (AudioManager) activity
+                .getSystemService(Context.AUDIO_SERVICE);
+        if (audio != null) {
+            info.put("output_sample_rate", audio
+                    .getProperty(AudioManager
+                            .PROPERTY_OUTPUT_SAMPLE_RATE));
+        }
+        return info;
+    }
+
     /** Release every session (lifecycle DESTROY). */
     void stopAll() {
         stopCamera();
@@ -541,6 +1034,10 @@ final class YevHardwareSessions {
         cancelBiometric();
         stopBluetoothScan();
         stopNfcReader();
+        stopPlayback();
+        stopVideoRecording();
+        stopSensor();
+        cancelVibration();
     }
 
     /** Kinds with a live session, for diagnostics. */
@@ -558,6 +1055,15 @@ final class YevHardwareSessions {
         }
         if (scanCallback != null) {
             kinds.add("bluetooth");
+        }
+        if (audioTrack != null || mediaPlayer != null) {
+            kinds.add("audio_playback");
+        }
+        if (videoRecorder != null) {
+            kinds.add("video_record");
+        }
+        if (sensorListener != null) {
+            kinds.add("sensors");
         }
         return kinds;
     }

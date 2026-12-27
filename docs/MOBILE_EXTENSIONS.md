@@ -19,9 +19,9 @@
 | 8 دورة الحياة والخلفية والإشعارات | LifecycleEngine بانتقالات صالحة فقط وحفظ/استعادة بميزانية وchecksum؛ BackgroundScheduler بقيود وبلا وعد تنفيذ (`none-best-effort`)؛ إشعارات بقنوات ومنع بيانات حساسة؛ روابط عميقة بـallowlist وتحقق معاملات | mobile_test |
 | 9 الذكاء والوسائط | `std/ml.yev` و`std/media.yev` و`std/vision.yev` و`std/audio.yev` من موجات سابقة | فحوص engines2 |
 | 10 الأمن والخصوصية والثقة | Diagnostics redaction؛ `yevc mobile privacy` تقرير خصوصية + `PrivacyInfo.xcprivacy`؛ توقيع حزم Ed25519 وSBOM من موجات سابقة | mobile_test + e2e |
-| 11 الأدوات والاختبار | `yevc mobile init/check/privacy/release/android/ios`؛ LSP/debug/profile/bench/fuzz من موجات سابقة | e2e كامل |
+| 11 الأدوات والاختبار | `yevc mobile init/check/build/privacy/release/android/ios`؛ LSP/debug/profile/bench/fuzz من موجات سابقة | e2e كامل |
 | 12 الحزم والإضافات | مدير حزم وسجل وتوقيع من موجات سابقة؛ إعلان صلاحيات/خصوصية في `yev.toml [mobile]` | e2e |
-| 13 البناء والتوقيع والتوزيع | توليد AndroidManifest/Info.plist/PrivacyInfo من الإعلانات؛ تقرير جاهزية لكل artifact يسمّي الناقص؛ APK موقّع عبر `scripts/build_android.py` | e2e |
+| 13 البناء والتوقيع والتوزيع | توليد AndroidManifest/Info.plist/PrivacyInfo من الإعلانات؛ تقرير جاهزية لكل artifact يسمّي الناقص؛ `yevc mobile build` يبني APK/AAB موقّعين بنفسه (emit-asm لكل ABI + NDK clang + javac/d8 + aapt2 + zipalign/apksigner + bundletool) بقالب bridge عام من الاسم/الحزمة/الأيقونة/الأذونات المعلنة فقط | e2e |
 | 14 واجهات API المقترحة | أسماء `mob_*` و`mui_*` في std، وأوامر `yevc mobile` | الفحوص أعلاه |
 | 17.1 التطبيق المرجعي | `examples/mobile_reference.yev` يجمع AppModel+Lifecycle+Permissions+Diagnostics من مصدر YEV واحد | `scripts/check_mobile.py` |
 
@@ -36,8 +36,9 @@
   خلفي فعلي، لا تسليم push، لا نافذة/لمس من نظام تشغيل. الإدخال
   يُحقن برمجيًا وهي نفس النداءات التي سيجريها المحوّل مستقبلًا.
   نتائج نظام التشغيل مدخلات صريحة حتى لا تُخفى فروق المنصات.
-- لا بناء AAB (لا bundler بعد) فالنشر على Play غير ممكن من yevc
-  وحده؛ APK يحتاج SDK/NDK ومفتاح توقيع خاص؛ iOS يحتاج
+- بناء APK/AAB من `yevc mobile build` يحتاج SDK/NDK/JDK 17+
+  (وbundletool للـAAB؛ غيابه يُسمّى ولا يوقف الـAPK) ومفتاح
+  توقيع خاص للنشر؛ iOS يحتاج
   macOS+Xcode+حساب Apple Developer — مستحيل في بيئة Linux هذه،
   وتقرير `mobile release` يقول ذلك صراحة بدل ادعاء الجاهزية.
 - Android/AArch64 بناءً وتجميعًا فقط؛ لم يُشغَّل على جهاز فعلي هنا.

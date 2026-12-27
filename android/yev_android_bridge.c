@@ -1759,8 +1759,8 @@ Java_com_yev_tasks_YevActivity_nativeExportText(JNIEnv* env,
  * unbounded pixel list; the blit scales nearest-neighbour to the
  * real window. Layout in YEV still uses the true dp size. */
 static void frame_size(int win_w, int win_h, int* out_w, int* out_h) {
-    const int max_dim = 1280;
-    const int max_pixels = 720 * 1280;
+    const int max_dim = 1920;
+    const int max_pixels = 1080 * 1920;
     int w = win_w;
     int h = win_h;
     while (w > max_dim || h > max_dim || w * h > max_pixels) {
@@ -1781,13 +1781,38 @@ static void render_locked(void) {
     if (frame && frame->ptr && frame->len >= (int64_t)fw * fh) {
         const int64_t* pixels = (const int64_t*)frame->ptr;
         for (int y = 0; y < buffer.height; y++) {
-            int sy = y * fh / buffer.height;
+            /* Bilinear upscale (was nearest-neighbour, which
+             * made text edges visibly blocky on device). */
+            float fy = (y + 0.5f) * fh / buffer.height - 0.5f;
+            int sy = (int)fy;
+            float ty = fy - sy;
+            if (sy < 0) { sy = 0; ty = 0; }
+            if (sy > fh - 2) { sy = fh - 2; ty = 1; }
+            if (fh < 2) { sy = 0; ty = 0; }
             for (int x = 0; x < buffer.width; x++) {
-                int sx = x * fw / buffer.width;
-                int64_t rgb = pixels[sy * fw + sx] & 0xFFFFFF;
-                int r = (int)((rgb >> 16) & 0xFF);
-                int gg = (int)((rgb >> 8) & 0xFF);
-                int b = (int)(rgb & 0xFF);
+                float fx = (x + 0.5f) * fw / buffer.width - 0.5f;
+                int sx = (int)fx;
+                float tx = fx - sx;
+                if (sx < 0) { sx = 0; tx = 0; }
+                if (sx > fw - 2) { sx = fw - 2; tx = 1; }
+                if (fw < 2) { sx = 0; tx = 0; }
+                int dx = fw > 1 ? 1 : 0;
+                int dy = fh > 1 ? fw : 0;
+                int64_t p00 = pixels[sy * fw + sx];
+                int64_t p10 = pixels[sy * fw + sx + dx];
+                int64_t p01 = pixels[sy * fw + sx + dy];
+                int64_t p11 = pixels[sy * fw + sx + dy + dx];
+                int r = 0, gg = 0, b = 0;
+                const int64_t ps[4] = {p00, p10, p01, p11};
+                const float ws[4] = {(1 - tx) * (1 - ty),
+                                     tx * (1 - ty),
+                                     (1 - tx) * ty, tx * ty};
+                for (int k = 0; k < 4; k++) {
+                    int64_t rgb = ps[k] & 0xFFFFFF;
+                    r += (int)(((rgb >> 16) & 0xFF) * ws[k]);
+                    gg += (int)(((rgb >> 8) & 0xFF) * ws[k]);
+                    b += (int)((rgb & 0xFF) * ws[k]);
+                }
                 if (buffer.format == WINDOW_FORMAT_RGB_565) {
                     uint16_t* row =
                         (uint16_t*)buffer.bits + y * buffer.stride;
@@ -2119,6 +2144,10 @@ static void on_low_memory(ANativeActivity* activity) {
 
 void ANativeActivity_onCreate(ANativeActivity* activity, void* saved_state,
                               size_t saved_state_size) {
+    /* First log line, before any YEV call: if a future
+     * build dies on tap, logcat shows whether native entry
+     * was reached at all (closure36-f). */
+    LOGI("ANativeActivity_onCreate entered");
     memset(&g, 0, sizeof(g));
     pthread_mutex_init(&g.mutex, NULL);
     g.activity = activity;

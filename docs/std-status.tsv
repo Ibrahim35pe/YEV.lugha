@@ -1,0 +1,138 @@
+# YEV std unit status — source data for scripts/gen_std_docs.py.
+# Status per closure audit: (1) complete in full here,
+# (2) complete except deferred device/platform proof,
+# (3) not yet complete in the documents' full sense.
+# The audit counter counts components/libraries, not unit files:
+# 5 components (1) and 32 components (2) (closure33-audit,
+# closure35). Five (2) components have no std unit file of their
+# own: UI engine, Layout, Rendering, Input (implemented in
+# std/ui.yev + std/gfx.yev) and docs/examples. Several components
+# span more than one unit file, so unit counts differ from
+# component counts; both are recorded below and the generator
+# check fails if either drifts from this header.
+# audit_units=118
+# audit_components_complete=5
+# audit_components_except_device=32
+# audit_nonunit_except_device=5
+# expected_units_status1=10
+# expected_units_status2=35
+# expected_units_status3=73
+# columns: unit<TAB>status<TAB>component<TAB>audit basis
+accessibility	2	accessibility	closure16-d (2) list #27
+ai	3	ai	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+android_decisions	2	android	closure16-d (2) list #30
+android_transport15	2	android	closure16-d (2) list #30
+animation	2	animation	closure16-d (2) list #14
+audio	3	audio	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+biometric	3	biometric	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+bluetooth_nfc	3	bluetooth_nfc	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+camera	2	camera	closure16-d (2) list #3
+cloud	3	cloud	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+collections	1	collections	closure16-d ch.20 (1); closure-collections.md
+compiler_runtime	3	compiler_runtime	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+concurrent	2	concurrent	closure16-d (2) list #24
+contacts_calendar	2	contacts_calendar	closure16-d (2) list #9
+contracts	3	contracts	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+core	2	core	closure16-d (2) list #2
+crypto	2	security/crypto	closure16-d (2) list #23
+csv	3	csv	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+data	1	data/json	closure16-d ch.20 (1); closure-data.md
+datetime	1	time	closure16-d ch.20 (1); closure-time.md
+db	2	storage/db	closure16-d (2) list #22
+debugger	3	debugger	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+decimal	3	decimal	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+device	3	device	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+device_adapters	3	device_adapters	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+diff	3	diff	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+dns	3	dns	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+dns_authoritative	3	dns_authoritative	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+dns_closure11	3	dns_closure11	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+dns_policy	3	dns_policy	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+dns_root15	3	dns_root15	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+dns_secondary	3	dns_secondary	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+dns_signing14	3	dns_signing14	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+dns_update15	3	dns_update15	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+encoding	3	encoding	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+files_share	2	files_share	closure16-d (2) list #7
+game	3	game	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+generator	3	generator	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+geo	3	geo	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+gfx	2	graphics	closure16-d (2) list #16
+glob	3	glob	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+gpu	3	gpu	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+graphics3d	2	graphics3d	closure31-audit: promoted (3)->(2)
+haptics	2	haptics	closure16-d (2) list #5
+hardware_sessions	3	hardware_sessions	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+hash	3	hash	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+hot_reload	3	hot_reload	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+http	3	http	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+http2	3	http2	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+https	3	https	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+ini	3	ini	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+io	2	io	closure16-d (2) list #12
+json	1	data/json	closure16-d ch.20 (1); closure-data.md
+kv	3	kv	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+localization	1	localization	closure16-d ch.20 (1); closure-localization.md
+location	2	location	closure16-d (2) list #4
+locdata	1	localization	closure16-d ch.20 (1); closure-localization.md
+log	2	log/test	closure16-d (2) list #21
+maps	2	maps	closure16-d (2) list #8
+maps_pluscode14	2	maps	closure16-d (2) list #8
+markdown	3	markdown	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+math	2	math	closure16-d (2) list #1
+media	3	media	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+media_session	3	media_session	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+ml	3	ml	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+mobile	3	mobile	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+mobile_ui	2	android	closure16-d (2) list #30
+mqtt	3	mqtt	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+mqtt5	3	mqtt5	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+mqtt_broker	3	mqtt_broker	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+navigation	2	navigation	closure16-d (2) list #25
+net	3	net	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+net_idna	3	net_idna	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+observability	2	observability	closure16-d (2) list #28
+photo	3	photo	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+plugin	2	plugin	closure33-audit: promoted (3)->(2)
+proptest	3	proptest	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+quic	3	quic	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+quic_cc	3	quic_cc	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+quic_closure12	3	quic_closure12	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+quic_ecn13	3	quic_ecn13	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+quic_live15	3	quic_live15	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+random	3	random	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+regex	3	regex	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+regex_bytes	3	regex_bytes	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+regex_closure11	3	regex_closure11	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+resource	2	resource	closure16-d (2) list #26
+secure_files_adapter	2	secure_storage	closure16-d (2) list #6
+secure_storage	2	secure_storage	closure16-d (2) list #6
+security	2	security/crypto	closure16-d (2) list #23
+sensors	2	sensors	closure16-d (2) list #11
+server	3	server	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+smtp	3	smtp	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+sort	3	sort	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+sort_parallel	3	sort_parallel	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+sqlite_write	2	storage/db	closure16-d (2) list #22
+state	2	state	closure16-d (2) list #13
+storage	2	storage/db	closure16-d (2) list #22
+supervision	3	supervision	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+template	3	template	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+test	2	log/test	closure16-d (2) list #21
+testkit	3	testkit	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+text	1	text	closure16-d ch.20 (1); closure-text.md
+text_unicode	1	text	closure16-d ch.20 (1); closure-text.md
+time	1	time	closure16-d ch.20 (1); closure-time.md
+tls	3	tls	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+toml	3	toml	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+tzdata	1	time	closure16-d ch.20 (1); closure-time.md
+ui	2	ui	closure16-d (2) list #15
+url	3	url	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+validation	3	validation	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+video	2	video	closure16-d (2) list #10
+vision	3	vision	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+websocket	3	websocket	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+x509	3	x509	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+xml	3	xml	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+yaml	3	yaml	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+zip	3	zip	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)

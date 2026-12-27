@@ -354,11 +354,29 @@ enum {
     YEV_OUTCOME_CANCELLED = 20     /* user cancelled picker */
 };
 
-/* Import/export/secure payload caps. A picker file larger
- * than this is refused before reading it into memory. */
+/* Import/export/secure payload caps. A picker (SAF) file
+ * larger than this is refused while streaming it in,
+ * before it is handed to YEV as one String.
+ *
+ * YEV_FILE_MAX_BYTES (closure36-a): raised from 256 KiB
+ * to 16 MiB. The SAF import path is text-in/String-out
+ * (YevActivity.handleImportResult streams 8 KiB chunks
+ * into a ByteArrayOutputStream and aborts past the cap;
+ * the bridge re-checks strlen), so the cap is a memory
+ * bound, not a format limit: 16 MiB of UTF-8 text is
+ * ~32 MiB as a Java String plus the native copy, safe
+ * on low-end devices, and covers real documents/exports
+ * that 256 KiB refused. Binary/large media belongs to
+ * the streaming adapter paths, not this String channel.
+ * YevActivity.FILE_MAX_BYTES mirrors this value.
+ *
+ * YEV_SECURE_MAX_BYTES stays 256 KiB: secure-storage
+ * payloads are secrets (tokens/keys), never documents;
+ * a larger cap would only widen the plaintext held in
+ * memory. YEV_SHARE_MAX_BYTES is the share-text cap. */
 enum {
-    YEV_FILE_MAX_BYTES = 262144,
-    YEV_SECURE_MAX_BYTES = 262144,
+    YEV_FILE_MAX_BYTES = 16777216, /* 16 MiB */
+    YEV_SECURE_MAX_BYTES = 262144, /* 256 KiB, secrets */
     YEV_SHARE_MAX_BYTES = 100000
 };
 

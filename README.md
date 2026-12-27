@@ -36,8 +36,8 @@ engines, a signed package manager and registry, an Arabic RTL Studio, and a
 compiler written in YEV that compiles its own source to a byte-identical fixed
 point.
 
-The output is a static native executable — no libc, and no other language's
-toolchain in the build path:
+For a native program the output is a static executable — no libc, and no
+other language's toolchain in the build path:
 
 <p align="center">
   <img src="docs/assets/terminal-hello.png" alt="Building and running hello.yev" width="860">
@@ -129,7 +129,11 @@ silently.
 ## Standard Library
 
 **118 units in `std/`, all written in YEV itself** — from TLS and QUIC to
-SQLite, JPEG, regex with full Unicode, and Arabic localization.
+SQLite, JPEG, regex with full Unicode, and Arabic localization. Every unit
+has a generated reference page with a runnable example in
+[`docs/std/`](docs/std/README.md), and
+[`docs/std/STATUS.md`](docs/std/STATUS.md) lists each unit's
+closure-audit status.
 
 <p align="center">
   <img src="docs/assets/std-map.png" alt="Standard library map" width="920">
@@ -185,6 +189,9 @@ SQLite, JPEG, regex with full Unicode, and Arabic localization.
   schema-enforced memory driver, and YEV's own crash-atomic snapshot driver.
 - Migrations with checksum history, savepoints, encrypted backup/restore,
   preferences, caches and TTL key-value storage.
+- Secure storage with real AEAD encryption at rest (ChaCha20-Poly1305;
+  passphrase via PBKDF2 or a platform-supplied key), compartments,
+  lockout and redacted diagnostics.
 
 ### Media & graphics
 
@@ -211,18 +218,22 @@ SQLite, JPEG, regex with full Unicode, and Arabic localization.
 `contacts_calendar` · `gpu` · `hot_reload` · `cloud`
 
 - Camera, location, sensors, biometrics, Bluetooth/NFC, haptics, contacts and
-  calendar engines with full decision/state logic.
-- Android adapters, hardware sessions, hot reload and GPU decision layers.
+  calendar engines with full decision/state logic (decision layers: each
+  unit header states exactly what is wired to hardware and what is not).
+- Android adapter facts probe, compile-verified hardware sessions, hot
+  reload and GPU decision layers; sensors, haptics and Keystore storage
+  are wired in the Tasks app bridge.
 
 ## Engines
 
-Every engine named in the YEV specification and the Mobile Extensions
-specification has its own standalone unit: UI, Layout, Rendering, Input,
-State, Animation, Navigation, Accessibility, Localization, Media,
-Observability, Graphics3D, Resource, Device, Plugin, ML, Cloud, Debugger,
-Camera, Photo, Video, Location, Maps, Sensors, Bluetooth/NFC, Biometric,
-Contacts/Calendar, Files/Share, Haptics, Secure Storage, AI, Media Session,
-Contracts, Validation and TestKit.
+The engines named in the YEV specification and the Mobile Extensions
+specification are implemented in the standard library: UI, Layout,
+Rendering and Input in `ui`/`gfx`, and State, Animation, Navigation,
+Accessibility, Localization, Media, Observability, Graphics3D, Resource,
+Device, Plugin, ML, Cloud, Debugger, Camera, Photo, Video, Location,
+Maps, Sensors, Bluetooth/NFC, Biometric, Contacts/Calendar, Files/Share,
+Haptics, Secure Storage, AI, Media Session, Contracts, Validation and
+TestKit in their own units.
 
 ## Packages and Registry
 
@@ -247,12 +258,15 @@ Contracts, Validation and TestKit.
 
 ## Mobile
 
-- Android first: a declarative Arabic RTL app written only in YEV, signed
-  reproducible APK/AAB, least permissions, no INTERNET permission unless the
-  app asks for it.
+- Android first: a declarative Arabic RTL app written in YEV
+  (`android/app/yev_tasks.yev`) over a small platform bridge, packaged as a
+  signed, reproducible APK (and AAB when bundletool is available) by
+  `scripts/build_android_app.py`, with least permissions and no INTERNET
+  permission unless the app asks for it.
 - TalkBack bridge, notification channels and actions, warm deep links,
   sensor/Keystore/SAF/share/haptics adapters.
-- `yevc mobile` tooling for building and packaging.
+- `yevc mobile` tooling (`init`, `check`, `privacy`, `release`, `android`)
+  for project setup and release checks.
 
 ## Arabic and Localization
 
@@ -273,13 +287,12 @@ cargo build --release
 ./target/release/yevc build examples/hello.yev -o hello
 ./hello
 
-# Check, build, run and test
+# Check and run
 ./target/release/yevc check examples/hello.yev
 ./target/release/yevc run examples/hello.yev
-./target/release/yevc test
 
 # Everyday tools
-./target/release/yevc fmt examples/hello.yev
+./target/release/yevc fmt -w examples/hello.yev
 ./target/release/yevc doc std/collections.yev
 ```
 
@@ -287,11 +300,15 @@ cargo build --release
 
 The `examples/` directory holds runnable programs for every part of the
 language: ownership, inheritance, async and actors, contracts, macros, HTTP
-servers, TLS, SQLite, graphics scenes, an Arabic store, and a mobile app —
-each one compiled and run as part of the test suite.
+servers, TLS, SQLite, graphics scenes, an Arabic store, and a mobile app.
+The documentation check (`scripts/check_closure_docs.py`) compiles the
+examples and runs the standard-library examples in `examples/std/`,
+comparing their output.
 
 ## Documentation
 
+- `docs/std/` — generated reference page and runnable example for every
+  standard-library unit; `docs/std/STATUS.md` — per-unit closure status.
 - `docs/SPEC_COVERAGE.md` — requirement-by-requirement coverage of both
   specification documents.
 - `docs/CLOSURE_PASS.md` — component closure status, stage by stage.

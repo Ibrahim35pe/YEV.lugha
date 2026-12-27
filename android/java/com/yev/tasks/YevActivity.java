@@ -43,15 +43,32 @@ import java.util.List;
  *      native delivery either (file pickers, permission).
  *
  * Everything else (rendering, input, sensors, keystore,
- * notifications, haptics) stays in the C bridge. This shim
+ * notifications, haptics) stays in the C bridge. Text is
+ * rendered by the YEV outline-font engine into the canvas
+ * pixels the bridge blits (Arabic shaping, bidi ordering and
+ * anti-aliasing in std/gfx.yev, closure34-d); there is no
+ * platform Paint/StaticLayout text layer, so on-device text
+ * looks exactly like the headless rendering. This shim
  * contains no app logic: it forwards platform events to
  * native code and renders the YEV semantic tree to the
  * accessibility framework.
  */
 public class YevActivity extends NativeActivity {
+    static {
+        // Load libyev.so through this class's classloader at
+        // class-init time. Relying on NativeActivity's
+        // meta-data load alone left the native methods below
+        // unbound on device (UnsatisfiedLinkError at the first
+        // nativeOsSettings call, app exits on tap).
+        System.loadLibrary("yev");
+    }
+
     private static final int REQUEST_IMPORT = 2001;
     private static final int REQUEST_EXPORT = 2002;
-    private static final int FILE_MAX_BYTES = 262144;
+    // SAF import cap: mirrors YEV_FILE_MAX_BYTES in
+    // yev_android_logic.h (16 MiB, raised from 256 KiB
+    // in closure36-a; see the header for the rationale).
+    private static final int FILE_MAX_BYTES = 16777216;
     // Outcome codes mirror yev_android_logic.h.
     private static final int OUTCOME_OK = 0;
     private static final int OUTCOME_NOT_FOUND = 3;
