@@ -2795,3 +2795,1209 @@ fn sqlite_read_wal_image(path: &String) -> SqliteWalReplay {
     }
     return sqlite_wal_replay(&db_image, &wal);
 }
+
+// ---- closure batch 29: paged/lazy SQLite reader ----
+//
+// The whole-image functions above take a database image as
+// one String; sqlitew_open in sqlite_write.yev likewise
+// materialises every page. SqliteLazyDb is the paged
+// alternative (the read half of the whole-image item):
+//
+//   * Open reads only the 100-byte database header (plus
+//     the page-1 b-tree type byte) from the main file and,
+//     for a WAL database, the 32-byte WAL header plus each
+//     frame's 24-byte header. Frame page data is NOT read
+//     at open: the frame index (page number -> frame
+//     offset, latest committed frame wins) is built from
+//     headers alone. Neither file is ever held whole.
+//   * The cumulative WAL checksum chain is verified by
+//     streaming frames one at a time (each page discarded
+//     after its checksum) before the first page is served
+//     from a WAL database -- the same point at which
+//     SQLite itself runs WAL recovery, on first read, not
+//     on open. A torn/corrupt/uncommitted tail is ignored
+//     exactly as in sqlite_wal_replay: the index is then
+//     rebuilt to the last valid commit frame.
+//   * Pages are fetched on demand with ranged reads
+//     (io_read_range) -- from the WAL frame when the index
+//     has the page, else from the main file -- and kept
+//     in a bounded LRU page cache (capacity in pages,
+//     0 = no cache). B-tree walks (schema, table scan
+//     with an optional row limit, rowid lookup by interior
+//     descent, cell count, index scan) fetch only the
+//     pages they touch, overflow chains included.
+//   * Counters make the laziness observable:
+//     main_bytes_read / wal_bytes_read (and the *_at_open
+//     snapshots), page_reads (disk page fetches),
+//     cache_hits / cache_misses / cache_evictions,
+//     wal_page_reads (pages served from WAL frames), and
+//     sqlite_lazy_cached_pages / _bytes for what is
+//     actually retained.
+//
+// Snapshot semantics: the handle sees the database as of
+// open (the WAL index is fixed then; verification only
+// ever shrinks it to the last valid commit). Open a new
+// handle for a newer snapshot. The plain lazy handle does
+// not register a -shm read mark, so a foreign checkpoint
+// that truncates/restarts the WAL can invalidate frame
+// offsets; sqlitew_open_lazy_reader in sqlite_write.yev
+// registers the mark (held in reader_fd/reader_slot,
+// released by sqlite_lazy_close) for WAL databases with
+// a live wal-index. This is a reader: mutation goes
+// through the writer handle (sqlitew_lazy_to_writer
+// materialises explicitly when that is wanted).
+
+struct SqliteLazyDb {
+    ok: Bool,
+    error: String,
+    path: String,
+    // Effective header: the main-file header at open,
+    // refreshed from the WAL page-1 frame (when one is
+    // committed) once the WAL is verified on first read.
+    header: SqliteHeader,
+    // Change counter of the main file itself (the writer
+    // bridge needs it to tell a stale WAL apart).
+    main_change_counter: Int,
+    page_size: Int,
+    reserved: Int,
+    main_pages: Int,
+    // Effective page count: last WAL commit size when the
+    // WAL has committed frames, else main_pages.
+    page_count: Int,
+    wal_mode: Bool,
+    wal_path: String,
+    wal_header_valid: Bool,
+    wal_checkpoint_seq: Int,
+    wal_salt1: Int,
+    wal_salt2: Int,
+    wal_big_endian: Bool,
+    // Candidate frames from the header scan (salt-matching,
+    // fully inside the file), in file order.
+    wal_frame_pgnos: List<Int>,
+    wal_frame_commits: List<Int>,
+    wal_frame_offsets: List<Int>,
+    // Frame index: latest committed frame per page.
+    wal_index_pgnos: List<Int>,
+    wal_index_offsets: List<Int>,
+    wal_verified: Bool,
+    // Frames up to the last (provisional, then verified)
+    // commit, and the WAL byte prefix they occupy.
+    wal_valid_frames: Int,
+    wal_commit_frames: Int,
+    wal_valid_bytes: Int,
+    wal_checksum1: Int,
+    wal_checksum2: Int,
+    wal_header_checksum1: Int,
+    wal_header_checksum2: Int,
+    cache_capacity: Int,
+    cache_pgnos: List<Int>,
+    cache_pages: List<String>,
+    main_bytes_read: Int,
+    wal_bytes_read: Int,
+    main_bytes_read_at_open: Int,
+    wal_bytes_read_at_open: Int,
+    page_reads: Int,
+    wal_page_reads: Int,
+    cache_hits: Int,
+    cache_misses: Int,
+    cache_evictions: Int,
+    reader_fd: Int,
+    reader_slot: Int,
+    closed: Bool
+}
+fn sqlite_lazy_error(path: &String,
+                     message: &String) -> SqliteLazyDb {
+    return SqliteLazyDb {
+        ok: false, error: message.slice(0, message.len()),
+        path: path.slice(0, path.len()),
+        header: sqlite_header_error(message),
+        main_change_counter: 0 - 1, page_size: 0,
+        reserved: 0, main_pages: 0, page_count: 0,
+        wal_mode: false,
+        wal_path: path.slice(0, path.len()) + "-wal",
+        wal_header_valid: false, wal_checkpoint_seq: 0,
+        wal_salt1: 0, wal_salt2: 0, wal_big_endian: false,
+        wal_frame_pgnos: [], wal_frame_commits: [],
+        wal_frame_offsets: [], wal_index_pgnos: [],
+        wal_index_offsets: [], wal_verified: false,
+        wal_valid_frames: 0, wal_commit_frames: 0,
+        wal_valid_bytes: 0, wal_checksum1: 0,
+        wal_checksum2: 0, wal_header_checksum1: 0,
+        wal_header_checksum2: 0, cache_capacity: 0,
+        cache_pgnos: [], cache_pages: [],
+        main_bytes_read: 0, wal_bytes_read: 0,
+        main_bytes_read_at_open: 0,
+        wal_bytes_read_at_open: 0, page_reads: 0,
+        wal_page_reads: 0, cache_hits: 0, cache_misses: 0,
+        cache_evictions: 0, reader_fd: 0 - 1,
+        reader_slot: 0 - 1, closed: false
+    };
+}
+fn sqlite_lazy_u32be_bytes(v: Int) -> String {
+    var out = byte_string((v >> 24) & 255);
+    out += byte_string((v >> 16) & 255);
+    out += byte_string((v >> 8) & 255);
+    out += byte_string(v & 255);
+    return out;
+}
+// Ranged read that accounts its bytes to the handle.
+// Returns "" on error (db.error set) or short read.
+fn sqlite_lazy_read(db: &mut SqliteLazyDb, wal: Bool,
+                    offset: Int, length: Int) -> String {
+    let target = if wal {
+        db.wal_path.slice(0, db.wal_path.len())
+    } else {
+        db.path.slice(0, db.path.len())
+    };
+    match io_read_range(&target, offset, length) {
+        Ok(data) => {
+            if wal {
+                db.wal_bytes_read += data.len();
+            } else {
+                db.main_bytes_read += data.len();
+            }
+            return data.slice(0, data.len());
+        },
+        Err(errno) => {
+            db.error = "ranged read failed (errno "
+                + to_string(errno) + ") on " + target;
+            return "";
+        }
+    };
+}
+// Rebuild the frame index from the first `upto` candidate
+// frames, keeping only frames up to the last commit among
+// them. Sets page_count / valid frames / valid bytes /
+// commit count. Checksums at the commit are the caller's
+// job (verification streams them; the provisional index
+// does not know them yet).
+fn sqlite_lazy_rebuild_index(db: &mut SqliteLazyDb,
+                             upto: Int) -> Unit {
+    var last_commit = 0;
+    var commits = 0;
+    var commit_pages = 0;
+    var i = 0;
+    while i < upto && i < db.wal_frame_pgnos.len() {
+        if db.wal_frame_commits[i] > 0 {
+            last_commit = i + 1;
+            commits = commits + 1;
+            commit_pages = db.wal_frame_commits[i];
+        }
+        i = i + 1;
+    }
+    db.wal_index_pgnos = [];
+    db.wal_index_offsets = [];
+    i = 0;
+    while i < last_commit {
+        let pgno = db.wal_frame_pgnos[i];
+        var at = 0 - 1;
+        var j = 0;
+        while j < db.wal_index_pgnos.len() {
+            if db.wal_index_pgnos[j] == pgno {
+                at = j;
+            }
+            j = j + 1;
+        }
+        if at >= 0 {
+            db.wal_index_offsets[at]
+                = db.wal_frame_offsets[i];
+        } else {
+            db.wal_index_pgnos.push(pgno);
+            db.wal_index_offsets.push(
+                db.wal_frame_offsets[i]);
+        }
+        i = i + 1;
+    }
+    db.wal_valid_frames = last_commit;
+    db.wal_commit_frames = commits;
+    if last_commit > 0 {
+        db.wal_valid_bytes = db.wal_frame_offsets[
+            last_commit - 1] + 24 + db.page_size;
+        db.page_count = commit_pages;
+    } else {
+        db.wal_valid_bytes = if db.wal_header_valid {
+            32
+        } else {
+            0
+        };
+        db.page_count = db.main_pages;
+    }
+}
+fn sqlite_lazy_wal_offset(db: &SqliteLazyDb,
+                          pgno: Int) -> Int {
+    var i = 0;
+    while i < db.wal_index_pgnos.len() {
+        if db.wal_index_pgnos[i] == pgno {
+            return db.wal_index_offsets[i];
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+// Open lazily with a page cache of `cache_capacity` pages
+// (0 = no cache). Refuses by name: a missing/empty file
+// with no committed WAL frames (this is a reader; the
+// writer creates), a negative capacity, and every header
+// defect sqlitew_open refuses.
+fn sqlite_lazy_open_cache(path: &String,
+                          cache_capacity: Int)
+        -> SqliteLazyDb {
+    if cache_capacity < 0 {
+        return sqlite_lazy_error(path,
+            &"lazy page cache capacity must not be negative");
+    }
+    var db = sqlite_lazy_error(path, &"");
+    db.ok = true;
+    db.error = "";
+    db.cache_capacity = cache_capacity;
+    let wal_path = db.wal_path.slice(0, db.wal_path.len());
+    var main_size = 0;
+    let stat = io_stat(path, true);
+    if stat.len() >= 3 && stat[0] == 0 {
+        main_size = stat[2];
+    }
+    var wal_size = 0;
+    let wal_stat = io_stat(&wal_path, true);
+    if wal_stat.len() >= 3 && wal_stat[0] == 0 {
+        wal_size = wal_stat[2];
+    }
+    if main_size == 0 && wal_size == 0 {
+        return sqlite_lazy_error(path,
+            &"no such database file (lazy reader does not create)");
+    }
+    var header = sqlite_header_error(&"");
+    var have_main_header = false;
+    var header_change_counter = 0;
+    var header_version_valid_for = 0;
+    var header_database_size = 0;
+    if main_size > 0 {
+        if main_size < 101 {
+            return sqlite_lazy_error(path,
+                &"shorter than the 100-byte sqlite header");
+        }
+        // Header + page-1 b-tree type byte, nothing more.
+        let head = sqlite_lazy_read(&mut db, false, 0, 101);
+        if head.len() < 101 {
+            let message = db.error.slice(0, db.error.len());
+            return sqlite_lazy_error(path, &message);
+        }
+        header = sqlite_parse_header(&head);
+        if !header.ok {
+            return sqlite_lazy_error(path, &header.error);
+        }
+        have_main_header = true;
+        db.page_size = header.page_size;
+        db.reserved = header.reserved_space;
+        db.main_change_counter = header.change_counter;
+        if header.write_version == 2
+                || header.read_version == 2 {
+            if header.write_version != 2
+                    || header.read_version != 2 {
+                return sqlite_lazy_error(path,
+                    &"unsupported file format version");
+            }
+            db.wal_mode = true;
+        } else if header.write_version != 1
+                || header.read_version != 1 {
+            return sqlite_lazy_error(path,
+                &"unsupported file format version");
+        }
+        if header.text_encoding < 1
+                || header.text_encoding > 3 {
+            return sqlite_lazy_error(path,
+                &"unsupported text encoding (expected UTF-8, UTF-16le or UTF-16be)");
+        }
+        if header.schema_format < 1
+                || header.schema_format > 4 {
+            return sqlite_lazy_error(path,
+                &"unsupported schema format");
+        }
+        if main_size % header.page_size != 0 {
+            return sqlite_lazy_error(path,
+                &"file size is not a whole number of pages");
+        }
+        if header.reserved_space > header.page_size - 480 {
+            return sqlite_lazy_error(path,
+                &"reserved space leaves too little usable page");
+        }
+        let page1_type = head.byte_at(100);
+        if page1_type != 5 && page1_type != 13 {
+            return sqlite_lazy_error(path,
+                &"page 1 is not a table b-tree page");
+        }
+        db.main_pages = main_size / header.page_size;
+        db.page_count = db.main_pages;
+        header_change_counter = header.change_counter;
+        header_version_valid_for = header.version_valid_for;
+        header_database_size = header.database_size_pages;
+        db.header = header;
+    } else {
+        // Missing/empty main file: the image may live in
+        // the WAL alone (as sqlitew_open allows). The
+        // header is refreshed from the WAL page-1 frame
+        // on first read.
+        db.wal_mode = true;
+        db.main_change_counter = 0 - 1;
+    }
+    if db.wal_mode && wal_size >= 32 {
+        let wal_head = sqlite_lazy_read(&mut db, true, 0, 32);
+        if wal_head.len() == 32 {
+            let magic = sqlite_u32be(&wal_head, 0);
+            let wal_page_size = sqlite_u32be(&wal_head, 8);
+            var power = 512;
+            var valid_size = false;
+            while power <= 65536 {
+                if power == wal_page_size {
+                    valid_size = true;
+                }
+                power = power * 2;
+            }
+            if (magic == 931071618 || magic == 931071619)
+                    && sqlite_u32be(&wal_head, 4) == 3007000
+                    && valid_size {
+                let big_endian = magic == 931071619;
+                let ck = sqlite_wal_checksum(&wal_head, 0, 24,
+                    big_endian, 0, 0);
+                if ck.s1 == sqlite_u32be(&wal_head, 24)
+                        && ck.s2
+                            == sqlite_u32be(&wal_head, 28) {
+                    if have_main_header
+                            && wal_page_size != db.page_size {
+                        return sqlite_lazy_error(path,
+                            &"WAL page size does not match database");
+                    }
+                    db.wal_header_valid = true;
+                    db.wal_big_endian = big_endian;
+                    db.wal_checkpoint_seq
+                        = sqlite_u32be(&wal_head, 12);
+                    db.wal_salt1 = sqlite_u32be(&wal_head, 16);
+                    db.wal_salt2 = sqlite_u32be(&wal_head, 20);
+                    db.wal_header_checksum1 = ck.s1;
+                    db.wal_header_checksum2 = ck.s2;
+                    db.wal_checksum1 = ck.s1;
+                    db.wal_checksum2 = ck.s2;
+                    if !have_main_header {
+                        db.page_size = wal_page_size;
+                    }
+                }
+            }
+        }
+    }
+    if db.wal_header_valid {
+        // Frame-header scan: 24 bytes per frame, page data
+        // skipped by seeking, never read at open.
+        let frame_size = 24 + db.page_size;
+        var offset = 32;
+        var scanning = true;
+        while scanning && offset + frame_size <= wal_size {
+            let fh = sqlite_lazy_read(
+                &mut db, true, offset, 24);
+            if fh.len() < 24 {
+                scanning = false;
+            } else {
+                let pgno = sqlite_u32be(&fh, 0);
+                if pgno == 0 || pgno > 4294967294
+                        || sqlite_u32be(&fh, 8)
+                            != db.wal_salt1
+                        || sqlite_u32be(&fh, 12)
+                            != db.wal_salt2 {
+                    scanning = false;
+                } else {
+                    db.wal_frame_pgnos.push(pgno);
+                    db.wal_frame_commits.push(
+                        sqlite_u32be(&fh, 4));
+                    db.wal_frame_offsets.push(offset);
+                    offset = offset + frame_size;
+                }
+            }
+        }
+        sqlite_lazy_rebuild_index(
+            &mut db, db.wal_frame_pgnos.len());
+    }
+    if !have_main_header {
+        if db.wal_valid_frames == 0 {
+            return sqlite_lazy_error(path,
+                &"empty database file with no committed WAL frames (lazy reader does not create)");
+        }
+        // Placeholder until first-read verification
+        // refreshes it from the WAL page-1 frame.
+        var placeholder = sqlite_header_error(&"");
+        placeholder.ok = true;
+        placeholder.page_size = db.page_size;
+        placeholder.write_version = 2;
+        placeholder.read_version = 2;
+        placeholder.text_encoding = 1;
+        placeholder.schema_format = 4;
+        db.header = placeholder;
+    } else if !db.wal_mode
+            && header_change_counter
+                == header_version_valid_for
+            && header_database_size != db.main_pages {
+        return sqlite_lazy_error(path,
+            &"in-header database size does not match file size");
+    }
+    db.main_bytes_read_at_open = db.main_bytes_read;
+    db.wal_bytes_read_at_open = db.wal_bytes_read;
+    return db;
+}
+fn sqlite_lazy_open(path: &String) -> SqliteLazyDb {
+    return sqlite_lazy_open_cache(path, 64);
+}
+fn sqlite_lazy_cached_pages(db: &SqliteLazyDb) -> Int {
+    return db.cache_pgnos.len();
+}
+fn sqlite_lazy_cached_bytes(db: &SqliteLazyDb) -> Int {
+    var total = 0;
+    var i = 0;
+    while i < db.cache_pages.len() {
+        total = total + db.cache_pages[i].len();
+        i = i + 1;
+    }
+    return total;
+}
+fn sqlite_lazy_close(db: &mut SqliteLazyDb) -> Bool {
+    if db.reader_fd >= 0 {
+        io_close_fd(db.reader_fd);
+        db.reader_fd = 0 - 1;
+        db.reader_slot = 0 - 1;
+    }
+    db.cache_pgnos = [];
+    db.cache_pages = [];
+    db.closed = true;
+    db.ok = false;
+    db.error = "closed";
+    return true;
+}
+// Stream-verify the WAL checksum chain (one frame in
+// memory at a time, discarded after its checksum) and
+// rebuild the index to the last valid commit. Called
+// automatically before the first page is served from a
+// WAL database; callable explicitly to pay the cost (and
+// refresh the effective header from the WAL page-1
+// frame) at a chosen moment. A checksum/salt failure is
+// not an error: the tail from there is ignored, exactly
+// as SQLite recovery and sqlite_wal_replay treat it.
+fn sqlite_lazy_verify_wal(db: &mut SqliteLazyDb) -> Bool {
+    if db.wal_verified {
+        return db.ok;
+    }
+    db.wal_verified = true;
+    if !db.wal_header_valid
+            || db.wal_frame_pgnos.len() == 0 {
+        db.wal_checksum1 = db.wal_header_checksum1;
+        db.wal_checksum2 = db.wal_header_checksum2;
+        return true;
+    }
+    let frame_size = 24 + db.page_size;
+    var s1 = db.wal_header_checksum1;
+    var s2 = db.wal_header_checksum2;
+    var ck_at_commit1 = s1;
+    var ck_at_commit2 = s2;
+    var valid = 0;
+    var i = 0;
+    var scanning = true;
+    while scanning && i < db.wal_frame_pgnos.len() {
+        let offset = db.wal_frame_offsets[i];
+        let frame = sqlite_lazy_read(
+            db, true, offset, frame_size);
+        if frame.len() < frame_size
+                || sqlite_u32be(&frame, 0)
+                    != db.wal_frame_pgnos[i]
+                || sqlite_u32be(&frame, 8) != db.wal_salt1
+                || sqlite_u32be(&frame, 12) != db.wal_salt2 {
+            scanning = false;
+        } else {
+            var ck = sqlite_wal_checksum(&frame, 0, 8,
+                db.wal_big_endian, s1, s2);
+            ck = sqlite_wal_checksum(&frame, 24,
+                db.page_size, db.wal_big_endian, ck.s1, ck.s2);
+            if ck.s1 != sqlite_u32be(&frame, 16)
+                    || ck.s2 != sqlite_u32be(&frame, 20) {
+                scanning = false;
+            } else {
+                s1 = ck.s1;
+                s2 = ck.s2;
+                valid = i + 1;
+                if db.wal_frame_commits[i] > 0 {
+                    ck_at_commit1 = s1;
+                    ck_at_commit2 = s2;
+                }
+                i = i + 1;
+            }
+        }
+    }
+    sqlite_lazy_rebuild_index(db, valid);
+    db.wal_checksum1 = ck_at_commit1;
+    db.wal_checksum2 = ck_at_commit2;
+    // Refresh the effective header from the WAL page-1
+    // frame when one is committed, with the same checks
+    // sqlitew_open applies to the replayed image.
+    if sqlite_lazy_wal_offset(db, 1) >= 0 {
+        let page1 = sqlite_lazy_page(db, 1);
+        if page1.len() != db.page_size {
+            return false;
+        }
+        let header = sqlite_parse_header(&page1);
+        if !header.ok {
+            db.error = header.error.slice(
+                0, header.error.len());
+            db.ok = false;
+            return false;
+        }
+        if header.page_size != db.page_size
+                || header.text_encoding < 1
+                || header.text_encoding > 3
+                || header.schema_format < 1
+                || header.schema_format > 4
+                || header.reserved_space
+                    > header.page_size - 480 {
+            db.error = "WAL page 1 header is not supported";
+            db.ok = false;
+            return false;
+        }
+        let page1_type = page1.byte_at(100);
+        if page1_type != 5 && page1_type != 13 {
+            db.error = "page 1 is not a table b-tree page";
+            db.ok = false;
+            return false;
+        }
+        if header.change_counter
+                == header.version_valid_for
+                && header.database_size_pages
+                    != db.page_count {
+            db.error = "in-header database size does not match file size";
+            db.ok = false;
+            return false;
+        }
+        db.reserved = header.reserved_space;
+        db.header = header;
+    }
+    return true;
+}
+// One page by number, from cache, WAL frame, or main
+// file. "" with db.error set when out of range, closed,
+// or unreadable. Pages past the main file but inside the
+// WAL commit size with no frame are zero pages, as in
+// WAL replay.
+fn sqlite_lazy_page(db: &mut SqliteLazyDb,
+                    pgno: Int) -> String {
+    if db.closed || !db.ok {
+        if db.error.len() == 0 {
+            db.error = "lazy database is not open";
+        }
+        return "";
+    }
+    if pgno < 1 || pgno > db.page_count {
+        db.error = "page number out of range";
+        return "";
+    }
+    var i = 0;
+    while i < db.cache_pgnos.len() {
+        if db.cache_pgnos[i] == pgno {
+            db.cache_hits = db.cache_hits + 1;
+            let page = db.cache_pages[i].slice(
+                0, db.cache_pages[i].len());
+            // LRU: move to the most-recent end.
+            db.cache_pgnos.remove(i);
+            db.cache_pages.remove(i);
+            db.cache_pgnos.push(pgno);
+            db.cache_pages.push(
+                page.slice(0, page.len()));
+            db.error = "";
+            return page;
+        }
+        i = i + 1;
+    }
+    db.cache_misses = db.cache_misses + 1;
+    if db.wal_mode && !db.wal_verified {
+        if !sqlite_lazy_verify_wal(db) {
+            return "";
+        }
+        // Verification may have shrunk the snapshot; the
+        // page-1 refresh may also have cached this page.
+        if pgno > db.page_count {
+            db.error = "page number out of range";
+            return "";
+        }
+        i = 0;
+        while i < db.cache_pgnos.len() {
+            if db.cache_pgnos[i] == pgno {
+                db.cache_hits = db.cache_hits + 1;
+                db.error = "";
+                return db.cache_pages[i].slice(
+                    0, db.cache_pages[i].len());
+            }
+            i = i + 1;
+        }
+    }
+    var page = "";
+    let wal_offset = sqlite_lazy_wal_offset(db, pgno);
+    if wal_offset >= 0 {
+        page = sqlite_lazy_read(
+            db, true, wal_offset + 24, db.page_size);
+        db.wal_page_reads = db.wal_page_reads + 1;
+    } else if pgno <= db.main_pages {
+        page = sqlite_lazy_read(db, false,
+            (pgno - 1) * db.page_size, db.page_size);
+    } else {
+        page = sqlite_wal_zeros(db.page_size);
+    }
+    if page.len() != db.page_size {
+        if db.error.len() == 0 {
+            db.error = "short page read";
+        }
+        return "";
+    }
+    db.page_reads = db.page_reads + 1;
+    if db.cache_capacity > 0 {
+        db.cache_pgnos.push(pgno);
+        db.cache_pages.push(page.slice(0, page.len()));
+        while db.cache_pgnos.len() > db.cache_capacity {
+            db.cache_pgnos.remove(0);
+            db.cache_pages.remove(0);
+            db.cache_evictions = db.cache_evictions + 1;
+        }
+    }
+    db.error = "";
+    return page;
+}
+// B-tree page header facts from one fetched page.
+struct SqliteLazyPageInfo {
+    ok: Bool,
+    error: String,
+    page_type: Int,
+    cell_count: Int,
+    header_offset: Int,
+    pointers: List<Int>
+}
+fn sqlite_lazy_page_info_error(message: &String)
+        -> SqliteLazyPageInfo {
+    return SqliteLazyPageInfo {
+        ok: false, error: message.slice(0, message.len()),
+        page_type: 0, cell_count: 0, header_offset: 0,
+        pointers: []
+    };
+}
+fn sqlite_lazy_page_info(db: &mut SqliteLazyDb,
+                         pgno: Int,
+                         page: &String)
+        -> SqliteLazyPageInfo {
+    if page.len() != db.page_size {
+        return sqlite_lazy_page_info_error(&"short page");
+    }
+    let at = if pgno == 1 { 100 } else { 0 };
+    let page_type = page.byte_at(at);
+    if page_type != 2 && page_type != 5
+            && page_type != 10 && page_type != 13 {
+        return sqlite_lazy_page_info_error(
+            &"not a b-tree page (overflow/freelist/pointer-map)");
+    }
+    let interior = page_type == 2 || page_type == 5;
+    let header_size = if interior { 12 } else { 8 };
+    if at + header_size > page.len() {
+        return sqlite_lazy_page_info_error(
+            &"truncated page header");
+    }
+    let cell_count = sqlite_u16be(page, at + 3);
+    let array_at = at + header_size;
+    if array_at + cell_count * 2 > page.len() {
+        return sqlite_lazy_page_info_error(
+            &"cell pointer array past end of page");
+    }
+    var pointers: List<Int> = [];
+    var i = 0;
+    while i < cell_count {
+        let pointer = sqlite_u16be(page, array_at + i * 2);
+        if pointer >= page.len() {
+            return sqlite_lazy_page_info_error(
+                &"cell pointer past end of page");
+        }
+        pointers.push(pointer);
+        i = i + 1;
+    }
+    return SqliteLazyPageInfo {
+        ok: true, error: "", page_type: page_type,
+        cell_count: cell_count, header_offset: at,
+        pointers: pointers
+    };
+}
+struct SqliteLazyPayload {
+    ok: Bool,
+    error: String,
+    payload: String,
+    overflow_page: Int
+}
+// Reassemble a cell payload, fetching overflow pages on
+// demand through the page cache.
+fn sqlite_lazy_payload_error(message: &String)
+        -> SqliteLazyPayload {
+    return SqliteLazyPayload {
+        ok: false, error: message.slice(0, message.len()),
+        payload: "", overflow_page: 0
+    };
+}
+fn sqlite_lazy_payload(db: &mut SqliteLazyDb,
+                       page: &String, payload_at: Int,
+                       total: Int, index_cell: Bool)
+        -> SqliteLazyPayload {
+    if total < 0 {
+        return sqlite_lazy_payload_error(
+            &"negative payload length");
+    }
+    let usable = db.page_size - db.reserved;
+    var max_local = usable - 35;
+    if index_cell {
+        max_local = ((usable - 12) * 64 / 255) - 23;
+    }
+    var local = total;
+    if total > max_local {
+        let min_local = ((usable - 12) * 32 / 255) - 23;
+        let k = min_local
+            + ((total - min_local) % (usable - 4));
+        if k <= max_local {
+            local = k;
+        } else {
+            local = min_local;
+        }
+    }
+    if payload_at < 0 || payload_at + local > page.len() {
+        return sqlite_lazy_payload_error(
+            &"cell payload past end of page");
+    }
+    var payload = page.slice(payload_at, payload_at + local);
+    var overflow_page = 0;
+    if total > max_local {
+        if payload_at + local + 4 > page.len() {
+            return sqlite_lazy_payload_error(
+                &"missing overflow page pointer");
+        }
+        overflow_page = sqlite_u32be(
+            page, payload_at + local);
+        var remaining = total - local;
+        var steps = 0;
+        var pgno = overflow_page;
+        while remaining > 0 {
+            steps = steps + 1;
+            if pgno < 1 || steps > db.page_count + 1 {
+                return sqlite_lazy_payload_error(
+                    &"overflow chain is broken or loops");
+            }
+            let overflow = sqlite_lazy_page(db, pgno);
+            if overflow.len() != db.page_size {
+                let message = db.error.slice(
+                    0, db.error.len());
+                return sqlite_lazy_payload_error(&message);
+            }
+            let next_page = sqlite_u32be(&overflow, 0);
+            var take = usable - 4;
+            if take > remaining {
+                take = remaining;
+            }
+            payload += overflow.slice(4, 4 + take);
+            remaining = remaining - take;
+            pgno = next_page;
+            if remaining > 0 && pgno == 0 {
+                return sqlite_lazy_payload_error(
+                    &"overflow chain ends early");
+            }
+        }
+    }
+    return SqliteLazyPayload {
+        ok: true, error: "", payload: payload,
+        overflow_page: overflow_page
+    };
+}
+fn sqlite_lazy_table_cell(db: &mut SqliteLazyDb,
+                          page: &String,
+                          cell_offset: Int) -> SqliteCell {
+    let payload_len = sqlite_varint(page, cell_offset);
+    if !payload_len.ok {
+        return sqlite_cell_error(
+            &"bad payload length varint");
+    }
+    let rowid = sqlite_varint(
+        page, cell_offset + payload_len.length);
+    if !rowid.ok {
+        return sqlite_cell_error(&"bad rowid varint");
+    }
+    let payload = sqlite_lazy_payload(db, page,
+        cell_offset + payload_len.length + rowid.length,
+        payload_len.value, false);
+    if !payload.ok {
+        return sqlite_cell_error(&payload.error);
+    }
+    let record = sqlite_parse_record_encoding(
+        &payload.payload, 0, payload_len.value,
+        db.header.text_encoding);
+    if !record.ok {
+        return sqlite_cell_error(&record.error);
+    }
+    return SqliteCell {
+        ok: true, error: "", rowid: rowid.value,
+        payload_length: payload_len.value,
+        overflow_page: payload.overflow_page,
+        record: record
+    };
+}
+fn sqlite_lazy_index_cell(db: &mut SqliteLazyDb,
+                          page: &String,
+                          cell_offset: Int) -> SqliteCell {
+    let payload_len = sqlite_varint(page, cell_offset);
+    if !payload_len.ok {
+        return sqlite_cell_error(
+            &"bad payload length varint");
+    }
+    let payload = sqlite_lazy_payload(db, page,
+        cell_offset + payload_len.length,
+        payload_len.value, true);
+    if !payload.ok {
+        return sqlite_cell_error(&payload.error);
+    }
+    let record = sqlite_parse_record_encoding(
+        &payload.payload, 0, payload_len.value,
+        db.header.text_encoding);
+    if !record.ok {
+        return sqlite_cell_error(&record.error);
+    }
+    var tail_rowid = 0;
+    if record.values.len() > 0
+            && &record.values[record.values.len() - 1].kind
+                == &"int" {
+        tail_rowid = record.values[
+            record.values.len() - 1].i;
+    }
+    return SqliteCell {
+        ok: true, error: "", rowid: tail_rowid,
+        payload_length: payload_len.value,
+        overflow_page: payload.overflow_page,
+        record: record
+    };
+}
+fn sqlite_lazy_table_rows_rec(db: &mut SqliteLazyDb,
+                              pgno: Int, depth: Int,
+                              limit: Int,
+                              out: &mut List<SqliteCell>)
+        -> Unit {
+    if depth > 64
+            || (limit > 0 && out.len() >= limit) {
+        return;
+    }
+    let page = sqlite_lazy_page(db, pgno);
+    if page.len() == 0 {
+        return;
+    }
+    let info = sqlite_lazy_page_info(db, pgno, &page);
+    if !info.ok {
+        db.error = info.error.slice(0, info.error.len());
+        return;
+    }
+    if info.page_type == 13 {
+        var i = 0;
+        while i < info.pointers.len()
+                && (limit <= 0 || out.len() < limit) {
+            out.push(sqlite_lazy_table_cell(
+                db, &page, info.pointers[i]));
+            i = i + 1;
+        }
+        return;
+    }
+    if info.page_type != 5 {
+        db.error = "not a table b-tree page";
+        return;
+    }
+    var i = 0;
+    while i < info.pointers.len()
+            && (limit <= 0 || out.len() < limit) {
+        if info.pointers[i] + 4 <= page.len() {
+            sqlite_lazy_table_rows_rec(db,
+                sqlite_u32be(&page, info.pointers[i]),
+                depth + 1, limit, out);
+        }
+        i = i + 1;
+    }
+    if limit <= 0 || out.len() < limit {
+        sqlite_lazy_table_rows_rec(db,
+            sqlite_u32be(&page, info.header_offset + 8),
+            depth + 1, limit, out);
+    }
+}
+// Rows of the table b-tree rooted at `root_page`, in
+// rowid order, fetching only touched pages. `limit`
+// above 0 stops early (later leaf pages are never
+// fetched); 0 or below means every row.
+fn sqlite_lazy_table_rows_limit(db: &mut SqliteLazyDb,
+                                root_page: Int,
+                                limit: Int)
+        -> List<SqliteCell> {
+    var out: List<SqliteCell> = [];
+    if root_page < 1 {
+        db.error = "no such table root page";
+        return [];
+    }
+    sqlite_lazy_table_rows_rec(db, root_page, 0, limit,
+        &mut out);
+    return out;
+}
+fn sqlite_lazy_table_rows(db: &mut SqliteLazyDb,
+                          root_page: Int)
+        -> List<SqliteCell> {
+    return sqlite_lazy_table_rows_limit(db, root_page, 0);
+}
+// One row by rowid, descending interior pages: only the
+// pages on the search path (plus any overflow chain of
+// the found cell) are fetched. A missing rowid returns
+// an error cell naming it.
+fn sqlite_lazy_table_row(db: &mut SqliteLazyDb,
+                         root_page: Int, rowid: Int)
+        -> SqliteCell {
+    var pgno = root_page;
+    var depth = 0;
+    while depth <= 64 {
+        depth = depth + 1;
+        let page = sqlite_lazy_page(db, pgno);
+        if page.len() == 0 {
+            return sqlite_cell_error(&db.error);
+        }
+        let info = sqlite_lazy_page_info(db, pgno, &page);
+        if !info.ok {
+            return sqlite_cell_error(&info.error);
+        }
+        if info.page_type == 13 {
+            var lo = 0;
+            var hi = info.pointers.len() - 1;
+            while lo <= hi {
+                let mid = (lo + hi) / 2;
+                // Probe the rowid varint only; the full
+                // cell (and any overflow chain) is decoded
+                // once, for the found row.
+                let at = info.pointers[mid];
+                let payload_len = sqlite_varint(&page, at);
+                if !payload_len.ok {
+                    return sqlite_cell_error(
+                        &"bad payload length varint");
+                }
+                let probe = sqlite_varint(&page,
+                    at + payload_len.length);
+                if !probe.ok {
+                    return sqlite_cell_error(
+                        &"bad rowid varint");
+                }
+                if probe.value == rowid {
+                    return sqlite_lazy_table_cell(
+                        db, &page, at);
+                }
+                if probe.value < rowid {
+                    lo = mid + 1;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            return sqlite_cell_error(
+                &"no row with that rowid");
+        }
+        if info.page_type != 5 {
+            return sqlite_cell_error(
+                &"not a table b-tree page");
+        }
+        // Interior cell: child pointer + divider rowid;
+        // the child holds rowids up to the divider.
+        var child = sqlite_u32be(
+            &page, info.header_offset + 8);
+        var i = 0;
+        var chosen = false;
+        while i < info.pointers.len() && !chosen {
+            let at = info.pointers[i];
+            if at + 4 > page.len() {
+                return sqlite_cell_error(
+                    &"interior cell past end of page");
+            }
+            let divider = sqlite_varint(&page, at + 4);
+            if !divider.ok {
+                return sqlite_cell_error(
+                    &"bad interior divider varint");
+            }
+            if rowid <= divider.value {
+                child = sqlite_u32be(&page, at);
+                chosen = true;
+            }
+            i = i + 1;
+        }
+        pgno = child;
+    }
+    return sqlite_cell_error(&"table b-tree is too deep");
+}
+fn sqlite_lazy_table_count_rec(db: &mut SqliteLazyDb,
+                               pgno: Int, depth: Int)
+        -> Int {
+    if depth > 64 {
+        return 0;
+    }
+    let page = sqlite_lazy_page(db, pgno);
+    if page.len() == 0 {
+        return 0 - 1;
+    }
+    let info = sqlite_lazy_page_info(db, pgno, &page);
+    if !info.ok {
+        db.error = info.error.slice(0, info.error.len());
+        return 0 - 1;
+    }
+    if info.page_type == 13 {
+        return info.cell_count;
+    }
+    if info.page_type != 5 {
+        db.error = "not a table b-tree page";
+        return 0 - 1;
+    }
+    var total = 0;
+    var i = 0;
+    while i < info.pointers.len() {
+        if info.pointers[i] + 4 <= page.len() {
+            let part = sqlite_lazy_table_count_rec(db,
+                sqlite_u32be(&page, info.pointers[i]),
+                depth + 1);
+            if part < 0 {
+                return 0 - 1;
+            }
+            total = total + part;
+        }
+        i = i + 1;
+    }
+    let part = sqlite_lazy_table_count_rec(db,
+        sqlite_u32be(&page, info.header_offset + 8),
+        depth + 1);
+    if part < 0 {
+        return 0 - 1;
+    }
+    return total + part;
+}
+// Row count from leaf cell counts: records and overflow
+// pages are never decoded/fetched. -1 with db.error set
+// on failure.
+fn sqlite_lazy_table_count(db: &mut SqliteLazyDb,
+                           root_page: Int) -> Int {
+    if root_page < 1 {
+        db.error = "no such table root page";
+        return 0 - 1;
+    }
+    return sqlite_lazy_table_count_rec(db, root_page, 0);
+}
+fn sqlite_lazy_index_rows_rec(db: &mut SqliteLazyDb,
+                              pgno: Int, depth: Int,
+                              limit: Int,
+                              out: &mut List<SqliteCell>)
+        -> Unit {
+    if depth > 64
+            || (limit > 0 && out.len() >= limit) {
+        return;
+    }
+    let page = sqlite_lazy_page(db, pgno);
+    if page.len() == 0 {
+        return;
+    }
+    let info = sqlite_lazy_page_info(db, pgno, &page);
+    if !info.ok {
+        db.error = info.error.slice(0, info.error.len());
+        return;
+    }
+    if info.page_type == 10 {
+        var i = 0;
+        while i < info.pointers.len()
+                && (limit <= 0 || out.len() < limit) {
+            out.push(sqlite_lazy_index_cell(
+                db, &page, info.pointers[i]));
+            i = i + 1;
+        }
+        return;
+    }
+    if info.page_type != 2 {
+        db.error = "not an index b-tree page";
+        return;
+    }
+    var i = 0;
+    while i < info.pointers.len()
+            && (limit <= 0 || out.len() < limit) {
+        let at = info.pointers[i];
+        if at + 4 <= page.len() {
+            sqlite_lazy_index_rows_rec(db,
+                sqlite_u32be(&page, at), depth + 1, limit,
+                out);
+            if limit <= 0 || out.len() < limit {
+                out.push(sqlite_lazy_index_cell(
+                    db, &page, at + 4));
+            }
+        }
+        i = i + 1;
+    }
+    if limit <= 0 || out.len() < limit {
+        sqlite_lazy_index_rows_rec(db,
+            sqlite_u32be(&page, info.header_offset + 8),
+            depth + 1, limit, out);
+    }
+}
+// Entries of the index b-tree rooted at `root_page`, in
+// key order (also the raw WITHOUT ROWID table form).
+fn sqlite_lazy_index_rows_limit(db: &mut SqliteLazyDb,
+                                root_page: Int,
+                                limit: Int)
+        -> List<SqliteCell> {
+    var out: List<SqliteCell> = [];
+    if root_page < 1 {
+        db.error = "no such index root page";
+        return [];
+    }
+    sqlite_lazy_index_rows_rec(db, root_page, 0, limit,
+        &mut out);
+    return out;
+}
+fn sqlite_lazy_index_rows(db: &mut SqliteLazyDb,
+                          root_page: Int)
+        -> List<SqliteCell> {
+    return sqlite_lazy_index_rows_limit(db, root_page, 0);
+}
+// Schema entries (type, name, tbl_name, rootpage, sql)
+// from page 1, fetched lazily like any table.
+fn sqlite_lazy_schema_entries(db: &mut SqliteLazyDb)
+        -> List<SqliteCell> {
+    return sqlite_lazy_table_rows(db, 1);
+}
+fn sqlite_lazy_root_page(db: &mut SqliteLazyDb,
+                         name: &String) -> Int {
+    let entries = sqlite_lazy_schema_entries(db);
+    var i = 0;
+    while i < entries.len() {
+        if entries[i].ok
+                && entries[i].record.values.len() >= 4
+                && &entries[i].record.values[1].s == name {
+            return entries[i].record.values[3].i;
+        }
+        i = i + 1;
+    }
+    db.error = "no such table or index";
+    return 0;
+}
+fn sqlite_lazy_rows_by_name(db: &mut SqliteLazyDb,
+                            name: &String, limit: Int)
+        -> List<SqliteCell> {
+    let root = sqlite_lazy_root_page(db, name);
+    if root < 1 {
+        return [];
+    }
+    return sqlite_lazy_table_rows_limit(db, root, limit);
+}
+fn sqlite_lazy_row_by_name(db: &mut SqliteLazyDb,
+                           name: &String, rowid: Int)
+        -> SqliteCell {
+    let root = sqlite_lazy_root_page(db, name);
+    if root < 1 {
+        return sqlite_cell_error(&db.error);
+    }
+    return sqlite_lazy_table_row(db, root, rowid);
+}
+fn sqlite_lazy_count_by_name(db: &mut SqliteLazyDb,
+                             name: &String) -> Int {
+    let root = sqlite_lazy_root_page(db, name);
+    if root < 1 {
+        return 0 - 1;
+    }
+    return sqlite_lazy_table_count(db, root);
+}
