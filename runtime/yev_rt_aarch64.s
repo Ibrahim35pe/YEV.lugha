@@ -3,6 +3,10 @@
     .text
 
 yev_rt_die:
+    str x0, [sp, -16]!
+    bl yev_rt_recover_panic_cstr
+    ldr x0, [sp], 16
+yev_rt_die_fatal:
     stp x29, x30, [sp, -16]!
     mov x29, sp
     mov x2, x0
@@ -34,6 +38,20 @@ yev_rt_depth_enter:
     movz x12, 60000
     cmp x11, x12
     b.gt .Ldepth_die
+    adrp x9, yev_recover_pending
+    add x9, x9, :lo12:yev_recover_pending
+    ldr x10, [x9]
+    cbz x10, .Ldepth_ret
+    stp x0, x1, [sp, -64]!
+    stp x2, x3, [sp, 16]
+    stp x4, x5, [sp, 32]
+    stp x6, x7, [sp, 48]
+    bl yev_rt_recover_safepoint
+    ldp x6, x7, [sp, 48]
+    ldp x4, x5, [sp, 32]
+    ldp x2, x3, [sp, 16]
+    ldp x0, x1, [sp], 64
+.Ldepth_ret:
     ret
 .Ldepth_die:
     adrp x0, .Lmsg_stack_overflow
@@ -57,6 +75,571 @@ yev_rt_depth_exit:
 yev_call_depth: .zero 8
     .text
     .align 2
+
+    .text
+    .align 2
+// ---- actor/supervision recovery (closure batch 27-a) ----
+// AArch64 twin of the x86-64 recovery runtime in
+// yev_rt.s: same control layout (saved sp at +40, fp at
+// +48, callee-saved x19-x28 at +56..+128, return address
+// at +144, saved call depth at +152, message at +168/+176),
+// same semantics. `yev_rt_recover_arm` returns 0 armed,
+// 1 panic recovered, 2 brutal_kill at a safepoint. Panic
+// and recoverable die paths longjmp to the innermost armed
+// control instead of exiting; OOM/sanitizer stay fatal.
+// SIGUSR1 (10, reserved like SIGUSR2 for GC) wakes a
+// handler blocked in sleep; safepoints are loop iterations,
+// function entries (depth guard) and interrupted sleep.
+// Assemble-verified here; device proof is deferred.
+    .section .bss
+    .align 3
+yev_recover_lock_word: .zero 8
+yev_recover_pending: .zero 8
+yev_recover_handler_ok: .zero 8
+yev_recover_registry: .zero 2048
+    .section .rodata
+.Lrecover_brutal: .asciz "brutal_kill"
+.Lrecover_empty: .asciz ""
+    .text
+    .align 2
+
+yev_recover_lock:
+    adrp x9, yev_recover_lock_word
+    add x9, x9, :lo12:yev_recover_lock_word
+.Lrecover_lock_spin:
+    ldaxr x10, [x9]
+    cbnz x10, .Lrecover_lock_wait
+    mov x10, 1
+    stlxr w11, x10, [x9]
+    cbnz w11, .Lrecover_lock_spin
+    ret
+.Lrecover_lock_wait:
+    yield
+    b .Lrecover_lock_spin
+yev_recover_unlock:
+    adrp x9, yev_recover_lock_word
+    add x9, x9, :lo12:yev_recover_lock_word
+    stlr xzr, [x9]
+    ret
+
+// x0 = tid -> x0 = entry or 0. Caller holds the lock.
+// Clobbers x9, x10.
+yev_recover_find:
+    adrp x9, yev_recover_registry
+    add x9, x9, :lo12:yev_recover_registry
+    mov x10, 0
+.Lrecover_find_loop:
+    cmp x10, 128
+    b.hs .Lrecover_find_none
+    ldr x11, [x9]
+    cmp x11, x0
+    b.eq .Lrecover_find_found
+    add x9, x9, 16
+    add x10, x10, 1
+    b .Lrecover_find_loop
+.Lrecover_find_none:
+    mov x0, 0
+    ret
+.Lrecover_find_found:
+    mov x0, x9
+    ret
+
+yev_recover_install:
+    adrp x9, yev_recover_handler_ok
+    add x9, x9, :lo12:yev_recover_handler_ok
+    ldr x10, [x9]
+    cbnz x10, .Lrecover_install_done
+    stp x29, x30, [sp, -48]!
+    mov x29, sp
+    adrp x10, yev_recover_sig_handler
+    add x10, x10, :lo12:yev_recover_sig_handler
+    str x10, [sp, 16]
+    mov x10, 67108864
+    str x10, [sp, 24]
+    adrp x10, yev_recover_sig_restorer
+    add x10, x10, :lo12:yev_recover_sig_restorer
+    str x10, [sp, 32]
+    str xzr, [sp, 40]
+    mov x8, 134
+    mov x0, 10
+    add x1, sp, 16
+    mov x2, 0
+    mov x3, 8
+    svc 0
+    adrp x9, yev_recover_handler_ok
+    add x9, x9, :lo12:yev_recover_handler_ok
+    mov x10, 1
+    str x10, [x9]
+    ldp x29, x30, [sp], 48
+.Lrecover_install_done:
+    ret
+yev_recover_sig_handler:
+    ret
+yev_recover_sig_restorer:
+    mov x8, 139
+    svc 0
+
+// Longjmp: x9 = control, x0 = code.
+yev_recover_longjmp:
+    ldr x19, [x9, 56]
+    ldr x20, [x9, 64]
+    ldr x21, [x9, 72]
+    ldr x22, [x9, 80]
+    ldr x23, [x9, 88]
+    ldr x24, [x9, 96]
+    ldr x25, [x9, 104]
+    ldr x26, [x9, 112]
+    ldr x27, [x9, 120]
+    ldr x28, [x9, 128]
+    ldr x29, [x9, 48]
+    ldr x30, [x9, 144]
+    ldr x10, [x9, 40]
+    mov sp, x10
+    ret
+
+// Settle a control being recovered into. x19 = control,
+// caller holds the lock. Clobbers x0-x11.
+yev_recover_settle_locked:
+    stp x29, x30, [sp, -16]!
+    mov x29, sp
+    mov x9, 3
+    str x9, [x19, 8]
+    ldr x9, [x19, 24]
+    cmp x9, 2
+    b.ne .Lrecover_settle_pending_done
+    adrp x9, yev_recover_pending
+    add x9, x9, :lo12:yev_recover_pending
+    ldr x10, [x9]
+    sub x10, x10, 1
+    str x10, [x9]
+    mov x9, 1
+    str x9, [x19, 24]
+.Lrecover_settle_pending_done:
+    ldr x9, [x19, 152]
+    adrp x10, yev_call_depth
+    add x10, x10, :lo12:yev_call_depth
+    str x9, [x10]
+    ldr x0, [x19, 16]
+    bl yev_recover_find
+    cbz x0, .Lrecover_settle_done
+    ldr x9, [x0, 8]
+.Lrecover_settle_walk:
+    cbz x9, .Lrecover_settle_pop
+    cmp x9, x19
+    b.eq .Lrecover_settle_pop
+    mov x10, 4
+    str x10, [x9, 8]
+    ldr x10, [x9, 24]
+    cmp x10, 2
+    b.ne .Lrecover_settle_next
+    adrp x10, yev_recover_pending
+    add x10, x10, :lo12:yev_recover_pending
+    ldr x11, [x10]
+    sub x11, x11, 1
+    str x11, [x10]
+    mov x10, 1
+    str x10, [x9, 24]
+.Lrecover_settle_next:
+    ldr x9, [x9, 32]
+    b .Lrecover_settle_walk
+.Lrecover_settle_pop:
+    ldr x9, [x19, 32]
+    str x9, [x0, 8]
+    cbnz x9, .Lrecover_settle_done
+    str xzr, [x0]
+.Lrecover_settle_done:
+    ldp x29, x30, [sp], 16
+    ret
+
+    .globl yev_rt_recover_new
+yev_rt_recover_new:
+    stp x29, x30, [sp, -32]!
+    mov x29, sp
+    str x19, [sp, 16]
+    mov x0, 320
+    bl yev_rt_alloc_zero
+    mov x19, x0
+    movz x9, 0x5652
+    movk x9, 0x5945, lsl 16
+    str x9, [x19]
+    mov x9, 1
+    str x9, [x19, 8]
+    mov x0, x19
+    ldr x19, [sp, 16]
+    ldp x29, x30, [sp], 32
+    ret
+
+    .globl yev_rt_recover_arm
+yev_rt_recover_arm:
+    // Save callee-saved state into the control first.
+    str x19, [x0, 56]
+    str x20, [x0, 64]
+    str x21, [x0, 72]
+    str x22, [x0, 80]
+    str x23, [x0, 88]
+    str x24, [x0, 96]
+    str x25, [x0, 104]
+    str x26, [x0, 112]
+    str x27, [x0, 120]
+    str x28, [x0, 128]
+    str x29, [x0, 48]
+    str x30, [x0, 144]
+    mov x9, sp
+    str x9, [x0, 40]
+    adrp x9, yev_call_depth
+    add x9, x9, :lo12:yev_call_depth
+    ldr x9, [x9]
+    str x9, [x0, 152]
+    mov x19, x0
+    movz x9, 0x5652
+    movk x9, 0x5945, lsl 16
+    ldr x10, [x19]
+    cmp x9, x10
+    b.ne .Lrecover_arm_bad
+    bl yev_recover_lock
+    bl yev_recover_install
+    mov x8, 178
+    svc 0
+    mov x20, x0
+    str x0, [x19, 16]
+    bl yev_recover_find
+    cbnz x0, .Lrecover_arm_entry
+    mov x0, 0
+    bl yev_recover_find
+    cbz x0, .Lrecover_arm_full
+    str x20, [x0]
+.Lrecover_arm_entry:
+    ldr x9, [x0, 8]
+    cmp x9, x19
+    b.eq .Lrecover_arm_bound
+    str x9, [x19, 32]
+    str x19, [x0, 8]
+.Lrecover_arm_bound:
+    mov x9, 2
+    str x9, [x19, 8]
+    ldr x9, [x19, 24]
+    cbz x9, .Lrecover_arm_ok
+    ldr x9, [x19, 168]
+    cbnz x9, .Lrecover_arm_killed
+    adrp x9, .Lrecover_brutal
+    add x9, x9, :lo12:.Lrecover_brutal
+    add x10, x19, 176
+    mov x11, 0
+.Lrecover_arm_msg:
+    cmp x11, 11
+    b.hs .Lrecover_arm_msg_done
+    ldrb w12, [x9, x11]
+    strb w12, [x10, x11]
+    add x11, x11, 1
+    b .Lrecover_arm_msg
+.Lrecover_arm_msg_done:
+    mov x9, 11
+    str x9, [x19, 168]
+.Lrecover_arm_killed:
+    bl yev_recover_settle_locked
+    bl yev_recover_unlock
+    mov x0, 2
+    b .Lrecover_arm_ret
+.Lrecover_arm_ok:
+    bl yev_recover_unlock
+    mov x0, 0
+    b .Lrecover_arm_ret
+.Lrecover_arm_full:
+    bl yev_recover_unlock
+.Lrecover_arm_bad:
+    mov x0, 0
+.Lrecover_arm_ret:
+    mov x9, x19
+    ldr x19, [x9, 56]
+    ldr x20, [x9, 64]
+    ldr x21, [x9, 72]
+    ldr x22, [x9, 80]
+    ldr x23, [x9, 88]
+    ldr x24, [x9, 96]
+    ldr x25, [x9, 104]
+    ldr x26, [x9, 112]
+    ldr x27, [x9, 120]
+    ldr x28, [x9, 128]
+    ldr x29, [x9, 48]
+    ldr x30, [x9, 144]
+    ret
+
+    .globl yev_rt_recover_disarm
+yev_rt_recover_disarm:
+    stp x29, x30, [sp, -32]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    mov x19, x0
+    cbz x19, .Lrecover_disarm_done
+    movz x9, 0x5652
+    movk x9, 0x5945, lsl 16
+    ldr x10, [x19]
+    cmp x9, x10
+    b.ne .Lrecover_disarm_done
+    bl yev_recover_lock
+    ldr x9, [x19, 24]
+    cmp x9, 2
+    b.ne .Lrecover_disarm_pending_done
+    adrp x9, yev_recover_pending
+    add x9, x9, :lo12:yev_recover_pending
+    ldr x10, [x9]
+    sub x10, x10, 1
+    str x10, [x9]
+    mov x9, 1
+    str x9, [x19, 24]
+.Lrecover_disarm_pending_done:
+    ldr x9, [x19, 8]
+    cmp x9, 2
+    b.ne .Lrecover_disarm_unlink
+    mov x9, 4
+    str x9, [x19, 8]
+.Lrecover_disarm_unlink:
+    ldr x0, [x19, 16]
+    cbz x0, .Lrecover_disarm_unlock
+    bl yev_recover_find
+    cbz x0, .Lrecover_disarm_unlock
+    mov x20, x0
+    ldr x9, [x20, 8]
+    cmp x9, x19
+    b.eq .Lrecover_disarm_top
+.Lrecover_disarm_walk:
+    cbz x9, .Lrecover_disarm_unlock
+    ldr x10, [x9, 32]
+    cmp x10, x19
+    b.eq .Lrecover_disarm_splice
+    mov x9, x10
+    b .Lrecover_disarm_walk
+.Lrecover_disarm_splice:
+    ldr x10, [x19, 32]
+    str x10, [x9, 32]
+    b .Lrecover_disarm_unlock
+.Lrecover_disarm_top:
+    ldr x9, [x19, 32]
+    str x9, [x20, 8]
+    cbnz x9, .Lrecover_disarm_unlock
+    str xzr, [x20]
+.Lrecover_disarm_unlock:
+    bl yev_recover_unlock
+.Lrecover_disarm_done:
+    mov x0, 0
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldp x29, x30, [sp], 32
+    ret
+
+    .globl yev_rt_recover_kill
+yev_rt_recover_kill:
+    stp x29, x30, [sp, -32]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    mov x19, x0
+    cbz x19, .Lrecover_kill_no
+    movz x9, 0x5652
+    movk x9, 0x5945, lsl 16
+    ldr x10, [x19]
+    cmp x9, x10
+    b.ne .Lrecover_kill_no
+    bl yev_recover_lock
+    bl yev_recover_install
+    ldr x9, [x19, 8]
+    cmp x9, 1
+    b.eq .Lrecover_kill_live
+    cmp x9, 2
+    b.eq .Lrecover_kill_live
+    bl yev_recover_unlock
+    b .Lrecover_kill_no
+.Lrecover_kill_live:
+    ldr x9, [x19, 168]
+    cbnz x9, .Lrecover_kill_flag
+    adrp x9, .Lrecover_brutal
+    add x9, x9, :lo12:.Lrecover_brutal
+    add x10, x19, 176
+    mov x11, 0
+.Lrecover_kill_msg:
+    cmp x11, 11
+    b.hs .Lrecover_kill_msg_done
+    ldrb w12, [x9, x11]
+    strb w12, [x10, x11]
+    add x11, x11, 1
+    b .Lrecover_kill_msg
+.Lrecover_kill_msg_done:
+    mov x9, 11
+    str x9, [x19, 168]
+.Lrecover_kill_flag:
+    ldr x9, [x19, 24]
+    cbnz x9, .Lrecover_kill_signal
+    ldr x9, [x19, 8]
+    cmp x9, 2
+    b.eq .Lrecover_kill_counted
+    mov x9, 1
+    str x9, [x19, 24]
+    b .Lrecover_kill_signal
+.Lrecover_kill_counted:
+    mov x9, 2
+    str x9, [x19, 24]
+    adrp x9, yev_recover_pending
+    add x9, x9, :lo12:yev_recover_pending
+    ldr x10, [x9]
+    add x10, x10, 1
+    str x10, [x9]
+.Lrecover_kill_signal:
+    ldr x20, [x19, 16]
+    bl yev_recover_unlock
+    cbz x20, .Lrecover_kill_yes
+    mov x8, 172
+    svc 0
+    mov x1, x20
+    mov x2, 10
+    mov x8, 131
+    svc 0
+.Lrecover_kill_yes:
+    mov x0, 1
+    b .Lrecover_kill_ret
+.Lrecover_kill_no:
+    mov x0, 0
+.Lrecover_kill_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldp x29, x30, [sp], 32
+    ret
+
+    .globl yev_rt_recover_message
+yev_rt_recover_message:
+    stp x29, x30, [sp, -32]!
+    mov x29, sp
+    str x19, [sp, 16]
+    mov x19, x0
+    cbz x19, .Lrecover_message_empty
+    movz x9, 0x5652
+    movk x9, 0x5945, lsl 16
+    ldr x10, [x19]
+    cmp x9, x10
+    b.ne .Lrecover_message_empty
+    add x0, x19, 176
+    ldr x1, [x19, 168]
+    bl yev_rt_string_from
+    b .Lrecover_message_ret
+.Lrecover_message_empty:
+    adrp x0, .Lrecover_empty
+    add x0, x0, :lo12:.Lrecover_empty
+    mov x1, 0
+    bl yev_rt_string_from
+.Lrecover_message_ret:
+    ldr x19, [sp, 16]
+    ldp x29, x30, [sp], 32
+    ret
+
+    .globl yev_rt_recover_safepoint
+yev_rt_recover_safepoint:
+    adrp x9, yev_recover_pending
+    add x9, x9, :lo12:yev_recover_pending
+    ldr x10, [x9]
+    cbz x10, .Lrecover_safepoint_done
+    stp x29, x30, [sp, -32]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    mov x8, 178
+    svc 0
+    mov x20, x0
+    bl yev_recover_lock
+    mov x0, x20
+    bl yev_recover_find
+    cbz x0, .Lrecover_safepoint_none
+    ldr x19, [x0, 8]
+.Lrecover_safepoint_walk:
+    cbz x19, .Lrecover_safepoint_none
+    ldr x9, [x19, 24]
+    cbnz x9, .Lrecover_safepoint_fire
+    ldr x19, [x19, 32]
+    b .Lrecover_safepoint_walk
+.Lrecover_safepoint_fire:
+    bl yev_recover_settle_locked
+    bl yev_recover_unlock
+    mov x9, x19
+    mov x0, 2
+    b yev_recover_longjmp
+.Lrecover_safepoint_none:
+    bl yev_recover_unlock
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldp x29, x30, [sp], 32
+.Lrecover_safepoint_done:
+    ret
+
+    .globl yev_rt_recover_set_reply
+yev_rt_recover_set_reply:
+    cbz x0, .Lrecover_set_reply_done
+    str x1, [x0, 160]
+.Lrecover_set_reply_done:
+    mov x0, 0
+    ret
+
+// x1 = message bytes, x2 = length. Returns x0 = 0 when
+// no control is armed; otherwise longjmps with code 1.
+yev_rt_recover_panic_common:
+    stp x29, x30, [sp, -48]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    str x21, [sp, 32]
+    str x22, [sp, 40]
+    mov x20, x1
+    mov x21, x2
+    mov x8, 178
+    svc 0
+    mov x22, x0
+    bl yev_recover_lock
+    mov x0, x22
+    bl yev_recover_find
+    cbz x0, .Lrecover_panic_none
+    ldr x19, [x0, 8]
+    cbz x19, .Lrecover_panic_none
+    cmp x21, 127
+    b.ls .Lrecover_panic_len
+    mov x21, 127
+.Lrecover_panic_len:
+    str x21, [x19, 168]
+    add x9, x19, 176
+    mov x10, 0
+.Lrecover_panic_copy:
+    cmp x10, x21
+    b.hs .Lrecover_panic_copied
+    ldrb w11, [x20, x10]
+    strb w11, [x9, x10]
+    add x10, x10, 1
+    b .Lrecover_panic_copy
+.Lrecover_panic_copied:
+    bl yev_recover_settle_locked
+    bl yev_recover_unlock
+    mov x9, x19
+    mov x0, 1
+    b yev_recover_longjmp
+.Lrecover_panic_none:
+    bl yev_recover_unlock
+    mov x0, 0
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldr x21, [sp, 32]
+    ldr x22, [sp, 40]
+    ldp x29, x30, [sp], 48
+    ret
+
+yev_rt_recover_panic_string:
+    ldr x1, [x0]
+    ldr x2, [x0, 8]
+    b yev_rt_recover_panic_common
+yev_rt_recover_panic_cstr:
+    mov x1, x0
+    mov x2, 0
+.Lrecover_cstr_len:
+    ldrb w9, [x1, x2]
+    cbz w9, yev_rt_recover_panic_common
+    add x2, x2, 1
+    b .Lrecover_cstr_len
+
 
 // ---- ignore SIGPIPE (closure17-e parity) ----
 // Writes to a closed pipe/socket must fail with EPIPE
@@ -1713,7 +2296,7 @@ yev_gc_alloc_core:
 .Laz_oom:
     adrp x0, .Lmsg_oom
     add x0, x0, :lo12:.Lmsg_oom
-    bl yev_rt_die
+    bl yev_rt_die_fatal
 .Laz_ret:
     ldr x19, [sp, 16]
     ldr x20, [sp, 24]
@@ -1889,7 +2472,7 @@ yev_gc_internal_end:
 .Loom:
     adrp x0, .Lmsg_oom
     add x0, x0, :lo12:.Lmsg_oom
-    bl yev_rt_die
+    bl yev_rt_die_fatal
 
     .globl yev_rt_string_from
 yev_rt_string_from:
@@ -2215,6 +2798,9 @@ yev_rt_print_string:
 
     .globl yev_rt_panic
 yev_rt_panic:
+    str x0, [sp, -16]!
+    bl yev_rt_recover_panic_string
+    ldr x0, [sp], 16
     stp x29, x30, [sp, -16]!
     mov x29, sp
     ldr x2, [x0, 8]
@@ -3007,6 +3593,7 @@ yev_rt_sleep_ms:
     bl nanosleep
     cmp w0, 0
     b.eq .La64_sleep_out
+    bl yev_rt_recover_safepoint
     // EINTR: rem (at sp+32) becomes the new request.
     ldr x2, [sp, 32]
     str x2, [sp, 16]
@@ -4741,6 +5328,7 @@ yev_a64_dial_tcp:
     cmp x21, 0
     b.lt .La64_dt_fail
     bl yev_a64_clear_err
+    bl yev_a64_w27_conn_err_reset
     mov x0, x19
     mov x1, x20
     mov x2, 0
@@ -4836,11 +5424,23 @@ yev_a64_dial_tcp:
     b .La64_dt_ret
 .La64_dt_try_next_err:
     bl yev_a64_record_errno
+    ldr x0, [x23, 24]
+    mov x1, x20
+    adrp x2, yev_w12_last_error
+    add x2, x2, :lo12:yev_w12_last_error
+    ldr x2, [x2]
+    bl yev_a64_w27_conn_err_record
     ldr x23, [x23, 40]
     b .La64_dt_try
 .La64_dt_try_close_err:
     bl yev_a64_record_errno
 .La64_dt_try_close:
+    ldr x0, [x23, 24]
+    mov x1, x20
+    adrp x2, yev_w12_last_error
+    add x2, x2, :lo12:yev_w12_last_error
+    ldr x2, [x2]
+    bl yev_a64_w27_conn_err_record
     ldr x0, [sp, 56]
     bl close
     ldr x23, [x23, 40]
@@ -6320,6 +6920,7 @@ yev_rt_net_clear_error:
     stp x29, x30, [sp, -16]!
     mov x29, sp
     bl yev_a64_clear_err
+    bl yev_a64_w27_conn_err_reset
     mov x0, 0
     ldp x29, x30, [sp], 16
     ret
@@ -6790,6 +7391,7 @@ yev_a64_dial_happy:
     cmp x3, 0
     b.lt .La64_dh_bad
     bl yev_a64_clear_err
+    bl yev_a64_w27_conn_err_reset
     mov x0, x19
     ldr x1, [sp, 856]
     mov x2, 0
@@ -6933,6 +7535,14 @@ yev_a64_dial_happy:
     b .La64_dh_after_start
 .La64_dh_start_failed:
     str x1, [sp, 816]
+    add x0, sp, 144
+    ldr x0, [x0, x21, lsl 3]
+    add x2, sp, 16
+    ldr x0, [x2, x0, lsl 3]
+    ldr x0, [x0, 24]
+    ldr x1, [sp, 856]
+    ldr x2, [sp, 816]
+    bl yev_a64_w27_conn_err_record
     add x2, sp, 400
     mov x3, 2
     str x3, [x2, x21, lsl 3]
@@ -7060,6 +7670,14 @@ yev_a64_dial_happy:
     bl yev_a64_record_errno
     str x0, [sp, 816]
 .La64_dh_attempt_failed:
+    add x0, sp, 144
+    ldr x0, [x0, x22, lsl 3]
+    add x2, sp, 16
+    ldr x0, [x2, x0, lsl 3]
+    ldr x0, [x0, 24]
+    ldr x1, [sp, 856]
+    ldr x2, [sp, 816]
+    bl yev_a64_w27_conn_err_record
     add x0, sp, 272
     ldr x0, [x0, x22, lsl 3]
     bl close
@@ -7121,6 +7739,19 @@ yev_a64_dial_happy:
     ldr x0, [sp, 784]
     cmp x21, x0
     b.hs .La64_dh_fail_done
+    add x0, sp, 400
+    ldr x0, [x0, x21, lsl 3]
+    cmp x0, 1
+    b.ne .La64_dh_fail_close_one
+    add x0, sp, 144
+    ldr x0, [x0, x21, lsl 3]
+    add x2, sp, 16
+    ldr x0, [x2, x0, lsl 3]
+    ldr x0, [x0, 24]
+    ldr x1, [sp, 856]
+    ldr x2, [sp, 816]
+    bl yev_a64_w27_conn_err_record
+.La64_dh_fail_close_one:
     add x0, sp, 272
     ldr x0, [x0, x21, lsl 3]
     cmp x0, -1
@@ -7180,6 +7811,7 @@ yev_rt_tcp_connect_start:
     cmp x20, x0
     b.gt .La64_cst_bad
     bl yev_a64_clear_err
+    bl yev_a64_w27_conn_err_reset
     mov x0, x19
     mov x1, x20
     mov x2, 0
@@ -7200,6 +7832,11 @@ yev_rt_tcp_connect_start:
     add x0, x0, :lo12:yev_w12_last_error
     ldr x1, [sp, 48]
     str x1, [x0]
+    ldr x0, [sp, 32]
+    ldr x0, [x0, 24]
+    mov x1, x20
+    ldr x2, [sp, 48]
+    bl yev_a64_w27_conn_err_record
     mov x0, -1
     b .La64_cst_ret
 .La64_cst_noaddr:
@@ -7808,6 +8445,1198 @@ yev_rt_udp_recv_batch:
 
     .section .rodata
 .La64_urb_fmt: .asciz "%lld:"
+    .text
+
+
+# ---- closure27-c Stage 11 tails (AArch64) ----
+# getaddrinfo already provides NSS dispatch and RFC 6724
+# sorting (with gai.conf) in the platform resolver; this
+# block adds the same builtin surface as x86-64:
+# net_nss_hosts, net_sort_addresses (default policy),
+# unbound sockets, batch receive with senders, and
+# connect-error aggregation.
+
+yev_a64_w27_conn_err_reset:
+    adrp x0, yev_a64_w27_conn_err_len
+    add x0, x0, :lo12:yev_a64_w27_conn_err_len
+    str xzr, [x0]
+    ret
+
+# conn_err_record: x0 = sockaddr, x1 = port, x2 = errno
+yev_a64_w27_conn_err_record:
+    stp x29, x30, [sp, -144]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    str x21, [sp, 32]
+    mov x19, x0
+    mov x20, x1
+    mov x21, x2
+    cmp x21, 0
+    b.le .La64w27_ce_ret
+    ldrh w0, [x19]
+    cmp w0, 2
+    b.eq .La64w27_ce_v4
+    cmp w0, 10
+    b.ne .La64w27_ce_ret
+    mov x0, 10
+    add x1, x19, 8
+    b .La64w27_ce_ntop
+.La64w27_ce_v4:
+    mov x0, 2
+    add x1, x19, 4
+.La64w27_ce_ntop:
+    add x2, sp, 48
+    mov x3, 64
+    bl inet_ntop
+    cbz x0, .La64w27_ce_ret
+    add x0, sp, 48
+    bl strlen
+    str x0, [sp, 40]
+    adrp x0, yev_a64_w27_conn_err_len
+    add x0, x0, :lo12:yev_a64_w27_conn_err_len
+    ldr x1, [x0]
+    ldr x2, [sp, 40]
+    add x2, x2, x1
+    add x2, x2, 24
+    mov x3, 2040
+    cmp x2, x3
+    b.hi .La64w27_ce_ret
+    adrp x0, yev_a64_w27_conn_err_buf
+    add x0, x0, :lo12:yev_a64_w27_conn_err_buf
+    adrp x1, yev_a64_w27_conn_err_len
+    add x1, x1, :lo12:yev_a64_w27_conn_err_len
+    ldr x1, [x1]
+    add x0, x0, x1
+    str x0, [sp, 112]
+    add x1, sp, 48
+    ldr x2, [sp, 40]
+    bl memcpy
+    ldr x0, [sp, 112]
+    ldr x1, [sp, 40]
+    add x0, x0, x1
+    mov w1, 32
+    strb w1, [x0], 1
+    mov x1, 32
+    adrp x2, .La64w27_fmt_dec
+    add x2, x2, :lo12:.La64w27_fmt_dec
+    mov x3, x20
+    str x0, [sp, 120]
+    bl snprintf
+    ldr x0, [sp, 120]
+    bl strlen
+    ldr x1, [sp, 120]
+    add x0, x1, x0
+    mov w1, 32
+    strb w1, [x0], 1
+    mov x1, 32
+    adrp x2, .La64w27_fmt_dec
+    add x2, x2, :lo12:.La64w27_fmt_dec
+    mov x3, x21
+    str x0, [sp, 120]
+    bl snprintf
+    ldr x0, [sp, 120]
+    bl strlen
+    ldr x1, [sp, 120]
+    add x0, x1, x0
+    mov w1, 59
+    strb w1, [x0], 1
+    strb wzr, [x0]
+    adrp x1, yev_a64_w27_conn_err_buf
+    add x1, x1, :lo12:yev_a64_w27_conn_err_buf
+    sub x0, x0, x1
+    adrp x1, yev_a64_w27_conn_err_len
+    add x1, x1, :lo12:yev_a64_w27_conn_err_len
+    str x0, [x1]
+.La64w27_ce_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldr x21, [sp, 32]
+    ldp x29, x30, [sp], 144
+    ret
+
+    .globl yev_rt_net_connect_errors
+yev_rt_net_connect_errors:
+    stp x29, x30, [sp, -16]!
+    mov x29, sp
+    adrp x0, yev_a64_w27_conn_err_buf
+    add x0, x0, :lo12:yev_a64_w27_conn_err_buf
+    adrp x1, yev_a64_w27_conn_err_len
+    add x1, x1, :lo12:yev_a64_w27_conn_err_len
+    ldr x1, [x1]
+    bl yev_rt_string_from
+    ldp x29, x30, [sp], 16
+    ret
+
+# tok_eq_ci: x0 ptr, x1 len, x2 cstr -> x0 1/0
+yev_a64_w27_tok_eq:
+    mov x3, 0
+.La64w27_te_loop:
+    cmp x3, x1
+    b.hs .La64w27_te_end
+    ldrb w4, [x0, x3]
+    cmp w4, 65
+    b.lo .La64w27_te_a
+    cmp w4, 90
+    b.hi .La64w27_te_a
+    add w4, w4, 32
+.La64w27_te_a:
+    ldrb w5, [x2, x3]
+    cbz w5, .La64w27_te_no
+    cmp w5, 65
+    b.lo .La64w27_te_b
+    cmp w5, 90
+    b.hi .La64w27_te_b
+    add w5, w5, 32
+.La64w27_te_b:
+    cmp w4, w5
+    b.ne .La64w27_te_no
+    add x3, x3, 1
+    b .La64w27_te_loop
+.La64w27_te_end:
+    ldrb w4, [x2, x3]
+    cbnz w4, .La64w27_te_no
+    mov x0, 1
+    ret
+.La64w27_te_no:
+    mov x0, 0
+    ret
+
+# net_nss_hosts: normalized hosts: line of
+# /etc/nsswitch.conf, or the glibc default.
+# Frame: out sp+16 (1024), slots sp+1040...
+    .globl yev_rt_net_nss_hosts
+yev_rt_net_nss_hosts:
+    sub sp, sp, 1120
+    stp x29, x30, [sp]
+    mov x29, sp
+    str x19, [sp, 1040]
+    str x20, [sp, 1048]
+    str x21, [sp, 1056]
+    str x22, [sp, 1064]
+    str x23, [sp, 1072]
+    add x0, sp, 16
+    mov x1, 0
+    mov x2, 1024
+    bl memset
+    adrp x0, .La64w27_path_nsswitch
+    add x0, x0, :lo12:.La64w27_path_nsswitch
+    mov x1, 0
+    bl open
+    cmp x0, 0
+    b.lt .La64w27_nc_default
+    str x0, [sp, 1080]
+    mov x0, 65536
+    bl yev_rt_alloc_zero
+    cbz x0, .La64w27_nc_close_default
+    mov x19, x0
+    mov x20, 0
+.La64w27_nc_read:
+    mov x0, 65535
+    sub x2, x0, x20
+    cbz x2, .La64w27_nc_read_done
+    ldr x0, [sp, 1080]
+    add x1, x19, x20
+    bl read
+    cmp x0, 0
+    b.le .La64w27_nc_read_done
+    add x20, x20, x0
+    b .La64w27_nc_read
+.La64w27_nc_read_done:
+    ldr x0, [sp, 1080]
+    bl close
+    mov x21, 0
+.La64w27_nc_line:
+    cmp x21, x20
+    b.hs .La64w27_nc_notfound
+    mov x22, x21
+.La64w27_nc_lead:
+    cmp x22, x20
+    b.hs .La64w27_nc_notfound
+    ldrb w0, [x19, x22]
+    cmp w0, 32
+    b.eq .La64w27_nc_lead_next
+    cmp w0, 9
+    b.eq .La64w27_nc_lead_next
+    b .La64w27_nc_word
+.La64w27_nc_lead_next:
+    add x22, x22, 1
+    b .La64w27_nc_lead
+.La64w27_nc_word:
+    cmp w0, 10
+    b.eq .La64w27_nc_next_line
+    cmp w0, 35
+    b.eq .La64w27_nc_skip_line
+    mov x23, x22
+.La64w27_nc_word_scan:
+    cmp x22, x20
+    b.hs .La64w27_nc_word_done
+    ldrb w0, [x19, x22]
+    cmp w0, 32
+    b.eq .La64w27_nc_word_done
+    cmp w0, 9
+    b.eq .La64w27_nc_word_done
+    cmp w0, 58
+    b.eq .La64w27_nc_word_done
+    cmp w0, 10
+    b.eq .La64w27_nc_word_done
+    add x22, x22, 1
+    b .La64w27_nc_word_scan
+.La64w27_nc_word_done:
+    add x0, x19, x23
+    sub x1, x22, x23
+    adrp x2, .La64w27_kw_hosts
+    add x2, x2, :lo12:.La64w27_kw_hosts
+    bl yev_a64_w27_tok_eq
+    cbz x0, .La64w27_nc_skip_from
+.La64w27_nc_colon_ws:
+    cmp x22, x20
+    b.hs .La64w27_nc_notfound
+    ldrb w0, [x19, x22]
+    cmp w0, 32
+    b.eq .La64w27_nc_colon_next
+    cmp w0, 9
+    b.eq .La64w27_nc_colon_next
+    b .La64w27_nc_colon
+.La64w27_nc_colon_next:
+    add x22, x22, 1
+    b .La64w27_nc_colon_ws
+.La64w27_nc_colon:
+    cmp w0, 58
+    b.ne .La64w27_nc_skip_from
+    add x22, x22, 1
+    mov x23, 0
+    str xzr, [sp, 1088]
+.La64w27_nc_copy:
+    cmp x22, x20
+    b.hs .La64w27_nc_copied
+    ldrb w0, [x19, x22]
+    cmp w0, 10
+    b.eq .La64w27_nc_copied
+    cmp w0, 35
+    b.eq .La64w27_nc_copied
+    cmp w0, 32
+    b.eq .La64w27_nc_copy_ws
+    cmp w0, 9
+    b.eq .La64w27_nc_copy_ws
+    cmp w0, 13
+    b.eq .La64w27_nc_copy_ws
+    ldr x1, [sp, 1088]
+    cbz x1, .La64w27_nc_copy_char
+    cbz x23, .La64w27_nc_copy_char
+    cmp x23, 1022
+    b.hs .La64w27_nc_copied
+    add x1, sp, 16
+    mov w2, 32
+    strb w2, [x1, x23]
+    add x23, x23, 1
+.La64w27_nc_copy_char:
+    str xzr, [sp, 1088]
+    cmp x23, 1023
+    b.hs .La64w27_nc_copied
+    add x1, sp, 16
+    strb w0, [x1, x23]
+    add x23, x23, 1
+    add x22, x22, 1
+    b .La64w27_nc_copy
+.La64w27_nc_copy_ws:
+    mov x1, 1
+    str x1, [sp, 1088]
+    add x22, x22, 1
+    b .La64w27_nc_copy
+.La64w27_nc_copied:
+    cbz x23, .La64w27_nc_notfound
+    mov x0, x19
+    bl yev_rt_free
+    add x0, sp, 16
+    mov x1, x23
+    bl yev_rt_string_from
+    b .La64w27_nc_ret
+.La64w27_nc_skip_from:
+    mov x21, x22
+.La64w27_nc_skip_line:
+    cmp x21, x20
+    b.hs .La64w27_nc_notfound
+    ldrb w0, [x19, x21]
+    cmp w0, 10
+    b.eq .La64w27_nc_next_line
+    add x21, x21, 1
+    b .La64w27_nc_skip_line
+.La64w27_nc_next_line:
+    add x21, x21, 1
+    b .La64w27_nc_line
+.La64w27_nc_notfound:
+    mov x0, x19
+    bl yev_rt_free
+    b .La64w27_nc_default
+.La64w27_nc_close_default:
+    ldr x0, [sp, 1080]
+    bl close
+.La64w27_nc_default:
+    adrp x0, .La64w27_nss_default
+    add x0, x0, :lo12:.La64w27_nss_default
+    str x0, [sp, 1080]
+    bl strlen
+    mov x1, x0
+    ldr x0, [sp, 1080]
+    bl yev_rt_string_from
+.La64w27_nc_ret:
+    ldr x19, [sp, 1040]
+    ldr x20, [sp, 1048]
+    ldr x21, [sp, 1056]
+    ldr x22, [sp, 1064]
+    ldr x23, [sp, 1072]
+    ldp x29, x30, [sp]
+    add sp, sp, 1120
+    ret
+
+# class_of: x0 = normalized 16 bytes, x1 = family
+# -> x0 precedence, x1 scope, x2 usable (RFC 6724
+# default table; gai.conf is applied by getaddrinfo
+# itself for resolver results).
+yev_a64_w27_class_of:
+    mov x3, 40
+    mov x4, 14
+    mov x5, 1
+    // all-zero head?
+    mov x6, 0
+    mov x7, 1
+.La64w27_co_zero:
+    cmp x6, 15
+    b.hs .La64w27_co_zero_done
+    ldrb w8, [x0, x6]
+    cbz w8, .La64w27_co_zero_next
+    mov x7, 0
+.La64w27_co_zero_next:
+    add x6, x6, 1
+    b .La64w27_co_zero
+.La64w27_co_zero_done:
+    cbz x7, .La64w27_co_mapped_check
+    ldrb w8, [x0, 15]
+    cbz w8, .La64w27_co_unspec
+    cmp w8, 1
+    b.eq .La64w27_co_loop6
+    b .La64w27_co_compat
+.La64w27_co_unspec:
+    mov x3, 1
+    mov x4, 1
+    mov x5, 0
+    b .La64w27_co_done
+.La64w27_co_loop6:
+    mov x3, 50
+    mov x4, 1
+    b .La64w27_co_done
+.La64w27_co_compat:
+    mov x3, 1
+    b .La64w27_co_done
+.La64w27_co_mapped_check:
+    mov x6, 0
+    mov x7, 1
+.La64w27_co_map_scan:
+    cmp x6, 10
+    b.hs .La64w27_co_map_ff
+    ldrb w8, [x0, x6]
+    cbz w8, .La64w27_co_map_next
+    mov x7, 0
+.La64w27_co_map_next:
+    add x6, x6, 1
+    b .La64w27_co_map_scan
+.La64w27_co_map_ff:
+    cbz x7, .La64w27_co_prefixes
+    ldrb w8, [x0, 10]
+    cmp w8, 255
+    b.ne .La64w27_co_compat2
+    ldrb w8, [x0, 11]
+    cmp w8, 255
+    b.ne .La64w27_co_compat2
+    mov x3, 35
+    ldrb w8, [x0, 12]
+    cmp w8, 127
+    b.eq .La64w27_co_mapped_link
+    cmp w8, 169
+    b.ne .La64w27_co_mapped_zero
+    ldrb w8, [x0, 13]
+    cmp w8, 254
+    b.ne .La64w27_co_mapped_zero
+.La64w27_co_mapped_link:
+    mov x4, 2
+.La64w27_co_mapped_zero:
+    ldrb w8, [x0, 12]
+    cbnz w8, .La64w27_co_done
+    ldrb w8, [x0, 13]
+    cbnz w8, .La64w27_co_done
+    ldrb w8, [x0, 14]
+    cbnz w8, .La64w27_co_done
+    ldrb w8, [x0, 15]
+    cbnz w8, .La64w27_co_done
+    mov x5, 0
+    mov x4, 1
+    b .La64w27_co_done
+.La64w27_co_compat2:
+    mov x6, 0
+    mov x7, 1
+.La64w27_co_compat_scan:
+    cmp x6, 12
+    b.hs .La64w27_co_compat_done
+    ldrb w8, [x0, x6]
+    cbz w8, .La64w27_co_compat_next
+    mov x7, 0
+.La64w27_co_compat_next:
+    add x6, x6, 1
+    b .La64w27_co_compat_scan
+.La64w27_co_compat_done:
+    cbz x7, .La64w27_co_prefixes
+    mov x3, 1
+    b .La64w27_co_done
+.La64w27_co_prefixes:
+    ldrb w8, [x0]
+    ldrb w9, [x0, 1]
+    cmp w8, 255
+    b.eq .La64w27_co_mcast
+    cmp w8, 32
+    b.ne .La64w27_co_ula
+    cmp w9, 2
+    b.eq .La64w27_co_6to4
+    cmp w9, 1
+    b.ne .La64w27_co_done
+    ldrb w8, [x0, 2]
+    cbnz w8, .La64w27_co_done
+    ldrb w8, [x0, 3]
+    cbnz w8, .La64w27_co_done
+    mov x3, 5
+    b .La64w27_co_done
+.La64w27_co_6to4:
+    mov x3, 30
+    b .La64w27_co_done
+.La64w27_co_ula:
+    cmp w8, 252
+    b.eq .La64w27_co_ula_yes
+    cmp w8, 253
+    b.ne .La64w27_co_link
+.La64w27_co_ula_yes:
+    mov x3, 3
+    b .La64w27_co_done
+.La64w27_co_link:
+    cmp w8, 254
+    b.ne .La64w27_co_done
+    cmp w9, 128
+    b.lo .La64w27_co_done
+    cmp w9, 191
+    b.hi .La64w27_co_site
+    mov x4, 2
+    b .La64w27_co_done
+.La64w27_co_site:
+    mov x3, 1
+    mov x4, 5
+    b .La64w27_co_done
+.La64w27_co_mcast:
+    and x4, x9, 15
+.La64w27_co_done:
+    mov x0, x3
+    mov x1, x4
+    mov x2, x5
+    ret
+
+# net_sort_addresses: space-separated literals in
+# RFC 6724 default-policy order, "" on a bad token.
+# Entry array (64 max, stride 48): +0 family, +8 bytes
+# (16), +24 precedence, +32 scope, +40 usable/orig
+# packed as usable<<32 | orig.
+# Frame: token buf sp+16 (80), out sp+96 (4096),
+# slots sp+4192...
+    .globl yev_rt_net_sort_addresses
+yev_rt_net_sort_addresses:
+    sub sp, sp, 4096
+    sub sp, sp, 224
+    stp x29, x30, [sp]
+    mov x29, sp
+    str x19, [sp, 4192]
+    str x20, [sp, 4200]
+    str x21, [sp, 4208]
+    str x22, [sp, 4216]
+    str x23, [sp, 4224]
+    str x24, [sp, 4232]
+    ldr x19, [x0]
+    ldr x20, [x0, 8]
+    mov x0, 3072
+    bl yev_rt_alloc_zero
+    cbz x0, .La64w27_sa_bad
+    mov x21, x0
+    mov x22, 0
+    mov x23, 0
+.La64w27_sa_tok:
+    cmp x23, x20
+    b.hs .La64w27_sa_sort_init
+    ldrb w0, [x19, x23]
+    cmp w0, 32
+    b.eq .La64w27_sa_ws
+    cmp w0, 9
+    b.ne .La64w27_sa_start
+.La64w27_sa_ws:
+    add x23, x23, 1
+    b .La64w27_sa_tok
+.La64w27_sa_start:
+    cmp x22, 64
+    b.hs .La64w27_sa_bad_free
+    mov x24, x23
+.La64w27_sa_scan:
+    cmp x23, x20
+    b.hs .La64w27_sa_have
+    ldrb w0, [x19, x23]
+    cmp w0, 32
+    b.eq .La64w27_sa_have
+    cmp w0, 9
+    b.eq .La64w27_sa_have
+    add x23, x23, 1
+    b .La64w27_sa_scan
+.La64w27_sa_have:
+    sub x0, x23, x24
+    cmp x0, 63
+    b.hi .La64w27_sa_bad_free
+    str x0, [sp, 4240]
+    add x0, sp, 16
+    add x1, x19, x24
+    ldr x2, [sp, 4240]
+    bl memcpy
+    add x0, sp, 16
+    ldr x1, [sp, 4240]
+    strb wzr, [x0, x1]
+    mov x0, 48
+    mul x0, x22, x0
+    add x24, x21, x0
+    mov x0, 2
+    add x1, sp, 16
+    add x2, x24, 20
+    bl inet_pton
+    cmp w0, 1
+    b.eq .La64w27_sa_v4
+    mov x0, 10
+    add x1, sp, 16
+    add x2, x24, 8
+    bl inet_pton
+    cmp w0, 1
+    b.ne .La64w27_sa_bad_free
+    mov x0, 10
+    str x0, [x24]
+    b .La64w27_sa_class
+.La64w27_sa_v4:
+    mov x0, 2
+    str x0, [x24]
+    mov w0, 255
+    strb w0, [x24, 18]
+    strb w0, [x24, 19]
+.La64w27_sa_class:
+    add x0, x24, 8
+    ldr x1, [x24]
+    bl yev_a64_w27_class_of
+    str x0, [x24, 24]
+    str x1, [x24, 32]
+    lsl x2, x2, 32
+    orr x2, x2, x22
+    str x2, [x24, 40]
+    add x22, x22, 1
+    b .La64w27_sa_tok
+.La64w27_sa_sort_init:
+    mov x23, 1
+.La64w27_sa_outer:
+    cmp x23, x22
+    b.hs .La64w27_sa_format
+    mov x0, 48
+    mul x0, x23, x0
+    add x0, x21, x0
+    mov x1, 4248
+    add x1, sp, x1
+    mov x2, 48
+    // copy entry to tmp at sp+4248 via memcpy(dst,src)
+    mov x3, x0
+    mov x0, x1
+    mov x1, x3
+    bl memcpy
+    mov x24, x23
+.La64w27_sa_inner:
+    cbz x24, .La64w27_sa_place
+    sub x0, x24, 1
+    mov x1, 48
+    mul x0, x0, x1
+    add x0, x21, x0
+    // compare tmp (sp+4248) vs prev (x0): before?
+    ldr x1, [sp, 4248 + 40]
+    lsr x1, x1, 32
+    ldr x2, [x0, 40]
+    lsr x2, x2, 32
+    cmp x1, x2
+    b.hi .La64w27_sa_shift
+    b.lo .La64w27_sa_place
+    ldr x1, [sp, 4248 + 24]
+    ldr x2, [x0, 24]
+    cmp x1, x2
+    b.gt .La64w27_sa_shift
+    b.lt .La64w27_sa_place
+    ldr x1, [sp, 4248 + 32]
+    ldr x2, [x0, 32]
+    cmp x1, x2
+    b.lt .La64w27_sa_shift
+    b .La64w27_sa_place
+.La64w27_sa_shift:
+    mov x1, 48
+    mul x1, x24, x1
+    add x1, x21, x1
+    mov x2, 48
+    // memcpy(dst=x1, src=x0) -- args already x0=src
+    mov x3, x0
+    mov x0, x1
+    mov x1, x3
+    bl memcpy
+    sub x24, x24, 1
+    b .La64w27_sa_inner
+.La64w27_sa_place:
+    mov x0, 48
+    mul x0, x24, x0
+    add x0, x21, x0
+    mov x1, 4248
+    add x1, sp, x1
+    mov x2, 48
+    mov x3, x0
+    mov x0, x3
+    bl memcpy
+    add x23, x23, 1
+    b .La64w27_sa_outer
+.La64w27_sa_format:
+    add x23, sp, 96
+    mov x24, 0
+.La64w27_sa_fmt_loop:
+    cmp x24, x22
+    b.hs .La64w27_sa_make
+    cbz x24, .La64w27_sa_fmt_one
+    mov w0, 32
+    strb w0, [x23], 1
+.La64w27_sa_fmt_one:
+    mov x0, 48
+    mul x0, x24, x0
+    add x0, x21, x0
+    str x0, [sp, 4240]
+    ldr x1, [x0]
+    cmp x1, 2
+    b.eq .La64w27_sa_fmt_v4
+    mov x0, 10
+    ldr x1, [sp, 4240]
+    add x1, x1, 8
+    b .La64w27_sa_fmt_call
+.La64w27_sa_fmt_v4:
+    mov x0, 2
+    ldr x1, [sp, 4240]
+    add x1, x1, 20
+.La64w27_sa_fmt_call:
+    mov x2, x23
+    mov x3, 64
+    bl inet_ntop
+    cbz x0, .La64w27_sa_bad_free
+    mov x0, x23
+    bl strlen
+    add x23, x23, x0
+    add x24, x24, 1
+    b .La64w27_sa_fmt_loop
+.La64w27_sa_make:
+    mov x0, x21
+    bl yev_rt_free
+    add x0, sp, 96
+    sub x1, x23, x0
+    bl yev_rt_string_from
+    b .La64w27_sa_ret
+.La64w27_sa_bad_free:
+    mov x0, x21
+    bl yev_rt_free
+.La64w27_sa_bad:
+    adrp x0, yev_w12_last_error
+    add x0, x0, :lo12:yev_w12_last_error
+    mov x1, 22
+    str x1, [x0]
+    bl yev_w11_empty_string
+.La64w27_sa_ret:
+    ldr x19, [sp, 4192]
+    ldr x20, [sp, 4200]
+    ldr x21, [sp, 4208]
+    ldr x22, [sp, 4216]
+    ldr x23, [sp, 4224]
+    ldr x24, [sp, 4232]
+    ldp x29, x30, [sp]
+    add sp, sp, 4096
+    add sp, sp, 224
+    ret
+
+# ---- unbound sockets (AArch64) ----
+    .globl yev_rt_sock_open
+yev_rt_sock_open:
+    stp x29, x30, [sp, -16]!
+    mov x29, sp
+    cmp x0, 4
+    b.eq .La64w27_so_v4
+    cmp x0, 6
+    b.eq .La64w27_so_v6
+    cmp x0, 2
+    b.eq .La64w27_so_kind
+    cmp x0, 10
+    b.eq .La64w27_so_kind
+    b .La64w27_so_bad
+.La64w27_so_v4:
+    mov x0, 2
+    b .La64w27_so_kind
+.La64w27_so_v6:
+    mov x0, 10
+.La64w27_so_kind:
+    cmp x1, 1
+    b.eq .La64w27_so_call
+    cmp x1, 2
+    b.ne .La64w27_so_bad
+.La64w27_so_call:
+    mov x2, 0
+    bl socket
+    cmp x0, 0
+    b.ge .La64w27_so_ret
+    bl yev_a64_record_errno
+    mov x0, -1
+    b .La64w27_so_ret
+.La64w27_so_bad:
+    adrp x0, yev_w12_last_error
+    add x0, x0, :lo12:yev_w12_last_error
+    mov x1, 22
+    str x1, [x0]
+    mov x0, -1
+.La64w27_so_ret:
+    ldp x29, x30, [sp], 16
+    ret
+
+# sock_type_of: x0 fd -> SO_TYPE or 0
+yev_a64_w27_sock_type:
+    stp x29, x30, [sp, -32]!
+    mov x29, sp
+    str xzr, [sp, 16]
+    mov x1, 4
+    str x1, [sp, 24]
+    mov x1, 1
+    mov x2, 3
+    add x3, sp, 16
+    add x4, sp, 24
+    bl getsockopt
+    cbnz w0, .La64w27_st_fail
+    ldr w0, [sp, 16]
+    b .La64w27_st_ret
+.La64w27_st_fail:
+    mov x0, 0
+.La64w27_st_ret:
+    ldp x29, x30, [sp], 32
+    ret
+
+    .globl yev_rt_sock_bind
+yev_rt_sock_bind:
+    stp x29, x30, [sp, -96]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    str x21, [sp, 32]
+    mov x19, x0
+    mov x20, x1
+    mov x21, x2
+    cmp x19, 0
+    b.lt .La64w27_sb_bad
+    cmp x21, 0
+    b.lt .La64w27_sb_bad
+    mov x0, 65535
+    cmp x21, x0
+    b.gt .La64w27_sb_bad
+    mov x0, x19
+    bl yev_a64_sock_family
+    cbz x0, .La64w27_sb_fail
+    str x0, [sp, 40]
+    ldr x0, [x20, 8]
+    cbnz x0, .La64w27_sb_resolve
+    // any address of the socket family
+    add x0, sp, 48
+    mov x1, 0
+    mov x2, 28
+    bl memset
+    ldr x0, [sp, 40]
+    strh w0, [sp, 48]
+    rev16 w0, w21
+    strh w0, [sp, 50]
+    mov x0, x19
+    add x1, sp, 48
+    ldr x2, [sp, 40]
+    cmp x2, 2
+    b.eq .La64w27_sb_any_len
+    mov x2, 28
+    b .La64w27_sb_any_call
+.La64w27_sb_any_len:
+    mov x2, 16
+.La64w27_sb_any_call:
+    bl bind
+    cbnz w0, .La64w27_sb_err
+    mov x0, 1
+    b .La64w27_sb_ret
+.La64w27_sb_resolve:
+    mov x0, x19
+    bl yev_a64_w27_sock_type
+    str x0, [sp, 80]
+    mov x0, x20
+    mov x1, x21
+    ldr x2, [sp, 40]
+    ldr x3, [sp, 80]
+    mov x4, 1
+    bl yev_a64_resolve
+    cbz x0, .La64w27_sb_noaddr
+    str x0, [sp, 72]
+    mov x0, x19
+    ldr x1, [sp, 72]
+    ldr x1, [x1, 24]
+    ldr x2, [sp, 72]
+    ldr w2, [x2, 16]
+    bl bind
+    str x0, [sp, 80]
+    cbnz w0, .La64w27_sb_bind_err
+    ldr x0, [sp, 72]
+    bl freeaddrinfo
+    mov x0, 1
+    b .La64w27_sb_ret
+.La64w27_sb_bind_err:
+    bl yev_a64_record_errno
+    ldr x0, [sp, 72]
+    bl freeaddrinfo
+    mov x0, 0
+    b .La64w27_sb_ret
+.La64w27_sb_err:
+    bl yev_a64_record_errno
+    mov x0, 0
+    b .La64w27_sb_ret
+.La64w27_sb_noaddr:
+    adrp x0, yev_w12_last_error
+    add x0, x0, :lo12:yev_w12_last_error
+    mov x1, 2
+    str x1, [x0]
+.La64w27_sb_fail:
+    mov x0, 0
+    b .La64w27_sb_ret
+.La64w27_sb_bad:
+    adrp x0, yev_w12_last_error
+    add x0, x0, :lo12:yev_w12_last_error
+    mov x1, 22
+    str x1, [x0]
+    mov x0, 0
+.La64w27_sb_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldr x21, [sp, 32]
+    ldp x29, x30, [sp], 96
+    ret
+
+    .globl yev_rt_sock_listen
+yev_rt_sock_listen:
+    stp x29, x30, [sp, -16]!
+    mov x29, sp
+    cmp x0, 0
+    b.lt .La64w27_sl_bad
+    cmp x1, 0
+    b.lt .La64w27_sl_bad
+    mov x2, 4096
+    cmp x1, x2
+    b.le .La64w27_sl_call
+    mov x1, 4096
+.La64w27_sl_call:
+    cbnz x1, .La64w27_sl_sys
+    mov x1, 1
+.La64w27_sl_sys:
+    bl listen
+    cbnz w0, .La64w27_sl_err
+    mov x0, 1
+    b .La64w27_sl_ret
+.La64w27_sl_err:
+    bl yev_a64_record_errno
+    mov x0, 0
+    b .La64w27_sl_ret
+.La64w27_sl_bad:
+    adrp x0, yev_w12_last_error
+    add x0, x0, :lo12:yev_w12_last_error
+    mov x1, 22
+    str x1, [x0]
+    mov x0, 0
+.La64w27_sl_ret:
+    ldp x29, x30, [sp], 16
+    ret
+
+    .globl yev_rt_sock_connect
+yev_rt_sock_connect:
+    stp x29, x30, [sp, -96]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    str x21, [sp, 32]
+    str x22, [sp, 40]
+    str x23, [sp, 48]
+    mov x19, x0
+    mov x20, x1
+    mov x21, x2
+    cmp x19, 0
+    b.lt .La64w27_sc_bad
+    cmp x21, 0
+    b.lt .La64w27_sc_bad
+    mov x0, 65535
+    cmp x21, x0
+    b.gt .La64w27_sc_bad
+    bl yev_a64_w27_conn_err_reset
+    mov x0, x19
+    bl yev_a64_sock_family
+    cbz x0, .La64w27_sc_fail
+    str x0, [sp, 56]
+    mov x0, x19
+    bl yev_a64_w27_sock_type
+    mov x3, x0
+    mov x0, x20
+    mov x1, x21
+    ldr x2, [sp, 56]
+    mov x4, 0
+    bl yev_a64_resolve
+    cbz x0, .La64w27_sc_noaddr
+    mov x22, x0
+    mov x23, x0
+.La64w27_sc_try:
+    cbz x23, .La64w27_sc_exhausted
+    mov x0, x19
+    ldr x1, [x23, 24]
+    ldr w2, [x23, 16]
+    bl connect
+    cbz w0, .La64w27_sc_ok
+    bl yev_a64_record_errno
+    ldr x0, [x23, 24]
+    mov x1, x21
+    adrp x2, yev_w12_last_error
+    add x2, x2, :lo12:yev_w12_last_error
+    ldr x2, [x2]
+    bl yev_a64_w27_conn_err_record
+    ldr x23, [x23, 40]
+    b .La64w27_sc_try
+.La64w27_sc_ok:
+    mov x0, x22
+    bl freeaddrinfo
+    mov x0, 1
+    b .La64w27_sc_ret
+.La64w27_sc_exhausted:
+    mov x0, x22
+    bl freeaddrinfo
+    mov x0, 0
+    b .La64w27_sc_ret
+.La64w27_sc_noaddr:
+    adrp x0, yev_w12_last_error
+    add x0, x0, :lo12:yev_w12_last_error
+    mov x1, 2
+    str x1, [x0]
+.La64w27_sc_fail:
+    mov x0, 0
+    b .La64w27_sc_ret
+.La64w27_sc_bad:
+    adrp x0, yev_w12_last_error
+    add x0, x0, :lo12:yev_w12_last_error
+    mov x1, 22
+    str x1, [x0]
+    mov x0, 0
+.La64w27_sc_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldr x21, [sp, 32]
+    ldr x22, [sp, 40]
+    ldr x23, [sp, 48]
+    ldp x29, x30, [sp], 96
+    ret
+
+# udp_recv_batch_from: "hostlen:host port len:data;..."
+    .globl yev_rt_udp_recv_batch_from
+yev_rt_udp_recv_batch_from:
+    stp x29, x30, [sp, -160]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    str x21, [sp, 32]
+    str x22, [sp, 40]
+    str x23, [sp, 48]
+    str x24, [sp, 56]
+    mov x19, x0
+    mov x20, x1
+    mov x21, x2
+    cmp x19, 0
+    b.lt .La64w27_ubf_empty
+    cmp x20, 1
+    b.lt .La64w27_ubf_bad
+    cmp x20, 16
+    b.gt .La64w27_ubf_bad
+    cmp x21, 1
+    b.lt .La64w27_ubf_bad
+    mov x0, 65536
+    cmp x21, x0
+    b.gt .La64w27_ubf_bad
+    mul x0, x20, x21
+    add x0, x0, 2048
+    bl yev_rt_alloc_zero
+    cbz x0, .La64w27_ubf_empty
+    mov x22, x0
+    mov x23, 0
+.La64w27_ubf_build:
+    cmp x23, x20
+    b.hs .La64w27_ubf_call
+    add x3, x22, 1024
+    add x3, x3, x23, lsl 4
+    mul x4, x23, x21
+    add x4, x4, 2048
+    add x4, x22, x4
+    str x4, [x3]
+    str x21, [x3, 8]
+    add x4, x22, 1280
+    add x4, x4, x23, lsl 5
+    add x5, x22, x23, lsl 6
+    str x4, [x5]
+    mov w4, 28
+    str w4, [x5, 8]
+    str x3, [x5, 16]
+    mov x4, 1
+    str x4, [x5, 24]
+    add x23, x23, 1
+    b .La64w27_ubf_build
+.La64w27_ubf_call:
+    mov x0, x19
+    mov x1, x22
+    mov x2, x20
+    mov x3, 65536
+    mov x4, 0
+    bl recvmmsg
+    cmp x0, 0
+    b.ge .La64w27_ubf_got
+    bl yev_a64_record_errno
+    cmp x0, 4
+    b.eq .La64w27_ubf_call
+    mov x0, x22
+    bl yev_rt_free
+    bl yev_w11_empty_string
+    b .La64w27_ubf_ret
+.La64w27_ubf_got:
+    str x0, [sp, 64]
+    sub x0, x0, 1
+    add x1, x22, 1280
+    add x1, x1, x0, lsl 5
+    mov x0, x19
+    bl yev_a64_peer_record
+    add x0, x21, 80
+    mul x0, x0, x20
+    bl yev_rt_alloc_zero
+    cbz x0, .La64w27_ubf_free_empty
+    mov x23, x0
+    mov x24, x0
+    str x0, [sp, 72]
+    mov x20, 0
+.La64w27_ubf_encode:
+    ldr x0, [sp, 64]
+    cmp x20, x0
+    b.hs .La64w27_ubf_make
+    add x0, x22, 1280
+    add x0, x0, x20, lsl 5
+    str x0, [sp, 80]
+    ldrh w0, [x0]
+    cmp w0, 2
+    b.eq .La64w27_ubf_host4
+    mov x0, 10
+    ldr x1, [sp, 80]
+    add x1, x1, 8
+    b .La64w27_ubf_host_call
+.La64w27_ubf_host4:
+    mov x0, 2
+    ldr x1, [sp, 80]
+    add x1, x1, 4
+.La64w27_ubf_host_call:
+    add x2, sp, 88
+    mov x3, 64
+    bl inet_ntop
+    cbz x0, .La64w27_ubf_host_empty
+    add x0, sp, 88
+    bl strlen
+    str x0, [sp, 152]
+    b .La64w27_ubf_header
+.La64w27_ubf_host_empty:
+    str xzr, [sp, 152]
+    strb wzr, [sp, 88]
+.La64w27_ubf_header:
+    ldr x0, [sp, 80]
+    ldrh w0, [x0, 2]
+    rev16 w0, w0
+    str x0, [sp, 80]
+    add x0, x22, x20, lsl 6
+    ldr w0, [x0, 56]
+    str x0, [sp, 152 - 8]
+    mov x0, x24
+    mov x1, 160
+    adrp x2, .La64w27_ubf_fmt
+    add x2, x2, :lo12:.La64w27_ubf_fmt
+    ldr x3, [sp, 152]
+    add x4, sp, 88
+    ldr x5, [sp, 80]
+    ldr x6, [sp, 144]
+    bl snprintf
+    add x24, x24, x0
+    ldr x2, [sp, 144]
+    cmp x2, x21
+    b.ls .La64w27_ubf_copy_len
+    mov x2, x21
+.La64w27_ubf_copy_len:
+    mul x1, x20, x21
+    add x1, x1, 2048
+    add x1, x22, x1
+    mov x0, x24
+    str x2, [sp, 144]
+    bl memcpy
+    ldr x2, [sp, 144]
+    add x24, x24, x2
+    mov w0, 59
+    strb w0, [x24], 1
+    add x20, x20, 1
+    b .La64w27_ubf_encode
+.La64w27_ubf_make:
+    ldr x0, [sp, 72]
+    sub x1, x24, x0
+    bl yev_rt_string_from
+    mov x23, x0
+    ldr x0, [sp, 72]
+    bl yev_rt_free
+    mov x0, x22
+    bl yev_rt_free
+    mov x0, x23
+    b .La64w27_ubf_ret
+.La64w27_ubf_free_empty:
+    mov x0, x22
+    bl yev_rt_free
+    bl yev_w11_empty_string
+    b .La64w27_ubf_ret
+.La64w27_ubf_bad:
+    adrp x0, yev_w12_last_error
+    add x0, x0, :lo12:yev_w12_last_error
+    mov x1, 22
+    str x1, [x0]
+.La64w27_ubf_empty:
+    bl yev_w11_empty_string
+.La64w27_ubf_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldr x21, [sp, 32]
+    ldr x22, [sp, 40]
+    ldr x23, [sp, 48]
+    ldr x24, [sp, 56]
+    ldp x29, x30, [sp], 160
+    ret
+
+    .section .rodata
+.La64w27_path_nsswitch: .asciz "/etc/nsswitch.conf"
+.La64w27_nss_default: .asciz "dns [!UNAVAIL=return] files"
+.La64w27_kw_hosts: .asciz "hosts"
+.La64w27_fmt_dec: .asciz "%lld"
+.La64w27_ubf_fmt: .asciz "%lld:%s %lld %lld:"
+    .section .bss
+    .balign 8
+yev_a64_w27_conn_err_len: .zero 8
+yev_a64_w27_conn_err_buf: .zero 2048
     .text
 
 # tcp_info via snprintf fields (same keys as x86-64)
@@ -8858,7 +10687,7 @@ yev_rt_io_read_file:
 .La64_io_oom:
     adrp x0, .Lmsg_oom
     add x0, x0, :lo12:.Lmsg_oom
-    bl yev_rt_die
+    bl yev_rt_die_fatal
 
 # io_read_range: x0=&String path, x1=offset, x2=length
 # -> Result<String, Int errno>. At most `length` bytes from
@@ -9724,6 +11553,16 @@ yev_rt_io_statvfs:
     ldp x29, x30, [sp], 160
     ret
 
+# io_thread_id: OS thread id via libc gettid;
+# the main thread's id equals the pid (closure27-e).
+    .globl yev_rt_io_thread_id
+yev_rt_io_thread_id:
+    stp x29, x30, [sp, -16]!
+    mov x29, sp
+    bl gettid
+    ldp x29, x30, [sp], 16
+    ret
+
 # io_watch_open: x0=&String path -> handle or negative errno
 # (inotify, same mask as x86-64).
     .globl yev_rt_io_watch_open
@@ -9987,7 +11826,251 @@ yev_rt_sanitize_ptr:
 .Lsan_fail:
     adrp x0, .Lmsg_sanitize
     add x0, x0, :lo12:.Lmsg_sanitize
-    b yev_rt_die
+    b yev_rt_die_fatal
     .section .rodata
 .Lmsg_sanitize: .asciz "sanitizer: null or misaligned box pointer"
+    .text
+
+# ---- closure26-d: ECN marking on a live UDP socket ----
+    .globl yev_rt_udp_set_ecn
+yev_rt_udp_set_ecn:
+    stp x29, x30, [sp, -48]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    mov x19, x0
+    mov x20, x1
+    cmp x19, 0
+    b.lt .La26_se_fail
+    cmp x20, 0
+    b.lt .La26_se_fail
+    cmp x20, 255
+    b.gt .La26_se_fail
+    mov x0, x19
+    bl yev_a64_sock_family
+    cmp x0, 2
+    b.eq .La26_se_v4
+    cmp x0, 10
+    b.eq .La26_se_v6
+    b .La26_se_fail
+.La26_se_v4:
+    mov x0, x19
+    mov x1, 0
+    mov x2, 1
+    mov x3, x20
+    bl yev_a64_set_opt
+    b .La26_se_ret
+.La26_se_v6:
+    mov x0, x19
+    mov x1, 0
+    mov x2, 1
+    mov x3, x20
+    bl yev_a64_set_opt
+    mov x0, x19
+    mov x1, 41
+    mov x2, 67
+    mov x3, x20
+    bl yev_a64_set_opt
+    b .La26_se_ret
+.La26_se_fail:
+    mov x0, 0
+.La26_se_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldp x29, x30, [sp], 48
+    ret
+    .globl yev_rt_udp_get_ecn
+yev_rt_udp_get_ecn:
+    stp x29, x30, [sp, -32]!
+    mov x29, sp
+    str x19, [sp, 16]
+    mov x19, x0
+    cmp x19, 0
+    b.lt .La26_ge_fail
+    mov x0, x19
+    bl yev_a64_sock_family
+    cmp x0, 2
+    b.eq .La26_ge_v4
+    cmp x0, 10
+    b.eq .La26_ge_v6
+    b .La26_ge_fail
+.La26_ge_v4:
+    mov x0, x19
+    mov x1, 0
+    mov x2, 1
+    bl yev_a64_get_opt
+    b .La26_ge_ret
+.La26_ge_v6:
+    mov x0, x19
+    mov x1, 41
+    mov x2, 67
+    bl yev_a64_get_opt
+    b .La26_ge_ret
+.La26_ge_fail:
+    mov x0, -1
+.La26_ge_ret:
+    ldr x19, [sp, 16]
+    ldp x29, x30, [sp], 32
+    ret
+    .globl yev_rt_udp_set_recv_ecn
+yev_rt_udp_set_recv_ecn:
+    stp x29, x30, [sp, -48]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    mov x19, x0
+    and x20, x1, 1
+    cmp x19, 0
+    b.lt .La26_sre_fail
+    mov x0, x19
+    bl yev_a64_sock_family
+    cmp x0, 2
+    b.eq .La26_sre_v4
+    cmp x0, 10
+    b.eq .La26_sre_v6
+    b .La26_sre_fail
+.La26_sre_v4:
+    mov x0, x19
+    mov x1, 0
+    mov x2, 13
+    mov x3, x20
+    bl yev_a64_set_opt
+    b .La26_sre_ret
+.La26_sre_v6:
+    mov x0, x19
+    mov x1, 0
+    mov x2, 13
+    mov x3, x20
+    bl yev_a64_set_opt
+    mov x0, x19
+    mov x1, 41
+    mov x2, 66
+    mov x3, x20
+    bl yev_a64_set_opt
+    b .La26_sre_ret
+.La26_sre_fail:
+    mov x0, 0
+.La26_sre_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldp x29, x30, [sp], 48
+    ret
+    .globl yev_rt_udp_last_recv_ecn
+yev_rt_udp_last_recv_ecn:
+    adrp x0, yev26_last_recv_ecn
+    ldr x0, [x0, :lo12:yev26_last_recv_ecn]
+    sub x0, x0, 1
+    ret
+# udp_recv_from_ecn: recvmsg with control buffer.
+    .globl yev_rt_udp_recv_from_ecn
+yev_rt_udp_recv_from_ecn:
+    stp x29, x30, [sp, -320]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    str x21, [sp, 32]
+    str x22, [sp, 40]
+    str x23, [sp, 48]
+    mov x19, x0
+    cmp x19, 0
+    b.lt .La26_re_empty
+    mov x0, 65536
+    bl yev_rt_alloc_zero
+    cbz x0, .La26_re_empty
+    mov x20, x0
+.La26_re_again:
+    add x0, sp, 160
+    str x0, [sp, 64]
+    mov x0, 28
+    str w0, [sp, 72]
+    add x0, sp, 192
+    str x0, [sp, 80]
+    mov x0, 1
+    str x0, [sp, 88]
+    add x0, sp, 224
+    str x0, [sp, 96]
+    mov x0, 64
+    str x0, [sp, 104]
+    str wzr, [sp, 112]
+    str x20, [sp, 192]
+    mov x0, 65536
+    str x0, [sp, 200]
+    mov x0, x19
+    add x1, sp, 64
+    mov x2, 0
+    bl recvmsg
+    cmp x0, 0
+    b.ge .La26_re_got
+    bl yev_a64_record_errno
+    cmp x0, 4
+    b.eq .La26_re_again
+    mov x0, x20
+    bl yev_rt_free
+    b .La26_re_empty
+.La26_re_got:
+    mov x21, x0
+    adrp x0, yev26_last_recv_ecn
+    str xzr, [x0, :lo12:yev26_last_recv_ecn]
+    ldr x22, [sp, 104]
+    add x23, sp, 224
+.La26_re_cmsg:
+    cmp x22, 16
+    b.lt .La26_re_peer
+    ldr x0, [x23]
+    cmp x0, 16
+    b.lt .La26_re_peer
+    cmp x0, x22
+    b.gt .La26_re_peer
+    ldr w1, [x23, 8]
+    ldr w2, [x23, 12]
+    cmp w1, 0
+    b.ne .La26_re_cmsg_v6
+    cmp w2, 1
+    b.ne .La26_re_cmsg_next
+    b .La26_re_cmsg_hit
+.La26_re_cmsg_v6:
+    cmp w1, 41
+    b.ne .La26_re_cmsg_next
+    cmp w2, 67
+    b.ne .La26_re_cmsg_next
+.La26_re_cmsg_hit:
+    cmp x0, 17
+    b.lt .La26_re_cmsg_next
+    ldr w1, [x23, 16]
+    and x1, x1, 3
+    add x1, x1, 1
+    adrp x0, yev26_last_recv_ecn
+    str x1, [x0, :lo12:yev26_last_recv_ecn]
+.La26_re_cmsg_next:
+    ldr x0, [x23]
+    add x0, x0, 7
+    and x0, x0, -8
+    add x23, x23, x0
+    sub x22, x22, x0
+    b .La26_re_cmsg
+.La26_re_peer:
+    mov x0, x19
+    add x1, sp, 160
+    bl yev_a64_peer_record
+    mov x0, x20
+    mov x1, x21
+    bl yev_rt_string_from
+    mov x21, x0
+    mov x0, x20
+    bl yev_rt_free
+    mov x0, x21
+    b .La26_re_ret
+.La26_re_empty:
+    bl yev_w11_empty_string
+.La26_re_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldr x21, [sp, 32]
+    ldr x22, [sp, 40]
+    ldr x23, [sp, 48]
+    ldp x29, x30, [sp], 320
+    ret
+    .section .bss
+    .align 3
+yev26_last_recv_ecn: .zero 8
     .text

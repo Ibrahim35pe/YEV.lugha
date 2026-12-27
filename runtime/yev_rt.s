@@ -6,6 +6,10 @@
 
 # ---- internal: die with message in rdi (C string), exit 101 ----
 yev_rt_die:
+    push rdi
+    call yev_rt_recover_panic_cstr
+    pop rdi
+yev_rt_die_fatal:
     push rbp
     mov rbp, rsp
     mov rdx, rdi
@@ -1673,7 +1677,7 @@ yev_gc_alloc_core:
     jmp .Laz_bump
 .Laz_oom:
     lea rdi, [rip + .Lmsg_oom]
-    call yev_rt_die
+    call yev_rt_die_fatal
 .Laz_ret:
     pop r11
     pop r10
@@ -1872,7 +1876,7 @@ yev_gc_internal_end:
 # ---- out of memory ----
 .Loom:
     lea rdi, [rip + .Lmsg_oom]
-    call yev_rt_die
+    call yev_rt_die_fatal
 
 # ---- string_from: rdi=bytes, rsi=len -> rax=String* ----
     .globl yev_rt_string_from
@@ -2217,6 +2221,9 @@ yev_rt_print_string:
 # ---- panic: rdi=String* ----
     .globl yev_rt_panic
 yev_rt_panic:
+    push rdi
+    call yev_rt_recover_panic_string
+    pop rdi
     push rbp
     mov rbp, rsp
     mov rdx, [rdi + 8]
@@ -3211,6 +3218,7 @@ yev_rt_sleep_ms:
     syscall
     cmp rax, -4
     jne .Lw4_sleep_out
+    call yev_rt_recover_safepoint
     mov rax, [rsp + 16]
     mov [rsp], rax
     mov rax, [rsp + 24]
@@ -3830,7 +3838,7 @@ yev_rt_string_repeat:
     jmp .Lw4_rep_ret
 .Lw4_rep_oom:
     lea rdi, [rip + .Lmsg_oom]
-    call yev_rt_die
+    call yev_rt_die_fatal
 .Lw4_rep_ret:
     pop r14
     pop r13
@@ -3975,6 +3983,22 @@ yev_rt_depth_enter:
     mov rax, [rip + yev_call_depth]
     cmp rax, 60000
     jg .Ldepth_die
+    cmp qword ptr [rip + yev_recover_pending], 0
+    je .Ldepth_ret
+    push rdi
+    push rsi
+    push rdx
+    push rcx
+    push r8
+    push r9
+    call yev_rt_recover_safepoint
+    pop r9
+    pop r8
+    pop rcx
+    pop rdx
+    pop rsi
+    pop rdi
+.Ldepth_ret:
     ret
 .Ldepth_die:
     lea rdi, [rip + .Lmsg_stack_overflow]
@@ -3984,6 +4008,546 @@ yev_rt_depth_exit:
     lock dec qword ptr [rip + yev_call_depth]
     ret
 .Lmsg_stack_overflow: .asciz "stack overflow (call depth limit)"
+
+    .text
+# ---- actor/supervision recovery (closure batch 27-a) ----
+# A recover control is a heap box (320 bytes) naming one
+# recoverable execution: an actor loop, a supervised child
+# wrapper, or a GenActor loop. `yev_rt_recover_arm` is a
+# setjmp: it returns 0 when armed, 1 when a panic/runtime
+# failure on this thread is recovered into it, and 2 when a
+# brutal_kill request takes effect at a safepoint. Panic and
+# recoverable die paths (overflow, division by zero, index
+# out of bounds, stack overflow, contract/assert panics via
+# yev_rt_panic) longjmp to the innermost armed control on
+# the thread instead of exiting the process; with no armed
+# control they print and exit 101 exactly as before. OOM and
+# sanitizer failures stay fatal (yev_rt_die_fatal): the heap
+# state cannot be trusted after them.
+#
+# brutal_kill is preemptive at safepoints, never inside a
+# runtime critical section: loop iterations and function
+# entries poll the kill flag (yev_rt_recover_safepoint, also
+# called from the depth guard), and a SIGUSR1 (reserved by
+# the runtime, like SIGUSR2 for GC) wakes a handler blocked
+# in sleep_ms so the safepoint after the interrupted sleep
+# fires. A handler blocked in a channel send/recv, a socket
+# or file syscall, or foreign code is killed when that call
+# returns and the next safepoint runs -- the channel ticket
+# queues are never stranded by abandoning a waiter.
+# Longjmp abandons handler frames: destructors/defers in
+# those frames do not run and a Mutex value held by the
+# handler is not released, exactly as with Erlang's
+# brutal_kill of a process (state is lost either way).
+#
+# Control layout (qwords): 0 magic, 8 state (1 allocated,
+# 2 armed, 3 dead, 4 finished), 16 tid, 24 kill_flag
+# (0 none, 1 requested, 2 requested+counted in the pending
+# counter the safepoint fast path polls), 32 prev control
+# on this thread's arm stack, 40 saved rsp, 48 saved rbp,
+# 56 rbx, 64 r12, 72 r13, 80 r14, 88 r15, 144 return
+# address, 152 saved call depth, 168 message length,
+# 176 message bytes (128, truncated).
+    .section .bss
+    .align 8
+yev_recover_lock_word: .zero 8
+yev_recover_pending: .zero 8
+yev_recover_handler_ok: .zero 8
+yev_recover_registry: .zero 2048
+    .text
+.Lrecover_brutal: .asciz "brutal_kill"
+.Lrecover_empty: .asciz ""
+
+yev_recover_lock:
+    xor eax, eax
+    mov ecx, 1
+.Lrecover_lock_spin:
+    lock cmpxchg qword ptr [rip + yev_recover_lock_word], rcx
+    je .Lrecover_lock_done
+    pause
+    xor eax, eax
+    jmp .Lrecover_lock_spin
+.Lrecover_lock_done:
+    ret
+yev_recover_unlock:
+    xor eax, eax
+    xchg qword ptr [rip + yev_recover_lock_word], rax
+    ret
+
+# Find this thread's registry entry. Caller holds the lock.
+# rdi = tid -> rax = entry or 0. Clobbers rcx, rdx.
+yev_recover_find:
+    lea rax, [rip + yev_recover_registry]
+    xor ecx, ecx
+.Lrecover_find_loop:
+    cmp rcx, 128
+    jae .Lrecover_find_none
+    cmp [rax], rdi
+    je .Lrecover_find_done
+    add rax, 16
+    inc rcx
+    jmp .Lrecover_find_loop
+.Lrecover_find_none:
+    xor eax, eax
+.Lrecover_find_done:
+    ret
+
+# Install the SIGUSR1 wake handler once. Caller holds the
+# lock. No SA_RESTART: the point is to interrupt sleep and
+# other blocking syscalls so a safepoint can run; the
+# handler itself does nothing.
+yev_recover_install:
+    cmp qword ptr [rip + yev_recover_handler_ok], 0
+    jne .Lrecover_install_done
+    sub rsp, 48
+    lea rax, [rip + yev_recover_sig_handler]
+    mov [rsp], rax
+    mov qword ptr [rsp + 8], 67108864
+    lea rax, [rip + yev_recover_sig_restorer]
+    mov [rsp + 16], rax
+    mov qword ptr [rsp + 24], 0
+    mov rax, 13
+    mov rdi, 10
+    mov rsi, rsp
+    xor edx, edx
+    mov r10, 8
+    syscall
+    add rsp, 48
+    mov qword ptr [rip + yev_recover_handler_ok], 1
+.Lrecover_install_done:
+    ret
+yev_recover_sig_handler:
+    ret
+yev_recover_sig_restorer:
+    mov rax, 15
+    syscall
+
+# Longjmp to an armed control. rbx = control, rax = code.
+# Registry lock already released, state/message/depth
+# already settled by the caller.
+yev_recover_longjmp:
+    mov r12, [rbx + 64]
+    mov r13, [rbx + 72]
+    mov r14, [rbx + 80]
+    mov r15, [rbx + 88]
+    mov rbp, [rbx + 48]
+    mov rsp, [rbx + 40]
+    mov rcx, [rbx + 144]
+    mov rbx, [rbx + 56]
+    push rcx
+    ret
+
+# Settle a control that is about to be recovered into:
+# mark dead, pop the arm stack to its prev (inner controls
+# abandoned above it are finished), settle the pending
+# counter, restore call depth. Caller holds the lock.
+# rbx = control. Clobbers rax, rcx, rdx, rsi, rdi.
+yev_recover_settle_locked:
+    mov qword ptr [rbx + 8], 3
+    cmp qword ptr [rbx + 24], 2
+    jne .Lrecover_settle_pending_done
+    dec qword ptr [rip + yev_recover_pending]
+    mov qword ptr [rbx + 24], 1
+.Lrecover_settle_pending_done:
+    mov rax, [rbx + 152]
+    mov [rip + yev_call_depth], rax
+    mov rdi, [rbx + 16]
+    call yev_recover_find
+    test rax, rax
+    jz .Lrecover_settle_done
+    mov rcx, [rax + 8]
+.Lrecover_settle_walk:
+    test rcx, rcx
+    jz .Lrecover_settle_pop
+    cmp rcx, rbx
+    je .Lrecover_settle_pop
+    mov qword ptr [rcx + 8], 4
+    cmp qword ptr [rcx + 24], 2
+    jne .Lrecover_settle_next
+    dec qword ptr [rip + yev_recover_pending]
+    mov qword ptr [rcx + 24], 1
+.Lrecover_settle_next:
+    mov rcx, [rcx + 32]
+    jmp .Lrecover_settle_walk
+.Lrecover_settle_pop:
+    mov rcx, [rbx + 32]
+    mov [rax + 8], rcx
+    test rcx, rcx
+    jnz .Lrecover_settle_done
+    mov qword ptr [rax], 0
+.Lrecover_settle_done:
+    ret
+
+    .globl yev_rt_recover_new
+yev_rt_recover_new:
+    push rbx
+    mov edi, 320
+    call yev_rt_alloc_zero
+    mov rbx, rax
+    mov eax, 0x59455652
+    mov [rbx], rax
+    mov qword ptr [rbx + 8], 1
+    mov rax, rbx
+    pop rbx
+    ret
+
+# arm: rdi = control -> rax = 0 armed, 2 kill already
+# requested (control is dead; do not run the body).
+    .globl yev_rt_recover_arm
+yev_rt_recover_arm:
+    push rbx
+    push r12
+    mov rbx, rdi
+    mov eax, 0x59455652
+    cmp [rbx], rax
+    jne .Lrecover_arm_bad
+    # Save the return point before any call: rsp at entry
+    # points at the return address; the caller resumes with
+    # rsp = entry rsp + 8, as after a normal return.
+    lea rax, [rsp + 24]
+    mov [rbx + 40], rax
+    mov [rbx + 48], rbp
+    mov rax, [rsp + 8]
+    mov [rbx + 56], rax
+    mov rax, [rsp]
+    mov [rbx + 64], rax
+    mov [rbx + 72], r13
+    mov [rbx + 80], r14
+    mov [rbx + 88], r15
+    mov rax, [rsp + 16]
+    mov [rbx + 144], rax
+    mov rax, [rip + yev_call_depth]
+    mov [rbx + 152], rax
+    call yev_recover_lock
+    call yev_recover_install
+    mov rax, 186
+    syscall
+    mov r12, rax
+    mov [rbx + 16], rax
+    mov rdi, rax
+    call yev_recover_find
+    test rax, rax
+    jnz .Lrecover_arm_entry
+    mov rdi, 0
+    call yev_recover_find
+    test rax, rax
+    jz .Lrecover_arm_full
+    mov [rax], r12
+.Lrecover_arm_entry:
+    cmp qword ptr [rax + 8], rbx
+    je .Lrecover_arm_bound
+    mov rcx, [rax + 8]
+    mov [rbx + 32], rcx
+    mov [rax + 8], rbx
+.Lrecover_arm_bound:
+    mov qword ptr [rbx + 8], 2
+    cmp qword ptr [rbx + 24], 0
+    je .Lrecover_arm_ok
+    # Kill was requested before this arm: settle as dead
+    # and report it without running the body.
+    cmp qword ptr [rbx + 168], 0
+    jne .Lrecover_arm_killed
+    lea rsi, [rip + .Lrecover_brutal]
+    lea rdi, [rbx + 176]
+    xor ecx, ecx
+.Lrecover_arm_msg:
+    cmp rcx, 11
+    jae .Lrecover_arm_msg_done
+    mov al, [rsi + rcx]
+    mov [rdi + rcx], al
+    inc rcx
+    jmp .Lrecover_arm_msg
+.Lrecover_arm_msg_done:
+    mov qword ptr [rbx + 168], 11
+.Lrecover_arm_killed:
+    call yev_recover_settle_locked
+    call yev_recover_unlock
+    mov eax, 2
+    pop r12
+    pop rbx
+    ret
+.Lrecover_arm_ok:
+    call yev_recover_unlock
+    xor eax, eax
+    pop r12
+    pop rbx
+    ret
+.Lrecover_arm_full:
+    call yev_recover_unlock
+.Lrecover_arm_bad:
+    xor eax, eax
+    pop r12
+    pop rbx
+    ret
+
+# disarm: rdi = control. Normal completion of the armed
+# body; a kill requested but not yet taken effect stays
+# recorded in the message/flag for failure reporting.
+    .globl yev_rt_recover_disarm
+yev_rt_recover_disarm:
+    push rbx
+    push r12
+    mov rbx, rdi
+    test rbx, rbx
+    jz .Lrecover_disarm_done
+    mov eax, 0x59455652
+    cmp [rbx], rax
+    jne .Lrecover_disarm_done
+    call yev_recover_lock
+    cmp qword ptr [rbx + 24], 2
+    jne .Lrecover_disarm_pending_done
+    dec qword ptr [rip + yev_recover_pending]
+    mov qword ptr [rbx + 24], 1
+.Lrecover_disarm_pending_done:
+    cmp qword ptr [rbx + 8], 2
+    jne .Lrecover_disarm_unlink
+    mov qword ptr [rbx + 8], 4
+.Lrecover_disarm_unlink:
+    mov rdi, [rbx + 16]
+    test rdi, rdi
+    jz .Lrecover_disarm_unlock
+    call yev_recover_find
+    test rax, rax
+    jz .Lrecover_disarm_unlock
+    mov r12, rax
+    cmp qword ptr [r12 + 8], rbx
+    je .Lrecover_disarm_top
+    mov rcx, [r12 + 8]
+.Lrecover_disarm_walk:
+    test rcx, rcx
+    jz .Lrecover_disarm_unlock
+    cmp qword ptr [rcx + 32], rbx
+    je .Lrecover_disarm_splice
+    mov rcx, [rcx + 32]
+    jmp .Lrecover_disarm_walk
+.Lrecover_disarm_splice:
+    mov rax, [rbx + 32]
+    mov [rcx + 32], rax
+    jmp .Lrecover_disarm_unlock
+.Lrecover_disarm_top:
+    mov rax, [rbx + 32]
+    mov [r12 + 8], rax
+    test rax, rax
+    jnz .Lrecover_disarm_unlock
+    mov qword ptr [r12], 0
+.Lrecover_disarm_unlock:
+    call yev_recover_unlock
+.Lrecover_disarm_done:
+    xor eax, eax
+    pop r12
+    pop rbx
+    ret
+
+# kill: rdi = control -> rax = 1 kill requested (or
+# already requested), 0 control already dead/finished.
+    .globl yev_rt_recover_kill
+yev_rt_recover_kill:
+    push rbx
+    push r12
+    mov rbx, rdi
+    test rbx, rbx
+    jz .Lrecover_kill_no
+    mov eax, 0x59455652
+    cmp [rbx], rax
+    jne .Lrecover_kill_no
+    call yev_recover_lock
+    call yev_recover_install
+    cmp qword ptr [rbx + 8], 1
+    je .Lrecover_kill_live
+    cmp qword ptr [rbx + 8], 2
+    je .Lrecover_kill_live
+    call yev_recover_unlock
+    jmp .Lrecover_kill_no
+.Lrecover_kill_live:
+    cmp qword ptr [rbx + 168], 0
+    jne .Lrecover_kill_flag
+    lea rsi, [rip + .Lrecover_brutal]
+    lea rdi, [rbx + 176]
+    xor ecx, ecx
+.Lrecover_kill_msg:
+    cmp rcx, 11
+    jae .Lrecover_kill_msg_done
+    mov al, [rsi + rcx]
+    mov [rdi + rcx], al
+    inc rcx
+    jmp .Lrecover_kill_msg
+.Lrecover_kill_msg_done:
+    mov qword ptr [rbx + 168], 11
+.Lrecover_kill_flag:
+    cmp qword ptr [rbx + 24], 0
+    jne .Lrecover_kill_signal
+    cmp qword ptr [rbx + 8], 2
+    je .Lrecover_kill_counted
+    mov qword ptr [rbx + 24], 1
+    jmp .Lrecover_kill_signal
+.Lrecover_kill_counted:
+    mov qword ptr [rbx + 24], 2
+    inc qword ptr [rip + yev_recover_pending]
+.Lrecover_kill_signal:
+    mov r12, [rbx + 16]
+    call yev_recover_unlock
+    test r12, r12
+    jz .Lrecover_kill_yes
+    mov rax, 39
+    syscall
+    mov rdi, rax
+    mov rsi, r12
+    mov rdx, 10
+    mov rax, 234
+    syscall
+.Lrecover_kill_yes:
+    mov eax, 1
+    pop r12
+    pop rbx
+    ret
+.Lrecover_kill_no:
+    xor eax, eax
+    pop r12
+    pop rbx
+    ret
+
+# message: rdi = control -> rax = String* ("" if none).
+    .globl yev_rt_recover_message
+yev_rt_recover_message:
+    push rbx
+    mov rbx, rdi
+    test rbx, rbx
+    jz .Lrecover_message_empty
+    mov eax, 0x59455652
+    cmp [rbx], rax
+    jne .Lrecover_message_empty
+    lea rdi, [rbx + 176]
+    mov rsi, [rbx + 168]
+    call yev_rt_string_from
+    pop rbx
+    ret
+.Lrecover_message_empty:
+    lea rdi, [rip + .Lrecover_empty]
+    xor esi, esi
+    call yev_rt_string_from
+    pop rbx
+    ret
+
+# safepoint: if a brutal_kill is pending for any armed
+# control on this thread, recover into it (code 2).
+# Preserves all registers except rax/rcx/r11 on the
+# no-kill path; the depth guard preserves argument regs
+# around its call.
+    .globl yev_rt_recover_safepoint
+yev_rt_recover_safepoint:
+    cmp qword ptr [rip + yev_recover_pending], 0
+    je .Lrecover_safepoint_done
+    push rbx
+    push r12
+    mov rax, 186
+    syscall
+    mov r12, rax
+    call yev_recover_lock
+    mov rdi, r12
+    call yev_recover_find
+    test rax, rax
+    jz .Lrecover_safepoint_none
+    mov rbx, [rax + 8]
+.Lrecover_safepoint_walk:
+    test rbx, rbx
+    jz .Lrecover_safepoint_none
+    cmp qword ptr [rbx + 24], 0
+    jne .Lrecover_safepoint_fire
+    mov rbx, [rbx + 32]
+    jmp .Lrecover_safepoint_walk
+.Lrecover_safepoint_fire:
+    call yev_recover_settle_locked
+    call yev_recover_unlock
+    mov eax, 2
+    jmp yev_recover_longjmp
+.Lrecover_safepoint_none:
+    call yev_recover_unlock
+    pop r12
+    pop rbx
+.Lrecover_safepoint_done:
+    ret
+
+# set_reply: rdi = control, rsi = reply channel or 0.
+# The actor loop records the in-flight ask's reply channel
+# so the death path can close it (yev_rt_recover_close_reply
+# in the channel runtime) and the asker wakes with None
+# instead of blocking forever.
+    .globl yev_rt_recover_set_reply
+yev_rt_recover_set_reply:
+    test rdi, rdi
+    jz .Lrecover_set_reply_done
+    mov [rdi + 160], rsi
+.Lrecover_set_reply_done:
+    xor eax, eax
+    ret
+
+# Panic recovery, called at the head of yev_rt_panic /
+# yev_rt_die. rsi = message bytes, rdx = length. Returns
+# rax = 0 when no control is armed on this thread (the
+# caller prints and exits as before); otherwise records
+# the message and longjmps into the innermost control
+# with code 1, never returning.
+yev_rt_recover_panic_common:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov r13, rsi
+    mov r14, rdx
+    mov rax, 186
+    syscall
+    mov r12, rax
+    call yev_recover_lock
+    mov rdi, r12
+    call yev_recover_find
+    test rax, rax
+    jz .Lrecover_panic_none
+    mov rbx, [rax + 8]
+    test rbx, rbx
+    jz .Lrecover_panic_none
+    cmp r14, 127
+    jbe .Lrecover_panic_len
+    mov r14, 127
+.Lrecover_panic_len:
+    mov [rbx + 168], r14
+    lea rdi, [rbx + 176]
+    xor ecx, ecx
+.Lrecover_panic_copy:
+    cmp rcx, r14
+    jae .Lrecover_panic_copied
+    mov al, [r13 + rcx]
+    mov [rdi + rcx], al
+    inc rcx
+    jmp .Lrecover_panic_copy
+.Lrecover_panic_copied:
+    call yev_recover_settle_locked
+    call yev_recover_unlock
+    mov eax, 1
+    jmp yev_recover_longjmp
+.Lrecover_panic_none:
+    call yev_recover_unlock
+    xor eax, eax
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# rdi = String*
+yev_rt_recover_panic_string:
+    mov rsi, [rdi]
+    mov rdx, [rdi + 8]
+    jmp yev_rt_recover_panic_common
+# rdi = C string
+yev_rt_recover_panic_cstr:
+    mov rsi, rdi
+    xor edx, edx
+.Lrecover_cstr_len:
+    cmp byte ptr [rsi + rdx], 0
+    je yev_rt_recover_panic_common
+    inc rdx
+    jmp .Lrecover_cstr_len
+
 
     .text
 # ---- wave 11 runtime primitives: UDP, socket timeouts, rename,
@@ -6543,18 +7107,19 @@ yev_w12_resolve:
     mov rsi, r12
     mov rdx, r13
     mov rcx, r14
-    call yev_w12_hosts_resolve
-    test rax, rax
-    jnz .Lw12_res_ret
-    mov rdi, rbx
-    mov rsi, r12
-    mov rdx, r13
-    mov rcx, r14
-    call yev_w13_resolve_search
+    call yev_w27_nss_resolve
     jmp .Lw12_res_ret
 .Lw12_res_fail:
     xor eax, eax
 .Lw12_res_ret:
+    cmp rax, 2
+    jb .Lw27_res_sorted
+    push rax
+    mov rdi, r13
+    mov rsi, rax
+    call yev_w27_sort_entries
+    pop rax
+.Lw27_res_sorted:
     add rsp, 592
     pop r15
     pop r14
@@ -6698,6 +7263,7 @@ yev_w12_dial_tcp:
     cmp r13, 0
     jl .Lw12_dt_fail
     call yev_w12_clear_err
+    call yev_w27_conn_err_reset
     mov rdi, rbx
     mov rsi, rsp
     xor edx, edx
@@ -6804,11 +7370,19 @@ yev_w12_dial_tcp:
     jmp .Lw12_dt_try_close
 .Lw12_dt_try_err:
     call yev_w12_set_err
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, [rip + yev_w12_last_error]
+    call yev_w27_conn_err_record
     inc r15
     jmp .Lw12_dt_try
 .Lw12_dt_try_close_err:
     call yev_w12_set_err
 .Lw12_dt_try_close:
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, [rip + yev_w12_last_error]
+    call yev_w27_conn_err_record
     mov rax, 3
     mov rdi, [rsp + 568]
     syscall
@@ -8558,6 +9132,7 @@ yev_w13_remaining:
     .globl yev_rt_net_clear_error
 yev_rt_net_clear_error:
     call yev_w12_clear_err
+    call yev_w27_conn_err_reset
     xor eax, eax
     ret
 
@@ -9993,6 +10568,8 @@ yev_w13_resolve_search:
     add rax, r9
     inc rax
     mov [rsp + 1048], rax
+    cmp qword ptr [rip + yev_w27_dns_no_files], 0
+    jne .Lw27_rs_skip_hosts
     lea rdi, [rsp + 512]
     mov rsi, rax
     mov rdx, r13
@@ -10000,6 +10577,7 @@ yev_w13_resolve_search:
     call yev_w12_hosts_resolve
     test rax, rax
     jnz .Lw13_rs_ret
+.Lw27_rs_skip_hosts:
     lea rdi, [rsp + 512]
     mov rsi, [rsp + 1048]
     mov rdx, r13
@@ -10180,6 +10758,7 @@ yev_w13_dial_happy:
     cmp r14, 0
     jl .Lw13_dh_bad
     call yev_w12_clear_err
+    call yev_w27_conn_err_reset
     mov rdi, rbx
     mov rsi, rsp
     xor edx, edx
@@ -10315,6 +10894,15 @@ yev_w13_dial_happy:
 .Lw13_dh_start_failed:
     mov [rsp + 1184], rdx
     mov qword ptr [rsp + rcx * 8 + 896], 2
+    mov [rsp + 1208], rcx
+    mov rax, [rsp + rcx * 8 + 512]
+    lea r8, [rax * 4]
+    shl r8, 3
+    lea rdi, [rsp + r8]
+    mov rsi, r12
+    mov rdx, [rsp + 1184]
+    call yev_w27_conn_err_record
+    mov rcx, [rsp + 1208]
 .Lw13_dh_after_start:
     mov rax, [rsp + 1192]
     add rax, r14
@@ -10434,6 +11022,16 @@ yev_w13_dial_happy:
     mov eax, [rsp + 1184]
     mov [rsp + 1184], rax
 .Lw13_dh_attempt_failed:
+    mov [rsp + 1192], r8
+    mov rax, [rsp + r8 * 8 + 512]
+    lea r8, [rax * 4]
+    shl r8, 3
+    lea rdi, [rsp + r8]
+    mov rsi, r12
+    mov rdx, [rsp + 1184]
+    call yev_w27_conn_err_record
+    mov rcx, [rsp + 1208]
+    mov r8, [rsp + 1192]
     mov rax, 3
     mov rdi, [rsp + r8 * 8 + 640]
     syscall
@@ -10470,12 +11068,30 @@ yev_w13_dial_happy:
     jmp .Lw13_dh_ret
 .Lw13_dh_deadline:
     mov qword ptr [rsp + 1184], 110
-    jmp .Lw13_dh_fail_close
+    jmp .Lw27_dh_record_connecting
 .Lw13_dh_poll_err:
     call yev_w12_set_err
     mov rax, [rip + yev_w12_last_error]
     mov [rsp + 1184], rax
-    jmp .Lw13_dh_fail_close
+.Lw27_dh_record_connecting:
+    xor ecx, ecx
+.Lw27_dh_rc_loop:
+    cmp rcx, [rsp + 1160]
+    jae .Lw13_dh_fail_close
+    cmp qword ptr [rsp + rcx * 8 + 896], 1
+    jne .Lw27_dh_rc_next
+    mov [rsp + 1208], rcx
+    mov rax, [rsp + rcx * 8 + 512]
+    lea r8, [rax * 4]
+    shl r8, 3
+    lea rdi, [rsp + r8]
+    mov rsi, r12
+    mov rdx, [rsp + 1184]
+    call yev_w27_conn_err_record
+    mov rcx, [rsp + 1208]
+.Lw27_dh_rc_next:
+    inc rcx
+    jmp .Lw27_dh_rc_loop
 .Lw13_dh_all_failed:
     cmp qword ptr [rsp + 1184], 0
     jne .Lw13_dh_fail_close
@@ -10534,6 +11150,7 @@ yev_rt_tcp_connect_start:
     cmp r12, 65535
     jg .Lw13_cst_bad
     call yev_w12_clear_err
+    call yev_w27_conn_err_reset
     mov rdi, rbx
     lea rsi, [rsp + 8]
     xor edx, edx
@@ -10545,7 +11162,12 @@ yev_rt_tcp_connect_start:
     call yev_w13_start_attempt
     cmp rax, -1
     jne .Lw13_cst_ret
-    mov [rip + yev_w12_last_error], rdx
+    mov [rsp + 544], rdx
+    lea rdi, [rsp + 8]
+    mov rsi, r12
+    call yev_w27_conn_err_record
+    mov rax, [rsp + 544]
+    mov [rip + yev_w12_last_error], rax
     mov rax, -1
     jmp .Lw13_cst_ret
 .Lw13_cst_noaddr:
@@ -11158,6 +11780,2575 @@ yev_rt_udp_recv_batch:
     mov qword ptr [rip + yev_w12_last_error], 22
 .Lw13_urb_empty:
     jmp yev_w11_empty_string
+
+# ---- closure27-c: Stage 11 runtime tails ----
+# NSS dispatch (files/dns/myhostname/mdns + unavailable
+# modules with [STATUS=action] semantics), RFC 6724
+# getaddrinfo sorting (default label/precedence/scope
+# policy, /etc/gai.conf overrides, source-address probe),
+# unbound sockets (sock_open/bind/listen/connect, so
+# IPV6_V6ONLY and friends are settable pre-bind), batched
+# receive with per-datagram senders, and Happy Eyeballs /
+# sequential-dial per-attempt error aggregation.
+# Shared verbatim by the syscall and libc x86-64 runtimes;
+# the self-host compiler embeds the same block (its
+# yev_w13_str shim absorbs the String layout difference).
+
+# tok_eq: rdi = ptr, rsi = len, rdx = NUL-terminated
+# word -> rax = 1 when equal ignoring ASCII case.
+yev_w27_tok_eq:
+    xor ecx, ecx
+.Lw27_te_loop:
+    cmp rcx, rsi
+    jae .Lw27_te_end
+    movzx eax, byte ptr [rdi + rcx]
+    cmp rax, 65
+    jb .Lw27_te_a
+    cmp rax, 90
+    ja .Lw27_te_a
+    add rax, 32
+.Lw27_te_a:
+    movzx r8d, byte ptr [rdx + rcx]
+    test r8, r8
+    jz .Lw27_te_no
+    cmp r8, 65
+    jb .Lw27_te_b
+    cmp r8, 90
+    ja .Lw27_te_b
+    add r8, 32
+.Lw27_te_b:
+    cmp rax, r8
+    jne .Lw27_te_no
+    inc rcx
+    jmp .Lw27_te_loop
+.Lw27_te_end:
+    cmp byte ptr [rdx + rcx], 0
+    jne .Lw27_te_no
+    mov rax, 1
+    ret
+.Lw27_te_no:
+    xor eax, eax
+    ret
+
+# parse_dec: rdi = ptr, rsi = len -> rax = value or -1.
+yev_w27_parse_dec:
+    test rsi, rsi
+    jz .Lw27_pd_bad
+    cmp rsi, 10
+    ja .Lw27_pd_bad
+    xor eax, eax
+    xor ecx, ecx
+.Lw27_pd_loop:
+    cmp rcx, rsi
+    jae .Lw27_pd_done
+    movzx edx, byte ptr [rdi + rcx]
+    cmp rdx, 48
+    jb .Lw27_pd_bad
+    cmp rdx, 57
+    ja .Lw27_pd_bad
+    mov r8, rax
+    shl rax, 3
+    shl r8, 1
+    add rax, r8
+    lea rax, [rax + rdx - 48]
+    inc rcx
+    jmp .Lw27_pd_loop
+.Lw27_pd_done:
+    ret
+.Lw27_pd_bad:
+    mov rax, -1
+    ret
+
+# ---- connect-error aggregation ----
+# Buffer holds "addr port errno;" per failed attempt of
+# the most recent dial (Happy Eyeballs, sequential
+# tcp_connect_timeout, tcp_connect_start). Reset at the
+# start of each dial and by net_clear_error; a successful
+# dial keeps the attempts that failed before the winner.
+yev_w27_conn_err_reset:
+    mov qword ptr [rip + yev_w27_conn_err_len], 0
+    ret
+
+# conn_err_record: rdi = entry, rsi = port, rdx = errno.
+yev_w27_conn_err_record:
+    test rdx, rdx
+    jle .Lw27_ce_ret
+    push rbx
+    push r12
+    push r13
+    sub rsp, 96
+    mov rbx, rsi
+    mov r12, rdx
+    lea rsi, [rsp + 8]
+    xor edx, edx
+    call yev_w12_format_entry
+    mov r13, rax
+    mov rax, [rip + yev_w27_conn_err_len]
+    lea rcx, [rax + r13 + 24]
+    cmp rcx, 2040
+    ja .Lw27_ce_done
+    lea rdi, [rip + yev_w27_conn_err_buf]
+    add rdi, rax
+    lea rsi, [rsp + 8]
+    mov rdx, r13
+    call yev_w12_memcpy
+    mov rax, [rip + yev_w27_conn_err_len]
+    add rax, r13
+    lea rdi, [rip + yev_w27_conn_err_buf]
+    add rdi, rax
+    mov byte ptr [rdi], 32
+    inc rdi
+    mov rsi, rbx
+    call yev_w12_append_dec
+    mov rdi, rax
+    mov byte ptr [rdi], 32
+    inc rdi
+    mov rsi, r12
+    call yev_w12_append_dec
+    mov byte ptr [rax], 59
+    inc rax
+    lea rcx, [rip + yev_w27_conn_err_buf]
+    sub rax, rcx
+    mov [rip + yev_w27_conn_err_len], rax
+.Lw27_ce_done:
+    add rsp, 96
+    pop r13
+    pop r12
+    pop rbx
+.Lw27_ce_ret:
+    ret
+
+    .globl yev_rt_net_connect_errors
+yev_rt_net_connect_errors:
+    lea rdi, [rip + yev_w27_conn_err_buf]
+    mov rsi, [rip + yev_w27_conn_err_len]
+    jmp yev_rt_string_from
+
+# ---- RFC 6724 classification ----
+# entry_class: rdi = entry, rsi = out (4 qwords:
+# precedence, label, scope, usable). Default RFC 6724
+# policy table, then /etc/gai.conf overrides (longest
+# prefix match per kind; loaded by yev_w27_gai_load).
+# Frame: norm rsp+0 (16), out rsp+16 saved in r12.
+yev_w27_entry_class:
+    push rbx
+    push r12
+    sub rsp, 40
+    mov rbx, rdi
+    mov r12, rsi
+    mov qword ptr [r12], 40
+    mov qword ptr [r12 + 8], 1
+    mov qword ptr [r12 + 16], 14
+    mov qword ptr [r12 + 24], 1
+    # normalized address into rsp
+    mov rdi, rsp
+    mov rsi, 16
+    call yev_w12_memzero
+    cmp qword ptr [rbx], 2
+    je .Lw27_ec_v4
+    lea rdi, [rsp]
+    lea rsi, [rbx + 8]
+    mov rdx, 16
+    call yev_w12_memcpy
+    # IPv6 defaults by prefix
+    movzx eax, byte ptr [rsp]
+    movzx ecx, byte ptr [rsp + 1]
+    # unspecified :: and loopback ::1
+    xor edx, edx
+    xor r8d, r8d
+.Lw27_ec_zero_scan:
+    cmp r8, 15
+    jae .Lw27_ec_zero_done
+    cmp byte ptr [rsp + r8], 0
+    jne .Lw27_ec_not_zeroish
+    inc r8
+    jmp .Lw27_ec_zero_scan
+.Lw27_ec_zero_done:
+    cmp byte ptr [rsp + 15], 0
+    je .Lw27_ec_unspec
+    cmp byte ptr [rsp + 15], 1
+    je .Lw27_ec_loop6
+    jmp .Lw27_ec_compat
+.Lw27_ec_unspec:
+    mov qword ptr [r12], 1
+    mov qword ptr [r12 + 8], 3
+    mov qword ptr [r12 + 16], 1
+    mov qword ptr [r12 + 24], 0
+    jmp .Lw27_ec_gai
+.Lw27_ec_loop6:
+    mov qword ptr [r12], 50
+    mov qword ptr [r12 + 8], 0
+    mov qword ptr [r12 + 16], 1
+    jmp .Lw27_ec_gai
+.Lw27_ec_compat:
+    # ::/96 (first 12 bytes zero) IPv4-compatible
+    xor r8d, r8d
+.Lw27_ec_compat_scan:
+    cmp r8, 12
+    jae .Lw27_ec_compat_yes
+    cmp byte ptr [rsp + r8], 0
+    jne .Lw27_ec_not_zeroish
+    inc r8
+    jmp .Lw27_ec_compat_scan
+.Lw27_ec_compat_yes:
+    cmp byte ptr [rsp + 10], 255
+    jne .Lw27_ec_compat_plain
+    cmp byte ptr [rsp + 11], 255
+    je .Lw27_ec_mapped
+.Lw27_ec_compat_plain:
+    mov qword ptr [r12], 1
+    mov qword ptr [r12 + 8], 3
+    jmp .Lw27_ec_gai
+.Lw27_ec_mapped:
+    mov qword ptr [r12], 35
+    mov qword ptr [r12 + 8], 4
+    cmp byte ptr [rsp + 12], 127
+    je .Lw27_ec_mapped_link
+    cmp byte ptr [rsp + 12], 169
+    jne .Lw27_ec_gai
+    cmp byte ptr [rsp + 13], 254
+    jne .Lw27_ec_gai
+.Lw27_ec_mapped_link:
+    mov qword ptr [r12 + 16], 2
+    jmp .Lw27_ec_gai
+.Lw27_ec_not_zeroish:
+    movzx eax, byte ptr [rsp]
+    movzx ecx, byte ptr [rsp + 1]
+    cmp rax, 255
+    je .Lw27_ec_mcast
+    cmp rax, 32
+    jne .Lw27_ec_not_2002
+    cmp rcx, 2
+    jne .Lw27_ec_not_2002
+    mov qword ptr [r12], 30
+    mov qword ptr [r12 + 8], 2
+    jmp .Lw27_ec_gai
+.Lw27_ec_not_2002:
+    cmp rax, 32
+    jne .Lw27_ec_not_teredo
+    cmp rcx, 1
+    jne .Lw27_ec_not_teredo
+    cmp byte ptr [rsp + 2], 0
+    jne .Lw27_ec_not_teredo
+    cmp byte ptr [rsp + 3], 0
+    jne .Lw27_ec_not_teredo
+    mov qword ptr [r12], 5
+    mov qword ptr [r12 + 8], 7
+    jmp .Lw27_ec_gai
+.Lw27_ec_not_teredo:
+    mov rdx, rax
+    and rdx, 254
+    cmp rdx, 252
+    jne .Lw27_ec_not_ula
+    mov qword ptr [r12], 3
+    mov qword ptr [r12 + 8], 6
+    jmp .Lw27_ec_gai
+.Lw27_ec_not_ula:
+    cmp rax, 254
+    jne .Lw27_ec_gai
+    mov rdx, rcx
+    and rdx, 192
+    cmp rdx, 128
+    je .Lw27_ec_link6
+    cmp rdx, 192
+    jne .Lw27_ec_gai
+    mov qword ptr [r12], 1
+    mov qword ptr [r12 + 8], 5
+    mov qword ptr [r12 + 16], 5
+    jmp .Lw27_ec_gai
+.Lw27_ec_link6:
+    mov qword ptr [r12 + 16], 2
+    jmp .Lw27_ec_gai
+.Lw27_ec_mcast:
+    mov rax, rcx
+    and rax, 15
+    mov [r12 + 16], rax
+    jmp .Lw27_ec_gai
+.Lw27_ec_v4:
+    mov byte ptr [rsp + 10], 255
+    mov byte ptr [rsp + 11], 255
+    lea rdi, [rsp + 12]
+    lea rsi, [rbx + 8]
+    mov rdx, 4
+    call yev_w12_memcpy
+    mov qword ptr [r12], 35
+    mov qword ptr [r12 + 8], 4
+    cmp byte ptr [rsp + 12], 0
+    jne .Lw27_ec_v4_scope
+    cmp byte ptr [rsp + 13], 0
+    jne .Lw27_ec_v4_scope
+    cmp byte ptr [rsp + 14], 0
+    jne .Lw27_ec_v4_scope
+    cmp byte ptr [rsp + 15], 0
+    jne .Lw27_ec_v4_scope
+    mov qword ptr [r12 + 24], 0
+    mov qword ptr [r12 + 16], 1
+    jmp .Lw27_ec_gai
+.Lw27_ec_v4_scope:
+    cmp byte ptr [rsp + 12], 127
+    je .Lw27_ec_v4_link
+    cmp byte ptr [rsp + 12], 169
+    jne .Lw27_ec_gai
+    cmp byte ptr [rsp + 13], 254
+    jne .Lw27_ec_gai
+.Lw27_ec_v4_link:
+    mov qword ptr [r12 + 16], 2
+.Lw27_ec_gai:
+    # gai.conf overrides: for each kind, longest matching
+    # prefix wins. Rule stride 64: +0 kind (0 label,
+    # 1 precedence, 2 scopev4), +8 plen, +16 value,
+    # +24 normalized prefix (16 bytes).
+    xor r8d, r8d
+    mov qword ptr [rsp + 16], -1
+    mov qword ptr [rsp + 24], -1
+    mov qword ptr [rsp + 32], -1
+.Lw27_ec_rule:
+    cmp r8, [rip + yev_w27_gai_count]
+    jae .Lw27_ec_done
+    lea r9, [r8 * 8]
+    shl r9, 3
+    lea r10, [rip + yev_w27_gai_rules]
+    add r10, r9
+    # scopev4 applies only to v4 / mapped destinations
+    cmp qword ptr [r10], 2
+    jne .Lw27_ec_rule_match
+    cmp qword ptr [rbx], 2
+    je .Lw27_ec_rule_match
+    mov rdi, rbx
+    push r8
+    push r10
+    call yev_w12_is_mapped
+    pop r10
+    pop r8
+    test rax, rax
+    jz .Lw27_ec_rule_next
+.Lw27_ec_rule_match:
+    mov rcx, [r10 + 8]
+    xor edx, edx
+.Lw27_ec_bit:
+    cmp rdx, rcx
+    jae .Lw27_ec_matched
+    mov rax, rdx
+    shr rax, 3
+    movzx eax, byte ptr [rsp + rax]
+    mov r11, rdx
+    and r11, 7
+    push rcx
+    mov rcx, r11
+    mov rsi, 128
+    shr rsi, cl
+    pop rcx
+    and rax, rsi
+    mov r11, rdx
+    shr r11, 3
+    movzx edi, byte ptr [r10 + r11 + 24]
+    push rcx
+    mov rcx, rdx
+    and rcx, 7
+    mov rsi, 128
+    shr rsi, cl
+    pop rcx
+    and rdi, rsi
+    cmp rax, rdi
+    jne .Lw27_ec_rule_next
+    inc rdx
+    jmp .Lw27_ec_bit
+.Lw27_ec_matched:
+    mov rax, [r10]
+    cmp rax, 0
+    je .Lw27_ec_apply_label
+    cmp rax, 1
+    je .Lw27_ec_apply_prec
+    cmp rcx, [rsp + 32]
+    jl .Lw27_ec_rule_next
+    mov [rsp + 32], rcx
+    mov rax, [r10 + 16]
+    mov [r12 + 16], rax
+    jmp .Lw27_ec_rule_next
+.Lw27_ec_apply_label:
+    cmp rcx, [rsp + 16]
+    jl .Lw27_ec_rule_next
+    mov [rsp + 16], rcx
+    mov rax, [r10 + 16]
+    mov [r12 + 8], rax
+    jmp .Lw27_ec_rule_next
+.Lw27_ec_apply_prec:
+    cmp rcx, [rsp + 24]
+    jl .Lw27_ec_rule_next
+    mov [rsp + 24], rcx
+    mov rax, [r10 + 16]
+    mov [r12], rax
+.Lw27_ec_rule_next:
+    inc r8
+    jmp .Lw27_ec_rule
+.Lw27_ec_done:
+    add rsp, 40
+    pop r12
+    pop rbx
+    ret
+
+# next_tok: rdi = buf, rsi = len, rdx = pos ptr,
+# rcx = out tok ptr, r8 = out tok len -> rax = 1/0.
+# Skips whitespace and #-to-end-of-line comments.
+yev_w27_next_tok:
+    mov r9, [rdx]
+.Lw27_nt_skip:
+    cmp r9, rsi
+    jae .Lw27_nt_none
+    movzx eax, byte ptr [rdi + r9]
+    cmp rax, 35
+    je .Lw27_nt_comment
+    cmp rax, 32
+    je .Lw27_nt_ws
+    cmp rax, 9
+    je .Lw27_nt_ws
+    cmp rax, 10
+    je .Lw27_nt_ws
+    cmp rax, 13
+    je .Lw27_nt_ws
+    jmp .Lw27_nt_start
+.Lw27_nt_ws:
+    inc r9
+    jmp .Lw27_nt_skip
+.Lw27_nt_comment:
+    cmp r9, rsi
+    jae .Lw27_nt_none
+    cmp byte ptr [rdi + r9], 10
+    je .Lw27_nt_skip
+    inc r9
+    jmp .Lw27_nt_comment
+.Lw27_nt_start:
+    lea rax, [rdi + r9]
+    mov [rcx], rax
+    xor r10d, r10d
+.Lw27_nt_scan:
+    cmp r9, rsi
+    jae .Lw27_nt_done
+    movzx eax, byte ptr [rdi + r9]
+    cmp rax, 32
+    je .Lw27_nt_done
+    cmp rax, 9
+    je .Lw27_nt_done
+    cmp rax, 10
+    je .Lw27_nt_done
+    cmp rax, 13
+    je .Lw27_nt_done
+    cmp rax, 35
+    je .Lw27_nt_done
+    inc r9
+    inc r10
+    jmp .Lw27_nt_scan
+.Lw27_nt_done:
+    mov [rdx], r9
+    mov [r8], r10
+    mov rax, 1
+    ret
+.Lw27_nt_none:
+    mov [rdx], r9
+    xor eax, eax
+    ret
+
+# parse_dec_signed: like parse_dec, optional leading '-'.
+yev_w27_parse_dec_signed:
+    test rsi, rsi
+    jz .Lw27_pds_bad
+    cmp byte ptr [rdi], 45
+    jne yev_w27_parse_dec
+    inc rdi
+    dec rsi
+    call yev_w27_parse_dec
+    cmp rax, -1
+    je .Lw27_pds_bad
+    neg rax
+    ret
+.Lw27_pds_bad:
+    mov rax, -1
+    ret
+
+# gai_load: (re)read /etc/gai.conf label/precedence/
+# scopev4 rules into yev_w27_gai_rules. Unknown keywords
+# (reload, ...) are skipped token-wise. Frame: file len
+# rsp+0, pos rsp+8, tok rsp+16/24, prefix rsp+32/40,
+# value rsp+48/56, kind rsp+64, entry rsp+72 (32).
+yev_w27_gai_load:
+    push rbx
+    push r12
+    sub rsp, 120
+    mov qword ptr [rip + yev_w27_gai_count], 0
+    lea rdi, [rip + .Lw27_path_gai]
+    lea rsi, [rsp]
+    call yev_w12_read_small_file
+    test rax, rax
+    jz .Lw27_gl_done
+    mov rbx, rax
+    mov r12, [rsp]
+    mov qword ptr [rsp + 8], 0
+.Lw27_gl_loop:
+    cmp qword ptr [rip + yev_w27_gai_count], 32
+    jae .Lw27_gl_finish
+    mov rdi, rbx
+    mov rsi, r12
+    lea rdx, [rsp + 8]
+    lea rcx, [rsp + 16]
+    lea r8, [rsp + 24]
+    call yev_w27_next_tok
+    test rax, rax
+    jz .Lw27_gl_finish
+    mov rdi, [rsp + 16]
+    mov rsi, [rsp + 24]
+    lea rdx, [rip + .Lw27_kw_label]
+    call yev_w27_tok_eq
+    test rax, rax
+    jnz .Lw27_gl_kind0
+    mov rdi, [rsp + 16]
+    mov rsi, [rsp + 24]
+    lea rdx, [rip + .Lw27_kw_prec]
+    call yev_w27_tok_eq
+    test rax, rax
+    jnz .Lw27_gl_kind1
+    mov rdi, [rsp + 16]
+    mov rsi, [rsp + 24]
+    lea rdx, [rip + .Lw27_kw_scopev4]
+    call yev_w27_tok_eq
+    test rax, rax
+    jz .Lw27_gl_loop
+    mov qword ptr [rsp + 64], 2
+    jmp .Lw27_gl_args
+.Lw27_gl_kind0:
+    mov qword ptr [rsp + 64], 0
+    jmp .Lw27_gl_args
+.Lw27_gl_kind1:
+    mov qword ptr [rsp + 64], 1
+.Lw27_gl_args:
+    mov rdi, rbx
+    mov rsi, r12
+    lea rdx, [rsp + 8]
+    lea rcx, [rsp + 32]
+    lea r8, [rsp + 40]
+    call yev_w27_next_tok
+    test rax, rax
+    jz .Lw27_gl_finish
+    mov rdi, rbx
+    mov rsi, r12
+    lea rdx, [rsp + 8]
+    lea rcx, [rsp + 48]
+    lea r8, [rsp + 56]
+    call yev_w27_next_tok
+    test rax, rax
+    jz .Lw27_gl_finish
+    # split prefix token at '/'
+    mov rcx, [rsp + 32]
+    xor edx, edx
+.Lw27_gl_slash:
+    cmp rdx, [rsp + 40]
+    jae .Lw27_gl_loop
+    cmp byte ptr [rcx + rdx], 47
+    je .Lw27_gl_have_slash
+    inc rdx
+    jmp .Lw27_gl_slash
+.Lw27_gl_have_slash:
+    mov [rsp + 104], rdx
+    mov rdi, rcx
+    mov rsi, rdx
+    lea rdx, [rsp + 72]
+    call yev_w12_parse_ip
+    test rax, rax
+    jz .Lw27_gl_loop
+    mov rdi, [rsp + 32]
+    add rdi, [rsp + 104]
+    inc rdi
+    mov rsi, [rsp + 40]
+    sub rsi, [rsp + 104]
+    dec rsi
+    call yev_w27_parse_dec
+    cmp rax, -1
+    je .Lw27_gl_loop
+    cmp rax, 128
+    ja .Lw27_gl_loop
+    mov [rsp + 112], rax
+    mov rdi, [rsp + 48]
+    mov rsi, [rsp + 56]
+    call yev_w27_parse_dec_signed
+    cmp rax, -1
+    je .Lw27_gl_value_check
+    jmp .Lw27_gl_store
+.Lw27_gl_value_check:
+    # -1 is also a legitimate value; accept it.
+    mov rax, -1
+.Lw27_gl_store:
+    mov rcx, [rip + yev_w27_gai_count]
+    lea r8, [rcx * 8]
+    shl r8, 3
+    lea r9, [rip + yev_w27_gai_rules]
+    add r9, r8
+    mov rcx, [rsp + 64]
+    mov [r9], rcx
+    mov rcx, [rsp + 112]
+    mov [r9 + 8], rcx
+    mov [r9 + 16], rax
+    lea rdi, [r9 + 24]
+    mov rsi, 16
+    push r9
+    call yev_w12_memzero
+    pop r9
+    cmp qword ptr [rsp + 72], 2
+    je .Lw27_gl_store_v4
+    lea rdi, [r9 + 24]
+    lea rsi, [rsp + 80]
+    mov rdx, 16
+    call yev_w12_memcpy
+    jmp .Lw27_gl_stored
+.Lw27_gl_store_v4:
+    mov byte ptr [r9 + 34], 255
+    mov byte ptr [r9 + 35], 255
+    lea rdi, [r9 + 36]
+    lea rsi, [rsp + 80]
+    mov rdx, 4
+    call yev_w12_memcpy
+    # IPv4 prefix length counts from the mapped base.
+    cmp qword ptr [r9 + 8], 32
+    ja .Lw27_gl_stored
+    add qword ptr [r9 + 8], 96
+.Lw27_gl_stored:
+    inc qword ptr [rip + yev_w27_gai_count]
+    jmp .Lw27_gl_loop
+.Lw27_gl_finish:
+    mov rdi, rbx
+    call yev_rt_free
+.Lw27_gl_done:
+    add rsp, 120
+    pop r12
+    pop rbx
+    ret
+
+# source_for: rdi = destination entry, rsi = out entry
+# -> rax = 1 when a UDP connect probe yields a usable
+# source address (no packet is sent), else 0.
+yev_w27_source_for:
+    push rbx
+    push r12
+    push r13
+    sub rsp, 48
+    mov rbx, rdi
+    mov r12, rsi
+    mov rax, 41
+    mov rdi, [rbx]
+    mov rsi, 2
+    xor edx, edx
+    syscall
+    test rax, rax
+    js .Lw27_sf_no
+    mov r13, rax
+    mov rdi, rbx
+    mov rsi, 9
+    mov rdx, rsp
+    call yev_w12_sockaddr
+    mov rdx, rax
+    mov rax, 42
+    mov rdi, r13
+    mov rsi, rsp
+    syscall
+    test rax, rax
+    jnz .Lw27_sf_close_no
+    mov rdi, r13
+    mov rsi, 51
+    mov rdx, r12
+    call yev_w12_peer_local
+    mov rbx, rax
+    mov rax, 3
+    mov rdi, r13
+    syscall
+    test rbx, rbx
+    jz .Lw27_sf_no
+    # unspecified source is not usable for matching
+    xor ecx, ecx
+.Lw27_sf_scan:
+    cmp rcx, 16
+    jae .Lw27_sf_no
+    cmp byte ptr [r12 + rcx + 8], 0
+    jne .Lw27_sf_yes
+    inc rcx
+    jmp .Lw27_sf_scan
+.Lw27_sf_yes:
+    mov rax, 1
+    jmp .Lw27_sf_ret
+.Lw27_sf_close_no:
+    mov rax, 3
+    mov rdi, r13
+    syscall
+.Lw27_sf_no:
+    xor eax, eax
+.Lw27_sf_ret:
+    add rsp, 48
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# common_prefix: rdi = entry A, rsi = entry B -> rax =
+# matching leading bits of the normalized addresses.
+yev_w27_common_prefix:
+    push rbx
+    push r12
+    sub rsp, 40
+    mov rbx, rdi
+    mov r12, rsi
+    mov rdi, rsp
+    mov rsi, 32
+    call yev_w12_memzero
+    cmp qword ptr [rbx], 2
+    je .Lw27_cp_a_v4
+    lea rdi, [rsp]
+    lea rsi, [rbx + 8]
+    mov rdx, 16
+    call yev_w12_memcpy
+    jmp .Lw27_cp_b
+.Lw27_cp_a_v4:
+    mov byte ptr [rsp + 10], 255
+    mov byte ptr [rsp + 11], 255
+    lea rdi, [rsp + 12]
+    lea rsi, [rbx + 8]
+    mov rdx, 4
+    call yev_w12_memcpy
+.Lw27_cp_b:
+    cmp qword ptr [r12], 2
+    je .Lw27_cp_b_v4
+    lea rdi, [rsp + 16]
+    lea rsi, [r12 + 8]
+    mov rdx, 16
+    call yev_w12_memcpy
+    jmp .Lw27_cp_count
+.Lw27_cp_b_v4:
+    mov byte ptr [rsp + 26], 255
+    mov byte ptr [rsp + 27], 255
+    lea rdi, [rsp + 28]
+    lea rsi, [r12 + 8]
+    mov rdx, 4
+    call yev_w12_memcpy
+.Lw27_cp_count:
+    xor eax, eax
+.Lw27_cp_loop:
+    cmp rax, 128
+    jae .Lw27_cp_done
+    mov rcx, rax
+    shr rcx, 3
+    movzx edx, byte ptr [rsp + rcx]
+    movzx r8d, byte ptr [rsp + rcx + 16]
+    mov rcx, rax
+    and rcx, 7
+    mov r9, 128
+    shr r9, cl
+    and rdx, r9
+    and r8, r9
+    cmp rdx, r8
+    jne .Lw27_cp_done
+    inc rax
+    jmp .Lw27_cp_loop
+.Lw27_cp_done:
+    add rsp, 40
+    pop r12
+    pop rbx
+    ret
+
+# key_cmp: rdi = key A, rsi = key B -> rax = -1 when A
+# sorts before B, 1 when after. Key qwords: +0 prec,
+# +8 label, +16 scope, +24 usable, +32 scope-match,
+# +40 label-match, +48 common-prefix, +56 original index.
+# RFC 6724 destination rules in order (deprecated/home
+# address flags are not exposed by the entry list).
+yev_w27_key_cmp:
+    mov rax, [rdi + 24]
+    cmp rax, [rsi + 24]
+    ja .Lw27_kc_before
+    jb .Lw27_kc_after
+    mov rax, [rdi + 32]
+    cmp rax, [rsi + 32]
+    ja .Lw27_kc_before
+    jb .Lw27_kc_after
+    mov rax, [rdi + 40]
+    cmp rax, [rsi + 40]
+    ja .Lw27_kc_before
+    jb .Lw27_kc_after
+    mov rax, [rdi]
+    cmp rax, [rsi]
+    jg .Lw27_kc_before
+    jl .Lw27_kc_after
+    mov rax, [rdi + 16]
+    cmp rax, [rsi + 16]
+    jl .Lw27_kc_before
+    jg .Lw27_kc_after
+    mov rax, [rdi + 48]
+    cmp rax, [rsi + 48]
+    ja .Lw27_kc_before
+    jb .Lw27_kc_after
+    mov rax, [rdi + 56]
+    cmp rax, [rsi + 56]
+    jb .Lw27_kc_before
+.Lw27_kc_after:
+    mov rax, 1
+    ret
+.Lw27_kc_before:
+    mov rax, -1
+    ret
+
+# sort_entries: rdi = list, rsi = count (<= 64). Stable
+# insertion sort by RFC 6724 keys with a source probe
+# per destination. Frame: class rsp+0 (32), src class
+# rsp+32 (32), src entry rsp+64 (32), tmp entry rsp+96,
+# tmp key rsp+128 (64).
+yev_w27_sort_entries:
+    cmp rsi, 2
+    jb .Lw27_se_ret0
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 208
+    mov rbx, rdi
+    mov r12, rsi
+    call yev_w27_gai_load
+    mov rax, r12
+    shl rax, 6
+    mov rdi, rax
+    call yev_rt_alloc_zero
+    mov r13, rax
+    xor r14d, r14d
+.Lw27_se_key_loop:
+    cmp r14, r12
+    jae .Lw27_se_sort_init
+    lea r8, [r14 * 4]
+    shl r8, 3
+    lea r15, [rbx + r8]
+    mov rdi, r15
+    mov rsi, rsp
+    call yev_w27_entry_class
+    lea r9, [r14 * 8]
+    shl r9, 3
+    lea r10, [r13 + r9]
+    mov rax, [rsp]
+    mov [r10], rax
+    mov rax, [rsp + 8]
+    mov [r10 + 8], rax
+    mov rax, [rsp + 16]
+    mov [r10 + 16], rax
+    mov rax, [rsp + 24]
+    mov [r10 + 24], rax
+    mov [r10 + 56], r14
+    mov rdi, r15
+    lea rsi, [rsp + 64]
+    call yev_w27_source_for
+    test rax, rax
+    jz .Lw27_se_key_next
+    lea rdi, [rsp + 64]
+    lea rsi, [rsp + 32]
+    call yev_w27_entry_class
+    lea r9, [r14 * 8]
+    shl r9, 3
+    lea r10, [r13 + r9]
+    mov rax, [rsp + 48]
+    cmp rax, [r10 + 16]
+    jne .Lw27_se_label_match
+    mov qword ptr [r10 + 32], 1
+.Lw27_se_label_match:
+    mov rax, [rsp + 40]
+    cmp rax, [r10 + 8]
+    jne .Lw27_se_common
+    mov qword ptr [r10 + 40], 1
+.Lw27_se_common:
+    mov rdi, r15
+    lea rsi, [rsp + 64]
+    call yev_w27_common_prefix
+    lea r9, [r14 * 8]
+    shl r9, 3
+    mov [r13 + r9 + 48], rax
+.Lw27_se_key_next:
+    inc r14
+    jmp .Lw27_se_key_loop
+.Lw27_se_sort_init:
+    mov r14, 1
+.Lw27_se_outer:
+    cmp r14, r12
+    jae .Lw27_se_done
+    lea r8, [r14 * 4]
+    shl r8, 3
+    lea rdi, [rsp + 96]
+    lea rsi, [rbx + r8]
+    mov rdx, 32
+    call yev_w12_memcpy
+    lea r9, [r14 * 8]
+    shl r9, 3
+    lea rdi, [rsp + 128]
+    lea rsi, [r13 + r9]
+    mov rdx, 64
+    call yev_w12_memcpy
+    mov r15, r14
+.Lw27_se_inner:
+    test r15, r15
+    jz .Lw27_se_place
+    lea rax, [r15 - 1]
+    lea r9, [rax * 8]
+    shl r9, 3
+    lea rdi, [rsp + 128]
+    lea rsi, [r13 + r9]
+    call yev_w27_key_cmp
+    cmp rax, -1
+    jne .Lw27_se_place
+    # shift entry/key at r15-1 up to r15
+    lea rax, [r15 - 1]
+    lea r8, [rax * 4]
+    shl r8, 3
+    lea rdi, [rbx + r8 + 32]
+    lea rsi, [rbx + r8]
+    mov rdx, 32
+    call yev_w12_memcpy
+    lea rax, [r15 - 1]
+    lea r9, [rax * 8]
+    shl r9, 3
+    lea rdi, [r13 + r9 + 64]
+    lea rsi, [r13 + r9]
+    mov rdx, 64
+    call yev_w12_memcpy
+    dec r15
+    jmp .Lw27_se_inner
+.Lw27_se_place:
+    lea r8, [r15 * 4]
+    shl r8, 3
+    lea rdi, [rbx + r8]
+    lea rsi, [rsp + 96]
+    mov rdx, 32
+    call yev_w12_memcpy
+    lea r9, [r15 * 8]
+    shl r9, 3
+    lea rdi, [r13 + r9]
+    lea rsi, [rsp + 128]
+    mov rdx, 64
+    call yev_w12_memcpy
+    inc r14
+    jmp .Lw27_se_outer
+.Lw27_se_done:
+    mov rdi, r13
+    call yev_rt_free
+    add rsp, 208
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+.Lw27_se_ret0:
+    ret
+
+# net_sort_addresses: space-separated IP literals ->
+# the same literals in getaddrinfo (RFC 6724) order.
+# "" when any token is not an IP literal or > 64 tokens.
+# Frame: list rsp+0 (64*32), out rsp+2048 (4096).
+    .globl yev_rt_net_sort_addresses
+yev_rt_net_sort_addresses:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 6184
+    call yev_w13_str
+    mov rbx, rax
+    mov r12, rdx
+    xor r13d, r13d
+    xor ecx, ecx
+.Lw27_sa_tok:
+    cmp rcx, r12
+    jae .Lw27_sa_sort
+    cmp byte ptr [rbx + rcx], 32
+    je .Lw27_sa_ws
+    cmp byte ptr [rbx + rcx], 9
+    jne .Lw27_sa_start
+.Lw27_sa_ws:
+    inc rcx
+    jmp .Lw27_sa_tok
+.Lw27_sa_start:
+    cmp r13, 64
+    jae .Lw27_sa_bad
+    mov r8, rcx
+.Lw27_sa_scan:
+    cmp rcx, r12
+    jae .Lw27_sa_have
+    cmp byte ptr [rbx + rcx], 32
+    je .Lw27_sa_have
+    cmp byte ptr [rbx + rcx], 9
+    je .Lw27_sa_have
+    inc rcx
+    jmp .Lw27_sa_scan
+.Lw27_sa_have:
+    lea rdi, [rbx + r8]
+    mov rsi, rcx
+    sub rsi, r8
+    lea rdx, [r13 * 4]
+    shl rdx, 3
+    add rdx, rsp
+    push rcx
+    call yev_w12_parse_ip
+    pop rcx
+    test rax, rax
+    jz .Lw27_sa_bad
+    inc r13
+    jmp .Lw27_sa_tok
+.Lw27_sa_sort:
+    mov rdi, rsp
+    mov rsi, r13
+    call yev_w27_sort_entries
+    lea r14, [rsp + 2048]
+    mov r15, r14
+    xor ecx, ecx
+.Lw27_sa_fmt:
+    cmp rcx, r13
+    jae .Lw27_sa_make
+    test rcx, rcx
+    jz .Lw27_sa_fmt_one
+    mov byte ptr [r15], 32
+    inc r15
+.Lw27_sa_fmt_one:
+    lea r8, [rcx * 4]
+    shl r8, 3
+    lea rdi, [rsp + r8]
+    mov rsi, r15
+    xor edx, edx
+    push rcx
+    call yev_w12_format_entry
+    pop rcx
+    add r15, rax
+    inc rcx
+    jmp .Lw27_sa_fmt
+.Lw27_sa_make:
+    mov rdi, r14
+    mov rsi, r15
+    sub rsi, r14
+    call yev_rt_string_from
+    jmp .Lw27_sa_ret
+.Lw27_sa_bad:
+    mov qword ptr [rip + yev_w12_last_error], 22
+    call yev_w11_empty_string
+.Lw27_sa_ret:
+    add rsp, 6184
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# ---- NSS ----
+# nss_config: rdi = out buf (1024) -> rax = length of
+# the normalized hosts: line from /etc/nsswitch.conf
+# (modules and [STATUS=action] criteria, single spaces),
+# or the glibc default when the file/line is absent.
+yev_w27_nss_config:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 40
+    mov rbx, rdi
+    mov rsi, 1024
+    call yev_w12_memzero
+    lea rdi, [rip + .Lw27_path_nsswitch]
+    lea rsi, [rsp]
+    call yev_w12_read_small_file
+    test rax, rax
+    jz .Lw27_nc_default
+    mov r12, rax
+    mov r13, [rsp]
+    xor r14d, r14d
+.Lw27_nc_line:
+    cmp r14, r13
+    jae .Lw27_nc_notfound
+    # skip leading whitespace on the line
+    mov rcx, r14
+.Lw27_nc_lead:
+    cmp rcx, r13
+    jae .Lw27_nc_notfound
+    movzx eax, byte ptr [r12 + rcx]
+    cmp rax, 32
+    je .Lw27_nc_lead_next
+    cmp rax, 9
+    je .Lw27_nc_lead_next
+    jmp .Lw27_nc_word
+.Lw27_nc_lead_next:
+    inc rcx
+    jmp .Lw27_nc_lead
+.Lw27_nc_word:
+    cmp rax, 10
+    je .Lw27_nc_next_line
+    cmp rax, 35
+    je .Lw27_nc_skip_line
+    lea rdi, [r12 + rcx]
+    mov r8, rcx
+.Lw27_nc_word_scan:
+    cmp rcx, r13
+    jae .Lw27_nc_word_done
+    movzx eax, byte ptr [r12 + rcx]
+    cmp rax, 32
+    je .Lw27_nc_word_done
+    cmp rax, 9
+    je .Lw27_nc_word_done
+    cmp rax, 58
+    je .Lw27_nc_word_done
+    cmp rax, 10
+    je .Lw27_nc_word_done
+    inc rcx
+    jmp .Lw27_nc_word_scan
+.Lw27_nc_word_done:
+    mov rsi, rcx
+    sub rsi, r8
+    lea rdx, [rip + .Lw27_kw_hosts]
+    push rcx
+    call yev_w27_tok_eq
+    pop rcx
+    test rax, rax
+    jz .Lw27_nc_skip_line_from
+    # expect optional ws then ':'
+.Lw27_nc_colon_ws:
+    cmp rcx, r13
+    jae .Lw27_nc_notfound
+    movzx eax, byte ptr [r12 + rcx]
+    cmp rax, 32
+    je .Lw27_nc_colon_next
+    cmp rax, 9
+    je .Lw27_nc_colon_next
+    jmp .Lw27_nc_colon
+.Lw27_nc_colon_next:
+    inc rcx
+    jmp .Lw27_nc_colon_ws
+.Lw27_nc_colon:
+    cmp rax, 58
+    jne .Lw27_nc_skip_line_from
+    inc rcx
+    # copy rest of line, collapsing whitespace, to out
+    xor r15d, r15d
+    xor r8d, r8d
+.Lw27_nc_copy:
+    cmp rcx, r13
+    jae .Lw27_nc_copied
+    movzx eax, byte ptr [r12 + rcx]
+    cmp rax, 10
+    je .Lw27_nc_copied
+    cmp rax, 35
+    je .Lw27_nc_copied
+    cmp rax, 32
+    je .Lw27_nc_copy_ws
+    cmp rax, 9
+    je .Lw27_nc_copy_ws
+    cmp rax, 13
+    je .Lw27_nc_copy_ws
+    test r8, r8
+    jz .Lw27_nc_copy_char
+    test r15, r15
+    jz .Lw27_nc_copy_char
+    cmp r15, 1022
+    jae .Lw27_nc_copied
+    mov byte ptr [rbx + r15], 32
+    inc r15
+.Lw27_nc_copy_char:
+    xor r8d, r8d
+    cmp r15, 1023
+    jae .Lw27_nc_copied
+    mov [rbx + r15], al
+    inc r15
+    inc rcx
+    jmp .Lw27_nc_copy
+.Lw27_nc_copy_ws:
+    mov r8, 1
+    inc rcx
+    jmp .Lw27_nc_copy
+.Lw27_nc_copied:
+    test r15, r15
+    jz .Lw27_nc_notfound
+    mov rdi, r12
+    push r15
+    call yev_rt_free
+    pop rax
+    jmp .Lw27_nc_ret
+.Lw27_nc_skip_line_from:
+    mov r14, rcx
+.Lw27_nc_skip_line:
+    cmp r14, r13
+    jae .Lw27_nc_notfound
+    cmp byte ptr [r12 + r14], 10
+    je .Lw27_nc_next_line
+    inc r14
+    jmp .Lw27_nc_skip_line
+.Lw27_nc_next_line:
+    inc r14
+    jmp .Lw27_nc_line
+.Lw27_nc_notfound:
+    mov rdi, r12
+    call yev_rt_free
+.Lw27_nc_default:
+    lea rsi, [rip + .Lw27_nss_default]
+    xor ecx, ecx
+.Lw27_nc_default_copy:
+    movzx eax, byte ptr [rsi + rcx]
+    test rax, rax
+    jz .Lw27_nc_default_done
+    mov [rbx + rcx], al
+    inc rcx
+    jmp .Lw27_nc_default_copy
+.Lw27_nc_default_done:
+    mov rax, rcx
+.Lw27_nc_ret:
+    add rsp, 40
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+    .globl yev_rt_net_nss_hosts
+yev_rt_net_nss_hosts:
+    sub rsp, 1048
+    lea rdi, [rsp + 8]
+    call yev_w27_nss_config
+    lea rdi, [rsp + 8]
+    mov rsi, rax
+    call yev_rt_string_from
+    add rsp, 1048
+    ret
+
+# myhostname: rdi = name ptr, rsi = len, rdx = list,
+# rcx = want -> rax = count. The local hostname (and
+# localhost) resolves to loopback, as nss-myhostname.
+yev_w27_myhostname:
+    push rbx
+    push r12
+    push r13
+    push r14
+    sub rsp, 456
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14, rcx
+    mov rax, 63
+    lea rdi, [rsp + 40]
+    syscall
+    test rax, rax
+    jnz .Lw27_mh_none
+    lea r8, [rsp + 105]
+    xor ecx, ecx
+.Lw27_mh_len:
+    cmp byte ptr [r8 + rcx], 0
+    je .Lw27_mh_compare
+    inc rcx
+    cmp rcx, 64
+    jb .Lw27_mh_len
+.Lw27_mh_compare:
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r8
+    push rcx
+    push r8
+    call yev_w12_name_eq_ci
+    pop r8
+    pop rcx
+    test rax, rax
+    jnz .Lw27_mh_match
+    # first label of the hostname
+    xor edx, edx
+.Lw27_mh_label:
+    cmp rdx, rcx
+    jae .Lw27_mh_none
+    cmp byte ptr [r8 + rdx], 46
+    je .Lw27_mh_label_cmp
+    inc rdx
+    jmp .Lw27_mh_label
+.Lw27_mh_label_cmp:
+    mov rdi, rbx
+    mov rsi, r12
+    mov rcx, rdx
+    mov rdx, r8
+    call yev_w12_name_eq_ci
+    test rax, rax
+    jz .Lw27_mh_none
+.Lw27_mh_match:
+    xor eax, eax
+    push rax
+    cmp r14, 2
+    je .Lw27_mh_v4
+    lea rdi, [rsp + 8]
+    mov rsi, 32
+    call yev_w12_memzero
+    mov qword ptr [rsp + 8], 10
+    mov byte ptr [rsp + 31], 1
+    mov rdi, r13
+    xor esi, esi
+    lea rdx, [rsp + 8]
+    mov rcx, r14
+    call yev_w12_add_entry
+    mov [rsp], rax
+    cmp r14, 10
+    je .Lw27_mh_done_pop
+.Lw27_mh_v4:
+    lea rdi, [rsp + 8]
+    mov rsi, 32
+    call yev_w12_memzero
+    mov qword ptr [rsp + 8], 2
+    mov byte ptr [rsp + 16], 127
+    mov byte ptr [rsp + 19], 1
+    mov rdi, r13
+    mov rsi, [rsp]
+    lea rdx, [rsp + 8]
+    mov rcx, r14
+    call yev_w12_add_entry
+    mov [rsp], rax
+.Lw27_mh_done_pop:
+    pop rax
+    jmp .Lw27_mh_ret
+.Lw27_mh_none:
+    xor eax, eax
+.Lw27_mh_ret:
+    add rsp, 456
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# mdns_resolve: rdi = name ptr, rsi = len, rdx = list,
+# rcx = want, r8 = mode (0 both, 4, 6) -> rax = count,
+# rdx = NSS status (0 success, 1 notfound, 2 unavail).
+# One-shot mDNS (RFC 6762) query to 224.0.0.251 /
+# ff02::fb port 5353 with the QU bit, collecting A/AAAA
+# answers (and additionals) naming the query.
+# Frame: query rsp+0 (512), resp rsp+512 (2048),
+# dest rsp+2560, entry rsp+2592, namebuf rsp+2624,
+# slots rsp+2880 count, +2888 pass, +2896 fd, +2904
+# qlen, +2912 resp len, +2920 questions, +2928
+# records, +2936 got-response, +2944 timeval,
+# +2960 family, +2968 recv count, +2976 offset,
+# +2984 record type, +2992 rdlen, +3000 name len.
+yev_w27_mdns_resolve:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 3072
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14, rcx
+    mov r15, r8
+    mov qword ptr [rsp + 2880], 0
+    mov qword ptr [rsp + 2888], 0
+    mov qword ptr [rsp + 2936], 0
+    cmp r12, 253
+    ja .Lw27_md_unavail
+.Lw27_md_family:
+    cmp qword ptr [rsp + 2888], 2
+    jae .Lw27_md_finish
+    # family for this pass: pass 0 = IPv4, pass 1 = IPv6
+    mov rax, 2
+    cmp qword ptr [rsp + 2888], 0
+    je .Lw27_md_fam_have
+    mov rax, 10
+.Lw27_md_fam_have:
+    mov [rsp + 2960], rax
+    cmp r15, 4
+    je .Lw27_md_mode4
+    cmp r15, 6
+    je .Lw27_md_mode6
+    jmp .Lw27_md_want
+.Lw27_md_mode4:
+    cmp rax, 2
+    jne .Lw27_md_next_family
+    jmp .Lw27_md_want
+.Lw27_md_mode6:
+    cmp rax, 10
+    jne .Lw27_md_next_family
+.Lw27_md_want:
+    test r14, r14
+    jz .Lw27_md_build
+    cmp r14, [rsp + 2960]
+    jne .Lw27_md_next_family
+.Lw27_md_build:
+    # query header: id 0, flags 0, qdcount 1
+    mov rdi, rsp
+    mov rsi, 512
+    call yev_w12_memzero
+    mov byte ptr [rsp + 5], 1
+    mov rcx, 12
+    xor r8d, r8d
+    mov r9, r12
+    test r9, r9
+    jz .Lw27_md_unavail
+    cmp byte ptr [rbx + r9 - 1], 46
+    jne .Lw27_md_labels
+    dec r9
+.Lw27_md_labels:
+    cmp r8, r9
+    jae .Lw27_md_qtype
+    mov r10, r8
+.Lw27_md_label_scan:
+    cmp r10, r9
+    jae .Lw27_md_label_have
+    cmp byte ptr [rbx + r10], 46
+    je .Lw27_md_label_have
+    inc r10
+    jmp .Lw27_md_label_scan
+.Lw27_md_label_have:
+    mov rax, r10
+    sub rax, r8
+    test rax, rax
+    jz .Lw27_md_unavail
+    cmp rax, 63
+    ja .Lw27_md_unavail
+    mov [rsp + rcx], al
+    inc rcx
+    xor r11d, r11d
+.Lw27_md_label_copy:
+    cmp r11, rax
+    jae .Lw27_md_label_done
+    lea rdx, [r8 + r11]
+    movzx edx, byte ptr [rbx + rdx]
+    mov [rsp + rcx], dl
+    inc rcx
+    inc r11
+    jmp .Lw27_md_label_copy
+.Lw27_md_label_done:
+    lea r8, [r10 + 1]
+    jmp .Lw27_md_labels
+.Lw27_md_qtype:
+    mov byte ptr [rsp + rcx], 0
+    inc rcx
+    cmp qword ptr [rsp + 2960], 2
+    je .Lw27_md_qtype_a
+    mov byte ptr [rsp + rcx + 1], 28
+    jmp .Lw27_md_qclass
+.Lw27_md_qtype_a:
+    mov byte ptr [rsp + rcx + 1], 1
+.Lw27_md_qclass:
+    mov byte ptr [rsp + rcx + 2], 128
+    mov byte ptr [rsp + rcx + 3], 1
+    add rcx, 4
+    mov [rsp + 2904], rcx
+    # socket
+    mov rax, 41
+    mov rdi, [rsp + 2960]
+    mov rsi, 2
+    xor edx, edx
+    syscall
+    test rax, rax
+    js .Lw27_md_next_family
+    mov [rsp + 2896], rax
+    # multicast TTL 255 + receive timeout 1s
+    mov qword ptr [rsp + 2944], 255
+    mov rax, 54
+    mov rdi, [rsp + 2896]
+    xor esi, esi
+    mov rdx, 33
+    cmp qword ptr [rsp + 2960], 2
+    je .Lw27_md_ttl
+    mov rsi, 41
+    mov rdx, 18
+.Lw27_md_ttl:
+    lea r10, [rsp + 2944]
+    mov r8, 4
+    syscall
+    mov qword ptr [rsp + 2944], 1
+    mov qword ptr [rsp + 2944 + 8], 0
+    mov rax, 54
+    mov rdi, [rsp + 2896]
+    mov rsi, 1
+    mov rdx, 20
+    lea r10, [rsp + 2944]
+    mov r8, 16
+    syscall
+    # destination sockaddr
+    lea rdi, [rsp + 2560]
+    mov rsi, 32
+    call yev_w12_memzero
+    mov rax, [rsp + 2960]
+    mov [rsp + 2560], al
+    mov byte ptr [rsp + 2562], 20
+    mov byte ptr [rsp + 2563], 233
+    cmp qword ptr [rsp + 2960], 2
+    je .Lw27_md_dest4
+    mov byte ptr [rsp + 2568], 255
+    mov byte ptr [rsp + 2569], 2
+    mov byte ptr [rsp + 2582], 251
+    mov r9, 28
+    jmp .Lw27_md_send
+.Lw27_md_dest4:
+    mov byte ptr [rsp + 2564], 224
+    mov byte ptr [rsp + 2567], 251
+    mov r9, 16
+.Lw27_md_send:
+    mov rax, 44
+    mov rdi, [rsp + 2896]
+    mov rsi, rsp
+    mov rdx, [rsp + 2904]
+    xor r10d, r10d
+    lea r8, [rsp + 2560]
+    syscall
+    cmp rax, [rsp + 2904]
+    jne .Lw27_md_close_family
+    mov qword ptr [rsp + 2968], 0
+.Lw27_md_recv:
+    cmp qword ptr [rsp + 2968], 8
+    jae .Lw27_md_close_family
+    inc qword ptr [rsp + 2968]
+    mov rax, 45
+    mov rdi, [rsp + 2896]
+    lea rsi, [rsp + 512]
+    mov rdx, 2048
+    xor r10d, r10d
+    xor r8d, r8d
+    xor r9d, r9d
+    syscall
+    cmp rax, -4
+    je .Lw27_md_recv
+    test rax, rax
+    js .Lw27_md_close_family
+    cmp rax, 12
+    jb .Lw27_md_recv
+    mov [rsp + 2912], rax
+    movzx eax, byte ptr [rsp + 514]
+    and rax, 128
+    jz .Lw27_md_recv
+    mov qword ptr [rsp + 2936], 1
+    # shorten timeout for further responses
+    mov qword ptr [rsp + 2944], 0
+    mov qword ptr [rsp + 2944 + 8], 250000
+    mov rax, 54
+    mov rdi, [rsp + 2896]
+    mov rsi, 1
+    mov rdx, 20
+    lea r10, [rsp + 2944]
+    mov r8, 16
+    syscall
+    # records = an + ns + ar; skip questions first
+    movzx eax, byte ptr [rsp + 516]
+    shl rax, 8
+    movzx ecx, byte ptr [rsp + 517]
+    or rax, rcx
+    mov [rsp + 2920], rax
+    movzx eax, byte ptr [rsp + 518]
+    shl rax, 8
+    movzx ecx, byte ptr [rsp + 519]
+    or rax, rcx
+    mov [rsp + 2928], rax
+    movzx eax, byte ptr [rsp + 520]
+    shl rax, 8
+    movzx ecx, byte ptr [rsp + 521]
+    or rax, rcx
+    add [rsp + 2928], rax
+    movzx eax, byte ptr [rsp + 522]
+    shl rax, 8
+    movzx ecx, byte ptr [rsp + 523]
+    or rax, rcx
+    add [rsp + 2928], rax
+    mov qword ptr [rsp + 2976], 12
+.Lw27_md_skip_q:
+    lea rdi, [rsp + 512]
+    mov rsi, [rsp + 2912]
+    mov rdx, [rsp + 2976]
+    call yev_w12_dns_skip_name
+    cmp rax, -1
+    je .Lw27_md_recv
+    add rax, 4
+    mov [rsp + 2976], rax
+    dec qword ptr [rsp + 2920]
+    jmp .Lw27_md_skip_q
+.Lw27_md_records:
+    cmp qword ptr [rsp + 2928], 0
+    je .Lw27_md_recv
+    dec qword ptr [rsp + 2928]
+    lea rdi, [rsp + 512]
+    mov rsi, [rsp + 2912]
+    mov rdx, [rsp + 2976]
+    lea rcx, [rsp + 2624]
+    mov r8, 256
+    call yev_w12_dns_decode_name
+    cmp rax, -1
+    je .Lw27_md_recv
+    mov [rsp + 3000], rax
+    lea rdi, [rsp + 512]
+    mov rsi, [rsp + 2912]
+    mov rdx, [rsp + 2976]
+    call yev_w12_dns_skip_name
+    cmp rax, -1
+    je .Lw27_md_recv
+    mov [rsp + 2976], rax
+    mov rax, [rsp + 2976]
+    add rax, 10
+    cmp rax, [rsp + 2912]
+    ja .Lw27_md_recv
+    lea r8, [rsp + 512]
+    add r8, [rsp + 2976]
+    movzx eax, byte ptr [r8]
+    shl rax, 8
+    movzx ecx, byte ptr [r8 + 1]
+    or rax, rcx
+    mov [rsp + 2984], rax
+    movzx eax, byte ptr [r8 + 8]
+    shl rax, 8
+    movzx ecx, byte ptr [r8 + 9]
+    or rax, rcx
+    mov [rsp + 2992], rax
+    add qword ptr [rsp + 2976], 10
+    mov rax, [rsp + 2976]
+    add rax, [rsp + 2992]
+    cmp rax, [rsp + 2912]
+    ja .Lw27_md_recv
+    # name must match the query
+    lea rdi, [rsp + 2624]
+    mov rsi, [rsp + 3000]
+    mov rdx, rbx
+    mov rcx, r12
+    call yev_w12_name_eq_ci
+    test rax, rax
+    jz .Lw27_md_skip_rdata
+    cmp qword ptr [rsp + 2984], 1
+    je .Lw27_md_rec_a
+    cmp qword ptr [rsp + 2984], 28
+    je .Lw27_md_rec_aaaa
+    jmp .Lw27_md_skip_rdata
+.Lw27_md_rec_a:
+    cmp qword ptr [rsp + 2992], 4
+    jne .Lw27_md_skip_rdata
+    lea rdi, [rsp + 2592]
+    mov rsi, 32
+    call yev_w12_memzero
+    mov qword ptr [rsp + 2592], 2
+    lea rdi, [rsp + 2600]
+    lea rsi, [rsp + 512]
+    add rsi, [rsp + 2976]
+    mov rdx, 4
+    call yev_w12_memcpy
+    jmp .Lw27_md_add
+.Lw27_md_rec_aaaa:
+    cmp qword ptr [rsp + 2992], 16
+    jne .Lw27_md_skip_rdata
+    lea rdi, [rsp + 2592]
+    mov rsi, 32
+    call yev_w12_memzero
+    mov qword ptr [rsp + 2592], 10
+    lea rdi, [rsp + 2600]
+    lea rsi, [rsp + 512]
+    add rsi, [rsp + 2976]
+    mov rdx, 16
+    call yev_w12_memcpy
+.Lw27_md_add:
+    mov rdi, r13
+    mov rsi, [rsp + 2880]
+    lea rdx, [rsp + 2592]
+    mov rcx, r14
+    call yev_w12_add_entry
+    mov [rsp + 2880], rax
+.Lw27_md_skip_rdata:
+    mov rax, [rsp + 2992]
+    add [rsp + 2976], rax
+    jmp .Lw27_md_records
+.Lw27_md_close_family:
+    mov rax, 3
+    mov rdi, [rsp + 2896]
+    syscall
+.Lw27_md_next_family:
+    inc qword ptr [rsp + 2888]
+    jmp .Lw27_md_family
+.Lw27_md_finish:
+    mov rax, [rsp + 2880]
+    test rax, rax
+    jnz .Lw27_md_success
+    cmp qword ptr [rsp + 2936], 0
+    jne .Lw27_md_notfound
+    # no response at all: notfound for .local semantics;
+    # send failures also land here (module unavailable
+    # would need per-family tracking; notfound is the
+    # nss-mdns answer for an unanswered .local query).
+.Lw27_md_notfound:
+    mov rax, [rsp + 2880]
+    mov rdx, 1
+    jmp .Lw27_md_ret
+.Lw27_md_success:
+    mov rdx, 0
+    jmp .Lw27_md_ret
+.Lw27_md_unavail:
+    xor eax, eax
+    mov rdx, 2
+.Lw27_md_ret:
+    add rsp, 3072
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# parse_actions: rdi = ptr inside [...], rsi = len,
+# rdx = actions (4 qwords, in/out), rcx = neg slot ptr
+# (2 qwords: status or -1, action). Criteria are
+# [!]STATUS=return|continue separated by whitespace.
+yev_w27_parse_actions:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 40
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14, rcx
+    mov qword ptr [rsp], 0
+.Lw27_pa_loop:
+    mov rdi, rbx
+    mov rsi, r12
+    lea rdx, [rsp]
+    lea rcx, [rsp + 8]
+    lea r8, [rsp + 16]
+    call yev_w27_next_tok
+    test rax, rax
+    jz .Lw27_pa_done
+    mov r15, [rsp + 8]
+    mov rcx, [rsp + 16]
+    xor r8d, r8d
+    cmp byte ptr [r15], 33
+    jne .Lw27_pa_status
+    mov r8, 1
+    inc r15
+    dec rcx
+.Lw27_pa_status:
+    mov [rsp + 24], r8
+    # split at '='
+    xor edx, edx
+.Lw27_pa_eq:
+    cmp rdx, rcx
+    jae .Lw27_pa_loop
+    cmp byte ptr [r15 + rdx], 61
+    je .Lw27_pa_have_eq
+    inc rdx
+    jmp .Lw27_pa_eq
+.Lw27_pa_have_eq:
+    mov [rsp + 32], rdx
+    mov [rsp + 8], r15
+    mov [rsp + 16], rcx
+    # status id in r15 (reuse after saving ptr/len)
+    mov rdi, [rsp + 8]
+    mov rsi, rdx
+    lea rdx, [rip + .Lw27_st_success]
+    call yev_w27_tok_eq
+    test rax, rax
+    jnz .Lw27_pa_st0
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 32]
+    lea rdx, [rip + .Lw27_st_notfound]
+    call yev_w27_tok_eq
+    test rax, rax
+    jnz .Lw27_pa_st1
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 32]
+    lea rdx, [rip + .Lw27_st_unavail]
+    call yev_w27_tok_eq
+    test rax, rax
+    jnz .Lw27_pa_st2
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 32]
+    lea rdx, [rip + .Lw27_st_tryagain]
+    call yev_w27_tok_eq
+    test rax, rax
+    jz .Lw27_pa_loop
+    mov r15, 3
+    jmp .Lw27_pa_action
+.Lw27_pa_st0:
+    xor r15d, r15d
+    jmp .Lw27_pa_action
+.Lw27_pa_st1:
+    mov r15, 1
+    jmp .Lw27_pa_action
+.Lw27_pa_st2:
+    mov r15, 2
+.Lw27_pa_action:
+    mov rdi, [rsp + 8]
+    add rdi, [rsp + 32]
+    inc rdi
+    mov rsi, [rsp + 16]
+    sub rsi, [rsp + 32]
+    dec rsi
+    lea rdx, [rip + .Lw27_act_return]
+    push r15
+    call yev_w27_tok_eq
+    pop r15
+    test rax, rax
+    jnz .Lw27_pa_act1
+    mov rdi, [rsp + 8]
+    add rdi, [rsp + 32]
+    inc rdi
+    mov rsi, [rsp + 16]
+    sub rsi, [rsp + 32]
+    dec rsi
+    lea rdx, [rip + .Lw27_act_continue]
+    push r15
+    call yev_w27_tok_eq
+    pop r15
+    test rax, rax
+    jz .Lw27_pa_loop
+    mov rax, 2
+    jmp .Lw27_pa_store
+.Lw27_pa_act1:
+    mov rax, 1
+.Lw27_pa_store:
+    cmp qword ptr [rsp + 24], 0
+    jne .Lw27_pa_neg
+    mov [r13 + r15 * 8], rax
+    jmp .Lw27_pa_loop
+.Lw27_pa_neg:
+    mov [r14], r15
+    mov [r14 + 8], rax
+    jmp .Lw27_pa_loop
+.Lw27_pa_done:
+    add rsp, 40
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# nss_resolve: rdi = name ptr, rsi = len, rdx = list,
+# rcx = want -> rax = count. Walks the hosts: modules
+# in order with glibc action semantics (default:
+# SUCCESS=return, others continue). files/compat read
+# /etc/hosts, dns uses the search-domain resolver
+# without /etc/hosts candidate leakage, myhostname maps
+# the local hostname to loopback, mdns* queries mDNS;
+# every other module (resolve, nis, ldap, sss, db, ...)
+# is UNAVAIL here, so its [UNAVAIL=...] action decides.
+# Frame: cfg rsp+0 (1024), temp list rsp+1024 (512),
+# slots rsp+1536: +1536 cfg len, +1544 pos, +1552 mod
+# ptr, +1560 mod len, +1568 saved pos, +1576 tok ptr,
+# +1584 tok len, +1592 status, +1600 temp count,
+# actions rsp+1616 (32), neg rsp+1648 (16).
+yev_w27_nss_resolve:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 1688
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14, rcx
+    xor r15d, r15d
+    mov rdi, rsp
+    call yev_w27_nss_config
+    mov [rsp + 1536], rax
+    mov qword ptr [rsp + 1544], 0
+.Lw27_ns_module:
+    mov rdi, rsp
+    mov rsi, [rsp + 1536]
+    lea rdx, [rsp + 1544]
+    lea rcx, [rsp + 1552]
+    lea r8, [rsp + 1560]
+    call yev_w27_next_tok
+    test rax, rax
+    jz .Lw27_ns_done
+    # a stray bracket token with no module: skip it
+    mov rax, [rsp + 1552]
+    cmp byte ptr [rax], 91
+    je .Lw27_ns_module
+    mov qword ptr [rsp + 1616], 0
+    mov qword ptr [rsp + 1624], 0
+    mov qword ptr [rsp + 1632], 0
+    mov qword ptr [rsp + 1640], 0
+    mov qword ptr [rsp + 1648], -1
+    mov qword ptr [rsp + 1656], 0
+.Lw27_ns_actions:
+    mov rax, [rsp + 1544]
+    mov [rsp + 1568], rax
+    mov rdi, rsp
+    mov rsi, [rsp + 1536]
+    lea rdx, [rsp + 1544]
+    lea rcx, [rsp + 1576]
+    lea r8, [rsp + 1584]
+    call yev_w27_next_tok
+    test rax, rax
+    jz .Lw27_ns_execute
+    mov rax, [rsp + 1576]
+    cmp byte ptr [rax], 91
+    jne .Lw27_ns_no_action
+    # parse inside [...] from the token start to ']'
+    mov rcx, rax
+    sub rcx, rsp
+    mov rdx, rcx
+.Lw27_ns_bracket_scan:
+    cmp rdx, [rsp + 1536]
+    jae .Lw27_ns_bracket_have
+    cmp byte ptr [rsp + rdx], 93
+    je .Lw27_ns_bracket_have
+    inc rdx
+    jmp .Lw27_ns_bracket_scan
+.Lw27_ns_bracket_have:
+    mov [rsp + 1544], rdx
+    cmp rdx, [rsp + 1536]
+    jae .Lw27_ns_bracket_parse
+    inc qword ptr [rsp + 1544]
+.Lw27_ns_bracket_parse:
+    lea rdi, [rax + 1]
+    mov rsi, rdx
+    sub rsi, rcx
+    dec rsi
+    lea rdx, [rsp + 1616]
+    lea rcx, [rsp + 1648]
+    call yev_w27_parse_actions
+    jmp .Lw27_ns_actions
+.Lw27_ns_no_action:
+    mov rax, [rsp + 1568]
+    mov [rsp + 1544], rax
+.Lw27_ns_execute:
+    mov qword ptr [rsp + 1600], 0
+    mov qword ptr [rsp + 1592], 2
+    # files / compat
+    mov rdi, [rsp + 1552]
+    mov rsi, [rsp + 1560]
+    lea rdx, [rip + .Lw27_mod_files]
+    call yev_w27_tok_eq
+    test rax, rax
+    jnz .Lw27_ns_files
+    mov rdi, [rsp + 1552]
+    mov rsi, [rsp + 1560]
+    lea rdx, [rip + .Lw27_mod_compat]
+    call yev_w27_tok_eq
+    test rax, rax
+    jnz .Lw27_ns_files
+    mov rdi, [rsp + 1552]
+    mov rsi, [rsp + 1560]
+    lea rdx, [rip + .Lw27_mod_dns]
+    call yev_w27_tok_eq
+    test rax, rax
+    jnz .Lw27_ns_dns
+    mov rdi, [rsp + 1552]
+    mov rsi, [rsp + 1560]
+    lea rdx, [rip + .Lw27_mod_myhostname]
+    call yev_w27_tok_eq
+    test rax, rax
+    jnz .Lw27_ns_myhostname
+    # mdns family: mode/minimal encoded in a slot
+    mov qword ptr [rsp + 1664], -1
+    mov qword ptr [rsp + 1672], 0
+    mov rdi, [rsp + 1552]
+    mov rsi, [rsp + 1560]
+    lea rdx, [rip + .Lw27_mod_mdns]
+    call yev_w27_tok_eq
+    test rax, rax
+    jnz .Lw27_ns_mdns_both
+    mov rdi, [rsp + 1552]
+    mov rsi, [rsp + 1560]
+    lea rdx, [rip + .Lw27_mod_mdns4]
+    call yev_w27_tok_eq
+    test rax, rax
+    jnz .Lw27_ns_mdns_4
+    mov rdi, [rsp + 1552]
+    mov rsi, [rsp + 1560]
+    lea rdx, [rip + .Lw27_mod_mdns6]
+    call yev_w27_tok_eq
+    test rax, rax
+    jnz .Lw27_ns_mdns_6
+    mov rdi, [rsp + 1552]
+    mov rsi, [rsp + 1560]
+    lea rdx, [rip + .Lw27_mod_mdns4min]
+    call yev_w27_tok_eq
+    test rax, rax
+    jnz .Lw27_ns_mdns_4min
+    mov rdi, [rsp + 1552]
+    mov rsi, [rsp + 1560]
+    lea rdx, [rip + .Lw27_mod_mdns6min]
+    call yev_w27_tok_eq
+    test rax, rax
+    jnz .Lw27_ns_mdns_6min
+    mov rdi, [rsp + 1552]
+    mov rsi, [rsp + 1560]
+    lea rdx, [rip + .Lw27_mod_mdnsmin]
+    call yev_w27_tok_eq
+    test rax, rax
+    jz .Lw27_ns_evaluate
+    mov qword ptr [rsp + 1664], 0
+    mov qword ptr [rsp + 1672], 1
+    jmp .Lw27_ns_mdns_run
+.Lw27_ns_mdns_both:
+    mov qword ptr [rsp + 1664], 0
+    jmp .Lw27_ns_mdns_run
+.Lw27_ns_mdns_4:
+    mov qword ptr [rsp + 1664], 4
+    jmp .Lw27_ns_mdns_run
+.Lw27_ns_mdns_6:
+    mov qword ptr [rsp + 1664], 6
+    jmp .Lw27_ns_mdns_run
+.Lw27_ns_mdns_4min:
+    mov qword ptr [rsp + 1664], 4
+    mov qword ptr [rsp + 1672], 1
+    jmp .Lw27_ns_mdns_run
+.Lw27_ns_mdns_6min:
+    mov qword ptr [rsp + 1664], 6
+    mov qword ptr [rsp + 1672], 1
+.Lw27_ns_mdns_run:
+    cmp qword ptr [rsp + 1672], 0
+    je .Lw27_ns_mdns_query
+    # minimal: only .local names are ours; anything else
+    # is UNAVAIL so the next module still runs.
+    mov rax, r12
+    test rax, rax
+    jz .Lw27_ns_evaluate
+    cmp byte ptr [rbx + rax - 1], 46
+    jne .Lw27_ns_local_check
+    dec rax
+.Lw27_ns_local_check:
+    cmp rax, 6
+    jbe .Lw27_ns_evaluate
+    lea rdi, [rbx + rax - 6]
+    mov rsi, 6
+    lea rdx, [rip + .Lw27_str_dotlocal]
+    call yev_w27_tok_eq
+    test rax, rax
+    jz .Lw27_ns_evaluate
+.Lw27_ns_mdns_query:
+    mov rdi, rbx
+    mov rsi, r12
+    lea rdx, [rsp + 1024]
+    mov rcx, r14
+    mov r8, [rsp + 1664]
+    call yev_w27_mdns_resolve
+    mov [rsp + 1600], rax
+    mov [rsp + 1592], rdx
+    jmp .Lw27_ns_merge
+.Lw27_ns_files:
+    mov rdi, rbx
+    mov rsi, r12
+    lea rdx, [rsp + 1024]
+    mov rcx, r14
+    call yev_w12_hosts_resolve
+    mov [rsp + 1600], rax
+    jmp .Lw27_ns_status_from_count
+.Lw27_ns_dns:
+    mov qword ptr [rip + yev_w27_dns_no_files], 1
+    mov rdi, rbx
+    mov rsi, r12
+    lea rdx, [rsp + 1024]
+    mov rcx, r14
+    call yev_w13_resolve_search
+    mov qword ptr [rip + yev_w27_dns_no_files], 0
+    mov [rsp + 1600], rax
+    jmp .Lw27_ns_status_from_count
+.Lw27_ns_myhostname:
+    mov rdi, rbx
+    mov rsi, r12
+    lea rdx, [rsp + 1024]
+    mov rcx, r14
+    call yev_w27_myhostname
+    mov [rsp + 1600], rax
+.Lw27_ns_status_from_count:
+    cmp qword ptr [rsp + 1600], 0
+    je .Lw27_ns_notfound
+    mov qword ptr [rsp + 1592], 0
+    jmp .Lw27_ns_merge
+.Lw27_ns_notfound:
+    mov qword ptr [rsp + 1592], 1
+.Lw27_ns_merge:
+    xor ecx, ecx
+.Lw27_ns_merge_loop:
+    cmp rcx, [rsp + 1600]
+    jae .Lw27_ns_evaluate
+    lea r8, [rcx * 4]
+    shl r8, 3
+    lea rdx, [rsp + 1024]
+    add rdx, r8
+    mov rdi, r13
+    mov rsi, r15
+    push rcx
+    mov rcx, r14
+    call yev_w12_add_entry
+    pop rcx
+    mov r15, rax
+    inc rcx
+    jmp .Lw27_ns_merge_loop
+.Lw27_ns_evaluate:
+    mov rax, [rsp + 1592]
+    mov rax, [rsp + rax * 8 + 1616]
+    test rax, rax
+    jnz .Lw27_ns_action
+    cmp qword ptr [rsp + 1648], -1
+    je .Lw27_ns_default_action
+    mov rax, [rsp + 1648]
+    cmp rax, [rsp + 1592]
+    je .Lw27_ns_default_action
+    mov rax, [rsp + 1656]
+    jmp .Lw27_ns_action
+.Lw27_ns_default_action:
+    cmp qword ptr [rsp + 1592], 0
+    je .Lw27_ns_done
+    jmp .Lw27_ns_module
+.Lw27_ns_action:
+    cmp rax, 1
+    je .Lw27_ns_done
+    jmp .Lw27_ns_module
+.Lw27_ns_done:
+    mov rax, r15
+    add rsp, 1688
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# ---- unbound sockets ----
+# sock_open: rdi = family (2/4 IPv4, 10/6 IPv6),
+# rsi = kind (1 stream, 2 datagram) -> fd or -1. The
+# socket is unbound/unconnected: options such as
+# IPV6_V6ONLY, SO_REUSEPORT and SO_REUSEADDR can be set
+# before sock_bind / sock_connect.
+    .globl yev_rt_sock_open
+yev_rt_sock_open:
+    cmp rdi, 4
+    je .Lw27_so_v4
+    cmp rdi, 6
+    je .Lw27_so_v6
+    cmp rdi, 2
+    je .Lw27_so_kind
+    cmp rdi, 10
+    je .Lw27_so_kind
+    jmp .Lw27_so_bad
+.Lw27_so_v4:
+    mov rdi, 2
+    jmp .Lw27_so_kind
+.Lw27_so_v6:
+    mov rdi, 10
+.Lw27_so_kind:
+    cmp rsi, 1
+    je .Lw27_so_call
+    cmp rsi, 2
+    je .Lw27_so_call
+    jmp .Lw27_so_bad
+.Lw27_so_call:
+    mov rax, 41
+    xor edx, edx
+    syscall
+    test rax, rax
+    js .Lw27_so_err
+    ret
+.Lw27_so_err:
+    call yev_w12_set_err
+    mov rax, -1
+    ret
+.Lw27_so_bad:
+    mov qword ptr [rip + yev_w12_last_error], 22
+    mov rax, -1
+    ret
+
+# sock_bind: rdi = fd, rsi = &String host ("" = any
+# address of the socket family), rdx = port -> Bool.
+# On failure the fd stays open with its options intact.
+    .globl yev_rt_sock_bind
+yev_rt_sock_bind:
+    cmp rdi, 0
+    jl .Lw27_sb_bad
+    cmp rdx, 0
+    jl .Lw27_sb_bad
+    cmp rdx, 65535
+    jg .Lw27_sb_bad
+    push rbx
+    push r12
+    push r13
+    sub rsp, 560
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    call yev_w12_sock_family
+    test rax, rax
+    jz .Lw27_sb_fail
+    mov [rsp + 544], rax
+    mov rdi, r12
+    call yev_w13_str
+    test rdx, rdx
+    jnz .Lw27_sb_resolve
+    lea rdi, [rsp + 8]
+    mov rsi, 32
+    call yev_w12_memzero
+    mov rax, [rsp + 544]
+    mov [rsp + 8], rax
+    jmp .Lw27_sb_bind
+.Lw27_sb_resolve:
+    mov rdi, r12
+    lea rsi, [rsp + 8]
+    mov rdx, [rsp + 544]
+    call yev_w12_resolve
+    test rax, rax
+    jz .Lw27_sb_noaddr
+.Lw27_sb_bind:
+    lea rdi, [rsp + 8]
+    mov rsi, r13
+    lea rdx, [rsp + 512]
+    call yev_w12_sockaddr
+    mov rdx, rax
+    mov rax, 49
+    mov rdi, rbx
+    lea rsi, [rsp + 512]
+    syscall
+    test rax, rax
+    jnz .Lw27_sb_err
+    mov rax, 1
+    jmp .Lw27_sb_ret
+.Lw27_sb_err:
+    call yev_w12_set_err
+    xor eax, eax
+    jmp .Lw27_sb_ret
+.Lw27_sb_noaddr:
+    mov qword ptr [rip + yev_w12_last_error], 2
+.Lw27_sb_fail:
+    xor eax, eax
+.Lw27_sb_ret:
+    add rsp, 560
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.Lw27_sb_bad:
+    mov qword ptr [rip + yev_w12_last_error], 22
+    xor eax, eax
+    ret
+
+# sock_listen: rdi = fd, rsi = backlog -> Bool.
+    .globl yev_rt_sock_listen
+yev_rt_sock_listen:
+    cmp rdi, 0
+    jl .Lw27_sl_bad
+    cmp rsi, 0
+    jl .Lw27_sl_bad
+    cmp rsi, 4096
+    jle .Lw27_sl_call
+    mov rsi, 4096
+.Lw27_sl_call:
+    test rsi, rsi
+    jnz .Lw27_sl_sys
+    mov rsi, 1
+.Lw27_sl_sys:
+    mov rax, 50
+    syscall
+    test rax, rax
+    jnz .Lw27_sl_err
+    mov rax, 1
+    ret
+.Lw27_sl_err:
+    call yev_w12_set_err
+    xor eax, eax
+    ret
+.Lw27_sl_bad:
+    mov qword ptr [rip + yev_w12_last_error], 22
+    xor eax, eax
+    ret
+
+# sock_connect: rdi = fd, rsi = &String host, rdx = port
+# -> Bool. Resolves in the socket family and tries each
+# address on this fd (options set pre-connect apply);
+# failed attempts are aggregated like a dial's.
+    .globl yev_rt_sock_connect
+yev_rt_sock_connect:
+    cmp rdi, 0
+    jl .Lw27_sc_bad
+    cmp rdx, 0
+    jl .Lw27_sc_bad
+    cmp rdx, 65535
+    jg .Lw27_sc_bad
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 560
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    call yev_w27_conn_err_reset
+    mov rdi, rbx
+    call yev_w12_sock_family
+    test rax, rax
+    jz .Lw27_sc_fail
+    mov rdi, r12
+    lea rsi, [rsp + 8]
+    mov rdx, rax
+    call yev_w12_resolve
+    test rax, rax
+    jz .Lw27_sc_noaddr
+    mov r14, rax
+    xor r15d, r15d
+.Lw27_sc_try:
+    cmp r15, r14
+    jae .Lw27_sc_fail
+    lea r8, [r15 * 4]
+    shl r8, 3
+    lea rdi, [rsp + r8 + 8]
+    mov rsi, r13
+    lea rdx, [rsp + 512]
+    push r8
+    call yev_w12_sockaddr
+    pop r8
+    mov rdx, rax
+    mov rax, 42
+    mov rdi, rbx
+    lea rsi, [rsp + 512]
+    syscall
+    test rax, rax
+    jz .Lw27_sc_ok
+    call yev_w12_set_err
+    lea r8, [r15 * 4]
+    shl r8, 3
+    lea rdi, [rsp + r8 + 8]
+    mov rsi, r13
+    mov rdx, [rip + yev_w12_last_error]
+    call yev_w27_conn_err_record
+    inc r15
+    jmp .Lw27_sc_try
+.Lw27_sc_ok:
+    mov rax, 1
+    jmp .Lw27_sc_ret
+.Lw27_sc_noaddr:
+    mov qword ptr [rip + yev_w12_last_error], 2
+.Lw27_sc_fail:
+    xor eax, eax
+.Lw27_sc_ret:
+    add rsp, 560
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.Lw27_sc_bad:
+    mov qword ptr [rip + yev_w12_last_error], 22
+    xor eax, eax
+    ret
+
+# udp_recv_batch_from: like udp_recv_batch, but every
+# datagram carries its sender:
+# "hostlen:host port len:data;..." (binary-safe data;
+# std decodes to List<UdpPacket>). The recorded peer is
+# still the last datagram's sender.
+    .globl yev_rt_udp_recv_batch_from
+yev_rt_udp_recv_batch_from:
+    cmp rdi, 0
+    jl .Lw27_ubf_empty
+    cmp rsi, 1
+    jl .Lw27_ubf_bad
+    cmp rsi, 16
+    jg .Lw27_ubf_bad
+    cmp rdx, 1
+    jl .Lw27_ubf_bad
+    cmp rdx, 65536
+    jg .Lw27_ubf_bad
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 160
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov rax, r12
+    imul rax, r13
+    lea rdi, [rax + 2048]
+    call yev_rt_alloc_zero
+    mov r14, rax
+    lea r15, [r14 + 2048]
+    xor ecx, ecx
+.Lw27_ubf_build:
+    cmp rcx, r12
+    jae .Lw27_ubf_call
+    lea r8, [rcx * 8]
+    shl r8, 3
+    lea r9, [r14 + r8]
+    lea r10, [r14 + 1024]
+    lea r10, [r10 + rcx * 8]
+    lea r10, [r10 + rcx * 8]
+    mov rax, rcx
+    imul rax, r13
+    lea rax, [r15 + rax]
+    mov [r10], rax
+    mov [r10 + 8], r13
+    lea rax, [r14 + 1280]
+    lea rax, [rax + rcx * 8]
+    lea rax, [rax + rcx * 8]
+    lea rax, [rax + rcx * 8]
+    lea rax, [rax + rcx * 8]
+    mov [r9], rax
+    mov dword ptr [r9 + 8], 28
+    mov [r9 + 16], r10
+    mov qword ptr [r9 + 24], 1
+    inc rcx
+    jmp .Lw27_ubf_build
+.Lw27_ubf_call:
+    mov rax, 299
+    mov rdi, rbx
+    mov rsi, r14
+    mov rdx, r12
+    mov r10, 65536
+    xor r8d, r8d
+    syscall
+    cmp rax, -4
+    je .Lw27_ubf_call
+    test rax, rax
+    js .Lw27_ubf_err
+    mov [rsp + 48], rax
+    dec rax
+    lea r8, [rax * 8]
+    shl r8, 2
+    lea rsi, [r14 + 1280]
+    add rsi, r8
+    mov rdi, rbx
+    call yev_w12_peer_record
+    mov rax, r13
+    add rax, 80
+    imul rax, r12
+    mov rdi, rax
+    call yev_rt_alloc_zero
+    mov [rsp + 56], rax
+    mov r15, rax
+    xor ecx, ecx
+.Lw27_ubf_encode:
+    cmp rcx, [rsp + 48]
+    jae .Lw27_ubf_make
+    mov [rsp + 32], rcx
+    # sender entry from sockaddr slot rcx
+    lea r8, [rcx * 8]
+    shl r8, 2
+    lea rdi, [r14 + 1280]
+    add rdi, r8
+    lea rsi, [rsp + 64]
+    call yev_w12_entry_from_sa
+    mov [rsp + 96], rdx
+    lea rdi, [rsp + 64]
+    lea rsi, [rsp + 104]
+    mov rdx, 1
+    call yev_w12_format_entry
+    mov [rsp + 40], rax
+    mov rdi, r15
+    mov rsi, rax
+    call yev_w12_append_dec
+    mov r15, rax
+    mov byte ptr [r15], 58
+    inc r15
+    mov rdi, r15
+    lea rsi, [rsp + 104]
+    mov rdx, [rsp + 40]
+    call yev_w12_memcpy
+    add r15, [rsp + 40]
+    mov byte ptr [r15], 32
+    inc r15
+    mov rdi, r15
+    mov rsi, [rsp + 96]
+    cmp rsi, 0
+    jge .Lw27_ubf_port
+    xor esi, esi
+.Lw27_ubf_port:
+    call yev_w12_append_dec
+    mov r15, rax
+    mov byte ptr [r15], 32
+    inc r15
+    mov rcx, [rsp + 32]
+    lea r8, [rcx * 8]
+    shl r8, 3
+    mov eax, [r14 + r8 + 56]
+    mov [rsp + 24], rax
+    mov rdi, r15
+    mov rsi, rax
+    call yev_w12_append_dec
+    mov r15, rax
+    mov byte ptr [r15], 58
+    inc r15
+    mov rcx, [rsp + 32]
+    mov rax, rcx
+    imul rax, r13
+    lea rsi, [r14 + 2048]
+    add rsi, rax
+    mov rdi, r15
+    mov rdx, [rsp + 24]
+    cmp rdx, r13
+    jbe .Lw27_ubf_copy
+    mov rdx, r13
+.Lw27_ubf_copy:
+    push rdx
+    call yev_w12_memcpy
+    pop rdx
+    add r15, rdx
+    mov byte ptr [r15], 59
+    inc r15
+    mov rcx, [rsp + 32]
+    inc rcx
+    jmp .Lw27_ubf_encode
+.Lw27_ubf_make:
+    mov rdi, [rsp + 56]
+    mov rsi, r15
+    sub rsi, rdi
+    call yev_rt_string_from
+    mov r15, rax
+    mov rdi, [rsp + 56]
+    call yev_rt_free
+    mov rdi, r14
+    call yev_rt_free
+    mov rax, r15
+    jmp .Lw27_ubf_ret
+.Lw27_ubf_err:
+    call yev_w12_set_err
+    mov rdi, r14
+    call yev_rt_free
+    call yev_w11_empty_string
+.Lw27_ubf_ret:
+    add rsp, 160
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.Lw27_ubf_bad:
+    mov qword ptr [rip + yev_w12_last_error], 22
+.Lw27_ubf_empty:
+    jmp yev_w11_empty_string
+
+    .section .rodata
+.Lw27_path_nsswitch: .asciz "/etc/nsswitch.conf"
+.Lw27_path_gai: .asciz "/etc/gai.conf"
+.Lw27_nss_default: .asciz "dns [!UNAVAIL=return] files"
+.Lw27_kw_hosts: .asciz "hosts"
+.Lw27_kw_label: .asciz "label"
+.Lw27_kw_prec: .asciz "precedence"
+.Lw27_kw_scopev4: .asciz "scopev4"
+.Lw27_mod_files: .asciz "files"
+.Lw27_mod_compat: .asciz "compat"
+.Lw27_mod_dns: .asciz "dns"
+.Lw27_mod_myhostname: .asciz "myhostname"
+.Lw27_mod_mdns: .asciz "mdns"
+.Lw27_mod_mdns4: .asciz "mdns4"
+.Lw27_mod_mdns6: .asciz "mdns6"
+.Lw27_mod_mdns4min: .asciz "mdns4_minimal"
+.Lw27_mod_mdns6min: .asciz "mdns6_minimal"
+.Lw27_mod_mdnsmin: .asciz "mdns_minimal"
+.Lw27_str_dotlocal: .asciz ".local"
+.Lw27_st_success: .asciz "success"
+.Lw27_st_notfound: .asciz "notfound"
+.Lw27_st_unavail: .asciz "unavail"
+.Lw27_st_tryagain: .asciz "tryagain"
+.Lw27_act_return: .asciz "return"
+.Lw27_act_continue: .asciz "continue"
+    .section .bss
+    .align 8
+yev_w27_conn_err_len: .zero 8
+yev_w27_conn_err_buf: .zero 2048
+yev_w27_dns_no_files: .zero 8
+yev_w27_gai_count: .zero 8
+yev_w27_gai_rules: .zero 2048
+    .text
 
 # ---- tcp_info ----
 
@@ -12912,6 +16103,14 @@ yev_rt_io_statvfs:
 # directory's entries, and the same plus delete-self/move-self
 # for the path itself. The kernel queues events; a full queue
 # yields an IN_Q_OVERFLOW (mask 16384) record.
+# io_thread_id: OS thread id (gettid syscall 186);
+# the main thread's id equals the pid (closure27-e).
+    .globl yev_rt_io_thread_id
+yev_rt_io_thread_id:
+    mov rax, 186
+    syscall
+    ret
+
     .globl yev_rt_io_watch_open
 yev_rt_io_watch_open:
     push rbx
@@ -13186,7 +16385,242 @@ yev_rt_sanitize_ptr:
     ret
 .Lsan_fail:
     lea rdi, [rip + .Lmsg_sanitize]
-    call yev_rt_die
+    call yev_rt_die_fatal
     .section .rodata
 .Lmsg_sanitize: .asciz "sanitizer: null or misaligned box pointer"
+    .text
+
+# ---- closure26-d: ECN marking on a live UDP socket ----
+# udp_set_ecn: rdi = fd, rsi = TOS/Traffic-Class byte -> Bool.
+    .globl yev_rt_udp_set_ecn
+yev_rt_udp_set_ecn:
+    cmp rdi, 0
+    jl .L26_se_fail
+    cmp rsi, 0
+    jl .L26_se_fail
+    cmp rsi, 255
+    jg .L26_se_fail
+    push rbx
+    push r12
+    mov rbx, rdi
+    mov r12, rsi
+    call yev_w12_sock_family
+    cmp rax, 2
+    je .L26_se_v4
+    cmp rax, 10
+    je .L26_se_v6
+    xor eax, eax
+    pop r12
+    pop rbx
+    ret
+.L26_se_v4:
+    mov rdi, rbx
+    xor esi, esi
+    mov rdx, 1
+    mov rcx, r12
+    call yev_w12_set_opt
+    pop r12
+    pop rbx
+    ret
+.L26_se_v6:
+    mov rdi, rbx
+    xor esi, esi
+    mov rdx, 1
+    mov rcx, r12
+    call yev_w12_set_opt
+    mov rdi, rbx
+    mov rsi, 41
+    mov rdx, 67
+    mov rcx, r12
+    call yev_w12_set_opt
+    pop r12
+    pop rbx
+    ret
+.L26_se_fail:
+    xor eax, eax
+    ret
+    .globl yev_rt_udp_get_ecn
+yev_rt_udp_get_ecn:
+    cmp rdi, 0
+    jl .L26_ge_fail
+    push rbx
+    mov rbx, rdi
+    call yev_w12_sock_family
+    cmp rax, 2
+    je .L26_ge_v4
+    cmp rax, 10
+    je .L26_ge_v6
+    mov rax, -1
+    pop rbx
+    ret
+.L26_ge_v4:
+    mov rdi, rbx
+    xor esi, esi
+    mov rdx, 1
+    call yev_w12_get_opt
+    pop rbx
+    ret
+.L26_ge_v6:
+    mov rdi, rbx
+    mov rsi, 41
+    mov rdx, 67
+    call yev_w12_get_opt
+    pop rbx
+    ret
+.L26_ge_fail:
+    mov rax, -1
+    ret
+    .globl yev_rt_udp_set_recv_ecn
+yev_rt_udp_set_recv_ecn:
+    cmp rdi, 0
+    jl .L26_sre_fail
+    push rbx
+    push r12
+    mov rbx, rdi
+    mov r12, rsi
+    and r12, 1
+    call yev_w12_sock_family
+    cmp rax, 2
+    je .L26_sre_v4
+    cmp rax, 10
+    je .L26_sre_v6
+    xor eax, eax
+    pop r12
+    pop rbx
+    ret
+.L26_sre_v4:
+    mov rdi, rbx
+    xor esi, esi
+    mov rdx, 13
+    mov rcx, r12
+    call yev_w12_set_opt
+    pop r12
+    pop rbx
+    ret
+.L26_sre_v6:
+    mov rdi, rbx
+    xor esi, esi
+    mov rdx, 13
+    mov rcx, r12
+    call yev_w12_set_opt
+    mov rdi, rbx
+    mov rsi, 41
+    mov rdx, 66
+    mov rcx, r12
+    call yev_w12_set_opt
+    pop r12
+    pop rbx
+    ret
+.L26_sre_fail:
+    xor eax, eax
+    ret
+    .globl yev_rt_udp_last_recv_ecn
+yev_rt_udp_last_recv_ecn:
+    mov rax, [rip + yev26_last_recv_ecn]
+    dec rax
+    ret
+# udp_recv_from_ecn: recvmsg with control buffer; records
+# sender + received ECN codepoint. "" on error/timeout.
+    .globl yev_rt_udp_recv_from_ecn
+yev_rt_udp_recv_from_ecn:
+    cmp rdi, 0
+    jl yev_w11_empty_string
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 256
+    mov rbx, rdi
+    mov edi, 65536
+    call yev_rt_alloc_zero
+    mov r12, rax
+.L26_re_again:
+    lea rax, [rsp + 128]
+    mov [rsp + 64], rax
+    mov qword ptr [rsp + 72], 28
+    lea rax, [rsp + 160]
+    mov [rsp + 80], rax
+    mov qword ptr [rsp + 88], 1
+    lea rax, [rsp + 192]
+    mov [rsp + 96], rax
+    mov qword ptr [rsp + 104], 64
+    mov qword ptr [rsp + 112], 0
+    mov [rsp + 160], r12
+    mov qword ptr [rsp + 168], 65536
+    mov rax, 47
+    mov rdi, rbx
+    lea rsi, [rsp + 64]
+    xor edx, edx
+    syscall
+    cmp rax, -4
+    je .L26_re_again
+    test rax, rax
+    js .L26_re_err
+    mov r13, rax
+    mov qword ptr [rip + yev26_last_recv_ecn], 0
+    mov r14, [rsp + 104]
+    lea r15, [rsp + 192]
+.L26_re_cmsg:
+    cmp r14, 16
+    jl .L26_re_peer
+    mov rax, [r15]
+    cmp rax, 16
+    jl .L26_re_peer
+    cmp rax, r14
+    jg .L26_re_peer
+    mov ecx, [r15 + 8]
+    mov edx, [r15 + 12]
+    cmp ecx, 0
+    jne .L26_re_cmsg_v6
+    cmp edx, 1
+    jne .L26_re_cmsg_next
+    jmp .L26_re_cmsg_hit
+.L26_re_cmsg_v6:
+    cmp ecx, 41
+    jne .L26_re_cmsg_next
+    cmp edx, 67
+    jne .L26_re_cmsg_next
+.L26_re_cmsg_hit:
+    cmp rax, 17
+    jl .L26_re_cmsg_next
+    mov eax, [r15 + 16]
+    and eax, 3
+    inc eax
+    mov [rip + yev26_last_recv_ecn], rax
+.L26_re_cmsg_next:
+    mov rax, [r15]
+    add rax, 7
+    and rax, -8
+    add r15, rax
+    sub r14, rax
+    jmp .L26_re_cmsg
+.L26_re_peer:
+    mov rdi, rbx
+    lea rsi, [rsp + 128]
+    call yev_w12_peer_record
+    mov rdi, r12
+    mov rsi, r13
+    call yev_rt_string_from
+    mov r14, rax
+    mov rdi, r12
+    call yev_rt_free
+    mov rax, r14
+    jmp .L26_re_ret
+.L26_re_err:
+    call yev_w12_set_err
+    mov rdi, r12
+    call yev_rt_free
+    call yev_w11_empty_string
+.L26_re_ret:
+    add rsp, 256
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+    .section .bss
+    .align 8
+yev26_last_recv_ecn: .zero 8
     .text
