@@ -36,6 +36,13 @@
 //     before it is stored or shown.
 
 // ---- platforms ----
+//
+// Adapter status (closure36-c): DECISION/MODEL LAYER in
+// std. The Tasks app imports this unit and its Android
+// bridge feeds real lifecycle/permission/settings events
+// into that app's contract, which is the one wired consumer;
+// there is no generic mobile runtime that runs an arbitrary
+// YEV app on Android, and no iOS adapter at all.
 const MOB_PLATFORM_UNKNOWN: Int = 0;
 const MOB_PLATFORM_ANDROID: Int = 1;
 const MOB_PLATFORM_IOS: Int = 2;

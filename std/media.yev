@@ -11148,3 +11148,676 @@ fn media_jpeg_encode_hierarchical_progressive_dct_planes(width: Int, height: Int
     }
     return media_jpeg_encode_hierarchical_dct_sampled(width, height, components, precision, arithmetic, quality, &hs, &vs, samples);
 }
+
+// ---- GIF (closure batch 34 track B, yev.media 20.14) ----
+// GIF87a/89a decode: global/local colour tables, interlace,
+// graphic-control transparency and delay, comment/plain-text/
+// application extensions skipped, first frame composited on the
+// logical screen (later frames counted by media_gif_info, not
+// composited -- animation compositing stays a named remainder).
+// Encode: exact palette when the canvas uses <= 256 colours,
+// otherwise a 3-3-2 colour cube; LZW with code-size growth and
+// clear-code reset at 4096 entries. Malformed input fails closed
+// (None / empty), never a partial canvas.
+
+struct MediaGifInfo {
+    ok: Bool,
+    width: Int,
+    height: Int,
+    frames: Int,
+    loop_count: Int,
+    first_delay_ms: Int,
+    has_transparency: Bool
+}
+
+fn media_gif_info_bad() -> MediaGifInfo {
+    return MediaGifInfo { ok: false, width: 0, height: 0,
+        frames: 0, loop_count: 0 - 1, first_delay_ms: 0,
+        has_transparency: false };
+}
+
+fn media_gif_is_gif(data: &String) -> Bool {
+    if data.len() < 13 {
+        return false;
+    }
+    if data.byte_at(0) != 71 || data.byte_at(1) != 73
+        || data.byte_at(2) != 70 || data.byte_at(3) != 56 {
+        return false;
+    }
+    let v = data.byte_at(4);
+    return (v == 55 || v == 57) && data.byte_at(5) == 97;
+}
+
+// Skip a sub-block chain starting at pos; -1 when truncated.
+fn media_gif_skip_blocks(data: &String, pos: Int) -> Int {
+    var p = pos;
+    while true {
+        if p >= data.len() {
+            return 0 - 1;
+        }
+        let n = data.byte_at(p);
+        p = p + 1;
+        if n == 0 {
+            return p;
+        }
+        p = p + n;
+        if p > data.len() {
+            return 0 - 1;
+        }
+    }
+    return 0 - 1;
+}
+
+fn media_gif_info(data: &String) -> MediaGifInfo {
+    if !media_gif_is_gif(data) {
+        return media_gif_info_bad();
+    }
+    let w = media_read_u16le(data, 6);
+    let h = media_read_u16le(data, 8);
+    if w <= 0 || h <= 0 {
+        return media_gif_info_bad();
+    }
+    let packed = data.byte_at(10);
+    var pos = 13;
+    if (packed & 128) != 0 {
+        pos = pos + 3 * (1 << ((packed & 7) + 1));
+    }
+    if pos > data.len() {
+        return media_gif_info_bad();
+    }
+    var frames = 0;
+    var loop_count = 0 - 1;
+    var first_delay = 0;
+    var has_trans = false;
+    var seen_gce = false;
+    while pos < data.len() {
+        let marker = data.byte_at(pos);
+        if marker == 59 {
+            break;
+        }
+        if marker == 33 {
+            if pos + 2 > data.len() {
+                return media_gif_info_bad();
+            }
+            let label = data.byte_at(pos + 1);
+            if label == 249 {
+                // Graphic control: block size 4.
+                if pos + 8 > data.len()
+                    || data.byte_at(pos + 2) != 4 {
+                    return media_gif_info_bad();
+                }
+                let gpacked = data.byte_at(pos + 3);
+                if (gpacked & 1) != 0 {
+                    has_trans = true;
+                }
+                if !seen_gce {
+                    first_delay = media_read_u16le(data, pos + 4)
+                        * 10;
+                    seen_gce = true;
+                }
+                pos = media_gif_skip_blocks(data, pos + 2);
+            } else if label == 255 {
+                // Application: 11-byte id then sub-blocks;
+                // NETSCAPE2.0 carries the loop count.
+                if pos + 3 > data.len()
+                    || data.byte_at(pos + 2) != 11
+                    || pos + 14 > data.len() {
+                    return media_gif_info_bad();
+                }
+                var is_netscape = true;
+                let name = "NETSCAPE2.0";
+                var i = 0;
+                while i < 11 {
+                    if data.byte_at(pos + 3 + i)
+                        != name.byte_at(i) {
+                        is_netscape = false;
+                    }
+                    i = i + 1;
+                }
+                if is_netscape && pos + 19 <= data.len()
+                    && data.byte_at(pos + 14) == 3
+                    && data.byte_at(pos + 15) == 1 {
+                    loop_count = media_read_u16le(data, pos + 16);
+                }
+                pos = media_gif_skip_blocks(data, pos + 2);
+            } else {
+                pos = media_gif_skip_blocks(data, pos + 2);
+            }
+            if pos < 0 {
+                return media_gif_info_bad();
+            }
+        } else if marker == 44 {
+            if pos + 10 > data.len() {
+                return media_gif_info_bad();
+            }
+            let ipacked = data.byte_at(pos + 9);
+            var p = pos + 10;
+            if (ipacked & 128) != 0 {
+                p = p + 3 * (1 << ((ipacked & 7) + 1));
+            }
+            if p >= data.len() {
+                return media_gif_info_bad();
+            }
+            // LZW minimum code size byte, then sub-blocks.
+            pos = media_gif_skip_blocks(data, p + 1);
+            if pos < 0 {
+                return media_gif_info_bad();
+            }
+            frames = frames + 1;
+        } else {
+            return media_gif_info_bad();
+        }
+    }
+    if frames == 0 {
+        return media_gif_info_bad();
+    }
+    return MediaGifInfo { ok: true, width: w, height: h,
+        frames: frames, loop_count: loop_count,
+        first_delay_ms: first_delay,
+        has_transparency: has_trans };
+}
+
+// LZW-decode the first image's index stream. Returns indices in
+// stored (possibly interlaced) order, or empty on any defect.
+fn media_gif_lzw_decode(data: &String, pos: Int,
+                        min_code: Int,
+                        want: Int) -> List<Int> {
+    var out: List<Int> = [];
+    if min_code < 2 || min_code > 8 || want <= 0 {
+        return [];
+    }
+    let clear = 1 << min_code;
+    let eoi = clear + 1;
+    // Dictionary as (prefix, suffix) pairs; entry i < clear is a
+    // literal. prefix -1 marks literals.
+    var prefix: List<Int> = [];
+    var suffix: List<Int> = [];
+    var i = 0;
+    while i < eoi + 1 {
+        prefix.push(0 - 1);
+        suffix.push(i);
+        i = i + 1;
+    }
+    var code_size = min_code + 1;
+    var next_code = eoi + 1;
+    var prev = 0 - 1;
+    var bit_pos = 0;
+    var block_left = 0;
+    var p = pos;
+    var cur_byte = 0;
+    var cur_bits = 0;
+    var acc = 0;
+    var acc_bits = 0;
+    while out.len() < want {
+        // Refill accumulator byte-wise from sub-blocks.
+        while acc_bits < code_size {
+            if block_left == 0 {
+                if p >= data.len() {
+                    return [];
+                }
+                block_left = data.byte_at(p);
+                p = p + 1;
+                if block_left == 0 {
+                    return [];
+                }
+            }
+            if p >= data.len() {
+                return [];
+            }
+            acc = acc | (data.byte_at(p) << acc_bits);
+            p = p + 1;
+            block_left = block_left - 1;
+            acc_bits = acc_bits + 8;
+        }
+        let code = acc & ((1 << code_size) - 1);
+        acc = acc >> code_size;
+        acc_bits = acc_bits - code_size;
+        bit_pos = bit_pos + code_size;
+        if code == clear {
+            prefix = [];
+            suffix = [];
+            i = 0;
+            while i < eoi + 1 {
+                prefix.push(0 - 1);
+                suffix.push(i);
+                i = i + 1;
+            }
+            code_size = min_code + 1;
+            next_code = eoi + 1;
+            prev = 0 - 1;
+            continue;
+        }
+        if code == eoi {
+            break;
+        }
+        if prev < 0 {
+            if code >= clear {
+                return [];
+            }
+            out.push(code);
+            prev = code;
+            continue;
+        }
+        var entry_first = 0;
+        var stack: List<Int> = [];
+        if code < next_code {
+            var c = code;
+            while c >= 0 {
+                stack.push(suffix[c]);
+                c = prefix[c];
+            }
+            entry_first = stack[stack.len() - 1];
+        } else if code == next_code {
+            var c2 = prev;
+            while c2 >= 0 {
+                stack.push(suffix[c2]);
+                c2 = prefix[c2];
+            }
+            entry_first = stack[stack.len() - 1];
+            // KwKwK: entry is prev-string + its first symbol;
+            // emitted below by pushing entry_first first.
+            var rev: List<Int> = [];
+            rev.push(entry_first);
+            var j = stack.len() - 1;
+            while j >= 0 {
+                rev.push(stack[j]);
+                j = j - 1;
+            }
+            var k = 0;
+            while k < rev.len() && out.len() < want {
+                out.push(rev[k]);
+                k = k + 1;
+            }
+            if next_code < 4096 {
+                prefix.push(prev);
+                suffix.push(entry_first);
+                next_code = next_code + 1;
+                if next_code >= (1 << code_size)
+                    && code_size < 12 {
+                    code_size = code_size + 1;
+                }
+            }
+            prev = code;
+            continue;
+        } else {
+            return [];
+        }
+        var j2 = stack.len() - 1;
+        while j2 >= 0 && out.len() < want {
+            out.push(stack[j2]);
+            j2 = j2 - 1;
+        }
+        if next_code < 4096 {
+            prefix.push(prev);
+            suffix.push(entry_first);
+            next_code = next_code + 1;
+            if next_code >= (1 << code_size) && code_size < 12 {
+                code_size = code_size + 1;
+            }
+        }
+        prev = code;
+    }
+    if out.len() != want {
+        return [];
+    }
+    return out;
+}
+
+fn media_gif_decode(data: &String) -> Option<GfxCanvas> {
+    let info = media_gif_info(data);
+    if !info.ok {
+        return Option::None;
+    }
+    let packed = data.byte_at(10);
+    let bg_index = data.byte_at(11);
+    var gct: List<Int> = [];
+    var pos = 13;
+    if (packed & 128) != 0 {
+        let n = 1 << ((packed & 7) + 1);
+        var i = 0;
+        while i < n {
+            gct.push(gfx_rgb(data.byte_at(pos + i * 3),
+                             data.byte_at(pos + i * 3 + 1),
+                             data.byte_at(pos + i * 3 + 2)));
+            i = i + 1;
+        }
+        pos = pos + 3 * n;
+    }
+    var trans_index = 0 - 1;
+    while pos < data.len() {
+        let marker = data.byte_at(pos);
+        if marker == 33 {
+            if data.byte_at(pos + 1) == 249 {
+                if (data.byte_at(pos + 3) & 1) != 0 {
+                    trans_index = data.byte_at(pos + 6);
+                } else {
+                    trans_index = 0 - 1;
+                }
+            }
+            pos = media_gif_skip_blocks(data, pos + 2);
+            if pos < 0 {
+                return Option::None;
+            }
+            continue;
+        }
+        if marker != 44 {
+            return Option::None;
+        }
+        let left = media_read_u16le(data, pos + 1);
+        let top = media_read_u16le(data, pos + 3);
+        let iw = media_read_u16le(data, pos + 5);
+        let ih = media_read_u16le(data, pos + 7);
+        let ipacked = data.byte_at(pos + 9);
+        var table: List<Int> = [];
+        var gi = 0;
+        while gi < gct.len() {
+            table.push(gct[gi]);
+            gi = gi + 1;
+        }
+        var p = pos + 10;
+        if (ipacked & 128) != 0 {
+            let n = 1 << ((ipacked & 7) + 1);
+            table = [];
+            var i = 0;
+            while i < n {
+                table.push(gfx_rgb(data.byte_at(p + i * 3),
+                                   data.byte_at(p + i * 3 + 1),
+                                   data.byte_at(p + i * 3 + 2)));
+                i = i + 1;
+            }
+            p = p + 3 * n;
+        }
+        if table.len() == 0 || iw <= 0 || ih <= 0
+            || left + iw > info.width
+            || top + ih > info.height {
+            return Option::None;
+        }
+        let min_code = data.byte_at(p);
+        let indices = media_gif_lzw_decode(data, p + 1,
+                                           min_code, iw * ih);
+        if indices.len() != iw * ih {
+            return Option::None;
+        }
+        var bg = 0;
+        if bg_index < gct.len() {
+            bg = gct[bg_index];
+        }
+        var canvas = gfx_canvas_new(info.width, info.height, bg);
+        if canvas.is_empty() {
+            return Option::None;
+        }
+        let interlaced = (ipacked & 64) != 0;
+        var src_row = 0;
+        var pass = 0;
+        while pass < 4 {
+            var start = 0;
+            var step = 1;
+            if interlaced {
+                if pass == 0 {
+                    start = 0;
+                    step = 8;
+                } else if pass == 1 {
+                    start = 4;
+                    step = 8;
+                } else if pass == 2 {
+                    start = 2;
+                    step = 4;
+                } else {
+                    start = 1;
+                    step = 2;
+                }
+            } else if pass > 0 {
+                break;
+            }
+            var y = start;
+            while y < ih {
+                var x = 0;
+                while x < iw {
+                    let idx = indices[src_row * iw + x];
+                    if idx != trans_index {
+                        if idx >= table.len() {
+                            return Option::None;
+                        }
+                        canvas.set_pixel(left + x, top + y,
+                                         table[idx]);
+                    }
+                    x = x + 1;
+                }
+                src_row = src_row + 1;
+                y = y + step;
+            }
+            pass = pass + 1;
+        }
+        return Option::Some(canvas);
+    }
+    return Option::None;
+}
+
+fn media_gif_load(path: &String) -> Option<GfxCanvas> {
+    match read_file(path) {
+        Ok(content) => {
+            return media_gif_decode(&content);
+        },
+        Err(e) => {
+            return Option::None;
+        }
+    };
+}
+
+// LZW-encode an index stream (indices < palette size <= 256).
+fn media_gif_lzw_encode(indices: &List<Int>,
+                        min_code: Int) -> String {
+    let clear = 1 << min_code;
+    let eoi = clear + 1;
+    var out_bytes: List<Int> = [];
+    var acc = 0;
+    var acc_bits = 0;
+    var code_size = min_code + 1;
+    var next_code = eoi + 1;
+    // Dictionary keyed by (prefix * 256 + symbol) in parallel
+    // lists; linear scan is fine for canvas-sized inputs and
+    // keeps the encoder auditable.
+    var dict_key: List<Int> = [];
+    var dict_code: List<Int> = [];
+    var emit: List<Int> = [];
+    emit.push(clear);
+    var emit_size: List<Int> = [];
+    emit_size.push(code_size);
+    if indices.len() == 0 {
+        emit.push(eoi);
+        emit_size.push(code_size);
+    } else {
+        var prefix = indices[0];
+        var i = 1;
+        while i < indices.len() {
+            let sym = indices[i];
+            let key = prefix * 256 + sym;
+            var found = 0 - 1;
+            var j = 0;
+            while j < dict_key.len() {
+                if dict_key[j] == key {
+                    found = dict_code[j];
+                }
+                j = j + 1;
+            }
+            if found >= 0 {
+                prefix = found;
+            } else {
+                emit.push(prefix);
+                emit_size.push(code_size);
+                if next_code < 4096 {
+                    dict_key.push(key);
+                    dict_code.push(next_code);
+                    next_code = next_code + 1;
+                    if next_code > (1 << code_size)
+                        && code_size < 12 {
+                        code_size = code_size + 1;
+                    }
+                } else {
+                    emit.push(clear);
+                    emit_size.push(code_size);
+                    dict_key = [];
+                    dict_code = [];
+                    code_size = min_code + 1;
+                    next_code = eoi + 1;
+                }
+                prefix = sym;
+            }
+            i = i + 1;
+        }
+        emit.push(prefix);
+        emit_size.push(code_size);
+        emit.push(eoi);
+        emit_size.push(code_size);
+    }
+    var k = 0;
+    while k < emit.len() {
+        acc = acc | (emit[k] << acc_bits);
+        acc_bits = acc_bits + emit_size[k];
+        while acc_bits >= 8 {
+            out_bytes.push(acc & 255);
+            acc = acc >> 8;
+            acc_bits = acc_bits - 8;
+        }
+        k = k + 1;
+    }
+    if acc_bits > 0 {
+        out_bytes.push(acc & 255);
+    }
+    // Sub-blocks of at most 255 bytes + terminator.
+    var pieces: List<String> = [];
+    var at = 0;
+    while at < out_bytes.len() {
+        var n = out_bytes.len() - at;
+        if n > 255 {
+            n = 255;
+        }
+        var block = "";
+        var j = 0;
+        while j < n {
+            block = block + media_byte_string(out_bytes[at + j]);
+            j = j + 1;
+        }
+        pieces.push(media_byte_string(n) + block);
+        at = at + n;
+    }
+    pieces.push(media_byte_string(0));
+    return media_join_pieces(pieces);
+}
+
+fn media_byte_string(b: Int) -> String {
+    return byte_string(b & 255);
+}
+
+fn media_gif_encode(canvas: &GfxCanvas) -> String {
+    if canvas.is_empty() {
+        return "";
+    }
+    let w = canvas.width();
+    let h = canvas.height();
+    if w > 65535 || h > 65535 {
+        return "";
+    }
+    // Exact palette when possible.
+    var palette: List<Int> = [];
+    var indices: List<Int> = [];
+    var exact = true;
+    var y = 0;
+    while y < h && exact {
+        var x = 0;
+        while x < w {
+            let c = canvas.get_pixel(x, y) & 16777215;
+            var at = 0 - 1;
+            var j = 0;
+            while j < palette.len() {
+                if palette[j] == c {
+                    at = j;
+                }
+                j = j + 1;
+            }
+            if at < 0 {
+                if palette.len() >= 256 {
+                    exact = false;
+                    break;
+                }
+                palette.push(c);
+                at = palette.len() - 1;
+            }
+            indices.push(at);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    if !exact {
+        palette = [];
+        indices = [];
+        var i = 0;
+        while i < 256 {
+            let r = ((i >> 5) & 7) * 255 / 7;
+            let g = ((i >> 2) & 7) * 255 / 7;
+            let b = (i & 3) * 255 / 3;
+            palette.push(gfx_rgb(r, g, b));
+            i = i + 1;
+        }
+        y = 0;
+        while y < h {
+            var x = 0;
+            while x < w {
+                let c = canvas.get_pixel(x, y);
+                let idx = ((gfx_red_of(c) >> 5) << 5)
+                    | ((gfx_green_of(c) >> 5) << 2)
+                    | (gfx_blue_of(c) >> 6);
+                indices.push(idx);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+    }
+    var table_size = 2;
+    var table_bits = 1;
+    while table_size < palette.len() {
+        table_size = table_size * 2;
+        table_bits = table_bits + 1;
+    }
+    var min_code = table_bits;
+    if min_code < 2 {
+        min_code = 2;
+    }
+    var pieces: List<String> = [];
+    pieces.push("GIF89a");
+    pieces.push(media_u16le(w));
+    pieces.push(media_u16le(h));
+    // GCT present, 8-bit colour resolution, table size field.
+    pieces.push(media_byte_string(240 | (table_bits - 1)));
+    pieces.push(media_byte_string(0));
+    pieces.push(media_byte_string(0));
+    var i = 0;
+    while i < table_size {
+        var c = 0;
+        if i < palette.len() {
+            c = palette[i];
+        }
+        pieces.push(media_byte_string(gfx_red_of(c)));
+        pieces.push(media_byte_string(gfx_green_of(c)));
+        pieces.push(media_byte_string(gfx_blue_of(c)));
+        i = i + 1;
+    }
+    pieces.push(media_byte_string(44));
+    pieces.push(media_u16le(0));
+    pieces.push(media_u16le(0));
+    pieces.push(media_u16le(w));
+    pieces.push(media_u16le(h));
+    pieces.push(media_byte_string(0));
+    pieces.push(media_byte_string(min_code));
+    pieces.push(media_gif_lzw_encode(&indices, min_code));
+    pieces.push(media_byte_string(59));
+    return media_join_pieces(pieces);
+}
+
+fn media_gif_save(canvas: &GfxCanvas, path: &String) -> Bool {
+    let data = media_gif_encode(canvas);
+    if data.len() == 0 {
+        return false;
+    }
+    return write_file(path, &data);
+}
