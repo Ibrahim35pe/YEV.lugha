@@ -1780,6 +1780,7 @@ impl Ctx {
             }
             Stmt::ForEach {
                 name,
+                pattern,
                 span,
                 iter,
                 body,
@@ -1795,18 +1796,36 @@ impl Ctx {
                     _ => None,
                 };
                 let iter = self.instrument_expr(iter, fn_name, file_idx, scope);
-                scope.push(vec![VarInfo {
-                    name: name.clone(),
-                    ty: elem_ty,
-                    mutable: false,
-                    place: None,
-                }]);
+                // Closure63-a: snapshot the pattern's
+                // bindings, typed from the element type
+                // like a match arm's, not the synthetic
+                // element name.
+                let frame: Vec<VarInfo> = match pattern {
+                    Some(pat) => self
+                        .pattern_binding_types(pat, &elem_ty)
+                        .into_iter()
+                        .map(|(bname, bty)| VarInfo {
+                            name: bname,
+                            ty: bty,
+                            mutable: false,
+                            place: None,
+                        })
+                        .collect(),
+                    None => vec![VarInfo {
+                        name: name.clone(),
+                        ty: elem_ty,
+                        mutable: false,
+                        place: None,
+                    }],
+                };
+                scope.push(frame);
                 let body = self.instrument_block(body, fn_name, file_idx, scope);
                 scope.pop();
                 Stmt::ForEach {
                     invariants: Vec::new(),
                     variant: None,
                     name: name.clone(),
+                    pattern: pattern.clone(),
                     span: *span,
                     iter,
                     body,
@@ -2493,6 +2512,7 @@ impl Ctx {
             },
             Stmt::ForEach {
                 name,
+                pattern,
                 span,
                 iter,
                 body,
@@ -2501,6 +2521,7 @@ impl Ctx {
                 variant,
             } => Stmt::ForEach {
                 name: name.clone(),
+                pattern: pattern.clone(),
                 span: *span,
                 iter: self.capture_returns_expr(iter, ret_ty, ret_var),
                 body: self.capture_returns_block(body, ret_ty, ret_var),
@@ -2891,6 +2912,7 @@ fn rename_self_stmt(stmt: &Stmt, to: &str) -> Stmt {
         },
         Stmt::ForEach {
             name,
+            pattern,
             span,
             iter,
             body,
@@ -2899,6 +2921,7 @@ fn rename_self_stmt(stmt: &Stmt, to: &str) -> Stmt {
             variant,
         } => Stmt::ForEach {
             name: name.clone(),
+            pattern: pattern.clone(),
             span: *span,
             iter: rename_self_expr(iter, to),
             body: rename_self_block(body, to),

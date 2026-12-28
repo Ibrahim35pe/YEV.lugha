@@ -955,6 +955,12 @@ pub fn subst_type(ty: &Type, subst: &HashMap<String, Type>) -> Type {
             Box::new(subst_type(b, subst)),
         ),
         Type::List(t) => Type::List(Box::new(subst_type(t, subst))),
+        // Closure63-a: `Array<T, N>` was missing here,
+        // so a generic struct/alias field of array
+        // type kept the bare parameter after
+        // instantiation (`B<Int> { a: Array<T, 3> }`
+        // rejected Int elements as `expected T`).
+        Type::Array(t, n) => Type::Array(Box::new(subst_type(t, subst)), *n),
         Type::Tuple(ts) => Type::Tuple(ts.iter().map(|t| subst_type(t, subst)).collect()),
         Type::Dyn(name, binds) => Type::Dyn(
             name.clone(),
@@ -1255,6 +1261,12 @@ pub struct Checker {
     current_type_params: Vec<(String, Option<String>)>,
     pub method_decls: HashMap<(String, String), FnDecl>,
     alias_decls: HashMap<String, TypeAliasDecl>,
+    /// Closure63-a: resolved generic-alias bodies, with
+    /// the alias's parameters as `Type::Param`s, ready
+    /// for substitution at each use (`Box<Int>`).
+    /// Kept apart from `aliases` so a bare generic
+    /// alias name can never resolve to the template.
+    alias_templates: HashMap<String, Type>,
     alias_visiting: Vec<String>,
     /// Inside call arguments, passing a `&mut` variable reborrows it
     /// for the call instead of moving it.
@@ -1852,6 +1864,7 @@ impl Checker {
             current_type_params: Vec::new(),
             method_decls: HashMap::new(),
             alias_decls: HashMap::new(),
+            alias_templates: HashMap::new(),
             alias_visiting: Vec::new(),
             reborrow: false,
             allow_capture_move: false,
@@ -3334,6 +3347,9 @@ impl Checker {
         if let Some(t) = self.aliases.get(name).cloned() {
             return t;
         }
+        if let Some(t) = self.alias_templates.get(name).cloned() {
+            return t;
+        }
         let Some(decl) = self.alias_decls.get(name).cloned() else {
             let hint = self.type_hint(name);
             self.err(span, "E101", format!("unknown type `{name}`{hint}"));
@@ -3345,18 +3361,95 @@ impl Checker {
                 "E102",
                 format!("cyclic type alias involving `{name}`"),
             );
-            self.aliases.insert(name.to_string(), Type::Error);
+            if decl.type_params.is_empty() {
+                self.aliases.insert(name.to_string(), Type::Error);
+            } else {
+                self.alias_templates.insert(name.to_string(), Type::Error);
+            }
             return Type::Error;
         }
         self.alias_visiting.push(name.to_string());
-        let saved_params = std::mem::take(&mut self.current_type_params);
+        // Closure63-a: a generic alias body resolves
+        // with its own parameters (and bounds) in
+        // scope, so `type Box<T> = List<T>;` records
+        // `List<Param(T)>` for substitution at each
+        // use. Bounds are validated once, here, like a
+        // generic function's (`validate_bound`).
+        for (pname, bound) in &decl.type_params {
+            if let Some(bound) = bound {
+                let params = decl.type_params.clone();
+                self.validate_bound(decl.span, pname, bound, &params);
+            }
+        }
+        let saved_params =
+            std::mem::replace(&mut self.current_type_params, decl.type_params.clone());
         let saved_impl = self.current_impl.take();
         let ty = self.resolve_type(&decl.ty);
         self.current_type_params = saved_params;
         self.current_impl = saved_impl;
         self.alias_visiting.retain(|n| n != name);
-        self.aliases.insert(name.to_string(), ty.clone());
+        if decl.type_params.is_empty() {
+            self.aliases.insert(name.to_string(), ty.clone());
+        } else {
+            self.alias_templates.insert(name.to_string(), ty.clone());
+        }
         ty
+    }
+
+    /// Expand a generic (or plain) type alias used
+    /// with type arguments (closure63-a):
+    /// `Box<Int>` where `type Box<T> = List<T>;` is
+    /// `List<Int>`. Arity and parameter bounds are
+    /// checked exactly as at a generic instantiation;
+    /// the expansion is transparent, so the result is
+    /// the underlying type in every later check.
+    fn expand_alias(&mut self, name: &str, arg_tys: &[Type], span: Span) -> Type {
+        let Some(decl) = self.alias_decls.get(name).cloned() else {
+            return Type::Error;
+        };
+        if decl.type_params.len() != arg_tys.len() {
+            self.err(
+                span,
+                "E102",
+                format!(
+                    "`{name}` takes {} type argument(s), found {}",
+                    decl.type_params.len(),
+                    arg_tys.len()
+                ),
+            );
+            return Type::Error;
+        }
+        let subst: HashMap<String, Type> = decl
+            .type_params
+            .iter()
+            .map(|(n, _)| n.clone())
+            .zip(arg_tys.iter().cloned())
+            .collect();
+        // Bounds: the caller's parameters stay in
+        // scope (so `Box<U>` inside a generic function
+        // checks `U`'s own bound); the alias's
+        // parameters fill in names the caller does not
+        // already bind, mirroring `instantiate_class`.
+        for ((pname, bound), arg) in decl.type_params.iter().zip(arg_tys.iter()) {
+            if let Some(bound) = bound {
+                let mut merged = self.current_type_params.clone();
+                for param in &decl.type_params {
+                    if !merged.iter().any(|(n, _)| n == &param.0) {
+                        merged.push(param.clone());
+                    }
+                }
+                let saved = std::mem::replace(&mut self.current_type_params, merged);
+                self.check_trait_bound_subst(span, arg, bound, pname, Some(&subst));
+                self.current_type_params = saved;
+            }
+        }
+        let template = self.resolve_alias(name, span);
+        if template == Type::Error {
+            return Type::Error;
+        }
+        let expanded = subst_type(&template, &subst);
+        self.materialize_type(&expanded, span);
+        expanded
     }
 
     fn resolve_named(&mut self, name: &str, span: Span) -> Type {
@@ -3433,7 +3526,20 @@ impl Checker {
                 Type::Param(name.to_string())
             }
             _ => {
-                if self.alias_decls.contains_key(name) || self.aliases.contains_key(name) {
+                if self
+                    .alias_decls
+                    .get(name)
+                    .is_some_and(|d| !d.type_params.is_empty())
+                {
+                    // Closure63-a: a generic alias used
+                    // bare, like a generic struct.
+                    self.err(
+                        span,
+                        "E102",
+                        format!("generic type `{name}` needs type arguments, e.g. `{name}<Int>`"),
+                    );
+                    Type::Error
+                } else if self.alias_decls.contains_key(name) || self.aliases.contains_key(name) {
                     self.resolve_alias(name, span)
                 } else if self.structs.contains_key(name) || self.enums.contains_key(name) {
                     Type::Named(name.to_string())
@@ -3761,6 +3867,16 @@ impl Checker {
                 ),
             );
             return Type::Error;
+        }
+        // Closure63-a: a type alias used with type
+        // arguments expands transparently to its
+        // underlying type (`Box<Int>` is `List<Int>`),
+        // with arity/bounds checked in `expand_alias`.
+        // No generic instance is registered under the
+        // alias name: method dispatch, layout and
+        // reflection all see the underlying type.
+        if self.alias_decls.contains_key(name) {
+            return self.expand_alias(name, arg_tys, span);
         }
         let encoded = format!(
             "{}${}",
@@ -4138,6 +4254,24 @@ impl Checker {
                     let encoded = format!("{}${}", name, type_code(&arg_tys[0]));
                     register_generic_instance(&encoded, name, &arg_tys);
                     return Some(Type::Named(encoded));
+                }
+                // Closure63-a: a generic alias expands
+                // read-only from its resolved template;
+                // an unresolved or arity-mismatched
+                // alias is `None` here (the checking
+                // resolver reports it properly).
+                if let Some(decl) = self.alias_decls.get(name) {
+                    if decl.type_params.len() != arg_tys.len() {
+                        return None;
+                    }
+                    let template = self.alias_templates.get(name)?.clone();
+                    let subst: HashMap<String, Type> = decl
+                        .type_params
+                        .iter()
+                        .map(|(n, _)| n.clone())
+                        .zip(arg_tys.iter().cloned())
+                        .collect();
+                    return Some(subst_type(&template, &subst));
                 }
                 if !self.struct_templates.contains_key(name)
                     && !self.enum_templates.contains_key(name)
@@ -14539,6 +14673,7 @@ impl Checker {
             }
             Stmt::ForEach {
                 name,
+                pattern,
                 span,
                 iter,
                 body,
@@ -14639,23 +14774,87 @@ impl Checker {
                 if let Some(root) = &iter_root {
                     self.iter_borrows.push(root.clone());
                 }
+                // Closure63-a: a destructuring `for`
+                // pattern binds like a one-arm match
+                // over the element, and must be
+                // exhaustive over the element type: a
+                // refutable pattern (`for Some(v) in
+                // opts`) is a diagnostic, never a
+                // silent skip of non-matching elements.
+                let pattern_bindings: Option<Vec<(String, Type)>> =
+                    pattern.as_ref().map(|pat| {
+                        let mut covered: HashSet<String> = HashSet::new();
+                        let mut has_wildcard = false;
+                        let bindings = self.pattern_bindings(
+                            *span,
+                            pat,
+                            &elem,
+                            &mut covered,
+                            &mut has_wildcard,
+                        );
+                        let exhaustive = has_wildcard
+                            || elem == Type::Error
+                            || self.patterns_cover(&elem, std::slice::from_ref(pat))
+                            || (elem == Type::Bool
+                                && covered.contains("Bool(true)")
+                                && covered.contains("Bool(false)"))
+                            || self.variants_of(&elem).is_some_and(|vs| {
+                                !vs.is_empty()
+                                    && vs.iter().all(|(n, _)| covered.contains(n))
+                            });
+                        if !exhaustive {
+                            self.err(
+                                *span,
+                                "E103",
+                                format!(
+                                    "`for` pattern can fail to match an element of type {}; destructure with an exhaustive pattern, or bind a name and use `match`/`if let` in the body",
+                                    elem.display()
+                                ),
+                            );
+                        }
+                        for (_, bty) in &bindings {
+                            self.check_type_refs(*span, bty, true, "a pattern binding");
+                        }
+                        bindings
+                    });
                 self.loop_depth += 1;
                 self.push_loop_label(label, *span);
                 for pass in 0..2 {
                     self.scopes.push(HashMap::new());
-                    self.declare(
-                        name,
-                        VarInfo {
-                            ty: elem.clone(),
-                            mutable: false,
-                            moved: false,
-                            borrow_of: Vec::new(),
-                            captured: false,
-                            pure_closure: false,
-                            must_use: None,
-                        },
-                        *span,
-                    );
+                    match &pattern_bindings {
+                        Some(bindings) => {
+                            for (bname, bty) in bindings {
+                                self.declare(
+                                    bname,
+                                    VarInfo {
+                                        ty: bty.clone(),
+                                        mutable: false,
+                                        moved: false,
+                                        borrow_of: Vec::new(),
+                                        captured: false,
+                                        pure_closure: false,
+                                        must_use: None,
+                                    },
+                                    *span,
+                                );
+                            }
+                        }
+                        None => {
+                            self.declare(
+                                name,
+                                VarInfo {
+                                    ty: elem.clone(),
+                                    mutable: false,
+                                    moved: false,
+                                    borrow_of: Vec::new(),
+                                    captured: false,
+                                    pure_closure: false,
+                                    must_use: None,
+                                },
+                                *span,
+                            );
+                        }
+                    }
                     let err_len = self.errors.len();
                     self.check_block(body, None);
                     if pass == 1 {
@@ -23475,11 +23674,22 @@ fn collect_free_stmt(stmt: &Stmt, bound: &mut HashSet<String>, free: &mut Vec<St
             *bound = saved;
         }
         Stmt::ForEach {
-            name, iter, body, ..
+            name,
+            pattern,
+            iter,
+            body,
+            ..
         } => {
             collect_free_expr(iter, bound, free);
             let saved = bound.clone();
-            bound.insert(name.clone());
+            // Closure63-a: pattern bindings are the
+            // loop's bound names.
+            match pattern {
+                Some(pat) => bound.extend(pat.binding_names()),
+                None => {
+                    bound.insert(name.clone());
+                }
+            }
             collect_free_block(body, bound, free);
             *bound = saved;
         }
@@ -23799,11 +24009,20 @@ fn collect_const_refs_block(b: &Block, bound: &mut HashSet<String>, out: &mut Ve
                 collect_const_refs_block(body, &mut inner, out);
             }
             Stmt::ForEach {
-                name, iter, body, ..
+                name,
+                pattern,
+                iter,
+                body,
+                ..
             } => {
                 collect_const_refs(iter, &mut inner, out);
                 let mut b2 = inner.clone();
-                b2.insert(name.clone());
+                match pattern {
+                    Some(pat) => b2.extend(pat.binding_names()),
+                    None => {
+                        b2.insert(name.clone());
+                    }
+                }
                 collect_const_refs_block(body, &mut b2, out);
             }
             Stmt::For {
