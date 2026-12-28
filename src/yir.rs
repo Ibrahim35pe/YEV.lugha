@@ -2385,14 +2385,29 @@ impl<'a> Lower<'a> {
                 self.emit(Inst::LoadLocal(cur, var_id));
                 let end = self.temp(var_ty.clone());
                 self.emit(Inst::LoadLocal(end, end_id));
-                let c = self.temp(Type::Bool);
-                self.emit(Inst::Bin(
-                    c,
-                    if *inclusive { BinOp::Le } else { BinOp::Lt },
-                    cur,
-                    end,
-                    var_ty.clone(),
-                ));
+                // Closure50-a: a 128-bit range variable is
+                // boxed; compare/increment in 128 bits (the
+                // scalar Bin compared box pointers and its
+                // overflow check emitted an unassemblable
+                // `cmp rax, <i128::MAX>`).
+                let c = if matches!(var_ty, Type::Int128 | Type::UInt128) {
+                    self.cmp_boxed128(
+                        if *inclusive { BinOp::Le } else { BinOp::Lt },
+                        cur,
+                        end,
+                        &var_ty,
+                    )
+                } else {
+                    let c = self.temp(Type::Bool);
+                    self.emit(Inst::Bin(
+                        c,
+                        if *inclusive { BinOp::Le } else { BinOp::Lt },
+                        cur,
+                        end,
+                        var_ty.clone(),
+                    ));
+                    c
+                };
                 self.emit(Inst::BrCond(c, body_l.clone(), end_l.clone()));
                 self.emit(Inst::Label(body_l));
                 self.scopes.push(HashMap::new());
@@ -2422,18 +2437,32 @@ impl<'a> Lower<'a> {
                     self.emit(Inst::LoadLocal(cur0, var_id));
                     let end0 = self.temp(var_ty.clone());
                     self.emit(Inst::LoadLocal(end0, end_id));
-                    let done = self.temp(Type::Bool);
-                    self.emit(Inst::Bin(done, BinOp::Eq, cur0, end0, var_ty.clone()));
+                    let done = if matches!(var_ty, Type::Int128 | Type::UInt128) {
+                        self.cmp_boxed128(BinOp::Eq, cur0, end0, &var_ty)
+                    } else {
+                        let done = self.temp(Type::Bool);
+                        self.emit(Inst::Bin(done, BinOp::Eq, cur0, end0, var_ty.clone()));
+                        done
+                    };
                     let inc2_l = self.label("for_inc2");
                     self.emit(Inst::BrCond(done, end_l.clone(), inc2_l.clone()));
                     self.emit(Inst::Label(inc2_l));
                 }
                 let cur2 = self.temp(var_ty.clone());
                 self.emit(Inst::LoadLocal(cur2, var_id));
-                let one = self.temp(var_ty.clone());
-                self.emit(Inst::ConstInt(one, 1));
-                let next = self.temp(var_ty.clone());
-                self.emit(Inst::Bin(next, BinOp::Add, cur2, one, var_ty.clone()));
+                let next = if matches!(var_ty, Type::Int128 | Type::UInt128) {
+                    // Increment only runs when cur < end (the
+                    // inclusive done-check above, or the loop
+                    // condition), so it cannot overflow.
+                    let one = self.const_boxed128(1, 0, &var_ty);
+                    self.i128_binary(BinOp::Add, cur2, one, var_ty.clone()).0
+                } else {
+                    let one = self.temp(var_ty.clone());
+                    self.emit(Inst::ConstInt(one, 1));
+                    let next = self.temp(var_ty.clone());
+                    self.emit(Inst::Bin(next, BinOp::Add, cur2, one, var_ty.clone()));
+                    next
+                };
                 if var_ty == Type::Char {
                     // Char iteration steps over Unicode scalar
                     // values only: U+D7FF is followed by U+E000,
@@ -5228,7 +5257,16 @@ impl<'a> Lower<'a> {
                         Type::UInt16 => "UInt16".to_string(),
                         Type::UInt32 => "UInt32".to_string(),
                         Type::UInt64 => "UInt64".to_string(),
+                        // Closure50-a: wide owners were missing,
+                        // so guess_ty returned None for a numeric
+                        // method on Int128/UInt128/Float16 and a
+                        // surrounding binary operator fell through
+                        // to a scalar pointer comparison
+                        // (`a.wrapping_add(0i128) == a` was false).
+                        Type::Int128 => "Int128".to_string(),
+                        Type::UInt128 => "UInt128".to_string(),
                         Type::Float => "Float".to_string(),
+                        Type::Float16 => "Float16".to_string(),
                         Type::Float32 => "Float32".to_string(),
                         Type::Char => "Char".to_string(),
                         Type::Bool => "Bool".to_string(),
@@ -5995,6 +6033,7 @@ impl<'a> Lower<'a> {
                     AssocConst::Int(v) => self.emit(Inst::ConstInt(t, v as i64)),
                     AssocConst::Float(v) => self.emit(Inst::ConstFloat(t, v)),
                     AssocConst::Float32(v) => self.emit(Inst::ConstFloat32(t, v)),
+                    AssocConst::Float16(bits) => self.emit(Inst::ConstInt(t, bits as i64)),
                     AssocConst::Char(c) => self.emit(Inst::ConstInt(t, c as i64)),
                 }
                 return (t, ty);
@@ -7380,6 +7419,339 @@ impl<'a> Lower<'a> {
         box_t
     }
 
+    /// Closure50-a: comparison of two boxed 128-bit values
+    /// (for-range bounds, pattern bounds and numeric methods
+    /// all share this; a scalar `Bin` on a 128-bit type would
+    /// compare box pointers).
+    fn cmp_boxed128(&mut self, op: BinOp, a: Temp, b: Temp, ty: &Type) -> Temp {
+        let signed = *ty == Type::Int128;
+        let a = self.unbox128(a);
+        let b = self.unbox128(b);
+        self.cmp128(op, a, b, signed)
+    }
+
+    /// Boxed 128-bit constant from its two words.
+    fn const_boxed128(&mut self, lo: i64, hi: i64, ty: &Type) -> Temp {
+        let lo_t = self.const_int(lo);
+        let hi_t = self.const_int(hi);
+        self.box128(lo_t, hi_t, ty.clone())
+    }
+
+    /// Closure50-a: overflow predicate for a 128-bit
+    /// add/sub/mul whose wrapped result is `r`.
+    fn overflow128(
+        &mut self,
+        op: BinOp,
+        a: (Temp, Temp),
+        b: (Temp, Temp),
+        signed: bool,
+        r: (Temp, Temp),
+    ) -> Temp {
+        let bool_bin = |this: &mut Self, op: BinOp, x: Temp, y: Temp| {
+            let t = this.temp(Type::Bool);
+            this.emit(Inst::Bin(t, op, x, y, Type::Bool));
+            t
+        };
+        match op {
+            BinOp::Add if signed => {
+                let sa = self.sign128(a);
+                let sb = self.sign128(b);
+                let sr = self.sign128(r);
+                let same = bool_bin(self, BinOp::Eq, sa, sb);
+                let diff = bool_bin(self, BinOp::NotEq, sr, sa);
+                bool_bin(self, BinOp::And, same, diff)
+            }
+            BinOp::Add => self.cmp128(BinOp::Lt, r, a, false),
+            BinOp::Sub if signed => {
+                let sa = self.sign128(a);
+                let sb = self.sign128(b);
+                let sr = self.sign128(r);
+                let diff_sign = bool_bin(self, BinOp::NotEq, sa, sb);
+                let diff = bool_bin(self, BinOp::NotEq, sr, sa);
+                bool_bin(self, BinOp::And, diff_sign, diff)
+            }
+            BinOp::Sub => self.cmp128(BinOp::Gt, r, a, false),
+            // Mul: r / a != b (a != 0), plus the -1 * MIN
+            // corner the division cannot see (same check as
+            // the checked `*` operator in i128_binary).
+            _ => {
+                let result_id = self.new_local(Type::Bool);
+                let false_t = self.const_bool(false);
+                self.emit(Inst::StoreLocal(result_id, false_t));
+                let zero = self.const_int(0);
+                let a_zero = self.cmp128(BinOp::Eq, a, (zero, zero), false);
+                let check_l = self.label("i128_method_mul_check");
+                let done_l = self.label("i128_method_mul_done");
+                self.emit(Inst::BrCond(a_zero, done_l.clone(), check_l.clone()));
+                self.emit(Inst::Label(check_l));
+                let (q, _) = self.divmod128(r, a, signed);
+                let mut bad = self.cmp128(BinOp::NotEq, q, b, false);
+                if signed {
+                    let neg_one = self.const_int(-1);
+                    let a_neg_one = self.cmp128(BinOp::Eq, a, (neg_one, neg_one), false);
+                    let z = self.const_int(0);
+                    let min_hi = self.const_int(i64::MIN);
+                    let b_min = self.cmp128(BinOp::Eq, b, (z, min_hi), false);
+                    let corner = bool_bin(self, BinOp::And, a_neg_one, b_min);
+                    bad = bool_bin(self, BinOp::Or, bad, corner);
+                }
+                self.emit(Inst::StoreLocal(result_id, bad));
+                self.emit(Inst::Br(done_l.clone()));
+                self.emit(Inst::Label(done_l));
+                let t = self.temp(Type::Bool);
+                self.emit(Inst::LoadLocal(t, result_id));
+                t
+            }
+        }
+    }
+
+    /// Closure50-a: builtin numeric methods on Int128/UInt128.
+    /// The checker always accepted them (num_method_ret), but
+    /// the generic lowering emitted scalar Bin/BinWrap/
+    /// BinOverflow on the box pointer, which failed to
+    /// assemble (`cmp rax, <i128::MAX>`). Semantics match the
+    /// scalar methods: wrapping reduces modulo 2^128,
+    /// saturating clamps, checked returns Option (None on
+    /// overflow, division by zero, and MIN / -1 or MIN % -1),
+    /// abs(MIN) panics.
+    fn num_method_128(
+        &mut self,
+        base_t: Temp,
+        ty: &Type,
+        method: NumMethod,
+        arg_t: Option<Temp>,
+        ret: &Type,
+    ) -> Temp {
+        let signed = *ty == Type::Int128;
+        let a = self.unbox128(base_t);
+        let b = arg_t.map(|t| self.unbox128(t));
+        let wrapped_parts = |this: &mut Self, op: BinOp| -> (Temp, Temp) {
+            let b = b.expect("binary numeric method");
+            match op {
+                BinOp::Add => this.add128(a, b),
+                BinOp::Sub => this.sub128(a, b),
+                _ => this.mul128(a, b),
+            }
+        };
+        match method {
+            NumMethod::Wrapping(op) => {
+                let r = wrapped_parts(self, op);
+                self.box128(r.0, r.1, ty.clone())
+            }
+            NumMethod::WrappingNeg => {
+                let r = self.neg128(a);
+                self.box128(r.0, r.1, ty.clone())
+            }
+            NumMethod::Saturating(op) => {
+                let b = b.expect("binary numeric method");
+                let r = wrapped_parts(self, op);
+                let overflow = self.overflow128(op, a, b, signed, r);
+                let wrapped = self.box128(r.0, r.1, ty.clone());
+                // Clamp direction: the sign of the true result.
+                let clamp = if signed {
+                    let zero = self.const_int(0);
+                    let positive = match op {
+                        BinOp::Add => self.cmp128(BinOp::Ge, b, (zero, zero), true),
+                        BinOp::Sub => self.cmp128(BinOp::Le, b, (zero, zero), true),
+                        _ => {
+                            let a_neg = self.sign128(a);
+                            let b_neg = self.sign128(b);
+                            let t = self.temp(Type::Bool);
+                            self.emit(Inst::Bin(t, BinOp::Eq, a_neg, b_neg, Type::Bool));
+                            t
+                        }
+                    };
+                    let max = self.const_boxed128(-1, i64::MAX, ty);
+                    let min = self.const_boxed128(0, i64::MIN, ty);
+                    self.select(positive, max, min, ty)
+                } else if op == BinOp::Sub {
+                    self.const_boxed128(0, 0, ty)
+                } else {
+                    self.const_boxed128(-1, -1, ty)
+                };
+                self.select(overflow, clamp, wrapped, ty)
+            }
+            NumMethod::Checked(op) => {
+                let b = b.expect("binary numeric method");
+                // divmod128 panics on a zero divisor, so the
+                // quotient is computed only on the not-bad
+                // branch (like the scalar checked lowering).
+                let bad = if matches!(op, BinOp::Div | BinOp::Mod) {
+                    let zero = self.const_int(0);
+                    let is_zero = self.cmp128(BinOp::Eq, b, (zero, zero), false);
+                    if signed {
+                        let z = self.const_int(0);
+                        let min_hi = self.const_int(i64::MIN);
+                        let is_min = self.cmp128(BinOp::Eq, a, (z, min_hi), false);
+                        let neg_one = self.const_int(-1);
+                        let is_neg_one = self.cmp128(BinOp::Eq, b, (neg_one, neg_one), false);
+                        let both = self.temp(Type::Bool);
+                        self.emit(Inst::Bin(both, BinOp::And, is_min, is_neg_one, Type::Bool));
+                        let bad = self.temp(Type::Bool);
+                        self.emit(Inst::Bin(bad, BinOp::Or, is_zero, both, Type::Bool));
+                        bad
+                    } else {
+                        is_zero
+                    }
+                } else {
+                    let r = wrapped_parts(self, op);
+                    self.overflow128(op, a, b, signed, r)
+                };
+                let result_id = self.new_local(ret.clone());
+                let none_l = self.label("checked128_none");
+                let some_l = self.label("checked128_some");
+                let end_l = self.label("checked128_end");
+                self.emit(Inst::BrCond(bad, none_l.clone(), some_l.clone()));
+                self.emit(Inst::Label(some_l));
+                let value = if matches!(op, BinOp::Div | BinOp::Mod) {
+                    let (q, r) = self.divmod128(a, b, signed);
+                    let v = if op == BinOp::Div { q } else { r };
+                    self.box128(v.0, v.1, ty.clone())
+                } else {
+                    let r = wrapped_parts(self, op);
+                    self.box128(r.0, r.1, ty.clone())
+                };
+                let some_box = self.option_box(Some(value), ty);
+                self.emit(Inst::StoreLocal(result_id, some_box));
+                self.emit(Inst::Br(end_l.clone()));
+                self.emit(Inst::Label(none_l));
+                let none_box = self.option_box(None, ty);
+                self.emit(Inst::StoreLocal(result_id, none_box));
+                self.emit(Inst::Br(end_l.clone()));
+                self.emit(Inst::Label(end_l));
+                let t = self.temp(ret.clone());
+                self.emit(Inst::LoadLocal(t, result_id));
+                t
+            }
+            NumMethod::CheckedNeg => {
+                let bad = if signed {
+                    let z = self.const_int(0);
+                    let min_hi = self.const_int(i64::MIN);
+                    self.cmp128(BinOp::Eq, a, (z, min_hi), false)
+                } else {
+                    let zero = self.const_int(0);
+                    let is_zero = self.cmp128(BinOp::Eq, a, (zero, zero), false);
+                    let t = self.temp(Type::Bool);
+                    self.emit(Inst::Not(t, is_zero));
+                    t
+                };
+                let r = self.neg128(a);
+                let value = self.box128(r.0, r.1, ty.clone());
+                let some_box = self.option_box(Some(value), ty);
+                let none_box = self.option_box(None, ty);
+                self.select(bad, none_box, some_box, ret)
+            }
+            NumMethod::Abs => {
+                let z = self.const_int(0);
+                let min_hi = self.const_int(i64::MIN);
+                let is_min = self.cmp128(BinOp::Eq, a, (z, min_hi), false);
+                self.panic_if(is_min, "integer overflow");
+                let neg = self.sign128(a);
+                let r = self.neg128(a);
+                let negated = self.box128(r.0, r.1, ty.clone());
+                self.select(neg, negated, base_t, ty)
+            }
+            NumMethod::Min | NumMethod::Max => {
+                let arg_t = arg_t.expect("binary numeric method");
+                let op = if method == NumMethod::Min {
+                    BinOp::Le
+                } else {
+                    BinOp::Ge
+                };
+                let a_wins = self.cmp_boxed128(op, base_t, arg_t, ty);
+                self.select(a_wins, base_t, arg_t, ty)
+            }
+            // is_nan/is_infinite/is_finite are rejected for
+            // integer receivers by the checker.
+            _ => self.const_bool(false),
+        }
+    }
+
+    /// Closure50-a: builtin numeric methods on Float16.
+    /// The checker always accepted them, but the generic
+    /// lowering emitted Float64 constants and a scalar Neg
+    /// on the binary16 bit pattern: `abs()` panicked the
+    /// compiler ("signed integer") and `is_nan()` compared
+    /// bits, so NaN reported false. Widen to Float, apply
+    /// the Float semantics (NaN ignored by min/max), narrow
+    /// back.
+    fn num_method_f16(&mut self, base_t: Temp, method: NumMethod, arg_t: Option<Temp>) -> Temp {
+        let a = self.f16_to_float(base_t);
+        let b = arg_t.map(|t| self.f16_to_float(t));
+        let zero = self.temp(Type::Float);
+        self.emit(Inst::ConstFloat(zero, 0.0));
+        match method {
+            NumMethod::Abs => {
+                let neg = self.temp(Type::Float);
+                self.emit(Inst::Neg(neg, a, Type::Float));
+                let is_neg = self.cmp(BinOp::Lt, a, zero, &Type::Float);
+                // -0.0 is not < 0.0 but must become 0.0; its
+                // reciprocal is -inf, which exposes the sign
+                // (same trick as the Float/Float32 abs).
+                let one = self.temp(Type::Float);
+                self.emit(Inst::ConstFloat(one, 1.0));
+                let recip = self.temp(Type::Float);
+                self.emit(Inst::Bin(recip, BinOp::Div, one, a, Type::Float));
+                let recip_neg = self.cmp(BinOp::Lt, recip, zero, &Type::Float);
+                let sign_neg = self.temp(Type::Bool);
+                self.emit(Inst::Bin(
+                    sign_neg,
+                    BinOp::Or,
+                    is_neg,
+                    recip_neg,
+                    Type::Bool,
+                ));
+                let picked = self.select(sign_neg, neg, a, &Type::Float);
+                self.float_to_f16(picked)
+            }
+            NumMethod::Min | NumMethod::Max => {
+                let b = b.expect("binary numeric method");
+                let a_nan = self.cmp(BinOp::NotEq, a, a, &Type::Float);
+                let b_nan = self.cmp(BinOp::NotEq, b, b, &Type::Float);
+                let op = if method == NumMethod::Min {
+                    BinOp::Le
+                } else {
+                    BinOp::Ge
+                };
+                let a_wins = self.cmp(op, a, b, &Type::Float);
+                let normal = self.select(a_wins, a, b, &Type::Float);
+                let not_b_nan = self.select(b_nan, a, normal, &Type::Float);
+                let picked = self.select(a_nan, b, not_b_nan, &Type::Float);
+                self.float_to_f16(picked)
+            }
+            NumMethod::IsNan => self.cmp(BinOp::NotEq, a, a, &Type::Float),
+            NumMethod::IsInfinite | NumMethod::IsFinite => {
+                let inf = self.temp(Type::Float);
+                self.emit(Inst::ConstFloat(inf, f64::INFINITY));
+                let neg_inf = self.temp(Type::Float);
+                self.emit(Inst::ConstFloat(neg_inf, f64::NEG_INFINITY));
+                let is_inf = self.cmp(BinOp::Eq, a, inf, &Type::Float);
+                let is_neg_inf = self.cmp(BinOp::Eq, a, neg_inf, &Type::Float);
+                let infinite = self.temp(Type::Bool);
+                self.emit(Inst::Bin(
+                    infinite,
+                    BinOp::Or,
+                    is_inf,
+                    is_neg_inf,
+                    Type::Bool,
+                ));
+                if method == NumMethod::IsInfinite {
+                    infinite
+                } else {
+                    let nan = self.cmp(BinOp::NotEq, a, a, &Type::Float);
+                    let not_finite = self.temp(Type::Bool);
+                    self.emit(Inst::Bin(not_finite, BinOp::Or, infinite, nan, Type::Bool));
+                    let t = self.temp(Type::Bool);
+                    self.emit(Inst::Not(t, not_finite));
+                    t
+                }
+            }
+            // wrapping/saturating/checked are rejected for
+            // float receivers by the checker.
+            _ => self.const_bool(false),
+        }
+    }
+
     /// Lower a builtin numeric method call. The checker has
     /// already validated receiver, arity and argument type.
     fn num_method_call(
@@ -7395,6 +7767,14 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
+        // Closure50-a: wide receivers have their own lowering
+        // (boxed 128-bit / binary16 bit pattern).
+        if matches!(ty, Type::Int128 | Type::UInt128) {
+            return (self.num_method_128(base_t, ty, method, arg_t, &ret), ret);
+        }
+        if *ty == Type::Float16 {
+            return (self.num_method_f16(base_t, method, arg_t), ret);
+        }
         let result = match method {
             NumMethod::Wrapping(op) => {
                 let t = self.temp(ty.clone());
@@ -7949,6 +8329,46 @@ impl<'a> Lower<'a> {
         let hi = self.temp(Type::UInt64);
         self.emit(Inst::LoadLocal(hi, hi_id));
         self.box128(lo, hi, target)
+    }
+
+    /// Closure50-a: Int128/UInt128 -> Float, exactly signed.
+    /// The old lowering computed `hi_signed * 2^64 + lo_unsigned`
+    /// in Float, which cancels catastrophically for negative
+    /// values (`toFloat(-1i128)` was 0.0: -2^64 + (2^64 - 1)
+    /// rounds to 0), and the Float16 path converted only the
+    /// low word (`toFloat16(2^70)` was 0). Convert the
+    /// magnitude as UInt128, then apply the sign.
+    fn wide_to_float(&mut self, parts: (Temp, Temp), signed: bool) -> Temp {
+        let neg = if signed {
+            self.sign128(parts)
+        } else {
+            self.const_bool(false)
+        };
+        let mag = self.abs128_cond(parts, neg);
+        let lo_f = self.temp(Type::Float);
+        self.emit(Inst::Convert(lo_f, mag.0, Type::UInt64, Type::Float));
+        let hi_f = self.temp(Type::Float);
+        self.emit(Inst::Convert(hi_f, mag.1, Type::UInt64, Type::Float));
+        let scale = self.temp(Type::Float);
+        self.emit(Inst::ConstFloat(scale, 18446744073709551616.0));
+        let hi_scaled = self.temp(Type::Float);
+        self.emit(Inst::Bin(hi_scaled, BinOp::Mul, hi_f, scale, Type::Float));
+        let sum = self.temp(Type::Float);
+        self.emit(Inst::Bin(sum, BinOp::Add, hi_scaled, lo_f, Type::Float));
+        let result_id = self.new_local(Type::Float);
+        self.emit(Inst::StoreLocal(result_id, sum));
+        let neg_l = self.label("wide_to_float_neg");
+        let end_l = self.label("wide_to_float_end");
+        self.emit(Inst::BrCond(neg, neg_l.clone(), end_l.clone()));
+        self.emit(Inst::Label(neg_l));
+        let negated = self.temp(Type::Float);
+        self.emit(Inst::Neg(negated, sum, Type::Float));
+        self.emit(Inst::StoreLocal(result_id, negated));
+        self.emit(Inst::Br(end_l.clone()));
+        self.emit(Inst::Label(end_l));
+        let t = self.temp(Type::Float);
+        self.emit(Inst::LoadLocal(t, result_id));
+        t
     }
 
     fn box128(&mut self, lo: Temp, hi: Temp, ty: Type) -> Temp {
@@ -9348,7 +9768,12 @@ impl<'a> Lower<'a> {
                 Type::UInt16 => Some("UInt16".to_string()),
                 Type::UInt32 => Some("UInt32".to_string()),
                 Type::UInt64 => Some("UInt64".to_string()),
+                // Closure50-a: user `impl Int128` methods were
+                // never dispatched (owner was None).
+                Type::Int128 => Some("Int128".to_string()),
+                Type::UInt128 => Some("UInt128".to_string()),
                 Type::Float => Some("Float".to_string()),
+                Type::Float16 => Some("Float16".to_string()),
                 Type::Float32 => Some("Float32".to_string()),
                 Type::Char => Some("Char".to_string()),
                 Type::Bool => Some("Bool".to_string()),
@@ -10317,38 +10742,52 @@ impl<'a> Lower<'a> {
                     }
                     if from == Type::Int128 || from == Type::UInt128 {
                         let parts = self.unbox128(at);
-                        if target == Type::Float16 {
-                            let f = self.temp(Type::Float);
-                            self.emit(Inst::Convert(f, parts.0, Type::Int, Type::Float));
-                            return (self.float_to_f16(f), target);
-                        }
                         if target.is_float() {
-                            // Approximate via hi*2^64+lo for
-                            // large magnitudes.
-                            let lo_f = self.temp(Type::Float);
-                            self.emit(Inst::Convert(lo_f, parts.0, Type::UInt64, Type::Float));
-                            let hi_f = self.temp(Type::Float);
-                            let hi_ty = if from == Type::Int128 {
-                                Type::Int
-                            } else {
-                                Type::UInt64
-                            };
-                            self.emit(Inst::Convert(hi_f, parts.1, hi_ty, Type::Float));
-                            let scale = self.temp(Type::Float);
-                            self.emit(Inst::ConstFloat(scale, 18446744073709551616.0));
-                            let hi_scaled = self.temp(Type::Float);
-                            self.emit(Inst::Bin(hi_scaled, BinOp::Mul, hi_f, scale, Type::Float));
-                            let sum = self.temp(Type::Float);
-                            self.emit(Inst::Bin(sum, BinOp::Add, hi_scaled, lo_f, Type::Float));
+                            // Closure50-a: magnitude + sign
+                            // (wide_to_float); Float16/Float32
+                            // narrow from the Float value, so
+                            // the high word is never dropped.
+                            let f = self.wide_to_float(parts, from == Type::Int128);
+                            if target == Type::Float16 {
+                                return (self.float_to_f16(f), target);
+                            }
                             if target == Type::Float32 {
                                 let t = self.temp(Type::Float32);
-                                self.emit(Inst::Convert(t, sum, Type::Float, Type::Float32));
+                                self.emit(Inst::Convert(t, f, Type::Float, Type::Float32));
                                 return (t, target);
                             }
-                            return (sum, target);
+                            return (f, target);
                         }
-                        // integer target: low word, then
-                        // range conversion of that word.
+                        // Closure50-a: integer/Char target is a
+                        // checked conversion (D5) like every
+                        // other width. The old lowering returned
+                        // the low word unchecked, so
+                        // `toInt(2^64i128)` was 0 and
+                        // `toByte(2^64 + 5)` was 5. A signed
+                        // target needs hi to be the sign
+                        // extension of lo; an unsigned/Char
+                        // target needs hi == 0 (the following
+                        // Convert then range-checks lo itself,
+                        // including the Char surrogate gap).
+                        if target.is_signed_int() && from == Type::Int128 {
+                            // (From UInt128 a signed target
+                            // needs hi == 0 instead: hi == -1
+                            // with lo == -1 is u128::MAX, not -1;
+                            // the Convert below then rejects
+                            // lo >= 2^63.)
+                            let expected_hi = self.sign_extend_hi(parts.0);
+                            let bad = self.cmp64(BinOp::NotEq, parts.1, expected_hi, false);
+                            self.panic_if(bad, "conversion overflow");
+                        } else {
+                            let bad = self.cmp64_c(BinOp::NotEq, parts.1, 0, false);
+                            self.panic_if(bad, "conversion overflow");
+                        }
+                        if target == Type::Int && from == Type::UInt128 {
+                            // hi == 0 above; lo must also fit
+                            // the signed 64-bit range.
+                            let bad = self.cmp64_c(BinOp::Lt, parts.0, 0, true);
+                            self.panic_if(bad, "conversion overflow");
+                        }
                         if target == Type::Int || target == Type::UInt64 {
                             return (parts.0, target);
                         }
@@ -10836,6 +11275,27 @@ impl<'a> Lower<'a> {
                 Some(c)
             }
             Pattern::Literal(lit) => {
+                // Closure50-a: an Int128/UInt128 scrutinee is a
+                // boxed [lo, hi] value; comparing its pointer
+                // against the literal's low word (the old
+                // scalar Bin) never matched. Box the literal
+                // and compare in 128 bits.
+                if matches!(scrut_ty.deref_ty(), Type::Int128 | Type::UInt128) {
+                    if let LitPat::Num(v) = lit {
+                        let (lo, hi) = match v {
+                            crate::ast::NumValue::Int128(n) => (*n as i64, (*n >> 64) as i64),
+                            crate::ast::NumValue::UInt128(n) => (*n as i64, (*n >> 64) as i64),
+                            _ => (v.slot_bits(), 0),
+                        };
+                        let lo_t = self.const_int(lo);
+                        let hi_t = self.const_int(hi);
+                        let want = self.box128(lo_t, hi_t, scrut_ty.deref_ty());
+                        let signed = scrut_ty.deref_ty() == Type::Int128;
+                        let a = self.unbox128(scrut_t);
+                        let b = self.unbox128(want);
+                        return Some(self.cmp128(BinOp::Eq, a, b, signed));
+                    }
+                }
                 let want = match lit {
                     LitPat::Int(n) => {
                         let t = self.temp(Type::Int);
@@ -10922,10 +11382,27 @@ impl<'a> Lower<'a> {
                 let scrut_ty = scrut_ty.deref_ty();
                 let mut acc: Option<Temp> = None;
                 let mut add_cmp = |this: &mut Self, op: BinOp, bound: i128| {
-                    let want = this.temp(scrut_ty.clone());
-                    this.emit(Inst::ConstInt(want, bound as i64));
-                    let c = this.temp(Type::Bool);
-                    this.emit(Inst::Bin(c, op, scrut_t, want, scrut_ty.clone()));
+                    // Closure50-a: 128-bit scrutinees compare
+                    // boxed [lo, hi] bounds in 128 bits (a
+                    // UInt128 bound is stored as its bit
+                    // pattern in `bound`); the old scalar Bin
+                    // compared the box pointer and never
+                    // matched a range.
+                    let c = if matches!(scrut_ty, Type::Int128 | Type::UInt128) {
+                        let lo_t = this.const_int(bound as i64);
+                        let hi_t = this.const_int((bound >> 64) as i64);
+                        let want = this.box128(lo_t, hi_t, scrut_ty.clone());
+                        let signed = scrut_ty == Type::Int128;
+                        let a = this.unbox128(scrut_t);
+                        let b = this.unbox128(want);
+                        this.cmp128(op, a, b, signed)
+                    } else {
+                        let want = this.temp(scrut_ty.clone());
+                        this.emit(Inst::ConstInt(want, bound as i64));
+                        let c = this.temp(Type::Bool);
+                        this.emit(Inst::Bin(c, op, scrut_t, want, scrut_ty.clone()));
+                        c
+                    };
                     acc = Some(match acc {
                         None => c,
                         Some(prev) => {

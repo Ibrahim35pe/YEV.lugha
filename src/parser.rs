@@ -9264,6 +9264,27 @@ impl Parser {
                         is_char: true,
                     });
                 }
+                // Closure50-a: a UInt128 bound above i128::MAX
+                // does not fit the i128 `value`; store its
+                // two's-complement bit pattern there (every
+                // consumer keys UInt128 bounds as u128).
+                if let NumValue::UInt128(magnitude) = v {
+                    if neg && magnitude != 0 {
+                        return Err(Diagnostic::new(
+                            span,
+                            "E001",
+                            format!(
+                                "integer pattern `-{}u128` is out of range for UInt128",
+                                magnitude
+                            ),
+                        ));
+                    }
+                    return Ok(RangeBound {
+                        value: magnitude as i128,
+                        suffix: Some(NumSuffix::U128),
+                        is_char: false,
+                    });
+                }
                 let Some(magnitude) = v.int_value() else {
                     return Err(Diagnostic::new(
                         span,
@@ -9394,6 +9415,9 @@ impl Parser {
                 } else {
                     Ok(Pattern::Literal(match lo.suffix {
                         None => LitPat::Int(lo.value as i64),
+                        // Closure50-a: UInt128 bound value is a
+                        // bit pattern (see parse_pattern_bound).
+                        Some(NumSuffix::U128) => LitPat::Num(NumValue::UInt128(lo.value as u128)),
                         Some(sfx) => LitPat::Num(
                             NumValue::from_int(sfx, lo.value).expect("bound range-checked"),
                         ),
@@ -12187,7 +12211,7 @@ fn derive_unsupported(span: Span, derive: &str, what: &str, ty: &TypeExpr) -> Di
 }
 
 fn is_primitive(ty: &TypeExpr) -> bool {
-    matches!(ty, TypeExpr::Named(n, _) if ["Int", "Int8", "Int16", "Int32", "Int64", "Byte", "UInt8", "UInt16", "UInt32", "UInt64", "Float", "Float32", "Float64", "Bool", "Char"].contains(&n.as_str()))
+    matches!(ty, TypeExpr::Named(n, _) if ["Int", "Int8", "Int16", "Int32", "Int64", "Byte", "UInt8", "UInt16", "UInt32", "UInt64", "Int128", "UInt128", "Float", "Float16", "Float32", "Float64", "Bool", "Char"].contains(&n.as_str()))
 }
 
 /// Expression rendering `value` (of type `ty`) for `@derive(Debug)`.
@@ -12200,7 +12224,8 @@ fn debug_value(value: Expr, ty: &TypeExpr, span: Span, what: &str, depth: usize)
         TypeExpr::Named(n, _)
             if [
                 "Int", "Int8", "Int16", "Int32", "Int64", "Byte", "UInt8", "UInt16", "UInt32",
-                "UInt64", "Float", "Float32", "Float64", "Bool", "Char", "String",
+                "UInt64", "Int128", "UInt128", "Float", "Float16", "Float32", "Float64", "Bool",
+                "Char", "String",
             ]
             .contains(&n.as_str()) =>
         {
@@ -12400,7 +12425,8 @@ fn eq_value(
         TypeExpr::Named(n, _)
             if [
                 "Int", "Int8", "Int16", "Int32", "Int64", "Byte", "UInt8", "UInt16", "UInt32",
-                "UInt64", "Float", "Float32", "Float64", "Bool", "Char", "String",
+                "UInt64", "Int128", "UInt128", "Float", "Float16", "Float32", "Float64", "Bool",
+                "Char", "String",
             ]
             .contains(&n.as_str()) =>
         {
@@ -12654,10 +12680,30 @@ fn clone_value(value: Expr, ty: &TypeExpr, span: Span, what: &str, depth: usize)
     let out_name = format!("$out{depth}");
     let v_name = format!("$v{depth}");
     match ty {
+        // Closure50-a: Int128/UInt128 are boxed and not Copy,
+        // so a clone is a fresh box (`value + 0`), never a
+        // move out of the borrowed `self` field and never a
+        // shared box. Float16 is a Copy scalar like Float32.
+        TypeExpr::Named(n, _) if n == "Int128" => Ok(ex(
+            ExprKind::Binary(
+                BinOp::Add,
+                Box::new(value),
+                Box::new(ex(ExprKind::Num(NumValue::Int128(0)), span)),
+            ),
+            span,
+        )),
+        TypeExpr::Named(n, _) if n == "UInt128" => Ok(ex(
+            ExprKind::Binary(
+                BinOp::Add,
+                Box::new(value),
+                Box::new(ex(ExprKind::Num(NumValue::UInt128(0)), span)),
+            ),
+            span,
+        )),
         TypeExpr::Named(n, _)
             if [
                 "Int", "Int8", "Int16", "Int32", "Int64", "Byte", "UInt8", "UInt16", "UInt32",
-                "UInt64", "Float", "Float32", "Float64", "Bool", "Char",
+                "UInt64", "Float", "Float16", "Float32", "Float64", "Bool", "Char",
             ]
             .contains(&n.as_str()) =>
         {
@@ -12742,36 +12788,47 @@ fn clone_value(value: Expr, ty: &TypeExpr, span: Span, what: &str, depth: usize)
             };
             Ok(ex(ExprKind::Block(body), span))
         }
-        TypeExpr::Option(inner, _) if is_primitive(inner) => Ok(ex(
-            ExprKind::Match(
-                Box::new(value),
-                vec![
-                    Arm {
-                        pattern: Pattern::Variant("Some".to_string(), vec![v_name.clone()]),
-                        guard: None,
-                        body: ArmBody::Expr(call_ex(
-                            ex(
-                                ExprKind::Qualified(vec!["Option".to_string(), "Some".to_string()]),
+        TypeExpr::Option(inner, _) if is_primitive(inner) => {
+            // Closure50-a: the binding is `&Int128` for a
+            // non-Copy wide payload (match ergonomics through
+            // `&Self`); clone the inner value instead of
+            // storing the borrow. Copy payloads clone to
+            // themselves, unchanged.
+            let inner_clone = clone_value(name_ex(&v_name, span), inner, span, what, depth + 1)?;
+            Ok(ex(
+                ExprKind::Match(
+                    Box::new(value),
+                    vec![
+                        Arm {
+                            pattern: Pattern::Variant("Some".to_string(), vec![v_name.clone()]),
+                            guard: None,
+                            body: ArmBody::Expr(call_ex(
+                                ex(
+                                    ExprKind::Qualified(vec![
+                                        "Option".to_string(),
+                                        "Some".to_string(),
+                                    ]),
+                                    span,
+                                ),
+                                vec![inner_clone],
                                 span,
-                            ),
-                            vec![name_ex(&v_name, span)],
+                            )),
                             span,
-                        )),
-                        span,
-                    },
-                    Arm {
-                        pattern: Pattern::Variant("None".to_string(), Vec::new()),
-                        guard: None,
-                        body: ArmBody::Expr(ex(
-                            ExprKind::Qualified(vec!["Option".to_string(), "None".to_string()]),
+                        },
+                        Arm {
+                            pattern: Pattern::Variant("None".to_string(), Vec::new()),
+                            guard: None,
+                            body: ArmBody::Expr(ex(
+                                ExprKind::Qualified(vec!["Option".to_string(), "None".to_string()]),
+                                span,
+                            )),
                             span,
-                        )),
-                        span,
-                    },
-                ],
-            ),
-            span,
-        )),
+                        },
+                    ],
+                ),
+                span,
+            ))
+        }
         TypeExpr::Generic(_, _, _) => Ok(method_ex(value, "clone", Vec::new(), span)),
         TypeExpr::Tuple(elems, _) => {
             let mut items = Vec::new();
@@ -12787,7 +12844,10 @@ fn clone_value(value: Expr, ty: &TypeExpr, span: Span, what: &str, depth: usize)
             Ok(ex(ExprKind::TupleLit(items), span))
         }
         TypeExpr::Result(ok, err, _) if is_primitive(ok) && is_primitive(err) => {
-            let arm = |variant: &str| Arm {
+            // Closure50-a: clone the payload (see Option above).
+            let ok_clone = clone_value(name_ex(&v_name, span), ok, span, what, depth + 1)?;
+            let err_clone = clone_value(name_ex(&v_name, span), err, span, what, depth + 1)?;
+            let arm = |variant: &str, payload: Expr| Arm {
                 pattern: Pattern::Variant(variant.to_string(), vec![v_name.clone()]),
                 guard: None,
                 body: ArmBody::Expr(call_ex(
@@ -12795,13 +12855,16 @@ fn clone_value(value: Expr, ty: &TypeExpr, span: Span, what: &str, depth: usize)
                         ExprKind::Qualified(vec!["Result".to_string(), variant.to_string()]),
                         span,
                     ),
-                    vec![name_ex(&v_name, span)],
+                    vec![payload],
                     span,
                 )),
                 span,
             };
             Ok(ex(
-                ExprKind::Match(Box::new(value), vec![arm("Ok"), arm("Err")]),
+                ExprKind::Match(
+                    Box::new(value),
+                    vec![arm("Ok", ok_clone), arm("Err", err_clone)],
+                ),
                 span,
             ))
         }
@@ -12821,7 +12884,10 @@ fn default_value(ty: &TypeExpr, span: Span, what: &str) -> PResult<Expr> {
             "UInt16" => Ok(ex(ExprKind::Num(NumValue::UInt16(0)), span)),
             "UInt32" => Ok(ex(ExprKind::Num(NumValue::UInt32(0)), span)),
             "UInt64" => Ok(ex(ExprKind::Num(NumValue::UInt64(0)), span)),
+            "Int128" => Ok(ex(ExprKind::Num(NumValue::Int128(0)), span)),
+            "UInt128" => Ok(ex(ExprKind::Num(NumValue::UInt128(0)), span)),
             "Float" | "Float64" => Ok(ex(ExprKind::Float(0.0), span)),
+            "Float16" => Ok(ex(ExprKind::Num(NumValue::Float16(0)), span)),
             "Float32" => Ok(ex(ExprKind::Num(NumValue::Float32(0.0)), span)),
             "Char" => Ok(ex(ExprKind::Num(NumValue::Char('\0')), span)),
             "Bool" => Ok(ex(ExprKind::Bool(false), span)),
@@ -14698,12 +14764,32 @@ fn derive_items_enum(decl: &EnumDecl, anns: &[Annotation]) -> PResult<Vec<Item>>
                 let mut arms = Vec::new();
                 for (vname, payload, _) in &decl.variants {
                     let binds = bindings(payload, "v");
+                    // Closure50-a: a non-Copy payload binds as
+                    // `&T` through `&Self`; clone it instead of
+                    // storing the borrow (Int128/UInt128, and
+                    // equally String/List/struct payloads).
+                    // Payload types clone_value does not support
+                    // keep the old direct binding.
+                    let args = binds
+                        .iter()
+                        .zip(payload.iter())
+                        .map(|(b, ty)| {
+                            clone_value(
+                                name_ex(b, span),
+                                ty,
+                                span,
+                                &format!("variant `{vname}` payload"),
+                                0,
+                            )
+                            .unwrap_or_else(|_| name_ex(b, span))
+                        })
+                        .collect();
                     let body = call_ex(
                         ex(
                             ExprKind::Qualified(vec![decl.name.clone(), vname.clone()]),
                             span,
                         ),
-                        binds.iter().map(|b| name_ex(b, span)).collect(),
+                        args,
                         span,
                     );
                     arms.push(Arm {
