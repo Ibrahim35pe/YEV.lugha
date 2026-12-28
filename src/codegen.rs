@@ -674,6 +674,31 @@ yev_rt_spawn_float:
     mov r12, rax
     mov [r12 + 16], rbx
     mov [r12 + 32], r13
+    // closure49 merge: 8 MiB stack like AArch64 (49-d) and the
+    // bridge threads; NULL attr inherits bionic's 1 MiB default
+    // on Android x86_64. pthread_attr_t is 56 bytes; reserve 64.
+    sub rsp, 64
+    mov rdi, rsp
+    call pthread_attr_init@PLT
+    test eax, eax
+    jnz .Lw6p_spawn_noattr
+    mov rdi, rsp
+    mov esi, 8388608
+    call pthread_attr_setstacksize@PLT
+    lea rdi, [r12 + 24]
+    mov rsi, rsp
+    lea rdx, [rip + yev_rt_thread_main]
+    mov rcx, r12
+    call pthread_create@PLT
+    mov ebx, eax
+    mov rdi, rsp
+    call pthread_attr_destroy@PLT
+    add rsp, 64
+    test ebx, ebx
+    jnz .Lw6p_spawn_fail
+    jmp .Lw6p_spawn_created
+.Lw6p_spawn_noattr:
+    add rsp, 64
     lea rdi, [r12 + 24]
     xor esi, esi
     lea rdx, [rip + yev_rt_thread_main]
@@ -681,6 +706,7 @@ yev_rt_spawn_float:
     call pthread_create@PLT
     test eax, eax
     jnz .Lw6p_spawn_fail
+.Lw6p_spawn_created:
     mov rax, r12
     jmp .Lw6p_spawn_ret
 .Lw6p_spawn_fail:

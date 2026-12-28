@@ -1349,6 +1349,68 @@ pub fn fn_display_name(name: &str) -> String {
     }
 }
 
+/// Closure49-a: "did you mean" suggestion suffix for an
+/// unknown name/function/type/field/variant diagnostic.
+/// Char-based edit distance (Arabic identifiers measure
+/// per character, not per byte); a candidate qualifies
+/// when it is a case-only difference, a prefix of the
+/// written name (or vice versa, both at least 3 chars),
+/// or within a small edit distance. Internal `$` names
+/// are never suggested. Returns "" when nothing is
+/// close, so existing messages are unchanged then.
+pub fn suggestion_suffix<'a>(name: &str, candidates: impl Iterator<Item = &'a str>) -> String {
+    fn edit_distance(a: &[char], b: &[char]) -> usize {
+        let mut prev: Vec<usize> = (0..=b.len()).collect();
+        for (i, ca) in a.iter().enumerate() {
+            let mut cur = vec![i + 1];
+            for (j, cb) in b.iter().enumerate() {
+                let cost = if ca == cb { 0 } else { 1 };
+                cur.push((prev[j] + cost).min(prev[j + 1] + 1).min(cur[j] + 1));
+            }
+            prev = cur;
+        }
+        prev[b.len()]
+    }
+    let name_chars: Vec<char> = name.chars().collect();
+    let limit = match name_chars.len() {
+        0..=3 => 1,
+        4..=6 => 2,
+        _ => 3,
+    };
+    let mut best: Option<(usize, &str)> = None;
+    for cand in candidates {
+        if cand.is_empty() || cand == name || cand.contains('$') {
+            continue;
+        }
+        let cand_chars: Vec<char> = cand.chars().collect();
+        let score = if cand.eq_ignore_ascii_case(name) {
+            0
+        } else if name_chars.len() >= 3 && cand_chars.len() >= 3 && cand.starts_with(name) {
+            // Completion beats truncation: `printl`
+            // suggests `println`, not `print`.
+            1
+        } else if name_chars.len() >= 3 && cand_chars.len() >= 3 && name.starts_with(cand) {
+            2
+        } else {
+            edit_distance(&name_chars, &cand_chars)
+        };
+        if score > limit && score > 1 {
+            continue;
+        }
+        let better = match best {
+            None => true,
+            Some((s, c)) => score < s || (score == s && cand < c),
+        };
+        if better {
+            best = Some((score, cand));
+        }
+    }
+    match best {
+        Some((_, cand)) => format!("; did you mean `{cand}`?"),
+        None => String::new(),
+    }
+}
+
 /// Closure24: decode a scope-set reference name
 /// (see the loader's `scope_set_name`) into its
 /// provider declaration names.
@@ -3218,7 +3280,8 @@ impl Checker {
             return t;
         }
         let Some(decl) = self.alias_decls.get(name).cloned() else {
-            self.err(span, "E101", format!("unknown type `{name}`"));
+            let hint = self.type_hint(name);
+            self.err(span, "E101", format!("unknown type `{name}`{hint}"));
             return Type::Error;
         };
         if self.alias_visiting.iter().any(|n| n == name) {
@@ -3330,7 +3393,8 @@ impl Checker {
                     );
                     Type::Error
                 } else {
-                    self.err(span, "E101", format!("unknown type `{name}`"));
+                    let hint = self.type_hint(name);
+                    self.err(span, "E101", format!("unknown type `{name}`{hint}"));
                     Type::Error
                 }
             }
@@ -5783,7 +5847,7 @@ impl Checker {
                                         "E101",
                                         format!(
                                             "duplicate overload of `{}` with the same parameter types ({}); overloads must differ in parameter types",
-                                            fn_base_name(&f.name),
+                                            fn_display_name(&f.name),
                                             params
                                                 .iter()
                                                 .map(|t| t.display())
@@ -12922,6 +12986,68 @@ impl Checker {
         }
     }
 
+    /// Closure49-a: suggestion suffixes for unknown
+    /// name/function/type diagnostics.
+    fn name_hint(&self, name: &str) -> String {
+        suggestion_suffix(
+            name,
+            self.scopes
+                .iter()
+                .flat_map(|s| s.keys().map(|k| k.as_str()))
+                .chain(self.consts.keys().map(|k| k.as_str())),
+        )
+    }
+
+    fn fn_hint(&self, name: &str) -> String {
+        const BUILTINS: &[&str] = &[
+            "print",
+            "println",
+            "eprint",
+            "eprintln",
+            "to_string",
+            "panic",
+            "read_file",
+            "write_file",
+            "append_file",
+            "file_exists",
+            "remove_file",
+        ];
+        let shown: Vec<String> = self
+            .fns
+            .keys()
+            .chain(self.generic_fns.keys())
+            .map(|k| fn_display_name(k))
+            .collect();
+        suggestion_suffix(
+            name,
+            shown
+                .iter()
+                .map(|k| k.as_str())
+                .chain(BUILTINS.iter().copied()),
+        )
+    }
+
+    fn type_hint(&self, name: &str) -> String {
+        const BUILTINS: &[&str] = &[
+            "Int", "Int8", "Int16", "Int32", "Int64", "Int128", "Byte", "UInt16", "UInt32",
+            "UInt64", "UInt128", "Float", "Float16", "Float32", "Float64", "Bool", "Char",
+            "String", "Unit", "List", "Option", "Result", "Bytes", "Never",
+        ];
+        suggestion_suffix(
+            name,
+            self.structs
+                .keys()
+                .chain(self.enums.keys())
+                .chain(self.classes.keys())
+                .chain(self.alias_decls.keys())
+                .chain(self.struct_templates.keys())
+                .chain(self.enum_templates.keys())
+                .chain(self.class_templates.keys())
+                .map(|k| k.as_str())
+                .chain(BUILTINS.iter().copied()),
+        )
+    }
+
     fn lookup(&self, name: &str) -> Option<VarInfo> {
         for scope in self.scopes.iter().rev() {
             if let Some(v) = scope.get(name) {
@@ -13982,7 +14108,8 @@ impl Checker {
                         self.err(span, "E104", format!("cannot assign to const `{name}`"));
                         self.consts[name].clone()
                     } else {
-                        self.err(span, "E101", format!("unknown name `{name}`"));
+                        let hint = self.name_hint(name);
+                        self.err(span, "E101", format!("unknown name `{name}`{hint}"));
                         Type::Error
                     }
                 }
@@ -14265,10 +14392,14 @@ impl Checker {
         match base.deref() {
             Type::Named(name) => {
                 if self.structs.contains_key(&name) {
+                    let hint = suggestion_suffix(
+                        field,
+                        self.structs[&name].fields.iter().map(|(n, _)| n.as_str()),
+                    );
                     self.err(
                         span,
                         "E101",
-                        format!("struct `{name}` has no field or property `{field}`"),
+                        format!("struct `{name}` has no field or property `{field}`{hint}"),
                     );
                 } else if self.enums.contains_key(&name) {
                     self.err(
@@ -14681,7 +14812,7 @@ impl Checker {
                                 "E102",
                                 format!(
                                     "no overload of `{}` matches the expected function type {}; annotate with a matching fn type",
-                                    fn_base_name(name),
+                                    fn_display_name(name),
                                     want.display()
                                 ),
                             );
@@ -14694,7 +14825,7 @@ impl Checker {
                                     "E102",
                                     format!(
                                         "generic function `{}` cannot be used as a value",
-                                        fn_base_name(name)
+                                        fn_display_name(name)
                                     ),
                                 );
                                 return Type::Error;
@@ -15261,10 +15392,14 @@ impl Checker {
                             self.expect_type(value.span, &fty, &got, "field initializer");
                         }
                         None => {
+                            let hint = suggestion_suffix(
+                                fname,
+                                info.fields.iter().map(|(n, _)| n.as_str()),
+                            );
                             self.err(
                                 *fspan,
                                 "E101",
-                                format!("struct `{name}` has no field `{fname}`"),
+                                format!("struct `{name}` has no field `{fname}`{hint}"),
                             );
                             if prechecked.is_none() {
                                 self.check_expr(value, None);
@@ -15558,7 +15693,8 @@ impl Checker {
             self.check_deprecated(span, name, &format!("const `{name}`"));
             return ty;
         }
-        self.err(span, "E101", format!("unknown name `{name}`"));
+        let hint = self.name_hint(name);
+        self.err(span, "E101", format!("unknown name `{name}`{hint}"));
         Type::Error
     }
 
@@ -15891,8 +16027,7 @@ impl Checker {
                         "E102",
                         format!("cannot compare {} with {}", ld.display(), rd.display()),
                     );
-                }
-                if !self.supports_equality(&ld) {
+                } else if !self.supports_equality(&ld) {
                     self.err(
                         span,
                         "E102",
@@ -15905,14 +16040,17 @@ impl Checker {
                 let lt = self.check_expr_borrowed(lhs);
                 let rt = self.check_expr_borrowed(rhs);
                 let (ld, rd) = (lt.deref(), rt.deref());
+                // Closure49-a: one diagnostic per bad
+                // comparison. `1 < 2 < 3` used to report
+                // both "cannot compare Bool with Int" and
+                // "Bool is not ordered" at the same span.
                 if ld != rd && ld != Type::Error && rd != Type::Error {
                     self.err(
                         span,
                         "E102",
                         format!("cannot compare {} with {}", ld.display(), rd.display()),
                     );
-                }
-                if !(ld.is_numeric()
+                } else if !(ld.is_numeric()
                     || matches!(ld, Type::Str | Type::Char | Type::Error | Type::Param(_)))
                 {
                     self.err(span, "E102", format!("{} is not ordered", ld.display()));
@@ -16525,10 +16663,14 @@ impl Checker {
                             pats
                         };
                         if !tpl.variants.iter().any(|(n, _, _)| n == variant) {
+                            let hint = suggestion_suffix(
+                                variant,
+                                tpl.variants.iter().map(|(n, _, _)| n.as_str()),
+                            );
                             self.err(
                                 span,
                                 "E101",
-                                format!("enum `{owner}` has no variant `{variant}`"),
+                                format!("enum `{owner}` has no variant `{variant}`{hint}"),
                             );
                             for a in args {
                                 self.check_expr(a, None);
@@ -16619,10 +16761,14 @@ impl Checker {
                             Type::Named(concrete_owner.clone())
                         }
                         None => {
+                            let hint = suggestion_suffix(
+                                variant,
+                                info.variants.iter().map(|(n, _)| n.as_str()),
+                            );
                             self.err(
                                 span,
                                 "E101",
-                                format!("enum `{owner}` has no variant `{variant}`"),
+                                format!("enum `{owner}` has no variant `{variant}`{hint}"),
                             );
                             if prechecked.is_none() {
                                 for a in args {
@@ -17362,7 +17508,7 @@ impl Checker {
             self.err(
                 span,
                 "E101",
-                format!("`{}` is not a generic function", fn_base_name(name)),
+                format!("`{}` is not a generic function", fn_display_name(name)),
             );
             for a in args {
                 self.check_expr(a, None);
@@ -17390,7 +17536,7 @@ impl Checker {
                     "E102",
                     format!(
                         "`{}` takes {} type argument(s), found {}",
-                        fn_base_name(name),
+                        fn_display_name(name),
                         tpl.type_params.len(),
                         tys.len()
                     ),
@@ -17455,8 +17601,8 @@ impl Checker {
                 format!(
                     "cannot infer type argument(s) {} of `{}`; use {}::<...>(...)",
                     missing.join(", "),
-                    fn_base_name(name),
-                    fn_base_name(name)
+                    fn_display_name(name),
+                    fn_display_name(name)
                 ),
             );
             if prechecked.is_none() {
@@ -17474,7 +17620,7 @@ impl Checker {
                     "E203",
                     format!(
                         "type argument `{pname}` of `{}` cannot be a borrowed value",
-                        fn_base_name(name)
+                        fn_display_name(name)
                     ),
                 );
             }
@@ -17518,7 +17664,7 @@ impl Checker {
             self.err(
                 span,
                 "E203",
-                format!("`{}` cannot return a borrowed value", fn_base_name(name)),
+                format!("`{}` cannot return a borrowed value", fn_display_name(name)),
             );
         }
         if args.len() != concrete.params.len() {
@@ -17527,7 +17673,7 @@ impl Checker {
                 "E102",
                 format!(
                     "`{}` takes {} argument(s), found {}",
-                    fn_base_name(name),
+                    fn_display_name(name),
                     concrete.params.len(),
                     args.len()
                 ),
@@ -17643,7 +17789,7 @@ impl Checker {
                 .map(|sig| {
                     format!(
                         "`{}({}) -> {}`",
-                        fn_base_name(name),
+                        fn_display_name(name),
                         sig.params
                             .iter()
                             .map(|t| t.display())
@@ -17659,7 +17805,7 @@ impl Checker {
                 "E102",
                 format!(
                     "no overload of `{}` matches {} argument(s) of type ({}); candidates are {candidates}",
-                    fn_base_name(name),
+                    fn_display_name(name),
                     args.len(),
                     guesses
                         .iter()
@@ -17684,7 +17830,7 @@ impl Checker {
                 .map(|(_, _, sig)| {
                     format!(
                         "`{}({}) -> {}`",
-                        fn_base_name(name),
+                        fn_display_name(name),
                         sig.params
                             .iter()
                             .map(|t| t.display())
@@ -17700,7 +17846,7 @@ impl Checker {
                 "E102",
                 format!(
                     "ambiguous call to overloaded `{}`; it matches {tied} equally well — annotate an argument or the result type to choose",
-                    fn_base_name(name)
+                    fn_display_name(name)
                 ),
             );
             for arg in args {
@@ -18465,7 +18611,8 @@ impl Checker {
                 }
                 return self.call_result(&sig);
             }
-            self.err(span, "E101", format!("unknown function `{name}`"));
+            let hint = self.fn_hint(name);
+            self.err(span, "E101", format!("unknown function `{name}`{hint}"));
             for arg in args {
                 self.check_expr(arg, None);
             }
@@ -20113,11 +20260,15 @@ impl Checker {
                                     }
                                 }
                             }
-                            None => self.err(
-                                span,
-                                "E101",
-                                format!("{} has no variant `{vname}`", st.display()),
-                            ),
+                            None => {
+                                let hint =
+                                    suggestion_suffix(vname, vs.iter().map(|(n, _)| n.as_str()));
+                                self.err(
+                                    span,
+                                    "E101",
+                                    format!("{} has no variant `{vname}`{hint}", st.display()),
+                                )
+                            }
                         },
                         None => {
                             if *st != Type::Error {
