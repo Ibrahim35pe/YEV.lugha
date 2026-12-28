@@ -5011,6 +5011,23 @@ impl<'a> Lower<'a> {
                 (t, elem)
             }
             ExprKind::StructLit(name, fields) => {
+                // Closure64-a: struct literal through an
+                // alias lowers as the underlying type
+                // (plain alias: its concrete instance;
+                // generic alias: the underlying template,
+                // inferred from fields/expected as usual).
+                let alias_name_owned: Option<String> = self
+                    .checker
+                    .alias_expansion_cached(name)
+                    .and_then(|expansion| match &expansion {
+                        Type::Named(encoded) => Some(if self.checker.alias_is_generic(name) {
+                            crate::checker::Checker::base_owner_name(encoded)
+                        } else {
+                            encoded.clone()
+                        }),
+                        _ => None,
+                    });
+                let name = alias_name_owned.as_ref().unwrap_or(name);
                 if name == "$variadic" {
                     return match fields.first() {
                         Some((_, v, _)) => self.expr(v, expected),
@@ -5481,6 +5498,14 @@ impl<'a> Lower<'a> {
             ExprKind::StructLit(name, _) => {
                 if self.checker.structs.contains_key(name) {
                     Some(Type::Named(name.clone()))
+                } else if let Some(expansion) = self.checker.alias_expansion_cached(name) {
+                    // Closure64-a: plain alias construction
+                    // guesses its expansion.
+                    if self.checker.alias_is_generic(name) {
+                        None
+                    } else {
+                        Some(expansion)
+                    }
                 } else {
                     None
                 }
@@ -6519,6 +6544,42 @@ impl<'a> Lower<'a> {
             }
             _ => parts,
         };
+        // Closure64-a: qualified construction through an
+        // alias lowers as the underlying owner; a plain
+        // alias pins the expected type for variant
+        // construction (`Maybe::None`, `E2::A(3)`), as in
+        // the checker.
+        let mut alias_expected_owned: Option<Type> = None;
+        let alias_parts;
+        let parts = if parts.len() == 2 {
+            match self.checker.alias_expansion_cached(&parts[0]) {
+                Some(expansion) => match crate::checker::Checker::alias_owner_name(&expansion) {
+                    Some(owner_name) if owner_name != parts[0] => {
+                        if !self.checker.alias_is_generic(&parts[0]) {
+                            let is_variant = match &expansion {
+                                Type::Option(_) | Type::Result(..) => true,
+                                Type::Named(encoded) => {
+                                    self.checker.enums.get(encoded).is_some_and(|e| {
+                                        e.variants.iter().any(|(n, _)| n == &parts[1])
+                                    })
+                                }
+                                _ => false,
+                            };
+                            if is_variant && !matches!(expected, Some(Type::Fn(..))) {
+                                alias_expected_owned = Some(expansion);
+                            }
+                        }
+                        alias_parts = vec![owner_name, parts[1].clone()];
+                        &alias_parts
+                    }
+                    _ => parts,
+                },
+                None => parts,
+            }
+        } else {
+            parts
+        };
+        let expected = alias_expected_owned.as_ref().or(expected);
         let (owner, variant) = (&parts[0], &parts[1]);
         if args.is_empty() {
             if let Some((o, f, ty, _)) = self
@@ -12057,12 +12118,25 @@ impl<'a> Lower<'a> {
     /// Returns the pattern's class name when both the
     /// pattern head and the scrutinee type are classes.
     fn class_pattern_target(&self, name: &str, scrut_ty: &Type) -> Option<String> {
+        // Closure64-a: the pattern may name the class
+        // through an alias; the target is the underlying
+        // class name.
+        let canonical: Option<String> = if self.checker.classes.contains_key(name) {
+            Some(name.to_string())
+        } else {
+            match self.checker.alias_expansion_cached(name) {
+                Some(Type::Named(encoded)) => {
+                    let base = crate::checker::Checker::base_owner_name(&encoded);
+                    self.checker.classes.contains_key(&base).then_some(base)
+                }
+                _ => None,
+            }
+        };
         match scrut_ty.deref_ty() {
             Type::Named(encoded)
-                if self.checker.classes.contains_key(name)
-                    && self.checker.classes.contains_key(&encoded) =>
+                if canonical.is_some() && self.checker.classes.contains_key(&encoded) =>
             {
-                Some(name.to_string())
+                canonical
             }
             _ => None,
         }
@@ -12124,19 +12198,22 @@ impl<'a> Lower<'a> {
         match pattern {
             Pattern::Wildcard | Pattern::Binding(_) => None,
             Pattern::Variant(vname, subs) => {
-                if self.class_pattern_target(vname, scrut_ty).is_some() {
+                if let Some(target) = self.class_pattern_target(vname, scrut_ty) {
                     let source = match scrut_ty.deref_ty() {
                         Type::Named(n) => n,
                         _ => String::new(),
                     };
-                    let head = self.dynamic_type_matches(scrut_t, &source, vname);
+                    // Closure64-a: `target` is the underlying
+                    // class when the pattern names it through
+                    // an alias.
+                    let head = self.dynamic_type_matches(scrut_t, &source, &target);
                     // Closure59-a: a refutable payload
                     // sub-pattern runs only after the class
                     // test passes.
                     return Some(match subs.first() {
                         Some(sub) if Self::pattern_may_fail(sub) => {
                             let sub = sub.clone();
-                            let sub_ty = Type::Named(vname.clone());
+                            let sub_ty = Type::Named(target.clone());
                             self.guarded_cond(head, |this| {
                                 let sub_variants = this.variants_of_ty(&sub_ty);
                                 this.pattern_cond(&sub, scrut_t, &sub_ty, &sub_variants)
@@ -12452,9 +12529,9 @@ impl<'a> Lower<'a> {
         match pattern {
             Pattern::Binding(name) => out.push((name.clone(), scrut_ty.deref_ty())),
             Pattern::Variant(vname, subs) => {
-                if self.class_pattern_target(vname, scrut_ty).is_some() {
+                if let Some(target) = self.class_pattern_target(vname, scrut_ty) {
                     if let Some(sub) = subs.first() {
-                        let sub_ty = Type::Named(vname.clone());
+                        let sub_ty = Type::Named(target);
                         let sub_variants = self.variants_of_ty(&sub_ty);
                         self.pattern_binding_types(sub, &sub_ty, &sub_variants, out);
                     }
@@ -12528,9 +12605,9 @@ impl<'a> Lower<'a> {
                 }
             }
             Pattern::Variant(vname, subs) => {
-                if self.class_pattern_target(vname, scrut_ty).is_some() {
+                if let Some(target) = self.class_pattern_target(vname, scrut_ty) {
                     if let Some(sub) = subs.first() {
-                        let sub_ty = Type::Named(vname.clone());
+                        let sub_ty = Type::Named(target);
                         let sub_variants = self.variants_of_ty(&sub_ty);
                         self.extract_pattern(sub, scrut_t, &sub_ty, &sub_variants, locals);
                     }

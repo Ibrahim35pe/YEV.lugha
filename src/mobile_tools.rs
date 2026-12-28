@@ -830,6 +830,37 @@ fn dedup_permissions(cfg: &MobileConfig) -> Vec<&Permission> {
     out
 }
 
+/// closure64-d: background_location alone can never
+/// be granted. Android (API 29+) auto-denies a
+/// background request until a foreground location
+/// grant (ACCESS_FINE/COARSE_LOCATION) exists, and
+/// iOS Always authorization likewise needs the
+/// WhenInUse usage key -- but the manifest/plist
+/// generated from a background-only declaration
+/// contained neither, with no named error. Refuse
+/// until a foreground location permission is
+/// declared alongside it (silently adding an
+/// undeclared foreground grant would expand the
+/// declared permission set). Shared by generation
+/// and `mobile init`, which scaffolds the manifest
+/// directly and bypassed ensure_generatable.
+fn check_background_location<'a>(names: impl Iterator<Item = &'a str>) -> MResult<()> {
+    let declared: Vec<String> = names.map(normalize_permission).collect();
+    let has_background = declared.iter().any(|n| n == "background_location");
+    let has_foreground = declared.iter().any(|n| {
+        matches!(
+            n.as_str(),
+            "location" | "location_precise" | "location_approximate"
+        )
+    });
+    if has_background && !has_foreground {
+        return Err(MobileError::refused(
+            "background_location needs a foreground location permission declared too (location, location_precise or location_approximate): Android grants background location only after foreground location, and iOS Always needs the WhenInUse usage description; a background-only declaration can never be granted",
+        ));
+    }
+    Ok(())
+}
+
 /// Refuse to generate platform files from declarations that would
 /// produce a false or store-rejectable result.
 fn ensure_generatable(cfg: &MobileConfig, platform: &str) -> MResult<()> {
@@ -899,6 +930,7 @@ fn ensure_generatable(cfg: &MobileConfig, platform: &str) -> MResult<()> {
             )));
         }
     }
+    check_background_location(dedup_permissions(cfg).iter().map(|p| p.name.as_str()))?;
     if platform == "ios" && cfg.data.is_empty() {
         return Err(MobileError::refused(
             "privacy inventory is missing ([mobile.privacy] is empty); refusing to generate a PrivacyInfo.xcprivacy that claims no data is collected",
@@ -2802,6 +2834,8 @@ pub fn init_mobile(dir: &Path, options: &InitOptions) -> MResult<InitReport> {
             });
         }
     }
+
+    check_background_location(permissions.iter().map(|p| p.name.as_str()))?;
 
     let cfg = MobileConfig {
         package_name: package_name.clone(),
@@ -6620,6 +6654,38 @@ mod tests {
             1
         );
         assert!(!manifest.contains("ACCESS_FINE_LOCATION\" android:maxSdkVersion"));
+    }
+
+    #[test]
+    fn closure64d_background_location_needs_foreground() {
+        // Background-only: refused with a named error
+        // instead of an ungrantable manifest.
+        let cfg = parse_mobile_config(
+            "[package]\nname = \"x\"\n\n[mobile]\nid = \"com.example.x\"\nplatforms = [\"android\"]\nmin_android = 21\ntarget_android = 34\n\n[mobile.permissions]\nbackground_location = \"Track trips.\"\n",
+        )
+        .unwrap();
+        let err = ensure_generatable(&cfg, "android").unwrap_err();
+        assert!(err.message.contains("background_location"));
+        // Background + foreground: generatable, both
+        // grants in the manifest exactly once.
+        let cfg = parse_mobile_config(
+            "[package]\nname = \"x\"\n\n[mobile]\nid = \"com.example.x\"\nplatforms = [\"android\"]\nmin_android = 21\ntarget_android = 34\n\n[mobile.permissions]\nlocation = \"Show where you are.\"\nbackground_location = \"Track trips.\"\n",
+        )
+        .unwrap();
+        assert!(ensure_generatable(&cfg, "android").is_ok());
+        let manifest = android_manifest_version(&cfg, 1, "1.0");
+        assert_eq!(
+            manifest
+                .matches("android.permission.ACCESS_BACKGROUND_LOCATION")
+                .count(),
+            1
+        );
+        assert_eq!(
+            manifest
+                .matches("android.permission.ACCESS_FINE_LOCATION")
+                .count(),
+            1
+        );
     }
 
     #[test]
