@@ -619,7 +619,11 @@ fn rename_type(t: &mut ast::TypeExpr, map: &RenameMap) {
 fn pattern_bindings(p: &ast::Pattern, out: &mut Vec<String>) {
     match p {
         ast::Pattern::Binding(n) => out.push(n.clone()),
-        ast::Pattern::Variant(_, binds) => out.extend(binds.iter().cloned()),
+        ast::Pattern::Variant(_, subs) => {
+            for p in subs {
+                pattern_bindings(p, out);
+            }
+        }
         ast::Pattern::Tuple(ps) | ast::Pattern::Or(ps) => {
             for p in ps {
                 pattern_bindings(p, out);
@@ -640,11 +644,14 @@ fn pattern_bindings(p: &ast::Pattern, out: &mut Vec<String>) {
 
 fn rename_pattern(p: &mut ast::Pattern, map: &RenameMap) {
     match p {
-        ast::Pattern::Variant(name, _) => {
+        ast::Pattern::Variant(name, subs) => {
             if let Some((owner, variant)) = name.clone().split_once("::") {
                 if let Some(new) = map.get(owner) {
                     *name = format!("{new}::{variant}");
                 }
+            }
+            for p in subs {
+                rename_pattern(p, map);
             }
         }
         ast::Pattern::Tuple(ps) | ast::Pattern::Or(ps) => {
@@ -1478,10 +1485,13 @@ fn rewrite_alias_refs(items: &mut [ast::Item], alias: &str, map: &RenameMap) {
     }
     fn pattern(p: &mut ast::Pattern, alias: &str, map: &RenameMap) {
         match p {
-            ast::Pattern::Variant(name, _) => {
+            ast::Pattern::Variant(name, subs) => {
                 // Longest chained key, variant remainder
                 // preserved (`m::lib::Enum::Var`).
                 trait_name(name, alias, map);
+                for sub in subs {
+                    pattern(sub, alias, map);
+                }
             }
             ast::Pattern::Struct { name, fields, .. } => {
                 trait_name(name, alias, map);

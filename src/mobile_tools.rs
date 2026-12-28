@@ -998,14 +998,14 @@ fn android_manifest_version(cfg: &MobileConfig, version_code: u32, version_name:
         ));
     }
     out.push_str(
-        "    <application\n        android:label=\"@string/app_name\"\n        android:icon=\"@mipmap/ic_launcher\"\n        android:roundIcon=\"@mipmap/ic_launcher\"\n        android:hasCode=\"true\"\n        android:extractNativeLibs=\"true\"\n        android:allowBackup=\"false\"\n        android:supportsRtl=\"true\"\n        android:usesCleartextTraffic=\"false\"\n        android:theme=\"@android:style/Theme.Material.NoActionBar\">\n",
+        "    <application\n        android:label=\"@string/app_name\"\n        android:icon=\"@mipmap/ic_launcher\"\n        android:roundIcon=\"@mipmap/ic_launcher\"\n        android:hasCode=\"true\"\n        android:extractNativeLibs=\"true\"\n        android:allowBackup=\"false\"\n        android:supportsRtl=\"true\"\n        android:usesCleartextTraffic=\"false\"\n        android:theme=\"@style/YevTheme\">\n",
     );
     // closure44: pure-Java launcher first (no native load):
     // it shows the previous crash reason before YevActivity
     // loads libyev, so an early deterministic crash can
     // still report itself.
     out.push_str(&format!(
-        "        <activity android:name=\"{}.YevLauncher\"\n            android:exported=\"true\"\n            android:theme=\"@android:style/Theme.Material.NoActionBar\">\n            <intent-filter>\n                <action android:name=\"android.intent.action.MAIN\" />\n                <category android:name=\"android.intent.category.LAUNCHER\" />\n            </intent-filter>\n        </activity>\n",
+        "        <activity android:name=\"{}.YevLauncher\"\n            android:exported=\"true\"\n            android:theme=\"@style/YevTheme\">\n            <intent-filter>\n                <action android:name=\"android.intent.action.MAIN\" />\n                <category android:name=\"android.intent.category.LAUNCHER\" />\n            </intent-filter>\n        </activity>\n",
         xml_escape(app_id)
     ));
     out.push_str(&format!(
@@ -1094,14 +1094,44 @@ fn c_java_escape(s: &str) -> String {
     out
 }
 
+/// Entry file name safe to splice into the template's
+/// C/Java comments (closure58-d): the raw file name was
+/// substituted for `yev_tasks.yev`, which occurs only
+/// inside comments, so an entry named e.g.
+/// a newline broke out of the shim's `//` line comment
+/// (YevActivity OS-settings note) and the rest of the
+/// name became Java code. Control characters (and, for
+/// defence in depth, comment terminators) become `_`;
+/// ordinary names (spaces, Arabic) pass through.
+fn template_entry_name(entry: &str) -> String {
+    let raw = Path::new(entry)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "main.yev".to_string());
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '*' && chars.peek() == Some(&'/') {
+            out.push_str("_/");
+            chars.next();
+        } else if (c as u32) < 0x20 || c == '\u{7f}' {
+            out.push('_');
+        } else {
+            out.push(c);
+        }
+    }
+    if out.is_empty() {
+        "main.yev".to_string()
+    } else {
+        out
+    }
+}
+
 /// Re-parameterise one embedded bridge/shim source for `cfg`.
 fn android_template_source(cfg: &MobileConfig, source: &str) -> String {
     let app_id = cfg.app_id();
     let scheme = android_scheme(cfg);
-    let entry_name = Path::new(&cfg.entry)
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "main.yev".to_string());
+    let entry_name = template_entry_name(&cfg.entry);
     source
         .replace(
             "Java_com_yev_tasks_",
@@ -1177,6 +1207,26 @@ pub fn android_template_files(
     push(
         "android/res/values-ar/strings.xml".to_string(),
         strings.into_bytes(),
+    );
+    // closure59-d: the manifest theme was the fixed
+    // dark Theme.Material.NoActionBar, so the starting
+    // window and the launcher crash dialog were dark
+    // even in system light mode (and a system theme
+    // flip while running could never restyle them).
+    // A values/values-night pair lets the platform
+    // pick the matching parent for the current uiMode;
+    // YEV's own canvas follows the OS_SYSTEM_DARK bit.
+    push(
+        "android/res/values/themes.xml".to_string(),
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n    <style name=\"YevTheme\" parent=\"@android:style/Theme.Material.Light.NoActionBar\" />\n</resources>\n"
+            .to_string()
+            .into_bytes(),
+    );
+    push(
+        "android/res/values-night/themes.xml".to_string(),
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n    <style name=\"YevTheme\" parent=\"@android:style/Theme.Material.NoActionBar\" />\n</resources>\n"
+            .to_string()
+            .into_bytes(),
     );
     match icon_png {
         Some(png) => push(
@@ -1305,6 +1355,8 @@ struct YevAndroidApp {{
     density_milli: Int,
     rtl: Int,
     dark: Int,
+    system_dark: Int,
+    system_rtl: Int,
     taps: Int,
     events: Int,
     accent: Int
@@ -1362,6 +1414,8 @@ fn yev_android_create(state_path: &String, w_dp: Int, h_dp: Int,
         density_milli: density_milli,
         rtl: rtl,
         dark: system_dark,
+        system_dark: system_dark,
+        system_rtl: rtl,
         taps: 0,
         events: 0,
         accent: {accent}
@@ -1472,7 +1526,20 @@ fn yev_android_os_settings(app: &mut YevAndroidApp,
                            os_bits: Int) -> Int {{
     let _font = font_scale_milli;
     let _insets = safe_l + safe_t + safe_r + safe_b;
-    let _bits = os_bits;
+    // closure59-d: follow a genuine system dark/RTL
+    // change while running (bits 64/128); apply only
+    // on change so routine pushes keep the app's
+    // current choice.
+    let sys_dark = if (os_bits & 64) != 0 {{ 1 }} else {{ 0 }};
+    if sys_dark != app.system_dark {{
+        app.system_dark = sys_dark;
+        app.dark = sys_dark;
+    }}
+    let sys_rtl = if (os_bits & 128) != 0 {{ 1 }} else {{ 0 }};
+    if sys_rtl != app.system_rtl {{
+        app.system_rtl = sys_rtl;
+        app.rtl = sys_rtl;
+    }}
     app.events = app.events + 1;
     return 1;
 }}
@@ -6057,6 +6124,58 @@ mod tests {
         // U+FFFE/U+FFFF are invalid XML 1.0 characters.
         assert_eq!(xml_escape("a\u{fffe}b\u{ffff}c"), "abc");
         assert_eq!(android_string_value("a\u{fffe}b"), "ab");
+    }
+
+    #[test]
+    fn closure59d_system_dark_rtl_and_theme() {
+        // Generated manifest uses the light/night theme
+        // pair, not the fixed dark platform theme.
+        let cfg = parse_mobile_config(
+            "[package]\nname = \"app\"\nversion = \"1.0.0\"\nentry = \"src/main.yev\"\n\n[mobile]\nname = \"Notes\"\nid = \"com.example.notes\"\nplatforms = [\"android\"]\nmin_android = 24\n",
+        )
+        .unwrap();
+        let files = android_template_files(&cfg, 1, "1.0.0", None);
+        let get = |rel: &str| {
+            files
+                .iter()
+                .find(|f| f.rel == rel)
+                .map(|f| String::from_utf8_lossy(&f.content).to_string())
+                .unwrap_or_default()
+        };
+        let manifest = get("android/AndroidManifest.xml");
+        assert!(manifest.contains("@style/YevTheme"), "{manifest}");
+        assert!(
+            !manifest.contains("Theme.Material.NoActionBar"),
+            "{manifest}"
+        );
+        assert!(get("android/res/values/themes.xml").contains("Theme.Material.Light.NoActionBar"));
+        assert!(get("android/res/values-night/themes.xml").contains("Theme.Material.NoActionBar"));
+        // Shim reports the system bits; the default
+        // contract applies them only on change.
+        let shim = files
+            .iter()
+            .find(|f| f.rel.ends_with("YevActivity.java"))
+            .map(|f| String::from_utf8_lossy(&f.content).to_string())
+            .unwrap();
+        assert!(shim.contains("OS_SYSTEM_DARK = 64"), "{shim}");
+        assert!(shim.contains("OS_SYSTEM_RTL = 128"), "{shim}");
+        let contract = default_android_contract(&cfg);
+        assert!(contract.contains("system_dark: Int"), "{contract}");
+        assert!(contract.contains("os_bits & 64"), "{contract}");
+        assert!(contract.contains("os_bits & 128"), "{contract}");
+    }
+
+    #[test]
+    fn closure58d_template_entry_name() {
+        // A newline in the entry name must not break out
+        // of the shim's // line comment into Java code.
+        assert_eq!(template_entry_name("src/a\nb.yev"), "a_b.yev");
+        assert!(!template_entry_name("src/a\rb.yev").contains('\r'));
+        assert_eq!(template_entry_name("src/main.yev"), "main.yev");
+        assert_eq!(
+            template_entry_name("src/\u{627}\u{644}\u{639}\u{627}\u{62f}\u{627}\u{62a}.yev"),
+            "\u{627}\u{644}\u{639}\u{627}\u{62f}\u{627}\u{62a}.yev"
+        );
     }
 
     #[test]
