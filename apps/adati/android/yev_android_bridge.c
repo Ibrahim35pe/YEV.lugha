@@ -1873,10 +1873,13 @@ static int sensor_callback(int fd, int events, void* data) {
                                        1) > 0) {
         int std_type = yev_asensor_to_sens(event.type);
         if (std_type <= 0 || std_type >= 14) continue;
-        /* Rate limit: at most ~6 events/s per type to YEV. */
-        int64_t last = g.last_sensor_ns[std_type];
-        if (last != 0 &&
-            event.timestamp - last < 150000000LL) {
+        /* Rate limit: at most ~6 events/s per type to
+         * YEV (closure56-d: a backwards sensor timestamp
+         * rebases instead of muting the sensor until the
+         * new clock epoch catches up; see logic header). */
+        if (!yev_sensor_rate_ok(
+                g.last_sensor_ns[std_type],
+                event.timestamp)) {
             continue;
         }
         g.last_sensor_ns[std_type] = event.timestamp;

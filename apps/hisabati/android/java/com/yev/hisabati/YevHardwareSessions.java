@@ -214,6 +214,17 @@ final class YevHardwareSessions {
                         public void onDisconnected(
                                 CameraDevice device) {
                             device.close();
+                            // closure56-d: the capture
+                            // session of a disconnected /
+                            // errored device stayed assigned
+                            // and open (pipeline leak; a
+                            // later stop closed the stale
+                            // session, not the live one).
+                            if (camera == device
+                                    && captureSession != null) {
+                                captureSession.close();
+                                captureSession = null;
+                            }
                             // closure53-d: a stale device's
                             // disconnect cleared cameraOpening
                             // for a NEW open in progress (the
@@ -236,6 +247,11 @@ final class YevHardwareSessions {
                                 CameraDevice device,
                                 int error) {
                             device.close();
+                            if (camera == device
+                                    && captureSession != null) {
+                                captureSession.close();
+                                captureSession = null;
+                            }
                             if (generation
                                     != cameraGeneration) {
                                 return;
@@ -570,6 +586,15 @@ final class YevHardwareSessions {
     }
 
     int biometricAvailability() {
+        // closure56-d: BiometricManager is API 29+
+        // (BiometricPrompt 28, getMainExecutor 28) and
+        // minSdk is 21: unguarded, this threw
+        // NoClassDefFoundError on API 21-28 instead of
+        // returning an outcome. startBiometric gates on
+        // this, so one guard covers both.
+        if (Build.VERSION.SDK_INT < 29) {
+            return OUT_UNAVAILABLE;
+        }
         BiometricManager manager = (BiometricManager)
                 activity.getSystemService(
                         Context.BIOMETRIC_SERVICE);
@@ -871,6 +896,19 @@ final class YevHardwareSessions {
             return OUT_UNAVAILABLE;
         }
         try {
+            // closure56-d: AudioTrack.Builder is API 23+
+            // and minSdk is 21; the deprecated constructor
+            // is the pre-23 path (same static mode).
+            if (Build.VERSION.SDK_INT < 23) {
+                audioTrack = new AudioTrack(
+                        AudioManager.STREAM_MUSIC,
+                        sampleRateHz,
+                        AudioFormat.CHANNEL_OUT_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        Math.max(minBuffer,
+                                samples.length * 2),
+                        AudioTrack.MODE_STATIC);
+            } else {
             audioTrack = new AudioTrack.Builder()
                     .setAudioAttributes(
                             new AudioAttributes.Builder()
@@ -891,6 +929,7 @@ final class YevHardwareSessions {
                             samples.length * 2))
                     .setTransferMode(AudioTrack.MODE_STATIC)
                     .build();
+            }
         } catch (IllegalArgumentException
                 | UnsupportedOperationException e) {
             audioTrack = null;
@@ -1339,7 +1378,15 @@ final class YevHardwareSessions {
             }
         }
         try {
-            if (amplitudes != null
+            // closure56-d: VibrationEffect /
+            // hasAmplitudeControl / vibrate(effect) are
+            // API 26+ and minSdk is 21; the deprecated
+            // pattern call is the pre-26 path (amplitudes
+            // have no pre-26 equivalent and are dropped,
+            // timings are honoured).
+            if (Build.VERSION.SDK_INT < 26) {
+                vibrator.vibrate(patternMs, -1);
+            } else if (amplitudes != null
                     && amplitudes.length == patternMs.length
                     && vibrator.hasAmplitudeControl()) {
                 vibrator.vibrate(VibrationEffect

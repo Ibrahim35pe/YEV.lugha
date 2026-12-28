@@ -94,12 +94,21 @@ public final class YevFileProvider extends ContentProvider {
         if (columns != null) {
             java.util.ArrayList<String> kept =
                 new java.util.ArrayList<String>();
+            // closure56-d: dedupe was kept.contains in a
+            // loop -- O(n^2) on a caller-supplied
+            // projection (a granted caller could hand
+            // tens of thousands of columns in one parcel
+            // and stall the provider binder thread), and
+            // the column count was unbounded. HashSet
+            // dedupe, capped far above any real query.
+            java.util.HashSet<String> seen =
+                new java.util.HashSet<String>();
             for (String column : columns) {
                 // closure55-d: duplicate columns made
                 // MatrixCursor throw, crashing the
                 // provider query; keep each once.
-                if (column != null
-                        && !kept.contains(column)) {
+                if (column != null && seen.add(column)
+                        && kept.size() < 128) {
                     kept.add(column);
                 }
             }
