@@ -1119,13 +1119,27 @@ impl CommentScanner {
                 return;
             } else if c == '"' || (c == 'f' && self.peek(1) == Some('"')) {
                 self.scan_string(c == 'f');
-            } else if c == '\''
-                && (self.peek(2) == Some('\'')
-                    || (self.peek(1) == Some('\\') && self.peek(3) == Some('\'')))
-            {
-                // Character literal: `'/'`, `'\''`, …
+            } else if c == '\'' {
+                // Character literal: `'/'`, `'\''`, `'\u{7d}'`,
+                // … (closure50-a: the old scan only skipped the
+                // 3/4-char forms, so a brace inside a longer
+                // escape miscounted an f-string hole). YEV has
+                // no lifetime syntax, so `'` in code always
+                // opens a character literal; scan to its
+                // closing quote, honouring backslash escapes,
+                // and stop at a newline (unterminated literal,
+                // which the parser reports).
                 self.code_on_line = true;
-                self.i += if self.peek(1) == Some('\\') { 4 } else { 3 };
+                self.i += 1;
+                while self.i < self.chars.len() {
+                    let ch = self.chars[self.i];
+                    self.i += 1;
+                    if ch == '\\' && self.i < self.chars.len() {
+                        self.i += 1;
+                    } else if ch == '\'' || ch == '\n' {
+                        break;
+                    }
+                }
             } else if c == '/' && self.peek(1) == Some('/') {
                 let start_line = self.line;
                 let col = self.i - self.line_start + 1;
@@ -3582,6 +3596,10 @@ fn render_bound(b: crate::ast::RangeBound) -> String {
         return crate::ast::render_char_literal(c);
     }
     match b.suffix {
+        // Closure50-a: UInt128 bound value is a bit pattern.
+        Some(crate::ast::NumSuffix::U128) => {
+            format!("{}u128", b.value as u128)
+        }
         Some(sfx) => format!("{}{}", b.value, sfx.text()),
         None => b.value.to_string(),
     }

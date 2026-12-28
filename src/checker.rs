@@ -482,6 +482,8 @@ pub enum AssocConst {
     Int(i128),
     Float(f64),
     Float32(f32),
+    /// Float16 bit pattern (binary16 in the low 16 bits).
+    Float16(u16),
     Char(char),
 }
 
@@ -529,6 +531,18 @@ pub fn associated_const(owner: &str, name: &str) -> Option<(Type, AssocConst)> {
             Some((ty.clone(), AssocConst::Float32(f32::NEG_INFINITY)))
         }
         (Type::Float32, "NAN") => Some((ty.clone(), AssocConst::Float32(f32::NAN))),
+        // Closure50-a: Float16 associated constants, matching
+        // Float/Float32 (MAX/MIN are the largest/smallest
+        // finite values, MIN_POSITIVE the smallest normal,
+        // EPSILON the gap above 1.0). Bit patterns are
+        // binary16: 65504, -65504, 2^-14, 2^-10, infinities, NaN.
+        (Type::Float16, "MAX") => Some((ty.clone(), AssocConst::Float16(0x7bff))),
+        (Type::Float16, "MIN") => Some((ty.clone(), AssocConst::Float16(0xfbff))),
+        (Type::Float16, "MIN_POSITIVE") => Some((ty.clone(), AssocConst::Float16(0x0400))),
+        (Type::Float16, "EPSILON") => Some((ty.clone(), AssocConst::Float16(0x1400))),
+        (Type::Float16, "INFINITY") => Some((ty.clone(), AssocConst::Float16(0x7c00))),
+        (Type::Float16, "NEG_INFINITY") => Some((ty.clone(), AssocConst::Float16(0xfc00))),
+        (Type::Float16, "NAN") => Some((ty.clone(), AssocConst::Float16(0x7e00))),
         (Type::Char, "MIN") => Some((ty.clone(), AssocConst::Char('\0'))),
         (Type::Char, "MAX") => Some((ty.clone(), AssocConst::Char('\u{10ffff}'))),
         _ => None,
@@ -2930,7 +2944,12 @@ impl Checker {
             Type::UInt16 => Some("UInt16".into()),
             Type::UInt32 => Some("UInt32".into()),
             Type::UInt64 => Some("UInt64".into()),
+            // Closure50-a: user `impl Int128` methods were
+            // unreachable (owner was None).
+            Type::Int128 => Some("Int128".into()),
+            Type::UInt128 => Some("UInt128".into()),
             Type::Float => Some("Float".into()),
+            Type::Float16 => Some("Float16".into()),
             Type::Float32 => Some("Float32".into()),
             Type::Char => Some("Char".into()),
             Type::Bool => Some("Bool".into()),
@@ -4560,6 +4579,9 @@ impl Checker {
                         "toUInt32" => Some(Type::UInt32),
                         "toUInt64" => Some(Type::UInt64),
                         "toFloat32" => Some(Type::Float32),
+                        "toInt128" => Some(Type::Int128),
+                        "toUInt128" => Some(Type::UInt128),
+                        "toFloat16" => Some(Type::Float16),
                         "toChar" => Some(Type::Char),
                         "env" => Some(Type::Option(Box::new(Type::Str))),
                         "spawn" => {
@@ -4912,9 +4934,12 @@ impl Checker {
             "UInt16",
             "UInt32",
             "UInt64",
+            "Int128",
+            "UInt128",
             "Float",
             "Float64",
             "Float32",
+            "Float16",
             "Char",
             "Bool",
             "String",
@@ -5106,6 +5131,9 @@ impl Checker {
             "toUInt32",
             "toUInt64",
             "toFloat32",
+            "toInt128",
+            "toUInt128",
+            "toFloat16",
             "toChar",
             "input",
             "time_ms",
@@ -7373,7 +7401,10 @@ impl Checker {
                     | Some(Type::UInt16)
                     | Some(Type::UInt32)
                     | Some(Type::UInt64)
+                    | Some(Type::Int128)
+                    | Some(Type::UInt128)
                     | Some(Type::Float)
+                    | Some(Type::Float16)
                     | Some(Type::Float32)
                     | Some(Type::Char)
                     | Some(Type::Bool)
@@ -10725,8 +10756,11 @@ impl Checker {
             "UInt16",
             "UInt32",
             "UInt64",
+            "Int128",
+            "UInt128",
             "Float",
             "Float32",
+            "Float16",
             "Char",
             "Bool",
             "List",
@@ -10964,7 +10998,9 @@ impl Checker {
                 ),
                 "CancelToken" => matches!(m.name.as_str(), "cancel" | "is_cancelled"),
                 "Int" | "Int8" | "Int16" | "Int32" | "Byte" | "UInt16" | "UInt32" | "UInt64"
-                | "Float" | "Float32" | "Char" => num_method(&m.name).is_some(),
+                | "Int128" | "UInt128" | "Float" | "Float32" | "Float16" | "Char" => {
+                    num_method(&m.name).is_some()
+                }
                 _ => false,
             };
             if builtin_collision {
@@ -20381,7 +20417,27 @@ impl Checker {
                         }
                     }
                 }
+                // Closure50-a: a UInt128 bound above i128::MAX
+                // is stored as its two's-complement bit pattern
+                // in `value`; order those bounds as u128. An
+                // unsuffixed negative bound already drew a range
+                // error above and keys as 0 here so it does not
+                // cascade into a second "empty range" error.
+                let bound_key = |b: &crate::ast::RangeBound| -> u128 {
+                    if b.suffix == Some(crate::ast::NumSuffix::U128) || b.value >= 0 {
+                        b.value as u128
+                    } else {
+                        0
+                    }
+                };
                 let empty = match (lo, hi) {
+                    (Some(lo), Some(hi)) if *st == Type::UInt128 => {
+                        if *inclusive {
+                            bound_key(lo) > bound_key(hi)
+                        } else {
+                            bound_key(lo) >= bound_key(hi)
+                        }
+                    }
                     (Some(lo), Some(hi)) => {
                         if *inclusive {
                             lo.value > hi.value
@@ -20392,11 +20448,18 @@ impl Checker {
                     _ => false,
                 };
                 if empty {
+                    let bound_text = |b: Option<&crate::ast::RangeBound>| -> String {
+                        match b {
+                            Some(b) if *st == Type::UInt128 => bound_key(b).to_string(),
+                            Some(b) => b.value.to_string(),
+                            None => String::new(),
+                        }
+                    };
                     let text = format!(
                         "{}..{}{}",
-                        lo.map(|b| b.value.to_string()).unwrap_or_default(),
+                        bound_text(lo.as_ref()),
                         if *inclusive { "=" } else { "" },
-                        hi.map(|b| b.value.to_string()).unwrap_or_default()
+                        bound_text(hi.as_ref())
                     );
                     self.err(
                         span,
@@ -20656,9 +20719,15 @@ impl Checker {
                 covered = covered_before;
                 has_wildcard = wild_before;
             } else if st == Type::Char {
-                collect_int_intervals(&arm.pattern, 0, 0x10FFFF, &mut int_intervals);
+                collect_int_intervals(&arm.pattern, 0, 0x10FFFF, false, &mut int_intervals);
+            } else if st == Type::UInt128 {
+                // Closure50-a: UInt128 intervals are mapped
+                // through the order-preserving sign-bit flip
+                // (see collect_int_intervals), so the full
+                // range is i128::MIN..=i128::MAX in key space.
+                collect_int_intervals(&arm.pattern, i128::MIN, i128::MAX, true, &mut int_intervals);
             } else if let Some((min, max)) = st.int_range() {
-                collect_int_intervals(&arm.pattern, min, max, &mut int_intervals);
+                collect_int_intervals(&arm.pattern, min, max, false, &mut int_intervals);
             }
             guard_state = self.snapshot_moved();
             let arm_expected = expected.cloned().or_else(|| result_ty.clone());
@@ -20737,9 +20806,15 @@ impl Checker {
                         // Range/literal arms jointly cover every
                         // Unicode scalar value (the surrogate gap
                         // holds no Char).
-                    } else if st
-                        .int_range()
-                        .is_some_and(|(min, max)| int_intervals_cover_all(&int_intervals, min, max))
+                    } else if st == Type::UInt128
+                        && int_intervals_cover_all(&int_intervals, i128::MIN, i128::MAX)
+                    {
+                        // Range/literal arms jointly cover every
+                        // UInt128 value (key space, see above).
+                    } else if st != Type::UInt128
+                        && st.int_range().is_some_and(|(min, max)| {
+                            int_intervals_cover_all(&int_intervals, min, max)
+                        })
                     {
                         // Range/literal arms jointly cover the type.
                     } else if st != Type::Error {
@@ -20777,21 +20852,59 @@ pub fn root_name(e: &Expr) -> Option<String> {
 /// either a binding/wildcard, already tracked, or ill-typed).
 /// Open range ends clamp to the scrutinee type's `min`/`max`;
 /// `i128` bounds keep `..=MAX` arithmetic overflow-free.
-fn collect_int_intervals(p: &Pattern, min: i128, max: i128, out: &mut Vec<(i128, i128)>) {
+fn collect_int_intervals(
+    p: &Pattern,
+    min: i128,
+    max: i128,
+    uint128: bool,
+    out: &mut Vec<(i128, i128)>,
+) {
+    // Closure50-a: for a UInt128 scrutinee, map each bound's
+    // u128 bit pattern through the order-preserving sign-bit
+    // flip into i128 key space (0 -> i128::MIN, u128::MAX ->
+    // i128::MAX), so intervals above i128::MAX are exact.
+    // An unsuffixed negative bound (already a range error)
+    // keys below every real bound and contributes nothing
+    // useful, which keeps the match non-exhaustive as it
+    // should be until the error is fixed.
+    let key = |value: i128, suffixed_u128: bool| -> i128 {
+        if uint128 {
+            if suffixed_u128 || value >= 0 {
+                ((value as u128) ^ (1u128 << 127)) as i128
+            } else {
+                i128::MIN
+            }
+        } else {
+            value
+        }
+    };
     match p {
-        Pattern::Literal(LitPat::Int(n)) => out.push((*n as i128, *n as i128)),
+        Pattern::Literal(LitPat::Int(n)) => {
+            let n = key(*n as i128, false);
+            out.push((n, n));
+        }
         Pattern::Literal(LitPat::Num(v)) => {
-            if let Some(n) = v.int_value() {
+            if let crate::ast::NumValue::UInt128(n) = v {
+                let n = key(*n as i128, true);
+                out.push((n, n));
+            } else if let Some(n) = v.int_value() {
+                let n = key(n, false);
                 out.push((n, n));
             } else if let crate::ast::NumValue::Char(c) = v {
                 out.push((*c as i128, *c as i128));
             }
         }
         Pattern::Range { lo, hi, inclusive } => {
-            let start = lo.map(|b| b.value).unwrap_or(min);
+            let bound_key = |b: &crate::ast::RangeBound| {
+                key(b.value, b.suffix == Some(crate::ast::NumSuffix::U128))
+            };
+            let start = lo.as_ref().map(bound_key).unwrap_or(min);
             let end = match hi {
-                Some(b) if *inclusive => b.value,
-                Some(b) => b.value - 1,
+                Some(b) if *inclusive => bound_key(b),
+                // Exclusive end at the type minimum is an
+                // empty range (already diagnosed); saturating
+                // keeps it empty instead of wrapping.
+                Some(b) => bound_key(b).saturating_sub(1),
                 None => max,
             };
             if start <= end {
@@ -20800,10 +20913,10 @@ fn collect_int_intervals(p: &Pattern, min: i128, max: i128, out: &mut Vec<(i128,
         }
         Pattern::Or(alts) => {
             for alt in alts {
-                collect_int_intervals(alt, min, max, out);
+                collect_int_intervals(alt, min, max, uint128, out);
             }
         }
-        Pattern::At(_, inner) => collect_int_intervals(inner, min, max, out),
+        Pattern::At(_, inner) => collect_int_intervals(inner, min, max, uint128, out),
         _ => {}
     }
 }
@@ -20817,10 +20930,13 @@ fn int_intervals_cover_all(intervals: &[(i128, i128)], min: i128, max: i128) -> 
         if start > next {
             return false;
         }
-        next = next.max(end + 1);
-        if next > max {
+        // Closure50-a: `end + 1` overflowed at i128::MAX
+        // (a full-cover Int128 match was reported
+        // non-exhaustive); reaching `max` is coverage.
+        if end >= max {
             return true;
         }
+        next = next.max(end + 1);
     }
     next > max
 }
