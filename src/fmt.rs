@@ -4314,11 +4314,22 @@ impl Formatter {
                     "=",
                     indent,
                 );
+                // Closure63-a: generic alias parameters
+                // (`type Box<T: Clone> = List<T>;`)
+                // render with interior comments in
+                // place, like a struct's.
+                let tp = self.type_params_text_c(
+                    &a.type_params,
+                    (a.span.line, a.span.col),
+                    (ty_span(&a.ty).line, ty_span(&a.ty).col),
+                    &[],
+                    indent,
+                );
                 let alias_ty = self.ty_c(&a.ty, indent);
                 let after_ty =
                     self.take_tail_comment(a.span.end_pos(), &|code| code.is_empty(), indent);
                 out.push_str(&format!(
-                    "{head} {}{} = {}{};",
+                    "{head} {}{tp}{} = {}{};",
                     a.name, comment, alias_ty, after_ty
                 ));
                 out[pad.len()..].to_string()
@@ -6316,6 +6327,7 @@ impl Formatter {
             }
             Stmt::ForEach {
                 name,
+                pattern: for_pattern,
                 span,
                 iter,
                 body,
@@ -6334,13 +6346,36 @@ impl Formatter {
                     expr_start(iter),
                     indent,
                 );
-                let lead =
-                    self.extract_before_name((span.line, span.col), name, expr_start(iter), indent);
-                let comment = self.take_pattern_comment(expr_start(iter), "in", indent);
-                let header = format!(
-                    "{head} {lead}{name}{comment} in {}",
-                    self.expr(iter, 0, indent)
-                );
+                // Closure63-a: `for (a, b) in pairs`
+                // renders the pattern as written, with
+                // interior comments aligned into it
+                // (the scan starts just after `for`).
+                let header = match for_pattern {
+                    Some(pat) => {
+                        let rendered = pattern(pat);
+                        let pat_text = self.pattern_text_c(
+                            rendered,
+                            (span.line, span.col + 3),
+                            expr_start(iter),
+                            "in",
+                            indent,
+                        );
+                        format!("{head} {pat_text} in {}", self.expr(iter, 0, indent))
+                    }
+                    None => {
+                        let lead = self.extract_before_name(
+                            (span.line, span.col),
+                            name,
+                            expr_start(iter),
+                            indent,
+                        );
+                        let comment = self.take_pattern_comment(expr_start(iter), "in", indent);
+                        format!(
+                            "{head} {lead}{name}{comment} in {}",
+                            self.expr(iter, 0, indent)
+                        )
+                    }
+                };
                 let clauses = self.loop_clauses(invariants, variant, indent);
                 let tail = self.take_tail_comment(
                     (body.span.line, body.span.col),

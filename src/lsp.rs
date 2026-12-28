@@ -5244,13 +5244,30 @@ fn stmt_locals(
         }
         Stmt::ForEach {
             name,
+            pattern,
             span,
             iter,
             body,
             ..
         } => {
             expr_locals(source, iter, decls, out);
-            if let Some(name_span) = name_token_span(source, name, *span) {
+            // Closure63-a: each pattern binding is a
+            // local of the body (its sub-type is not
+            // inferred here).
+            if let Some(pat) = pattern {
+                for bname in pat.binding_names() {
+                    if let Some(name_span) = name_token_span(source, &bname, *span) {
+                        out.push(LocalInfo {
+                            name: bname.clone(),
+                            name_span,
+                            detail: format!("for {bname}"),
+                            ty_name: None,
+                            scope_start: body.span,
+                            scope_end: brace_end_span(source, body.span),
+                        });
+                    }
+                }
+            } else if let Some(name_span) = name_token_span(source, name, *span) {
                 let elem = infer_expr_type(iter, decls, out, *span).and_then(|t| element_type(&t));
                 out.push(LocalInfo {
                     name: name.clone(),
