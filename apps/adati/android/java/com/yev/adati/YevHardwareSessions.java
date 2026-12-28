@@ -94,14 +94,40 @@ final class YevHardwareSessions {
 
     private CameraDevice camera;
     private CameraCaptureSession captureSession;
-    private AudioRecord audioRecord;
+    // closure51-d: openCamera is async; camera stays null
+    // until onOpened, so a second start opened a second
+    // device (leaking one), and stopCamera during the
+    // open did nothing -- onOpened then started a preview
+    // nobody owned (camera left on). cameraGeneration
+    // invalidates callbacks from a stopped/superseded
+    // open; cameraOpening makes start report BUSY.
+    private boolean cameraOpening;
+    private int cameraGeneration;
+    // closure51-d: written by stopAudio, read by the
+    // record thread's loop; without volatile the thread
+    // could spin forever on a stale reference.
+    private volatile AudioRecord audioRecord;
     private LocationListener locationListener;
     private ScanCallback scanCallback;
     private CancellationSignal biometricCancel;
     private AudioTrack audioTrack;
     private MediaPlayer mediaPlayer;
+    // closure52-d: playback callbacks (marker/prepared/
+    // completion/error) captured the caller's callback
+    // with no identity check. Stopping or superseding a
+    // playback did not invalidate them: a queued prepared
+    // listener called mp.start() on a released player
+    // (IllegalStateException crash), and a stale marker/
+    // completion delivered OUT_OK for the new playback.
+    // playbackGeneration invalidates superseded callbacks,
+    // like cameraGeneration (closure51-d).
+    private int playbackGeneration;
     private MediaRecorder videoRecorder;
     private SensorEventListener sensorListener;
+    // closure53-d: identity token for the live NFC
+    // reader callback (stale tag deliveries after stop /
+    // restart were indistinguishable without one).
+    private Object nfcSession;
     private int sensorType = -1;
 
     YevHardwareSessions(Activity activity) {
@@ -129,7 +155,7 @@ final class YevHardwareSessions {
         if (!granted(Manifest.permission.CAMERA)) {
             return OUT_PERMISSION_DENIED;
         }
-        if (camera != null) {
+        if (camera != null || cameraOpening) {
             return OUT_BUSY;
         }
         CameraManager manager = (CameraManager)
@@ -158,11 +184,27 @@ final class YevHardwareSessions {
             if (chosen == null) {
                 return OUT_UNAVAILABLE;
             }
+            cameraOpening = true;
+            final int generation = ++cameraGeneration;
             manager.openCamera(chosen,
                     new CameraDevice.StateCallback() {
                         @Override
                         public void onOpened(
                                 CameraDevice device) {
+                            if (generation
+                                    != cameraGeneration) {
+                                // closure54-d: a stale
+                                // open cleared cameraOpening
+                                // for the NEW open in
+                                // progress (the disconnect/
+                                // error paths were guarded
+                                // in closure53-d, onOpened
+                                // was not): the BUSY guard
+                                // fell and a third open raced.
+                                device.close();
+                                return;
+                            }
+                            cameraOpening = false;
                             camera = device;
                             createPreviewSession(
                                     surface, callback);
@@ -172,6 +214,17 @@ final class YevHardwareSessions {
                         public void onDisconnected(
                                 CameraDevice device) {
                             device.close();
+                            // closure53-d: a stale device's
+                            // disconnect cleared cameraOpening
+                            // for a NEW open in progress (the
+                            // BUSY guard fell, a third open
+                            // raced) and delivered OUT_ERROR
+                            // to the old caller as if current.
+                            if (generation
+                                    != cameraGeneration) {
+                                return;
+                            }
+                            cameraOpening = false;
                             if (camera == device) {
                                 camera = null;
                             }
@@ -183,6 +236,11 @@ final class YevHardwareSessions {
                                 CameraDevice device,
                                 int error) {
                             device.close();
+                            if (generation
+                                    != cameraGeneration) {
+                                return;
+                            }
+                            cameraOpening = false;
                             if (camera == device) {
                                 camera = null;
                             }
@@ -191,23 +249,36 @@ final class YevHardwareSessions {
                     }, mainHandler);
             return OUT_OK;
         } catch (CameraAccessException | SecurityException e) {
+            cameraOpening = false;
             return OUT_ERROR;
         }
     }
 
     private void createPreviewSession(Surface surface,
                                       CameraCallback callback) {
+        final CameraDevice device = camera;
+        if (device == null) {
+            callback.onOutcome(OUT_ERROR);
+            return;
+        }
         try {
-            camera.createCaptureSession(
+            device.createCaptureSession(
                     Collections.singletonList(surface),
                     new CameraCaptureSession.StateCallback() {
                         @Override
                         public void onConfigured(
                                 CameraCaptureSession session) {
+                            if (camera != device) {
+                                // Stopped while configuring:
+                                // do not start a preview
+                                // nobody owns.
+                                session.close();
+                                return;
+                            }
                             captureSession = session;
                             try {
                                 CaptureRequest.Builder builder =
-                                        camera.createCaptureRequest(
+                                        device.createCaptureRequest(
                                                 CameraDevice
                                                         .TEMPLATE_PREVIEW);
                                 builder.addTarget(surface);
@@ -215,7 +286,27 @@ final class YevHardwareSessions {
                                         builder.build(),
                                         null, mainHandler);
                                 callback.onOutcome(OUT_OK);
-                            } catch (CameraAccessException e) {
+                            } catch (CameraAccessException
+                                    | IllegalStateException
+                                    | IllegalArgumentException e) {
+                                // closure53-d: the configured
+                                // session stayed assigned and
+                                // open after a failed repeating
+                                // request: camera held, preview
+                                // dead, start reported BUSY
+                                // until an explicit stop.
+                                // closure54-d: the camera
+                                // itself also stayed assigned,
+                                // so a retry after the error
+                                // outcome still hit BUSY.
+                                session.close();
+                                if (captureSession == session) {
+                                    captureSession = null;
+                                }
+                                if (camera == device) {
+                                    camera = null;
+                                    device.close();
+                                }
                                 callback.onOutcome(OUT_ERROR);
                             }
                         }
@@ -223,15 +314,41 @@ final class YevHardwareSessions {
                         @Override
                         public void onConfigureFailed(
                                 CameraCaptureSession session) {
-                            callback.onOutcome(OUT_ERROR);
+                            // closure51-d: an unclosed
+                            // failed session leaks the
+                            // camera pipeline.
+                            session.close();
+                            // closure53-d: stale failure for
+                            // a superseded device delivered
+                            // OUT_ERROR against the new
+                            // preview.
+                            if (camera == device) {
+                                // closure54-d: release the
+                                // camera too, or retry after
+                                // the error hits BUSY.
+                                camera = null;
+                                device.close();
+                                callback.onOutcome(OUT_ERROR);
+                            }
                         }
                     }, mainHandler);
-        } catch (CameraAccessException | SecurityException e) {
+        } catch (CameraAccessException | SecurityException
+                | IllegalArgumentException e) {
+            // closure54-d: a null/invalid surface throws
+            // IllegalArgumentException from
+            // createCaptureSession; and the camera stayed
+            // assigned, so retry hit BUSY.
+            if (camera == device) {
+                camera = null;
+                device.close();
+            }
             callback.onOutcome(OUT_ERROR);
         }
     }
 
     void stopCamera() {
+        cameraGeneration++;
+        cameraOpening = false;
         if (captureSession != null) {
             captureSession.close();
             captureSession = null;
@@ -268,29 +385,67 @@ final class YevHardwareSessions {
         if (manager == null) {
             return OUT_UNAVAILABLE;
         }
-        String provider = precise
-                && manager.isProviderEnabled(
-                        LocationManager.GPS_PROVIDER)
-                ? LocationManager.GPS_PROVIDER
-                : LocationManager.NETWORK_PROVIDER;
-        if (!manager.isProviderEnabled(provider)) {
+        // closure53-d: isProviderEnabled throws
+        // IllegalArgumentException for a provider the
+        // device does not have (GPS-only / network-only
+        // hardware) -- uncaught, it crashed the caller
+        // instead of returning OUT_UNAVAILABLE. And a
+        // precise request with only the coarse grant
+        // picked GPS, then died on SecurityException
+        // instead of falling back to network.
+        boolean fineGranted = granted(Manifest.permission
+                .ACCESS_FINE_LOCATION);
+        String provider = null;
+        try {
+            if (precise && fineGranted
+                    && manager.isProviderEnabled(
+                            LocationManager.GPS_PROVIDER)) {
+                provider = LocationManager.GPS_PROVIDER;
+            } else if (manager.isProviderEnabled(
+                    LocationManager.NETWORK_PROVIDER)) {
+                provider = LocationManager.NETWORK_PROVIDER;
+            } else if (fineGranted
+                    && manager.isProviderEnabled(
+                            LocationManager.GPS_PROVIDER)) {
+                provider = LocationManager.GPS_PROVIDER;
+            }
+        } catch (IllegalArgumentException e) {
+            provider = null;
+        }
+        if (provider == null) {
             return OUT_UNAVAILABLE;
         }
         stopLocation();
-        locationListener = new LocationListener() {
+        final LocationListener[] self =
+            new LocationListener[1];
+        self[0] = new LocationListener() {
             @Override
             public void onLocationChanged(Location location) {
-                callback.onLocation(location.getLatitude(),
-                        location.getLongitude(),
-                        location.getAccuracy(),
-                        location.getTime());
+                // closure53-d: queued fixes from a stopped
+                // / replaced subscription delivered as if
+                // current.
+                if (locationListener == self[0]) {
+                    callback.onLocation(
+                            location.getLatitude(),
+                            location.getLongitude(),
+                            // closure54-d: no accuracy
+                            // estimate read as 0 m (a
+                            // perfect fix); -1 = unknown.
+                            location.hasAccuracy()
+                                ? location.getAccuracy()
+                                : -1.0f,
+                            location.getTime());
+                }
             }
 
             @Override
             public void onProviderDisabled(String p) {
-                callback.onOutcome(OUT_UNAVAILABLE);
+                if (locationListener == self[0]) {
+                    callback.onOutcome(OUT_UNAVAILABLE);
+                }
             }
         };
+        locationListener = self[0];
         try {
             manager.requestLocationUpdates(provider,
                     minTimeMs, minDistanceM,
@@ -357,14 +512,36 @@ final class YevHardwareSessions {
         final AudioRecord recorder = audioRecord;
         Thread thread = new Thread(() -> {
             short[] buffer = new short[minBuffer];
-            recorder.startRecording();
-            while (audioRecord == recorder) {
-                int read = recorder.read(buffer, 0,
-                        buffer.length);
-                if (read > 0) {
-                    callback.onSamples(buffer, read);
-                } else if (read < 0) {
-                    break;
+            try {
+                recorder.startRecording();
+                while (audioRecord == recorder) {
+                    int read = recorder.read(buffer, 0,
+                            buffer.length);
+                    if (read > 0 && audioRecord == recorder) {
+                        // closure54-d: a read returning
+                        // after stop/restart delivered
+                        // stale samples as live.
+                        callback.onSamples(buffer, read);
+                    } else if (read < 0) {
+                        break;
+                    } else {
+                        // closure51-d: read()==0 in a
+                        // tight loop burns a core.
+                        Thread.yield();
+                    }
+                }
+            } catch (RuntimeException e) {
+                // closure51-d: startRecording/callback
+                // failure used to kill this thread and
+                // leak the recorder still recording.
+            } finally {
+                if (audioRecord == recorder) {
+                    audioRecord = null;
+                    try {
+                        recorder.stop();
+                    } catch (IllegalStateException ignored) {
+                    }
+                    recorder.release();
                 }
             }
         }, "yev-audio-record");
@@ -411,20 +588,47 @@ final class YevHardwareSessions {
     int startBiometric(String title, String subtitle,
                        String negativeText,
                        BiometricCallback callback) {
+        // closure52-d: a second start overwrote
+        // biometricCancel, leaving the first prompt
+        // uncancellable with both callbacks live; empty
+        // title/negative text makes Builder.build() throw
+        // IllegalArgumentException instead of an outcome.
+        if (biometricCancel != null) {
+            return OUT_BUSY;
+        }
+        if (title == null || title.isEmpty()
+                || negativeText == null
+                || negativeText.isEmpty()) {
+            return OUT_ERROR;
+        }
         if (biometricAvailability() != OUT_OK) {
             return OUT_UNAVAILABLE;
         }
         Executor executor = activity.getMainExecutor();
+        // closure53-d: callbacks cleared biometricCancel
+        // unconditionally. Cancel -> start a new prompt
+        // -> the OLD prompt's error callback then nulled
+        // the NEW prompt's signal: uncancellable, and a
+        // further start was allowed over it. Only the
+        // owning prompt may clear its own signal.
+        final CancellationSignal[] mine =
+            new CancellationSignal[1];
         BiometricPrompt prompt = new BiometricPrompt.Builder(
                 activity)
                 .setTitle(title)
                 .setSubtitle(subtitle)
                 .setNegativeButton(negativeText, executor,
-                        (dialog, which) -> callback
-                                .onOutcome(OUT_CANCELLED))
+                        (dialog, which) -> {
+                            if (biometricCancel == mine[0]) {
+                                biometricCancel = null;
+                            }
+                            callback.onOutcome(OUT_CANCELLED);
+                        })
                 .build();
-        biometricCancel = new CancellationSignal();
-        prompt.authenticate(biometricCancel, executor,
+        mine[0] = new CancellationSignal();
+        biometricCancel = mine[0];
+        try {
+        prompt.authenticate(mine[0], executor,
                 new BiometricPrompt.AuthenticationCallback() {
                     @Override
                     public void onAuthenticationSucceeded(
@@ -432,12 +636,18 @@ final class YevHardwareSessions {
                                     .AuthenticationResult r) {
                         // Result only: no CryptoObject, no
                         // biometric data crosses the bridge.
+                        if (biometricCancel == mine[0]) {
+                            biometricCancel = null;
+                        }
                         callback.onOutcome(OUT_OK);
                     }
 
                     @Override
                     public void onAuthenticationError(
                             int errorCode, CharSequence err) {
+                        if (biometricCancel == mine[0]) {
+                            biometricCancel = null;
+                        }
                         callback.onOutcome(
                                 errorCode == BiometricPrompt
                                         .BIOMETRIC_ERROR_USER_CANCELED
@@ -448,6 +658,15 @@ final class YevHardwareSessions {
                                         : OUT_ERROR);
                     }
                 });
+        } catch (RuntimeException e) {
+            // closure54-d: authenticate() throwing (bad
+            // title length, activity state) left
+            // biometricCancel set: BUSY forever, no prompt.
+            if (biometricCancel == mine[0]) {
+                biometricCancel = null;
+            }
+            return OUT_ERROR;
+        }
         return OUT_OK;
     }
 
@@ -486,26 +705,58 @@ final class YevHardwareSessions {
             return OUT_UNAVAILABLE;
         }
         stopBluetoothScan();
-        scanCallback = new ScanCallback() {
+        final ScanCallback[] scanSelf = new ScanCallback[1];
+        scanSelf[0] = new ScanCallback() {
             @Override
             public void onScanResult(int type,
                                      ScanResult result) {
-                callback.onSighting(
-                        result.getDevice().getAddress(),
-                        result.getRssi());
+                // closure53-d: queued results from a
+                // stopped/replaced scan delivered as
+                // current sightings.
+                if (scanCallback != scanSelf[0]) {
+                    return;
+                }
+                // closure52-d: getAddress() needs
+                // BLUETOOTH_CONNECT on API 31+, which this
+                // start path never checked (only SCAN): a
+                // scan-only grant crashed in the callback.
+                try {
+                    if (result == null
+                            || result.getDevice() == null) {
+                        return;
+                    }
+                    callback.onSighting(
+                            result.getDevice().getAddress(),
+                            result.getRssi());
+                } catch (SecurityException e) {
+                    callback.onOutcome(
+                            OUT_PERMISSION_DENIED);
+                }
             }
 
             @Override
             public void onScanFailed(int errorCode) {
-                callback.onOutcome(OUT_ERROR);
+                if (scanCallback == scanSelf[0]) {
+                    // closure54-d: the dead scan stayed
+                    // registered as live (activeKinds lied,
+                    // stop tried to stop a failed scan).
+                    scanCallback = null;
+                    callback.onOutcome(OUT_ERROR);
+                }
             }
         };
+        scanCallback = scanSelf[0];
         try {
             scanner.startScan(scanCallback);
             return OUT_OK;
         } catch (SecurityException e) {
             scanCallback = null;
             return OUT_PERMISSION_DENIED;
+        } catch (IllegalStateException e) {
+            // Bluetooth turned off between the isEnabled
+            // check and startScan.
+            scanCallback = null;
+            return OUT_UNAVAILABLE;
         }
     }
 
@@ -523,8 +774,10 @@ final class YevHardwareSessions {
             try {
                 adapter.getBluetoothLeScanner()
                         .stopScan(scanCallback);
-            } catch (SecurityException ignored) {
-                // Permission revoked mid-scan; nothing to stop.
+            } catch (SecurityException
+                    | IllegalStateException ignored) {
+                // Permission revoked / Bluetooth off
+                // mid-scan; nothing to stop.
             }
         }
         scanCallback = null;
@@ -549,17 +802,46 @@ final class YevHardwareSessions {
                 | NfcAdapter.FLAG_READER_NFC_F
                 | NfcAdapter.FLAG_READER_NFC_V
                 | NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK;
-        adapter.enableReaderMode(activity,
-                (Tag tag) -> callback.onTag(tag.getTechList()),
-                flags, null);
+        final Object session = new Object();
+        nfcSession = session;
+        try {
+            adapter.enableReaderMode(activity,
+                    (Tag tag) -> {
+                        // closure53-d: a tag queued before
+                        // stop/restart delivered to the old
+                        // callback as a live read.
+                        if (nfcSession == session) {
+                            callback.onTag(
+                                    tag.getTechList());
+                        }
+                    },
+                    flags, null);
+        } catch (IllegalStateException
+                | SecurityException e) {
+            // Activity not resumed: enableReaderMode
+            // throws instead of returning an outcome.
+            // closure54-d: SecurityException when the NFC
+            // permission is not declared, likewise.
+            if (nfcSession == session) {
+                nfcSession = null;
+            }
+            return OUT_ERROR;
+        }
         return OUT_OK;
     }
 
     void stopNfcReader() {
+        nfcSession = null;
         NfcAdapter adapter =
                 NfcAdapter.getDefaultAdapter(activity);
         if (adapter != null) {
-            adapter.disableReaderMode(activity);
+            try {
+                adapter.disableReaderMode(activity);
+            } catch (IllegalStateException
+                    | SecurityException ignored) {
+                // Already disabled / not resumed / no
+                // NFC permission declared (closure54-d).
+            }
         }
     }
 
@@ -574,8 +856,11 @@ final class YevHardwareSessions {
     int playPcm(short[] samples, int sampleRateHz,
                 PlaybackCallback callback) {
         if (samples == null || samples.length == 0
+                || samples.length > 64 * 1024 * 1024
                 || sampleRateHz < 8000
                 || sampleRateHz > 192000) {
+            // closure54-d: samples.length * 2 below
+            // overflowed int for a huge array.
             return OUT_ERROR;
         }
         stopPlayback();
@@ -617,16 +902,36 @@ final class YevHardwareSessions {
             audioTrack = null;
             return OUT_ERROR;
         }
-        audioTrack.write(samples, 0, samples.length);
-        audioTrack.setNotificationMarkerPosition(
-                samples.length);
+        // closure52-d: write() can accept fewer samples
+        // than given (or return an error code); the marker
+        // was still set at samples.length, so it never
+        // fired, no outcome was ever delivered, and the
+        // track sat held until the next stop.
+        int written = audioTrack.write(samples, 0,
+                                       samples.length);
+        if (written != samples.length) {
+            stopPlayback();
+            return OUT_ERROR;
+        }
+        final int generation = playbackGeneration;
+        final AudioTrack track = audioTrack;
+        // closure54-d: a failed marker meant no outcome
+        // was ever delivered and the track sat held.
+        if (audioTrack.setNotificationMarkerPosition(
+                samples.length) != AudioTrack.SUCCESS) {
+            stopPlayback();
+            return OUT_ERROR;
+        }
         audioTrack.setPlaybackPositionUpdateListener(
                 new AudioTrack
                         .OnPlaybackPositionUpdateListener() {
                     @Override
                     public void onMarkerReached(
-                            AudioTrack track) {
-                        callback.onOutcome(OUT_OK);
+                            AudioTrack reached) {
+                        if (generation == playbackGeneration
+                                && audioTrack == track) {
+                            callback.onOutcome(OUT_OK);
+                        }
                     }
 
                     @Override
@@ -634,13 +939,24 @@ final class YevHardwareSessions {
                             AudioTrack track) {
                     }
                 }, mainHandler);
-        audioTrack.play();
+        try {
+            audioTrack.play();
+        } catch (IllegalStateException e) {
+            stopPlayback();
+            return OUT_ERROR;
+        }
         return OUT_OK;
     }
 
     void pausePlayback() {
         if (audioTrack != null) {
-            audioTrack.pause();
+            try {
+                audioTrack.pause();
+            } catch (IllegalStateException ignored) {
+                // closure53-d: pause on a stopped /
+                // uninitialised track threw, unlike the
+                // guarded MediaPlayer path below.
+            }
         }
         if (mediaPlayer != null) {
             try {
@@ -652,7 +968,10 @@ final class YevHardwareSessions {
 
     void resumePlayback() {
         if (audioTrack != null) {
-            audioTrack.play();
+            try {
+                audioTrack.play();
+            } catch (IllegalStateException ignored) {
+            }
         }
         if (mediaPlayer != null) {
             try {
@@ -663,6 +982,7 @@ final class YevHardwareSessions {
     }
 
     void stopPlayback() {
+        playbackGeneration++;
         if (audioTrack != null) {
             try {
                 audioTrack.stop();
@@ -698,21 +1018,48 @@ final class YevHardwareSessions {
                             .setContentType(AudioAttributes
                                     .CONTENT_TYPE_MOVIE)
                             .build());
+            // closure52-d: identity+generation checked in
+            // every listener (see playbackGeneration): a
+            // prepared event queued before stopPlayback
+            // used to start() a released player and crash.
+            final int generation = playbackGeneration;
+            final MediaPlayer player = mediaPlayer;
             mediaPlayer.setOnPreparedListener(mp -> {
-                mp.start();
+                if (generation != playbackGeneration
+                        || mediaPlayer != player) {
+                    return;
+                }
+                try {
+                    mp.start();
+                } catch (IllegalStateException e) {
+                    callback.onOutcome(OUT_ERROR);
+                    return;
+                }
                 callback.onOutcome(OUT_OK);
             });
-            mediaPlayer.setOnCompletionListener(
-                    mp -> callback.onOutcome(OUT_OK));
+            mediaPlayer.setOnCompletionListener(mp -> {
+                if (generation == playbackGeneration
+                        && mediaPlayer == player) {
+                    callback.onOutcome(OUT_OK);
+                }
+            });
             mediaPlayer.setOnErrorListener((mp, what, extra) -> {
-                callback.onOutcome(OUT_ERROR);
+                if (generation == playbackGeneration
+                        && mediaPlayer == player) {
+                    callback.onOutcome(OUT_ERROR);
+                }
                 return true;
             });
             mediaPlayer.prepareAsync();
             return OUT_OK;
         } catch (java.io.IOException
                 | IllegalArgumentException
+                | IllegalStateException
                 | SecurityException e) {
+            // closure53-d: setDataSource/prepareAsync
+            // IllegalStateException (player in error
+            // state from a bad source) crashed instead
+            // of returning an outcome.
             stopPlayback();
             return OUT_ERROR;
         }
@@ -767,7 +1114,8 @@ final class YevHardwareSessions {
             return OUT_BUSY;
         }
         if (outputPath == null
-                || width <= 0 || height <= 0) {
+                || width <= 0 || height <= 0
+                || bitRate <= 0 || frameRate <= 0) {
             return OUT_ERROR;
         }
         // MediaRecorder(Context) is API 31+; the no-arg
@@ -797,7 +1145,10 @@ final class YevHardwareSessions {
             // startVideoRecording().
             return OUT_OK;
         } catch (java.io.IOException
-                | IllegalStateException e) {
+                | IllegalStateException
+                | IllegalArgumentException e) {
+            // IllegalArgumentException: bad size/rate/path
+            // values from set* -- an outcome, not a crash.
             stopVideoRecording();
             return OUT_ERROR;
         }
@@ -816,8 +1167,16 @@ final class YevHardwareSessions {
     }
 
     Surface videoRecorderSurface() {
-        return videoRecorder == null ? null
-                : videoRecorder.getSurface();
+        if (videoRecorder == null) {
+            return null;
+        }
+        try {
+            return videoRecorder.getSurface();
+        } catch (IllegalStateException e) {
+            // closure53-d: getSurface before prepare /
+            // after stop throws instead of returning null.
+            return null;
+        }
     }
 
     int stopVideoRecording() {
@@ -827,12 +1186,16 @@ final class YevHardwareSessions {
         int outcome = OUT_OK;
         try {
             videoRecorder.stop();
-        } catch (IllegalStateException e) {
+        } catch (RuntimeException e) {
             // Too-short recording: file is invalid, named.
+            // closure53-d: non-IllegalState failures also
+            // leaked the recorder (release never ran and
+            // the field stayed non-null: BUSY forever).
             outcome = OUT_ERROR;
+        } finally {
+            videoRecorder.release();
+            videoRecorder = null;
         }
-        videoRecorder.release();
-        videoRecorder = null;
         return outcome;
     }
 
@@ -852,9 +1215,15 @@ final class YevHardwareSessions {
             if (maxItems > 1) {
                 int cap = MediaStore
                         .getPickImagesMaxLimit();
-                intent.putExtra(
-                        MediaStore.EXTRA_PICK_IMAGES_MAX,
-                        Math.min(maxItems, cap));
+                // closure53-d: EXTRA_PICK_IMAGES_MAX must
+                // be > 1; a device cap of 1 made the
+                // picker throw on launch.
+                if (cap > 1) {
+                    intent.putExtra(
+                            MediaStore
+                                    .EXTRA_PICK_IMAGES_MAX,
+                            Math.min(maxItems, cap));
+                }
             }
             return intent;
         }
@@ -881,6 +1250,13 @@ final class YevHardwareSessions {
         if (manager == null || text == null) {
             return OUT_UNAVAILABLE;
         }
+        // closure53-d: an oversized clip throws
+        // TransactionTooLargeException from
+        // setPrimaryClip (binder limit ~1 MiB) and
+        // crashed the caller; refuse with an outcome.
+        if (text.length() > 512 * 1024) {
+            return OUT_ERROR;
+        }
         ClipData clip = ClipData.newPlainText(label, text);
         if (sensitive && Build.VERSION.SDK_INT >= 33) {
             android.os.PersistableBundle extras =
@@ -890,7 +1266,11 @@ final class YevHardwareSessions {
                     true);
             clip.getDescription().setExtras(extras);
         }
-        manager.setPrimaryClip(clip);
+        try {
+            manager.setPrimaryClip(clip);
+        } catch (RuntimeException e) {
+            return OUT_ERROR;
+        }
         return OUT_OK;
     }
 
@@ -902,13 +1282,29 @@ final class YevHardwareSessions {
         if (manager == null || !manager.hasPrimaryClip()) {
             return null;
         }
-        ClipData clip = manager.getPrimaryClip();
-        if (clip == null || clip.getItemCount() == 0) {
+        ClipData clip;
+        CharSequence text;
+        try {
+            clip = manager.getPrimaryClip();
+            if (clip == null || clip.getItemCount() == 0) {
+                return null;
+            }
+            // closure54-d: coerceToText can load a URI
+            // item and throw (grant gone, provider dead);
+            // that crashed the caller instead of null.
+            text = clip.getItemAt(0).coerceToText(activity);
+        } catch (RuntimeException e) {
             return null;
         }
-        CharSequence text = clip.getItemAt(0)
-                .coerceToText(activity);
-        return text == null ? null : text.toString();
+        if (text == null) {
+            return null;
+        }
+        // closure53-d: another app's clip was copied
+        // whole with no cap (multi-megabyte toString).
+        if (text.length() > 512 * 1024) {
+            text = text.subSequence(0, 512 * 1024);
+        }
+        return text.toString();
     }
 
     // ---- Haptics / sensors / device info ----
@@ -921,14 +1317,43 @@ final class YevHardwareSessions {
                 || patternMs.length == 0) {
             return OUT_UNAVAILABLE;
         }
-        if (amplitudes != null
-                && amplitudes.length == patternMs.length
-                && vibrator.hasAmplitudeControl()) {
-            vibrator.vibrate(VibrationEffect.createWaveform(
-                    patternMs, amplitudes, -1));
-        } else {
-            vibrator.vibrate(VibrationEffect.createWaveform(
-                    patternMs, -1));
+        // closure52-d: createWaveform throws
+        // IllegalArgumentException on negative timings or
+        // amplitudes outside 0..255; caller-supplied
+        // patterns must yield an outcome, not a crash.
+        // closure53-d: unbounded pattern length/timings
+        // overflowed createWaveform's internal sums.
+        if (patternMs.length > 1000) {
+            return OUT_ERROR;
+        }
+        for (long timing : patternMs) {
+            if (timing < 0 || timing > 60000) {
+                return OUT_ERROR;
+            }
+        }
+        if (amplitudes != null) {
+            for (int amplitude : amplitudes) {
+                if (amplitude < 0 || amplitude > 255) {
+                    return OUT_ERROR;
+                }
+            }
+        }
+        try {
+            if (amplitudes != null
+                    && amplitudes.length == patternMs.length
+                    && vibrator.hasAmplitudeControl()) {
+                vibrator.vibrate(VibrationEffect
+                        .createWaveform(patternMs, amplitudes,
+                                        -1));
+            } else {
+                vibrator.vibrate(VibrationEffect
+                        .createWaveform(patternMs, -1));
+            }
+        } catch (IllegalArgumentException
+                | SecurityException e) {
+            // closure54-d: VIBRATE not declared throws
+            // SecurityException, not an outcome.
+            return OUT_ERROR;
         }
         return OUT_OK;
     }
@@ -937,7 +1362,10 @@ final class YevHardwareSessions {
         Vibrator vibrator = (Vibrator) activity
                 .getSystemService(Context.VIBRATOR_SERVICE);
         if (vibrator != null) {
-            vibrator.cancel();
+            try {
+                vibrator.cancel();
+            } catch (SecurityException ignored) {
+            }
         }
     }
 
@@ -960,11 +1388,18 @@ final class YevHardwareSessions {
         }
         stopSensor();
         sensorType = type;
-        sensorListener = new SensorEventListener() {
+        final SensorEventListener[] sensorSelf =
+            new SensorEventListener[1];
+        sensorSelf[0] = new SensorEventListener() {
             @Override
             public void onSensorChanged(SensorEvent event) {
-                callback.onSample(event.values.clone(),
-                        event.timestamp);
+                // closure53-d: queued samples from a
+                // stopped/replaced listener delivered as
+                // current.
+                if (sensorListener == sensorSelf[0]) {
+                    callback.onSample(event.values.clone(),
+                            event.timestamp);
+                }
             }
 
             @Override
@@ -972,8 +1407,22 @@ final class YevHardwareSessions {
                                           int accuracy) {
             }
         };
-        boolean ok = manager.registerListener(sensorListener,
-                sensor, delayUs, mainHandler);
+        sensorListener = sensorSelf[0];
+        // closure53-d: a negative delay other than the
+        // SENSOR_DELAY_* constants (-1..-3) is out of
+        // contract for registerListener; clamp to normal.
+        int delay = delayUs < 0 && delayUs > -4
+            ? delayUs : (delayUs < 0 ? 200000 : delayUs);
+        boolean ok;
+        try {
+            ok = manager.registerListener(sensorListener,
+                    sensor, delay, mainHandler);
+        } catch (SecurityException e) {
+            // closure54-d: permission-gated sensors
+            // (heart rate) throw instead of returning
+            // false when the grant is missing.
+            ok = false;
+        }
         if (!ok) {
             sensorListener = null;
             sensorType = -1;

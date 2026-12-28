@@ -88,8 +88,14 @@ public class YevActivity extends NativeActivity {
     private static final int OS_COLOR_INVERSION = 16;
     private static final int OS_BOLD_TEXT = 32;
 
+    // closure51-d: set in onDestroy; worker-thread and
+    // runOnUiThread callbacks of a destroyed instance
+    // must not deliver into the recreated instance or
+    // start activities from a dead activity.
+    private volatile boolean destroyed;
     private View a11yHost;
     private volatile YevA11yTree cachedTree;
+    private volatile long cachedTreeAtMs;
     private boolean a11yChangePending;
     private int lastInsetL;
     private int lastInsetT;
@@ -136,7 +142,25 @@ public class YevActivity extends NativeActivity {
     // (signal=0 stage=12 msg=...); the YEV app shows it on
     // the next launch with a dismiss button. Installed
     // before super.onCreate so shim/startup failures count.
+    // closure51-d: install once per process. Every
+    // onCreate (each rotation/recreation) used to wrap
+    // the previous handler again -- the chain grew
+    // without bound, every link wrote the crash file,
+    // and each link captured its Activity (getFilesDir),
+    // leaking every destroyed instance for the life of
+    // the process. The one handler uses the application
+    // context, which outlives any activity legitimately.
+    private static boolean crashReporterInstalled;
+
     private void installCrashReporter() {
+        synchronized (YevActivity.class) {
+            if (crashReporterInstalled) {
+                return;
+            }
+            crashReporterInstalled = true;
+        }
+        final android.content.Context appContext =
+                getApplicationContext();
         final Thread.UncaughtExceptionHandler previous =
                 Thread.getDefaultUncaughtExceptionHandler();
         Thread.setDefaultUncaughtExceptionHandler(
@@ -160,7 +184,8 @@ public class YevActivity extends NativeActivity {
                             String record = "YEVCrash1"
                                     + " signal=0 stage=12 msg="
                                     + message + "\n";
-                            File file = new File(getFilesDir(),
+                            File file = new File(
+                                    appContext.getFilesDir(),
                                     "yev_crash.txt");
                             FileOutputStream out =
                                     new FileOutputStream(file);
@@ -210,6 +235,12 @@ public class YevActivity extends NativeActivity {
     }
 
     @Override
+    protected void onDestroy() {
+        destroyed = true;
+        super.onDestroy();
+    }
+
+    @Override
     public void onConfigurationChanged(Configuration config) {
         super.onConfigurationChanged(config);
         pushOsSettings(true);
@@ -235,10 +266,12 @@ public class YevActivity extends NativeActivity {
         // denied-with-rationale / denied-forever; an empty
         // grant array means the request was interrupted and
         // nothing is forwarded (not a denial).
-        boolean present = grantResults.length > 0;
+        boolean present = grantResults != null
+            && grantResults.length > 0;
         boolean granted = present && grantResults[0]
             == PackageManager.PERMISSION_GRANTED;
-        boolean rationale = permissions.length > 0
+        boolean rationale = permissions != null
+            && permissions.length > 0
             && shouldShowRequestPermissionRationale(
                 permissions[0]);
         int code = YevSessionPolicy.permissionResultCode(
@@ -269,17 +302,48 @@ public class YevActivity extends NativeActivity {
         String uri = null;
         if (warm && intent.getData() != null) {
             uri = intent.getData().toString();
-        }
-        String route = intent.getStringExtra("yev_route");
-        String shared = null;
-        if (Intent.ACTION_SEND.equals(intent.getAction())
-                && intent.getType() != null
-                && intent.getType().startsWith("text/")) {
-            CharSequence text =
-                intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
-            if (text != null) {
-                shared = text.toString();
+            // closure52-d: sender-controlled length; the
+            // native cap (closure51-d) runs after this
+            // string exists, so drop an absurd URI here
+            // instead of handing megabytes to JNI.
+            if (uri.length() > 100000) {
+                uri = null;
             }
+        }
+        // closure51-d: extras are sender-controlled. A
+        // yev_route of the wrong type throws
+        // ClassCastException from getStringExtra, and a
+        // malformed parcel throws BadParcelableException
+        // on unparcel -- either crashed the app on a
+        // forged deep link/share. Treat unreadable extras
+        // as absent.
+        String route = null;
+        String shared = null;
+        try {
+            route = intent.getStringExtra("yev_route");
+            // closure54-d: route was the one sender-
+            // controlled string with no Java-side cap; a
+            // multi-megabyte extra was copied whole into
+            // JNI before the native 256-byte cap ran.
+            if (route != null && route.length() > 1024) {
+                route = null;
+            }
+            if (Intent.ACTION_SEND.equals(intent.getAction())
+                    && intent.getType() != null
+                    && intent.getType().startsWith("text/")) {
+                CharSequence text = intent
+                    .getCharSequenceExtra(Intent.EXTRA_TEXT);
+                // closure52-d: check length BEFORE toString
+                // copies it. A sender could attach a
+                // multi-megabyte EXTRA_TEXT and OOM the
+                // shim before the native cap ever ran.
+                if (text != null && text.length() <= 100000) {
+                    shared = text.toString();
+                }
+            }
+        } catch (RuntimeException e) {
+            route = null;
+            shared = null;
         }
         if (uri != null || route != null || shared != null) {
             nativeWarmIntent(uri, route, shared);
@@ -342,14 +406,16 @@ public class YevActivity extends NativeActivity {
     }
 
     public void yevA11yChanged() {
-        // closure46: no a11y service = no event will be sent
-        // (closure45 guard); skip the main-looper post and
-        // cache invalidation entirely instead of doing them
-        // on every redraw.
+        // closure53-d: invalidate the cache even when no
+        // a11y service is running. closure46 skipped it
+        // with the event post, so turning TalkBack on
+        // after changes made while it was off served the
+        // stale tree until the next redraw. The volatile
+        // write is free; only the post is skipped.
+        cachedTree = null;
         if (!accessibilityEnabled()) {
             return;
         }
-        cachedTree = null;
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
@@ -385,6 +451,18 @@ public class YevActivity extends NativeActivity {
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
+                if (destroyed) {
+                    return;
+                }
+                // closure54-d: an oversized share text
+                // throws TransactionTooLargeException from
+                // startActivity (binder limit) and crashed
+                // the app; refuse with the named outcome,
+                // like the clipboard cap in closure53-d.
+                if (text == null || text.length() > 512 * 1024) {
+                    nativeFileResult(3, OUTCOME_UNAVAILABLE, "");
+                    return;
+                }
                 Intent send = new Intent(Intent.ACTION_SEND);
                 send.setType("text/plain");
                 send.putExtra(Intent.EXTRA_SUBJECT, "عاداتي");
@@ -392,7 +470,8 @@ public class YevActivity extends NativeActivity {
                 try {
                     startActivity(Intent.createChooser(
                         send, "Share"));
-                } catch (ActivityNotFoundException e) {
+                } catch (RuntimeException e) {
+                    // ActivityNotFound, Security, binder size.
                     nativeFileResult(3, OUTCOME_UNAVAILABLE, "");
                 }
             }
@@ -408,13 +487,53 @@ public class YevActivity extends NativeActivity {
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
-                java.io.File dir = new java.io.File(
-                    getFilesDir(), "share");
-                java.io.File file =
-                    new java.io.File(dir, name);
-                if (name == null || name.contains("/")
-                        || name.contains("..")
-                        || !file.isFile()) {
+                if (destroyed) {
+                    return;
+                }
+                // closure53-d: ".." substring rejected
+                // legit names ("a..b.txt") while backslash,
+                // control characters and a symlink inside
+                // share/ pointing outside all passed --
+                // the provider then refused the receiver,
+                // or a crafted name reached a file the
+                // share plan never named. Same rules as
+                // YevFileProvider: plain name, canonical
+                // containment in the share directory.
+                boolean badName = name == null
+                    || name.length() == 0
+                    || name.length() > 255
+                    || name.contains("/")
+                    || name.contains("\\")
+                    || name.equals(".")
+                    || name.equals("..");
+                if (!badName) {
+                    for (int i = 0; i < name.length(); i++) {
+                        char c = name.charAt(i);
+                        if (c < 32 || c == 127) {
+                            badName = true;
+                            break;
+                        }
+                    }
+                }
+                java.io.File file = null;
+                if (!badName) {
+                    try {
+                        java.io.File dir = new java.io.File(
+                            getFilesDir(), "share")
+                            .getCanonicalFile();
+                        file = new java.io.File(dir, name)
+                            .getCanonicalFile();
+                        if (!file.getPath().startsWith(
+                                dir.getPath()
+                                + java.io.File.separator)
+                                || !file.isFile()) {
+                            file = null;
+                        }
+                    } catch (java.io.IOException e) {
+                        file = null;
+                    }
+                }
+                if (file == null) {
                     nativeFileResult(3,
                         OUTCOME_NOT_FOUND, "");
                     return;
@@ -435,7 +554,7 @@ public class YevActivity extends NativeActivity {
                 try {
                     startActivity(Intent.createChooser(
                         send, "Share file"));
-                } catch (ActivityNotFoundException e) {
+                } catch (RuntimeException e) {
                     nativeFileResult(3,
                         OUTCOME_UNAVAILABLE, "");
                 }
@@ -447,13 +566,16 @@ public class YevActivity extends NativeActivity {
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
+                if (destroyed) {
+                    return;
+                }
                 Intent pick = new Intent(
                     Intent.ACTION_OPEN_DOCUMENT);
                 pick.addCategory(Intent.CATEGORY_OPENABLE);
                 pick.setType("text/plain");
                 try {
                     startActivityForResult(pick, REQUEST_IMPORT);
-                } catch (ActivityNotFoundException e) {
+                } catch (RuntimeException e) {
                     nativeFileResult(1, OUTCOME_UNAVAILABLE, "");
                 }
             }
@@ -464,6 +586,9 @@ public class YevActivity extends NativeActivity {
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
+                if (destroyed) {
+                    return;
+                }
                 Intent create = new Intent(
                     Intent.ACTION_CREATE_DOCUMENT);
                 create.addCategory(Intent.CATEGORY_OPENABLE);
@@ -473,7 +598,7 @@ public class YevActivity extends NativeActivity {
                 try {
                     startActivityForResult(create,
                                            REQUEST_EXPORT);
-                } catch (ActivityNotFoundException e) {
+                } catch (RuntimeException e) {
                     nativeFileResult(2, OUTCOME_UNAVAILABLE, "");
                 }
             }
@@ -483,11 +608,24 @@ public class YevActivity extends NativeActivity {
     // ---- file picker results (scoped storage, no
     //      storage permission; the grant is per-URI) ----
 
+    // closure52-d: every worker delivery goes through
+    // here. Only the success paths checked `destroyed`;
+    // error paths called native from a destroyed instance
+    // (the native stale-activity guard caught the
+    // recreated case, but a dead instance should not call
+    // native at all -- closure51-d's intent).
+    private void deliverFileResult(int op, int outcome,
+                                   String text) {
+        if (!destroyed) {
+            nativeFileResult(op, outcome, text);
+        }
+    }
+
     private void handleImportResult(int resultCode,
                                     final Intent data) {
         if (resultCode != Activity.RESULT_OK || data == null
                 || data.getData() == null) {
-            nativeFileResult(1, OUTCOME_CANCELLED, "");
+            deliverFileResult(1, OUTCOME_CANCELLED, "");
             return;
         }
         // closure49-d: SAF reads (up to 16 MiB, possibly a
@@ -495,12 +633,16 @@ public class YevActivity extends NativeActivity {
         // onActivityResult: an ANR waiting to happen. Read on
         // a worker thread; nativeFileResult serialises YEV
         // access under the bridge mutex from any thread.
-        new Thread(new Runnable() {
+        Thread worker = new Thread(new Runnable() {
             @Override
             public void run() {
                 importFromUri(data.getData());
             }
-        }, "yev-import").start();
+        }, "yev-import");
+        // A slow provider must not keep the process alive
+        // after destroy (non-daemon threads block JVM exit).
+        worker.setDaemon(true);
+        worker.start();
     }
 
     private void importFromUri(Uri uri) {
@@ -508,7 +650,7 @@ public class YevActivity extends NativeActivity {
         try {
             in = getContentResolver().openInputStream(uri);
             if (in == null) {
-                nativeFileResult(1, OUTCOME_NOT_FOUND, "");
+                deliverFileResult(1, OUTCOME_NOT_FOUND, "");
                 return;
             }
             ByteArrayOutputStream out =
@@ -516,20 +658,43 @@ public class YevActivity extends NativeActivity {
             byte[] buffer = new byte[8192];
             int total = 0;
             int read;
-            while ((read = in.read(buffer)) > 0) {
+            int zeroReads = 0;
+            // closure51-d: read()==0 is not EOF (some
+            // providers return it transiently); the old
+            // while(>0) silently truncated the import
+            // there. Tolerate a few, then fail named
+            // instead of spinning on a broken provider.
+            while ((read = in.read(buffer)) >= 0) {
+                if (read == 0) {
+                    if (++zeroReads > 100) {
+                        // closure53-d: the one worker
+                        // delivery closure52-d's
+                        // destroyed-guard missed.
+                        deliverFileResult(1,
+                            OUTCOME_NOT_FOUND, "");
+                        return;
+                    }
+                    continue;
+                }
+                zeroReads = 0;
                 total += read;
                 if (total > FILE_MAX_BYTES) {
-                    nativeFileResult(1, OUTCOME_TOO_BIG, "");
+                    deliverFileResult(1, OUTCOME_TOO_BIG, "");
                     return;
                 }
                 out.write(buffer, 0, read);
             }
-            nativeFileResult(1, OUTCOME_OK,
-                             out.toString("UTF-8"));
+            deliverFileResult(1, OUTCOME_OK,
+                              out.toString("UTF-8"));
         } catch (SecurityException e) {
-            nativeFileResult(1, OUTCOME_GRANT_DENIED, "");
+            deliverFileResult(1, OUTCOME_GRANT_DENIED, "");
         } catch (IOException e) {
-            nativeFileResult(1, OUTCOME_NOT_FOUND, "");
+            deliverFileResult(1, OUTCOME_NOT_FOUND, "");
+        } catch (RuntimeException e) {
+            // closure54-d: a misbehaving provider throwing
+            // a RuntimeException killed the worker thread
+            // uncaught -- process death, no outcome.
+            deliverFileResult(1, OUTCOME_NOT_FOUND, "");
         } finally {
             if (in != null) {
                 try {
@@ -544,44 +709,68 @@ public class YevActivity extends NativeActivity {
                                     final Intent data) {
         if (resultCode != Activity.RESULT_OK || data == null
                 || data.getData() == null) {
-            nativeFileResult(2, OUTCOME_CANCELLED, "");
+            deliverFileResult(2, OUTCOME_CANCELLED, "");
             return;
         }
         // closure49-d: same main-thread I/O hazard as import.
-        new Thread(new Runnable() {
+        Thread worker = new Thread(new Runnable() {
             @Override
             public void run() {
                 exportToUri(data.getData());
             }
-        }, "yev-export").start();
+        }, "yev-export");
+        worker.setDaemon(true);
+        worker.start();
     }
 
     private void exportToUri(Uri uri) {
+        // closure52-d: fetch the text BEFORE opening the
+        // destination. openOutputStream(uri, "wt")
+        // truncates the user's chosen file immediately;
+        // the old order then called nativeExportText, so
+        // a destroyed/stale instance (native returns "")
+        // or a native failure left the file emptied and
+        // still reported success.
+        if (destroyed) {
+            return;
+        }
+        String text = nativeExportText();
+        if (text == null || destroyed) {
+            deliverFileResult(2, OUTCOME_NOT_FOUND, "");
+            return;
+        }
         OutputStream out = null;
+        int outcome = OUTCOME_OK;
         try {
             out = getContentResolver()
                 .openOutputStream(uri, "wt");
             if (out == null) {
-                nativeFileResult(2, OUTCOME_NOT_FOUND, "");
+                deliverFileResult(2, OUTCOME_NOT_FOUND, "");
                 return;
             }
-            String text = nativeExportText();
-            out.write((text == null ? "" : text)
-                      .getBytes("UTF-8"));
+            out.write(text.getBytes("UTF-8"));
             out.flush();
-            nativeFileResult(2, OUTCOME_OK, "");
         } catch (SecurityException e) {
-            nativeFileResult(2, OUTCOME_GRANT_DENIED, "");
-        } catch (IOException e) {
-            nativeFileResult(2, OUTCOME_NOT_FOUND, "");
+            outcome = OUTCOME_GRANT_DENIED;
+        } catch (IOException | RuntimeException e) {
+            outcome = OUTCOME_NOT_FOUND;
         } finally {
             if (out != null) {
                 try {
                     out.close();
-                } catch (IOException ignored) {
+                } catch (IOException e) {
+                    // closure54-d: success was reported
+                    // before close; for cloud providers
+                    // the upload happens at close, so a
+                    // close failure meant a lost export
+                    // reported as OK.
+                    if (outcome == OUTCOME_OK) {
+                        outcome = OUTCOME_NOT_FOUND;
+                    }
                 }
             }
         }
+        deliverFileResult(2, outcome, "");
     }
 
     // ---- edge-to-edge + safe-area insets + OS settings ----
@@ -783,10 +972,22 @@ public class YevActivity extends NativeActivity {
     }
 
     private YevA11yTree tree(boolean refresh) {
+        // closure53-d: findFocus/hostNodeInfo/findByText
+        // forced a refresh on EVERY TalkBack query: each
+        // regenerated the whole tree in YEV under the
+        // bridge mutex on a binder thread, contending
+        // with rendering/input (jank behind a frame).
+        // Serve the cache within a short TTL; redraws
+        // invalidate it immediately (yevA11yChanged, now
+        // also while a11y is off), so the TTL only bounds
+        // changes that produced no redraw flag.
         YevA11yTree tree = cachedTree;
-        if (refresh || tree == null) {
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (refresh || tree == null
+                || now - cachedTreeAtMs > 250) {
             tree = YevA11yTree.parse(nativeA11yTree());
             cachedTree = tree;
+            cachedTreeAtMs = now;
         }
         return tree;
     }
@@ -820,7 +1021,7 @@ public class YevActivity extends NativeActivity {
                     == AccessibilityNodeProvider.HOST_VIEW_ID) {
                 // Actions addressed to the host land on the
                 // root semantic node.
-                YevA11yTree.Node root = tree(true).root();
+                YevA11yTree.Node root = tree(false).root();
                 if (root == null) {
                     return false;
                 }
@@ -830,10 +1031,30 @@ public class YevActivity extends NativeActivity {
             if (action == AccessibilityNodeInfo
                     .AccessibilityAction.ACTION_SET_TEXT.getId()
                     && arguments != null) {
-                CharSequence text = arguments.getCharSequence(
-                    AccessibilityNodeInfo
-                        .ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE);
-                arg = text == null ? "" : text.toString();
+                // closure52-d: arguments are supplied by the
+                // accessibility service (another process):
+                // unparcel can throw BadParcelableException,
+                // and an unbounded set-text was copied whole
+                // before the native cap. Guard + cap first,
+                // like forwardIntent (closure51-d).
+                try {
+                    CharSequence text = arguments
+                        .getCharSequence(AccessibilityNodeInfo
+                            .ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE);
+                    // closure55-d: an oversized set-text
+                    // became "" and cleared the field,
+                    // reported as success. Refuse it
+                    // (null text still clears, per the
+                    // platform contract).
+                    if (text != null
+                            && text.length() > FILE_MAX_BYTES) {
+                        return false;
+                    }
+                    arg = text == null ? ""
+                        : text.toString();
+                } catch (RuntimeException e) {
+                    return false;
+                }
             }
             boolean ok = nativeA11yAction(virtualViewId, action,
                                           arg);
@@ -847,7 +1068,7 @@ public class YevActivity extends NativeActivity {
 
         @Override
         public AccessibilityNodeInfo findFocus(int focus) {
-            YevA11yTree tree = tree(true);
+            YevA11yTree tree = tree(false);
             int index = focus
                     == AccessibilityNodeInfo.FOCUS_ACCESSIBILITY
                 ? tree.accessibilityFocusedIndex()
@@ -863,7 +1084,7 @@ public class YevActivity extends NativeActivity {
         public List<AccessibilityNodeInfo>
                 findAccessibilityNodeInfosByText(
                         String text, int virtualViewId) {
-            YevA11yTree tree = tree(true);
+            YevA11yTree tree = tree(false);
             List<Integer> indices = tree.findByText(text);
             java.util.ArrayList<AccessibilityNodeInfo> out =
                 new java.util.ArrayList<AccessibilityNodeInfo>();
@@ -918,7 +1139,7 @@ public class YevActivity extends NativeActivity {
         a11yHost.getGlobalVisibleRect(bounds);
         info.setBoundsInScreen(bounds);
         info.setBoundsInParent(bounds);
-        YevA11yTree tree = tree(true);
+        YevA11yTree tree = tree(false);
         YevA11yTree.Node root = tree.root();
         if (root != null) {
             info.addChild(a11yHost, root.index);

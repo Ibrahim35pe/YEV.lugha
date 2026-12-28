@@ -31,6 +31,14 @@ import java.io.FileOutputStream;
  * record a signal.
  */
 public class YevLauncher extends Activity {
+    // closure52-d: the crash dialog was never dismissed:
+    // rotating with it up leaked the window (Activity
+    // destroyed with a dialog showing) and the recreated
+    // instance stacked a second dialog. proceed() also
+    // had no single-shot guard, so a double delivery
+    // started YevActivity twice.
+    private AlertDialog crashDialog;
+    private boolean proceeded;
     private String readFile(File file) {
         try {
             if (!file.exists() || file.length() == 0) {
@@ -70,6 +78,10 @@ public class YevLauncher extends Activity {
     }
 
     private void proceed() {
+        if (proceeded) {
+            return;
+        }
+        proceeded = true;
         try {
             File marker = new File(getFilesDir(),
                     "yev_starting.txt");
@@ -85,10 +97,28 @@ public class YevLauncher extends Activity {
         }
         Intent intent = new Intent(this, YevActivity.class);
         Intent incoming = getIntent();
-        if (incoming != null && incoming.getExtras() != null) {
-            intent.putExtras(incoming.getExtras());
+        // closure52-d: extras are sender-controlled (this
+        // activity is exported); a malformed parcel throws
+        // BadParcelableException on getExtras and crashed
+        // the launcher before native code ever loaded --
+        // the exact failure this activity exists to
+        // survive. Unreadable extras are absent extras
+        // (same guard as YevActivity.forwardIntent).
+        try {
+            if (incoming != null
+                    && incoming.getExtras() != null) {
+                intent.putExtras(incoming.getExtras());
+            }
+        } catch (RuntimeException e) {
+            // Proceed without the extras.
         }
-        startActivity(intent);
+        try {
+            startActivity(intent);
+        } catch (RuntimeException e) {
+            // closure54-d: a launcher that crashes here
+            // defeats its own purpose (showing the crash
+            // report); finishing is the safe exit.
+        }
         finish();
     }
 
@@ -119,7 +149,13 @@ public class YevLauncher extends Activity {
         }
         message.append("صوّر هذه الشاشة وأرسلها للمطوّر، ")
                 .append("ثم دوس متابعة.");
-        new AlertDialog.Builder(this)
+        if (isFinishing() || isDestroyed()) {
+            // closure54-d: showing a dialog on a finishing
+            // activity throws BadTokenException.
+            proceed();
+            return;
+        }
+        crashDialog = new AlertDialog.Builder(this)
                 .setTitle("تقرير عطل")
                 .setMessage(message.toString())
                 .setCancelable(false)
@@ -135,5 +171,14 @@ public class YevLauncher extends Activity {
                             }
                         })
                 .show();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (crashDialog != null) {
+            crashDialog.dismiss();
+            crashDialog = null;
+        }
+        super.onDestroy();
     }
 }
