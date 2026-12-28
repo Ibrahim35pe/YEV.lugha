@@ -107,10 +107,50 @@ fn gfx_shade(c: Int, amount: Int) -> Int {
     return gfx_lerp_color(c, GFX_BLACK, 0 - amount);
 }
 
+// One cached label: the 2x-supersampled coverage of a text
+// string at one scale, box-downsampled to per-pixel alpha
+// (0..255) exactly as gfx_draw_text_milli_clipped computes
+// it, stored sparse (only alpha > 0 pixels). Colour and clip
+// are applied at blit time, so one entry serves every colour
+// and position. ink packs (py << 32) | (px << 16) | alpha
+// with px/py relative to the padded bounding box whose
+// top-left is (x - pad_x, y - pad_top) at draw time.
+struct GfxTextCacheEntry {
+    text: String,
+    scale_milli: Int,
+    width: Int,
+    pad_x: Int,
+    pad_top: Int,
+    bw: Int,
+    bh: Int,
+    ink: List<Int>
+}
+// Bounded label cache owned by a canvas (closure46-perf):
+// re-rasterising every Arabic label at 2x supersample every
+// frame was ~75% of frame cost. A reused canvas (see
+// gfx_canvas_ensure_size) keeps its cache across frames, so
+// steady-state text is a sparse alpha blit, pixel-identical
+// to the uncached path (same coverage, same blend rounding).
+struct GfxTextCache {
+    entries: List<GfxTextCacheEntry>,
+    hits: Int,
+    misses: Int
+}
+const GFX_TEXT_CACHE_MAX: Int = 256;
+fn gfx_text_cache_new() -> GfxTextCache {
+    return GfxTextCache { entries: [], hits: 0, misses: 0 };
+}
+
 struct GfxCanvas {
     w: Int,
     h: Int,
-    pixels: List<Int>
+    pixels: List<Int>,
+    // One-element holder (closure46-perf): YEV move
+    // semantics cannot swap a struct field out of a
+    // borrowed canvas, but list remove/push can, so a
+    // per-frame canvas can hand its cache to the next
+    // frame's canvas (gfx_canvas_take/set_text_cache).
+    text_cache: List<GfxTextCache>
 }
 
 // A w x h canvas filled with bg. Invalid sizes (<= 0, a side over
@@ -119,16 +159,76 @@ struct GfxCanvas {
 fn gfx_canvas_new(w: Int, h: Int, bg: Int) -> GfxCanvas {
     if w <= 0 || h <= 0 || w > GFX_MAX_SIDE || h > GFX_MAX_SIDE
         || w > GFX_MAX_PIXELS / h {
-        return GfxCanvas { w: 0, h: 0, pixels: [] };
+        return GfxCanvas { w: 0, h: 0, pixels: [],
+                           text_cache: [gfx_text_cache_new()] };
     }
     var pixels: List<Int> = [];
-    let total = w * h;
-    var i = 0;
-    while i < total {
-        pixels.push(bg & 16777215);
-        i = i + 1;
+    // Pre-sized in one allocation (List.resize): the push
+    // loop cost ~30ms for a phone frame buffer
+    // (closure46-perf).
+    pixels.resize(w * h, bg & 16777215);
+    return GfxCanvas { w: w, h: h, pixels: pixels,
+                       text_cache: [gfx_text_cache_new()] };
+}
+
+// Resize a canvas in place, reusing its pixel buffer and
+// text cache when the size already matches (the per-frame
+// path: no 810x1800 list allocation, no zero-fill that the
+// caller's background clear immediately overwrites, and the
+// label cache survives). Contents are stale on return; the
+// caller redraws (e.g. mui_render clears first). A real
+// resize reallocates filled with bg. Invalid sizes give an
+// empty 0x0 canvas, like gfx_canvas_new. Returns true when
+// the buffer was (re)allocated and already filled with bg.
+fn gfx_canvas_ensure_size(canvas: &mut GfxCanvas, w: Int,
+                          h: Int, bg: Int) -> Bool {
+    if w <= 0 || h <= 0 || w > GFX_MAX_SIDE || h > GFX_MAX_SIDE
+        || w > GFX_MAX_PIXELS / h {
+        canvas.w = 0;
+        canvas.h = 0;
+        canvas.pixels = [];
+        return true;
     }
-    return GfxCanvas { w: w, h: h, pixels: pixels };
+    if canvas.w == w && canvas.h == h
+        && canvas.pixels.len() == w * h {
+        return false;
+    }
+    canvas.w = w;
+    canvas.h = h;
+    canvas.pixels.clear();
+    canvas.pixels.resize(w * h, bg & 16777215);
+    return true;
+}
+// (hits, misses, entries) of the canvas text cache.
+fn gfx_text_cache_stats(canvas: &GfxCanvas) -> (Int, Int, Int) {
+    if canvas.text_cache.len() == 0 {
+        return (0, 0, 0);
+    }
+    return (canvas.text_cache[0].hits,
+            canvas.text_cache[0].misses,
+            canvas.text_cache[0].entries.len());
+}
+fn gfx_canvas_clear_text_cache(canvas: &mut GfxCanvas) -> Unit {
+    canvas.text_cache = [gfx_text_cache_new()];
+}
+// Take the canvas's label cache out (leaving an empty
+// holder; the next text draw re-seeds a fresh cache).
+// Pair with gfx_canvas_set_text_cache to carry the cache
+// across per-frame canvases whose pixel buffer is handed
+// to a presenter each frame (closure46-perf).
+fn gfx_canvas_take_text_cache(
+    canvas: &mut GfxCanvas) -> GfxTextCache {
+    if canvas.text_cache.len() == 0 {
+        return gfx_text_cache_new();
+    }
+    return match canvas.text_cache.remove(0) {
+        Some(c) => c,
+        None => gfx_text_cache_new(),
+    };
+}
+fn gfx_canvas_set_text_cache(canvas: &mut GfxCanvas,
+                             cache: GfxTextCache) -> Unit {
+    canvas.text_cache = [cache];
 }
 
 impl GfxCanvas {
@@ -179,7 +279,12 @@ impl GfxCanvas {
             pixels.push(self.pixels[i]);
             i = i + 1;
         }
-        return GfxCanvas { w: self.w, h: self.h, pixels: pixels };
+        // Clone starts with an empty text cache: entries are
+        // keyed to this canvas's draw history, and sharing
+        // the lists would alias mutable cache state.
+        return GfxCanvas { w: self.w, h: self.h,
+                           pixels: pixels,
+                           text_cache: [gfx_text_cache_new()] };
     }
     // Filled rectangle; negative w/h draw nothing, edges clip.
     fn fill_rect(self: &mut Self, x: Int, y: Int, w: Int, h: Int,
@@ -854,10 +959,15 @@ impl GfxCanvas {
         if pad < 0 {
             pad = 0;
         }
+        // Background must cover the unicode renderer's ink
+        // box (gfx_text_height_unicode), not the 7-unit bitmap
+        // cell: Arabic ascenders/descenders spilled past a
+        // bitmap-height background (closure38-b).
         self.fill_rect(x - pad, y - pad,
                        gfx_measure_text_unicode(text, scale)
                            + 2 * pad,
-                       gfx_text_height(text, scale) + 2 * pad, bg);
+                       gfx_text_height_unicode(text, scale)
+                           + 2 * pad, bg);
         let _ = gfx_draw_text_unicode(self, x, y, text, fg,
                                       scale);
     }
@@ -1783,6 +1893,17 @@ fn gfx_ar_draw_glyph(canvas: &mut GfxCanvas, x: Int, y: Int,
     // Fallback: a baseline tick so unknown letters stay visible.
     gfx_ar_line(canvas, x + 2 * s, b, x + 6 * s, b, color, s);
 }
+// Pixel height of the legacy Arabic rendering: the glyph cell
+// is 16 units, but madda/dots above and dots below descenders
+// span 18 units of ink, so the run is drawn one unit down and
+// needs 19 units to contain it (closure38-b: ink used to spill
+// above y and below y + 16*scale).
+fn gfx_arabic_text_height(scale: Int) -> Int {
+    if scale < 1 {
+        return 0;
+    }
+    return 19 * scale;
+}
 // Draw Arabic text right-to-left with (x, y) as the top-left of the
 // whole run; returns the pixel width drawn (0 for scale < 1).
 // Non-Arabic codepoints use the ASCII bitmap font in place.
@@ -1791,6 +1912,7 @@ fn gfx_draw_arabic(canvas: &mut GfxCanvas, x: Int, y: Int,
     if scale < 1 {
         return 0;
     }
+    let y = y + scale;
     let pairs = gfx_arabic_shape_pairs(&gfx_utf8_decode(text));
     let total = gfx_arabic_text_width(text, scale);
     var cursor = x + total;
@@ -3930,8 +4052,13 @@ fn drawPath(ctx: &mut GfxContext, path: &GfxPath) -> Unit {
 // 1000-unit em, y up. Do not edit by hand.
 // Packed outline stream (base-44 varints, delta
 // points; decoder is gfx_font_outline below).
-fn gfx_font_data_0() -> String {
-    return "#%'z*t+Z&#:d9`'#'S'##d'^'##c'%'p0d8V&#4t,Q'#'h(d8T&#8t,S'#%?x6l6q$V+r(##a%Z)#y$P,a%#v$Q,P+#u$P,a"
+// One function, literal chunks only: the compiler folds a
+// literal `+` chain into static data (closure37). Splitting
+// this into per-chunk functions and concatenating their
+// results at runtime copied the whole 79 KB table on every
+// glyph drawn and made the first frame take seconds.
+fn gfx_font_data() -> String {
+    return ("#%'z*t+Z&#:d9`'#'S'##d'^'##c'%'p0d8V&#4t,Q'#'h(d8T&#8t,S'#%?x6l6q$V+r(##a%Z)#y$P,a%#v$Q,P+#u$P,a"
         + "%#v$Q,e'##b%O(#p$W+i(##b%S)#O%Q,b%#y$P,S+#z$Q,b%#y$P,n'##a%'d,l6s$V+Q+#p$W+&Nf.7c&7u%O$V%j$i$W%J"
         + "p%r&G?w$n$P%l$J[&>#O.o'd$T&S%c$l%*l&G[%j$r$p&p$`&5#x%p%##w%Q&2b&e$j$k$j$i&u&BHW%LQ$Z$Gm%=#u,n(m$"
         + "l%q$n$u%-{&Hc%w%s%u%T$i&8#i&o%#+p7p+2O%R$b$P(z$#_-[&=h$IS$W$*p([:+c$Y$q$`'q$#^,m&FV$H(3tIl,@y'w$"
@@ -4030,8 +4157,8 @@ fn gfx_font_data_0() -> String {
         + "'?rCn2Dy'_$P&y$o%e%X%y%o$T&N_&2{'GT&b$o%Q%V%d%m$z%NS&0[&3`&O$U&r%['d%Y%z%n$W&Q$^&1`&0W&P$Y'q%Y%c"
         + "%n$y%Q$T&>pAn2>^'w%O(V%z$g%d$q%Ky%1w%0o%Jg%c$V%y$m$_%X$m%>Z'?]'Y$m%p$_%U%w$h%e$p%Hx%0x%1r%Ij%f$W"
         + "%x$n$`%Y$n%1W8b)a'd*g&##c*s%##d5S,,t$@r$q$=i%4_%X$q$g%Z$x'q**v7h6>O%_$Ik(/#m)v(3d$d$$'f<YCu<##S%"
-        + "v<#%3d2b<0{$g$e%g%g$y$.{$/e%j$X$j$>v%?v%W$j$h%j$O%/x%>j$V$h$e%3Q0b<*[$Nj$LCs$5s$4NDBN4s$5s$CNj$N"
-        + "Y$*r$5O$EO$j$%/U1S2#q+Z&##r+a,##Y&b,##p+[&##o+b,##X&'d$##Y&S9##X&$=Mf/$[%S$t$^%`%Y(U'Q$h$3f$FY%a"
+        + "v<#%3d2b<0{$g$e%g%g$y$.{$/e%j$X$j$>v%?v%W$j$h%j$O%/x%>j$V$h$e%3Q0b<*[$Nj$LCs$5s$4NDBN4s$5s$CNj$N")
+        + ("Y$*r$5O$EO$j$%/U1S2#q+Z&##r+a,##Y&b,##p+[&##o+b,##X&'d$##Y&S9##X&$=Mf/$[%S$t$^%`%Y(U'Q$h$3f$FY%a"
         + "%Ge%FT$]%y%+Ih%z$t$r$CY&+n%F[$R$Gc$/q$@i%{$e%](X'g$P%t,##e%$KY1l4<m%R$]$k$JP%6e&)Z&l$Nb$8t$Q&//R"
         + "$`$c$`%6[%9CA=S%@z$H={&9#b%h%)U%b$3O%8[$g$MZ%#m$LBw${%/b$W&Y%b$z%9Q&8S%a$O$R%.m%P$e$g%V$Y&a$CP$$"
         + "(j$l=t't)j'##>]*V)$>S&c,#dDQ'#+a4;o$O$X$b$Bv$.S%1n$Kp$f%=p&#x0O'#%]6Co$U%&#u%e%6R%3_$U$Dt%Z%q%s%"
@@ -4130,10 +4257,8 @@ fn gfx_font_data_0() -> String {
         + "y$N'x0Q>#S'j&##R''U(Q>#S'n&##R'$/l'o%P%KBl$%d$b$n&U&`'Y$P$o$u%F]&ANv$DP$V%%11t7)x%JQ&Gn$U$P%n%U&"
         + "n$=Q$.IF7Z$Fc%Z%c$_&%.V%*n&`<n%9O$I,;V$M{$2y$Z%$8-t7)x%JQ&Mv$Y$k%f$D6x$U$Y%x$?z$X$4<s%+@0'>;Nj$D"
         + "f%K(e$T&Z$e&$,s$%/v'l9k%[$1Cr$2h$/`$W$?^$m$r&[$`$Y${&(T%_$e%3_%t9;n%CS$[%n$s$5{$>2S$;GO%5z&P$^%#"
-        + ">m$P%,c%R$m$i$>w$''#b@a$Y$Q$^$b$Z$/U)z7i%[$-Ax%*Q%l$5O$k$f&1S$K=Y$X'(y$_$e%1o$r7'v%HS&Cl$-/O$Z%l";
-}
-fn gfx_font_data_1() -> String {
-    return "%U&n$=`$8Q$u$He%Z%_$]&#.V%*j$^<n%9Q$K,;V$KP%2w$Z%$5Y)Y:c$=BQ$Z%P$X',m%3<5*Id*/n$=h$b$?,?o$W$,O%Y"
+        + ">m$P%,c%R$m$i$>w$''#b@a$Y$Q$^$b$Z$/U)z7i%[$-Ax%*Q%l$5O$k$f&1S$K=Y$X'(y$_$e%1o$r7'v%HS&Cl$-/O$Z%l")
+        + ("%U&n$=`$8Q$u$He%Z%_$]&#.V%*j$^<n%9Q$K,;V$KP%2w$Z%$5Y)Y:c$=BQ$Z%P$X',m%3<5*Id*/n$=h$b$?,?o$W$,O%Y"
         + "%;6X$c%e$Z$%5r$v6m%)o%Y$+;h%8GMJl(3KA1=u$621y&h$b$Q%E`$6W$_$DX%m$H*z$S8b%3j$EV$^$o$)e$Hi$m$%*Mv<"
         + "6Y,+CK;?P%62$y*2Z$Y9u'-m%K7^$Q%`$Q(b$Dx*S$M5T+<u$u)Z%v*8t*C/B]$D%'A^@X$S$Y$[$U$R$0NO6Z%M-=l$*t$9"
         + "^$b$7S$m$l&'AMCW$e&.X&k$V%$(e%O8-x$h(x$#J>L%0T$`7H+6Mf%Q$Z$U$&r$O$b$r$7E@/T$.y$M$&8)U$p:'p$47F&0"
@@ -4232,8 +4357,8 @@ fn gfx_font_data_1() -> String {
         + "r&.[+IW*`%e%Q+EO%Y%t$n$V,.V%]$T&i%a$m'g$k&B'S3t6o%f%n%p%f%c%'l3U1m%f%l%r%f%e%&<[1#g(Ao&S%_$W%0^$"
         + "$l&9t%l$#&X&=c%GV$x$]$t%Fr&.[+IW*`%e%Q+EO%Y%t$n$V,.V%]$T&i%a$m'g$k&B'W4T*m%h%l%p%f%e%'r4s/o%h%l%"
         + "p%f%c%(<[1#g(Ao&S%_$W%0^$$l&9t%l$#&X&=c%GV$x$]$t%Fr&.[+IW*`%e%Q+EO%Y%t$n$V,.V%]$T&i%a$m'g$k&B+t3"
-        + "R'R%EHS%IQ%U%EU%DI{$HT%+t3g%O$31C,Q$P$7L02B-P$'t6x1{%t%x%Q&t%o%'O0[1P&r%z%S&r%o%'<[1#g(Ao&S%_$W%"
-        + "0^$$l&9t%l$#&X&=c%GV$x$]$t%Fr&.[+IW*`%e%Q+EO%Y%t$n$V,.V%]$T&i%a$m'g$k&B'n6n4o%f%n%r%f%e%'W0S4o%f"
+        + "R'R%EHS%IQ%U%EU%DI{$HT%+t3g%O$31C,Q$P$7L02B-P$'t6x1{%t%x%Q&t%o%'O0[1P&r%z%S&r%o%'<[1#g(Ao&S%_$W%")
+        + ("0^$$l&9t%l$#&X&=c%GV$x$]$t%Fr&.[+IW*`%e%Q+EO%Y%t$n$V,.V%]$T&i%a$m'g$k&B'n6n4o%f%n%r%f%e%'W0S4o%f"
         + "%l%r%h%c%'h3O1i%Y%d%f%d%e%'<[1#g(Ao&S%_$W%0^$$l&9t%l$#&X&=c%GV$x$]$t%Fr&.[+IW*`%e%Q+EO%Y%t$n$V,."
         + "V%]$T&i%a$m'g$k&B'n7P%p%e%k%q%e%d%'W1k%p%e%k%q%e%f%'d4_)h%Z%a%e%e%f%(<[1#g(Ao&S%_$W%0^$$l&9t%l$#"
         + "&X&=c%GV$x$]$t%Fr&.[+IW*`%e%Q+EO%Y%t$n$V,.V%]$T&i%a$m'g$k&B'b5v5V%O%U%W%O%y$'t0v5V%O%U%W%O%y$'[1"
@@ -4332,10 +4457,8 @@ fn gfx_font_data_1() -> String {
         + "h%f%g%'S:nCm%f%l%r%f%e%'l3SCo%f%l%r%f%e%'?^.w.P'Gq%`%]$t&#h&9r%/U$n$48X&=c&r$a%r$Hx&*l&MW&p$Y%[%"
         + "1=]'x?'l$=[$[%U$l$a(P$J^%]8(s(e$T&g%q%o'c%'n2P0p%e%k%q%e%d%'W,k0p%e%k%q%e%f%'d/_4h%Z%a%e%e%f%&=^"
         + ".w.s%3Z%Q$_%x%Dz'IW(n$48o%/w%Ey$^$e$r$HU%0d(S$Y&n$h%x%X%b(B[&AU%[%x$n$k-.i%HT%Z%w%X&Z%e%P$'h/n-Z"
-        + "&z%W&^&O&y%'[/a7Z&O&W&^&O&{%$=^.w.s%3Z%Q$_%x%Dz'IW(n$48o%/w%Ey$^$e$r$HU%0d(S$Y&n$h%x%X%b(B[&AU%[";
-}
-fn gfx_font_data_2() -> String {
-    return "%x$n$k-.i%HT%Z%w%X&Z%e%P$&=^.w.s%3Z%Q$_%x%Dz'IW(n$48o%/w%Ey$^$e$r$HU%0d(S$Y&n$h%x%X%b(B[&AU%[%x$"
+        + "&z%W&^&O&y%'[/a7Z&O&W&^&O&{%$=^.w.s%3Z%Q$_%x%Dz'IW(n$48o%/w%Ey$^$e$r$HU%0d(S$Y&n$h%x%X%b(B[&AU%[")
+        + ("%x$n$k-.i%HT%Z%w%X&Z%e%P$&=^.w.s%3Z%Q$_%x%Dz'IW(n$48o%/w%Ey$^$e$r$HU%0d(S$Y&n$h%x%X%b(B[&AU%[%x$"
         + "n$k-.i%HT%Z%w%X&Z%e%P$6`0h-_%-V&Y$/U$S%2GKR$h'Y$W$?'7a$04)y%r$`$^$1`$<b$o$6o$HHq$F(d0h/d&CZ$Gi$)"
         + "m%i$'=^.w.s%3Z%Q$_%x%Dz'IW(n$48o%/w%Ey$^$e$r$HU%0d(S$Y&n$h%x%X%b(B[&AU%[%x$n$k-.i%HT%Z%w%X&Z%e%P"
         + "$'h/n-Z&z%W&^&O&y%+j.R3T%EFS%GQ%W%EU%DI{$HT%+j.g1G-9I,Q$P$7L02B-P$'=^.w.s%3Z%Q$_%x%Dz'IW(n$48o%/"
@@ -4434,8 +4557,8 @@ fn gfx_font_data_2() -> String {
         + "W%O%y$'f-q-V%O%S%W%O%y$(4##2-%S&t(9n$9[$Y$d%^'I7f$0T%o'Y%Z$r&D,X&]&5{&Y%JR$i$<'S.X)V%O%U%W%O%{$'"
         + "f)X)V%O%U%W%O%{$'z)q-V%O%U%W%O%y$'h.q-V%O%S%W%O%y$&<[1#g(Ao&S%_$W%0^$$l&9t%l$#&X&=c%GV$x$]$t%Fr&"
         + ".[+IW*`%e%Q+EO%Y%t$n$V,.V%]$T&i%a$m'g$k&B'S3t6o%f%n%p%f%c%'l3U1m%f%l%r%f%e%&>[1#g(Ao&S%_$W%0^$$l"
-        + "&9t%l$#&X&MP&l$e$f%Nd&6h''^+f$^%S$b%b&[$-G0w$T'`%Z$z&H,X&g&9{%h$_$W$s)_%'h3t6o%f%n%p%f%c%'S4U1m%"
-        + "f%l%r%f%e%&/##2--Y&z)9^'W$g%Q+GQ%W%r$n$],,P%]$T&i(w$'`+t;o%f%n%p%f%c%'x+U6m%f%l%r%f%e%&4##2-%S&t"
+        + "&9t%l$#&X&MP&l$e$f%Nd&6h''^+f$^%S$b%b&[$-G0w$T'`%Z$z&H,X&g&9{%h$_$W$s)_%'h3t6o%f%n%p%f%c%'S4U1m%")
+        + ("f%l%r%f%e%&/##2--Y&z)9^'W$g%Q+GQ%W%r$n$],,P%]$T&i(w$'`+t;o%f%n%p%f%c%'x+U6m%f%l%r%f%e%&4##2-%S&t"
         + "(9n$9[$Y$d%^'I7f$0T%o'Y%Z$r&D,X&]&5{&Y%JR$i$<'h+`6o%f%n%p%f%c%'S,n0m%f%l%r%f%e%(<[1#g(Ao&S%_$W%0"
         + "^$$l&9t%l$#&X&=c%GV$x$]$t%Fr&.[+IW*`%e%Q+EO%Y%t$n$V,.V%]$T&i%a$m'g$k&B'b5v5V%O%U%W%O%y$'t0v5V%O%"
         + "U%W%O%y$'[1^1V%O%U%Y%O%{$'v5^1V%O%S%Y%O%{$(>[1#g(Ao&S%_$W%0^$$l&9t%l$#&X&MP&l$e$f%Nd&6h''^+f$^%S"
@@ -4534,10 +4657,8 @@ fn gfx_font_data_2() -> String {
         + "(n$48o%/w%Ey$^$e$r$HU%0d(S$Y&n$h%x%X%b(B[&AU%[%x$n$k-.i%HT%Z%w%X&Z%e%P$$?^.w.s%3Z%Q$_%x%Dz'IW(n$"
         + "48o%/w%Ey$^$e$r$HU%0d(S$Y&n$h%x%X%b(B[&AU%[%x$Q$P)j&F'Z&R&5<i'w$P&s$q$q'c%&=^.w.s%3Z%Q$_%x%Dz'IW"
         + "(n$48o%/w%Ey$^$e$r$HU%0d(S$Y&n$h%x%X%b(B[&AU%[%x$n$k-.i%HT%Z%w%X&Z%e%P$6`0h-_%-V&Y$/U$S%2GKR$h'Y"
-        + "$W$?'7a$04)y%r$`$^$1`$<b$o$6o$HHq$F(d0h/d&CZ$Gi$)m%i$&?^.w.s%3Z%Q$_%x%Dz'IW(n$48o%/w%Ey$^$e$r$HU";
-}
-fn gfx_font_data_3() -> String {
-    return "%0d(S$Y&n$h%x%X%b(B[&AU%[%x$Q$P)j&F'Z&R&5<i'w$P&s$q$q'c%6`0h-_%-V&Y$/U$S%2GKR$h'Y$W$?'7a$04)y%r$"
+        + "$W$?'7a$04)y%r$`$^$1`$<b$o$6o$HHq$F(d0h/d&CZ$Gi$)m%i$&?^.w.s%3Z%Q$_%x%Dz'IW(n$48o%/w%Ey$^$e$r$HU")
+        + ("%0d(S$Y&n$h%x%X%b(B[&AU%[%x$Q$P)j&F'Z&R&5<i'w$P&s$q$q'c%6`0h-_%-V&Y$/U$S%2GKR$h'Y$W$?'7a$04)y%r$"
         + "`$^$1`$<b$o$6o$HHq$F(d0h/d&CZ$Gi$)m%i$&/##2--Y&b'7r&Y$e%Q+9l$d%W%p$u,]$P'0<_&i$6Q*z6_%-V&Y$/U$S%"
         + "2GKR$h'Y$W$?'7c$02)y%r$`$^$1`$<b$o$6o$HHq$F(U*z8d&CZ$Gi$)m%i$&4##2-%S&t(9n$9[$Y$d%^'I7f$0T%o'Y%Z"
         + "$r&D,X&]&5{&Y%JR$i$<6r,f1_%-V&Y$/U$S%2GKR$h'Y$W$?'7c$02)y%r$`$^$1`$<b$o$6o$HHq$F(v,f3d&CZ$Gi$)m%"
@@ -4636,8 +4757,8 @@ fn gfx_font_data_3() -> String {
         + "NV&5o%S%i%p&c$^&.`(=['Q$?e$P*V&'[2q'Z&O&W&^&O&{%%7##2--Y&U*5j-z%a*l'_&$P&g$:O$)Q%[$f$`$Aj%3`%4Q-"
         + "q(`)Dq$]&i(%_-_'P'@'U3_+Z&O&W&^&O&{%%?##2--Y&r+Az+Q&y(n&w$Aw%(P&g$>r$;t$j$^$`%?x&8b,X(b)Dq$_&w&3"
         + "$0O%k$b*B.X&m'3a%?u$Q$a%`&q,g'P'@'U3_+Z&O&W&^&O&{%$H`3P0R'7Z&`$c%[%c$U&6Q(7Y%f$`&Y&t&^(Y&k'd$]%+"
-        + "s$0i%a$>^$+n$CQ$z$U$x'+z,m%[),]$e&m(@s(P%w%o$i%V%T%]&8m%5i%Y$R%Q%e$v%Jx'0z,[$;e$i%]$q'k$$Nj1{/_'"
-        + "EZ&[%y$f&4Y'Az%v%b'^&n%j'W%u)h%a%,{%g$<M)S%CQ$z$S$['+p-q&U).]$e&P(2Y$c%W$Z$^%Dh(8,X&Z)Cg$Eu$n$c$"
+        + "s$0i%a$>^$+n$CQ$z$U$x'+z,m%[),]$e&m(@s(P%w%o$i%V%T%]&8m%5i%Y$R%Q%e$v%Jx'0z,[$;e$i%]$q'k$$Nj1{/_'")
+        + ("EZ&[%y$f&4Y'Az%v%b'^&n%j'W%u)h%a%,{%g$<M)S%CQ$z$S$['+p-q&U).]$e&P(2Y$c%W$Z$^%Dh(8,X&Z)Cg$Eu$n$c$"
         + "f%BY%u({$Z'y%k$R%NV&5o%S%i%p&c$^&.`(=['Q$?e$P*V&$7##2--Y&U*5j-z%a*l'_&$P&g$:O$)Q%[$f$`$Aj%3`%4Q-"
         + "q(`)Dq$]&i(%_-_'P'@$?##2--Y&r+Az+Q&y(n&w$Aw%(P&g$>r$;t$j$^$`%?x&8b,X(b)Dq$_&w&3$0O%k$b*B.X&m'3a%"
         + "?u$Q$a%`&q,g'P'@%H`3P0R'7Z&`$c%[%c$U&6Q(7Y%f$`&Y&t&^(Y&k'd$]%+s$0i%a$>^$+n$CQ$z$U$x'+z,m%[),]$e&"
@@ -4736,10 +4857,8 @@ fn gfx_font_data_3() -> String {
         + "x$*Y$^&`%5o1p%P$[%,)P&(Y1d(V$b*s&k$w&T&Y&u$&7b5Fc'Ei(Q%s&g$g&6_$-)W&d(?_%S&6t%O$f&^$O%n$[$Q$z%z%"
         + "P$z&Z%U&u%W%a&Ga%+]&+j+n(f$l$GW&Fb%u$U$X$2]$R$m$T&+^5f%8^&a$d&u&r'GV%'s%Bc%c$X%&=j.Z,i%1V%O$e%p%"
         + "]$O'o$B6O%V$+%S&[&/?^&W$Y&z&W)r%x%l$6`$m,Bw%{%P&b(1x$.&{%i&8h$P$O$s$X$T'g$_$(p(b&[&Iv%t$a$j+g&T)"
-        + "-O/R)l$1`$Kc$b%X&Q%g%5q$.CR%h$Z%S%X$%=r+X,c&Gq&S%?f$h(Hp&CQ&W%j$W%U$W&e&V%i&2e%O$X$[$Bj$&t&l$`'W";
-}
-fn gfx_font_data_4() -> String {
-    return "%f%t$G^$#p%e$p$a%p$y')i'V$V'V%k&m%Z%.Y/p&j'O$F`%g$j%T%n$w$)c$JV$e$:i%5P$d$V$%>r+X,c&Gq&S%?f$^'F`"
+        + "-O/R)l$1`$Kc$b%X&Q%g%5q$.CR%h$Z%S%X$%=r+X,c&Gq&S%?f$h(Hp&CQ&W%j$W%U$W&e&V%i&2e%O$X$[$Bj$&t&l$`'W")
+        + ("%f%t$G^$#p%e$p$a%p$y')i'V$V'V%k&m%Z%.Y/p&j'O$F`%g$j%T%n$w$)c$JV$e$:i%5P$d$V$%>r+X,c&Gq&S%?f$^'F`"
         + "'7f&Y%Q%O&g*Q$c%h$Fv$+f'd$f&W%d%t$G`$#S%P$x$T%r$Z'=u'z%$)P&,2]&#i$u&e%T&Z%e$-U4f&k$O(Z%p%e$A]$&a"
         + "%y$F]%5k$EFY&V$$M^.w.s%3Z%Q$_%x%Dz'IW(n$48o%/w%Ey$U%{$S&@r%-Q&CW'r$S%d$`$r$u(Eu%M_$[$:U$,`&z$j'S"
         + "&j&[&v$^%.[$k$?y$k$6B=P$'c%R$a&V&o$e&b%V$`(P$t$D[$y$0s%a%P&w&m%k's$$>v/u.a&3o%Q$o%x%JY'Ix(n$44e'"
@@ -4761,693 +4880,1074 @@ fn gfx_font_data_4() -> String {
         + "&P';]%z$Jh(BY-i$w,Lm%i%m&m$R$u$84Y)V.&r$r$O$P$7:G/x$t$v$K1d$.?_$0Z$k$O$P$8FV$h$Ht%/&q$%?Y)#7`&Q$"
         + "'W%p$U(W(i&l&{&U&{$Y$m$&a$j$@h$+U%[$U$Q$B[*V)x'X(I^'e$h.9j$h%[$l$a(X$P$-s+k$a(`&a)4P%<T$X$2&^.h&"
         + "S+Gw%Y'$Eh%#(j$b*U%l&z$T%[']&v'q%Q&m$#X$f$Dz$/n$d$[$W%m$v%X&W&u'U&q*[%b&U$`&Q$p(=p+Q&h%As<n%P$[%"
-        + ",'Z&P';]%z$Jh(BY-i$w,Lm%i%m&m$R$u$8#";
-}
-fn gfx_font_data() -> String {
-    return gfx_font_data_0() + gfx_font_data_1() + gfx_font_data_2() + gfx_font_data_3() + gfx_font_data_4();
+        + ",'Z&P';]%z$Jh(BY-i$w,Lm%i%m&m$R$u$8#");
 }
 // [advance_em1000, data_offset, data_length] or []
 fn gfx_font_meta(cp: Int) -> List<Int> {
-    if cp == 32 { return [278, 0, 1]; }
-    if cp == 33 { return [278, 1, 28]; }
-    if cp == 34 { return [355, 29, 29]; }
-    if cp == 35 { return [556, 58, 113]; }
-    if cp == 36 { return [556, 171, 202]; }
-    if cp == 37 { return [889, 373, 228]; }
-    if cp == 38 { return [667, 601, 220]; }
-    if cp == 39 { return [191, 821, 15]; }
-    if cp == 40 { return [333, 836, 67]; }
-    if cp == 41 { return [333, 903, 67]; }
-    if cp == 42 { return [389, 970, 60]; }
-    if cp == 43 { return [584, 1030, 39]; }
-    if cp == 44 { return [278, 1069, 31]; }
-    if cp == 45 { return [333, 1100, 15]; }
-    if cp == 46 { return [278, 1115, 14]; }
-    if cp == 47 { return [278, 1129, 15]; }
-    if cp == 48 { return [556, 1144, 145]; }
-    if cp == 49 { return [556, 1289, 37]; }
-    if cp == 50 { return [556, 1326, 106]; }
-    if cp == 51 { return [556, 1432, 183]; }
-    if cp == 52 { return [556, 1615, 49]; }
-    if cp == 53 { return [556, 1664, 133]; }
-    if cp == 54 { return [556, 1797, 192]; }
-    if cp == 55 { return [556, 1989, 48]; }
-    if cp == 56 { return [556, 2037, 231]; }
-    if cp == 57 { return [556, 2268, 190]; }
-    if cp == 58 { return [278, 2458, 28]; }
-    if cp == 59 { return [278, 2486, 45]; }
-    if cp == 60 { return [584, 2531, 27]; }
-    if cp == 61 { return [584, 2558, 29]; }
-    if cp == 62 { return [584, 2587, 27]; }
-    if cp == 63 { return [556, 2614, 119]; }
-    if cp == 64 { return [1015, 2733, 345]; }
-    if cp == 65 { return [667, 3078, 42]; }
-    if cp == 66 { return [667, 3120, 142]; }
-    if cp == 67 { return [722, 3262, 155]; }
-    if cp == 68 { return [722, 3417, 107]; }
-    if cp == 69 { return [667, 3524, 38]; }
-    if cp == 70 { return [611, 3562, 33]; }
-    if cp == 71 { return [778, 3595, 149]; }
-    if cp == 72 { return [722, 3744, 38]; }
-    if cp == 73 { return [278, 3782, 14]; }
-    if cp == 74 { return [500, 3796, 78]; }
-    if cp == 75 { return [667, 3874, 43]; }
-    if cp == 76 { return [556, 3917, 20]; }
-    if cp == 77 { return [833, 3937, 57]; }
-    if cp == 78 { return [722, 3994, 34]; }
-    if cp == 79 { return [778, 4028, 180]; }
-    if cp == 80 { return [667, 4208, 96]; }
-    if cp == 81 { return [778, 4304, 213]; }
-    if cp == 82 { return [722, 4517, 96]; }
-    if cp == 83 { return [667, 4613, 178]; }
-    if cp == 84 { return [611, 4791, 27]; }
-    if cp == 85 { return [722, 4818, 84]; }
-    if cp == 86 { return [667, 4902, 26]; }
-    if cp == 87 { return [944, 4928, 48]; }
-    if cp == 88 { return [667, 4976, 46]; }
-    if cp == 89 { return [667, 5022, 33]; }
-    if cp == 90 { return [611, 5055, 34]; }
-    if cp == 91 { return [278, 5089, 27]; }
-    if cp == 92 { return [278, 5116, 16]; }
-    if cp == 93 { return [278, 5132, 26]; }
-    if cp == 94 { return [469, 5158, 28]; }
-    if cp == 95 { return [556, 5186, 14]; }
-    if cp == 96 { return [333, 5200, 21]; }
-    if cp == 97 { return [556, 5221, 166]; }
-    if cp == 98 { return [556, 5387, 128]; }
-    if cp == 99 { return [500, 5515, 125]; }
-    if cp == 100 { return [556, 5640, 127]; }
-    if cp == 101 { return [556, 5767, 142]; }
-    if cp == 102 { return [278, 5909, 64]; }
-    if cp == 103 { return [556, 5973, 182]; }
-    if cp == 104 { return [556, 6155, 76]; }
-    if cp == 105 { return [222, 6231, 28]; }
-    if cp == 106 { return [222, 6259, 50]; }
-    if cp == 107 { return [500, 6309, 43]; }
-    if cp == 108 { return [222, 6352, 14]; }
-    if cp == 109 { return [833, 6366, 126]; }
-    if cp == 110 { return [556, 6492, 74]; }
-    if cp == 111 { return [556, 6566, 134]; }
-    if cp == 112 { return [556, 6700, 127]; }
-    if cp == 113 { return [556, 6827, 136]; }
-    if cp == 114 { return [333, 6963, 50]; }
-    if cp == 115 { return [500, 7013, 155]; }
-    if cp == 116 { return [278, 7168, 63]; }
-    if cp == 117 { return [556, 7231, 75]; }
-    if cp == 118 { return [500, 7306, 26]; }
-    if cp == 119 { return [722, 7332, 48]; }
-    if cp == 120 { return [500, 7380, 46]; }
-    if cp == 121 { return [500, 7426, 59]; }
-    if cp == 122 { return [500, 7485, 34]; }
-    if cp == 123 { return [334, 7519, 108]; }
-    if cp == 124 { return [260, 7627, 15]; }
-    if cp == 125 { return [334, 7642, 116]; }
-    if cp == 126 { return [584, 7758, 45]; }
-    if cp == 160 { return [278, 7803, 1]; }
-    if cp == 161 { return [333, 7804, 29]; }
-    if cp == 162 { return [556, 7833, 141]; }
-    if cp == 163 { return [556, 7974, 135]; }
-    if cp == 164 { return [556, 8109, 165]; }
-    if cp == 165 { return [556, 8274, 75]; }
-    if cp == 166 { return [260, 8349, 29]; }
-    if cp == 167 { return [556, 8378, 256]; }
-    if cp == 168 { return [333, 8634, 29]; }
-    if cp == 169 { return [737, 8663, 320]; }
-    if cp == 170 { return [370, 8983, 134]; }
-    if cp == 171 { return [556, 9117, 63]; }
-    if cp == 172 { return [584, 9180, 21]; }
-    if cp == 173 { return [333, 9201, 15]; }
-    if cp == 174 { return [737, 9216, 276]; }
-    if cp == 175 { return [552, 9492, 15]; }
-    if cp == 176 { return [400, 9507, 106]; }
-    if cp == 177 { return [549, 9613, 52]; }
-    if cp == 178 { return [333, 9665, 90]; }
-    if cp == 179 { return [333, 9755, 132]; }
-    if cp == 180 { return [333, 9887, 19]; }
-    if cp == 181 { return [576, 9906, 90]; }
-    if cp == 182 { return [537, 9996, 58]; }
-    if cp == 183 { return [333, 10054, 15]; }
-    if cp == 184 { return [333, 10069, 55]; }
-    if cp == 185 { return [333, 10124, 38]; }
-    if cp == 186 { return [365, 10162, 106]; }
-    if cp == 187 { return [556, 10268, 61]; }
-    if cp == 188 { return [834, 10329, 100]; }
-    if cp == 189 { return [834, 10429, 149]; }
-    if cp == 190 { return [834, 10578, 195]; }
-    if cp == 191 { return [611, 10773, 122]; }
-    if cp == 192 { return [667, 10895, 62]; }
-    if cp == 193 { return [667, 10957, 62]; }
-    if cp == 194 { return [667, 11019, 72]; }
-    if cp == 195 { return [667, 11091, 106]; }
-    if cp == 196 { return [667, 11197, 70]; }
-    if cp == 197 { return [667, 11267, 129]; }
-    if cp == 198 { return [1000, 11396, 67]; }
-    if cp == 199 { return [722, 11463, 210]; }
-    if cp == 200 { return [667, 11673, 58]; }
-    if cp == 201 { return [667, 11731, 58]; }
-    if cp == 202 { return [667, 11789, 68]; }
-    if cp == 203 { return [667, 11857, 66]; }
-    if cp == 204 { return [278, 11923, 34]; }
-    if cp == 205 { return [278, 11957, 34]; }
-    if cp == 206 { return [278, 11991, 44]; }
-    if cp == 207 { return [278, 12035, 41]; }
-    if cp == 208 { return [722, 12076, 127]; }
-    if cp == 209 { return [722, 12203, 93]; }
-    if cp == 210 { return [778, 12296, 200]; }
-    if cp == 211 { return [778, 12496, 200]; }
-    if cp == 212 { return [778, 12696, 210]; }
-    if cp == 213 { return [778, 12906, 242]; }
-    if cp == 214 { return [778, 13148, 208]; }
-    if cp == 215 { return [584, 13356, 50]; }
-    if cp == 216 { return [778, 13406, 185]; }
-    if cp == 217 { return [722, 13591, 104]; }
-    if cp == 218 { return [722, 13695, 104]; }
-    if cp == 219 { return [722, 13799, 114]; }
-    if cp == 220 { return [722, 13913, 112]; }
-    if cp == 221 { return [667, 14025, 53]; }
-    if cp == 222 { return [667, 14078, 91]; }
-    if cp == 223 { return [611, 14169, 156]; }
-    if cp == 224 { return [556, 14325, 186]; }
-    if cp == 225 { return [556, 14511, 184]; }
-    if cp == 226 { return [556, 14695, 196]; }
-    if cp == 227 { return [556, 14891, 223]; }
-    if cp == 228 { return [556, 15114, 194]; }
-    if cp == 229 { return [556, 15308, 254]; }
-    if cp == 230 { return [889, 15562, 271]; }
-    if cp == 231 { return [500, 15833, 180]; }
-    if cp == 232 { return [556, 16013, 162]; }
-    if cp == 233 { return [556, 16175, 160]; }
-    if cp == 234 { return [556, 16335, 172]; }
-    if cp == 235 { return [556, 16507, 170]; }
-    if cp == 236 { return [278, 16677, 34]; }
-    if cp == 237 { return [278, 16711, 32]; }
-    if cp == 238 { return [278, 16743, 44]; }
-    if cp == 239 { return [278, 16787, 41]; }
-    if cp == 240 { return [556, 16828, 173]; }
-    if cp == 241 { return [556, 17001, 131]; }
-    if cp == 242 { return [556, 17132, 154]; }
-    if cp == 243 { return [556, 17286, 152]; }
-    if cp == 244 { return [556, 17438, 164]; }
-    if cp == 245 { return [556, 17602, 193]; }
-    if cp == 246 { return [556, 17795, 162]; }
-    if cp == 247 { return [549, 17957, 43]; }
-    if cp == 248 { return [611, 18000, 156]; }
-    if cp == 249 { return [556, 18156, 95]; }
-    if cp == 250 { return [556, 18251, 93]; }
-    if cp == 251 { return [556, 18344, 105]; }
-    if cp == 252 { return [556, 18449, 103]; }
-    if cp == 253 { return [500, 18552, 77]; }
-    if cp == 254 { return [556, 18629, 131]; }
-    if cp == 255 { return [500, 18760, 87]; }
-    if cp == 1548 { return [212, 18847, 43]; }
-    if cp == 1552 { return [0, 18890, 69]; }
-    if cp == 1553 { return [0, 18959, 65]; }
-    if cp == 1554 { return [0, 19024, 97]; }
-    if cp == 1555 { return [0, 19121, 128]; }
-    if cp == 1556 { return [0, 19249, 58]; }
-    if cp == 1557 { return [0, 19307, 80]; }
-    if cp == 1558 { return [0, 19387, 69]; }
-    if cp == 1559 { return [0, 19456, 58]; }
-    if cp == 1560 { return [0, 19514, 17]; }
-    if cp == 1561 { return [0, 19531, 56]; }
-    if cp == 1562 { return [0, 19587, 17]; }
-    if cp == 1563 { return [212, 19604, 60]; }
-    if cp == 1567 { return [425, 19664, 102]; }
-    if cp == 1569 { return [437, 19766, 92]; }
-    if cp == 1570 { return [238, 19858, 61]; }
-    if cp == 1571 { return [238, 19919, 82]; }
-    if cp == 1572 { return [468, 20001, 192]; }
-    if cp == 1573 { return [256, 20193, 82]; }
-    if cp == 1574 { return [618, 20275, 204]; }
-    if cp == 1575 { return [238, 20479, 30]; }
-    if cp == 1576 { return [772, 20509, 104]; }
-    if cp == 1577 { return [408, 20613, 132]; }
-    if cp == 1578 { return [772, 20745, 121]; }
-    if cp == 1579 { return [772, 20866, 138]; }
-    if cp == 1580 { return [636, 21004, 151]; }
-    if cp == 1581 { return [636, 21155, 134]; }
-    if cp == 1582 { return [636, 21289, 151]; }
-    if cp == 1583 { return [414, 21440, 58]; }
-    if cp == 1584 { return [414, 21498, 75]; }
-    if cp == 1585 { return [386, 21573, 70]; }
-    if cp == 1586 { return [386, 21643, 87]; }
-    if cp == 1587 { return [1013, 21730, 157]; }
-    if cp == 1588 { return [1013, 21887, 208]; }
-    if cp == 1589 { return [1096, 22095, 183]; }
-    if cp == 1590 { return [1096, 22278, 200]; }
-    if cp == 1591 { return [769, 22478, 129]; }
-    if cp == 1592 { return [769, 22607, 146]; }
-    if cp == 1593 { return [604, 22753, 153]; }
-    if cp == 1594 { return [604, 22906, 170]; }
-    if cp == 1595 { return [722, 23076, 163]; }
-    if cp == 1596 { return [722, 23239, 180]; }
-    if cp == 1597 { return [618, 23419, 184]; }
-    if cp == 1598 { return [618, 23603, 182]; }
-    if cp == 1599 { return [618, 23785, 199]; }
-    if cp == 1600 { return [210, 23984, 15]; }
-    if cp == 1601 { return [848, 23999, 172]; }
-    if cp == 1602 { return [647, 24171, 202]; }
-    if cp == 1603 { return [558, 24373, 107]; }
-    if cp == 1604 { return [595, 24480, 98]; }
-    if cp == 1605 { return [489, 24578, 83]; }
-    if cp == 1606 { return [586, 24661, 110]; }
-    if cp == 1607 { return [408, 24771, 98]; }
-    if cp == 1608 { return [468, 24869, 136]; }
-    if cp == 1609 { return [618, 25005, 148]; }
-    if cp == 1610 { return [618, 25153, 182]; }
-    if cp == 1611 { return [0, 25335, 33]; }
-    if cp == 1612 { return [0, 25368, 81]; }
-    if cp == 1613 { return [0, 25449, 31]; }
-    if cp == 1614 { return [0, 25480, 17]; }
-    if cp == 1615 { return [0, 25497, 65]; }
-    if cp == 1616 { return [0, 25562, 17]; }
-    if cp == 1617 { return [0, 25579, 63]; }
-    if cp == 1618 { return [0, 25642, 52]; }
-    if cp == 1619 { return [0, 25694, 33]; }
-    if cp == 1620 { return [0, 25727, 52]; }
-    if cp == 1621 { return [0, 25779, 55]; }
-    if cp == 1622 { return [0, 25834, 21]; }
-    if cp == 1623 { return [0, 25855, 71]; }
-    if cp == 1624 { return [0, 25926, 44]; }
-    if cp == 1625 { return [0, 25970, 15]; }
-    if cp == 1626 { return [0, 25985, 33]; }
-    if cp == 1627 { return [0, 26018, 30]; }
-    if cp == 1628 { return [0, 26048, 32]; }
-    if cp == 1629 { return [0, 26080, 70]; }
-    if cp == 1630 { return [0, 26150, 56]; }
-    if cp == 1631 { return [0, 26206, 61]; }
-    if cp == 1632 { return [314, 26267, 22]; }
-    if cp == 1633 { return [316, 26289, 37]; }
-    if cp == 1634 { return [413, 26326, 79]; }
-    if cp == 1635 { return [478, 26405, 93]; }
-    if cp == 1636 { return [420, 26498, 96]; }
-    if cp == 1637 { return [382, 26594, 114]; }
-    if cp == 1638 { return [445, 26708, 52]; }
-    if cp == 1639 { return [436, 26760, 54]; }
-    if cp == 1640 { return [436, 26814, 61]; }
-    if cp == 1641 { return [433, 26875, 101]; }
-    if cp == 1642 { return [401, 26976, 62]; }
-    if cp == 1643 { return [222, 27038, 49]; }
-    if cp == 1644 { return [161, 27087, 55]; }
-    if cp == 1648 { return [0, 27142, 21]; }
-    if cp == 1649 { return [238, 27163, 87]; }
-    if cp == 1650 { return [238, 27250, 87]; }
-    if cp == 1651 { return [256, 27337, 90]; }
-    if cp == 1652 { return [127, 27427, 52]; }
-    if cp == 1653 { return [337, 27479, 82]; }
-    if cp == 1654 { return [468, 27561, 188]; }
-    if cp == 1655 { return [468, 27749, 254]; }
-    if cp == 1656 { return [747, 28003, 204]; }
-    if cp == 1657 { return [772, 28207, 165]; }
-    if cp == 1658 { return [772, 28372, 121]; }
-    if cp == 1659 { return [772, 28493, 121]; }
-    if cp == 1660 { return [772, 28614, 170]; }
-    if cp == 1661 { return [772, 28784, 138]; }
-    if cp == 1662 { return [772, 28922, 138]; }
-    if cp == 1663 { return [772, 29060, 155]; }
-    if cp == 1664 { return [772, 29215, 155]; }
-    if cp == 1665 { return [636, 29370, 190]; }
-    if cp == 1666 { return [636, 29560, 168]; }
-    if cp == 1667 { return [636, 29728, 168]; }
-    if cp == 1668 { return [636, 29896, 167]; }
-    if cp == 1669 { return [636, 30063, 185]; }
-    if cp == 1670 { return [636, 30248, 185]; }
-    if cp == 1671 { return [636, 30433, 200]; }
-    if cp == 1672 { return [417, 30633, 136]; }
-    if cp == 1673 { return [414, 30769, 106]; }
-    if cp == 1674 { return [414, 30875, 75]; }
-    if cp == 1675 { return [414, 30950, 153]; }
-    if cp == 1676 { return [414, 31103, 92]; }
-    if cp == 1677 { return [414, 31195, 92]; }
-    if cp == 1678 { return [414, 31287, 109]; }
-    if cp == 1679 { return [414, 31396, 109]; }
-    if cp == 1680 { return [414, 31505, 126]; }
-    if cp == 1681 { return [372, 31631, 148]; }
-    if cp == 1682 { return [372, 31779, 106]; }
-    if cp == 1683 { return [372, 31885, 118]; }
-    if cp == 1684 { return [386, 32003, 87]; }
-    if cp == 1685 { return [372, 32090, 103]; }
-    if cp == 1686 { return [386, 32193, 104]; }
-    if cp == 1687 { return [386, 32297, 104]; }
-    if cp == 1688 { return [386, 32401, 121]; }
-    if cp == 1689 { return [386, 32522, 138]; }
-    if cp == 1690 { return [1013, 32660, 191]; }
-    if cp == 1691 { return [1013, 32851, 208]; }
-    if cp == 1692 { return [1013, 33059, 259]; }
-    if cp == 1693 { return [1096, 33318, 217]; }
-    if cp == 1694 { return [1096, 33535, 234]; }
-    if cp == 1695 { return [769, 33769, 180]; }
-    if cp == 1696 { return [604, 33949, 204]; }
-    if cp == 1697 { return [848, 34153, 155]; }
-    if cp == 1698 { return [848, 34308, 172]; }
-    if cp == 1699 { return [848, 34480, 189]; }
-    if cp == 1700 { return [848, 34669, 206]; }
-    if cp == 1701 { return [848, 34875, 206]; }
-    if cp == 1702 { return [848, 35081, 223]; }
-    if cp == 1703 { return [647, 35304, 185]; }
-    if cp == 1704 { return [647, 35489, 219]; }
-    if cp == 1705 { return [722, 35708, 129]; }
-    if cp == 1706 { return [1015, 35837, 117]; }
-    if cp == 1707 { return [687, 35954, 178]; }
-    if cp == 1708 { return [558, 36132, 124]; }
-    if cp == 1709 { return [558, 36256, 158]; }
-    if cp == 1710 { return [558, 36414, 158]; }
-    if cp == 1711 { return [722, 36572, 148]; }
-    if cp == 1712 { return [722, 36720, 197]; }
-    if cp == 1713 { return [722, 36917, 182]; }
-    if cp == 1714 { return [722, 37099, 182]; }
-    if cp == 1715 { return [722, 37281, 182]; }
-    if cp == 1716 { return [722, 37463, 199]; }
-    if cp == 1717 { return [595, 37662, 130]; }
-    if cp == 1718 { return [595, 37792, 115]; }
-    if cp == 1719 { return [595, 37907, 149]; }
-    if cp == 1720 { return [595, 38056, 149]; }
-    if cp == 1721 { return [586, 38205, 127]; }
-    if cp == 1722 { return [586, 38332, 93]; }
-    if cp == 1723 { return [586, 38425, 171]; }
-    if cp == 1724 { return [586, 38596, 158]; }
-    if cp == 1725 { return [586, 38754, 144]; }
-    if cp == 1726 { return [631, 38898, 140]; }
-    if cp == 1727 { return [636, 39038, 202]; }
-    if cp == 1728 { return [408, 39240, 154]; }
-    if cp == 1729 { return [408, 39394, 98]; }
-    if cp == 1730 { return [408, 39492, 154]; }
-    if cp == 1731 { return [423, 39646, 132]; }
-    if cp == 1732 { return [468, 39778, 184]; }
-    if cp == 1733 { return [468, 39962, 157]; }
-    if cp == 1734 { return [468, 40119, 173]; }
-    if cp == 1735 { return [468, 40292, 202]; }
-    if cp == 1736 { return [468, 40494, 157]; }
-    if cp == 1737 { return [468, 40651, 165]; }
-    if cp == 1738 { return [468, 40816, 170]; }
-    if cp == 1739 { return [468, 40986, 187]; }
-    if cp == 1740 { return [618, 41173, 148]; }
-    if cp == 1741 { return [753, 41321, 168]; }
-    if cp == 1742 { return [618, 41489, 184]; }
-    if cp == 1743 { return [468, 41673, 153]; }
-    if cp == 1744 { return [618, 41826, 182]; }
-    if cp == 1745 { return [618, 42008, 199]; }
-    if cp == 1746 { return [773, 42207, 80]; }
-    if cp == 1747 { return [773, 42287, 136]; }
-    if cp == 1750 { return [0, 42423, 126]; }
-    if cp == 1751 { return [0, 42549, 152]; }
-    if cp == 1752 { return [0, 42701, 61]; }
-    if cp == 1753 { return [0, 42762, 70]; }
-    if cp == 1754 { return [0, 42832, 91]; }
-    if cp == 1755 { return [0, 42923, 51]; }
-    if cp == 1756 { return [0, 42974, 101]; }
-    if cp == 1757 { return [189, 43075, 472]; }
-    if cp == 1758 { return [921, 43547, 264]; }
-    if cp == 1759 { return [0, 43811, 48]; }
-    if cp == 1760 { return [0, 43859, 49]; }
-    if cp == 1761 { return [0, 43908, 46]; }
-    if cp == 1762 { return [0, 43954, 44]; }
-    if cp == 1763 { return [0, 43998, 99]; }
-    if cp == 1764 { return [0, 44097, 30]; }
-    if cp == 1765 { return [205, 44127, 76]; }
-    if cp == 1766 { return [344, 44203, 42]; }
-    if cp == 1767 { return [0, 44245, 39]; }
-    if cp == 1768 { return [0, 44284, 71]; }
-    if cp == 1769 { return [510, 44355, 175]; }
-    if cp == 1770 { return [0, 44530, 33]; }
-    if cp == 1771 { return [0, 44563, 33]; }
-    if cp == 1772 { return [0, 44596, 32]; }
-    if cp == 1773 { return [0, 44628, 44]; }
-    if cp == 1776 { return [314, 44672, 22]; }
-    if cp == 1777 { return [316, 44694, 37]; }
-    if cp == 1778 { return [413, 44731, 79]; }
-    if cp == 1779 { return [478, 44810, 93]; }
-    if cp == 1780 { return [466, 44903, 110]; }
-    if cp == 1781 { return [454, 45013, 142]; }
-    if cp == 1782 { return [444, 45155, 94]; }
-    if cp == 1783 { return [436, 45249, 54]; }
-    if cp == 1784 { return [436, 45303, 61]; }
-    if cp == 1785 { return [429, 45364, 101]; }
-    if cp == 8211 { return [556, 45465, 14]; }
-    if cp == 8212 { return [1000, 45479, 15]; }
-    if cp == 8216 { return [222, 45494, 31]; }
-    if cp == 8217 { return [222, 45525, 32]; }
-    if cp == 8220 { return [333, 45557, 62]; }
-    if cp == 8221 { return [333, 45619, 63]; }
-    if cp == 8226 { return [350, 45682, 59]; }
-    if cp == 8230 { return [1000, 45741, 40]; }
-    if cp == 8364 { return [556, 45781, 170]; }
-    if cp == 8592 { return [1000, 45951, 44]; }
-    if cp == 8593 { return [500, 45995, 44]; }
-    if cp == 8594 { return [1000, 46039, 44]; }
-    if cp == 8595 { return [500, 46083, 44]; }
-    if cp == 8722 { return [584, 46127, 15]; }
-    if cp == 64336 { return [238, 46142, 87]; }
-    if cp == 64337 { return [253, 46229, 94]; }
-    if cp == 64338 { return [772, 46323, 121]; }
-    if cp == 64339 { return [817, 46444, 127]; }
-    if cp == 64340 { return [275, 46571, 75]; }
-    if cp == 64341 { return [292, 46646, 86]; }
-    if cp == 64342 { return [772, 46732, 138]; }
-    if cp == 64343 { return [817, 46870, 144]; }
-    if cp == 64344 { return [343, 47014, 93]; }
-    if cp == 64345 { return [360, 47107, 106]; }
-    if cp == 64346 { return [772, 47213, 155]; }
-    if cp == 64347 { return [817, 47368, 161]; }
-    if cp == 64348 { return [343, 47529, 110]; }
-    if cp == 64349 { return [360, 47639, 123]; }
-    if cp == 64350 { return [772, 47762, 121]; }
-    if cp == 64351 { return [817, 47883, 127]; }
-    if cp == 64352 { return [343, 48010, 76]; }
-    if cp == 64353 { return [360, 48086, 89]; }
-    if cp == 64354 { return [772, 48175, 155]; }
-    if cp == 64355 { return [817, 48330, 161]; }
-    if cp == 64356 { return [343, 48491, 110]; }
-    if cp == 64357 { return [360, 48601, 123]; }
-    if cp == 64358 { return [772, 48724, 165]; }
-    if cp == 64359 { return [817, 48889, 171]; }
-    if cp == 64360 { return [275, 49060, 119]; }
-    if cp == 64361 { return [360, 49179, 133]; }
-    if cp == 64362 { return [848, 49312, 206]; }
-    if cp == 64363 { return [817, 49518, 191]; }
-    if cp == 64364 { return [413, 49709, 158]; }
-    if cp == 64365 { return [387, 49867, 152]; }
-    if cp == 64366 { return [848, 50019, 223]; }
-    if cp == 64367 { return [817, 50242, 208]; }
-    if cp == 64368 { return [413, 50450, 175]; }
-    if cp == 64369 { return [387, 50625, 169]; }
-    if cp == 64370 { return [636, 50794, 167]; }
-    if cp == 64371 { return [666, 50961, 186]; }
-    if cp == 64372 { return [636, 51147, 101]; }
-    if cp == 64373 { return [666, 51248, 127]; }
-    if cp == 64374 { return [636, 51375, 168]; }
-    if cp == 64375 { return [666, 51543, 186]; }
-    if cp == 64376 { return [636, 51729, 101]; }
-    if cp == 64377 { return [666, 51830, 127]; }
-    if cp == 64378 { return [636, 51957, 185]; }
-    if cp == 64379 { return [666, 52142, 203]; }
-    if cp == 64380 { return [636, 52345, 117]; }
-    if cp == 64381 { return [666, 52462, 143]; }
-    if cp == 64382 { return [636, 52605, 200]; }
-    if cp == 64383 { return [666, 52805, 220]; }
-    if cp == 64384 { return [636, 53025, 135]; }
-    if cp == 64385 { return [666, 53160, 161]; }
-    if cp == 64386 { return [414, 53321, 92]; }
-    if cp == 64387 { return [474, 53413, 109]; }
-    if cp == 64388 { return [414, 53522, 92]; }
-    if cp == 64389 { return [474, 53614, 109]; }
-    if cp == 64390 { return [414, 53723, 109]; }
-    if cp == 64391 { return [474, 53832, 126]; }
-    if cp == 64392 { return [417, 53958, 136]; }
-    if cp == 64393 { return [474, 54094, 153]; }
-    if cp == 64394 { return [386, 54247, 121]; }
-    if cp == 64395 { return [404, 54368, 127]; }
-    if cp == 64396 { return [372, 54495, 148]; }
-    if cp == 64397 { return [390, 54643, 154]; }
-    if cp == 64398 { return [722, 54797, 129]; }
-    if cp == 64399 { return [776, 54926, 137]; }
-    if cp == 64400 { return [415, 55063, 98]; }
-    if cp == 64401 { return [459, 55161, 107]; }
-    if cp == 64402 { return [722, 55268, 148]; }
-    if cp == 64403 { return [776, 55416, 159]; }
-    if cp == 64404 { return [415, 55575, 116]; }
-    if cp == 64405 { return [459, 55691, 129]; }
-    if cp == 64406 { return [722, 55820, 182]; }
-    if cp == 64407 { return [776, 56002, 192]; }
-    if cp == 64408 { return [415, 56194, 150]; }
-    if cp == 64409 { return [459, 56344, 163]; }
-    if cp == 64410 { return [722, 56507, 182]; }
-    if cp == 64411 { return [776, 56689, 192]; }
-    if cp == 64412 { return [415, 56881, 150]; }
-    if cp == 64413 { return [459, 57031, 163]; }
-    if cp == 64414 { return [586, 57194, 93]; }
-    if cp == 64415 { return [585, 57287, 99]; }
-    if cp == 64416 { return [586, 57386, 171]; }
-    if cp == 64417 { return [585, 57557, 177]; }
-    if cp == 64418 { return [275, 57734, 119]; }
-    if cp == 64419 { return [360, 57853, 133]; }
-    if cp == 64420 { return [408, 57986, 154]; }
-    if cp == 64421 { return [452, 58140, 147]; }
-    if cp == 64422 { return [408, 58287, 98]; }
-    if cp == 64423 { return [425, 58385, 53]; }
-    if cp == 64424 { return [275, 58438, 77]; }
-    if cp == 64425 { return [395, 58515, 80]; }
-    if cp == 64426 { return [631, 58595, 140]; }
-    if cp == 64427 { return [634, 58735, 161]; }
-    if cp == 64428 { return [508, 58896, 132]; }
-    if cp == 64429 { return [513, 59028, 156]; }
-    if cp == 64430 { return [773, 59184, 80]; }
-    if cp == 64431 { return [560, 59264, 75]; }
-    if cp == 64432 { return [773, 59339, 136]; }
-    if cp == 64433 { return [545, 59475, 131]; }
-    if cp == 64434 { return [425, 59606, 18]; }
-    if cp == 64435 { return [425, 59624, 18]; }
-    if cp == 64467 { return [558, 59642, 158]; }
-    if cp == 64468 { return [736, 59800, 184]; }
-    if cp == 64469 { return [415, 59984, 149]; }
-    if cp == 64470 { return [459, 60133, 158]; }
-    if cp == 64471 { return [468, 60291, 202]; }
-    if cp == 64472 { return [468, 60493, 197]; }
-    if cp == 64473 { return [468, 60690, 173]; }
-    if cp == 64474 { return [468, 60863, 168]; }
-    if cp == 64475 { return [468, 61031, 157]; }
-    if cp == 64476 { return [468, 61188, 152]; }
-    if cp == 64477 { return [468, 61340, 254]; }
-    if cp == 64478 { return [468, 61594, 187]; }
-    if cp == 64479 { return [468, 61781, 182]; }
-    if cp == 64480 { return [468, 61963, 157]; }
-    if cp == 64481 { return [468, 62120, 154]; }
-    if cp == 64482 { return [468, 62274, 165]; }
-    if cp == 64483 { return [468, 62439, 160]; }
-    if cp == 64484 { return [618, 62599, 182]; }
-    if cp == 64485 { return [687, 62781, 129]; }
-    if cp == 64486 { return [343, 62910, 76]; }
-    if cp == 64487 { return [360, 62986, 89]; }
-    if cp == 64508 { return [618, 63075, 148]; }
-    if cp == 64509 { return [687, 63223, 95]; }
-    if cp == 64510 { return [343, 63318, 76]; }
-    if cp == 64511 { return [360, 63394, 89]; }
-    if cp == 65152 { return [437, 63483, 92]; }
-    if cp == 65153 { return [238, 63575, 61]; }
-    if cp == 65154 { return [253, 63636, 68]; }
-    if cp == 65155 { return [238, 63704, 82]; }
-    if cp == 65156 { return [253, 63786, 89]; }
-    if cp == 65157 { return [468, 63875, 192]; }
-    if cp == 65158 { return [468, 64067, 187]; }
-    if cp == 65159 { return [256, 64254, 82]; }
-    if cp == 65160 { return [253, 64336, 91]; }
-    if cp == 65161 { return [618, 64427, 204]; }
-    if cp == 65162 { return [687, 64631, 151]; }
-    if cp == 65163 { return [275, 64782, 97]; }
-    if cp == 65164 { return [292, 64879, 108]; }
-    if cp == 65165 { return [238, 64987, 30]; }
-    if cp == 65166 { return [253, 65017, 37]; }
-    if cp == 65167 { return [772, 65054, 104]; }
-    if cp == 65168 { return [817, 65158, 110]; }
-    if cp == 65169 { return [275, 65268, 58]; }
-    if cp == 65170 { return [292, 65326, 69]; }
-    if cp == 65171 { return [408, 65395, 132]; }
-    if cp == 65172 { return [467, 65527, 125]; }
-    if cp == 65173 { return [772, 65652, 121]; }
-    if cp == 65174 { return [817, 65773, 127]; }
-    if cp == 65175 { return [275, 65900, 75]; }
-    if cp == 65176 { return [360, 65975, 89]; }
-    if cp == 65177 { return [772, 66064, 138]; }
-    if cp == 65178 { return [817, 66202, 144]; }
-    if cp == 65179 { return [275, 66346, 92]; }
-    if cp == 65180 { return [360, 66438, 106]; }
-    if cp == 65181 { return [636, 66544, 151]; }
-    if cp == 65182 { return [666, 66695, 169]; }
-    if cp == 65183 { return [636, 66864, 84]; }
-    if cp == 65184 { return [666, 66948, 110]; }
-    if cp == 65185 { return [636, 67058, 134]; }
-    if cp == 65186 { return [666, 67192, 152]; }
-    if cp == 65187 { return [636, 67344, 67]; }
-    if cp == 65188 { return [666, 67411, 93]; }
-    if cp == 65189 { return [636, 67504, 151]; }
-    if cp == 65190 { return [666, 67655, 169]; }
-    if cp == 65191 { return [636, 67824, 84]; }
-    if cp == 65192 { return [666, 67908, 110]; }
-    if cp == 65193 { return [414, 68018, 58]; }
-    if cp == 65194 { return [474, 68076, 75]; }
-    if cp == 65195 { return [414, 68151, 75]; }
-    if cp == 65196 { return [474, 68226, 92]; }
-    if cp == 65197 { return [386, 68318, 70]; }
-    if cp == 65198 { return [404, 68388, 76]; }
-    if cp == 65199 { return [386, 68464, 87]; }
-    if cp == 65200 { return [404, 68551, 93]; }
-    if cp == 65201 { return [1013, 68644, 157]; }
-    if cp == 65202 { return [1017, 68801, 165]; }
-    if cp == 65203 { return [658, 68966, 103]; }
-    if cp == 65204 { return [663, 69069, 120]; }
-    if cp == 65205 { return [1013, 69189, 208]; }
-    if cp == 65206 { return [1017, 69397, 216]; }
-    if cp == 65207 { return [658, 69613, 154]; }
-    if cp == 65208 { return [663, 69767, 171]; }
-    if cp == 65209 { return [1096, 69938, 183]; }
-    if cp == 65210 { return [1099, 70121, 198]; }
-    if cp == 65211 { return [786, 70319, 128]; }
-    if cp == 65212 { return [778, 70447, 147]; }
-    if cp == 65213 { return [1096, 70594, 200]; }
-    if cp == 65214 { return [1099, 70794, 215]; }
-    if cp == 65215 { return [786, 71009, 145]; }
-    if cp == 65216 { return [778, 71154, 164]; }
-    if cp == 65217 { return [769, 71318, 129]; }
-    if cp == 65218 { return [775, 71447, 138]; }
-    if cp == 65219 { return [660, 71585, 111]; }
-    if cp == 65220 { return [629, 71696, 132]; }
-    if cp == 65221 { return [769, 71828, 146]; }
-    if cp == 65222 { return [775, 71974, 155]; }
-    if cp == 65223 { return [660, 72129, 128]; }
-    if cp == 65224 { return [629, 72257, 149]; }
-    if cp == 65225 { return [604, 72406, 153]; }
-    if cp == 65226 { return [477, 72559, 168]; }
-    if cp == 65227 { return [505, 72727, 85]; }
-    if cp == 65228 { return [414, 72812, 113]; }
-    if cp == 65229 { return [604, 72925, 170]; }
-    if cp == 65230 { return [477, 73095, 185]; }
-    if cp == 65231 { return [505, 73280, 102]; }
-    if cp == 65232 { return [414, 73382, 130]; }
-    if cp == 65233 { return [848, 73512, 172]; }
-    if cp == 65234 { return [817, 73684, 157]; }
-    if cp == 65235 { return [420, 73841, 139]; }
-    if cp == 65236 { return [387, 73980, 118]; }
-    if cp == 65237 { return [647, 74098, 202]; }
-    if cp == 65238 { return [642, 74300, 198]; }
-    if cp == 65239 { return [420, 74498, 156]; }
-    if cp == 65240 { return [387, 74654, 135]; }
-    if cp == 65241 { return [558, 74789, 107]; }
-    if cp == 65242 { return [736, 74896, 133]; }
-    if cp == 65243 { return [415, 75029, 98]; }
-    if cp == 65244 { return [459, 75127, 107]; }
-    if cp == 65245 { return [595, 75234, 98]; }
-    if cp == 65246 { return [591, 75332, 113]; }
-    if cp == 65247 { return [212, 75445, 38]; }
-    if cp == 65248 { return [245, 75483, 47]; }
-    if cp == 65249 { return [489, 75530, 83]; }
-    if cp == 65250 { return [528, 75613, 120]; }
-    if cp == 65251 { return [456, 75733, 96]; }
-    if cp == 65252 { return [413, 75829, 88]; }
-    if cp == 65253 { return [586, 75917, 110]; }
-    if cp == 65254 { return [585, 76027, 116]; }
-    if cp == 65255 { return [275, 76143, 58]; }
-    if cp == 65256 { return [292, 76201, 69]; }
-    if cp == 65257 { return [408, 76270, 98]; }
-    if cp == 65258 { return [452, 76368, 91]; }
-    if cp == 65259 { return [508, 76459, 132]; }
-    if cp == 65260 { return [381, 76591, 149]; }
-    if cp == 65261 { return [468, 76740, 136]; }
-    if cp == 65262 { return [468, 76876, 131]; }
-    if cp == 65263 { return [618, 77007, 148]; }
-    if cp == 65264 { return [687, 77155, 95]; }
-    if cp == 65265 { return [618, 77250, 182]; }
-    if cp == 65266 { return [687, 77432, 129]; }
-    if cp == 65267 { return [343, 77561, 76]; }
-    if cp == 65268 { return [360, 77637, 89]; }
-    if cp == 65269 { return [518, 77726, 145]; }
-    if cp == 65270 { return [610, 77871, 156]; }
-    if cp == 65271 { return [518, 78027, 164]; }
-    if cp == 65272 { return [610, 78191, 174]; }
-    if cp == 65273 { return [518, 78365, 167]; }
-    if cp == 65274 { return [610, 78532, 178]; }
-    if cp == 65275 { return [518, 78710, 113]; }
-    if cp == 65276 { return [610, 78823, 124]; }
-    if cp == 65279 { return [0, 78947, 1]; }
+    // Binary dispatch over the same table (closure46-perf):
+    // the linear if-chain scanned ~600 branches for Arabic
+    // presentation-form glyphs on every measure/draw.
+    if cp < 1707 {
+        if cp < 235 {
+            if cp < 117 {
+                if cp < 74 {
+                    if cp < 53 {
+                        if cp < 42 {
+                            if cp < 37 {
+                                if cp == 32 { return [278, 0, 1]; }
+                                if cp == 33 { return [278, 1, 28]; }
+                                if cp == 34 { return [355, 29, 29]; }
+                                if cp == 35 { return [556, 58, 113]; }
+                                if cp == 36 { return [556, 171, 202]; }
+                            } else {
+                                if cp == 37 { return [889, 373, 228]; }
+                                if cp == 38 { return [667, 601, 220]; }
+                                if cp == 39 { return [191, 821, 15]; }
+                                if cp == 40 { return [333, 836, 67]; }
+                                if cp == 41 { return [333, 903, 67]; }
+                            }
+                        } else {
+                            if cp < 47 {
+                                if cp == 42 { return [389, 970, 60]; }
+                                if cp == 43 { return [584, 1030, 39]; }
+                                if cp == 44 { return [278, 1069, 31]; }
+                                if cp == 45 { return [333, 1100, 15]; }
+                                if cp == 46 { return [278, 1115, 14]; }
+                            } else {
+                                if cp == 47 { return [278, 1129, 15]; }
+                                if cp == 48 { return [556, 1144, 145]; }
+                                if cp == 49 { return [556, 1289, 37]; }
+                                if cp == 50 { return [556, 1326, 106]; }
+                                if cp == 51 { return [556, 1432, 183]; }
+                                if cp == 52 { return [556, 1615, 49]; }
+                            }
+                        }
+                    } else {
+                        if cp < 63 {
+                            if cp < 58 {
+                                if cp == 53 { return [556, 1664, 133]; }
+                                if cp == 54 { return [556, 1797, 192]; }
+                                if cp == 55 { return [556, 1989, 48]; }
+                                if cp == 56 { return [556, 2037, 231]; }
+                                if cp == 57 { return [556, 2268, 190]; }
+                            } else {
+                                if cp == 58 { return [278, 2458, 28]; }
+                                if cp == 59 { return [278, 2486, 45]; }
+                                if cp == 60 { return [584, 2531, 27]; }
+                                if cp == 61 { return [584, 2558, 29]; }
+                                if cp == 62 { return [584, 2587, 27]; }
+                            }
+                        } else {
+                            if cp < 68 {
+                                if cp == 63 { return [556, 2614, 119]; }
+                                if cp == 64 { return [1015, 2733, 345]; }
+                                if cp == 65 { return [667, 3078, 42]; }
+                                if cp == 66 { return [667, 3120, 142]; }
+                                if cp == 67 { return [722, 3262, 155]; }
+                            } else {
+                                if cp == 68 { return [722, 3417, 107]; }
+                                if cp == 69 { return [667, 3524, 38]; }
+                                if cp == 70 { return [611, 3562, 33]; }
+                                if cp == 71 { return [778, 3595, 149]; }
+                                if cp == 72 { return [722, 3744, 38]; }
+                                if cp == 73 { return [278, 3782, 14]; }
+                            }
+                        }
+                    }
+                } else {
+                    if cp < 95 {
+                        if cp < 84 {
+                            if cp < 79 {
+                                if cp == 74 { return [500, 3796, 78]; }
+                                if cp == 75 { return [667, 3874, 43]; }
+                                if cp == 76 { return [556, 3917, 20]; }
+                                if cp == 77 { return [833, 3937, 57]; }
+                                if cp == 78 { return [722, 3994, 34]; }
+                            } else {
+                                if cp == 79 { return [778, 4028, 180]; }
+                                if cp == 80 { return [667, 4208, 96]; }
+                                if cp == 81 { return [778, 4304, 213]; }
+                                if cp == 82 { return [722, 4517, 96]; }
+                                if cp == 83 { return [667, 4613, 178]; }
+                            }
+                        } else {
+                            if cp < 89 {
+                                if cp == 84 { return [611, 4791, 27]; }
+                                if cp == 85 { return [722, 4818, 84]; }
+                                if cp == 86 { return [667, 4902, 26]; }
+                                if cp == 87 { return [944, 4928, 48]; }
+                                if cp == 88 { return [667, 4976, 46]; }
+                            } else {
+                                if cp == 89 { return [667, 5022, 33]; }
+                                if cp == 90 { return [611, 5055, 34]; }
+                                if cp == 91 { return [278, 5089, 27]; }
+                                if cp == 92 { return [278, 5116, 16]; }
+                                if cp == 93 { return [278, 5132, 26]; }
+                                if cp == 94 { return [469, 5158, 28]; }
+                            }
+                        }
+                    } else {
+                        if cp < 106 {
+                            if cp < 100 {
+                                if cp == 95 { return [556, 5186, 14]; }
+                                if cp == 96 { return [333, 5200, 21]; }
+                                if cp == 97 { return [556, 5221, 166]; }
+                                if cp == 98 { return [556, 5387, 128]; }
+                                if cp == 99 { return [500, 5515, 125]; }
+                            } else {
+                                if cp == 100 { return [556, 5640, 127]; }
+                                if cp == 101 { return [556, 5767, 142]; }
+                                if cp == 102 { return [278, 5909, 64]; }
+                                if cp == 103 { return [556, 5973, 182]; }
+                                if cp == 104 { return [556, 6155, 76]; }
+                                if cp == 105 { return [222, 6231, 28]; }
+                            }
+                        } else {
+                            if cp < 111 {
+                                if cp == 106 { return [222, 6259, 50]; }
+                                if cp == 107 { return [500, 6309, 43]; }
+                                if cp == 108 { return [222, 6352, 14]; }
+                                if cp == 109 { return [833, 6366, 126]; }
+                                if cp == 110 { return [556, 6492, 74]; }
+                            } else {
+                                if cp == 111 { return [556, 6566, 134]; }
+                                if cp == 112 { return [556, 6700, 127]; }
+                                if cp == 113 { return [556, 6827, 136]; }
+                                if cp == 114 { return [333, 6963, 50]; }
+                                if cp == 115 { return [500, 7013, 155]; }
+                                if cp == 116 { return [278, 7168, 63]; }
+                            }
+                        }
+                    }
+                }
+            } else {
+                if cp < 192 {
+                    if cp < 171 {
+                        if cp < 160 {
+                            if cp < 122 {
+                                if cp == 117 { return [556, 7231, 75]; }
+                                if cp == 118 { return [500, 7306, 26]; }
+                                if cp == 119 { return [722, 7332, 48]; }
+                                if cp == 120 { return [500, 7380, 46]; }
+                                if cp == 121 { return [500, 7426, 59]; }
+                            } else {
+                                if cp == 122 { return [500, 7485, 34]; }
+                                if cp == 123 { return [334, 7519, 108]; }
+                                if cp == 124 { return [260, 7627, 15]; }
+                                if cp == 125 { return [334, 7642, 116]; }
+                                if cp == 126 { return [584, 7758, 45]; }
+                            }
+                        } else {
+                            if cp < 165 {
+                                if cp == 160 { return [278, 7803, 1]; }
+                                if cp == 161 { return [333, 7804, 29]; }
+                                if cp == 162 { return [556, 7833, 141]; }
+                                if cp == 163 { return [556, 7974, 135]; }
+                                if cp == 164 { return [556, 8109, 165]; }
+                            } else {
+                                if cp == 165 { return [556, 8274, 75]; }
+                                if cp == 166 { return [260, 8349, 29]; }
+                                if cp == 167 { return [556, 8378, 256]; }
+                                if cp == 168 { return [333, 8634, 29]; }
+                                if cp == 169 { return [737, 8663, 320]; }
+                                if cp == 170 { return [370, 8983, 134]; }
+                            }
+                        }
+                    } else {
+                        if cp < 181 {
+                            if cp < 176 {
+                                if cp == 171 { return [556, 9117, 63]; }
+                                if cp == 172 { return [584, 9180, 21]; }
+                                if cp == 173 { return [333, 9201, 15]; }
+                                if cp == 174 { return [737, 9216, 276]; }
+                                if cp == 175 { return [552, 9492, 15]; }
+                            } else {
+                                if cp == 176 { return [400, 9507, 106]; }
+                                if cp == 177 { return [549, 9613, 52]; }
+                                if cp == 178 { return [333, 9665, 90]; }
+                                if cp == 179 { return [333, 9755, 132]; }
+                                if cp == 180 { return [333, 9887, 19]; }
+                            }
+                        } else {
+                            if cp < 186 {
+                                if cp == 181 { return [576, 9906, 90]; }
+                                if cp == 182 { return [537, 9996, 58]; }
+                                if cp == 183 { return [333, 10054, 15]; }
+                                if cp == 184 { return [333, 10069, 55]; }
+                                if cp == 185 { return [333, 10124, 38]; }
+                            } else {
+                                if cp == 186 { return [365, 10162, 106]; }
+                                if cp == 187 { return [556, 10268, 61]; }
+                                if cp == 188 { return [834, 10329, 100]; }
+                                if cp == 189 { return [834, 10429, 149]; }
+                                if cp == 190 { return [834, 10578, 195]; }
+                                if cp == 191 { return [611, 10773, 122]; }
+                            }
+                        }
+                    }
+                } else {
+                    if cp < 213 {
+                        if cp < 202 {
+                            if cp < 197 {
+                                if cp == 192 { return [667, 10895, 62]; }
+                                if cp == 193 { return [667, 10957, 62]; }
+                                if cp == 194 { return [667, 11019, 72]; }
+                                if cp == 195 { return [667, 11091, 106]; }
+                                if cp == 196 { return [667, 11197, 70]; }
+                            } else {
+                                if cp == 197 { return [667, 11267, 129]; }
+                                if cp == 198 { return [1000, 11396, 67]; }
+                                if cp == 199 { return [722, 11463, 210]; }
+                                if cp == 200 { return [667, 11673, 58]; }
+                                if cp == 201 { return [667, 11731, 58]; }
+                            }
+                        } else {
+                            if cp < 207 {
+                                if cp == 202 { return [667, 11789, 68]; }
+                                if cp == 203 { return [667, 11857, 66]; }
+                                if cp == 204 { return [278, 11923, 34]; }
+                                if cp == 205 { return [278, 11957, 34]; }
+                                if cp == 206 { return [278, 11991, 44]; }
+                            } else {
+                                if cp == 207 { return [278, 12035, 41]; }
+                                if cp == 208 { return [722, 12076, 127]; }
+                                if cp == 209 { return [722, 12203, 93]; }
+                                if cp == 210 { return [778, 12296, 200]; }
+                                if cp == 211 { return [778, 12496, 200]; }
+                                if cp == 212 { return [778, 12696, 210]; }
+                            }
+                        }
+                    } else {
+                        if cp < 224 {
+                            if cp < 218 {
+                                if cp == 213 { return [778, 12906, 242]; }
+                                if cp == 214 { return [778, 13148, 208]; }
+                                if cp == 215 { return [584, 13356, 50]; }
+                                if cp == 216 { return [778, 13406, 185]; }
+                                if cp == 217 { return [722, 13591, 104]; }
+                            } else {
+                                if cp == 218 { return [722, 13695, 104]; }
+                                if cp == 219 { return [722, 13799, 114]; }
+                                if cp == 220 { return [722, 13913, 112]; }
+                                if cp == 221 { return [667, 14025, 53]; }
+                                if cp == 222 { return [667, 14078, 91]; }
+                                if cp == 223 { return [611, 14169, 156]; }
+                            }
+                        } else {
+                            if cp < 229 {
+                                if cp == 224 { return [556, 14325, 186]; }
+                                if cp == 225 { return [556, 14511, 184]; }
+                                if cp == 226 { return [556, 14695, 196]; }
+                                if cp == 227 { return [556, 14891, 223]; }
+                                if cp == 228 { return [556, 15114, 194]; }
+                            } else {
+                                if cp == 229 { return [556, 15308, 254]; }
+                                if cp == 230 { return [889, 15562, 271]; }
+                                if cp == 231 { return [500, 15833, 180]; }
+                                if cp == 232 { return [556, 16013, 162]; }
+                                if cp == 233 { return [556, 16175, 160]; }
+                                if cp == 234 { return [556, 16335, 172]; }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            if cp < 1619 {
+                if cp < 1576 {
+                    if cp < 1548 {
+                        if cp < 245 {
+                            if cp < 240 {
+                                if cp == 235 { return [556, 16507, 170]; }
+                                if cp == 236 { return [278, 16677, 34]; }
+                                if cp == 237 { return [278, 16711, 32]; }
+                                if cp == 238 { return [278, 16743, 44]; }
+                                if cp == 239 { return [278, 16787, 41]; }
+                            } else {
+                                if cp == 240 { return [556, 16828, 173]; }
+                                if cp == 241 { return [556, 17001, 131]; }
+                                if cp == 242 { return [556, 17132, 154]; }
+                                if cp == 243 { return [556, 17286, 152]; }
+                                if cp == 244 { return [556, 17438, 164]; }
+                            }
+                        } else {
+                            if cp < 250 {
+                                if cp == 245 { return [556, 17602, 193]; }
+                                if cp == 246 { return [556, 17795, 162]; }
+                                if cp == 247 { return [549, 17957, 43]; }
+                                if cp == 248 { return [611, 18000, 156]; }
+                                if cp == 249 { return [556, 18156, 95]; }
+                            } else {
+                                if cp == 250 { return [556, 18251, 93]; }
+                                if cp == 251 { return [556, 18344, 105]; }
+                                if cp == 252 { return [556, 18449, 103]; }
+                                if cp == 253 { return [500, 18552, 77]; }
+                                if cp == 254 { return [556, 18629, 131]; }
+                                if cp == 255 { return [500, 18760, 87]; }
+                            }
+                        }
+                    } else {
+                        if cp < 1561 {
+                            if cp < 1556 {
+                                if cp == 1548 { return [212, 18847, 43]; }
+                                if cp == 1552 { return [0, 18890, 69]; }
+                                if cp == 1553 { return [0, 18959, 65]; }
+                                if cp == 1554 { return [0, 19024, 97]; }
+                                if cp == 1555 { return [0, 19121, 128]; }
+                            } else {
+                                if cp == 1556 { return [0, 19249, 58]; }
+                                if cp == 1557 { return [0, 19307, 80]; }
+                                if cp == 1558 { return [0, 19387, 69]; }
+                                if cp == 1559 { return [0, 19456, 58]; }
+                                if cp == 1560 { return [0, 19514, 17]; }
+                            }
+                        } else {
+                            if cp < 1570 {
+                                if cp == 1561 { return [0, 19531, 56]; }
+                                if cp == 1562 { return [0, 19587, 17]; }
+                                if cp == 1563 { return [212, 19604, 60]; }
+                                if cp == 1567 { return [425, 19664, 102]; }
+                                if cp == 1569 { return [437, 19766, 92]; }
+                            } else {
+                                if cp == 1570 { return [238, 19858, 61]; }
+                                if cp == 1571 { return [238, 19919, 82]; }
+                                if cp == 1572 { return [468, 20001, 192]; }
+                                if cp == 1573 { return [256, 20193, 82]; }
+                                if cp == 1574 { return [618, 20275, 204]; }
+                                if cp == 1575 { return [238, 20479, 30]; }
+                            }
+                        }
+                    }
+                } else {
+                    if cp < 1597 {
+                        if cp < 1586 {
+                            if cp < 1581 {
+                                if cp == 1576 { return [772, 20509, 104]; }
+                                if cp == 1577 { return [408, 20613, 132]; }
+                                if cp == 1578 { return [772, 20745, 121]; }
+                                if cp == 1579 { return [772, 20866, 138]; }
+                                if cp == 1580 { return [636, 21004, 151]; }
+                            } else {
+                                if cp == 1581 { return [636, 21155, 134]; }
+                                if cp == 1582 { return [636, 21289, 151]; }
+                                if cp == 1583 { return [414, 21440, 58]; }
+                                if cp == 1584 { return [414, 21498, 75]; }
+                                if cp == 1585 { return [386, 21573, 70]; }
+                            }
+                        } else {
+                            if cp < 1591 {
+                                if cp == 1586 { return [386, 21643, 87]; }
+                                if cp == 1587 { return [1013, 21730, 157]; }
+                                if cp == 1588 { return [1013, 21887, 208]; }
+                                if cp == 1589 { return [1096, 22095, 183]; }
+                                if cp == 1590 { return [1096, 22278, 200]; }
+                            } else {
+                                if cp == 1591 { return [769, 22478, 129]; }
+                                if cp == 1592 { return [769, 22607, 146]; }
+                                if cp == 1593 { return [604, 22753, 153]; }
+                                if cp == 1594 { return [604, 22906, 170]; }
+                                if cp == 1595 { return [722, 23076, 163]; }
+                                if cp == 1596 { return [722, 23239, 180]; }
+                            }
+                        }
+                    } else {
+                        if cp < 1608 {
+                            if cp < 1602 {
+                                if cp == 1597 { return [618, 23419, 184]; }
+                                if cp == 1598 { return [618, 23603, 182]; }
+                                if cp == 1599 { return [618, 23785, 199]; }
+                                if cp == 1600 { return [210, 23984, 15]; }
+                                if cp == 1601 { return [848, 23999, 172]; }
+                            } else {
+                                if cp == 1602 { return [647, 24171, 202]; }
+                                if cp == 1603 { return [558, 24373, 107]; }
+                                if cp == 1604 { return [595, 24480, 98]; }
+                                if cp == 1605 { return [489, 24578, 83]; }
+                                if cp == 1606 { return [586, 24661, 110]; }
+                                if cp == 1607 { return [408, 24771, 98]; }
+                            }
+                        } else {
+                            if cp < 1613 {
+                                if cp == 1608 { return [468, 24869, 136]; }
+                                if cp == 1609 { return [618, 25005, 148]; }
+                                if cp == 1610 { return [618, 25153, 182]; }
+                                if cp == 1611 { return [0, 25335, 33]; }
+                                if cp == 1612 { return [0, 25368, 81]; }
+                            } else {
+                                if cp == 1613 { return [0, 25449, 31]; }
+                                if cp == 1614 { return [0, 25480, 17]; }
+                                if cp == 1615 { return [0, 25497, 65]; }
+                                if cp == 1616 { return [0, 25562, 17]; }
+                                if cp == 1617 { return [0, 25579, 63]; }
+                                if cp == 1618 { return [0, 25642, 52]; }
+                            }
+                        }
+                    }
+                }
+            } else {
+                if cp < 1664 {
+                    if cp < 1640 {
+                        if cp < 1629 {
+                            if cp < 1624 {
+                                if cp == 1619 { return [0, 25694, 33]; }
+                                if cp == 1620 { return [0, 25727, 52]; }
+                                if cp == 1621 { return [0, 25779, 55]; }
+                                if cp == 1622 { return [0, 25834, 21]; }
+                                if cp == 1623 { return [0, 25855, 71]; }
+                            } else {
+                                if cp == 1624 { return [0, 25926, 44]; }
+                                if cp == 1625 { return [0, 25970, 15]; }
+                                if cp == 1626 { return [0, 25985, 33]; }
+                                if cp == 1627 { return [0, 26018, 30]; }
+                                if cp == 1628 { return [0, 26048, 32]; }
+                            }
+                        } else {
+                            if cp < 1634 {
+                                if cp == 1629 { return [0, 26080, 70]; }
+                                if cp == 1630 { return [0, 26150, 56]; }
+                                if cp == 1631 { return [0, 26206, 61]; }
+                                if cp == 1632 { return [314, 26267, 22]; }
+                                if cp == 1633 { return [316, 26289, 37]; }
+                            } else {
+                                if cp == 1634 { return [413, 26326, 79]; }
+                                if cp == 1635 { return [478, 26405, 93]; }
+                                if cp == 1636 { return [420, 26498, 96]; }
+                                if cp == 1637 { return [382, 26594, 114]; }
+                                if cp == 1638 { return [445, 26708, 52]; }
+                                if cp == 1639 { return [436, 26760, 54]; }
+                            }
+                        }
+                    } else {
+                        if cp < 1653 {
+                            if cp < 1648 {
+                                if cp == 1640 { return [436, 26814, 61]; }
+                                if cp == 1641 { return [433, 26875, 101]; }
+                                if cp == 1642 { return [401, 26976, 62]; }
+                                if cp == 1643 { return [222, 27038, 49]; }
+                                if cp == 1644 { return [161, 27087, 55]; }
+                            } else {
+                                if cp == 1648 { return [0, 27142, 21]; }
+                                if cp == 1649 { return [238, 27163, 87]; }
+                                if cp == 1650 { return [238, 27250, 87]; }
+                                if cp == 1651 { return [256, 27337, 90]; }
+                                if cp == 1652 { return [127, 27427, 52]; }
+                            }
+                        } else {
+                            if cp < 1658 {
+                                if cp == 1653 { return [337, 27479, 82]; }
+                                if cp == 1654 { return [468, 27561, 188]; }
+                                if cp == 1655 { return [468, 27749, 254]; }
+                                if cp == 1656 { return [747, 28003, 204]; }
+                                if cp == 1657 { return [772, 28207, 165]; }
+                            } else {
+                                if cp == 1658 { return [772, 28372, 121]; }
+                                if cp == 1659 { return [772, 28493, 121]; }
+                                if cp == 1660 { return [772, 28614, 170]; }
+                                if cp == 1661 { return [772, 28784, 138]; }
+                                if cp == 1662 { return [772, 28922, 138]; }
+                                if cp == 1663 { return [772, 29060, 155]; }
+                            }
+                        }
+                    }
+                } else {
+                    if cp < 1685 {
+                        if cp < 1674 {
+                            if cp < 1669 {
+                                if cp == 1664 { return [772, 29215, 155]; }
+                                if cp == 1665 { return [636, 29370, 190]; }
+                                if cp == 1666 { return [636, 29560, 168]; }
+                                if cp == 1667 { return [636, 29728, 168]; }
+                                if cp == 1668 { return [636, 29896, 167]; }
+                            } else {
+                                if cp == 1669 { return [636, 30063, 185]; }
+                                if cp == 1670 { return [636, 30248, 185]; }
+                                if cp == 1671 { return [636, 30433, 200]; }
+                                if cp == 1672 { return [417, 30633, 136]; }
+                                if cp == 1673 { return [414, 30769, 106]; }
+                            }
+                        } else {
+                            if cp < 1679 {
+                                if cp == 1674 { return [414, 30875, 75]; }
+                                if cp == 1675 { return [414, 30950, 153]; }
+                                if cp == 1676 { return [414, 31103, 92]; }
+                                if cp == 1677 { return [414, 31195, 92]; }
+                                if cp == 1678 { return [414, 31287, 109]; }
+                            } else {
+                                if cp == 1679 { return [414, 31396, 109]; }
+                                if cp == 1680 { return [414, 31505, 126]; }
+                                if cp == 1681 { return [372, 31631, 148]; }
+                                if cp == 1682 { return [372, 31779, 106]; }
+                                if cp == 1683 { return [372, 31885, 118]; }
+                                if cp == 1684 { return [386, 32003, 87]; }
+                            }
+                        }
+                    } else {
+                        if cp < 1696 {
+                            if cp < 1690 {
+                                if cp == 1685 { return [372, 32090, 103]; }
+                                if cp == 1686 { return [386, 32193, 104]; }
+                                if cp == 1687 { return [386, 32297, 104]; }
+                                if cp == 1688 { return [386, 32401, 121]; }
+                                if cp == 1689 { return [386, 32522, 138]; }
+                            } else {
+                                if cp == 1690 { return [1013, 32660, 191]; }
+                                if cp == 1691 { return [1013, 32851, 208]; }
+                                if cp == 1692 { return [1013, 33059, 259]; }
+                                if cp == 1693 { return [1096, 33318, 217]; }
+                                if cp == 1694 { return [1096, 33535, 234]; }
+                                if cp == 1695 { return [769, 33769, 180]; }
+                            }
+                        } else {
+                            if cp < 1701 {
+                                if cp == 1696 { return [604, 33949, 204]; }
+                                if cp == 1697 { return [848, 34153, 155]; }
+                                if cp == 1698 { return [848, 34308, 172]; }
+                                if cp == 1699 { return [848, 34480, 189]; }
+                                if cp == 1700 { return [848, 34669, 206]; }
+                            } else {
+                                if cp == 1701 { return [848, 34875, 206]; }
+                                if cp == 1702 { return [848, 35081, 223]; }
+                                if cp == 1703 { return [647, 35304, 185]; }
+                                if cp == 1704 { return [647, 35489, 219]; }
+                                if cp == 1705 { return [722, 35708, 129]; }
+                                if cp == 1706 { return [1015, 35837, 117]; }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        if cp < 64417 {
+            if cp < 8593 {
+                if cp < 1751 {
+                    if cp < 1728 {
+                        if cp < 1717 {
+                            if cp < 1712 {
+                                if cp == 1707 { return [687, 35954, 178]; }
+                                if cp == 1708 { return [558, 36132, 124]; }
+                                if cp == 1709 { return [558, 36256, 158]; }
+                                if cp == 1710 { return [558, 36414, 158]; }
+                                if cp == 1711 { return [722, 36572, 148]; }
+                            } else {
+                                if cp == 1712 { return [722, 36720, 197]; }
+                                if cp == 1713 { return [722, 36917, 182]; }
+                                if cp == 1714 { return [722, 37099, 182]; }
+                                if cp == 1715 { return [722, 37281, 182]; }
+                                if cp == 1716 { return [722, 37463, 199]; }
+                            }
+                        } else {
+                            if cp < 1722 {
+                                if cp == 1717 { return [595, 37662, 130]; }
+                                if cp == 1718 { return [595, 37792, 115]; }
+                                if cp == 1719 { return [595, 37907, 149]; }
+                                if cp == 1720 { return [595, 38056, 149]; }
+                                if cp == 1721 { return [586, 38205, 127]; }
+                            } else {
+                                if cp == 1722 { return [586, 38332, 93]; }
+                                if cp == 1723 { return [586, 38425, 171]; }
+                                if cp == 1724 { return [586, 38596, 158]; }
+                                if cp == 1725 { return [586, 38754, 144]; }
+                                if cp == 1726 { return [631, 38898, 140]; }
+                                if cp == 1727 { return [636, 39038, 202]; }
+                            }
+                        }
+                    } else {
+                        if cp < 1738 {
+                            if cp < 1733 {
+                                if cp == 1728 { return [408, 39240, 154]; }
+                                if cp == 1729 { return [408, 39394, 98]; }
+                                if cp == 1730 { return [408, 39492, 154]; }
+                                if cp == 1731 { return [423, 39646, 132]; }
+                                if cp == 1732 { return [468, 39778, 184]; }
+                            } else {
+                                if cp == 1733 { return [468, 39962, 157]; }
+                                if cp == 1734 { return [468, 40119, 173]; }
+                                if cp == 1735 { return [468, 40292, 202]; }
+                                if cp == 1736 { return [468, 40494, 157]; }
+                                if cp == 1737 { return [468, 40651, 165]; }
+                            }
+                        } else {
+                            if cp < 1743 {
+                                if cp == 1738 { return [468, 40816, 170]; }
+                                if cp == 1739 { return [468, 40986, 187]; }
+                                if cp == 1740 { return [618, 41173, 148]; }
+                                if cp == 1741 { return [753, 41321, 168]; }
+                                if cp == 1742 { return [618, 41489, 184]; }
+                            } else {
+                                if cp == 1743 { return [468, 41673, 153]; }
+                                if cp == 1744 { return [618, 41826, 182]; }
+                                if cp == 1745 { return [618, 42008, 199]; }
+                                if cp == 1746 { return [773, 42207, 80]; }
+                                if cp == 1747 { return [773, 42287, 136]; }
+                                if cp == 1750 { return [0, 42423, 126]; }
+                            }
+                        }
+                    }
+                } else {
+                    if cp < 1772 {
+                        if cp < 1761 {
+                            if cp < 1756 {
+                                if cp == 1751 { return [0, 42549, 152]; }
+                                if cp == 1752 { return [0, 42701, 61]; }
+                                if cp == 1753 { return [0, 42762, 70]; }
+                                if cp == 1754 { return [0, 42832, 91]; }
+                                if cp == 1755 { return [0, 42923, 51]; }
+                            } else {
+                                if cp == 1756 { return [0, 42974, 101]; }
+                                if cp == 1757 { return [189, 43075, 472]; }
+                                if cp == 1758 { return [921, 43547, 264]; }
+                                if cp == 1759 { return [0, 43811, 48]; }
+                                if cp == 1760 { return [0, 43859, 49]; }
+                            }
+                        } else {
+                            if cp < 1766 {
+                                if cp == 1761 { return [0, 43908, 46]; }
+                                if cp == 1762 { return [0, 43954, 44]; }
+                                if cp == 1763 { return [0, 43998, 99]; }
+                                if cp == 1764 { return [0, 44097, 30]; }
+                                if cp == 1765 { return [205, 44127, 76]; }
+                            } else {
+                                if cp == 1766 { return [344, 44203, 42]; }
+                                if cp == 1767 { return [0, 44245, 39]; }
+                                if cp == 1768 { return [0, 44284, 71]; }
+                                if cp == 1769 { return [510, 44355, 175]; }
+                                if cp == 1770 { return [0, 44530, 33]; }
+                                if cp == 1771 { return [0, 44563, 33]; }
+                            }
+                        }
+                    } else {
+                        if cp < 1785 {
+                            if cp < 1779 {
+                                if cp == 1772 { return [0, 44596, 32]; }
+                                if cp == 1773 { return [0, 44628, 44]; }
+                                if cp == 1776 { return [314, 44672, 22]; }
+                                if cp == 1777 { return [316, 44694, 37]; }
+                                if cp == 1778 { return [413, 44731, 79]; }
+                            } else {
+                                if cp == 1779 { return [478, 44810, 93]; }
+                                if cp == 1780 { return [466, 44903, 110]; }
+                                if cp == 1781 { return [454, 45013, 142]; }
+                                if cp == 1782 { return [444, 45155, 94]; }
+                                if cp == 1783 { return [436, 45249, 54]; }
+                                if cp == 1784 { return [436, 45303, 61]; }
+                            }
+                        } else {
+                            if cp < 8220 {
+                                if cp == 1785 { return [429, 45364, 101]; }
+                                if cp == 8211 { return [556, 45465, 14]; }
+                                if cp == 8212 { return [1000, 45479, 15]; }
+                                if cp == 8216 { return [222, 45494, 31]; }
+                                if cp == 8217 { return [222, 45525, 32]; }
+                            } else {
+                                if cp == 8220 { return [333, 45557, 62]; }
+                                if cp == 8221 { return [333, 45619, 63]; }
+                                if cp == 8226 { return [350, 45682, 59]; }
+                                if cp == 8230 { return [1000, 45741, 40]; }
+                                if cp == 8364 { return [556, 45781, 170]; }
+                                if cp == 8592 { return [1000, 45951, 44]; }
+                            }
+                        }
+                    }
+                }
+            } else {
+                if cp < 64374 {
+                    if cp < 64353 {
+                        if cp < 64342 {
+                            if cp < 64337 {
+                                if cp == 8593 { return [500, 45995, 44]; }
+                                if cp == 8594 { return [1000, 46039, 44]; }
+                                if cp == 8595 { return [500, 46083, 44]; }
+                                if cp == 8722 { return [584, 46127, 15]; }
+                                if cp == 64336 { return [238, 46142, 87]; }
+                            } else {
+                                if cp == 64337 { return [253, 46229, 94]; }
+                                if cp == 64338 { return [772, 46323, 121]; }
+                                if cp == 64339 { return [817, 46444, 127]; }
+                                if cp == 64340 { return [275, 46571, 75]; }
+                                if cp == 64341 { return [292, 46646, 86]; }
+                            }
+                        } else {
+                            if cp < 64347 {
+                                if cp == 64342 { return [772, 46732, 138]; }
+                                if cp == 64343 { return [817, 46870, 144]; }
+                                if cp == 64344 { return [343, 47014, 93]; }
+                                if cp == 64345 { return [360, 47107, 106]; }
+                                if cp == 64346 { return [772, 47213, 155]; }
+                            } else {
+                                if cp == 64347 { return [817, 47368, 161]; }
+                                if cp == 64348 { return [343, 47529, 110]; }
+                                if cp == 64349 { return [360, 47639, 123]; }
+                                if cp == 64350 { return [772, 47762, 121]; }
+                                if cp == 64351 { return [817, 47883, 127]; }
+                                if cp == 64352 { return [343, 48010, 76]; }
+                            }
+                        }
+                    } else {
+                        if cp < 64363 {
+                            if cp < 64358 {
+                                if cp == 64353 { return [360, 48086, 89]; }
+                                if cp == 64354 { return [772, 48175, 155]; }
+                                if cp == 64355 { return [817, 48330, 161]; }
+                                if cp == 64356 { return [343, 48491, 110]; }
+                                if cp == 64357 { return [360, 48601, 123]; }
+                            } else {
+                                if cp == 64358 { return [772, 48724, 165]; }
+                                if cp == 64359 { return [817, 48889, 171]; }
+                                if cp == 64360 { return [275, 49060, 119]; }
+                                if cp == 64361 { return [360, 49179, 133]; }
+                                if cp == 64362 { return [848, 49312, 206]; }
+                            }
+                        } else {
+                            if cp < 64368 {
+                                if cp == 64363 { return [817, 49518, 191]; }
+                                if cp == 64364 { return [413, 49709, 158]; }
+                                if cp == 64365 { return [387, 49867, 152]; }
+                                if cp == 64366 { return [848, 50019, 223]; }
+                                if cp == 64367 { return [817, 50242, 208]; }
+                            } else {
+                                if cp == 64368 { return [413, 50450, 175]; }
+                                if cp == 64369 { return [387, 50625, 169]; }
+                                if cp == 64370 { return [636, 50794, 167]; }
+                                if cp == 64371 { return [666, 50961, 186]; }
+                                if cp == 64372 { return [636, 51147, 101]; }
+                                if cp == 64373 { return [666, 51248, 127]; }
+                            }
+                        }
+                    }
+                } else {
+                    if cp < 64395 {
+                        if cp < 64384 {
+                            if cp < 64379 {
+                                if cp == 64374 { return [636, 51375, 168]; }
+                                if cp == 64375 { return [666, 51543, 186]; }
+                                if cp == 64376 { return [636, 51729, 101]; }
+                                if cp == 64377 { return [666, 51830, 127]; }
+                                if cp == 64378 { return [636, 51957, 185]; }
+                            } else {
+                                if cp == 64379 { return [666, 52142, 203]; }
+                                if cp == 64380 { return [636, 52345, 117]; }
+                                if cp == 64381 { return [666, 52462, 143]; }
+                                if cp == 64382 { return [636, 52605, 200]; }
+                                if cp == 64383 { return [666, 52805, 220]; }
+                            }
+                        } else {
+                            if cp < 64389 {
+                                if cp == 64384 { return [636, 53025, 135]; }
+                                if cp == 64385 { return [666, 53160, 161]; }
+                                if cp == 64386 { return [414, 53321, 92]; }
+                                if cp == 64387 { return [474, 53413, 109]; }
+                                if cp == 64388 { return [414, 53522, 92]; }
+                            } else {
+                                if cp == 64389 { return [474, 53614, 109]; }
+                                if cp == 64390 { return [414, 53723, 109]; }
+                                if cp == 64391 { return [474, 53832, 126]; }
+                                if cp == 64392 { return [417, 53958, 136]; }
+                                if cp == 64393 { return [474, 54094, 153]; }
+                                if cp == 64394 { return [386, 54247, 121]; }
+                            }
+                        }
+                    } else {
+                        if cp < 64406 {
+                            if cp < 64400 {
+                                if cp == 64395 { return [404, 54368, 127]; }
+                                if cp == 64396 { return [372, 54495, 148]; }
+                                if cp == 64397 { return [390, 54643, 154]; }
+                                if cp == 64398 { return [722, 54797, 129]; }
+                                if cp == 64399 { return [776, 54926, 137]; }
+                            } else {
+                                if cp == 64400 { return [415, 55063, 98]; }
+                                if cp == 64401 { return [459, 55161, 107]; }
+                                if cp == 64402 { return [722, 55268, 148]; }
+                                if cp == 64403 { return [776, 55416, 159]; }
+                                if cp == 64404 { return [415, 55575, 116]; }
+                                if cp == 64405 { return [459, 55691, 129]; }
+                            }
+                        } else {
+                            if cp < 64411 {
+                                if cp == 64406 { return [722, 55820, 182]; }
+                                if cp == 64407 { return [776, 56002, 192]; }
+                                if cp == 64408 { return [415, 56194, 150]; }
+                                if cp == 64409 { return [459, 56344, 163]; }
+                                if cp == 64410 { return [722, 56507, 182]; }
+                            } else {
+                                if cp == 64411 { return [776, 56689, 192]; }
+                                if cp == 64412 { return [415, 56881, 150]; }
+                                if cp == 64413 { return [459, 57031, 163]; }
+                                if cp == 64414 { return [586, 57194, 93]; }
+                                if cp == 64415 { return [585, 57287, 99]; }
+                                if cp == 64416 { return [586, 57386, 171]; }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            if cp < 65193 {
+                if cp < 64510 {
+                    if cp < 64469 {
+                        if cp < 64427 {
+                            if cp < 64422 {
+                                if cp == 64417 { return [585, 57557, 177]; }
+                                if cp == 64418 { return [275, 57734, 119]; }
+                                if cp == 64419 { return [360, 57853, 133]; }
+                                if cp == 64420 { return [408, 57986, 154]; }
+                                if cp == 64421 { return [452, 58140, 147]; }
+                            } else {
+                                if cp == 64422 { return [408, 58287, 98]; }
+                                if cp == 64423 { return [425, 58385, 53]; }
+                                if cp == 64424 { return [275, 58438, 77]; }
+                                if cp == 64425 { return [395, 58515, 80]; }
+                                if cp == 64426 { return [631, 58595, 140]; }
+                            }
+                        } else {
+                            if cp < 64432 {
+                                if cp == 64427 { return [634, 58735, 161]; }
+                                if cp == 64428 { return [508, 58896, 132]; }
+                                if cp == 64429 { return [513, 59028, 156]; }
+                                if cp == 64430 { return [773, 59184, 80]; }
+                                if cp == 64431 { return [560, 59264, 75]; }
+                            } else {
+                                if cp == 64432 { return [773, 59339, 136]; }
+                                if cp == 64433 { return [545, 59475, 131]; }
+                                if cp == 64434 { return [425, 59606, 18]; }
+                                if cp == 64435 { return [425, 59624, 18]; }
+                                if cp == 64467 { return [558, 59642, 158]; }
+                                if cp == 64468 { return [736, 59800, 184]; }
+                            }
+                        }
+                    } else {
+                        if cp < 64479 {
+                            if cp < 64474 {
+                                if cp == 64469 { return [415, 59984, 149]; }
+                                if cp == 64470 { return [459, 60133, 158]; }
+                                if cp == 64471 { return [468, 60291, 202]; }
+                                if cp == 64472 { return [468, 60493, 197]; }
+                                if cp == 64473 { return [468, 60690, 173]; }
+                            } else {
+                                if cp == 64474 { return [468, 60863, 168]; }
+                                if cp == 64475 { return [468, 61031, 157]; }
+                                if cp == 64476 { return [468, 61188, 152]; }
+                                if cp == 64477 { return [468, 61340, 254]; }
+                                if cp == 64478 { return [468, 61594, 187]; }
+                            }
+                        } else {
+                            if cp < 64484 {
+                                if cp == 64479 { return [468, 61781, 182]; }
+                                if cp == 64480 { return [468, 61963, 157]; }
+                                if cp == 64481 { return [468, 62120, 154]; }
+                                if cp == 64482 { return [468, 62274, 165]; }
+                                if cp == 64483 { return [468, 62439, 160]; }
+                            } else {
+                                if cp == 64484 { return [618, 62599, 182]; }
+                                if cp == 64485 { return [687, 62781, 129]; }
+                                if cp == 64486 { return [343, 62910, 76]; }
+                                if cp == 64487 { return [360, 62986, 89]; }
+                                if cp == 64508 { return [618, 63075, 148]; }
+                                if cp == 64509 { return [687, 63223, 95]; }
+                            }
+                        }
+                    }
+                } else {
+                    if cp < 65171 {
+                        if cp < 65160 {
+                            if cp < 65155 {
+                                if cp == 64510 { return [343, 63318, 76]; }
+                                if cp == 64511 { return [360, 63394, 89]; }
+                                if cp == 65152 { return [437, 63483, 92]; }
+                                if cp == 65153 { return [238, 63575, 61]; }
+                                if cp == 65154 { return [253, 63636, 68]; }
+                            } else {
+                                if cp == 65155 { return [238, 63704, 82]; }
+                                if cp == 65156 { return [253, 63786, 89]; }
+                                if cp == 65157 { return [468, 63875, 192]; }
+                                if cp == 65158 { return [468, 64067, 187]; }
+                                if cp == 65159 { return [256, 64254, 82]; }
+                            }
+                        } else {
+                            if cp < 65165 {
+                                if cp == 65160 { return [253, 64336, 91]; }
+                                if cp == 65161 { return [618, 64427, 204]; }
+                                if cp == 65162 { return [687, 64631, 151]; }
+                                if cp == 65163 { return [275, 64782, 97]; }
+                                if cp == 65164 { return [292, 64879, 108]; }
+                            } else {
+                                if cp == 65165 { return [238, 64987, 30]; }
+                                if cp == 65166 { return [253, 65017, 37]; }
+                                if cp == 65167 { return [772, 65054, 104]; }
+                                if cp == 65168 { return [817, 65158, 110]; }
+                                if cp == 65169 { return [275, 65268, 58]; }
+                                if cp == 65170 { return [292, 65326, 69]; }
+                            }
+                        }
+                    } else {
+                        if cp < 65182 {
+                            if cp < 65176 {
+                                if cp == 65171 { return [408, 65395, 132]; }
+                                if cp == 65172 { return [467, 65527, 125]; }
+                                if cp == 65173 { return [772, 65652, 121]; }
+                                if cp == 65174 { return [817, 65773, 127]; }
+                                if cp == 65175 { return [275, 65900, 75]; }
+                            } else {
+                                if cp == 65176 { return [360, 65975, 89]; }
+                                if cp == 65177 { return [772, 66064, 138]; }
+                                if cp == 65178 { return [817, 66202, 144]; }
+                                if cp == 65179 { return [275, 66346, 92]; }
+                                if cp == 65180 { return [360, 66438, 106]; }
+                                if cp == 65181 { return [636, 66544, 151]; }
+                            }
+                        } else {
+                            if cp < 65187 {
+                                if cp == 65182 { return [666, 66695, 169]; }
+                                if cp == 65183 { return [636, 66864, 84]; }
+                                if cp == 65184 { return [666, 66948, 110]; }
+                                if cp == 65185 { return [636, 67058, 134]; }
+                                if cp == 65186 { return [666, 67192, 152]; }
+                            } else {
+                                if cp == 65187 { return [636, 67344, 67]; }
+                                if cp == 65188 { return [666, 67411, 93]; }
+                                if cp == 65189 { return [636, 67504, 151]; }
+                                if cp == 65190 { return [666, 67655, 169]; }
+                                if cp == 65191 { return [636, 67824, 84]; }
+                                if cp == 65192 { return [666, 67908, 110]; }
+                            }
+                        }
+                    }
+                }
+            } else {
+                if cp < 65235 {
+                    if cp < 65214 {
+                        if cp < 65203 {
+                            if cp < 65198 {
+                                if cp == 65193 { return [414, 68018, 58]; }
+                                if cp == 65194 { return [474, 68076, 75]; }
+                                if cp == 65195 { return [414, 68151, 75]; }
+                                if cp == 65196 { return [474, 68226, 92]; }
+                                if cp == 65197 { return [386, 68318, 70]; }
+                            } else {
+                                if cp == 65198 { return [404, 68388, 76]; }
+                                if cp == 65199 { return [386, 68464, 87]; }
+                                if cp == 65200 { return [404, 68551, 93]; }
+                                if cp == 65201 { return [1013, 68644, 157]; }
+                                if cp == 65202 { return [1017, 68801, 165]; }
+                            }
+                        } else {
+                            if cp < 65208 {
+                                if cp == 65203 { return [658, 68966, 103]; }
+                                if cp == 65204 { return [663, 69069, 120]; }
+                                if cp == 65205 { return [1013, 69189, 208]; }
+                                if cp == 65206 { return [1017, 69397, 216]; }
+                                if cp == 65207 { return [658, 69613, 154]; }
+                            } else {
+                                if cp == 65208 { return [663, 69767, 171]; }
+                                if cp == 65209 { return [1096, 69938, 183]; }
+                                if cp == 65210 { return [1099, 70121, 198]; }
+                                if cp == 65211 { return [786, 70319, 128]; }
+                                if cp == 65212 { return [778, 70447, 147]; }
+                                if cp == 65213 { return [1096, 70594, 200]; }
+                            }
+                        }
+                    } else {
+                        if cp < 65224 {
+                            if cp < 65219 {
+                                if cp == 65214 { return [1099, 70794, 215]; }
+                                if cp == 65215 { return [786, 71009, 145]; }
+                                if cp == 65216 { return [778, 71154, 164]; }
+                                if cp == 65217 { return [769, 71318, 129]; }
+                                if cp == 65218 { return [775, 71447, 138]; }
+                            } else {
+                                if cp == 65219 { return [660, 71585, 111]; }
+                                if cp == 65220 { return [629, 71696, 132]; }
+                                if cp == 65221 { return [769, 71828, 146]; }
+                                if cp == 65222 { return [775, 71974, 155]; }
+                                if cp == 65223 { return [660, 72129, 128]; }
+                            }
+                        } else {
+                            if cp < 65229 {
+                                if cp == 65224 { return [629, 72257, 149]; }
+                                if cp == 65225 { return [604, 72406, 153]; }
+                                if cp == 65226 { return [477, 72559, 168]; }
+                                if cp == 65227 { return [505, 72727, 85]; }
+                                if cp == 65228 { return [414, 72812, 113]; }
+                            } else {
+                                if cp == 65229 { return [604, 72925, 170]; }
+                                if cp == 65230 { return [477, 73095, 185]; }
+                                if cp == 65231 { return [505, 73280, 102]; }
+                                if cp == 65232 { return [414, 73382, 130]; }
+                                if cp == 65233 { return [848, 73512, 172]; }
+                                if cp == 65234 { return [817, 73684, 157]; }
+                            }
+                        }
+                    }
+                } else {
+                    if cp < 65256 {
+                        if cp < 65245 {
+                            if cp < 65240 {
+                                if cp == 65235 { return [420, 73841, 139]; }
+                                if cp == 65236 { return [387, 73980, 118]; }
+                                if cp == 65237 { return [647, 74098, 202]; }
+                                if cp == 65238 { return [642, 74300, 198]; }
+                                if cp == 65239 { return [420, 74498, 156]; }
+                            } else {
+                                if cp == 65240 { return [387, 74654, 135]; }
+                                if cp == 65241 { return [558, 74789, 107]; }
+                                if cp == 65242 { return [736, 74896, 133]; }
+                                if cp == 65243 { return [415, 75029, 98]; }
+                                if cp == 65244 { return [459, 75127, 107]; }
+                            }
+                        } else {
+                            if cp < 65250 {
+                                if cp == 65245 { return [595, 75234, 98]; }
+                                if cp == 65246 { return [591, 75332, 113]; }
+                                if cp == 65247 { return [212, 75445, 38]; }
+                                if cp == 65248 { return [245, 75483, 47]; }
+                                if cp == 65249 { return [489, 75530, 83]; }
+                            } else {
+                                if cp == 65250 { return [528, 75613, 120]; }
+                                if cp == 65251 { return [456, 75733, 96]; }
+                                if cp == 65252 { return [413, 75829, 88]; }
+                                if cp == 65253 { return [586, 75917, 110]; }
+                                if cp == 65254 { return [585, 76027, 116]; }
+                                if cp == 65255 { return [275, 76143, 58]; }
+                            }
+                        }
+                    } else {
+                        if cp < 65267 {
+                            if cp < 65261 {
+                                if cp == 65256 { return [292, 76201, 69]; }
+                                if cp == 65257 { return [408, 76270, 98]; }
+                                if cp == 65258 { return [452, 76368, 91]; }
+                                if cp == 65259 { return [508, 76459, 132]; }
+                                if cp == 65260 { return [381, 76591, 149]; }
+                            } else {
+                                if cp == 65261 { return [468, 76740, 136]; }
+                                if cp == 65262 { return [468, 76876, 131]; }
+                                if cp == 65263 { return [618, 77007, 148]; }
+                                if cp == 65264 { return [687, 77155, 95]; }
+                                if cp == 65265 { return [618, 77250, 182]; }
+                                if cp == 65266 { return [687, 77432, 129]; }
+                            }
+                        } else {
+                            if cp < 65272 {
+                                if cp == 65267 { return [343, 77561, 76]; }
+                                if cp == 65268 { return [360, 77637, 89]; }
+                                if cp == 65269 { return [518, 77726, 145]; }
+                                if cp == 65270 { return [610, 77871, 156]; }
+                                if cp == 65271 { return [518, 78027, 164]; }
+                            } else {
+                                if cp == 65272 { return [610, 78191, 174]; }
+                                if cp == 65273 { return [518, 78365, 167]; }
+                                if cp == 65274 { return [610, 78532, 178]; }
+                                if cp == 65275 { return [518, 78710, 113]; }
+                                if cp == 65276 { return [610, 78823, 124]; }
+                                if cp == 65279 { return [0, 78947, 1]; }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     return [];
 }
 // END GENERATED FONT DATA
@@ -5479,7 +5979,7 @@ fn gfx_font_meta(cp: Int) -> List<Int> {
 //     std/localization loc_bidi_* remains the full algorithm.
 //   * Rasterization: real outline glyphs (embedded subset of
 //     Noto Naskh Arabic + Liberation Sans, OFL 1.1; generated
-//     data above) scanline-filled at 4x supersampling and
+//     data above) scanline-filled at 2x supersampling and
 //     alpha-blended down, so both scripts get clean
 //     anti-aliased edges at any scale. There is no platform
 //     font in the Android frame path (the bridge blits YEV
@@ -5713,10 +6213,16 @@ fn gfx_bidi_levels(cps: &List<Int>, base_rtl: Bool) -> List<Int> {
         }
     }
     // I1/I2 implicit levels; NSM takes the previous level (W1).
+    // BN controls (ZWJ/ZWNJ/...) do too: they are removed for
+    // ordering, and giving a ZWJ between two Arabic letters
+    // the paragraph level split the run, so each letter was
+    // shaped isolated while measurement counted the joined
+    // forms -- drawn ink ~30% wider than measured
+    // (closure38-b).
     i = 0;
     while i < n {
         let t = types[i];
-        if classes[i] == GFX_BD_NSM {
+        if classes[i] == GFX_BD_NSM || classes[i] == GFX_BD_BN {
             levels[i] = if i > 0 { levels[i - 1] } else { base };
         } else if t == GFX_BD_L {
             levels[i] = if base == 0 { 0 } else { 2 };
@@ -5819,7 +6325,7 @@ fn gfx_bidi_visual_text(text: &String) -> String {
 }
 // ---- Outline font rasterizer ----
 // Glyph outlines (generated data above) are scanline-filled with
-// the nonzero winding rule at 4x supersampling, then blended
+// the nonzero winding rule at 2x supersampling, then blended
 // down: real anti-aliased font rendering, no bitmap blocks.
 // Font size: 1 scale unit = 9.6px em, so Latin cap height and
 // Arabic ascenders both sit ~7 units above the baseline, the
@@ -5940,13 +6446,19 @@ fn gfx_text_line_width_milli(cps: &List<Int>,
     }
     return w;
 }
+// Advance width of the widest line (standard typographic
+// measure: shaped glyph advances, lam-alef one glyph, vowel
+// marks zero). Glyph ink may overhang the advance box by a
+// fraction of a scale unit on either side (f, j, _, tatweel);
+// the supersampling pad in gfx_draw_text_milli keeps that ink
+// from being cropped on an open canvas (closure38-b).
 fn gfx_measure_text_milli(text: &String,
                           scale_milli: Int) -> Int {
     if scale_milli <= 0 {
         return 0;
     }
-    // Measured in the same 4x internal units the rasterizer
-    // draws in, so measurement and ink width agree.
+    // Measured in the same internal units the rasterizer
+    // draws in, so measurement and drawn advance agree.
     let iscale = scale_milli * 4;
     let cps = gfx_utf8_decode(text);
     var widest = 0;
@@ -5969,8 +6481,18 @@ fn gfx_measure_text_milli(text: &String,
 fn gfx_measure_text_unicode(text: &String, scale: Int) -> Int {
     return gfx_measure_text_milli(text, scale * 1000);
 }
-// Pixel height of unicode text: 11 units for one line
-// (ascenders + descenders), 12 units per extra line.
+// Pixel height of unicode text: 13 units per line, baseline
+// 8.5 units below the top (gfx_draw_text_direct). Closure38-b:
+// the old 11-unit box with the baseline at 7 put real ink
+// outside the measured box -- Arabic hamza-alef (882/1000 em
+// = 8.5 units above the baseline), accented capitals (878)
+// and lam-alef madda (754) above the top, final yeh (434
+// below) past the bottom -- so any caller allocating or
+// clipping to the measured height cut the letters. 8.5 units
+// of ascent and 4.5 of descent contain those glyphs; only
+// three-or-more stacked vowel marks rise higher, and the
+// supersampling pad keeps even those uncropped. Rounded up
+// so fractional scales do not shave the last pixel.
 fn gfx_text_height_milli(text: &String,
                          scale_milli: Int) -> Int {
     if scale_milli <= 0 || text.len() == 0 {
@@ -5984,7 +6506,7 @@ fn gfx_text_height_milli(text: &String,
         }
         i = i + 1;
     }
-    return ((lines - 1) * 12 + 11) * scale_milli / 1000;
+    return (lines * 13 * scale_milli + 999) / 1000;
 }
 fn gfx_text_height_unicode(text: &String, scale: Int) -> Int {
     return gfx_text_height_milli(text, scale * 1000);
@@ -6094,8 +6616,15 @@ fn gfx_font_draw_glyph(canvas: &mut GfxCanvas,
         while a + 2 < cross.len() {
             winding = winding + cross[a + 1];
             if winding != 0 {
-                var px = gfx_ceil_div1000(cross[a]);
-                let px_end = gfx_ceil_div1000(cross[a + 2]);
+                // Centre sampling, matching the scanline's
+                // yc: a pixel is ink when its centre lies in
+                // [left, right). The old ceil(left)..ceil(right)
+                // shifted every glyph up to one supersample
+                // pixel right, pushing right-edge ink (f, _,
+                // tatweel) past the measured width
+                // (closure38-b).
+                var px = gfx_ceil_div1000(cross[a] - 500);
+                let px_end = gfx_ceil_div1000(cross[a + 2] - 500);
                 while px < px_end {
                     canvas.set_pixel(px, py, color);
                     px = px + 1;
@@ -6117,7 +6646,11 @@ fn gfx_draw_text_direct(canvas: &mut GfxCanvas, x: Int, y: Int,
     }
     let cps = gfx_utf8_decode(text);
     var widest = 0;
-    var cy = y;
+    // Line top in milli-pixels, accumulated exactly: the old
+    // integer cy += 12*scale_milli/1000 truncated the line
+    // step at fractional scales, drifting later lines up
+    // into the line above (closure38-b).
+    var cy_milli = y * 1000;
     var start = 0;
     var idx = 0;
     while idx <= cps.len() {
@@ -6133,7 +6666,9 @@ fn gfx_draw_text_direct(canvas: &mut GfxCanvas, x: Int, y: Int,
             if line_w > widest {
                 widest = line_w;
             }
-            let baseline = cy * 1000 + 7 * scale_milli;
+            // Baseline 8.5 units below the line top, inside
+            // the 13-unit line box (see gfx_text_height_milli).
+            let baseline = cy_milli + 17 * scale_milli / 2;
             let base_rtl = gfx_text_base_rtl_cps(&line);
             let levels = gfx_bidi_levels(&line, base_rtl);
             let order = gfx_bidi_visual_order(&line, base_rtl);
@@ -6151,6 +6686,8 @@ fn gfx_draw_text_direct(canvas: &mut GfxCanvas, x: Int, y: Int,
                         && order[seg_end] == expect
                         && (gfx_arabic_form_base(line[expect]) >= 0
                             || line[expect] == 1600
+                            || line[expect] == 8205
+                            || line[expect] == 8204
                             || gfx_arabic_joining(line[expect])
                                 == GFX_AR_JOIN_TRANSPARENT) {
                         seg_end = seg_end + 1;
@@ -6158,11 +6695,20 @@ fn gfx_draw_text_direct(canvas: &mut GfxCanvas, x: Int, y: Int,
                     }
                     var hi = at;
                     while hi + 1 < line.len()
-                        && gfx_arabic_joining(line[hi + 1])
-                            == GFX_AR_JOIN_TRANSPARENT {
+                        && (gfx_arabic_joining(line[hi + 1])
+                                == GFX_AR_JOIN_TRANSPARENT
+                            || line[hi + 1] == 8205
+                            || line[hi + 1] == 8204) {
                         hi = hi + 1;
                     }
                     var seg: List<Int> = [];
+                    // A ZWJ just before the segment (outside
+                    // the visual run) still joins its first
+                    // letter; keep it as shaping context so
+                    // drawn forms match measured forms.
+                    if expect >= 0 && line[expect] == 8205 {
+                        seg.push(8205);
+                    }
                     var s_i = expect + 1;
                     while s_i <= hi {
                         seg.push(line[s_i]);
@@ -6269,7 +6815,7 @@ fn gfx_draw_text_direct(canvas: &mut GfxCanvas, x: Int, y: Int,
                     oi = oi + 1;
                 }
             }
-            cy = cy + 12 * scale_milli / 1000;
+            cy_milli = cy_milli + 13 * scale_milli;
             start = idx + 1;
         }
         idx = idx + 1;
@@ -6278,61 +6824,261 @@ fn gfx_draw_text_direct(canvas: &mut GfxCanvas, x: Int, y: Int,
 }
 // Public text entry point: shaped, bidi-ordered, anti-aliased
 // outline-font rendering. Returns the width of the widest line
-// (0 for scale < 1 or empty text). The line is rendered at 4x
+// (0 for scale < 1 or empty text). The line is rendered at 2x
 // into a coverage buffer and box-downsampled with alpha
 // blending, so text composes cleanly over any background.
-fn gfx_draw_text_milli(canvas: &mut GfxCanvas, x: Int, y: Int,
-                       text: &String, color: Int,
-                       scale_milli: Int) -> Int {
+// (Was 4x: sixteen coverage pixels per output pixel made a
+// phone frame take seconds — closure37. 2x2 samples still
+// anti-aliases cleanly at UI sizes.)
+// As gfx_draw_text_milli, but ink is additionally clipped to
+// the rectangle (clip_x, clip_y, clip_w, clip_h). Context
+// drawText passes its clip here: it used to note the bounds
+// for dirty-rect accounting and then draw unclipped, so text
+// painted straight through a clip rectangle every other
+// context primitive respected (closure38-b).
+
+// Blit cached label ink (sparse alpha) for entry `idx` at
+// (x, y) in `color`, honouring the clip rect. Reads the
+// entry and writes pixels through the same &mut canvas
+// (the borrow checker has no disjoint-field borrows, so
+// the ink list cannot be passed alongside the pixels).
+// Blend rounding matches gfx_blend exactly, inlined: this
+// is the steady-state per-frame text path
+// (closure46-perf), so no per-pixel function calls.
+// Fully-inside labels (the common case) skip per-pixel
+// bounds/clip checks.
+fn gfx_text_cache_blit(canvas: &mut GfxCanvas, idx: Int,
+                       x: Int, y: Int, color: Int,
+                       clip_x: Int, clip_y: Int,
+                       clip_w: Int, clip_h: Int) -> Unit {
+    let bw = canvas.text_cache[0].entries[idx].bw;
+    let bh = canvas.text_cache[0].entries[idx].bh;
+    let origin_x = x - canvas.text_cache[0].entries[idx].pad_x;
+    let origin_y = y - canvas.text_cache[0].entries[idx].pad_top;
+    let ink_len = canvas.text_cache[0].entries[idx].ink.len();
+    let c = color & 16777215;
+    let sr = (c >> 16) & 255;
+    let sg = (c >> 8) & 255;
+    let sb = c & 255;
+    let fast = origin_x >= 0 && origin_y >= 0
+        && origin_x + bw <= canvas.w
+        && origin_y + bh <= canvas.h
+        && origin_x >= clip_x && origin_y >= clip_y
+        && origin_x + bw <= clip_x + clip_w
+        && origin_y + bh <= clip_y + clip_h;
+    let base = origin_y * canvas.w + origin_x;
+    var i = 0;
+    while i < ink_len {
+        let packed = canvas.text_cache[0].entries[idx].ink[i];
+        let alpha = packed & 255;
+        let px = (packed >> 16) & 65535;
+        let py = packed >> 32;
+        var at = 0 - 1;
+        if fast {
+            at = base + py * canvas.w + px;
+        } else {
+            let dx = origin_x + px;
+            let dy = origin_y + py;
+            if dx >= 0 && dy >= 0 && dx < canvas.w
+                && dy < canvas.h && dx >= clip_x
+                && dy >= clip_y && dx < clip_x + clip_w
+                && dy < clip_y + clip_h {
+                at = dy * canvas.w + dx;
+            }
+        }
+        if at >= 0 {
+            if alpha >= 255 {
+                canvas.pixels[at] = c;
+            } else {
+                let dst = canvas.pixels[at];
+                let inv = 255 - alpha;
+                let r = (sr * alpha
+                    + ((dst >> 16) & 255) * inv + 127) / 255;
+                let g = (sg * alpha
+                    + ((dst >> 8) & 255) * inv + 127) / 255;
+                let b = (sb * alpha + (dst & 255) * inv
+                    + 127) / 255;
+                canvas.pixels[at] = (r << 16) | (g << 8) | b;
+            }
+        }
+        i = i + 1;
+    }
+}
+fn gfx_draw_text_milli_clipped(canvas: &mut GfxCanvas, x: Int,
+                               y: Int, text: &String,
+                               color: Int, scale_milli: Int,
+                               clip_x: Int, clip_y: Int,
+                               clip_w: Int,
+                               clip_h: Int) -> Int {
     if scale_milli <= 0 || text.len() == 0 {
         return 0;
+    }
+    if canvas.text_cache.len() == 0 {
+        canvas.text_cache.push(gfx_text_cache_new());
+    }
+    // Label cache (closure46-perf): identical text at the
+    // same scale reuses the downsampled coverage; only the
+    // sparse alpha blit runs. Pixel-identical to rasterising
+    // again (same coverage buffer, same blend rounding).
+    if text.len() <= 1024 {
+        var ci = 0;
+        while ci < canvas.text_cache[0].entries.len() {
+            if canvas.text_cache[0].entries[ci].scale_milli
+                    == scale_milli
+                && canvas.text_cache[0].entries[ci].text == text {
+                canvas.text_cache[0].hits
+                    = canvas.text_cache[0].hits + 1;
+                let width = canvas.text_cache[0].entries[ci].width;
+                gfx_text_cache_blit(canvas, ci, x, y, color,
+                                    clip_x, clip_y, clip_w,
+                                    clip_h);
+                return width;
+            }
+            ci = ci + 1;
+        }
+        canvas.text_cache[0].misses
+            = canvas.text_cache[0].misses + 1;
     }
     let width = gfx_measure_text_milli(text, scale_milli);
     let height = gfx_text_height_milli(text, scale_milli);
     if width <= 0 || height <= 0 {
         return 0;
     }
-    let ss = 4;
-    let pad = 3 * scale_milli / 1000 + 1;
-    let tw = (width + 2 * pad) * ss;
-    let th = (height + 2 * pad) * ss;
+    let ss = 2;
+    // Asymmetric coverage pad (closure38-b): the old uniform
+    // 3-unit pad cropped four stacked vowel marks exactly at
+    // the coverage edge (ink touching the edge at every
+    // scale). Stacked marks rise ~1.54 units per mark above
+    // the box top, so the top pad is 4 units; descender
+    // stacks need 2 below; side bearing overhang (including
+    // a wide Quranic mark centred on a narrow letter) needs
+    // 2. Total coverage area is no larger than before.
+    let pad_x = 2 * scale_milli / 1000 + 2;
+    let pad_top = 4 * scale_milli / 1000 + 2;
+    let pad_bottom = 2 * scale_milli / 1000 + 2;
+    let tw = (width + 2 * pad_x) * ss;
+    let th = (height + pad_top + pad_bottom) * ss;
     if tw > 8192 || th > 8192 || tw > 16777216 / th {
-        return gfx_draw_text_direct(canvas, x, y, text, color,
-                                    scale_milli);
+        if clip_x <= 0 && clip_y <= 0
+            && clip_x + clip_w >= canvas.w
+            && clip_y + clip_h >= canvas.h {
+            return gfx_draw_text_direct(canvas, x, y, text,
+                                        color, scale_milli);
+        }
+        // Huge text under a real clip: render aliased into a
+        // clip-sized coverage buffer and blit only that.
+        var ix0 = gfx_max_int(clip_x, x - pad_x);
+        var iy0 = gfx_max_int(clip_y, y - pad_top);
+        var ix1 = gfx_min_int(clip_x + clip_w,
+                              x + width + pad_x);
+        var iy1 = gfx_min_int(clip_y + clip_h,
+                              y + height + pad_bottom);
+        ix0 = gfx_max_int(ix0, 0);
+        iy0 = gfx_max_int(iy0, 0);
+        ix1 = gfx_min_int(ix1, canvas.w);
+        iy1 = gfx_min_int(iy1, canvas.h);
+        if ix1 <= ix0 || iy1 <= iy0 {
+            return width;
+        }
+        var cover2 = gfx_canvas_new(ix1 - ix0, iy1 - iy0,
+                                    GFX_BLACK);
+        if cover2.is_empty() {
+            return width;
+        }
+        let _ = gfx_draw_text_direct(&mut cover2, x - ix0,
+                                     y - iy0, text, GFX_WHITE,
+                                     scale_milli);
+        var by = 0;
+        while by < cover2.h {
+            var bx = 0;
+            while bx < cover2.w {
+                if cover2.pixels[by * cover2.w + bx] != 0 {
+                    canvas.pixels[(iy0 + by) * canvas.w
+                        + ix0 + bx] = color & 16777215;
+                }
+                bx = bx + 1;
+            }
+            by = by + 1;
+        }
+        return width;
     }
     var cover = gfx_canvas_new(tw, th, GFX_BLACK);
     if cover.is_empty() {
         return gfx_draw_text_direct(canvas, x, y, text, color,
                                     scale_milli);
     }
-    let _ = gfx_draw_text_direct(&mut cover, pad * ss, pad * ss,
-                                 text, GFX_WHITE,
+    let _ = gfx_draw_text_direct(&mut cover, pad_x * ss,
+                                 pad_top * ss, text, GFX_WHITE,
                                  scale_milli * ss);
+    // Box-downsample the 2x coverage to sparse alpha ink
+    // (closure46-perf): cache it on the canvas so the next
+    // frame with this label only blits, then blit through
+    // the same path a cache hit takes. Alpha values are
+    // exactly the old per-pixel sum/4.
+    let bw = width + 2 * pad_x;
+    let bh = height + pad_top + pad_bottom;
+    var ink: List<Int> = [];
     var py = 0;
-    while py < height + 2 * pad {
+    while py < bh {
         var px = 0;
-        while px < width + 2 * pad {
-            var sum = 0;
-            var sy = 0;
-            while sy < ss {
-                var sx = 0;
-                while sx < ss {
-                    sum = sum + gfx_red_of(cover.get_pixel(
-                        px * ss + sx, py * ss + sy));
-                    sx = sx + 1;
-                }
-                sy = sy + 1;
-            }
-            let alpha = sum / (ss * ss);
+        while px < bw {
+            let row0 = (py * ss) * tw + px * ss;
+            let sum = ((cover.pixels[row0] >> 16) & 255)
+                + ((cover.pixels[row0 + 1] >> 16) & 255)
+                + ((cover.pixels[row0 + tw] >> 16) & 255)
+                + ((cover.pixels[row0 + tw + 1] >> 16) & 255);
+            let alpha = sum / 4;
             if alpha > 0 {
-                canvas.blend_pixel(x - pad + px, y - pad + py,
-                                   color, alpha);
+                ink.push((py << 32) | (px << 16) | alpha);
             }
             px = px + 1;
         }
         py = py + 1;
     }
+    if text.len() <= 1024 && ink.len() <= 200000 {
+        while canvas.text_cache[0].entries.len()
+            >= GFX_TEXT_CACHE_MAX {
+            let _evicted = canvas.text_cache[0].entries.remove(0);
+        }
+        canvas.text_cache[0].entries.push(GfxTextCacheEntry {
+            text: text.slice(0, text.len()),
+            scale_milli: scale_milli,
+            width: width,
+            pad_x: pad_x,
+            pad_top: pad_top,
+            bw: bw,
+            bh: bh,
+            ink: ink
+        });
+        let at = canvas.text_cache[0].entries.len() - 1;
+        gfx_text_cache_blit(canvas, at, x, y, color, clip_x,
+                            clip_y, clip_w, clip_h);
+    } else {
+        // Too large to keep cached: blit through a
+        // temporary entry, then drop it.
+        canvas.text_cache[0].entries.push(GfxTextCacheEntry {
+            text: "",
+            scale_milli: scale_milli,
+            width: width,
+            pad_x: pad_x,
+            pad_top: pad_top,
+            bw: bw,
+            bh: bh,
+            ink: ink
+        });
+        let at = canvas.text_cache[0].entries.len() - 1;
+        gfx_text_cache_blit(canvas, at, x, y, color, clip_x,
+                            clip_y, clip_w, clip_h);
+        let _dropped = canvas.text_cache[0].entries.remove(at);
+    }
     return width;
+}
+fn gfx_draw_text_milli(canvas: &mut GfxCanvas, x: Int, y: Int,
+                       text: &String, color: Int,
+                       scale_milli: Int) -> Int {
+    return gfx_draw_text_milli_clipped(
+        canvas, x, y, text, color, scale_milli,
+        0, 0, canvas.w, canvas.h);
 }
 fn gfx_draw_text_unicode(canvas: &mut GfxCanvas, x: Int, y: Int,
                          text: &String, color: Int,
@@ -6340,17 +7086,232 @@ fn gfx_draw_text_unicode(canvas: &mut GfxCanvas, x: Int, y: Int,
     return gfx_draw_text_milli(canvas, x, y, text, color,
                                scale * 1000);
 }
-// Catalog function: drawText (context transform translation + clip
-// bounds accounting; glyphs themselves are axis-aligned, the
-// documented software-backend behaviour).
+// --- Measured wrap / ellipsis (closure38-b) ---
+// gfx had no way to fit text to a pixel width: callers either
+// let a line overflow its box (and be clipped by the screen
+// or overpainted by the next widget) or trimmed by character
+// count, which is wrong by up to ~40% between narrow Arabic
+// and wide Latin and can split a letter from its vowel marks
+// or a lam-alef ligature. These helpers fit by measured
+// advance width and only break between clusters (a base
+// letter with its marks, a lam-alef pair, a ZWJ sequence).
+fn gfx_cps_to_string(cps: &List<Int>, start: Int,
+                     end: Int) -> String {
+    var parts: List<String> = [];
+    var i = start;
+    while i < end && i < cps.len() {
+        parts.push(gfx_utf8_encode_one(cps[i]));
+        i = i + 1;
+    }
+    return gfx_join_pieces(parts);
+}
+// End index (exclusive) of the cluster starting at `start`.
+fn gfx_text_cluster_end(cps: &List<Int>, start: Int) -> Int {
+    var i = start + 1;
+    var again = true;
+    while again {
+        again = false;
+        // Lam-alef: marks may sit between the two letters.
+        if i - 1 >= start && cps[i - 1] == 1604 {
+            var j = i;
+            while j < cps.len()
+                && gfx_arabic_joining(cps[j])
+                    == GFX_AR_JOIN_TRANSPARENT {
+                j = j + 1;
+            }
+            if j < cps.len() && gfx_arabic_is_alef(cps[j]) {
+                i = j + 1;
+            }
+        }
+        while i < cps.len()
+            && (gfx_arabic_joining(cps[i])
+                    == GFX_AR_JOIN_TRANSPARENT
+                || (cps[i] >= 768 && cps[i] <= 879)) {
+            i = i + 1;
+        }
+        // ZWJ/ZWNJ stay with the cluster; ZWJ also pulls the
+        // next base letter in (it joins the two).
+        if i < cps.len() && cps[i] == 8204 {
+            i = i + 1;
+        }
+        if i < cps.len() && cps[i] == 8205 && i + 1 < cps.len() {
+            i = i + 2;
+            again = true;
+        }
+    }
+    return i;
+}
+// Text shortened with a trailing ellipsis so its measured
+// width fits max_w pixels at scale_milli. Returns the text
+// unchanged when it already fits, "" when even the ellipsis
+// does not fit. Newlines become spaces (single-line fit).
+// For RTL text the ellipsis lands at the logical end, which
+// bidi ordering draws on the correct (left) side.
+fn gfx_ellipsize_milli(text: &String, max_w: Int,
+                       scale_milli: Int) -> String {
+    if max_w <= 0 || scale_milli <= 0 {
+        return "";
+    }
+    let raw = gfx_utf8_decode(text);
+    var cps: List<Int> = [];
+    var i = 0;
+    while i < raw.len() {
+        if raw[i] == 10 || raw[i] == 13 || raw[i] == 9 {
+            cps.push(32);
+        } else {
+            cps.push(raw[i]);
+        }
+        i = i + 1;
+    }
+    let flat = gfx_cps_to_string(&cps, 0, cps.len());
+    if gfx_measure_text_milli(&flat, scale_milli) <= max_w {
+        return flat;
+    }
+    if gfx_measure_text_milli(&"…", scale_milli) > max_w {
+        return "";
+    }
+    var end = 0;
+    var best = 0;
+    while end < cps.len() {
+        let next = gfx_text_cluster_end(&cps, end);
+        var cand_end = next;
+        while cand_end > 0 && cps[cand_end - 1] == 32 {
+            cand_end = cand_end - 1;
+        }
+        let cand = gfx_cps_to_string(&cps, 0, cand_end) + "…";
+        if gfx_measure_text_milli(&cand, scale_milli) > max_w {
+            end = cps.len();
+        } else {
+            best = cand_end;
+            end = next;
+        }
+    }
+    return gfx_cps_to_string(&cps, 0, best) + "…";
+}
+// Greedy word wrap to a measured pixel width. Explicit
+// newlines are kept as line breaks; a word longer than the
+// width is hard-split between clusters. Every returned line
+// measures <= max_w, except a single cluster wider than
+// max_w, which is returned whole rather than split.
+// max_w <= 0 returns the text as one line per explicit
+// newline. Candidate lines are re-measured as drawn, so
+// Arabic shaping at a break is accounted for.
+fn gfx_wrap_text_milli(text: &String, max_w: Int,
+                       scale_milli: Int) -> List<String> {
+    var lines: List<String> = [];
+    let cps = gfx_utf8_decode(text);
+    if max_w <= 0 || scale_milli <= 0 {
+        var plain: List<String> = [];
+        var start = 0;
+        var i = 0;
+        while i <= cps.len() {
+            if i == cps.len() || cps[i] == 10 {
+                plain.push(gfx_cps_to_string(&cps, start, i));
+                start = i + 1;
+            }
+            i = i + 1;
+        }
+        return plain;
+    }
+    var line_start = 0 - 1;
+    var line_end = 0;
+    var i = 0;
+    while i <= cps.len() {
+        // Next word [i, word_end), or a newline / the end.
+        var word_end = i;
+        while word_end < cps.len() && cps[word_end] != 32
+            && cps[word_end] != 9 && cps[word_end] != 10
+            && cps[word_end] != 13 {
+            word_end = word_end + 1;
+        }
+        if word_end > i {
+            var placed = false;
+            if line_start >= 0 {
+                let cand = gfx_cps_to_string(&cps, line_start,
+                                             word_end);
+                if gfx_measure_text_milli(&cand, scale_milli)
+                    <= max_w {
+                    line_end = word_end;
+                    placed = true;
+                } else {
+                    lines.push(gfx_cps_to_string(
+                        &cps, line_start, line_end));
+                    line_start = 0 - 1;
+                }
+            }
+            if !placed {
+                // Word alone on a line; hard-split if needed.
+                var wstart = i;
+                var whole = gfx_cps_to_string(&cps, wstart,
+                                              word_end);
+                while gfx_measure_text_milli(&whole, scale_milli)
+                    > max_w {
+                    var cut = wstart;
+                    var best = wstart;
+                    while cut < word_end {
+                        let next = gfx_text_cluster_end(
+                            &cps, cut);
+                        let part = gfx_cps_to_string(
+                            &cps, wstart, next);
+                        if gfx_measure_text_milli(
+                                &part, scale_milli) <= max_w
+                            || best == wstart {
+                            best = next;
+                            cut = next;
+                            if gfx_measure_text_milli(
+                                    &part, scale_milli)
+                                > max_w {
+                                cut = word_end;
+                            }
+                        } else {
+                            cut = word_end;
+                        }
+                    }
+                    lines.push(gfx_cps_to_string(
+                        &cps, wstart, best));
+                    wstart = best;
+                    whole = gfx_cps_to_string(&cps, wstart,
+                                              word_end);
+                }
+                if wstart < word_end {
+                    line_start = wstart;
+                    line_end = word_end;
+                }
+            }
+        }
+        if word_end < cps.len() && cps[word_end] == 10 {
+            if line_start >= 0 {
+                lines.push(gfx_cps_to_string(
+                    &cps, line_start, line_end));
+                line_start = 0 - 1;
+            } else {
+                lines.push("");
+            }
+        }
+        i = word_end + 1;
+    }
+    if line_start >= 0 {
+        lines.push(gfx_cps_to_string(&cps, line_start, line_end));
+    }
+    if lines.len() == 0 {
+        lines.push("");
+    }
+    return lines;
+}
+// Catalog function: drawText (context transform translation,
+// clip rectangle honoured like every other context primitive;
+// glyphs themselves are axis-aligned, the documented
+// software-backend behaviour).
 fn drawText(ctx: &mut GfxContext, x: Int, y: Int, text: &String,
             scale: Int) -> Unit {
     let origin = gfx_transform_apply(&ctx.transform, x, y);
     let w = gfx_measure_text_unicode(text, scale);
     let h = gfx_text_height_unicode(text, scale);
     gfx_context_note_draw(ctx, &gfx_rect_new(origin.0, origin.1, w, h));
-    let _ = gfx_draw_text_unicode(&mut ctx.canvas, origin.0, origin.1, text,
-                                  ctx.paint.color, scale);
+    let _ = gfx_draw_text_milli_clipped(
+        &mut ctx.canvas, origin.0, origin.1, text,
+        ctx.paint.color, scale * 1000,
+        ctx.clip.x, ctx.clip.y, ctx.clip.w, ctx.clip.h);
 }
 
 // Dirty-rectangle diff between two same-size canvases: the minimal

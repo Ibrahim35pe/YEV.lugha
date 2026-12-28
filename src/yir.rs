@@ -360,6 +360,7 @@ impl YirModule {
             "yev_rt_list_remove",
             "yev_rt_list_insert",
             "yev_rt_list_clear",
+            "yev_rt_list_resize",
             "yev_rt_list_contains_int",
             "yev_rt_list_contains_string",
             "yev_rt_string_contains",
@@ -5651,7 +5652,36 @@ impl<'a> Lower<'a> {
         t
     }
 
+    /// Collect a compile-time string: a literal, or a `+` chain
+    /// of literals. Folding these is not just an optimization:
+    /// embedded data tables (the outline font in std/gfx.yev)
+    /// are written as hundreds of concatenated literal chunks,
+    /// and evaluating that chain at runtime copies the growing
+    /// string on every `+` — quadratic, ~15 ms per glyph drawn,
+    /// which made the first Android frame take seconds (black
+    /// screen, closure37). A folded literal is static data.
+    fn const_str_chain(expr: &Expr, out: &mut String) -> bool {
+        match &expr.kind {
+            ExprKind::Str(s) => {
+                out.push_str(s);
+                true
+            }
+            ExprKind::Binary(BinOp::Add, l, r) => {
+                Self::const_str_chain(l, out) && Self::const_str_chain(r, out)
+            }
+            _ => false,
+        }
+    }
+
     fn binary(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr) -> (Temp, Type) {
+        if op == BinOp::Add {
+            let mut folded = String::new();
+            if Self::const_str_chain(lhs, &mut folded) && Self::const_str_chain(rhs, &mut folded) {
+                let t = self.temp(Type::Str);
+                self.emit(Inst::ConstStr(t, folded));
+                return (t, Type::Str);
+            }
+        }
         if !matches!(op, BinOp::And | BinOp::Or) {
             if let Some(lty) = self.guess_ty(lhs).map(|t| t.deref_ty()) {
                 if lty == Type::Int128 || lty == Type::UInt128 {
@@ -9937,6 +9967,22 @@ impl<'a> Lower<'a> {
                         t,
                         "yev_rt_list_insert",
                         vec![base_t, idx_t, vt],
+                        Type::Unit,
+                    ));
+                    return (t, Type::Unit);
+                }
+                "resize" => {
+                    let elem = match base_ty.deref_ty() {
+                        Type::List(e) => *e,
+                        _ => Type::Int,
+                    };
+                    let n_t = self.expr(&args[0], Some(&Type::Int)).0;
+                    let vt = self.expr(&args[1], Some(&elem)).0;
+                    let t = self.temp(Type::Unit);
+                    self.emit(Inst::RtCall(
+                        t,
+                        "yev_rt_list_resize",
+                        vec![base_t, n_t, vt],
                         Type::Unit,
                     ));
                     return (t, Type::Unit);
