@@ -1238,38 +1238,62 @@ fn a11y_reading_order(tree: &A11yTree, rtl: Bool,
     if tol < 0 {
         tol = 0;
     }
-    // Insertion sort by (row centre, x); screens are small.
+    // Sort by vertical centre, then group into rows whose
+    // members lie within `tol` of the row's first centre,
+    // sorting each row by x (closure58-c): the old pairwise
+    // insertion compared neighbours only, so centres
+    // chaining 0/9/18 with tol 10 read A,C,B -- C joined
+    // B's row by proximity and jumped ahead of it, while
+    // the documented row rule puts C in its own row: A,B,C.
     var a = 1;
     while a < ids.len() {
         let cur = ids[a];
+        let cur_cy = tree.nodes[cur].y + tree.nodes[cur].h / 2;
         var bpos = a - 1;
-        var shifting = true;
-        while bpos >= 0 && shifting {
-            let other = ids[bpos];
-            let cur_cy = tree.nodes[cur].y + tree.nodes[cur].h / 2;
-            let other_cy = tree.nodes[other].y
-                + tree.nodes[other].h / 2;
-            var cur_first = false;
-            if cur_cy < other_cy - tol {
-                cur_first = true;
-            } else if a11y_abs_int(cur_cy - other_cy) <= tol {
-                if rtl {
-                    cur_first = tree.nodes[cur].x
-                        > tree.nodes[other].x;
-                } else {
-                    cur_first = tree.nodes[cur].x
-                        < tree.nodes[other].x;
-                }
-            }
-            if cur_first {
-                ids[bpos + 1] = other;
-                bpos = bpos - 1;
-            } else {
-                shifting = false;
-            }
+        while bpos >= 0
+            && tree.nodes[ids[bpos]].y
+                + tree.nodes[ids[bpos]].h / 2 > cur_cy {
+            ids[bpos + 1] = ids[bpos];
+            bpos = bpos - 1;
         }
         ids[bpos + 1] = cur;
         a = a + 1;
+    }
+    var row_start = 0;
+    while row_start < ids.len() {
+        let first_cy = tree.nodes[ids[row_start]].y
+            + tree.nodes[ids[row_start]].h / 2;
+        var row_end = row_start + 1;
+        while row_end < ids.len()
+            && tree.nodes[ids[row_end]].y
+                + tree.nodes[ids[row_end]].h / 2
+                - first_cy <= tol {
+            row_end = row_end + 1;
+        }
+        // Insertion-sort this row by x.
+        a = row_start + 1;
+        while a < row_end {
+            let cur = ids[a];
+            var bpos = a - 1;
+            var shifting = true;
+            while bpos >= row_start && shifting {
+                let other = ids[bpos];
+                let cur_first = if rtl {
+                    tree.nodes[cur].x > tree.nodes[other].x
+                } else {
+                    tree.nodes[cur].x < tree.nodes[other].x
+                };
+                if cur_first {
+                    ids[bpos + 1] = other;
+                    bpos = bpos - 1;
+                } else {
+                    shifting = false;
+                }
+            }
+            ids[bpos + 1] = cur;
+            a = a + 1;
+        }
+        row_start = row_end;
     }
     return ids;
 }
@@ -1306,13 +1330,49 @@ fn a11y_find_by_label(tree: &A11yTree, needle: &String) -> Int {
 
 // A label of only whitespace is no label (audit + describe).
 fn a11y_label_is_blank(label: &String) -> Bool {
+    // Unicode spaces and zero-width characters are blank
+    // too (closure58-c): a label of one NBSP/em-space/ZWSP
+    // passed the byte check, so the audit never flagged
+    // the unlabelled button and accessibleLabel accepted
+    // a label a screen reader speaks as nothing.
     var i = 0;
     while i < label.len() {
         let b = label.byte_at(i);
-        if b != 32 && b != 9 && b != 10 && b != 13 {
-            return false;
+        if b < 128 {
+            if b != 32 && b != 9 && b != 10 && b != 13 {
+                return false;
+            }
+            i = i + 1;
+        } else {
+            // Decode one codepoint (continuation bytes are
+            // part of it, never a label by themselves).
+            var cp = b;
+            var width = 1;
+            if b >= 240 && i + 3 < label.len() {
+                cp = (b & 7) * 262144
+                    + (label.byte_at(i + 1) & 63) * 4096
+                    + (label.byte_at(i + 2) & 63) * 64
+                    + (label.byte_at(i + 3) & 63);
+                width = 4;
+            } else if b >= 224 && i + 2 < label.len() {
+                cp = (b & 15) * 4096
+                    + (label.byte_at(i + 1) & 63) * 64
+                    + (label.byte_at(i + 2) & 63);
+                width = 3;
+            } else if b >= 192 && i + 1 < label.len() {
+                cp = (b & 31) * 64
+                    + (label.byte_at(i + 1) & 63);
+                width = 2;
+            }
+            let blank_cp = cp == 160 || cp == 5760
+                || (cp >= 8192 && cp <= 8205) || cp == 8232
+                || cp == 8233 || cp == 8239 || cp == 8287
+                || cp == 8288 || cp == 12288 || cp == 65279;
+            if !blank_cp {
+                return false;
+            }
+            i = i + width;
         }
-        i = i + 1;
     }
     return true;
 }
@@ -1761,7 +1821,18 @@ fn a11y_label_issue(tree: &A11yTree, id: Int) -> Int {
             return 2;
         }
     }
-    if label.len() > 80 {
+    // Characters, not bytes (closure58-c): an Arabic
+    // label hit the 80 limit at 41 characters because
+    // each letter is two UTF-8 bytes.
+    var char_count = 0;
+    var ci = 0;
+    while ci < label.len() {
+        if (label.byte_at(ci) & 192) != 128 {
+            char_count = char_count + 1;
+        }
+        ci = ci + 1;
+    }
+    if char_count > 80 {
         return 3;
     }
     var letters = 0;
@@ -1996,7 +2067,14 @@ fn a11y_animation_duration(settings: &A11ySettings,
 // Minimum touch target under text scale (44pt base, WCAG
 // 2.5.8 / platform guidance), in milli-points.
 fn a11y_min_touch_target_milli(settings: &A11ySettings) -> Int {
-    return a11y_scaled_font_size(settings, 44000);
+    // A minimum never shrinks (closure59-c): at 0.5x text
+    // scale the plain scaled size read 22000, half the
+    // 44pt floor this function exists to guarantee.
+    let scaled = a11y_scaled_font_size(settings, 44000);
+    if scaled < 44000 {
+        return 44000;
+    }
+    return scaled;
 }
 
 // ---- closure pass: Accessibility engine (spec ch.18,

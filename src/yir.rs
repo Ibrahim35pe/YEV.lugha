@@ -4333,13 +4333,28 @@ impl<'a> Lower<'a> {
                         .cloned()
                         .unwrap_or_else(|| name.clone());
                     self.fn_value(&key, expected.unwrap().clone())
+                } else if expected.is_none()
+                    && self.checker.fns.contains_key(name)
+                    && !self.checker.overloads.contains_key(name)
+                    && !self.checker.generic_fns.contains_key(name)
+                {
+                    // Closure58-a: `let f = inc;` — the
+                    // checker now types a bare function name
+                    // from its single declaration, so the
+                    // lowering materializes the same fn
+                    // value an annotated binding produced
+                    // (it used to fall through to an Error
+                    // temp and panic at the call site).
+                    let sig = self.checker.fns.get(name).cloned().unwrap();
+                    let ty = Type::Fn(sig.is_async, sig.params.clone(), Box::new(sig.ret));
+                    self.fn_value(name, ty)
                 } else {
                     let t = self.temp(Type::Error);
                     self.emit(Inst::ConstInt(t, 0));
                     (t, Type::Error)
                 }
             }
-            ExprKind::Qualified(parts) => self.qualified(e.span, parts, &[], expected),
+            ExprKind::Qualified(parts) => self.qualified(e.span, parts, &[], expected, true),
             ExprKind::Unary(op, inner) => match op {
                 UnOp::Neg | UnOp::Not | UnOp::BitNot
                     if matches!(self.guess_ty(inner).map(|t| t.deref_ty()), Some(Type::Named(owner)) if self.checker.lookup_method(&owner, match *op { UnOp::Neg => "neg", UnOp::Not => "not", _ => "bitnot" }).is_some())
@@ -4410,7 +4425,19 @@ impl<'a> Lower<'a> {
                 }
                 UnOp::Ref | UnOp::RefMut => {
                     let is_mut = *op == UnOp::RefMut;
-                    let (t, inner_ty) = self.borrow_of(inner);
+                    // Closure59-a: propagate the expected
+                    // pointee type into a hint-needing inner
+                    // (`&MyOpt::None`), mirroring the checker.
+                    let (t, inner_ty) = match expected {
+                        Some(Type::Ref(_, inner_expected))
+                            if self.checker.expr_needs_hint(inner) =>
+                        {
+                            let inner_expected = (**inner_expected).clone();
+                            let (t, ty) = self.expr(inner, Some(&inner_expected));
+                            (t, ty.deref_ty())
+                        }
+                        _ => self.borrow_of(inner),
+                    };
                     let ref_ty = Type::Ref(is_mut, Box::new(inner_ty));
                     self.temp_types.insert(t, ref_ty.clone());
                     (t, ref_ty)
@@ -4663,6 +4690,69 @@ impl<'a> Lower<'a> {
                     self.property_call_direct(base_t, &base_ty, field, false, None, direct)
                 {
                     return result;
+                }
+                // Closure59-a: bound method value. The
+                // receiver temp is captured (heap receivers
+                // share their box, scalars copy — the same
+                // semantics as closure capture) and the
+                // wrapper body is an ordinary method call,
+                // so virtual/dyn/bound dispatch and overload
+                // selection match a direct call. The call
+                // span is the field span, where the checker
+                // recorded the selected overload.
+                if !direct {
+                    if let Some(Ok((_, _, sig))) =
+                        self.checker.method_value_sig(&base_ty, field, expected)
+                    {
+                        if !sig.is_async && matches!(sig.params.first(), Some(Type::Ref(_, _))) {
+                            let (param_tys, ret) = match expected {
+                                Some(Type::Fn(_, ps, r))
+                                    if sig
+                                        .params
+                                        .iter()
+                                        .any(crate::checker::type_contains_param)
+                                        || crate::checker::type_contains_param(&sig.ret) =>
+                                {
+                                    (ps.clone(), (**r).clone())
+                                }
+                                _ => (
+                                    sig.params.iter().skip(1).cloned().collect::<Vec<_>>(),
+                                    sig.ret.clone(),
+                                ),
+                            };
+                            let fn_ty = Type::Fn(false, param_tys.clone(), Box::new(ret.clone()));
+                            let field_name = field.clone();
+                            let span = e.span;
+                            return self.wrapper_closure(
+                                vec![(base_t, derefed.clone())],
+                                param_tys,
+                                ret,
+                                fn_ty,
+                                move |caps, arg_names| Expr {
+                                    kind: ExprKind::Call(
+                                        Box::new(Expr {
+                                            kind: ExprKind::Field(
+                                                Box::new(Expr {
+                                                    kind: ExprKind::Name(caps[0].clone()),
+                                                    span,
+                                                }),
+                                                field_name,
+                                            ),
+                                            span,
+                                        }),
+                                        arg_names
+                                            .iter()
+                                            .map(|n| Expr {
+                                                kind: ExprKind::Name(n.clone()),
+                                                span,
+                                            })
+                                            .collect(),
+                                    ),
+                                    span,
+                                },
+                            );
+                        }
+                    }
                 }
                 let t = self.temp(Type::Error);
                 self.emit(Inst::ConstInt(t, 0));
@@ -4957,18 +5047,26 @@ impl<'a> Lower<'a> {
                 // the least upper bound of the elements (so
                 // `[Dog, Cat]` is a `List<Animal>`), or the first
                 // element's actual type.
-                let mut elem_ty = expected_elem.or_else(|| {
-                    let mut acc: Option<Type> = None;
-                    for elem in elems {
-                        if let Some(t) = self.guess_ty(elem) {
-                            acc = Some(match acc {
-                                None => t,
-                                Some(prev) => self.checker.lub_type(&prev, &t).unwrap_or(prev),
-                            });
+                let mut elem_ty = expected_elem
+                    .or_else(|| {
+                        if elems.iter().any(|e| self.checker.expr_needs_hint(e)) {
+                            self.sibling_merged_ty(elems.iter())
+                        } else {
+                            None
                         }
-                    }
-                    acc
-                });
+                    })
+                    .or_else(|| {
+                        let mut acc: Option<Type> = None;
+                        for elem in elems {
+                            if let Some(t) = self.guess_ty(elem) {
+                                acc = Some(match acc {
+                                    None => t,
+                                    Some(prev) => self.checker.lub_type(&prev, &t).unwrap_or(prev),
+                                });
+                            }
+                        }
+                        acc
+                    });
                 for elem in elems {
                     let (vt, vty) = self.expr(elem, elem_ty.as_ref());
                     if elem_ty.is_none() {
@@ -5070,7 +5168,25 @@ impl<'a> Lower<'a> {
                         self.dyn_lub_expected(&guesses)
                     }
                 };
-                let branch_expected = expected.cloned().or(lub_expected);
+                // Closure58-a: mirror the checker's sibling
+                // inference — a branch that needs a hint
+                // (`Option::None`, `[]`) lowers against the
+                // sibling branch's guessed type, or the
+                // result slot is typed from the hint-needing
+                // branch's default and a String payload
+                // prints as a pointer integer.
+                let sibling_expected = if expected.is_none()
+                    && (self.checker.block_needs_hint(then) || self.checker.block_needs_hint(els))
+                {
+                    self.sibling_merged_ty(
+                        [then.tail.as_deref(), els.tail.as_deref()]
+                            .into_iter()
+                            .flatten(),
+                    )
+                } else {
+                    None
+                };
+                let branch_expected = expected.cloned().or(lub_expected).or(sibling_expected);
                 let then_l = self.label("if_then");
                 let else_l = self.label("if_else");
                 let end_l = self.label("if_end");
@@ -5533,6 +5649,145 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Closure59-a: mirror of the checker's partial guess
+    /// (with YIR locals): `Result::Ok(1)` guesses
+    /// `Result<Int, Error>`, so siblings that each fix part
+    /// of the type merge to the complete type both lower
+    /// against.
+    fn partial_guess_ty(&mut self, e: &Expr) -> Option<Type> {
+        if let Some(t) = self.guess_ty(e) {
+            if crate::checker::Checker::type_is_complete(&t) {
+                return Some(t);
+            }
+        }
+        match &e.kind {
+            ExprKind::Qualified(parts) if parts.len() == 2 => {
+                if parts[0] == "Option" && parts[1] == "None" {
+                    return Some(Type::Option(Box::new(Type::Error)));
+                }
+                self.partial_generic_ctor_ty(&parts[0], &parts[1], &[])
+            }
+            ExprKind::Call(callee, args) => match &callee.kind {
+                ExprKind::Qualified(parts) if parts.len() == 2 => {
+                    match (parts[0].as_str(), parts[1].as_str()) {
+                        ("Option", "Some") => Some(Type::Option(Box::new(
+                            self.partial_guess_ty(args.first()?)?,
+                        ))),
+                        ("Result", "Ok") => Some(Type::Result(
+                            Box::new(self.partial_guess_ty(args.first()?)?),
+                            Box::new(Type::Error),
+                        )),
+                        ("Result", "Err") => Some(Type::Result(
+                            Box::new(Type::Error),
+                            Box::new(self.partial_guess_ty(args.first()?)?),
+                        )),
+                        _ => self.partial_generic_ctor_ty(&parts[0], &parts[1], args),
+                    }
+                }
+                _ => None,
+            },
+            ExprKind::ListLit(elems) => {
+                if elems.is_empty() {
+                    return Some(Type::List(Box::new(Type::Error)));
+                }
+                let mut acc: Option<Type> = None;
+                for elem in elems {
+                    if let Some(partial) = self.partial_guess_ty(elem) {
+                        acc = Some(match acc {
+                            None => partial,
+                            Some(prev) => crate::checker::Checker::merge_partial(&prev, &partial)?,
+                        });
+                    }
+                }
+                acc.map(|t| Type::List(Box::new(t)))
+            }
+            ExprKind::TupleLit(elems) => {
+                let mut ts = Vec::new();
+                for elem in elems {
+                    ts.push(self.partial_guess_ty(elem)?);
+                }
+                Some(Type::Tuple(ts))
+            }
+            ExprKind::If(_, then, els) => {
+                let a = then.tail.as_deref().and_then(|e| self.partial_guess_ty(e));
+                let b = els.tail.as_deref().and_then(|e| self.partial_guess_ty(e));
+                match (a, b) {
+                    (Some(a), Some(b)) => crate::checker::Checker::merge_partial(&a, &b),
+                    (a, b) => a.or(b),
+                }
+            }
+            ExprKind::Match(_, arms) | ExprKind::When(_, arms) => {
+                let mut acc: Option<Type> = None;
+                for arm in arms {
+                    let partial = match &arm.body {
+                        ArmBody::Expr(e) => self.partial_guess_ty(e),
+                        ArmBody::Block(b) => {
+                            b.tail.as_deref().and_then(|e| self.partial_guess_ty(e))
+                        }
+                    };
+                    if let Some(partial) = partial {
+                        acc = Some(match acc {
+                            None => partial,
+                            Some(prev) => crate::checker::Checker::merge_partial(&prev, &partial)?,
+                        });
+                    }
+                }
+                acc
+            }
+            ExprKind::Block(b) => b.tail.as_deref().and_then(|e| self.partial_guess_ty(e)),
+            _ => self.guess_ty(e),
+        }
+    }
+
+    fn partial_generic_ctor_ty(
+        &mut self,
+        owner: &str,
+        variant: &str,
+        args: &[Expr],
+    ) -> Option<Type> {
+        let tpl = self.checker.enum_templates.get(owner)?.clone();
+        let (_, payload, _) = tpl.variants.iter().find(|(n, _, _)| n == variant)?;
+        let payload_tys: Vec<Type> = payload
+            .iter()
+            .map(|t| self.checker.resolve_type_clone_params(t, &tpl.type_params))
+            .collect::<Option<Vec<_>>>()?;
+        let mut subst: HashMap<String, Type> = HashMap::new();
+        for (arg, pattern) in args.iter().zip(payload_tys.iter()) {
+            if let Some(actual) = self.partial_guess_ty(arg) {
+                crate::checker::Checker::unify(pattern, &actual, &mut subst);
+            }
+        }
+        let arg_tys: Vec<Type> = tpl
+            .type_params
+            .iter()
+            .map(|n| subst.get(n).cloned().unwrap_or(Type::Error))
+            .collect();
+        let encoded = format!(
+            "{}${}",
+            owner,
+            arg_tys
+                .iter()
+                .map(crate::checker::type_code)
+                .collect::<Vec<_>>()
+                .join("$")
+        );
+        crate::checker::register_generic_instance(&encoded, owner, &arg_tys);
+        Some(Type::Named(encoded))
+    }
+
+    fn sibling_merged_ty<'b>(&mut self, exprs: impl Iterator<Item = &'b Expr>) -> Option<Type> {
+        let mut acc: Option<Type> = None;
+        for e in exprs {
+            if let Some(partial) = self.partial_guess_ty(e) {
+                acc = Some(match acc {
+                    None => partial,
+                    Some(prev) => crate::checker::Checker::merge_partial(&prev, &partial)?,
+                });
+            }
+        }
+        acc.filter(|t| crate::checker::Checker::type_is_complete(t) && *t != Type::Never)
+    }
+
     /// A borrow is represented by the value itself: heap values by
     /// their pointer (so `&mut` mutation is visible to the owner),
     /// scalars by their bits (so `&Int` reads as the Int). There is
@@ -5707,9 +5962,17 @@ impl<'a> Lower<'a> {
             let want = self.const_int(*tag);
             let is_it = self.temp(Type::Bool);
             self.emit(Inst::Bin(is_it, BinOp::Eq, ltag, want, Type::Int));
+            // Closure58-a: compare payloads only when the
+            // tags are equal too. Entering the arm on the
+            // left tag alone loaded the right payload of
+            // a different variant (`Some("x") == None`
+            // string-compared None's empty payload slot
+            // and segfaulted; `Ok(..) == Err(..)` likewise).
+            let both_tags = self.temp(Type::Bool);
+            self.emit(Inst::Bin(both_tags, BinOp::BitAnd, same, is_it, Type::Bool));
             let arm_l = self.label("tagged_eq_arm");
             let next_l = self.label("tagged_eq_next");
-            self.emit(Inst::BrCond(is_it, arm_l.clone(), next_l.clone()));
+            self.emit(Inst::BrCond(both_tags, arm_l.clone(), next_l.clone()));
             self.emit(Inst::Label(arm_l));
             let le = self.temp(elem.clone());
             self.emit(Inst::FieldLoad(le, lt, 1, elem.clone()));
@@ -5803,9 +6066,35 @@ impl<'a> Lower<'a> {
                 (t, Type::Bool)
             }
             BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                let (lt, lty) = self.expr_borrowed(lhs);
-                let (rt, _) = self.expr_borrowed(rhs);
-                let operand_ty = lty.deref_ty();
+                // Closure58-a: mirror the checker's sibling
+                // inference for equality (`e == Option::None`
+                // with `e: Option<String>`): the hint-needing
+                // side lowers against the sibling type and
+                // deep equality compares that type, not the
+                // hint-needing side's Int default (which
+                // segfaulted on a String payload).
+                let sibling = if matches!(op, BinOp::Eq | BinOp::NotEq)
+                    && (self.checker.expr_needs_hint(lhs) || self.checker.expr_needs_hint(rhs))
+                {
+                    self.sibling_merged_ty([lhs, rhs].into_iter())
+                        .map(|t| t.deref_ty())
+                } else {
+                    None
+                };
+                let lhs_hint = sibling.clone();
+                let rhs_hint = sibling;
+                let (lt, lty) = match &lhs_hint {
+                    Some(hint) => self.expr(lhs, Some(hint)),
+                    None => self.expr_borrowed(lhs),
+                };
+                let (rt, _) = match &rhs_hint {
+                    Some(hint) => self.expr(rhs, Some(hint)),
+                    None => self.expr_borrowed(rhs),
+                };
+                let operand_ty = lhs_hint
+                    .clone()
+                    .or(rhs_hint)
+                    .unwrap_or_else(|| lty.deref_ty());
                 if matches!(op, BinOp::Eq | BinOp::NotEq)
                     && matches!(
                         operand_ty,
@@ -5991,6 +6280,7 @@ impl<'a> Lower<'a> {
         parts: &[String],
         args: &[Expr],
         expected: Option<&Type>,
+        as_value: bool,
     ) -> (Temp, Type) {
         // `super::make(...)` is the parent class's associated
         // function.
@@ -6081,6 +6371,39 @@ impl<'a> Lower<'a> {
         }
         match (owner.as_str(), variant.as_str()) {
             ("Option", "Some") => {
+                if as_value {
+                    // Closure59-a: constructor as a value.
+                    if let Some(Type::Fn(_, params, ret)) = expected {
+                        let (params, ret) = (params.clone(), (**ret).clone());
+                        let fn_ty = Type::Fn(false, params.clone(), Box::new(ret.clone()));
+                        let parts_owned = parts.to_vec();
+                        return self.wrapper_closure(
+                            Vec::new(),
+                            params,
+                            ret,
+                            fn_ty,
+                            move |_, arg_names| Expr {
+                                kind: ExprKind::Call(
+                                    Box::new(Expr {
+                                        kind: ExprKind::Qualified(parts_owned),
+                                        span,
+                                    }),
+                                    arg_names
+                                        .iter()
+                                        .map(|n| Expr {
+                                            kind: ExprKind::Name(n.clone()),
+                                            span,
+                                        })
+                                        .collect(),
+                                ),
+                                span,
+                            },
+                        );
+                    }
+                    let t = self.temp(Type::Error);
+                    self.emit(Inst::ConstInt(t, 0));
+                    return (t, Type::Error);
+                }
                 let expected_inner = match expected {
                     Some(Type::Option(t)) => Some((**t).clone()),
                     _ => None,
@@ -6108,6 +6431,38 @@ impl<'a> Lower<'a> {
                 (box_t, ty)
             }
             ("Result", "Ok") | ("Result", "Err") => {
+                if as_value {
+                    if let Some(Type::Fn(_, params, ret)) = expected {
+                        let (params, ret) = (params.clone(), (**ret).clone());
+                        let fn_ty = Type::Fn(false, params.clone(), Box::new(ret.clone()));
+                        let parts_owned = parts.to_vec();
+                        return self.wrapper_closure(
+                            Vec::new(),
+                            params,
+                            ret,
+                            fn_ty,
+                            move |_, arg_names| Expr {
+                                kind: ExprKind::Call(
+                                    Box::new(Expr {
+                                        kind: ExprKind::Qualified(parts_owned),
+                                        span,
+                                    }),
+                                    arg_names
+                                        .iter()
+                                        .map(|n| Expr {
+                                            kind: ExprKind::Name(n.clone()),
+                                            span,
+                                        })
+                                        .collect(),
+                                ),
+                                span,
+                            },
+                        );
+                    }
+                    let t = self.temp(Type::Error);
+                    self.emit(Inst::ConstInt(t, 0));
+                    return (t, Type::Error);
+                }
                 let (expected_ok, expected_err) = match expected {
                     Some(Type::Result(a, b)) => (Some((**a).clone()), Some((**b).clone())),
                     _ => (None, None),
@@ -6139,6 +6494,11 @@ impl<'a> Lower<'a> {
             }
             _ => {
                 if let Some((decl_owner, _, _)) = self.checker.lookup_method(owner, variant) {
+                    let expected_fn: Option<(Vec<Type>, Type)> = match expected {
+                        Some(Type::Fn(_, ps, r)) if as_value => Some((ps.clone(), (**r).clone())),
+                        _ => None,
+                    };
+                    let parts_owned = parts.to_vec();
                     let owner = &decl_owner;
                     // An async associated fn's expected type is
                     // `Task<Owner<..>>`; unwrap for owner inference.
@@ -6164,6 +6524,10 @@ impl<'a> Lower<'a> {
                             Some(Type::Named(n)) if n.starts_with(&format!("{owner}$")) => {
                                 n.clone()
                             }
+                            Some(Type::Fn(_, _, ret)) if as_value => match &**ret {
+                                Type::Named(n) if n.starts_with(&format!("{owner}$")) => n.clone(),
+                                _ => owner.clone(),
+                            },
                             _ => owner.clone(),
                         },
                     };
@@ -6177,6 +6541,62 @@ impl<'a> Lower<'a> {
                     if let Some((key, sig)) = chosen_overload
                         .or_else(|| self.ensure_method_lowered(owner, variant, &concrete_owner))
                     {
+                        if as_value {
+                            // Closure59-a: associated
+                            // function as a value. Only a
+                            // receiver-less candidate binds;
+                            // a plain method was rejected by
+                            // the checker.
+                            let has_assoc = self
+                                .checker
+                                .method_candidates(owner, variant)
+                                .iter()
+                                .any(|(_, _, hs)| !*hs);
+                            if !has_assoc {
+                                let t = self.temp(Type::Error);
+                                self.emit(Inst::ConstInt(t, 0));
+                                return (t, Type::Error);
+                            }
+                            let (param_tys, ret) = match &expected_fn {
+                                Some((ps, r))
+                                    if sig
+                                        .params
+                                        .iter()
+                                        .any(crate::checker::type_contains_param)
+                                        || crate::checker::type_contains_param(&sig.ret) =>
+                                {
+                                    (ps.clone(), r.clone())
+                                }
+                                _ => (sig.params.clone(), sig.ret.clone()),
+                            };
+                            let fn_ty =
+                                Type::Fn(sig.is_async, param_tys.clone(), Box::new(ret.clone()));
+                            if sig.is_async {
+                                return self.fn_value(&key, fn_ty);
+                            }
+                            return self.wrapper_closure(
+                                Vec::new(),
+                                param_tys,
+                                ret,
+                                fn_ty,
+                                move |_, arg_names| Expr {
+                                    kind: ExprKind::Call(
+                                        Box::new(Expr {
+                                            kind: ExprKind::Qualified(parts_owned),
+                                            span,
+                                        }),
+                                        arg_names
+                                            .iter()
+                                            .map(|n| Expr {
+                                                kind: ExprKind::Name(n.clone()),
+                                                span,
+                                            })
+                                            .collect(),
+                                    ),
+                                    span,
+                                },
+                            );
+                        }
                         let mut arg_temps = Vec::new();
                         for (arg, pty) in args.iter().zip(sig.params.iter()) {
                             arg_temps.push(self.expr(arg, Some(pty)).0);
@@ -6202,7 +6622,21 @@ impl<'a> Lower<'a> {
                         return (t, sig.ret);
                     }
                 }
+                let expected_deref;
+                let expected = match expected {
+                    Some(Type::Ref(_, inner)) => {
+                        expected_deref = (**inner).clone();
+                        Some(&expected_deref)
+                    }
+                    other => other,
+                };
                 let concrete_owner = match expected {
+                    Some(Type::Fn(_, _, ret)) if as_value => match &**ret {
+                        Type::Named(n) if n == owner || n.starts_with(&format!("{owner}$")) => {
+                            n.clone()
+                        }
+                        _ => owner.clone(),
+                    },
                     Some(Type::Named(n)) if n == owner || n.starts_with(&format!("{owner}$")) => {
                         n.clone()
                     }
@@ -6269,6 +6703,38 @@ impl<'a> Lower<'a> {
                     self.emit(Inst::ConstInt(t, 0));
                     return (t, Type::Error);
                 };
+                if as_value && !payload.is_empty() {
+                    // Closure59-a: variant constructor as
+                    // a value under the expected fn type.
+                    let (param_tys, ret) = match expected {
+                        Some(Type::Fn(_, ps, r)) => (ps.clone(), (**r).clone()),
+                        _ => (payload.clone(), Type::Named(concrete_owner.clone())),
+                    };
+                    let fn_ty = Type::Fn(false, param_tys.clone(), Box::new(ret.clone()));
+                    let parts_owned = parts.to_vec();
+                    return self.wrapper_closure(
+                        Vec::new(),
+                        param_tys,
+                        ret,
+                        fn_ty,
+                        move |_, arg_names| Expr {
+                            kind: ExprKind::Call(
+                                Box::new(Expr {
+                                    kind: ExprKind::Qualified(parts_owned),
+                                    span,
+                                }),
+                                arg_names
+                                    .iter()
+                                    .map(|n| Expr {
+                                        kind: ExprKind::Name(n.clone()),
+                                        span,
+                                    })
+                                    .collect(),
+                            ),
+                            span,
+                        },
+                    );
+                }
                 let mut values = Vec::new();
                 for (arg, pty) in args.iter().zip(payload.iter()) {
                     values.push(self.expr(arg, Some(pty)).0);
@@ -6866,6 +7332,110 @@ impl<'a> Lower<'a> {
         self.lifted.push(lifted_fn);
         self.lifted.extend(nested);
         self.closure_box(&wrapper, &[], fn_ty, false)
+    }
+
+    /// Closure59-a: materialise a bound method / associated
+    /// function / variant constructor as a closure value.
+    /// `captures` are already-evaluated temps (the bound
+    /// receiver); `make_body` receives capture names then
+    /// argument names and builds the call expression, so
+    /// dispatch (virtual, dyn, bound, overload) goes through
+    /// exactly the direct-call lowering.
+    fn wrapper_closure(
+        &mut self,
+        captures: Vec<(Temp, Type)>,
+        param_tys: Vec<Type>,
+        ret: Type,
+        fn_ty: Type,
+        make_body: impl FnOnce(&[String], &[String]) -> Expr,
+    ) -> (Temp, Type) {
+        self.lambda_counter += 1;
+        let counter = self.lambda_counter;
+        let mut cap_names: Vec<(String, Type, bool)> = Vec::new();
+        for (i, (t, ty)) in captures.iter().enumerate() {
+            let name = format!("$boundrecv{counter}${i}");
+            let id = self.new_local(ty.clone());
+            self.emit(Inst::StoreLocal(id, *t));
+            self.scopes.last_mut().unwrap().insert(
+                name.clone(),
+                LocalInfo {
+                    id,
+                    ty: ty.clone(),
+                    moved: false,
+                    drop_owned: false,
+                },
+            );
+            cap_names.push((name, ty.clone(), false));
+        }
+        let cap_only: Vec<String> = cap_names.iter().map(|(n, _, _)| n.clone()).collect();
+        let arg_names: Vec<String> = (0..param_tys.len()).map(|i| format!("$a{i}")).collect();
+        let body = make_body(&cap_only, &arg_names);
+        let wrapper = format!("$bound${}${}", self.fn_key, counter);
+        let mut params: Vec<(String, TypeExpr, Span)> = vec![(
+            "$env".to_string(),
+            TypeExpr::Named("Int".into(), Span::default()),
+            Span::default(),
+        )];
+        for pname in &arg_names {
+            params.push((
+                pname.clone(),
+                TypeExpr::Named("Int".into(), Span::default()),
+                Span::default(),
+            ));
+        }
+        let decl = FnDecl {
+            annotations: Vec::new(),
+            defaults: Vec::new(),
+            variadic: false,
+            is_pure: false,
+            is_inline: false,
+            is_noinline: false,
+            is_tailrec: false,
+            is_static: false,
+            requires: Vec::new(),
+            ensures: Vec::new(),
+            generator: GeneratorKind::None,
+            vis: None,
+            is_final: false,
+            is_override: false,
+            name: wrapper.clone(),
+            is_async: false,
+            async_postfix: false,
+            is_init: false,
+            span: Span::default(),
+            type_params: Vec::new(),
+            params,
+            ret: TypeExpr::Named("Int".into(), Span::default()),
+            body: Block {
+                stmts: Vec::new(),
+                tail: Some(Box::new(body)),
+                span: Span::default(),
+            },
+        };
+        let mut sig_params = vec![Type::Int];
+        sig_params.extend(param_tys.iter().cloned());
+        self.checker.fns.insert(
+            wrapper.clone(),
+            crate::checker::FnSig {
+                params: sig_params,
+                ret: ret.clone(),
+                is_async: false,
+            },
+        );
+        let const_exprs = self.const_exprs.clone();
+        let subst = self.subst.clone();
+        let (lifted_fn, nested) = lower_fn(
+            &decl,
+            &wrapper,
+            None,
+            self.checker,
+            &const_exprs,
+            subst,
+            cap_names.clone(),
+        );
+        self.lifted.push(lifted_fn);
+        self.lifted.extend(nested);
+        self.closure_box(&wrapper, &cap_names, fn_ty, false)
     }
 
     fn lambda_expr(
@@ -10556,7 +11126,7 @@ impl<'a> Lower<'a> {
             }
         }
         if let ExprKind::Qualified(parts) = &callee.kind {
-            return self.qualified(span, parts, args, expected);
+            return self.qualified(span, parts, args, expected, false);
         }
         if let ExprKind::Name(name) = &callee.kind {
             if let Some(v) = self.lookup(name) {
@@ -11291,6 +11861,39 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// `head && sub`, computing `sub` only inside the head
+    /// branch (closure59-a: a nested payload pattern must
+    /// not load payload slots of a different variant, whose
+    /// box may be smaller).
+    fn guarded_cond(
+        &mut self,
+        head: Temp,
+        make_sub: impl FnOnce(&mut Self) -> Option<Temp>,
+    ) -> Temp {
+        let result = self.new_local(Type::Bool);
+        let false_t = self.temp(Type::Bool);
+        self.emit(Inst::ConstBool(false_t, false));
+        self.emit(Inst::StoreLocal(result, false_t));
+        let hit_l = self.label("pat_hit");
+        let end_l = self.label("pat_end");
+        self.emit(Inst::BrCond(head, hit_l.clone(), end_l.clone()));
+        self.emit(Inst::Label(hit_l));
+        let value = match make_sub(self) {
+            Some(c) => c,
+            None => {
+                let t = self.temp(Type::Bool);
+                self.emit(Inst::ConstBool(t, true));
+                t
+            }
+        };
+        self.emit(Inst::StoreLocal(result, value));
+        self.emit(Inst::Br(end_l.clone()));
+        self.emit(Inst::Label(end_l));
+        let t = self.temp(Type::Bool);
+        self.emit(Inst::LoadLocal(t, result));
+        t
+    }
+
     /// Condition temp for a pattern, or None if it always matches.
     fn pattern_cond(
         &mut self,
@@ -11301,13 +11904,27 @@ impl<'a> Lower<'a> {
     ) -> Option<Temp> {
         match pattern {
             Pattern::Wildcard | Pattern::Binding(_) => None,
-            Pattern::Variant(vname, _) => {
+            Pattern::Variant(vname, subs) => {
                 if self.class_pattern_target(vname, scrut_ty).is_some() {
                     let source = match scrut_ty.deref_ty() {
                         Type::Named(n) => n,
                         _ => String::new(),
                     };
-                    return Some(self.dynamic_type_matches(scrut_t, &source, vname));
+                    let head = self.dynamic_type_matches(scrut_t, &source, vname);
+                    // Closure59-a: a refutable payload
+                    // sub-pattern runs only after the class
+                    // test passes.
+                    return Some(match subs.first() {
+                        Some(sub) if Self::pattern_may_fail(sub) => {
+                            let sub = sub.clone();
+                            let sub_ty = Type::Named(vname.clone());
+                            self.guarded_cond(head, |this| {
+                                let sub_variants = this.variants_of_ty(&sub_ty);
+                                this.pattern_cond(&sub, scrut_t, &sub_ty, &sub_variants)
+                            })
+                        }
+                        _ => head,
+                    });
                 }
                 // Closure23: a qualified variant pattern
                 // (`v2$Mood::Wild`) matches by its bare
@@ -11322,9 +11939,42 @@ impl<'a> Lower<'a> {
                 self.emit(Inst::FieldLoad(tag, scrut_t, 0, Type::Int));
                 let want = self.temp(Type::Int);
                 self.emit(Inst::ConstInt(want, tag_idx as i64));
-                let c = self.temp(Type::Bool);
-                self.emit(Inst::Bin(c, BinOp::Eq, tag, want, Type::Int));
-                Some(c)
+                let head = self.temp(Type::Bool);
+                self.emit(Inst::Bin(head, BinOp::Eq, tag, want, Type::Int));
+                // Closure59-a: nested payload sub-patterns
+                // (`Some(Some(v))`, `Some(3)`) are tested
+                // only when the tag matches.
+                if !subs.iter().any(Self::pattern_may_fail) {
+                    return Some(head);
+                }
+                let payload: Vec<Type> = variants
+                    .get(tag_idx)
+                    .map(|(_, payload)| payload.clone())
+                    .unwrap_or_default();
+                let subs = subs.clone();
+                Some(self.guarded_cond(head, |this| {
+                    let mut acc: Option<Temp> = None;
+                    for (j, sub) in subs.iter().enumerate() {
+                        if !Self::pattern_may_fail(sub) {
+                            continue;
+                        }
+                        let pty = payload.get(j).cloned().unwrap_or(Type::Error);
+                        let pt = this.temp(pty.clone());
+                        this.emit(Inst::FieldLoad(pt, scrut_t, j + 1, pty.clone()));
+                        let sub_variants = this.variants_of_ty(&pty);
+                        if let Some(c) = this.pattern_cond(sub, pt, &pty, &sub_variants) {
+                            acc = Some(match acc {
+                                None => c,
+                                Some(prev) => {
+                                    let t = this.temp(Type::Bool);
+                                    this.emit(Inst::Bin(t, BinOp::And, prev, c, Type::Bool));
+                                    t
+                                }
+                            });
+                        }
+                    }
+                    acc
+                }))
             }
             Pattern::Literal(lit) => {
                 // Closure50-a: an Int128/UInt128 scrutinee is a
@@ -11582,21 +12232,20 @@ impl<'a> Lower<'a> {
     ) {
         match pattern {
             Pattern::Binding(name) => out.push((name.clone(), scrut_ty.deref_ty())),
-            Pattern::Variant(vname, bindings) => {
+            Pattern::Variant(vname, subs) => {
                 if self.class_pattern_target(vname, scrut_ty).is_some() {
-                    if let Some(b) = bindings.first() {
-                        if b != "_" {
-                            out.push((b.clone(), Type::Named(vname.clone())));
-                        }
+                    if let Some(sub) = subs.first() {
+                        let sub_ty = Type::Named(vname.clone());
+                        let sub_variants = self.variants_of_ty(&sub_ty);
+                        self.pattern_binding_types(sub, &sub_ty, &sub_variants, out);
                     }
                 } else if let Some((_, payload)) = variants
                     .iter()
                     .find(|(n, _)| n == vname.rsplit("::").next().unwrap_or(vname))
                 {
-                    for (b, pty) in bindings.iter().zip(payload.iter()) {
-                        if b != "_" {
-                            out.push((b.clone(), pty.clone()));
-                        }
+                    for (sub, pty) in subs.iter().zip(payload.iter()) {
+                        let sub_variants = self.variants_of_ty(pty);
+                        self.pattern_binding_types(sub, pty, &sub_variants, out);
                     }
                 }
             }
@@ -11659,28 +12308,23 @@ impl<'a> Lower<'a> {
                     self.emit(Inst::StoreLocal(*id, scrut_t));
                 }
             }
-            Pattern::Variant(vname, bindings) => {
+            Pattern::Variant(vname, subs) => {
                 if self.class_pattern_target(vname, scrut_ty).is_some() {
-                    if let Some(b) = bindings.first() {
-                        if b != "_" {
-                            if let Some(id) = locals.get(b) {
-                                self.emit(Inst::StoreLocal(*id, scrut_t));
-                            }
-                        }
+                    if let Some(sub) = subs.first() {
+                        let sub_ty = Type::Named(vname.clone());
+                        let sub_variants = self.variants_of_ty(&sub_ty);
+                        self.extract_pattern(sub, scrut_t, &sub_ty, &sub_variants, locals);
                     }
                 } else if let Some((_, payload)) = variants
                     .iter()
                     .find(|(n, _)| n == vname.rsplit("::").next().unwrap_or(vname))
                     .cloned()
                 {
-                    for (j, (b, pty)) in bindings.iter().zip(payload.iter()).enumerate() {
-                        if b != "_" {
-                            if let Some(id) = locals.get(b) {
-                                let vt = self.temp(pty.clone());
-                                self.emit(Inst::FieldLoad(vt, scrut_t, j + 1, pty.clone()));
-                                self.emit(Inst::StoreLocal(*id, vt));
-                            }
-                        }
+                    for (j, (sub, pty)) in subs.iter().zip(payload.iter()).enumerate() {
+                        let vt = self.temp(pty.clone());
+                        self.emit(Inst::FieldLoad(vt, scrut_t, j + 1, pty.clone()));
+                        let sub_variants = self.variants_of_ty(pty);
+                        self.extract_pattern(sub, vt, pty, &sub_variants, locals);
                     }
                 }
             }
@@ -11776,10 +12420,43 @@ impl<'a> Lower<'a> {
                 None => false,
             },
         };
+        // Closure58-a: mirror the checker's coalesce
+        // inference (`Option::None ?? "fallback"`): the
+        // scrutinee lowers as `Option<inner>` from the
+        // fallback arm / expected type, or the binding
+        // and result slot default to Int and the String
+        // fallback prints as a pointer integer.
+        let scrut_hint = if !borrowed && self.checker.expr_needs_hint(scrutinee) && arms.len() == 2
+        {
+            let some_arm = arms.iter().find(|arm| {
+                matches!(&arm.pattern, Pattern::Variant(name, binds)
+                    if name == "Some" && binds.len() == 1
+                        && matches!(&binds[0], Pattern::Binding(bind)
+                            if matches!(&arm.body, ArmBody::Expr(e)
+                                if matches!(&e.kind, ExprKind::Name(n) if n == bind))))
+            });
+            let none_arm = arms.iter().find(|arm| {
+                matches!(&arm.pattern, Pattern::Variant(name, binds)
+                    if name == "None" && binds.is_empty())
+            });
+            match (some_arm, none_arm) {
+                (Some(_), Some(none_arm)) => expected
+                    .cloned()
+                    .or_else(|| match &none_arm.body {
+                        ArmBody::Expr(e) => self.guess_ty(e),
+                        ArmBody::Block(b) => self.guess_block_ty(b),
+                    })
+                    .filter(|t| *t != Type::Never && *t != Type::Error)
+                    .map(|inner| Type::Option(Box::new(inner))),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let (scrut_t, scrut_raw) = if borrowed {
             self.expr_borrowed(scrutinee)
         } else {
-            self.expr(scrutinee, None)
+            self.expr(scrutinee, scrut_hint.as_ref())
         };
         let scrut_ty = scrut_raw.deref_ty();
         let result_id = self.new_local(Type::Int);
@@ -11835,7 +12512,27 @@ impl<'a> Lower<'a> {
                 self.dyn_lub_expected(&guesses)
             }
         };
-        let mut result_ty: Option<Type> = expected.cloned().or(lub_expected);
+        // Closure58-a: a first arm that needs a hint
+        // lowers against a later arm's guessed type
+        // (mirror of the checker), so the result slot
+        // is not typed from the hint-needing arm.
+        // Merge fix (batch 58): only when some arm actually
+        // needs a hint — otherwise this retyped every match
+        // result slot from the first arm's guess and broke
+        // std/storage execute (CREATE TABLE segfaulted).
+        let any_arm_needs_hint = arms.iter().any(|arm| match &arm.body {
+            ArmBody::Expr(e) => self.checker.expr_needs_hint(e),
+            ArmBody::Block(b) => self.checker.block_needs_hint(b),
+        });
+        let sibling_result = if expected.is_none() && lub_expected.is_none() && any_arm_needs_hint {
+            self.sibling_merged_ty(arms.iter().filter_map(|arm| match &arm.body {
+                ArmBody::Expr(e) => Some(e),
+                ArmBody::Block(b) => b.tail.as_deref(),
+            }))
+        } else {
+            None
+        };
+        let mut result_ty: Option<Type> = expected.cloned().or(lub_expected).or(sibling_result);
         for arm in arms {
             self.restore_moved(&before);
             let arm_l = self.label("arm");
