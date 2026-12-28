@@ -306,7 +306,10 @@ fn mui_color_scheme_light() -> MuiColorScheme {
         on_surface: gfx_rgb(15, 23, 42),
         surface_variant: gfx_rgb(226, 232, 240),
         on_surface_variant: gfx_rgb(71, 85, 105),
-        outline: gfx_rgb(148, 163, 184),
+        // Outline darkened (closure48-c): the old slate-400
+        // measured 2.56:1 on surface, under the 3:1 WCAG
+        // non-text floor for control borders; this is 3.78:1.
+        outline: gfx_rgb(115, 133, 155),
         error: gfx_rgb(220, 38, 38),
         on_error: gfx_rgb(255, 255, 255),
         scrim: gfx_rgb(15, 23, 42)
@@ -320,9 +323,14 @@ fn mui_color_scheme_dark() -> MuiColorScheme {
         on_primary_container: gfx_rgb(219, 234, 254),
         background: gfx_rgb(2, 6, 23),
         on_background: gfx_rgb(226, 232, 240),
-        surface: gfx_rgb(15, 23, 42),
+        // Surface lifted (closure48-c): cards sat only 1.13:1
+        // above the near-black background and read as flat
+        // outlines; 24/36/60 gives 1.30:1 separation while
+        // on_surface stays 12.6:1 and on_surface_variant
+        // 6.0:1 on it (4.9:1 on the lifted variant).
+        surface: gfx_rgb(24, 36, 60),
         on_surface: gfx_rgb(226, 232, 240),
-        surface_variant: gfx_rgb(30, 41, 59),
+        surface_variant: gfx_rgb(38, 52, 74),
         on_surface_variant: gfx_rgb(148, 163, 184),
         outline: gfx_rgb(100, 116, 139),
         error: gfx_rgb(248, 113, 113),
@@ -651,12 +659,52 @@ fn mui_is_dark(app: &MuiApp) -> Bool {
 // WCAG AA for body text on the background, via the accessibility
 // engine's contrast math (per-mille ratio, 4500 = 4.5:1).
 fn mui_theme_contrast_ok(app: &MuiApp) -> Bool {
+    // Every text pair the renderer actually paints (closure48-c
+    // widened this from three pairs: container, error and
+    // variant text were never audited), plus the outline at
+    // the 3:1 non-text floor against both grounds it borders.
     return a11y_meets_aa(app.scheme.on_background,
                          app.scheme.background, false)
         && a11y_meets_aa(app.scheme.on_surface, app.scheme.surface,
                          false)
         && a11y_meets_aa(app.scheme.on_primary, app.scheme.primary,
-                         false);
+                         false)
+        && a11y_meets_aa(app.scheme.on_primary_container,
+                         app.scheme.primary_container, false)
+        && a11y_meets_aa(app.scheme.on_error, app.scheme.error,
+                         false)
+        && a11y_meets_aa(app.scheme.error, app.scheme.surface,
+                         false)
+        && a11y_meets_aa(app.scheme.on_surface_variant,
+                         app.scheme.surface, false)
+        && a11y_meets_aa(app.scheme.on_surface_variant,
+                         app.scheme.surface_variant, false)
+        && a11y_meets_aa(app.scheme.outline, app.scheme.surface,
+                         true)
+        && a11y_meets_aa(app.scheme.outline, app.scheme.background,
+                         true);
+}
+// Pressed-state colour (closure48-c): light themes darken
+// toward black, dark themes lighten toward white, so the
+// label contrast moves the safe way in both (the old fixed
+// darken dropped dark-mode on_primary contrast).
+fn mui_pressed_color(app: &MuiApp, color: Int) -> Int {
+    if app.dark {
+        return gfx_shade(color, 140);
+    }
+    return gfx_shade(color, 0 - 120);
+}
+// Disabled button container/label (closure48-c): a quiet
+// on_surface tint over the surface with a still-readable
+// label (~3.9:1 light), instead of lerping both colours
+// 60% to mid-grey, which measured 2.2:1.
+fn mui_disabled_container(app: &MuiApp) -> Int {
+    return gfx_lerp_color(app.scheme.surface,
+                          app.scheme.on_surface, 140);
+}
+fn mui_disabled_label(app: &MuiApp) -> Int {
+    return gfx_lerp_color(app.scheme.surface,
+                          app.scheme.on_surface, 620);
 }
 
 // --- Typography / text measurement (dp) ---
@@ -697,7 +745,15 @@ fn mui_text_width(app: &MuiApp, text: &String, style: Int) -> Int {
     return mui_px_to_dp(app, px);
 }
 fn mui_line_height(app: &MuiApp, style: Int) -> Int {
-    return mui_max(mui_font_size(app, style) * 7 / 5, 1);
+    // 1.5x the font size (closure48-b). The drawn line box
+    // is 13 units at a scale of 115 milli per font pixel
+    // (mui_render_scale_milli), i.e. 1.495x the font size of
+    // real ink room (Arabic ascenders/dots above, descenders
+    // below). The old 1.4x stepped wrapped lines closer than
+    // the box they draw in, so descenders of one line ran
+    // into the dots/ascenders of the next and the reserved
+    // height understated the drawn height.
+    return mui_max((mui_font_size(app, style) * 3 + 1) / 2, 1);
 }
 // Wrapped height of text in a width: explicit newlines plus
 // soft wraps at the available width.
@@ -716,11 +772,14 @@ fn mui_text_height(app: &MuiApp, text: &String, style: Int,
         i = i + 1;
     }
     if avail_w > 0 {
-        // Real word wrap (closure38-c), matching the renderer;
-        // the old width/available estimate undercounted lines
-        // when words did not pack perfectly.
-        let wrapped = mui_wrap_line_count(app, text, style,
-                                          avail_w);
+        // The renderer's own wrap (closure48-b):
+        // mui_wrap_lines hard-splits a word longer than the
+        // line, so counting with the word-only counter
+        // reserved one line for a long Arabic/Latin word the
+        // renderer then drew on several, capped and
+        // ellipsized inside the too-short node.
+        let wrapped = mui_wrap_lines(app, text, style,
+                                     avail_w).len();
         if wrapped > lines {
             lines = wrapped;
         }
@@ -905,22 +964,25 @@ fn mui_add(app: &mut MuiApp, parent: Int, kind: Int,
     var gap = 0;
     var align = MUI_ALIGN_STRETCH;
     var style = MUI_TEXT_BODY;
+    // Spacing comes from the design tokens (closure48-c) so a
+    // customised token scale reaches new nodes; the defaults
+    // are unchanged (space_md 16 padding, space_sm 8 gaps).
     if kind == MUI_CARD || kind == MUI_DIALOG
         || kind == MUI_BOTTOM_SHEET {
-        padding = 16;
+        padding = app.tokens.space_md;
     }
     if kind == MUI_COLUMN || kind == MUI_FORM || kind == MUI_LIST
         || kind == MUI_CARD || kind == MUI_DIALOG
         || kind == MUI_BOTTOM_SHEET || kind == MUI_DRAWER
         || kind == MUI_MENU {
-        gap = 8;
+        gap = app.tokens.space_sm;
     }
     if kind == MUI_ROW || kind == MUI_APP_BAR {
-        gap = 8;
+        gap = app.tokens.space_sm;
         align = MUI_ALIGN_CENTER;
     }
     if kind == MUI_GRID {
-        gap = 8;
+        gap = app.tokens.space_sm;
     }
     if kind == MUI_BUTTON || kind == MUI_TAB
         || kind == MUI_MENU_ITEM {
@@ -4939,20 +5001,17 @@ fn mui_fit_text(app: &MuiApp, text: &String, style: Int,
     if mui_text_width(app, &ellipsis, style) > max_w {
         return "";
     }
-    let total = gfx_utf8_decode(text).len();
-    var lo = 0;
-    var hi = total;
-    while lo < hi {
-        let mid = (lo + hi + 1) / 2;
-        let cand = text.slice(0, mui_cp_byte_offset(text, mid))
-            + ellipsis;
-        if mui_text_width(app, &cand, style) <= max_w {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    return text.slice(0, mui_cp_byte_offset(text, lo)) + ellipsis;
+    // Cluster-safe fit (closure48-b): the old binary search
+    // cut by codepoint, so it could end the kept text on a
+    // lam whose alef was trimmed (breaking the ligature and
+    // changing the letter's shape), strand a vowel mark, or
+    // split a ZWJ sequence. gfx_ellipsize_milli fits by the
+    // same measured advance and only breaks between
+    // clusters; the pixel budget is the dp budget at the
+    // app density, the scale the renderer draws at.
+    return gfx_ellipsize_milli(
+        text, mui_dp_to_px(app, max_w),
+        mui_render_scale_milli(app, style));
 }
 // Keep the tail visible (text-entry values): leading "…" plus
 // as much of the end as fits max_w dp.
@@ -4965,21 +5024,41 @@ fn mui_fit_text_tail(app: &MuiApp, text: &String, style: Int,
         return mui_copy(text);
     }
     let ellipsis = "…";
-    let total = gfx_utf8_decode(text).len();
+    // Cluster boundaries only (closure48-b): cutting by
+    // codepoint could start the kept tail on a vowel mark
+    // whose letter was trimmed, or on the alef half of a
+    // lam-alef, drawing a different letter than typed.
+    let cps = gfx_utf8_decode(text);
+    var starts: List<Int> = [];
+    var at = 0;
+    while at < cps.len() {
+        starts.push(at);
+        at = gfx_text_cluster_end(&cps, at);
+    }
     var lo = 0;
-    var hi = total;
+    var hi = starts.len();
     while lo < hi {
         let mid = (lo + hi + 1) / 2;
+        let from = if mid == 0 {
+            cps.len()
+        } else {
+            starts[starts.len() - mid]
+        };
         let cand = ellipsis + text.slice(
-            mui_cp_byte_offset(text, total - mid), text.len());
+            mui_cp_byte_offset(text, from), text.len());
         if mui_text_width(app, &cand, style) <= max_w {
             lo = mid;
         } else {
             hi = mid - 1;
         }
     }
+    let from = if lo == 0 {
+        cps.len()
+    } else {
+        starts[starts.len() - lo]
+    };
     return ellipsis + text.slice(
-        mui_cp_byte_offset(text, total - lo), text.len());
+        mui_cp_byte_offset(text, from), text.len());
 }
 // Split into words on spaces/newlines. A newline also yields an
 // empty marker word so paragraph breaks survive wrapping.
@@ -5018,28 +5097,11 @@ fn mui_wrap_line_count(app: &MuiApp, text: &String, style: Int,
     if max_w <= 0 {
         return 1;
     }
-    let words = mui_words(text);
-    var lines = 1;
-    var line = "";
-    var i = 0;
-    while i < words.len() {
-        if words[i].len() == 0 {
-            lines = lines + 1;
-            line = "";
-        } else if line.len() == 0 {
-            line = mui_copy(&words[i]);
-        } else {
-            let cand = line + " " + words[i];
-            if mui_text_width(app, &cand, style) <= max_w {
-                line = cand;
-            } else {
-                lines = lines + 1;
-                line = mui_copy(&words[i]);
-            }
-        }
-        i = i + 1;
-    }
-    return lines;
+    // Count the lines the renderer actually draws
+    // (closure48-b), including hard-split long words; the
+    // old word-only count disagreed with mui_wrap_lines
+    // exactly where a long word needed splitting.
+    return mui_wrap_lines(app, text, style, max_w).len();
 }
 // Draw word-wrapped text in [x, x+w) starting at y, at most
 // max_lines lines. align: 0 start (RTL-aware), 1 centred.
@@ -5170,23 +5232,35 @@ fn mui_wrap_lines(app: &MuiApp, text: &String, style: Int,
                 if mui_text_width(app, &w, style) <= eff_w {
                     line = mui_copy(&w);
                 } else {
-                    // Hard-split an over-long word.
+                    // Hard-split an over-long word between
+                    // clusters (closure48-b): splitting by
+                    // codepoint could strand a vowel mark at
+                    // the start of the next line or break a
+                    // lam-alef across lines, changing the
+                    // letters at the break.
                     let wcps = gfx_utf8_decode(&w);
                     var chunk = "";
                     var ci = 0;
                     while ci < wcps.len() {
-                        let next = chunk
-                            + gfx_utf8_encode_one(wcps[ci]);
+                        let cend = gfx_text_cluster_end(
+                            &wcps, ci);
+                        var cluster = "";
+                        var cj = ci;
+                        while cj < cend {
+                            cluster += gfx_utf8_encode_one(
+                                wcps[cj]);
+                            cj = cj + 1;
+                        }
+                        let next = chunk + cluster;
                         if chunk.len() > 0
                             && mui_text_width(app, &next, style)
                                 > eff_w {
                             lines.push(mui_copy(&chunk));
-                            chunk = gfx_utf8_encode_one(
-                                wcps[ci]);
+                            chunk = cluster;
                         } else {
                             chunk = next;
                         }
-                        ci = ci + 1;
+                        ci = cend;
                     }
                     line = chunk;
                 }
@@ -5240,6 +5314,202 @@ fn mui_stroke_dp(app: &MuiApp, canvas: &mut GfxCanvas, x: Int,
                      mui_max(mui_dp_to_px(app, w), 0),
                      mui_max(mui_dp_to_px(app, h), 0), color,
                      mui_max(mui_dp_to_px(app, 1), 1));
+}
+
+// --- Rounded corners + elevation (closure48-c) ---
+// The tokens always carried radius_sm/md/lg, but the renderer
+// painted square boxes, so every app looked flat and sharp.
+// These helpers give each kind a default radius (an explicit
+// mui_set_radius still wins) and a soft elevation shadow, and
+// are the only shape primitives the dispatch below needs.
+// Elevation levels: 0 none, 1 resting card/button, 2 toast,
+// 3 modal dialog/sheet/menu.
+const MUI_ELEVATION_NONE: Int = 0;
+const MUI_ELEVATION_LOW: Int = 1;
+const MUI_ELEVATION_MEDIUM: Int = 2;
+const MUI_ELEVATION_HIGH: Int = 3;
+
+fn mui_default_radius_dp(app: &MuiApp, kind: Int, h: Int) -> Int {
+    if kind == MUI_BUTTON || kind == MUI_CARD
+        || kind == MUI_DIALOG || kind == MUI_BOTTOM_SHEET
+        || kind == MUI_MENU || kind == MUI_TOAST
+        || mui_is_field_kind(kind) {
+        if kind == MUI_SEARCH_FIELD {
+            return mui_max(h / 2, 0);
+        }
+        return app.tokens.radius_md;
+    }
+    if kind == MUI_BADGE || kind == MUI_PROGRESS
+        || kind == MUI_SWITCH {
+        return mui_max(h / 2, 0);
+    }
+    if kind == MUI_CHECKBOX {
+        return 6;
+    }
+    if kind == MUI_TAB || kind == MUI_MENU_ITEM {
+        return app.tokens.radius_sm;
+    }
+    return 0;
+}
+// Explicit radius (design property) beats the kind default.
+fn mui_node_radius_dp(app: &MuiApp, at: Int) -> Int {
+    if app.nodes[at].radius > 0 {
+        return app.nodes[at].radius;
+    }
+    return mui_default_radius_dp(app, app.nodes[at].kind,
+                                 app.nodes[at].h);
+}
+fn mui_elevation_level(kind: Int, enabled: Bool,
+                       pressed: Bool) -> Int {
+    if kind == MUI_DIALOG || kind == MUI_BOTTOM_SHEET
+        || kind == MUI_MENU {
+        return MUI_ELEVATION_HIGH;
+    }
+    if kind == MUI_TOAST {
+        return MUI_ELEVATION_MEDIUM;
+    }
+    if kind == MUI_CARD || kind == MUI_APP_BAR {
+        return MUI_ELEVATION_LOW;
+    }
+    if kind == MUI_BUTTON && enabled && !pressed {
+        return MUI_ELEVATION_LOW;
+    }
+    return MUI_ELEVATION_NONE;
+}
+// Arc inset (px) for a rounded-rect row: how far the row's
+// span starts from the box edge. Mirrors gfx_fill_rounded_rect.
+fn mui_arc_inset_px(r: Int, h: Int, yy: Int) -> Int {
+    if r <= 0 {
+        return 0;
+    }
+    if yy < r {
+        let dy = r - yy;
+        return r - gfx_isqrt(mui_max(r * r - dy * dy, 0));
+    }
+    if yy >= h - r {
+        let dy = yy - (h - r - 1);
+        return r - gfx_isqrt(mui_max(r * r - dy * dy, 0));
+    }
+    return 0;
+}
+// Rounded fill in dp, one fill_rect span per pixel row (the
+// same per-pixel cost as the square fill it replaces; no
+// per-pixel alpha blend at alpha 255).
+fn mui_fill_rounded_dp(app: &MuiApp, canvas: &mut GfxCanvas,
+                       x: Int, y: Int, w: Int, h: Int,
+                       radius_dp: Int, color: Int) -> Unit {
+    let px = mui_dp_to_px(app, x);
+    let py = mui_dp_to_px(app, y);
+    let pw = mui_max(mui_dp_to_px(app, w), 0);
+    let ph = mui_max(mui_dp_to_px(app, h), 0);
+    if pw <= 0 || ph <= 0 {
+        return;
+    }
+    var r = mui_dp_to_px(app, radius_dp);
+    r = mui_clamp(r, 0, mui_min(pw, ph) / 2);
+    if r <= 0 {
+        canvas.fill_rect(px, py, pw, ph, color);
+        return;
+    }
+    var yy = 0;
+    while yy < ph {
+        let inset = mui_arc_inset_px(r, ph, yy);
+        canvas.fill_rect(px + inset, py + yy,
+                         mui_max(pw - inset * 2, 0), 1, color);
+        yy = yy + 1;
+    }
+}
+// Rounded outline in dp (thickness in dp, grows inward).
+fn mui_stroke_rounded_dp(app: &MuiApp, canvas: &mut GfxCanvas,
+                         x: Int, y: Int, w: Int, h: Int,
+                         radius_dp: Int, color: Int,
+                         thickness_dp: Int) -> Unit {
+    let px = mui_dp_to_px(app, x);
+    let py = mui_dp_to_px(app, y);
+    let pw = mui_max(mui_dp_to_px(app, w), 0);
+    let ph = mui_max(mui_dp_to_px(app, h), 0);
+    let t = mui_max(mui_dp_to_px(app, thickness_dp), 1);
+    if pw <= 0 || ph <= 0 {
+        return;
+    }
+    var r = mui_dp_to_px(app, radius_dp);
+    r = mui_clamp(r, 0, mui_min(pw, ph) / 2);
+    if r <= 0 {
+        canvas.draw_rect(px, py, pw, ph, color, t);
+        return;
+    }
+    var yy = 0;
+    while yy < ph {
+        let inset = mui_arc_inset_px(r, ph, yy);
+        if yy < t || yy >= ph - t {
+            canvas.fill_rect(px + inset, py + yy,
+                             mui_max(pw - inset * 2, 0), 1,
+                             color);
+        } else {
+            canvas.fill_rect(px + inset, py + yy, t, 1, color);
+            canvas.fill_rect(px + pw - inset - t, py + yy, t, 1,
+                             color);
+        }
+        yy = yy + 1;
+    }
+}
+// Soft elevation: a few alpha rows under the bottom edge,
+// narrowing as they fade (fake blur). Only the visible strip
+// is blended, never the area the component itself covers, so
+// a card costs a handful of blended rows per frame. Dark
+// themes get a stronger alpha: black on near-black is faint,
+// and the lifted dark surface does the rest of the work.
+fn mui_draw_elevation(app: &MuiApp, canvas: &mut GfxCanvas,
+                      x: Int, y: Int, w: Int, h: Int,
+                      radius_dp: Int, level: Int) -> Unit {
+    if level <= 0 || w <= 0 || h <= 0 {
+        return;
+    }
+    var rows = 3;
+    var alpha = 34;
+    if level == MUI_ELEVATION_MEDIUM {
+        rows = 5;
+        alpha = 42;
+    } else if level >= MUI_ELEVATION_HIGH {
+        rows = 7;
+        alpha = 52;
+    }
+    if app.dark {
+        alpha = alpha * 8 / 5;
+    }
+    var i = 0;
+    while i < rows {
+        let a = alpha * (rows - i) / rows;
+        let inset = radius_dp * 2 / 3 + i * 2;
+        let sx = mui_dp_to_px(app, x + inset);
+        let sy = mui_dp_to_px(app, y + h + i);
+        let sw = mui_max(mui_dp_to_px(app, w - inset * 2), 0);
+        let sh = mui_max(mui_dp_to_px(app, 1), 1);
+        // Inline black-alpha blend over the pixel list: at
+        // phone density this strip is thousands of pixels per
+        // card, and blend_pixel + gfx_blend call overhead per
+        // pixel would eat the frame budget batch46 won back.
+        let inv = 255 - a;
+        var yy = 0;
+        while yy < sh {
+            let row_y = sy + yy;
+            if row_y >= 0 && row_y < canvas.h {
+                var xx = mui_max(sx, 0);
+                let x_end = mui_min(sx + sw, canvas.w);
+                while xx < x_end {
+                    let at_px = row_y * canvas.w + xx;
+                    let col = canvas.pixels[at_px];
+                    canvas.pixels[at_px] =
+                        ((((col >> 16) & 255) * inv / 255) << 16)
+                        | ((((col >> 8) & 255) * inv / 255) << 8)
+                        | ((col & 255) * inv / 255);
+                    xx = xx + 1;
+                }
+            }
+            yy = yy + 1;
+        }
+        i = i + 1;
+    }
 }
 // Simple geometric icon glyphs in a square box (dp).
 fn mui_draw_icon(app: &MuiApp, canvas: &mut GfxCanvas, icon: Int,
@@ -5328,13 +5598,23 @@ fn mui_draw_icon(app: &MuiApp, canvas: &mut GfxCanvas, icon: Int,
     }
 }
 fn mui_chart_color(app: &MuiApp, index: Int) -> Int {
+    // Dark themes get lifted series colours (closure48-c):
+    // the light palette's green/purple/cyan sit under 3:1 on
+    // the dark surface.
     let slot = index % 6;
     if slot == 0 { return app.scheme.primary; }
-    if slot == 1 { return gfx_rgb(22, 163, 74); }
+    if slot == 1 {
+        return if app.dark { gfx_rgb(74, 222, 128) }
+               else { gfx_rgb(22, 163, 74) };
+    }
     if slot == 2 { return gfx_rgb(234, 179, 8); }
     if slot == 3 { return app.scheme.error; }
-    if slot == 4 { return gfx_rgb(147, 51, 234); }
-    return gfx_rgb(8, 145, 178);
+    if slot == 4 {
+        return if app.dark { gfx_rgb(192, 132, 252) }
+               else { gfx_rgb(147, 51, 234) };
+    }
+    return if app.dark { gfx_rgb(34, 211, 238) }
+           else { gfx_rgb(8, 145, 178) };
 }
 fn mui_render_chart(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
                     x: Int, y: Int, w: Int, h: Int) -> Unit {
@@ -5344,8 +5624,12 @@ fn mui_render_chart(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
     }
     let chart_type = app.nodes[at].value2;
     let count = app.nodes[at].data.len();
-    mui_fill_dp(app, canvas, x, y, w, h, app.scheme.surface);
-    mui_stroke_dp(app, canvas, x, y, w, h, app.scheme.outline);
+    mui_fill_rounded_dp(app, canvas, x, y, w, h,
+                        app.tokens.radius_md, app.scheme.surface);
+    mui_stroke_rounded_dp(
+        app, canvas, x, y, w, h, app.tokens.radius_md,
+        gfx_lerp_color(app.scheme.outline, app.scheme.surface,
+                       450), 1);
     if count == 0 {
         mui_draw_centered(app, canvas, x, y, w, h, &"No data",
                           app.scheme.on_surface_variant,
@@ -5469,10 +5753,17 @@ fn mui_render_node(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
     if w <= 0 || h <= 0 {
         return;
     }
-    let fg = mui_maybe_disabled(mui_resolved_fg(app, id),
+    var fg = mui_maybe_disabled(mui_resolved_fg(app, id),
                                 enabled);
-    let bg = mui_maybe_disabled(mui_resolved_bg(app, id),
+    var bg = mui_maybe_disabled(mui_resolved_bg(app, id),
                                 enabled);
+    // Disabled button: quiet container + readable label
+    // (closure48-c), not both colours greyed to 2.2:1.
+    if kind == MUI_BUTTON && !enabled {
+        bg = mui_disabled_container(app);
+        fg = mui_disabled_label(app);
+    }
+    let radius = mui_node_radius_dp(app, at);
     let outline = mui_maybe_disabled(app.scheme.outline,
                                      enabled);
     let primary = mui_maybe_disabled(app.scheme.primary,
@@ -5508,6 +5799,13 @@ fn mui_render_node(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
             mui_max(mui_dp_to_px(app, h), 0),
             mui_dp_to_px(app, app.nodes[at].radius),
             shadow_color, 70);
+    } else {
+        // Default elevation (closure48-c) when the node has
+        // no explicit shadow of its own.
+        mui_draw_elevation(
+            app, canvas, x, y, w, h, radius,
+            mui_elevation_level(kind, enabled,
+                                app.pressed_id == id));
     }
     if kind == MUI_TEXT || kind == MUI_LABEL || kind == MUI_RICH_TEXT
         || kind == MUI_SELECTABLE_TEXT {
@@ -5548,7 +5846,9 @@ fn mui_render_node(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
             li2 = li2 + 1;
         }
         if kind == MUI_SELECTABLE_TEXT && app.focus_id == id {
-            mui_stroke_dp(app, canvas, x, y, w, h, primary);
+            mui_stroke_rounded_dp(app, canvas, x, y, w, h,
+                                  app.tokens.radius_sm, primary,
+                                  2);
         }
     } else if kind == MUI_ICON {
         mui_draw_icon(app, canvas, icon, x, y, mui_min(w, h),
@@ -5581,10 +5881,22 @@ fn mui_render_node(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
     } else if kind == MUI_BUTTON {
         var fill = bg;
         if app.pressed_id == id && enabled {
-            fill = gfx_shade(bg, 0 - 60);
+            // Pressed sinks: stronger shade, elevation gone
+            // (mui_elevation_level), direction theme-aware.
+            fill = mui_pressed_color(app, bg);
         }
-        mui_fill_dp(app, canvas, x, y, w, h, fill);
-        mui_stroke_dp(app, canvas, x, y, w, h, outline);
+        mui_fill_rounded_dp(app, canvas, x, y, w, h, radius,
+                            fill);
+        if !enabled {
+            // No hard outline on a disabled button; the
+            // container tint already separates it.
+        } else if app.nodes[at].bg >= 0 {
+            // Custom-coloured (secondary) buttons keep a
+            // defining outline; primary buttons do not need
+            // the grey frame the old renderer always drew.
+            mui_stroke_rounded_dp(app, canvas, x, y, w, h,
+                                  radius, outline, 1);
+        }
         if icon != MUI_ICON_NONE {
             if app.rtl {
                 mui_draw_icon(app, canvas, icon, x + w - 32,
@@ -5604,14 +5916,19 @@ fn mui_render_node(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
                               fg, text_style);
         }
     } else if mui_is_field_kind(kind) {
-        mui_fill_dp(app, canvas, x, y, w, h, bg);
+        mui_fill_rounded_dp(app, canvas, x, y, w, h, radius,
+                            bg);
         var edge = outline;
+        var edge_w = 1;
         if app.nodes[at].error.len() > 0 {
             edge = app.scheme.error;
+            edge_w = 2;
         } else if app.focus_id == id {
             edge = primary;
+            edge_w = 2;
         }
-        mui_stroke_dp(app, canvas, x, y, w, h, edge);
+        mui_stroke_rounded_dp(app, canvas, x, y, w, h, radius,
+                              edge, edge_w);
         // Text area inside the field padding; in RTL the icon
         // sits at the right (start) and text is right-aligned
         // (closure38-c: label/hint/value were left-aligned in
@@ -5700,10 +6017,13 @@ fn mui_render_node(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
         let box_y = y + (h - box) / 2;
         let box_x = if app.rtl { x + w - box } else { x };
         if kind == MUI_CHECKBOX {
-            mui_fill_dp(app, canvas, box_x, box_y, box, box,
-                        if app.nodes[at].checked { primary } else { bg });
-            mui_stroke_dp(app, canvas, box_x, box_y, box, box,
-                          if app.nodes[at].checked { primary } else { outline });
+            mui_fill_rounded_dp(
+                app, canvas, box_x, box_y, box, box, radius,
+                if app.nodes[at].checked { primary } else { bg });
+            mui_stroke_rounded_dp(
+                app, canvas, box_x, box_y, box, box, radius,
+                if app.nodes[at].checked { primary }
+                else { outline }, 1);
             if app.nodes[at].checked {
                 mui_draw_icon(app, canvas, MUI_ICON_CHECK, box_x + 3,
                               box_y + 3, box - 6,
@@ -5738,19 +6058,42 @@ fn mui_render_node(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
         let track_h = 32;
         let track_y = y + (h - track_h) / 2;
         let track_x = if app.rtl { x + w - track_w } else { x };
-        mui_fill_dp(app, canvas, track_x, track_y, track_w, track_h,
-                    if app.nodes[at].checked { primary }
-                    else { app.scheme.surface_variant });
-        mui_stroke_dp(app, canvas, track_x, track_y, track_w, track_h,
-                      outline);
+        mui_fill_rounded_dp(
+            app, canvas, track_x, track_y, track_w, track_h,
+            track_h / 2,
+            if app.nodes[at].checked { primary }
+            else { app.scheme.surface_variant });
+        if !app.nodes[at].checked {
+            mui_stroke_rounded_dp(app, canvas, track_x, track_y,
+                                  track_w, track_h,
+                                  track_h / 2, outline, 1);
+        }
         var thumb_x = track_x + 4;
         if app.nodes[at].checked != app.rtl {
             thumb_x = track_x + track_w - 28;
         }
+        // Thumb shadow + ring so it reads as a raised knob
+        // on both track colours.
         canvas.fill_circle(mui_dp_to_px(app, thumb_x + 12),
-                           mui_dp_to_px(app, y + h / 2),
+                           mui_dp_to_px(app, y + h / 2 + 1),
                            mui_dp_to_px(app, 12),
-                           app.scheme.surface);
+                           gfx_lerp_color(
+                               app.scheme.surface_variant,
+                               GFX_BLACK, 350));
+        // Knob stays light in dark mode when on (the dark
+        // surface colour read as a hole in the track).
+        canvas.fill_circle(
+            mui_dp_to_px(app, thumb_x + 12),
+            mui_dp_to_px(app, y + h / 2),
+            mui_dp_to_px(app, 12),
+            if app.dark && app.nodes[at].checked {
+                app.scheme.on_surface
+            } else {
+                app.scheme.surface
+            });
+        canvas.draw_circle(mui_dp_to_px(app, thumb_x + 12),
+                           mui_dp_to_px(app, y + h / 2),
+                           mui_dp_to_px(app, 12), outline);
         let label_w = mui_max(w - track_w - 12, 1);
         let label_x = if app.rtl { x } else { x + track_w + 8 };
         mui_draw_fitted(app, canvas, label_x,
@@ -5760,17 +6103,24 @@ fn mui_render_node(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
                         text_style);
     } else if kind == MUI_SLIDER {
         let cy = y + h / 2;
-        mui_fill_dp(app, canvas, x, cy - 2, w, 4,
-                    app.scheme.surface_variant);
+        mui_fill_rounded_dp(app, canvas, x, cy - 3, w, 6, 3,
+                            app.scheme.surface_variant);
         let span = mui_max(app.nodes[at].max_value - app.nodes[at].min_value, 1);
         let frac_w = (app.nodes[at].value - app.nodes[at].min_value) * w / span;
         let thumb_x = if app.rtl { x + w - frac_w } else { x + frac_w };
         if app.rtl {
-            mui_fill_dp(app, canvas, thumb_x, cy - 2, frac_w, 4,
-                        primary);
+            mui_fill_rounded_dp(app, canvas, thumb_x, cy - 3,
+                                frac_w, 6, 3, primary);
         } else {
-            mui_fill_dp(app, canvas, x, cy - 2, frac_w, 4, primary);
+            mui_fill_rounded_dp(app, canvas, x, cy - 3, frac_w,
+                                6, 3, primary);
         }
+        canvas.fill_circle(mui_dp_to_px(app, thumb_x),
+                           mui_dp_to_px(app, cy + 1),
+                           mui_dp_to_px(app, 10),
+                           gfx_lerp_color(
+                               app.scheme.surface_variant,
+                               GFX_BLACK, 350));
         canvas.fill_circle(mui_dp_to_px(app, thumb_x),
                            mui_dp_to_px(app, cy),
                            mui_dp_to_px(app, 10), primary);
@@ -5781,12 +6131,21 @@ fn mui_render_node(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
     } else if kind == MUI_CARD || kind == MUI_DIALOG
         || kind == MUI_BOTTOM_SHEET || kind == MUI_MENU
         || kind == MUI_DRAWER {
-        mui_fill_dp(app, canvas, x, y, w, h, bg);
-        mui_stroke_dp(app, canvas, x, y, w, h, outline);
+        let card_radius = if kind == MUI_DRAWER { 0 }
+                          else { radius };
+        mui_fill_rounded_dp(app, canvas, x, y, w, h,
+                            card_radius, bg);
+        // Hairline in a softened outline: elevation does the
+        // separation now, the border only defines the edge
+        // (in dark mode the lifted surface needs it least).
+        mui_stroke_rounded_dp(
+            app, canvas, x, y, w, h, card_radius,
+            gfx_lerp_color(outline, bg, 450), 1);
         if kind == MUI_BOTTOM_SHEET {
-            // Drag handle.
-            mui_fill_dp(app, canvas, x + (w - 40) / 2, y + 6, 40, 4,
-                        outline);
+            // Drag handle (pill).
+            mui_fill_rounded_dp(app, canvas, x + (w - 40) / 2,
+                                y + 6, 40, 4, 2,
+                                app.scheme.on_surface_variant);
         }
         if kind == MUI_DIALOG && app.nodes[at].text.len() > 0 {
             mui_draw_fitted(app, canvas, x + padding, y + padding,
@@ -5796,7 +6155,8 @@ fn mui_render_node(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
         }
     } else if kind == MUI_APP_BAR {
         mui_fill_dp(app, canvas, x, y, w, h, bg);
-        mui_fill_dp(app, canvas, x, y + h - 1, w, 1, outline);
+        mui_fill_dp(app, canvas, x, y + h - 1, w, 1,
+                    gfx_lerp_color(outline, bg, 500));
         if app.nodes[at].text.len() > 0 {
             // Title sits after any leading action children.
             let title = mui_fit_text(app, &app.nodes[at].text,
@@ -5825,11 +6185,15 @@ fn mui_render_node(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
         }
     } else if kind == MUI_TAB_BAR || kind == MUI_NAVIGATION_BAR {
         mui_fill_dp(app, canvas, x, y, w, h, bg);
-        mui_fill_dp(app, canvas, x, y, w, 1, outline);
+        mui_fill_dp(app, canvas, x, y, w, 1,
+                    gfx_lerp_color(outline, bg, 500));
     } else if kind == MUI_TAB {
         if app.nodes[at].selected {
-            mui_fill_dp(app, canvas, x, y, w, h, bg);
-            mui_fill_dp(app, canvas, x, y, w, 3, primary);
+            // Inset pill indicator (closure48-c) instead of a
+            // full-bleed block with a top bar.
+            mui_fill_rounded_dp(app, canvas, x + 4, y + 4,
+                                mui_max(w - 8, 0),
+                                mui_max(h - 8, 0), radius, bg);
         }
         if icon != MUI_ICON_NONE {
             mui_draw_icon(app, canvas, icon, x + (w - 24) / 2,
@@ -5841,9 +6205,11 @@ fn mui_render_node(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
                               fg, text_style);
         }
     } else if kind == MUI_MENU_ITEM {
-        if app.pressed_id == id {
-            mui_fill_dp(app, canvas, x, y, w, h,
-                        app.scheme.surface_variant);
+        if app.pressed_id == id || app.nodes[at].selected {
+            mui_fill_rounded_dp(app, canvas, x + 4, y + 2,
+                                mui_max(w - 8, 0),
+                                mui_max(h - 4, 0), radius,
+                                app.scheme.surface_variant);
         }
         let item_y = y + (h - mui_line_height(app, text_style)) / 2;
         if icon != MUI_ICON_NONE {
@@ -5866,7 +6232,8 @@ fn mui_render_node(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
                             &app.nodes[at].text, fg, text_style);
         }
     } else if kind == MUI_TOAST {
-        mui_fill_dp(app, canvas, x, y, w, h, bg);
+        mui_fill_rounded_dp(app, canvas, x, y, w, h, radius,
+                            bg);
         let toast_lines = mui_wrap_line_count(
             app, &app.nodes[at].text, MUI_TEXT_BODY,
             mui_max(w - 32, 1));
@@ -5891,23 +6258,25 @@ fn mui_render_node(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
         mui_draw_centered(app, canvas, x, y, w, h, &app.nodes[at].text, fg,
                           MUI_TEXT_SUBTITLE);
     } else if kind == MUI_BADGE {
-        mui_fill_dp(app, canvas, x, y, w, h, bg);
+        mui_fill_rounded_dp(app, canvas, x, y, w, h, radius,
+                            bg);
         let shown = mui_badge_text(app, id);
         mui_draw_centered(app, canvas, x, y, w, h, &shown, fg,
                           MUI_TEXT_CAPTION);
     } else if kind == MUI_PROGRESS {
-        mui_fill_dp(app, canvas, x, y, w, h,
-                    app.scheme.surface_variant);
+        mui_fill_rounded_dp(app, canvas, x, y, w, h, radius,
+                            app.scheme.surface_variant);
         if app.nodes[at].indeterminate {
             // A segment sweeping with the app clock.
             let seg = mui_max(w / 3, 1);
             let phase = (app.time_ms / 10) % mui_max(w + seg, 1);
-            mui_fill_dp(app, canvas, x + phase - seg, y, seg, h,
-                        primary);
+            mui_fill_rounded_dp(app, canvas, x + phase - seg, y,
+                                seg, h, radius, primary);
         } else if app.nodes[at].value > 0 {
             let fill_w = app.nodes[at].value * w / 100;
             let fill_x = if app.rtl { x + w - fill_w } else { x };
-            mui_fill_dp(app, canvas, fill_x, y, fill_w, h, primary);
+            mui_fill_rounded_dp(app, canvas, fill_x, y, fill_w,
+                                h, radius, primary);
         }
     } else if kind == MUI_CHART {
         mui_render_chart(app, id, canvas, x, y, w, h);
@@ -5949,7 +6318,11 @@ fn mui_render_node(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
                               MUI_TEXT_CAPTION);
         }
     } else if kind == MUI_DIVIDER {
-        mui_fill_dp(app, canvas, x, y, w, mui_max(h, 1), outline);
+        // Decorative hairline: softened outline, not the full
+        // control-border colour.
+        mui_fill_dp(app, canvas, x, y, w, mui_max(h, 1),
+                    gfx_lerp_color(outline,
+                                   app.scheme.background, 450));
     } else if kind == MUI_SPACER {
         // Invisible by design.
     } else if kind == MUI_CANVAS_NODE || kind == MUI_VIDEO_NODE
@@ -5995,17 +6368,28 @@ fn mui_render_node(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
         mui_stroke_dp(app, canvas, x, y, w, h, outline);
     } else if kind == MUI_PANEL || kind == MUI_SHEET
         || kind == MUI_CONTEXT_MENU {
-        gfx_fill_rounded_rect(canvas, mui_dp_to_px(app, x),
-                              mui_dp_to_px(app, y),
-                              mui_max(mui_dp_to_px(app, w), 0),
-                              mui_max(mui_dp_to_px(app, h), 0),
-                              mui_dp_to_px(app,
-                                           app.nodes[at].radius),
-                              bg, app.nodes[at].opacity);
-        mui_stroke_dp(app, canvas, x, y, w, h, outline);
+        gfx_fill_rounded_rect(
+            canvas, mui_dp_to_px(app, x), mui_dp_to_px(app, y),
+            mui_max(mui_dp_to_px(app, w), 0),
+            mui_max(mui_dp_to_px(app, h), 0),
+            mui_dp_to_px(app, if app.nodes[at].radius > 0 {
+                                  app.nodes[at].radius
+                              } else {
+                                  app.tokens.radius_md
+                              }),
+            bg, app.nodes[at].opacity);
+        mui_stroke_rounded_dp(
+            app, canvas, x, y, w, h,
+            if app.nodes[at].radius > 0 {
+                app.nodes[at].radius
+            } else {
+                app.tokens.radius_md
+            },
+            gfx_lerp_color(outline, bg, 450), 1);
         if kind == MUI_SHEET {
-            mui_fill_dp(app, canvas, x + (w - 40) / 2, y + 6, 40, 4,
-                        outline);
+            mui_fill_rounded_dp(app, canvas, x + (w - 40) / 2,
+                                y + 6, 40, 4, 2,
+                                app.scheme.on_surface_variant);
         }
     } else if kind == MUI_LIST || kind == MUI_LIST_VIEW {
         // Divider lines between rows are drawn by row bounds.
@@ -6021,13 +6405,26 @@ fn mui_render_node(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
             canvas, mui_dp_to_px(app, x), mui_dp_to_px(app, y),
             mui_max(mui_dp_to_px(app, w), 0),
             mui_max(mui_dp_to_px(app, h), 0),
-            mui_dp_to_px(app, app.nodes[at].radius), border_color,
+            mui_dp_to_px(app, radius), border_color,
             mui_max(mui_dp_to_px(app, app.nodes[at].border_w), 1));
     }
-    // Focus outline for interactive nodes.
-    if app.focus_id == id
-        && (mui_is_interactive_kind(kind) || app.nodes[at].clickable) {
-        mui_stroke_dp(app, canvas, x, y, w, h, primary);
+    // Focus outline for interactive nodes: a 2dp rounded ring
+    // following the node's own corners (closure48-c; the old
+    // square 1dp stroke cut across rounded fills). On a
+    // primary button the ring is on_primary so it stays
+    // visible against the fill; fields already show focus in
+    // their border, so they are skipped here.
+    if app.focus_id == id && enabled
+        && (mui_is_interactive_kind(kind) || app.nodes[at].clickable)
+        && !mui_is_field_kind(kind) {
+        mui_stroke_rounded_dp(
+            app, canvas, x, y, w, h,
+            mui_min(radius, app.tokens.radius_md),
+            if kind == MUI_BUTTON && app.nodes[at].bg < 0 {
+                app.scheme.on_primary
+            } else {
+                primary
+            }, 2);
     }
     // Children, except overlays (rendered in the overlay pass).
     let children = mui_children(app, id);

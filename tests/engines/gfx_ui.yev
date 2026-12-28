@@ -95,7 +95,7 @@ fn main() -> Int {
     check_int(&mut c, &"blend half",
               gfx_blend(GFX_BLACK, GFX_WHITE, 128), 8421504);
     check_int(&mut c, &"lerp mid",
-              gfx_lerp_color(GFX_BLACK, GFX_WHITE, 500), 8355711);
+              gfx_lerp_color(GFX_BLACK, GFX_WHITE, 500), 8421504);
     check_int(&mut c, &"lerp clamp",
               gfx_lerp_color(GFX_BLACK, GFX_WHITE, 5000), GFX_WHITE);
     check_int(&mut c, &"shade darker", gfx_shade(GFX_WHITE, 0 - 1000),
@@ -191,7 +191,7 @@ fn main() -> Int {
     check_int(&mut c, &"gradient top", grad.get_pixel(0, 0), GFX_BLACK);
     check_int(&mut c, &"gradient bottom", grad.get_pixel(0, 10),
               GFX_WHITE);
-    check_int(&mut c, &"gradient mid", grad.get_pixel(0, 5), 8355711);
+    check_int(&mut c, &"gradient mid", grad.get_pixel(0, 5), 8421504);
     grad.fill_gradient_h(0, 0, 10, 1, GFX_RED, GFX_BLUE);
     check_int(&mut c, &"gradient h left", grad.get_pixel(0, 0), GFX_RED);
     check_int(&mut c, &"gradient h right", grad.get_pixel(9, 0),

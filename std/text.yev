@@ -1452,6 +1452,56 @@ fn text_title_case(s: &String) -> String {
     }
     return text_join_pieces(pieces);
 }
+// Title case for real words (batch48-d addition; the
+// Python-quirk text_title_case above stays for callers who
+// pinned it). An apostrophe inside a word does not start a
+// new word: "don't" -> "Don't", "o'brien" -> "O'Brien"
+// (single-letter prefix before the apostrophe capitalises
+// the next letter), "mary-jane watson" -> "Mary-Jane
+// Watson". ASCII letters are cased; other bytes (Arabic,
+// accented) pass through unchanged and count as word
+// characters, so they never trigger a capital after them.
+fn text_title_case_words(s: &String) -> String {
+    var pieces: List<String> = [];
+    var word_len = 0;
+    var after_apos = false;
+    var apos_word_len = 0;
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        let alpha = (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122);
+        if alpha {
+            if word_len == 0
+                || (after_apos && apos_word_len == 1) {
+                pieces.push(byte_string(text_upper_byte(b)));
+            } else {
+                pieces.push(byte_string(text_lower_byte(b)));
+            }
+            word_len = word_len + 1;
+            after_apos = false;
+        } else if b == 39 && word_len > 0
+            && i + 1 < s.len()
+            && ((s.byte_at(i + 1) >= 65
+                    && s.byte_at(i + 1) <= 90)
+                || (s.byte_at(i + 1) >= 97
+                    && s.byte_at(i + 1) <= 122)) {
+            pieces.push("'");
+            after_apos = true;
+            apos_word_len = word_len;
+        } else {
+            pieces.push(s.slice(i, i + 1));
+            if b >= 128 {
+                word_len = word_len + 1;
+            } else {
+                word_len = 0;
+            }
+            after_apos = false;
+        }
+        i = i + 1;
+    }
+    return text_join_pieces(pieces);
+}
 fn text_swap_case(s: &String) -> String {
     var pieces: List<String> = [];
     var i = 0;
