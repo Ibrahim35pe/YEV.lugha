@@ -170,6 +170,8 @@ fn normalize_permission(name: &str) -> String {
         "photo_library" | "photos_library" | "media_images" => "photos".to_string(),
         "record_audio" | "mic" => "microphone".to_string(),
         "face_id" | "fingerprint" => "biometrics".to_string(),
+        "heart_rate" | "body_sensor" => "body_sensors".to_string(),
+        "step_counter" | "activity" => "activity_recognition".to_string(),
         "network" => "internet".to_string(),
         "haptics" | "vibrate" => "vibration".to_string(),
         _ => n,
@@ -248,9 +250,14 @@ pub fn permission_info(name: &str) -> Option<PermissionInfo> {
             // needs BLUETOOTH_ADMIN: a declared "bluetooth"
             // app could never scan. Legacy pair is capped
             // with maxSdkVersion in the manifest writer.
+            // closure62-d: ADVERTISE was still missing --
+            // yev_hs_permission checks it for the
+            // advertise variant (API 31+), so a declared
+            // "bluetooth" app could never advertise.
             android: &[
                 "android.permission.BLUETOOTH_SCAN",
                 "android.permission.BLUETOOTH_CONNECT",
+                "android.permission.BLUETOOTH_ADVERTISE",
                 "android.permission.BLUETOOTH",
                 "android.permission.BLUETOOTH_ADMIN",
             ],
@@ -310,6 +317,28 @@ pub fn permission_info(name: &str) -> Option<PermissionInfo> {
             android: &["android.permission.VIBRATE"],
             ios_usage_key: None,
             implied_data: None,
+            dangerous: false,
+        },
+        // closure61-d: the bridge's permission-gated
+        // sensors (heart rate / step counter,
+        // yev_sens_permission) check BODY_SENSORS /
+        // ACTIVITY_RECOGNITION, but the permission table
+        // had no way to declare either -- an app using
+        // them could never be granted, and declaring
+        // "body_sensors" was refused as unknown.
+        "body_sensors" => PermissionInfo {
+            android: &["android.permission.BODY_SENSORS"],
+            ios_usage_key: Some("NSMotionUsageDescription"),
+            implied_data: Some("health"),
+            dangerous: false,
+        },
+        "activity_recognition" => PermissionInfo {
+            // Runtime permission from API 29; unknown
+            // (ignored) below that, where step counting
+            // needs no grant.
+            android: &["android.permission.ACTIVITY_RECOGNITION"],
+            ios_usage_key: Some("NSMotionUsageDescription"),
+            implied_data: Some("health"),
             dangerous: false,
         },
         "background_location" => PermissionInfo {
@@ -450,6 +479,46 @@ fn strip_comment(line: &str) -> &str {
     line
 }
 
+/// Decode one TOML basic-string escape (the char after
+/// the backslash is consumed here). closure62-d: only
+/// \n \t \r were decoded, so a hand-written
+/// name = "\u0645\u0647\u0627\u0645\u064a" generated an
+/// app literally named "u0645u0647..." and \b/\f lost
+/// their backslash. Invalid escapes keep the escaped
+/// char (the previous lenient behaviour); a malformed
+/// \u keeps the 'u' rather than inventing a character.
+fn toml_escape_char(chars: &mut std::str::Chars<'_>) -> char {
+    match chars.next() {
+        Some('n') => '\n',
+        Some('t') => '\t',
+        Some('r') => '\r',
+        Some('b') => '\u{0008}',
+        Some('f') => '\u{000c}',
+        Some(kind @ ('u' | 'U')) => {
+            let digits = if kind == 'u' { 4 } else { 8 };
+            let mut value: u32 = 0;
+            let mut read = 0;
+            for _ in 0..digits {
+                match chars.clone().next().and_then(|c| c.to_digit(16)) {
+                    Some(d) => {
+                        value = value * 16 + d;
+                        read += 1;
+                        chars.next();
+                    }
+                    None => break,
+                }
+            }
+            if read == digits {
+                char::from_u32(value).unwrap_or(kind)
+            } else {
+                kind
+            }
+        }
+        Some(other) => other,
+        None => '\\',
+    }
+}
+
 fn toml_string(v: &str) -> String {
     let v = v.trim();
     if v.len() >= 2 && v.starts_with('\'') && v.ends_with('\'') {
@@ -461,13 +530,7 @@ fn toml_string(v: &str) -> String {
         let mut chars = inner.chars();
         while let Some(c) = chars.next() {
             if c == '\\' {
-                match chars.next() {
-                    Some('n') => out.push('\n'),
-                    Some('t') => out.push('\t'),
-                    Some('r') => out.push('\r'),
-                    Some(other) => out.push(other),
-                    None => out.push('\\'),
-                }
+                out.push(toml_escape_char(&mut chars));
             } else {
                 out.push(c);
             }
@@ -490,23 +553,16 @@ fn toml_string_list(v: &str) -> Vec<String> {
     }
     let inner = &v[1..v.len() - 1];
     let mut out = Vec::new();
-    let mut chars = inner.chars().peekable();
+    let mut chars = inner.chars();
     while let Some(c) = chars.next() {
         if c == '"' || c == '\'' {
             let quote = c;
             let mut item = String::new();
-            let mut escaped = false;
-            for c in chars.by_ref() {
-                if escaped {
-                    item.push(match c {
-                        'n' => '\n',
-                        't' => '\t',
-                        'r' => '\r',
-                        other => other,
-                    });
-                    escaped = false;
-                } else if c == '\\' && quote == '"' {
-                    escaped = true;
+            while let Some(c) = chars.next() {
+                if c == '\\' && quote == '"' {
+                    // closure62-d: same escape decoding
+                    // as toml_string (\uXXXX included).
+                    item.push(toml_escape_char(&mut chars));
                 } else if c == quote {
                     break;
                 } else {
@@ -750,11 +806,28 @@ fn json_string_list(items: &[String]) -> String {
 // ---------------------------------------------------------------------
 
 fn dedup_permissions(cfg: &MobileConfig) -> Vec<&Permission> {
-    let mut seen = BTreeSet::new();
-    cfg.permissions
-        .iter()
-        .filter(|p| seen.insert(p.name.clone()))
-        .collect()
+    // closure61-d: dedup keyed on the raw declared name,
+    // so aliases of one permission ("mic" +
+    // "microphone", "location" + "location_precise")
+    // both reached the manifest and emitted duplicate
+    // <uses-permission> entries. Key on the normalized
+    // name, keeping a declaration that carries a reason.
+    let mut out: Vec<&Permission> = Vec::new();
+    for perm in &cfg.permissions {
+        let key = normalize_permission(&perm.name);
+        match out
+            .iter()
+            .position(|p| normalize_permission(&p.name) == key)
+        {
+            Some(at) => {
+                if out[at].reason.trim().is_empty() && !perm.reason.trim().is_empty() {
+                    out[at] = perm;
+                }
+            }
+            None => out.push(perm),
+        }
+    }
+    out
 }
 
 /// Refuse to generate platform files from declarations that would
@@ -918,6 +991,11 @@ fn android_features(cfg: &MobileConfig) -> Vec<&'static str> {
                 "android.hardware.bluetooth_le",
             ],
             "nfc" => &["android.hardware.nfc"],
+            "body_sensors" => &["android.hardware.sensor.heartrate"],
+            "activity_recognition" => &[
+                "android.hardware.sensor.stepcounter",
+                "android.hardware.sensor.stepdetector",
+            ],
             _ => &[],
         };
         for feature in implied {
@@ -955,6 +1033,11 @@ fn android_manifest_version(cfg: &MobileConfig, version_code: u32, version_name:
         cfg.min_android_sdk(),
         cfg.target_android_sdk()
     ));
+    // closure61-d: distinct declarations can still share
+    // one Android permission (location +
+    // location_approximate both emit COARSE); emit each
+    // Android permission once.
+    let mut emitted_android_perms = BTreeSet::new();
     for perm in dedup_permissions(cfg) {
         let Some(info) = permission_info(&perm.name) else {
             continue;
@@ -973,6 +1056,9 @@ fn android_manifest_version(cfg: &MobileConfig, version_code: u32, version_name:
             continue;
         }
         for android_perm in info.android {
+            if !emitted_android_perms.insert(*android_perm) {
+                continue;
+            }
             // closure54-d: legacy permissions are capped
             // at the last API that uses them, so a modern
             // target does not request obsolete grants.
@@ -1008,8 +1094,19 @@ fn android_manifest_version(cfg: &MobileConfig, version_code: u32, version_name:
         "        <activity android:name=\"{}.YevLauncher\"\n            android:exported=\"true\"\n            android:theme=\"@style/YevTheme\">\n            <intent-filter>\n                <action android:name=\"android.intent.action.MAIN\" />\n                <category android:name=\"android.intent.category.LAUNCHER\" />\n            </intent-filter>\n        </activity>\n",
         xml_escape(app_id)
     ));
+    // closure61-d: configChanges also covers keyboard|
+    // navigation -- attaching a Bluetooth keyboard (or a
+    // d-pad/trackball appearing) otherwise recreated the
+    // activity, joining the bridge thread and rebuilding
+    // the app mid-session; the YEV canvas handles the
+    // resize through the existing insets/size path.
+    // closure62-d: mcc|mnc|touchscreen were still
+    // missing -- a SIM swap / carrier change (mcc/mnc)
+    // or a stylus/touchscreen change recreated the
+    // activity the same way. All three are API 1
+    // configChanges values, safe at minSdk 21.
     out.push_str(&format!(
-        "        <activity android:name=\"{}.YevActivity\"\n            android:exported=\"true\"\n            android:launchMode=\"singleTop\"\n            android:windowLayoutInDisplayCutoutMode=\"shortEdges\"\n            android:windowSoftInputMode=\"adjustResize\"\n            android:configChanges=\"orientation|keyboardHidden|screenSize|density|uiMode|locale|layoutDirection|fontScale|screenLayout|smallestScreenSize\">\n            <meta-data android:name=\"android.app.lib_name\"\n                android:value=\"yev\" />\n            <intent-filter>\n                <action android:name=\"android.intent.action.VIEW\" />\n                <category android:name=\"android.intent.category.DEFAULT\" />\n                <category android:name=\"android.intent.category.BROWSABLE\" />\n                <data android:scheme=\"{}\" android:host=\"app\" />\n            </intent-filter>\n            <intent-filter>\n                <action android:name=\"android.intent.action.SEND\" />\n                <category android:name=\"android.intent.category.DEFAULT\" />\n                <data android:mimeType=\"text/plain\" />\n            </intent-filter>\n        </activity>\n",
+        "        <activity android:name=\"{}.YevActivity\"\n            android:exported=\"true\"\n            android:launchMode=\"singleTop\"\n            android:windowLayoutInDisplayCutoutMode=\"shortEdges\"\n            android:windowSoftInputMode=\"adjustResize\"\n            android:configChanges=\"orientation|keyboardHidden|keyboard|navigation|touchscreen|mcc|mnc|screenSize|density|uiMode|locale|layoutDirection|fontScale|screenLayout|smallestScreenSize\">\n            <meta-data android:name=\"android.app.lib_name\"\n                android:value=\"yev\" />\n            <intent-filter>\n                <action android:name=\"android.intent.action.VIEW\" />\n                <category android:name=\"android.intent.category.DEFAULT\" />\n                <category android:name=\"android.intent.category.BROWSABLE\" />\n                <data android:scheme=\"{}\" android:host=\"app\" />\n            </intent-filter>\n            <intent-filter>\n                <action android:name=\"android.intent.action.SEND\" />\n                <category android:name=\"android.intent.category.DEFAULT\" />\n                <data android:mimeType=\"text/plain\" />\n            </intent-filter>\n        </activity>\n",
         xml_escape(app_id),
         xml_escape(&android_scheme(cfg))
     ));
@@ -1142,6 +1239,10 @@ fn android_template_source(cfg: &MobileConfig, source: &str) -> String {
         .replace("yevtasks://app", &format!("{scheme}://app"))
         .replace("yev_tasks_backup", &format!("{scheme}_backup"))
         .replace("yev_tasks_state.txt", "yev_state.txt")
+        // closure60-d: the SAF export default file name
+        // was the Tasks name in every generated app
+        // (عاداتي/حساباتي exported "yev-tasks.txt").
+        .replace("yev-tasks.txt", &format!("{scheme}.txt"))
         .replace("yev_tasks.yev", &entry_name)
         .replace("\"/tasks/open\"", "\"/open\"")
         .replace("\"/tasks/done\"", "\"/done\"")
@@ -1397,7 +1498,7 @@ fn yev_template_escape(s: &String) -> String {{
         }} else if b == 13 {{
             out = out + "%0D";
         }} else {{
-            out = out + s.slice(i, i + 1);
+            out = out + byte_string(b);
         }}
         i = i + 1;
     }}
@@ -1707,12 +1808,35 @@ pub fn ios_info_plist(cfg: &MobileConfig) -> String {
     entry("CFBundleVersion", "1");
     entry("CFBundlePackageType", "APPL");
     entry("MinimumOSVersion", cfg.min_ios_version());
+    // closure62-d: distinct permissions can share one
+    // usage key (body_sensors + activity_recognition
+    // both NSMotionUsageDescription, location +
+    // location_approximate both
+    // NSLocationWhenInUseUsageDescription); emitting
+    // the key twice made a plist dict with a duplicate
+    // key, where one reason silently won. Emit each
+    // key once, joining the distinct reasons.
+    let mut usage: Vec<(&'static str, String)> = Vec::new();
     for perm in dedup_permissions(cfg) {
         if let Some(info) = permission_info(&perm.name) {
             if let Some(usage_key) = info.ios_usage_key {
-                entry(usage_key, perm.reason.trim());
+                let reason = perm.reason.trim();
+                match usage.iter_mut().find(|(k, _)| *k == usage_key) {
+                    Some((_, joined)) => {
+                        if !reason.is_empty() && !joined.contains(reason) {
+                            if !joined.is_empty() {
+                                joined.push(' ');
+                            }
+                            joined.push_str(reason);
+                        }
+                    }
+                    None => usage.push((usage_key, reason.to_string())),
+                }
             }
         }
+    }
+    for (usage_key, reason) in &usage {
+        entry(usage_key, reason);
     }
     out.push_str(
         "    <key>NSAppTransportSecurity</key>\n    <dict>\n        <key>NSAllowsArbitraryLoads</key>\n        <false/>\n    </dict>\n",
@@ -1762,6 +1886,13 @@ pub fn ios_privacy_manifest(cfg: &MobileConfig) -> String {
     ));
     out.push_str("    <key>NSPrivacyTrackingDomains</key>\n    <array/>\n");
     out.push_str("    <key>NSPrivacyCollectedDataTypes</key>\n    <array>\n");
+    // closure62-d: distinct declarations can map to one
+    // Apple type (email + account_email, photos +
+    // videos); emitting it twice produced duplicate
+    // collected-data entries. Merge by Apple type,
+    // OR-ing linked/tracking so a merge never
+    // under-declares.
+    let mut merged: Vec<(&'static str, bool, bool)> = Vec::new();
     for data in &cfg.data {
         let Some(apple_type) = apple_data_type(&data.name) else {
             out.push_str(&format!(
@@ -1771,25 +1902,30 @@ pub fn ios_privacy_manifest(cfg: &MobileConfig) -> String {
             continue;
         };
         let (_, linked, _shared, data_tracking) = data_flags(&data.declaration);
+        match merged.iter_mut().find(|(t, _, _)| *t == apple_type) {
+            Some((_, m_linked, m_tracking)) => {
+                *m_linked |= linked == Some(true);
+                *m_tracking |= data_tracking == Some(true);
+            }
+            None => merged.push((
+                apple_type,
+                linked == Some(true),
+                data_tracking == Some(true),
+            )),
+        }
+    }
+    for (apple_type, linked, data_tracking) in merged {
         out.push_str("        <dict>\n");
         out.push_str(&format!(
             "            <key>NSPrivacyCollectedDataType</key>\n            <string>{apple_type}</string>\n"
         ));
         out.push_str(&format!(
             "            <key>NSPrivacyCollectedDataTypeLinked</key>\n            <{}/>\n",
-            if linked == Some(true) {
-                "true"
-            } else {
-                "false"
-            }
+            if linked { "true" } else { "false" }
         ));
         out.push_str(&format!(
             "            <key>NSPrivacyCollectedDataTypeTracking</key>\n            <{}/>\n",
-            if data_tracking == Some(true) {
-                "true"
-            } else {
-                "false"
-            }
+            if data_tracking { "true" } else { "false" }
         ));
         out.push_str(
             "            <key>NSPrivacyCollectedDataTypePurposes</key>\n            <array>\n                <string>NSPrivacyCollectedDataTypePurposeAppFunctionality</string>\n            </array>\n        </dict>\n",
@@ -6026,6 +6162,11 @@ mod tests {
                 "template leaks Tasks JNI"
             );
             assert!(!all.contains("yevtasks"), "template leaks Tasks scheme");
+            // closure60-d: export default name is per-app.
+            assert!(
+                !all.contains("yev-tasks"),
+                "template leaks Tasks export name"
+            );
             assert!(all.contains(&format!("package {id};")));
             assert!(all.contains(&format!("{id}.YevActivity")));
             assert!(all.contains(&format!("{id}.fileprovider")));
@@ -6315,6 +6456,84 @@ mod tests {
                 "accepted bad SDK config: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn closure61d_sensor_permissions_and_dedup() {
+        // Body/activity sensors are declarable (the
+        // bridge checks these grants), aliases dedup to
+        // one manifest entry, and shared Android
+        // permissions emit once.
+        let cfg = parse_mobile_config(
+            "[package]\nname = \"x\"\n\n[mobile]\nid = \"com.example.x\"\nplatforms = [\"android\"]\nmin_android = 24\ntarget_android = 34\n\n[mobile.permissions]\nbody_sensors = \"Show your heart rate.\"\nactivity_recognition = \"Count your steps.\"\nmic = \"Record voice notes.\"\nmicrophone = \"Record voice notes.\"\nlocation = \"Show nearby places.\"\nlocation_approximate = \"Show your city.\"\n",
+        )
+        .unwrap();
+        assert!(ensure_generatable(&cfg, "android").is_ok());
+        let manifest = android_manifest_version(&cfg, 1, "1.0");
+        for perm in [
+            "android.permission.BODY_SENSORS",
+            "android.permission.ACTIVITY_RECOGNITION",
+            "android.permission.RECORD_AUDIO",
+            "android.permission.ACCESS_COARSE_LOCATION",
+            "android.permission.ACCESS_FINE_LOCATION",
+        ] {
+            assert_eq!(manifest.matches(perm).count(), 1, "{perm} in {manifest}");
+        }
+        assert!(manifest.contains("android.hardware.sensor.heartrate"));
+        assert!(manifest.contains("android.hardware.sensor.stepcounter"));
+        // Bluetooth-keyboard attach must not recreate.
+        assert!(manifest.contains("keyboardHidden|keyboard|navigation"));
+    }
+
+    #[test]
+    fn closure62d_bluetooth_advertise_ios_dedup_toml_escapes() {
+        // BLUETOOTH_ADVERTISE is declarable via
+        // "bluetooth" (the session checks it), and
+        // SIM/touchscreen config changes do not
+        // recreate the activity.
+        let cfg = parse_mobile_config(
+            "[package]\nname = \"x\"\n\n[mobile]\nid = \"com.example.x\"\nplatforms = [\"android\", \"ios\"]\nmin_android = 24\ntarget_android = 34\n\n[mobile.permissions]\nbluetooth = \"Find and announce nearby devices.\"\nbody_sensors = \"Show your heart rate.\"\nactivity_recognition = \"Count your steps.\"\n\n[mobile.privacy]\nemail = \"Sign-in | linked=yes | shared=no | tracking=no\"\naccount_email = \"Recovery | linked=no | shared=no | tracking=yes\"\nphotos = \"Attach | linked=no | shared=no | tracking=no\"\nvideos = \"Attach | linked=yes | shared=no | tracking=no\"\n",
+        )
+        .unwrap();
+        let manifest = android_manifest_version(&cfg, 1, "1.0");
+        assert_eq!(
+            manifest
+                .matches("android.permission.BLUETOOTH_ADVERTISE")
+                .count(),
+            1
+        );
+        assert!(manifest.contains("navigation|touchscreen|mcc|mnc|screenSize"));
+        // One NSMotionUsageDescription key, both reasons.
+        let plist = ios_info_plist(&cfg);
+        assert_eq!(plist.matches("NSMotionUsageDescription").count(), 1);
+        assert!(plist.contains("Show your heart rate."));
+        assert!(plist.contains("Count your steps."));
+        // One entry per Apple data type, flags OR-ed.
+        let privacy = ios_privacy_manifest(&cfg);
+        assert_eq!(
+            privacy
+                .matches("NSPrivacyCollectedDataTypeEmailAddress")
+                .count(),
+            1
+        );
+        assert_eq!(
+            privacy
+                .matches("NSPrivacyCollectedDataTypePhotosorVideos")
+                .count(),
+            1
+        );
+        assert!(privacy.contains("<key>NSPrivacyTracking</key>\n    <true/>"));
+        // TOML \uXXXX / \UXXXXXXXX / \b / \f decode.
+        let cfg = parse_mobile_config(
+            "[package]\nname = \"x\"\n\n[mobile]\nname = \"\\u0645\\u0647\\u0627\\u0645\\u064a \\U0001F600\"\nid = \"com.example.x\"\nplatforms = [\"android\"]\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.display_name, "مهامي \u{1f600}");
+        assert_eq!(toml_string("\"a\\bb\\fc\""), "a\u{0008}b\u{000c}c");
+        assert_eq!(
+            toml_string_list("[\"\\u0645\", 'x']"),
+            vec!["م".to_string(), "x".to_string()]
+        );
     }
 
     #[test]

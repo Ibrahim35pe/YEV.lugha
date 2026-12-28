@@ -1527,6 +1527,12 @@ impl Formatter {
     /// step; queue order is source order, so a standalone
     /// comment blocks later trailing ones from being taken
     /// here — they surface as leading comments instead.
+    /// Returns the end line of the last comment taken, so
+    /// the caller can advance its previous-end tracking
+    /// past a multi-line trailing block comment
+    /// (closure61-a: without it the blank-line logic
+    /// invented a blank line after such a comment on the
+    /// second format).
     fn take_trailing(
         &mut self,
         start_line: usize,
@@ -1534,7 +1540,7 @@ impl Formatter {
         before: (usize, usize),
         indent: usize,
         text: &mut String,
-    ) {
+    ) -> Option<usize> {
         let mut taken: Vec<Comment> = Vec::new();
         while let Some(comment) = self.peek_comment() {
             if !comment.trailing
@@ -1547,7 +1553,9 @@ impl Formatter {
             taken.push(comment.clone());
             self.next_comment += 1;
         }
+        let last_end = taken.iter().map(|c| c.end_line).max();
         append_trailing(text, &taken, indent);
+        last_end
     }
 
     /// Consume pending comments starting before `pos` and
@@ -5923,7 +5931,7 @@ impl Formatter {
                 .map(stmt_start)
                 .or_else(|| b.tail.as_ref().map(|tail| expr_start(tail)))
                 .unwrap_or(end_pos);
-            self.take_trailing(
+            let trailing_end = self.take_trailing(
                 span.line,
                 span.end_pos().0,
                 next_start,
@@ -5932,7 +5940,7 @@ impl Formatter {
             );
             out.push_str(&text);
             out.push('\n');
-            prev_end = Some(stmt_end_line(stmt));
+            prev_end = Some(stmt_end_line(stmt).max(trailing_end.unwrap_or(0)));
         }
         if let Some(tail) = &b.tail {
             let span = tail.span;
@@ -5944,10 +5952,11 @@ impl Formatter {
             // the closing brace, stays after it (closure21).
             let tail_comment = self.take_tail_comment(end_pos, &|code| code.is_empty(), indent + 1);
             text.push_str(&tail_comment);
-            self.take_trailing(span.line, span.end_pos().0, end_pos, indent + 1, &mut text);
+            let trailing_end =
+                self.take_trailing(span.line, span.end_pos().0, end_pos, indent + 1, &mut text);
             out.push_str(&text);
             out.push('\n');
-            prev_end = Some(span.end_pos().0);
+            prev_end = Some(span.end_pos().0.max(trailing_end.unwrap_or(0)));
         }
         // Standalone comments before the closing brace stay
         // inside the block.
