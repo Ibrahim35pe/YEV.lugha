@@ -4467,7 +4467,11 @@ fn after_semi_span(source: &str, from: Span) -> Span {
 fn pattern_bindings(pattern: &Pattern, out: &mut Vec<String>) {
     match pattern {
         Pattern::Binding(name) => out.push(name.clone()),
-        Pattern::Variant(_, names) => out.extend(names.iter().cloned()),
+        Pattern::Variant(_, subs) => {
+            for part in subs {
+                pattern_bindings(part, out);
+            }
+        }
         Pattern::Tuple(parts) | Pattern::Or(parts) => {
             for part in parts {
                 pattern_bindings(part, out);
@@ -4939,10 +4943,8 @@ fn pattern_binding_types(
                         .collect()
                 }
             };
-            for (name, payload_ty) in names.iter().zip(payload) {
-                if let Some(payload_ty) = payload_ty {
-                    out.push((name.clone(), payload_ty));
-                }
+            for (sub, payload_ty) in names.iter().zip(payload) {
+                pattern_binding_types(sub, payload_ty.as_deref(), decls, out);
             }
         }
         Pattern::Struct { name, fields, .. } => {

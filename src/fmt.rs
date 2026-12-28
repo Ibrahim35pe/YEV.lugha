@@ -4044,11 +4044,14 @@ fn pattern(p: &Pattern) -> String {
             }
         }
         Pattern::Or(alts) => alts.iter().map(pattern).collect::<Vec<_>>().join(" | "),
-        Pattern::Variant(head, bindings) => {
-            if bindings.is_empty() {
+        Pattern::Variant(head, subs) => {
+            if subs.is_empty() {
                 head.clone()
             } else {
-                format!("{head}({})", bindings.join(", "))
+                format!(
+                    "{head}({})",
+                    subs.iter().map(pattern).collect::<Vec<_>>().join(", ")
+                )
             }
         }
         Pattern::Range { lo, hi, inclusive } => format!(
@@ -6169,7 +6172,18 @@ impl Formatter {
                     self.block(els, indent)
                 )
             }
-            Stmt::LocalFn(decl) => self.fn_decl(decl, "", indent, false),
+            Stmt::LocalFn(decl) => {
+                // Closure58-a: annotations on a local
+                // function print exactly as on a top-level
+                // one (they were dropped, silently losing
+                // `@must_use`/`@deprecated` on format).
+                let pad = "    ".repeat(indent);
+                let mut out = String::new();
+                self.annotations(&decl.annotations, indent, &mut out);
+                out.push_str(&pad);
+                out.push_str(&self.fn_decl(decl, "", indent, false));
+                out[pad.len()..].to_string()
+            }
             Stmt::Expr(e) => match &e.kind {
                 ExprKind::DeferExpr(_) => {
                     format!("{};", self.expr_indent(e, indent))
