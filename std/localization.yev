@@ -465,7 +465,34 @@ fn loc_region_of(locale: &String) -> String {
 // script, optional region, then variants/extensions of 1-8
 // alphanumerics. Not a registry check (unknown languages pass).
 fn loc_is_valid_tag(locale: &String) -> Bool {
+    // closure61-b: empty subtags were silently dropped by
+    // loc_subtags, so "en-", "-en" and "en--US" all validated
+    // as BCP-47 tags; a trailing singleton extension ("en-u")
+    // with nothing after it validated too.
+    if locale.len() == 0 {
+        return false;
+    }
+    var ci = 0;
+    var prev_sep = true;
+    while ci < locale.len() {
+        let b = locale.byte_at(ci);
+        if b == 45 || b == 95 {
+            if prev_sep {
+                return false;
+            }
+            prev_sep = true;
+        } else {
+            prev_sep = false;
+        }
+        ci = ci + 1;
+    }
+    if prev_sep {
+        return false;
+    }
     let tags = loc_subtags(locale);
+    if tags.len() > 1 && tags[tags.len() - 1].len() == 1 {
+        return false;
+    }
     if tags.len() == 0 {
         return false;
     }
@@ -742,6 +769,19 @@ fn loc_locale_parse(locale: &String) -> LocLocale {
         if override_base >= 0 {
             digit_base = override_base;
             numbering = ext_numbering.slice(0, ext_numbering.len());
+            // closure61-b: CLDR symbols follow the numbering
+            // system -- ar-EG-u-nu-latn kept the Arabic group
+            // separator and decimal point around Latin digits
+            // ("1\u{66c}234\u{66c}567"); the latn symbols are
+            // "," / "." and the percent sign is "%".
+            if ext_numbering == "latn"
+                && (fields[36] == "arab"
+                    || fields[36] == "arabext") {
+                fields[2] = ",";
+                fields[3] = ".";
+                fields[8] = "{N}%";
+                fields[9] = "-{N}%";
+            }
         }
     }
     if ext_calendar.len() > 0 {

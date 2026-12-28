@@ -6666,19 +6666,88 @@ fn mui_render_chart(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
             / 2;
         let r = mui_max(
             mui_dp_edge_px(app, 0, mui_min(w, h) / 2 - 8), 2);
+        // Coverage-weighted slice composite (closure61-c):
+        // drawing each slice straight onto the canvas with
+        // alpha-over left a light seam along every slice
+        // boundary -- a pixel centred on a boundary is half
+        // covered by each neighbour, and two half-alpha
+        // blends compose to 75%, so 25% of the surface
+        // showed through as a pale line from hub to rim
+        // (four quarter slices inked 4989px against the
+        // disc's 5027px). Render each slice's coverage
+        // separately, then blend once per pixel at the
+        // summed coverage with the coverage-weighted colour:
+        // boundary pixels become the exact average of the
+        // two slice colours at full opacity, rim pixels
+        // still blend into the surface.
+        let box = 2 * r + 3;
+        var cov_sum: List<Int> = [];
+        var r_sum: List<Int> = [];
+        var g_sum: List<Int> = [];
+        var b_sum: List<Int> = [];
+        var px_i = 0;
+        while px_i < box * box {
+            cov_sum.push(0);
+            r_sum.push(0);
+            g_sum.push(0);
+            b_sum.push(0);
+            px_i = px_i + 1;
+        }
         var acc = 0;
         var i = 0;
         while i < count {
             let v = mui_max(app.nodes[at].data[i], 0);
             if v > 0 {
-                let start = 0 - 90000 + acc * 360000 / total;
-                let sweep = v * 360000 / total;
-                gfx_fill_pie_aa(canvas, cx, cy, r, start,
-                                mui_max(sweep, 1),
-                                mui_chart_color(app, i), 255);
+                // Rounded boundaries (closure62-c): truncating
+                // start and sweep separately left the last
+                // slice up to 2 milli-degrees short of a full
+                // turn and neighbours could gap/overlap by
+                // one; the sweep is the difference of the
+                // rounded cumulative boundaries, so slices
+                // meet exactly and sum to 360000.
+                let start = 0 - 90000
+                    + (acc * 360000 + total / 2) / total;
+                let sweep = ((acc + v) * 360000 + total / 2)
+                    / total - (acc * 360000 + total / 2) / total;
+                var scratch = gfx_canvas_new(box, box,
+                                             GFX_WHITE);
+                gfx_fill_pie_aa(&mut scratch, r + 1, r + 1, r,
+                                start, mui_max(sweep, 1),
+                                GFX_BLACK, 255);
+                let colour = mui_chart_color(app, i);
+                let cr = gfx_red_of(colour);
+                let cg = gfx_green_of(colour);
+                let cb = gfx_blue_of(colour);
+                px_i = 0;
+                while px_i < box * box {
+                    let cov = 255
+                        - gfx_red_of(scratch.pixels[px_i]);
+                    if cov > 0 {
+                        cov_sum[px_i] = cov_sum[px_i] + cov;
+                        r_sum[px_i] = r_sum[px_i] + cr * cov;
+                        g_sum[px_i] = g_sum[px_i] + cg * cov;
+                        b_sum[px_i] = b_sum[px_i] + cb * cov;
+                    }
+                    px_i = px_i + 1;
+                }
             }
             acc = acc + v;
             i = i + 1;
+        }
+        px_i = 0;
+        while px_i < box * box {
+            if cov_sum[px_i] > 0 {
+                let total_cov = cov_sum[px_i];
+                let colour = gfx_rgb(
+                    (r_sum[px_i] + total_cov / 2) / total_cov,
+                    (g_sum[px_i] + total_cov / 2) / total_cov,
+                    (b_sum[px_i] + total_cov / 2) / total_cov);
+                canvas.blend_pixel(cx - r - 1 + px_i % box,
+                                   cy - r - 1 + px_i / box,
+                                   colour,
+                                   mui_min(total_cov, 255));
+            }
+            px_i = px_i + 1;
         }
         gfx_fill_circle_aa(canvas, cx, cy, r / 2, app.scheme.surface, 255);
         return;
@@ -6688,9 +6757,13 @@ fn mui_render_chart(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
     let peak = mui_max(mui_chart_max(app, id), 0);
     let trough = mui_min(mui_chart_min(app, id), 0);
     let range = mui_max(peak - trough, 1);
-    // Baseline y (dp) for value 0.
+    // Baseline y (dp) for value 0. Rounded, not truncated
+    // (closure62-c): truncation biased every bar/point up
+    // to 1dp low, so data [2,3] in a 100dp plot rendered
+    // the first bar 66dp tall where mui_chart_bar_height
+    // (rounded since closure50-c) reports 67.
     let zero_y = plot_y + plot_h
-        - (0 - trough) * plot_h / range;
+        - ((0 - trough) * plot_h + range / 2) / range;
     mui_fill_dp(app, canvas, plot_x, zero_y, plot_w, 1,
                 app.scheme.outline);
     if chart_type == MUI_CHART_LINE {
@@ -6699,13 +6772,14 @@ fn mui_render_chart(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
         var i = 0;
         while i < count {
             let px = if count > 1 {
-                plot_x + i * plot_w / (count - 1)
+                plot_x + (i * plot_w + (count - 1) / 2)
+                    / (count - 1)
             } else {
                 plot_x + plot_w / 2
             };
             let v = app.nodes[at].data[i];
             let py = plot_y + plot_h
-                - (v - trough) * plot_h / range;
+                - ((v - trough) * plot_h + range / 2) / range;
             if i > 0 {
                 gfx_draw_line_thick_aa(
                     canvas, mui_dp_to_px(app, prev_x),
@@ -6737,7 +6811,8 @@ fn mui_render_chart(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
         let bar_w = mui_max(slot_w * 2 / 3, 1);
         let bx = slot_x0 + (slot_w - bar_w) / 2;
         let v = app.nodes[at].data[i];
-        let vy = plot_y + plot_h - (v - trough) * plot_h / range;
+        let vy = plot_y + plot_h
+            - ((v - trough) * plot_h + range / 2) / range;
         let top = mui_min(vy, zero_y);
         let bh = mui_max(zero_y, vy) - top;
         if bh > 0 {
@@ -9189,11 +9264,17 @@ fn mui_fling_distance(velocity_dp_s: Int, friction_mille: Int) -> Int {
     var distance_milli = 0;
     var frames = 0;
     while mui_abs(v_milli) > 10000 && frames < 600 {
-        distance_milli = distance_milli + v_milli / 60;
+        distance_milli = distance_milli
+            + gfx_div_round(v_milli, 60);
         v_milli = gfx_div_round(v_milli * friction, 1000);
         frames = frames + 1;
     }
-    if frames < 600 && friction < 1000 {
+    // The tail applies even when the frame cap stopped
+    // the loop (closure60-c): at friction 999 a 1000dp/s
+    // fling still moves at ~549dp/s after 600 frames, and
+    // dropping the tail read 7522dp against the exact
+    // geometric total of 16667dp.
+    if friction < 1000 {
         // Remaining geometric tail: v/(60*(1-f)) dp.
         distance_milli = distance_milli
             + gfx_div_round(v_milli * 1000,
