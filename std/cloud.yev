@@ -843,7 +843,13 @@ fn cloud_backoff_ms(base_ms: Int, cap_ms: Int, attempt: Int) -> Int {
     var delay = base_ms;
     var i = 0;
     while i < attempt && delay < cap_ms {
-        delay = delay * 2;
+        // closure55-b: saturate at the cap instead of
+        // doubling past it (base 2^62, cap INT_MAX trapped).
+        if delay > cap_ms / 2 {
+            delay = cap_ms;
+        } else {
+            delay = delay * 2;
+        }
         i = i + 1;
     }
     if delay > cap_ms { delay = cap_ms; }
@@ -852,11 +858,19 @@ fn cloud_backoff_ms(base_ms: Int, cap_ms: Int, attempt: Int) -> Int {
     // multiply so a huge attempt cannot overflow-panic.
     let jitter = ((attempt % 100000) * 2654435761 + 97)
         % jitter_span;
-    var total = delay + jitter;
-    if total > cap_ms + base_ms / 4 {
-        total = cap_ms + base_ms / 4;
+    // closure55-b: cap + jitter headroom can itself
+    // overflow (cap INT_MAX); saturate the limit and the
+    // total instead of trapping.
+    var limit = cap_ms;
+    if limit <= 9223372036854775807 - base_ms / 4 {
+        limit = limit + base_ms / 4;
+    } else {
+        limit = 9223372036854775807;
     }
-    return total;
+    if delay > limit - jitter {
+        return limit;
+    }
+    return delay + jitter;
 }
 // Multipart upload plan: number of parts for total_bytes at
 // part_bytes each (0 bytes -> 0 parts; invalid part size -> -1).

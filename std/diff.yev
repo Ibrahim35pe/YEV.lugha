@@ -243,7 +243,37 @@ fn diff_format_range(start: Int, length: Int) -> String {
 // difflib. Names are emitted after "--- "/"+++ " verbatim.
 fn diff_unified(a: &List<String>, b: &List<String>, context: Int,
         a_name: &String, b_name: &String) -> String {
-    let ops = diff_lines(a, b);
+    return diff_unified_impl(a, b, context, a_name, b_name,
+        false, false);
+}
+// closure54-b: a_no_nl / b_no_nl say that side's last line has
+// no terminator. Splitting dropped that fact, so texts that
+// differed only in the final newline diffed as identical ("")
+// and a changed last line never got the standard
+// "\ No newline at end of file" marker.
+fn diff_unified_impl(a: &List<String>, b: &List<String>,
+        context: Int, a_name: &String, b_name: &String,
+        a_no_nl: Bool, b_no_nl: Bool) -> String {
+    var ops = diff_lines(a, b);
+    if a_no_nl != b_no_nl && ops.len() > 0
+        && ops[ops.len() - 1].kind == DIFF_EQUAL {
+        // Same last line, different terminator: show it as a
+        // delete/insert pair so the marker has a line to
+        // attach to.
+        var split_ops: List<DiffOp> = [];
+        var t = 0;
+        while t + 1 < ops.len() {
+            split_ops.push(diff_op_clone(&ops[t]));
+            t = t + 1;
+        }
+        split_ops.push(DiffOp { kind: DIFF_DELETE,
+            text: ops[ops.len() - 1].text.slice(
+                0, ops[ops.len() - 1].text.len()) });
+        split_ops.push(DiffOp { kind: DIFF_INSERT,
+            text: ops[ops.len() - 1].text.slice(
+                0, ops[ops.len() - 1].text.len()) });
+        ops = split_ops;
+    }
     if diff_count_kind(&ops, DIFF_DELETE) == 0
         && diff_count_kind(&ops, DIFF_INSERT) == 0 {
         return "";
@@ -323,6 +353,14 @@ fn diff_unified(a: &List<String>, b: &List<String>, context: Int,
                     prefix = "+";
                 }
                 out = out + &prefix + &ops[m].text + "\n";
+                let last_a = ops[m].kind != DIFF_INSERT
+                    && a_pos[m] == a.len() - 1;
+                let last_b = ops[m].kind != DIFF_DELETE
+                    && b_pos[m] == b.len() - 1;
+                if (last_a && a_no_nl) || (last_b && b_no_nl) {
+                    out = out
+                        + "\\ No newline at end of file\n";
+                }
                 m = m + 1;
             }
             idx = hunk_end;
@@ -334,7 +372,10 @@ fn diff_unified_texts(a: &String, b: &String, context: Int,
         a_name: &String, b_name: &String) -> String {
     let a_lines = diff_split_lines(a);
     let b_lines = diff_split_lines(b);
-    return diff_unified(&a_lines, &b_lines, context, a_name, b_name);
+    let a_no_nl = a.len() > 0 && a.byte_at(a.len() - 1) != 10;
+    let b_no_nl = b.len() > 0 && b.byte_at(b.len() - 1) != 10;
+    return diff_unified_impl(&a_lines, &b_lines, context,
+        a_name, b_name, a_no_nl, b_no_nl);
 }
 
 // ---------- Levenshtein over codepoints ----------

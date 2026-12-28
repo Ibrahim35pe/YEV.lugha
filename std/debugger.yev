@@ -251,11 +251,49 @@ fn dbg_watch_string(dbg: &mut Debugger, name: &String,
 // Floats render with exactly 3 fraction digits (rounded), so
 // watch output is stable across runs and platforms.
 fn dbg_format_float(value: Float) -> String {
+    // closure55-b: NaN/infinity and large finite values
+    // trapped in toInt(v * 1000) (conversion overflow), so
+    // watching such a float killed the program being
+    // debugged. NaN/infinity use the std/text spellings;
+    // beyond the milli range the whole part is rendered
+    // from the float's own digits (fraction is below the
+    // float's ulp there, so .000 is honest).
+    if value != value {
+        return "NaN";
+    }
+    if value > 0.0 && value * 2.0 == value {
+        return "Infinity";
+    }
+    if value < 0.0 && value * 2.0 == value {
+        return "-Infinity";
+    }
     var sign = "";
     var v = value;
     if v < 0.0 {
         sign = "-";
         v = 0.0 - v;
+    }
+    if v >= 9000000000000000.0 {
+        var digits = "";
+        var x = v;
+        while x >= 1.0 {
+            let q = x / 10.0;
+            var whole_q = toFloat(toInt(q));
+            if q >= 9000000000000000.0 {
+                // toInt would trap; q is integral at this
+                // magnitude, so it is its own floor.
+                whole_q = q;
+            }
+            var digit = toInt(x - whole_q * 10.0 + 0.5);
+            if digit < 0 { digit = 0; }
+            if digit > 9 { digit = 9; }
+            digits = to_string(digit) + digits;
+            x = whole_q;
+        }
+        if digits.len() == 0 {
+            digits = "0";
+        }
+        return sign + digits + ".000";
     }
     var milli = toInt(v * 1000.0 + 0.5);
     let whole = milli / 1000;
@@ -521,10 +559,21 @@ fn dbg_parse_int(s: &String) -> DbgParsedInt {
         if digit < 0 {
             return DbgParsedInt { ok: false, value: 0 };
         }
-        v = v * 10 + digit;
+        // closure55-b: accumulate negatively with an
+        // overflow guard. A long digit run trapped instead
+        // of failing the parse (falling back to string
+        // comparison), and "-9223372036854775808" trapped
+        // because its magnitude does not fit before negation.
+        let last_digit_limit = if neg { 8 } else { 7 };
+        if v < 0 - 922337203685477580
+            || (v == 0 - 922337203685477580
+                && digit > last_digit_limit) {
+            return DbgParsedInt { ok: false, value: 0 };
+        }
+        v = v * 10 - digit;
         i = i + 1;
     }
-    if neg {
+    if !neg {
         v = 0 - v;
     }
     return DbgParsedInt { ok: true, value: v };

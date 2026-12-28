@@ -800,6 +800,22 @@ fn btn_byte_string(b: Int) -> String {
     }
     return byte_string(b);
 }
+// closure53-b: TNF shape rules (NFC Forum NDEF): TNF_EMPTY
+// carries no type and no payload, TNF_UNKNOWN and
+// TNF_UNCHANGED carry no type. The encoders used to emit
+// such records anyway, producing messages other stacks
+// reject; the decoder now rejects them too (below).
+fn btn_ndef_record_shape_ok(rec: &BtnNdefRecord) -> Bool {
+    if rec.tnf == BTN_TNF_EMPTY {
+        return rec.record_type.len() == 0
+            && rec.payload.len() == 0;
+    }
+    if rec.tnf == BTN_TNF_UNKNOWN
+        || rec.tnf == BTN_TNF_UNCHANGED {
+        return rec.record_type.len() == 0;
+    }
+    return true;
+}
 // Encode records into one NDEF message. Empty record list and
 // TNF_UNCHANGED (chunk continuation, unsupported here) are
 // refused with an empty result -- check btn_ndef_encode_error
@@ -815,6 +831,7 @@ fn btn_ndef_encode(records: &List<BtnNdefRecord>) -> List<Int> {
         let rec = &records[i];
         if rec.tnf < 0 || rec.tnf > 6
             || rec.tnf == BTN_TNF_UNCHANGED
+            || !btn_ndef_record_shape_ok(rec)
             || rec.record_type.len() > 255 {
             var empty: List<Int> = [];
             return empty;
@@ -874,6 +891,7 @@ fn btn_ndef_encode_chunked(records: &List<BtnNdefRecord>,
         let rec = &records[i];
         if rec.tnf < 0 || rec.tnf > 6
             || rec.tnf == BTN_TNF_UNCHANGED
+            || !btn_ndef_record_shape_ok(rec)
             || rec.record_type.len() > 255 {
             var empty: List<Int> = [];
             return empty;
@@ -975,7 +993,9 @@ fn btn_ndef_decode(bytes: &List<Int>) -> BtnNdefResult {
         let sr = header / 16 % 2 == 1;
         let il = header / 8 % 2 == 1;
         let tnf = header % 8;
-        if first && !mb {
+        // closure53-b: MB marks the first record only; a
+        // second MB is a malformed message, not a new one.
+        if (first && !mb) || (!first && mb) {
             return BtnNdefResult {
                 ok: false,
                 error: BTN_NDEF_ERR_BAD_RECORD,
@@ -1039,14 +1059,21 @@ fn btn_ndef_decode(bytes: &List<Int>) -> BtnNdefResult {
                 records: []
             };
         }
-        cursor = cursor + id_len;
+        // closure53-b: the record layout is TYPE, then ID,
+        // then PAYLOAD. The old code skipped id_len bytes
+        // before reading the type, so a record written with
+        // an ID (IL set, as other NFC stacks write) decoded
+        // with the ID tail as its type -- a Text record
+        // came back type "y" (id "xy") and its text/language
+        // read as empty. The ID itself is not carried in
+        // BtnNdefRecord; it is skipped after the type.
         var type_bytes: List<Int> = [];
         var t = 0;
         while t < type_len {
             type_bytes.push(bytes[cursor + t] % 256);
             t = t + 1;
         }
-        cursor = cursor + type_len;
+        cursor = cursor + type_len + id_len;
         var payload: List<Int> = [];
         var p = 0;
         while p < payload_len {
@@ -1055,6 +1082,19 @@ fn btn_ndef_decode(bytes: &List<Int>) -> BtnNdefResult {
         }
         cursor = cursor + payload_len;
         if tnf == BTN_TNF_UNCHANGED && type_len != 0 {
+            return BtnNdefResult {
+                ok: false,
+                error: BTN_NDEF_ERR_BAD_RECORD,
+                records: []
+            };
+        }
+        // closure53-b: TNF_EMPTY has no type/payload/ID and
+        // TNF_UNKNOWN has no type (see
+        // btn_ndef_record_shape_ok for the encoder side).
+        if (tnf == BTN_TNF_EMPTY
+                && (type_len != 0 || payload_len != 0
+                    || id_len != 0))
+            || (tnf == BTN_TNF_UNKNOWN && type_len != 0) {
             return BtnNdefResult {
                 ok: false,
                 error: BTN_NDEF_ERR_BAD_RECORD,

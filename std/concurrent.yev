@@ -168,7 +168,13 @@ fn atomic_int_fetch_add(a: AtomicInt, delta: Int) -> Int {
 }
 
 fn atomic_int_fetch_sub(a: AtomicInt, delta: Int) -> Int {
-    return atomic_int_fetch_add(a, 0 - delta);
+    // closure55-b: subtract directly instead of negating the
+    // delta first -- fetch_sub(INT_MIN) trapped on
+    // 0 - INT_MIN even when the result is representable
+    // (e.g. -1 - INT_MIN = INT_MAX).
+    return mutex_with(a.cell, |old: Int| -> (Int, Int) {
+    return (old - delta, old);
+});
 }
 
 // Replace with `desired` only when the current value is `expected`;

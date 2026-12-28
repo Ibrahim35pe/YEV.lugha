@@ -349,7 +349,13 @@ fn crt_cancel_subtree(tasks: &mut List<CrtTask>, root_id: Int) -> Int {
     var changed = 0;
     var rounds = 0;
     var progress = true;
-    while progress && rounds < 64 {
+    // closure55-b: the round cap was a fixed 64, so a chain
+    // deeper than 64 listed child-first was only partly
+    // cancelled and the rest stayed schedulable despite a
+    // cancelled ancestor. Each progressing round cancels at
+    // least one more task, so tasks.len() rounds always
+    // suffice (and bound the loop).
+    while progress && rounds <= tasks.len() {
         progress = false;
         rounds = rounds + 1;
         var i = 0;

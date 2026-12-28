@@ -723,6 +723,17 @@ fn collections_mul_saturating(a: Int, b: Int) -> Int {
     if a == 0 || b == 0 {
         return 0;
     }
+    // closure55-b: INT_MIN * 1 is exact, but the guard below
+    // divided limit_neg (INT_MIN for a negative product) by
+    // mb = -1, and INT_MIN / -1 traps. list_product_int
+    // therefore trapped on [INT_MIN, 1] while [1, INT_MIN]
+    // worked.
+    if a == 0 - 9223372036854775807 - 1 && b == 1 {
+        return a;
+    }
+    if b == 0 - 9223372036854775807 - 1 && a == 1 {
+        return b;
+    }
     let negative = (a < 0) != (b < 0);
     var ma = a;
     if ma > 0 {
