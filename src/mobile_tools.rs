@@ -4095,7 +4095,12 @@ const ANDROID_ABIS: [(&str, &str, &str, &str); 2] = [
 /// than the runtime/codegen sources silently ships the
 /// pre-fix runtime — the Dec 27 APK was built with a stale
 /// yevc and carried the `yev_rt_string_from` LR overwrite
-/// closure36-f had already fixed in source. Two guards,
+/// closure36-f had already fixed in source. closure49-d:
+/// the embedded Android bridge C, logic header, Java shim
+/// and this file itself are embedded the same way, so they
+/// join the freshness set — a bridge fix (e.g. the
+/// closure46 self-deadlock) could otherwise be silently
+/// lost by building with a pre-fix yevc. Two guards,
 /// mirroring `scripts/build_android_app.py`:
 ///
 /// 1. Freshness: when the yevc source tree is locatable
@@ -4121,6 +4126,16 @@ fn runtime_source_paths(root: &Path) -> Vec<PathBuf> {
             &(|name: &str| name.starts_with("codegen") && name.ends_with(".rs"))
                 as &dyn Fn(&str) -> bool,
         ),
+        // closure49-d: embedded bridge/shim templates.
+        (
+            "android",
+            &(|name: &str| name == "yev_android_bridge.c" || name == "yev_android_logic.h")
+                as &dyn Fn(&str) -> bool,
+        ),
+        (
+            "android/java/com/yev/tasks",
+            &(|name: &str| name.ends_with(".java")) as &dyn Fn(&str) -> bool,
+        ),
     ] {
         if let Ok(entries) = std::fs::read_dir(root.join(dir)) {
             let mut found: Vec<PathBuf> = entries
@@ -4136,6 +4151,12 @@ fn runtime_source_paths(root: &Path) -> Vec<PathBuf> {
             found.sort();
             paths.append(&mut found);
         }
+    }
+    // This file generates the manifest/template and drives
+    // the packaging; a stale copy ships stale packaging.
+    let mobile_tools = root.join("src/mobile_tools.rs");
+    if mobile_tools.is_file() {
+        paths.push(mobile_tools);
     }
     paths
 }
@@ -4361,6 +4382,13 @@ pub fn build_android(
         &version_name,
         &abis,
     );
+    // closure49-d: the injected-contract combined entry
+    // lives beside the project entry; remove it on error
+    // paths too (build_android_inner only removed it after
+    // the ABI loop succeeded, so a failed native build left
+    // a stray .yev-android-entry-*.yev in the project).
+    let combined = entry.with_file_name(format!(".yev-android-entry-{}.yev", std::process::id()));
+    let _ = std::fs::remove_file(&combined);
     match &result {
         Ok(_) => {
             let _ = std::fs::remove_dir_all(&work);
@@ -5746,6 +5774,19 @@ mod tests {
             names.iter().any(|name| name.ends_with("src/codegen.rs")),
             "{names:?}"
         );
+        // closure49-d: embedded bridge/shim/mobile_tools.
+        for want in [
+            "android/yev_android_bridge.c",
+            "android/yev_android_logic.h",
+            "android/java/com/yev/tasks/YevActivity.java",
+            "android/java/com/yev/tasks/YevLauncher.java",
+            "src/mobile_tools.rs",
+        ] {
+            assert!(
+                names.iter().any(|name| name.ends_with(want)),
+                "missing {want} in {names:?}"
+            );
+        }
     }
 
     #[test]

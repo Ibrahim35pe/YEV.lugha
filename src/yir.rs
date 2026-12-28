@@ -5646,6 +5646,13 @@ impl<'a> Lower<'a> {
             self.emit(Inst::Br(end_l.clone()));
             self.emit(Inst::Label(next_l));
         }
+        // Closure49-a: the last variant's `next` block
+        // (tag matched no payload variant, e.g. `None`)
+        // must branch to the end; without this the block
+        // had no terminator and every Option/Result
+        // `==`/`!=` failed YIR validation as an
+        // internal error.
+        self.emit(Inst::Br(end_l.clone()));
         self.emit(Inst::Label(end_l));
         let t = self.temp(Type::Bool);
         self.emit(Inst::LoadLocal(t, result_id));
