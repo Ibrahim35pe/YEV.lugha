@@ -2424,6 +2424,8 @@ yev_rt_drop_box:
 .Lstr_false:        .asciz "false"
 .Lmsg_oom:          .asciz "out of memory"
 .Lmsg_oob:          .asciz "list index out of bounds"
+.Lmsg_str_oob:      .asciz "string index out of bounds"
+.Lmsg_str_boundary: .asciz "string slice is not on a UTF-8 character boundary"
 .Lmsg_overflow:     .asciz "integer overflow"
 .Lmsg_div_zero:     .asciz "division by zero"
 .Lmsg_shift:        .asciz "shift amount out of range"
@@ -2473,30 +2475,181 @@ yev_rt_arg:
     .globl yev_rt_string_byte_at
 yev_rt_string_byte_at:
     cmp rsi, 0
-    jl .Loob2
+    jl .Lstr_oob61
     cmp rsi, [rdi + 8]
-    jge .Loob2
+    jge .Lstr_oob61
     mov rax, [rdi]
     movzx eax, byte ptr [rax + rsi]
     ret
-.Loob2:
-    lea rdi, [rip + .Lmsg_oob]
+.Lstr_oob61:
+    lea rdi, [rip + .Lmsg_str_oob]
     call yev_rt_die
-
-# string_slice: rdi=String*, rsi=start, rdx=end -> rax=String*
     .globl yev_rt_string_slice
 yev_rt_string_slice:
     cmp rsi, 0
-    jl .Loob2
+    jl .Lstr_oob61
     cmp rdx, rsi
-    jl .Loob2
+    jl .Lstr_oob61
     cmp rdx, [rdi + 8]
-    jg .Loob2
+    jg .Lstr_oob61
+    # closure61-a: strings are UTF-8, so a slice bound
+    # inside a multi-byte character would manufacture an
+    # invalid string. Trap like an out-of-range bound
+    # instead; byte bounds on character boundaries keep
+    # their exact meaning.
     mov rax, [rdi]
+    # closure62-a: bound 0 is always a boundary, even when
+    # the first byte is a UTF-8 continuation byte in a
+    # binary string (pixel rows copied with slice(0, len)
+    # trapped in mui_save_ppm when the first red byte was
+    # 128..191); likewise an end bound of 0 (empty slice).
+    cmp rsi, 0
+    je .Lslice61_end
+    cmp rsi, [rdi + 8]
+    je .Lslice61_end
+    movzx ecx, byte ptr [rax + rsi]
+    and ecx, 192
+    cmp ecx, 128
+    je .Lslice61_boundary
+.Lslice61_end:
+    cmp rdx, 0
+    je .Lslice61_make
+    cmp rdx, [rdi + 8]
+    je .Lslice61_make
+    movzx ecx, byte ptr [rax + rdx]
+    and ecx, 192
+    cmp ecx, 128
+    je .Lslice61_boundary
+.Lslice61_make:
     lea rdi, [rax + rsi]
     sub rdx, rsi
     mov rsi, rdx
     jmp yev_rt_string_from
+.Lslice61_boundary:
+    lea rdi, [rip + .Lmsg_str_boundary]
+    call yev_rt_die
+
+# ---- string_escape_debug: rdi=String*, rsi=quote byte
+# (34 or 39) -> rax=String* holding the escaped content
+# (no surrounding quotes), for debug rendering
+# (closure61-a). The quote byte and backslash are
+# backslash-escaped, newline/CR/tab/NUL use their short
+# escapes, other control bytes use \u{XX}, and every
+# other byte -- including UTF-8 continuation bytes --
+# passes through unchanged.
+    .globl yev_rt_string_escape_debug
+yev_rt_string_escape_debug:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rbx, rdi
+    mov r12, rsi
+    mov rax, [rbx + 8]
+    mov rcx, 0x1fffffffffffffff
+    cmp rax, rcx
+    ja .Lesc61_oom
+    lea rdi, [rax + rax * 2]
+    lea rdi, [rdi * 2 + 1]
+    call yev_rt_alloc_zero
+    test rax, rax
+    jz .Lesc61_oom
+    mov r13, rax
+    xor r14d, r14d
+    xor r15d, r15d
+.Lesc61_loop:
+    cmp r14, [rbx + 8]
+    jae .Lesc61_done
+    mov rax, [rbx]
+    movzx eax, byte ptr [rax + r14]
+    inc r14
+    cmp rax, r12
+    je .Lesc61_two
+    cmp rax, 92
+    je .Lesc61_two
+    cmp rax, 10
+    je .Lesc61_n
+    cmp rax, 13
+    je .Lesc61_r
+    cmp rax, 9
+    je .Lesc61_t
+    cmp rax, 0
+    je .Lesc61_zero
+    cmp rax, 32
+    jb .Lesc61_uni
+    cmp rax, 127
+    je .Lesc61_uni
+    mov [r13 + r15], al
+    inc r15
+    jmp .Lesc61_loop
+.Lesc61_two:
+    mov byte ptr [r13 + r15], 92
+    mov [r13 + r15 + 1], al
+    add r15, 2
+    jmp .Lesc61_loop
+.Lesc61_n:
+    mov ecx, 110
+    jmp .Lesc61_short
+.Lesc61_r:
+    mov ecx, 114
+    jmp .Lesc61_short
+.Lesc61_t:
+    mov ecx, 116
+    jmp .Lesc61_short
+.Lesc61_zero:
+    mov ecx, 48
+.Lesc61_short:
+    mov byte ptr [r13 + r15], 92
+    mov [r13 + r15 + 1], cl
+    add r15, 2
+    jmp .Lesc61_loop
+.Lesc61_uni:
+    mov byte ptr [r13 + r15], 92
+    mov byte ptr [r13 + r15 + 1], 117
+    mov byte ptr [r13 + r15 + 2], 123
+    add r15, 3
+    cmp rax, 16
+    jb .Lesc61_uni_lo
+    mov rcx, rax
+    shr rcx, 4
+    call .Lesc61_hex
+    mov [r13 + r15], cl
+    inc r15
+.Lesc61_uni_lo:
+    mov rcx, rax
+    and rcx, 15
+    call .Lesc61_hex
+    mov [r13 + r15], cl
+    inc r15
+    mov byte ptr [r13 + r15], 125
+    inc r15
+    jmp .Lesc61_loop
+.Lesc61_hex:
+    cmp rcx, 10
+    jb .Lesc61_hex_digit
+    add rcx, 87
+    ret
+.Lesc61_hex_digit:
+    add rcx, 48
+    ret
+.Lesc61_done:
+    mov rdi, r13
+    mov rsi, r15
+    call yev_rt_string_from
+    mov rbx, rax
+    mov rdi, r13
+    call yev_rt_free
+    mov rax, rbx
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.Lesc61_oom:
+    lea rdi, [rip + .Lmsg_oom]
+    call yev_rt_die_fatal
 
 # read_file: rdi=path String* -> rax=Result<String,String> box
 # Reads until EOF (works for /proc where st_size is 0); a directory
