@@ -64,7 +64,9 @@ check("poll timeout from pure policy",
       and "yev_poll_timeout_ms(" in logic)
 check("unusable frame retries blocked, not stale-posted",
       "unusable YEV frame" in bridge
-      and bridge.count("g.render_blocked = 1;") >= 2)
+      # closure50-d: blocked is decided while g.mutex is
+      # released around the blit, applied after re-lock.
+      and bridge.count("want_blocked = 1;") >= 2)
 
 # 3. Sensors.
 check("sensor refresh deferred to bridge thread",

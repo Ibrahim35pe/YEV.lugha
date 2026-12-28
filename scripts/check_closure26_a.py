@@ -153,7 +153,12 @@ def langtools_cases():
         ' println(a << 0i128); println(a >> 120i128);'
         ' println(a & 255i128); println(a | 0i128);'
         ' println(a ^ a); println(a == a);'
-        ' println(a > 0i128); println(toInt(a));'
+        # Closure50-a: toInt(a) for a == Int128::MAX is now a
+        # checked conversion and traps in Stage 0 (D5); the
+        # differential case converts an in-range value. The
+        # self-host compiler still truncates here (parity
+        # remainder, docs/closure50-a.md).
+        ' println(a > 0i128); println(toInt(a >> 64i128));'
         ' println(to_string(a));'
         ' var b: Int128 = 5i128; b += 3i128; b *= 2i128;'
         ' println(b); println(Int128::MAX == a);'

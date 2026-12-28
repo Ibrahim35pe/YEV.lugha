@@ -61,6 +61,14 @@ def arabic_codepoints():
     cps.update(range(0x0610, 0x061B))          # marks
     cps.update(range(0x06D6, 0x06EE))          # Quranic marks
     cps.update(range(0xFE80, 0xFF00))          # presentation forms B
+    # Closure50-c coverage: Arabic signs (0600-060F), the
+    # 06D4-06FF marks/letters, presentation-form ligatures
+    # (FDF0-FDFF: Allah, basmala, salla...) and FE70-FE7F
+    # marks all measured as missing glyphs ('?') before.
+    cps.update(range(0x0600, 0x0610))
+    cps.update(range(0x06D4, 0x0700))
+    cps.update(range(0xFDF0, 0xFE00))
+    cps.update(range(0xFE70, 0xFE80))
     for base in EXT_BASES:                     # presentation forms A
         cps.update(range(base, base + 4))
     return sorted(cps)
@@ -72,6 +80,21 @@ def latin_codepoints():
     cps.update([0x2013, 0x2014, 0x2018, 0x2019, 0x201C, 0x201D,
                 0x2022, 0x2026, 0x20AC, 0x2212, 0x2190, 0x2191,
                 0x2192, 0x2193, 0x2713, 0x2605, 0x00D7, 0x00F7])
+    # Closure50-c coverage (only codepoints the font actually
+    # has are emitted): Latin Extended-A (compose targets
+    # like ğ/ş/ı and European text), Hebrew, Greek, Cyrillic,
+    # general punctuation, currency, letterlike, arrows,
+    # math, geometric shapes and dingbats. 53 of 56 probed
+    # codepoints measured missing before this.
+    cps.update(range(0x0100, 0x0180))
+    cps.update(range(0x0590, 0x0600))
+    cps.update(range(0x0370, 0x0400))
+    cps.update(range(0x0400, 0x0500))
+    cps.update(range(0x2000, 0x2070))
+    cps.update(range(0x20A0, 0x20C0))
+    cps.update(range(0x2100, 0x2150))
+    cps.update(range(0x2190, 0x2300))
+    cps.update(range(0x25A0, 0x2800))
     return sorted(cps)
 
 
@@ -275,7 +298,7 @@ def main():
     out.append("// One function, literal chunks only: the compiler folds a")
     out.append("// literal `+` chain into static data (closure37). Splitting")
     out.append("// this into per-chunk functions and concatenating their")
-    out.append("// results at runtime copied the whole 79 KB table on every")
+    out.append("// results at runtime copied the whole table on every")
     out.append("// glyph drawn and made the first frame take seconds.")
     out.append("fn gfx_font_data() -> String {")
     # Parenthesised groups of 100: the parser caps one operator

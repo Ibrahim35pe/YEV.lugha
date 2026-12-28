@@ -101,6 +101,17 @@ public class YevActivity extends NativeActivity {
     // re-enter native code on the main thread and contend
     // for the bridge mutex behind a rendering frame.
     private int[] lastOsSettings;
+    // closure50-d: cached OS-settings bits + when they were
+    // read. pushOsSettings computed the tuple (three
+    // Settings provider IPCs + AccessibilityManager calls)
+    // BEFORE the unchanged-tuple dedup, and it runs on
+    // every insets dispatch -- each keyboard-animation
+    // frame on the main thread. Insets change per frame;
+    // these bits change when the user flips a system
+    // setting, so reuse them for a second between reads
+    // (forced fresh on create/resume/config-change).
+    private int cachedOsBits;
+    private long cachedOsBitsAtMs = -1;
 
     // ---- native entry points (yev_android_bridge.c) ----
     private native void nativeWarmIntent(String uri,
@@ -178,7 +189,7 @@ public class YevActivity extends NativeActivity {
         installEdgeToEdge();
         installAccessibilityHost();
         installInsetsListener();
-        pushOsSettings();
+        pushOsSettings(true);
         // Cold-start extras (notification route, shared text).
         // The data URI itself is read by the C bridge at
         // startup; forwarding it again is idempotent. Guarded
@@ -201,7 +212,7 @@ public class YevActivity extends NativeActivity {
     @Override
     public void onConfigurationChanged(Configuration config) {
         super.onConfigurationChanged(config);
-        pushOsSettings();
+        pushOsSettings(true);
     }
 
     @Override
@@ -209,7 +220,7 @@ public class YevActivity extends NativeActivity {
         super.onResume();
         // Font scale / contrast / motion settings may have
         // changed in system Settings while we were paused.
-        pushOsSettings();
+        pushOsSettings(true);
     }
 
     @Override
@@ -616,7 +627,7 @@ public class YevActivity extends NativeActivity {
                             lastInsetT = safe.top;
                             lastInsetR = safe.right;
                             lastInsetB = safe.bottom;
-                            pushOsSettings();
+                            pushOsSettings(false);
                             return insets;
                         }
                         lastInsetL = insets
@@ -643,7 +654,7 @@ public class YevActivity extends NativeActivity {
                                 insets.getDisplayCutout()
                                     .getSafeInsetBottom());
                         }
-                        pushOsSettings();
+                        pushOsSettings(false);
                         return insets;
                     }
                 });
@@ -658,11 +669,27 @@ public class YevActivity extends NativeActivity {
         return Math.round(px / density);
     }
 
-    private void pushOsSettings() {
+    private void pushOsSettings(boolean forceBits) {
         Configuration config =
             getResources().getConfiguration();
         int fontScaleMilli =
             Math.round(config.fontScale * 1000.0f);
+        long nowMs = android.os.SystemClock.elapsedRealtime();
+        if (!forceBits && cachedOsBitsAtMs >= 0
+                && nowMs - cachedOsBitsAtMs < 1000) {
+            int[] tuple = {fontScaleMilli, pxToDp(lastInsetL),
+                           pxToDp(lastInsetT), pxToDp(lastInsetR),
+                           pxToDp(lastInsetB), cachedOsBits};
+            if (lastOsSettings != null
+                    && java.util.Arrays.equals(lastOsSettings,
+                                              tuple)) {
+                return;
+            }
+            lastOsSettings = tuple;
+            nativeOsSettings(tuple[0], tuple[1], tuple[2],
+                             tuple[3], tuple[4], tuple[5]);
+            return;
+        }
         int bits = 0;
         try {
             if (Settings.Secure.getInt(getContentResolver(),
@@ -704,6 +731,8 @@ public class YevActivity extends NativeActivity {
                 bits |= OS_TOUCH_EXPLORATION;
             }
         }
+        cachedOsBits = bits;
+        cachedOsBitsAtMs = nowMs;
         int[] tuple = {fontScaleMilli, pxToDp(lastInsetL),
                        pxToDp(lastInsetT), pxToDp(lastInsetR),
                        pxToDp(lastInsetB), bits};
