@@ -115,6 +115,11 @@ public class YevActivity extends NativeActivity {
     private View a11yHost;
     private volatile YevA11yTree cachedTree;
     private volatile long cachedTreeAtMs;
+    // closure61-d: invalidation generation. A parse
+    // racing yevA11yChanged wrote its (pre-change) tree
+    // back over the invalidation, serving the stale
+    // tree until the TTL expired.
+    private volatile int cachedTreeGeneration;
     private boolean a11yChangePending;
     private int lastInsetL;
     private int lastInsetT;
@@ -461,6 +466,7 @@ public class YevActivity extends NativeActivity {
         // after changes made while it was off served the
         // stale tree until the next redraw. The volatile
         // write is free; only the post is skipped.
+        cachedTreeGeneration++;
         cachedTree = null;
         if (!accessibilityEnabled()) {
             return;
@@ -811,8 +817,12 @@ public class YevActivity extends NativeActivity {
             out.flush();
         } catch (SecurityException e) {
             outcome = OUTCOME_GRANT_DENIED;
-        } catch (IOException | RuntimeException
-                | OutOfMemoryError e) {
+        } catch (OutOfMemoryError e) {
+            // closure61-d: export OOM read as NOT_FOUND
+            // while import OOM (closure58-d) reads as
+            // TOO_BIG; same failure, same name.
+            outcome = OUTCOME_TOO_BIG;
+        } catch (IOException | RuntimeException e) {
             // closure58-d: getBytes on a huge export can
             // OOM; name it instead of killing the process
             // mid-export (the destination may already be
@@ -1066,9 +1076,18 @@ public class YevActivity extends NativeActivity {
         long now = android.os.SystemClock.elapsedRealtime();
         if (refresh || tree == null
                 || now - cachedTreeAtMs > 250) {
+            int generation = cachedTreeGeneration;
             tree = YevA11yTree.parse(nativeA11yTree());
-            cachedTree = tree;
-            cachedTreeAtMs = now;
+            // closure61-d: cache only if no invalidation
+            // landed during the parse, and stamp the
+            // time the tree was actually produced (the
+            // pre-parse stamp made a slow parse expire
+            // immediately and re-run on the next query).
+            if (generation == cachedTreeGeneration) {
+                cachedTree = tree;
+                cachedTreeAtMs = android.os.SystemClock
+                    .elapsedRealtime();
+            }
         }
         return tree;
     }
@@ -1166,7 +1185,11 @@ public class YevActivity extends NativeActivity {
                 findAccessibilityNodeInfosByText(
                         String text, int virtualViewId) {
             YevA11yTree tree = tree(false);
-            List<Integer> indices = tree.findByText(text);
+            // closure61-d: honour the subtree scope the
+            // service asked about (HOST_VIEW_ID = -1 is
+            // the whole tree).
+            List<Integer> indices =
+                tree.findByText(text, virtualViewId);
             java.util.ArrayList<AccessibilityNodeInfo> out =
                 new java.util.ArrayList<AccessibilityNodeInfo>();
             for (int i = 0; i < indices.size(); i++) {
@@ -1221,9 +1244,13 @@ public class YevActivity extends NativeActivity {
         info.setBoundsInScreen(bounds);
         info.setBoundsInParent(bounds);
         YevA11yTree tree = tree(false);
-        YevA11yTree.Node root = tree.root();
-        if (root != null) {
-            info.addChild(a11yHost, root.index);
+        // closure60-d: advertise every root (orphans /
+        // cycle members detached by parse are roots
+        // too); adding only the first made later
+        // subtrees unreachable to TalkBack.
+        java.util.List<YevA11yTree.Node> roots = tree.roots();
+        for (int i = 0; i < roots.size(); i++) {
+            info.addChild(a11yHost, roots.get(i).index);
         }
         return info;
     }
@@ -1290,18 +1317,13 @@ public class YevActivity extends NativeActivity {
             }
         }
         if (Build.VERSION.SDK_INT >= 30) {
-            if (node.role == YevA11yTree.ROLE_SWITCH) {
-                info.setStateDescription(
-                    node.has(YevA11yTree.STATE_CHECKED)
-                        ? "مفعّل" : "متوقف");
-            } else if (node.has(YevA11yTree.STATE_CHECKABLE)) {
-                info.setStateDescription(
-                    node.has(YevA11yTree.STATE_CHECKED)
-                        ? "منجزة" : "غير منجزة");
-            } else if (node.role == YevA11yTree.ROLE_TAB) {
-                info.setStateDescription(
-                    node.has(YevA11yTree.STATE_SELECTED)
-                        ? "محدد" : "غير محدد");
+            // closure61-d: one host-tested mapping, now
+            // including expanded/required (previously
+            // parsed then dropped).
+            String state =
+                YevA11yTree.stateDescriptionFor(node);
+            if (state != null) {
+                info.setStateDescription(state);
             }
         }
         if (node.hasRange) {

@@ -815,6 +815,92 @@ int main(void) {
           && (YEV_OS_SYSTEM_DARK | YEV_OS_SYSTEM_RTL)
               == 192);
 
+    /* closure60-d: file-result + sensor-mask guards. */
+    CHECK("file result valid ops/outcomes",
+          yev_file_result_valid(1, YEV_OUTCOME_OK)
+          && yev_file_result_valid(2, YEV_OUTCOME_CANCELLED)
+          && yev_file_result_valid(3, YEV_OUTCOME_UNAVAILABLE));
+    CHECK("file result rejects unknown op/outcome",
+          !yev_file_result_valid(0, YEV_OUTCOME_OK)
+          && !yev_file_result_valid(4, YEV_OUTCOME_OK)
+          && !yev_file_result_valid(-1, YEV_OUTCOME_OK)
+          && !yev_file_result_valid(1, 2)
+          && !yev_file_result_valid(1, -1)
+          && !yev_file_result_valid(1, 99));
+    CHECK("sensor wanted mask keeps known types",
+          yev_sens_wanted_mask((1 << 1) | (1 << 5)
+                               | (1 << 13))
+              == ((1 << 1) | (1 << 5) | (1 << 13)));
+    CHECK("sensor wanted mask drops unknown/negative",
+          yev_sens_wanted_mask(1 << 20) == 0
+          && yev_sens_wanted_mask(-1)
+                 == (int)((1u << 14) - 2)
+          && yev_sens_wanted_mask(0) == 0
+          && yev_sens_wanted_mask(1) == 0);
+
+    /* closure61-d: hardware-keyboard text mapping. */
+    CHECK("key letters shift/caps",
+          yev_key_unicode(29, 0) == 'a'
+          && yev_key_unicode(29, YEV_META_SHIFT) == 'A'
+          && yev_key_unicode(29, YEV_META_CAPS_LOCK) == 'A'
+          && yev_key_unicode(29, YEV_META_SHIFT
+                                   | YEV_META_CAPS_LOCK)
+                 == 'a'
+          && yev_key_unicode(54, 0) == 'z');
+    CHECK("key shift digit and punct",
+          yev_key_unicode(8, YEV_META_SHIFT) == '!'
+          && yev_key_unicode(7, YEV_META_SHIFT) == ')'
+          && yev_key_unicode(8, 0) == '1'
+          && yev_key_unicode(56, YEV_META_SHIFT) == '>'
+          && yev_key_unicode(73, 0) == '\\'
+          && yev_key_unicode(75, YEV_META_SHIFT) == '"'
+          && yev_key_unicode(76, 0) == '/');
+    CHECK("key chords commit no text",
+          yev_key_unicode(31, YEV_META_CTRL) == 0
+          && yev_key_unicode(31, YEV_META_ALT) == 0
+          && yev_key_unicode(31, YEV_META_META) == 0
+          && yev_key_unicode(31, YEV_META_CTRL
+                                   | YEV_META_SHIFT) == 0);
+    CHECK("key numpad needs num lock",
+          yev_key_unicode(144, YEV_META_NUM_LOCK) == '0'
+          && yev_key_unicode(153, YEV_META_NUM_LOCK) == '9'
+          && yev_key_unicode(144, 0) == 0
+          && yev_key_unicode(157, 0) == '+'
+          && yev_key_unicode(154, 0) == '/');
+    CHECK("key unknown commits nothing",
+          yev_key_unicode(4, 0) == 0
+          && yev_key_unicode(0, 0) == 0
+          && yev_key_unicode(-1, 0) == 0);
+
+    /* closure62-d: control/navigation keys. */
+    CHECK("key control basics",
+          yev_key_control(67, 0) == 8
+          && yev_key_control(66, 0) == 13
+          && yev_key_control(160, 0) == 13
+          && yev_key_control(4, 0) == 27
+          && yev_key_control(111, 0) == 27
+          && yev_key_control(29, 0) == 0);
+    CHECK("key dpad arrows and center",
+          yev_key_control(21, 0) == 1001
+          && yev_key_control(22, 0) == 1002
+          && yev_key_control(19, 0) == 1003
+          && yev_key_control(20, 0) == 1004
+          && yev_key_control(23, 0) == 13);
+    CHECK("key shift-tab goes backward",
+          yev_key_control(61, 0) == 9
+          && yev_key_control(61, YEV_META_SHIFT) == 1008
+          && yev_key_control(61, YEV_META_CTRL) == 0
+          && yev_key_control(61, YEV_META_ALT
+                                   | YEV_META_SHIFT) == 0);
+    CHECK("rtl languages incl kashmiri",
+          yev_language_rtl("ar") == 1
+          && yev_language_rtl("ks") == 1
+          && yev_language_rtl("he") == 1
+          && yev_language_rtl("en") == 0
+          && yev_language_rtl("ha") == 0
+          && yev_language_rtl("") == 0
+          && yev_language_rtl(NULL) == 0);
+
     printf("CHECKS passed=%d failed=%d\n", passed, failed);
     if (failed == 0) {
         printf("ANDROID LOGIC HOST TEST PASSED\n");

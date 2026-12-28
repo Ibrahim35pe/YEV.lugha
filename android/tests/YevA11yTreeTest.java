@@ -118,6 +118,59 @@ public final class YevA11yTreeTest {
               bigTree.size() == 1
                   && bigTree.byIndex(1) != null);
 
+        // closure60-d: multiple roots (orphan detached
+        // by parse) are all advertised; case-insensitive
+        // search still matches ASCII + Arabic.
+        YevA11yTree multi = YevA11yTree.parse(
+            "0|-1|0|15|Main|||1|0|0|10|10|0|0\n"
+            + "1|99|0|2|Orphan Save|||15|0|0|10|10|0|0\n"
+            + "2|0|0|1|child|||1|0|0|10|10|0|0\n");
+        check("multiple roots advertised",
+              multi.roots().size() == 2
+              && multi.roots().get(0).index == 0
+              && multi.roots().get(1).index == 1);
+        check("find by text case-insensitive",
+              multi.findByText("orphan save").size() == 1
+              && multi.findByText("MAIN").size() == 1
+              && multi.findByText("absent").isEmpty());
+
+        // closure61-d: text search honours the subtree
+        // scope; expanded/required state is spoken.
+        YevA11yTree scoped = YevA11yTree.parse(
+            "0|-1|0|15|Main|||1|0|0|10|10|0|0\n"
+            + "1|0|0|11|Save list|||1|0|0|10|10|0|0\n"
+            + "2|1|0|2|Save|||15|0|0|10|10|0|0\n"
+            + "3|0|0|2|Save other|||15|0|0|10|10|0|0\n");
+        check("find by text scoped to subtree",
+              scoped.findByText("save", 1).size() == 2
+              && scoped.findByText("save", 3).size() == 1
+              && scoped.findByText("save", -1).size() == 3
+              && scoped.findByText("save", 99).isEmpty());
+        YevA11yTree.Node expanded =
+            YevA11yTree.parse(
+                "0|-1|0|2|قائمة|||32783|0|0|10|10|0|0\n")
+                .byIndex(0);
+        check("expanded state described",
+              "موسّع".equals(
+                  YevA11yTree.stateDescriptionFor(
+                      expanded)));
+        YevA11yTree.Node required =
+            YevA11yTree.parse(
+                "0|-1|0|10|الاسم|||8209|0|0|10|10|0|0\n")
+                .byIndex(0);
+        check("required state described",
+              "مطلوب".equals(
+                  YevA11yTree.stateDescriptionFor(
+                      required)));
+        check("plain node has no state description",
+              YevA11yTree.stateDescriptionFor(
+                  scoped.byIndex(2)) == null);
+        check("switch state still described",
+              YevA11yTree.stateDescriptionFor(
+                  YevA11yTree.parse(
+                      "0|-1|0|8|وضع|||193|0|0|10|10|0|0\n")
+                      .byIndex(0)) != null);
+
         System.out.println("CHECKS passed=" + passed
                            + " failed=" + failed);
         if (failed == 0) {

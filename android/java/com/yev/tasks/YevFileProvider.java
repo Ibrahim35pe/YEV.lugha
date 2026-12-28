@@ -150,7 +150,11 @@ public final class YevFileProvider extends ContentProvider {
     @Override
     public String getType(Uri uri) {
         String name = uri.getLastPathSegment();
-        if (name == null) {
+        // closure61-d: getType bypassed resolve()'s
+        // 255-char name cap and lowercased/copied a
+        // caller-supplied segment of any length on the
+        // provider binder thread.
+        if (name == null || name.length() > 255) {
             return "application/octet-stream";
         }
         int dot = name.lastIndexOf('.');

@@ -85,7 +85,7 @@
             android:launchMode="singleTop"
             android:windowLayoutInDisplayCutoutMode="shortEdges"
             android:windowSoftInputMode="adjustResize"
-            android:configChanges="orientation|keyboardHidden|screenSize|density|uiMode|locale|layoutDirection|fontScale|screenLayout|smallestScreenSize">
+            android:configChanges="orientation|keyboardHidden|keyboard|navigation|touchscreen|mcc|mnc|screenSize|density|uiMode|locale|layoutDirection|fontScale|screenLayout|smallestScreenSize">
             <meta-data android:name="android.app.lib_name"
                 android:value="yev" />
             <intent-filter>

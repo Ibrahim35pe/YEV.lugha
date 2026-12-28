@@ -86,7 +86,10 @@ public class YevShareProvider extends ContentProvider {
 
     /** MIME by extension; unknown is octet-stream. Pure. */
     public static String mimeForPath(String path) {
-        if (path == null) {
+        // closure61-d: getType bypassed sharePathError's
+        // 512-char cap; lowercasing copied a caller-
+        // supplied path of any length whole.
+        if (path == null || path.length() > 513) {
             return "application/octet-stream";
         }
         String lower = path.toLowerCase(Locale.US);
