@@ -420,6 +420,14 @@ fn rb_posix_ranges(name: &String) -> List<Int> {
     if name == "word" {
         return [48, 57, 65, 90, 95, 95, 97, 122];
     }
+    // closure53-b: the GNU class [[:ascii:]] (and its negated
+    // form, complemented by the caller over 0..255) was the
+    // one POSIX name missing here, so it compiled to
+    // "unknown POSIX class" while std/regex.yev and
+    // std/glob.yev both accept it.
+    if name == "ascii" {
+        return [0, 127];
+    }
     var empty: List<Int> = [];
     return empty;
 }

@@ -22,10 +22,11 @@
 // Python re.ASCII; (?u) restores Unicode mode. \b/\B use the
 // same word set as \w in the current mode.
 // Case-insensitivity ((?i) or regex_compile_ci) uses Unicode
-// simple case folding: pattern "k" also matches "K" and the
+// case folding: pattern "k" also matches "K" and the
 // Kelvin sign, Greek sigma matches Sigma and final sigma,
-// sharp s matches capital sharp s but never the two letters
-// "SS", and dotted capital I (U+0130) matches only itself
+// and literal atoms use full folding (closure18), so sharp
+// s also matches the two letters "ss"/"SS" and vice versa;
+// dotted capital I (U+0130) matches only itself
 // (Python re additionally equates it with i/I/dotless i).
 // Arabic script has no case, so (?i) leaves Arabic literals
 // and classes unchanged; presentation forms are not folded
