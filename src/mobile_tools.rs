@@ -666,6 +666,13 @@ fn xml_escape(s: &str) -> String {
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
             c if (c as u32) < 0x20 && c != '\t' && c != '\n' => {}
+            // closure57-d: U+FFFE/U+FFFF are not valid XML
+            // 1.0 characters at all; a display name or
+            // permission reason carrying one (hand-edited
+            // yev.toml) made aapt2 reject the generated
+            // manifest/strings outright. Drop them like
+            // the other unrepresentable controls.
+            '\u{fffe}' | '\u{ffff}' => {}
             c => out.push(c),
         }
     }
@@ -714,7 +721,16 @@ fn android_string_value(s: &str) -> String {
 
 /// XML comment text: `--` is illegal inside comments.
 fn xml_comment(s: &str) -> String {
-    xml_escape(&s.replace("--", "- -"))
+    // closure57-d: one replace pass turned "---" into
+    // "- --", still containing the illegal "--" (a
+    // permission reason or display name with three
+    // hyphens broke the generated manifest). Repeat
+    // until no "--" remains.
+    let mut text = s.to_string();
+    while text.contains("--") {
+        text = text.replace("--", "- -");
+    }
+    xml_escape(&text)
 }
 
 fn toml_escape(s: &str) -> String {
@@ -6029,6 +6045,18 @@ mod tests {
         assert_eq!(android_string_value("line1\nline2"), "\"line1\nline2\"");
         // Ordinary names still stay plain.
         assert_eq!(android_string_value("My App"), "My App");
+    }
+
+    #[test]
+    fn closure57d_xml_comment_and_escape() {
+        // "---" used to become "- --" (still illegal
+        // inside an XML comment); no "--" may remain.
+        assert!(!xml_comment("a---b").contains("--"));
+        assert!(!xml_comment("----").contains("--"));
+        assert_eq!(xml_comment("plain"), "plain");
+        // U+FFFE/U+FFFF are invalid XML 1.0 characters.
+        assert_eq!(xml_escape("a\u{fffe}b\u{ffff}c"), "abc");
+        assert_eq!(android_string_value("a\u{fffe}b"), "ab");
     }
 
     #[test]

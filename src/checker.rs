@@ -14179,9 +14179,14 @@ impl Checker {
                             v.moved = true;
                         }
                     }
-                } else if generator_elem.is_none() && !self.is_copy(&elem) && elem != Type::Error {
-                    self.err(*span, "E201", "for-each element must be Copy in this version; iterate by index to move elements (a `Generator<T>` yields owned elements and has no such restriction)");
                 }
+                // Closure57-a: non-Copy elements (String, struct,
+                // list, Option<String>, fn, dyn, class, generic
+                // T) iterate like an index read: the lowering
+                // deep-clones the element each iteration (shared
+                // handles such as class/fn/dyn keep identity and
+                // are not dropped), so the collection stays intact
+                // and reusable after the loop.
                 // Closure52-a: iterating a collection borrows
                 // it for the body. Without this, `for x in xs
                 // { xs.push(x); }` compiled and looped forever
