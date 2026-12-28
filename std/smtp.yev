@@ -82,6 +82,25 @@ fn smtp_trim(s: &String) -> String {
     }
     return s.slice(start, end);
 }
+
+// closure63-b: byte-wise prefix test. The previous
+// s.slice(at, at + prefix.len()) == prefix trapped with
+// "string slice is not on a UTF-8 character boundary"
+// whenever the compared text had a multi-byte character
+// (e.g. Arabic) straddling either bound.
+fn smtp_bytes_eq_at(s: &String, at: Int, prefix: &String) -> Bool {
+    if at < 0 || at + prefix.len() > s.len() {
+        return false;
+    }
+    var i = 0;
+    while i < prefix.len() {
+        if s.byte_at(at + i) != prefix.byte_at(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
 fn smtp_contains(haystack: &String, needle: &String) -> Bool {
     if needle.len() == 0 {
         return true;
@@ -357,7 +376,13 @@ fn smtp_parse_int(text: &String) -> Int {
         if !smtp_is_digit(text.byte_at(i)) {
             return 0 - 1;
         }
-        value = value * 10 + (text.byte_at(i) - 48);
+        // closure63-b: saturate instead of trapping on
+        // overflow (a SIZE reply of 999... crashed EHLO).
+        if value > (9223372036854775807 - 9) / 10 {
+            value = 9223372036854775807;
+        } else {
+            value = value * 10 + (text.byte_at(i) - 48);
+        }
         i = i + 1;
     }
     return value;
@@ -648,9 +673,16 @@ fn smtp_validate_address(address: &String) -> Bool {
         }
         // "IPv6:" tag, case-insensitive.
         if inner_end - domain_start > 6 {
-            let tag = smtp_upper(&address.slice(
-                domain_start + 1, domain_start + 6));
-            if tag == "IPV6:" {
+            // closure63-b: byte-wise tag test; slicing the
+            // five tag bytes trapped on a non-ASCII literal
+            // such as a@[مرحبا...] instead of returning false.
+            let b1 = address.byte_at(domain_start + 1);
+            let b2 = address.byte_at(domain_start + 2);
+            let b3 = address.byte_at(domain_start + 3);
+            if (b1 == 73 || b1 == 105) && (b2 == 80 || b2 == 112)
+                && (b3 == 86 || b3 == 118)
+                && address.byte_at(domain_start + 4) == 54
+                && address.byte_at(domain_start + 5) == 58 {
                 return smtp_ipv6_literal_ok(
                     address, domain_start + 6, inner_end);
             }

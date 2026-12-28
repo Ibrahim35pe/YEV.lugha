@@ -232,7 +232,7 @@ fn md_int_to_string(n: Int) -> String {
         if d < 0 {
             d = 0 - d;
         }
-        out = digits.slice(d, d + 1) + out;
+        out = byte_string(digits.byte_at(d)) + out;
         x = x / 10;
     }
     if n < 0 {
@@ -322,7 +322,7 @@ fn md_slug(text: &String) -> String {
                 pieces.push(byte_string(b + 32));
             } else if b >= 97 && b <= 122 || b >= 48 && b <= 57
                 || b == 45 || b == 95 {
-                pieces.push(text.slice(i, i + 1));
+                pieces.push(byte_string(text.byte_at(i)));
             } else if b == 32 || b == 9 {
                 pieces.push("-");
             }
@@ -364,7 +364,7 @@ fn md_slug(text: &String) -> String {
             } else if cp >= 0 {
                 pieces.push(md_slug_encode_cp(md_slug_lower_cp(cp)));
             } else {
-                pieces.push(text.slice(i, i + 1));
+                pieces.push(byte_string(text.byte_at(i)));
             }
             i = i + advance;
         }
@@ -1410,7 +1410,7 @@ fn md_normalize_ref(id: &String) -> String {
             }
             let cp = md_cp_at(id, i);
             if cp < 0 {
-                pieces.push(id.slice(i, i + 1));
+                pieces.push(byte_string(id.byte_at(i)));
                 i = i + 1;
             } else {
                 pieces.push(md_fold_cp(cp));
@@ -1530,7 +1530,7 @@ fn md_unescape(s: &String) -> String {
             if i > run_start {
                 pieces.push(s.slice(run_start, i));
             }
-            pieces.push(s.slice(i + 1, i + 2));
+            pieces.push(byte_string(s.byte_at(i + 1)));
             i = i + 2;
             run_start = i;
         } else if s.byte_at(i) == 38 && md_entity_len(s, i) > 0 {
@@ -1881,11 +1881,11 @@ fn md_autolink_at(s: &String, at: Int) -> Int {
     // Returns the end index of a bare URL starting at `at`, or -1.
     let rest = s.slice(at, s.len());
     var prefix = 0;
-    if rest.len() > 7 && rest.slice(0, 7) == "http://" {
+    if rest.len() > 7 && md_bytes_eq_at(&rest, 0, &"http://") {
         prefix = 7;
-    } else if rest.len() > 8 && rest.slice(0, 8) == "https://" {
+    } else if rest.len() > 8 && md_bytes_eq_at(&rest, 0, &"https://") {
         prefix = 8;
-    } else if rest.len() > 4 && rest.slice(0, 4) == "www." {
+    } else if rest.len() > 4 && md_bytes_eq_at(&rest, 0, &"www.") {
         prefix = 4;
     } else {
         return 0 - 1;
@@ -2155,13 +2155,33 @@ fn md_heading_attrs(text: &String, id_out: &mut List<String>, class_out: &mut Li
     return md_trim(&trimmed.slice(0, open));
 }
 
+
+// closure63-b: byte-wise prefix test. The previous
+// s.slice(at, at + prefix.len()) == prefix trapped with
+// "string slice is not on a UTF-8 character boundary"
+// whenever the compared text had a multi-byte character
+// (e.g. Arabic) straddling either bound.
+fn md_bytes_eq_at(s: &String, at: Int, prefix: &String) -> Bool {
+    if at < 0 || at + prefix.len() > s.len() {
+        return false;
+    }
+    var i = 0;
+    while i < prefix.len() {
+        if s.byte_at(at + i) != prefix.byte_at(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
 fn md_contains_text(haystack: &String, needle: &String) -> Bool {
     if needle.len() == 0 || needle.len() > haystack.len() {
         return false;
     }
     var i = 0;
     while i + needle.len() <= haystack.len() {
-        if haystack.slice(i, i + needle.len()) == needle {
+        if md_bytes_eq_at(haystack, i, needle) {
             return true;
         }
         i = i + 1;
@@ -2409,7 +2429,7 @@ fn md_inline(ctx: &mut MdCtx, s: &String) -> String {
             md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &("<br />\n"));
             i = i + 2;
         } else if b == 92 && i + 1 < s.len() && md_is_punct(s.byte_at(i + 1)) {
-            md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &(md_escape_html(&s.slice(i + 1, i + 2))));
+            md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &(md_escape_html(&byte_string(s.byte_at(i + 1)))));
             i = i + 2;
         } else if b == 96 {
             var run = 0;
@@ -2520,21 +2540,21 @@ fn md_inline(ctx: &mut MdCtx, s: &String) -> String {
         } else if b == 60 {
             // Autolink, raw HTML tag/comment, or a literal <.
             var handled = false;
-            if !ctx.escape_raw && i + 4 < s.len() && s.slice(i, i + 5) == "<!-->" {
+            if !ctx.escape_raw && i + 4 < s.len() && md_bytes_eq_at(&s, i, &"<!-->") {
                 md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &("<!-->"));
                 i = i + 5;
                 handled = true;
             }
-            if !handled && !ctx.escape_raw && i + 5 < s.len() && s.slice(i, i + 6) == "<!--->" {
+            if !handled && !ctx.escape_raw && i + 5 < s.len() && md_bytes_eq_at(&s, i, &"<!--->") {
                 md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &("<!--->"));
                 i = i + 6;
                 handled = true;
             }
-            if !handled && !ctx.escape_raw && i + 3 < s.len() && s.slice(i, i + 4) == "<!--" {
+            if !handled && !ctx.escape_raw && i + 3 < s.len() && md_bytes_eq_at(&s, i, &"<!--") {
                 var j2 = i + 4;
                 var found2 = false;
                 while j2 + 2 < s.len() && !found2 {
-                    if s.slice(j2, j2 + 3) == "-->" {
+                    if md_bytes_eq_at(&s, j2, &"-->") {
                         found2 = true;
                     } else {
                         j2 = j2 + 1;
@@ -2553,11 +2573,11 @@ fn md_inline(ctx: &mut MdCtx, s: &String) -> String {
                     }
                 }
             }
-            if !handled && !ctx.escape_raw && i + 8 < s.len() && s.slice(i, i + 9) == "<![CDATA[" {
+            if !handled && !ctx.escape_raw && i + 8 < s.len() && md_bytes_eq_at(&s, i, &"<![CDATA[") {
                 var j2 = i + 9;
                 var found2 = false;
                 while j2 + 2 < s.len() && !found2 {
-                    if s.slice(j2, j2 + 3) == "]]>" {
+                    if md_bytes_eq_at(&s, j2, &"]]>") {
                         found2 = true;
                     } else {
                         j2 = j2 + 1;
@@ -2573,7 +2593,7 @@ fn md_inline(ctx: &mut MdCtx, s: &String) -> String {
                 var j2 = i + 2;
                 var found2 = false;
                 while j2 + 1 < s.len() && !found2 {
-                    if s.slice(j2, j2 + 2) == "?>" {
+                    if md_bytes_eq_at(&s, j2, &"?>") {
                         found2 = true;
                     } else {
                         j2 = j2 + 1;
@@ -2790,7 +2810,7 @@ fn md_inline(ctx: &mut MdCtx, s: &String) -> String {
             let end = md_autolink_at(s, i);
             let url = s.slice(i, end);
             var href = url.slice(0, url.len());
-            if url.len() > 4 && url.slice(0, 4) == "www." {
+            if url.len() > 4 && md_bytes_eq_at(&url, 0, &"www.") {
                 href = "http://" + href;
             }
             md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &("<a href=\"" + md_escape_attr(&href) + "\">" + md_escape_html(&url) + "</a>"));
@@ -2824,7 +2844,7 @@ fn md_inline(ctx: &mut MdCtx, s: &String) -> String {
                 j = j + 1;
             }
             if j == i {
-                md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &(md_escape_html(&s.slice(i, i + 1))));
+                md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &(md_escape_html(&byte_string(s.byte_at(i)))));
                 i = i + 1;
             } else {
                 md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &(md_escape_html(&s.slice(i, j))));
@@ -2860,7 +2880,7 @@ fn md_inline_plain(ctx: &mut MdCtx, s: &String) -> String {
     while i < s.len() {
         let b = s.byte_at(i);
         if b == 92 && i + 1 < s.len() && md_is_punct(s.byte_at(i + 1)) {
-            pieces.push(s.slice(i + 1, i + 2));
+            pieces.push(byte_string(s.byte_at(i + 1)));
             i = i + 2;
         } else if b == 96 {
             var run = 0;
@@ -2896,7 +2916,7 @@ fn md_inline_plain(ctx: &mut MdCtx, s: &String) -> String {
             }
             let close = md_find_bracket_close(s, open);
             if close < 0 {
-                pieces.push(s.slice(i, i + 1));
+                pieces.push(byte_string(s.byte_at(i)));
                 i = i + 1;
             } else if b == 91 && close + 1 < s.len() && s.byte_at(close + 1) == 40 && md_contains_text(&s.slice(open + 1, close), &"](") {
                 // A link inside link text wins: the outer
@@ -2955,7 +2975,7 @@ fn md_inline_plain(ctx: &mut MdCtx, s: &String) -> String {
         } else if b == 42 || b == 95 || b == 126 {
             i = i + 1;
         } else {
-            pieces.push(s.slice(i, i + 1));
+            pieces.push(byte_string(s.byte_at(i)));
             i = i + 1;
         }
     }
@@ -3734,13 +3754,13 @@ fn md_blocks(ctx: &mut MdCtx, lines: &List<String>, tight: Bool) -> String {
                     end_marker = "</style>";
                 } else if md_contains_text(&lower_first, &"<textarea") {
                     end_marker = "</textarea>";
-                } else if lower_first.len() >= 4 && lower_first.slice(0, 4) == "<!--" {
+                } else if lower_first.len() >= 4 && md_bytes_eq_at(&lower_first, 0, &"<!--") {
                     end_marker = "-->";
-                } else if lower_first.len() >= 2 && lower_first.slice(0, 2) == "<?" {
+                } else if lower_first.len() >= 2 && md_bytes_eq_at(&lower_first, 0, &"<?") {
                     end_marker = "?>";
-                } else if lower_first.len() >= 9 && lower_first.slice(0, 9) == "<![cdata[" {
+                } else if lower_first.len() >= 9 && md_bytes_eq_at(&lower_first, 0, &"<![cdata[") {
                     end_marker = "]]>";
-                } else if lower_first.len() >= 3 && lower_first.slice(0, 2) == "<!" {
+                } else if lower_first.len() >= 3 && md_bytes_eq_at(&lower_first, 0, &"<!") {
                     end_marker = ">";
                 }
                 var html_done = false;
@@ -3755,7 +3775,7 @@ fn md_blocks(ctx: &mut MdCtx, lines: &List<String>, tight: Bool) -> String {
                         i = i + 1;
                     }
                 }
-            } else if md_trim(&line) == "$$" || md_trim(&line).len() > 4 && md_trim(&line).slice(0, 2) == "$$" && md_trim(&line).slice(md_trim(&line).len() - 2, md_trim(&line).len()) == "$$" {
+            } else if md_trim(&line) == "$$" || md_trim(&line).len() > 4 && md_bytes_eq_at(&md_trim(&line), 0, &"$$") && md_bytes_eq_at(&md_trim(&line), md_trim(&line).len() - 2, &"$$") {
                 let trimmed = md_trim(&line);
                 var math_lines: List<String> = [];
                 if trimmed.len() > 4 {
@@ -4158,7 +4178,7 @@ fn md_render_list(ctx: &mut MdCtx, lines: &List<String>, pos: &mut List<Int>) ->
                 checkbox = "<input checked=\"\" disabled=\"\"" + " type=\"checkbox\"";
             }
             checkbox = checkbox + "> ";
-            if body.len() > 3 && body.slice(0, 3) == "<p>" {
+            if body.len() > 3 && md_bytes_eq_at(&body, 0, &"<p>") {
                 body = "<p>" + checkbox + body.slice(3, body.len());
             } else {
                 body = checkbox + body;
@@ -4191,7 +4211,7 @@ fn md_render_list(ctx: &mut MdCtx, lines: &List<String>, pos: &mut List<Int>) ->
                     li_body = li_body.slice(0, li_body.len() - 1);
                 }
             }
-            if body.len() > 4 && (body.slice(0, 3) == "<ul" || body.slice(0, 3) == "<ol" || body.slice(0, 4) == "<pre" || body.len() > 11 && body.slice(0, 11) == "<blockquote" || body.len() > 6 && body.slice(0, 6) == "<table" || body.slice(0, 4) == "<div" || body.slice(0, 3) == "<h1" || body.slice(0, 3) == "<h2" || body.slice(0, 3) == "<h3" || body.slice(0, 3) == "<h4" || body.slice(0, 3) == "<h5" || body.slice(0, 3) == "<h6" || body.slice(0, 3) == "<hr") {
+            if body.len() > 4 && (md_bytes_eq_at(&body, 0, &"<ul") || md_bytes_eq_at(&body, 0, &"<ol") || md_bytes_eq_at(&body, 0, &"<pre") || body.len() > 11 && md_bytes_eq_at(&body, 0, &"<blockquote") || body.len() > 6 && md_bytes_eq_at(&body, 0, &"<table") || md_bytes_eq_at(&body, 0, &"<div") || md_bytes_eq_at(&body, 0, &"<h1") || md_bytes_eq_at(&body, 0, &"<h2") || md_bytes_eq_at(&body, 0, &"<h3") || md_bytes_eq_at(&body, 0, &"<h4") || md_bytes_eq_at(&body, 0, &"<h5") || md_bytes_eq_at(&body, 0, &"<h6") || md_bytes_eq_at(&body, 0, &"<hr")) {
                 pieces.push("<li>\n" + li_body + "</li>\n");
             } else if has_block {
                 pieces.push("<li>" + body + "</li>\n");
@@ -4708,7 +4728,7 @@ fn md_links(s: &String) -> List<MdLink> {
             let end = md_autolink_at(&text, i);
             let url = text.slice(i, end);
             var href = url.slice(0, url.len());
-            if url.len() > 4 && url.slice(0, 4) == "www." {
+            if url.len() > 4 && md_bytes_eq_at(&url, 0, &"www.") {
                 href = "http://" + href;
             }
             out.push(MdLink { text: url, url: href, title: "", is_image: false });
