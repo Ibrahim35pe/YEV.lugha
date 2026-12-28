@@ -2,7 +2,9 @@
 
 `@derive(...)` synthesizes `Clone`, `Eq`, `Debug`, `Default`,
 `Serialize` and `Deserialize` implementations — including on
-extended and generic classes. Annotations are compile-time only
+extended and generic classes. `Clone`/`Eq`/`Debug` recurse
+through heap payloads (`Option<String>`, `List<...>`,
+`Array<T, N>`, enum variants carrying strings or lists, ...). Annotations are compile-time only
 and macro expansion is bounded (no network, no user secrets at
 compile time).
 

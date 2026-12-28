@@ -3,6 +3,11 @@
 `if`/`else`, `while`, `loop`, `for` over ranges, lists and
 strings, `break`/`continue`, `defer` (run at scope exit) and
 `guard` are statements; `if` and `match` are also expressions.
+`for x in xs` works for every element type: a non-`Copy`
+element (`String`, struct, list, ...) is cloned into the loop
+variable each iteration, like an index read, so the collection
+stays intact and reusable after the loop (class/`fn`/`dyn`
+elements keep their shared identity).
 
 ```yev
 fn classify(n: Int) -> String {

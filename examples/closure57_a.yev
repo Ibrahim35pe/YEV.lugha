@@ -1,0 +1,97 @@
+// Closure57-a: for-each over non-Copy elements, shared
+// class/fn handles read out of a collection, and @derive
+// over heap payloads.
+
+@derive(Clone, Eq, Debug, Default)
+struct Inner {
+    x: Int,
+    s: String
+}
+
+@derive(Clone, Eq, Debug, Default)
+struct Bag {
+    o: Option<String>,
+    r: Option<List<Int>>,
+    a: Array<Int, 3>,
+    inner: Option<Inner>
+}
+
+@derive(Clone, Eq, Debug, Default)
+enum Event {
+    Note(String),
+    Scores(List<Int>),
+    Wrap(Option<Inner>),
+    Idle
+}
+
+class Counter {
+    x: Int,
+    s: String
+}
+
+fn main() -> Int {
+    // for-each over String / struct / list elements; the
+    // collection stays intact and reusable afterwards.
+    let names = ["سارة", "YEV"];
+    for name in names {
+        println(name);
+    }
+    println(names[0]);
+
+    var grid = [[1, 2], [3]];
+    for row in grid {
+        var copy = row;
+        copy.push(99);
+        println(to_string(copy.len()));
+    }
+    println(to_string(grid[0].len()));
+
+    // Shared class handle read out of a list: mutation is
+    // visible in the list, and reuse after the binding's
+    // scope does not dangle.
+    var counters = [Counter { x: 1, s: "a" }, Counter { x: 2, s: "b" }];
+    if true {
+        var first = counters[0];
+        first.x = 99;
+        println(to_string(first.x) + first.s);
+    }
+    println(to_string(counters[0].x) + counters[0].s);
+    for counter in counters {
+        println(to_string(counter.x) + counter.s);
+    }
+    println(to_string(counters[1].x) + counters[1].s);
+
+    // Shared closure handle: capture state persists across
+    // index reads and for-each.
+    var fns: List<fn(Int) -> Int> = [];
+    var count = 0;
+    fns.push(|step: Int| -> Int {
+        count += step;
+        return count;
+    });
+    println(to_string(fns[0](1)));
+    for f in fns {
+        println(to_string(f(1)));
+    }
+    println(to_string(fns[0](1)));
+
+    // Derive over heap payloads.
+    let bag = Bag {
+        o: Option::Some("hi"),
+        r: Option::Some([1, 2]),
+        a: [4, 5, 6],
+        inner: Option::Some(Inner { x: 7, s: "in" })
+    };
+    let bag_copy = bag.clone();
+    println(bag_copy.debug());
+    println(to_string(bag == bag_copy));
+    println(Bag::default().debug());
+
+    let event = Event::Wrap(Option::Some(Inner { x: 3, s: "e" }));
+    println(event.debug());
+    println(to_string(event == event.clone()));
+    println(Event::Note("hello").debug());
+    println(Event::Scores([8, 9]).debug());
+    println(Event::default().debug());
+    return 0;
+}
