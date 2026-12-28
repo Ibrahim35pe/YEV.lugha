@@ -38,14 +38,90 @@ fn contract_kind_name(kind: Int) -> String {
 fn contract_copy(s: &String) -> String {
     return s.slice(0, s.len());
 }
-fn contract_is_blank(s: &String) -> Bool {
+// Codepoint count of a string (invalid UTF-8 bytes count
+// one each, matching std/sort's documented rule).
+fn contract_codepoint_len(s: &String) -> Int {
+    var count = 0;
     var i = 0;
     while i < s.len() {
         let b = s.byte_at(i);
-        if b != 32 && b != 9 && b != 10 && b != 13 {
+        var step = 1;
+        if b >= 194 && b <= 223 {
+            step = 2;
+        } else if b >= 224 && b <= 239 {
+            step = 3;
+        } else if b >= 240 && b <= 244 {
+            step = 4;
+        }
+        if step > 1 {
+            if i + step > s.len() {
+                step = 1;
+            } else {
+                var j = 1;
+                var valid = true;
+                while j < step {
+                    let cb = s.byte_at(i + j);
+                    if cb < 128 || cb > 191 {
+                        valid = false;
+                    }
+                    j = j + 1;
+                }
+                // Reject overlong forms and surrogates.
+                let b2 = s.byte_at(i + 1);
+                if (b == 224 && b2 < 160)
+                    || (b == 237 && b2 > 159)
+                    || (b == 240 && b2 < 144)
+                    || (b == 244 && b2 > 143) {
+                    valid = false;
+                }
+                if !valid {
+                    step = 1;
+                }
+            }
+        }
+        i = i + step;
+        count = count + 1;
+    }
+    return count;
+}
+fn contract_is_blank(s: &String) -> Bool {
+    // closure60-b: Unicode White_Space, not just ASCII --
+    // a name of NBSP / U+2003 / U+3000 spaces was not
+    // "blank", so it was accepted as a clause name.
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 32 || (b >= 9 && b <= 13) {
+            i = i + 1;
+        } else if b == 194 && i + 1 < s.len()
+            && s.byte_at(i + 1) == 133 {
+            i = i + 2;
+        } else if b == 194 && i + 1 < s.len()
+            && s.byte_at(i + 1) == 160 {
+            i = i + 2;
+        } else if b == 225 && i + 2 < s.len()
+            && s.byte_at(i + 1) == 154
+            && s.byte_at(i + 2) == 128 {
+            i = i + 3;
+        } else if b == 226 && i + 2 < s.len()
+            && s.byte_at(i + 1) == 128
+            && ((s.byte_at(i + 2) >= 128
+                    && s.byte_at(i + 2) <= 138)
+                || s.byte_at(i + 2) == 168
+                || s.byte_at(i + 2) == 169
+                || s.byte_at(i + 2) == 175) {
+            i = i + 3;
+        } else if b == 226 && i + 2 < s.len()
+            && s.byte_at(i + 1) == 129
+            && s.byte_at(i + 2) == 159 {
+            i = i + 3;
+        } else if b == 227 && i + 2 < s.len()
+            && s.byte_at(i + 1) == 128
+            && s.byte_at(i + 2) == 128 {
+            i = i + 3;
+        } else {
             return false;
         }
-        i = i + 1;
     }
     return true;
 }
@@ -226,9 +302,13 @@ fn contract_require_nonempty(c: &mut Contract, name: &String,
 fn contract_require_len_between(c: &mut Contract, name: &String,
                                 s: &String, lo: Int,
                                 hi: Int) -> Bool {
-    let ok = lo >= 0 && lo <= hi && s.len() >= lo && s.len() <= hi;
+    // closure60-b: length in codepoints, not bytes -- an
+    // Arabic name of 5 letters measured 10 and failed a
+    // 5..5 length contract.
+    let len = contract_codepoint_len(s);
+    let ok = lo >= 0 && lo <= hi && len >= lo && len <= hi;
     return contract_record(c, name, CONTRACT_RANGE, ok,
-                           &("len=" + to_string(s.len())));
+                           &("len=" + to_string(len)));
 }
 
 // ---- accounting: proven / violated / unproven ----

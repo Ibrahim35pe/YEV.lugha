@@ -309,6 +309,14 @@ fn fsh_sanitize_filename(raw: &String) -> String {
     if dot > 0 {
         stem = out.slice(0, dot);
     }
+    // closure60-b: Windows strips trailing spaces/dots
+    // from the stem too, so "CON .txt" is the CON device;
+    // COM0/LPT0 and CONIN$/CONOUT$ are reserved as well.
+    while stem.len() > 0
+        && (stem.byte_at(stem.len() - 1) == 32
+            || stem.byte_at(stem.len() - 1) == 46) {
+        stem = stem.slice(0, stem.len() - 1);
+    }
     let upper_stem = fsh_upper_ascii(&stem);
     if upper_stem == "CON" || upper_stem == "PRN"
         || upper_stem == "AUX" || upper_stem == "NUL"
@@ -316,7 +324,9 @@ fn fsh_sanitize_filename(raw: &String) -> String {
         || upper_stem == "COM3" || upper_stem == "COM4"
         || upper_stem == "COM5" || upper_stem == "COM6"
         || upper_stem == "COM7" || upper_stem == "COM8"
-        || upper_stem == "COM9" || upper_stem == "LPT1"
+        || upper_stem == "COM9" || upper_stem == "COM0"
+        || upper_stem == "LPT0" || upper_stem == "CONIN$"
+        || upper_stem == "CONOUT$" || upper_stem == "LPT1"
         || upper_stem == "LPT2" || upper_stem == "LPT3"
         || upper_stem == "LPT4" || upper_stem == "LPT5"
         || upper_stem == "LPT6" || upper_stem == "LPT7"
@@ -963,6 +973,15 @@ struct FshGrants {
     next_id: Int
 }
 
+// closure60-b: expiry saturates instead of trapping when
+// now is near INT_MAX (now + ttl overflowed).
+fn fsh_expiry(now: Int, ttl_seconds: Int) -> Int {
+    if ttl_seconds > 0
+        && now > 9223372036854775807 - ttl_seconds {
+        return 9223372036854775807;
+    }
+    return now + ttl_seconds;
+}
 fn fsh_grants_new() -> FshGrants {
     return FshGrants { grants: [], next_id: 1 };
 }
@@ -1003,7 +1022,7 @@ fn fsh_grant(grants: &mut FshGrants, store: &FshStore,
         path: normalized,
         can_read: can_read,
         can_write: can_write,
-        expires_at: now + ttl_seconds,
+        expires_at: fsh_expiry(now, ttl_seconds),
         revoked: false
     });
     return id;
@@ -1984,12 +2003,21 @@ fn fsh_link_host(url: &String) -> String {
             return "";
         }
         var p = colon + 1;
+        var port = 0;
         while p < host.len() {
             let b = host.byte_at(p);
             if b < 48 || b > 57 {
                 return "";
             }
+            port = port * 10 + b - 48;
+            if port > 65535 {
+                // closure60-b: :99999 / :65536 are not ports.
+                return "";
+            }
             p = p + 1;
+        }
+        if port == 0 {
+            return "";
         }
         host = host.slice(0, colon);
     }
@@ -2062,6 +2090,23 @@ fn fsh_link_error(url: &String) -> String {
     if host.byte_at(0) == 45
         || host.byte_at(host.len() - 1) == 45 {
         return "bad-host";
+    }
+    // closure60-b: every label (not just the whole host)
+    // must be 1..63 bytes and not start/end with a hyphen:
+    // "a.-b.com" and "example-.com" were accepted.
+    var label_start = 0;
+    var li = 0;
+    while li <= host.len() {
+        if li == host.len() || host.byte_at(li) == 46 {
+            let label_len = li - label_start;
+            if label_len == 0 || label_len > 63
+                || host.byte_at(label_start) == 45
+                || host.byte_at(li - 1) == 45 {
+                return "bad-host";
+            }
+            label_start = li + 1;
+        }
+        li = li + 1;
     }
     // Percent-encoded traversal/separators anywhere after the
     // authority, plus literal ".." path segments.
@@ -2379,7 +2424,7 @@ fn fsh_bookmark_issue(bookmarks: &mut FshBookmarks,
     }
     var expires_at = 0;
     if ttl_seconds > 0 {
-        expires_at = now + ttl_seconds;
+        expires_at = fsh_expiry(now, ttl_seconds);
     }
     let id = bookmarks.next_id;
     bookmarks.next_id = bookmarks.next_id + 1;

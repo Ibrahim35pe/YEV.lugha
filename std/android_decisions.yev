@@ -157,7 +157,9 @@ fn and11_ime_plan(input_type: Int, ime_options: Int)
         || variation == AND11_TEXT_VAR_VISIBLE_PASSWORD
         || variation == AND11_TEXT_VAR_WEB_PASSWORD {
         keyboard = AND11_KB_PASSWORD;
-        password = variation != AND11_TEXT_VAR_VISIBLE_PASSWORD;
+        // closure60-b: a visible password is still a
+        // password -- suggestions/learning were allowed.
+        password = true;
     }
     let multiline =
         (flags & AND11_TEXT_FLAG_MULTI_LINE) != 0;
@@ -175,7 +177,9 @@ fn and11_ime_plan(input_type: Int, ime_options: Int)
     if action == AND11_IME_ACTION_UNSPECIFIED {
         action = AND11_IME_ACTION_DONE;
     }
-    let no_suggestions = password
+    // closure60-b: TYPE_NULL (class 0) is not a text field
+    // at all; it must not get suggestions or learning.
+    let no_suggestions = password || input_class == 0
         || (flags & AND11_TEXT_FLAG_NO_SUGGESTIONS) != 0
         || keyboard == AND11_KB_EMAIL
         || keyboard == AND11_KB_URI;
@@ -189,7 +193,7 @@ fn and11_ime_plan(input_type: Int, ime_options: Int)
             && (flags & AND11_TEXT_FLAG_AUTO_CORRECT)
                 != 0,
         password: password,
-        learning_allowed: !password,
+        learning_allowed: !password && input_class != 0,
         enter_inserts_newline: multiline,
         signed: input_class == AND11_INPUT_CLASS_NUMBER
             && (flags & AND11_NUMBER_FLAG_SIGNED) != 0,
@@ -203,10 +207,37 @@ fn and11_ime_plan(input_type: Int, ime_options: Int)
     };
 }
 // Manifest fragment declaring the IME service.
+// closure60-b: attribute values are XML-escaped; a label
+// or class containing a quote broke out of the attribute
+// and injected arbitrary manifest attributes.
+fn and11_xml_escape_attr(s: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 38 {
+            out += "&amp;";
+        } else if b == 60 {
+            out += "&lt;";
+        } else if b == 62 {
+            out += "&gt;";
+        } else if b == 34 {
+            out += "&quot;";
+        } else if b == 39 {
+            out += "&apos;";
+        } else {
+            out += s.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    return out;
+}
 fn and11_ime_manifest_service(service_class: &String,
                               label: &String) -> String {
-    return "<service android:name=\"" + service_class
-        + "\" android:label=\"" + label
+    return "<service android:name=\""
+        + and11_xml_escape_attr(service_class)
+        + "\" android:label=\""
+        + and11_xml_escape_attr(label)
         + "\" android:permission="
         + "\"android.permission.BIND_INPUT_METHOD\""
         + " android:exported=\"true\">\n"
@@ -639,13 +670,34 @@ fn and11_bundle_64bit_ok(bundle_abis: &List<String>,
 }
 // Language split: exact locale, then bare language,
 // then the default ("" = base module language).
+fn and11_locale_lower(s: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b >= 65 && b <= 90 {
+            out += byte_string(b + 32);
+        } else if b == 95 {
+            out += "-";
+        } else {
+            out += s.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    return out;
+}
 fn and11_choose_language(device_locale: &String,
                          bundle_languages: &List<String>)
         -> String {
+    // closure60-b: BCP 47 tags are case-insensitive and
+    // "_" is the Java-locale spelling of "-": "ar-eg" /
+    // "ar_EG" on the device must match an "ar-EG" split.
+    let device_norm = and11_locale_lower(device_locale);
     var i = 0;
     while i < bundle_languages.len() {
-        if &bundle_languages[i] == device_locale {
-            return and11_copy(device_locale);
+        if and11_locale_lower(&bundle_languages[i])
+            == &device_norm {
+            return and11_copy(&bundle_languages[i]);
         }
         i = i + 1;
     }
@@ -659,10 +711,27 @@ fn and11_choose_language(device_locale: &String,
         language += byte_string(b);
         i = i + 1;
     }
+    let language_norm = and11_locale_lower(&language);
     i = 0;
     while i < bundle_languages.len() {
-        if &bundle_languages[i] == &language {
-            return and11_copy(&language);
+        if and11_locale_lower(&bundle_languages[i])
+            == &language_norm {
+            return and11_copy(&bundle_languages[i]);
+        }
+        i = i + 1;
+    }
+    // closure60-b: no language-only split, but a split for
+    // the same language in another region ("pt-PT" for a
+    // "pt-BR" device, "ar-EG" for "ar") beats the default.
+    i = 0;
+    while i < bundle_languages.len() {
+        let candidate = and11_locale_lower(
+            &bundle_languages[i]);
+        if candidate.len() > language_norm.len()
+            && candidate.slice(0, language_norm.len())
+                == &language_norm
+            && candidate.byte_at(language_norm.len()) == 45 {
+            return and11_copy(&bundle_languages[i]);
         }
         i = i + 1;
     }

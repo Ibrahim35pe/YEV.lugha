@@ -139,8 +139,8 @@ fn anim_sqrt(x: Float) -> Float {
     }
     return guess * scale;
 }
-// Sine by range reduction to [-pi, pi] plus a Taylor series.
-// Accurate to about 1e-7 over the reduced range.
+// Sine by range reduction to [-pi/2, pi/2] plus a Taylor
+// series. Accurate to about 1e-11 over the reduced range.
 fn anim_trunc_float(v: Float) -> Float {
     if v != v || v >= 4503599627370496.0
         || v <= 0.0 - 4503599627370496.0 {
@@ -160,11 +160,22 @@ fn anim_sin(x: Float) -> Float {
     if r < 0.0 - ANIM_PI {
         r = r + two_pi;
     }
+    // Fold to [-pi/2, pi/2] (closure61-c): the Taylor
+    // series at |r| near pi cancels terms of size ~5 down
+    // to ~0, so sin(pi) read -7.7e-7 instead of 0 and the
+    // sine easings ended at 0.999999 instead of 1 (a tween
+    // never quite reached its target). sin(pi - r) = sin(r)
+    // keeps every evaluation in the accurate half.
+    if r > ANIM_PI / 2.0 {
+        r = ANIM_PI - r;
+    } else if r < 0.0 - ANIM_PI / 2.0 {
+        r = 0.0 - ANIM_PI - r;
+    }
     let r2 = r * r;
     var term = r;
     var sum = r;
     var n = 1;
-    while n <= 7 {
+    while n <= 8 {
         // term *= -r^2 / ((2n)(2n+1))
         let denom = toFloat((2 * n) * (2 * n + 1));
         term = 0.0 - term * r2 / denom;
@@ -1227,40 +1238,77 @@ fn anim_spring_impulse(spring: &mut AnimSpring,
                        delta_velocity: Float) -> Unit {
     spring.velocity = spring.velocity + delta_velocity;
 }
-// Semi-implicit Euler in 1ms substeps (stable for stiff springs at
-// frame dt). Returns the new value.
+// Exact closed-form step of the damped oscillator
+// (closure61-c): the old semi-implicit Euler in 1ms
+// substeps was stable but measurably off the true motion
+// -- stiffness 100, damping 10, 0 -> 1 read 0.3441 at
+// t=0.1s against the exact 0.3403 (1.1% fast, overshoot
+// peak shifted), and a stiff spring needed up to 200000
+// substeps for one frame. The linear ODE has an exact
+// solution per damping regime, so one step of any dt
+// (frame, hitch, or a minute in the background) lands on
+// the true value and velocity. Returns the new value.
 fn anim_spring_update(spring: &mut AnimSpring, dt_ms: Int) -> Float {
     if dt_ms <= 0 {
         return spring.value;
     }
-    // 1ms substeps, widened for a huge dt instead of silently
-    // simulating only the first 10 seconds, and refined for
-    // stiff springs: semi-implicit Euler is stable only while
-    // h * rate stays small, and a fixed 1ms step diverged to
-    // NaN for stiffness 1e7. steps keeps h * rate <= 0.25.
-    var steps = dt_ms;
-    if steps > 10000 {
-        steps = 10000;
+    let t = toFloat(dt_ms) / 1000.0;
+    var m = spring.mass;
+    if !(m > 0.0) {
+        m = 1.0;
     }
-    let omega = anim_sqrt(spring.stiffness / spring.mass);
-    let rate = omega + spring.damping / (2.0 * spring.mass);
-    let needed = toInt(toFloat(dt_ms) / 1000.0 * rate * 4.0) + 1;
-    if needed > steps {
-        steps = needed;
+    var k = spring.stiffness;
+    if !(k >= 0.0) {
+        k = 0.0;
     }
-    if steps > 200000 {
-        steps = 200000;
+    var c = spring.damping;
+    if !(c >= 0.0) {
+        c = 0.0;
     }
-    let h: Float = toFloat(dt_ms) / toFloat(steps) / 1000.0;
-    var i = 0;
-    while i < steps {
-        let force = 0.0 - spring.stiffness
-            * (spring.value - spring.target)
-            - spring.damping * spring.velocity;
-        spring.velocity = spring.velocity
-            + force / spring.mass * h;
-        spring.value = spring.value + spring.velocity * h;
-        i = i + 1;
+    let y = spring.value - spring.target;
+    let v = spring.velocity;
+    if k == 0.0 {
+        // No restoring force: velocity decays (or coasts).
+        if c == 0.0 {
+            spring.value = spring.value + v * t;
+        } else {
+            let decay = anim_exp(0.0 - c / m * t);
+            spring.value = spring.value
+                + v * (m / c) * (1.0 - decay);
+            spring.velocity = v * decay;
+        }
+        return spring.value;
+    }
+    let alpha = c / (2.0 * m);
+    let omega2 = k / m;
+    let disc = alpha * alpha - omega2;
+    if disc < 0.0 - omega2 * 1.0e-10 {
+        // Underdamped: decaying oscillation.
+        let wd = anim_sqrt(0.0 - disc);
+        let e = anim_exp(0.0 - alpha * t);
+        let cos = anim_cos(wd * t);
+        let sin = anim_sin(wd * t);
+        spring.value = spring.target + e
+            * (y * cos + (v + alpha * y) / wd * sin);
+        spring.velocity = e
+            * (v * cos - (alpha * v + omega2 * y) / wd * sin);
+    } else if disc > omega2 * 1.0e-10 {
+        // Overdamped: two real exponentials.
+        let s = anim_sqrt(disc);
+        let r1 = s - alpha;
+        let r2 = 0.0 - s - alpha;
+        let e1 = anim_exp(r1 * t);
+        let e2 = anim_exp(r2 * t);
+        let a1 = (v - r2 * y) / (r1 - r2);
+        let a2 = y - a1;
+        spring.value = spring.target + a1 * e1 + a2 * e2;
+        spring.velocity = a1 * r1 * e1 + a2 * r2 * e2;
+    } else {
+        // Critically damped.
+        let e = anim_exp(0.0 - alpha * t);
+        let b = v + alpha * y;
+        spring.value = spring.target + e * (y + b * t);
+        spring.velocity = e * (v - alpha * b * t);
     }
     return spring.value;
 }
