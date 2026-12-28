@@ -905,6 +905,16 @@ fn fold_int_bin(op: BinOp, x: i128, y: i128, ty: &Type) -> Option<i128> {
             if y == 0 {
                 return None;
             }
+            // Closure51-a: `MIN % -1` traps at runtime
+            // (the quotient overflows, like `MIN / -1`;
+            // `checked_rem` likewise returns None), but in
+            // i128 the remainder of a narrower MIN is 0 and
+            // in range, so folding it erased the trap:
+            // `--opt` printed 0 where plain aborted with
+            // `integer overflow`, at every signed width.
+            if x == min && y == -1 {
+                return None;
+            }
             x.checked_rem(y)?
         }
         BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {

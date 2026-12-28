@@ -1020,10 +1020,26 @@ impl Parser {
     }
     /// Consume a closing `>` of a generic argument list; `>>` counts as
     /// two closers (nested generics like List<Task<Int>>).
+    /// Closure51-a: the lexer also merges the closer with a
+    /// following `=` (`List<Int>=[1]`, `List<List<Int>>=[[1]]`
+    /// tokenize the tail as `>=` / `>>=`); in type position
+    /// that `=` can only be the initializer/alias `=`, never
+    /// a comparison, so split `>=` into `>` + `=` and `>>=`
+    /// into `>` + `>=` (the next closer splits that in turn).
+    /// Genuine `>=`/`>>=` in expression position never reach
+    /// here: every caller is parsing a type, a bound, or a
+    /// turbofish argument list (whose closer is followed by
+    /// the call's `(`).
     fn expect_gt(&mut self) -> PResult<Span> {
-        if *self.peek() == Tok::Shr {
+        let split = match self.peek() {
+            Tok::Shr => Some(Tok::Gt),
+            Tok::Ge => Some(Tok::Eq),
+            Tok::ShrEq => Some(Tok::Ge),
+            _ => None,
+        };
+        if let Some(rest) = split {
             let span = self.span();
-            self.toks[self.pos].tok = Tok::Gt;
+            self.toks[self.pos].tok = rest;
             self.split_gt_span = Some(span);
             return Ok(span);
         }
@@ -2141,6 +2157,9 @@ impl Parser {
                 companion: false,
                 companion_statics: Vec::new(),
                 assoc_types: Vec::new(),
+                type_args: Vec::new(),
+                type_arg_bounds: Vec::new(),
+                trait_args: Vec::new(),
             }));
             items.push(Item::Const(ConstDecl {
                 annotations: Vec::new(),
@@ -2248,6 +2267,9 @@ impl Parser {
                 companion: false,
                 companion_statics: Vec::new(),
                 assoc_types: Vec::new(),
+                type_args: Vec::new(),
+                type_arg_bounds: Vec::new(),
+                trait_args: Vec::new(),
             }));
         }
         items.extend(extra);
@@ -4119,6 +4141,9 @@ impl Parser {
                 companion: false,
                 companion_statics: Vec::new(),
                 assoc_types: Vec::new(),
+                type_args: Vec::new(),
+                type_arg_bounds: Vec::new(),
+                trait_args: Vec::new(),
             }),
             Item::Impl(ImplDecl {
                 type_name: name,
@@ -4128,6 +4153,9 @@ impl Parser {
                 companion: false,
                 companion_statics: Vec::new(),
                 assoc_types: Vec::new(),
+                type_args: Vec::new(),
+                type_arg_bounds: Vec::new(),
+                trait_args: Vec::new(),
             }),
             Item::Fn(run_fn),
         ])
@@ -5599,34 +5627,56 @@ impl Parser {
 
     fn parse_impl(&mut self) -> PResult<Vec<Item>> {
         let span = self.expect(&Tok::Impl, "`impl`")?;
-        let (first, _) = self.parse_trait_use()?;
+        // Closure54-a: keep the written owner type
+        // arguments instead of discarding them. They used
+        // to be parsed and dropped, so `impl Tr for
+        // List<String>` silently applied to every `List`
+        // and `impl Box<Frobnicate>` was never diagnosed;
+        // the checker now validates them against the
+        // owner's parameters.
+        let (first_name, first_args, assoc, _) = self.parse_trait_use_parts()?;
+        if let Some((aname, _, aspan)) = assoc.first() {
+            return Err(Diagnostic::new(
+                *aspan,
+                "E002",
+                format!(
+                    "associated-type binding `{aname} = ...` is only supported in `dyn Trait<...>`, in a supertrait (`trait B: Trait<{aname} = ...>`), and in a bound (`T: Trait<{aname} = ...>`), not in an `impl` header or `implements` list"
+                ),
+            ));
+        }
+        let first = self.encode_trait_use(first_name.clone(), &first_args);
         let first_display = first.clone();
-        let (trait_name, type_name) = if self.eat(&Tok::For) {
+        let (trait_name, type_name, type_args, trait_args) = if self.eat(&Tok::For) {
             // Closure23: `impl b::Show for b::Box` and
-            // `impl Show for Box<Int>` (the owner is
+            // `impl Show for Box<T>` (the owner is
             // the base type, as for an inherent impl).
             let (type_name, _) = self.parse_qualified_path_name()?;
+            let mut type_args = Vec::new();
             if self.eat(&Tok::Lt) {
                 loop {
-                    let _ = self.parse_type()?;
+                    type_args.push(self.parse_type()?);
                     if !self.eat(&Tok::Comma) {
                         break;
                     }
                 }
                 self.expect_gt()?;
             }
-            (Some(first), type_name)
+            (Some(first), type_name, type_args, first_args)
         } else {
             // Inherent impl on a generic type written with
             // arguments (`impl Box<T>`): owner is the base.
             // A preserving parse stores the display form
             // (`Box<T>`), a normal parse the `$`-encoding.
-            (
-                None,
-                first.split(['$', '<']).next().unwrap_or(&first).to_string(),
-            )
+            (None, first_name, first_args, Vec::new())
         };
-        let mut items = self.parse_impl_body(span, trait_name, type_name)?;
+        let mut items = self.parse_impl_body(
+            span,
+            trait_name,
+            type_name,
+            type_args,
+            Vec::new(),
+            trait_args,
+        )?;
         if self.preserve_source && first_display.contains('<') {
             // Formatter only (closure23 stage 9): keep the
             // written generic owner (`impl Box<T>`); the
@@ -5653,16 +5703,27 @@ impl Parser {
         // Closure23: `extension b::Box { ... }`.
         let (type_name, _) = self.parse_qualified_path_name()?;
         let mut display = type_name.clone();
+        // Closure54-a: record the written parameters and
+        // bounds for checker validation (they were
+        // display-only, so `extension Box<Frobnicate>` and
+        // `extension Box<T: Frobnicate>` passed silently).
+        let mut type_args: Vec<TypeExpr> = Vec::new();
+        let mut type_arg_bounds: Vec<Option<String>> = Vec::new();
         if self.eat(&Tok::Lt) {
             let mut params = Vec::new();
             loop {
-                let (param, _) = self.ident()?;
-                let param = if self.eat(&Tok::Colon) {
-                    format!("{param}: {}", self.ident()?.0)
+                let (param, pspan) = self.ident()?;
+                let bound = if self.eat(&Tok::Colon) {
+                    Some(self.ident()?.0)
                 } else {
-                    param
+                    None
                 };
-                params.push(param);
+                params.push(match &bound {
+                    Some(b) => format!("{param}: {b}"),
+                    None => param.clone(),
+                });
+                type_args.push(TypeExpr::Named(param, pspan));
+                type_arg_bounds.push(bound);
                 if !self.eat(&Tok::Comma) {
                     break;
                 }
@@ -5670,7 +5731,14 @@ impl Parser {
             self.expect_gt()?;
             display = format!("{type_name}<{}>", params.join(", "));
         }
-        let mut items = self.parse_impl_body(span, None, type_name)?;
+        let mut items = self.parse_impl_body(
+            span,
+            None,
+            type_name,
+            type_args,
+            type_arg_bounds,
+            Vec::new(),
+        )?;
         if self.preserve_source {
             // Formatter only (closure23): the written
             // type-parameter list stays in the header.
@@ -5696,16 +5764,27 @@ impl Parser {
         // loader rewrites the owner through the alias map.
         let (type_name, _) = self.parse_qualified_path_name()?;
         let mut display = type_name.clone();
+        // Closure54-a: record the written parameters and
+        // bounds for checker validation (they were
+        // display-only, so `extension Box<Frobnicate>` and
+        // `extension Box<T: Frobnicate>` passed silently).
+        let mut type_args: Vec<TypeExpr> = Vec::new();
+        let mut type_arg_bounds: Vec<Option<String>> = Vec::new();
         if self.eat(&Tok::Lt) {
             let mut params = Vec::new();
             loop {
-                let (param, _) = self.ident()?;
-                let param = if self.eat(&Tok::Colon) {
-                    format!("{param}: {}", self.ident()?.0)
+                let (param, pspan) = self.ident()?;
+                let bound = if self.eat(&Tok::Colon) {
+                    Some(self.ident()?.0)
                 } else {
-                    param
+                    None
                 };
-                params.push(param);
+                params.push(match &bound {
+                    Some(b) => format!("{param}: {b}"),
+                    None => param.clone(),
+                });
+                type_args.push(TypeExpr::Named(param, pspan));
+                type_arg_bounds.push(bound);
                 if !self.eat(&Tok::Comma) {
                     break;
                 }
@@ -5764,7 +5843,10 @@ impl Parser {
             }
         }
         self.expect(&Tok::RBrace, "`}`")?;
-        if !methods.is_empty() || self.preserve_source {
+        // Closure54-a: keep the impl item when type
+        // arguments were written even if there are no
+        // methods, so the checker validates them.
+        if !methods.is_empty() || self.preserve_source || !type_args.is_empty() {
             items.push(Item::Impl(ImplDecl {
                 // Formatter only (closure23): keep the
                 // written type-parameter list in the header.
@@ -5779,6 +5861,9 @@ impl Parser {
                 companion: self.preserve_source,
                 companion_statics: statics,
                 assoc_types: Vec::new(),
+                type_args,
+                type_arg_bounds,
+                trait_args: Vec::new(),
             }));
         }
         Ok(items)
@@ -5837,6 +5922,9 @@ impl Parser {
         span: Span,
         trait_name: Option<String>,
         type_name: String,
+        type_args: Vec<TypeExpr>,
+        type_arg_bounds: Vec<Option<String>>,
+        trait_args: Vec<TypeExpr>,
     ) -> PResult<Vec<Item>> {
         self.expect(&Tok::LBrace, "`{`")?;
         let mut methods = Vec::new();
@@ -6024,6 +6112,9 @@ impl Parser {
             companion: false,
             companion_statics: Vec::new(),
             assoc_types,
+            type_args,
+            type_arg_bounds,
+            trait_args,
         })];
         if !inherent_extra.is_empty() {
             items.push(Item::Impl(ImplDecl {
@@ -6034,6 +6125,9 @@ impl Parser {
                 companion: false,
                 companion_statics: Vec::new(),
                 assoc_types: Vec::new(),
+                type_args: Vec::new(),
+                type_arg_bounds: Vec::new(),
+                trait_args: Vec::new(),
             }));
         }
         items.extend(extra);
@@ -6185,11 +6279,12 @@ impl Parser {
                     ));
                 }
             }
-            let written = if self.preserve_source {
-                (requires.clone(), ensures.clone())
-            } else {
-                (Vec::new(), Vec::new())
-            };
+            // Closure55-a: keep the clauses on the method in
+            // every parse mode. A required method's contract
+            // is inherited through the registry below; a
+            // default method's synthesized copy is wrapped
+            // from these clauses per impl.
+            let written = (requires.clone(), ensures.clone());
             if !requires.is_empty() || !ensures.is_empty() {
                 self.seeded_contract_keys
                     .remove(&(name.clone(), mname.clone()));
@@ -6205,7 +6300,18 @@ impl Parser {
                         },
                     );
             }
-            self.expect(&Tok::Semi, "`;`")?;
+            // Closure55-a: a trait method may carry a
+            // default body instead of `;` (the guide has
+            // always claimed default methods; the parser
+            // used to reject the body). The body is
+            // synthesized into each impl that does not
+            // provide the method (`synthesize_trait_defaults`).
+            let body = if *self.peek() == Tok::LBrace {
+                Some(self.parse_block()?)
+            } else {
+                self.expect(&Tok::Semi, "`;` or a default method body")?;
+                None
+            };
             methods.push(TraitMethod {
                 requires: written.0,
                 ensures: written.1,
@@ -6218,6 +6324,7 @@ impl Parser {
                 span: mspan.with_end(self.prev_span()),
                 params,
                 ret,
+                body,
             });
         }
         self.expect(&Tok::RBrace, "`}`")?;
@@ -6605,7 +6712,31 @@ impl Parser {
                 Tok::If => {
                     // if-statement, or if-expression as tail / expr-statement
                     let stmt = self.parse_if_stmt()?;
-                    stmts.push(stmt);
+                    // Closure52-a: a trailing `if .. { v }
+                    // else { w }` (or `else if` chain, or
+                    // `if let`) is the block's value, exactly
+                    // like a trailing `match`. It used to stay
+                    // a statement, so `fn f() -> Int { if c
+                    // { 1 } else { 2 } }` drew "may finish
+                    // without returning" and a nested
+                    // if-expression branch drew "expected
+                    // Unit, found Int", while the `match`
+                    // forms worked. Only value-producing
+                    // branches convert (both branch blocks
+                    // have a tail), so statement ifs whose
+                    // branches end in `;` or `return` are
+                    // unchanged; preserve mode (the
+                    // formatter) keeps the statement form.
+                    if !self.preserve_source && *self.peek() == Tok::RBrace {
+                        match Self::if_stmt_tail(stmt) {
+                            Ok(expr) => {
+                                tail = Some(Box::new(expr));
+                            }
+                            Err(stmt) => stmts.push(*stmt),
+                        }
+                    } else {
+                        stmts.push(stmt);
+                    }
                 }
                 Tok::While => stmts.push(self.parse_while(None)?),
                 Tok::Loop => stmts.push(self.parse_loop(None)?),
@@ -7219,6 +7350,57 @@ impl Parser {
         e
     }
 
+    /// Closure52-a: a trailing if-statement whose branches
+    /// both produce a value becomes the block tail
+    /// expression; anything else is handed back unchanged.
+    /// An `if let` already desugars to a `Stmt::Expr`
+    /// (match) outside preserve mode, so it converts
+    /// directly. An `else if` chain converts recursively,
+    /// the inner if becoming the else block's tail.
+    fn if_stmt_tail(stmt: Stmt) -> Result<Expr, Box<Stmt>> {
+        match stmt {
+            Stmt::Expr(expr) => Ok(expr),
+            Stmt::If {
+                cond,
+                then,
+                els: Some(els),
+                span,
+            } if then.tail.is_some() => match *els {
+                StmtOrBlock::Block(els) if els.tail.is_some() => Ok(Expr {
+                    kind: ExprKind::If(Box::new(cond), then, els),
+                    span,
+                }),
+                StmtOrBlock::If(inner) => match Self::if_stmt_tail(*inner) {
+                    Ok(inner_expr) => Ok(Expr {
+                        kind: ExprKind::If(
+                            Box::new(cond),
+                            then,
+                            Block {
+                                stmts: Vec::new(),
+                                tail: Some(Box::new(inner_expr)),
+                                span,
+                            },
+                        ),
+                        span,
+                    }),
+                    Err(inner) => Err(Box::new(Stmt::If {
+                        cond,
+                        then,
+                        els: Some(Box::new(StmtOrBlock::If(inner))),
+                        span,
+                    })),
+                },
+                els => Err(Box::new(Stmt::If {
+                    cond,
+                    then,
+                    els: Some(Box::new(els)),
+                    span,
+                })),
+            },
+            stmt => Err(Box::new(stmt)),
+        }
+    }
+
     fn parse_if_stmt(&mut self) -> PResult<Stmt> {
         self.enter()?;
         let r = self.parse_if_stmt_inner();
@@ -7409,6 +7591,44 @@ impl Parser {
         })
     }
 
+    /// Closure52-a: the block after `else` in value
+    /// position: a plain block, or an `else if` /
+    /// `else if let` chain of any depth (the inner
+    /// if-expression becomes the block's tail). Plain
+    /// if-expressions used to demand `{` after `else`,
+    /// and `if let` expressions allowed only one chain
+    /// link before demanding `{`.
+    fn parse_else_block(&mut self, span: Span) -> PResult<Block> {
+        if *self.peek() == Tok::If {
+            let inner_span = self.span();
+            self.bump(); // `if`
+            let inner = self.parse_if_expr_value(inner_span)?;
+            Ok(Block {
+                stmts: Vec::new(),
+                tail: Some(Box::new(inner)),
+                span,
+            })
+        } else {
+            self.parse_block()
+        }
+    }
+
+    /// An if-expression (plain or `if let`) in value
+    /// position, with the leading `if` already consumed.
+    fn parse_if_expr_value(&mut self, span: Span) -> PResult<Expr> {
+        if *self.peek() == Tok::Let {
+            return self.parse_if_let_expr(span);
+        }
+        let cond = self.parse_cond()?;
+        let then = self.parse_block()?;
+        self.expect(&Tok::Else, "`else`")?;
+        let els = self.parse_else_block(span)?;
+        Ok(Expr {
+            kind: ExprKind::If(Box::new(cond), then, els),
+            span,
+        })
+    }
+
     /// `if let PAT = expr { ... } else { ... }` in value
     /// position; the `else` branch is required, as for a plain
     /// if-expression, and may itself be an `if let`.
@@ -7416,29 +7636,7 @@ impl Parser {
         let segs = self.parse_let_chain("if")?;
         let then = self.parse_block()?;
         self.expect(&Tok::Else, "`else` after `if let` expression")?;
-        let els = if *self.peek() == Tok::If {
-            let inner_span = self.span();
-            self.bump(); // `if`
-            let inner = if *self.peek() == Tok::Let {
-                self.parse_if_let_expr(inner_span)?
-            } else {
-                let cond = self.parse_cond()?;
-                let then = self.parse_block()?;
-                self.expect(&Tok::Else, "`else`")?;
-                let els = self.parse_block()?;
-                Expr {
-                    kind: ExprKind::If(Box::new(cond), then, els),
-                    span: inner_span,
-                }
-            };
-            Block {
-                stmts: Vec::new(),
-                tail: Some(Box::new(inner)),
-                span,
-            }
-        } else {
-            self.parse_block()?
-        };
+        let els = self.parse_else_block(span)?;
         if self.preserve_source {
             return Ok(Expr {
                 kind: ExprKind::IfLet(segs, then, els),
@@ -8663,17 +8861,7 @@ impl Parser {
             }
             Tok::If => {
                 self.bump();
-                if *self.peek() == Tok::Let {
-                    return self.parse_if_let_expr(span);
-                }
-                let cond = self.parse_cond()?;
-                let then = self.parse_block()?;
-                self.expect(&Tok::Else, "`else`")?;
-                let els = self.parse_block()?;
-                Ok(Expr {
-                    kind: ExprKind::If(Box::new(cond), then, els),
-                    span,
-                })
+                self.parse_if_expr_value(span)
             }
             Tok::Match => self.parse_match(),
             Tok::Ident(kw)
@@ -13031,6 +13219,9 @@ fn derive_impl(type_name: &str, methods: Vec<FnDecl>, span: Span) -> Item {
         companion: false,
         companion_statics: Vec::new(),
         assoc_types: Vec::new(),
+        type_args: Vec::new(),
+        type_arg_bounds: Vec::new(),
+        trait_args: Vec::new(),
     })
 }
 
@@ -13735,6 +13926,9 @@ fn data_trait_impl(type_name: &str, trait_name: &str, methods: Vec<FnDecl>, span
         companion: false,
         companion_statics: Vec::new(),
         assoc_types: Vec::new(),
+        type_args: Vec::new(),
+        type_arg_bounds: Vec::new(),
+        trait_args: Vec::new(),
     })
 }
 
@@ -14854,6 +15048,20 @@ fn map_items(items: &mut [Item], f: &mut dyn FnMut(&mut Expr) -> PResult<()>) ->
                 }
             }
             Item::Const(decl) => map_expr(&mut decl.value, f)?,
+            // Closure55-a: a trait default method's body and
+            // contract clauses expand (macros, named/default
+            // arguments) exactly like an impl method's, in
+            // the file that declares the trait.
+            Item::Trait(decl) => {
+                for method in &mut decl.methods {
+                    for clause in method.requires.iter_mut().chain(method.ensures.iter_mut()) {
+                        map_expr(clause, f)?;
+                    }
+                    if let Some(body) = &mut method.body {
+                        map_block(body, f)?;
+                    }
+                }
+            }
             Item::Class(decl) => {
                 for field in &mut decl.fields {
                     if let Some(default) = &mut field.default {
@@ -16604,6 +16812,370 @@ fn resolve_call_candidates(
     Ok(())
 }
 
+/// Substitute trait type parameters in a type expression
+/// (closure55-a, for trait default-method synthesis).
+fn subst_trait_ty(te: &TypeExpr, subst: &std::collections::HashMap<String, TypeExpr>) -> TypeExpr {
+    match te {
+        TypeExpr::Named(name, _) => subst.get(name).cloned().unwrap_or_else(|| te.clone()),
+        TypeExpr::Option(inner, span) => {
+            TypeExpr::Option(Box::new(subst_trait_ty(inner, subst)), *span)
+        }
+        TypeExpr::Result(a, b, span) => TypeExpr::Result(
+            Box::new(subst_trait_ty(a, subst)),
+            Box::new(subst_trait_ty(b, subst)),
+            *span,
+        ),
+        TypeExpr::List(inner, span) => {
+            TypeExpr::List(Box::new(subst_trait_ty(inner, subst)), *span)
+        }
+        TypeExpr::Tuple(items, span) => TypeExpr::Tuple(
+            items.iter().map(|i| subst_trait_ty(i, subst)).collect(),
+            *span,
+        ),
+        TypeExpr::Generic(name, args, span) => TypeExpr::Generic(
+            name.clone(),
+            args.iter().map(|a| subst_trait_ty(a, subst)).collect(),
+            *span,
+        ),
+        TypeExpr::Fn(params, ret, span) => TypeExpr::Fn(
+            params.iter().map(|a| subst_trait_ty(a, subst)).collect(),
+            Box::new(subst_trait_ty(ret, subst)),
+            *span,
+        ),
+        TypeExpr::Ref(m, inner, span) => {
+            TypeExpr::Ref(*m, Box::new(subst_trait_ty(inner, subst)), *span)
+        }
+    }
+}
+
+/// Substitute trait type parameters in every type written
+/// inside a default method body: `let` annotations (a
+/// statement walk, since `map_block` only visits
+/// expressions) plus generic-call type arguments and
+/// closure parameter/return types (via `map_block`).
+fn subst_trait_body(block: &mut Block, subst: &std::collections::HashMap<String, TypeExpr>) {
+    fn walk_block(block: &mut Block, subst: &std::collections::HashMap<String, TypeExpr>) {
+        for stmt in &mut block.stmts {
+            walk_stmt(stmt, subst);
+        }
+        if let Some(tail) = &mut block.tail {
+            walk_expr(tail, subst);
+        }
+    }
+    fn walk_stmt(stmt: &mut Stmt, subst: &std::collections::HashMap<String, TypeExpr>) {
+        match stmt {
+            Stmt::Let { ty, value, .. } => {
+                if let Some(ty) = ty {
+                    *ty = subst_trait_ty(ty, subst);
+                }
+                walk_expr(value, subst);
+            }
+            Stmt::Assign { place, value, .. } => {
+                walk_expr(place, subst);
+                walk_expr(value, subst);
+            }
+            Stmt::Return(Some(e), _) | Stmt::Expr(e) => walk_expr(e, subst),
+            Stmt::If {
+                cond, then, els, ..
+            } => {
+                walk_expr(cond, subst);
+                walk_block(then, subst);
+                if let Some(els) = els {
+                    match &mut **els {
+                        StmtOrBlock::Block(b) => walk_block(b, subst),
+                        StmtOrBlock::If(s) => walk_stmt(s, subst),
+                    }
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                walk_expr(cond, subst);
+                walk_block(body, subst);
+            }
+            Stmt::For { from, to, body, .. } => {
+                walk_expr(from, subst);
+                walk_expr(to, subst);
+                walk_block(body, subst);
+            }
+            Stmt::ForEach { iter, body, .. } => {
+                walk_expr(iter, subst);
+                walk_block(body, subst);
+            }
+            Stmt::LetTuple { value, .. } => walk_expr(value, subst),
+            Stmt::GuardLet { value, els, .. } => {
+                walk_expr(value, subst);
+                walk_block(els, subst);
+            }
+            Stmt::LetPattern { value, els, .. } => {
+                walk_expr(value, subst);
+                if let Some(els) = els {
+                    walk_block(els, subst);
+                }
+            }
+            Stmt::IfLet {
+                segs, then, els, ..
+            } => {
+                for seg in segs {
+                    match seg {
+                        LetChainSeg::Pattern(_, e, _) | LetChainSeg::Cond(e) => walk_expr(e, subst),
+                    }
+                }
+                walk_block(then, subst);
+                if let Some(els) = els {
+                    match &mut **els {
+                        StmtOrBlock::Block(b) => walk_block(b, subst),
+                        StmtOrBlock::If(s) => walk_stmt(s, subst),
+                    }
+                }
+            }
+            Stmt::WhileLet { segs, body, .. } => {
+                for seg in segs {
+                    match seg {
+                        LetChainSeg::Pattern(_, e, _) | LetChainSeg::Cond(e) => walk_expr(e, subst),
+                    }
+                }
+                walk_block(body, subst);
+            }
+            Stmt::LocalFn(decl) => {
+                for (_, ty, _) in &mut decl.params {
+                    *ty = subst_trait_ty(ty, subst);
+                }
+                decl.ret = subst_trait_ty(&decl.ret, subst);
+                walk_block(&mut decl.body, subst);
+            }
+            Stmt::Return(None, _) | Stmt::Break(_, _) | Stmt::Continue(_, _) => {}
+        }
+    }
+    fn walk_expr(e: &mut Expr, subst: &std::collections::HashMap<String, TypeExpr>) {
+        match &mut e.kind {
+            ExprKind::GenericCall(_, tys, args) => {
+                for ty in tys.iter_mut() {
+                    *ty = subst_trait_ty(ty, subst);
+                }
+                for a in args {
+                    walk_expr(a, subst);
+                }
+            }
+            ExprKind::Lambda { params, ret, body }
+            | ExprKind::AsyncLambda { params, ret, body } => {
+                for (_, ty, _) in params.iter_mut() {
+                    if let Some(ty) = ty {
+                        *ty = subst_trait_ty(ty, subst);
+                    }
+                }
+                if let Some(ret) = ret {
+                    *ret = subst_trait_ty(ret, subst);
+                }
+                walk_expr(body, subst);
+            }
+            ExprKind::If(cond, then, els) => {
+                walk_expr(cond, subst);
+                walk_block(then, subst);
+                walk_block(els, subst);
+            }
+            ExprKind::Match(scrut, arms) | ExprKind::When(scrut, arms) => {
+                walk_expr(scrut, subst);
+                for arm in arms {
+                    if let Some(g) = &mut arm.guard {
+                        walk_expr(g, subst);
+                    }
+                    match &mut arm.body {
+                        ArmBody::Expr(e) => walk_expr(e, subst),
+                        ArmBody::Block(b) => walk_block(b, subst),
+                    }
+                }
+            }
+            ExprKind::Block(b) | ExprKind::Defer(b) => walk_block(b, subst),
+            ExprKind::Guard { cond, els } => {
+                walk_expr(cond, subst);
+                walk_block(els, subst);
+            }
+            ExprKind::Select(arms) => {
+                for arm in arms {
+                    match &mut arm.kind {
+                        SelectArmKind::Recv { channel, .. } => walk_expr(channel, subst),
+                        SelectArmKind::Send { channel, value, .. } => {
+                            walk_expr(channel, subst);
+                            walk_expr(value, subst);
+                        }
+                        SelectArmKind::Timeout(e) => walk_expr(e, subst),
+                        SelectArmKind::Default => {}
+                    }
+                    walk_block(&mut arm.body, subst);
+                }
+            }
+            _ => {
+                // Every other form carries types only inside
+                // nested expressions, which `map_expr`
+                // reaches; reuse it for the generic-call and
+                // closure cases nested below this node.
+                let subst = subst.clone();
+                let _ = map_expr(e, &mut |node| {
+                    match &mut node.kind {
+                        ExprKind::GenericCall(_, tys, _) => {
+                            for ty in tys.iter_mut() {
+                                *ty = subst_trait_ty(ty, &subst);
+                            }
+                        }
+                        ExprKind::Lambda { params, ret, .. }
+                        | ExprKind::AsyncLambda { params, ret, .. } => {
+                            for (_, ty, _) in params.iter_mut() {
+                                if let Some(ty) = ty {
+                                    *ty = subst_trait_ty(ty, &subst);
+                                }
+                            }
+                            if let Some(ret) = ret {
+                                *ret = subst_trait_ty(ret, &subst);
+                            }
+                        }
+                        _ => {}
+                    }
+                    Ok(())
+                });
+            }
+        }
+    }
+    if !subst.is_empty() {
+        walk_block(block, subst);
+    }
+}
+
+/// Closure55-a: trait default methods. The guide has
+/// always claimed traits declare behaviour "with default
+/// methods", but the parser rejected a body in a trait.
+/// A default body is now synthesized as an ordinary impl
+/// method into every `impl Trait for Type` that does not
+/// provide the method itself (an impl method wins), so
+/// the checker, dyn dispatch, bound calls and codegen
+/// need no special case: the copy is checked against the
+/// concrete `Self` at each impl, exactly like a written
+/// method. Trait type parameters are substituted from
+/// the impl header's trait arguments; a generic method's
+/// own parameters shadow the trait's. Contract clauses
+/// on the default are wrapped per impl, with the inner
+/// body in a separate inherent impl (the trait fixes its
+/// impl block's method set, as for written methods).
+///
+/// Runs per file at the end of `expand_program` and again
+/// by the loader over the merged program (a trait and its
+/// impl may live in different files); idempotent, because
+/// a synthesized method is then present in the impl.
+pub fn synthesize_trait_defaults(items: &mut Vec<Item>, source: &str) -> PResult<()> {
+    let traits: Vec<TraitDecl> = items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Trait(t) if t.methods.iter().any(|m| m.body.is_some()) => Some(t.clone()),
+            _ => None,
+        })
+        .collect();
+    if traits.is_empty() {
+        return Ok(());
+    }
+    let mut extra_impls: Vec<Item> = Vec::new();
+    for item in items.iter_mut() {
+        let Item::Impl(im) = item else { continue };
+        let Some(trait_name) = im.trait_name.clone() else {
+            continue;
+        };
+        // The impl header encodes a generic trait use as
+        // `Name$Arg$...`; the declaration name itself may
+        // contain `$` (an import-renamed trait), so take
+        // the longest declaration name that prefixes it.
+        let Some(tdecl) = traits
+            .iter()
+            .filter(|t| {
+                trait_name == t.name
+                    || trait_name
+                        .strip_prefix(&t.name)
+                        .is_some_and(|rest| rest.starts_with('$'))
+            })
+            .max_by_key(|t| t.name.len())
+        else {
+            continue;
+        };
+        let mut subst: std::collections::HashMap<String, TypeExpr> =
+            std::collections::HashMap::new();
+        for (param, arg) in tdecl.type_params.iter().zip(im.trait_args.iter()) {
+            subst.insert(param.clone(), arg.clone());
+        }
+        for method in &tdecl.methods {
+            let Some(body) = &method.body else { continue };
+            if im.methods.iter().any(|m| m.name == method.name) {
+                continue;
+            }
+            // A generic method's own parameters shadow the
+            // trait's; do not substitute those names.
+            let inner: std::collections::HashMap<String, TypeExpr> = subst
+                .iter()
+                .filter(|(n, _)| !method.type_params.iter().any(|(p, _)| p == *n))
+                .map(|(n, t)| (n.clone(), t.clone()))
+                .collect();
+            let params: Vec<(String, TypeExpr, Span)> = method
+                .params
+                .iter()
+                .map(|(n, ty, sp)| (n.clone(), subst_trait_ty(ty, &inner), *sp))
+                .collect();
+            let ret = subst_trait_ty(&method.ret, &inner);
+            let mut body = body.clone();
+            subst_trait_body(&mut body, &inner);
+            let decl = FnDecl {
+                name: method.name.clone(),
+                is_async: method.is_async,
+                async_postfix: method.async_postfix,
+                is_init: false,
+                span: method.span,
+                type_params: method.type_params.clone(),
+                params: params.clone(),
+                ret: ret.clone(),
+                body,
+                annotations: Vec::new(),
+                defaults: Vec::new(),
+                variadic: false,
+                is_pure: method.is_pure,
+                is_inline: false,
+                is_noinline: false,
+                is_tailrec: false,
+                is_static: false,
+                requires: Vec::new(),
+                ensures: Vec::new(),
+                generator: GeneratorKind::None,
+                vis: None,
+                is_final: false,
+                is_override: false,
+            };
+            if method.requires.is_empty() && method.ensures.is_empty() {
+                im.methods.push(decl);
+            } else {
+                let (wrapper, inner_fn) = contract_wrap(
+                    decl,
+                    Some(&im.type_name),
+                    method.requires.clone(),
+                    method.ensures.clone(),
+                    &method.type_params,
+                    &params,
+                    &ret,
+                    method.span,
+                    source,
+                )?;
+                im.methods.push(wrapper);
+                extra_impls.push(Item::Impl(ImplDecl {
+                    type_name: im.type_name.clone(),
+                    trait_name: None,
+                    span: im.span,
+                    methods: vec![inner_fn],
+                    companion: false,
+                    companion_statics: Vec::new(),
+                    assoc_types: Vec::new(),
+                    type_args: Vec::new(),
+                    type_arg_bounds: Vec::new(),
+                    trait_args: Vec::new(),
+                }));
+            }
+        }
+    }
+    items.extend(extra_impls);
+    Ok(())
+}
+
 /// Resolve named/default/variadic arguments in calls to
 /// functions and methods defined in *another* file of the
 /// merged program (e.g. `assert(cond)` importing
@@ -17147,6 +17719,12 @@ impl Parser {
                 _ => Ok(()),
             }
         })?;
+        // Closure55-a: synthesize trait default methods
+        // into this file's impls. The loader repeats this
+        // over the merged program for a trait/impl pair
+        // split across files (idempotent).
+        let source = self.source_name.clone();
+        synthesize_trait_defaults(&mut items, &source)?;
         Ok(items)
     }
 }
