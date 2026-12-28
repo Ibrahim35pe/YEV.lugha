@@ -64,7 +64,7 @@ deterministic=1
 
 ## Functions
 
-63 top-level functions. Methods on the types above are documented by their declarations in `std/random.yev` and by `yevc doc std/random.yev`.
+64 top-level functions. Methods on the types above are documented by their declarations in `std/random.yev` and by `yevc doc std/random.yev`.
 
 ```text
 fn rng_new(seed: Int) -> Rng
@@ -97,6 +97,7 @@ fn rng_triangular(rng: &mut Rng, lo: Float, hi: Float, mode: Float) -> Float
 fn rng_geometric(rng: &mut Rng, p_milli: Int) -> Int
 fn rng_sample_ints(rng: &mut Rng, xs: &List<Int>, k: Int) -> Option<List<Int> >
 fn rng_weighted_choice_int(rng: &mut Rng, xs: &List<Int>, weights: &List<Int>) -> Option<Int>
+fn rng_alphabet_chars(s: &String) -> List<String>
 fn rng_string(rng: &mut Rng, len: Int, alphabet: &String) -> String
 fn rng_shuffled_ints(rng: &mut Rng, xs: &List<Int>) -> List<Int>
 fn rng_uuid_v4(rng: &mut Rng) -> String

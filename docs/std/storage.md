@@ -164,7 +164,7 @@ equal=true
 
 ## Functions
 
-164 top-level functions. Methods on the types above are documented by their declarations in `std/storage.yev` and by `yevc doc std/storage.yev`.
+165 top-level functions. Methods on the types above are documented by their declarations in `std/storage.yev` and by `yevc doc std/storage.yev`.
 
 ```text
 fn storage_error_kind(error: &StorageError) -> String
@@ -237,6 +237,7 @@ fn storage_copy_conditions(conds: &List<Condition>) -> List<Condition>
 fn storage_parse_column_ref(p: &mut SqlParser) -> Result<Condition, StorageError>
 fn storage_parse_condition(p: &mut SqlParser) -> Result<Condition, StorageError>
 fn storage_parse_where(p: &mut SqlParser) -> Result<List<Condition>, StorageError>
+fn storage_like_cps(s: &String) -> List<Int>
 fn storage_like_match(pattern: &String, text: &String) -> Bool
 fn storage_ascii_lower(b: Int) -> Int
 fn storage_copy_joined(row: &JoinedRow) -> JoinedRow

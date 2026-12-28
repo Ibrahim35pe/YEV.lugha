@@ -165,7 +165,7 @@ algo=sha256
 
 ## Functions
 
-81 top-level functions. Methods on the types above are documented by their declarations in `std/security.yev` and by `yevc doc std/security.yev`.
+82 top-level functions. Methods on the types above are documented by their declarations in `std/security.yev` and by `yevc doc std/security.yev`.
 
 ```text
 fn security_error_kind(error: &SecurityError) -> String
@@ -173,6 +173,7 @@ fn security_error_message(error: &SecurityError) -> String
 fn sec_list(data: &Bytes) -> List<Int>
 fn sec_bytes(list: &List<Int>) -> Bytes
 fn sec_text(list: &List<Int>) -> String
+fn sec_bytes_valid(list: &List<Int>) -> Bool
 fn sec_algo_name(algorithm: &String) -> String
 fn sec_hash_list(data: &List<Int>, algorithm: &String) -> Result<List<Int>, SecurityError>
 fn hash(data: &Bytes, algorithm: &String) -> Result<Bytes, SecurityError>

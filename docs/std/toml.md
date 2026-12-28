@@ -23,10 +23,8 @@ arbitrary size); closure21-c's toml_parse_with_bigints
 keeps overflow integers exactly as TOML_BIGINT.
 * Nesting depth is capped at 128.
 * Inline tables follow TOML 1.1: newlines, comments and a
-trailing comma are allowed between pairs (a key and its
-value still sit on one line), as are the 1.1 `\e` / `\xHH`
-escapes and optional seconds in times. Python's tomllib
-(1.0) rejects those forms.
+trailing comma between pairs, \e / \xHH escapes and
+optional seconds in times (tomllib, 1.0, rejects those).
 * The serializer emits a canonical layout (scalars/arrays first,
 then sub-tables, then arrays of tables); comments and original
 formatting are not preserved.

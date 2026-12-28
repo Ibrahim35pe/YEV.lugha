@@ -168,8 +168,14 @@ fn main() -> Int {
 
 EXPECT = {
     "circle_aa_ink255": 1256, "circle_aa_centre": 0,
-    "circle_aa_out": 16777215, "ellipse_aa_ink255": 786,
-    "tri_aa_ink255": 1251, "ring_aa_ink255": 126,
+    "circle_aa_out": 16777215,
+    # closure59-c: true ellipse signed distance; ink is
+    # 785.96 against the exact area pi*250 = 785.40
+    # (was >= 786 with the (q - 1) * min(rx, ry) distance).
+    "ellipse_aa_ink255": 785,
+    # closure58-c: pixel-centre sampling; ink is now the
+    # exact geometric area 1250 (was 1251 shifted half a px).
+    "tri_aa_ink255": 1250, "ring_aa_ink255": 126,
     "ring_aa_centre": 16777215, "checker_smooth": 128,
     "checker_smooth2": 128, "grad_smooth0": 8,
     "grad_smooth15": 248, "hsl_rt_maxerr": 0, "isqrt_bad": 0,

@@ -76,7 +76,7 @@ gcd=12
 
 ## Functions
 
-87 top-level functions. Methods on the types above are documented by their declarations in `std/math.yev` and by `yevc doc std/math.yev`.
+88 top-level functions. Methods on the types above are documented by their declarations in `std/math.yev` and by `yevc doc std/math.yev`.
 
 ```text
 fn abs(x: Int) -> Int
@@ -156,6 +156,7 @@ fn math_lanczos_sum(z: Float) -> Float
 fn gamma_float(x: Float) -> Float
 fn lgamma_float(x: Float) -> Float
 fn math_erfc_positive(x: Float) -> Float
+fn math_erf_positive(x: Float) -> Float
 fn erf_float(x: Float) -> Float
 fn erfc_float(x: Float) -> Float
 fn math_os_u64() -> Option<Int>

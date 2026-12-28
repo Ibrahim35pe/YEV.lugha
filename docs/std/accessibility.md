@@ -88,7 +88,7 @@ valid=true
 
 ## Functions
 
-156 top-level functions. Methods on the types above are documented by their declarations in `std/accessibility.yev` and by `yevc doc std/accessibility.yev`.
+157 top-level functions. Methods on the types above are documented by their declarations in `std/accessibility.yev` and by `yevc doc std/accessibility.yev`.
 
 ```text
 fn a11y_new() -> A11yTree
@@ -181,6 +181,7 @@ fn a11y_byte_text(bytes: &List<Int>) -> String
 fn a11y_join_text(pieces: List<String>) -> String
 fn a11y_contains_text(s: &String, needle: &String) -> Bool
 fn a11y_label_is_secret(label: &String) -> Bool
+fn a11y_scrub_auth_scheme(text: &String) -> String
 fn a11y_scrub_text(text: &String) -> String
 fn a11y_safe_value(tree: &A11yTree, id: Int) -> String
 fn a11y_semantics_new() -> A11ySemantics

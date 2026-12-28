@@ -80,7 +80,7 @@ formatted="a,b",c
 
 ## Functions
 
-27 top-level functions. Methods on the types above are documented by their declarations in `std/csv.yev` and by `yevc doc std/csv.yev`.
+29 top-level functions. Methods on the types above are documented by their declarations in `std/csv.yev` and by `yevc doc std/csv.yev`.
 
 ```text
 fn csv_join_pieces(parts: List<String>) -> String
@@ -105,6 +105,8 @@ fn csv_table_get(table: &CsvTable, row: Int, column: &String) -> Option<String>
 fn csv_table_column(table: &CsvTable, name: &String) -> Option<List<String> >
 fn csv_format_table(table: &CsvTable) -> Result<String, String>
 fn csv_sniff_delimiter(s: &String) -> Int
+fn csv_digit_width(s: &String, i: Int) -> Int
+fn csv_scan_digits(s: &String, start: Int) -> Int
 fn csv_field_is_number(s: &String) -> Bool
 fn csv_quote_field(s: &String) -> String
 fn csv_format_quoting(rows: &List<List<String> >, mode: Int, terminator: &String) -> Result<String, String>

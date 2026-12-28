@@ -85,7 +85,7 @@ edges=5
 
 ## Functions
 
-45 top-level functions. Methods on the types above are documented by their declarations in `std/proptest.yev` and by `yevc doc std/proptest.yev`.
+47 top-level functions. Methods on the types above are documented by their declarations in `std/proptest.yev` and by `yevc doc std/proptest.yev`.
 
 ```text
 fn prop_config(seed: Int) -> PropConfig
@@ -101,6 +101,7 @@ fn prop_int_edges(lo: Int, hi: Int) -> List<Int>
 fn prop_gen_int(rng: &mut TestkitRng, lo: Int, hi: Int, case_index: Int) -> Int
 fn prop_gen_bool(rng: &mut TestkitRng, case_index: Int) -> Bool
 fn prop_gen_float(rng: &mut TestkitRng, lo: Float, hi: Float, case_index: Int) -> Float
+fn prop_alphabet_chars(s: &String) -> List<String>
 fn prop_gen_string(rng: &mut TestkitRng, alphabet: &String, max_len: Int, case_index: Int) -> String
 fn prop_gen_list_int(rng: &mut TestkitRng, lo: Int, hi: Int, max_len: Int, case_index: Int) -> List<Int>
 fn prop_gen_choice_int(rng: &mut TestkitRng, xs: &List<Int>, case_index: Int) -> Option<Int>
@@ -112,6 +113,7 @@ fn prop_shrink_int_filtered(value: Int, lo: Int, hi: Int, assume: &PropPredInt, 
 fn prop_shrink_list_int(xs: &List<Int>, lo: Int, hi: Int, predicate: fn(&List<Int>) -> Bool, max_steps: Int) -> (List<Int>, Int)
 fn prop_shrink_list_int_with(xs: &List<Int>, lo: Int, hi: Int, pred: &PropPredListInt, max_steps: Int) -> (List<Int>, Int)
 fn prop_shrink_string(s: &String, alphabet: &String, predicate: fn(&String) -> Bool, max_steps: Int) -> (String, Int)
+fn prop_join_chars(chars: &List<String>, from: Int, to: Int) -> String
 fn prop_shrink_string_with(s: &String, alphabet: &String, pred: &PropPredString, max_steps: Int) -> (String, Int)
 fn prop_shrink_pair_int(pred: &PropPredPairInt, a: Int, b: Int, lo: Int, hi: Int, max_steps: Int) -> (Int, Int, Int)
 fn prop_for_all_int(cfg: &PropConfig, name: &String, lo: Int, hi: Int, predicate: fn(Int) -> Bool) -> PropResult

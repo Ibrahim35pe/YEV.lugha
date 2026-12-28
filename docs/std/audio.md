@@ -127,7 +127,7 @@ clamp=32767
 
 ## Functions
 
-356 top-level functions. Methods on the types above are documented by their declarations in `std/audio.yev` and by `yevc doc std/audio.yev`.
+358 top-level functions. Methods on the types above are documented by their declarations in `std/audio.yev` and by `yevc doc std/audio.yev`.
 
 ```text
 fn audio_buffer_new(sample_rate: Int, channels: Int) -> AudioBuffer
@@ -163,6 +163,8 @@ fn audio_read_u16le(data: &String, at: Int) -> Int
 fn audio_read_u32le(data: &String, at: Int) -> Int
 fn audio_tag_equals(data: &String, at: Int, tag: &String) -> Bool
 fn audio_wav_encode(buf: &AudioBuffer) -> String
+fn audio_mulaw_decode(byte: Int) -> Int
+fn audio_alaw_decode(byte: Int) -> Int
 fn audio_wav_decode(data: &String) -> Option<AudioBuffer>
 fn audio_wav_save(path: &String, buf: &AudioBuffer) -> Bool
 fn audio_wav_load(path: &String) -> Option<AudioBuffer>

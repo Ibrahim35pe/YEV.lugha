@@ -66,7 +66,7 @@ suite arithmetic: passed=2 failed=0 skipped=0 groups=0 seed=42
 
 ## Functions
 
-54 top-level functions. Methods on the types above are documented by their declarations in `std/testkit.yev` and by `yevc doc std/testkit.yev`.
+55 top-level functions. Methods on the types above are documented by their declarations in `std/testkit.yev` and by `yevc doc std/testkit.yev`.
 
 ```text
 fn testkit_rng_new(seed: Int) -> TestkitRng
@@ -78,6 +78,7 @@ fn testkit_rng_float01(rng: &mut TestkitRng) -> Float
 fn testkit_rng_bool(rng: &mut TestkitRng) -> Bool
 fn testkit_rng_shuffle_ints(rng: &mut TestkitRng, xs: &mut List<Int>) -> Unit
 fn testkit_rng_pick_int(rng: &mut TestkitRng, xs: &List<Int>) -> Option<Int>
+fn testkit_alphabet_chars(s: &String) -> List<String>
 fn testkit_rng_string(rng: &mut TestkitRng, len: Int, alphabet: &String) -> String
 fn testkit_copy(s: &String) -> String
 fn testkit_suite_new(name: &String, seed: Int) -> TestkitSuite

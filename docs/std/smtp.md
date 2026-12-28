@@ -21,8 +21,9 @@ header value, address or filename) is refused, never sent.
 
 Honest limits: no TLS, so STARTTLS is detected and reported
 but cannot be completed here -- smtp_starttls refuses rather
-than pretending; no BDAT/CHUNKING sending, no quoted-string
-local parts in addresses, no IDN/SMTPUTF8 addresses.
+than pretending; no BDAT/CHUNKING sending, no IDN/SMTPUTF8
+addresses. Quoted-string local parts and IPv4/IPv6 address
+literals are accepted (closure51-b).
 tcp_connect only reaches "localhost" or a dotted IPv4
 literal (see std/dns.yev).
 
@@ -83,7 +84,7 @@ address_ok=true
 
 ## Functions
 
-60 top-level functions. Methods on the types above are documented by their declarations in `std/smtp.yev` and by `yevc doc std/smtp.yev`.
+62 top-level functions. Methods on the types above are documented by their declarations in `std/smtp.yev` and by `yevc doc std/smtp.yev`.
 
 ```text
 fn smtp_join_pieces(parts: &List<String>) -> String
@@ -105,6 +106,8 @@ fn smtp_parse_int(text: &String) -> Int
 fn smtp_parse_ehlo(reply: &SmtpReply) -> SmtpExtensions
 fn smtp_auth_supported(ext: &SmtpExtensions, mechanism: &String) -> Bool
 fn smtp_atext(b: Int) -> Bool
+fn smtp_ipv4_literal_ok(s: &String, start: Int, end: Int) -> Bool
+fn smtp_ipv6_literal_ok(s: &String, start: Int, end: Int) -> Bool
 fn smtp_validate_address(address: &String) -> Bool
 fn smtp_extract_address(text: &String) -> String
 fn smtp_path(address: &String) -> String

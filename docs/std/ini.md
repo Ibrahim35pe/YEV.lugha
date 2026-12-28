@@ -5,6 +5,8 @@ YEV standard library: INI configuration files (written in YEV).
 Semantics follow Python's configparser with its defaults
 (strict=True, allow_no_value=False), verified against it in
 tests/auto2_std:
+* A leading UTF-8 BOM is stripped (closure49-b; the files
+Windows editors produce, configparser's utf-8-sig case).
 * [section] headers; text after the closing ] is ignored, and
 the section name is taken verbatim between the brackets
 (so [ a] and [a ] are different sections). Section names are

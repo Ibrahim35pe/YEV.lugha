@@ -90,7 +90,7 @@ extension=jpg
 
 ## Functions
 
-78 top-level functions. Methods on the types above are documented by their declarations in `std/photo.yev` and by `yevc doc std/photo.yev`.
+81 top-level functions. Methods on the types above are documented by their declarations in `std/photo.yev` and by `yevc doc std/photo.yev`.
 
 ```text
 fn photo_copy(s: &String) -> String
@@ -117,6 +117,8 @@ fn photo_crop_clamp(width: Int, height: Int, x: Int, y: Int, w: Int, h: Int) -> 
 fn photo_library_new(access: Int) -> PhotoLibrary
 fn photo_library_set_access(lib: &mut PhotoLibrary, access: Int) -> Bool
 fn photo_can_read_all(lib: &PhotoLibrary) -> Bool
+fn photo_access_readable(lib: &PhotoLibrary) -> Bool
+fn photo_add_saturating(a: Int, b: Int) -> Int
 fn photo_find(lib: &PhotoLibrary, id: &String) -> Int
 fn photo_find_hash(lib: &PhotoLibrary, hash: &String) -> Int
 fn photo_add(lib: &mut PhotoLibrary, meta: PhotoMeta) -> Int
@@ -165,6 +167,7 @@ fn photo_access_action(access: Int, want_full: Bool, permanently_denied: Bool) -
 fn photo_access_action_name(action: Int) -> String
 fn photo_selection_prune(sel: &mut PhotoSelection, lib: &PhotoLibrary) -> Int
 fn photo_library_retain(lib: &mut PhotoLibrary, ids: &List<String>) -> Int
+fn photo_kept_exceeds_quota(lib: &PhotoLibrary, order: &List<Int>, from: Int, quota_bytes: Int) -> Bool
 fn photo_evict_plan(lib: &PhotoLibrary, quota_bytes: Int) -> List<String>
 fn photo_format_known(format: Int) -> Bool
 fn photo_export_decision(format: Int, target_format: Int, allow_lossy: Bool) -> Int

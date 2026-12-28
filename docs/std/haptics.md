@@ -106,7 +106,7 @@ valid=true
 
 ## Functions
 
-61 top-level functions. Methods on the types above are documented by their declarations in `std/haptics.yev` and by `yevc doc std/haptics.yev`.
+62 top-level functions. Methods on the types above are documented by their declarations in `std/haptics.yev` and by `yevc doc std/haptics.yev`.
 
 ```text
 fn hap_copy(s: &String) -> String
@@ -129,6 +129,7 @@ fn hap_set_user(engine: &mut HapEngine, enabled: Bool, percent: Int) -> Bool
 fn hap_set_silent(engine: &mut HapEngine, silent: Bool, alarm_through_silent: Bool) -> Unit
 fn hap_is_playing(engine: &HapEngine, now_ms: Int) -> Bool
 fn hap_cancel(engine: &mut HapEngine, now_ms: Int) -> Bool
+fn hap_age_in_window(now_ms: Int, then_ms: Int, window_ms: Int) -> Bool
 fn hap_plays_in_window(engine: &HapEngine, now_ms: Int) -> Int
 fn hap_decide(engine: &HapEngine, pattern: &HapPattern, category: Int, now_ms: Int) -> Int
 fn hap_play(engine: &mut HapEngine, pattern: &HapPattern, category: Int, now_ms: Int) -> List<HapEvent>

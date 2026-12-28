@@ -80,9 +80,12 @@ widgets=2
 
 ## Functions
 
-112 top-level functions. Methods on the types above are documented by their declarations in `std/ui.yev` and by `yevc doc std/ui.yev`.
+123 top-level functions. Methods on the types above are documented by their declarations in `std/ui.yev` and by `yevc doc std/ui.yev`.
 
 ```text
+fn ui_sat_add(a: Int, b: Int) -> Int
+fn ui_sat_sub(a: Int, b: Int) -> Int
+fn ui_sat_mul(a: Int, b: Int) -> Int
 fn ui_app_new(w: Int, h: Int) -> UiApp
 fn ui_theme_light(app: &mut UiApp) -> Unit
 fn ui_theme_dark(app: &mut UiApp) -> Unit
@@ -128,11 +131,17 @@ fn ui_event_count(app: &UiApp) -> Int
 fn ui_poll_event(app: &mut UiApp) -> Option<UiEvent>
 fn ui_clear_events(app: &mut UiApp) -> Unit
 fn ui_is_interactive(kind: Int) -> Bool
+fn ui_is_descendant_or_self(app: &UiApp, id: Int, ancestor: Int) -> Bool
+fn ui_effectively_visible(app: &UiApp, at: Int) -> Bool
+fn ui_effectively_enabled(app: &UiApp, at: Int) -> Bool
 fn ui_hit_test(app: &UiApp, x: Int, y: Int) -> Int
 fn ui_set_focus(app: &mut UiApp, id: Int) -> Unit
 fn ui_focused(app: &UiApp) -> Int
 fn ui_slider_set_from_x(app: &mut UiApp, id: Int, x: Int) -> Unit
 fn ui_activate(app: &mut UiApp, id: Int) -> Unit
+fn ui_dropdown_list_y(app: &UiApp, at: Int, count: Int) -> Int
+fn ui_dropdown_option_at(app: &UiApp, x: Int, y: Int) -> (Int, Int)
+fn ui_close_open_dropdowns(app: &mut UiApp, except_id: Int) -> Unit
 fn ui_pointer_move(app: &mut UiApp, x: Int, y: Int) -> Unit
 fn ui_pointer_down(app: &mut UiApp, x: Int, y: Int) -> Unit
 fn ui_pointer_up(app: &mut UiApp, x: Int, y: Int) -> Unit
@@ -142,6 +151,8 @@ fn ui_widget_bg(app: &UiApp, at: Int) -> Int
 fn ui_maybe_disabled(color: Int, enabled: Bool) -> Int
 fn ui_draw_text(canvas: &mut GfxCanvas, x: Int, y: Int, text: &String, color: Int, scale: Int) -> Unit
 fn ui_draw_centered_text(canvas: &mut GfxCanvas, x: Int, y: Int, w: Int, h: Int, text: &String, color: Int, scale: Int) -> Unit
+fn ui_draw_fitted_text(canvas: &mut GfxCanvas, x: Int, y: Int, max_w: Int, text: &String, color: Int, scale: Int) -> Unit
+fn ui_draw_centered_fitted_text(canvas: &mut GfxCanvas, x: Int, y: Int, w: Int, h: Int, text: &String, color: Int, scale: Int) -> Unit
 fn ui_render_widget(app: &UiApp, at: Int, canvas: &mut GfxCanvas) -> Unit
 fn ui_render(app: &UiApp, canvas: &mut GfxCanvas) -> Unit
 fn ui_render_to_ppm(app: &UiApp, path: &String) -> Bool

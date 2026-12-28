@@ -125,7 +125,7 @@ slug=hello-yev-world
 
 ## Functions
 
-84 top-level functions. Methods on the types above are documented by their declarations in `std/markdown.yev` and by `yevc doc std/markdown.yev`.
+86 top-level functions. Methods on the types above are documented by their declarations in `std/markdown.yev` and by `yevc doc std/markdown.yev`.
 
 ```text
 fn md_join_pieces(parts: &List<String>) -> String
@@ -134,6 +134,8 @@ fn md_escape_attr(s: &String) -> String
 fn md_trim(s: &String) -> String
 fn md_lower_ascii(s: &String) -> String
 fn md_int_to_string(n: Int) -> String
+fn md_slug_lower_cp(cp: Int) -> Int
+fn md_slug_encode_cp(cp: Int) -> String
 fn md_slug(text: &String) -> String
 fn md_unique_slug(ctx: &mut MdCtx, text: &String) -> String
 fn md_is_punct(b: Int) -> Bool

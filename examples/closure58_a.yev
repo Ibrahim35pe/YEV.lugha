@@ -1,0 +1,53 @@
+// Closure58-a: annotations on local functions, sibling
+// type inference, function names as values, trait-method
+// annotations on concrete calls, and Option/Result
+// equality across variants.
+
+trait Greeter {
+    @must_use
+    fn greet(self: &Self) -> String;
+}
+
+struct Person {
+    n: String,
+}
+
+impl Greeter for Person {
+    fn greet(self: &Self) -> String {
+        return "hi " + self.n;
+    }
+}
+
+fn inc(x: Int) -> Int {
+    return x + 1;
+}
+
+fn main() -> Int {
+    // A local function carries the same annotations as a
+    // top-level one, and stays hoisted.
+    println(to_string(later(1)));
+    @must_use
+    fn later(x: Int) -> Int {
+        return x * 10 + 1;
+    }
+
+    // A sibling fixes the type of `Option::None` / `[]`.
+    let maybe: Option<String> = Option::Some("yes");
+    println(to_string(maybe == Option::None));
+    let picked = if true {
+        Option::None
+    } else {
+        Option::Some("picked")
+    };
+    println(picked ?? "nothing picked");
+    println(Option::None ?? "fallback");
+
+    // A function name is a value without an annotation.
+    let f = inc;
+    println(to_string(f(41)));
+
+    // The trait method's `@must_use` governs the concrete
+    // call; the result is used here.
+    println(Person { n: "Sara" }.greet());
+    return 0;
+}

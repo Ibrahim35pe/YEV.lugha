@@ -85,8 +85,11 @@ check("permission pending claimed atomically",
       == 2)
 check("permission state code mapping",
       "yev_permission_state_from_result" in logic
+      # closure58-d: the pre-33 notification request is
+      # a fourth legitimate call site (it stores the
+      # state code for its result like the others).
       and bridge.count(
-          "yev_permission_state_from_result") == 3)
+          "yev_permission_state_from_result") == 4)
 # closure57-d: unknown is -2 now (denied -1 must sync,
 # or a Settings revocation never reaches the broker);
 # the JNI-failure-is-not-a-denial contract is unchanged.

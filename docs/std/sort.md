@@ -54,7 +54,7 @@ first=ali
 
 ## Functions
 
-88 top-level functions. Methods on the types above are documented by their declarations in `std/sort.yev` and by `yevc doc std/sort.yev`.
+89 top-level functions. Methods on the types above are documented by their declarations in `std/sort.yev` and by `yevc doc std/sort.yev`.
 
 ```text
 fn string_compare(a: &String, b: &String) -> Int
@@ -140,6 +140,7 @@ fn sort_ints_radix(xs: &mut List<Int>) -> Unit
 fn sort_floats_fast(xs: &mut List<Float>) -> Unit
 fn sort_argsort_ints_fast(xs: &List<Int>) -> List<Int>
 fn sort_argsort_strings_fast(xs: &List<String>) -> List<Int>
+fn sort_cmp_floats_total(a: &Float, b: &Float) -> Int
 fn sort_argsort_floats_fast(xs: &List<Float>) -> List<Int>
 fn sort_codepoint_len(s: &String) -> Int
 fn sort_strings_by_codepoint_length(xs: &mut List<String>) -> Unit

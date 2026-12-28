@@ -125,7 +125,7 @@ unlocked=false
 
 ## Functions
 
-101 top-level functions. Methods on the types above are documented by their declarations in `std/secure_storage.yev` and by `yevc doc std/secure_storage.yev`.
+105 top-level functions. Methods on the types above are documented by their declarations in `std/secure_storage.yev` and by `yevc doc std/secure_storage.yev`.
 
 ```text
 fn sec_copy(s: &String) -> String
@@ -136,6 +136,8 @@ fn sec_key_looks_sensitive(key: &String) -> Bool
 fn sec_tags_equal(a: &String, b: &String) -> Bool
 fn sec_vault_new(salt: &String) -> SecVault
 fn sec_tag(vault: &SecVault, key: &String, value: &String) -> String
+fn sec_elapsed_gt(now: Int, since: Int, limit: Int) -> Bool
+fn sec_add_saturating(a: Int, b: Int) -> Int
 fn sec_is_unlocked(vault: &SecVault, now: Int) -> Bool
 fn sec_unlock(vault: &mut SecVault, verified: Bool, now: Int) -> Int
 fn sec_lock(vault: &mut SecVault) -> Unit
@@ -187,7 +189,9 @@ fn sec_algorithm_allowed(algorithm: &String) -> Bool
 fn sec_keystore_error(info: &SecKeystoreInfo) -> String
 fn sec_keystore_meets_policy(p: &SecAccessPolicy, info: &SecKeystoreInfo) -> Bool
 fn sec_redacted_value(compartment: Int, key: &String, value: &String) -> String
+fn sec_redact_word_byte(b: Int) -> Bool
 fn sec_redact_log_line(line: &String) -> String
+fn sec_redact_skip_value(line: &String, v: Int) -> Int
 fn sec_settings_put_int(vault: &mut SecVault, key: &String, value: Int) -> Int
 fn sec_settings_put_bool(vault: &mut SecVault, key: &String, value: Bool) -> Int
 fn sec_settings_get_int(vault: &SecVault, key: &String) -> SecIntResult

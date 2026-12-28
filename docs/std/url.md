@@ -71,7 +71,7 @@ url=https://example.com:8443/items?page=2
 
 ## Functions
 
-82 top-level functions. Methods on the types above are documented by their declarations in `std/url.yev` and by `yevc doc std/url.yev`.
+84 top-level functions. Methods on the types above are documented by their declarations in `std/url.yev` and by `yevc doc std/url.yev`.
 
 ```text
 fn url_empty() -> Url
@@ -114,6 +114,8 @@ fn url_join_path(base_path: &String, ref_path: &String) -> String
 fn url_resolve(base: &String, ref: &String) -> Option<Url>
 fn url_resolve_string(base: &String, ref: &String) -> Option<String>
 fn url_percent_normalize(s: &String) -> String
+fn url_hex_group(value: Int) -> String
+fn url_ipv6_canonical(host: &String) -> String
 fn url_normalize(u: &Url) -> Url
 fn url_normalize_string(s: &String) -> Option<String>
 fn url_equivalent(a: &String, b: &String) -> Bool

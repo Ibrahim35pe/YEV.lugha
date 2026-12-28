@@ -64,7 +64,7 @@ built="hello"
 
 ## Functions
 
-109 top-level functions. Methods on the types above are documented by their declarations in `std/json.yev` and by `yevc doc std/json.yev`.
+117 top-level functions. Methods on the types above are documented by their declarations in `std/json.yev` and by `yevc doc std/json.yev`.
 
 ```text
 fn json_null() -> Json
@@ -176,4 +176,12 @@ fn json_ndjson_stringify(values: &List<Json>) -> String
 fn json_check_serializable(j: &Json, path: &String) -> String
 fn json_stringify_checked(j: &Json) -> Result<String, String>
 fn json_canonical_checked(j: &Json) -> Result<String, String>
+fn json_jcs_utf16_units(s: &String) -> List<Int>
+fn json_jcs_compare_keys(a: &String, b: &String) -> Int
+fn json_jcs_number(x: Float) -> String
+fn json_jcs_quote(s: &String) -> String
+fn json_jcs_into(j: &Json, pieces: &mut List<String>) -> Unit
+fn json_canonical_jcs(j: &Json) -> String
+fn json_jcs_numbers_finite(j: &Json) -> Bool
+fn json_canonical_jcs_checked(j: &Json) -> Result<String, String>
 ```

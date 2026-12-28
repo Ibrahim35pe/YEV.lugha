@@ -80,7 +80,7 @@ opcode=true
 
 ## Functions
 
-62 top-level functions. Methods on the types above are documented by their declarations in `std/websocket.yev` and by `yevc doc std/websocket.yev`.
+63 top-level functions. Methods on the types above are documented by their declarations in `std/websocket.yev` and by `yevc doc std/websocket.yev`.
 
 ```text
 fn ws_is_valid_client_key(key: &String) -> Bool
@@ -97,6 +97,7 @@ fn ws_is_control(opcode: Int) -> Bool
 fn ws_encode_frame(fin: Bool, opcode: Int, payload: &String, mask_key: Int) -> String
 fn ws_frame_incomplete() -> WsFrame
 fn ws_frame_error(message: &String) -> WsFrame
+fn ws_close_code_wire_valid(code: Int) -> Bool
 fn ws_decode_frame(data: &String) -> WsFrame
 fn ws_close_payload(code: Int, reason: &String) -> String
 fn ws_close_code(payload: &String) -> Int

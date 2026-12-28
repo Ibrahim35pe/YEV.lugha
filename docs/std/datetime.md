@@ -64,7 +64,7 @@ roundtrip=0
 
 ## Functions
 
-62 top-level functions. Methods on the types above are documented by their declarations in `std/datetime.yev` and by `yevc doc std/datetime.yev`.
+63 top-level functions. Methods on the types above are documented by their declarations in `std/datetime.yev` and by `yevc doc std/datetime.yev`.
 
 ```text
 fn dt_floor_div(a: Int, b: Int) -> Int
@@ -92,6 +92,7 @@ fn dt_parse_iso(s: &String) -> Option<DateTime>
 fn dt_add_months(dt: &DateTime, months: Int) -> DateTime
 fn dt_add_years(dt: &DateTime, years: Int) -> DateTime
 fn dt_compare(a: &DateTime, b: &DateTime) -> Int
+fn dt_clone(dt: &DateTime) -> DateTime
 fn dt_equal(a: &DateTime, b: &DateTime) -> Bool
 fn dt_start_of_day(dt: &DateTime) -> DateTime
 fn dt_end_of_day(dt: &DateTime) -> DateTime

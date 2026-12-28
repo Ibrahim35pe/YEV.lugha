@@ -76,7 +76,7 @@ lower=yev
 
 ## Functions
 
-84 top-level functions. Methods on the types above are documented by their declarations in `std/validation.yev` and by `yevc doc std/validation.yev`.
+85 top-level functions. Methods on the types above are documented by their declarations in `std/validation.yev` and by `yevc doc std/validation.yev`.
 
 ```text
 fn valid_error_name(code: Int) -> String
@@ -146,6 +146,7 @@ fn valid_uuid_is_valid(s: &String) -> Bool
 fn valid_uuid_version(s: &String) -> Int
 fn valid_uuid_normalize(s: &String) -> String
 fn valid_slug_is_valid(s: &String) -> Bool
+fn valid_slugify_fold(cp: Int) -> String
 fn valid_slugify(s: &String) -> String
 fn valid_semver_invalid(error: Int) -> ValidSemver
 fn valid_semver_number(part: &String) -> Int

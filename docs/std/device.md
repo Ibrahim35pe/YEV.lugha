@@ -67,7 +67,7 @@ mem_known=true
 
 ## Functions
 
-76 top-level functions. Methods on the types above are documented by their declarations in `std/device.yev` and by `yevc doc std/device.yev`.
+77 top-level functions. Methods on the types above are documented by their declarations in `std/device.yev` and by `yevc doc std/device.yev`.
 
 ```text
 fn device_copy(s: &String) -> String
@@ -82,6 +82,7 @@ fn device_meminfo_kb(label: &String) -> Int
 fn device_mem_total_kb() -> Int
 fn device_mem_available_kb() -> Int
 fn device_mem_free_kb() -> Int
+fn device_per_mille(used: Int, total: Int) -> Int
 fn device_mem_used_per_mille() -> Int
 fn device_cpu_count() -> Int
 fn device_cpu_model() -> String

@@ -95,7 +95,7 @@ ease_mid=0.5
 
 ## Functions
 
-172 top-level functions. Methods on the types above are documented by their declarations in `std/animation.yev` and by `yevc doc std/animation.yev`.
+173 top-level functions. Methods on the types above are documented by their declarations in `std/animation.yev` and by `yevc doc std/animation.yev`.
 
 ```text
 fn anim_clamp01(t: Float) -> Float
@@ -183,6 +183,7 @@ fn anim_group_stagger(group: &mut AnimGroup, base_ms: Int, step_ms: Int, origin:
 fn anim_steps(count: Int, jump: Int, t_in: Float) -> Float
 fn anim_linear_new() -> AnimLinearEasing
 fn anim_linear_add(easing: &mut AnimLinearEasing, position: Float, value: Float) -> Unit
+fn anim_linear_add_jump(easing: &mut AnimLinearEasing, position: Float, value: Float) -> Unit
 fn anim_linear_count(easing: &AnimLinearEasing) -> Int
 fn anim_linear_value(easing: &AnimLinearEasing, t_in: Float) -> Float
 fn anim_clamp_float(v: Float, lo: Float, hi: Float) -> Float

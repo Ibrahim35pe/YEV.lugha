@@ -93,7 +93,7 @@ contains_rtl=true
 
 ## Functions
 
-184 top-level functions. Methods on the types above are documented by their declarations in `std/localization.yev` and by `yevc doc std/localization.yev`.
+185 top-level functions. Methods on the types above are documented by their declarations in `std/localization.yev` and by `yevc doc std/localization.yev`.
 
 ```text
 fn loc_utf8_decode(s: &String) -> List<Int>
@@ -146,6 +146,7 @@ fn loc_has(cat: &LocCatalog, locale: &String, key: &String) -> Bool
 fn loc_format(template: &String, names: &List<String>, values: &List<String>) -> String
 fn loc_tr_args(cat: &LocCatalog, locale: &String, key: &String, names: &List<String>, values: &List<String>) -> String
 fn loc_tr_indexed(cat: &LocCatalog, locale: &String, key: &String, values: &List<String>) -> String
+fn loc_abs_saturating(n: Int) -> Int
 fn loc_int_to_string(n: Int) -> String
 fn loc_plural_category(locale: &String, n: Int) -> Int
 fn loc_ordinal_category(locale: &String, n: Int) -> Int

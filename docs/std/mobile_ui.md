@@ -110,11 +110,11 @@ text=42
 
 ## Constants
 
-`MUI_TEXT`, `MUI_ICON`, `MUI_IMAGE`, `MUI_BUTTON`, `MUI_INPUT`, `MUI_TEXTAREA`, `MUI_CHECKBOX`, `MUI_RADIO`, `MUI_SWITCH`, `MUI_SLIDER`, `MUI_COLUMN`, `MUI_ROW`, `MUI_STACK`, `MUI_GRID`, `MUI_SCROLL`, `MUI_LIST`, `MUI_LAZY_LIST`, `MUI_OVERLAY`, `MUI_SAFE_AREA`, `MUI_APP_BAR`, `MUI_TAB_BAR`, `MUI_NAVIGATION_BAR`, `MUI_DRAWER`, `MUI_DIALOG`, `MUI_BOTTOM_SHEET`, `MUI_MENU`, `MUI_TOAST`, `MUI_TAB`, `MUI_MENU_ITEM`, `MUI_DATE_PICKER`, `MUI_TIME_PICKER`, `MUI_SEARCH_FIELD`, `MUI_FORM`, `MUI_VALIDATION_MESSAGE`, `MUI_CARD`, `MUI_AVATAR`, `MUI_BADGE`, `MUI_PROGRESS`, `MUI_CHART`, `MUI_EMPTY_STATE`, `MUI_LOADING_STATE`, `MUI_SCREEN`, `MUI_COMPONENT`, `MUI_SECURE_FIELD`, `MUI_RADIO_GROUP`, `MUI_TABLE`, `MUI_NAVIGATION_STACK`, `MUI_TAB_VIEW`, `MUI_LIST_VIEW`, `MUI_CANVAS_NODE`, `MUI_FLOW`, `MUI_WRAP`, `MUI_SPACER`, `MUI_DIVIDER`, `MUI_RICH_TEXT`, `MUI_LABEL`, `MUI_SELECTABLE_TEXT`, `MUI_PICKER`, `MUI_GESTURE_AREA`, `MUI_DRAG_AREA`, `MUI_DROP_ZONE`, `MUI_CONTEXT_MENU`, `MUI_TOOLTIP`, `MUI_ROUTE`, `MUI_PANEL`, `MUI_COLLECTION`, `MUI_STATUS_BAR`, `MUI_KEYBOARD_AVOIDANCE`, `MUI_WINDOW`, `MUI_VIDEO_NODE`, `MUI_MAP_VIEW`, `MUI_SHEET`, `MUI_ALIGN_START`, `MUI_ALIGN_CENTER`, `MUI_ALIGN_END`, `MUI_ALIGN_STRETCH`, `MUI_JUSTIFY_START`, `MUI_JUSTIFY_CENTER`, `MUI_JUSTIFY_END`, `MUI_JUSTIFY_SPACE_BETWEEN`, `MUI_JUSTIFY_SPACE_AROUND`, `MUI_PORTRAIT`, `MUI_LANDSCAPE`, `MUI_THEME_LIGHT`, `MUI_THEME_DARK`, `MUI_THEME_SYSTEM`, `MUI_TEXT_BODY`, `MUI_TEXT_DISPLAY`, `MUI_TEXT_TITLE`, `MUI_TEXT_SUBTITLE`, `MUI_TEXT_CAPTION`, `MUI_TEXT_BUTTON`, `MUI_TEXT_HEADLINE`, `MUI_CHART_BAR`, `MUI_CHART_LINE`, `MUI_CHART_PIE`, `MUI_VALIDATE_NONE`, `MUI_VALIDATE_REQUIRED`, `MUI_VALIDATE_EMAIL`, `MUI_VALIDATE_NUMBER`, `MUI_VALIDATE_INTEGER`, `MUI_VALIDATE_PHONE`, `MUI_VALIDATE_DATE`, `MUI_VALIDATE_TIME`, `MUI_EVENT_TAP`, `MUI_EVENT_PRESS`, `MUI_EVENT_RELEASE`, `MUI_EVENT_LONG_PRESS`, `MUI_EVENT_SWIPE`, `MUI_EVENT_SCROLL`, `MUI_EVENT_CHANGE`, `MUI_EVENT_FOCUS`, `MUI_EVENT_BLUR`, `MUI_EVENT_SUBMIT`, `MUI_EVENT_SELECT`, `MUI_EVENT_DISMISS`, `MUI_EVENT_OPEN`, `MUI_EVENT_VALIDATION`, `MUI_EVENT_KEYBOARD`, `MUI_EVENT_ORIENTATION`, `MUI_EVENT_APPEAR`, `MUI_EVENT_DISAPPEAR`, `MUI_EVENT_DRAG_START`, `MUI_EVENT_DRAG`, `MUI_EVENT_DROP`, `MUI_EVENT_WHEEL`, `MUI_EVENT_PINCH`, `MUI_EVENT_HOVER`, `MUI_EVENT_ROTATE_GESTURE`, `MUI_SWIPE_LEFT`, `MUI_SWIPE_RIGHT`, `MUI_SWIPE_UP`, `MUI_SWIPE_DOWN`, `MUI_KEY_BACKSPACE`, `MUI_KEY_TAB`, `MUI_KEY_ENTER`, `MUI_KEY_ESCAPE`, `MUI_KEY_SPACE`, `MUI_KEY_LEFT`, `MUI_KEY_RIGHT`, `MUI_KEY_UP`, `MUI_KEY_DOWN`, `MUI_KEY_SHIFT_TAB`, `MUI_ICON_NONE`, `MUI_ICON_HOME`, `MUI_ICON_SEARCH`, `MUI_ICON_SETTINGS`, `MUI_ICON_BACK`, `MUI_ICON_CLOSE`, `MUI_ICON_CHECK`, `MUI_ICON_HEART`, `MUI_ICON_STAR`, `MUI_ICON_PERSON`, `MUI_ICON_MENU`, `MUI_ICON_ADD`, `MUI_ICON_CALENDAR`, `MUI_ICON_CLOCK`, `MUI_LONG_PRESS_MS`, `MUI_SWIPE_MIN_DP`, `MUI_DEFAULT_KEYBOARD_DP`, `MUI_SIZE_COMPACT`, `MUI_SIZE_MEDIUM`, `MUI_SIZE_EXPANDED`, `MUI_GESTURE_TAP`, `MUI_GESTURE_LONG_PRESS`, `MUI_GESTURE_SWIPE_LEFT`, `MUI_GESTURE_SWIPE_RIGHT`, `MUI_GESTURE_SWIPE_UP`, `MUI_GESTURE_SWIPE_DOWN`, `MUI_GESTURE_FLING_LEFT`, `MUI_GESTURE_FLING_RIGHT`, `MUI_GESTURE_FLING_UP`, `MUI_GESTURE_FLING_DOWN`, `MUI_LIFECYCLE_CREATED`, `MUI_LIFECYCLE_STARTED`, `MUI_LIFECYCLE_RESUMED`, `MUI_LIFECYCLE_PAUSED`, `MUI_LIFECYCLE_STOPPED`, `MUI_LIFECYCLE_DESTROYED`, `MUI_RENDER_NATIVE`, `MUI_RENDER_CUSTOM`, `MUI_POINTER_TOUCH`, `MUI_POINTER_PEN`, `MUI_POINTER_MOUSE`, `MUI_POINTER_ERASER`, `MUI_PAD_UP`, `MUI_PAD_DOWN`, `MUI_PAD_LEFT`, `MUI_PAD_RIGHT`, `MUI_PAD_A`, `MUI_PAD_B`, `MUI_PAD_L1`, `MUI_PAD_R1`, `MUI_MOD_SHIFT`, `MUI_MOD_CTRL`, `MUI_MOD_ALT`, `MUI_MOD_META`, `MUI_PATCH_CREATE`, `MUI_PATCH_REMOVE`, `MUI_PATCH_UPDATE`, `MUI_PATCH_MOVE`
+`MUI_TEXT`, `MUI_ICON`, `MUI_IMAGE`, `MUI_BUTTON`, `MUI_INPUT`, `MUI_TEXTAREA`, `MUI_CHECKBOX`, `MUI_RADIO`, `MUI_SWITCH`, `MUI_SLIDER`, `MUI_COLUMN`, `MUI_ROW`, `MUI_STACK`, `MUI_GRID`, `MUI_SCROLL`, `MUI_LIST`, `MUI_LAZY_LIST`, `MUI_OVERLAY`, `MUI_SAFE_AREA`, `MUI_APP_BAR`, `MUI_TAB_BAR`, `MUI_NAVIGATION_BAR`, `MUI_DRAWER`, `MUI_DIALOG`, `MUI_BOTTOM_SHEET`, `MUI_MENU`, `MUI_TOAST`, `MUI_TAB`, `MUI_MENU_ITEM`, `MUI_DATE_PICKER`, `MUI_TIME_PICKER`, `MUI_SEARCH_FIELD`, `MUI_FORM`, `MUI_VALIDATION_MESSAGE`, `MUI_CARD`, `MUI_AVATAR`, `MUI_BADGE`, `MUI_PROGRESS`, `MUI_CHART`, `MUI_EMPTY_STATE`, `MUI_LOADING_STATE`, `MUI_SCREEN`, `MUI_COMPONENT`, `MUI_SECURE_FIELD`, `MUI_RADIO_GROUP`, `MUI_TABLE`, `MUI_NAVIGATION_STACK`, `MUI_TAB_VIEW`, `MUI_LIST_VIEW`, `MUI_CANVAS_NODE`, `MUI_FLOW`, `MUI_WRAP`, `MUI_SPACER`, `MUI_DIVIDER`, `MUI_RICH_TEXT`, `MUI_LABEL`, `MUI_SELECTABLE_TEXT`, `MUI_PICKER`, `MUI_GESTURE_AREA`, `MUI_DRAG_AREA`, `MUI_DROP_ZONE`, `MUI_CONTEXT_MENU`, `MUI_TOOLTIP`, `MUI_ROUTE`, `MUI_PANEL`, `MUI_COLLECTION`, `MUI_STATUS_BAR`, `MUI_KEYBOARD_AVOIDANCE`, `MUI_WINDOW`, `MUI_VIDEO_NODE`, `MUI_MAP_VIEW`, `MUI_SHEET`, `MUI_ALIGN_START`, `MUI_ALIGN_CENTER`, `MUI_ALIGN_END`, `MUI_ALIGN_STRETCH`, `MUI_JUSTIFY_START`, `MUI_JUSTIFY_CENTER`, `MUI_JUSTIFY_END`, `MUI_JUSTIFY_SPACE_BETWEEN`, `MUI_JUSTIFY_SPACE_AROUND`, `MUI_PORTRAIT`, `MUI_LANDSCAPE`, `MUI_THEME_LIGHT`, `MUI_THEME_DARK`, `MUI_THEME_SYSTEM`, `MUI_TEXT_BODY`, `MUI_TEXT_DISPLAY`, `MUI_TEXT_TITLE`, `MUI_TEXT_SUBTITLE`, `MUI_TEXT_CAPTION`, `MUI_TEXT_BUTTON`, `MUI_TEXT_HEADLINE`, `MUI_CHART_BAR`, `MUI_CHART_LINE`, `MUI_CHART_PIE`, `MUI_VALIDATE_NONE`, `MUI_VALIDATE_REQUIRED`, `MUI_VALIDATE_EMAIL`, `MUI_VALIDATE_NUMBER`, `MUI_VALIDATE_INTEGER`, `MUI_VALIDATE_PHONE`, `MUI_VALIDATE_DATE`, `MUI_VALIDATE_TIME`, `MUI_EVENT_TAP`, `MUI_EVENT_PRESS`, `MUI_EVENT_RELEASE`, `MUI_EVENT_LONG_PRESS`, `MUI_EVENT_SWIPE`, `MUI_EVENT_SCROLL`, `MUI_EVENT_CHANGE`, `MUI_EVENT_FOCUS`, `MUI_EVENT_BLUR`, `MUI_EVENT_SUBMIT`, `MUI_EVENT_SELECT`, `MUI_EVENT_DISMISS`, `MUI_EVENT_OPEN`, `MUI_EVENT_VALIDATION`, `MUI_EVENT_KEYBOARD`, `MUI_EVENT_ORIENTATION`, `MUI_EVENT_APPEAR`, `MUI_EVENT_DISAPPEAR`, `MUI_EVENT_DRAG_START`, `MUI_EVENT_DRAG`, `MUI_EVENT_DROP`, `MUI_EVENT_WHEEL`, `MUI_EVENT_PINCH`, `MUI_EVENT_HOVER`, `MUI_EVENT_ROTATE_GESTURE`, `MUI_SWIPE_LEFT`, `MUI_SWIPE_RIGHT`, `MUI_SWIPE_UP`, `MUI_SWIPE_DOWN`, `MUI_KEY_BACKSPACE`, `MUI_KEY_TAB`, `MUI_KEY_ENTER`, `MUI_KEY_ESCAPE`, `MUI_KEY_SPACE`, `MUI_KEY_LEFT`, `MUI_KEY_RIGHT`, `MUI_KEY_UP`, `MUI_KEY_DOWN`, `MUI_KEY_SHIFT_TAB`, `MUI_ICON_NONE`, `MUI_ICON_HOME`, `MUI_ICON_SEARCH`, `MUI_ICON_SETTINGS`, `MUI_ICON_BACK`, `MUI_ICON_CLOSE`, `MUI_ICON_CHECK`, `MUI_ICON_HEART`, `MUI_ICON_STAR`, `MUI_ICON_PERSON`, `MUI_ICON_MENU`, `MUI_ICON_ADD`, `MUI_ICON_CALENDAR`, `MUI_ICON_CLOCK`, `MUI_LONG_PRESS_MS`, `MUI_SWIPE_MIN_DP`, `MUI_DEFAULT_KEYBOARD_DP`, `MUI_ELEVATION_NONE`, `MUI_ELEVATION_LOW`, `MUI_ELEVATION_MEDIUM`, `MUI_ELEVATION_HIGH`, `MUI_SIZE_COMPACT`, `MUI_SIZE_MEDIUM`, `MUI_SIZE_EXPANDED`, `MUI_GESTURE_TAP`, `MUI_GESTURE_LONG_PRESS`, `MUI_GESTURE_SWIPE_LEFT`, `MUI_GESTURE_SWIPE_RIGHT`, `MUI_GESTURE_SWIPE_UP`, `MUI_GESTURE_SWIPE_DOWN`, `MUI_GESTURE_FLING_LEFT`, `MUI_GESTURE_FLING_RIGHT`, `MUI_GESTURE_FLING_UP`, `MUI_GESTURE_FLING_DOWN`, `MUI_LIFECYCLE_CREATED`, `MUI_LIFECYCLE_STARTED`, `MUI_LIFECYCLE_RESUMED`, `MUI_LIFECYCLE_PAUSED`, `MUI_LIFECYCLE_STOPPED`, `MUI_LIFECYCLE_DESTROYED`, `MUI_RENDER_NATIVE`, `MUI_RENDER_CUSTOM`, `MUI_POINTER_TOUCH`, `MUI_POINTER_PEN`, `MUI_POINTER_MOUSE`, `MUI_POINTER_ERASER`, `MUI_PAD_UP`, `MUI_PAD_DOWN`, `MUI_PAD_LEFT`, `MUI_PAD_RIGHT`, `MUI_PAD_A`, `MUI_PAD_B`, `MUI_PAD_L1`, `MUI_PAD_R1`, `MUI_MOD_SHIFT`, `MUI_MOD_CTRL`, `MUI_MOD_ALT`, `MUI_MOD_META`, `MUI_PATCH_CREATE`, `MUI_PATCH_REMOVE`, `MUI_PATCH_UPDATE`, `MUI_PATCH_MOVE`
 
 ## Functions
 
-407 top-level functions. Methods on the types above are documented by their declarations in `std/mobile_ui.yev` and by `yevc doc std/mobile_ui.yev`.
+441 top-level functions. Methods on the types above are documented by their declarations in `std/mobile_ui.yev` and by `yevc doc std/mobile_ui.yev`.
 
 ```text
 fn mui_default_tokens() -> MuiTokens
@@ -128,10 +128,12 @@ fn mui_abs(v: Int) -> Int
 fn mui_copy(s: &String) -> String
 fn mui_int_to_string(n: Int) -> String
 fn mui_pad2(n: Int) -> String
+fn mui_pad4(n: Int) -> String
 fn mui_app_new(w: Int, h: Int) -> MuiApp
 fn mui_root(app: &MuiApp) -> Int
 fn mui_set_root(app: &mut MuiApp, id: Int) -> Unit
 fn mui_dp_to_px(app: &MuiApp, dp: Int) -> Int
+fn mui_dp_edge_px(app: &MuiApp, x: Int, w: Int) -> Int
 fn mui_px_to_dp(app: &MuiApp, px: Int) -> Int
 fn mui_set_density_milli(app: &mut MuiApp, density: Int) -> Unit
 fn mui_set_font_scale_milli(app: &mut MuiApp, scale: Int) -> Unit
@@ -145,10 +147,16 @@ fn mui_set_dark_mode(app: &mut MuiApp, dark: Bool) -> Unit
 fn mui_set_system_dark(app: &mut MuiApp, dark: Bool) -> Unit
 fn mui_is_dark(app: &MuiApp) -> Bool
 fn mui_theme_contrast_ok(app: &MuiApp) -> Bool
+fn mui_pressed_color(app: &MuiApp, color: Int) -> Int
+fn mui_disabled_container(app: &MuiApp) -> Int
+fn mui_disabled_label(app: &MuiApp) -> Int
 fn mui_base_font_size(app: &MuiApp, style: Int) -> Int
 fn mui_font_size(app: &MuiApp, style: Int) -> Int
 fn mui_text_width(app: &MuiApp, text: &String, style: Int) -> Int
+fn mui_text_width_weighted(app: &MuiApp, text: &String, style: Int, weight: Int) -> Int
+fn mui_text_fits_px(app: &MuiApp, text: &String, style: Int, weight: Int, max_w_dp: Int) -> Bool
 fn mui_line_height(app: &MuiApp, style: Int) -> Int
+fn mui_has_newline(text: &String) -> Bool
 fn mui_text_height(app: &MuiApp, text: &String, style: Int, avail_w: Int) -> Int
 fn mui_index(app: &MuiApp, id: Int) -> Int
 fn mui_exists(app: &MuiApp, id: Int) -> Bool
@@ -247,6 +255,7 @@ fn mui_set_lazy_items(app: &mut MuiApp, id: Int, item_count: Int, item_h: Int) -
 fn mui_chart_set_data(app: &mut MuiApp, id: Int, data: &List<Int>) -> Unit
 fn mui_chart_count(app: &MuiApp, id: Int) -> Int
 fn mui_chart_max(app: &MuiApp, id: Int) -> Int
+fn mui_chart_min(app: &MuiApp, id: Int) -> Int
 fn mui_chart_sum(app: &MuiApp, id: Int) -> Int
 fn mui_chart_bar_height(app: &MuiApp, id: Int, index: Int, plot_h: Int) -> Int
 fn mui_children(app: &MuiApp, id: Int) -> List<Int>
@@ -271,8 +280,11 @@ fn mui_measure_grid(app: &MuiApp, id: Int, avail_w: Int, avail_h: Int) -> (Int, 
 fn mui_set_rect(app: &mut MuiApp, id: Int, x: Int, y: Int, w: Int, h: Int) -> Unit
 fn mui_align_place(align: Int, start: Int, extent: Int, size: Int) -> (Int, Int)
 fn mui_justify_place(justify: Int, leftover: Int, count: Int) -> (Int, Int)
+fn mui_justify_start(justify: Int, leftover: Int, count: Int) -> Int
+fn mui_justify_gap_after(justify: Int, leftover: Int, count: Int, index: Int) -> Int
 fn mui_shrink_floor(app: &MuiApp, id: Int, vertical: Bool, size: Int) -> Int
 fn mui_shrink_overflow(app: &MuiApp, children: &List<Int>, sizes: &mut List<Int>, overflow: Int, vertical: Bool) -> Unit
+fn mui_flex_main_sizes(app: &MuiApp, children: &List<Int>, weights: &List<Int>, bases: &List<Int>, available: Int, vertical: Bool) -> List<Int>
 fn mui_arrange_column(app: &mut MuiApp, id: Int, x: Int, y: Int, w: Int, h: Int, depth: Int) -> Unit
 fn mui_arrange_row(app: &mut MuiApp, id: Int, x: Int, y: Int, w: Int, h: Int, depth: Int) -> Unit
 fn mui_arrange_grid(app: &mut MuiApp, id: Int, x: Int, y: Int, w: Int, h: Int, depth: Int) -> Unit
@@ -292,6 +304,8 @@ fn mui_get_scroll(app: &MuiApp, id: Int) -> Int
 fn mui_max_scroll(app: &MuiApp, id: Int) -> Int
 fn mui_is_clipped(app: &MuiApp, id: Int) -> Bool
 fn mui_is_effectively_visible(app: &MuiApp, id: Int) -> Bool
+fn mui_is_effectively_enabled(app: &MuiApp, id: Int) -> Bool
+fn mui_is_shown(app: &MuiApp, id: Int) -> Bool
 fn mui_focused(app: &MuiApp) -> Int
 fn mui_set_focus(app: &mut MuiApp, id: Int) -> Unit
 fn mui_blur(app: &mut MuiApp) -> Unit
@@ -324,6 +338,7 @@ fn mui_slider_set_from_x(app: &mut MuiApp, id: Int, x: Int) -> Unit
 fn mui_activate(app: &mut MuiApp, id: Int, x: Int, y: Int) -> Unit
 fn mui_touch_down(app: &mut MuiApp, x: Int, y: Int) -> Unit
 fn mui_touch_move(app: &mut MuiApp, x: Int, y: Int) -> Unit
+fn mui_touch_move_visual(app: &mut MuiApp, x: Int, y: Int) -> Bool
 fn mui_touch_up(app: &mut MuiApp, x: Int, y: Int) -> Unit
 fn mui_tap(app: &mut MuiApp, x: Int, y: Int) -> Unit
 fn mui_tap_node(app: &mut MuiApp, id: Int) -> Bool
@@ -344,6 +359,7 @@ fn mui_time_hour(app: &MuiApp, id: Int) -> Int
 fn mui_time_minute(app: &MuiApp, id: Int) -> Int
 fn mui_is_digit(byte: Int) -> Bool
 fn mui_trimmed_len(text: &String) -> Int
+fn mui_trimmed(text: &String) -> String
 fn mui_email_valid(text: &String) -> Bool
 fn mui_number_valid(text: &String, integer_only: Bool) -> Bool
 fn mui_parse_int(text: &String) -> Int
@@ -377,21 +393,36 @@ fn mui_render_scale_milli(app: &MuiApp, style: Int) -> Int
 fn mui_render_text_scale(app: &MuiApp, style: Int) -> Int
 fn mui_cp_byte_offset(text: &String, k: Int) -> Int
 fn mui_fit_text(app: &MuiApp, text: &String, style: Int, max_w: Int) -> String
+fn mui_fit_text_weighted(app: &MuiApp, text: &String, style: Int, max_w: Int, weight: Int) -> String
 fn mui_fit_text_tail(app: &MuiApp, text: &String, style: Int, max_w: Int) -> String
 fn mui_words(text: &String) -> List<String>
 fn mui_wrap_line_count(app: &MuiApp, text: &String, style: Int, max_w: Int) -> Int
 fn mui_draw_wrapped(app: &MuiApp, canvas: &mut GfxCanvas, x: Int, y: Int, w: Int, text: &String, color: Int, style: Int, align: Int, max_lines: Int) -> Unit
+fn mui_draw_wrapped_weighted(app: &MuiApp, canvas: &mut GfxCanvas, x: Int, y: Int, w: Int, text: &String, color: Int, style: Int, align: Int, max_lines: Int, weight: Int) -> Unit
 fn mui_draw_fitted(app: &MuiApp, canvas: &mut GfxCanvas, x: Int, y: Int, max_w: Int, text: &String, color: Int, style: Int) -> Unit
 fn mui_wrap_lines(app: &MuiApp, text: &String, style: Int, max_w: Int) -> List<String>
+fn mui_wrap_lines_weighted(app: &MuiApp, text: &String, style: Int, max_w: Int, weight: Int) -> List<String>
 fn mui_draw_text_dp(app: &MuiApp, canvas: &mut GfxCanvas, x: Int, y: Int, text: &String, color: Int, style: Int) -> Unit
+fn mui_draw_text_dp_weighted(app: &MuiApp, canvas: &mut GfxCanvas, x: Int, y: Int, text: &String, color: Int, style: Int, weight: Int) -> Unit
 fn mui_draw_centered(app: &MuiApp, canvas: &mut GfxCanvas, x: Int, y: Int, w: Int, h: Int, text: &String, color: Int, style: Int) -> Unit
+fn mui_draw_centered_weighted(app: &MuiApp, canvas: &mut GfxCanvas, x: Int, y: Int, w: Int, h: Int, text: &String, color: Int, style: Int, weight: Int) -> Unit
 fn mui_fill_dp(app: &MuiApp, canvas: &mut GfxCanvas, x: Int, y: Int, w: Int, h: Int, color: Int) -> Unit
 fn mui_stroke_dp(app: &MuiApp, canvas: &mut GfxCanvas, x: Int, y: Int, w: Int, h: Int, color: Int) -> Unit
+fn mui_default_radius_dp(app: &MuiApp, kind: Int, h: Int) -> Int
+fn mui_node_radius_dp(app: &MuiApp, at: Int) -> Int
+fn mui_elevation_level(kind: Int, enabled: Bool, pressed: Bool) -> Int
+fn mui_arc_inset_px(r: Int, h: Int, yy: Int) -> Int
+fn mui_fill_rounded_dp(app: &MuiApp, canvas: &mut GfxCanvas, x: Int, y: Int, w: Int, h: Int, radius_dp: Int, color: Int) -> Unit
+fn mui_stroke_rounded_dp(app: &MuiApp, canvas: &mut GfxCanvas, x: Int, y: Int, w: Int, h: Int, radius_dp: Int, color: Int, thickness_dp: Int) -> Unit
+fn mui_stroke_corner_px(canvas: &mut GfxCanvas, px: Int, py: Int, pw: Int, ph: Int, r_mille: Int, r_in: Int, t: Int, rx: Int, yy: Int, side: Int, color: Int) -> Unit
+fn mui_draw_elevation(app: &MuiApp, canvas: &mut GfxCanvas, x: Int, y: Int, w: Int, h: Int, radius_dp: Int, level: Int) -> Unit
 fn mui_draw_icon(app: &MuiApp, canvas: &mut GfxCanvas, icon: Int, x: Int, y: Int, size: Int, color: Int) -> Unit
 fn mui_chart_color(app: &MuiApp, index: Int) -> Int
 fn mui_render_chart(app: &MuiApp, id: Int, canvas: &mut GfxCanvas, x: Int, y: Int, w: Int, h: Int) -> Unit
 fn mui_render_node(app: &MuiApp, id: Int, canvas: &mut GfxCanvas, depth: Int) -> Unit
+fn mui_render_node_inner(app: &MuiApp, id: Int, canvas: &mut GfxCanvas, depth: Int) -> Unit
 fn mui_render(app: &mut MuiApp, canvas: &mut GfxCanvas) -> Unit
+fn mui_render_over(app: &mut MuiApp, canvas: &mut GfxCanvas) -> Unit
 fn mui_save_ppm(canvas: &GfxCanvas, path: &String) -> Bool
 fn mui_render_to_ppm(app: &mut MuiApp, path: &String) -> Bool
 fn mui_size_class(width_dp: Int) -> Int
@@ -501,12 +532,13 @@ fn mui_drag_move(app: &mut MuiApp, session: &mut MuiDragSession, x: Int, y: Int)
 fn mui_drag_drop(app: &mut MuiApp, session: &mut MuiDragSession, x: Int, y: Int) -> Int
 fn mui_drag_cancel(app: &mut MuiApp, session: &mut MuiDragSession) -> Unit
 fn mui_fling_distance(velocity_dp_s: Int, friction_mille: Int) -> Int
-fn mui_fling_rest_offset(offset: Int, velocity_dp_s: Int, max_offset: Int) -> Int
 fn mui_overscroll(offset: Int, max_offset: Int) -> Int
+fn mui_distribute(total: Int, weights: &List<Int>) -> List<Int>
 fn mui_flex_resolve(bases: &List<Int>, grows: &List<Int>, shrinks: &List<Int>, available: Int, gap: Int) -> List<Int>
 fn mui_grid_tracks(tracks: &List<Int>, available: Int, gap: Int) -> List<Int>
 fn mui_desc(key: &String, kind: Int, text: &String, parent: Int) -> MuiDesc
 fn mui_desc_index(descs: &List<MuiDesc>, key: &String) -> Int
+fn mui_desc_parent_same(old: &List<MuiDesc>, old_at: Int, new: &List<MuiDesc>, new_at: Int) -> Bool
 fn mui_reconcile(old: &List<MuiDesc>, new: &List<MuiDesc>) -> List<MuiPatch>
 fn mui_materialize(app: &mut MuiApp, parent: Int, descs: &List<MuiDesc>) -> List<Int>
 fn mui_editor_new(text: &String) -> MuiTextEditor
@@ -514,9 +546,11 @@ fn mui_editor_cps(ed: &MuiTextEditor) -> List<Int>
 fn mui_editor_set_text(ed: &mut MuiTextEditor, cps: &List<Int>) -> Unit
 fn mui_editor_selection(ed: &MuiTextEditor) -> (Int, Int)
 fn mui_editor_insert(ed: &mut MuiTextEditor, insert: &String) -> Unit
+fn mui_editor_cluster_start(cps: &List<Int>, at: Int) -> Int
 fn mui_editor_backspace(ed: &mut MuiTextEditor) -> Unit
 fn mui_editor_delete(ed: &mut MuiTextEditor) -> Unit
 fn mui_editor_move(ed: &mut MuiTextEditor, delta: Int, extend: Bool) -> Unit
+fn mui_editor_is_word_cp(cp: Int) -> Bool
 fn mui_editor_word_left(ed: &MuiTextEditor) -> Int
 fn mui_editor_word_right(ed: &MuiTextEditor) -> Int
 fn mui_editor_selected_text(ed: &MuiTextEditor) -> String

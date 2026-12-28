@@ -76,7 +76,7 @@ three
 
 ## Functions
 
-19 top-level functions. Methods on the types above are documented by their declarations in `std/diff.yev` and by `yevc doc std/diff.yev`.
+20 top-level functions. Methods on the types above are documented by their declarations in `std/diff.yev` and by `yevc doc std/diff.yev`.
 
 ```text
 fn diff_op_clone(op: &DiffOp) -> DiffOp
@@ -93,6 +93,7 @@ fn diff_edit_distance_lines(a: &List<String>, b: &List<String>) -> Int
 fn diff_similarity_milli(a: &List<String>, b: &List<String>) -> Int
 fn diff_format_range(start: Int, length: Int) -> String
 fn diff_unified(a: &List<String>, b: &List<String>, context: Int, a_name: &String, b_name: &String) -> String
+fn diff_unified_impl(a: &List<String>, b: &List<String>, context: Int, a_name: &String, b_name: &String, a_no_nl: Bool, b_no_nl: Bool) -> String
 fn diff_unified_texts(a: &String, b: &String, context: Int, a_name: &String, b_name: &String) -> String
 fn diff_codepoints(s: &String) -> List<Int>
 fn diff_levenshtein(a: &String, b: &String) -> Int

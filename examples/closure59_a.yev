@@ -1,0 +1,76 @@
+// Closure59-a: nested variant patterns, complementary
+// sibling type inference, bound method / associated
+// function / constructor values, and pattern `guard let`.
+
+enum Shape {
+    Circle(Int),
+    Rect(Int, Int),
+}
+
+struct Counter {
+    n: Int,
+}
+
+impl Counter {
+    fn get(self: &Self) -> Int {
+        return self.n;
+    }
+    fn bump(self: &mut Self) -> Int {
+        self.n = self.n + 1;
+        return self.n;
+    }
+    fn of(n: Int) -> Counter {
+        return Counter { n: n };
+    }
+}
+
+fn deep(o: Option<Option<Int>>) -> Int {
+    guard let Option::Some(Option::Some(v)) = o else {
+        return -1;
+    };
+    return v;
+}
+
+fn main() -> Int {
+    // A variant payload is a full pattern.
+    let shapes = [Shape::Circle(3), Shape::Rect(2, 5)];
+    for s in shapes {
+        let label = match Option::Some(s) {
+            Option::Some(Shape::Circle(r)) => "circle " + to_string(r),
+            Option::Some(Shape::Rect(w, h)) => "rect " + to_string(w * h),
+            Option::None => "none",
+        };
+        println(label);
+    }
+    println(to_string(deep(Option::Some(Option::Some(7)))));
+    println(to_string(deep(Option::Some(Option::None))));
+
+    // Neither side alone fixes both type parameters; the
+    // siblings together do.
+    println(to_string(Result::Ok(1) == Result::Err("bad")));
+    let picked = if true {
+        Result::Ok("yes")
+    } else {
+        Result::Err("no")
+    };
+    println(match picked {
+        Result::Ok(v) => v,
+        Result::Err(e) => e,
+    });
+
+    // A method binds its receiver; heap receivers share
+    // their box, exactly like closure capture.
+    var counter = Counter { n: 40 };
+    let get = counter.get;
+    let bump = counter.bump;
+    println(to_string(bump()));
+    println(to_string(get()));
+
+    // Associated functions and constructors are values
+    // under an expected fn type.
+    let make = Counter::of;
+    println(to_string(make(2).get()));
+    let some: fn(Int) -> Option<Int> = Option::Some;
+    println(to_string(some(9) ?? 0));
+    return 0;
+}

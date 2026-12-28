@@ -17,8 +17,12 @@ like '*'.
 
 Extension over fnmatch: POSIX classes inside brackets, e.g.
 '[[:alpha:]]', '[[:digit:]]', '[[:alnum:]]', '[[:space:]]',
-'[[:upper:]]', '[[:lower:]]', '[[:punct:]]', '[[:xdigit:]]'
-(ASCII definitions). Python's fnmatch treats those literally.
+'[[:upper:]]', '[[:lower:]]', '[[:punct:]]', '[[:xdigit:]]',
+'[[:cntrl:]]', '[[:print:]]', '[[:graph:]]', '[[:blank:]]'
+and the GNU classes '[[:word:]]' / '[[:ascii:]]' (ASCII
+definitions), plus the GNU negated form '[[:^digit:]]' for
+the complement of a class. Python's fnmatch treats those
+literally.
 
 Matching is a dynamic program over tokens x codepoints, so
 adversarial patterns like "*a*a*a*b" stay polynomial instead of
@@ -77,7 +81,7 @@ question=true
 
 ## Functions
 
-17 top-level functions. Methods on the types above are documented by their declarations in `std/glob.yev` and by `yevc doc std/glob.yev`.
+18 top-level functions. Methods on the types above are documented by their declarations in `std/glob.yev` and by `yevc doc std/glob.yev`.
 
 ```text
 fn glob_token_literal(cp: Int) -> GlobToken
@@ -85,6 +89,7 @@ fn glob_token_clone(t: &GlobToken) -> GlobToken
 fn glob_codepoints(s: &String) -> List<Int>
 fn glob_is_continuation(b: Int) -> Bool
 fn glob_posix_ranges(name: &String) -> List<Int>
+fn glob_ranges_complement(ranges: &List<Int>) -> List<Int>
 fn glob_codepoint_string(cp: Int) -> String
 fn glob_parse_class(cps: &List<Int>, at: Int) -> (GlobToken, Int)
 fn glob_tokenize(pattern: &String) -> List<GlobToken>
