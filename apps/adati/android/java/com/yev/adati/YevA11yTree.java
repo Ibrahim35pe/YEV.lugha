@@ -1,7 +1,10 @@
 package com.yev.adati;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 
 /**
  * Pure-Java model of the YEV semantic tree, parsed from the
@@ -102,6 +105,12 @@ public final class YevA11yTree {
     }
 
     private final List<Node> nodes = new ArrayList<Node>();
+    // closure53-d: byIndex was a linear scan, called per
+    // node while linking children (O(n^2) parse) and per
+    // TalkBack query; a large list screen made every
+    // binder query walk the whole tree.
+    private final Map<Integer, Node> byIndexMap =
+        new HashMap<Integer, Node>();
 
     private YevA11yTree() {
     }
@@ -115,16 +124,94 @@ public final class YevA11yTree {
         }
         String[] lines = encoded.split("\n");
         for (int i = 0; i < lines.length; i++) {
+            // closure53-d: cap the node count. The encoded
+            // tree is app-generated, but an unbounded list
+            // screen parsed/held without limit on a binder
+            // thread; TalkBack cannot usefully walk more
+            // nodes than this anyway.
+            if (tree.nodes.size() >= 8192) {
+                break;
+            }
             Node node = parseLine(lines[i]);
-            if (node != null) {
-                tree.nodes.add(node);
+            if (node == null || node.index < 0) {
+                // closure54-d: a negative index collides
+                // with HOST_VIEW_ID (-1) and addChild(-1)
+                // is out of contract for TalkBack.
+                continue;
+            }
+            // closure53-d: a duplicate index made byIndex
+            // return the first node while children linked
+            // to it too -- TalkBack saw one node with
+            // another's children. First wins, rest skip.
+            if (tree.byIndexMap.containsKey(
+                    Integer.valueOf(node.index))) {
+                continue;
+            }
+            tree.nodes.add(node);
+            tree.byIndexMap.put(Integer.valueOf(node.index),
+                                node);
+        }
+        // closure55-d: the cycle check walked every
+        // node's full ancestor chain (O(n^2) HashMap
+        // lookups; a deep 8192-node tree took seconds on
+        // the TalkBack binder thread). One marking pass
+        // is O(n): nodes proven acyclic are remembered,
+        // and a walk that revisits a node in its own
+        // path detaches the link that closes the cycle
+        // (closure53-d: TalkBack's hierarchy walk loops
+        // on a parent cycle; closure54-d: an orphan
+        // kept its missing parent id, so setParent()
+        // named a virtual view that does not exist --
+        // detach to a root instead).
+        java.util.Set<Integer> proven =
+            new java.util.HashSet<Integer>();
+        java.util.Set<Integer> path =
+            new java.util.HashSet<Integer>();
+        java.util.List<Node> walked =
+            new ArrayList<Node>();
+        for (int i = 0; i < tree.nodes.size(); i++) {
+            Node node = tree.nodes.get(i);
+            if (proven.contains(
+                    Integer.valueOf(node.index))) {
+                continue;
+            }
+            path.clear();
+            walked.clear();
+            Node cur = node;
+            while (cur != null && cur.parent >= 0
+                    && !proven.contains(
+                        Integer.valueOf(cur.index))) {
+                if (!path.add(
+                        Integer.valueOf(cur.index))) {
+                    // cur is already in this walk: its
+                    // parent link is part of a cycle.
+                    // Detach cur to a root (the same node
+                    // the old per-node walk detached).
+                    cur.parent = -1;
+                    break;
+                }
+                walked.add(cur);
+                Node parent = tree.byIndex(cur.parent);
+                if (parent == null || parent == cur) {
+                    cur.parent = -1;
+                    break;
+                }
+                cur = parent;
+            }
+            for (int j = 0; j < walked.size(); j++) {
+                proven.add(Integer.valueOf(
+                    walked.get(j).index));
             }
         }
         for (int i = 0; i < tree.nodes.size(); i++) {
             Node node = tree.nodes.get(i);
-            Node parent = tree.byIndex(node.parent);
+            Node parent = node.parent < 0
+                ? null : tree.byIndex(node.parent);
             if (parent != null && parent != node) {
-                parent.children.add(Integer.valueOf(node.index));
+                parent.children.add(
+                    Integer.valueOf(node.index));
+            } else {
+                node.parent = -1;
             }
         }
         return tree;
@@ -145,9 +232,12 @@ public final class YevA11yTree {
             node.parent = Integer.parseInt(f[1]);
             node.muiId = Integer.parseInt(f[2]);
             node.role = Integer.parseInt(f[3]);
-            node.label = unescape(f[4]);
-            node.value = unescape(f[5]);
-            node.hint = unescape(f[6]);
+            // closure54-d: cap spoken text per node; an
+            // unbounded label/value was parcelled whole
+            // to the a11y service per query (binder size).
+            node.label = capText(unescape(f[4]));
+            node.value = capText(unescape(f[5]));
+            node.hint = capText(unescape(f[6]));
             node.state = Integer.parseInt(f[7]);
             node.x = Integer.parseInt(f[8]);
             node.y = Integer.parseInt(f[9]);
@@ -187,10 +277,37 @@ public final class YevA11yTree {
             if (node.h < 1) {
                 node.h = 1;
             }
+            // closure53-d: bounds were unclamped; x + w
+            // near Integer.MAX_VALUE overflowed in the
+            // shim's Rect math (inverted bounds TalkBack
+            // cannot focus). dp geometry beyond any real
+            // screen is clamped, not trusted.
+            node.live = clamp(node.live, 0, 2);
+            node.x = clamp(node.x, -100000, 100000);
+            node.y = clamp(node.y, -100000, 100000);
+            node.w = clamp(node.w, 1, 100000);
+            node.h = clamp(node.h, 1, 100000);
             return node;
         } catch (NumberFormatException e) {
             return null;
         }
+    }
+
+    private static String capText(String s) {
+        if (s.length() <= 4096) {
+            return s;
+        }
+        int end = 4096;
+        // closure55-d: do not split a surrogate pair;
+        // a lone surrogate parcels/spoke as garbage.
+        if (Character.isHighSurrogate(s.charAt(end - 1))) {
+            end--;
+        }
+        return s.substring(0, end);
+    }
+
+    private static int clamp(int value, int lo, int hi) {
+        return value < lo ? lo : (value > hi ? hi : value);
     }
 
     static String unescape(String s) {
@@ -233,12 +350,7 @@ public final class YevA11yTree {
     }
 
     public Node byIndex(int index) {
-        for (int i = 0; i < nodes.size(); i++) {
-            if (nodes.get(i).index == index) {
-                return nodes.get(i);
-            }
-        }
-        return null;
+        return byIndexMap.get(Integer.valueOf(index));
     }
 
     public Node root() {
@@ -277,11 +389,19 @@ public final class YevA11yTree {
         if (query == null || query.length() == 0) {
             return out;
         }
-        String needle = query.toLowerCase();
+        // closure53-d: default-locale lowercasing breaks
+        // matching under e.g. Turkish locale (I/i), and
+        // an unbounded query from the a11y service was
+        // lowercased/copied whole per node.
+        if (query.length() > 512) {
+            return out;
+        }
+        String needle = query.toLowerCase(Locale.ROOT);
         for (int i = 0; i < nodes.size(); i++) {
             Node node = nodes.get(i);
-            if (node.label.toLowerCase().indexOf(needle) >= 0
-                    || node.value.toLowerCase()
+            if (node.label.toLowerCase(Locale.ROOT)
+                        .indexOf(needle) >= 0
+                    || node.value.toLowerCase(Locale.ROOT)
                         .indexOf(needle) >= 0) {
                 out.add(Integer.valueOf(node.index));
             }

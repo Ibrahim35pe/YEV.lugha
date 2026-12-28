@@ -93,7 +93,39 @@
  * restored and the signal re-raised so Android still shows
  * its crash dialog and writes a tombstone. */
 static volatile sig_atomic_t crash_stage = YEV_STAGE_ENTERED;
-static volatile sig_atomic_t crash_in_handler = 0;
+/* closure52-d: the in-handler flag was a plain global.
+ * ART's implicit-null-check SIGSEGVs are handled (the
+ * previous handler returns) and are frequent; while one
+ * thread was inside this handler for such a check, a real
+ * crash on another thread saw the flag set and took the
+ * re-entry path -- default disposition + raise + _exit
+ * with NO crash record written and no chaining to
+ * debuggerd -- and the first thread then cleared whatever
+ * record existed. The record file is shared state, so
+ * handler entry is now an atomic claim: a second thread
+ * spins boundedly (an implicit check returns quickly),
+ * then proceeds to write its record anyway rather than
+ * dying unrecorded. Only the claim owner clears the
+ * record / releases the claim. */
+static _Atomic int crash_claimed;
+static int crash_claim(void) {
+    int expected = 0;
+    if (atomic_compare_exchange_strong(&crash_claimed,
+                                       &expected, 1)) {
+        return 1;
+    }
+    for (int i = 0; i < 2000000; i++) {
+        expected = 0;
+        if (atomic_compare_exchange_strong(
+                &crash_claimed, &expected, 1)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+static void crash_release(void) {
+    atomic_store(&crash_claimed, 0);
+}
 static volatile sig_atomic_t crash_installed = 0;
 static int crash_fd = -1;
 static char crash_path[1024];
@@ -102,6 +134,19 @@ static struct sigaction crash_prev[32];
 
 static void crash_set_stage(int stage) {
     crash_stage = stage;
+}
+
+/* closure54-d: write() may return short (interrupted /
+ * partial); a truncated record parses as no crash. Loop
+ * until done or a real error. Async-signal-safe. */
+static void crash_write_all(int fd, const char* buf, int n) {
+    int done_total = 0;
+    while (done_total < n) {
+        ssize_t done = write(fd, buf + done_total,
+                             (size_t)(n - done_total));
+        if (done <= 0) return;
+        done_total += (int)done;
+    }
 }
 
 static void crash_write_record(int signal_no) {
@@ -119,8 +164,7 @@ static void crash_write_record(int signal_no) {
     if (fd == crash_fd) {
         if (lseek(fd, 0, SEEK_SET) < 0) return;
     }
-    ssize_t done = write(fd, buf, (size_t)n);
-    (void)done;
+    crash_write_all(fd, buf, n);
     if (fd == crash_fd) {
         int truncated = ftruncate(fd, n);
         (void)truncated;
@@ -136,7 +180,9 @@ static void crash_write_record(int signal_no) {
 static void crash_clear_record(void) {
     int fd = -1;
     if (crash_path[0] != '\0') {
-        fd = open(crash_path, O_WRONLY | O_TRUNC, 0600);
+        /* closure54-d: mode bits without O_CREAT (fortify
+         * diagnose_if); the file is only truncated here. */
+        fd = open(crash_path, O_WRONLY | O_TRUNC);
     }
     if (fd < 0) fd = crash_fd;
     if (fd < 0) return;
@@ -156,12 +202,14 @@ static void crash_clear_record(void) {
 
 static void crash_signal_handler(int sig, siginfo_t* info,
                                  void* ucontext) {
-    if (crash_in_handler) {
-        signal(sig, SIG_DFL);
-        raise(sig);
-        _exit(128 + sig);
-    }
-    crash_in_handler = 1;
+    /* Same-thread re-entry cannot happen for the handled
+     * signals (they are masked in sa_mask while handling);
+     * a concurrent thread waits for the claim above. If
+     * the claim never frees (owner died mid-handler), this
+     * thread still records and chains -- never the old
+     * unrecorded _exit -- but does not clear the record
+     * or release a claim it does not own. */
+    int owner = crash_claim();
     crash_write_record(sig);
     if (sig >= 0 && sig < 32) {
         struct sigaction* prev = &crash_prev[sig];
@@ -169,16 +217,30 @@ static void crash_signal_handler(int sig, siginfo_t* info,
             prev->sa_sigaction != NULL) {
             prev->sa_sigaction(sig, info, ucontext);
             /* Handled (e.g. ART implicit check): no crash. */
-            crash_clear_record();
-            crash_in_handler = 0;
+            if (owner) {
+                crash_clear_record();
+                crash_release();
+            }
             return;
         }
         if (prev->sa_handler != NULL &&
             prev->sa_handler != SIG_DFL &&
             prev->sa_handler != SIG_IGN) {
             prev->sa_handler(sig);
-            crash_clear_record();
-            crash_in_handler = 0;
+            if (owner) {
+                crash_clear_record();
+                crash_release();
+            }
+            return;
+        }
+        if (prev->sa_handler == SIG_IGN) {
+            /* closure54-d: the previous disposition was
+             * ignore; falling through converted an ignored
+             * signal into a fatal crash with a record. */
+            if (owner) {
+                crash_clear_record();
+                crash_release();
+            }
             return;
         }
     }
@@ -194,12 +256,25 @@ static void crash_signal_handler(int sig, siginfo_t* info,
 static void crash_install(const char* internal) {
     crash_stage = YEV_STAGE_ENTERED;
     if (!internal || internal[0] == '\0') internal = ".";
-    snprintf(crash_path, sizeof(crash_path),
-             "%s/yev_crash.txt", internal);
-    int fd = open(crash_path, O_WRONLY | O_CREAT, 0600);
-    if (fd >= 0) {
-        if (crash_fd >= 0) close(crash_fd);
-        crash_fd = fd;
+    /* closure52-d: recreation used to snprintf crash_path
+     * and close/reopen crash_fd unconditionally, racing a
+     * handler on another thread reading the path (torn
+     * string -> record written to a wrong file) or using
+     * the fd (closed, then reused by an unrelated open ->
+     * record written into that file). The internal path
+     * does not change for an app; only write it when it
+     * actually differs, and keep the first pre-opened fd
+     * for the process life (the handler reopens by path
+     * first anyway; the fd is only a fallback). */
+    char wanted[1024];
+    snprintf(wanted, sizeof(wanted), "%s/yev_crash.txt",
+             internal);
+    if (strcmp(crash_path, wanted) != 0) {
+        snprintf(crash_path, sizeof(crash_path), "%s",
+                 wanted);
+    }
+    if (crash_fd < 0) {
+        crash_fd = open(crash_path, O_WRONLY | O_CREAT, 0600);
     }
     if (crash_installed) return;
     crash_installed = 1;
@@ -239,6 +314,12 @@ static void crash_install(const char* internal) {
  * same file/format, with a sanitised one-line message. */
 static void crash_write_message(const char* message) {
     if (crash_path[0] == '\0' && crash_fd < 0) return;
+    /* closure52-d: same claim as the signal handler, so a
+     * handled implicit check on another thread cannot
+     * clear this record between write and exit(101). The
+     * claim is deliberately not released: die/panic exits
+     * the process immediately after. */
+    (void)crash_claim();
     char buf[256];
     int n = yev_crash_format(buf, (int)sizeof(buf), 0,
                              (int)crash_stage);
@@ -263,8 +344,7 @@ static void crash_write_message(const char* message) {
     if (fd < 0) fd = crash_fd;
     if (fd < 0) return;
     if (fd == crash_fd) lseek(fd, 0, SEEK_SET);
-    ssize_t done = write(fd, buf, (size_t)n);
-    (void)done;
+    crash_write_all(fd, buf, n);
     if (fd == crash_fd) {
         int truncated = ftruncate(fd, n);
         (void)truncated;
@@ -395,25 +475,35 @@ typedef struct {
     int pending_move_valid;
     int pending_move_x;
     int pending_move_y;
-    int dirty;
+    /* closure55-d: dirty/render_blocked/foreground/
+     * pending_probe/density/night and the sensor
+     * pending flags are written on the main (or JNI/
+     * sensor) thread and read/cleared on the bridge
+     * thread without a common lock: plain ints raced,
+     * so a redraw or sensor refresh request could be
+     * lost between the bridge's read and its clear
+     * (stale/black window, sensors silently dead).
+     * They are _Atomic now; the bridge claims the
+     * sensor flags with atomic_exchange. */
+    _Atomic int dirty;
     /* closure49-d: last render could not post a usable
      * frame (unwritable buffer / unusable YEV frame); retry
      * on the 250 ms heartbeat instead of spinning. */
-    int render_blocked;
+    _Atomic int render_blocked;
     /* closure49-d: sensor refresh is deferred to the bridge
      * thread (see request_sensor_refresh); foreground gates
      * starting sensors from a deferred refresh that lands
      * after pause. */
-    int foreground;
-    int pending_sensor_refresh;
+    _Atomic int foreground;
+    _Atomic int pending_sensor_refresh;
     /* closure50-d: main thread requests a sensor stop,
      * bridge thread performs the join (see
      * yev_sensor_lifecycle_decide). */
-    int pending_sensor_stop;
+    _Atomic int pending_sensor_stop;
     /* closure50-d: capped input drain left events queued. */
     int input_backlog;
-    int density_milli;
-    int night;
+    _Atomic int density_milli;
+    _Atomic int night;
     /* Window size reported by framework callbacks; applied to
      * YEV by the bridge thread so the main thread never blocks
      * on the render mutex (closure37: black screen + hang).
@@ -422,9 +512,15 @@ typedef struct {
      * rotation), leaving a wrong-aspect layout that crops
      * until the next resize event (closure38-a). */
     _Atomic int64_t pending_size;
-    int pending_permission;
-    int pending_probe;
-    int perm_known_code;
+    /* closure53-d: written by handle_flags on any thread
+     * (request_notification_permission) and by the shim
+     * result on the main thread, read/cleared by
+     * poll_permission_result on the main thread: plain
+     * ints raced, so a result could be consumed twice or
+     * a pending request lost. */
+    _Atomic int pending_permission;
+    _Atomic int pending_probe;
+    _Atomic int perm_known_code;
     char internal_path[1024];
     ASensorManager* sensor_manager;
     ASensorEventQueue* sensor_queue;
@@ -441,6 +537,10 @@ typedef struct {
     int pending_os[6];
     char* pending_route;
     char* pending_shared;
+    /* closure54-d: a warm-intent URI arriving before the
+     * app exists was freed and dropped, while route and
+     * shared text were queued. Queue it the same way. */
+    char* pending_uri;
     pthread_mutex_t mutex;
     /* closure50-d: serialises secure backup/restore.
      * handle_flags runs on bridge/main/sensor/JNI-worker
@@ -558,8 +658,18 @@ static void gc_set_transient_root(void* value) {
 static int create_bridge_thread(pthread_t* thread,
                                 void* (*start)(void*)) {
     pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 8 * 1024 * 1024);
+    /* closure54-d: init/setstacksize failures were
+     * ignored, silently spawning the bridge/sensor thread
+     * on bionic's 1 MiB default -- the overflow the 8 MiB
+     * stack exists to prevent (same class as the runtime
+     * spawn fix in closure53-d). Fail instead; callers
+     * already handle a failed create. */
+    if (pthread_attr_init(&attr) != 0) return -1;
+    if (pthread_attr_setstacksize(&attr,
+                                  8 * 1024 * 1024) != 0) {
+        pthread_attr_destroy(&attr);
+        return -1;
+    }
     /* closure42: the spawner announces the thread before
      * it exists, so a collection cannot run while the new
      * thread holds YEV pointers but is not yet registered
@@ -632,9 +742,70 @@ void yev_rt_android_log_panic(const char* bytes, int64_t len) {
         message[shown] = '\0';
         crash_write_message(message);
     }
+    /* closure55-d: %.*s takes an int precision; a len
+     * above INT_MAX truncated to a negative precision,
+     * which printf reads as "print to the NUL" -- bytes
+     * is a YEV string, not NUL-terminated, so the log
+     * call over-read. Cap the shown length like the
+     * crash record above. */
     __android_log_print(ANDROID_LOG_FATAL, "YEV",
-                        "yev panic: %.*s", (int)len,
+                        "yev panic: %.*s",
+                        (int)(len > 512 ? 512 : len),
                         bytes ? bytes : "");
+}
+
+/* closure55-d: spawned-task thread start hook (the
+ * AArch64 runtime weak-references this symbol and calls
+ * it first in every task thread). Main/bridge/sensor
+ * threads install their own signal alt stack so the
+ * SA_ONSTACK crash handler can run after a stack
+ * overflow; task threads had none, so an overflow there
+ * faulted inside the handler and died with no crash
+ * record. The buffer is per-thread heap, released by
+ * the TLS destructor at thread exit (after the alt
+ * stack is disabled); failure to allocate just leaves
+ * the thread as it was. */
+static pthread_key_t altstack_key;
+static pthread_once_t altstack_key_once = PTHREAD_ONCE_INIT;
+
+static void altstack_release(void* buffer) {
+    stack_t alt;
+    alt.ss_sp = NULL;
+    alt.ss_size = 0;
+    alt.ss_flags = SS_DISABLE;
+    sigaltstack(&alt, NULL);
+    free(buffer);
+}
+
+static int altstack_key_ok;
+
+static void altstack_key_create(void) {
+    altstack_key_ok =
+        pthread_key_create(&altstack_key,
+                           altstack_release) == 0;
+}
+
+void yev_rt_android_thread_start(void) {
+    if (pthread_once(&altstack_key_once,
+                     altstack_key_create) != 0 ||
+        !altstack_key_ok) {
+        return;
+    }
+    if (pthread_getspecific(altstack_key) != NULL) return;
+    char* buffer = (char*)malloc(65536);
+    if (!buffer) return;
+    if (pthread_setspecific(altstack_key, buffer) != 0) {
+        free(buffer);
+        return;
+    }
+    stack_t alt;
+    alt.ss_sp = buffer;
+    alt.ss_size = 65536;
+    alt.ss_flags = 0;
+    if (sigaltstack(&alt, NULL) != 0) {
+        pthread_setspecific(altstack_key, NULL);
+        free(buffer);
+    }
 }
 
 static int jni_clear_exception(JNIEnv* env) {
@@ -651,11 +822,34 @@ static void handle_flags(int64_t flags);
  * Caller frees. YEV strings are byte strings; the contract
  * only passes UTF-8 text through here. */
 static char* yev_string_dup(YevSeq* seq) {
-    if (!seq || !seq->ptr || seq->len < 0) return NULL;
+    /* closure52-d: len was trusted unbounded -- malloc
+     * (len+1) wraps for a corrupt/huge len, and a legit
+     * but enormous share/export/a11y string was copied
+     * whole (then again by NewStringUTF) with no cap,
+     * unlike every inbound string (closure51-d). 64 MiB
+     * is far above the 16 MiB file cap and any semantic
+     * tree; above it the copy is refused, not truncated
+     * silently into a wrong export. */
+    if (!seq || !seq->ptr || seq->len < 0 ||
+        seq->len > 64 * 1024 * 1024) {
+        return NULL;
+    }
     char* copy = (char*)malloc((size_t)seq->len + 1);
     if (!copy) return NULL;
     memcpy(copy, seq->ptr, (size_t)seq->len);
     copy[seq->len] = '\0';
+    return copy;
+}
+
+/* closure54-d: exact-length variant. The secure-backup
+ * payload was measured with strlen after yev_string_dup,
+ * so a payload containing an embedded NUL was silently
+ * truncated before encryption and restored truncated,
+ * with an OK outcome both times. */
+static char* yev_string_dup_len(YevSeq* seq, int64_t* out_len) {
+    *out_len = 0;
+    char* copy = yev_string_dup(seq);
+    if (copy) *out_len = seq->len;
     return copy;
 }
 
@@ -669,6 +863,48 @@ static char* jstring_dup(JNIEnv* env, jstring value) {
     char* copy = strdup(utf);
     (*env)->ReleaseStringUTFChars(env, value, utf);
     return copy;
+}
+
+/* closure51-d: capped variant for externally supplied
+ * strings (shared text, deep-link URI, picked file,
+ * a11y set-text). The old path strdup'd first and checked
+ * the cap after, so a multi-megabyte share/file string
+ * was fully copied (twice: UTF chars + strdup) before
+ * rejection -- an OOM lever any sender app could pull.
+ * Returns NULL with *too_big set when over the cap,
+ * without copying. */
+static char* jstring_dup_capped(JNIEnv* env, jstring value,
+                                int64_t cap, int* too_big) {
+    *too_big = 0;
+    if (!value) return NULL;
+    jsize len = (*env)->GetStringUTFLength(env, value);
+    if (jni_clear_exception(env) || len < 0) return NULL;
+    if ((int64_t)len > cap) {
+        *too_big = 1;
+        return NULL;
+    }
+    return jstring_dup(env, value);
+}
+
+/* closure51-d: a shim callback from a destroyed activity
+ * instance (import/export worker finishing after rotation,
+ * a queued runOnUiThread) must not act on the recreated
+ * instance's app: it delivered the old instance's file /
+ * intent into the new one, and the pending-route path
+ * accepted it even with no live activity at all. Once an
+ * instance has been destroyed, pending (pre-create)
+ * delivery is closed: the Java shim only calls native
+ * after super.onCreate, which creates the native side
+ * synchronously, so no legitimate caller needs it then. */
+static _Atomic int bridge_ever_destroyed;
+
+static int jni_from_live_activity(JNIEnv* env, jobject thiz) {
+    if (g.activity && g.activity->clazz) {
+        return (*env)->IsSameObject(env, thiz,
+                                    g.activity->clazz) ==
+               JNI_TRUE;
+    }
+    return !atomic_load(&bridge_ever_destroyed);
 }
 
 /* Call a no-arg void method on the activity shim. Missing
@@ -784,16 +1020,23 @@ static void request_notification_permission(void) {
             ? _YEVyev__android__permission__result(g.app, 1) : 0;
         g.dirty = 1;
         pthread_mutex_unlock(&g.mutex);
-        (void)flags;
+        /* closure54-d: follow flags were discarded here and
+         * in the already-granted path below; a granted
+         * result returns REDRAW|NOTIFY, so the notification
+         * the user just enabled never posted. Mask the
+         * request bit so a re-ask cannot recurse. */
+        handle_flags(flags & ~YEV_FLAG_REQUEST_PERMISSION);
         return;
     }
     JNIEnv* env = jni_env();
     if (!env) return;
     if (check_permission(env, "android.permission.POST_NOTIFICATIONS") == 0) {
         pthread_mutex_lock(&g.mutex);
-        if (g.app) _YEVyev__android__permission__result(g.app, 1);
+        int64_t flags = g.app
+            ? _YEVyev__android__permission__result(g.app, 1) : 0;
         g.dirty = 1;
         pthread_mutex_unlock(&g.mutex);
+        handle_flags(flags & ~YEV_FLAG_REQUEST_PERMISSION);
         return;
     }
     jclass string_cls = (*env)->FindClass(env, "java/lang/String");
@@ -813,7 +1056,13 @@ static void request_notification_permission(void) {
     if (perms && name && mid && !jni_clear_exception(env)) {
         g.pending_permission = 1;
         (*env)->CallVoidMethod(env, g.activity->clazz, mid, perms, 1001);
-        jni_clear_exception(env);
+        if (jni_clear_exception(env)) {
+            /* closure54-d: the prompt never launched
+             * (activity finishing); a stale pending flag
+             * made the next focus poll fabricate a result
+             * for a request the user never saw. */
+            g.pending_permission = 0;
+        }
     } else {
         jni_clear_exception(env);
     }
@@ -824,17 +1073,26 @@ static void request_notification_permission(void) {
 static void poll_permission_result(void) {
     JNIEnv* env = jni_env();
     if (!env || !g.app) return;
-    int granted =
-        check_permission(env, "android.permission.POST_NOTIFICATIONS") == 0;
+    int check = check_permission(
+        env, "android.permission.POST_NOTIFICATIONS");
+    /* closure54-d: check_permission returns -1 on a JNI
+     * failure (activity going away); treating that as
+     * "denied, no rationale" fabricated a denied-forever
+     * result. Unknown is not a denial: sync nothing. */
+    if (check < 0) return;
+    int granted = check == 0;
     int rationale = should_show_rationale(
         env, "android.permission.POST_NOTIFICATIONS");
-    if (g.pending_permission) {
+    /* closure54-d: claim the pending request atomically.
+     * The check-then-clear raced the shim result on
+     * another thread and could deliver one result twice. */
+    if (atomic_exchange(&g.pending_permission, 0)) {
         /* The shim's onRequestPermissionsResult normally
          * delivers this first; the poll is the fallback for a
          * plain NativeActivity host. */
-        g.pending_permission = 0;
         int64_t code = yev_permission_outcome(granted, rationale);
-        g.perm_known_code = (int)code;
+        g.perm_known_code =
+            yev_permission_state_from_result((int)code);
         pthread_mutex_lock(&g.mutex);
         int64_t flags = g.app
             ? _YEVyev__android__permission__result(g.app, code)
@@ -1362,9 +1620,15 @@ static char* intent_data_uri(void) {
         (*env)->DeleteLocalRef(env, data);
         return NULL;
     }
-    const char* utf = (*env)->GetStringUTFChars(env, data, NULL);
-    char* copy = utf ? strdup(utf) : NULL;
-    if (utf) (*env)->ReleaseStringUTFChars(env, data, utf);
+    /* closure52-d: cold-start URI is sender-controlled
+     * (any app can VIEW a deep link); it was strdup'd
+     * unbounded, the one inbound string closure51-d's
+     * cap missed. Same cap as warm-intent strings. */
+    int too_big = 0;
+    char* copy = jstring_dup_capped(env, data,
+                                    YEV_SHARE_MAX_BYTES,
+                                    &too_big);
+    if (too_big) LOGI("rejected oversized cold-start URI");
     jni_clear_exception(env);
     (*env)->DeleteLocalRef(env, data);
     return copy;
@@ -1651,6 +1915,17 @@ static int sensor_callback(int fd, int events, void* data) {
 
 static void* sensor_thread(void* unused) {
     (void)unused;
+    /* closure52-d: own alt stack, like the bridge thread
+     * (closure44) and main. The sensor thread calls YEV
+     * per event; without an alt stack a stack-overflow
+     * SIGSEGV here ran the crash handler on the exhausted
+     * stack and died with no record. */
+    static char sensor_altstack[65536];
+    stack_t alt;
+    alt.ss_sp = sensor_altstack;
+    alt.ss_size = sizeof(sensor_altstack);
+    alt.ss_flags = 0;
+    sigaltstack(&alt, NULL);
     gc_register_current_thread("sensor", 1);
     g.sensor_looper =
         ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
@@ -1661,6 +1936,13 @@ static void* sensor_thread(void* unused) {
         /* closure49-d: enableSensor(NULL queue) below would
          * crash; report unavailable and exit cleanly. */
         LOGE("sensor event queue creation failed");
+        /* closure51-d: clear running before exiting. It
+         * stayed 1 with sensor_thread_started=1, so the
+         * same-mask refresh early-return treated this dead
+         * thread as live and sensors never restarted. With
+         * running=0 the next refresh joins this exited
+         * thread (immediate) and starts a fresh one. */
+        g.sensors_running = 0;
         pthread_mutex_lock(&g.mutex);
         if (g.app) {
             _YEVyev__android__sensor__status(
@@ -1675,6 +1957,10 @@ static void* sensor_thread(void* unused) {
     /* Enable the wanted sensors now that the queue exists. */
     int wanted = g.sensors_wanted_mask;
     for (int std_type = 1; std_type < 14; std_type++) {
+        /* closure51-d: a stop requested during enable
+         * (pause racing startup) must not keep enabling
+         * sensors and reporting OK after the pause. */
+        if (!g.sensors_running) break;
         if (!(wanted & (1 << std_type))) continue;
         const char* permission = yev_sens_permission(std_type);
         if (permission) {
@@ -1702,12 +1988,25 @@ static void* sensor_thread(void* unused) {
             pthread_mutex_unlock(&g.mutex);
             continue;
         }
-        ASensorEventQueue_enableSensor(g.sensor_queue, sensor);
+        /* closure54-d: enable/rate failures were ignored
+         * and SENS_OK reported anyway; the app believed a
+         * sensor was streaming that never would. */
+        if (ASensorEventQueue_enableSensor(g.sensor_queue,
+                                           sensor) != 0) {
+            pthread_mutex_lock(&g.mutex);
+            if (g.app) {
+                _YEVyev__android__sensor__status(
+                    g.app, std_type, 3 /* SENS_UNAVAILABLE */);
+            }
+            pthread_mutex_unlock(&g.mutex);
+            continue;
+        }
         int period_us = yev_sens_period_us(
             200 /* SENS_PERIOD_NORMAL_MS */,
             ASensor_getMinDelay(sensor));
-        ASensorEventQueue_setEventRate(g.sensor_queue, sensor,
-                                       period_us);
+        (void)ASensorEventQueue_setEventRate(g.sensor_queue,
+                                             sensor,
+                                             period_us);
         pthread_mutex_lock(&g.mutex);
         if (g.app) {
             _YEVyev__android__sensor__status(
@@ -2077,10 +2376,14 @@ static int secure_backup_write_locked(void) {
     pthread_mutex_lock(&g.mutex);
     YevSeq* payload_seq = g.app
         ? _YEVyev__android__secure__payload(g.app) : NULL;
-    char* payload = yev_string_dup(payload_seq);
+    int64_t payload_len_i = 0;
+    char* payload =
+        yev_string_dup_len(payload_seq, &payload_len_i);
     pthread_mutex_unlock(&g.mutex);
     if (!payload) return YEV_OUTCOME_UNAVAILABLE;
-    size_t payload_len = strlen(payload);
+    /* closure54-d: exact YEV length, not strlen (embedded
+     * NUL truncation; see yev_string_dup_len). */
+    size_t payload_len = (size_t)payload_len_i;
     if (payload_len > YEV_SECURE_MAX_BYTES) {
         memset(payload, 0, payload_len);
         free(payload);
@@ -2146,6 +2449,21 @@ static int secure_backup_write_locked(void) {
     cipher_text = (jbyteArray)(*env)->CallObjectMethod(
         env, cipher, do_final, plain);
     outcome = secure_exception_outcome(env);
+    /* closure53-d: the Java byte[] still holds the
+     * plaintext state on the managed heap until GC;
+     * overwrite it now that encryption is done. */
+    if (plain && payload_len > 0) {
+        static const jbyte zeros[256] = {0};
+        size_t off = 0;
+        while (off < payload_len) {
+            size_t chunk = payload_len - off;
+            if (chunk > sizeof(zeros)) chunk = sizeof(zeros);
+            (*env)->SetByteArrayRegion(
+                env, plain, (jsize)off, (jsize)chunk, zeros);
+            off += chunk;
+        }
+        jni_clear_exception(env);
+    }
     if (outcome != YEV_OUTCOME_OK || !iv || !cipher_text) {
         if (outcome == YEV_OUTCOME_OK) {
             outcome = YEV_OUTCOME_UNAVAILABLE;
@@ -2197,6 +2515,20 @@ static int secure_backup_write_locked(void) {
         outcome = YEV_OUTCOME_UNAVAILABLE;
         goto done;
     }
+    /* closure53-d: fsync the containing directory too.
+     * The file data was fsynced before the rename
+     * (closure49-d), but the rename itself is directory
+     * metadata: without this a power loss could resurrect
+     * the old backup (or none) despite a reported-ok
+     * write. Best effort: the backup is already valid. */
+    {
+        int dir_fd = open(g.internal_path,
+                          O_RDONLY | O_DIRECTORY);
+        if (dir_fd >= 0) {
+            (void)fsync(dir_fd);
+            close(dir_fd);
+        }
+    }
     LOGI("secure backup written: %d ciphertext bytes",
          (int)cipher_len);
     outcome = YEV_OUTCOME_OK;
@@ -2233,12 +2565,20 @@ static int secure_restore_read_locked(int64_t* out_flags) {
         return YEV_OUTCOME_UNAVAILABLE;
     }
     size_t len = fread(data, 1, YEV_SECURE_MAX_BYTES + 4096, file);
+    /* closure54-d: a short read from an I/O error was
+     * indistinguishable from a short file and surfaced as
+     * an integrity failure; name it unavailable. */
+    int read_error = ferror(file) != 0;
     /* closure49-d: an oversized file used to truncate
      * silently and surface as a GCM integrity failure;
      * report too-big distinctly. */
     int oversized = len == YEV_SECURE_MAX_BYTES + 4096 &&
                     fgetc(file) != EOF;
     fclose(file);
+    if (read_error) {
+        free(data);
+        return YEV_OUTCOME_UNAVAILABLE;
+    }
     if (oversized) {
         free(data);
         return 6; /* SEC_ERR_TOO_BIG */
@@ -2342,6 +2682,32 @@ static int secure_restore_read_locked(int64_t* out_flags) {
     }
     (*env)->GetByteArrayRegion(env, plain, 0, plain_len,
                                (jbyte*)payload);
+    /* closure53-d: an exception here (OOM in the copy)
+     * left payload uninitialised heap, which was then
+     * handed to YEV as the restored state. Fail closed,
+     * and overwrite the managed plaintext copy either
+     * way (it otherwise lives on the Java heap to GC). */
+    int copy_failed = jni_clear_exception(env);
+    if (plain_len > 0) {
+        static const jbyte zeros[256] = {0};
+        jsize off = 0;
+        while (off < plain_len) {
+            jsize chunk = plain_len - off;
+            if (chunk > (jsize)sizeof(zeros)) {
+                chunk = (jsize)sizeof(zeros);
+            }
+            (*env)->SetByteArrayRegion(env, plain, off,
+                                       chunk, zeros);
+            off += chunk;
+        }
+        jni_clear_exception(env);
+    }
+    if (copy_failed) {
+        memset(payload, 0, (size_t)plain_len);
+        free(payload);
+        outcome = YEV_OUTCOME_UNAVAILABLE;
+        goto done;
+    }
     payload[plain_len] = '\0';
     pthread_mutex_lock(&g.mutex);
     YevSeq* seq = yev_rt_string_from(payload, plain_len);
@@ -2391,8 +2757,22 @@ static int secure_restore_read(void) {
 /* ---------- flag handling ---------- */
 
 static void handle_flags(int64_t flags) {
+    /* closure55-d: follow-up flags recurse (share ->
+     * secure -> share ...). Each level masks only its
+     * own bit, so an app that answers a share failure
+     * with SECURE_BACKUP and a secure result with SHARE
+     * ping-ponged until the thread stack overflowed.
+     * Cap the chain; legitimate follow-ups are 1-2 deep. */
+    static _Thread_local int depth;
+    if (depth >= 8) {
+        LOGE("handle_flags: follow-up chain too deep, "
+             "dropping flags %lld", (long long)flags);
+        return;
+    }
+    depth++;
     if (!flags) {
         drain_announcements();
+        depth--;
         return;
     }
     if (flags & YEV_FLAG_REDRAW) {
@@ -2426,8 +2806,26 @@ static void handle_flags(int64_t flags) {
             ? _YEVyev__android__share__text(g.app) : NULL;
         char* copy = yev_string_dup(text);
         pthread_mutex_unlock(&g.mutex);
-        call_activity_string("yevShareText", copy ? copy : "");
-        free(copy);
+        if (copy) {
+            call_activity_string("yevShareText", copy);
+            free(copy);
+        } else {
+            /* closure54-d: a failed/oversized share text
+             * opened the chooser with empty text and
+             * reported nothing; deliver the named outcome
+             * (op 3 = share) like the shim failures do. */
+            pthread_mutex_lock(&g.mutex);
+            int64_t follow = 0;
+            if (g.app) {
+                YevSeq* empty = yev_rt_string_from("", 0);
+                gc_set_transient_root(empty);
+                follow = _YEVyev__android__file__result(
+                    g.app, 3, YEV_OUTCOME_UNAVAILABLE, empty);
+                gc_set_transient_root(NULL);
+            }
+            pthread_mutex_unlock(&g.mutex);
+            handle_flags(follow & ~YEV_FLAG_SHARE);
+        }
     }
     if (flags & YEV_FLAG_IMPORT_FILE) {
         call_activity_void("yevPickFile");
@@ -2442,13 +2840,13 @@ static void handle_flags(int64_t flags) {
             ? _YEVyev__android__secure__result(g.app, 1, outcome)
             : 0;
         pthread_mutex_unlock(&g.mutex);
-        if (follow & YEV_FLAG_REDRAW) {
-            pthread_mutex_lock(&g.mutex);
-            g.dirty = 1;
-            pthread_mutex_unlock(&g.mutex);
-            if (g.looper) ALooper_wake(g.looper);
-            call_activity_void("yevA11yChanged");
-        }
+        /* closure54-d: only REDRAW was honoured from a
+         * secure-result follow-up; NOTIFY/HAPTIC/share
+         * requests were dropped. Honour all but the
+         * secure bits themselves (re-asking would loop
+         * on the same outcome). */
+        handle_flags(follow & ~(YEV_FLAG_SECURE_BACKUP |
+                                YEV_FLAG_SECURE_RESTORE));
     }
     if (flags & YEV_FLAG_SECURE_RESTORE) {
         int outcome = secure_restore_read();
@@ -2459,19 +2857,15 @@ static void handle_flags(int64_t flags) {
                                                    outcome)
                 : 0;
             pthread_mutex_unlock(&g.mutex);
-            if (follow & YEV_FLAG_REDRAW) {
-                pthread_mutex_lock(&g.mutex);
-                g.dirty = 1;
-                pthread_mutex_unlock(&g.mutex);
-                if (g.looper) ALooper_wake(g.looper);
-                call_activity_void("yevA11yChanged");
-            }
+            handle_flags(follow & ~(YEV_FLAG_SECURE_BACKUP |
+                                    YEV_FLAG_SECURE_RESTORE));
         }
     }
     if (flags & YEV_FLAG_SENSORS_CHANGED) {
         request_sensor_refresh();
     }
     drain_announcements();
+    depth--;
 }
 
 /* ---------- JNI entry points for the Java shim ----------
@@ -2483,18 +2877,40 @@ JNIEXPORT void JNICALL
 Java_com_yev_tasks_YevActivity_nativeWarmIntent(
     JNIEnv* env, jobject thiz, jstring uri, jstring route,
     jstring shared_text) {
-    (void)thiz;
-    char* uri_copy = jstring_dup(env, uri);
-    char* route_copy = jstring_dup(env, route);
-    char* shared_copy = jstring_dup(env, shared_text);
+    if (!jni_from_live_activity(env, thiz)) return;
+    int too_big = 0;
+    char* uri_copy = jstring_dup_capped(
+        env, uri, YEV_SHARE_MAX_BYTES, &too_big);
+    char* route_copy =
+        jstring_dup_capped(env, route, 256, &too_big);
+    char* shared_copy = jstring_dup_capped(
+        env, shared_text, YEV_SHARE_MAX_BYTES, &too_big);
+    if (too_big) {
+        LOGI("rejected oversized warm intent string");
+    }
+    /* closure52-d: the pending slots were written here
+     * unlocked, read/freed in onCreate and freed in
+     * on_destroy, all on different threads (shim worker,
+     * main): two warm intents racing pre-create double-
+     * freed, and a destroy racing delivery freed a slot
+     * being assigned. All pending-slot access is under
+     * g.mutex now (zero-initialised static mutex is valid
+     * before the first onCreate inits it), with g.app
+     * rechecked inside the lock. */
+    pthread_mutex_lock(&g.mutex);
     if (!g.app) {
         free(g.pending_route);
         free(g.pending_shared);
+        free(g.pending_uri);
         g.pending_route = route_copy;
         g.pending_shared = shared_copy;
-        free(uri_copy);
+        /* closure54-d: queue the URI too; it was freed
+         * and the deep link silently lost. */
+        g.pending_uri = uri_copy;
+        pthread_mutex_unlock(&g.mutex);
         return;
     }
+    pthread_mutex_unlock(&g.mutex);
     if (uri_copy && uri_copy[0]) {
         pthread_mutex_lock(&g.mutex);
         YevSeq* link = yev_rt_string_from(
@@ -2547,11 +2963,16 @@ Java_com_yev_tasks_YevActivity_nativeWarmIntent(
 JNIEXPORT void JNICALL
 Java_com_yev_tasks_YevActivity_nativePermissionResult(
     JNIEnv* env, jobject thiz, jint code) {
-    (void)env;
     (void)thiz;
+    if (!jni_from_live_activity(env, thiz)) return;
     if (!g.app) return;
-    g.pending_permission = 0;
-    g.perm_known_code = code;
+    if (code < 0 || code > 2) return;
+    /* closure54-d: exactly-once against the focus poll
+     * (atomic claim), and store the STATE code, not the
+     * raw result code (denied-with-rationale is result 0
+     * but state 3; see yev_permission_state_from_result). */
+    if (!atomic_exchange(&g.pending_permission, 0)) return;
+    g.perm_known_code = yev_permission_state_from_result(code);
     pthread_mutex_lock(&g.mutex);
     int64_t flags = g.app
         ? _YEVyev__android__permission__result(g.app, code) : 0;
@@ -2563,11 +2984,14 @@ JNIEXPORT void JNICALL
 Java_com_yev_tasks_YevActivity_nativeFileResult(
     JNIEnv* env, jobject thiz, jint op, jint outcome,
     jstring text) {
-    (void)thiz;
+    if (!jni_from_live_activity(env, thiz)) return;
     if (!g.app) return;
-    char* copy = jstring_dup(env, text);
+    int too_big = 0;
+    char* copy = jstring_dup_capped(env, text,
+                                    YEV_FILE_MAX_BYTES,
+                                    &too_big);
     const char* safe = copy ? copy : "";
-    if (strlen(safe) > YEV_FILE_MAX_BYTES) {
+    if (too_big) {
         outcome = YEV_OUTCOME_TOO_BIG;
         safe = "";
     }
@@ -2588,9 +3012,14 @@ Java_com_yev_tasks_YevActivity_nativeOsSettings(
     JNIEnv* env, jobject thiz, jint font_scale_milli,
     jint safe_l, jint safe_t, jint safe_r, jint safe_b,
     jint os_bits) {
-    (void)env;
     (void)thiz;
+    if (!jni_from_live_activity(env, thiz)) return;
+    pthread_mutex_lock(&g.mutex);
     if (!g.app) {
+        /* closure52-d: pending tuple under the mutex, like
+         * the pending route/shared slots (see
+         * nativeWarmIntent); onCreate consumed it unlocked
+         * and could read a torn tuple. */
         g.has_pending_os = 1;
         g.pending_os[0] = font_scale_milli;
         g.pending_os[1] = safe_l;
@@ -2598,8 +3027,10 @@ Java_com_yev_tasks_YevActivity_nativeOsSettings(
         g.pending_os[3] = safe_r;
         g.pending_os[4] = safe_b;
         g.pending_os[5] = os_bits;
+        pthread_mutex_unlock(&g.mutex);
         return;
     }
+    pthread_mutex_unlock(&g.mutex);
     pthread_mutex_lock(&g.mutex);
     int64_t flags = g.app ? _YEVyev__android__os__settings(
         g.app, font_scale_milli, safe_l, safe_t, safe_r, safe_b,
@@ -2611,7 +3042,9 @@ Java_com_yev_tasks_YevActivity_nativeOsSettings(
 JNIEXPORT jstring JNICALL
 Java_com_yev_tasks_YevActivity_nativeA11yTree(JNIEnv* env,
                                               jobject thiz) {
-    (void)thiz;
+    if (!jni_from_live_activity(env, thiz)) {
+        return (*env)->NewStringUTF(env, "");
+    }
     if (!g.app) return (*env)->NewStringUTF(env, "");
     pthread_mutex_lock(&g.mutex);
     YevSeq* tree = g.app ? _YEVyev__android__a11y__tree(g.app)
@@ -2627,13 +3060,21 @@ JNIEXPORT jboolean JNICALL
 Java_com_yev_tasks_YevActivity_nativeA11yAction(
     JNIEnv* env, jobject thiz, jint index, jint android_action,
     jstring arg) {
-    (void)thiz;
+    if (!jni_from_live_activity(env, thiz)) return JNI_FALSE;
     if (!g.app) return JNI_FALSE;
     int action = yev_a11y_action_from_android(android_action);
     if (action == 0) return JNI_FALSE;
     int64_t flags;
     if (action == YEV_A11Y_SET_TEXT) {
-        char* copy = jstring_dup(env, arg);
+        int too_big = 0;
+        char* copy = jstring_dup_capped(
+            env, arg, YEV_FILE_MAX_BYTES, &too_big);
+        /* closure55-d: an oversized set-text fell through
+         * as "" and CLEARED the field, reporting success
+         * to the accessibility service. Refuse it; the
+         * existing text stays. (A null arg still clears,
+         * which is the platform's set-text contract.) */
+        if (too_big) return JNI_FALSE;
         const char* safe = copy ? copy : "";
         pthread_mutex_lock(&g.mutex);
         YevSeq* seq =
@@ -2660,14 +3101,23 @@ Java_com_yev_tasks_YevActivity_nativeA11yAction(
 JNIEXPORT jstring JNICALL
 Java_com_yev_tasks_YevActivity_nativeExportText(JNIEnv* env,
                                                 jobject thiz) {
-    (void)thiz;
-    if (!g.app) return (*env)->NewStringUTF(env, "");
+    /* closure54-d: failure used to return "" -- the shim
+     * then truncated the user's chosen export file and
+     * wrote nothing, reporting success (the stale-
+     * instance case closure52-d tried to close). NULL is
+     * the failure the shim already checks for; a legit
+     * empty export is a non-NULL empty string. */
+    if (!jni_from_live_activity(env, thiz)) {
+        return NULL;
+    }
+    if (!g.app) return NULL;
     pthread_mutex_lock(&g.mutex);
     YevSeq* text = g.app ? _YEVyev__android__share__text(g.app)
                          : NULL;
     char* copy = yev_string_dup(text);
     pthread_mutex_unlock(&g.mutex);
-    jstring result = (*env)->NewStringUTF(env, copy ? copy : "");
+    if (!copy) return NULL;
+    jstring result = (*env)->NewStringUTF(env, copy);
     free(copy);
     return result;
 }
@@ -2952,6 +3402,11 @@ static void render_locked(void) {
     int want_dirty = 0;
     int want_blocked = -1; /* -1 keep, 0 clear, 1 set */
     int posted = 0;
+    /* closure54-d: a posted-but-unwritable/unusable
+     * buffer is not a first frame; it used to clear the
+     * launcher starting marker and mark startup survived
+     * while the window stayed black. */
+    int posted_usable = 0;
     ANativeWindow_Buffer buffer;
     if (ANativeWindow_lock(window, &buffer, NULL) == 0) {
         if (!buffer_writable(&buffer)) {
@@ -3016,6 +3471,7 @@ static void render_locked(void) {
             want_blocked = 0;
             ANativeWindow_unlockAndPost(window);
             posted = 1;
+            posted_usable = 1;
         } else {
             /* closure49-d: an unusable YEV frame (NULL/
              * short) used to post the untouched buffer and
@@ -3053,6 +3509,7 @@ static void render_locked(void) {
         }
     }
     if (!posted) return;
+    if (!posted_usable) return;
     if (!crash_first_frame_done && g.internal_path[0]) {
         /* closure44: first frame posted = startup survived;
          * clear the Java launcher's starting marker so the
@@ -3070,6 +3527,15 @@ static void render_locked(void) {
 
 static int px_to_dp(float px) {
     int density = g.density_milli > 0 ? g.density_milli : 1000;
+    /* closure52-d: (int) of a NaN/Inf/huge float is UB
+     * (in practice INT_MIN on AArch64): a stylus/digitiser
+     * reporting an out-of-range coordinate teleported the
+     * touch to a wild dp position. Clamp to a generous
+     * screen bound first; NaN fails both comparisons and
+     * lands on 0 via the px != px check. */
+    if (px != px) px = 0;
+    if (px > 100000.0f) px = 100000.0f;
+    if (px < -100000.0f) px = -100000.0f;
     int px_i = (int)(px >= 0 ? px + 0.5f : px - 0.5f);
     return yev_px_to_dp(px_i, density);
 }
@@ -3077,8 +3543,17 @@ static int px_to_dp(float px) {
 /* closure49-d: deliver the coalesced MOVE (latest position
  * only). Called before any non-MOVE event and at the end of
  * an input drain, so ordering vs down/up/key is preserved. */
-static void flush_pending_move(void) {
-    if (!g.pending_move_valid) return;
+/* closure51-d: returns flags instead of handling them.
+ * The input drain holds input_mutex (queue lifetime);
+ * handle_flags does JNI IPCs, notification posting and
+ * secure-storage Keystore+fsync, and on_input_queue_
+ * destroyed waits on input_mutex on the MAIN thread --
+ * handling flags under it turned a tap that requested a
+ * secure backup into a main-thread ANR on rotation. The
+ * drain collects flag words in order and handles them
+ * after releasing input_mutex. */
+static int64_t flush_pending_move(void) {
+    if (!g.pending_move_valid) return 0;
     g.pending_move_valid = 0;
     pthread_mutex_lock(&g.mutex);
     int64_t flags = g.app ? _YEVyev__android__touch(
@@ -3086,7 +3561,7 @@ static void flush_pending_move(void) {
                                 g.pending_move_y)
                           : 0;
     pthread_mutex_unlock(&g.mutex);
-    if (flags) handle_flags(flags);
+    return flags;
 }
 
 /* Index of pointer_id in this event, or -1. */
@@ -3101,13 +3576,19 @@ static int motion_pointer_index(AInputEvent* event,
     return -1;
 }
 
-static void handle_input_event(AInputEvent* event) {
+static int64_t handle_input_event(AInputEvent* event) {
     crash_set_stage(YEV_STAGE_INPUT);
     int32_t type = AInputEvent_getType(event);
     int64_t flags = 0;
     if (type == AINPUT_EVENT_TYPE_MOTION) {
         int32_t raw_action = AMotionEvent_getAction(event);
         int32_t action = raw_action & AMOTION_EVENT_ACTION_MASK;
+        if (AMotionEvent_getPointerCount(event) == 0) {
+            /* closure53-d: getPointerId(0) below on an
+             * empty motion event is out of contract. */
+            crash_set_stage(YEV_STAGE_RUNNING);
+            return 0;
+        }
         size_t changed = (size_t)((raw_action &
             AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >>
             AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT);
@@ -3132,13 +3613,13 @@ static void handle_input_event(AInputEvent* event) {
                 g.pending_move_valid = 1;
             }
             crash_set_stage(YEV_STAGE_RUNNING);
-            return;
+            return 0;
         }
         if (act == YEV_TOUCH_ACT_IGNORE) {
             crash_set_stage(YEV_STAGE_RUNNING);
-            return;
+            return 0;
         }
-        flush_pending_move();
+        flags |= flush_pending_move();
         g.active_pointer_id = new_active;
         int index = (int)changed;
         if (act == YEV_TOUCH_ACT_END &&
@@ -3150,13 +3631,26 @@ static void handle_input_event(AInputEvent* event) {
         int y = px_to_dp(AMotionEvent_getY(event, index));
         pthread_mutex_lock(&g.mutex);
         if (g.app) {
-            flags = _YEVyev__android__touch(
+            flags |= _YEVyev__android__touch(
                 g.app, act == YEV_TOUCH_ACT_BEGIN ? 0 : 1, x, y);
         }
         pthread_mutex_unlock(&g.mutex);
     } else if (type == AINPUT_EVENT_TYPE_KEY &&
                AKeyEvent_getAction(event) == AKEY_EVENT_ACTION_DOWN) {
         int32_t keycode = AKeyEvent_getKeyCode(event);
+        /* closure53-d: holding BACK/ENTER/TAB auto-repeats
+         * ACTION_DOWN; each repeat navigated/submitted
+         * again (one long press exited several screens).
+         * Character and DEL repeats are intended typing. */
+        if (AKeyEvent_getRepeatCount(event) > 0 &&
+            (keycode == AKEYCODE_BACK ||
+             keycode == AKEYCODE_ESCAPE ||
+             keycode == AKEYCODE_ENTER ||
+             keycode == AKEYCODE_NUMPAD_ENTER ||
+             keycode == AKEYCODE_TAB)) {
+            crash_set_stage(YEV_STAGE_RUNNING);
+            return 0;
+        }
         /* The NDK exposes no unicode-char accessor and
          * NativeActivity has no InputConnection, so IME commit
          * text (e.g. Arabic from Gboard) cannot reach native
@@ -3179,20 +3673,20 @@ static void handle_input_event(AInputEvent* event) {
         } else if (keycode == AKEYCODE_MINUS) {
             unicode = '-';
         }
-        flush_pending_move();
+        flags |= flush_pending_move();
         pthread_mutex_lock(&g.mutex);
         if (!g.app) {
             /* Destroy raced input: drop the key. */
         } else if (keycode == AKEYCODE_DEL) {
-            flags = _YEVyev__android__key(g.app, 8);
+            flags |= _YEVyev__android__key(g.app, 8);
         } else if (keycode == AKEYCODE_ENTER ||
                    keycode == AKEYCODE_NUMPAD_ENTER) {
-            flags = _YEVyev__android__key(g.app, 13);
+            flags |= _YEVyev__android__key(g.app, 13);
         } else if (keycode == AKEYCODE_TAB) {
-            flags = _YEVyev__android__key(g.app, 9);
+            flags |= _YEVyev__android__key(g.app, 9);
         } else if (keycode == AKEYCODE_BACK ||
                    keycode == AKEYCODE_ESCAPE) {
-            flags = _YEVyev__android__key(g.app, 27);
+            flags |= _YEVyev__android__key(g.app, 27);
         } else if (unicode >= 32) {
             /* Encode the committed character as UTF-8 and hand
              * it to YEV as IME text (Arabic included). */
@@ -3216,12 +3710,12 @@ static void handle_input_event(AInputEvent* event) {
             }
             utf8[n] = '\0';
             YevSeq* text = yev_rt_string_from(utf8, n);
-            flags = _YEVyev__android__text(g.app, text);
+            flags |= _YEVyev__android__text(g.app, text);
         }
         pthread_mutex_unlock(&g.mutex);
     }
-    if (flags) handle_flags(flags);
     crash_set_stage(YEV_STAGE_RUNNING);
+    return flags;
 }
 
 static void* bridge_thread(void* unused) {
@@ -3254,8 +3748,16 @@ static void* bridge_thread(void* unused) {
             g.dirty = 1;
         } else if (pending != 0) {
             /* App not created yet: keep the size for the
-             * first loop pass after creation. */
-            atomic_store(&g.pending_size, pending);
+             * first loop pass after creation.
+             * closure55-d: restore only if still empty.
+             * The plain store overwrote a NEWER size
+             * resize_to_window had just published between
+             * the exchange above and here, leaving the
+             * layout at the stale size until the next
+             * resize event. */
+            int64_t expected = 0;
+            atomic_compare_exchange_strong(
+                &g.pending_size, &expected, pending);
         }
         int should_render = g.dirty && g.window != NULL;
         int do_probe = 0;
@@ -3278,10 +3780,12 @@ static void* bridge_thread(void* unused) {
         int poll_ms = yev_poll_timeout_ms(
             g.dirty, g.window != NULL, g.render_blocked,
             g.input_backlog);
+        /* closure55-d: claim atomically; read-then-clear
+         * lost a refresh/stop requested between the two
+         * (main thread sets them without g.mutex). */
         int sensor_act = yev_sensor_lifecycle_decide(
-            g.pending_sensor_refresh, g.pending_sensor_stop);
-        g.pending_sensor_refresh = 0;
-        g.pending_sensor_stop = 0;
+            atomic_exchange(&g.pending_sensor_refresh, 0),
+            atomic_exchange(&g.pending_sensor_stop, 0));
         pthread_mutex_unlock(&g.mutex);
         if (sensor_act == YEV_SENSOR_ACT_REFRESH) {
             refresh_sensors();
@@ -3319,6 +3823,12 @@ static void* bridge_thread(void* unused) {
                  * Leftovers set input_backlog so the next
                  * poll is immediate. */
                 int budget = YEV_INPUT_DRAIN_BUDGET;
+                /* closure51-d: flag words in event order,
+                 * handled after input_mutex is released
+                 * (see flush_pending_move). Budget bounds
+                 * the count: at most budget+2 words. */
+                int64_t pending_flags[YEV_INPUT_DRAIN_BUDGET + 2];
+                int pending_count = 0;
                 g.input_backlog = 0;
                 while (AInputQueue_getEvent(queue, &event) >= 0) {
                     if (budget-- <= 0) {
@@ -3328,7 +3838,8 @@ static void* bridge_thread(void* unused) {
                          * so no event is lost. */
                         if (!AInputQueue_preDispatchEvent(
                                 queue, event)) {
-                            handle_input_event(event);
+                            pending_flags[pending_count++] =
+                                handle_input_event(event);
                             AInputQueue_finishEvent(
                                 queue, event, 1);
                         }
@@ -3339,14 +3850,22 @@ static void* bridge_thread(void* unused) {
                                                      event)) {
                         continue;
                     }
-                    handle_input_event(event);
+                    pending_flags[pending_count++] =
+                        handle_input_event(event);
                     AInputQueue_finishEvent(queue, event, 1);
                 }
-                flush_pending_move();
+                pending_flags[pending_count++] =
+                    flush_pending_move();
+                pthread_mutex_unlock(&g.input_mutex);
+                for (int i = 0; i < pending_count; i++) {
+                    if (pending_flags[i]) {
+                        handle_flags(pending_flags[i]);
+                    }
+                }
             } else {
                 g.input_backlog = 0;
+                pthread_mutex_unlock(&g.input_mutex);
             }
-            pthread_mutex_unlock(&g.input_mutex);
         }
     }
     /* closure50-d: reap the sensor thread here so
@@ -3378,11 +3897,18 @@ static void read_configuration(int* density_milli, int* rtl,
     *density_milli = yev_density_milli_from_dpi(dpi);
     char language[3] = {0, 0, 0};
     AConfiguration_getLanguage(config, language);
+    /* closure54-d: Pashto, Sindhi, Uyghur, Divehi and
+     * Yiddish are RTL too; they laid out LTR. */
     if ((language[0] == 'a' && language[1] == 'r') ||
         (language[0] == 'f' && language[1] == 'a') ||
         (language[0] == 'u' && language[1] == 'r') ||
         (language[0] == 'h' && language[1] == 'e') ||
-        (language[0] == 'i' && language[1] == 'w')) {
+        (language[0] == 'i' && language[1] == 'w') ||
+        (language[0] == 'p' && language[1] == 's') ||
+        (language[0] == 's' && language[1] == 'd') ||
+        (language[0] == 'u' && language[1] == 'g') ||
+        (language[0] == 'd' && language[1] == 'v') ||
+        (language[0] == 'y' && language[1] == 'i')) {
         *rtl = 1;
     }
     if (AConfiguration_getUiModeNight(config) ==
@@ -3493,6 +4019,7 @@ static void on_stop(ANativeActivity* activity) {
 }
 static void on_destroy(ANativeActivity* activity) {
     (void)activity;
+    atomic_store(&bridge_ever_destroyed, 1);
     g.foreground = 0;
     g.pending_sensor_refresh = 0;
     /* closure50-d: bridge thread reaps sensors at exit;
@@ -3521,6 +4048,7 @@ static void on_destroy(ANativeActivity* activity) {
      * g.mutex stays initialised for any late window/input
      * callback that still locks it. */
     pthread_mutex_lock(&g.mutex);
+    ANativeWindow* live_window = g.window;
     g.app = NULL;
     if (g.gc_root_box) {
         g.gc_root_box[0] = NULL;
@@ -3530,14 +4058,24 @@ static void on_destroy(ANativeActivity* activity) {
     g.window = NULL;
     g.input_queue = NULL;
     g.input_attached = 0;
-    pthread_mutex_unlock(&g.mutex);
-    g.looper = NULL;
-    g.activity = NULL;
+    /* closure52-d: pending slots freed under the mutex
+     * (see nativeWarmIntent). */
     free(g.pending_route);
     free(g.pending_shared);
+    free(g.pending_uri);
     g.pending_route = NULL;
     g.pending_shared = NULL;
+    g.pending_uri = NULL;
     g.has_pending_os = 0;
+    pthread_mutex_unlock(&g.mutex);
+    /* closure53-d: destroy without a window-destroyed
+     * callback leaked the acquire ref from
+     * on_window_created (memset in the next onCreate
+     * lost the pointer). Release exactly the live one;
+     * a replaced window was already released there. */
+    if (live_window) ANativeWindow_release(live_window);
+    g.looper = NULL;
+    g.activity = NULL;
     g.pending_permission = 0;
 }
 static void on_window_focus_changed(ANativeActivity* activity,
@@ -3554,25 +4092,27 @@ static void on_window_created(ANativeActivity* activity,
             window, 0, 0, WINDOW_FORMAT_RGBA_8888) != 0) {
         LOGE("setBuffersGeometry(RGBA_8888) failed");
     }
-    /* Post a plain background immediately so the user never
-     * stares at a black window while the first YEV frame is
-     * generated (closure37). Format-aware (closure38-a):
-     * the old fill always wrote 32-bit pixels, overflowing
-     * an RGB_565 buffer if geometry was not applied. */
-    ANativeWindow_Buffer buffer;
-    if (ANativeWindow_lock(window, &buffer, NULL) == 0) {
-        if (buffer_writable(&buffer)) {
-            int v = g.night ? 0x12 : 0xFF;
-            buffer_fill_rect(&buffer, 0, 0, buffer.width,
-                             buffer.height, v, v, v);
-        }
-        ANativeWindow_unlockAndPost(window);
-    }
+    /* closure51-d: do NOT lock/fill the buffer here. This
+     * callback runs on the main thread and
+     * ANativeWindow_lock can block indefinitely when the
+     * compositor stops consuming buffers -- the exact
+     * ANR closure50-d removed from render_locked, still
+     * present on every window creation/rotation. Mark
+     * dirty and wake the bridge thread, which renders
+     * the first frame (its poll is immediate when dirty
+     * with a window). */
     pthread_mutex_lock(&g.mutex);
+    ANativeWindow* previous = g.window;
     g.window = window;
     g.dirty = 1;
     g.render_blocked = 0;
     pthread_mutex_unlock(&g.mutex);
+    if (previous && previous != window) {
+        /* A created callback without a matching destroyed
+         * for the old window leaked its acquire ref. */
+        ANativeWindow_release(previous);
+    }
+    if (g.looper) ALooper_wake(g.looper);
     crash_set_stage(YEV_STAGE_WINDOW);
     resize_to_window();
 }
@@ -3596,17 +4136,42 @@ static void on_window_destroyed(ANativeActivity* activity,
                                 ANativeWindow* window) {
     (void)activity;
     pthread_mutex_lock(&g.mutex);
-    if (g.window == window) g.window = NULL;
+    int was_live = g.window == window;
+    if (was_live) g.window = NULL;
     pthread_mutex_unlock(&g.mutex);
-    ANativeWindow_release(window);
+    /* closure53-d: a destroyed callback for a window
+     * already replaced by on_window_created released it
+     * a second time there (closure51-d added that
+     * release): refcount underflow on the framework's
+     * ANativeWindow. Release only the live window;
+     * replaced ones were released at replacement. */
+    if (was_live) ANativeWindow_release(window);
 }
 static void on_input_queue_created(ANativeActivity* activity,
                                    AInputQueue* queue) {
     (void)activity;
+    /* closure53-d: a created callback replacing a live
+     * queue (no destroyed first) left the old queue
+     * attached to the bridge looper; the framework then
+     * freed it after its destroyed callback, which saw
+     * a different g.input_queue and never detached --
+     * the looper held a freed queue. Detach the old one
+     * here under input_mutex (drain exclusion, same
+     * lock order as on_input_queue_destroyed). */
+    pthread_mutex_lock(&g.input_mutex);
     pthread_mutex_lock(&g.mutex);
+    if (g.input_queue && g.input_queue != queue &&
+        g.input_attached) {
+        AInputQueue_detachLooper(g.input_queue);
+    }
+    if (g.input_queue != queue) {
+        g.active_pointer_id = -1;
+        g.pending_move_valid = 0;
+    }
     g.input_queue = queue;
     g.input_attached = 0;
     pthread_mutex_unlock(&g.mutex);
+    pthread_mutex_unlock(&g.input_mutex);
     if (g.looper) ALooper_wake(g.looper);
 }
 static void on_input_queue_destroyed(ANativeActivity* activity,
@@ -3661,6 +4226,17 @@ void ANativeActivity_onCreate(ANativeActivity* activity, void* saved_state,
     crash_set_stage(YEV_STAGE_GC_REGISTER);
     memset(&g, 0, sizeof(g));
     atomic_init(&g.pending_size, 0);
+    atomic_init(&g.pending_permission, 0);
+    atomic_init(&g.perm_known_code, -1);
+    /* closure55-d: cross-thread flags (see Bridge). */
+    atomic_init(&g.dirty, 0);
+    atomic_init(&g.render_blocked, 0);
+    atomic_init(&g.foreground, 0);
+    atomic_init(&g.pending_sensor_refresh, 0);
+    atomic_init(&g.pending_sensor_stop, 0);
+    atomic_init(&g.density_milli, 0);
+    atomic_init(&g.night, 0);
+    atomic_init(&g.pending_probe, 0);
     pthread_mutex_init(&g.mutex, NULL);
     pthread_mutex_init(&g.input_mutex, NULL);
     pthread_mutex_init(&g.secure_mutex, NULL);
@@ -3742,20 +4318,44 @@ void ANativeActivity_onCreate(ANativeActivity* activity, void* saved_state,
      * it killed the app before anything was visible and
      * before the crash banner could ever render. */
     g.pending_probe = 1;
-    if (g.has_pending_os) {
-        g.has_pending_os = 0;
+    /* closure52-d: take the pending tuple/slots under the
+     * mutex (see nativeWarmIntent), then deliver unlocked
+     * apart from the per-call YEV lock below. */
+    int pending_os[6];
+    int has_pending_os;
+    char* pending_route;
+    char* pending_shared;
+    char* pending_uri;
+    pthread_mutex_lock(&g.mutex);
+    has_pending_os = g.has_pending_os;
+    g.has_pending_os = 0;
+    for (int i = 0; i < 6; i++) pending_os[i] = g.pending_os[i];
+    pending_route = g.pending_route;
+    pending_shared = g.pending_shared;
+    pending_uri = g.pending_uri;
+    g.pending_route = NULL;
+    g.pending_shared = NULL;
+    g.pending_uri = NULL;
+    pthread_mutex_unlock(&g.mutex);
+    if (pending_uri && pending_uri[0]) {
+        YevSeq* link = yev_rt_string_from(
+            pending_uri, (int64_t)strlen(pending_uri));
         pthread_mutex_lock(&g.mutex);
-        _YEVyev__android__os__settings(
-            g.app, g.pending_os[0], g.pending_os[1],
-            g.pending_os[2], g.pending_os[3], g.pending_os[4],
-            g.pending_os[5]);
+        _YEVyev__android__deep__link(g.app, link);
         pthread_mutex_unlock(&g.mutex);
     }
-    if (g.pending_route || g.pending_shared) {
-        char* route = g.pending_route;
-        char* shared = g.pending_shared;
-        g.pending_route = NULL;
-        g.pending_shared = NULL;
+    free(pending_uri);
+    if (has_pending_os) {
+        pthread_mutex_lock(&g.mutex);
+        _YEVyev__android__os__settings(
+            g.app, pending_os[0], pending_os[1],
+            pending_os[2], pending_os[3], pending_os[4],
+            pending_os[5]);
+        pthread_mutex_unlock(&g.mutex);
+    }
+    if (pending_route || pending_shared) {
+        char* route = pending_route;
+        char* shared = pending_shared;
         if (route && yev_notif_route_valid(route)) {
             char link_text[128];
             snprintf(link_text, sizeof(link_text),

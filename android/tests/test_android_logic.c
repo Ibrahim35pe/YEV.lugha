@@ -143,6 +143,12 @@ int main(void) {
           yev_permission_outcome(1, 0) == 1 &&
           yev_permission_outcome(0, 1) == 0 &&
           yev_permission_outcome(0, 0) == 2);
+    /* closure54-d: result 0 (denied, rationale) is state
+     * 3 in the silent-sync code space, never state 0. */
+    CHECK("permission state from result",
+          yev_permission_state_from_result(0) == 3 &&
+          yev_permission_state_from_result(1) == 1 &&
+          yev_permission_state_from_result(2) == 2);
 
 
     /* ---- wave 12: adapter decision layer ---- */

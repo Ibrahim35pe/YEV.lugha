@@ -29,9 +29,26 @@ public final class YevFileProvider extends ContentProvider {
 
     private File resolve(Uri uri) throws FileNotFoundException {
         String name = uri.getLastPathSegment();
-        if (name == null || name.length() == 0
-                || name.contains("/") || name.contains("\\")
-                || name.equals(".") || name.equals("..")) {
+        // closure53-d: control characters (incl. NUL from
+        // a %00 segment) passed: the Java path kept them
+        // while native open/stat truncated at the NUL,
+        // resolving a different file than the URI named.
+        // YevShareProvider already rejected these; the
+        // length cap mirrors its 512-byte path bound.
+        boolean bad = name == null || name.length() == 0
+            || name.length() > 255
+            || name.contains("/") || name.contains("\\")
+            || name.equals(".") || name.equals("..");
+        if (!bad) {
+            for (int i = 0; i < name.length(); i++) {
+                char c = name.charAt(i);
+                if (c < 32 || c == 127) {
+                    bad = true;
+                    break;
+                }
+            }
+        }
+        if (bad) {
             throw new FileNotFoundException("bad name");
         }
         File dir = new File(getContext().getFilesDir(),
@@ -66,13 +83,48 @@ public final class YevFileProvider extends ContentProvider {
                         String selection,
                         String[] selectionArgs,
                         String sortOrder) {
-        MatrixCursor cursor = new MatrixCursor(
-            new String[] {OpenableColumns.DISPLAY_NAME,
-                          OpenableColumns.SIZE});
+        // closure53-d: projection was ignored; a caller
+        // asking for SIZE only (or DISPLAY_NAME only)
+        // got both columns and index-based readers read
+        // the wrong one. Honour the requested columns.
+        // closure54-d: an empty projection or one with
+        // null columns built a MatrixCursor a reader
+        // could not index; fall back to the defaults.
+        String[] columns = projection;
+        if (columns != null) {
+            java.util.ArrayList<String> kept =
+                new java.util.ArrayList<String>();
+            for (String column : columns) {
+                // closure55-d: duplicate columns made
+                // MatrixCursor throw, crashing the
+                // provider query; keep each once.
+                if (column != null
+                        && !kept.contains(column)) {
+                    kept.add(column);
+                }
+            }
+            columns = kept.isEmpty() ? null
+                : kept.toArray(new String[kept.size()]);
+        }
+        if (columns == null) {
+            columns = new String[] {
+                OpenableColumns.DISPLAY_NAME,
+                OpenableColumns.SIZE};
+        }
+        MatrixCursor cursor = new MatrixCursor(columns);
         try {
             File file = resolve(uri);
-            cursor.addRow(new Object[] {file.getName(),
-                                        file.length()});
+            Object[] row = new Object[columns.length];
+            for (int i = 0; i < columns.length; i++) {
+                if (OpenableColumns.DISPLAY_NAME
+                        .equals(columns[i])) {
+                    row[i] = file.getName();
+                } else if (OpenableColumns.SIZE
+                        .equals(columns[i])) {
+                    row[i] = Long.valueOf(file.length());
+                }
+            }
+            cursor.addRow(row);
         } catch (FileNotFoundException e) {
             // Empty cursor: the name does not resolve.
         }
