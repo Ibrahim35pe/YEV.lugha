@@ -1053,8 +1053,8 @@ fn cloud_parse_headers(raw: &String,
     }
 }
 // Retry-After in its seconds form, as ms capped at 60000.
-// -1 when absent/invalid (the HTTP-date form is not parsed;
-// callers fall back to backoff, which is always safe).
+// -1 when absent/invalid. The HTTP-date form is parsed by
+// cloud_retry_after_ms_at below (closure stage 8).
 fn cloud_retry_after_ms(value: &String) -> Int {
     if value.len() == 0 || value.len() > 10 { return 0 - 1; }
     var seconds = 0;
@@ -1668,8 +1668,10 @@ struct CloudJsonString {
     value: String
 }
 // String field of a flat JSON object, escapes decoded
-// (\" \\ \/ \b \f \n \r \t and \uXXXX for BMP code points,
-// encoded back to UTF-8; surrogate pairs are not combined).
+// (\" \\ \/ \b \f \n \r \t and \uXXXX encoded back to
+// UTF-8; surrogate pairs combine, a lone surrogate makes
+// the field not-found -- batch48-d, previously emoji in a
+// JSON string field came back as invalid UTF-8 bytes).
 fn cloud_json_string_field(body: &String,
                            key: &String) -> CloudJsonString {
     let at = cloud_json_value_at(body, key);
@@ -1706,17 +1708,62 @@ fn cloud_json_string_field(body: &String,
                         found: false, value: ""
                     };
                 }
+                var advance = 6;
+                if code >= 55296 && code <= 56319 {
+                    var combined = false;
+                    if i + 11 < body.len()
+                        && body.byte_at(i + 6) == 92
+                        && body.byte_at(i + 7) == 117 {
+                        var low = 0;
+                        var low_ok = true;
+                        var m = 0;
+                        while m < 4 {
+                            let v2 = cloud_hex_value(
+                                body.byte_at(i + 8 + m));
+                            if v2 < 0 {
+                                low_ok = false;
+                            } else {
+                                low = low * 16 + v2;
+                            }
+                            m = m + 1;
+                        }
+                        if low_ok && low >= 56320
+                            && low <= 57343 {
+                            code = 65536
+                                + (code - 55296) * 1024
+                                + (low - 56320);
+                            advance = 12;
+                            combined = true;
+                        }
+                    }
+                    if !combined {
+                        return CloudJsonString {
+                            found: false, value: ""
+                        };
+                    }
+                } else if code >= 56320 && code <= 57343 {
+                    return CloudJsonString {
+                        found: false, value: ""
+                    };
+                }
                 if code < 128 {
                     out += byte_string(code);
                 } else if code < 2048 {
                     out += byte_string(192 + code / 64);
                     out += byte_string(128 + code % 64);
-                } else {
+                } else if code < 65536 {
                     out += byte_string(224 + code / 4096);
                     out += byte_string(128 + (code / 64) % 64);
                     out += byte_string(128 + code % 64);
+                } else {
+                    out += byte_string(240 + code / 262144);
+                    out += byte_string(
+                        128 + (code / 4096) % 64);
+                    out += byte_string(
+                        128 + (code / 64) % 64);
+                    out += byte_string(128 + code % 64);
                 }
-                i = i + 6;
+                i = i + advance;
             } else {
                 out += byte_string(e);
                 i = i + 2;

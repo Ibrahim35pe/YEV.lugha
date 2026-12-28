@@ -791,29 +791,14 @@ fn btn_string_of(bytes: &List<Int>) -> String {
     return out;
 }
 fn btn_byte_string(b: Int) -> String {
-    // One-byte string via a 256-entry table built from escapes is
-    // not expressible; use slice over a printable base for ASCII
-    // and a placeholder outside it. Text payloads that must keep
-    // non-ASCII bytes should stay as List<Int> (the record form).
-    if b == 0 {
-        return "\0";
+    // Exact one-byte string for 0..255 (batch48-d: the old
+    // printable-table version replaced every non-ASCII byte
+    // with "?", destroying Arabic/UTF-8 NDEF text payloads).
+    // Out-of-range input yields "" so callers can detect it.
+    if b < 0 || b > 255 {
+        return "";
     }
-    if b == 10 {
-        return "\n";
-    }
-    if b == 13 {
-        return "\r";
-    }
-    if b == 9 {
-        return "\t";
-    }
-    let printable = " !\"#$%&'()*+,-./0123456789:;<=>?@"
-        + "ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`"
-        + "abcdefghijklmnopqrstuvwxyz{|}~";
-    if b >= 32 && b <= 126 {
-        return printable.slice(b - 32, b - 31);
-    }
-    return "?";
+    return byte_string(b);
 }
 // Encode records into one NDEF message. Empty record list and
 // TNF_UNCHANGED (chunk continuation, unsupported here) are
@@ -870,14 +855,104 @@ fn btn_ndef_encode(records: &List<BtnNdefRecord>) -> List<Int> {
     }
     return out;
 }
+// Encode with chunking (batch48-d): any payload longer than
+// max_chunk bytes is split into a first chunk (real TNF and
+// type, CF set) plus TNF_UNCHANGED continuations, as other
+// NFC stacks write for small tag buffers. max_chunk < 1, an
+// empty record list, or an invalid record yields [] (same
+// refusal convention as btn_ndef_encode). Decoding the
+// result with btn_ndef_decode returns the original records.
+fn btn_ndef_encode_chunked(records: &List<BtnNdefRecord>,
+                           max_chunk: Int) -> List<Int> {
+    var out: List<Int> = [];
+    if records.len() == 0 || max_chunk < 1 {
+        var empty0: List<Int> = [];
+        return empty0;
+    }
+    var i = 0;
+    while i < records.len() {
+        let rec = &records[i];
+        if rec.tnf < 0 || rec.tnf > 6
+            || rec.tnf == BTN_TNF_UNCHANGED
+            || rec.record_type.len() > 255 {
+            var empty: List<Int> = [];
+            return empty;
+        }
+        var offset = 0;
+        var first_chunk = true;
+        var done = false;
+        while !done {
+            var take = rec.payload.len() - offset;
+            if take > max_chunk {
+                take = max_chunk;
+            }
+            let last_chunk = offset + take >= rec.payload.len();
+            var header = rec.tnf;
+            if !first_chunk {
+                header = BTN_TNF_UNCHANGED;
+            }
+            if i == 0 && first_chunk {
+                header = header + 128;
+            }
+            if i == records.len() - 1 && last_chunk {
+                header = header + 64;
+            }
+            if !last_chunk {
+                header = header + 32;
+            }
+            let short = take < 256;
+            if short {
+                header = header + 16;
+            }
+            out.push(header);
+            if first_chunk {
+                out.push(rec.record_type.len());
+            } else {
+                out.push(0);
+            }
+            if short {
+                out.push(take);
+            } else {
+                out.push((take / 16777216) % 256);
+                out.push((take / 65536) % 256);
+                out.push((take / 256) % 256);
+                out.push(take % 256);
+            }
+            if first_chunk {
+                var ty = 0;
+                while ty < rec.record_type.len() {
+                    out.push(rec.record_type.byte_at(ty));
+                    ty = ty + 1;
+                }
+            }
+            var q = 0;
+            while q < take {
+                out.push(rec.payload[offset + q] % 256);
+                q = q + 1;
+            }
+            offset = offset + take;
+            first_chunk = false;
+            done = last_chunk;
+        }
+        i = i + 1;
+    }
+    return out;
+}
 // Decode one NDEF message. Rejects truncation, a missing
-// message-begin/message-end, chunked records (CF set -- not
-// reassembled here, said plainly) and trailing bytes.
+// message-begin/message-end and trailing bytes. Chunked
+// records (CF set, TNF_UNCHANGED continuations) are
+// reassembled into the single logical record they carry
+// (batch48-d; previously rejected outright, so tags written
+// by other stacks in chunks were unreadable).
 fn btn_ndef_decode(bytes: &List<Int>) -> BtnNdefResult {
     var records: List<BtnNdefRecord> = [];
     var pos = 0;
     var seen_end = false;
     var first = true;
+    var in_chunk = false;
+    var chunk_tnf = 0;
+    var chunk_type = "";
+    var chunk_payload: List<Int> = [];
     while pos < bytes.len() {
         if seen_end {
             return BtnNdefResult {
@@ -907,7 +982,10 @@ fn btn_ndef_decode(bytes: &List<Int>) -> BtnNdefResult {
                 records: []
             };
         }
-        if tnf == 7 || tnf == BTN_TNF_UNCHANGED || cf {
+        if tnf == 7
+            || (tnf == BTN_TNF_UNCHANGED && !in_chunk)
+            || (tnf != BTN_TNF_UNCHANGED && in_chunk)
+            || (me && cf) {
             return BtnNdefResult {
                 ok: false,
                 error: BTN_NDEF_ERR_BAD_TNF,
@@ -976,18 +1054,48 @@ fn btn_ndef_decode(bytes: &List<Int>) -> BtnNdefResult {
             p = p + 1;
         }
         cursor = cursor + payload_len;
-        records.push(BtnNdefRecord {
-            tnf: tnf,
-            record_type: btn_string_of(&type_bytes),
-            payload: payload
-        });
+        if tnf == BTN_TNF_UNCHANGED && type_len != 0 {
+            return BtnNdefResult {
+                ok: false,
+                error: BTN_NDEF_ERR_BAD_RECORD,
+                records: []
+            };
+        }
+        if cf && !in_chunk {
+            in_chunk = true;
+            chunk_tnf = tnf;
+            chunk_type = btn_string_of(&type_bytes);
+            chunk_payload = payload;
+        } else if in_chunk {
+            var cp = 0;
+            while cp < payload.len() {
+                chunk_payload.push(payload[cp]);
+                cp = cp + 1;
+            }
+            if !cf {
+                records.push(BtnNdefRecord {
+                    tnf: chunk_tnf,
+                    record_type: chunk_type.slice(
+                        0, chunk_type.len()),
+                    payload: chunk_payload
+                });
+                in_chunk = false;
+                chunk_payload = [];
+            }
+        } else {
+            records.push(BtnNdefRecord {
+                tnf: tnf,
+                record_type: btn_string_of(&type_bytes),
+                payload: payload
+            });
+        }
         if me {
             seen_end = true;
         }
         first = false;
         pos = cursor;
     }
-    if records.len() == 0 || !seen_end {
+    if records.len() == 0 || !seen_end || in_chunk {
         return BtnNdefResult {
             ok: false,
             error: BTN_NDEF_ERR_NO_MESSAGE_END,
@@ -1027,16 +1135,15 @@ fn btn_ndef_text_record(language: &String,
     };
 }
 // Text of a "T" record, "" when the record is not a valid text
-// record (wrong type, UTF-16 flag set, or language overruns).
+// record (wrong type or language overruns). UTF-16 payloads
+// (status bit 7, written by many Android tags) decode too:
+// big-endian unless a BOM says otherwise (batch48-d).
 fn btn_ndef_text_value(rec: &BtnNdefRecord) -> String {
     if rec.tnf != BTN_TNF_WELL_KNOWN || rec.record_type != "T"
         || rec.payload.len() == 0 {
         return "";
     }
     let status = rec.payload[0] % 256;
-    if status / 128 == 1 {
-        return "";
-    }
     let lang_len = status % 64;
     if 1 + lang_len > rec.payload.len() {
         return "";
@@ -1044,10 +1151,82 @@ fn btn_ndef_text_value(rec: &BtnNdefRecord) -> String {
     var text_bytes: List<Int> = [];
     var i = 1 + lang_len;
     while i < rec.payload.len() {
-        text_bytes.push(rec.payload[i]);
+        text_bytes.push(rec.payload[i] % 256);
         i = i + 1;
     }
+    if status / 128 == 1 {
+        return btn_utf16_decode(&text_bytes);
+    }
     return btn_string_of(&text_bytes);
+}
+// UTF-16 bytes -> String. BOM FE FF = big-endian, FF FE =
+// little-endian, no BOM = big-endian (RTD_TEXT default).
+// Surrogate pairs combine; a lone surrogate or odd byte
+// count yields "" (invalid record, not a guess).
+fn btn_utf16_decode(bytes: &List<Int>) -> String {
+    var start = 0;
+    var little = false;
+    if bytes.len() >= 2 && bytes[0] == 254
+        && bytes[1] == 255 {
+        start = 2;
+    } else if bytes.len() >= 2 && bytes[0] == 255
+        && bytes[1] == 254 {
+        start = 2;
+        little = true;
+    }
+    if (bytes.len() - start) % 2 != 0 {
+        return "";
+    }
+    var pieces: List<String> = [];
+    var i = start;
+    while i < bytes.len() {
+        var unit = bytes[i] * 256 + bytes[i + 1];
+        if little {
+            unit = bytes[i + 1] * 256 + bytes[i];
+        }
+        i = i + 2;
+        var cp = unit;
+        if unit >= 55296 && unit <= 56319 {
+            if i + 1 >= bytes.len() {
+                return "";
+            }
+            var low = bytes[i] * 256 + bytes[i + 1];
+            if little {
+                low = bytes[i + 1] * 256 + bytes[i];
+            }
+            if low < 56320 || low > 57343 {
+                return "";
+            }
+            cp = 65536 + (unit - 55296) * 1024
+                + (low - 56320);
+            i = i + 2;
+        } else if unit >= 56320 && unit <= 57343 {
+            return "";
+        }
+        if cp < 128 {
+            pieces.push(byte_string(cp));
+        } else if cp < 2048 {
+            pieces.push(byte_string(192 + cp / 64));
+            pieces.push(byte_string(128 + cp % 64));
+        } else if cp < 65536 {
+            pieces.push(byte_string(224 + cp / 4096));
+            pieces.push(byte_string(128 + (cp / 64) % 64));
+            pieces.push(byte_string(128 + cp % 64));
+        } else {
+            pieces.push(byte_string(240 + cp / 262144));
+            pieces.push(byte_string(
+                128 + (cp / 4096) % 64));
+            pieces.push(byte_string(128 + (cp / 64) % 64));
+            pieces.push(byte_string(128 + cp % 64));
+        }
+    }
+    var out = "";
+    var j = 0;
+    while j < pieces.len() {
+        out += &pieces[j];
+        j = j + 1;
+    }
+    return out;
 }
 fn btn_ndef_text_language(rec: &BtnNdefRecord) -> String {
     if rec.tnf != BTN_TNF_WELL_KNOWN || rec.record_type != "T"
@@ -1066,58 +1245,53 @@ fn btn_ndef_text_language(rec: &BtnNdefRecord) -> String {
     }
     return btn_string_of(&lang_bytes);
 }
-// URI record ("U") prefix table (NFC Forum RTD_URI), subset
-// covering the common schemes; unknown codes decode to "".
+// URI record ("U") prefix table (NFC Forum RTD_URI), the
+// complete 0x00..0x23 table (batch48-d; previously a subset,
+// so e.g. sip:/news:/urn:epc: records stored the full URI
+// and foreign tags using those codes decoded to "").
+// Unknown codes (> 0x23) decode to "?" as a sentinel the
+// caller checks; they are never produced by the encoder.
 fn btn_uri_prefix(code: Int) -> String {
-    if code == 0 {
-        return "";
+    let table: List<String> = [
+        "", "http://www.", "https://www.", "http://",
+        "https://", "tel:", "mailto:",
+        "ftp://anonymous:anonymous@", "ftp://ftp.",
+        "ftps://", "sftp://", "smb://", "nfs://",
+        "ftp://", "dav://", "news:", "telnet://",
+        "imap:", "rtsp://", "urn:", "pop:", "sip:",
+        "sips:", "tftp:", "btspp://", "btl2cap://",
+        "btgoep://", "tcpobex://", "irdaobex://",
+        "file://", "urn:epc:id:", "urn:epc:tag:",
+        "urn:epc:pat:", "urn:epc:raw:", "urn:epc:",
+        "urn:nfc:"];
+    if code < 0 || code >= table.len() {
+        return "?";
     }
-    if code == 1 {
-        return "http://www.";
-    }
-    if code == 2 {
-        return "https://www.";
-    }
-    if code == 3 {
-        return "http://";
-    }
-    if code == 4 {
-        return "https://";
-    }
-    if code == 5 {
-        return "tel:";
-    }
-    if code == 6 {
-        return "mailto:";
-    }
-    if code == 13 {
-        return "ftp://";
-    }
-    if code == 19 {
-        return "urn:";
-    }
-    if code == 29 {
-        return "file://";
-    }
-    return "?";
+    return table[code].slice(0, table[code].len());
 }
 fn btn_ndef_uri_record(uri: &String) -> BtnNdefRecord {
     // Longest known prefix wins so "https://www." is not stored
     // as "https://" + "www....".
-    var codes: List<Int> = [2, 1, 4, 3, 13, 29, 6, 5, 19];
+    var codes: List<Int> = [];
+    var code_i = 35;
+    while code_i >= 1 {
+        codes.push(code_i);
+        code_i = code_i - 1;
+    }
     var chosen = 0;
+    var chosen_len = 0;
     var rest = btn_copy(uri);
     var i = 0;
     while i < codes.len() {
         let prefix = btn_uri_prefix(codes[i]);
-        if prefix.len() > 0 && uri.len() >= prefix.len()
+        if prefix.len() > chosen_len
+            && uri.len() >= prefix.len()
             && uri.slice(0, prefix.len()) == &prefix {
             chosen = codes[i];
+            chosen_len = prefix.len();
             rest = uri.slice(prefix.len(), uri.len());
-            i = codes.len();
-        } else {
-            i = i + 1;
         }
+        i = i + 1;
     }
     var payload: List<Int> = [chosen];
     var j = 0;

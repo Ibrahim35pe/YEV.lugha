@@ -657,10 +657,11 @@ def build_probe(td, name, source):
 
 
 def lerp_color(c1, c2, t_mille):
+    # closure48-a: rounded to nearest, half away from start.
     def ch(a, b):
-        return a + int((b - a) * t_mille / 1000) \
-            if (b - a) * t_mille >= 0 else \
-            a - int((a - b) * t_mille / 1000)
+        n = (b - a) * t_mille
+        return a + (n + 500) // 1000 if n >= 0 else \
+            a - ((-n + 500) // 1000)
     r = ch((c1 >> 16) & 255, (c2 >> 16) & 255)
     g = ch((c1 >> 8) & 255, (c2 >> 8) & 255)
     b = ch(c1 & 255, c2 & 255)
@@ -727,10 +728,10 @@ def main():
                      for i in range(1, len(pts)))
         near("curve_len", int(d["curve_len"]), length, 3)
         exact("grad_0", int(d["grad_0"]), 0xFF0000)
-        exact("grad_250", int(d["grad_250"]),
-              lerp_color(0xFF0000, 0x00FF00, 500))
-        exact("grad_250_a", int(d["grad_250_a"]),
-              255 + int((128 - 255) * 500 / 1000))
+        # closure48-a premultiplied sample: red a=255 -> green
+        # a=128 at local 500 gives (170, 85, 0), alpha 191.
+        exact("grad_250", int(d["grad_250"]), 0xAA5500)
+        exact("grad_250_a", int(d["grad_250_a"]), 191)
         exact("grad_1000", int(d["grad_1000"]), 0x0000FF)
         exact("grad_t", int(d["grad_t"]), 250)
         exact("radial_t", int(d["radial_t"]),
@@ -739,10 +740,8 @@ def main():
         exact("checker_10", int(d["checker_10"]), 0xFFFFFF)
         exact("checker_neg", int(d["checker_neg"]), 0xFFFFFF)
         exact("bmp_nearest", int(d["bmp_nearest"]), 0xFF0000)
-        top = lerp_color(0xFF0000, 0x00FF00, 500)
-        bottom = lerp_color(0x0000FF, 0xFFFFFF, 500)
-        exact("bmp_bilinear", int(d["bmp_bilinear"]),
-              lerp_color(top, bottom, 500))
+        # closure48-a: exact opaque average 127.5 rounds to 128.
+        exact("bmp_bilinear", int(d["bmp_bilinear"]), 0x808080)
         exact("bmp_repeat", int(d["bmp_repeat"]), 0xFF0000)
         exact("bmp_mirror", int(d["bmp_mirror"]), 0xFF0000)
         exact("bmp_clamp", int(d["bmp_clamp"]), 0x00FF00)

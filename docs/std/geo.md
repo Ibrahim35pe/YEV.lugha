@@ -91,7 +91,7 @@ bearing_northwest=true
 
 ## Functions
 
-180 top-level functions. Methods on the types above are documented by their declarations in `std/geo.yev` and by `yevc doc std/geo.yev`.
+181 top-level functions. Methods on the types above are documented by their declarations in `std/geo.yev` and by `yevc doc std/geo.yev`.
 
 ```text
 fn geo_is_nan(x: Float) -> Bool
@@ -216,6 +216,7 @@ fn geo_json_span_error() -> GeoJsonSpan
 fn geo_json_skip_ws(text: &String, from: Int) -> Int
 fn geo_json_string_end(text: &String, from: Int) -> Int
 fn geo_json_hex_value(b: Int) -> Int
+fn geo_codepoint_string(cp_in: Int) -> String
 fn geo_json_string_value(text: &String, from: Int) -> String
 fn geo_json_value_end(text: &String, from: Int) -> Int
 fn geo_json_top_member(text: &String, key: &String) -> GeoJsonSpan

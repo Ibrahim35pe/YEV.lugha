@@ -72,7 +72,7 @@ repeat=ababab
 
 ## Functions
 
-200 top-level functions. Methods on the types above are documented by their declarations in `std/text.yev` and by `yevc doc std/text.yev`.
+201 top-level functions. Methods on the types above are documented by their declarations in `std/text.yev` and by `yevc doc std/text.yev`.
 
 ```text
 fn text_join_pieces(parts: List<String>) -> String
@@ -135,6 +135,7 @@ fn text_upper_byte(b: Int) -> Int
 fn text_lower_byte(b: Int) -> Int
 fn text_capitalize(s: &String) -> String
 fn text_title_case(s: &String) -> String
+fn text_title_case_words(s: &String) -> String
 fn text_swap_case(s: &String) -> String
 fn text_is_digits(s: &String) -> Bool
 fn text_is_alpha_str(s: &String) -> Bool
