@@ -359,12 +359,24 @@ fn path_join(base: &Path, other: &Path) -> Path {
 // parent and a bare name's parent is "." (pathlib semantics);
 // trailing separators are ignored.
 fn path_parent(path: &Path) -> Option<Path> {
+    // closure56-b: exactly two leading separators are the
+    // POSIX implementation-defined root "//" (pathlib
+    // keeps it: PurePosixPath("//a").parent == "//");
+    // three or more collapse to "/".
+    let double_root = path.text.len() >= 2
+        && path.text.byte_at(0) == 47
+        && path.text.byte_at(1) == 47
+        && (path.text.len() == 2
+            || path.text.byte_at(2) != 47);
     var end = path.text.len();
     while end > 1 && path.text.byte_at(end - 1) == 47 {
         end = end - 1;
     }
     if end == 0 {
         return Option::None;
+    }
+    if double_root && end <= 2 {
+        return Option::Some(path_new(&"//"));
     }
     var i = end - 1;
     while i >= 0 && path.text.byte_at(i) != 47 {
@@ -375,6 +387,9 @@ fn path_parent(path: &Path) -> Option<Path> {
     }
     if i == 0 {
         return Option::Some(path_new(&"/"));
+    }
+    if double_root && i == 1 {
+        return Option::Some(path_new(&"//"));
     }
     var parent_end = i;
     while parent_end > 1 && path.text.byte_at(parent_end - 1) == 47 {

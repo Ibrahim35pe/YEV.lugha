@@ -174,7 +174,11 @@ fn msess_progress_milli(s: &MsessSession) -> Int {
     // position <= duration, both bounded by item validation, so
     // position*1000 cannot overflow for realistic durations; cap
     // the multiplication for absurd ones.
-    if s.position_ms > 9223372036854775 {
+    if s.position_ms <= 0 {
+        return 0;
+    }
+    if s.position_ms >= duration
+        || s.position_ms > 9223372036854775 {
         return 1000;
     }
     return s.position_ms * 1000 / duration;
@@ -763,11 +767,20 @@ fn msess_tick(s: &mut MsessSession, elapsed_ms: Int) -> Bool {
                 // number of items instead of stopping at the
                 // loop guard. After whole cycles the current
                 // item is unchanged.
+                // closure56-b: cap the cycle sum at
+                // advance + 1; two INT_MAX durations trapped
+                // here even though no whole cycle can fit.
                 var cycle_ms = 0;
                 var i = 0;
                 while i < s.queue.len() {
-                    cycle_ms = cycle_ms + s.queue[i].duration_ms;
-                    i = i + 1;
+                    let d = s.queue[i].duration_ms;
+                    if d > advance - cycle_ms {
+                        cycle_ms = advance + 1;
+                        i = s.queue.len();
+                    } else {
+                        cycle_ms = cycle_ms + d;
+                        i = i + 1;
+                    }
                 }
                 if cycle_ms > 0 && advance >= cycle_ms {
                     let cycles = advance / cycle_ms;

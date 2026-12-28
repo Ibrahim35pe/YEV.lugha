@@ -526,17 +526,21 @@ fn kv_keys_with_prefix(path: &String,
     return out;
 }
 fn kv_parse_int_strict(s: &String) -> Int {
-    // Returns value; caller checks kv_int_strict_ok first.
+    // Returns value; caller checks kv_int_strict_ok first
+    // (which now also range-checks, closure56-b: it used to
+    // bless "-9223372036854775808" and long digit runs that
+    // then trapped here). Accumulate negatively so INT_MIN
+    // itself parses.
     var i = 0;
     var neg = false;
     if s.len() > 0 && s.byte_at(0) == 45 { neg = true; i = 1; }
     var v = 0;
     while i < s.len() {
-        v = v * 10 + (s.byte_at(i) - 48);
+        v = v * 10 - (s.byte_at(i) - 48);
         i = i + 1;
     }
-    if neg { return 0 - v; }
-    return v;
+    if neg { return v; }
+    return 0 - v;
 }
 fn kv_int_strict_ok(s: &String) -> Bool {
     if s.len() == 0 { return false; }
@@ -545,10 +549,20 @@ fn kv_int_strict_ok(s: &String) -> Bool {
         if s.len() == 1 { return false; }
         i = 1;
     }
+    var v = 0;
     while i < s.len() {
         let b = s.byte_at(i);
         if b < 48 || b > 57 { return false; }
+        let digit = b - 48;
+        if v < (0 - 9223372036854775807 - 1 + digit) / 10 {
+            return false;
+        }
+        v = v * 10 - digit;
         i = i + 1;
+    }
+    if s.byte_at(0) != 45
+        && v == 0 - 9223372036854775807 - 1 {
+        return false;
     }
     return true;
 }
@@ -1000,7 +1014,12 @@ fn kv_cache_remove_at(cache: &mut KvCache, at: Int) -> Unit {
     cache.entries = kept;
 }
 fn kv_cache_expiry(ttl_ms: Int, now_ms: Int) -> Int {
-    if ttl_ms > 0 && now_ms > 9223372036854775807 - ttl_ms {
+    // closure56-b: ttl <= 0 means no expiry; do not compute
+    // now + ttl anyway (INT_MIN ttl trapped).
+    if ttl_ms <= 0 {
+        return now_ms;
+    }
+    if now_ms > 9223372036854775807 - ttl_ms {
         return 9223372036854775807;
     }
     return now_ms + ttl_ms;

@@ -521,6 +521,12 @@ fn maps_fit_zoom(min_lat: Float, max_lat: Float, min_lon: Float,
         || max_lat < min_lat {
         return 0 - 1;
     }
+    // closure56-b: bound padding before doubling it;
+    // 2 * INT_MAX trapped instead of refusing the box.
+    if padding_px > (viewport_w_px - 1) / 2
+        || padding_px > (viewport_h_px - 1) / 2 {
+        return 0 - 1;
+    }
     let usable_w = viewport_w_px - 2 * padding_px;
     let usable_h = viewport_h_px - 2 * padding_px;
     if usable_w <= 0 || usable_h <= 0 {

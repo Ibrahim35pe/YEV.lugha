@@ -111,18 +111,32 @@ fn hap_pattern_total_ms(pattern: &HapPattern) -> Int {
         if d > 0 && total > 9223372036854775807 - d {
             return 9223372036854775807;
         }
+        // closure56-b: saturate downward too; two INT_MIN
+        // durations trapped in this mere query.
+        if d < 0 && total < 0 - 9223372036854775807 - 1 - d {
+            return 0 - 9223372036854775807 - 1;
+        }
         total = total + d;
         i = i + 1;
     }
     return total;
 }
 fn hap_pattern_active_ms(pattern: &HapPattern) -> Int {
+    // closure56-b: saturating like hap_pattern_total_ms;
+    // this query trapped on absurd hand-built durations.
     var total = 0;
     var i = 0;
     while i < pattern.segments.len() {
         if pattern.segments[i].intensity > 0 {
-            total = total
-                + pattern.segments[i].duration_ms;
+            let d = pattern.segments[i].duration_ms;
+            if d > 0 && total > 9223372036854775807 - d {
+                return 9223372036854775807;
+            }
+            if d < 0
+                && total < 0 - 9223372036854775807 - 1 - d {
+                return 0 - 9223372036854775807 - 1;
+            }
+            total = total + d;
         }
         i = i + 1;
     }
@@ -399,14 +413,30 @@ fn hap_cancel(engine: &mut HapEngine, now_ms: Int) -> Bool {
     engine.playing_name = "";
     return true;
 }
+// Age of `then` at `now` inside [0, window), computed
+// without subtracting (closure56-b: now - then trapped for
+// a play at INT_MAX on a fresh engine, whose last_play_ms
+// starts at -1000000).
+fn hap_age_in_window(now_ms: Int, then_ms: Int,
+                     window_ms: Int) -> Bool {
+    if then_ms > now_ms {
+        return false;
+    }
+    if now_ms < 0 - 9223372036854775807 - 1 + window_ms {
+        // now is within window_ms of INT_MIN, so any
+        // then <= now is at most that far behind.
+        return true;
+    }
+    return then_ms > now_ms - window_ms;
+}
 // Plays inside the last 60 seconds (rolling window).
 fn hap_plays_in_window(engine: &HapEngine,
                        now_ms: Int) -> Int {
     var count = 0;
     var i = 0;
     while i < engine.play_times.len() {
-        let age = now_ms - engine.play_times[i];
-        if age >= 0 && age < 60000 {
+        if hap_age_in_window(now_ms, engine.play_times[i],
+                             60000) {
             count = count + 1;
         }
         i = i + 1;
@@ -450,7 +480,8 @@ fn hap_decide(engine: &HapEngine, pattern: &HapPattern,
     // tap was rate-limited, defeating preemption); the
     // per-minute cap below still applies to everything.
     if !preempting
-        && now_ms - engine.last_play_ms < HAP_MIN_INTERVAL_MS {
+        && hap_age_in_window(now_ms, engine.last_play_ms,
+                             HAP_MIN_INTERVAL_MS) {
         return HAP_SUPPRESS_RATE_LIMITED;
     }
     if hap_plays_in_window(engine, now_ms)
@@ -473,8 +504,13 @@ fn hap_play(engine: &mut HapEngine, pattern: &HapPattern,
     }
     let events = hap_compile(pattern, engine.user_percent,
                              engine.amplitude_control);
-    engine.playing_until_ms = now_ms
-        + hap_pattern_total_ms(pattern);
+    // closure56-b: saturate; playing at INT_MAX trapped.
+    let total_ms = hap_pattern_total_ms(pattern);
+    if now_ms > 9223372036854775807 - total_ms {
+        engine.playing_until_ms = 9223372036854775807;
+    } else {
+        engine.playing_until_ms = now_ms + total_ms;
+    }
     engine.playing_category = category;
     engine.playing_name = hap_copy(&pattern.name);
     engine.last_play_ms = now_ms;
@@ -483,8 +519,8 @@ fn hap_play(engine: &mut HapEngine, pattern: &HapPattern,
     var kept: List<Int> = [];
     var i = 0;
     while i < engine.play_times.len() {
-        let age = now_ms - engine.play_times[i];
-        if age >= 0 && age < 60000 {
+        if hap_age_in_window(now_ms, engine.play_times[i],
+                             60000) {
             kept.push(engine.play_times[i]);
         }
         i = i + 1;
@@ -679,6 +715,11 @@ fn hap_pattern_repeat(pattern: &HapPattern, times: Int,
     if !hap_pattern_valid(pattern) || times <= 0 || gap_ms < 0 {
         return hap_pattern_new(&"");
     }
+    // closure56-b: bound times before multiplying;
+    // segments * INT_MAX trapped instead of refusing.
+    if times > HAP_MAX_SEGMENTS {
+        return hap_pattern_new(&"");
+    }
     var needed = pattern.segments.len() * times;
     if gap_ms > 0 {
         needed = needed + times - 1;
@@ -741,8 +782,15 @@ fn hap_plays_remaining(engine: &HapEngine, now_ms: Int) -> Int {
 // now_ms when already allowed by pacing.
 fn hap_next_allowed_ms(engine: &HapEngine, now_ms: Int) -> Int {
     var earliest = now_ms;
-    if engine.last_play_ms + HAP_MIN_INTERVAL_MS > earliest {
-        earliest = engine.last_play_ms + HAP_MIN_INTERVAL_MS;
+    // closure56-b: saturate the interval addition.
+    var interval_ready = 9223372036854775807;
+    if engine.last_play_ms
+        <= 9223372036854775807 - HAP_MIN_INTERVAL_MS {
+        interval_ready = engine.last_play_ms
+            + HAP_MIN_INTERVAL_MS;
+    }
+    if interval_ready > earliest {
+        earliest = interval_ready;
     }
     if hap_is_playing(engine, now_ms)
         && engine.playing_until_ms > earliest {

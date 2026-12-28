@@ -421,6 +421,16 @@ fn loc_fix_is_valid(f: &LocFix) -> Bool {
     return true;
 }
 fn loc_age_ms(f: &LocFix, now_ms: Int) -> Int {
+    // closure56-b: saturate; now - time trapped for extreme
+    // clock/timestamp pairs instead of reporting stale/fresh.
+    if f.time_ms < 0 && now_ms > 9223372036854775807
+            + f.time_ms {
+        return 9223372036854775807;
+    }
+    if f.time_ms > 0 && now_ms < 0 - 9223372036854775807
+            - 1 + f.time_ms {
+        return 0 - 9223372036854775807 - 1;
+    }
     return now_ms - f.time_ms;
 }
 // Stale when older than max_age_ms, or timestamped in the future
@@ -620,6 +630,12 @@ fn loc_fix_decision(candidate: &LocFix, current: &LocFix,
     if !has_current {
         return LOC_OK;
     }
+    // closure56-b: an invalid current fix (e.g. negative
+    // timestamp) cannot block a valid candidate, and its
+    // fields must not overflow the dt subtraction.
+    if !loc_fix_is_valid(current) {
+        return LOC_OK;
+    }
     let dt = candidate.time_ms - current.time_ms;
     if dt > 120000 {
         return LOC_OK;
@@ -680,7 +696,7 @@ fn loc_request_is_valid(req: &LocRequest) -> Bool {
         && req.min_interval_ms > req.interval_ms {
         return false;
     }
-    if loc_is_nan(req.min_displacement_m)
+    if !loc_is_finite(req.min_displacement_m)
         || req.min_displacement_m < 0.0 {
         return false;
     }
@@ -766,8 +782,10 @@ fn loc_geofence_new(id: &String, lat: Float, lon: Float,
     };
 }
 fn loc_geofence_is_valid(g: &LocGeofence) -> Bool {
-    if loc_is_blank(&g.id) || loc_is_nan(g.lat) || loc_is_nan(g.lon)
-        || loc_is_nan(g.radius_m) || loc_is_nan(g.hysteresis_m) {
+    if loc_is_blank(&g.id) || !loc_is_finite(g.lat)
+        || !loc_is_finite(g.lon)
+        || !loc_is_finite(g.radius_m)
+        || !loc_is_finite(g.hysteresis_m) {
         return false;
     }
     if g.lat < 0.0 - 90.0 || g.lat > 90.0
@@ -1179,6 +1197,9 @@ fn loc_delivery_remaining(req: &LocRequest,
     if req.max_updates <= 0 {
         return 0 - 1;
     }
+    if state.delivered < 0 {
+        return req.max_updates;
+    }
     let left = req.max_updates - state.delivered;
     if left < 0 {
         return 0;
@@ -1198,6 +1219,13 @@ fn loc_next_due_ms(req: &LocRequest,
     var wait = req.interval_ms;
     if req.min_interval_ms > wait {
         wait = req.min_interval_ms;
+    }
+    if wait < 0 {
+        wait = 0;
+    }
+    // closure56-b: saturate instead of trapping near INT_MAX.
+    if state.last_time_ms > 9223372036854775807 - wait {
+        return 9223372036854775807;
     }
     return state.last_time_ms + wait;
 }
@@ -1352,14 +1380,16 @@ fn loc_geofences_update(fences: &mut List<LocGeofence>,
 // integer math, so formatting is exact and locale-free.
 // Invalid/empty tracks export as "".
 fn loc_format_micro_deg(micro: Int) -> String {
+    // closure56-b: split before negating; 0 - INT_MIN traps.
     var sign = "";
-    var v = micro;
-    if v < 0 {
+    var whole = micro / 1000000;
+    var frac_value = micro % 1000000;
+    if micro < 0 {
         sign = "-";
-        v = 0 - v;
+        whole = 0 - whole;
+        frac_value = 0 - frac_value;
     }
-    let whole = v / 1000000;
-    var frac = to_string(v % 1000000);
+    var frac = to_string(frac_value);
     while frac.len() < 6 {
         frac = "0" + frac;
     }
@@ -1486,7 +1516,20 @@ fn loc_gpx_parse_float(text: &String, pos: Int)
 }
 fn loc_gpx_attribute(text: &String, from: Int, limit: Int,
                      attr: &String) -> (Float, Bool) {
-    let at = loc_gpx_find(text, attr, from);
+    // closure56-b: the attribute name must stand alone
+    // (preceded by whitespace); "xlat=" is not lat, and a
+    // later real attribute still counts.
+    var search = from;
+    var at = loc_gpx_find(text, attr, search);
+    while at >= 0 && at + attr.len() <= limit {
+        let before = text.byte_at(at - 1);
+        if before == 32 || before == 9 || before == 10
+            || before == 13 {
+            break;
+        }
+        search = at + 1;
+        at = loc_gpx_find(text, attr, search);
+    }
     if at < 0 || at + attr.len() > limit {
         return (0.0, false);
     }
@@ -1512,7 +1555,21 @@ fn loc_track_from_gpx(text: &String) -> LocGpxResult {
     var pos = 0;
     var searching = true;
     while searching {
-        let at = loc_gpx_find(text, &"<trkpt", pos);
+        var at = loc_gpx_find(text, &"<trkpt", pos);
+        // closure56-b: "<trkptfoo" is a different element,
+        // not a track point; the tag name must end here.
+        while at >= 0 {
+            let after = at + 6;
+            if after >= text.len() {
+                break;
+            }
+            let b = text.byte_at(after);
+            if b == 32 || b == 9 || b == 10 || b == 13
+                || b == 62 || b == 47 {
+                break;
+            }
+            at = loc_gpx_find(text, &"<trkpt", at + 1);
+        }
         if at < 0 {
             searching = false;
             break;
@@ -1550,9 +1607,33 @@ fn loc_track_from_gpx(text: &String) -> LocGpxResult {
             }
             let ele = loc_gpx_find(text, &"<ele>", tag_end);
             if ele >= 0 && ele < close {
-                let (value, next) = loc_gpx_parse_float(
-                    text, ele + 5);
-                if next < 0 {
+                var ele_at = ele + 5;
+                while ele_at < close
+                    && (text.byte_at(ele_at) == 32
+                        || text.byte_at(ele_at) == 9
+                        || text.byte_at(ele_at) == 10
+                        || text.byte_at(ele_at) == 13) {
+                    ele_at = ele_at + 1;
+                }
+                let (value, parsed_next) = loc_gpx_parse_float(
+                    text, ele_at);
+                var next = parsed_next;
+                while next >= 0 && next < close
+                    && (text.byte_at(next) == 32
+                        || text.byte_at(next) == 9
+                        || text.byte_at(next) == 10
+                        || text.byte_at(next) == 13) {
+                    next = next + 1;
+                }
+                // closure56-b: junk after the number and
+                // elevations no valid fix can carry are
+                // refused (imported fixes must satisfy
+                // loc_fix_is_valid and re-export cleanly).
+                if next < 0 || next + 6 > close
+                    || text.slice(next, next + 6)
+                        != "</ele>"
+                    || value < 0.0 - 1000.0
+                    || value > 30000.0 {
                     return LocGpxResult {
                         ok: false, error: "bad-elevation",
                         fixes: []
