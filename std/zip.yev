@@ -204,6 +204,24 @@ fn zip_dos_date(year: Int, month: Int, day: Int) -> Int {
         || day < 1 || day > 31 {
         return 0 - 1;
     }
+    // closure59-b: the day must exist in the month (Feb 31,
+    // Apr 31 and Feb 29 in a common year were accepted and
+    // stamped into archives).
+    var last = 31;
+    if month == 4 || month == 6 || month == 9 || month == 11 {
+        last = 30;
+    } else if month == 2 {
+        let leap = year % 4 == 0
+            && (year % 100 != 0 || year % 400 == 0);
+        if leap {
+            last = 29;
+        } else {
+            last = 28;
+        }
+    }
+    if day > last {
+        return 0 - 1;
+    }
     return ((year - 1980) << 9) + (month << 5) + day;
 }
 fn zip_name_is_ascii(name: &String) -> Bool {
@@ -341,8 +359,13 @@ fn zip_parse(data: &String) -> ZipArchive {
     if disk != 0 || cd_disk != 0 || count_disk != count {
         return zip_archive_error(&"multi-disk archives not supported");
     }
-    if count == 65535 || cd_size == 4294967295
-        || cd_offset == 4294967295 {
+    // closure59-b: count == 65535 alone is not ZIP64 (Python
+    // zipfile writes and reads a 65535-entry archive with no
+    // ZIP64 record, and zip_build emits one); only the
+    // size/offset sentinels mark ZIP64 here. A real ZIP64
+    // archive also fails the cd_offset+cd_size check below
+    // because its ZIP64 records sit before the EOCD.
+    if cd_size == 4294967295 || cd_offset == 4294967295 {
         return zip_archive_error(&"zip64 archives not supported");
     }
     if cd_offset + cd_size != eocd {
@@ -383,6 +406,24 @@ fn zip_parse(data: &String) -> ZipArchive {
             return zip_archive_error(
                 &("unsafe entry name: " + name));
         }
+        // closure59-b: duplicate names are refused on read
+        // (zip_build already refuses to write them; on read
+        // zip_extract silently returned the first while
+        // Python zipfile returns the last -- an entry could
+        // shadow another). A directory entry carrying data
+        // is likewise refused, as on write.
+        var dup_j = 0;
+        while dup_j < entries.len() {
+            if &entries[dup_j].name == &name {
+                return zip_archive_error(
+                    &("duplicate entry name: " + name));
+            }
+            dup_j = dup_j + 1;
+        }
+        if zip_is_directory_name(&name) && size > 0 {
+            return zip_archive_error(
+                &("directory entry carries data: " + name));
+        }
         if disk_start != 0 {
             return zip_archive_error(
                 &"multi-disk archives not supported");
@@ -413,6 +454,21 @@ fn zip_parse(data: &String) -> ZipArchive {
             || zip_read_u32(data, local_offset) != 67324752 {
             return zip_archive_error(
                 &("bad local header for entry: " + name));
+        }
+        // closure59-b: cross-check the local method/flags
+        // against the central directory, as zip_parse_full
+        // already did for the method: a local header claiming
+        // deflate, encryption or a data descriptor under a
+        // stored central entry was accepted here.
+        let local_flags = zip_read_u16(data, local_offset + 6);
+        let local_method = zip_read_u16(data, local_offset + 8);
+        if local_method != method {
+            return zip_archive_error(
+                &("local and central methods differ: " + name));
+        }
+        if (local_flags & 1) != 0 || (local_flags & 8) != 0 {
+            return zip_archive_error(
+                &("local header flags not supported: " + name));
         }
         let local_name_len = zip_read_u16(data, local_offset + 26);
         let local_extra_len = zip_read_u16(data,
@@ -685,8 +741,13 @@ fn zip_parse_full(data: &String) -> ZipArchive {
     if disk != 0 || cd_disk != 0 || count_disk != count {
         return zip_archive_error(&"multi-disk archives not supported");
     }
-    if count == 65535 || cd_size == 4294967295
-        || cd_offset == 4294967295 {
+    // closure59-b: count == 65535 alone is not ZIP64 (Python
+    // zipfile writes and reads a 65535-entry archive with no
+    // ZIP64 record, and zip_build emits one); only the
+    // size/offset sentinels mark ZIP64 here. A real ZIP64
+    // archive also fails the cd_offset+cd_size check below
+    // because its ZIP64 records sit before the EOCD.
+    if cd_size == 4294967295 || cd_offset == 4294967295 {
         return zip_archive_error(&"zip64 archives not supported");
     }
     if cd_offset + cd_size != eocd {
@@ -727,6 +788,24 @@ fn zip_parse_full(data: &String) -> ZipArchive {
             return zip_archive_error(
                 &("unsafe entry name: " + name));
         }
+        // closure59-b: duplicate names are refused on read
+        // (zip_build already refuses to write them; on read
+        // zip_extract silently returned the first while
+        // Python zipfile returns the last -- an entry could
+        // shadow another). A directory entry carrying data
+        // is likewise refused, as on write.
+        var dup_j = 0;
+        while dup_j < entries.len() {
+            if &entries[dup_j].name == &name {
+                return zip_archive_error(
+                    &("duplicate entry name: " + name));
+            }
+            dup_j = dup_j + 1;
+        }
+        if zip_is_directory_name(&name) && size > 0 {
+            return zip_archive_error(
+                &("directory entry carries data: " + name));
+        }
         if disk_start != 0 {
             return zip_archive_error(
                 &"multi-disk archives not supported");
@@ -763,6 +842,13 @@ fn zip_parse_full(data: &String) -> ZipArchive {
         if local_method != method {
             return zip_archive_error(
                 &("local and central methods differ: " + name));
+        }
+        // closure59-b: local encryption/data-descriptor flags
+        // under a clean central entry are refused too.
+        let local_flags = zip_read_u16(data, local_offset + 6);
+        if (local_flags & 1) != 0 || (local_flags & 8) != 0 {
+            return zip_archive_error(
+                &("local header flags not supported: " + name));
         }
         let local_name_len = zip_read_u16(data, local_offset + 26);
         let local_extra_len = zip_read_u16(data,
@@ -834,6 +920,13 @@ fn zip_total_size(archive: &ZipArchive) -> Int {
     var total = 0;
     var i = 0;
     while i < archive.entries.len() {
+        // closure59-b: saturate instead of trapping on a
+        // hand-forged archive with huge entry sizes.
+        if archive.entries[i].size > 0
+            && total > 9223372036854775807
+                - archive.entries[i].size {
+            return 9223372036854775807;
+        }
         total = total + archive.entries[i].size;
         i = i + 1;
     }
@@ -846,6 +939,11 @@ fn zip_total_compressed_size(archive: &ZipArchive) -> Int {
     var total = 0;
     var i = 0;
     while i < archive.entries.len() {
+        if archive.entries[i].compressed_size > 0
+            && total > 9223372036854775807
+                - archive.entries[i].compressed_size {
+            return 9223372036854775807;
+        }
         total = total + archive.entries[i].compressed_size;
         i = i + 1;
     }
