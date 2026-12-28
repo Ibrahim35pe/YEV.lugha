@@ -34,6 +34,44 @@ enum {
     YEV_FLAG_SENSORS_CHANGED = 4096
 };
 
+/* ---- OS-settings bits (yev_android_os_settings) ----
+ * Mirror YevActivity OS_* and yev_tasks.yev YEV_OS_*.
+ * closure59-d: SYSTEM_DARK / SYSTEM_RTL close the
+ * closure58-d named remainder -- dark and RTL were
+ * seeded only at create, so a system theme/language
+ * change while running (configChanges delivers it
+ * without recreation) never reached YEV. The shim now
+ * reports the current system values on every
+ * OS-settings push; the app applies a value only when
+ * it differs from the last system value it saw
+ * (yev_os_system_change), so routine insets pushes
+ * never override the user's own dark toggle, while a
+ * genuine system flip is followed. */
+enum {
+    YEV_OS_HIGH_CONTRAST = 1,
+    YEV_OS_REDUCED_MOTION = 2,
+    YEV_OS_TOUCH_EXPLORATION = 4,
+    YEV_OS_A11Y_ENABLED = 8,
+    YEV_OS_COLOR_INVERSION = 16,
+    YEV_OS_BOLD_TEXT = 32,
+    YEV_OS_SYSTEM_DARK = 64,
+    YEV_OS_SYSTEM_RTL = 128,
+    YEV_OS_KNOWN_MASK = 255
+};
+
+/* Apply-on-change decision for one system bit: returns
+ * the new system value (0/1) when it differs from the
+ * previously seen system value, or -1 when unchanged
+ * (routine push: keep the app's current choice, which
+ * may be the user's manual toggle or a persisted
+ * preference that differs from the system). */
+static inline int yev_os_system_change(int prev_system,
+                                       int os_bits,
+                                       int bit) {
+    int now = (os_bits & bit) != 0;
+    return now == (prev_system != 0) ? -1 : now;
+}
+
 /* ---- sensors: std SENS_TYPE_* <-> ASENSOR_TYPE_* ---- */
 /* std/sensors.yev types. */
 enum {
@@ -408,6 +446,30 @@ static inline int yev_permission_state_from_result(
         int result_code) {
     if (result_code == 0) return 3;
     return result_code;
+}
+
+/* closure58-d: POST_NOTIFICATIONS is a runtime
+ * permission only from API 33. Before that the bridge
+ * fabricated "granted" on request and the poll read
+ * the (nonexistent) permission as denied/not-asked, so
+ * a user who had turned the app's notifications off in
+ * Settings was told reminders were on while the system
+ * silently dropped every post. The pre-33 truth is
+ * NotificationManager.areNotificationsEnabled()
+ * (API 24+): enabled -> granted (state/result 1),
+ * disabled -> denied-with-rationale (state 3, result
+ * 0: the user can re-enable in Settings, so it is not
+ * denied-forever), unknown (JNI failure) -> -1,
+ * sync/deliver nothing rather than invent a grant. */
+static inline int yev_notif_pre33_state(int enabled_known,
+                                        int enabled) {
+    if (!enabled_known) return -1;
+    return enabled ? 1 : 3;
+}
+static inline int yev_notif_pre33_result(int enabled_known,
+                                         int enabled) {
+    if (!enabled_known) return -1;
+    return enabled ? 1 : 0;
 }
 
 /* ---- wave 12: camera/location/audio/biometric adapters ---- */
