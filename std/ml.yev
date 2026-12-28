@@ -6470,11 +6470,17 @@ fn ml_onnx_parse_float_string(s: &String,
         } else if i < s.len() && s.byte_at(i) == 43 {
             i = i + 1;
         }
+        // closure52-b: same exponent fix as graphics3d --
+        // cap exp, scale in exact 1e22 chunks, stop at
+        // 0/inf. Was: exp iterations (hang on 1e999999999),
+        // 0e400 = NaN, 5e-324 = 0.
         var exp = 0;
         var seen_exp = false;
         while i < s.len() && s.byte_at(i) >= 48
                 && s.byte_at(i) <= 57 {
-            exp = exp * 10 + s.byte_at(i) - 48;
+            if exp < 100000 {
+                exp = exp * 10 + s.byte_at(i) - 48;
+            }
             seen_exp = true;
             i = i + 1;
         }
@@ -6482,16 +6488,27 @@ fn ml_onnx_parse_float_string(s: &String,
             ok[0] = false;
             return 0.0;
         }
-        var scale = 1.0;
-        var e = 0;
-        while e < exp {
-            scale = scale * 10.0;
-            e = e + 1;
+        while exp >= 22 && value != 0.0
+                && !(value * 2.0 == value) {
+            if exp_sign > 0 {
+                value = value * 10000000000000000000000.0;
+            } else {
+                value = value / 10000000000000000000000.0;
+            }
+            exp = exp - 22;
         }
-        if exp_sign > 0 {
-            value = value * scale;
-        } else {
-            value = value / scale;
+        if value != 0.0 && !(value * 2.0 == value) {
+            var scale = 1.0;
+            var e = 0;
+            while e < exp {
+                scale = scale * 10.0;
+                e = e + 1;
+            }
+            if exp_sign > 0 {
+                value = value * scale;
+            } else {
+                value = value / scale;
+            }
         }
     }
     if !seen_digit || i != s.len() {

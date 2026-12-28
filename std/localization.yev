@@ -1044,19 +1044,34 @@ fn loc_tr_indexed(cat: &LocCatalog, locale: &String,
     }
     return loc_format(&loc_tr(cat, locale, key), &names, values);
 }
+// closure54-b: |INT_MIN| does not fit in Int, so negating it
+// trapped (integer overflow) in every formatter below that
+// took a magnitude first. Saturating is exact enough where
+// the magnitude only feeds a float or a threshold; the exact
+// digit string comes from loc_int_to_string, which now
+// extracts digits from the negative value itself.
+fn loc_abs_saturating(n: Int) -> Int {
+    if n == 0 - 9223372036854775807 - 1 {
+        return 9223372036854775807;
+    }
+    if n < 0 {
+        return 0 - n;
+    }
+    return n;
+}
 fn loc_int_to_string(n: Int) -> String {
     if n == 0 {
         return "0";
     }
-    var negative = false;
+    let negative = n < 0;
     var v = n;
-    if v < 0 {
-        negative = true;
-        v = 0 - v;
-    }
     var digits: List<Int> = [];
-    while v > 0 {
-        digits.push(48 + v % 10);
+    while v != 0 {
+        var digit = v % 10;
+        if digit < 0 {
+            digit = 0 - digit;
+        }
+        digits.push(48 + digit);
         v = v / 10;
     }
     var out = "";
@@ -1091,12 +1106,15 @@ fn loc_plural_category(locale: &String, n: Int) -> Int {
         return LOC_PLURAL_OTHER;
     }
     let lang = loc_language_of(locale);
-    var count = n;
-    if count < 0 {
-        count = 0 - count;
+    let count = loc_abs_saturating(n);
+    var mod10 = n % 10;
+    if mod10 < 0 {
+        mod10 = 0 - mod10;
     }
-    let mod10 = count % 10;
-    let mod100 = count % 100;
+    var mod100 = n % 100;
+    if mod100 < 0 {
+        mod100 = 0 - mod100;
+    }
     if lang == "ar" {
         if count == 0 {
             return LOC_PLURAL_ZERO;
@@ -1300,12 +1318,15 @@ fn loc_plural_category(locale: &String, n: Int) -> Int {
 // type:"ordinal" in scripts/check_closure_localization.py.
 fn loc_ordinal_category(locale: &String, n: Int) -> Int {
     let lang = loc_language_of(locale);
-    var count = n;
-    if count < 0 {
-        count = 0 - count;
+    let count = loc_abs_saturating(n);
+    var mod10 = n % 10;
+    if mod10 < 0 {
+        mod10 = 0 - mod10;
     }
-    let mod10 = count % 10;
-    let mod100 = count % 100;
+    var mod100 = n % 100;
+    if mod100 < 0 {
+        mod100 = 0 - mod100;
+    }
     if lang == "en" || lang == "rw" || lang == "tg" {
         if mod10 == 1 && mod100 != 11 {
             return LOC_PLURAL_ONE;
@@ -1483,10 +1504,7 @@ fn loc_ordinal_category(locale: &String, n: Int) -> Int {
 // Integer values delegate to loc_plural_category.
 fn loc_plural_category_decimal(locale: &String, scaled: Int,
                                scale_digits: Int) -> Int {
-    var magnitude = scaled;
-    if magnitude < 0 {
-        magnitude = 0 - magnitude;
-    }
+    let magnitude = loc_abs_saturating(scaled);
     var divisor = 1;
     var i = 0;
     while i < scale_digits {
@@ -1494,9 +1512,12 @@ fn loc_plural_category_decimal(locale: &String, scaled: Int,
         i = i + 1;
     }
     let int_part = magnitude / divisor;
-    let frac_part = magnitude % divisor;
+    var frac_part = scaled % divisor;
+    if frac_part < 0 {
+        frac_part = 0 - frac_part;
+    }
     if frac_part == 0 {
-        return loc_plural_category(locale, int_part);
+        return loc_plural_category(locale, scaled / divisor);
     }
     if loc_resolve_locale(locale) == "pt-PT" {
         return LOC_PLURAL_OTHER;
@@ -1778,14 +1799,13 @@ fn loc_group_digits(loc: &LocLocale, raw: &String) -> String {
     return out;
 }
 fn loc_format_int_data(loc: &LocLocale, n: Int) -> String {
-    var magnitude = n;
-    var negative = false;
-    if magnitude < 0 {
-        negative = true;
-        magnitude = 0 - magnitude;
+    let negative = n < 0;
+    var magnitude_text = loc_int_to_string(n);
+    if negative {
+        magnitude_text = magnitude_text.slice(
+            1, magnitude_text.len());
     }
-    let grouped = loc_group_digits(
-        loc, &loc_int_to_string(magnitude));
+    let grouped = loc_group_digits(loc, &magnitude_text);
     let digits = loc_digits_base(loc.digit_base, &grouped);
     if negative {
         return loc_apply_pattern(
@@ -1819,17 +1839,70 @@ fn loc_format_decimal_data(loc: &LocLocale, value: Float,
         scale = scale * 10.0;
         i = i + 1;
     }
+    // closure54-b: NaN/infinity and magnitudes whose scaled
+    // value does not fit in Int trapped in toInt below
+    // (loc_format_decimal(1e18, 2), percent/currency of
+    // INT_MIN). Large finite values format from the float's
+    // own digits; beyond 2^53 those trailing digits are the
+    // float's approximation, as with any float formatter.
+    if value != value {
+        return "NaN";
+    }
+    if value > 0.0 && value + value == value {
+        return "∞";
+    }
+    if value < 0.0 && value + value == value {
+        return "-∞";
+    }
     var scaled = value * scale;
     if scaled >= 0.0 {
         scaled = scaled + 0.5;
     } else {
         scaled = scaled - 0.5;
     }
-    let total = toInt(scaled);
-    var magnitude = total;
-    if magnitude < 0 {
-        magnitude = 0 - magnitude;
+    if scaled >= 9223372036854775808.0
+        || scaled <= 0.0 - 9223372036854775808.0 {
+        var m = scaled;
+        if m < 0.0 {
+            m = 0.0 - m;
+        }
+        var rev = "";
+        while m >= 1.0 {
+            let digit = toInt(m % 10.0);
+            rev += byte_string(48 + digit);
+            m = (m - toFloat(digit)) / 10.0;
+        }
+        if rev.len() == 0 {
+            rev = "0";
+        }
+        var digits_text = "";
+        var r = rev.len() - 1;
+        while r >= 0 {
+            digits_text += rev.slice(r, r + 1);
+            r = r - 1;
+        }
+        while digits_text.len() <= places {
+            digits_text = "0" + digits_text;
+        }
+        let int_text = digits_text.slice(
+            0, digits_text.len() - places);
+        var large_out = loc_digits_base(loc.digit_base,
+            &loc_group_digits(loc, &int_text));
+        if places > 0 {
+            large_out += loc_field(loc, 3);
+            large_out += loc_digits_base(loc.digit_base,
+                &digits_text.slice(
+                    digits_text.len() - places,
+                    digits_text.len()));
+        }
+        if value < 0.0 {
+            return loc_apply_pattern(
+                &loc_field(loc, 7), &large_out, &"");
+        }
+        return large_out;
     }
+    let total = toInt(scaled);
+    let magnitude = loc_abs_saturating(total);
     var scale_int = 1;
     var j = 0;
     while j < places {
@@ -1864,10 +1937,7 @@ fn loc_format_decimal_data(loc: &LocLocale, value: Float,
 // 755 -> "75.5%" / "75,5 %" / Arabic "٧٥٫٥٪" / Turkish "%75,5".
 fn loc_format_percent(locale: &String, per_mille: Int) -> String {
     let loc = loc_locale_parse(locale);
-    var magnitude = per_mille;
-    if magnitude < 0 {
-        magnitude = 0 - magnitude;
-    }
+    let magnitude = loc_abs_saturating(per_mille);
     let number = loc_format_decimal_data(
         &loc, toFloat(magnitude) / 10.0, 1);
     if per_mille < 0 {
@@ -1904,10 +1974,7 @@ fn loc_format_percent_fraction(locale: &String,
 fn loc_format_currency(locale: &String, minor_units: Int,
                        symbol: &String) -> String {
     let loc = loc_locale_parse(locale);
-    var magnitude = minor_units;
-    if magnitude < 0 {
-        magnitude = 0 - magnitude;
-    }
+    let magnitude = loc_abs_saturating(minor_units);
     let amount = loc_format_decimal_data(
         &loc, toFloat(magnitude) / 100.0, 2);
     if minor_units < 0 {
@@ -2042,10 +2109,7 @@ fn loc_relative_unit_en(unit: Int, count: Int) -> String {
 fn loc_relative_time(locale: &String, offset_seconds: Int) -> String {
     let lang = loc_language_of(locale);
     let arabic = lang == "ar";
-    var magnitude = offset_seconds;
-    if magnitude < 0 {
-        magnitude = 0 - magnitude;
-    }
+    let magnitude = loc_abs_saturating(offset_seconds);
     if magnitude < 5 {
         if arabic {
             return "الآن";
@@ -2116,10 +2180,9 @@ fn loc_relative_time_unit(locale: &String, count: Int,
         return "";
     }
     let loc = loc_locale_parse(locale);
-    var magnitude = count;
+    let magnitude = loc_abs_saturating(count);
     var direction = 1;
     if count < 0 {
-        magnitude = 0 - count;
         direction = 0;
     }
     let category = loc_plural_category(locale, magnitude);
@@ -3310,10 +3373,7 @@ fn loc_format_currency_code(locale: &String, minor_units: Int,
         divisor = divisor * 10.0;
         i = i + 1;
     }
-    var magnitude = minor_units;
-    if magnitude < 0 {
-        magnitude = 0 - magnitude;
-    }
+    let magnitude = loc_abs_saturating(minor_units);
     let amount = loc_format_decimal_data(
         &loc, toFloat(magnitude) / divisor, exponent);
     let symbol = loc_currency_symbol(code);
@@ -3341,10 +3401,7 @@ fn loc_format_currency_code(locale: &String, minor_units: Int,
 // suffix variants apply (٣ آلاف).
 fn loc_format_compact(locale: &String, n: Int) -> String {
     let loc = loc_locale_parse(locale);
-    var magnitude = n;
-    if magnitude < 0 {
-        magnitude = 0 - magnitude;
-    }
+    let magnitude = loc_abs_saturating(n);
     if magnitude < 1000 {
         return loc_format_int_data(&loc, n);
     }
