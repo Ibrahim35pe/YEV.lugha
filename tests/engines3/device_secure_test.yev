@@ -364,11 +364,12 @@ fn test_nfc(c: &mut Checks) -> Unit {
     });
     check_int(c, &"unchanged tnf encode refused",
               btn_ndef_encode(&bad_tnf).len(), 0);
-    // UTF-16 text record is not silently mis-decoded.
+    // UTF-16 text record decodes (batch48-d): status bit 7,
+    // big-endian units for "hi".
     var utf16 = btn_ndef_text_record(&"en", &"hi");
-    utf16.payload[0] = 128 + 2;
-    check_str(c, &"utf16 text refused",
-              btn_ndef_text_value(&utf16), &"");
+    utf16.payload = [128 + 2, 101, 110, 0, 104, 0, 105];
+    check_str(c, &"utf16 text decoded",
+              btn_ndef_text_value(&utf16), &"hi");
 
     // Tag session.
     var session = btn_nfc_new();

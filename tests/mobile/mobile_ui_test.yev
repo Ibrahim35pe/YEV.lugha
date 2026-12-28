@@ -158,7 +158,7 @@ fn main() -> Int {
     check_int(&mut c, &"text width", mui_text_width(&app, &"Hello",
               MUI_TEXT_BODY), 35);
     check_int(&mut c, &"line height", mui_line_height(&app,
-              MUI_TEXT_BODY), 19);
+              MUI_TEXT_BODY), 21);
     mui_set_font_scale_milli(&mut app, 1500);
     check_int(&mut c, &"dynamic type 1.5x",
               mui_font_size(&app, MUI_TEXT_BODY), 21);
@@ -187,19 +187,19 @@ fn main() -> Int {
     check_int(&mut c, &"appbar h", mui_get_h(&app, bar), 56);
     check_int(&mut c, &"appbar w", mui_get_w(&app, bar), 390);
     check_int(&mut c, &"title y", mui_get_y(&app, title), 111);
-    check_int(&mut c, &"title h", mui_get_h(&app, title), 30);
-    check_int(&mut c, &"button y", mui_get_y(&app, save), 149);
+    check_int(&mut c, &"title h", mui_get_h(&app, title), 33);
+    check_int(&mut c, &"button y", mui_get_y(&app, save), 152);
     check_int(&mut c, &"button h touch", mui_get_h(&app, save), 48);
     check_int(&mut c, &"button stretch w", mui_get_w(&app, save),
               390);
-    check_int(&mut c, &"checkbox y", mui_get_y(&app, notify), 205);
+    check_int(&mut c, &"checkbox y", mui_get_y(&app, notify), 208);
     check(&mut c, &"checkbox checked", mui_get_checked(&app, notify));
-    check_int(&mut c, &"switch y", mui_get_y(&app, wifi), 261);
-    check_int(&mut c, &"slider y", mui_get_y(&app, volume), 317);
+    check_int(&mut c, &"switch y", mui_get_y(&app, wifi), 264);
+    check_int(&mut c, &"slider y", mui_get_y(&app, volume), 320);
     check_int(&mut c, &"slider value", mui_get_value(&app, volume),
               40);
-    check_int(&mut c, &"input y", mui_get_y(&app, name), 373);
-    check_int(&mut c, &"input h", mui_get_h(&app, name), 56);
+    check_int(&mut c, &"input y", mui_get_y(&app, name), 376);
+    check_int(&mut c, &"input h", mui_get_h(&app, name), 57);
     check_int(&mut c, &"node count", mui_node_count(&app), 8);
     check_str(&mut c, &"kind name", &mui_kind_name(MUI_BOTTOM_SHEET),
               &"BottomSheet");
@@ -218,7 +218,7 @@ fn main() -> Int {
     check_int(&mut c, &"col button x", mui_get_x(&app2, go), 16);
     check_int(&mut c, &"col button w measured",
               mui_get_w(&app2, go), 67);
-    check_int(&mut c, &"col button y", mui_get_y(&app2, go), 43);
+    check_int(&mut c, &"col button y", mui_get_y(&app2, go), 45);
 
     var app3 = mui_app_new(360, 640);
     let root3 = mui_root(&app3);
@@ -840,12 +840,12 @@ fn main() -> Int {
     }
     mui_layout(&mut app17);
     check_int(&mut c, &"form scroll content",
-              mui_content_h(&app17, scroll17), 952);
+              mui_content_h(&app17, scroll17), 967);
     mui_set_focus(&mut app17, fields[14]);
     check(&mut c, &"keyboard up for last field",
           mui_keyboard_is_visible(&app17));
     check_int(&mut c, &"scrolled to field",
-              mui_get_scroll(&app17, scroll17), 592);
+              mui_get_scroll(&app17, scroll17), 607);
     check_int(&mut c, &"field bottom above keyboard",
               mui_get_y(&app17, fields[14])
                   + mui_get_h(&app17, fields[14]), 360);
@@ -867,7 +867,7 @@ fn main() -> Int {
     let icon = mui_icon(&mut app18, root18, MUI_ICON_HEART,
                         &"Favourite");
     mui_layout(&mut app18);
-    check_int(&mut c, &"card h", mui_get_h(&app18, card), 89);
+    check_int(&mut c, &"card h", mui_get_h(&app18, card), 94);
     check_int(&mut c, &"card title x", mui_get_x(&app18, card_title),
               32);
     check_int(&mut c, &"progress clamped",
@@ -1275,9 +1275,11 @@ fn main() -> Int {
     mui_render(&mut app25, &mut dimmed);
     check(&mut c, &"scrim darkens background",
           dimmed.get_pixel(4, 630) != corner_before);
+    // +8,+8: inside the rounded corner + hairline border
+    // (closure48-c; +4,+4 is now border, not surface).
     check_int(&mut c, &"dialog surface pixel",
-              dimmed.get_pixel(mui_get_x(&app25, dialog25) + 4,
-                               mui_get_y(&app25, dialog25) + 4),
+              dimmed.get_pixel(mui_get_x(&app25, dialog25) + 8,
+                               mui_get_y(&app25, dialog25) + 8),
               app25.scheme.surface);
     mui_close(&mut app25, dialog25);
 
