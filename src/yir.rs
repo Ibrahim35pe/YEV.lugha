@@ -2516,6 +2516,7 @@ impl<'a> Lower<'a> {
             }
             Stmt::ForEach {
                 name,
+                pattern,
                 iter,
                 body,
                 label,
@@ -2528,7 +2529,7 @@ impl<'a> Lower<'a> {
                     _ => None,
                 };
                 if let Some(elem) = generator_elem {
-                    self.foreach_generator(name, iter, body, label, iter_t, &elem);
+                    self.foreach_generator(name, pattern, iter, body, label, iter_t, &elem);
                 } else {
                     let (elem_ty, is_string) = match iter_ty.deref_ty() {
                         Type::List(e) | Type::Array(e, _) => (*e, false),
@@ -2591,15 +2592,28 @@ impl<'a> Lower<'a> {
                     let elem_id = self.new_local(elem_ty.clone());
                     self.emit(Inst::StoreLocal(elem_id, elem_t));
                     self.scopes.push(HashMap::new());
-                    self.scopes.last_mut().unwrap().insert(
-                        name.clone(),
-                        LocalInfo {
-                            id: elem_id,
-                            ty: elem_ty,
-                            moved: false,
-                            drop_owned: !shared,
-                        },
-                    );
+                    // Closure63-a: a destructuring
+                    // pattern binds the element exactly
+                    // like a one-arm match over the owned
+                    // (cloned) element; the bindings own
+                    // the payloads, as in a match arm.
+                    match pattern {
+                        Some(pat) => {
+                            let variants = self.variants_of_ty(&elem_ty);
+                            self.bind_pattern(pat, elem_t, &elem_ty, &variants, false);
+                        }
+                        None => {
+                            self.scopes.last_mut().unwrap().insert(
+                                name.clone(),
+                                LocalInfo {
+                                    id: elem_id,
+                                    ty: elem_ty,
+                                    moved: false,
+                                    drop_owned: !shared,
+                                },
+                            );
+                        }
+                    }
                     self.loops.push((
                         label.clone(),
                         inc_l.clone(),
@@ -2697,9 +2711,11 @@ impl<'a> Lower<'a> {
     /// break/return/`?` paths emit the close at the exit point
     /// via `close_gen_loops`; the cleanup label here covers
     /// exhaustion and is idempotent after an early break).
+    #[allow(clippy::too_many_arguments)]
     fn foreach_generator(
         &mut self,
         name: &str,
+        pattern: &Option<Pattern>,
         iter: &Expr,
         body: &Block,
         label: &Option<String>,
@@ -2734,15 +2750,25 @@ impl<'a> Lower<'a> {
         let elem_id = self.new_local(elem.clone());
         self.emit(Inst::StoreLocal(elem_id, elem_t));
         self.scopes.push(HashMap::new());
-        self.scopes.last_mut().unwrap().insert(
-            name.to_string(),
-            LocalInfo {
-                id: elem_id,
-                ty: elem.clone(),
-                moved: false,
-                drop_owned: true,
-            },
-        );
+        // Closure63-a: pattern bindings own the
+        // yielded element's payloads, as in a match.
+        match pattern {
+            Some(pat) => {
+                let variants = self.variants_of_ty(elem);
+                self.bind_pattern(pat, elem_t, elem, &variants, false);
+            }
+            None => {
+                self.scopes.last_mut().unwrap().insert(
+                    name.to_string(),
+                    LocalInfo {
+                        id: elem_id,
+                        ty: elem.clone(),
+                        moved: false,
+                        drop_owned: true,
+                    },
+                );
+            }
+        }
         self.loops.push((
             label.clone(),
             cond_l.clone(),
@@ -2755,12 +2781,16 @@ impl<'a> Lower<'a> {
         self.block(body, None);
         self.gen_loops.pop();
         self.loops.pop();
-        let elem_moved = self
-            .scopes
-            .last()
-            .and_then(|s| s.get(name))
-            .map(|v| v.moved)
-            .unwrap_or(false);
+        // With a pattern the bindings own the
+        // payloads; dropping the element too would
+        // double-drop them.
+        let elem_moved = pattern.is_some()
+            || self
+                .scopes
+                .last()
+                .and_then(|s| s.get(name))
+                .map(|v| v.moved)
+                .unwrap_or(false);
         if !elem_moved && !self.checker.is_copy(elem) {
             self.emit_drop_local(elem_id, elem);
         }

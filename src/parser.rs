@@ -6438,12 +6438,31 @@ impl Parser {
     fn parse_type_alias(&mut self, anns: Vec<Annotation>) -> PResult<TypeAliasDecl> {
         let span = self.expect(&Tok::Type, "`type`")?;
         let (name, _) = self.ident()?;
+        // Closure63-a: generic aliases, with the same
+        // parameter/bound/`where` syntax as generic
+        // structs and functions.
+        let mut type_params = self.parse_type_params()?;
+        self.parse_where_bounds(&mut type_params)?;
+        for (i, (param, _)) in type_params.iter().enumerate() {
+            if type_params[..i].iter().any(|(n, _)| n == param) {
+                return Err(Diagnostic::new(
+                    span,
+                    "E002",
+                    format!("duplicate type parameter `{param}` in type alias `{name}`"),
+                ));
+            }
+        }
         self.expect(&Tok::Eq, "`=`")?;
         let ty = self.parse_type()?;
+        // `type A<T> = List<T> where T: Speak;` is
+        // accepted as well as the where-before-`=`
+        // form; both merge into the parameter bounds.
+        self.parse_where_bounds(&mut type_params)?;
         self.expect(&Tok::Semi, "`;`")?;
         Ok(TypeAliasDecl {
             name,
             span,
+            type_params,
             ty,
             annotations: if self.preserve_source {
                 anns
@@ -6977,6 +6996,7 @@ impl Parser {
                             invariants: Vec::new(),
                             variant: None,
                             name: "$yield_from_value".to_string(),
+                            pattern: None,
                             span: sp,
                             iter,
                             body: Block {
@@ -8066,11 +8086,66 @@ impl Parser {
         ))
     }
 
+    /// Whether the tokens after `for` start a
+    /// destructuring pattern rather than the plain
+    /// loop-variable name (closure63-a). A bare
+    /// identifier is a name only when `in` follows it
+    /// directly; `Point { ... }`, `Some(v)`,
+    /// `Mood::Wild`, `whole @ (...)` and `a | b` are
+    /// patterns, as are `(...)`, `_` and literal/range
+    /// heads (the checker rejects the refutable ones
+    /// with the exhaustiveness diagnostic).
+    fn for_pattern_ahead(&self) -> bool {
+        match self.peek() {
+            Tok::LParen
+            | Tok::Underscore
+            | Tok::Int(_)
+            | Tok::Num(_)
+            | Tok::IntMag(..)
+            | Tok::Str(_)
+            | Tok::True
+            | Tok::False
+            | Tok::Minus
+            | Tok::DotDot
+            | Tok::DotDotEq => true,
+            Tok::Ident(_) => {
+                self.hyphenated_rename_ahead().is_some()
+                    || matches!(
+                        self.peek2(),
+                        Tok::LParen | Tok::LBrace | Tok::At | Tok::Pipe | Tok::ColonColon
+                    )
+            }
+            _ => false,
+        }
+    }
+
     fn parse_for(&mut self, label: Option<String>) -> PResult<Stmt> {
         let span = self.expect(&Tok::For, "`for`")?;
-        let (name, _) = self.ident()?;
+        // Closure63-a: `for PATTERN in xs` destructures
+        // each element, exactly like a one-arm match
+        // (`for (a, b) in pairs`, `for Point { x, y } in
+        // points`, `for _ in xs`). A plain identifier
+        // directly followed by `in` keeps the original
+        // binding form; an identifier starting a struct/
+        // variant/`@`/or pattern is a pattern.
+        let pattern = if self.for_pattern_ahead() {
+            Some(self.parse_pattern()?)
+        } else {
+            None
+        };
+        let name = match &pattern {
+            Some(_) => "$for_item".to_string(),
+            None => self.ident()?.0,
+        };
         self.expect(&Tok::In, "`in`")?;
         let from = self.parse_cond()?;
+        if pattern.is_some() && (*self.peek() == Tok::DotDot || *self.peek() == Tok::DotDotEq) {
+            return Err(Diagnostic::new(
+                span,
+                "E002",
+                "a `for` pattern destructures collection elements; a range yields plain `Int` values, so bind a name instead: `for i in 0..n`",
+            ));
+        }
         if *self.peek() == Tok::DotDot || *self.peek() == Tok::DotDotEq {
             let inclusive = *self.peek() == Tok::DotDotEq;
             self.bump();
@@ -8116,6 +8191,7 @@ impl Parser {
             if self.preserve_source {
                 return Ok(Stmt::ForEach {
                     name,
+                    pattern,
                     span,
                     iter: from,
                     body,
@@ -8128,6 +8204,7 @@ impl Parser {
             Ok(loop_contract_stmt(
                 Stmt::ForEach {
                     name,
+                    pattern,
                     span,
                     iter: from,
                     body,
@@ -8666,6 +8743,21 @@ impl Parser {
     /// the expansion pass rewrites the call into positional form
     /// (or rejects it); the marker never reaches the checker.
     fn parse_call_args(&mut self) -> PResult<Vec<Expr>> {
+        // Closure63-a: inside delimiters a struct
+        // literal is unambiguous even in a condition
+        // (`if f(P { x: 1 }) { ... }`,
+        // `for p in [P { x: 1 }] { ... }` — the
+        // latter was a parse error), so the
+        // no-struct-literal condition context ends at
+        // the opening delimiter and resumes after it.
+        let saved = self.no_struct_lit;
+        self.no_struct_lit = false;
+        let r = self.parse_call_args_inner();
+        self.no_struct_lit = saved;
+        r
+    }
+
+    fn parse_call_args_inner(&mut self) -> PResult<Vec<Expr>> {
         self.expect(&Tok::LParen, "`(`")?;
         let mut args = Vec::new();
         if *self.peek() != Tok::RParen {
@@ -8742,7 +8834,11 @@ impl Parser {
                 }
                 Tok::LBracket => {
                     let span = self.bump().span;
-                    let idx = self.parse_expr()?;
+                    let saved = self.no_struct_lit;
+                    self.no_struct_lit = false;
+                    let idx = self.parse_expr();
+                    self.no_struct_lit = saved;
+                    let idx = idx?;
                     self.expect(&Tok::RBracket, "`]`")?;
                     expr = Expr {
                         kind: ExprKind::Index(Box::new(expr), Box::new(idx)),
@@ -9023,88 +9119,104 @@ impl Parser {
                 })
             }
             Tok::LParen => {
-                self.bump();
-                if self.eat(&Tok::RParen) {
-                    return Ok(Expr {
-                        kind: ExprKind::TupleLit(Vec::new()),
-                        span: span.with_end(self.prev_span()),
-                    });
-                }
-                let first = self.parse_expr()?;
-                if self.eat(&Tok::Comma) {
-                    let mut elems = vec![first];
-                    while *self.peek() != Tok::RParen {
-                        elems.push(self.parse_expr()?);
-                        if !self.eat(&Tok::Comma) {
-                            break;
+                // Closure63-a: delimited context (see
+                // `parse_call_args`): struct literals
+                // are allowed inside parentheses even
+                // in a condition.
+                let saved = self.no_struct_lit;
+                self.no_struct_lit = false;
+                let r = (|| -> PResult<Expr> {
+                    self.bump();
+                    if self.eat(&Tok::RParen) {
+                        return Ok(Expr {
+                            kind: ExprKind::TupleLit(Vec::new()),
+                            span: span.with_end(self.prev_span()),
+                        });
+                    }
+                    let first = self.parse_expr()?;
+                    if self.eat(&Tok::Comma) {
+                        let mut elems = vec![first];
+                        while *self.peek() != Tok::RParen {
+                            elems.push(self.parse_expr()?);
+                            if !self.eat(&Tok::Comma) {
+                                break;
+                            }
                         }
+                        self.expect(&Tok::RParen, "`)`")?;
+                        return Ok(Expr {
+                            kind: ExprKind::TupleLit(elems),
+                            span: span.with_end(self.prev_span()),
+                        });
                     }
                     self.expect(&Tok::RParen, "`)`")?;
-                    return Ok(Expr {
-                        kind: ExprKind::TupleLit(elems),
-                        span: span.with_end(self.prev_span()),
-                    });
-                }
-                self.expect(&Tok::RParen, "`)`")?;
-                if self.preserve_source {
-                    // Record the closing paren as the
-                    // expression's end (closure22 stage 9)
-                    // so the formatter can keep a comment
-                    // inside dropped parentheses in place;
-                    // the start stays the inner expression's.
-                    // A normal parse is unchanged.
-                    let mut first = first;
-                    first.span = first.span.with_end(self.prev_span());
-                    return Ok(first);
-                }
-                Ok(first)
+                    if self.preserve_source {
+                        // Record the closing paren as the
+                        // expression's end (closure22 stage 9)
+                        // so the formatter can keep a comment
+                        // inside dropped parentheses in place;
+                        // the start stays the inner expression's.
+                        // A normal parse is unchanged.
+                        let mut first = first;
+                        first.span = first.span.with_end(self.prev_span());
+                        return Ok(first);
+                    }
+                    Ok(first)
+                })();
+                self.no_struct_lit = saved;
+                r
             }
             Tok::LBracket => {
-                self.bump();
-                let mut segments: Vec<(bool, Expr)> = Vec::new();
-                if *self.peek() != Tok::RBracket {
-                    loop {
-                        let spread = self.eat(&Tok::Ellipsis);
-                        if spread {
-                            self.meta_expanded = true;
-                        }
-                        segments.push((spread, self.parse_expr()?));
-                        if !self.eat(&Tok::Comma) {
-                            break;
-                        }
-                        if *self.peek() == Tok::RBracket {
-                            break;
+                let saved = self.no_struct_lit;
+                self.no_struct_lit = false;
+                let r = (|| -> PResult<Expr> {
+                    self.bump();
+                    let mut segments: Vec<(bool, Expr)> = Vec::new();
+                    if *self.peek() != Tok::RBracket {
+                        loop {
+                            let spread = self.eat(&Tok::Ellipsis);
+                            if spread {
+                                self.meta_expanded = true;
+                            }
+                            segments.push((spread, self.parse_expr()?));
+                            if !self.eat(&Tok::Comma) {
+                                break;
+                            }
+                            if *self.peek() == Tok::RBracket {
+                                break;
+                            }
                         }
                     }
-                }
-                self.expect(&Tok::RBracket, "`]`")?;
-                if segments.iter().all(|(spread, _)| !spread) {
-                    return Ok(Expr {
-                        kind: ExprKind::ListLit(segments.into_iter().map(|(_, e)| e).collect()),
-                        span: span.with_end(self.prev_span()),
-                    });
-                }
-                if self.preserve_source {
-                    return Ok(Expr {
-                        kind: ExprKind::SpreadList(
-                            segments
-                                .into_iter()
-                                .map(|(spread, e)| {
-                                    if spread {
-                                        Expr {
-                                            kind: ExprKind::Spread(Box::new(e.clone())),
-                                            span: e.span,
+                    self.expect(&Tok::RBracket, "`]`")?;
+                    if segments.iter().all(|(spread, _)| !spread) {
+                        return Ok(Expr {
+                            kind: ExprKind::ListLit(segments.into_iter().map(|(_, e)| e).collect()),
+                            span: span.with_end(self.prev_span()),
+                        });
+                    }
+                    if self.preserve_source {
+                        return Ok(Expr {
+                            kind: ExprKind::SpreadList(
+                                segments
+                                    .into_iter()
+                                    .map(|(spread, e)| {
+                                        if spread {
+                                            Expr {
+                                                kind: ExprKind::Spread(Box::new(e.clone())),
+                                                span: e.span,
+                                            }
+                                        } else {
+                                            e
                                         }
-                                    } else {
-                                        e
-                                    }
-                                })
-                                .collect(),
-                        ),
-                        span: span.with_end(self.prev_span()),
-                    });
-                }
-                Ok(spread_list_expr(segments, span))
+                                    })
+                                    .collect(),
+                            ),
+                            span: span.with_end(self.prev_span()),
+                        });
+                    }
+                    Ok(spread_list_expr(segments, span))
+                })();
+                self.no_struct_lit = saved;
+                r
             }
             Tok::LBrace => {
                 let block = self.parse_block()?;
@@ -10653,6 +10765,7 @@ fn rename_names_block(b: &mut Block, map: &std::collections::HashMap<String, Exp
             }
             Stmt::ForEach {
                 name,
+                pattern,
                 iter,
                 body,
                 invariants,
@@ -10660,7 +10773,14 @@ fn rename_names_block(b: &mut Block, map: &std::collections::HashMap<String, Exp
                 ..
             } => {
                 rename_names(iter, &map);
-                let inner = rename_map_without(&map, std::slice::from_ref(name));
+                // Closure63-a: the pattern's bindings
+                // shadow a renamed local function in the
+                // body, exactly like the loop name.
+                let bound: Vec<String> = match pattern {
+                    Some(pat) => pat.binding_names(),
+                    None => vec![name.clone()],
+                };
+                let inner = rename_map_without(&map, &bound);
                 for inv in invariants {
                     rename_names(inv, &inner);
                 }
@@ -11368,6 +11488,7 @@ fn loop_contract_stmt(
         ),
         Stmt::ForEach {
             name,
+            pattern,
             span: s,
             iter,
             body,
@@ -11378,6 +11499,7 @@ fn loop_contract_stmt(
                 invariants: Vec::new(),
                 variant: None,
                 name,
+                pattern,
                 span: s,
                 iter,
                 body: Block {
