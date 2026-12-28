@@ -1265,6 +1265,13 @@ pub struct Checker {
     /// `loop_depth`: `break outer;` inside a closure cannot reach
     /// a loop outside it.
     loop_labels: Vec<Option<String>>,
+    /// Roots being iterated by enclosing `for` loops
+    /// (closure52-a): iteration borrows the collection, so
+    /// mutating, moving or mutably borrowing it in the body
+    /// is E202 -- the lowering walks the live list, so a
+    /// `push` in the body would extend the loop forever and
+    /// a `remove` would skip elements.
+    iter_borrows: Vec<String>,
     /// Inside an `async fn` / async closure body: `await` allowed.
     /// Reset at every closure boundary to that closure's own effect.
     in_async: bool,
@@ -1759,6 +1766,15 @@ fn collect_scope_names_item(item: &Item, out: &mut Vec<String>) {
     }
 }
 
+/// Normalized pattern head for the product-exhaustiveness
+/// usefulness check (closure51-a, see `patterns_cover`).
+enum CoverHead {
+    Wild,
+    Ctor(String, Vec<Pattern>),
+    Intervals(Vec<(i128, i128)>),
+    Str(String),
+}
+
 impl Checker {
     /// The generic-function key for a written name: the
     /// name itself, or the pinned generic overload in
@@ -1828,6 +1844,7 @@ impl Checker {
             ret_ty: Type::Unit,
             loop_depth: 0,
             loop_labels: Vec::new(),
+            iter_borrows: Vec::new(),
             in_async: false,
             in_defer: 0,
             defer_frames: Vec::new(),
@@ -3066,7 +3083,10 @@ impl Checker {
                     self.err(
                         *span,
                         "E101",
-                        format!("unknown trait `{trait_name}` in `dyn {trait_name}`"),
+                        format!(
+                            "unknown trait `{0}` in `dyn {0}`",
+                            display_trait_use(&trait_name)
+                        ),
                     );
                 }
                 // Closure29-d: associated-type bindings
@@ -6611,7 +6631,10 @@ impl Checker {
                 self.err(
                     span,
                     "E101",
-                    format!("unknown trait `{trait_name}` in bound on `{pname}`"),
+                    format!(
+                        "unknown trait `{}` in bound on `{pname}`",
+                        display_trait_use(trait_name)
+                    ),
                 );
                 continue;
             }
@@ -7185,7 +7208,12 @@ impl Checker {
                     has_self,
                 );
             }
-            self.check_self_param(m.span, &m.params, &sig.params, true);
+            self.check_self_param(
+                m.span,
+                &m.params,
+                &sig.params,
+                &Type::Param("Self".to_string()),
+            );
         }
     }
 
@@ -7378,48 +7406,43 @@ impl Checker {
         })
     }
 
+    /// Closure55-a: `self` must be the owner type itself
+    /// (`Self`, `&Self` or `&mut Self`; writing the owner
+    /// name, `&S` / `&Box<T>`, resolves to the same type
+    /// and is accepted). The old check accepted any named
+    /// or scalar type, so `impl S { fn f(self: Int) }`
+    /// compiled and reinterpreted the receiver pointer as
+    /// an `Int` (garbage that differed plain vs `--opt`;
+    /// `self: String` segfaulted), and a concrete
+    /// `self: &Box<Int>` in `impl Box` did the same on a
+    /// `Box<String>` receiver. `self_ty` is the resolved
+    /// `Self` for the declaring trait/impl/class.
     fn check_self_param(
         &mut self,
         span: Span,
         params: &[(String, TypeExpr, Span)],
         param_tys: &[Type],
-        _in_trait: bool,
+        self_ty: &Type,
     ) {
         if let Some((pname, _, pspan)) = params.first() {
             if pname == "self" {
                 let ok = match param_tys.first() {
-                    Some(Type::Named(_)) | Some(Type::Param(_)) => true,
-                    Some(Type::Ref(_, inner)) => {
-                        !matches!(&**inner, Type::Ref(..) | Type::Fn(..) | Type::Never)
-                    }
-                    Some(Type::Str)
-                    | Some(Type::Int)
-                    | Some(Type::Int8)
-                    | Some(Type::Int16)
-                    | Some(Type::Int32)
-                    | Some(Type::Byte)
-                    | Some(Type::UInt16)
-                    | Some(Type::UInt32)
-                    | Some(Type::UInt64)
-                    | Some(Type::Int128)
-                    | Some(Type::UInt128)
-                    | Some(Type::Float)
-                    | Some(Type::Float16)
-                    | Some(Type::Float32)
-                    | Some(Type::Char)
-                    | Some(Type::Bool)
-                    | Some(Type::List(_))
-                    | Some(Type::Option(_))
-                    | Some(Type::Result(_, _))
-                    | Some(Type::Tuple(_))
-                    | Some(Type::Unit) => true,
+                    Some(ty) if ty == self_ty => true,
+                    Some(Type::Ref(_, inner)) => **inner == *self_ty,
                     _ => false,
                 };
                 if !ok {
+                    let found = param_tys
+                        .first()
+                        .map(|t| t.display())
+                        .unwrap_or_else(|| "<error>".to_string());
                     self.err(
                         *pspan,
                         "E102",
-                        "`self` must have type `Self`, `&Self` or `&mut Self`",
+                        format!(
+                            "`self` must have type `Self`, `&Self` or `&mut Self` (here `Self` is `{}`), found `{found}`",
+                            self_ty.display()
+                        ),
                     );
                 }
             }
@@ -7562,6 +7585,7 @@ impl Checker {
                 })
                 .collect();
             let ret = self.resolve_type(&decl.ret);
+            let self_ty = self.resolve_named("Self", decl.span);
             self.current_impl = None;
             self.current_type_params = saved_params;
             if self.contains_ref(&ret) {
@@ -7574,7 +7598,7 @@ impl Checker {
                     ),
                 );
             }
-            self.check_self_param(decl.span, &decl.params, &params, false);
+            self.check_self_param(decl.span, &decl.params, &params, &self_ty);
             if !m.is_abstract {
                 self.check_drop_signature(
                     &c.name,
@@ -7750,7 +7774,10 @@ impl Checker {
                         self.err(
                             tpl.span,
                             "E101",
-                            format!("unknown trait `{one}` in bound on `{pname}`"),
+                            format!(
+                                "unknown trait `{}` in bound on `{pname}`",
+                                display_trait_use(one)
+                            ),
                         );
                         known = false;
                     }
@@ -8266,7 +8293,10 @@ impl Checker {
                 self.err(
                     tspan,
                     "E101",
-                    format!("unknown trait/interface `{trait_name}` in `implements`"),
+                    format!(
+                        "unknown trait/interface `{}` in `implements`",
+                        display_trait_use(&trait_name)
+                    ),
                 );
                 continue;
             }
@@ -10778,7 +10808,12 @@ impl Checker {
             || self.structs.contains_key(&im.type_name)
             || self.enums.contains_key(&im.type_name)
             || self.struct_templates.contains_key(&im.type_name)
-            || self.enum_templates.contains_key(&im.type_name);
+            || self.enum_templates.contains_key(&im.type_name)
+            // Closure54-a: an impl for a generic class was
+            // "unknown type" although the class template is
+            // registered (and `impl_type_params` knows it).
+            || self.class_templates.contains_key(&im.type_name)
+            || self.classes.contains_key(&im.type_name);
         if !known_type {
             if self.alias_decls.contains_key(&im.type_name) {
                 self.err(
@@ -10795,6 +10830,58 @@ impl Checker {
                     "E101",
                     format!("unknown type `{}` in `impl`", im.type_name),
                 );
+            }
+        }
+        // Closure54-a: written owner type arguments must
+        // repeat the owner's type parameters. They were
+        // discarded by the parser, so `impl Tr for
+        // List<String>` applied to every `List`,
+        // `impl Box<Frobnicate>` / `impl Box<T, T>` /
+        // `impl S<Int>` (non-generic `S`) all passed, and
+        // a concrete argument (`impl Box<Int>`) failed
+        // later with a confusing `expected Int, found T`.
+        // A preserving parse stores the display header in
+        // `type_name` (`Box<T>`); it is not checked here.
+        if known_type && !im.type_args.is_empty() && !im.type_name.contains('<') {
+            let params = self.impl_type_params(&im.type_name);
+            let written: Vec<String> = im.type_args.iter().map(crate::fmt::ty).collect();
+            let owner = fn_display_name(&im.type_name);
+            let repeats_params = im.type_args.len() == params.len()
+                && im.type_args.iter().zip(params.iter()).all(
+                    |(arg, (param, _))| matches!(arg, TypeExpr::Named(name, _) if name == param),
+                );
+            if !repeats_params {
+                if params.is_empty() {
+                    self.err(
+                        im.span,
+                        "E102",
+                        format!(
+                            "`{owner}` has no type parameters, so `{owner}<{}>` in an impl header is not a specialization; write plain `impl {owner}`",
+                            written.join(", ")
+                        ),
+                    );
+                } else {
+                    let param_names: Vec<&str> = params.iter().map(|(n, _)| n.as_str()).collect();
+                    self.err(
+                        im.span,
+                        "E102",
+                        format!(
+                            "type arguments in an impl header must repeat the type's parameters: write `{owner}<{}>` or plain `impl {owner}`, not `{owner}<{}>` (an impl does not specialize on concrete type arguments)",
+                            param_names.join(", "),
+                            written.join(", ")
+                        ),
+                    );
+                }
+            }
+            // Bounds written on extension/companion
+            // parameters (`extension Box<T: Clone>`) were
+            // display-only; an unknown bound trait passed
+            // silently.
+            for (arg, bound) in im.type_args.iter().zip(im.type_arg_bounds.iter()) {
+                if let (TypeExpr::Named(param, _), Some(bound)) = (arg, bound) {
+                    let scope = self.impl_type_params_for(im);
+                    self.validate_bound(im.span, param, bound, &scope);
+                }
             }
         }
         // Associated type assignments register first, so
@@ -10927,6 +11014,7 @@ impl Checker {
                 })
                 .collect();
             let ret = self.resolve_type(&m.ret);
+            let self_ty = self.resolve_named("Self", m.span);
             self.current_type_params = Vec::new();
             self.current_impl = None;
             if self.contains_ref(&ret) {
@@ -10939,7 +11027,7 @@ impl Checker {
                     ),
                 );
             }
-            self.check_self_param(m.span, &m.params, &params, false);
+            self.check_self_param(m.span, &m.params, &params, &self_ty);
             self.check_drop_signature(
                 &im.type_name,
                 m,
@@ -11036,7 +11124,11 @@ impl Checker {
             self.ensure_trait(trait_name);
             match self.traits.get(trait_name).cloned() {
                 None => {
-                    self.err(im.span, "E101", format!("unknown trait `{trait_name}`"));
+                    self.err(
+                        im.span,
+                        "E101",
+                        format!("unknown trait `{}`", display_trait_use(trait_name)),
+                    );
                 }
                 Some(tdecl) => {
                     if !self
@@ -12703,6 +12795,9 @@ impl Checker {
     /// All live borrow holders: (holder name, borrowed root, is_mut).
     fn borrow_holders(&self) -> Vec<(String, String, bool)> {
         let mut out = Vec::new();
+        for root in &self.iter_borrows {
+            out.push((format!("for loop over {root}"), root.clone(), false));
+        }
         for scope in &self.scopes {
             for (name, v) in scope {
                 if v.moved {
@@ -12714,6 +12809,29 @@ impl Checker {
             }
         }
         out
+    }
+
+    /// Closure52-a: merge the second loop-body pass's
+    /// E201/E202 diagnostics, dropping exact duplicates of
+    /// ones the first pass already reported. The two-pass
+    /// check exists to catch cross-iteration moves, but a
+    /// borrow conflict present on every iteration was
+    /// printed twice, identically.
+    fn extend_loop_pass_errors(&mut self, err_len: usize) {
+        let new_errors: Vec<Diagnostic> = self
+            .errors
+            .drain(err_len..)
+            .filter(|d| d.code == "E201" || d.code == "E202")
+            .collect();
+        for d in new_errors {
+            let dup = self
+                .errors
+                .iter()
+                .any(|e| e.span == d.span && e.code == d.code && e.message == d.message);
+            if !dup {
+                self.errors.push(d);
+            }
+        }
     }
 
     /// Reject a new borrow of `root` that conflicts with a live one.
@@ -12924,10 +13042,108 @@ impl Checker {
         }
     }
 
+    /// Closure53-a: is a mutation of the place `base` (whose
+    /// checked type is `base_ty`) provably lost because the
+    /// place is a fresh temporary value? `make().x = 9`,
+    /// `make_list()[0] = 9`, `[1, 2].push(3)` and
+    /// `P { x: 1 }.x = 9` all compiled and silently did
+    /// nothing observable -- the same lost-mutation shape
+    /// closure52-a closed for consts and computed
+    /// properties, one root further out. A place is NOT
+    /// lost when it is rooted in a variable (the ordinary
+    /// checks below decide), when any step of the
+    /// field/index chain crosses a class (classes are
+    /// reference values: `holder.get().x = 9` and
+    /// `holder.wrap().c.xs.push(2)` mutate the shared
+    /// object), when an `if`/`match` branch can yield a
+    /// real place, or when a chain type cannot be guessed
+    /// (conservative: never reject what cannot be proven
+    /// lost, e.g. an overloaded call returning a class, a
+    /// type parameter that may instantiate as a class, a
+    /// `dyn` object, or a handle type).
+    fn temp_mutation_lost(&self, base: &Expr, base_ty: &Type) -> bool {
+        if root_name(base).is_some() {
+            return false;
+        }
+        let mut cur = base;
+        let mut cur_ty = Some(base_ty.clone());
+        loop {
+            let Some(ty) = cur_ty else {
+                return false;
+            };
+            match ty.deref() {
+                Type::Error | Type::Param(_) | Type::Dyn(..) => return false,
+                Type::Named(name)
+                    if self.classes.contains_key(&name) || !self.structs.contains_key(&name) =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+            match &cur.kind {
+                ExprKind::Field(inner, _) | ExprKind::Index(inner, _) => {
+                    cur = inner;
+                    cur_ty = self.guess_type(cur);
+                }
+                _ => break,
+            }
+        }
+        match &cur.kind {
+            ExprKind::Name(_) => false,
+            ExprKind::If(_, then, els) => {
+                self.block_tail_mutation_lost(then) && self.block_tail_mutation_lost(els)
+            }
+            ExprKind::Match(_, arms) => {
+                !arms.is_empty()
+                    && arms.iter().all(|arm| match &arm.body {
+                        ArmBody::Expr(e) => match self.guess_type(e) {
+                            Some(t) => self.temp_mutation_lost(e, &t),
+                            None => false,
+                        },
+                        ArmBody::Block(b) => self.block_tail_mutation_lost(b),
+                    })
+            }
+            ExprKind::Block(b) => self.block_tail_mutation_lost(b),
+            ExprKind::Unary(UnOp::Ref | UnOp::RefMut, inner) => match self.guess_type(inner) {
+                Some(t) => self.temp_mutation_lost(inner, &t),
+                None => false,
+            },
+            // A call, literal, operator result, `?`/`await`
+            // value etc. is a fresh owned copy; mutating it
+            // in place cannot be observed afterwards.
+            _ => true,
+        }
+    }
+
+    fn block_tail_mutation_lost(&self, b: &Block) -> bool {
+        match &b.tail {
+            Some(e) => match self.guess_type(e) {
+                Some(t) => self.temp_mutation_lost(e, &t),
+                None => false,
+            },
+            // A block with no tail yields Unit; a field or
+            // element place on it is ill-typed anyway.
+            None => true,
+        }
+    }
+
     /// A mutating operation on `base` requires a mutable owned
     /// variable or a `&mut`, never a shared borrow or immutable
     /// binding, and not while another borrow is live.
-    fn check_mutable_base(&mut self, span: Span, base: &Expr, base_ty: &Type, what: &str) {
+    /// `reject_temp` is set only where the mutation's whole
+    /// effect is the changed place (assignment and the
+    /// Unit-returning list mutators): a `&mut self` method
+    /// or `pop`/`remove` on a temporary can still be
+    /// observed through its return value or side effects,
+    /// so those keep accepting temporaries.
+    fn check_mutable_base(
+        &mut self,
+        span: Span,
+        base: &Expr,
+        base_ty: &Type,
+        what: &str,
+        reject_temp: bool,
+    ) {
         // A lazy cache field is interior-mutable by
         // construction: the synthesized getter fills it
         // through `&self` exactly once. User code cannot
@@ -12969,9 +13185,36 @@ impl Checker {
             return;
         }
         let Some(root) = root_name(base) else {
+            // Closure53-a: no variable root. Unless the
+            // place crosses a class reference (observable)
+            // this is a fresh temporary and the mutation
+            // would be silently lost.
+            if reject_temp && self.temp_mutation_lost(base, base_ty) {
+                self.err(
+                    span,
+                    "E104",
+                    format!(
+                        "cannot {what} on a temporary value; the change would be lost — bind it to a `var` first"
+                    ),
+                );
+            }
             return;
         };
         let Some(v) = self.lookup(&root) else {
+            // Closure52-a: a const root is not in any scope,
+            // so this used to return silently and the
+            // mutation landed on the fresh copy each const
+            // use materialises -- accepted, then lost
+            // (`XS.push(4); XS.len()` stayed 3, `Q.x = 2`
+            // read back 1). A const is immutable exactly
+            // like a `let`, for every mutating operation.
+            if self.consts.contains_key(&root) {
+                self.err(
+                    span,
+                    "E104",
+                    format!("cannot {what} on const `{root}`; copy it to a `var` first"),
+                );
+            }
             return;
         };
         match &v.ty {
@@ -13785,12 +14028,7 @@ impl Checker {
                 let ct = self.check_expr(cond, Some(&Type::Bool));
                 self.expect_type(cond.span, &Type::Bool, &ct, "while condition");
                 self.check_block(body, None);
-                let new_errors: Vec<Diagnostic> = self
-                    .errors
-                    .drain(err_len..)
-                    .filter(|d| d.code == "E201" || d.code == "E202")
-                    .collect();
-                self.errors.extend(new_errors);
+                self.extend_loop_pass_errors(err_len);
                 self.loop_depth -= 1;
                 self.loop_labels.pop();
                 self.restore_moved(&before);
@@ -13844,12 +14082,7 @@ impl Checker {
                     let err_len = self.errors.len();
                     self.check_block(body, None);
                     if pass == 1 {
-                        let new_errors: Vec<Diagnostic> = self
-                            .errors
-                            .drain(err_len..)
-                            .filter(|d| d.code == "E201" || d.code == "E202")
-                            .collect();
-                        self.errors.extend(new_errors);
+                        self.extend_loop_pass_errors(err_len);
                     }
                     self.scopes.pop();
                 }
@@ -13938,6 +14171,21 @@ impl Checker {
                 } else if generator_elem.is_none() && !self.is_copy(&elem) && elem != Type::Error {
                     self.err(*span, "E201", "for-each element must be Copy in this version; iterate by index to move elements (a `Generator<T>` yields owned elements and has no such restriction)");
                 }
+                // Closure52-a: iterating a collection borrows
+                // it for the body. Without this, `for x in xs
+                // { xs.push(x); }` compiled and looped forever
+                // (the lowering re-reads the live length), and
+                // `xs.remove(0)` silently skipped elements.
+                // Generators and task lists are consumed
+                // (moved) above instead of borrowed.
+                let iter_root = if generator_elem.is_none() && !is_task {
+                    root_name(iter).filter(|r| self.lookup(r).is_some())
+                } else {
+                    None
+                };
+                if let Some(root) = &iter_root {
+                    self.iter_borrows.push(root.clone());
+                }
                 self.loop_depth += 1;
                 self.push_loop_label(label, *span);
                 for pass in 0..2 {
@@ -13957,14 +14205,12 @@ impl Checker {
                     let err_len = self.errors.len();
                     self.check_block(body, None);
                     if pass == 1 {
-                        let new_errors: Vec<Diagnostic> = self
-                            .errors
-                            .drain(err_len..)
-                            .filter(|d| d.code == "E201" || d.code == "E202")
-                            .collect();
-                        self.errors.extend(new_errors);
+                        self.extend_loop_pass_errors(err_len);
                     }
                     self.scopes.pop();
+                }
+                if iter_root.is_some() {
+                    self.iter_borrows.pop();
                 }
                 self.loop_depth -= 1;
                 self.loop_labels.pop();
@@ -14163,7 +14409,7 @@ impl Checker {
                     return self.field_type(span, &bt, field);
                 }
                 let bt = self.check_expr_borrowed(base);
-                self.check_mutable_base(span, base, &bt, "assign to a field");
+                self.check_mutable_base(span, base, &bt, "assign to a field", true);
                 if self.is_real_field(&bt, field) {
                     return self.field_type(span, &bt, field);
                 }
@@ -14199,7 +14445,7 @@ impl Checker {
             }
             ExprKind::Index(base, idx) => {
                 let bt = self.check_expr_borrowed(base);
-                self.check_mutable_base(span, base, &bt, "assign to an element");
+                self.check_mutable_base(span, base, &bt, "assign to an element", true);
                 // Closure17-e: index assignment on a user
                 // type calls `set` (`g[i] = v` is
                 // `g.set(i, v)`, base and index evaluated
@@ -15817,6 +16063,18 @@ impl Checker {
                     );
                 }
                 if let Some(root) = root_name(inner) {
+                    // Closure52-a: `&mut` of a const (or a place
+                    // rooted in one) mutated a fresh copy and
+                    // the change was silently lost.
+                    if is_mut && self.lookup(&root).is_none() && self.consts.contains_key(&root) {
+                        self.err(
+                            span,
+                            "E104",
+                            format!(
+                                "cannot borrow const `{root}` as mutable; copy it to a `var` first"
+                            ),
+                        );
+                    }
                     if let Some(v) = self.lookup(&root) {
                         if v.moved {
                             self.err(span, "E201", format!("borrow of moved value `{root}`"));
@@ -17266,8 +17524,9 @@ impl Checker {
                     span,
                     "E102",
                     format!(
-                        "{} does not implement trait `{trait_name}` (bound on `{pname}`)",
-                        ty.display()
+                        "{} does not implement trait `{}` (bound on `{pname}`)",
+                        ty.display(),
+                        display_trait_use(trait_name)
                     ),
                 );
             }
@@ -17289,8 +17548,9 @@ impl Checker {
                         span,
                         "E102",
                         format!(
-                            "{} does not implement trait `{trait_name}` (bound on `{pname}`)",
-                            ty.display()
+                            "{} does not implement trait `{}` (bound on `{pname}`)",
+                            ty.display(),
+                            display_trait_use(trait_name)
                         ),
                     );
                     return;
@@ -18738,6 +18998,7 @@ impl Checker {
                     base,
                     base_ty,
                     &format!("call `&mut self` method `{method}`"),
+                    false,
                 );
                 self.check_args_vs_receiver(span, base, true, args);
             }
@@ -19746,7 +20007,7 @@ impl Checker {
                         self.check_expr(a, None);
                     }
                 }
-                self.check_mutable_base(span, base, &bt, "call `next` on a generator");
+                self.check_mutable_base(span, base, &bt, "call `next` on a generator", false);
                 Type::Option(Box::new(elem))
             }
             (Type::Named(name), "close") if name.starts_with("Generator$") => {
@@ -19756,7 +20017,7 @@ impl Checker {
                         self.check_expr(a, None);
                     }
                 }
-                self.check_mutable_base(span, base, &bt, "call `close` on a generator");
+                self.check_mutable_base(span, base, &bt, "call `close` on a generator", false);
                 Type::Bool
             }
             (Type::Named(name), "is_closed") if name.starts_with("Generator$") => {
@@ -19886,7 +20147,7 @@ impl Checker {
                 }
             }
             (Type::List(elem), "push") => {
-                self.check_mutable_base(span, base, &bt, "push");
+                self.check_mutable_base(span, base, &bt, "push", true);
                 self.check_args_vs_receiver(span, base, true, args);
                 if args.len() != 1 {
                     self.err(span, "E102", "`push` takes exactly one argument");
@@ -19898,7 +20159,7 @@ impl Checker {
                 Type::Unit
             }
             (Type::List(elem), "pop") => {
-                self.check_mutable_base(span, base, &bt, "pop");
+                self.check_mutable_base(span, base, &bt, "pop", false);
                 if !args.is_empty() {
                     self.err(span, "E102", "`pop` takes no arguments");
                     for a in args {
@@ -19908,7 +20169,7 @@ impl Checker {
                 Type::Option(elem.clone())
             }
             (Type::List(elem), "remove") => {
-                self.check_mutable_base(span, base, &bt, "remove from");
+                self.check_mutable_base(span, base, &bt, "remove from", false);
                 self.check_args_vs_receiver(span, base, true, args);
                 if args.len() != 1 {
                     self.err(span, "E102", "`remove` takes exactly one argument");
@@ -19928,7 +20189,7 @@ impl Checker {
                 Type::Option(elem.clone())
             }
             (Type::List(elem), "insert") => {
-                self.check_mutable_base(span, base, &bt, "insert into");
+                self.check_mutable_base(span, base, &bt, "insert into", true);
                 self.check_args_vs_receiver(span, base, true, args);
                 if args.len() != 2 {
                     self.err(span, "E102", "`insert` takes index and value");
@@ -19946,7 +20207,7 @@ impl Checker {
                 Type::Unit
             }
             (Type::List(elem), "resize") => {
-                self.check_mutable_base(span, base, &bt, "resize");
+                self.check_mutable_base(span, base, &bt, "resize", true);
                 self.check_args_vs_receiver(span, base, true, args);
                 if args.len() != 2 {
                     self.err(span, "E102", "`resize` takes length and value");
@@ -19964,7 +20225,7 @@ impl Checker {
                 Type::Unit
             }
             (Type::List(_), "clear") => {
-                self.check_mutable_base(span, base, &bt, "clear");
+                self.check_mutable_base(span, base, &bt, "clear", true);
                 if !args.is_empty() {
                     self.err(span, "E102", "`clear` takes no arguments");
                     for a in args {
@@ -20641,6 +20902,492 @@ impl Checker {
         bindings
     }
 
+    /// Closure51-a: product exhaustiveness. The covered-set
+    /// tracking in `pattern_bindings`/`check_match` only
+    /// knows a whole arm is a wildcard, a variant name, a
+    /// Bool literal, or an integer interval set, so a match
+    /// that is exhaustive only jointly across columns was
+    /// rejected: `(true, _) | (false, _)` arms on
+    /// `(Bool, Bool)`, `P { x: true, .. }` / `P { x: false,
+    /// .. }` on a struct, `(Some(_), true)` / `(Some(_),
+    /// false)` / `(None, _)` on `(Option<Int>, Bool)`, and
+    /// integer-range x Bool products all drew E103 despite
+    /// covering every value (the lowering already matched
+    /// them correctly once a `_` arm was added). This is a
+    /// standard usefulness check (Maranget): the unguarded
+    /// arm patterns cover the scrutinee type iff a wildcard
+    /// query row is not useful against them. It is purely
+    /// additive -- it can only suppress E103, never create
+    /// one -- and it bails out conservatively (not covered)
+    /// on anything it does not model exactly: class
+    /// downcast patterns, ill-typed heads, opaque types
+    /// (String/Float/List/... beyond literal splitting),
+    /// or when the row/depth/budget caps are hit.
+    fn patterns_cover(&self, ty: &Type, pats: &[Pattern]) -> bool {
+        let rows: Vec<Vec<Pattern>> = pats.iter().map(|p| vec![p.clone()]).collect();
+        let mut budget = 10_000usize;
+        !self.cover_useful(
+            std::slice::from_ref(ty),
+            rows,
+            vec![Pattern::Wildcard],
+            0,
+            &mut budget,
+        )
+    }
+
+    /// Constructor signature of a type for the usefulness
+    /// check: `(constructor name, field types)` for Bool,
+    /// tuples, Option/Result/enums, and plain structs.
+    /// `None` for infinite/opaque types and for classes
+    /// (downcast/sealed coverage stays with the existing
+    /// covered-set logic).
+    fn cover_signature(&self, ty: &Type) -> Option<Vec<(String, Vec<Type>)>> {
+        match ty {
+            Type::Bool => Some(vec![
+                ("Bool(true)".into(), Vec::new()),
+                ("Bool(false)".into(), Vec::new()),
+            ]),
+            Type::Tuple(ts) => Some(vec![("$tuple".into(), ts.clone())]),
+            _ => {
+                if let Some(vs) = self.variants_of(ty) {
+                    return Some(vs);
+                }
+                if let Type::Named(encoded) = ty {
+                    let base = generic_instance(encoded)
+                        .map(|(base, _)| base)
+                        .unwrap_or_else(|| encoded.clone());
+                    if self.classes.contains_key(encoded) || self.classes.contains_key(&base) {
+                        return None;
+                    }
+                    let info = self
+                        .structs
+                        .get(encoded)
+                        .or_else(|| self.structs.get(&base))?;
+                    return Some(vec![(
+                        "$struct".into(),
+                        info.fields.iter().map(|(_, t)| t.clone()).collect(),
+                    )]);
+                }
+                None
+            }
+        }
+    }
+
+    /// Normalize a pattern head against its column type.
+    /// `None` means "not modelled / ill-typed": the caller
+    /// treats the match as not covered.
+    fn cover_head(&self, ty: &Type, pat: &Pattern) -> Option<CoverHead> {
+        match pat {
+            Pattern::Wildcard | Pattern::Binding(_) => Some(CoverHead::Wild),
+            Pattern::At(_, inner) => self.cover_head(ty, inner),
+            Pattern::Or(_) => None, // expanded before heads are read
+            Pattern::Literal(lit) => match lit {
+                LitPat::Bool(b) if *ty == Type::Bool => {
+                    Some(CoverHead::Ctor(format!("Bool({b})"), Vec::new()))
+                }
+                LitPat::Str(s) if *ty == Type::Str => Some(CoverHead::Str(s.clone())),
+                LitPat::Int(_) if *ty == Type::Int => {
+                    Some(CoverHead::Intervals(self.cover_intervals(ty, pat)))
+                }
+                LitPat::Num(v) if num_value_type(*v) == *ty => {
+                    Some(CoverHead::Intervals(self.cover_intervals(ty, pat)))
+                }
+                _ => None,
+            },
+            Pattern::Range { .. } if ty.is_integer() || *ty == Type::Char => {
+                Some(CoverHead::Intervals(self.cover_intervals(ty, pat)))
+            }
+            Pattern::Range { .. } => None,
+            Pattern::Variant(vname, names) => {
+                let variant = vname.rsplit("::").next().unwrap_or(vname);
+                let vs = self.variants_of(ty)?;
+                if !vs.iter().any(|(n, _)| n == variant) {
+                    return None;
+                }
+                Some(CoverHead::Ctor(
+                    variant.to_string(),
+                    names
+                        .iter()
+                        .map(|n| {
+                            if n == "_" {
+                                Pattern::Wildcard
+                            } else {
+                                Pattern::Binding(n.clone())
+                            }
+                        })
+                        .collect(),
+                ))
+            }
+            Pattern::Tuple(subs) => match ty {
+                Type::Tuple(ts) if subs.len() == ts.len() => {
+                    Some(CoverHead::Ctor("$tuple".into(), subs.clone()))
+                }
+                _ => None,
+            },
+            Pattern::Struct { name, fields, .. } => {
+                let Type::Named(encoded) = ty else {
+                    return None;
+                };
+                let base = generic_instance(encoded)
+                    .map(|(base, _)| base)
+                    .unwrap_or_else(|| encoded.clone());
+                let head = name.rsplit("::").next().unwrap_or(name);
+                if head != base && head != encoded.as_str() {
+                    return None;
+                }
+                if self.classes.contains_key(encoded) || self.classes.contains_key(&base) {
+                    return None;
+                }
+                let info = self
+                    .structs
+                    .get(encoded)
+                    .or_else(|| self.structs.get(&base))?;
+                let subs = info
+                    .fields
+                    .iter()
+                    .map(|(fname, _)| {
+                        fields
+                            .iter()
+                            .find(|(f, _)| f == fname)
+                            .map(|(_, sub)| sub.clone())
+                            .unwrap_or(Pattern::Wildcard)
+                    })
+                    .collect();
+                Some(CoverHead::Ctor("$struct".into(), subs))
+            }
+        }
+    }
+
+    /// Closed intervals a literal/range pattern matches, in
+    /// the same key space `check_match` uses (UInt128 via
+    /// the sign-bit flip, Char as codepoints).
+    fn cover_intervals(&self, ty: &Type, pat: &Pattern) -> Vec<(i128, i128)> {
+        let mut out = Vec::new();
+        if *ty == Type::Char {
+            collect_int_intervals(pat, 0, 0x10FFFF, false, &mut out);
+        } else if *ty == Type::UInt128 {
+            collect_int_intervals(pat, i128::MIN, i128::MAX, true, &mut out);
+        } else if let Some((min, max)) = ty.int_range() {
+            collect_int_intervals(pat, min, max, false, &mut out);
+        }
+        out
+    }
+
+    /// Expand or-patterns (and `@`) in the first column of
+    /// every row. `None` when the row cap is exceeded.
+    fn cover_expand_rows(&self, rows: Vec<Vec<Pattern>>) -> Option<Vec<Vec<Pattern>>> {
+        let mut out: Vec<Vec<Pattern>> = Vec::new();
+        let mut stack = rows;
+        while let Some(mut row) = stack.pop() {
+            match row.first().cloned() {
+                Some(Pattern::Or(alts)) => {
+                    for alt in alts {
+                        let mut r = row.clone();
+                        r[0] = alt;
+                        stack.push(r);
+                    }
+                }
+                Some(Pattern::At(_, inner)) => {
+                    row[0] = *inner;
+                    stack.push(row);
+                }
+                _ => out.push(row),
+            }
+            if out.len() + stack.len() > 512 {
+                return None;
+            }
+        }
+        Some(out)
+    }
+
+    /// Rows specialized to constructor `name` of the first
+    /// column: wildcard rows expand to wildcard fields,
+    /// same-constructor rows keep their fields, other rows
+    /// drop out. `None` on an unmodelled head.
+    fn cover_specialize_ctor(
+        &self,
+        ty: &Type,
+        rows: &[Vec<Pattern>],
+        name: &str,
+        nfields: usize,
+    ) -> Option<Vec<Vec<Pattern>>> {
+        let mut out = Vec::new();
+        for row in rows {
+            let mut rest: Vec<Pattern> = row[1..].to_vec();
+            match self.cover_head(ty, &row[0])? {
+                CoverHead::Wild => {
+                    let mut r = vec![Pattern::Wildcard; nfields];
+                    r.append(&mut rest);
+                    out.push(r);
+                }
+                CoverHead::Ctor(n, mut fields) if n == name => {
+                    fields.resize(nfields, Pattern::Wildcard);
+                    fields.append(&mut rest);
+                    out.push(fields);
+                }
+                CoverHead::Ctor(..) => {}
+                _ => return None,
+            }
+        }
+        Some(out)
+    }
+
+    /// Rows whose first column matches the integer/Char
+    /// sample value, with that column dropped.
+    fn cover_specialize_sample(
+        &self,
+        ty: &Type,
+        rows: &[Vec<Pattern>],
+        sample: i128,
+    ) -> Option<Vec<Vec<Pattern>>> {
+        let mut out = Vec::new();
+        for row in rows {
+            match self.cover_head(ty, &row[0])? {
+                CoverHead::Wild => out.push(row[1..].to_vec()),
+                CoverHead::Intervals(iv) => {
+                    if iv.iter().any(|(lo, hi)| *lo <= sample && sample <= *hi) {
+                        out.push(row[1..].to_vec());
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some(out)
+    }
+
+    /// Segment sample points partitioning `domains` by every
+    /// interval endpoint in the rows: one sample per
+    /// elementary segment, so checking each sample decides
+    /// the whole segment.
+    fn cover_segment_samples(
+        &self,
+        ty: &Type,
+        rows: &[Vec<Pattern>],
+        domains: &[(i128, i128)],
+    ) -> Option<Vec<i128>> {
+        let mut starts: Vec<i128> = domains.iter().map(|(lo, _)| *lo).collect();
+        for row in rows {
+            if let CoverHead::Intervals(iv) = self.cover_head(ty, &row[0])? {
+                for (lo, hi) in iv {
+                    starts.push(lo);
+                    if hi < i128::MAX {
+                        starts.push(hi + 1);
+                    }
+                }
+            }
+        }
+        starts.retain(|s| domains.iter().any(|(lo, hi)| lo <= s && s <= hi));
+        starts.sort_unstable();
+        starts.dedup();
+        Some(starts)
+    }
+
+    /// Is `query` useful against `rows` (some value matches
+    /// the query and no row)? Conservative `true` on caps
+    /// and unmodelled heads.
+    fn cover_useful(
+        &self,
+        tys: &[Type],
+        rows: Vec<Vec<Pattern>>,
+        query: Vec<Pattern>,
+        depth: usize,
+        budget: &mut usize,
+    ) -> bool {
+        if depth > 64 || *budget == 0 {
+            return true;
+        }
+        *budget -= 1;
+        if tys.is_empty() {
+            return rows.is_empty();
+        }
+        // Expand an or-pattern / `@` query head.
+        match query.first().cloned() {
+            Some(Pattern::Or(alts)) => {
+                return alts.into_iter().any(|alt| {
+                    let mut q = query.clone();
+                    q[0] = alt;
+                    self.cover_useful(tys, rows.clone(), q, depth + 1, budget)
+                });
+            }
+            Some(Pattern::At(_, inner)) => {
+                let mut q = query.clone();
+                q[0] = *inner;
+                return self.cover_useful(tys, rows, q, depth + 1, budget);
+            }
+            _ => {}
+        }
+        let Some(rows) = self.cover_expand_rows(rows) else {
+            return true;
+        };
+        let ty = &tys[0];
+        let Some(qhead) = self.cover_head(ty, &query[0]) else {
+            return true;
+        };
+        match qhead {
+            CoverHead::Ctor(name, fields) => {
+                let Some(sig) = self.cover_signature(ty) else {
+                    return true;
+                };
+                let Some((_, field_tys)) = sig.iter().find(|(n, _)| *n == name) else {
+                    return true;
+                };
+                let Some(specialized) =
+                    self.cover_specialize_ctor(ty, &rows, &name, field_tys.len())
+                else {
+                    return true;
+                };
+                let mut new_tys: Vec<Type> = field_tys.clone();
+                new_tys.extend_from_slice(&tys[1..]);
+                let mut new_query = fields;
+                new_query.resize(field_tys.len(), Pattern::Wildcard);
+                new_query.extend_from_slice(&query[1..]);
+                self.cover_useful(&new_tys, specialized, new_query, depth + 1, budget)
+            }
+            CoverHead::Intervals(iv) => {
+                // The query is restricted to these intervals;
+                // decide each elementary segment inside them.
+                let Some(samples) = self.cover_segment_samples(ty, &rows, &iv) else {
+                    return true;
+                };
+                samples.into_iter().any(|sample| {
+                    match self.cover_specialize_sample(ty, &rows, sample) {
+                        Some(specialized) => self.cover_useful(
+                            &tys[1..],
+                            specialized,
+                            query[1..].to_vec(),
+                            depth + 1,
+                            budget,
+                        ),
+                        None => true,
+                    }
+                })
+            }
+            CoverHead::Str(s) => {
+                let mut specialized = Vec::new();
+                for row in &rows {
+                    match self.cover_head(ty, &row[0]) {
+                        Some(CoverHead::Wild) => specialized.push(row[1..].to_vec()),
+                        Some(CoverHead::Str(other)) if other == s => {
+                            specialized.push(row[1..].to_vec())
+                        }
+                        Some(CoverHead::Str(_)) => {}
+                        _ => return true,
+                    }
+                }
+                self.cover_useful(
+                    &tys[1..],
+                    specialized,
+                    query[1..].to_vec(),
+                    depth + 1,
+                    budget,
+                )
+            }
+            CoverHead::Wild => {
+                if let Some(sig) = self.cover_signature(ty) {
+                    let present: HashSet<String> = rows
+                        .iter()
+                        .filter_map(|row| match self.cover_head(ty, &row[0]) {
+                            Some(CoverHead::Ctor(n, _)) => Some(n),
+                            _ => None,
+                        })
+                        .collect();
+                    if sig.iter().all(|(n, _)| present.contains(n)) {
+                        // Complete signature: split by constructor.
+                        return sig.iter().any(|(name, field_tys)| {
+                            let mut q = vec![Pattern::Wildcard; field_tys.len()];
+                            q.extend_from_slice(&query[1..]);
+                            let mut new_tys: Vec<Type> = field_tys.clone();
+                            new_tys.extend_from_slice(&tys[1..]);
+                            match self.cover_specialize_ctor(ty, &rows, name, field_tys.len()) {
+                                Some(specialized) => {
+                                    self.cover_useful(&new_tys, specialized, q, depth + 1, budget)
+                                }
+                                None => true,
+                            }
+                        });
+                    }
+                }
+                if ty.is_integer() || *ty == Type::Char {
+                    let domains: Vec<(i128, i128)> = if *ty == Type::Char {
+                        vec![(0, 0xD7FF), (0xE000, 0x10FFFF)]
+                    } else if *ty == Type::UInt128 {
+                        vec![(i128::MIN, i128::MAX)]
+                    } else {
+                        ty.int_range().into_iter().collect()
+                    };
+                    let Some(samples) = self.cover_segment_samples(ty, &rows, &domains) else {
+                        return true;
+                    };
+                    return samples.into_iter().any(|sample| {
+                        match self.cover_specialize_sample(ty, &rows, sample) {
+                            Some(specialized) => self.cover_useful(
+                                &tys[1..],
+                                specialized,
+                                query[1..].to_vec(),
+                                depth + 1,
+                                budget,
+                            ),
+                            None => true,
+                        }
+                    });
+                }
+                if *ty == Type::Str {
+                    // Each literal present, plus "any other string".
+                    let mut lits: Vec<String> = Vec::new();
+                    for row in &rows {
+                        match self.cover_head(ty, &row[0]) {
+                            Some(CoverHead::Str(s)) => {
+                                if !lits.contains(&s) {
+                                    lits.push(s);
+                                }
+                            }
+                            Some(CoverHead::Wild) => {}
+                            _ => return true,
+                        }
+                    }
+                    let mut cases: Vec<Option<String>> = lits.into_iter().map(Some).collect();
+                    cases.push(None);
+                    return cases.into_iter().any(|case| {
+                        let mut specialized = Vec::new();
+                        for row in &rows {
+                            match self.cover_head(ty, &row[0]) {
+                                Some(CoverHead::Wild) => specialized.push(row[1..].to_vec()),
+                                Some(CoverHead::Str(s)) if case.as_deref() == Some(s.as_str()) => {
+                                    specialized.push(row[1..].to_vec())
+                                }
+                                Some(CoverHead::Str(_)) => {}
+                                _ => return true,
+                            }
+                        }
+                        self.cover_useful(
+                            &tys[1..],
+                            specialized,
+                            query[1..].to_vec(),
+                            depth + 1,
+                            budget,
+                        )
+                    });
+                }
+                // Opaque type: only wildcard rows can cover.
+                let mut specialized = Vec::new();
+                for row in &rows {
+                    match self.cover_head(ty, &row[0]) {
+                        Some(CoverHead::Wild) => specialized.push(row[1..].to_vec()),
+                        Some(_) => {}
+                        None => return true,
+                    }
+                }
+                self.cover_useful(
+                    &tys[1..],
+                    specialized,
+                    query[1..].to_vec(),
+                    depth + 1,
+                    budget,
+                )
+            }
+        }
+    }
+
     fn check_match(
         &mut self,
         span: Span,
@@ -20776,6 +21523,20 @@ impl Checker {
                         has_wildcard = true;
                     }
                 }
+            }
+        }
+        // Closure51-a: jointly-exhaustive products (tuple /
+        // struct / enum x Bool / integer ranges) cover the
+        // scrutinee even though no single arm is a wildcard
+        // and no variant set alone is complete.
+        if !has_wildcard {
+            let unguarded: Vec<Pattern> = arms
+                .iter()
+                .filter(|arm| arm.guard.is_none())
+                .map(|arm| arm.pattern.clone())
+                .collect();
+            if self.patterns_cover(&st, &unguarded) {
+                has_wildcard = true;
             }
         }
         if !has_wildcard {

@@ -108,11 +108,36 @@ pub fn format_program_with_source(prog: &Program, source: &str) -> String {
 /// one long name) stays long, honestly.
 const FMT_MAX_WIDTH: usize = 100;
 
+/// Index just past the block comment starting at
+/// `chars[i..i + 2] == "/*"`, counting nesting
+/// (closure53-a: block comments nest in the lexer, so
+/// every formatter scanner must nest too, or it would
+/// end the comment at the inner `*/` and corrupt the
+/// rest). Returns `chars.len()` when unterminated.
+fn skip_block_comment(chars: &[char], mut i: usize) -> usize {
+    let mut depth = 0usize;
+    while i < chars.len() {
+        if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+            depth += 1;
+            i += 2;
+        } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+            depth -= 1;
+            i += 2;
+            if depth == 0 {
+                break;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
 fn wrap_long_lines(text: &str) -> String {
     let mut out = String::new();
-    let mut in_block_comment = false;
+    let mut in_block_comment = 0usize;
     for line in text.lines() {
-        if in_block_comment {
+        if in_block_comment > 0 {
             out.push_str(line);
         } else {
             out.push_str(&wrap_one_line(line));
@@ -126,17 +151,21 @@ fn wrap_long_lines(text: &str) -> String {
     out
 }
 
-/// Whether `line` ends inside a block comment, given the
-/// state it started in. Strings, char literals and line
-/// comments are skipped so comment markers inside them do
-/// not flip the state.
-fn block_comment_state(line: &str, mut in_block: bool) -> bool {
+/// Block-comment nesting depth at the end of `line`,
+/// given the depth it started at (closure53-a: comments
+/// nest). Strings, char literals and line comments are
+/// skipped so comment markers inside them do not flip
+/// the state.
+fn block_comment_state(line: &str, mut depth: usize) -> usize {
     let chars: Vec<char> = line.chars().collect();
     let mut i = 0;
     while i < chars.len() {
-        if in_block {
-            if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
-                in_block = false;
+        if depth > 0 {
+            if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                depth += 1;
+                i += 2;
+            } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                depth -= 1;
                 i += 2;
             } else {
                 i += 1;
@@ -162,13 +191,13 @@ fn block_comment_state(line: &str, mut in_block: bool) -> bool {
             '\'' if chars.get(i + 1) == Some(&'\\') && chars.get(i + 3) == Some(&'\'') => i += 4,
             '/' if chars.get(i + 1) == Some(&'/') => break,
             '/' if chars.get(i + 1) == Some(&'*') => {
-                in_block = true;
+                depth = 1;
                 i += 2;
             }
             _ => i += 1,
         }
     }
-    in_block
+    depth
 }
 
 /// Byte index of a trailing `//` comment outside strings,
@@ -201,11 +230,21 @@ fn trailing_line_comment(line: &str) -> Option<usize> {
             }
             '/' if chars.get(i + 1).map(|(_, c)| *c) == Some('/') => return Some(byte),
             '/' if chars.get(i + 1).map(|(_, c)| *c) == Some('*') => {
-                i += 2;
-                while i + 1 < chars.len() && !(chars[i].1 == '*' && chars[i + 1].1 == '/') {
-                    i += 1;
+                let mut comment_depth = 0usize;
+                while i < chars.len() {
+                    if chars[i].1 == '/' && chars.get(i + 1).map(|(_, c)| *c) == Some('*') {
+                        comment_depth += 1;
+                        i += 2;
+                    } else if chars[i].1 == '*' && chars.get(i + 1).map(|(_, c)| *c) == Some('/') {
+                        comment_depth -= 1;
+                        i += 2;
+                        if comment_depth == 0 {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
                 }
-                i = (i + 2).min(chars.len());
             }
             _ => i += 1,
         }
@@ -274,11 +313,7 @@ fn wrap_code_line(line: &str, depth: usize) -> String {
                 continue;
             }
             '/' if bytes.get(i + 1) == Some(&'*') => {
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == '*' && bytes[i + 1] == '/') {
-                    i += 1;
-                }
-                i = (i + 2).min(bytes.len());
+                i = skip_block_comment(&bytes, i);
                 continue;
             }
             '(' | '[' | '{' => {
@@ -369,11 +404,7 @@ fn wrap_at_dots(line: &str) -> Option<String> {
                 continue;
             }
             '/' if chars.get(i + 1) == Some(&'*') => {
-                i += 2;
-                while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
-                    i += 1;
-                }
-                i = (i + 2).min(chars.len());
+                i = skip_block_comment(&chars, i);
                 continue;
             }
             '(' | '[' | '{' => depth += 1,
@@ -458,11 +489,7 @@ fn wrap_lambda_params(line: &str) -> Option<String> {
             continue;
         }
         if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
-            i += 2;
-            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
-                i += 1;
-            }
-            i = (i + 2).min(chars.len());
+            i = skip_block_comment(&chars, i);
             continue;
         }
         if chars[i] != '|' || chars.get(i + 1) == Some(&'|') {
@@ -598,11 +625,7 @@ fn try_wrap_angle(line: &str, bytes: &[char], open: usize, wrap_depth: usize) ->
                 continue;
             }
             '/' if bytes.get(i + 1) == Some(&'*') => {
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == '*' && bytes[i + 1] == '/') {
-                    i += 1;
-                }
-                i = (i + 2).min(bytes.len());
+                i = skip_block_comment(bytes, i);
                 continue;
             }
             '<' if i > 0
@@ -755,11 +778,7 @@ fn wrap_at_operators(line: &str) -> Option<String> {
                 continue;
             }
             '/' if i + 1 < chars.len() && chars[i + 1] == '*' => {
-                i += 2;
-                while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
-                    i += 1;
-                }
-                i = (i + 2).min(chars.len());
+                i = skip_block_comment(&chars, i);
                 continue;
             }
             '(' | '[' | '{' => depth += 1,
@@ -861,11 +880,7 @@ fn try_wrap_at(line: &str, bytes: &[char], open: usize, wrap_depth: usize) -> Op
                 continue;
             }
             '/' if bytes.get(i + 1) == Some(&'*') => {
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == '*' && bytes[i + 1] == '/') {
-                    i += 1;
-                }
-                i = (i + 2).min(bytes.len());
+                i = skip_block_comment(bytes, i);
                 continue;
             }
             '<' if i > 0
@@ -1048,6 +1063,12 @@ fn stmt_span(stmt: &Stmt) -> Span {
 fn stmt_start(stmt: &Stmt) -> (usize, usize) {
     match stmt {
         Stmt::Expr(e) => expr_start(e),
+        // Closure53-a: an assignment's span sits on its
+        // place's last token, so a multi-line place
+        // (`(match n { _ => a }).x = 5`) looked like it
+        // started lines later and invented a blank line
+        // before it on the second format.
+        Stmt::Assign { place, .. } => expr_start(place),
         Stmt::LocalFn(decl) => start_with_annotations(&decl.annotations, decl.span),
         _ => {
             let span = stmt_span(stmt);
@@ -1161,11 +1182,23 @@ impl CommentScanner {
                 let col = self.i - self.line_start + 1;
                 let trailing = self.code_on_line;
                 let mut text = String::new();
+                // Closure53-a: block comments nest.
+                let mut comment_depth = 0usize;
                 while self.i < self.chars.len() {
+                    if self.chars[self.i] == '/' && self.peek(1) == Some('*') {
+                        comment_depth += 1;
+                        text.push_str("/*");
+                        self.i += 2;
+                        continue;
+                    }
                     if self.chars[self.i] == '*' && self.peek(1) == Some('/') {
+                        comment_depth -= 1;
                         text.push_str("*/");
                         self.i += 2;
-                        break;
+                        if comment_depth == 0 {
+                            break;
+                        }
+                        continue;
                     }
                     if self.chars[self.i] == '\n' {
                         self.line += 1;
@@ -1339,15 +1372,22 @@ impl Formatter {
                     '\'' if next == Some('\\') && text.get(col + 2) == Some(&'\'') => col += 4,
                     '/' if next == Some('/') => break,
                     '/' if next == Some('*') => {
-                        col += 2;
+                        let mut comment_depth = 0usize;
                         let mut closed = false;
                         while col <= text.len() {
-                            if text[col - 1] == '*' && text.get(col) == Some(&'/') {
+                            if text[col - 1] == '/' && text.get(col) == Some(&'*') {
+                                comment_depth += 1;
                                 col += 2;
-                                closed = true;
-                                break;
+                            } else if text[col - 1] == '*' && text.get(col) == Some(&'/') {
+                                comment_depth -= 1;
+                                col += 2;
+                                if comment_depth == 0 {
+                                    closed = true;
+                                    break;
+                                }
+                            } else {
+                                col += 1;
                             }
-                            col += 1;
                         }
                         if !closed {
                             // Block comment continues on the
@@ -1599,7 +1639,7 @@ impl Formatter {
             } else if c == '/' && next == Some('/') {
                 col = chars.len() + 1;
             } else if c == '/' && next == Some('*') {
-                col += 2;
+                let mut comment_depth = 0usize;
                 loop {
                     let Some(chars) = self.source_lines.get(line - 1) else {
                         return false;
@@ -1612,11 +1652,18 @@ impl Formatter {
                         }
                         continue;
                     }
-                    if chars[col - 1] == '*' && chars.get(col) == Some(&'/') {
+                    if chars[col - 1] == '/' && chars.get(col) == Some(&'*') {
+                        comment_depth += 1;
                         col += 2;
-                        break;
+                    } else if chars[col - 1] == '*' && chars.get(col) == Some(&'/') {
+                        comment_depth -= 1;
+                        col += 2;
+                        if comment_depth == 0 {
+                            break;
+                        }
+                    } else {
+                        col += 1;
                     }
-                    col += 1;
                 }
             } else {
                 return false;
@@ -1810,7 +1857,7 @@ impl Formatter {
             if c == '/' && next == Some('/') {
                 col = chars.len() + 1;
             } else if c == '/' && next == Some('*') {
-                col += 2;
+                let mut comment_depth = 0usize;
                 loop {
                     let chars = self.source_lines.get(line - 1)?;
                     if col > chars.len() {
@@ -1821,11 +1868,18 @@ impl Formatter {
                         }
                         continue;
                     }
-                    if chars[col - 1] == '*' && chars.get(col) == Some(&'/') {
+                    if chars[col - 1] == '/' && chars.get(col) == Some(&'*') {
+                        comment_depth += 1;
                         col += 2;
-                        break;
+                    } else if chars[col - 1] == '*' && chars.get(col) == Some(&'/') {
+                        comment_depth -= 1;
+                        col += 2;
+                        if comment_depth == 0 {
+                            break;
+                        }
+                    } else {
+                        col += 1;
                     }
-                    col += 1;
                 }
             } else {
                 if !c.is_whitespace() {
@@ -2806,15 +2860,22 @@ impl Formatter {
                 }
                 if i + 1 < chars.len() && chars[i].0 == '/' && chars[i + 1].0 == '*' {
                     comments.push((tokens.len(), (chars[i].1, chars[i].2)));
-                    i += 2;
+                    let mut comment_depth = 0usize;
                     let mut closed = false;
                     while i + 1 < chars.len() {
-                        if chars[i].0 == '*' && chars[i + 1].0 == '/' {
+                        if chars[i].0 == '/' && chars[i + 1].0 == '*' {
+                            comment_depth += 1;
                             i += 2;
-                            closed = true;
-                            break;
+                        } else if chars[i].0 == '*' && chars[i + 1].0 == '/' {
+                            comment_depth -= 1;
+                            i += 2;
+                            if comment_depth == 0 {
+                                closed = true;
+                                break;
+                            }
+                        } else {
+                            i += 1;
                         }
-                        i += 1;
                     }
                     if !closed {
                         return None;
@@ -3015,7 +3076,7 @@ impl Formatter {
                 }
                 '/' if next == Some('/') => col = chars.len() + 1,
                 '/' if next == Some('*') => {
-                    col += 2;
+                    let mut comment_depth = 0usize;
                     loop {
                         let Some(chars) = self.source_lines.get(line - 1) else {
                             return false;
@@ -3028,11 +3089,18 @@ impl Formatter {
                             }
                             continue;
                         }
-                        if chars[col - 1] == '*' && chars.get(col) == Some(&'/') {
+                        if chars[col - 1] == '/' && chars.get(col) == Some(&'*') {
+                            comment_depth += 1;
                             col += 2;
-                            break;
+                        } else if chars[col - 1] == '*' && chars.get(col) == Some(&'/') {
+                            comment_depth -= 1;
+                            col += 2;
+                            if comment_depth == 0 {
+                                break;
+                            }
+                        } else {
+                            col += 1;
                         }
-                        col += 1;
                     }
                 }
                 _ => col += 1,
@@ -4010,6 +4078,12 @@ fn pattern(p: &Pattern) -> String {
     }
 }
 
+/// Binary precedence. Postfix receivers and unary
+/// operands print at precedence 10, one above `*`/`/`/`%`
+/// (9): printing them at 9 dropped the parentheses of
+/// `(a * b).abs()` and `-(a * b)`, reformatting to
+/// `a * b.abs()` / `-a * b` — a different program
+/// (closure54-a).
 fn prec(op: BinOp) -> u8 {
     match op {
         BinOp::Or => 1,
@@ -4796,13 +4870,24 @@ impl Formatter {
                                 )
                             };
                             line.push_str(&self.clauses(&m.requires, &m.ensures, indent + 1));
-                            let tail = self.take_tail_comment(
-                                m.span.end_pos(),
-                                &|code| code.is_empty(),
-                                indent + 1,
-                            );
-                            line.push_str(&tail);
-                            line.push(';');
+                            // Closure55-a: a default method
+                            // prints its body; a required
+                            // method keeps the `;`.
+                            match &m.body {
+                                Some(body) => {
+                                    line.push(' ');
+                                    line.push_str(&self.block(body, indent + 1));
+                                }
+                                None => {
+                                    let tail = self.take_tail_comment(
+                                        m.span.end_pos(),
+                                        &|code| code.is_empty(),
+                                        indent + 1,
+                                    );
+                                    line.push_str(&tail);
+                                    line.push(';');
+                                }
+                            }
                             self.take_trailing(
                                 m.span.line,
                                 m.span.end_pos().0,
@@ -6515,7 +6600,7 @@ impl Formatter {
                                 Some(name) => line.push_str(&format!("{name}{bind_comment} = ")),
                                 None => line.push_str(&format!("_{bind_comment} = ")),
                             }
-                            let channel = self.expr(channel, 9, indent + 1);
+                            let channel = self.expr(channel, 10, indent + 1);
                             let before_dot = self.take_tail_comment(
                                 (arm.body.span.line, arm.body.span.col),
                                 &|code| code.starts_with(".recv"),
@@ -6563,7 +6648,7 @@ impl Formatter {
                             if let Some(name) = binding {
                                 line.push_str(&format!("{name}{bind_comment} = "));
                             }
-                            let channel = self.expr(channel, 9, indent + 1);
+                            let channel = self.expr(channel, 10, indent + 1);
                             let before_dot = self.take_tail_comment(
                                 expr_start(value),
                                 &|code| code.starts_with(".send"),
@@ -6893,6 +6978,7 @@ impl Formatter {
             ExprKind::Coalesce(_, _) => parent_prec > 1,
             ExprKind::Pipeline(_, _) => parent_prec > 0,
             ExprKind::Unary(_, _) => parent_prec >= 9,
+            ExprKind::Try(_) => parent_prec > 9,
             ExprKind::Num(v) => parent_prec >= 9 && v.render().starts_with('-'),
             _ => false,
         };
@@ -6950,13 +7036,22 @@ impl Formatter {
             }
             ExprKind::Try(inner) => {
                 // Closure23 round 2: `f() /* c */ ?`.
-                let inner = self.expr(inner, 9, indent);
+                let inner = self.expr(inner, 10, indent);
                 let before = self.take_tail_comment(
                     (e.span.line, e.span.col),
                     &|code| code.is_empty(),
                     indent,
                 );
-                format!("{inner}{before}?")
+                let s = format!("{inner}{before}?");
+                // Closure54-a: a `?` in postfix/unary
+                // position keeps its parentheses:
+                // `(g()?).abs()` formatted to `g()?.abs()`,
+                // which re-parses as safe navigation.
+                if parent_prec > 9 {
+                    format!("({s})")
+                } else {
+                    s
+                }
             }
             ExprKind::Yield(inner) => format!("yield {}", self.expr(inner, 0, indent)),
             ExprKind::YieldFrom(inner) => {
@@ -6993,19 +7088,26 @@ impl Formatter {
                 let comment = self.take_pattern_comment(expr_start(value), ":", indent);
                 format!("{name}{comment}: {}", self.expr(value, 0, indent))
             }
-            ExprKind::Spread(inner) => format!("...{}", self.expr(inner, 9, indent)),
+            ExprKind::Spread(inner) => format!("...{}", self.expr(inner, 10, indent)),
             ExprKind::IfLet(segs, then, els) => {
-                format!(
+                let s = format!(
                     "{} {} else {}",
                     self.let_chain(segs, "if", e.span, indent),
                     self.block(then, indent),
                     self.block(els, indent)
-                )
+                );
+                // Closure53-a: postfix position needs the
+                // parentheses the source had (see below).
+                if parent_prec >= 9 {
+                    format!("({s})")
+                } else {
+                    s
+                }
             }
             ExprKind::SafeNav(recv, field, args) => {
                 // Closure23 round 2: `a /* c */ ?.b`,
                 // `a?. /* c */ b`, `a?.b /* c */ ()`.
-                let recv = self.expr(recv, 9, indent);
+                let recv = self.expr(recv, 10, indent);
                 let before = self.take_tail_comment(
                     (e.span.line, e.span.col),
                     &|code| code.is_empty(),
@@ -7054,7 +7156,7 @@ impl Formatter {
                 };
                 let before_op =
                     self.take_tail_comment(expr_start(rhs), &|code| code == "|>", indent);
-                let s = format!("{lhs}{before_op} |> {}", self.expr(rhs, 9, indent));
+                let s = format!("{lhs}{before_op} |> {}", self.expr(rhs, 10, indent));
                 if parent_prec > 0 {
                     format!("({s})")
                 } else {
@@ -7066,7 +7168,14 @@ impl Formatter {
                 let close = self.take_close_comment(e, indent);
                 format!("[{items}{close}]")
             }
-            ExprKind::Await(inner) => format!("await {}", self.expr(inner, 9, indent)),
+            ExprKind::Await(inner) => {
+                let s = format!("await {}", self.expr(inner, 10, indent));
+                if parent_prec >= 9 {
+                    format!("({s})")
+                } else {
+                    s
+                }
+            }
             ExprKind::Lambda { params, ret, body }
             | ExprKind::AsyncLambda { params, ret, body } => {
                 // Closure23 round 2: `async /* c */ |x|`
@@ -7147,7 +7256,7 @@ impl Formatter {
                     }
                     None => String::new(),
                 };
-                match &body.kind {
+                let s = match &body.kind {
                     ExprKind::Block(b) => {
                         let tail = self.take_tail_comment(
                             (b.span.line, b.span.col),
@@ -7175,6 +7284,13 @@ impl Formatter {
                             self.expr(body, 0, indent)
                         )
                     }
+                };
+                // Closure53-a: `(|v| v + 1)(41)` formatted to
+                // `|v| v + 1(41)`, calling the body instead.
+                if parent_prec >= 9 {
+                    format!("({s})")
+                } else {
+                    s
                 }
             }
             ExprKind::GenericCall(name, type_args, args) => {
@@ -7189,7 +7305,7 @@ impl Formatter {
                     .unwrap_or_else(|| e.span.end_pos());
                 if let Some(method) = name.strip_prefix("$method$") {
                     if !args.is_empty() {
-                        let recv = self.expr(&args[0], 9, indent);
+                        let recv = self.expr(&args[0], 10, indent);
                         let before_dot = self.take_tail_comment(
                             (e.span.line, e.span.col),
                             &|code| code.is_empty(),
@@ -7311,7 +7427,7 @@ impl Formatter {
                 // Closure23 round 2: `inc /* c */ ()`
                 // keeps its slot instead of moving inside
                 // the parentheses.
-                let callee = self.expr(callee, 9, indent);
+                let callee = self.expr(callee, 10, indent);
                 let boundary = args
                     .first()
                     .map(expr_start)
@@ -7324,7 +7440,7 @@ impl Formatter {
             ExprKind::Field(recv, name) => {
                 // Closure23 round 2: `self /* c */ .side`
                 // and `self. /* c */ side`.
-                let recv = self.expr(recv, 9, indent);
+                let recv = self.expr(recv, 10, indent);
                 let before = self.take_tail_comment(
                     (e.span.line, e.span.col),
                     &|code| code.is_empty(),
@@ -7335,7 +7451,7 @@ impl Formatter {
             }
             ExprKind::Index(recv, index) => {
                 // Closure23 round 2: `xs /* c */ [0]`.
-                let recv = self.expr(recv, 9, indent);
+                let recv = self.expr(recv, 10, indent);
                 let before = self.take_tail_comment(
                     (e.span.line, e.span.col),
                     &|code| code.is_empty(),
@@ -7353,7 +7469,7 @@ impl Formatter {
                     UnOp::RefMut => "&mut ",
                     UnOp::BitNot => "~",
                 };
-                let s = format!("{prefix}{}", self.expr(inner, 9, indent));
+                let s = format!("{prefix}{}", self.expr(inner, 10, indent));
                 if parent_prec >= 9 {
                     format!("({s})")
                 } else {
@@ -7380,14 +7496,34 @@ impl Formatter {
                     s
                 }
             }
-            ExprKind::Block(b) => self.block(b, indent),
+            ExprKind::Block(b) => {
+                let s = self.block(b, indent);
+                if parent_prec >= 9 {
+                    format!("({s})")
+                } else {
+                    s
+                }
+            }
             ExprKind::If(..)
             | ExprKind::Match(..)
             | ExprKind::When(..)
             | ExprKind::Defer(_)
             | ExprKind::DeferExpr(_)
             | ExprKind::Select(_)
-            | ExprKind::Guard { .. } => self.expr_indent(e, indent),
+            | ExprKind::Guard { .. } => {
+                let s = self.expr_indent(e, indent);
+                // Closure53-a: a block-like expression in
+                // postfix position (`(if c { a } else { b }).x
+                // = 9`, `(match n { _ => xs })[0]`) lost its
+                // parentheses and formatted to code that no
+                // longer parsed, or parsed as a statement
+                // followed by `.x`.
+                if parent_prec >= 9 {
+                    format!("({s})")
+                } else {
+                    s
+                }
+            }
         }
     }
 }
