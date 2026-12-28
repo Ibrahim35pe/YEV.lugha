@@ -967,6 +967,20 @@ static void call_activity_void(const char* method) {
     jni_clear_exception(env);
 }
 
+/* closure63-d: int-arg variant (yevAdjustVolume). */
+static void call_activity_int(const char* method, int value) {
+    JNIEnv* env = jni_env();
+    if (!env || !g.activity || !g.activity->clazz) return;
+    jclass cls = (*env)->GetObjectClass(env, g.activity->clazz);
+    jmethodID mid = cls
+        ? (*env)->GetMethodID(env, cls, method, "(I)V") : NULL;
+    (*env)->DeleteLocalRef(env, cls);
+    if (!mid || jni_clear_exception(env)) return;
+    (*env)->CallVoidMethod(env, g.activity->clazz, mid,
+                           (jint)value);
+    jni_clear_exception(env);
+}
+
 static void call_activity_string_len(const char* method,
                                      const char* value,
                                      int64_t len) {
@@ -3941,6 +3955,8 @@ static int64_t handle_input_event(AInputEvent* event) {
              keycode == AKEYCODE_ENTER ||
              keycode == AKEYCODE_NUMPAD_ENTER ||
              keycode == AKEYCODE_DPAD_CENTER ||
+             keycode == AKEYCODE_BUTTON_A ||
+             keycode == AKEYCODE_BUTTON_B ||
              keycode == AKEYCODE_TAB)) {
             crash_set_stage(YEV_STAGE_RUNNING);
             return 0;
@@ -3956,6 +3972,19 @@ static int64_t handle_input_event(AInputEvent* event) {
          * numpad, punctuation); Ctrl/Alt/Meta chords
          * commit no text instead of inserting the
          * letter (Ctrl+C typed "c"). */
+        /* closure63-d: volume keys were consumed
+         * (finishEvent handled=1) and mapped nowhere,
+         * so they did nothing in-app. Route them to
+         * the shim's AudioManager adjustment, the
+         * Activity.onKeyDown default NativeActivity
+         * input bypasses. Repeats are intended (hold
+         * to raise/lower), like DEL. */
+        int volume = yev_key_volume_adjust(keycode);
+        if (volume != 0) {
+            call_activity_int("yevAdjustVolume", volume);
+            crash_set_stage(YEV_STAGE_RUNNING);
+            return flags;
+        }
         int32_t meta = AKeyEvent_getMetaState(event);
         int32_t unicode = yev_key_unicode(keycode, meta);
         /* closure62-d: DPAD arrows/center and Shift+Tab
