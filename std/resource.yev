@@ -1078,6 +1078,16 @@ fn resource_starts_bytes(data: &String,
     }
     return true;
 }
+fn resource_contains_svg(data: &String) -> Bool {
+    var i = 0;
+    while i + 4 <= data.len() && i < 512 {
+        if data.slice(i, i + 4) == "<svg" {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
 // Detect the real media kind from magic bytes, so a bundle
 // entry labelled "image" that is not one is caught before a
 // decoder sees it. Returns a stable kind name.
@@ -1104,8 +1114,62 @@ fn resource_detect_kind(data: &String) -> String {
         return "audio/wav";
     }
     if resource_starts_bytes(data, &[73, 68, 51])
-        || resource_starts_bytes(data, &[255, 251]) {
+        || (data.len() >= 2 && data.byte_at(0) == 255
+            && (data.byte_at(1) & 224) == 224
+            && ((data.byte_at(1) >> 3) & 3) != 1
+            && ((data.byte_at(1) >> 1) & 3) == 1) {
+        // ID3 tag, or an MPEG audio frame sync with Layer III
+        // (FF FB MPEG-1, FF F3 MPEG-2, FF F2 MPEG-2.5, and the
+        // no-CRC variants); the old check knew only FF FB.
         return "audio/mp3";
+    }
+    if resource_starts_bytes(data, &[102, 76, 97, 67]) {
+        return "audio/flac";
+    }
+    if resource_starts_bytes(data, &[77, 84, 104, 100]) {
+        return "audio/midi";
+    }
+    if data.len() >= 26
+        && resource_starts_bytes(data, &[66, 77])
+        && data.byte_at(6) == 0 && data.byte_at(7) == 0
+        && data.byte_at(8) == 0 && data.byte_at(9) == 0 {
+        // "BM" plus the reserved zero bytes, so text starting
+        // with the letters BM is not claimed as a bitmap.
+        return "image/bmp";
+    }
+    if resource_starts_bytes(data, &[73, 73, 42, 0])
+        || resource_starts_bytes(data, &[77, 77, 0, 42]) {
+        return "image/tiff";
+    }
+    if resource_starts_bytes(data, &[0, 0, 1, 0]) {
+        return "image/x-icon";
+    }
+    if data.len() >= 12 && data.slice(4, 8) == "ftyp" {
+        // ISO-BMFF brand: AVIF/HEIC stills and MP4/MOV video
+        // (what phone cameras actually write) were "binary".
+        let brand = data.slice(8, 12);
+        if brand == "avif" || brand == "avis" {
+            return "image/avif";
+        }
+        if brand == "heic" || brand == "heix"
+            || brand == "hevc" || brand == "mif1"
+            || brand == "msf1" {
+            return "image/heic";
+        }
+        if brand == "isom" || brand == "iso2"
+            || brand == "mp41" || brand == "mp42"
+            || brand == "avc1" || brand == "dash"
+            || brand == "M4V " || brand == "qt  " {
+            return "video/mp4";
+        }
+    }
+    if resource_starts_bytes(data, &[80, 75, 3, 4])
+        || resource_starts_bytes(data, &[80, 75, 5, 6])
+        || resource_starts_bytes(data, &[80, 75, 7, 8]) {
+        return "application/zip";
+    }
+    if resource_starts_bytes(data, &[31, 139]) {
+        return "application/gzip";
     }
     if resource_starts_bytes(data, &[79, 103, 103, 83]) {
         return "audio/ogg";
@@ -1154,6 +1218,15 @@ fn resource_detect_kind(data: &String) -> String {
                 || data.byte_at(j) == 91) {
             return "data/json";
         }
+        // SVG is text, but it is an image: a leading <svg, or
+        // an XML prolog/comment/doctype followed by <svg in
+        // the first 512 bytes.
+        if j < data.len()
+            && (data.slice(j, j + 4) == "<svg"
+            || (data.byte_at(j) == 60
+                && resource_contains_svg(data))) {
+            return "image/svg+xml";
+        }
         return "text";
     }
     return "binary";
@@ -1173,7 +1246,7 @@ fn resource_kind_agrees(declared: &String,
             || detected == "data/json";
     }
     if declared == "image" || declared == "font"
-        || declared == "audio" {
+        || declared == "audio" || declared == "video" {
         var prefix = declared.slice(0, declared.len());
         prefix += "/";
         return detected.len() > prefix.len()

@@ -703,6 +703,9 @@ fn vision_pgm_decode(data: &String) -> Option<VisionImage> {
                 raw = data.byte_at(at + 2 * i) * 256
                     + data.byte_at(at + 2 * i + 1);
             }
+            if raw > maxval {
+                return Option::None;
+            }
             img.pixels[i] = vision_clamp_pixel(
                 (raw * 255 + maxval / 2) / maxval);
             i = i + 1;
@@ -2035,6 +2038,9 @@ fn vision_ppm_decode(data: &String) -> Option<VisionColorImage> {
                 raw = data.byte_at(at + 2 * i) * 256
                     + data.byte_at(at + 2 * i + 1);
             }
+            if raw > maxval {
+                return Option::None;
+            }
             img.pixels[i] = vision_clamp_pixel(
                 (raw * 255 + maxval / 2) / maxval);
             i = i + 1;
@@ -2045,7 +2051,7 @@ fn vision_ppm_decode(data: &String) -> Option<VisionColorImage> {
     var i = 0;
     while i < count {
         let scan = vision_scan_uint(data, pos);
-        if !scan.ok {
+        if !scan.ok || scan.value > maxval {
             return Option::None;
         }
         img.pixels[i] = vision_clamp_pixel(
