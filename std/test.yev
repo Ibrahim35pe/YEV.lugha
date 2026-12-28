@@ -281,7 +281,10 @@ fn assertNear(ctx: &mut TestContext, actual: Float, expected: Float, tolerance: 
     } else {
         expected - actual
     };
-    let ok = tolerance >= 0.0 && actual == actual && expected == expected && diff <= tolerance;
+    // closure57-b: equal infinities are near (diff is
+    // NaN there, so the diff test alone failed them);
+    // NaN still never passes, tolerance must be >= 0.
+    let ok = tolerance >= 0.0 && actual == actual && expected == expected && (actual == expected || diff <= tolerance);
     return test_record(ctx, &"assertNear", ok, &"floats differ beyond tolerance");
 }
 
@@ -422,6 +425,12 @@ fn test_snapshot_name_ok(name: &String) -> Bool {
 }
 
 fn test_snapshot_path(ctx: &TestContext, name: &String) -> String {
+    // closure57-b: the path builder itself refuses a
+    // bad name (""), instead of handing back a
+    // traversal path for callers that skip the check.
+    if !test_snapshot_name_ok(name) {
+        return "";
+    }
     return ctx.snapshot_dir + "/" + name + ".snap";
 }
 
@@ -499,6 +508,12 @@ fn assertSnapshot(ctx: &mut TestContext, name: &String, value: &String) -> Bool 
 }
 
 fn assertSnapshotNear(ctx: &mut TestContext, name: &String, value: &String, similarity_milli: Int) -> Bool {
+    // closure57-b: a similarity outside 0..1000 is a
+    // broken test, not a pass -- a negative threshold
+    // used to accept any snapshot at all.
+    if similarity_milli < 0 || similarity_milli > 1000 {
+        return test_record(ctx, &"assertSnapshot", false, &("bad similarity_milli " + to_string(similarity_milli)));
+    }
     if !test_snapshot_name_ok(name) {
         return test_record(ctx, &"assertSnapshot", false, &("bad snapshot name \"" + name + "\""));
     }
@@ -872,7 +887,16 @@ fn test_percentile_sorted(sorted: &List<Int>, percent: Int) -> Int {
     if sorted.len() == 0 {
         return 0;
     }
-    var rank = (percent * sorted.len() + 99) / 100;
+    // closure57-b: clamp before multiplying -- an
+    // INT_MAX percent trapped instead of meaning p100.
+    var pct = percent;
+    if pct < 0 {
+        pct = 0;
+    }
+    if pct > 100 {
+        pct = 100;
+    }
+    var rank = (pct * sorted.len() + 99) / 100;
     if rank < 1 {
         rank = 1;
     }
@@ -885,20 +909,38 @@ fn test_percentile_sorted(sorted: &List<Int>, percent: Int) -> Int {
 // Statistics over per-sample ns/op values. Pure, so the
 // arithmetic is checkable against a reference exactly.
 fn test_bench_stats(name: &String, per_op_ns: &List<Int>, iterations_per_sample: Int, warmup_iterations: Int, total_ms: Int, checksum: Int) -> BenchmarkResult {
-    let sorted = test_sorted_ints(per_op_ns);
-    var sum = 0;
-    var i = 0;
-    while i < sorted.len() {
-        sum = sum + sorted[i];
-        i = i + 1;
+    // closure57-b: ns/op cannot be negative (a forged
+    // sample used to drag min/mean below zero), and
+    // the mean accumulates quotient/remainder so huge
+    // samples cannot trap the sum.
+    var cleaned: List<Int> = [];
+    var c = 0;
+    while c < per_op_ns.len() {
+        if per_op_ns[c] < 0 {
+            cleaned.push(0);
+        } else {
+            cleaned.push(per_op_ns[c]);
+        }
+        c = c + 1;
     }
+    let sorted = test_sorted_ints(&cleaned);
     var mean = 0;
     var median = 0;
     var min_v = 0;
     var max_v = 0;
     var p95 = 0;
     if sorted.len() > 0 {
-        mean = sum / sorted.len();
+        var quotients = 0;
+        var remainders = 0;
+        var i = 0;
+        while i < sorted.len() {
+            quotients = quotients
+                + sorted[i] / sorted.len();
+            remainders = remainders
+                + sorted[i] % sorted.len();
+            i = i + 1;
+        }
+        mean = quotients + remainders / sorted.len();
         median = test_percentile_sorted(&sorted, 50);
         min_v = sorted[0];
         max_v = sorted[sorted.len() - 1];

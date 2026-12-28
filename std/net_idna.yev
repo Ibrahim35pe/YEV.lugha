@@ -147,7 +147,11 @@ fn ni_punycode_encode(cps: &List<Int>) -> String {
     var basic = 0;
     var i = 0;
     while i < cps.len() {
-        if cps[i] < 0 {
+        // closure57-b: a surrogate or a codepoint past
+        // U+10FFFF is not encodable; it used to produce
+        // punycode that decode then refused.
+        if cps[i] < 0 || cps[i] > 1114111
+            || cps[i] >= 55296 && cps[i] <= 57343 {
             return "";
         }
         if cps[i] < 128 {
@@ -364,7 +368,14 @@ fn ni_map_label(label: &String, transitional: Bool) -> String {
         let cps2 = ni_codepoints(&s);
         i = 0;
         while i < cps2.len() {
-            if cps2[i] == 223 {
+            // closure57-b: an original U+E000/U+E001 must
+            // not collide with the placeholders below (it
+            // used to come back as ß/ς and validate).
+            // Private use is disallowed, so map it to
+            // U+FFFD, which ni_label_error refuses.
+            if cps2[i] == 57344 || cps2[i] == 57345 {
+                protected += text_encode_codepoint(65533);
+            } else if cps2[i] == 223 {
                 protected += text_encode_codepoint(57344);
             } else if cps2[i] == 962 {
                 protected += text_encode_codepoint(57345);
@@ -471,10 +482,18 @@ fn ni_label_error(label: &String, strict: Bool) -> String {
         if strict && cp == 95 {
             return "underscore in label";
         }
-        if cp >= 57344 && cp <= 63743 {
+        // closure57-b: private use in the supplementary
+        // planes (U+F0000..U+FFFFD, U+100000..U+10FFFD)
+        // and the U+FDD0..U+FDEF noncharacters were
+        // accepted; only the BMP private-use block and
+        // the xFFFE/xFFFF noncharacters were refused.
+        if cp >= 57344 && cp <= 63743
+            || cp >= 983040 && cp <= 1048573
+            || cp >= 1048576 && cp <= 1114109 {
             return "private use character in label";
         }
-        if cp == 65533 || cp == 65534 || cp == 65535 || (cp & 65534) == 65534 && cp > 65535 {
+        if cp == 65533 || cp >= 64976 && cp <= 65007
+            || (cp & 65534) == 65534 {
             return "noncharacter in label";
         }
         if cp >= 8203 && cp <= 8207 || cp >= 8234 && cp <= 8238 || cp >= 8288 && cp <= 8292 || cp == 65279 {
@@ -629,13 +648,41 @@ fn ni_to_ascii(domain: &String, options: &NiOptions) -> NiResult {
 }
 
 fn ni_to_unicode(domain: &String, options: &NiOptions) -> NiResult {
+    // closure57-b: "" and junk labels ("a b.._x", a bare
+    // "xn--") used to pass through as ok; ToUnicode
+    // validates like ToAscii, with a single trailing
+    // root dot still allowed.
+    if domain.len() == 0 {
+        return ni_error(&"empty domain");
+    }
     let labels = ni_split_domain(domain);
     var out_labels: List<String> = [];
     var i = 0;
     while i < labels.len() {
         let raw = labels[i];
+        if raw.len() == 0 {
+            if i == labels.len() - 1 && labels.len() > 1 {
+                out_labels.push("");
+                i = i + 1;
+                continue;
+            }
+            return ni_error(&"empty label");
+        }
+        let raw_cps = ni_codepoints(&raw);
+        var j = 0;
+        while j < raw_cps.len() {
+            if raw_cps[j] < 0 {
+                return ni_error(
+                    &"invalid UTF-8 in label");
+            }
+            j = j + 1;
+        }
         let lower = ni_map_label(&raw, true);
-        if lower.len() > 4 && lower.slice(0, 4) == "xn--" {
+        if lower.len() >= 4 && lower.slice(0, 4) == "xn--" {
+            if lower.len() == 4 {
+                return ni_error(
+                    &"A-label has no punycode content");
+            }
             let decoded = ni_punycode_decode(&lower.slice(4, lower.len()));
             if !decoded.ok {
                 return ni_error(&decoded.error);
@@ -650,12 +697,30 @@ fn ni_to_unicode(domain: &String, options: &NiOptions) -> NiResult {
             }
             // Round-trip: re-encoding must reproduce the
             // A-label exactly (case-insensitively).
-            let re = ni_to_ascii(&u_label, options);
+            // closure57-b: re-encode nontransitionally --
+            // ß/ς are valid U-labels, so a transitional
+            // caller option must not make xn--zca fail.
+            var re_options = NiOptions {
+                transitional: false,
+                strict: options.strict,
+                verify_dns_length: options.verify_dns_length
+            };
+            let re = ni_to_ascii(&u_label, &re_options);
             if !re.ok || re.value != lower {
                 return ni_error(&"A-label does not round-trip");
             }
             out_labels.push(u_label);
         } else {
+            // A plain label is validated in its mapped
+            // form (closure57-b); the caller's spelling
+            // is returned unchanged when it is valid.
+            let mapped = ni_map_label(
+                &raw, options.transitional);
+            let err = ni_label_error(
+                &mapped, options.strict);
+            if err.len() > 0 {
+                return ni_error(&err);
+            }
             out_labels.push(ni_copy_str(&raw));
         }
         i = i + 1;

@@ -2220,17 +2220,29 @@ fn mui_measure(app: &MuiApp, id: Int, avail_w: Int,
         if avail_h > 0 && (kind == MUI_SCREEN || kind == MUI_WINDOW) {
             h = avail_h;
         }
-    } else if kind == MUI_NAVIGATION_STACK
-        || kind == MUI_GESTURE_AREA || kind == MUI_DRAG_AREA
+    } else if kind == MUI_NAVIGATION_STACK {
+        // Only the top screen measures (closure57-c):
+        // arrange lays out the top full-size and zeroes
+        // the rest, but measure took the max over every
+        // screen, so a 200x300 screen under a 100x50 top
+        // reserved 200x300 of layout for a 100x50 stack.
+        let children = mui_flow_children(app, id);
+        if children.len() > 0 {
+            let m = mui_measure(
+                app, children[children.len() - 1],
+                avail_w, avail_h);
+            w = m.0;
+            h = m.1;
+        }
+        if avail_w > 0 {
+            w = avail_w;
+        }
+    } else if kind == MUI_GESTURE_AREA || kind == MUI_DRAG_AREA
         || kind == MUI_DROP_ZONE {
         // Gesture/drag/drop arrange through the stack path,
         // so their padding counts in measure too
         // (closure56-c).
-        let padding = if kind == MUI_NAVIGATION_STACK {
-            0
-        } else {
-            app.nodes[at].padding
-        };
+        let padding = app.nodes[at].padding;
         let inner_w = if avail_w > 0 {
             mui_max(avail_w - padding * 2, 0)
         } else {
@@ -3134,8 +3146,33 @@ fn mui_arrange_grid(app: &mut MuiApp, id: Int, x: Int, y: Int,
                     - (cell_x - x - padding) - col_w;
             }
             let m = mui_measure(app, children[j], col_w, 0);
-            mui_arrange(app, children[j], cell_x, cy, col_w, m.1,
-                        depth + 1);
+            // Grid align (closure57-c): align was stored but
+            // ignored -- the default stretch left a 20dp
+            // cell at 20dp beside a 60dp row-mate, and
+            // centre/end placed it at the row top. Stretch
+            // fills the cell; other aligns place the
+            // measured size inside it (start/end logical).
+            let align = app.nodes[at].align;
+            var child_w = col_w;
+            var child_x = cell_x;
+            var child_h = row_h;
+            var child_y = cy;
+            if align != MUI_ALIGN_STRETCH {
+                child_w = mui_min(m.0, col_w);
+                child_h = mui_min(m.1, row_h);
+                if align == MUI_ALIGN_CENTER {
+                    child_x = cell_x + (col_w - child_w) / 2;
+                    child_y = cy + (row_h - child_h) / 2;
+                } else if align == MUI_ALIGN_END {
+                    child_x = if app.rtl { cell_x }
+                        else { cell_x + col_w - child_w };
+                    child_y = cy + row_h - child_h;
+                } else if app.rtl {
+                    child_x = cell_x + col_w - child_w;
+                }
+            }
+            mui_arrange(app, children[j], child_x, child_y,
+                        child_w, child_h, depth + 1);
             j = j + 1;
         }
         cy = cy + row_h + gap;
@@ -3233,10 +3270,35 @@ fn mui_arrange_scroll(app: &mut MuiApp, id: Int, x: Int, y: Int,
     var cy = y + padding - offset;
     i = 0;
     while i < children.len() {
-        let m = mui_measure(app, children[i],
-                            mui_max(w - padding * 2, 0), 0);
-        mui_arrange(app, children[i], x + padding, cy,
-                    mui_max(w - padding * 2, 0), m.1, depth + 1);
+        let inner_w = mui_max(w - padding * 2, 0);
+        let m = mui_measure(app, children[i], inner_w, 0);
+        // Scroll align (closure57-c): every child was
+        // stretched to the viewport width whatever align
+        // said, so ALIGN_START/CENTER scroll content (a
+        // centred short label) hugged the full width.
+        // Same rule as the column: stretch fills, except
+        // fixed-size kinds and explicit preferred widths;
+        // start/end are logical in RTL.
+        let cat = mui_index(app, children[i]);
+        var child_align = app.nodes[at].align;
+        if app.rtl && child_align == MUI_ALIGN_START {
+            child_align = MUI_ALIGN_END;
+        } else if app.rtl && child_align == MUI_ALIGN_END {
+            child_align = MUI_ALIGN_START;
+        }
+        if child_align == MUI_ALIGN_STRETCH
+            && (app.nodes[cat].pref_w > 0
+                || app.nodes[cat].kind == MUI_ICON
+                || app.nodes[cat].kind == MUI_IMAGE
+                || app.nodes[cat].kind == MUI_AVATAR
+                || app.nodes[cat].kind == MUI_BADGE) {
+            child_align = if app.rtl { MUI_ALIGN_END }
+                else { MUI_ALIGN_START };
+        }
+        let cross = mui_align_place(child_align, x + padding,
+                                    inner_w, m.0);
+        mui_arrange(app, children[i], cross.0, cy, cross.1,
+                    m.1, depth + 1);
         cy = cy + m.1 + gap;
         i = i + 1;
     }
@@ -3318,32 +3380,85 @@ fn mui_arrange_wrap(app: &mut MuiApp, id: Int, x: Int, y: Int,
     }
     let padding = app.nodes[at].padding;
     let gap = app.nodes[at].gap;
+    let align = app.nodes[at].align;
+    let justify = app.nodes[at].justify;
     let inner_w = mui_max(w - padding * 2, 0);
     let children = mui_flow_children(app, id);
-    var cx = x + padding;
-    var cy = y + padding;
-    var line_h = 0;
+    // Justify/align per line (closure57-c): both were stored
+    // but ignored, so a centred chip row hugged the start
+    // edge and shorter chips sat at the line top under
+    // ALIGN_CENTER/STRETCH. Group lines first (same wrap
+    // rule as measure), then place each line with the
+    // remainder-exact justification the row uses.
+    var widths: List<Int> = [];
+    var heights: List<Int> = [];
     var i = 0;
     while i < children.len() {
         let m = mui_measure(app, children[i], inner_w, 0);
-        if cx > x + padding && cx + m.0 > x + padding + inner_w {
-            cx = x + padding;
-            cy = cy + line_h + gap;
-            line_h = 0;
-        }
-        var child_x = cx;
-        if app.rtl {
-            child_x = x + w - padding - (cx - x - padding) - m.0;
-        }
-        mui_arrange(app, children[i], child_x, cy, m.0, m.1,
-                    depth + 1);
-        cx = cx + m.0 + gap;
-        line_h = mui_max(line_h, m.1);
+        widths.push(m.0);
+        heights.push(m.1);
         i = i + 1;
+    }
+    var cy = y + padding;
+    var line_h = 0;
+    i = 0;
+    while i < children.len() {
+        var line_end = i;
+        var line_w = 0;
+        line_h = 0;
+        while line_end < children.len() {
+            let need = if line_end > i {
+                gap + widths[line_end]
+            } else {
+                widths[line_end]
+            };
+            if line_end > i && line_w + need > inner_w {
+                break;
+            }
+            line_w = line_w + need;
+            line_h = mui_max(line_h, heights[line_end]);
+            line_end = line_end + 1;
+        }
+        let count = line_end - i;
+        let leftover = mui_max(inner_w - line_w, 0);
+        var cx = x + padding
+            + mui_justify_start(justify, leftover, count);
+        var j = i;
+        while j < line_end {
+            var child_x = cx;
+            if app.rtl {
+                child_x = x + w - padding
+                    - (cx - x - padding) - widths[j];
+            }
+            var child_y = cy;
+            var child_h = heights[j];
+            if align == MUI_ALIGN_STRETCH {
+                child_h = line_h;
+            } else if align == MUI_ALIGN_CENTER {
+                child_y = cy + (line_h - child_h) / 2;
+            } else if align == MUI_ALIGN_END {
+                child_y = cy + line_h - child_h;
+            }
+            mui_arrange(app, children[j], child_x, child_y,
+                        widths[j], child_h, depth + 1);
+            cx = cx + widths[j] + gap
+                + mui_justify_gap_after(justify, leftover,
+                                        count, j - i);
+            j = j + 1;
+        }
+        cy = cy + line_h;
+        i = line_end;
+        if i < children.len() {
+            cy = cy + gap;
+        }
     }
     let at2 = mui_index(app, id);
     app.nodes[at2].content_w = w;
-    app.nodes[at2].content_h = cy + line_h + padding - y;
+    app.nodes[at2].content_h = if children.len() == 0 {
+        padding * 2
+    } else {
+        cy + padding - y
+    };
 }
 fn mui_arrange(app: &mut MuiApp, id: Int, x: Int, y: Int, w: Int,
                h: Int, depth: Int) -> Unit {
@@ -4490,9 +4605,17 @@ fn mui_key(app: &mut MuiApp, key: Int) -> Unit {
     if kind == MUI_SLIDER {
         let step = mui_max(app.nodes[at].step, 1);
         var v = app.nodes[at].value;
-        if key == MUI_KEY_LEFT || key == MUI_KEY_DOWN {
+        // Left/right are visual (closure57-c): in RTL the
+        // thumb sits at the right for the minimum, so Left
+        // must increase -- it decreased, moving the thumb
+        // opposite the key. Up/down stay value directions.
+        if key == MUI_KEY_DOWN
+            || (key == MUI_KEY_LEFT && !app.rtl)
+            || (key == MUI_KEY_RIGHT && app.rtl) {
             v = v - step;
-        } else if key == MUI_KEY_RIGHT || key == MUI_KEY_UP {
+        } else if key == MUI_KEY_UP
+            || (key == MUI_KEY_RIGHT && !app.rtl)
+            || (key == MUI_KEY_LEFT && app.rtl) {
             v = v + step;
         } else {
             return;
@@ -4505,6 +4628,80 @@ fn mui_key(app: &mut MuiApp, key: Int) -> Unit {
                      after);
         }
         return;
+    }
+    // Arrow keys for radio groups, tab bars and pickers
+    // (closure57-c): only Space/Enter worked, so a keyboard
+    // user could focus a radio/tab but never move within
+    // the group. Arrows wrap (the WAI pattern); left/right
+    // swap in RTL for the horizontal groups.
+    if kind == MUI_RADIO || kind == MUI_TAB
+        || kind == MUI_PICKER {
+        var delta = 0;
+        if key == MUI_KEY_DOWN {
+            delta = 1;
+        } else if key == MUI_KEY_UP {
+            delta = 0 - 1;
+        } else if key == MUI_KEY_RIGHT {
+            delta = if app.rtl { 0 - 1 } else { 1 };
+        } else if key == MUI_KEY_LEFT {
+            delta = if app.rtl { 1 } else { 0 - 1 };
+        }
+        if delta != 0 {
+            if kind == MUI_PICKER {
+                let count = app.nodes[at].item_count;
+                if count > 0 {
+                    let next = mui_clamp(
+                        app.nodes[at].value + delta, 0,
+                        count - 1);
+                    let _ = mui_picker_select(
+                        app, app.focus_id, next);
+                }
+                return;
+            }
+            var group: List<Int> = [];
+            var gi = 0;
+            while gi < app.nodes.len() {
+                let member = if kind == MUI_RADIO {
+                    app.nodes[gi].kind == MUI_RADIO
+                        && app.nodes[gi].group_id
+                            == app.nodes[at].group_id
+                } else {
+                    app.nodes[gi].kind == MUI_TAB
+                        && app.nodes[gi].parent
+                            == app.nodes[at].parent
+                };
+                if member
+                    && mui_is_effectively_enabled(
+                        app, app.nodes[gi].id)
+                    && mui_is_shown(app, app.nodes[gi].id) {
+                    group.push(app.nodes[gi].id);
+                }
+                gi = gi + 1;
+            }
+            if group.len() > 0 {
+                var pos = 0;
+                gi = 0;
+                while gi < group.len() {
+                    if group[gi] == app.focus_id {
+                        pos = gi;
+                    }
+                    gi = gi + 1;
+                }
+                var next_pos = (pos + delta) % group.len();
+                if next_pos < 0 {
+                    next_pos = next_pos + group.len();
+                }
+                let next_id = group[next_pos];
+                mui_set_focus(app, next_id);
+                let nat = mui_index(app, next_id);
+                mui_activate(app, next_id,
+                             app.nodes[nat].x
+                                 + app.nodes[nat].w / 2,
+                             app.nodes[nat].y
+                                 + app.nodes[nat].h / 2);
+            }
+            return;
+        }
     }
     if key == MUI_KEY_SPACE || key == MUI_KEY_ENTER {
         let cx = app.nodes[at].x + app.nodes[at].w / 2;
@@ -4529,12 +4726,49 @@ fn mui_insert_text(app: &mut MuiApp, id: Int, codepoint: Int) -> Unit {
              app.nodes[at].text.len());
 }
 // Type a whole string into the focused field, codepoint by
-// codepoint (Arabic included; closure fix).
+// codepoint (Arabic included; closure fix). Pasted text is
+// text, not keystrokes (closure57-c): routing it through
+// mui_key turned a tab in the paste into focus-next (the
+// rest of the paste typed into the next widget), dropped
+// newlines in a textarea, and let an escape byte blur the
+// field. Into a text entry, printable codepoints insert
+// directly; a textarea keeps newlines (CRLF as one) and
+// tabs, a single-line field strips them like a browser
+// paste; other controls are dropped. With no text entry
+// focused the old keystroke path remains.
 fn mui_type_text(app: &mut MuiApp, text: &String) -> Unit {
+    let at = mui_index(app, app.focus_id);
+    if at < 0 || !mui_is_text_entry_kind(app.nodes[at].kind)
+        || !mui_is_effectively_enabled(app, app.focus_id)
+        || !mui_is_shown(app, app.focus_id) {
+        let cps = gfx_utf8_decode(text);
+        var i = 0;
+        while i < cps.len() {
+            mui_key(app, cps[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let multiline = app.nodes[at].kind == MUI_TEXTAREA;
     let cps = gfx_utf8_decode(text);
     var i = 0;
     while i < cps.len() {
-        mui_key(app, cps[i]);
+        let cp = cps[i];
+        if cp == 13 || cp == 10 {
+            if multiline {
+                mui_insert_text(app, app.focus_id, 10);
+            }
+            if cp == 13 && i + 1 < cps.len()
+                && cps[i + 1] == 10 {
+                i = i + 1;
+            }
+        } else if cp == 9 {
+            if multiline {
+                mui_insert_text(app, app.focus_id, 9);
+            }
+        } else if cp >= 32 && cp != 127 {
+            mui_insert_text(app, app.focus_id, cp);
+        }
         i = i + 1;
     }
 }
@@ -5656,21 +5890,30 @@ fn mui_fit_text_tail(app: &MuiApp, text: &String, style: Int,
         starts.push(at);
         at = gfx_text_cluster_end(&cps, at);
     }
+    // Linear scan, not binary search (closure57-c):
+    // candidate width is not monotonic in kept clusters --
+    // prepending a lam before a kept alef forms the
+    // ligature and can make a longer tail narrower, so
+    // binary search could settle on a shorter tail than
+    // fits. Stop once the overflow exceeds one lam
+    // advance, past which no longer tail fits again.
+    let scale = mui_render_scale_milli(app, style);
+    let budget = mui_dp_to_px(app, max_w);
+    let slack = gfx_measure_text_milli(&"ل", scale) + 1;
     var lo = 0;
-    var hi = starts.len();
-    while lo < hi {
-        let mid = (lo + hi + 1) / 2;
-        let from = if mid == 0 {
-            cps.len()
-        } else {
-            starts[starts.len() - mid]
-        };
+    var kept = 1;
+    while kept <= starts.len() {
+        let from = starts[starts.len() - kept];
         let cand = ellipsis + text.slice(
             mui_cp_byte_offset(text, from), text.len());
-        if mui_text_fits_px(app, &cand, style, 400, max_w) {
-            lo = mid;
-        } else {
-            hi = mid - 1;
+        let cand_w = gfx_measure_text_milli(&cand, scale);
+        if cand_w <= budget {
+            lo = kept;
+        } else if cand_w > budget + slack {
+            kept = starts.len() + 1;
+        }
+        if kept <= starts.len() {
+            kept = kept + 1;
         }
     }
     let from = if lo == 0 {
@@ -5971,7 +6214,10 @@ fn mui_fill_rounded_dp(app: &MuiApp, canvas: &mut GfxCanvas,
         return;
     }
     var r = mui_dp_to_px(app, radius_dp);
-    r = mui_clamp(r, 0, mui_min(pw, ph) / 2);
+    // No integer half clamp (closure57-c): min/2 truncated
+    // the radius of an odd-sized pill (3px wide, radius 2
+    // became 1 instead of the true 1.5 the gfx SDF keeps).
+    r = mui_max(r, 0);
     if r <= 0 {
         canvas.fill_rect(px, py, pw, ph, color);
         return;
@@ -5997,7 +6243,10 @@ fn mui_stroke_rounded_dp(app: &MuiApp, canvas: &mut GfxCanvas,
         return;
     }
     var r = mui_dp_to_px(app, radius_dp);
-    r = mui_clamp(r, 0, mui_min(pw, ph) / 2);
+    // No integer half clamp (closure57-c): min/2 truncated
+    // the radius of an odd-sized pill (3px wide, radius 2
+    // became 1 instead of the true 1.5 the gfx SDF keeps).
+    r = mui_max(r, 0);
     if r <= 0 {
         canvas.draw_rect(px, py, pw, ph, color, t);
         return;
@@ -6005,6 +6254,15 @@ fn mui_stroke_rounded_dp(app: &MuiApp, canvas: &mut GfxCanvas,
     if t * 2 >= mui_min(pw, ph) {
         gfx_fill_rounded_rect(canvas, px, py, pw, ph, r, color,
                               255);
+        return;
+    }
+    if pw < 2 * r || ph < 2 * r {
+        // Narrow box: the left/right corner bands overlap
+        // and blend the centre column twice (closure57-c,
+        // the mui twin of the gfx fill defect). The gfx
+        // per-pixel stroke covers each pixel once.
+        gfx_stroke_rounded_rect_alpha(canvas, px, py, pw, ph,
+                                      r, color, t, 255);
         return;
     }
     let r_mille = gfx_rounded_rect_radius_mille(pw, ph, r);
@@ -6327,7 +6585,15 @@ fn mui_chart_color(app: &MuiApp, index: Int) -> Int {
         return if app.dark { gfx_rgb(74, 222, 128) }
                else { gfx_rgb(22, 163, 74) };
     }
-    if slot == 2 { return gfx_rgb(234, 179, 8); }
+    if slot == 2 {
+        // Amber-600 in light themes (closure57-c): the
+        // yellow-500 sat at 1.92:1 on the light surface,
+        // under the 3:1 non-text floor every other series
+        // colour meets; on the dark surface it is 8.1:1
+        // and stays.
+        return if app.dark { gfx_rgb(234, 179, 8) }
+            else { gfx_rgb(217, 119, 6) };
+    }
     if slot == 3 { return app.scheme.error; }
     if slot == 4 {
         return if app.dark { gfx_rgb(192, 132, 252) }
@@ -9491,8 +9757,14 @@ fn mui_canvas_composite(app: &MuiApp, reg: &MuiCanvasRegistry,
                 // closure50-c seam fix this path missed):
                 // converting w alone at density 2625 left a
                 // 1px gap after a 10dp canvas at x=10dp.
-                canvas.blit_scaled(
-                    &reg.canvases[i],
+                // Smooth resample (closure57-c): nearest
+                // blit_scaled aliased a downscaled canvas
+                // node -- an 8x8 checkerboard in a 2dp node
+                // read solid black instead of the true
+                // 128 grey, and photo-like canvas content
+                // shimmered at fractional density.
+                gfx_blit_scaled_smooth(
+                    canvas, &reg.canvases[i],
                     mui_dp_to_px(app, app.nodes[at].x),
                     mui_dp_to_px(app, app.nodes[at].y),
                     mui_max(mui_dp_edge_px(

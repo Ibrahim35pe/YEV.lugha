@@ -463,6 +463,27 @@ fn photo_library_set_access(lib: &mut PhotoLibrary,
 fn photo_can_read_all(lib: &PhotoLibrary) -> Bool {
     return lib.access == PHOTO_ACCESS_FULL;
 }
+// closure57-b: readable means limited or full. The
+// add/remove/select paths tested only `== NONE`, so a
+// forged access level (999) read and wrote freely.
+fn photo_access_readable(lib: &PhotoLibrary) -> Bool {
+    return lib.access == PHOTO_ACCESS_LIMITED
+        || lib.access == PHOTO_ACCESS_FULL;
+}
+// closure57-b: byte totals saturate instead of
+// trapping -- two valid records can each claim
+// INT_MAX bytes, and their sum is not representable.
+fn photo_add_saturating(a: Int, b: Int) -> Int {
+    let maxv = 9223372036854775807;
+    let minv = 0 - maxv - 1;
+    if b > 0 && a > maxv - b {
+        return maxv;
+    }
+    if b < 0 && a < minv - b {
+        return minv;
+    }
+    return a + b;
+}
 fn photo_find(lib: &PhotoLibrary, id: &String) -> Int {
     var i = 0;
     while i < lib.photos.len() {
@@ -490,7 +511,7 @@ fn photo_find_hash(lib: &PhotoLibrary, hash: &String) -> Int {
 // Refused with no access, when invalid, on duplicate id, and on
 // duplicate content hash (same photo imported twice).
 fn photo_add(lib: &mut PhotoLibrary, meta: PhotoMeta) -> Int {
-    if lib.access == PHOTO_ACCESS_NONE {
+    if !photo_access_readable(lib) {
         return PHOTO_DENIED;
     }
     if !photo_is_valid(&meta) {
@@ -506,7 +527,7 @@ fn photo_add(lib: &mut PhotoLibrary, meta: PhotoMeta) -> Int {
     return PHOTO_OK;
 }
 fn photo_remove(lib: &mut PhotoLibrary, id: &String) -> Int {
-    if lib.access == PHOTO_ACCESS_NONE {
+    if !photo_access_readable(lib) {
         return PHOTO_DENIED;
     }
     let at = photo_find(lib, id);
@@ -523,16 +544,29 @@ fn photo_total_bytes(lib: &PhotoLibrary) -> Int {
     var total = 0;
     var i = 0;
     while i < lib.photos.len() {
-        total = total + lib.photos[i].bytes;
+        total = photo_add_saturating(
+            total, lib.photos[i].bytes);
         i = i + 1;
     }
     return total;
 }
 fn photo_average_bytes(lib: &PhotoLibrary) -> Int {
-    if lib.photos.len() == 0 {
+    let n = lib.photos.len();
+    if n == 0 {
         return 0;
     }
-    return photo_total_bytes(lib) / lib.photos.len();
+    // closure57-b: quotient/remainder accumulation, so
+    // the mean of two INT_MAX records is INT_MAX, not
+    // a trap (and not saturated-total / n either).
+    var quotients = 0;
+    var remainders = 0;
+    var i = 0;
+    while i < n {
+        quotients = quotients + lib.photos[i].bytes / n;
+        remainders = remainders + lib.photos[i].bytes % n;
+        i = i + 1;
+    }
+    return quotients + remainders / n;
 }
 fn photo_ids_by_tag(lib: &PhotoLibrary,
                     tag: &String) -> List<String> {
@@ -657,7 +691,7 @@ fn photo_selection_contains(sel: &PhotoSelection,
 // selecting from it is PHOTO_DENIED even for a held record.
 fn photo_select(sel: &mut PhotoSelection, lib: &PhotoLibrary,
                 id: &String) -> Int {
-    if lib.access == PHOTO_ACCESS_NONE {
+    if !photo_access_readable(lib) {
         return PHOTO_DENIED;
     }
     if photo_find(lib, id) < 0 {
@@ -698,9 +732,23 @@ fn photo_selection_bytes(sel: &PhotoSelection,
     var total = 0;
     var i = 0;
     while i < sel.ids.len() {
-        let at = photo_find(lib, &sel.ids[i]);
-        if at >= 0 {
-            total = total + lib.photos[at].bytes;
+        // closure57-b: a forged selection holding one id
+        // twice counted its bytes twice; count it once,
+        // and saturate like photo_total_bytes.
+        var seen = false;
+        var j = 0;
+        while j < i {
+            if sel.ids[j] == sel.ids[i] {
+                seen = true;
+            }
+            j = j + 1;
+        }
+        if !seen {
+            let at = photo_find(lib, &sel.ids[i]);
+            if at >= 0 {
+                total = photo_add_saturating(
+                    total, lib.photos[at].bytes);
+            }
         }
         i = i + 1;
     }
@@ -983,20 +1031,42 @@ fn photo_exif_valid(e: &PhotoExif) -> Bool {
 // Degrees/minutes/seconds to microdegrees (EXIF GPS rationals
 // arrive as DMS); hemisphere sign applied by the caller via
 // negative degrees or the ref helpers below.
+// closure57-b: components are validated -- |degrees|
+// <= 180, minutes/seconds milli in 0..59999, and the
+// total within 180 degrees. Invalid input returns
+// 999999999, a value photo_exif_valid refuses, instead
+// of a plausible coordinate (90 minutes used to fold
+// silently into the degrees; INT_MIN trapped).
 fn photo_dms_to_microdeg(degrees: Int, minutes_milli: Int,
         seconds_milli: Int) -> Int {
+    if degrees < 0 - 180 || degrees > 180
+        || minutes_milli < 0 || minutes_milli > 59999
+        || seconds_milli < 0 || seconds_milli > 59999 {
+        return 999999999;
+    }
     var sign = 1;
     var d = degrees;
     if d < 0 {
         sign = 0 - 1;
         d = 0 - d;
     }
+    if d == 180 && (minutes_milli > 0
+        || seconds_milli > 0) {
+        return 999999999;
+    }
     let total = d * 3600000 + minutes_milli * 60
         + seconds_milli;
     // total is milli-arcseconds; microdegrees = total / 3.6
     return sign * (total * 10 / 36);
 }
+// closure57-b: |microdeg| > 180 degrees (INT_MIN
+// included, which trapped on negation) gives the
+// empty list, like photo_orient_point's invalid case.
 fn photo_microdeg_to_dms(microdeg: Int) -> List<Int> {
+    if microdeg < 0 - 180000000
+        || microdeg > 180000000 {
+        return [];
+    }
     var sign = 1;
     var value = microdeg;
     if value < 0 {
@@ -1025,6 +1095,16 @@ fn photo_gps_ref_lon(microdeg: Int) -> String {
 // radius), for "photos near here" planning.
 fn photo_gps_distance_m(lat1: Int, lon1: Int, lat2: Int,
         lon2: Int) -> Int {
+    // closure57-b: out-of-range coordinates return -1
+    // (a latitude of 999 degrees used to yield a
+    // plausible-looking distance; extreme longitudes
+    // trapped in lon2 - lon1).
+    if lat1 < 0 - 90000000 || lat1 > 90000000
+        || lat2 < 0 - 90000000 || lat2 > 90000000
+        || lon1 < 0 - 180000000 || lon1 > 180000000
+        || lon2 < 0 - 180000000 || lon2 > 180000000 {
+        return 0 - 1;
+    }
     let to_rad = 3.141592653589793 / 180000000.0;
     let phi1 = toFloat(lat1) * to_rad;
     let phi2 = toFloat(lat2) * to_rad;
@@ -1189,7 +1269,7 @@ fn photo_access_action_name(action: Int) -> String {
 // back when access returns.
 fn photo_selection_prune(sel: &mut PhotoSelection,
                          lib: &PhotoLibrary) -> Int {
-    if lib.access == PHOTO_ACCESS_NONE {
+    if !photo_access_readable(lib) {
         return 0 - 1;
     }
     var kept: List<String> = [];
@@ -1225,7 +1305,7 @@ fn photo_selection_prune(sel: &mut PhotoSelection,
 // report -- the user deselected everything -- and removes all.
 fn photo_library_retain(lib: &mut PhotoLibrary,
                         ids: &List<String>) -> Int {
-    if lib.access == PHOTO_ACCESS_NONE {
+    if !photo_access_readable(lib) {
         return 0 - 1;
     }
     var i = 0;
@@ -1270,11 +1350,31 @@ fn photo_library_retain(lib: &mut PhotoLibrary,
 // empty plan means the library already fits; a negative quota
 // is invalid input and also plans nothing -- a quota bug must
 // not become a delete-everything plan.
+// closure57-b: does the kept suffix order[from..]
+// exceed the quota, counting past INT_MAX? A saturated
+// total of INT_MAX cannot tell "exactly INT_MAX" from
+// "more than INT_MAX", and the evict plan stopped
+// early (or never started) in the second case.
+fn photo_kept_exceeds_quota(lib: &PhotoLibrary,
+        order: &List<Int>, from: Int,
+        quota_bytes: Int) -> Bool {
+    let maxv = 9223372036854775807;
+    var acc = 0;
+    var k = from;
+    while k < order.len() {
+        let b = lib.photos[order[k]].bytes;
+        if b > 0 && acc > maxv - b {
+            return true;
+        }
+        acc = photo_add_saturating(acc, b);
+        k = k + 1;
+    }
+    return acc > quota_bytes;
+}
 fn photo_evict_plan(lib: &PhotoLibrary,
                     quota_bytes: Int) -> List<String> {
     var plan: List<String> = [];
-    var remaining = photo_total_bytes(lib);
-    if quota_bytes >= 0 && remaining > quota_bytes {
+    if quota_bytes >= 0 {
     var order: List<Int> = [];
     var i = 0;
     while i < lib.photos.len() {
@@ -1299,9 +1399,10 @@ fn photo_evict_plan(lib: &PhotoLibrary,
         a = a + 1;
     }
     var j = 0;
-    while j < order.len() && remaining > quota_bytes {
+    while j < order.len()
+        && photo_kept_exceeds_quota(
+            lib, &order, j, quota_bytes) {
         plan.push(photo_copy(&lib.photos[order[j]].id));
-        remaining = remaining - lib.photos[order[j]].bytes;
         j = j + 1;
     }
     }
