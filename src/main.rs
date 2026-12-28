@@ -754,6 +754,7 @@ fn rename_stmt(s: &mut ast::Stmt, map: &RenameMap, bound: &mut Vec<String>) {
         }
         ast::Stmt::ForEach {
             name,
+            pattern,
             iter,
             body,
             invariants,
@@ -767,9 +768,15 @@ fn rename_stmt(s: &mut ast::Stmt, map: &RenameMap, bound: &mut Vec<String>) {
             if let Some(e) = variant {
                 rename_expr(e, map, bound);
             }
-            bound.push(name.clone());
+            // Closure63-a: pattern bindings are bound
+            // in the body, not renamed imports.
+            let saved = bound.len();
+            match pattern {
+                Some(pat) => bound.extend(pat.binding_names()),
+                None => bound.push(name.clone()),
+            }
             rename_block(body, map, bound);
-            bound.pop();
+            bound.truncate(saved);
         }
         ast::Stmt::LetTuple { names, value, .. } => {
             rename_expr(value, map, bound);
@@ -2791,6 +2798,7 @@ fn visit_plain_refs_stmt(
         }
         ast::Stmt::ForEach {
             name,
+            pattern,
             iter,
             body,
             invariants,
@@ -2804,9 +2812,13 @@ fn visit_plain_refs_stmt(
             if let Some(variant) = variant {
                 visit_plain_refs_expr(variant, bound, visit);
             }
-            bound.push(name.clone());
+            let saved = bound.len();
+            match pattern {
+                Some(pat) => bound.extend(pat.binding_names()),
+                None => bound.push(name.clone()),
+            }
             visit_plain_refs_block(body, bound, visit);
-            bound.pop();
+            bound.truncate(saved);
         }
         ast::Stmt::GuardLet {
             name, value, els, ..

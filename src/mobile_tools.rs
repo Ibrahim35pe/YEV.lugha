@@ -1038,7 +1038,30 @@ fn android_manifest_version(cfg: &MobileConfig, version_code: u32, version_name:
     // location_approximate both emit COARSE); emit each
     // Android permission once.
     let mut emitted_android_perms = BTreeSet::new();
-    for perm in dedup_permissions(cfg) {
+    // closure63-d: BLE scan results are location-gated
+    // on both sides of API 31. Pre-31 the session
+    // returns PERMISSION_DENIED unless a location
+    // grant exists (YevHardwareSessions closure58-d),
+    // and from 31 BLUETOOTH_SCAN without the
+    // neverForLocation assertion still requires
+    // ACCESS_FINE_LOCATION for results -- so a
+    // declared-"bluetooth"-only app could never sight
+    // anything on any API, with no grantable path.
+    // When (and only when) no location permission is
+    // declared: assert neverForLocation on the scan
+    // permission and emit the legacy fine-location
+    // grant capped at API 30. An app that declares
+    // location keeps the uncapped grant and no
+    // assertion, so beacon-derived location stays
+    // possible for it.
+    let declared = dedup_permissions(cfg);
+    let declares_location = declared.iter().any(|p| {
+        matches!(
+            normalize_permission(&p.name).as_str(),
+            "location" | "location_precise" | "location_approximate" | "background_location"
+        )
+    });
+    for perm in declared {
         let Some(info) = permission_info(&perm.name) else {
             continue;
         };
@@ -1070,12 +1093,26 @@ fn android_manifest_version(cfg: &MobileConfig, version_code: u32, version_name:
                 "android.permission.USE_FINGERPRINT" => " android:maxSdkVersion=\"27\"",
                 _ => "",
             };
+            let scan_flags =
+                if *android_perm == "android.permission.BLUETOOTH_SCAN" && !declares_location {
+                    " android:usesPermissionFlags=\"neverForLocation\""
+                } else {
+                    ""
+                };
             out.push_str(&format!(
-                "    <!-- {}: {} -->\n    <uses-permission android:name=\"{}\"{max_sdk} />\n",
+                "    <!-- {}: {} -->\n    <uses-permission android:name=\"{}\"{max_sdk}{scan_flags} />\n",
                 xml_comment(&perm.name),
                 xml_comment(perm.reason.trim()),
                 android_perm
             ));
+            if *android_perm == "android.permission.BLUETOOTH_SCAN"
+                && !declares_location
+                && emitted_android_perms.insert("android.permission.ACCESS_FINE_LOCATION")
+            {
+                out.push_str(
+                    "    <!-- bluetooth: legacy (pre-API 31) BLE scan results need a location grant; capped at API 30, neverForLocation asserted above. -->\n    <uses-permission android:name=\"android.permission.ACCESS_FINE_LOCATION\" android:maxSdkVersion=\"30\" />\n",
+                );
+            }
         }
     }
     for feature in android_features(cfg) {
@@ -1105,8 +1142,17 @@ fn android_manifest_version(cfg: &MobileConfig, version_code: u32, version_name:
     // or a stylus/touchscreen change recreated the
     // activity the same way. All three are API 1
     // configChanges values, safe at minSdk 21.
+    // closure63-d: colorMode (wide-gamut/HDR display
+    // change), grammaticalGender (API 34 locale
+    // preference) and fontWeightAdjustment (API 31
+    // bold-text toggle -- the very fact YevActivity
+    // reads for OS_BOLD_TEXT in onConfigurationChanged,
+    // which never fired because the activity was
+    // recreated instead) were still missing. With
+    // them the list is the complete SDK configChanges
+    // flag set (attrs_manifest.xml, android-34).
     out.push_str(&format!(
-        "        <activity android:name=\"{}.YevActivity\"\n            android:exported=\"true\"\n            android:launchMode=\"singleTop\"\n            android:windowLayoutInDisplayCutoutMode=\"shortEdges\"\n            android:windowSoftInputMode=\"adjustResize\"\n            android:configChanges=\"orientation|keyboardHidden|keyboard|navigation|touchscreen|mcc|mnc|screenSize|density|uiMode|locale|layoutDirection|fontScale|screenLayout|smallestScreenSize\">\n            <meta-data android:name=\"android.app.lib_name\"\n                android:value=\"yev\" />\n            <intent-filter>\n                <action android:name=\"android.intent.action.VIEW\" />\n                <category android:name=\"android.intent.category.DEFAULT\" />\n                <category android:name=\"android.intent.category.BROWSABLE\" />\n                <data android:scheme=\"{}\" android:host=\"app\" />\n            </intent-filter>\n            <intent-filter>\n                <action android:name=\"android.intent.action.SEND\" />\n                <category android:name=\"android.intent.category.DEFAULT\" />\n                <data android:mimeType=\"text/plain\" />\n            </intent-filter>\n        </activity>\n",
+        "        <activity android:name=\"{}.YevActivity\"\n            android:exported=\"true\"\n            android:launchMode=\"singleTop\"\n            android:windowLayoutInDisplayCutoutMode=\"shortEdges\"\n            android:windowSoftInputMode=\"adjustResize\"\n            android:configChanges=\"orientation|keyboardHidden|keyboard|navigation|touchscreen|mcc|mnc|screenSize|density|uiMode|locale|layoutDirection|fontScale|screenLayout|smallestScreenSize|colorMode|grammaticalGender|fontWeightAdjustment\">\n            <meta-data android:name=\"android.app.lib_name\"\n                android:value=\"yev\" />\n            <intent-filter>\n                <action android:name=\"android.intent.action.VIEW\" />\n                <category android:name=\"android.intent.category.DEFAULT\" />\n                <category android:name=\"android.intent.category.BROWSABLE\" />\n                <data android:scheme=\"{}\" android:host=\"app\" />\n            </intent-filter>\n            <intent-filter>\n                <action android:name=\"android.intent.action.SEND\" />\n                <category android:name=\"android.intent.category.DEFAULT\" />\n                <data android:mimeType=\"text/plain\" />\n            </intent-filter>\n        </activity>\n",
         xml_escape(app_id),
         xml_escape(&android_scheme(cfg))
     ));
@@ -6534,6 +6580,46 @@ mod tests {
             toml_string_list("[\"\\u0645\", 'x']"),
             vec!["م".to_string(), "x".to_string()]
         );
+    }
+
+    #[test]
+    fn closure63d_bluetooth_scan_location_and_config_changes() {
+        // Bluetooth-only: neverForLocation asserted and
+        // the legacy fine-location grant capped at 30,
+        // so scan results are grantable on every API.
+        let cfg = parse_mobile_config(
+            "[package]\nname = \"x\"\n\n[mobile]\nid = \"com.example.x\"\nplatforms = [\"android\"]\nmin_android = 21\ntarget_android = 34\n\n[mobile.permissions]\nbluetooth = \"Find nearby devices.\"\n",
+        )
+        .unwrap();
+        let manifest = android_manifest_version(&cfg, 1, "1.0");
+        assert!(
+            manifest.contains("BLUETOOTH_SCAN\" android:usesPermissionFlags=\"neverForLocation\"")
+        );
+        assert_eq!(
+            manifest
+                .matches("android.permission.ACCESS_FINE_LOCATION")
+                .count(),
+            1
+        );
+        assert!(manifest.contains("ACCESS_FINE_LOCATION\" android:maxSdkVersion=\"30\""));
+        // Complete configChanges flag set.
+        assert!(manifest
+            .contains("smallestScreenSize|colorMode|grammaticalGender|fontWeightAdjustment"));
+        // Bluetooth + location: no assertion, and the
+        // location grant stays uncapped (exactly once).
+        let cfg = parse_mobile_config(
+            "[package]\nname = \"x\"\n\n[mobile]\nid = \"com.example.x\"\nplatforms = [\"android\"]\nmin_android = 21\ntarget_android = 34\n\n[mobile.permissions]\nbluetooth = \"Find nearby devices.\"\nlocation = \"Show where you are.\"\n",
+        )
+        .unwrap();
+        let manifest = android_manifest_version(&cfg, 1, "1.0");
+        assert!(!manifest.contains("neverForLocation"));
+        assert_eq!(
+            manifest
+                .matches("android.permission.ACCESS_FINE_LOCATION")
+                .count(),
+            1
+        );
+        assert!(!manifest.contains("ACCESS_FINE_LOCATION\" android:maxSdkVersion"));
     }
 
     #[test]
