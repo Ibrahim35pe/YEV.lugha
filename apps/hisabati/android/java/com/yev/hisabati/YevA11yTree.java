@@ -122,8 +122,14 @@ public final class YevA11yTree {
         if (encoded == null || encoded.length() == 0) {
             return tree;
         }
-        String[] lines = encoded.split("\n");
-        for (int i = 0; i < lines.length; i++) {
+        // closure57-d: split("\n") materialised every
+        // line before the node cap below could stop the
+        // loop, so an unbounded list screen allocated an
+        // array (and a String per line) for the whole
+        // tree on a binder thread. Walk lines in place
+        // and stop at the cap.
+        int pos = 0;
+        while (pos <= encoded.length()) {
             // closure53-d: cap the node count. The encoded
             // tree is app-generated, but an unbounded list
             // screen parsed/held without limit on a binder
@@ -132,7 +138,12 @@ public final class YevA11yTree {
             if (tree.nodes.size() >= 8192) {
                 break;
             }
-            Node node = parseLine(lines[i]);
+            int nl = encoded.indexOf('\n', pos);
+            String line = nl < 0
+                ? encoded.substring(pos)
+                : encoded.substring(pos, nl);
+            pos = nl < 0 ? encoded.length() + 1 : nl + 1;
+            Node node = parseLine(line);
             if (node == null || node.index < 0) {
                 // closure54-d: a negative index collides
                 // with HOST_VIEW_ID (-1) and addChild(-1)

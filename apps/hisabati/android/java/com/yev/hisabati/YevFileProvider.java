@@ -104,6 +104,13 @@ public final class YevFileProvider extends ContentProvider {
             java.util.HashSet<String> seen =
                 new java.util.HashSet<String>();
             for (String column : columns) {
+                // closure57-d: once the cap is full every
+                // further column is dropped anyway; stop
+                // hashing a caller-supplied array that can
+                // hold tens of thousands of entries.
+                if (kept.size() >= 128) {
+                    break;
+                }
                 // closure55-d: duplicate columns made
                 // MatrixCursor throw, crashing the
                 // provider query; keep each once.
