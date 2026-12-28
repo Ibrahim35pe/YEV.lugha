@@ -102,7 +102,11 @@ visibility     = "pub" | "protected" | "private" ;
    is the checked `downcast::<T>(v) -> Result<T, Base>` with
    `is_a::<T>(&v) -> Bool` and `class_name(&v) -> String`.
    The keywords above are contextual identifiers. *)
-type_alias     = "type" ident "=" type ";" ;
+type_alias     = "type" ident type_params [ where_clause ] "=" type
+               [ where_clause ] ";" ;
+(* closure63-a: generic aliases (`type Box<T> = List<T>;`)
+   expand transparently at each use; parameter bounds are
+   checked at the use, arity and cycles are diagnosed. *)
 type_params    = [ "<" ident [ ":" ident ] { "," ident [ ":" ident ] } ">" ] ;
 generic_type   = ident "<" type { "," type } ">" ;
 tuple_type     = "(" [ type { "," type } ] ")" ;
@@ -114,7 +118,10 @@ try_expr       = postfix_expr "?" ;
 compound_assign= place ( "+=" | "-=" | "*=" | "/=" | "%=" ) expr ";" ;
 loop_stmt      = "loop" block ;
 for_stmt_ext   = "for" ident "in" expr ( ".." | "..=" ) expr block
-               | "for" ident "in" expr block ;
+               | "for" ( ident | pattern ) "in" expr block ;
+(* closure63-a: `for (a, b) in pairs` / `for Point { x, y } in
+   points` destructure each element like a one-arm match; the
+   pattern must be exhaustive over the element type. *)
 (* Contracts (chapter 12, docs/CONTRACTS.md): clauses sit
    between a signature and its body (or ";" for abstract/
    trait methods); class and loop invariants and the loop
@@ -127,8 +134,8 @@ class_invariant = "invariant" expr [ ";" ] ;
 loop_clause    = "invariant" expr | "variant" expr ;
 while_ext      = "while" expr { loop_clause } block ;
 loop_ext       = "loop" { loop_clause } block ;
-for_ext        = "for" ident "in" expr [ ( ".." | "..=" ) expr ]
-                 { loop_clause } block ;
+for_ext        = "for" ( ident | pattern ) "in" expr
+                 [ ( ".." | "..=" ) expr ] { loop_clause } block ;
 let_tuple      = ( "let" | "var" ) "(" ident { "," ident } ")" "=" expr ";" ;
 arm_ext        = pattern { "|" pattern } [ "if" expr ] "=>" ( expr | block ) ;
 tuple_pattern  = "(" pattern { "," pattern } ")" ;

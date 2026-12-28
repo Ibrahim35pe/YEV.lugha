@@ -36,6 +36,15 @@ boxed=42
 first=a
 ```
 
+Type aliases can be generic too: `type Box<T> = List<T>;`
+makes `Box<Int>` exactly `List<Int>` everywhere a type is
+written, including inside other generic types and function
+signatures. Alias parameters may carry bounds
+(`type Speakers<T: Speak> = List<T>;`, or a `where` clause),
+checked at each use; a bare `Box` without type arguments, a
+wrong number of arguments, and a cyclic alias are compile
+errors.
+
 `?T` is shorthand for `Option<T>`. Generic classes can be extended
 (`class IntBox extends Box<Int>`, `class Square<T> extends
 Shape<T>`), nested (`Box<Box<Int>>`) and used heterogeneously

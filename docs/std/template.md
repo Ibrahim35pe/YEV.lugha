@@ -139,7 +139,7 @@ Hello YEV!
 
 ## Functions
 
-122 top-level functions. Methods on the types above are documented by their declarations in `std/template.yev` and by `yevc doc std/template.yev`.
+128 top-level functions. Methods on the types above are documented by their declarations in `std/template.yev` and by `yevc doc std/template.yev`.
 
 ```text
 fn tpl_make(kind: Int) -> TplValue
@@ -158,6 +158,7 @@ fn tpl_from_strings(values: &List<String>) -> TplValue
 fn tpl_from_ints(values: &List<Int>) -> TplValue
 fn tpl_kind_name(kind: Int) -> String
 fn tpl_join_pieces(parts: &List<String>) -> String
+fn tpl_bytes_eq_at(s: &String, at: Int, prefix: &String) -> Bool
 fn tpl_trim(s: &String) -> String
 fn tpl_escape_html(s: &String) -> String
 fn tpl_int_to_string(n: Int) -> String
@@ -227,6 +228,11 @@ fn tpl_call_builtin(ctx: &mut TplRenderCtx, p: &TplExprParser, value: &TplValue,
 fn tpl_get_index(ctx: &mut TplRenderCtx, p: &TplExprParser, value: &TplValue, index: &TplValue) -> TplValue
 fn tpl_parse_postfix(ctx: &mut TplRenderCtx, frames: &mut List<TplValue>, p: &mut TplExprParser) -> TplValue
 fn tpl_parse_call_args(ctx: &mut TplRenderCtx, frames: &mut List<TplValue>, p: &mut TplExprParser, args: &mut List<TplValue>, arg_names: &mut List<String>) -> Unit
+fn tpl_checked_add(a: Int, b: Int) -> Option<Int>
+fn tpl_checked_sub(a: Int, b: Int) -> Option<Int>
+fn tpl_checked_mul(a: Int, b: Int) -> Option<Int>
+fn tpl_arg_int(value: &TplValue) -> Int
+fn tpl_float_mod(af: Float, bf: Float) -> Float
 fn tpl_arith(ctx: &mut TplRenderCtx, p: &TplExprParser, op: &String, a: &TplValue, b: &TplValue) -> TplValue
 fn tpl_parse_power(ctx: &mut TplRenderCtx, frames: &mut List<TplValue>, p: &mut TplExprParser) -> TplValue
 fn tpl_parse_unary(ctx: &mut TplRenderCtx, frames: &mut List<TplValue>, p: &mut TplExprParser) -> TplValue

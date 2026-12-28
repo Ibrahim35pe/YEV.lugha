@@ -433,6 +433,7 @@ static inline int yev_key_control(int keycode, int meta) {
     case 67: return 8;                     /* DEL */
     case 66:                               /* ENTER */
     case 160:                              /* NUMPAD_ENTER */
+    case 96:                               /* BUTTON_A */
     case 23: return 13;                    /* DPAD_CENTER */
     case 61:                               /* TAB */
         if (meta & (YEV_META_CTRL | YEV_META_ALT |
@@ -441,11 +442,31 @@ static inline int yev_key_control(int keycode, int meta) {
         }
         return (meta & YEV_META_SHIFT) ? 1008 : 9;
     case 4:                                /* BACK */
+    case 97:                               /* BUTTON_B */
     case 111: return 27;                   /* ESCAPE */
     case 21: return 1001;                  /* DPAD_LEFT */
     case 22: return 1002;                  /* DPAD_RIGHT */
     case 19: return 1003;                  /* DPAD_UP */
     case 20: return 1004;                  /* DPAD_DOWN */
+    default: return 0;
+    }
+}
+
+/* closure63-d: volume keys. The bridge finishes every
+ * input event handled=1, and neither the control nor
+ * the unicode mapping named VOLUME_UP/DOWN/MUTE, so
+ * the hardware volume keys were consumed and did
+ * nothing inside a YEV app (NativeActivity input never
+ * reaches Activity.onKeyDown, whose default adjusts
+ * the volume). Map to the shim's yevAdjustVolume
+ * direction: +1 raise, -1 lower, 2 toggle mute,
+ * 0 not a volume key. Keycodes are the NDK AKEYCODE
+ * constants. Pure mapping, host-tested. */
+static inline int yev_key_volume_adjust(int keycode) {
+    switch (keycode) {
+    case 24: return 1;                     /* VOLUME_UP */
+    case 25: return -1;                    /* VOLUME_DOWN */
+    case 164: return 2;                    /* VOLUME_MUTE */
     default: return 0;
     }
 }

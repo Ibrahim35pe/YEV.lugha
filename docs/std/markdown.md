@@ -125,7 +125,7 @@ slug=hello-yev-world
 
 ## Functions
 
-86 top-level functions. Methods on the types above are documented by their declarations in `std/markdown.yev` and by `yevc doc std/markdown.yev`.
+87 top-level functions. Methods on the types above are documented by their declarations in `std/markdown.yev` and by `yevc doc std/markdown.yev`.
 
 ```text
 fn md_join_pieces(parts: &List<String>) -> String
@@ -169,6 +169,7 @@ fn md_emoji_cmp(a: &String, b: &String) -> Int
 fn md_emoji(name: &String) -> String
 fn md_footnote_index(ctx: &MdCtx, id: &String) -> Int
 fn md_heading_attrs(text: &String, id_out: &mut List<String>, class_out: &mut List<String>) -> String
+fn md_bytes_eq_at(s: &String, at: Int, prefix: &String) -> Bool
 fn md_contains_text(haystack: &String, needle: &String) -> Bool
 fn md_node_html(kinds: &mut List<Int>, texts: &mut List<String>, dchars: &mut List<Int>, dcounts: &mut List<Int>, dopen: &mut List<Bool>, dclose: &mut List<Bool>, html: &String) -> Unit
 fn md_node_insert(kinds: &mut List<Int>, texts: &mut List<String>, dchars: &mut List<Int>, dcounts: &mut List<Int>, dopen: &mut List<Bool>, dclose: &mut List<Bool>, at: Int, html: &String) -> Unit

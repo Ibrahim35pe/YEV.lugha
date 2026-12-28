@@ -84,12 +84,13 @@ address_ok=true
 
 ## Functions
 
-62 top-level functions. Methods on the types above are documented by their declarations in `std/smtp.yev` and by `yevc doc std/smtp.yev`.
+63 top-level functions. Methods on the types above are documented by their declarations in `std/smtp.yev` and by `yevc doc std/smtp.yev`.
 
 ```text
 fn smtp_join_pieces(parts: &List<String>) -> String
 fn smtp_upper(s: &String) -> String
 fn smtp_trim(s: &String) -> String
+fn smtp_bytes_eq_at(s: &String, at: Int, prefix: &String) -> Bool
 fn smtp_contains(haystack: &String, needle: &String) -> Bool
 fn smtp_starts_with(s: &String, prefix: &String) -> Bool
 fn smtp_split_lines(data: &String) -> List<String>

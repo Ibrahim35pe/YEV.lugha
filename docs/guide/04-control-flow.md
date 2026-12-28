@@ -7,7 +7,14 @@ strings, `break`/`continue`, `defer` (run at scope exit) and
 element (`String`, struct, list, ...) is cloned into the loop
 variable each iteration, like an index read, so the collection
 stays intact and reusable after the loop (class/`fn`/`dyn`
-elements keep their shared identity).
+elements keep their shared identity). The loop variable may
+instead be a destructuring pattern — `for (name, score) in
+pairs`, `for Point { x, y } in points`, `for _ in xs` — which
+binds like a one-arm `match` over each element. The pattern
+must be exhaustive over the element type: a refutable pattern
+such as `for Some(v) in options` is a compile error rather
+than silently skipping elements (bind a name and use
+`match`/`if let` in the body for those).
 
 ```yev
 fn classify(n: Int) -> String {

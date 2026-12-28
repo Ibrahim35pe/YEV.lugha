@@ -113,7 +113,7 @@ text=1
 
 ## Functions
 
-204 top-level functions. Methods on the types above are documented by their declarations in `std/xml.yev` and by `yevc doc std/xml.yev`.
+205 top-level functions. Methods on the types above are documented by their declarations in `std/xml.yev` and by `yevc doc std/xml.yev`.
 
 ```text
 fn xml_make(kind: Int) -> XmlNode
@@ -136,6 +136,7 @@ fn xml_utf8_valid(s: &String) -> Bool
 fn xml_fail(p: &mut XmlParser, message: &String) -> Unit
 fn xml_peek(p: &XmlParser) -> Int
 fn xml_peek_at(p: &XmlParser, offset: Int) -> Int
+fn xml_bytes_eq_at(s: &String, at: Int, prefix: &String) -> Bool
 fn xml_starts_with(p: &XmlParser, prefix: &String) -> Bool
 fn xml_is_ws(b: Int) -> Bool
 fn xml_skip_ws(p: &mut XmlParser) -> Int
