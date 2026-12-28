@@ -101,12 +101,25 @@ fn zip_read_u32(data: &String, offset: Int) -> Int {
 // Safe relative entry name: forward slashes only, no absolute
 // path, no ".." or "." component, no empty component (one
 // trailing slash marks a directory), no control bytes.
+// closure51-b: a Windows drive prefix ("C:/evil", "C:evil")
+// is an absolute/drive-relative path on extraction there, a
+// component ending in a dot or space is silently stripped by
+// Windows ("evil.txt " -> "evil.txt"), and the reserved
+// device names (CON/PRN/AUX/NUL/COM1-9/LPT1-9, any extension)
+// name devices, not files -- all are unsafe entry names.
 fn zip_validate_entry_name(name: &String) -> Bool {
     if name.len() == 0 || name.len() > 65535 {
         return false;
     }
     if name.byte_at(0) == 47 {
         return false;
+    }
+    if name.len() >= 2 && name.byte_at(1) == 58 {
+        let drive = name.byte_at(0);
+        if (drive >= 65 && drive <= 90)
+            || (drive >= 97 && drive <= 122) {
+            return false;
+        }
     }
     var component_start = 0;
     var i = 0;
@@ -125,6 +138,42 @@ fn zip_validate_entry_name(name: &String) -> Bool {
                 && name.byte_at(component_start) == 46
                 && name.byte_at(component_start + 1) == 46 {
                 return false;
+            }
+            if clen > 0 {
+                let last = name.byte_at(i - 1);
+                if last == 46 || last == 32 {
+                    return false;
+                }
+                // Reserved Windows device name: the part
+                // before the first dot, case-insensitive.
+                var base_end = component_start;
+                while base_end < i
+                    && name.byte_at(base_end) != 46 {
+                    base_end = base_end + 1;
+                }
+                let base_len = base_end - component_start;
+                if base_len == 3 || base_len == 4 {
+                    var base = "";
+                    var k = component_start;
+                    while k < base_end {
+                        var ch = name.byte_at(k);
+                        if ch >= 97 && ch <= 122 {
+                            ch = ch - 32;
+                        }
+                        base += byte_string(ch);
+                        k = k + 1;
+                    }
+                    if base == "CON" || base == "PRN"
+                        || base == "AUX" || base == "NUL"
+                        || (base_len == 4
+                            && ((base.slice(0, 3) == "COM"
+                                    || base.slice(0, 3)
+                                        == "LPT")
+                                && base.byte_at(3) >= 49
+                                && base.byte_at(3) <= 57)) {
+                        return false;
+                    }
+                }
             }
             component_start = i + 1;
         } else {

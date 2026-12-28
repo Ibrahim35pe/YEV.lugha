@@ -351,6 +351,15 @@ fn main() -> Int {
           nav_push(&mut nav, &"/files/a/b"));
     let snapshot = nav_stack_snapshot(&nav);
     var nav2 = nav_new();
+    // closure55-b: restore revalidates every entry against
+    // the route table (a snapshot is untrusted on-disk
+    // input), so the receiving navigator must have the
+    // routes registered first -- the process-death flow.
+    // This test restored into a route-less navigator and
+    // had been failing since that hardening landed.
+    nav_add_route(&mut nav2, &"/", &"home");
+    nav_add_route(&mut nav2, &"/users/:id", &"user");
+    nav_add_route(&mut nav2, &"/files/*", &"files");
     check(&mut c, &"restore snapshot",
           nav_stack_restore(&mut nav2, &snapshot));
     check_int(&mut c, &"restored depth", nav_depth(&nav2), 3);

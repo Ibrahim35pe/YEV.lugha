@@ -2852,6 +2852,13 @@ fn yaml_plain_safe(s: &String, in_flow: Bool) -> Bool {
     if s == "<<" {
         return false;
     }
+    // closure54-b: the document markers are not plain-safe
+    // either; the parser rejects them as plain scalars, so
+    // dumping them unquoted produced YAML this same parser
+    // (and any other) refused to read back.
+    if s == "---" || s == "..." {
+        return false;
+    }
     var i = 0;
     while i < s.len() {
         let b = s.byte_at(i);

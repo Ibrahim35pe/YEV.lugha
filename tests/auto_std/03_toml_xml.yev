@@ -157,8 +157,8 @@ fn main() -> Int {
     check(&mut c, &"toml leap date ok", toml_is_valid(&"a = 2024-02-29\n"));
     check(&mut c, &"toml bad time", !toml_is_valid(&"a = 24:00:00\n"));
     check(&mut c, &"toml int overflow", !toml_is_valid(&"a = 9223372036854775808\n"));
-    check(&mut c, &"toml inline trailing comma", !toml_is_valid(&"a = {b = 1,}\n"));
-    check(&mut c, &"toml inline newline", !toml_is_valid(&"a = {b = 1,\nc = 2}\n"));
+    check(&mut c, &"toml inline trailing comma (1.1)", toml_is_valid(&"a = {b = 1,}\n"));
+    check(&mut c, &"toml inline newline (1.1)", toml_is_valid(&"a = {b = 1,\nc = 2}\n"));
     check(&mut c, &"toml unterminated string", !toml_is_valid(&"a = \"x\n"));
     check(&mut c, &"toml bad escape", !toml_is_valid(&"a = \"\\q\"\n"));
     check(&mut c, &"toml array missing comma", !toml_is_valid(&"a = [1 2]\n"));
