@@ -143,7 +143,12 @@ fn main() -> Int {
     check_int(&mut c, &"dp to px neg", mui_dp_to_px(&app, 0 - 10),
               0 - 15);
     mui_set_density_milli(&mut app, 99999);
-    check_int(&mut c, &"density clamped", app.density_milli, 4000);
+    // closure38-a: clamp widened to 250..8000 so a capped
+    // frame's effective density is not clamped into cropping.
+    check_int(&mut c, &"density clamped", app.density_milli, 8000);
+    mui_set_density_milli(&mut app, 421);
+    check_int(&mut c, &"effective frame density kept",
+              app.density_milli, 421);
     mui_set_density_milli(&mut app, 1000);
     check_int(&mut c, &"font body", mui_font_size(&app,
               MUI_TEXT_BODY), 14);
@@ -342,6 +347,79 @@ fn main() -> Int {
     mui_rotate(&mut app8);
     check_int(&mut c, &"rotated full circle safe t", app8.safe_t,
               47);
+
+    // closure38-a: overflow shrink. A column taller than
+    // the safe area and a row wider than the screen shrink
+    // (flex_shrink) instead of clipping children off-screen.
+    var app38 = mui_app_new(360, 400);
+    mui_set_rtl(&mut app38, true);
+    let root38 = mui_root(&app38);
+    var btns38: List<Int> = [];
+    var bi38 = 0;
+    while bi38 < 10 {
+        btns38.push(mui_button(&mut app38, root38, &"زر"));
+        bi38 = bi38 + 1;
+    }
+    mui_layout(&mut app38);
+    check(&mut c, &"column overflow last inside",
+          mui_get_y(&app38, btns38[9])
+              + mui_get_h(&app38, btns38[9]) <= 400);
+    check(&mut c, &"column overflow heights positive",
+          mui_get_h(&app38, btns38[9]) >= 24);
+    var app38b = mui_app_new(360, 800);
+    mui_set_rtl(&mut app38b, true);
+    let root38b = mui_root(&app38b);
+    let krow38 = mui_row(&mut app38b, root38b);
+    var keys38: List<Int> = [];
+    var ki38 = 0;
+    while ki38 < 8 {
+        keys38.push(mui_button(&mut app38b, krow38, &"ا"));
+        ki38 = ki38 + 1;
+    }
+    mui_layout(&mut app38b);
+    var keys_inside = true;
+    ki38 = 0;
+    while ki38 < 8 {
+        if mui_get_x(&app38b, keys38[ki38]) < 0
+            || mui_get_x(&app38b, keys38[ki38])
+                + mui_get_w(&app38b, keys38[ki38]) > 360 {
+            keys_inside = false;
+        }
+        ki38 = ki38 + 1;
+    }
+    check(&mut c, &"row overflow keys inside", keys_inside);
+    // flex_shrink = 0 opts out of shrinking.
+    var app38c = mui_app_new(100, 200);
+    let root38c = mui_root(&app38c);
+    let row38c = mui_row(&mut app38c, root38c);
+    let keep38 = mui_button(&mut app38c, row38c, &"ا");
+    mui_set_flex_shrink(&mut app38c, keep38, 0);
+    let shrink38 = mui_button(&mut app38c, row38c, &"ب");
+    mui_layout(&mut app38c);
+    check_int(&mut c, &"flex_shrink 0 keeps width",
+              mui_get_w(&app38c, keep38), 64);
+    check(&mut c, &"flex_shrink shrinks other",
+          mui_get_w(&app38c, shrink38) < 64);
+    // Ellipsis fit + word wrap stay inside their width.
+    let fitted38 = mui_fit_text(
+        &app38b, &"مهمة طويلة جدا لا تتسع في السطر الواحد",
+        MUI_TEXT_BODY, 80);
+    check(&mut c, &"fit text within width",
+          mui_text_width(&app38b, &fitted38, MUI_TEXT_BODY)
+              <= 80);
+    let lines38 = mui_wrap_lines(
+        &app38b, &"كلمات كثيرة تحتاج إلى التفاف على أسطر",
+        MUI_TEXT_BODY, 100);
+    var wrap_ok = lines38.len() >= 2;
+    var li38 = 0;
+    while li38 < lines38.len() {
+        if mui_text_width(&app38b, &lines38[li38],
+                          MUI_TEXT_BODY) > 100 {
+            wrap_ok = false;
+        }
+        li38 = li38 + 1;
+    }
+    check(&mut c, &"wrap lines within width", wrap_ok);
 
     println("== scroll/lazy list ==");
     var app9 = mui_app_new(360, 640);
