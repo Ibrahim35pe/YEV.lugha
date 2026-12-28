@@ -1019,6 +1019,11 @@ fn sens_heart_rate_plausible(bpm: Float) -> Bool {
 // Median of three samples: kills single-sample spikes while
 // preserving edges (unlike the moving average).
 fn sens_median3(a: Float, b: Float, c: Float) -> Float {
+    // closure56-b: NaN propagates, as in sens_median_of;
+    // comparisons alone silently returned a sample.
+    if sens_is_nan(a) || sens_is_nan(b) || sens_is_nan(c) {
+        return 0.0 / 0.0;
+    }
     if a <= b {
         if b <= c { return b; }
         if a <= c { return c; }

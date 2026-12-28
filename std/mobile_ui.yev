@@ -801,7 +801,7 @@ fn mui_line_height(app: &MuiApp, style: Int) -> Int {
 fn mui_has_newline(text: &String) -> Bool {
     var i = 0;
     while i < text.len() {
-        if text.byte_at(i) == 10 {
+        if text.byte_at(i) == 10 || text.byte_at(i) == 13 {
             return true;
         }
         i = i + 1;
@@ -817,7 +817,14 @@ fn mui_text_height(app: &MuiApp, text: &String, style: Int,
     var lines = 1;
     var i = 0;
     while i < text.len() {
-        if text.byte_at(i) == 10 {
+        // CR/LF/CRLF each break once (closure56-c), as in
+        // the gfx wrap this height must agree with.
+        if text.byte_at(i) == 13 {
+            lines = lines + 1;
+            if i + 1 < text.len() && text.byte_at(i + 1) == 10 {
+                i = i + 1;
+            }
+        } else if text.byte_at(i) == 10 {
             lines = lines + 1;
         }
         i = i + 1;
@@ -2020,7 +2027,19 @@ fn mui_measure(app: &MuiApp, id: Int, avail_w: Int,
         h = mui_text_height(app, &app.nodes[at].text, style, avail_w) + 4;
     } else if kind == MUI_TAB {
         w = mui_text_width(app, &app.nodes[at].text, style) + 24;
-        h = app.tokens.tabbar_h;
+        // Icon tab: 8 top + 24 icon + 4 gap + caption line
+        // + 4 bottom (closure56-c). The fixed 64dp token
+        // clipped the 36dp caption line at font scale 2.0
+        // (needs 76dp); same dynamic-type rule the app
+        // bar/badge/tooltip already follow.
+        if app.nodes[at].icon != MUI_ICON_NONE {
+            h = mui_max(app.tokens.tabbar_h,
+                        40 + mui_line_height(
+                            app, MUI_TEXT_CAPTION));
+        } else {
+            h = mui_max(app.tokens.tabbar_h,
+                        mui_line_height(app, style) + 16);
+        }
     } else if kind == MUI_MENU_ITEM {
         w = if avail_w > 0 { avail_w } else { 220 };
         h = touch;
@@ -2033,10 +2052,12 @@ fn mui_measure(app: &MuiApp, id: Int, avail_w: Int,
                     mui_line_height(app, style) + 16);
     } else if kind == MUI_TAB_BAR {
         w = if avail_w > 0 { avail_w } else { app.screen_w };
-        h = app.tokens.tabbar_h;
+        h = mui_max(app.tokens.tabbar_h,
+                    40 + mui_line_height(app, MUI_TEXT_CAPTION));
     } else if kind == MUI_NAVIGATION_BAR {
         w = if avail_w > 0 { avail_w } else { app.screen_w };
-        h = app.tokens.navbar_h;
+        h = mui_max(app.tokens.navbar_h,
+                    40 + mui_line_height(app, MUI_TEXT_CAPTION));
     } else if kind == MUI_DRAWER {
         w = mui_min(320, app.screen_w * 4 / 5);
         h = app.screen_h;
@@ -2098,14 +2119,31 @@ fn mui_measure(app: &MuiApp, id: Int, avail_w: Int,
         w = inner.0;
         h = inner.1;
     } else if kind == MUI_STACK {
+        // Padding insets stack children (closure56-c):
+        // measure ignored it, so a padded stack measured
+        // as its bare child and arranged the child over
+        // the padding at the corner.
+        let padding = app.nodes[at].padding;
+        let inner_w = if avail_w > 0 {
+            mui_max(avail_w - padding * 2, 0)
+        } else {
+            0
+        };
+        let inner_h = if avail_h > 0 {
+            mui_max(avail_h - padding * 2, 0)
+        } else {
+            0
+        };
         let children = mui_flow_children(app, id);
         var i = 0;
         while i < children.len() {
-            let m = mui_measure(app, children[i], avail_w, avail_h);
+            let m = mui_measure(app, children[i], inner_w, inner_h);
             w = mui_max(w, m.0);
             h = mui_max(h, m.1);
             i = i + 1;
         }
+        w = w + padding * 2;
+        h = h + padding * 2;
     } else if kind == MUI_OVERLAY || kind == MUI_SAFE_AREA
         || kind == MUI_SCROLL || kind == MUI_LAZY_LIST {
         w = if avail_w > 0 { avail_w } else { app.screen_w };
@@ -2185,14 +2223,34 @@ fn mui_measure(app: &MuiApp, id: Int, avail_w: Int,
     } else if kind == MUI_NAVIGATION_STACK
         || kind == MUI_GESTURE_AREA || kind == MUI_DRAG_AREA
         || kind == MUI_DROP_ZONE {
+        // Gesture/drag/drop arrange through the stack path,
+        // so their padding counts in measure too
+        // (closure56-c).
+        let padding = if kind == MUI_NAVIGATION_STACK {
+            0
+        } else {
+            app.nodes[at].padding
+        };
+        let inner_w = if avail_w > 0 {
+            mui_max(avail_w - padding * 2, 0)
+        } else {
+            0
+        };
+        let inner_h = if avail_h > 0 {
+            mui_max(avail_h - padding * 2, 0)
+        } else {
+            0
+        };
         let children = mui_flow_children(app, id);
         var ci = 0;
         while ci < children.len() {
-            let m = mui_measure(app, children[ci], avail_w, avail_h);
+            let m = mui_measure(app, children[ci], inner_w, inner_h);
             w = mui_max(w, m.0);
             h = mui_max(h, m.1);
             ci = ci + 1;
         }
+        w = w + padding * 2;
+        h = h + padding * 2;
         if avail_w > 0 {
             w = avail_w;
         }
@@ -2839,6 +2897,16 @@ fn mui_arrange_column(app: &mut MuiApp, id: Int, x: Int, y: Int,
         // widths, which keep their measured width.
         let cat = mui_index(app, children[i]);
         var child_align = align;
+        // Start/end are logical (closure56-c): in RTL a
+        // column's start edge is the right edge, as the
+        // stretch-fixed case below already assumed. The
+        // explicit align stayed physical, so RTL
+        // ALIGN_START hugged the left.
+        if app.rtl && align == MUI_ALIGN_START {
+            child_align = MUI_ALIGN_END;
+        } else if app.rtl && align == MUI_ALIGN_END {
+            child_align = MUI_ALIGN_START;
+        }
         if align == MUI_ALIGN_STRETCH
             && (app.nodes[cat].pref_w > 0
                 || app.nodes[cat].kind == MUI_ICON
@@ -3095,22 +3163,36 @@ fn mui_arrange_stack(app: &mut MuiApp, id: Int, x: Int, y: Int,
     }
     let align = app.nodes[at].align;
     let justify = app.nodes[at].justify;
+    // Padding insets the stack (closure56-c), and
+    // start/end are logical in RTL like the column.
+    let padding = app.nodes[at].padding;
+    let inner_x = x + padding;
+    let inner_y = y + padding;
+    let inner_w = mui_max(w - padding * 2, 0);
+    let inner_h = mui_max(h - padding * 2, 0);
+    var halign = align;
+    if app.rtl && align == MUI_ALIGN_START {
+        halign = MUI_ALIGN_END;
+    } else if app.rtl && align == MUI_ALIGN_END {
+        halign = MUI_ALIGN_START;
+    }
     let children = mui_flow_children(app, id);
     var i = 0;
     while i < children.len() {
         let cat = mui_index(app, children[i]);
         if app.nodes[cat].flex > 0 {
-            mui_arrange(app, children[i], x, y, w, h, depth + 1);
+            mui_arrange(app, children[i], inner_x, inner_y,
+                        inner_w, inner_h, depth + 1);
         } else {
-            let m = mui_measure(app, children[i], w, h);
-            let px = mui_align_place(align, x, w, m.0);
+            let m = mui_measure(app, children[i], inner_w, inner_h);
+            let px = mui_align_place(halign, inner_x, inner_w, m.0);
             var valign = MUI_ALIGN_START;
             if justify == MUI_JUSTIFY_CENTER {
                 valign = MUI_ALIGN_CENTER;
             } else if justify == MUI_JUSTIFY_END {
                 valign = MUI_ALIGN_END;
             }
-            let py = mui_align_place(valign, y, h, m.1);
+            let py = mui_align_place(valign, inner_y, inner_h, m.1);
             mui_arrange(app, children[i], px.0, py.0, px.1, py.1,
                         depth + 1);
         }
@@ -3320,11 +3402,15 @@ fn mui_arrange(app: &mut MuiApp, id: Int, x: Int, y: Int, w: Int,
         }
     } else if kind == MUI_KEYBOARD_AVOIDANCE {
         let bottom = mui_keyboard_inset(app);
+        let padding = app.nodes[at].padding;
         let children = mui_flow_children(app, id);
         var ci = 0;
         while ci < children.len() {
-            mui_arrange(app, children[ci], x, y, w,
-                        mui_max(h - bottom, 0), depth + 1);
+            mui_arrange(app, children[ci], x + padding,
+                        y + padding,
+                        mui_max(w - padding * 2, 0),
+                        mui_max(h - bottom - padding * 2, 0),
+                        depth + 1);
             ci = ci + 1;
         }
     } else if kind == MUI_STACK || kind == MUI_OVERLAY
@@ -3339,10 +3425,13 @@ fn mui_arrange(app: &mut MuiApp, id: Int, x: Int, y: Int, w: Int,
         // Children live inside the app safe insets (plus the
         // keyboard inset at the bottom).
         let bottom = mui_keyboard_inset(app);
-        let inner_x = x + app.safe_l;
-        let inner_y = y + app.safe_t;
-        let inner_w = mui_max(w - app.safe_l - app.safe_r, 0);
-        let inner_h = mui_max(h - app.safe_t - bottom, 0);
+        let padding = app.nodes[at].padding;
+        let inner_x = x + app.safe_l + padding;
+        let inner_y = y + app.safe_t + padding;
+        let inner_w = mui_max(
+            w - app.safe_l - app.safe_r - padding * 2, 0);
+        let inner_h = mui_max(
+            h - app.safe_t - bottom - padding * 2, 0);
         let children = mui_flow_children(app, id);
         var i = 0;
         while i < children.len() {
@@ -3433,20 +3522,32 @@ fn mui_layout(app: &mut MuiApp) -> Unit {
                 };
                 mui_arrange(app, id, 0, dy, app.screen_w, m.1, 0);
             } else if kind == MUI_MENU {
-                var mx = (app.screen_w - m.0) / 2;
+                // RTL menus align their right (start) edge
+                // with the anchor's start edge, and a menu
+                // wider than the screen is contained
+                // (closure56-c): it anchored physical-left
+                // and a 220dp menu on a narrow screen ran
+                // past the right edge.
+                let ew = mui_min(m.0,
+                                 mui_max(app.screen_w - 16, 1));
+                var mx = (app.screen_w - ew) / 2;
                 var my = app.safe_t + 8;
                 let anchor = app.nodes[i].value2;
                 let aat = mui_index(app, anchor);
                 if aat >= 0 {
-                    mx = app.nodes[aat].x;
+                    mx = if app.rtl {
+                        app.nodes[aat].x + app.nodes[aat].w - ew
+                    } else {
+                        app.nodes[aat].x
+                    };
                     my = app.nodes[aat].y + app.nodes[aat].h;
                 }
                 mx = mui_clamp(mx, 8,
-                               mui_max(app.screen_w - m.0 - 8, 8));
+                               mui_max(app.screen_w - ew - 8, 8));
                 if my + m.1 > app.screen_h - 8 {
                     my = mui_max(app.screen_h - m.1 - 8, 8);
                 }
-                mui_arrange(app, id, mx, my, m.0, m.1, 0);
+                mui_arrange(app, id, mx, my, ew, m.1, 0);
             } else if kind == MUI_SHEET {
                 let dy = if app.nodes[i].is_open {
                     app.screen_h - m.1
@@ -3455,35 +3556,54 @@ fn mui_layout(app: &mut MuiApp) -> Unit {
                 };
                 mui_arrange(app, id, 0, dy, app.screen_w, m.1, 0);
             } else if kind == MUI_CONTEXT_MENU {
-                var mx = (app.screen_w - m.0) / 2;
+                let ew = mui_min(m.0,
+                                 mui_max(app.screen_w - 16, 1));
+                var mx = (app.screen_w - ew) / 2;
                 var my = app.safe_t + 8;
                 let anchor = app.nodes[i].value2;
                 let aat = mui_index(app, anchor);
                 if aat >= 0 {
-                    mx = app.nodes[aat].x;
+                    mx = if app.rtl {
+                        app.nodes[aat].x + app.nodes[aat].w - ew
+                    } else {
+                        app.nodes[aat].x
+                    };
                     my = app.nodes[aat].y + app.nodes[aat].h;
                 }
                 mx = mui_clamp(mx, 8,
-                               mui_max(app.screen_w - m.0 - 8, 8));
+                               mui_max(app.screen_w - ew - 8, 8));
                 if my + m.1 > app.screen_h - 8 {
                     my = mui_max(app.screen_h - m.1 - 8, 8);
                 }
-                mui_arrange(app, id, mx, my, m.0, m.1, 0);
+                mui_arrange(app, id, mx, my, ew, m.1, 0);
             } else if kind == MUI_TOOLTIP {
-                var tx = (app.screen_w - m.0) / 2;
+                let ew = mui_min(m.0,
+                                 mui_max(app.screen_w - 16, 1));
+                var tx = (app.screen_w - ew) / 2;
                 var ty = app.safe_t + 8;
                 let anchor = app.nodes[i].value2;
                 let aat = mui_index(app, anchor);
                 if aat >= 0 {
-                    tx = app.nodes[aat].x;
+                    tx = if app.rtl {
+                        app.nodes[aat].x + app.nodes[aat].w - ew
+                    } else {
+                        app.nodes[aat].x
+                    };
                     ty = app.nodes[aat].y - m.1 - 4;
                     if ty < app.safe_t {
                         ty = app.nodes[aat].y + app.nodes[aat].h + 4;
                     }
                 }
                 tx = mui_clamp(tx, 8,
-                               mui_max(app.screen_w - m.0 - 8, 8));
-                mui_arrange(app, id, tx, ty, m.0, m.1, 0);
+                               mui_max(app.screen_w - ew - 8, 8));
+                // A tooltip flipped below its anchor could
+                // run past the bottom edge (closure56-c:
+                // bottom 52 on a 50dp screen); clamp it
+                // on-screen like menus already were.
+                ty = mui_clamp(
+                    ty, app.safe_t,
+                    mui_max(app.screen_h - m.1 - 8, app.safe_t));
+                mui_arrange(app, id, tx, ty, ew, m.1, 0);
             } else if kind == MUI_TOAST {
                 let bottom = mui_keyboard_inset(app);
                 mui_arrange(app, id, (app.screen_w - m.0) / 2,
@@ -5511,11 +5631,15 @@ fn mui_fit_text_tail(app: &MuiApp, text: &String, style: Int,
     if max_w <= 0 || text.len() == 0 {
         return "";
     }
-    if mui_text_width(app, text, style) <= max_w {
+    // Pixel-exact fit (closure56-c), like mui_fit_text:
+    // dp-rounded width comparisons kept a tail that
+    // overflowed its field by a pixel at fractional
+    // density (measured px 104 in a 103px budget).
+    if mui_text_fits_px(app, text, style, 400, max_w) {
         return mui_copy(text);
     }
     let ellipsis = "…";
-    if mui_text_width(app, &ellipsis, style) > max_w {
+    if !mui_text_fits_px(app, &ellipsis, style, 400, max_w) {
         // Even the ellipsis overflows (closure52-c): the old
         // binary search bottomed out at zero kept clusters and
         // returned the ellipsis anyway, wider than the field.
@@ -5543,7 +5667,7 @@ fn mui_fit_text_tail(app: &MuiApp, text: &String, style: Int,
         };
         let cand = ellipsis + text.slice(
             mui_cp_byte_offset(text, from), text.len());
-        if mui_text_width(app, &cand, style) <= max_w {
+        if mui_text_fits_px(app, &cand, style, 400, max_w) {
             lo = mid;
         } else {
             hi = mid - 1;
@@ -5568,13 +5692,18 @@ fn mui_words(text: &String) -> List<String> {
         if i < text.len() {
             b = text.byte_at(i);
         }
-        if b == 32 || b == 10 || b == 9 {
+        if b == 32 || b == 10 || b == 13 || b == 9 {
             if start >= 0 {
                 words.push(text.slice(start, i));
                 start = 0 - 1;
             }
-            if b == 10 {
+            if b == 10 || b == 13 {
                 words.push("");
+                // CRLF is one break (closure56-c).
+                if b == 13 && i + 1 < text.len()
+                    && text.byte_at(i + 1) == 10 {
+                    i = i + 1;
+                }
             }
         } else if start < 0 {
             start = i;
