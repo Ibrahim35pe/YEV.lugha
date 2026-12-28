@@ -4195,8 +4195,35 @@ fn geo_json_hex_value(b: Int) -> Int {
     return 0 - 1;
 }
 // Unescaped value of the JSON string at `from` (opening
-// quote). \uXXXX decodes for ASCII; non-ASCII becomes
-// "?" (member/type names this is used for are ASCII).
+// quote). \uXXXX decodes to full UTF-8, surrogate pairs
+// combine (batch48-d; previously every non-ASCII escape
+// became "?", corrupting Arabic names in GeoJSON). A lone
+// surrogate or bad hex yields U+FFFD, never invalid UTF-8.
+// One codepoint as UTF-8 (0..0x10FFFF; out of range and
+// surrogates become U+FFFD).
+fn geo_codepoint_string(cp_in: Int) -> String {
+    var cp = cp_in;
+    if cp < 0 || cp > 1114111
+        || (cp >= 55296 && cp <= 57343) {
+        cp = 65533;
+    }
+    if cp < 128 {
+        return byte_string(cp);
+    }
+    if cp < 2048 {
+        return byte_string(192 + cp / 64)
+            + byte_string(128 + cp % 64);
+    }
+    if cp < 65536 {
+        return byte_string(224 + cp / 4096)
+            + byte_string(128 + (cp / 64) % 64)
+            + byte_string(128 + cp % 64);
+    }
+    return byte_string(240 + cp / 262144)
+        + byte_string(128 + (cp / 4096) % 64)
+        + byte_string(128 + (cp / 64) % 64)
+        + byte_string(128 + cp % 64);
+}
 fn geo_json_string_value(text: &String, from: Int)
         -> String {
     var out = "";
@@ -4231,12 +4258,37 @@ fn geo_json_string_value(text: &String, from: Int)
                     }
                     k = k + 1;
                 }
-                if ok && code > 0 && code < 128 {
-                    out += byte_string(code);
-                } else {
-                    out += "?";
+                var advance = 6;
+                if ok && code >= 55296 && code <= 56319
+                    && i + 11 < text.len()
+                    && text.byte_at(i + 6) == 92
+                    && text.byte_at(i + 7) == 117 {
+                    var low = 0;
+                    var low_ok = true;
+                    var m = 0;
+                    while m < 4 {
+                        let v2 = geo_json_hex_value(
+                            text.byte_at(i + 8 + m));
+                        if v2 < 0 {
+                            low_ok = false;
+                        } else {
+                            low = low * 16 + v2;
+                        }
+                        m = m + 1;
+                    }
+                    if low_ok && low >= 56320
+                        && low <= 57343 {
+                        code = 65536
+                            + (code - 55296) * 1024
+                            + (low - 56320);
+                        advance = 12;
+                    }
                 }
-                i = i + 6;
+                if !ok || (code >= 55296 && code <= 57343) {
+                    code = 65533;
+                }
+                out += geo_codepoint_string(code);
+                i = i + advance;
             } else {
                 out += text.slice(i + 1, i + 2);
                 i = i + 2;

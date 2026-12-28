@@ -61,6 +61,140 @@ fn gfx_green_of(c: Int) -> Int {
 fn gfx_blue_of(c: Int) -> Int {
     return c & 255;
 }
+// Round-half-away-from-zero division (d > 0): the one rounding
+// rule for all per-mille / byte interpolation below, so a gradient
+// A->B at t and B->A at 1000-t are exact complements and steps are
+// evenly spread (truncation toward zero used to bias darkening
+// ramps by up to 1 LSB and delay the first visible step).
+fn gfx_round_div(n: Int, d: Int) -> Int {
+    if n >= 0 {
+        return (n + d / 2) / d;
+    }
+    return 0 - ((0 - n + d / 2) / d);
+}
+// Multiply two alphas (opacity x coverage, sample x opacity):
+// rounded, with 255 as exact identity and 0 as exact zero.
+fn gfx_alpha_mul(a: Int, b: Int) -> Int {
+    return (gfx_clamp_byte(a) * gfx_clamp_byte(b) + 127) / 255;
+}
+// Alpha of src composited over dst (Porter-Duff "over" alpha):
+// a_src + a_dst * (1 - a_src), rounded.
+fn gfx_composite_alpha(src_a: Int, dst_a: Int) -> Int {
+    let sa = gfx_clamp_byte(src_a);
+    return sa + gfx_alpha_mul(gfx_clamp_byte(dst_a), 255 - sa);
+}
+// Interpolate one byte channel, t per-mille clamped, rounded to
+// nearest (half away from the start value).
+fn gfx_lerp_byte(a: Int, b: Int, t: Int) -> Int {
+    var tt = t;
+    if tt < 0 {
+        tt = 0;
+    }
+    if tt > 1000 {
+        tt = 1000;
+    }
+    return gfx_clamp_byte(a + gfx_round_div((b - a) * tt, 1000));
+}
+// Premultiplied colour: channels scaled by alpha/255 (rounded).
+// Interpolating/filtering in premultiplied space is what stops the
+// RGB of a fully transparent stop/texel bleeding into visible
+// pixels (the classic purple fringe on a red->transparent fade).
+fn gfx_premultiply(color: Int, alpha: Int) -> Int {
+    let a = gfx_clamp_byte(alpha);
+    return gfx_rgb(gfx_alpha_mul(gfx_red_of(color), a),
+                   gfx_alpha_mul(gfx_green_of(color), a),
+                   gfx_alpha_mul(gfx_blue_of(color), a));
+}
+// Inverse of gfx_premultiply; alpha 0 gives black (invisible, so
+// the colour is defined rather than left as whatever bled in).
+fn gfx_unpremultiply(premul: Int, alpha: Int) -> Int {
+    let a = gfx_clamp_byte(alpha);
+    if a == 0 {
+        return GFX_BLACK;
+    }
+    return gfx_rgb(gfx_round_div(gfx_red_of(premul) * 255, a),
+                   gfx_round_div(gfx_green_of(premul) * 255, a),
+                   gfx_round_div(gfx_blue_of(premul) * 255, a));
+}
+// Blend a premultiplied src over an opaque dst:
+// dst * (1 - alpha) + premul, per channel, rounded.
+fn gfx_blend_premul(dst: Int, premul_src: Int, alpha: Int) -> Int {
+    let a = gfx_clamp_byte(alpha);
+    if a == 0 {
+        return dst & 16777215;
+    }
+    if a == 255 {
+        return premul_src & 16777215;
+    }
+    let inv = 255 - a;
+    return gfx_rgb(
+        gfx_alpha_mul(gfx_red_of(dst), inv) + gfx_red_of(premul_src),
+        gfx_alpha_mul(gfx_green_of(dst), inv)
+            + gfx_green_of(premul_src),
+        gfx_alpha_mul(gfx_blue_of(dst), inv)
+            + gfx_blue_of(premul_src));
+}
+// 4x4 Bayer ordered-dither threshold (0..15) for a pixel. Used to
+// spread the fractional part of a gradient step over neighbouring
+// pixels instead of showing a hard band where the byte increments.
+fn gfx_dither_bayer4(x: Int, y: Int) -> Int {
+    var bx = x % 4;
+    if bx < 0 {
+        bx = bx + 4;
+    }
+    var by = y % 4;
+    if by < 0 {
+        by = by + 4;
+    }
+    let at = by * 4 + bx;
+    if at == 0 { return 0; }
+    if at == 1 { return 8; }
+    if at == 2 { return 2; }
+    if at == 3 { return 10; }
+    if at == 4 { return 12; }
+    if at == 5 { return 4; }
+    if at == 6 { return 14; }
+    if at == 7 { return 6; }
+    if at == 8 { return 3; }
+    if at == 9 { return 11; }
+    if at == 10 { return 1; }
+    if at == 11 { return 9; }
+    if at == 12 { return 15; }
+    if at == 13 { return 7; }
+    if at == 14 { return 13; }
+    return 5;
+}
+fn gfx_lerp_byte_dithered(a: Int, b: Int, t: Int, x: Int,
+                           y: Int) -> Int {
+    var tt = t;
+    if tt < 0 {
+        tt = 0;
+    }
+    if tt > 1000 {
+        tt = 1000;
+    }
+    // Exact value is num/1000; add 1 to a Bayer-proportioned share
+    // of pixels equal to the fractional part, so the 4x4 average
+    // is the exact value. Endpoints (frac 0) stay exact.
+    let num = a * 1000 + (b - a) * tt;
+    var base = num / 1000;
+    let frac = num - base * 1000;
+    if frac * 16 > (gfx_dither_bayer4(x, y) * 2 + 1) * 500 {
+        base = base + 1;
+    }
+    return gfx_clamp_byte(base);
+}
+// gfx_lerp_color with ordered dithering at pixel (x, y): same
+// average colour, far less visible banding on slow ramps.
+fn gfx_lerp_color_dithered(c1: Int, c2: Int, t: Int, x: Int,
+                            y: Int) -> Int {
+    return gfx_rgb(
+        gfx_lerp_byte_dithered(gfx_red_of(c1), gfx_red_of(c2), t, x, y),
+        gfx_lerp_byte_dithered(gfx_green_of(c1), gfx_green_of(c2), t,
+                               x, y),
+        gfx_lerp_byte_dithered(gfx_blue_of(c1), gfx_blue_of(c2), t, x,
+                               y));
+}
 // Alpha-blend src over dst; alpha 0 gives dst, 255 gives src,
 // values outside 0..255 are clamped. Integer math, rounding to
 // nearest per channel.
@@ -79,8 +213,9 @@ fn gfx_blend(dst: Int, src: Int, alpha: Int) -> Int {
     return gfx_rgb(r, g, b);
 }
 // Interpolate between two colours; t is per-mille (0 = c1,
-// 1000 = c2), clamped. Per-mille keeps gradients in exact integer
-// math with no Float rounding surprises.
+// 1000 = c2), clamped, rounded to nearest per channel
+// (closure48-a: truncation biased darkening ramps). Per-mille
+// keeps gradients in exact integer math, no Float surprises.
 fn gfx_lerp_color(c1: Int, c2: Int, t: Int) -> Int {
     var tt = t;
     if tt < 0 {
@@ -89,13 +224,11 @@ fn gfx_lerp_color(c1: Int, c2: Int, t: Int) -> Int {
     if tt > 1000 {
         tt = 1000;
     }
-    let r = gfx_red_of(c1)
-        + (gfx_red_of(c2) - gfx_red_of(c1)) * tt / 1000;
-    let g = gfx_green_of(c1)
-        + (gfx_green_of(c2) - gfx_green_of(c1)) * tt / 1000;
-    let b = gfx_blue_of(c1)
-        + (gfx_blue_of(c2) - gfx_blue_of(c1)) * tt / 1000;
-    return gfx_rgb(r, g, b);
+    return gfx_rgb(gfx_lerp_byte(gfx_red_of(c1), gfx_red_of(c2), tt),
+                   gfx_lerp_byte(gfx_green_of(c1), gfx_green_of(c2),
+                                 tt),
+                   gfx_lerp_byte(gfx_blue_of(c1), gfx_blue_of(c2),
+                                 tt));
 }
 // Lighten (amount > 0, toward white) or darken (amount < 0, toward
 // black) by amount per-mille, clamped to -1000..1000. Used for
@@ -690,7 +823,7 @@ impl GfxCanvas {
         while row < row_end {
             var t = 0;
             if h > 1 {
-                t = row * 1000 / (h - 1);
+                t = gfx_round_div(row * 1000, h - 1);
             }
             self.fill_rect(x, y + row, w, 1, gfx_lerp_color(c1, c2, t));
             row = row + 1;
@@ -712,9 +845,88 @@ impl GfxCanvas {
         while col < col_end {
             var t = 0;
             if w > 1 {
-                t = col * 1000 / (w - 1);
+                t = gfx_round_div(col * 1000, w - 1);
             }
             self.fill_rect(x + col, y, 1, h, gfx_lerp_color(c1, c2, t));
+            col = col + 1;
+        }
+    }
+    // Dithered twins of the two gradients above (closure48-a):
+    // identical average colour and exact endpoints, but the
+    // fractional byte step is Bayer-dithered across pixels, so a
+    // tall slow ramp (sky, card header) shows no hard bands.
+    // Opaque overwrite, clipped like fill_gradient_v/h.
+    fn fill_gradient_v_dithered(self: &mut Self, x: Int, y: Int,
+                                w: Int, h: Int, c1: Int,
+                                c2: Int) -> Unit {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        var row = 0;
+        if y < 0 {
+            row = 0 - y;
+        }
+        var row_end = h;
+        if y + h > self.h {
+            row_end = self.h - y;
+        }
+        var col_lo = 0;
+        if x < 0 {
+            col_lo = 0 - x;
+        }
+        var col_end = w;
+        if x + w > self.w {
+            col_end = self.w - x;
+        }
+        while row < row_end {
+            var t = 0;
+            if h > 1 {
+                t = gfx_round_div(row * 1000, h - 1);
+            }
+            var col = col_lo;
+            while col < col_end {
+                self.pixels[(y + row) * self.w + x + col]
+                    = gfx_lerp_color_dithered(c1, c2, t, x + col,
+                                              y + row);
+                col = col + 1;
+            }
+            row = row + 1;
+        }
+    }
+    fn fill_gradient_h_dithered(self: &mut Self, x: Int, y: Int,
+                                w: Int, h: Int, c1: Int,
+                                c2: Int) -> Unit {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        var col = 0;
+        if x < 0 {
+            col = 0 - x;
+        }
+        var col_end = w;
+        if x + w > self.w {
+            col_end = self.w - x;
+        }
+        var row_lo = 0;
+        if y < 0 {
+            row_lo = 0 - y;
+        }
+        var row_end = h;
+        if y + h > self.h {
+            row_end = self.h - y;
+        }
+        while col < col_end {
+            var t = 0;
+            if w > 1 {
+                t = gfx_round_div(col * 1000, w - 1);
+            }
+            var row = row_lo;
+            while row < row_end {
+                self.pixels[(y + row) * self.w + x + col]
+                    = gfx_lerp_color_dithered(c1, c2, t, x + col,
+                                              y + row);
+                row = row + 1;
+            }
             col = col + 1;
         }
     }
@@ -1974,10 +2186,7 @@ fn gfx_div_round(n: Int, d: Int) -> Int {
     if d < 0 {
         return gfx_div_round(0 - n, 0 - d);
     }
-    if n >= 0 {
-        return (n + d / 2) / d;
-    }
-    return 0 - ((0 - n + d / 2) / d);
+    return gfx_round_div(n, d);
 }
 fn gfx_clamp_int(v: Int, lo: Int, hi: Int) -> Int {
     if v < lo {
@@ -2787,15 +2996,65 @@ fn gfx_draw_line_aa(canvas: &mut GfxCanvas, x0: Int, y0: Int,
         x = x + 1;
     }
 }
-// Rounded rectangle fill/stroke (radius clamped to half the
-// smaller side), the shape every button/card in the UI engine wants.
+// --- Rounded rectangles: analytic anti-aliasing (closure48-a) ---
+// The rect is the continuous region [x, x+w) x [y, y+h); a pixel's
+// coverage is clamp(0.5 - signed_distance(pixel centre), 0, 1), so
+// corner pixels blend by the fraction actually covered instead of
+// the old hard staircase. Radius is kept in milli-pixels and
+// clamped to half the smaller side exactly (an odd-sized pill gets
+// its true 2.5px radius, not 2). Only corner squares evaluate the
+// distance; straight edges are pixel-aligned, hence full coverage,
+// and the interior is a plain span -- no per-pixel sqrt on cards.
+fn gfx_rounded_rect_radius_mille(w: Int, h: Int,
+                                 radius: Int) -> Int {
+    let cap = gfx_min_int(w, h) * 500;
+    if radius <= 0 {
+        return 0;
+    }
+    if radius * 1000 > cap {
+        return cap;
+    }
+    return radius * 1000;
+}
+// Signed distance (milli-pixels, negative inside) from pixel
+// (px, py)'s centre to the rounded rect. q is clamped before
+// squaring so far-off-screen rects cannot overflow.
+fn gfx_rounded_rect_sd_mille(px: Int, py: Int, x: Int, y: Int,
+                             w: Int, h: Int,
+                             r_mille: Int) -> Int {
+    var qx = gfx_abs_mille((2 * px + 1) * 500 - (2 * x + w) * 500)
+        - (w * 500 - r_mille);
+    var qy = gfx_abs_mille((2 * py + 1) * 500 - (2 * y + h) * 500)
+        - (h * 500 - r_mille);
+    qx = gfx_clamp_int(qx, 0 - 20000000, 20000000);
+    qy = gfx_clamp_int(qy, 0 - 20000000, 20000000);
+    if qx > 0 && qy > 0 {
+        return gfx_isqrt(qx * qx + qy * qy) - r_mille;
+    }
+    return gfx_max_int(qx, qy) - r_mille;
+}
+// Coverage of pixel (px, py) by the rounded rect, per-mille.
+fn gfx_rounded_rect_coverage_mille(px: Int, py: Int, x: Int,
+                                   y: Int, w: Int, h: Int,
+                                   radius: Int) -> Int {
+    if w <= 0 || h <= 0 {
+        return 0;
+    }
+    let r_mille = gfx_rounded_rect_radius_mille(w, h, radius);
+    let sd = gfx_rounded_rect_sd_mille(px, py, x, y, w, h, r_mille);
+    return gfx_clamp_int(500 - sd, 0, 1000);
+}
+// Rounded rectangle fill (radius clamped to half the smaller
+// side), anti-aliased corners, alpha scaled by coverage.
 fn gfx_fill_rounded_rect(canvas: &mut GfxCanvas, x: Int, y: Int,
                          w: Int, h: Int, radius: Int, color: Int,
                          alpha: Int) -> Unit {
-    if w <= 0 || h <= 0 {
+    if w <= 0 || h <= 0 || alpha <= 0 {
         return;
     }
-    var r = gfx_clamp_int(radius, 0, gfx_min_int(w, h) / 2);
+    let a = gfx_clamp_byte(alpha);
+    let r_mille = gfx_rounded_rect_radius_mille(w, h, radius);
+    let corner = (r_mille + 999) / 1000;
     var yy = y;
     if yy < 0 {
         yy = 0;
@@ -2804,25 +3063,110 @@ fn gfx_fill_rounded_rect(canvas: &mut GfxCanvas, x: Int, y: Int,
     if y_end > canvas.h {
         y_end = canvas.h;
     }
+    var x_lo = x;
+    if x_lo < 0 {
+        x_lo = 0;
+    }
+    var x_end = x + w;
+    if x_end > canvas.w {
+        x_end = canvas.w;
+    }
     while yy < y_end {
-        var inset = 0;
-        if yy < y + r {
-            let dy = y + r - yy;
-            inset = r - gfx_isqrt(r * r - dy * dy);
-        } else if yy >= y + h - r {
-            let dy = yy - (y + h - r - 1);
-            inset = r - gfx_isqrt(r * r - dy * dy);
-        }
-        var xx = x + inset;
-        if xx < 0 {
-            xx = 0;
-        }
-        var x_end = x + w - inset;
-        if x_end > canvas.w {
-            x_end = canvas.w;
-        }
+        let in_corner_row = yy < y + corner || yy >= y + h - corner;
+        var xx = x_lo;
         while xx < x_end {
-            canvas.blend_pixel(xx, yy, color, alpha);
+            var eff = a;
+            if in_corner_row
+                && (xx < x + corner || xx >= x + w - corner) {
+                let sd = gfx_rounded_rect_sd_mille(xx, yy, x, y, w, h,
+                                                   r_mille);
+                let cov = gfx_clamp_int(500 - sd, 0, 1000);
+                eff = (a * cov + 500) / 1000;
+            }
+            if eff > 0 {
+                canvas.blend_pixel(xx, yy, color, eff);
+            }
+            xx = xx + 1;
+        }
+        yy = yy + 1;
+    }
+}
+// Rounded rectangle outline, thickness growing inward from the
+// rect edge (the stroke stays inside the box, unlike the old
+// path stamp which centred on the edge and approximated corners
+// with quadratics). Coverage is outer minus inner rounded-rect
+// coverage, so both edges anti-alias and corners stay concentric.
+// thickness covering the whole rect degenerates to a fill.
+fn gfx_stroke_rounded_rect_alpha(canvas: &mut GfxCanvas, x: Int,
+                                 y: Int, w: Int, h: Int,
+                                 radius: Int, color: Int,
+                                 thickness: Int,
+                                 alpha: Int) -> Unit {
+    if w <= 0 || h <= 0 || thickness <= 0 || alpha <= 0 {
+        return;
+    }
+    let a = gfx_clamp_byte(alpha);
+    if thickness * 2 >= gfx_min_int(w, h) {
+        gfx_fill_rounded_rect(canvas, x, y, w, h, radius, color, a);
+        return;
+    }
+    let r_mille = gfx_rounded_rect_radius_mille(w, h, radius);
+    var r_in = r_mille - thickness * 1000;
+    if r_in < 0 {
+        r_in = 0;
+    }
+    let corner_in = (r_in + 999) / 1000;
+    var yy = y;
+    if yy < 0 {
+        yy = 0;
+    }
+    var y_end = y + h;
+    if y_end > canvas.h {
+        y_end = canvas.h;
+    }
+    var x_lo = x;
+    if x_lo < 0 {
+        x_lo = 0;
+    }
+    var x_end = x + w;
+    if x_end > canvas.w {
+        x_end = canvas.w;
+    }
+    while yy < y_end {
+        var xx = x_lo;
+        while xx < x_end {
+            // Deep interior (inside the inner rect, away from its
+            // corner arcs) is never stroked: skip without any
+            // distance work.
+            let deep = xx >= x + thickness && xx < x + w - thickness
+                && yy >= y + thickness && yy < y + h - thickness
+                && !(xx < x + thickness + corner_in
+                     && yy < y + thickness + corner_in)
+                && !(xx >= x + w - thickness - corner_in
+                     && yy < y + thickness + corner_in)
+                && !(xx < x + thickness + corner_in
+                     && yy >= y + h - thickness - corner_in)
+                && !(xx >= x + w - thickness - corner_in
+                     && yy >= y + h - thickness - corner_in);
+            if !deep {
+                let sd_out = gfx_rounded_rect_sd_mille(
+                    xx, yy, x, y, w, h, r_mille);
+                let cov_out = gfx_clamp_int(500 - sd_out, 0, 1000);
+                if cov_out > 0 {
+                    let sd_in = gfx_rounded_rect_sd_mille(
+                        xx, yy, x + thickness, y + thickness,
+                        w - 2 * thickness, h - 2 * thickness, r_in);
+                    let cov_in = gfx_clamp_int(500 - sd_in, 0, 1000);
+                    var cov = cov_out - cov_in;
+                    if cov < 0 {
+                        cov = 0;
+                    }
+                    let eff = (a * cov + 500) / 1000;
+                    if eff > 0 {
+                        canvas.blend_pixel(xx, yy, color, eff);
+                    }
+                }
+            }
             xx = xx + 1;
         }
         yy = yy + 1;
@@ -2831,30 +3175,87 @@ fn gfx_fill_rounded_rect(canvas: &mut GfxCanvas, x: Int, y: Int,
 fn gfx_stroke_rounded_rect(canvas: &mut GfxCanvas, x: Int, y: Int,
                            w: Int, h: Int, radius: Int, color: Int,
                            thickness: Int) -> Unit {
-    if w <= 0 || h <= 0 || thickness <= 0 {
+    gfx_stroke_rounded_rect_alpha(canvas, x, y, w, h, radius, color,
+                                  thickness, 255);
+}
+// Smoothstep easing, per-mille in/out (0 and 1000 exact, slope 0
+// at both ends): the falloff profile for soft shadows and the
+// optional gradient easing below.
+fn gfx_smoothstep_mille(t: Int) -> Int {
+    let tt = gfx_clamp_int(t, 0, 1000);
+    return tt * tt * (3000 - 2 * tt) / 1000000;
+}
+// Soft drop shadow of a rounded rect (closure48-a; previously the
+// UI could only stamp a hard offset copy at fixed alpha). The
+// shadow shape is the rect offset by (dx, dy); alpha falls off
+// with a smoothstep over `blur` pixels centred on its edge
+// (blur 0 = anti-aliased hard edge), reaching full `alpha` inside
+// and 0 at blur/2 + 0.5 px outside. Draw before the card itself.
+fn gfx_draw_rounded_rect_shadow(canvas: &mut GfxCanvas, x: Int,
+                                y: Int, w: Int, h: Int,
+                                radius: Int, dx: Int, dy: Int,
+                                blur: Int, color: Int,
+                                alpha: Int) -> Unit {
+    if w <= 0 || h <= 0 || alpha <= 0 {
         return;
     }
-    var t = 0;
-    while t < thickness {
-        // One-pixel rounded outline per inset step.
-        var p = gfx_path_new();
-        let r = gfx_max_int(radius - t, 0);
-        gfx_path_move_to(&mut p, x + t + r, y + t);
-        gfx_path_line_to(&mut p, x + w - t - r, y + t);
-        gfx_path_quad_to(&mut p, x + w - t, y + t, x + w - t,
-                         y + t + r);
-        gfx_path_line_to(&mut p, x + w - t, y + h - t - r);
-        gfx_path_quad_to(&mut p, x + w - t, y + h - t,
-                         x + w - t - r, y + h - t);
-        gfx_path_line_to(&mut p, x + t + r, y + h - t);
-        gfx_path_quad_to(&mut p, x + t, y + h - t, x + t,
-                         y + h - t - r);
-        gfx_path_line_to(&mut p, x + t, y + t + r);
-        gfx_path_quad_to(&mut p, x + t, y + t, x + t + r, y + t);
-        gfx_path_close(&mut p);
-        gfx_stroke_path(canvas, &p, &gfx_paint_stroke(color, 1));
-        t = t + 1;
+    let a = gfx_clamp_byte(alpha);
+    let b = gfx_clamp_int(blur, 0, 256);
+    let sx = x + dx;
+    let sy = y + dy;
+    let r_mille = gfx_rounded_rect_radius_mille(w, h, radius);
+    let half = b * 500 + 500;
+    let pad = (half + 999) / 1000;
+    var yy = sy - pad;
+    if yy < 0 {
+        yy = 0;
     }
+    var y_end = sy + h + pad;
+    if y_end > canvas.h {
+        y_end = canvas.h;
+    }
+    var x_lo = sx - pad;
+    if x_lo < 0 {
+        x_lo = 0;
+    }
+    var x_end = sx + w + pad;
+    if x_end > canvas.w {
+        x_end = canvas.w;
+    }
+    while yy < y_end {
+        var xx = x_lo;
+        while xx < x_end {
+            let sd = gfx_rounded_rect_sd_mille(xx, yy, sx, sy, w, h,
+                                               r_mille);
+            if sd < half {
+                var fall = 1000;
+                if sd > 0 - half {
+                    fall = gfx_smoothstep_mille(
+                        (half - sd) * 1000 / (2 * half));
+                }
+                let eff = (a * fall + 500) / 1000;
+                if eff > 0 {
+                    canvas.blend_pixel(xx, yy, color, eff);
+                }
+            }
+            xx = xx + 1;
+        }
+        yy = yy + 1;
+    }
+}
+// Elevation shadow preset: elevation 0..24 (dp-like) maps to a
+// downward offset, blur and alpha growing with height, in the
+// given colour (pass black for a neutral shadow). Elevation 0
+// draws nothing. One call replaces hand-tuned offset/alpha pairs.
+fn gfx_draw_elevation_shadow(canvas: &mut GfxCanvas, x: Int,
+                             y: Int, w: Int, h: Int, radius: Int,
+                             elevation: Int, color: Int) -> Unit {
+    let e = gfx_clamp_int(elevation, 0, 24);
+    if e == 0 {
+        return;
+    }
+    gfx_draw_rounded_rect_shadow(canvas, x, y, w, h, radius, 0,
+                                 (e + 1) / 2, e, color, 48 + e * 2);
 }
 // Arc stroke / pie fill by milli-degree sweep (0 = east, positive
 // clockwise on screen). Steps scale with radius so arcs stay smooth.
@@ -2973,7 +3374,14 @@ fn gfx_gradient_add_stop(g: &mut GfxGradient, pos_mille: Int,
         i = i + 1;
     }
 }
-fn gfx_gradient_sample(g: &GfxGradient, t_mille: Int) -> (Int, Int) {
+// Sample the gradient at t per-mille. Interpolation is in
+// premultiplied space (closure48-a): each stop contributes
+// colour x alpha, so fading to a transparent stop keeps the
+// visible hue instead of fringing toward the transparent stop's
+// RGB, and alpha itself is rounded to nearest. A fully
+// transparent result reports black, never a bled colour.
+fn gfx_gradient_sample_eased(g: &GfxGradient, t_mille: Int,
+                             smooth: Bool) -> (Int, Int) {
     if g.stops.len() == 0 {
         return (GFX_BLACK, 255);
     }
@@ -2989,26 +3397,62 @@ fn gfx_gradient_sample(g: &GfxGradient, t_mille: Int) -> (Int, Int) {
             if p1 == p0 {
                 return (g.stops[i + 4], g.stops[i + 5]);
             }
-            let local = (t - p0) * 1000 / (p1 - p0);
-            let color = gfx_lerp_color(g.stops[i + 1],
-                                       g.stops[i + 4], local);
-            let alpha = g.stops[i + 2]
-                + (g.stops[i + 5] - g.stops[i + 2]) * local / 1000;
-            return (color, alpha);
+            var local = gfx_round_div((t - p0) * 1000, p1 - p0);
+            if smooth {
+                local = gfx_smoothstep_mille(local);
+            }
+            let a0 = g.stops[i + 2];
+            let a1 = g.stops[i + 5];
+            let alpha = gfx_lerp_byte(a0, a1, local);
+            if alpha == 0 {
+                return (GFX_BLACK, 0);
+            }
+            // Premultiplied numerator / alpha denominator; the
+            // denominator is alpha x 1000 before rounding, so the
+            // quotient is the straight colour directly.
+            let den = a0 * (1000 - local) + a1 * local;
+            if den == 0 {
+                return (GFX_BLACK, 0);
+            }
+            let c0 = g.stops[i + 1];
+            let c1 = g.stops[i + 4];
+            let r = gfx_round_div(
+                gfx_red_of(c0) * a0 * (1000 - local)
+                    + gfx_red_of(c1) * a1 * local, den);
+            let gg = gfx_round_div(
+                gfx_green_of(c0) * a0 * (1000 - local)
+                    + gfx_green_of(c1) * a1 * local, den);
+            let b = gfx_round_div(
+                gfx_blue_of(c0) * a0 * (1000 - local)
+                    + gfx_blue_of(c1) * a1 * local, den);
+            return (gfx_rgb(r, gg, b), alpha);
         }
         i = i + 3;
     }
     let last = g.stops.len() - 3;
     return (g.stops[last + 1], g.stops[last + 2]);
 }
+fn gfx_gradient_sample(g: &GfxGradient, t_mille: Int) -> (Int, Int) {
+    return gfx_gradient_sample_eased(g, t_mille, false);
+}
+// Sample with smoothstep easing inside each stop segment: gentler
+// joins at stops (no visible kink where segments meet).
+fn gfx_gradient_sample_smooth(g: &GfxGradient,
+                              t_mille: Int) -> (Int, Int) {
+    return gfx_gradient_sample_eased(g, t_mille, true);
+}
 fn gfx_gradient_t_at(g: &GfxGradient, x: Int, y: Int) -> Int {
     if g.kind == GFX_GRADIENT_RADIAL {
         if g.x1 <= 0 {
             return 1000;
         }
-        let dx = x - g.x0;
-        let dy = y - g.y0;
-        return gfx_isqrt(dx * dx + dy * dy) * 1000 / g.x1;
+        // Distance in milli-pixels via isqrt of the scaled sum:
+        // the old floor(sqrt) in whole pixels biased t low by up
+        // to a full pixel of radius (visible ring steps).
+        let dx = gfx_clamp_int(x - g.x0, 0 - 200000, 200000);
+        let dy = gfx_clamp_int(y - g.y0, 0 - 200000, 200000);
+        let dist_mille = gfx_isqrt((dx * dx + dy * dy) * 1000000);
+        return gfx_round_div(dist_mille, g.x1);
     }
     let dx = g.x1 - g.x0;
     let dy = g.y1 - g.y0;
@@ -3016,7 +3460,8 @@ fn gfx_gradient_t_at(g: &GfxGradient, x: Int, y: Int) -> Int {
     if denom == 0 {
         return 0;
     }
-    return ((x - g.x0) * dx + (y - g.y0) * dy) * 1000 / denom;
+    return gfx_round_div(((x - g.x0) * dx + (y - g.y0) * dy) * 1000,
+                         denom);
 }
 fn gfx_fill_rect_gradient(canvas: &mut GfxCanvas, x: Int, y: Int,
                           w: Int, h: Int, g: &GfxGradient) -> Unit {
@@ -3073,6 +3518,58 @@ fn gfx_fill_circle_gradient(canvas: &mut GfxCanvas, cx: Int,
                 let sample = gfx_gradient_sample(
                     g, gfx_gradient_t_at(g, xx, yy));
                 canvas.blend_pixel(xx, yy, sample.0, sample.1);
+            }
+            xx = xx + 1;
+        }
+        yy = yy + 1;
+    }
+}
+// Gradient fill clipped to an anti-aliased rounded rect: the
+// card-with-gradient-header shape in one call. Sample alpha is
+// scaled by corner coverage exactly as in gfx_fill_rounded_rect.
+fn gfx_fill_rounded_rect_gradient(canvas: &mut GfxCanvas, x: Int,
+                                  y: Int, w: Int, h: Int,
+                                  radius: Int,
+                                  g: &GfxGradient) -> Unit {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let r_mille = gfx_rounded_rect_radius_mille(w, h, radius);
+    let corner = (r_mille + 999) / 1000;
+    var yy = y;
+    if yy < 0 {
+        yy = 0;
+    }
+    var y_end = y + h;
+    if y_end > canvas.h {
+        y_end = canvas.h;
+    }
+    var x_lo = x;
+    if x_lo < 0 {
+        x_lo = 0;
+    }
+    var x_end = x + w;
+    if x_end > canvas.w {
+        x_end = canvas.w;
+    }
+    while yy < y_end {
+        let in_corner_row = yy < y + corner || yy >= y + h - corner;
+        var xx = x_lo;
+        while xx < x_end {
+            var cov = 1000;
+            if in_corner_row
+                && (xx < x + corner || xx >= x + w - corner) {
+                let sd = gfx_rounded_rect_sd_mille(xx, yy, x, y, w, h,
+                                                   r_mille);
+                cov = gfx_clamp_int(500 - sd, 0, 1000);
+            }
+            if cov > 0 {
+                let sample = gfx_gradient_sample(
+                    g, gfx_gradient_t_at(g, xx, yy));
+                let eff = (sample.1 * cov + 500) / 1000;
+                if eff > 0 {
+                    canvas.blend_pixel(xx, yy, sample.0, eff);
+                }
             }
             xx = xx + 1;
         }
@@ -3324,13 +3821,36 @@ fn gfx_bitmap_sample(b: &GfxBitmap, u_mille: Int, v_mille: Int,
         let a10 = b.alphas[ya * w + xb];
         let a01 = b.alphas[yb * w + xa];
         let a11 = b.alphas[yb * w + xb];
-        let top = gfx_lerp_color(c00, c10, tx);
-        let bottom = gfx_lerp_color(c01, c11, tx);
-        let color = gfx_lerp_color(top, bottom, ty);
-        let alpha_top = a00 + (a10 - a00) * tx / 1000;
-        let alpha_bottom = a01 + (a11 - a01) * tx / 1000;
-        let alpha = alpha_top + (alpha_bottom - alpha_top) * ty / 1000;
-        return (color, alpha);
+        // Premultiplied bilinear (closure48-a): texels contribute
+        // colour x alpha x weight in one weighted sum with a
+        // single final rounding, so a transparent texel's RGB
+        // cannot fringe into the result and opaque averages are
+        // exact (127.5 rounds to 128, not down twice to 127).
+        let w00 = (1000 - tx) * (1000 - ty);
+        let w10 = tx * (1000 - ty);
+        let w01 = (1000 - tx) * ty;
+        let w11 = tx * ty;
+        let alpha = gfx_round_div(
+            a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11, 1000000);
+        if alpha == 0 {
+            return (GFX_BLACK, 0);
+        }
+        let den = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11;
+        let r = gfx_round_div(
+            gfx_red_of(c00) * a00 * w00 + gfx_red_of(c10) * a10 * w10
+                + gfx_red_of(c01) * a01 * w01
+                + gfx_red_of(c11) * a11 * w11, den);
+        let gg = gfx_round_div(
+            gfx_green_of(c00) * a00 * w00
+                + gfx_green_of(c10) * a10 * w10
+                + gfx_green_of(c01) * a01 * w01
+                + gfx_green_of(c11) * a11 * w11, den);
+        let b = gfx_round_div(
+            gfx_blue_of(c00) * a00 * w00
+                + gfx_blue_of(c10) * a10 * w10
+                + gfx_blue_of(c01) * a01 * w01
+                + gfx_blue_of(c11) * a11 * w11, den);
+        return (gfx_rgb(r, gg, b), alpha);
     }
     let x = gfx_wrap_coord(gfx_div_round(u_mille * (w - 1), 1000), w,
                            wrap);
@@ -3367,7 +3887,7 @@ fn drawImage(canvas: &mut GfxCanvas, bitmap: &GfxBitmap, dx: Int,
         while xx < x_hi {
             let u = if dw > 1 { xx * 1000 / (dw - 1) } else { 0 };
             let sample = gfx_bitmap_sample(bitmap, u, v, wrap, filter);
-            let alpha = sample.1 * gfx_clamp_byte(opacity) / 255;
+            let alpha = gfx_alpha_mul(sample.1, opacity);
             canvas.blend_pixel(dx + xx, dy + yy, sample.0, alpha);
             xx = xx + 1;
         }
@@ -3435,7 +3955,7 @@ fn gfx_draw_bitmap_transformed(canvas: &mut GfxCanvas,
                 };
                 let sample = gfx_bitmap_sample(bitmap, u, v,
                                                GFX_WRAP_CLAMP, filter);
-                let alpha = sample.1 * gfx_clamp_byte(opacity) / 255;
+                let alpha = gfx_alpha_mul(sample.1, opacity);
                 canvas.blend_pixel(x, y, sample.0, alpha);
             }
             x = x + 1;
@@ -3574,26 +4094,94 @@ const GFX_BLEND_NORMAL: Int = 0;
 const GFX_BLEND_MULTIPLY: Int = 1;
 const GFX_BLEND_SCREEN: Int = 2;
 const GFX_BLEND_ADD: Int = 3;
-fn gfx_blend_mode_color(dst: Int, src: Int, mode: Int) -> Int {
+const GFX_BLEND_OVERLAY: Int = 4;
+const GFX_BLEND_DARKEN: Int = 5;
+const GFX_BLEND_LIGHTEN: Int = 6;
+// One blend-mode channel, rounded to nearest (closure48-a:
+// multiply/screen used to truncate, darkening every composite by
+// up to 1 LSB; overlay/darken/lighten are new).
+fn gfx_blend_mode_channel(dst: Int, src: Int, mode: Int) -> Int {
     if mode == GFX_BLEND_MULTIPLY {
-        return gfx_rgb(gfx_red_of(dst) * gfx_red_of(src) / 255,
-                       gfx_green_of(dst) * gfx_green_of(src) / 255,
-                       gfx_blue_of(dst) * gfx_blue_of(src) / 255);
+        return gfx_alpha_mul(dst, src);
     }
     if mode == GFX_BLEND_SCREEN {
-        return gfx_rgb(
-            255 - (255 - gfx_red_of(dst)) * (255 - gfx_red_of(src)) / 255,
-            255 - (255 - gfx_green_of(dst))
-                * (255 - gfx_green_of(src)) / 255,
-            255 - (255 - gfx_blue_of(dst))
-                * (255 - gfx_blue_of(src)) / 255);
+        return 255 - gfx_alpha_mul(255 - dst, 255 - src);
     }
     if mode == GFX_BLEND_ADD {
-        return gfx_rgb(gfx_red_of(dst) + gfx_red_of(src),
-                       gfx_green_of(dst) + gfx_green_of(src),
-                       gfx_blue_of(dst) + gfx_blue_of(src));
+        return gfx_clamp_byte(dst + src);
     }
-    return src & 16777215;
+    if mode == GFX_BLEND_OVERLAY {
+        if dst < 128 {
+            return gfx_clamp_byte((2 * dst * src + 127) / 255);
+        }
+        return gfx_clamp_byte(
+            255 - (2 * (255 - dst) * (255 - src) + 127) / 255);
+    }
+    if mode == GFX_BLEND_DARKEN {
+        return gfx_min_int(dst, src);
+    }
+    if mode == GFX_BLEND_LIGHTEN {
+        return gfx_max_int(dst, src);
+    }
+    return src;
+}
+fn gfx_blend_mode_color(dst: Int, src: Int, mode: Int) -> Int {
+    return gfx_rgb(
+        gfx_blend_mode_channel(gfx_red_of(dst), gfx_red_of(src), mode),
+        gfx_blend_mode_channel(gfx_green_of(dst), gfx_green_of(src),
+                               mode),
+        gfx_blend_mode_channel(gfx_blue_of(dst), gfx_blue_of(src),
+                               mode));
+}
+// Nearest integer square root (gfx_isqrt floors).
+fn gfx_isqrt_round(n: Int) -> Int {
+    let r = gfx_isqrt(n);
+    if n - r * r > r {
+        return r + 1;
+    }
+    return r;
+}
+// Alpha-blend in approximate linear light (gamma 2.0: square,
+// blend, square-root back) instead of gamma-encoded sRGB values.
+// Half white over black is ~180 here, not 128 -- the physically
+// correct midpoint for glows/fades. Opt-in: gfx_blend keeps the
+// conventional sRGB behaviour every existing surface expects.
+fn gfx_blend_gamma2(dst: Int, src: Int, alpha: Int) -> Int {
+    let a = gfx_clamp_byte(alpha);
+    if a == 0 {
+        return dst & 16777215;
+    }
+    if a == 255 {
+        return src & 16777215;
+    }
+    let inv = 255 - a;
+    let r = gfx_isqrt_round((gfx_red_of(src) * gfx_red_of(src) * a
+        + gfx_red_of(dst) * gfx_red_of(dst) * inv + 127) / 255);
+    let g = gfx_isqrt_round((gfx_green_of(src) * gfx_green_of(src) * a
+        + gfx_green_of(dst) * gfx_green_of(dst) * inv + 127) / 255);
+    let b = gfx_isqrt_round((gfx_blue_of(src) * gfx_blue_of(src) * a
+        + gfx_blue_of(dst) * gfx_blue_of(dst) * inv + 127) / 255);
+    return gfx_rgb(r, g, b);
+}
+// gfx_lerp_color in the same approximate linear light.
+fn gfx_lerp_color_gamma2(c1: Int, c2: Int, t: Int) -> Int {
+    var tt = t;
+    if tt < 0 {
+        tt = 0;
+    }
+    if tt > 1000 {
+        tt = 1000;
+    }
+    let r = gfx_isqrt_round((gfx_red_of(c1) * gfx_red_of(c1)
+        * (1000 - tt) + gfx_red_of(c2) * gfx_red_of(c2) * tt
+        + 500) / 1000);
+    let g = gfx_isqrt_round((gfx_green_of(c1) * gfx_green_of(c1)
+        * (1000 - tt) + gfx_green_of(c2) * gfx_green_of(c2) * tt
+        + 500) / 1000);
+    let b = gfx_isqrt_round((gfx_blue_of(c1) * gfx_blue_of(c1)
+        * (1000 - tt) + gfx_blue_of(c2) * gfx_blue_of(c2) * tt
+        + 500) / 1000);
+    return gfx_rgb(r, g, b);
 }
 // One compositing layer: offscreen canvas + placement + opacity +
 // blend mode (spec ch. 18 Rendering: layer compositing).
@@ -6426,12 +7014,229 @@ fn gfx_text_cp_advance_milli(cp: Int, scale_milli: Int) -> Int {
     }
     return gfx_font_advance_milli(cp, scale_milli);
 }
+// Latin kerning (closure48-b): pair adjustment in em units
+// (1000 = 1 em), 0 for pairs that do not kern. The embedded
+// outlines carry no kern table, so the classic pairs whose
+// shapes leave a visible hole (A/V/W/Y/T/F/P against round or
+// slanted neighbours, capitals against lowercase vowels, r
+// against punctuation) are tightened by hand-tuned amounts in
+// the range real fonts use for these pairs. Arabic never
+// kerns: joined forms must keep their connecting strokes
+// touching, and every pair below is Latin, so Arabic advance
+// sums are unchanged. Measurement and drawing both add this
+// exact adjustment between the same adjacent glyphs, so
+// measure = draw still holds.
+fn gfx_kern_em(prev: Int, cur: Int) -> Int {
+    // A against slanted/round followers, and the mirror.
+    if prev == 65 {
+        if cur == 86 || cur == 87 { return 0 - 80; }
+        if cur == 89 { return 0 - 90; }
+        if cur == 84 { return 0 - 70; }
+        if cur == 118 || cur == 119 || cur == 121 {
+            return 0 - 60;
+        }
+        if cur == 46 || cur == 44 { return 0 - 60; }
+    }
+    if cur == 65 {
+        if prev == 86 || prev == 87 { return 0 - 80; }
+        if prev == 89 { return 0 - 90; }
+        if prev == 84 { return 0 - 70; }
+    }
+    if prev == 86 || prev == 87 || prev == 89 {
+        if cur == 97 || cur == 101 || cur == 111
+            || cur == 117 {
+            return 0 - 70;
+        }
+        if cur == 46 || cur == 44 { return 0 - 70; }
+    }
+    if prev == 84 {
+        if cur == 97 || cur == 101 || cur == 111
+            || cur == 117 || cur == 121 {
+            return 0 - 80;
+        }
+        if cur == 46 || cur == 44 { return 0 - 70; }
+    }
+    if prev == 70 || prev == 80 {
+        if cur == 97 || cur == 101 || cur == 111
+            || cur == 117 {
+            return 0 - 50;
+        }
+        if cur == 46 || cur == 44 { return 0 - 60; }
+    }
+    if prev == 76 {
+        if cur == 89 || cur == 86 || cur == 87 {
+            return 0 - 70;
+        }
+        if cur == 121 { return 0 - 50; }
+    }
+    // Lowercase r / f against punctuation and round letters.
+    if prev == 114 {
+        if cur == 46 || cur == 44 { return 0 - 40; }
+    }
+    if prev == 102 {
+        if cur == 46 || cur == 44 { return 0 - 40; }
+    }
+    return 0;
+}
+fn gfx_kern_milli(prev: Int, cur: Int,
+                   scale_milli: Int) -> Int {
+    return gfx_kern_em(prev, cur) * scale_milli * 48 / 5000;
+}
+// Latin composition (closure48-b): base + combining mark to
+// the precomposed codepoint, or -1 when there is none in the
+// embedded subset. The subset has no combining-mark glyphs,
+// so decomposed text (e + U+0301, as many keyboards and
+// files produce) used to draw the bare letter and silently
+// drop the accent. Only pairs whose precomposed glyph is
+// actually embedded compose; anything else is left as-is.
+fn gfx_compose_pair(base: Int, mark: Int) -> Int {
+    var out = 0 - 1;
+    // Latin-1 letters: grave/acute/circumflex/tilde/diaeresis
+    // and ring/cedilla, in block order.
+    if base == 65 || base == 97 {
+        let b = if base == 65 { 192 } else { 224 };
+        if mark == 768 { out = b; }
+        if mark == 769 { out = b + 1; }
+        if mark == 770 { out = b + 2; }
+        if mark == 771 { out = b + 3; }
+        if mark == 776 { out = b + 4; }
+        if mark == 778 { out = b + 5; }
+        if mark == 772 { out = if base == 65 { 256 } else { 257 }; }
+        if mark == 774 { out = if base == 65 { 258 } else { 259 }; }
+        if mark == 808 { out = if base == 65 { 260 } else { 261 }; }
+    } else if base == 69 || base == 101 {
+        let b = if base == 69 { 200 } else { 232 };
+        if mark == 768 { out = b; }
+        if mark == 769 { out = b + 1; }
+        if mark == 770 { out = b + 2; }
+        if mark == 776 { out = b + 3; }
+        if mark == 772 { out = if base == 69 { 274 } else { 275 }; }
+        if mark == 774 { out = if base == 69 { 276 } else { 277 }; }
+        if mark == 775 { out = if base == 69 { 278 } else { 279 }; }
+        if mark == 808 { out = if base == 69 { 280 } else { 281 }; }
+        if mark == 780 { out = if base == 69 { 282 } else { 283 }; }
+    } else if base == 73 || base == 105 {
+        let b = if base == 73 { 204 } else { 236 };
+        if mark == 768 { out = b; }
+        if mark == 769 { out = b + 1; }
+        if mark == 770 { out = b + 2; }
+        if mark == 776 { out = b + 3; }
+        if mark == 771 { out = if base == 73 { 296 } else { 297 }; }
+        if mark == 772 { out = if base == 73 { 298 } else { 299 }; }
+        if mark == 774 { out = if base == 73 { 300 } else { 301 }; }
+        if mark == 808 { out = if base == 73 { 302 } else { 303 }; }
+        if mark == 775 && base == 73 { out = 304; }
+    } else if base == 79 || base == 111 {
+        let b = if base == 79 { 210 } else { 242 };
+        if mark == 768 { out = b; }
+        if mark == 769 { out = b + 1; }
+        if mark == 770 { out = b + 2; }
+        if mark == 771 { out = b + 3; }
+        if mark == 776 { out = b + 4; }
+        if mark == 772 { out = if base == 79 { 332 } else { 333 }; }
+        if mark == 774 { out = if base == 79 { 334 } else { 335 }; }
+        if mark == 779 { out = if base == 79 { 336 } else { 337 }; }
+    } else if base == 85 || base == 117 {
+        let b = if base == 85 { 217 } else { 249 };
+        if mark == 768 { out = b; }
+        if mark == 769 { out = b + 1; }
+        if mark == 770 { out = b + 2; }
+        if mark == 776 { out = b + 3; }
+        if mark == 771 { out = if base == 85 { 360 } else { 361 }; }
+        if mark == 772 { out = if base == 85 { 362 } else { 363 }; }
+        if mark == 774 { out = if base == 85 { 364 } else { 365 }; }
+        if mark == 778 { out = if base == 85 { 366 } else { 367 }; }
+        if mark == 779 { out = if base == 85 { 368 } else { 369 }; }
+        if mark == 808 { out = if base == 85 { 370 } else { 371 }; }
+    } else if base == 89 || base == 121 {
+        if mark == 769 { out = if base == 89 { 221 } else { 253 }; }
+        if mark == 776 { out = if base == 89 { 376 } else { 255 }; }
+        if mark == 770 { out = if base == 89 { 374 } else { 375 }; }
+        if mark == 768 && base == 121 { out = 7923; }
+    } else if base == 78 || base == 110 {
+        if mark == 771 { out = if base == 78 { 209 } else { 241 }; }
+        if mark == 769 { out = if base == 78 { 323 } else { 324 }; }
+        if mark == 807 { out = if base == 78 { 325 } else { 326 }; }
+        if mark == 780 { out = if base == 78 { 327 } else { 328 }; }
+    } else if base == 67 || base == 99 {
+        if mark == 807 { out = if base == 67 { 199 } else { 231 }; }
+        if mark == 769 { out = if base == 67 { 262 } else { 263 }; }
+        if mark == 770 { out = if base == 67 { 264 } else { 265 }; }
+        if mark == 775 { out = if base == 67 { 266 } else { 267 }; }
+        if mark == 780 { out = if base == 67 { 268 } else { 269 }; }
+    } else if base == 83 || base == 115 {
+        if mark == 769 { out = if base == 83 { 346 } else { 347 }; }
+        if mark == 770 { out = if base == 83 { 348 } else { 349 }; }
+        if mark == 807 { out = if base == 83 { 350 } else { 351 }; }
+        if mark == 780 { out = if base == 83 { 352 } else { 353 }; }
+    } else if base == 90 || base == 122 {
+        if mark == 769 { out = if base == 90 { 377 } else { 378 }; }
+        if mark == 775 { out = if base == 90 { 379 } else { 380 }; }
+        if mark == 780 { out = if base == 90 { 381 } else { 382 }; }
+    } else if base == 76 || base == 108 {
+        if mark == 769 { out = if base == 76 { 313 } else { 314 }; }
+        if mark == 807 { out = if base == 76 { 315 } else { 316 }; }
+        if mark == 780 { out = if base == 76 { 317 } else { 318 }; }
+    } else if base == 82 || base == 114 {
+        if mark == 769 { out = if base == 82 { 340 } else { 341 }; }
+        if mark == 807 { out = if base == 82 { 342 } else { 343 }; }
+        if mark == 780 { out = if base == 82 { 344 } else { 345 }; }
+    } else if base == 71 || base == 103 {
+        if mark == 770 { out = if base == 71 { 284 } else { 285 }; }
+        if mark == 774 { out = if base == 71 { 286 } else { 287 }; }
+        if mark == 775 { out = if base == 71 { 288 } else { 289 }; }
+        if mark == 807 { out = if base == 71 { 290 } else { 291 }; }
+    } else if base == 68 || base == 100 {
+        if mark == 780 { out = if base == 68 { 270 } else { 271 }; }
+    } else if base == 72 || base == 104 {
+        if mark == 770 { out = if base == 72 { 292 } else { 293 }; }
+    } else if base == 74 || base == 106 {
+        if mark == 770 { out = if base == 74 { 308 } else { 309 }; }
+    } else if base == 75 || base == 107 {
+        if mark == 807 { out = if base == 75 { 310 } else { 311 }; }
+    } else if base == 84 || base == 116 {
+        if mark == 807 { out = if base == 84 { 354 } else { 355 }; }
+        if mark == 780 { out = if base == 84 { 356 } else { 357 }; }
+    } else if base == 87 || base == 119 {
+        if mark == 770 { out = if base == 87 { 372 } else { 373 }; }
+    }
+    if out >= 0 && gfx_font_meta(out).len() == 0 {
+        return 0 - 1;
+    }
+    return out;
+}
+// One line with Latin base+mark sequences composed (see
+// above). Arabic marks are not combining Latin marks and
+// pass through untouched, as does everything else.
+fn gfx_text_compose_cps(cps: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < cps.len() {
+        if i + 1 < cps.len() && cps[i + 1] >= 768
+            && cps[i + 1] <= 879 {
+            let composed = gfx_compose_pair(cps[i], cps[i + 1]);
+            if composed >= 0 {
+                out.push(composed);
+                i = i + 2;
+            } else {
+                out.push(cps[i]);
+                i = i + 1;
+            }
+        } else {
+            out.push(cps[i]);
+            i = i + 1;
+        }
+    }
+    return out;
+}
 // Width of one line in milli-pixels, shaped glyph counts:
-// lam-alef is one glyph, vowel marks add nothing.
+// lam-alef is one glyph, vowel marks add nothing, adjacent
+// Latin pairs kern (gfx_kern_em) exactly as drawn.
 fn gfx_text_line_width_milli(cps: &List<Int>,
                              scale_milli: Int) -> Int {
     let pairs = gfx_arabic_shape_pairs(cps);
     var w = 0;
+    var prev = 0 - 1;
     var i = 0;
     while i < pairs.len() {
         let cp = pairs[i];
@@ -6441,6 +7246,19 @@ fn gfx_text_line_width_milli(cps: &List<Int>,
             w = w + gfx_font_advance_milli(base + form, scale_milli);
         } else {
             w = w + gfx_text_cp_advance_milli(cp, scale_milli);
+        }
+        if prev >= 0 {
+            w = w + gfx_kern_milli(prev, cp, scale_milli);
+        }
+        // Marks and bidi controls break adjacency for kerning,
+        // matching the drawing path (which kerns only glyphs
+        // that are neighbours in the line).
+        if gfx_arabic_joining(cp) == GFX_AR_JOIN_TRANSPARENT
+            || gfx_bidi_class(cp) == GFX_BD_BN
+            || (cp >= 768 && cp <= 879) {
+            prev = 0 - 1;
+        } else {
+            prev = cp;
         }
         i = i + 2;
     }
@@ -6466,7 +7284,8 @@ fn gfx_measure_text_milli(text: &String,
     var i = 0;
     while i <= cps.len() {
         if i == cps.len() || cps[i] == 10 {
-            let w = gfx_text_line_width_milli(&line, iscale);
+            let composed = gfx_text_compose_cps(&line);
+            let w = gfx_text_line_width_milli(&composed, iscale);
             if w > widest {
                 widest = w;
             }
@@ -6655,12 +7474,16 @@ fn gfx_draw_text_direct(canvas: &mut GfxCanvas, x: Int, y: Int,
     var idx = 0;
     while idx <= cps.len() {
         if idx == cps.len() || cps[idx] == 10 {
-            var line: List<Int> = [];
+            var raw_line: List<Int> = [];
             var k = start;
             while k < idx {
-                line.push(cps[k]);
+                raw_line.push(cps[k]);
                 k = k + 1;
             }
+            // Same composition measurement applies, so a
+            // decomposed accent draws (and measures) as the
+            // precomposed letter (closure48-b).
+            let line = gfx_text_compose_cps(&raw_line);
             let line_w = gfx_text_line_width_milli(&line,
                                                    scale_milli);
             if line_w > widest {
@@ -6668,11 +7491,22 @@ fn gfx_draw_text_direct(canvas: &mut GfxCanvas, x: Int, y: Int,
             }
             // Baseline 8.5 units below the line top, inside
             // the 13-unit line box (see gfx_text_height_milli).
-            let baseline = cy_milli + 17 * scale_milli / 2;
+            // Hinting (closure48-b): snap the baseline to a
+            // whole pixel of this raster. At the public 2x
+            // supersampling that is a half output pixel, so
+            // stems land on the same subpixel phase on every
+            // line and at every y instead of blurring by
+            // wherever the fractional scale put them. Glyph
+            // x origins keep their fractional advances (that
+            // is what keeps spacing even), only y is hinted.
+            let baseline = (cy_milli + 17 * scale_milli / 2
+                + 500) / 1000 * 1000;
             let base_rtl = gfx_text_base_rtl_cps(&line);
             let levels = gfx_bidi_levels(&line, base_rtl);
             let order = gfx_bidi_visual_order(&line, base_rtl);
             var cx_milli = x * 1000;
+            var prev_at = 0 - 2;
+            var prev_cp = 0 - 1;
             var oi = 0;
             while oi < order.len() {
                 let at = order[oi];
@@ -6736,7 +7570,13 @@ fn gfx_draw_text_direct(canvas: &mut GfxCanvas, x: Int, y: Int,
                     var cur = cx_milli + total;
                     var last_origin = cur;
                     var last_adv = 0;
-                    var mark_stack = 0;
+                    // Above- and below-baseline marks stack
+                    // independently (closure48-b): one shared
+                    // counter pushed a kasra further below
+                    // the line just because a shadda sat above
+                    // the same letter.
+                    var mark_stack_above = 0;
+                    var mark_stack_below = 0;
                     pi = 0;
                     while pi < pairs.len() {
                         let pcp = pairs[pi];
@@ -6754,18 +7594,24 @@ fn gfx_draw_text_direct(canvas: &mut GfxCanvas, x: Int, y: Int,
                             if pcp == 1613 || pcp == 1616
                                 || pcp == 1621 || pcp == 1622
                                 || pcp == 1628 || pcp == 1631 {
-                                my = baseline + mark_stack * 160
-                                    * scale_milli * 48 / 5000;
+                                my = baseline
+                                    + mark_stack_below * 160
+                                        * scale_milli * 48 / 5000;
+                                mark_stack_below
+                                    = mark_stack_below + 1;
                             } else {
-                                my = baseline - mark_stack * 160
-                                    * scale_milli * 48 / 5000;
+                                my = baseline
+                                    - mark_stack_above * 160
+                                        * scale_milli * 48 / 5000;
+                                mark_stack_above
+                                    = mark_stack_above + 1;
                             }
-                            mark_stack = mark_stack + 1;
                             gfx_font_draw_glyph(canvas, mx, my,
                                                 pcp, color,
                                                 scale_milli);
                         } else if pbase >= 0 {
-                            mark_stack = 0;
+                            mark_stack_above = 0;
+                            mark_stack_below = 0;
                             let adv = gfx_font_advance_milli(
                                 pbase + pform, scale_milli);
                             cur = cur - adv;
@@ -6777,7 +7623,8 @@ fn gfx_draw_text_direct(canvas: &mut GfxCanvas, x: Int, y: Int,
                             last_adv = adv;
                         } else if pcp == 1600
                             || (pcp >= 65269 && pcp <= 65276) {
-                            mark_stack = 0;
+                            mark_stack_above = 0;
+                            mark_stack_below = 0;
                             let adv = gfx_font_advance_milli(
                                 pcp, scale_milli);
                             cur = cur - adv;
@@ -6790,6 +7637,8 @@ fn gfx_draw_text_direct(canvas: &mut GfxCanvas, x: Int, y: Int,
                         pi = pi + 2;
                     }
                     cx_milli = cx_milli + total;
+                    prev_at = 0 - 2;
+                    prev_cp = 0 - 1;
                     oi = seg_end;
                     while oi < order.len() && order[oi] > at
                         && order[oi] <= hi {
@@ -6805,6 +7654,12 @@ fn gfx_draw_text_direct(canvas: &mut GfxCanvas, x: Int, y: Int,
                     if levels[at] % 2 == 1 {
                         shown = gfx_bidi_mirror(cp);
                     }
+                    // Kerning, identical to measurement:
+                    // only for glyphs adjacent in the line.
+                    if prev_cp >= 0 && at == prev_at + 1 {
+                        cx_milli = cx_milli + gfx_kern_milli(
+                            prev_cp, cp, scale_milli);
+                    }
                     if cp != 32 && cp != 9 && cp != 160 {
                         gfx_font_draw_glyph(canvas, cx_milli,
                                             baseline, shown,
@@ -6812,6 +7667,8 @@ fn gfx_draw_text_direct(canvas: &mut GfxCanvas, x: Int, y: Int,
                     }
                     cx_milli = cx_milli
                         + gfx_text_cp_advance_milli(cp, scale_milli);
+                    prev_at = at;
+                    prev_cp = cp;
                     oi = oi + 1;
                 }
             }
@@ -7027,7 +7884,16 @@ fn gfx_draw_text_milli_clipped(canvas: &mut GfxCanvas, x: Int,
                 + ((cover.pixels[row0 + 1] >> 16) & 255)
                 + ((cover.pixels[row0 + tw] >> 16) & 255)
                 + ((cover.pixels[row0 + tw + 1] >> 16) & 255);
-            let alpha = sum / 4;
+            // Stem darkening (closure48-b): coverage is
+            // blended in sRGB space, which makes thin stems
+            // at UI sizes wash out (a half-covered pixel at
+            // alpha 127 reads far lighter than half). A
+            // gamma lift on the coverage -- full coverage
+            // stays 255, zero stays zero -- keeps small
+            // Arabic dots and Latin stems legible, the same
+            // correction FreeType-style renderers apply.
+            let cov = sum / 4;
+            let alpha = cov + cov * (255 - cov) / 510;
             if alpha > 0 {
                 ink.push((py << 32) | (px << 16) | alpha);
             }
