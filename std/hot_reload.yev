@@ -117,6 +117,12 @@ fn hr_parse_uint(s: &String, start: Int, end: Int) -> Int {
         if b < 48 || b > 57 {
             return 0 - 1;
         }
+        // closure55-b: a malformed snapshot with a huge
+        // digit run (checksum/schema/generation) trapped on
+        // overflow instead of being rejected as bad.
+        if value > (9223372036854775807 - (b - 48)) / 10 {
+            return 0 - 1;
+        }
         value = value * 10 + (b - 48);
         i = i + 1;
     }

@@ -1954,6 +1954,10 @@ fn http_form_component(s: &String) -> String {
 // that could break the header (controls, ';', space in the name);
 // max_age < 0 omits Max-Age, path "" omits Path, same_site ""
 // omits SameSite (pass "Lax" / "Strict" / "None").
+// closure51-b: SameSite=None without Secure is rejected by
+// browsers (RFC 6265bis), so "None" always emits Secure too,
+// even when `secure` is false -- the cookie the caller asked
+// for is the cross-site one, and it cannot exist insecurely.
 fn http_set_cookie(name: &String, value: &String, max_age: Int,
                    path: &String, http_only: Bool, secure: Bool,
                    same_site: &String) -> String {
@@ -1995,7 +1999,7 @@ fn http_set_cookie(name: &String, value: &String, max_age: Int,
     if http_only {
         out += "; HttpOnly";
     }
-    if secure {
+    if secure || same_site == "None" {
         out += "; Secure";
     }
     if same_site == "Lax" || same_site == "Strict"

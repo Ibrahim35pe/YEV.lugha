@@ -2580,3 +2580,324 @@ fn json_canonical_checked(j: &Json) -> Result<String, String> {
     }
     return Result::Ok(json_canonical(j));
 }
+
+// ---- closure51-b: RFC 8785 JSON Canonicalization Scheme ----
+//
+// json_canonical above is this library's own bytewise form.
+// For hashing/signing interop with other implementations the
+// standard form is RFC 8785 (JCS): object keys sorted by
+// UTF-16 code units (so an astral key sorts by its high
+// surrogate, before U+FB33 -- bytewise/codepoint order puts
+// it after), numbers in ECMAScript Number::toString form
+// (0.000001 stays fixed, 1e21 becomes "1e+21", -0 becomes
+// "0"), and strings escaped only where JSON requires it
+// (DEL and non-ASCII stay raw). Numbers are IEEE 754 doubles
+// under JCS, so an exact bigint beyond double range has no
+// JCS form: json_canonical_jcs_checked reports that instead
+// of emitting a rounded value silently. The unchecked form
+// assumes a serializable value with finite numbers, like
+// json_canonical.
+fn json_jcs_utf16_units(s: &String) -> List<Int> {
+    var units: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        var cp = b;
+        var width = 1;
+        if b >= 240 && i + 3 < s.len() {
+            cp = ((b & 7) << 18)
+                + ((s.byte_at(i + 1) & 63) << 12)
+                + ((s.byte_at(i + 2) & 63) << 6)
+                + (s.byte_at(i + 3) & 63);
+            width = 4;
+        } else if b >= 224 && i + 2 < s.len() {
+            cp = ((b & 15) << 12)
+                + ((s.byte_at(i + 1) & 63) << 6)
+                + (s.byte_at(i + 2) & 63);
+            width = 3;
+        } else if b >= 192 && i + 1 < s.len() {
+            cp = ((b & 31) << 6) + (s.byte_at(i + 1) & 63);
+            width = 2;
+        }
+        if cp >= 65536 {
+            let v = cp - 65536;
+            units.push(55296 + (v >> 10));
+            units.push(56320 + (v & 1023));
+        } else {
+            units.push(cp);
+        }
+        i = i + width;
+    }
+    return units;
+}
+fn json_jcs_compare_keys(a: &String, b: &String) -> Int {
+    let au = json_jcs_utf16_units(a);
+    let bu = json_jcs_utf16_units(b);
+    var i = 0;
+    while i < au.len() && i < bu.len() {
+        if au[i] != bu[i] {
+            if au[i] < bu[i] {
+                return 0 - 1;
+            }
+            return 1;
+        }
+        i = i + 1;
+    }
+    if au.len() < bu.len() {
+        return 0 - 1;
+    }
+    if au.len() > bu.len() {
+        return 1;
+    }
+    return 0;
+}
+// ECMAScript Number::toString (RFC 8785 section 3.2.2.3),
+// re-rendered from the shortest round-trip digits that
+// json_float_exact_string already computes.
+fn json_jcs_number(x: Float) -> String {
+    if x == 0.0 {
+        return "0";
+    }
+    let text = json_float_exact_string(x);
+    var i = 0;
+    var sign = "";
+    if text.byte_at(0) == 45 {
+        sign = "-";
+        i = 1;
+    }
+    var digits = "";
+    var frac_len = 0;
+    var seen_dot = false;
+    var exp10 = 0;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if b == 46 {
+            seen_dot = true;
+        } else if b == 101 || b == 69 {
+            i = i + 1;
+            var exp_sign = 1;
+            if i < text.len() && text.byte_at(i) == 45 {
+                exp_sign = 0 - 1;
+                i = i + 1;
+            } else if i < text.len()
+                && text.byte_at(i) == 43 {
+                i = i + 1;
+            }
+            var e = 0;
+            while i < text.len() {
+                e = e * 10 + (text.byte_at(i) - 48);
+                i = i + 1;
+            }
+            exp10 = exp_sign * e;
+            break;
+        } else {
+            digits += text.slice(i, i + 1);
+            if seen_dot {
+                frac_len = frac_len + 1;
+            }
+        }
+        i = i + 1;
+    }
+    exp10 = exp10 - frac_len;
+    // Strip leading zeros (value unchanged) and trailing
+    // zeros (each raises the exponent).
+    var lo = 0;
+    while lo < digits.len() && digits.byte_at(lo) == 48 {
+        lo = lo + 1;
+    }
+    var hi = digits.len();
+    while hi > lo && digits.byte_at(hi - 1) == 48 {
+        hi = hi - 1;
+        exp10 = exp10 + 1;
+    }
+    if lo >= hi {
+        return "0";
+    }
+    let s = digits.slice(lo, hi);
+    let k = s.len();
+    let n = k + exp10;
+    if k <= n && n <= 21 {
+        var out = sign + s;
+        var z = 0;
+        while z < n - k {
+            out += "0";
+            z = z + 1;
+        }
+        return out;
+    }
+    if 0 < n && n <= 21 {
+        return sign + s.slice(0, n) + "."
+            + s.slice(n, k);
+    }
+    if n <= 0 && n > 0 - 6 {
+        var out = sign + "0.";
+        var z = 0;
+        while z < 0 - n {
+            out += "0";
+            z = z + 1;
+        }
+        return out + s;
+    }
+    var mantissa = s.slice(0, 1);
+    if k > 1 {
+        mantissa += "." + s.slice(1, k);
+    }
+    let e = n - 1;
+    if e >= 0 {
+        return sign + mantissa + "e+"
+            + json_int_to_string(e);
+    }
+    return sign + mantissa + "e" + json_int_to_string(e);
+}
+fn json_jcs_quote(s: &String) -> String {
+    let hex = "0123456789abcdef";
+    var pieces: List<String> = [];
+    pieces.push("\"");
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 34 {
+            pieces.push("\\\"");
+            i = i + 1;
+        } else if b == 92 {
+            pieces.push("\\\\");
+            i = i + 1;
+        } else if b == 8 {
+            pieces.push("\\b");
+            i = i + 1;
+        } else if b == 12 {
+            pieces.push("\\f");
+            i = i + 1;
+        } else if b == 10 {
+            pieces.push("\\n");
+            i = i + 1;
+        } else if b == 13 {
+            pieces.push("\\r");
+            i = i + 1;
+        } else if b == 9 {
+            pieces.push("\\t");
+            i = i + 1;
+        } else if b < 32 {
+            pieces.push("\\u00" + hex.slice(b / 16, b / 16 + 1)
+                + hex.slice(b % 16, b % 16 + 1));
+            i = i + 1;
+        } else {
+            let start = i;
+            var scanning = true;
+            while scanning && i < s.len() {
+                let c = s.byte_at(i);
+                if c == 34 || c == 92 || c < 32 {
+                    scanning = false;
+                } else {
+                    i = i + 1;
+                }
+            }
+            pieces.push(s.slice(start, i));
+        }
+    }
+    pieces.push("\"");
+    return json_join_pieces(pieces);
+}
+fn json_jcs_into(j: &Json, pieces: &mut List<String>)
+        -> Unit {
+    if j.kind == JSON_NULL {
+        pieces.push("null");
+        return;
+    }
+    if j.kind == JSON_BOOL {
+        if j.b {
+            pieces.push("true");
+        } else {
+            pieces.push("false");
+        }
+        return;
+    }
+    if j.kind == JSON_NUMBER {
+        pieces.push(json_jcs_number(j.n));
+        return;
+    }
+    if j.kind == JSON_STRING {
+        pieces.push(json_jcs_quote(&j.s));
+        return;
+    }
+    if j.kind == JSON_ARRAY {
+        pieces.push("[");
+        var i = 0;
+        while i < j.items.len() {
+            if i > 0 {
+                pieces.push(",");
+            }
+            json_jcs_into(&j.items[i], pieces);
+            i = i + 1;
+        }
+        pieces.push("]");
+        return;
+    }
+    // Object: insertion-sort key indices by UTF-16 units.
+    var order: List<Int> = [];
+    var i = 0;
+    while i < j.keys.len() {
+        order.push(i);
+        i = i + 1;
+    }
+    i = 1;
+    while i < order.len() {
+        let value = order[i];
+        var m = i - 1;
+        var shifting = true;
+        while shifting && m >= 0 {
+            if json_jcs_compare_keys(
+                &j.keys[order[m]], &j.keys[value]) > 0 {
+                order[m + 1] = order[m];
+                m = m - 1;
+            } else {
+                shifting = false;
+            }
+        }
+        order[m + 1] = value;
+        i = i + 1;
+    }
+    pieces.push("{");
+    i = 0;
+    while i < order.len() {
+        if i > 0 {
+            pieces.push(",");
+        }
+        pieces.push(json_jcs_quote(&j.keys[order[i]]));
+        pieces.push(":");
+        json_jcs_into(&j.items[order[i]], pieces);
+        i = i + 1;
+    }
+    pieces.push("}");
+}
+fn json_canonical_jcs(j: &Json) -> String {
+    var pieces: List<String> = [];
+    json_jcs_into(j, &mut pieces);
+    return json_join_pieces(pieces);
+}
+fn json_jcs_numbers_finite(j: &Json) -> Bool {
+    if j.kind == JSON_NUMBER {
+        return !json_is_nan(j.n)
+            && (j.n == 0.0 || j.n * 2.0 != j.n);
+    }
+    var i = 0;
+    while i < j.items.len() {
+        if !json_jcs_numbers_finite(&j.items[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn json_canonical_jcs_checked(j: &Json)
+        -> Result<String, String> {
+    let err = json_check_serializable(j, &"$");
+    if err.len() > 0 {
+        return Result::Err(err);
+    }
+    if !json_jcs_numbers_finite(j) {
+        return Result::Err(
+            "number has no finite double form for JCS");
+    }
+    return Result::Ok(json_canonical_jcs(j));
+}

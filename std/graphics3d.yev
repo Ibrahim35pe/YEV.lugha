@@ -2437,21 +2437,40 @@ fn g3_parse_float(text: &String) -> Float {
         } else if i < text.len() && text.byte_at(i) == 43 {
             i = i + 1;
         }
+        // closure52-b: cap the exponent and scale in exact
+        // 1e22 chunks. The old loop ran exp times (1e999999999
+        // hung the OBJ parser), overflowed exp itself on many
+        // digits, and made 0e400 = NaN (0 * inf) and 5e-324
+        // = 0 (division by an infinite factor) where Python
+        // float() gives 0.0 and the smallest subnormal.
         var exp = 0;
         while i < text.len() && text.byte_at(i) >= 48 && text.byte_at(i) <= 57 {
-            exp = exp * 10 + text.byte_at(i) - 48;
+            if exp < 100000 {
+                exp = exp * 10 + text.byte_at(i) - 48;
+            }
             i = i + 1;
         }
-        var factor = 1.0;
-        var e = 0;
-        while e < exp {
-            factor = factor * 10.0;
-            e = e + 1;
+        while exp >= 22 && value != 0.0
+                && !(value * 2.0 == value) {
+            if exp_sign > 0 {
+                value = value * 10000000000000000000000.0;
+            } else {
+                value = value / 10000000000000000000000.0;
+            }
+            exp = exp - 22;
         }
-        if exp_sign > 0 {
-            value = value * factor;
-        } else {
-            value = value / factor;
+        if value != 0.0 && !(value * 2.0 == value) {
+            var factor = 1.0;
+            var e = 0;
+            while e < exp {
+                factor = factor * 10.0;
+                e = e + 1;
+            }
+            if exp_sign > 0 {
+                value = value * factor;
+            } else {
+                value = value / factor;
+            }
         }
     }
     return sign * value;
