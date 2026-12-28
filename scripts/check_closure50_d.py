@@ -101,8 +101,11 @@ check("restore flags handled after secure_mutex release",
 # 5. Fast solid fill; no per-pixel whole-buffer main fill.
 check("packed-pixel row fill",
       "closure50-d: the old" in bridge
-      and "buffer_fill_rect(&buffer, 0, 0, buffer.width,"
-      in bridge)
+      # closure51-d removed the main-thread whole-buffer
+      # fill in on_window_created entirely (ANativeWindow_
+      # lock ANR); buffer_fill_rect remains for letterbox.
+      and "buffer_fill_rect(&buffer, 0, 0," in bridge
+      and "closure51-d: do NOT lock/fill" in bridge)
 
 # 6. Java OS-bits cache.
 check("OS bits cached between insets frames",
