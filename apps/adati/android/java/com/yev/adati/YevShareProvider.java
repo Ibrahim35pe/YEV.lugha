@@ -123,6 +123,48 @@ public class YevShareProvider extends ContentProvider {
         if (lower.endsWith(".zip")) {
             return "application/zip";
         }
+        // closure64-d: common share types fell through
+        // to octet-stream here while YevFileProvider
+        // (MimeTypeMap) named them correctly, so the
+        // same file previewed through one provider
+        // and was refused as unknown through this one.
+        if (lower.endsWith(".svg")) {
+            return "image/svg+xml";
+        }
+        if (lower.endsWith(".heic")) {
+            return "image/heic";
+        }
+        if (lower.endsWith(".avif")) {
+            return "image/avif";
+        }
+        if (lower.endsWith(".csv")) {
+            return "text/csv";
+        }
+        if (lower.endsWith(".md")) {
+            return "text/markdown";
+        }
+        if (lower.endsWith(".html")
+                || lower.endsWith(".htm")) {
+            return "text/html";
+        }
+        if (lower.endsWith(".wav")) {
+            return "audio/wav";
+        }
+        if (lower.endsWith(".m4a")) {
+            return "audio/mp4";
+        }
+        if (lower.endsWith(".opus")) {
+            return "audio/opus";
+        }
+        if (lower.endsWith(".ogg")) {
+            return "audio/ogg";
+        }
+        if (lower.endsWith(".webm")) {
+            return "video/webm";
+        }
+        if (lower.endsWith(".mov")) {
+            return "video/quicktime";
+        }
         return "application/octet-stream";
     }
 

@@ -727,10 +727,24 @@ final class YevHardwareSessions {
             new CancellationSignal[1];
         BiometricPrompt prompt;
         try {
-            prompt = new BiometricPrompt.Builder(
-                    activity)
+            BiometricPrompt.Builder builder =
+                    new BiometricPrompt.Builder(activity)
                     .setTitle(title)
-                    .setSubtitle(subtitle)
+                    .setSubtitle(subtitle);
+            // closure64-d: availability checks
+            // BIOMETRIC_STRONG (API 30+) but the prompt
+            // defaulted to BIOMETRIC_WEAK, so a weak
+            // face unlock satisfied a session the
+            // decision layer believed was strong-only.
+            // setAllowedAuthenticators is API 30+
+            // (api-versions.xml); below that
+            // canAuthenticate() has no strength split.
+            if (Build.VERSION.SDK_INT >= 30) {
+                builder.setAllowedAuthenticators(
+                        BiometricManager.Authenticators
+                                .BIOMETRIC_STRONG);
+            }
+            prompt = builder
                     .setNegativeButton(negativeText, executor,
                             (dialog, which) -> {
                                 if (biometricCancel == mine[0]) {
@@ -816,6 +830,21 @@ final class YevHardwareSessions {
                         .BLUETOOTH_SCAN)) {
             return OUT_PERMISSION_DENIED;
         }
+        // closure64-d: onSighting delivers the device
+        // address, which needs BLUETOOTH_CONNECT from
+        // API 31 (closure52-d caught the callback
+        // SecurityException) -- but that was only
+        // discovered on the first sighting. With SCAN
+        // granted and CONNECT denied the scan started,
+        // reported OUT_OK, and ran indefinitely
+        // sighting nothing it could report. The
+        // session contract cannot be honoured without
+        // CONNECT, so refuse up front, like SCAN.
+        if (Build.VERSION.SDK_INT >= 31
+                && !granted(Manifest.permission
+                        .BLUETOOTH_CONNECT)) {
+            return OUT_PERMISSION_DENIED;
+        }
         if (Build.VERSION.SDK_INT < 31) {
             // closure58-d: pre-31 BLE scan also needs
             // BLUETOOTH_ADMIN declared, and scan RESULTS
@@ -826,6 +855,14 @@ final class YevHardwareSessions {
             // and silently never sighted anything.
             if (!granted(Manifest.permission
                     .BLUETOOTH_ADMIN)) {
+                return OUT_PERMISSION_DENIED;
+            }
+            // closure64-d: pre-31 getAddress() needs
+            // BLUETOOTH itself (the CONNECT analogue
+            // above); ADMIN alone started a scan whose
+            // sightings could never be reported.
+            if (!granted(Manifest.permission
+                    .BLUETOOTH)) {
                 return OUT_PERMISSION_DENIED;
             }
             int target = activity.getApplicationInfo()
@@ -1037,13 +1074,20 @@ final class YevHardwareSessions {
             // overflowed int for a huge array.
             return OUT_ERROR;
         }
-        stopPlayback();
+        // closure64-d: stopPlayback() ran before the
+        // buffer check, so a restart the device could
+        // not serve killed the live playback and then
+        // reported UNAVAILABLE (the closure60-d
+        // location order, still present here).
+        // Validate first; only a servable restart
+        // replaces the current playback.
         int minBuffer = AudioTrack.getMinBufferSize(
                 sampleRateHz, AudioFormat.CHANNEL_OUT_MONO,
                 AudioFormat.ENCODING_PCM_16BIT);
         if (minBuffer <= 0) {
             return OUT_UNAVAILABLE;
         }
+        stopPlayback();
         try {
             // closure56-d: AudioTrack.Builder is API 23+
             // and minSdk is 21; the deprecated constructor
@@ -1613,7 +1657,14 @@ final class YevHardwareSessions {
                         .BODY_SENSORS)) {
             return OUT_PERMISSION_DENIED;
         }
-        if (type == Sensor.TYPE_STEP_COUNTER
+        // closure64-d: TYPE_STEP_DETECTOR needs the
+        // same ACTIVITY_RECOGNITION grant from API 29
+        // (motion-sensors guide: step counter AND step
+        // detector); only the counter was checked, so
+        // the detector registered, reported OUT_OK and
+        // silently never delivered a step.
+        if ((type == Sensor.TYPE_STEP_COUNTER
+                || type == Sensor.TYPE_STEP_DETECTOR)
                 && Build.VERSION.SDK_INT >= 29
                 && !granted("android.permission"
                         + ".ACTIVITY_RECOGNITION")) {

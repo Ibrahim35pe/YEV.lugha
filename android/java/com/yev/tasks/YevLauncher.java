@@ -194,19 +194,39 @@ public class YevLauncher extends Activity {
             proceed();
             return;
         }
+        // closure64-d: this dialog was Arabic in every
+        // generated app (the template transform never
+        // reached it) -- the one screen meant to be
+        // photographed and sent to the developer was
+        // unreadable on a non-Arabic phone. Arabic
+        // stays for Arabic locales; English otherwise,
+        // like the generated notification/share text.
+        boolean arabic = "ar".equals(
+                java.util.Locale.getDefault().getLanguage());
         StringBuilder message = new StringBuilder();
-        message.append("التطبيق قفل المرة اللي فاتت.\n\n");
+        message.append(arabic
+                ? "التطبيق قفل المرة اللي فاتت.\n\n"
+                : "The app closed last time.\n\n");
         if (crash != null) {
-            message.append("سبب العطل المسجل:\n");
+            message.append(arabic
+                    ? "سبب العطل المسجل:\n"
+                    : "Recorded crash reason:\n");
             message.append(crash);
             message.append("\n\n");
-        } else {
+        } else if (arabic) {
             message.append("مات أثناء الفتح قبل ما يقدر يسجل ")
                     .append("سببًا (تحميل المكتبة أو بداية ")
                     .append("المحرك).\n\n");
+        } else {
+            message.append("It died while opening, before ")
+                    .append("it could record a reason ")
+                    .append("(library load or engine ")
+                    .append("startup).\n\n");
         }
-        message.append("صوّر هذه الشاشة وأرسلها للمطوّر، ")
-                .append("ثم دوس متابعة.");
+        message.append(arabic
+                ? "صوّر هذه الشاشة وأرسلها للمطوّر، ثم دوس متابعة."
+                : "Screenshot this screen, send it to "
+                        + "the developer, then tap Continue.");
         if (isFinishing() || isDestroyed()) {
             // closure54-d: showing a dialog on a finishing
             // activity throws BadTokenException.
@@ -214,10 +234,12 @@ public class YevLauncher extends Activity {
             return;
         }
         crashDialog = new AlertDialog.Builder(this)
-                .setTitle("تقرير عطل")
+                .setTitle(arabic ? "تقرير عطل"
+                        : "Crash report")
                 .setMessage(message.toString())
                 .setCancelable(false)
-                .setPositiveButton("متابعة",
+                .setPositiveButton(arabic ? "متابعة"
+                        : "Continue",
                         new DialogInterface.OnClickListener() {
                             @Override
                             public void onClick(

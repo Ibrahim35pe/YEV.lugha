@@ -427,7 +427,11 @@ static inline int yev_key_unicode(int keycode, int meta) {
  * host-tested; keycodes are the NDK AKEYCODE constants.
  * Returns the yev_android_key code, or 0 for none.
  * Ctrl/Alt/Meta+Tab is a shortcut chord, not focus
- * navigation, and commits nothing. */
+ * navigation, and commits nothing.
+ * closure64-d: SYSTEM_NAVIGATION_* (280-283, TV /
+ * system-navigation remotes) are the same four
+ * directions and were consumed dead; they map to the
+ * same MUI arrow codes as DPAD. */
 static inline int yev_key_control(int keycode, int meta) {
     switch (keycode) {
     case 67: return 8;                     /* DEL */
@@ -445,9 +449,13 @@ static inline int yev_key_control(int keycode, int meta) {
     case 97:                               /* BUTTON_B */
     case 111: return 27;                   /* ESCAPE */
     case 21: return 1001;                  /* DPAD_LEFT */
+    case 282: return 1001;   /* SYSTEM_NAVIGATION_LEFT */
     case 22: return 1002;                  /* DPAD_RIGHT */
+    case 283: return 1002;  /* SYSTEM_NAVIGATION_RIGHT */
     case 19: return 1003;                  /* DPAD_UP */
+    case 280: return 1003;     /* SYSTEM_NAVIGATION_UP */
     case 20: return 1004;                  /* DPAD_DOWN */
+    case 281: return 1004;   /* SYSTEM_NAVIGATION_DOWN */
     default: return 0;
     }
 }

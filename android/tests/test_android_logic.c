@@ -896,6 +896,11 @@ int main(void) {
     CHECK("key gamepad a b activate and back",
           yev_key_control(96, 0) == 13
           && yev_key_control(97, 0) == 27);
+    CHECK("key system navigation arrows",
+          yev_key_control(282, 0) == 1001
+          && yev_key_control(283, 0) == 1002
+          && yev_key_control(280, 0) == 1003
+          && yev_key_control(281, 0) == 1004);
     CHECK("key volume adjust mapping",
           yev_key_volume_adjust(24) == 1
           && yev_key_volume_adjust(25) == -1

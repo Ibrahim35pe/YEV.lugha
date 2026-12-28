@@ -134,6 +134,40 @@ public final class YevA11yTreeTest {
               && multi.findByText("MAIN").size() == 1
               && multi.findByText("absent").isEmpty());
 
+        // closure64-d: spoken state follows the
+        // locale (Arabic only for Arabic locales);
+        // a progress bar is not an adjustable SeekBar.
+        java.util.Locale previousLocale =
+            java.util.Locale.getDefault();
+        java.util.Locale.setDefault(
+            new java.util.Locale("ar"));
+        check("arabic locale state described in arabic",
+              "\u0645\u0648\u0633\u0651\u0639".equals(
+                  YevA11yTree.stateDescriptionFor(
+                      YevA11yTree.parse(
+                          "0|-1|0|2|x|||32783|0|0|10|10|0|0\n")
+                          .byIndex(0))));
+        java.util.Locale.setDefault(
+            java.util.Locale.ENGLISH);
+        check("english locale state described in english",
+              "On".equals(YevA11yTree.stateDescriptionFor(
+                  YevA11yTree.parse(
+                      "0|-1|0|8|Dark|||193|0|0|10|10|0|0\n")
+                      .byIndex(0)))
+              && "Expanded, Required".equals(
+                  YevA11yTree.stateDescriptionFor(
+                      YevA11yTree.parse(
+                          "0|-1|0|2|x|||40963|0|0|10|10|0|0\n")
+                          .byIndex(0))));
+        java.util.Locale.setDefault(
+            new java.util.Locale("ar"));
+        check("progressbar class is not seekbar",
+              "android.widget.ProgressBar".equals(
+                  YevA11yTree.classNameForRole(
+                      YevA11yTree.ROLE_PROGRESSBAR))
+              && "android.widget.SeekBar".equals(
+                  YevA11yTree.classNameForRole(
+                      YevA11yTree.ROLE_SLIDER)));
         // closure61-d: text search honours the subtree
         // scope; expanded/required state is spoken.
         YevA11yTree scoped = YevA11yTree.parse(
@@ -171,6 +205,7 @@ public final class YevA11yTreeTest {
                       "0|-1|0|8|وضع|||193|0|0|10|10|0|0\n")
                       .byIndex(0)) != null);
 
+        java.util.Locale.setDefault(previousLocale);
         System.out.println("CHECKS passed=" + passed
                            + " failed=" + failed);
         if (failed == 0) {
