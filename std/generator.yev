@@ -370,7 +370,24 @@ fn gen_async_range(start: Int, end: Int, step: Int,
                 } else {
                     match ch.send_cancellable(token, i) {
                         Ok(u) => {
-                            i = i + step;
+                            // closure55-b: stop instead of
+                            // overflowing past the end, like
+                            // list_range_ints: a range ending
+                            // near INT_MAX/INT_MIN with a
+                            // larger step trapped the producer
+                            // (and the program) after sending
+                            // its last value.
+                            if step > 0
+                                && i > 9223372036854775807
+                                    - step {
+                                going = false;
+                            } else if step < 0
+                                && i < 0 - 9223372036854775807
+                                    - 1 - step {
+                                going = false;
+                            } else {
+                                i = i + step;
+                            }
                         },
                         Err(back) => {
                             going = false;

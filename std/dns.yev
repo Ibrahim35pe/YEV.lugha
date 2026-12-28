@@ -5216,19 +5216,47 @@ fn dns_candidate_names(name: &String,
 // jitter sample in [0, jitter_ms]: pure, so tests pin it.
 fn dns_backoff_ms(attempt: Int, base_ms: Int, max_ms: Int,
                   jitter_ms: Int, jitter_sample: Int) -> Int {
+    // closure55-b: saturate instead of doubling past the
+    // cap (base 2^62, cap INT_MAX trapped); a zero/negative
+    // base no longer loops `attempt` times or returns a
+    // negative delay; jitter_ms = INT_MAX no longer traps
+    // on jitter_ms + 1, and delay + jitter saturates.
+    if base_ms <= 0 || max_ms <= 0 {
+        return 0;
+    }
     var delay = base_ms;
     var i = 0;
     while i < attempt && delay < max_ms {
-        delay = delay * 2;
+        if delay > max_ms / 2 {
+            delay = max_ms;
+        } else {
+            delay = delay * 2;
+        }
         i = i + 1;
     }
     if delay > max_ms {
         delay = max_ms;
     }
     if jitter_ms > 0 {
-        var sample = jitter_sample % (jitter_ms + 1);
-        if sample < 0 {
-            sample = 0 - sample;
+        var sample = 0;
+        if jitter_ms == 9223372036854775807 {
+            sample = jitter_sample;
+            if sample < 0 {
+                sample = if sample
+                    == 0 - 9223372036854775807 - 1 {
+                    9223372036854775807
+                } else {
+                    0 - sample
+                };
+            }
+        } else {
+            sample = jitter_sample % (jitter_ms + 1);
+            if sample < 0 {
+                sample = 0 - sample;
+            }
+        }
+        if delay > 9223372036854775807 - sample {
+            return 9223372036854775807;
         }
         delay = delay + sample;
     }
