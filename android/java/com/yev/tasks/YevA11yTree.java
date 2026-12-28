@@ -129,7 +129,21 @@ public final class YevA11yTree {
         // tree on a binder thread. Walk lines in place
         // and stop at the cap.
         int pos = 0;
+        int lines = 0;
         while (pos <= encoded.length()) {
+            // closure59-d: the node cap below counts
+            // only VALID nodes, so a tree string full of
+            // malformed lines (the native copy allows
+            // 64 MiB) was walked line by line with a
+            // substring allocation each, unbounded, on
+            // the TalkBack binder thread. Bound the lines
+            // scanned (4x the node cap) and skip overlong
+            // lines without splitting/unescaping them:
+            // spoken text is capped at 4096 chars per
+            // field, so no legitimate line is near this.
+            if (++lines > 32768) {
+                break;
+            }
             // closure53-d: cap the node count. The encoded
             // tree is app-generated, but an unbounded list
             // screen parsed/held without limit on a binder
@@ -143,6 +157,9 @@ public final class YevA11yTree {
                 ? encoded.substring(pos)
                 : encoded.substring(pos, nl);
             pos = nl < 0 ? encoded.length() + 1 : nl + 1;
+            if (line.length() > 16384) {
+                continue;
+            }
             Node node = parseLine(line);
             if (node == null || node.index < 0) {
                 // closure54-d: a negative index collides

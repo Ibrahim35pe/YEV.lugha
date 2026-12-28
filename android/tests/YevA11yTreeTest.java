@@ -94,6 +94,30 @@ public final class YevA11yTreeTest {
               && YevA11yTree.parse(null).size() == 0);
         check("unknown index is null", tree.byIndex(99) == null);
 
+        // closure59-d: malformed-line flood and overlong
+        // lines are bounded, valid nodes after them in
+        // range still parse.
+        StringBuilder flood = new StringBuilder();
+        for (int i = 0; i < 40000; i++) {
+            flood.append("broken\n");
+        }
+        flood.append("0|-1|0|15|root|||1|0|0|10|10|0|0\n");
+        check("malformed flood bounded",
+              YevA11yTree.parse(flood.toString()).size()
+                  == 0);
+        StringBuilder big = new StringBuilder(
+            "0|-1|0|15|");
+        for (int i = 0; i < 20000; i++) {
+            big.append('x');
+        }
+        big.append("|||1|0|0|10|10|0|0\n");
+        big.append("1|-1|0|15|root|||1|0|0|10|10|0|0\n");
+        YevA11yTree bigTree =
+            YevA11yTree.parse(big.toString());
+        check("overlong line skipped, next parses",
+              bigTree.size() == 1
+                  && bigTree.byIndex(1) != null);
+
         System.out.println("CHECKS passed=" + passed
                            + " failed=" + failed);
         if (failed == 0) {

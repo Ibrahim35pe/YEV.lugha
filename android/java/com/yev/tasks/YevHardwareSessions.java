@@ -165,6 +165,14 @@ final class YevHardwareSessions {
      */
     int startCameraPreview(Surface surface,
                            CameraCallback callback) {
+        // closure59-d: a null surface/callback was only
+        // discovered asynchronously (after the camera
+        // opened, or as an NPE in a callback on the main
+        // handler). Refuse before touching hardware,
+        // like the other entry points' input checks.
+        if (surface == null || callback == null) {
+            return OUT_ERROR;
+        }
         if (!granted(Manifest.permission.CAMERA)) {
             return OUT_PERMISSION_DENIED;
         }
@@ -400,6 +408,9 @@ final class YevHardwareSessions {
     int startLocation(long minTimeMs, float minDistanceM,
                       boolean precise,
                       LocationCallback callback) {
+        if (callback == null) {
+            return OUT_ERROR;
+        }
         String permission = precise
                 ? Manifest.permission.ACCESS_FINE_LOCATION
                 : Manifest.permission.ACCESS_COARSE_LOCATION;
@@ -510,6 +521,9 @@ final class YevHardwareSessions {
      * a dedicated thread. stopAudio() ends the stream.
      */
     int startAudio(int sampleRateHz, AudioCallback callback) {
+        if (callback == null) {
+            return OUT_ERROR;
+        }
         if (!granted(Manifest.permission.RECORD_AUDIO)) {
             return OUT_PERMISSION_DENIED;
         }
@@ -636,7 +650,8 @@ final class YevHardwareSessions {
         }
         if (title == null || title.isEmpty()
                 || negativeText == null
-                || negativeText.isEmpty()) {
+                || negativeText.isEmpty()
+                || callback == null) {
             return OUT_ERROR;
         }
         if (biometricAvailability() != OUT_OK) {
@@ -651,18 +666,28 @@ final class YevHardwareSessions {
         // owning prompt may clear its own signal.
         final CancellationSignal[] mine =
             new CancellationSignal[1];
-        BiometricPrompt prompt = new BiometricPrompt.Builder(
-                activity)
-                .setTitle(title)
-                .setSubtitle(subtitle)
-                .setNegativeButton(negativeText, executor,
-                        (dialog, which) -> {
-                            if (biometricCancel == mine[0]) {
-                                biometricCancel = null;
-                            }
-                            callback.onOutcome(OUT_CANCELLED);
-                        })
-                .build();
+        BiometricPrompt prompt;
+        try {
+            prompt = new BiometricPrompt.Builder(
+                    activity)
+                    .setTitle(title)
+                    .setSubtitle(subtitle)
+                    .setNegativeButton(negativeText, executor,
+                            (dialog, which) -> {
+                                if (biometricCancel == mine[0]) {
+                                    biometricCancel = null;
+                                }
+                                callback.onOutcome(
+                                        OUT_CANCELLED);
+                            })
+                    .build();
+        } catch (RuntimeException e) {
+            // closure58-d: build() validation (title /
+            // negative-text limits) threw uncaught --
+            // only authenticate() was guarded
+            // (closure54-d).
+            return OUT_ERROR;
+        }
         mine[0] = new CancellationSignal();
         biometricCancel = mine[0];
         try {
@@ -724,10 +749,38 @@ final class YevHardwareSessions {
     }
 
     int startBluetoothScan(BluetoothCallback callback) {
+        if (callback == null) {
+            return OUT_ERROR;
+        }
         if (Build.VERSION.SDK_INT >= 31
                 && !granted(Manifest.permission
                         .BLUETOOTH_SCAN)) {
             return OUT_PERMISSION_DENIED;
+        }
+        if (Build.VERSION.SDK_INT < 31) {
+            // closure58-d: pre-31 BLE scan also needs
+            // BLUETOOTH_ADMIN declared, and scan RESULTS
+            // are only delivered with a location grant
+            // (ACCESS_FINE_LOCATION for targetSdk 29+,
+            // coarse suffices below that). Neither was
+            // checked: the scan started, reported OUT_OK
+            // and silently never sighted anything.
+            if (!granted(Manifest.permission
+                    .BLUETOOTH_ADMIN)) {
+                return OUT_PERMISSION_DENIED;
+            }
+            int target = activity.getApplicationInfo()
+                    .targetSdkVersion;
+            boolean location = target >= 29
+                ? granted(Manifest.permission
+                        .ACCESS_FINE_LOCATION)
+                : granted(Manifest.permission
+                        .ACCESS_FINE_LOCATION)
+                    || granted(Manifest.permission
+                        .ACCESS_COARSE_LOCATION);
+            if (!location) {
+                return OUT_PERMISSION_DENIED;
+            }
         }
         BluetoothManager manager = (BluetoothManager)
                 activity.getSystemService(
@@ -830,6 +883,18 @@ final class YevHardwareSessions {
     }
 
     int startNfcReader(NfcCallback callback) {
+        if (callback == null) {
+            return OUT_ERROR;
+        }
+        // closure59-d: NFC was the one session that
+        // never checked its permission; an undeclared
+        // NFC permission surfaced as OUT_ERROR from
+        // enableReaderMode's SecurityException instead
+        // of the permission truth every other session
+        // reports.
+        if (!granted(Manifest.permission.NFC)) {
+            return OUT_PERMISSION_DENIED;
+        }
         NfcAdapter adapter =
                 NfcAdapter.getDefaultAdapter(activity);
         if (adapter == null || !adapter.isEnabled()) {
@@ -893,7 +958,8 @@ final class YevHardwareSessions {
     /** Play PCM16 mono samples through AudioTrack. */
     int playPcm(short[] samples, int sampleRateHz,
                 PlaybackCallback callback) {
-        if (samples == null || samples.length == 0
+        if (callback == null
+                || samples == null || samples.length == 0
                 || samples.length > 64 * 1024 * 1024
                 || sampleRateHz < 8000
                 || sampleRateHz > 192000) {
@@ -1053,7 +1119,7 @@ final class YevHardwareSessions {
 
     int openMedia(Uri uri, Surface surface,
                   PlaybackCallback callback) {
-        if (uri == null) {
+        if (uri == null || callback == null) {
             return OUT_ERROR;
         }
         stopPlayback();
@@ -1393,6 +1459,13 @@ final class YevHardwareSessions {
             }
         }
         if (amplitudes != null) {
+            // closure58-d: a length-mismatched amplitude
+            // array was silently dropped and the pattern
+            // played at default amplitude with OUT_OK;
+            // name the caller error instead.
+            if (amplitudes.length != patternMs.length) {
+                return OUT_ERROR;
+            }
             for (int amplitude : amplitudes) {
                 if (amplitude < 0 || amplitude > 255) {
                     return OUT_ERROR;
@@ -1446,6 +1519,27 @@ final class YevHardwareSessions {
 
     int startSensor(int type, int delayUs,
                     SensorCallback callback) {
+        if (callback == null) {
+            return OUT_ERROR;
+        }
+        // closure59-d: permission-gated sensors reported
+        // OUT_ERROR (registerListener SecurityException)
+        // instead of OUT_PERMISSION_DENIED. Heart rate
+        // needs BODY_SENSORS; step counter needs
+        // ACTIVITY_RECOGNITION from API 29 (before that
+        // it needed no permission, so do not refuse it
+        // for a permission that did not exist).
+        if (type == Sensor.TYPE_HEART_RATE
+                && !granted(Manifest.permission
+                        .BODY_SENSORS)) {
+            return OUT_PERMISSION_DENIED;
+        }
+        if (type == Sensor.TYPE_STEP_COUNTER
+                && Build.VERSION.SDK_INT >= 29
+                && !granted("android.permission"
+                        + ".ACTIVITY_RECOGNITION")) {
+            return OUT_PERMISSION_DENIED;
+        }
         SensorManager manager = (SensorManager) activity
                 .getSystemService(Context.SENSOR_SERVICE);
         if (manager == null) {
@@ -1567,8 +1661,18 @@ final class YevHardwareSessions {
     List<String> activeKinds() {
         java.util.ArrayList<String> kinds =
                 new java.util.ArrayList<>();
-        if (camera != null) {
+        // closure58-d: an opening camera, a live
+        // biometric prompt and an NFC reader session
+        // were missing, so diagnostics reported idle
+        // while hardware was held.
+        if (camera != null || cameraOpening) {
             kinds.add("camera");
+        }
+        if (biometricCancel != null) {
+            kinds.add("biometric");
+        }
+        if (nfcSession != null) {
+            kinds.add("nfc");
         }
         if (locationListener != null) {
             kinds.add("location");

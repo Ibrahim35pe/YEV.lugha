@@ -1104,6 +1104,115 @@ static int should_show_rationale(JNIEnv* env, const char* permission) {
     return result == JNI_TRUE;
 }
 
+/* closure58-d: pre-API-33 notification truth (see
+ * yev_notif_pre33_state in the logic header).
+ * NotificationManager.areNotificationsEnabled() is
+ * API 24+ (verified in the SDK api-versions.xml);
+ * API 21-23 read the same fact through AppOpsManager
+ * OP_POST_NOTIFICATION (the NotificationManagerCompat
+ * route). On any JNI failure the answer is
+ * unknown (-1) and nothing is synced or delivered --
+ * the old code fabricated "granted" on request while
+ * the poll read the nonexistent POST_NOTIFICATIONS
+ * permission as not-asked, so notifications disabled
+ * in Settings still read as on and every post was
+ * silently dropped by the system.
+ * Returns 1 enabled, 0 disabled, -1 unknown. */
+static int notifications_enabled(JNIEnv* env) {
+    if (!env || !g.activity || !g.activity->clazz) {
+        return -1;
+    }
+    if (g.activity->sdkVersion < 24) {
+        /* AppOpsManager.checkOpNoThrow(
+         * OP_POST_NOTIFICATION=11, myUid, package)
+         * == MODE_ALLOWED(0). */
+        jclass cls = (*env)->GetObjectClass(
+            env, g.activity->clazz);
+        jmethodID get_service = cls ? (*env)->GetMethodID(
+            env, cls, "getSystemService",
+            "(Ljava/lang/String;)Ljava/lang/Object;") : NULL;
+        jmethodID get_pkg = cls ? (*env)->GetMethodID(
+            env, cls, "getPackageName",
+            "()Ljava/lang/String;") : NULL;
+        (*env)->DeleteLocalRef(env, cls);
+        jstring svc_name =
+            (*env)->NewStringUTF(env, "appops");
+        jobject appops = (get_service && svc_name
+                && !jni_clear_exception(env))
+            ? (*env)->CallObjectMethod(env,
+                  g.activity->clazz, get_service, svc_name)
+            : NULL;
+        (*env)->DeleteLocalRef(env, svc_name);
+        jstring pkg = (get_pkg && !jni_clear_exception(env))
+            ? (jstring)(*env)->CallObjectMethod(
+                  env, g.activity->clazz, get_pkg)
+            : NULL;
+        jclass appops_cls = appops
+            ? (*env)->GetObjectClass(env, appops) : NULL;
+        jmethodID check_op = appops_cls
+            ? (*env)->GetMethodID(env, appops_cls,
+                  "checkOpNoThrow",
+                  "(IILjava/lang/String;)I")
+            : NULL;
+        (*env)->DeleteLocalRef(env, appops_cls);
+        jclass process_cls = (*env)->FindClass(
+            env, "android/os/Process");
+        jmethodID my_uid = process_cls
+            ? (*env)->GetStaticMethodID(env, process_cls,
+                  "myUid", "()I")
+            : NULL;
+        if (!appops || !pkg || !check_op || !my_uid
+                || jni_clear_exception(env)) {
+            (*env)->DeleteLocalRef(env, process_cls);
+            (*env)->DeleteLocalRef(env, appops);
+            (*env)->DeleteLocalRef(env, pkg);
+            return -1;
+        }
+        jint uid = (*env)->CallStaticIntMethod(
+            env, process_cls, my_uid);
+        (*env)->DeleteLocalRef(env, process_cls);
+        if (jni_clear_exception(env)) {
+            (*env)->DeleteLocalRef(env, appops);
+            (*env)->DeleteLocalRef(env, pkg);
+            return -1;
+        }
+        jint mode = (*env)->CallIntMethod(
+            env, appops, check_op, 11, uid, pkg);
+        (*env)->DeleteLocalRef(env, appops);
+        (*env)->DeleteLocalRef(env, pkg);
+        if (jni_clear_exception(env)) return -1;
+        return mode == 0 ? 1 : 0;
+    }
+    jclass cls = (*env)->GetObjectClass(env, g.activity->clazz);
+    jmethodID get_service = cls ? (*env)->GetMethodID(
+        env, cls, "getSystemService",
+        "(Ljava/lang/String;)Ljava/lang/Object;") : NULL;
+    (*env)->DeleteLocalRef(env, cls);
+    if (!get_service || jni_clear_exception(env)) return -1;
+    jstring svc_name = (*env)->NewStringUTF(env, "notification");
+    jobject manager = svc_name ? (*env)->CallObjectMethod(
+        env, g.activity->clazz, get_service, svc_name) : NULL;
+    (*env)->DeleteLocalRef(env, svc_name);
+    if (!manager || jni_clear_exception(env)) {
+        (*env)->DeleteLocalRef(env, manager);
+        return -1;
+    }
+    jclass manager_cls = (*env)->GetObjectClass(env, manager);
+    jmethodID are_enabled = manager_cls ? (*env)->GetMethodID(
+        env, manager_cls, "areNotificationsEnabled", "()Z")
+        : NULL;
+    (*env)->DeleteLocalRef(env, manager_cls);
+    if (!are_enabled || jni_clear_exception(env)) {
+        (*env)->DeleteLocalRef(env, manager);
+        return -1;
+    }
+    jboolean enabled = (*env)->CallBooleanMethod(
+        env, manager, are_enabled);
+    (*env)->DeleteLocalRef(env, manager);
+    if (jni_clear_exception(env)) return -1;
+    return enabled == JNI_TRUE ? 1 : 0;
+}
+
 /* Real OS runtime-permission prompt via
  * Activity.requestPermissions(String[], int). NativeActivity
  * delivers no result callback to native code, so the outcome is
@@ -1113,11 +1222,27 @@ static int should_show_rationale(JNIEnv* env, const char* permission) {
 static void request_notification_permission(void) {
     if (!g.activity || !g.app) return;
     if (g.activity->sdkVersion < 33) {
-        /* POST_NOTIFICATIONS is a runtime permission only from
-         * API 33; before that it is granted at install time. */
+        /* POST_NOTIFICATIONS is a runtime permission only
+         * from API 33. closure58-d: before that there is
+         * no prompt to show, but "granted at install
+         * time" was fabricated -- the user may have
+         * turned the app's notifications off in Settings.
+         * Report the areNotificationsEnabled() truth;
+         * unknown (JNI failure) delivers
+         * nothing instead of inventing a grant. */
+        JNIEnv* pre_env = jni_env();
+        int enabled = pre_env
+            ? notifications_enabled(pre_env) : -1;
+        int result = yev_notif_pre33_result(enabled >= 0,
+                                            enabled == 1);
+        if (result < 0) return;
+        g.perm_known_code =
+            yev_permission_state_from_result(result);
         pthread_mutex_lock(&g.mutex);
         int64_t flags = g.app
-            ? _YEVyev__android__permission__result(g.app, 1) : 0;
+            ? _YEVyev__android__permission__result(g.app,
+                                                   result)
+            : 0;
         g.dirty = 1;
         pthread_mutex_unlock(&g.mutex);
         /* closure54-d: follow flags were discarded here and
@@ -1131,6 +1256,16 @@ static void request_notification_permission(void) {
     JNIEnv* env = jni_env();
     if (!env) return;
     if (check_permission(env, "android.permission.POST_NOTIFICATIONS") == 0) {
+        /* closure59-d: this was the one permission-result
+         * delivery that did not record the known state
+         * (pre-33, shim-result and poll paths all do).
+         * With a stale denied-forever code left behind, a
+         * later revocation in Settings computed the same
+         * code in poll_permission_result and was swallowed
+         * as "unchanged": the broker kept reporting
+         * granted after the user turned notifications
+         * off. */
+        g.perm_known_code = 1;
         pthread_mutex_lock(&g.mutex);
         int64_t flags = g.app
             ? _YEVyev__android__permission__result(g.app, 1) : 0;
@@ -1173,6 +1308,27 @@ static void request_notification_permission(void) {
 static void poll_permission_result(void) {
     JNIEnv* env = jni_env();
     if (!env || !g.app) return;
+    if (g.activity && g.activity->sdkVersion < 33) {
+        /* closure58-d: no POST_NOTIFICATIONS permission
+         * exists pre-33; sync the notifications-enabled
+         * truth instead (see notifications_enabled).
+         * The old poll read the nonexistent permission
+         * as denied/not-asked and overwrote a granted
+         * broker state back to not-asked. */
+        int enabled = notifications_enabled(env);
+        int code = yev_notif_pre33_state(enabled >= 0,
+                                         enabled == 1);
+        if (code < 0 || code == g.perm_known_code) return;
+        g.perm_known_code = code;
+        pthread_mutex_lock(&g.mutex);
+        int64_t flags = g.app
+            ? _YEVyev__android__permission__state(g.app,
+                                                  code)
+            : 0;
+        pthread_mutex_unlock(&g.mutex);
+        if (flags) handle_flags(flags);
+        return;
+    }
     int check = check_permission(
         env, "android.permission.POST_NOTIFICATIONS");
     /* closure54-d: a JNI failure (activity going away)
@@ -4416,15 +4572,30 @@ void ANativeActivity_onCreate(ANativeActivity* activity, void* saved_state,
          "saved_state=%zu state=%s",
          activity->sdkVersion, density, rtl, night, saved_state_size,
          state_path);
-    (void)saved_state;
 
+    /* closure58-d: every delivery below returns flag
+     * words (the warm-intent path honours them); the
+     * cold-start/pending deliveries discarded them, so
+     * a deep link or shared text that asked for NOTIFY/
+     * HAPTIC/SHARE/SECURE work at cold start silently
+     * never did it. Accumulate and handle once the
+     * bridge thread exists (below). Also, the intent
+     * URI was re-delivered on every recreation: the
+     * Java shim guards shared text with
+     * savedInstanceState, but this read had no guard,
+     * so a process-death restore re-navigated the
+     * original deep link. saved_state is non-NULL
+     * exactly on recreation with saved state. */
+    int64_t cold_flags = 0;
     int64_t uri_len = 0;
-    char* uri = intent_data_uri(&uri_len);
+    char* uri = saved_state ? NULL
+                            : intent_data_uri(&uri_len);
     if (uri) {
         YevSeq* link = yev_rt_string_from(uri, uri_len);
         pthread_mutex_lock(&g.mutex);
         int64_t result = _YEVyev__android__deep__link(g.app, link);
         pthread_mutex_unlock(&g.mutex);
+        if (result > 0) cold_flags |= result;
         LOGI("deep link %s -> %lld", uri, (long long)result);
         free(uri);
     }
@@ -4464,13 +4635,15 @@ void ANativeActivity_onCreate(ANativeActivity* activity, void* saved_state,
         YevSeq* link = yev_rt_string_from(
             pending_uri, pending_uri_len);
         pthread_mutex_lock(&g.mutex);
-        _YEVyev__android__deep__link(g.app, link);
+        int64_t result =
+            _YEVyev__android__deep__link(g.app, link);
         pthread_mutex_unlock(&g.mutex);
+        if (result > 0) cold_flags |= result;
     }
     free(pending_uri);
     if (has_pending_os) {
         pthread_mutex_lock(&g.mutex);
-        _YEVyev__android__os__settings(
+        cold_flags |= _YEVyev__android__os__settings(
             g.app, pending_os[0], pending_os[1],
             pending_os[2], pending_os[3], pending_os[4],
             pending_os[5]);
@@ -4486,15 +4659,18 @@ void ANativeActivity_onCreate(ANativeActivity* activity, void* saved_state,
             YevSeq* link = yev_rt_string_from(
                 link_text, (int64_t)strlen(link_text));
             pthread_mutex_lock(&g.mutex);
-            _YEVyev__android__deep__link(g.app, link);
+            int64_t result =
+                _YEVyev__android__deep__link(g.app, link);
             pthread_mutex_unlock(&g.mutex);
+            if (result > 0) cold_flags |= result;
         }
         if (shared && pending_shared_len > 0 &&
             pending_shared_len <= YEV_SHARE_MAX_BYTES) {
             YevSeq* text = yev_rt_string_from(
                 shared, pending_shared_len);
             pthread_mutex_lock(&g.mutex);
-            _YEVyev__android__shared__text(g.app, text);
+            cold_flags |=
+                _YEVyev__android__shared__text(g.app, text);
             pthread_mutex_unlock(&g.mutex);
         }
         free(route);
@@ -4505,4 +4681,5 @@ void ANativeActivity_onCreate(ANativeActivity* activity, void* saved_state,
     } else {
         LOGE("failed to start bridge thread");
     }
+    if (cold_flags) handle_flags(cold_flags);
 }

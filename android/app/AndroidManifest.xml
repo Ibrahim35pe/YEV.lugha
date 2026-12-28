@@ -73,7 +73,7 @@
         android:allowBackup="false"
         android:supportsRtl="true"
         android:usesCleartextTraffic="false"
-        android:theme="@android:style/Theme.Material.NoActionBar">
+        android:theme="@style/YevTheme">
         <!-- windowLayoutInDisplayCutoutMode=shortEdges
              (closure38-a): the surface uses the full panel
              including the notch/punch-hole area in both

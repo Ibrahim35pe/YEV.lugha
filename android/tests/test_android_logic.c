@@ -777,6 +777,44 @@ int main(void) {
                         6) == 0);
     }
 
+    /* closure58-d: pre-33 notification truth. */
+    CHECK("pre33 notif enabled is granted",
+          yev_notif_pre33_state(1, 1) == 1
+          && yev_notif_pre33_result(1, 1) == 1);
+    CHECK("pre33 notif disabled is denied-rationale",
+          yev_notif_pre33_state(1, 0) == 3
+          && yev_notif_pre33_result(1, 0) == 0);
+    CHECK("pre33 notif unknown syncs nothing",
+          yev_notif_pre33_state(0, 1) == -1
+          && yev_notif_pre33_result(0, 0) == -1);
+
+    /* closure59-d: system dark/RTL apply-on-change. */
+    CHECK("os dark unchanged is routine push",
+          yev_os_system_change(0, 0, YEV_OS_SYSTEM_DARK)
+              == -1
+          && yev_os_system_change(
+                 1, YEV_OS_SYSTEM_DARK, YEV_OS_SYSTEM_DARK)
+              == -1);
+    CHECK("os dark flip applies both ways",
+          yev_os_system_change(
+              0, YEV_OS_SYSTEM_DARK, YEV_OS_SYSTEM_DARK)
+              == 1
+          && yev_os_system_change(1, 0, YEV_OS_SYSTEM_DARK)
+              == 0);
+    CHECK("os rtl flip independent of dark bit",
+          yev_os_system_change(
+              1, YEV_OS_SYSTEM_DARK, YEV_OS_SYSTEM_RTL)
+              == 0
+          && yev_os_system_change(
+                 0,
+                 YEV_OS_SYSTEM_DARK | YEV_OS_SYSTEM_RTL,
+                 YEV_OS_SYSTEM_RTL)
+              == 1);
+    CHECK("os known mask covers all bits",
+          YEV_OS_KNOWN_MASK == 255
+          && (YEV_OS_SYSTEM_DARK | YEV_OS_SYSTEM_RTL)
+              == 192);
+
     printf("CHECKS passed=%d failed=%d\n", passed, failed);
     if (failed == 0) {
         printf("ANDROID LOGIC HOST TEST PASSED\n");

@@ -64,6 +64,8 @@ const YEV_OS_TOUCH_EXPLORATION: Int = 4;
 const YEV_OS_A11Y_ENABLED: Int = 8;
 const YEV_OS_COLOR_INVERSION: Int = 16;
 const YEV_OS_BOLD_TEXT: Int = 32;
+const YEV_OS_SYSTEM_DARK: Int = 64;
+const YEV_OS_SYSTEM_RTL: Int = 128;
 
 // Accessibility action codes from the adapter (mapped from
 // android.view.accessibility.AccessibilityNodeInfo actions).
@@ -126,6 +128,8 @@ struct YevTasksApp {
     screen_h_dp: Int,
     density_milli: Int,
     rtl: Bool,
+    system_dark: Bool,
+    system_rtl: Bool,
     restored: Int,
     corrupt_recovered: Int,
     saves: Int,
@@ -763,6 +767,8 @@ fn yev_android_create(state_path: &String, w_dp: Int, h_dp: Int,
         screen_h_dp: mui_max(h_dp, 1),
         density_milli: density_milli,
         rtl: rtl != 0,
+        system_dark: system_dark != 0,
+        system_rtl: rtl != 0,
         restored: 0,
         corrupt_recovered: 0,
         saves: 0,
@@ -1320,7 +1326,24 @@ fn yev_android_os_settings(app: &mut YevTasksApp,
     // the old 200dp cap left controls under the keyboard.
     // mui_safe_rect caps it against the screen height.
     app.safe_b = mui_clamp(safe_b, 0, 800);
-    app.os_bits = os_bits & 63;
+    app.os_bits = os_bits & 255;
+    // closure59-d: follow a genuine system dark/RTL
+    // change while running (closure58-d named
+    // remainder: both were seeded only at create).
+    // Apply only when the system value changed since
+    // the last push, so routine insets pushes never
+    // override the user's own dark toggle or a
+    // persisted choice that differs from the system.
+    let sys_dark = (os_bits & YEV_OS_SYSTEM_DARK) != 0;
+    if sys_dark != app.system_dark {
+        app.system_dark = sys_dark;
+        app.dark = sys_dark;
+    }
+    let sys_rtl = (os_bits & YEV_OS_SYSTEM_RTL) != 0;
+    if sys_rtl != app.system_rtl {
+        app.system_rtl = sys_rtl;
+        app.rtl = sys_rtl;
+    }
     app.draft = mui_get_text(&app.ui, app.input_id);
     yev_rebuild(app);
     return YEV_FLAG_REDRAW;
@@ -2083,6 +2106,33 @@ fn main() -> Int {
     // Dark mode switch.
     let _dark = tap_node(&mut app, app.dark_id);
     check(&mut c, &"dark mode on", app.dark && app.ui.dark);
+
+    // closure59-d: system dark/RTL while running.
+    // Created light+RTL, dark just toggled manually:
+    // a routine push with the same system values
+    // keeps the manual choice; genuine system flips
+    // are followed both ways.
+    let _os_routine = yev_android_os_settings(
+        &mut app, 1000, 0, 0, 0, 0, YEV_OS_SYSTEM_RTL);
+    check(&mut c, &"routine os push keeps manual dark",
+          app.dark && app.ui.dark && app.rtl);
+    let _os_dark_on = yev_android_os_settings(
+        &mut app, 1000, 0, 0, 0, 0,
+        YEV_OS_SYSTEM_DARK | YEV_OS_SYSTEM_RTL);
+    let _os_dark_off = yev_android_os_settings(
+        &mut app, 1000, 0, 0, 0, 0, YEV_OS_SYSTEM_RTL);
+    check(&mut c, &"system dark off followed",
+          !app.dark && !app.ui.dark);
+    let _os_ltr = yev_android_os_settings(
+        &mut app, 1000, 0, 0, 0, 0, YEV_OS_SYSTEM_DARK);
+    check(&mut c, &"system rtl off followed",
+          app.dark && !app.rtl && !app.ui.rtl);
+    let _os_restore = yev_android_os_settings(
+        &mut app, 1000, 0, 0, 0, 0,
+        YEV_OS_SYSTEM_DARK | YEV_OS_SYSTEM_RTL);
+    check(&mut c, &"system dark+rtl on followed",
+          app.dark && app.ui.dark && app.rtl
+              && app.ui.rtl);
 
     // Permission flow: rationale first, then the OS prompt is
     // requested at the moment of need; denial keeps app alive.
