@@ -5954,7 +5954,8 @@ fn builtin_methods(type_name: &str) -> &'static [&'static str] {
             "is_empty",
         ],
         "List" => &[
-            "push", "pop", "get", "remove", "insert", "clear", "contains", "is_empty", "len",
+            "push", "pop", "get", "remove", "insert", "clear", "resize", "contains", "is_empty",
+            "len",
         ],
         "Task" => &["join"],
         "Channel" => &[

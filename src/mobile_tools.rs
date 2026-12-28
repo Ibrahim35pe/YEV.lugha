@@ -882,8 +882,16 @@ fn android_manifest_version(cfg: &MobileConfig, version_code: u32, version_name:
     out.push_str(
         "    <application\n        android:label=\"@string/app_name\"\n        android:icon=\"@mipmap/ic_launcher\"\n        android:roundIcon=\"@mipmap/ic_launcher\"\n        android:hasCode=\"true\"\n        android:extractNativeLibs=\"true\"\n        android:allowBackup=\"false\"\n        android:supportsRtl=\"true\"\n        android:usesCleartextTraffic=\"false\"\n        android:theme=\"@android:style/Theme.Material.NoActionBar\">\n",
     );
+    // closure44: pure-Java launcher first (no native load):
+    // it shows the previous crash reason before YevActivity
+    // loads libyev, so an early deterministic crash can
+    // still report itself.
     out.push_str(&format!(
-        "        <activity android:name=\"{}.YevActivity\"\n            android:exported=\"true\"\n            android:launchMode=\"singleTop\"\n            android:windowSoftInputMode=\"adjustResize\"\n            android:configChanges=\"orientation|keyboardHidden|screenSize|density|uiMode|locale|layoutDirection|fontScale|screenLayout|smallestScreenSize\">\n            <meta-data android:name=\"android.app.lib_name\"\n                android:value=\"yev\" />\n            <intent-filter>\n                <action android:name=\"android.intent.action.MAIN\" />\n                <category android:name=\"android.intent.category.LAUNCHER\" />\n            </intent-filter>\n            <intent-filter>\n                <action android:name=\"android.intent.action.VIEW\" />\n                <category android:name=\"android.intent.category.DEFAULT\" />\n                <category android:name=\"android.intent.category.BROWSABLE\" />\n                <data android:scheme=\"{}\" android:host=\"app\" />\n            </intent-filter>\n            <intent-filter>\n                <action android:name=\"android.intent.action.SEND\" />\n                <category android:name=\"android.intent.category.DEFAULT\" />\n                <data android:mimeType=\"text/plain\" />\n            </intent-filter>\n        </activity>\n",
+        "        <activity android:name=\"{}.YevLauncher\"\n            android:exported=\"true\"\n            android:theme=\"@android:style/Theme.Material.NoActionBar\">\n            <intent-filter>\n                <action android:name=\"android.intent.action.MAIN\" />\n                <category android:name=\"android.intent.category.LAUNCHER\" />\n            </intent-filter>\n        </activity>\n",
+        xml_escape(app_id)
+    ));
+    out.push_str(&format!(
+        "        <activity android:name=\"{}.YevActivity\"\n            android:exported=\"true\"\n            android:launchMode=\"singleTop\"\n            android:windowLayoutInDisplayCutoutMode=\"shortEdges\"\n            android:windowSoftInputMode=\"adjustResize\"\n            android:configChanges=\"orientation|keyboardHidden|screenSize|density|uiMode|locale|layoutDirection|fontScale|screenLayout|smallestScreenSize\">\n            <meta-data android:name=\"android.app.lib_name\"\n                android:value=\"yev\" />\n            <intent-filter>\n                <action android:name=\"android.intent.action.VIEW\" />\n                <category android:name=\"android.intent.category.DEFAULT\" />\n                <category android:name=\"android.intent.category.BROWSABLE\" />\n                <data android:scheme=\"{}\" android:host=\"app\" />\n            </intent-filter>\n            <intent-filter>\n                <action android:name=\"android.intent.action.SEND\" />\n                <category android:name=\"android.intent.category.DEFAULT\" />\n                <data android:mimeType=\"text/plain\" />\n            </intent-filter>\n        </activity>\n",
         xml_escape(app_id),
         xml_escape(&android_scheme(cfg))
     ));
@@ -908,10 +916,14 @@ fn android_manifest_version(cfg: &MobileConfig, version_code: u32, version_name:
 
 const BRIDGE_C_TEMPLATE: &str = include_str!("../android/yev_android_bridge.c");
 const BRIDGE_LOGIC_TEMPLATE: &str = include_str!("../android/yev_android_logic.h");
-const SHIM_JAVA_TEMPLATES: [(&str, &str); 6] = [
+const SHIM_JAVA_TEMPLATES: [(&str, &str); 7] = [
     (
         "YevActivity.java",
         include_str!("../android/java/com/yev/tasks/YevActivity.java"),
+    ),
+    (
+        "YevLauncher.java",
+        include_str!("../android/java/com/yev/tasks/YevLauncher.java"),
     ),
     (
         "YevA11yTree.java",
@@ -4078,6 +4090,173 @@ const ANDROID_ABIS: [(&str, &str, &str, &str); 2] = [
     ),
 ];
 
+/// Stale-yevc gate (closure39-a). yevc embeds `runtime/*.s`
+/// via `include_str!`, so building an APK with a yevc older
+/// than the runtime/codegen sources silently ships the
+/// pre-fix runtime — the Dec 27 APK was built with a stale
+/// yevc and carried the `yev_rt_string_from` LR overwrite
+/// closure36-f had already fixed in source. Two guards,
+/// mirroring `scripts/build_android_app.py`:
+///
+/// 1. Freshness: when the yevc source tree is locatable
+///    ($YEV_SOURCE_ROOT, the build-time CARGO_MANIFEST_DIR,
+///    or an ancestor of the project), refuse if any
+///    `runtime/*.s` / `src/codegen*.rs` is not older than
+///    the running binary. An installed yevc with no source
+///    tree skips this half — guard 2 still applies.
+/// 2. Emitted-asm assert: the arm64 asm must contain the
+///    fixed string_from (frame `stp x29, x30, [sp, -48]!`,
+///    seq kept in callee-saved x21) and must not contain
+///    the `str x0, [sp, #8]` saved-LR overwrite, whatever
+///    binary emitted it.
+fn runtime_source_paths(root: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for (dir, keep) in [
+        (
+            "runtime",
+            &(|name: &str| name.ends_with(".s")) as &dyn Fn(&str) -> bool,
+        ),
+        (
+            "src",
+            &(|name: &str| name.starts_with("codegen") && name.ends_with(".rs"))
+                as &dyn Fn(&str) -> bool,
+        ),
+    ] {
+        if let Ok(entries) = std::fs::read_dir(root.join(dir)) {
+            let mut found: Vec<PathBuf> = entries
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .map(keep)
+                        .unwrap_or(false)
+                })
+                .collect();
+            found.sort();
+            paths.append(&mut found);
+        }
+    }
+    paths
+}
+
+/// Sources not strictly older than the binary: the binary
+/// may embed an older runtime than these describe.
+fn stale_sources(
+    exe_mtime: std::time::SystemTime,
+    sources: &[(PathBuf, std::time::SystemTime)],
+) -> Vec<PathBuf> {
+    sources
+        .iter()
+        .filter(|(_, mtime)| *mtime >= exe_mtime)
+        .map(|(path, _)| path.clone())
+        .collect()
+}
+
+fn assert_yevc_fresh(project_dir: &Path) -> MResult<()> {
+    let exe = std::env::current_exe()
+        .map_err(|e| MobileError::io(format!("cannot locate the running yevc: {e}")))?;
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(root) = env_nonempty("YEV_SOURCE_ROOT") {
+        candidates.push(PathBuf::from(root));
+    }
+    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    candidates.extend(project_dir.ancestors().map(|path| path.to_path_buf()));
+    let root = candidates.into_iter().find(|root| {
+        root.join("runtime/yev_rt_aarch64.s").is_file()
+            && root.join("src/codegen_aarch64.rs").is_file()
+    });
+    let Some(root) = root else {
+        // Installed yevc, no source tree to compare against;
+        // the emitted-asm assert in build_native_lib is the
+        // guard that still catches a stale embedded runtime.
+        return Ok(());
+    };
+    let exe_mtime = std::fs::metadata(&exe)
+        .and_then(|meta| meta.modified())
+        .map_err(|e| MobileError::io(format!("cannot stat {}: {e}", exe.display())))?;
+    let sources: Vec<(PathBuf, std::time::SystemTime)> = runtime_source_paths(&root)
+        .into_iter()
+        .filter_map(|path| {
+            std::fs::metadata(&path)
+                .and_then(|meta| meta.modified())
+                .ok()
+                .map(|mtime| (path, mtime))
+        })
+        .collect();
+    let stale = stale_sources(exe_mtime, &sources);
+    if !stale.is_empty() {
+        let rel: Vec<String> = stale
+            .iter()
+            .map(|path| {
+                path.strip_prefix(&root)
+                    .unwrap_or(path)
+                    .display()
+                    .to_string()
+            })
+            .collect();
+        return Err(MobileError::refused(format!(
+            "stale yevc: {} is not newer than {}; it embeds the runtime from when it was built, so this APK could ship a pre-fix runtime (closure39-a). Rebuild first: cargo build",
+            exe.display(),
+            rel.join(", ")
+        )));
+    }
+    println!(
+        "yevc freshness ok: {} newer than {} runtime/codegen sources",
+        exe.display(),
+        sources.len()
+    );
+    Ok(())
+}
+
+/// The `yev_rt_string_from` body of emitted asm, if present.
+fn string_from_body(asm_text: &str) -> Option<&str> {
+    let start = match asm_text.find("\nyev_rt_string_from:") {
+        Some(pos) => pos + 1,
+        None if asm_text.starts_with("yev_rt_string_from:") => 0,
+        None => return None,
+    };
+    let body = &asm_text[start..];
+    Some(match body.find("\n    .globl ") {
+        Some(end) => &body[..end],
+        None => body,
+    })
+}
+
+fn assert_fixed_string_from(asm: &[u8], abi: &str) -> MResult<()> {
+    if abi != "arm64-v8a" {
+        return Ok(());
+    }
+    let text = String::from_utf8_lossy(asm);
+    // Whitespace-insensitive: `str x0, [sp, #8]`,
+    // `str x0,[sp,8]` and friends are the same collision.
+    let squash = |s: &str| -> String { s.chars().filter(|c| !c.is_whitespace()).collect() };
+    let mut problems: Vec<&str> = Vec::new();
+    match string_from_body(&text) {
+        None => problems.push("yev_rt_string_from missing"),
+        Some(body) => {
+            let body = squash(body);
+            if !body.contains("stpx29,x30,[sp,-48]!") {
+                problems.push("missing `stp x29, x30, [sp, -48]!` frame");
+            }
+            if !body.contains("movx21,x0") {
+                problems.push("seq pointer not kept in x21 (missing `mov x21, x0`)");
+            }
+            if body.contains("strx0,[sp,8]") || body.contains("strx0,[sp,#8]") {
+                problems.push("`str x0, [sp, #8]` overwrites saved LR (x30)");
+            }
+        }
+    }
+    if !problems.is_empty() {
+        return Err(MobileError::refused(format!(
+            "emitted {abi} asm has the pre-fix yev_rt_string_from ({}); the yevc that emitted it embeds a stale runtime (closure39-a). Rebuild first: cargo build",
+            problems.join("; ")
+        )));
+    }
+    println!("string_from audit {abi}: fixed pattern present (stp -48 frame, seq in x21, no LR collision)");
+    Ok(())
+}
+
 fn output_slug(cfg: &MobileConfig) -> String {
     let slug: String = cfg
         .package_name
@@ -4148,6 +4327,9 @@ pub fn build_android(
         )));
     }
     let icon_png = load_icon_png(dir, cfg)?;
+    // closure39-a: never package an APK from a yevc older
+    // than the runtime/codegen sources it embeds.
+    assert_yevc_fresh(dir)?;
     let tools = discover_android_tools(target_sdk, !options.no_aab)?;
     println!("{}", tools.summary());
 
@@ -4720,6 +4902,9 @@ fn build_native_lib(
     asm: &[u8],
     bridge_path: &Path,
 ) -> MResult<(String, PathBuf)> {
+    // closure39-a: refuse pre-fix string_from asm outright,
+    // whatever binary emitted it.
+    assert_fixed_string_from(asm, abi)?;
     let asm_path = work.join(format!("yev-{abi}.s"));
     write_bytes(&asm_path, asm)?;
     // Highest clang wrapper at or below min_sdk (targeting a
@@ -4746,28 +4931,40 @@ fn build_native_lib(
         std::fs::create_dir_all(parent)
             .map_err(|e| MobileError::io(format!("cannot create {}: {e}", parent.display())))?;
     }
+    // closure41: no outline atomics on arm64 (dlopen-time
+    // cpu-features probing on device; see
+    // scripts/build_android_app.py).
+    let mut clang_args: Vec<String> = vec![
+        "-shared".to_string(),
+        "-O2".to_string(),
+        "-Wall".to_string(),
+        "-Wextra".to_string(),
+        "-Werror".to_string(),
+        "-fno-ident".to_string(),
+        "-Wdate-time".to_string(),
+        // The YEV runtime references its own writable
+        // globals PC-relative; bind them locally so the
+        // shared library links on x86_64 as well as arm64.
+        "-Wl,-Bsymbolic".to_string(),
+        // 16 KiB page-size devices (Android 15+): LOAD
+        // segments must be 16 KiB aligned or the library
+        // fails to load and the app exits on tap. Same
+        // flag as scripts/build_android_app.py.
+        "-Wl,-z,max-page-size=16384".to_string(),
+        "-o".to_string(),
+        lib.display().to_string(),
+        asm_path.display().to_string(),
+        bridge_path.display().to_string(),
+        "-llog".to_string(),
+        "-landroid".to_string(),
+    ];
+    if abi == "arm64-v8a" {
+        clang_args.insert(2, "-mno-outline-atomics".to_string());
+    }
     run_tool(
         tools,
         &clang,
-        &[
-            "-shared".to_string(),
-            "-O2".to_string(),
-            "-Wall".to_string(),
-            "-Wextra".to_string(),
-            "-Werror".to_string(),
-            "-fno-ident".to_string(),
-            "-Wdate-time".to_string(),
-            // The YEV runtime references its own writable
-            // globals PC-relative; bind them locally so the
-            // shared library links on x86_64 as well as arm64.
-            "-Wl,-Bsymbolic".to_string(),
-            "-o".to_string(),
-            lib.display().to_string(),
-            asm_path.display().to_string(),
-            bridge_path.display().to_string(),
-            "-llog".to_string(),
-            "-landroid".to_string(),
-        ],
+        &clang_args,
         &[],
         &format!("NDK clang ({abi})"),
     )?;
@@ -5501,5 +5698,70 @@ mod tests {
             "notify_user(\"Your OTP is \" + code);"
         ));
         assert!(!sensitive_notification("notify_user(\"Order shipped\");"));
+    }
+
+    #[test]
+    fn closure39_stale_yevc_gate() {
+        use std::time::{Duration, SystemTime};
+        let exe = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let sources = vec![
+            (
+                PathBuf::from("runtime/yev_rt_aarch64.s"),
+                exe - Duration::from_secs(1),
+            ),
+            (
+                PathBuf::from("src/codegen_aarch64.rs"),
+                exe + Duration::from_secs(1),
+            ),
+            // Equal mtime is not "newer": still stale.
+            (PathBuf::from("runtime/yev_rt.s"), exe),
+        ];
+        assert_eq!(
+            stale_sources(exe, &sources),
+            vec![
+                PathBuf::from("src/codegen_aarch64.rs"),
+                PathBuf::from("runtime/yev_rt.s"),
+            ]
+        );
+        // The gate's source set covers the embedded runtime
+        // and both codegen files in this very tree.
+        let paths = runtime_source_paths(Path::new(env!("CARGO_MANIFEST_DIR")));
+        let names: Vec<String> = paths
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect();
+        assert!(
+            names
+                .iter()
+                .any(|name| name.ends_with("runtime/yev_rt_aarch64.s")),
+            "{names:?}"
+        );
+        assert!(
+            names
+                .iter()
+                .any(|name| name.ends_with("src/codegen_aarch64.rs")),
+            "{names:?}"
+        );
+        assert!(
+            names.iter().any(|name| name.ends_with("src/codegen.rs")),
+            "{names:?}"
+        );
+    }
+
+    #[test]
+    fn closure39_fixed_string_from_assert() {
+        let fixed = b"    .globl yev_rt_string_from\nyev_rt_string_from:\n    stp x29, x30, [sp, -48]!\n    mov x29, sp\n    str x21, [sp, 32]\n    mov x0, 24\n    bl yev_rt_alloc_zero\n    mov x21, x0\n    ldp x29, x30, [sp], 48\n    ret\n\n    .globl yev_rt_string_concat\nyev_rt_string_concat:\n    str x0, [sp, 8]\n    ret\n";
+        // The collision check is scoped to string_from: the
+        // same store in the next function must not trip it.
+        assert!(assert_fixed_string_from(fixed, "arm64-v8a").is_ok());
+        // x86_64 asm has no AArch64 string_from to assert.
+        assert!(assert_fixed_string_from(b"yev_rt_string_from:\n    ret\n", "x86_64").is_ok());
+        // Pre-fix body: seq at [sp, 8] over saved LR.
+        let prefix = b"yev_rt_string_from:\n    stp x29, x30, [sp, -32]!\n    mov x29, sp\n    mov x0, 24\n    bl yev_rt_alloc_zero\n    str x0, [sp, #8]\n    ldp x29, x30, [sp], 32\n    ret\n";
+        let err = assert_fixed_string_from(prefix, "arm64-v8a").unwrap_err();
+        assert!(err.message.contains("pre-fix"), "{}", err.message);
+        assert!(err.message.contains("saved LR"), "{}", err.message);
+        // Missing function is refused, not waved through.
+        assert!(assert_fixed_string_from(b"main:\n    ret\n", "arm64-v8a").is_err());
     }
 }
