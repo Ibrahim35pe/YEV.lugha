@@ -981,3 +981,26 @@ fixes in). Host self-test 73/73, mobile check 0 errors,
 check_closure47 0 failures, APK sha256 fb17b0e8…,
 screenshot host-rendered. Phone verdict pending.
 Detail: docs/closure47.md. No push.
+
+## Batch 48
+Quality pass colors/graphics/text/UI/libraries (4 tracks):
+gfx gradient dither/premultiplied alpha/SDF rounded AA/soft
+shadows/blend+gamma; Latin kerning, accent compose, Arabic
+diacritic stacking, baseline hinting, 1.5x line height;
+measured-contrast palette, rounded corners, elevation, button
+states; 118 libraries audited, bluetooth_nfc Arabic NDEF,
+geo/cloud surrogates, title_case_words fixed. Checks a-d PASS,
+cargo test 153/153. Detail: docs/closure48.md. No push.
+
+## Batch 49
+Language/library/engine quality+completeness (4 tracks):
+Option/Result equality compiler crash fixed, did-you-mean
+diagnostics; glob POSIX classes, ini BOM, slugify
+transliteration, IPv6 canonical, ISO week/ordinal dates,
+md_slug Unicode; AA shapes/corners, smooth blit, HSL
+rounding, layout remainder, frame 102->27ms host; Android
+input UAF/multi-touch/MOVE coalescing, sensor/lifecycle
+races, allocator wrap OOM, spawn stacks 8MiB (pthread+clone,
+spawned recursion 50000 SIGSEGV fixed). Checks 49a-d +
+48c PASS, mobile_ui 323/323, clippy/fmt clean, cargo test
+153/153. Detail: docs/closure49.md. No push, no app sent.
