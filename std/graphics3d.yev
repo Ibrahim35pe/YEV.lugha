@@ -72,6 +72,18 @@ fn g3_sin(x: Float) -> Float {
         k = k - 1;
     }
     var r = x - toFloat(k) * two_pi;
+    // Fold to [-pi/2, pi/2] (closure63-c): the Taylor
+    // series at |r| near pi cancels terms of size ~5
+    // down to ~0, so g3_sin(pi) and g3_cos(pi/2) read
+    // 7.7e-7 instead of 0 -- a 90-degree rotation matrix
+    // carried a 7.7e-7 shear on every axis (the same
+    // defect closure61-c fixed in animation's sine;
+    // this copy never got the fold).
+    if r > G3_PI / 2.0 {
+        r = G3_PI - r;
+    } else if r < 0.0 - G3_PI / 2.0 {
+        r = 0.0 - G3_PI - r;
+    }
     let r2 = r * r;
     var term = r;
     var sum = r;
@@ -1089,6 +1101,16 @@ fn g3_atan(x: Float) -> Float {
         sign = 0.0 - 1.0;
         v = 0.0 - v;
     }
+    // Reciprocal for large arguments (closure63-c):
+    // the half-angle reduction squares v, so at
+    // |x| >= ~1e154 v*v overflowed to inf and the
+    // reduction collapsed to 0 -- g3_atan(1e200) read
+    // 0 instead of pi/2, g3_atan(inf) read NaN, and
+    // g3_atan2(1e200, 1) / g3_atan2(1, 1e-200) (whose
+    // ratio overflows) both read 0 instead of pi/2.
+    if v > 1.0 {
+        return sign * (G3_PI / 2.0 - g3_atan(1.0 / v));
+    }
     var scale = 1.0;
     var i = 0;
     while i < 4 {
@@ -1108,6 +1130,33 @@ fn g3_atan(x: Float) -> Float {
     return sign * scale * sum;
 }
 fn g3_atan2(y: Float, x: Float) -> Float {
+    // Infinite arguments (closure63-c): inf/inf is NaN,
+    // so atan2(inf, inf) read 0 instead of pi/4.
+    let y_inf = y > 1.7976931348623157e308
+        || y < 0.0 - 1.7976931348623157e308;
+    let x_inf = x > 1.7976931348623157e308
+        || x < 0.0 - 1.7976931348623157e308;
+    if y_inf && x_inf {
+        let base = if x > 0.0 {
+            G3_PI / 4.0
+        } else {
+            3.0 * G3_PI / 4.0
+        };
+        return if y > 0.0 { base } else { 0.0 - base };
+    }
+    if y_inf {
+        return if y > 0.0 {
+            G3_PI / 2.0
+        } else {
+            0.0 - G3_PI / 2.0
+        };
+    }
+    if x_inf {
+        if x > 0.0 {
+            return 0.0;
+        }
+        return if y >= 0.0 { G3_PI } else { 0.0 - G3_PI };
+    }
     if x > 0.0 {
         return g3_atan(y / x);
     }
@@ -1160,8 +1209,15 @@ fn g3_vec_angle_deg(a: &Vec3, b: &Vec3) -> Float {
     // clamp) instead of 0.
     let ua = g3_vec_normalize(a);
     let ub = g3_vec_normalize(b);
-    return g3_rad_to_deg(
-        g3_acos(g3_vec_dot(&ua, &ub)));
+    // atan2(|cross|, dot), not acos(dot) (closure63-c):
+    // acos loses the angle entirely below ~1e-8 rad
+    // (dot rounds to 1, so (1,0,0) vs (1,1e-8,0) read
+    // 0 degrees instead of 5.73e-7) and was already
+    // 0.04% off at 1e-6. The cross magnitude carries
+    // small angles linearly and stays exact at 180.
+    let cross = g3_vec_cross(&ua, &ub);
+    return g3_rad_to_deg(g3_atan2(
+        g3_vec_length(&cross), g3_vec_dot(&ua, &ub)));
 }
 // Component of a along b (projection); zero when b is zero.
 fn g3_vec_project(a: &Vec3, b: &Vec3) -> Vec3 {
@@ -1492,6 +1548,48 @@ fn g3_mat_inverse(m: &Mat4) -> G3MatInverse {
                        m.m20, m.m21, m.m22, m.m23,
                        m.m30, m.m31, m.m32, m.m33);
     var inv = g3_mat_identity();
+    // Row scaling (closure63-c): the pivot test was an
+    // absolute 1e-12, so a perfectly invertible
+    // diag(1e-13) (or diag(1e-13, 1, 1, 1)) reported
+    // singular and returned identity -- and the normal
+    // matrix of a tiny-scaled model silently became
+    // identity too. Scale each row to unit max first
+    // (scaled partial pivoting); the inverse of the
+    // scaled matrix gets its columns rescaled by
+    // 1/row_scale at the end, since (D A)^-1 D = A^-1.
+    var s0 = 0.0;
+    var s1 = 0.0;
+    var s2 = 0.0;
+    var s3 = 0.0;
+    var r0 = 0;
+    while r0 < 4 {
+        var row_max = 0.0;
+        var c0 = 0;
+        while c0 < 4 {
+            let v = g3_abs_float(g3_mat_get(&a, r0, c0));
+            if v > row_max {
+                row_max = v;
+            }
+            c0 = c0 + 1;
+        }
+        if row_max == 0.0 || row_max != row_max
+            || row_max > 1.7976931348623157e308 {
+            return G3MatInverse {
+                ok: false, mat: g3_mat_identity()
+            };
+        }
+        if r0 == 0 { s0 = row_max; }
+        if r0 == 1 { s1 = row_max; }
+        if r0 == 2 { s2 = row_max; }
+        if r0 == 3 { s3 = row_max; }
+        c0 = 0;
+        while c0 < 4 {
+            a = g3_mat_set(&a, r0, c0,
+                           g3_mat_get(&a, r0, c0) / row_max);
+            c0 = c0 + 1;
+        }
+        r0 = r0 + 1;
+    }
     var col = 0;
     while col < 4 {
         // Pivot: largest magnitude in this column at/below col.
@@ -1544,6 +1642,19 @@ fn g3_mat_inverse(m: &Mat4) -> G3MatInverse {
             row = row + 1;
         }
         col = col + 1;
+    }
+    // Undo the row scaling on the inverse's columns.
+    var rr = 0;
+    while rr < 4 {
+        inv = g3_mat_set(&inv, rr, 0,
+                         g3_mat_get(&inv, rr, 0) / s0);
+        inv = g3_mat_set(&inv, rr, 1,
+                         g3_mat_get(&inv, rr, 1) / s1);
+        inv = g3_mat_set(&inv, rr, 2,
+                         g3_mat_get(&inv, rr, 2) / s2);
+        inv = g3_mat_set(&inv, rr, 3,
+                         g3_mat_get(&inv, rr, 3) / s3);
+        rr = rr + 1;
     }
     return G3MatInverse { ok: true, mat: inv };
 }
@@ -1653,13 +1764,23 @@ struct G3Decomposed {
 // (column lengths) and a pure rotation matrix. A negative
 // determinant (mirror) is reported and folded into scale.x.
 fn g3_mat_decompose(m: &Mat4) -> G3Decomposed {
-    var sx = g3_sqrt(m.m00 * m.m00 + m.m10 * m.m10
-                     + m.m20 * m.m20);
-    let sy = g3_sqrt(m.m01 * m.m01 + m.m11 * m.m11
-                     + m.m21 * m.m21);
-    let sz = g3_sqrt(m.m02 * m.m02 + m.m12 * m.m12
-                     + m.m22 * m.m22);
-    let mirrored = g3_mat_determinant(m) < 0.0;
+    // Column lengths through the scaled vec_length
+    // (closure63-c): the plain sum of squares overflowed
+    // for a 1e200 column, so scale read inf and the
+    // rotation collapsed to 0. The mirror test is the
+    // triple product of the unit columns for the same
+    // reason (the determinant itself over/underflows).
+    let col_x = g3_vec(m.m00, m.m10, m.m20);
+    let col_y = g3_vec(m.m01, m.m11, m.m21);
+    let col_z = g3_vec(m.m02, m.m12, m.m22);
+    var sx = g3_vec_length(&col_x);
+    let sy = g3_vec_length(&col_y);
+    let sz = g3_vec_length(&col_z);
+    let ux = g3_vec_normalize(&col_x);
+    let uy = g3_vec_normalize(&col_y);
+    let uz = g3_vec_normalize(&col_z);
+    let mirrored = g3_vec_dot(
+        &ux, &g3_vec_cross(&uy, &uz)) < 0.0;
     if mirrored {
         sx = 0.0 - sx;
     }

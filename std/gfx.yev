@@ -3563,52 +3563,71 @@ fn gfx_draw_line_aa(canvas: &mut GfxCanvas, x0: Int, y0: Int,
 // signatures, same geometry, anti-aliased rim).
 
 // atan2 in milli-degrees, -180000..180000, integer CORDIC
-// (vectoring mode, 21 iterations; error < 0.01 degree, far
-// under one pixel of arc at UI radii). atan2(0, 0) is 0.
+// (vectoring mode). atan2(0, 0) is 0.
 fn gfx_atan2_milli_deg(y: Int, x: Int) -> Int {
     if x == 0 && y == 0 {
         return 0;
     }
     var vx = x;
     var vy = y;
+    // Angle accumulates in nano-degrees (closure63-c):
+    // the milli-degree table truncated every entry
+    // (atan(1/32) is 1789.91 milli-deg, tabled 1789) and
+    // the truncating shift divisions biased each step,
+    // so the result was off by up to 4.3 milli-degrees
+    // (atan2(52681, 84998) read 31786 against the true
+    // 31790.26) -- enough to flip arc/pie boundary
+    // classification a pixel early at large radii.
+    // Nano-degree entries with rounded divisions land
+    // within half a milli-degree over the full circle.
     var angle = 0;
     if vx < 0 {
         // Rotate into the right half-plane.
         if vy >= 0 {
-            angle = 180000;
+            angle = 180000000000;
         } else {
-            angle = 0 - 180000;
+            angle = 0 - 180000000000;
         }
         vx = 0 - vx;
         vy = 0 - vy;
     }
-    // Normalise so shifts keep precision.
+    // Normalise so shifts keep precision, scaling down
+    // first so huge inputs cannot overflow the CORDIC
+    // gain (~1.65x) on top of the doubling.
     var peak = gfx_max_int(gfx_abs_mille(vx), gfx_abs_mille(vy));
-    while peak < 1048576 {
+    while peak > 1099511627776 {
+        vx = gfx_div_round(vx, 2);
+        vy = gfx_div_round(vy, 2);
+        peak = peak / 2;
+    }
+    while peak < 4294967296 {
         vx = vx * 2;
         vy = vy * 2;
         peak = peak * 2;
     }
-    let table: List<Int> = [45000, 26565, 14036, 7125, 3576,
-        1789, 895, 447, 224, 112, 56, 28, 14, 7, 4, 2, 1, 1,
-        0, 0, 0];
+    let table: List<Int> = [45000000000, 26565051177,
+        14036243468, 7125016349, 3576334375, 1789910608,
+        895173710, 447614171, 223810500, 111905677,
+        55952892, 27976453, 13988227, 6994114, 3497057,
+        1748528, 874264, 437132, 218566, 109283, 54642,
+        27321, 13660, 6830, 3415, 1708, 854, 427];
     var i = 0;
     while i < table.len() {
         let shift = 1 << i;
         if vy > 0 {
-            let nx = vx + vy / shift;
-            vy = vy - vx / shift;
+            let nx = vx + gfx_div_round(vy, shift);
+            vy = vy - gfx_div_round(vx, shift);
             vx = nx;
             angle = angle + table[i];
         } else if vy < 0 {
-            let nx = vx - vy / shift;
-            vy = vy + vx / shift;
+            let nx = vx - gfx_div_round(vy, shift);
+            vy = vy + gfx_div_round(vx, shift);
             vx = nx;
             angle = angle - table[i];
         }
         i = i + 1;
     }
-    return angle;
+    return gfx_div_round(angle, 1000000);
 }
 // Coverage blend honouring a clip rect (clip_w <= 0 = no clip
 // beyond the canvas). cov_mille 0..1000 scales alpha.
@@ -6449,21 +6468,55 @@ fn gfx_context_fill_rect(ctx: &mut GfxContext, x: Int, y: Int,
         return;
     }
     // General path: inverse-map destination pixels.
+    // Coverage is analytic at the pixel centre, from
+    // the source-space signed distance to the rect
+    // scaled by sqrt(|det|) (closure63-c): the old
+    // test inverse-mapped the pixel's top-left corner
+    // through the inverse transform's whole-pixel
+    // translation and painted full alpha, so a 20x10
+    // rect rotated 45 degrees inked 203 hard pixels
+    // for 200px of area, shifted half a pixel
+    // north-west, with a staircase edge every
+    // neighbouring primitive anti-aliases.
     let inv = match gfx_transform_invert(&ctx.transform) {
         Some(t) => t,
         None => {
             return;
         },
     };
-    let dest = gfx_rect_intersect(&full, &ctx.clip);
+    let origin = gfx_transform_apply_milli(
+        &ctx.transform, x * 1000, y * 1000);
+    var det_mille = gfx_transform_determinant_mille(
+        &ctx.transform);
+    if det_mille < 0 {
+        det_mille = 0 - det_mille;
+    }
+    let scale_milli = gfx_isqrt(det_mille * 1000);
+    let grown = gfx_rect_new(full.x - 1, full.y - 1,
+                             full.w + 2, full.h + 2);
+    let dest = gfx_rect_intersect(&grown, &ctx.clip);
     var yy = dest.y;
     while yy < dest.y + dest.h {
         var xx = dest.x;
         while xx < dest.x + dest.w {
-            let src = gfx_transform_apply(&inv, xx, yy);
-            if src.0 >= x && src.0 < x + w && src.1 >= y
-                && src.1 < y + h {
-                ctx.canvas.blend_pixel(xx, yy, color, alpha);
+            let ddx = xx * 1000 + 500 - origin.0;
+            let ddy = yy * 1000 + 500 - origin.1;
+            let src_x = gfx_div_round(
+                inv.a * ddx + inv.c * ddy, 1000);
+            let src_y = gfx_div_round(
+                inv.b * ddx + inv.d * ddy, 1000);
+            let dx = gfx_max_int(0 - src_x, src_x - w * 1000);
+            let dy = gfx_max_int(0 - src_y, src_y - h * 1000);
+            var sd_src = gfx_max_int(dx, dy);
+            if dx > 0 && dy > 0 {
+                sd_src = gfx_isqrt(dx * dx + dy * dy);
+            }
+            let sd = gfx_div_round(
+                sd_src * gfx_max_int(scale_milli, 1), 1000);
+            let cov = gfx_clamp_int(500 - sd, 0, 1000);
+            if cov > 0 {
+                ctx.canvas.blend_pixel(
+                    xx, yy, color, gfx_cov_alpha(cov, alpha));
             }
             xx = xx + 1;
         }
@@ -11784,6 +11837,24 @@ fn gfx_bidi_mirror(cp: Int) -> Int {
     if cp == 65310 { return 65308; }
     if cp == 65378 { return 65379; }
     if cp == 65379 { return 65378; }
+    // Remaining relation pairs (closure63-c): the
+    // not-less / precedes / square-image / curly-logic
+    // families still kept their LTR glyph in RTL text
+    // (U+228F square image of, U+22D6 less with dot and
+    // U+226E not-less read backwards in an Arabic
+    // formula). Adjacent codepoint pairs swap by parity;
+    // values are the Unicode Bidi_Mirroring_Glyph pairs.
+    if (cp >= 8808 && cp <= 8809)
+        || (cp >= 8814 && cp <= 8833)
+        || (cp >= 8880 && cp <= 8881)
+        || (cp >= 8918 && cp <= 8929)
+        || (cp >= 8934 && cp <= 8941) {
+        return if cp % 2 == 0 { cp + 1 } else { cp - 1 };
+    }
+    // Square-image pairs start on an odd codepoint.
+    if cp >= 8847 && cp <= 8850 {
+        return if cp % 2 == 1 { cp + 1 } else { cp - 1 };
+    }
     return cp;
 }
 // One line of text in visual order (brackets mirrored), for
@@ -13274,16 +13345,28 @@ fn gfx_text_cluster_end(cps: &List<Int>, start: Int) -> Int {
     while hangul_join && i < cps.len() && i > start {
         let prev = cps[i - 1];
         let next = cps[i];
-        let prev_l = prev >= 4352 && prev <= 4447;
-        let prev_v = prev >= 4448 && prev <= 4519;
-        let prev_t = prev >= 4520 && prev <= 4607;
+        // Extended jamo blocks too (closure63-c):
+        // L-extended U+A960..A97C, V-extended
+        // U+D7B0..D7C6 and T-extended U+D7FB..D7FF are
+        // the same GCB classes, but only the main block
+        // joined, so an archaic syllable spelled with
+        // extended jamo split at every letter.
+        let prev_l = (prev >= 4352 && prev <= 4447)
+            || (prev >= 43360 && prev <= 43388);
+        let prev_v = (prev >= 4448 && prev <= 4519)
+            || (prev >= 55216 && prev <= 55238);
+        let prev_t = (prev >= 4520 && prev <= 4607)
+            || (prev >= 55291 && prev <= 55295);
         let prev_lv = prev >= 44032 && prev <= 55203
             && (prev - 44032) % 28 == 0;
         let prev_lvt = prev >= 44032 && prev <= 55203
             && (prev - 44032) % 28 != 0;
-        let next_l = next >= 4352 && next <= 4447;
-        let next_v = next >= 4448 && next <= 4519;
-        let next_t = next >= 4520 && next <= 4607;
+        let next_l = (next >= 4352 && next <= 4447)
+            || (next >= 43360 && next <= 43388);
+        let next_v = (next >= 4448 && next <= 4519)
+            || (next >= 55216 && next <= 55238);
+        let next_t = (next >= 4520 && next <= 4607)
+            || (next >= 55291 && next <= 55295);
         let next_lv = next >= 44032 && next <= 55203
             && (next - 44032) % 28 == 0;
         let next_lvt = next >= 44032 && next <= 55203
