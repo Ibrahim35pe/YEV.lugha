@@ -1309,6 +1309,24 @@ fn json_parse_number(p: &mut JsonParser) -> Json {
     }
     return json_number(value);
 }
+// closure64-b: byte-wise prefix test. slice(pos, pos + N)
+// traps when the bytes after a literal start are multi-byte
+// ("t" followed by Arabic text is invalid JSON, an Err --
+// not a runtime trap).
+fn json_bytes_eq_at(text: &String, at: Int,
+        needle: &String) -> Bool {
+    if at < 0 || at + needle.len() > text.len() {
+        return false;
+    }
+    var i = 0;
+    while i < needle.len() {
+        if text.byte_at(at + i) != needle.byte_at(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
 fn json_parse_value(p: &mut JsonParser, depth: Int) -> Json {
     if depth > p.max_depth {
         p.err = "nesting deeper than the depth limit";
@@ -1405,7 +1423,7 @@ fn json_parse_value(p: &mut JsonParser, depth: Int) -> Json {
         return json_string(&text);
     }
     if b == 116 {
-        if p.pos + 4 <= p.text.len() && p.text.slice(p.pos, p.pos + 4) == "true" {
+        if json_bytes_eq_at(&p.text, p.pos, &"true") {
             p.pos = p.pos + 4;
             return json_bool(true);
         }
@@ -1413,7 +1431,7 @@ fn json_parse_value(p: &mut JsonParser, depth: Int) -> Json {
         return json_null();
     }
     if b == 102 {
-        if p.pos + 5 <= p.text.len() && p.text.slice(p.pos, p.pos + 5) == "false" {
+        if json_bytes_eq_at(&p.text, p.pos, &"false") {
             p.pos = p.pos + 5;
             return json_bool(false);
         }
@@ -1421,7 +1439,7 @@ fn json_parse_value(p: &mut JsonParser, depth: Int) -> Json {
         return json_null();
     }
     if b == 110 {
-        if p.pos + 4 <= p.text.len() && p.text.slice(p.pos, p.pos + 4) == "null" {
+        if json_bytes_eq_at(&p.text, p.pos, &"null") {
             p.pos = p.pos + 4;
             return json_null();
         }
@@ -1763,7 +1781,8 @@ fn json_pointer_get(j: &Json, pointer: &String) -> Option<Json> {
                     i = end;
                 }
             } else {
-                token += pointer.slice(i, i + 1);
+                // closure64-b: byte copy, Arabic keys.
+                token += byte_string(pointer.byte_at(i));
                 i = i + 1;
             }
         }
@@ -2047,7 +2066,7 @@ fn json_pointer_tokens(pointer: &String) -> Option<List<String>> {
                     i = end;
                 }
             } else {
-                token = token + pointer.slice(i, i + 1);
+                token = token + byte_string(pointer.byte_at(i));
                 i = i + 1;
             }
         }

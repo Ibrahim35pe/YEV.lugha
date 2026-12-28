@@ -2291,20 +2291,23 @@ fn mui_measure(app: &MuiApp, id: Int, avail_w: Int,
     // it was meant to override. Height constraints then
     // clamp the derived height (constraints win over
     // the ratio, as in CSS).
-    if app.nodes[at].min_w > 0 && w < app.nodes[at].min_w {
-        w = app.nodes[at].min_w;
-    }
+    // Min wins over max (closure64-c, the CSS rule):
+    // min_w 100 with max_w 50 measured 50, below the
+    // minimum the author set as a floor.
     if app.nodes[at].max_w > 0 && w > app.nodes[at].max_w {
         w = app.nodes[at].max_w;
+    }
+    if app.nodes[at].min_w > 0 && w < app.nodes[at].min_w {
+        w = app.nodes[at].min_w;
     }
     if app.nodes[at].aspect_mille > 0 && w > 0 && pref_h <= 0 {
         h = gfx_div_round(w * 1000, app.nodes[at].aspect_mille);
     }
-    if app.nodes[at].min_h > 0 && h < app.nodes[at].min_h {
-        h = app.nodes[at].min_h;
-    }
     if app.nodes[at].max_h > 0 && h > app.nodes[at].max_h {
         h = app.nodes[at].max_h;
+    }
+    if app.nodes[at].min_h > 0 && h < app.nodes[at].min_h {
+        h = app.nodes[at].min_h;
     }
     // Margin is outside the box: measure reports the outer size.
     w = w + app.nodes[at].margin_l + app.nodes[at].margin_r;
@@ -2798,11 +2801,13 @@ fn mui_flex_main_sizes(app: &MuiApp, children: &List<Int>,
                         app.nodes[cat].max_w
                     };
                     var clamped = cand;
-                    if lo > 0 && clamped < lo {
-                        clamped = lo;
-                    }
+                    // Min wins over max, as in mui_measure
+                    // (closure64-c).
                     if hi > 0 && clamped > hi {
                         clamped = hi;
+                    }
+                    if lo > 0 && clamped < lo {
+                        clamped = lo;
                     }
                     if clamped != cand {
                         cand = clamped;
