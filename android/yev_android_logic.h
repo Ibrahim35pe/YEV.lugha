@@ -1646,16 +1646,63 @@ static inline int64_t yev_sensor_milli(float value) {
     return (int64_t)(v * 1000.0 + (v >= 0 ? 0.5 : -0.5));
 }
 
-/* Bridge-thread poll timeout (closure49-d). Dirty with a
- * window renders on the next loop pass, so polling first
- * only added up to 250 ms to a resize/letterbox redraw that
- * render_locked itself re-dirtied. But a blocked render
- * (unwritable buffer format, unusable frame) must retry on
- * the slow heartbeat, not spin lock/post/setGeometry. */
+/* Bridge-thread poll timeout (closure49-d, backlog
+ * closure50-d). Dirty with a window renders on the next
+ * loop pass, so polling first only added up to 250 ms to a
+ * resize/letterbox redraw that render_locked itself
+ * re-dirtied. But a blocked render (unwritable buffer
+ * format, unusable frame) must retry on the slow
+ * heartbeat, not spin lock/post/setGeometry. A capped
+ * input drain that left events queued (input_backlog)
+ * also polls immediately, so the remainder is consumed on
+ * the next pass even if the looper does not re-signal. */
 static inline int yev_poll_timeout_ms(int dirty, int has_window,
-                                      int render_blocked) {
+                                      int render_blocked,
+                                      int input_backlog) {
+    if (input_backlog) return 0;
     if (dirty && has_window && !render_blocked) return 0;
     return 250;
+}
+
+/* ---- closure50-d: bounded drains / sensor lifecycle ---- */
+/* The input drain and the sensor callback used to loop
+ * until their queues were empty. Under an input flood
+ * (key repeat, a stuck digitiser, synthetic events) the
+ * bridge thread never returned to rendering or to its
+ * running check: frozen frame, dead buttons, and
+ * on_destroy's join of the bridge thread blocked the main
+ * thread into an ANR. Each drain now takes a bounded
+ * batch; leftovers stay queued for the next loop pass /
+ * callback, interleaved with rendering. */
+enum {
+    YEV_INPUT_DRAIN_BUDGET = 64,
+    YEV_SENSOR_DRAIN_BUDGET = 32
+};
+
+/* Sensor start/stop ownership (closure50-d). Refresh was
+ * deferred to the bridge thread in closure49-d, but
+ * on_pause/on_stop/on_destroy still called stop_sensors()
+ * on the main thread, which pthread_joins the sensor
+ * thread: the main thread blocked behind a sensor
+ * callback waiting on the bridge mutex (ANR), and a
+ * bridge-thread refresh racing a main-thread pause could
+ * pthread_join the same sensor thread twice (undefined
+ * behaviour). Now the main thread only requests a stop;
+ * the bridge thread performs every join/start, so the
+ * sensor thread has exactly one owner. A refresh request
+ * subsumes a pending stop (refresh stops then restarts
+ * as needed, and its foreground gate stops sensors when
+ * a resume-then-pause raced), so refresh wins. */
+enum {
+    YEV_SENSOR_ACT_NONE = 0,
+    YEV_SENSOR_ACT_REFRESH = 1,
+    YEV_SENSOR_ACT_STOP = 2
+};
+static inline int yev_sensor_lifecycle_decide(
+        int refresh_pending, int stop_pending) {
+    if (refresh_pending) return YEV_SENSOR_ACT_REFRESH;
+    if (stop_pending) return YEV_SENSOR_ACT_STOP;
+    return YEV_SENSOR_ACT_NONE;
 }
 
 /* ---- closure38-a: frame / density / safe-area geometry ---- */

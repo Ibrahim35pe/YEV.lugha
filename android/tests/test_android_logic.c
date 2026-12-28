@@ -693,11 +693,35 @@ int main(void) {
     }
     /* closure49-d: frame-pacing poll timeout. */
     CHECK("poll immediate when dirty with window",
-          yev_poll_timeout_ms(1, 1, 0) == 0);
+          yev_poll_timeout_ms(1, 1, 0, 0) == 0);
     CHECK("poll heartbeat when blocked/idle/no window",
-          yev_poll_timeout_ms(1, 1, 1) == 250
-              && yev_poll_timeout_ms(0, 1, 0) == 250
-              && yev_poll_timeout_ms(1, 0, 0) == 250);
+          yev_poll_timeout_ms(1, 1, 1, 0) == 250
+              && yev_poll_timeout_ms(0, 1, 0, 0) == 250
+              && yev_poll_timeout_ms(1, 0, 0, 0) == 250);
+    /* closure50-d: input backlog polls immediately even
+     * when the render is blocked/idle. */
+    CHECK("poll immediate on input backlog",
+          yev_poll_timeout_ms(0, 0, 1, 1) == 0
+              && yev_poll_timeout_ms(1, 1, 1, 1) == 0);
+    /* closure50-d: bounded drain budgets are finite and
+     * large enough for a normal gesture batch. */
+    CHECK("drain budgets bounded",
+          YEV_INPUT_DRAIN_BUDGET >= 16
+              && YEV_INPUT_DRAIN_BUDGET <= 256
+              && YEV_SENSOR_DRAIN_BUDGET >= 8
+              && YEV_SENSOR_DRAIN_BUDGET <= 128);
+    /* closure50-d: sensor lifecycle ownership: refresh
+     * subsumes a pending stop, stop alone stops, neither
+     * is a no-op. */
+    CHECK("sensor lifecycle decide",
+          yev_sensor_lifecycle_decide(1, 1)
+                  == YEV_SENSOR_ACT_REFRESH
+              && yev_sensor_lifecycle_decide(1, 0)
+                  == YEV_SENSOR_ACT_REFRESH
+              && yev_sensor_lifecycle_decide(0, 1)
+                  == YEV_SENSOR_ACT_STOP
+              && yev_sensor_lifecycle_decide(0, 0)
+                  == YEV_SENSOR_ACT_NONE);
 
     printf("CHECKS passed=%d failed=%d\n", passed, failed);
     if (failed == 0) {

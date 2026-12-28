@@ -406,6 +406,12 @@ typedef struct {
      * after pause. */
     int foreground;
     int pending_sensor_refresh;
+    /* closure50-d: main thread requests a sensor stop,
+     * bridge thread performs the join (see
+     * yev_sensor_lifecycle_decide). */
+    int pending_sensor_stop;
+    /* closure50-d: capped input drain left events queued. */
+    int input_backlog;
     int density_milli;
     int night;
     /* Window size reported by framework callbacks; applied to
@@ -436,13 +442,27 @@ typedef struct {
     char* pending_route;
     char* pending_shared;
     pthread_mutex_t mutex;
+    /* closure50-d: serialises secure backup/restore.
+     * handle_flags runs on bridge/main/sensor/JNI-worker
+     * threads concurrently, and backup writes a fixed
+     * "<path>.tmp": two concurrent backups interleaved
+     * writes to the same tmp file and raced the rename,
+     * corrupting the backup. Lock order:
+     * secure_mutex -> mutex, never the reverse; the
+     * restore follow-up flags are handled after this
+     * mutex is released (they may re-request a backup). */
+    pthread_mutex_t secure_mutex;
     /* GC root box: a YEV-heap object registered as the root
      * of every bridge thread. Slot 0 holds the app handle
      * (g.app itself lives in bridge .bss, which the
      * collector's .bss scan does not cover: that scan is
      * bounded by the generated code's yev_bss_start/end),
      * slot 1 holds a transient String being handed to YEV
-     * from a JNI thread that may not be registered. */
+     * from a JNI thread that may not be registered, slot 2
+     * holds the frame being blitted while the bridge has
+     * released g.mutex around ANativeWindow_lock
+     * (closure50-d), so a collection on another thread
+     * cannot free it mid-blit. */
     void** gc_root_box;
 } Bridge;
 
@@ -1579,7 +1599,12 @@ static int sensor_callback(int fd, int events, void* data) {
     (void)events;
     (void)data;
     ASensorEvent event;
-    while (g.sensor_queue &&
+    /* closure50-d: bounded batch (see logic header); a
+     * flooding sensor must not starve this thread's
+     * running check / stop join. Leftovers stay queued
+     * and re-trigger the callback. */
+    int budget = YEV_SENSOR_DRAIN_BUDGET;
+    while (budget-- > 0 && g.sensor_queue &&
            ASensorEventQueue_getEvents(g.sensor_queue, &event,
                                        1) > 0) {
         int std_type = yev_asensor_to_sens(event.type);
@@ -1738,10 +1763,15 @@ static void refresh_sensors(void) {
         g.sensors_wanted_mask = 0;
         return;
     }
-    if (g.sensor_thread_started &&
+    if (g.sensor_thread_started && g.sensors_running &&
         wanted == g.sensors_wanted_mask) {
         return;
     }
+    /* closure50-d: a requested stop (pause) clears
+     * sensors_running before the bridge joins the thread;
+     * if resume+refresh lands first, the started-but-
+     * stopping thread must be joined and restarted, not
+     * mistaken for a live one (sensors silently dead). */
     stop_sensors();
     if (!g.sensor_manager) {
         g.sensor_manager = ASensorManager_getInstance();
@@ -1780,6 +1810,22 @@ static void refresh_sensors(void) {
  * that never needs joining here. */
 static void request_sensor_refresh(void) {
     g.pending_sensor_refresh = 1;
+    if (g.looper) ALooper_wake(g.looper);
+}
+
+/* closure50-d: defer the sensor join to the bridge
+ * thread. on_pause/on_stop used to stop_sensors() on the
+ * main thread: pthread_join behind a sensor callback
+ * blocked on g.mutex (held by a rendering frame) is an
+ * ANR, and racing a bridge-thread refresh could join the
+ * same sensor thread twice. Clearing sensors_running and
+ * waking the sensor looper stops delivery promptly; the
+ * bridge thread reaps the thread on its next pass (or at
+ * exit, for destroy). */
+static void request_sensor_stop(void) {
+    g.sensors_running = 0;
+    if (g.sensor_looper) ALooper_wake(g.sensor_looper);
+    g.pending_sensor_stop = 1;
     if (g.looper) ALooper_wake(g.looper);
 }
 
@@ -2025,7 +2071,9 @@ static void secure_backup_path(char* out, size_t size) {
              g.internal_path);
 }
 
-static int secure_backup_write(void) {
+/* closure50-d: caller holds g.secure_mutex (wrapper
+ * below); see the mutex comment in Bridge. */
+static int secure_backup_write_locked(void) {
     pthread_mutex_lock(&g.mutex);
     YevSeq* payload_seq = g.app
         ? _YEVyev__android__secure__payload(g.app) : NULL;
@@ -2166,7 +2214,14 @@ done:
     return outcome;
 }
 
-static int secure_restore_read(void) {
+/* closure50-d: caller holds g.secure_mutex. Follow-up
+ * flags are returned via out_flags and handled by the
+ * wrapper AFTER the mutex is released: handling them
+ * here could re-enter secure_backup_write (a restore
+ * result asking for a fresh backup) and self-deadlock
+ * on the non-recursive secure_mutex. */
+static int secure_restore_read_locked(int64_t* out_flags) {
+    *out_flags = 0;
     char path[1100];
     secure_backup_path(path, sizeof(path));
     FILE* file = fopen(path, "rb");
@@ -2309,9 +2364,27 @@ done:
     (*env)->DeleteLocalRef(env, cipher);
     (*env)->DeleteLocalRef(env, cipher_cls);
     (*env)->DeleteLocalRef(env, key);
-    /* Flags after refs are gone: handle_flags re-enters JNI
-     * (redraw/a11y) and must not stack refs on this frame. */
-    if (have_flags) handle_flags(flags);
+    if (have_flags) *out_flags = flags;
+    return outcome;
+}
+
+static int secure_backup_write(void) {
+    pthread_mutex_lock(&g.secure_mutex);
+    int outcome = secure_backup_write_locked();
+    pthread_mutex_unlock(&g.secure_mutex);
+    return outcome;
+}
+
+static int secure_restore_read(void) {
+    int64_t flags = 0;
+    pthread_mutex_lock(&g.secure_mutex);
+    int outcome = secure_restore_read_locked(&flags);
+    pthread_mutex_unlock(&g.secure_mutex);
+    /* Flags after refs are gone and secure_mutex is
+     * released: handle_flags re-enters JNI (redraw/a11y)
+     * and may re-request a secure backup. Flags 0 still
+     * drains announcements, as the old in-lock call did. */
+    handle_flags(flags);
     return outcome;
 }
 
@@ -2644,13 +2717,49 @@ static int buffer_writable(ANativeWindow_Buffer* buffer) {
 }
 
 
-/* Fill a rectangle of the window buffer (letterbox bars). */
+/* Fill a rectangle of the window buffer (letterbox bars,
+ * window-created background). closure50-d: the old
+ * per-pixel buffer_put_pixel loop ran over the whole
+ * 1080x2400 buffer on the MAIN thread in
+ * on_window_created (every rotation/recreation) with a
+ * format branch and three clamps per pixel -- main-thread
+ * jank behind ANativeWindow_lock. Compute the packed
+ * pixel once and fill rows directly. */
 static void buffer_fill_rect(ANativeWindow_Buffer* buffer,
                              int x, int y, int w, int h,
                              int r, int gg, int b) {
-    for (int yy = y; yy < y + h; yy++) {
-        for (int xx = x; xx < x + w; xx++) {
-            buffer_put_pixel(buffer, xx, yy, r, gg, b);
+    if (w <= 0 || h <= 0) return;
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > buffer->width) w = buffer->width - x;
+    if (y + h > buffer->height) h = buffer->height - y;
+    if (w <= 0 || h <= 0) return;
+    if (r < 0) r = 0;
+    if (r > 255) r = 255;
+    if (gg < 0) gg = 0;
+    if (gg > 255) gg = 255;
+    if (b < 0) b = 0;
+    if (b > 255) b = 255;
+    if (buffer->format == WINDOW_FORMAT_RGB_565) {
+        uint16_t value = (uint16_t)(((r >> 3) << 11) |
+                                    ((gg >> 2) << 5) |
+                                    (b >> 3));
+        for (int yy = y; yy < y + h; yy++) {
+            uint16_t* row = (uint16_t*)buffer->bits +
+                (size_t)yy * buffer->stride + x;
+            for (int xx = 0; xx < w; xx++) row[xx] = value;
+        }
+    } else {
+        uint32_t value = buffer->format ==
+                YEV_WINDOW_FORMAT_BGRA_8888
+            ? (uint32_t)b | ((uint32_t)gg << 8) |
+                  ((uint32_t)r << 16) | 0xFF000000u
+            : (uint32_t)r | ((uint32_t)gg << 8) |
+                  ((uint32_t)b << 16) | 0xFF000000u;
+        for (int yy = y; yy < y + h; yy++) {
+            uint32_t* row = (uint32_t*)buffer->bits +
+                (size_t)yy * buffer->stride + x;
+            for (int xx = 0; xx < w; xx++) row[xx] = value;
         }
     }
 }
@@ -2805,6 +2914,22 @@ static void blit_frame(ANativeWindow_Buffer* buffer,
 
 static int crash_first_frame_done = 0;
 
+/* Called with g.mutex held, returns with it held.
+ * closure50-d: the mutex is RELEASED around
+ * ANativeWindow_lock/blit/post. ANativeWindow_lock can
+ * block indefinitely when the compositor stops consuming
+ * buffers (surface being torn down, buffer queue full);
+ * holding g.mutex across it froze every main-thread
+ * lifecycle/window callback, a11y call and JNI entry
+ * behind it -- the ANR / dead-button class -- and even
+ * on_window_destroyed could not run to abandon the
+ * surface and unblock the lock. The frame is rooted in
+ * gc_root_box slot 2 while unlocked (a collection on
+ * another thread must not free it mid-blit) and the
+ * window is reference-held, so a concurrent
+ * on_window_destroyed only nulls g.window; dirty/blocked
+ * results are applied after re-locking only if this
+ * window is still the live one. */
 static void render_locked(void) {
     if (!g.window || !g.app) return;
     crash_set_stage(crash_first_frame_done
@@ -2814,86 +2939,120 @@ static void render_locked(void) {
      * Locking first (the old order) held the only buffer for
      * the whole render, so the compositor had nothing to show
      * but black until the first frame finished (closure37). */
-    int win_w = ANativeWindow_getWidth(g.window);
-    int win_h = ANativeWindow_getHeight(g.window);
+    ANativeWindow* window = g.window;
+    int win_w = ANativeWindow_getWidth(window);
+    int win_h = ANativeWindow_getHeight(window);
     if (win_w <= 0 || win_h <= 0) return;
     int fw, fh;
     yev_frame_size(win_w, win_h, &fw, &fh);
     YevSeq* frame = _YEVyev__android__frame(g.app, fw, fh);
+    if (g.gc_root_box) g.gc_root_box[2] = frame;
+    ANativeWindow_acquire(window);
+    pthread_mutex_unlock(&g.mutex);
+    int want_dirty = 0;
+    int want_blocked = -1; /* -1 keep, 0 clear, 1 set */
+    int posted = 0;
     ANativeWindow_Buffer buffer;
-    if (ANativeWindow_lock(g.window, &buffer, NULL) != 0) return;
-    if (!buffer_writable(&buffer)) {
-        /* Never write an unknown format as 32-bit RGBA (that
-         * overflows e.g. an RGB_888 buffer). Post the buffer
-         * untouched once, re-request RGBA_8888 geometry and
-         * redraw; the next lock should be writable. */
-        LOGE("unwritable window buffer: %dx%d stride=%d "
-             "format=%d bits=%p",
-             buffer.width, buffer.height, buffer.stride,
-             buffer.format, buffer.bits);
-        ANativeWindow_unlockAndPost(g.window);
-        ANativeWindow_setBuffersGeometry(
-            g.window, 0, 0, WINDOW_FORMAT_RGBA_8888);
-        g.dirty = 1;
-        g.render_blocked = 1; /* closure49-d: heartbeat retry */
-        return;
-    }
-    if (frame && frame->ptr && frame->len >= (int64_t)fw * fh) {
-        const int64_t* pixels = (const int64_t*)frame->ptr;
-        /* Aspect-preserving destination: normally the whole
-         * buffer; after a resize/rotation race the frame and
-         * buffer aspects differ and letterboxing beats one
-         * stretched frame (closure38-a). */
-        int dx, dy, dw, dh;
-        yev_letterbox_rect(fw, fh, buffer.width, buffer.height,
-                           &dx, &dy, &dw, &dh);
-        if (dx > 0 || dy > 0 || dw < buffer.width ||
-            dh < buffer.height) {
-            int64_t corner = pixels[0] & 0xFFFFFF;
-            int br = (int)((corner >> 16) & 0xFF);
-            int bgc = (int)((corner >> 8) & 0xFF);
-            int bb = (int)(corner & 0xFF);
-            /* Fill only the bars (closure46-perf): the old
-             * code filled the whole buffer, then blitted
-             * over it. */
-            buffer_fill_rect(&buffer, 0, 0, buffer.width, dy,
-                             br, bgc, bb);
-            buffer_fill_rect(&buffer, 0, dy + dh,
-                             buffer.width,
-                             buffer.height - dy - dh,
-                             br, bgc, bb);
-            buffer_fill_rect(&buffer, 0, dy, dx, dh,
-                             br, bgc, bb);
-            buffer_fill_rect(&buffer, dx + dw, dy,
-                             buffer.width - dx - dw, dh,
-                             br, bgc, bb);
-            /* Re-dirty only when a resize is actually
-             * pending (closure46-perf): a capped frame
-             * (810x1800 on a 1080x2400 panel) letterboxes
-             * by a pixel or two permanently, and the old
-             * unconditional g.dirty = 1 made the bridge
-             * re-render forever at full frame cost. */
-            if (atomic_load(&g.pending_size) != 0) {
-                g.dirty = 1;
+    if (ANativeWindow_lock(window, &buffer, NULL) == 0) {
+        if (!buffer_writable(&buffer)) {
+            /* Never write an unknown format as 32-bit RGBA
+             * (that overflows e.g. an RGB_888 buffer). Post
+             * the buffer untouched once, re-request
+             * RGBA_8888 geometry and redraw; the next lock
+             * should be writable. */
+            LOGE("unwritable window buffer: %dx%d stride=%d "
+                 "format=%d bits=%p",
+                 buffer.width, buffer.height, buffer.stride,
+                 buffer.format, buffer.bits);
+            ANativeWindow_unlockAndPost(window);
+            ANativeWindow_setBuffersGeometry(
+                window, 0, 0, WINDOW_FORMAT_RGBA_8888);
+            want_dirty = 1;
+            want_blocked = 1; /* heartbeat retry */
+            posted = 1;
+        } else if (frame && frame->ptr &&
+                   frame->len >= (int64_t)fw * fh) {
+            const int64_t* pixels =
+                (const int64_t*)frame->ptr;
+            /* Aspect-preserving destination: normally the
+             * whole buffer; after a resize/rotation race
+             * the frame and buffer aspects differ and
+             * letterboxing beats one stretched frame
+             * (closure38-a). */
+            int dx, dy, dw, dh;
+            yev_letterbox_rect(fw, fh, buffer.width,
+                               buffer.height,
+                               &dx, &dy, &dw, &dh);
+            if (dx > 0 || dy > 0 || dw < buffer.width ||
+                dh < buffer.height) {
+                int64_t corner = pixels[0] & 0xFFFFFF;
+                int br = (int)((corner >> 16) & 0xFF);
+                int bgc = (int)((corner >> 8) & 0xFF);
+                int bb = (int)(corner & 0xFF);
+                /* Fill only the bars (closure46-perf). */
+                buffer_fill_rect(&buffer, 0, 0,
+                                 buffer.width, dy,
+                                 br, bgc, bb);
+                buffer_fill_rect(&buffer, 0, dy + dh,
+                                 buffer.width,
+                                 buffer.height - dy - dh,
+                                 br, bgc, bb);
+                buffer_fill_rect(&buffer, 0, dy, dx, dh,
+                                 br, bgc, bb);
+                buffer_fill_rect(&buffer, dx + dw, dy,
+                                 buffer.width - dx - dw, dh,
+                                 br, bgc, bb);
+                /* Re-dirty only when a resize is actually
+                 * pending (closure46-perf): a capped frame
+                 * letterboxes by a pixel or two
+                 * permanently, and unconditional re-dirty
+                 * re-rendered forever at full frame cost. */
+                if (atomic_load(&g.pending_size) != 0) {
+                    want_dirty = 1;
+                }
             }
+            blit_frame(&buffer, pixels, fw, fh, dx, dy,
+                       dw, dh);
+            want_blocked = 0;
+            ANativeWindow_unlockAndPost(window);
+            posted = 1;
+        } else {
+            /* closure49-d: an unusable YEV frame (NULL/
+             * short) used to post the untouched buffer and
+             * clear dirty, leaving a stale/black window
+             * until the next input. Retry on the
+             * heartbeat; a transient failure recovers
+             * without user input, a persistent one does
+             * not spin. */
+            LOGE("unusable YEV frame: %p len=%lld "
+                 "want=%lld",
+                 (void*)frame,
+                 frame ? (long long)frame->len : -1LL,
+                 (long long)fw * fh);
+            want_dirty = 1;
+            want_blocked = 1;
+            ANativeWindow_unlockAndPost(window);
+            posted = 1;
         }
-        blit_frame(&buffer, pixels, fw, fh, dx, dy, dw, dh);
-        g.render_blocked = 0;
-    } else {
-        /* closure49-d: an unusable YEV frame (NULL/short)
-         * used to post the untouched buffer and clear dirty,
-         * leaving a stale/black window until the next input.
-         * Retry on the heartbeat; a transient failure
-         * recovers without user input, a persistent one does
-         * not spin. */
-        LOGE("unusable YEV frame: %p len=%lld want=%lld",
-             (void*)frame,
-             frame ? (long long)frame->len : -1LL,
-             (long long)fw * fh);
-        g.dirty = 1;
-        g.render_blocked = 1;
     }
-    ANativeWindow_unlockAndPost(g.window);
+    if (!posted) {
+        /* Lock failed (surface tearing down / queue full):
+         * retry on the heartbeat if this window is still
+         * live, instead of dropping the redraw the caller
+         * already cleared dirty for. */
+        want_dirty = 1;
+        want_blocked = 1;
+    }
+    ANativeWindow_release(window);
+    pthread_mutex_lock(&g.mutex);
+    if (g.gc_root_box) g.gc_root_box[2] = NULL;
+    if (g.window == window) {
+        if (want_dirty) g.dirty = 1;
+        if (want_blocked >= 0) {
+            g.render_blocked = want_blocked;
+        }
+    }
+    if (!posted) return;
     if (!crash_first_frame_done && g.internal_path[0]) {
         /* closure44: first frame posted = startup survived;
          * clear the Java launcher's starting marker so the
@@ -3112,14 +3271,23 @@ static void* bridge_thread(void* unused) {
                 do_probe = 1;
             }
         }
-        /* closure49-d: frame pacing + deferred sensor
-         * refresh, decided under the mutex. */
+        /* closure49-d/50-d: frame pacing + deferred sensor
+         * refresh/stop, decided under the mutex. The
+         * bridge thread is the only thread that joins or
+         * starts the sensor thread. */
         int poll_ms = yev_poll_timeout_ms(
-            g.dirty, g.window != NULL, g.render_blocked);
-        int do_sensor_refresh = g.pending_sensor_refresh;
+            g.dirty, g.window != NULL, g.render_blocked,
+            g.input_backlog);
+        int sensor_act = yev_sensor_lifecycle_decide(
+            g.pending_sensor_refresh, g.pending_sensor_stop);
         g.pending_sensor_refresh = 0;
+        g.pending_sensor_stop = 0;
         pthread_mutex_unlock(&g.mutex);
-        if (do_sensor_refresh) refresh_sensors();
+        if (sensor_act == YEV_SENSOR_ACT_REFRESH) {
+            refresh_sensors();
+        } else if (sensor_act == YEV_SENSOR_ACT_STOP) {
+            stop_sensors();
+        }
         if (do_probe) {
             /* closure46: probe AFTER unlocking. Both push_*
              * helpers lock g.mutex themselves; calling them
@@ -3145,7 +3313,28 @@ static void* bridge_thread(void* unused) {
             AInputQueue* queue = g.input_queue;
             if (queue && g.input_attached) {
                 AInputEvent* event = NULL;
+                /* closure50-d: bounded batch; an input
+                 * flood must not starve rendering or the
+                 * running check (destroy join -> ANR).
+                 * Leftovers set input_backlog so the next
+                 * poll is immediate. */
+                int budget = YEV_INPUT_DRAIN_BUDGET;
+                g.input_backlog = 0;
                 while (AInputQueue_getEvent(queue, &event) >= 0) {
+                    if (budget-- <= 0) {
+                        /* Put it back: finishEvent with
+                         * handled=0 would drop it; instead
+                         * handle this one and stop after,
+                         * so no event is lost. */
+                        if (!AInputQueue_preDispatchEvent(
+                                queue, event)) {
+                            handle_input_event(event);
+                            AInputQueue_finishEvent(
+                                queue, event, 1);
+                        }
+                        g.input_backlog = 1;
+                        break;
+                    }
                     if (AInputQueue_preDispatchEvent(queue,
                                                      event)) {
                         continue;
@@ -3154,10 +3343,16 @@ static void* bridge_thread(void* unused) {
                     AInputQueue_finishEvent(queue, event, 1);
                 }
                 flush_pending_move();
+            } else {
+                g.input_backlog = 0;
             }
             pthread_mutex_unlock(&g.input_mutex);
         }
     }
+    /* closure50-d: reap the sensor thread here so
+     * on_destroy only joins this thread (transitively
+     * joining sensors) instead of joining both itself. */
+    stop_sensors();
     yev_gc_thread_exit();
     /* This thread attached to the JVM for handle_flags /
      * call_activity_void; detach before exiting so ART can
@@ -3285,20 +3480,28 @@ static void* on_save_instance_state(ANativeActivity* activity,
 static void on_pause(ANativeActivity* activity) {
     (void)activity;
     g.foreground = 0;
-    stop_sensors();
+    /* closure50-d: never join the sensor thread on the
+     * main thread (ANR / double-join race). */
+    request_sensor_stop();
     send_lifecycle(LC_PAUSE);
 }
 static void on_stop(ANativeActivity* activity) {
     (void)activity;
     g.foreground = 0;
-    stop_sensors();
+    request_sensor_stop();
     send_lifecycle(LC_STOP);
 }
 static void on_destroy(ANativeActivity* activity) {
     (void)activity;
     g.foreground = 0;
     g.pending_sensor_refresh = 0;
-    stop_sensors();
+    /* closure50-d: bridge thread reaps sensors at exit;
+     * main joins only the bridge below. If the bridge
+     * never started there is no sensor thread either
+     * (refresh runs on the bridge), but stop directly as
+     * a belt-and-braces fallback. */
+    request_sensor_stop();
+    if (!g.thread_started) stop_sensors();
     /* LC_DESTROY first, while activity/app are still valid:
      * handle_flags may call back into Java. */
     send_lifecycle(LC_DESTROY);
@@ -3322,6 +3525,7 @@ static void on_destroy(ANativeActivity* activity) {
     if (g.gc_root_box) {
         g.gc_root_box[0] = NULL;
         g.gc_root_box[1] = NULL;
+        g.gc_root_box[2] = NULL;
     }
     g.window = NULL;
     g.input_queue = NULL;
@@ -3359,11 +3563,8 @@ static void on_window_created(ANativeActivity* activity,
     if (ANativeWindow_lock(window, &buffer, NULL) == 0) {
         if (buffer_writable(&buffer)) {
             int v = g.night ? 0x12 : 0xFF;
-            for (int y = 0; y < buffer.height; y++) {
-                for (int x = 0; x < buffer.width; x++) {
-                    buffer_put_pixel(&buffer, x, y, v, v, v);
-                }
-            }
+            buffer_fill_rect(&buffer, 0, 0, buffer.width,
+                             buffer.height, v, v, v);
         }
         ANativeWindow_unlockAndPost(window);
     }
@@ -3462,6 +3663,7 @@ void ANativeActivity_onCreate(ANativeActivity* activity, void* saved_state,
     atomic_init(&g.pending_size, 0);
     pthread_mutex_init(&g.mutex, NULL);
     pthread_mutex_init(&g.input_mutex, NULL);
+    pthread_mutex_init(&g.secure_mutex, NULL);
     g.active_pointer_id = -1;
     g.activity = activity;
     g.running = 1;
