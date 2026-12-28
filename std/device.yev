@@ -68,6 +68,9 @@ fn device_first_line(path: &String) -> String {
 // leading spaces/tabs/colons. -1 when no digits are found. Stops
 // at the first non-digit (so "1234 kB" parses as 1234).
 fn device_parse_uint_from(s: &String, from: Int) -> Int {
+    // closure58-b: a negative offset indexed before the
+    // string and trapped instead of reporting no digits.
+    if from < 0 { return 0 - 1; }
     var i = from;
     while i < s.len() && (s.byte_at(i) == 32 || s.byte_at(i) == 9
         || s.byte_at(i) == 58) {
@@ -93,6 +96,7 @@ fn device_parse_uint_from(s: &String, from: Int) -> Int {
 // -1 when malformed. Used for load averages and uptime so no
 // Float rounding hides in the readings.
 fn device_parse_milli_from(s: &String, from: Int) -> Int {
+    if from < 0 { return 0 - 1; }
     var i = from;
     while i < s.len() && device_is_space(s.byte_at(i)) {
         i = i + 1;
@@ -170,6 +174,25 @@ fn device_mem_free_kb() -> Int {
 // Used memory as per-mille of total (0..1000), from
 // MemAvailable (the kernel's own estimate of what can be used
 // without swapping). -1 when unknown.
+// closure58-b: used * 1000 / total without overflow.
+// The meminfo parser saturates absurd values at
+// INT_MAX, so a fixture (or a forged reading) with a
+// huge total trapped in the multiplication; scale
+// both sides down first, as device_cpu_usage_per_mille
+// already did. used is clamped to 0..total by callers.
+fn device_per_mille(used: Int, total: Int) -> Int {
+    if total <= 0 { return 0 - 1; }
+    var u = used;
+    if u < 0 { u = 0; }
+    if u > total { u = total; }
+    var denom = total;
+    while u > 9000000000000000 {
+        u = u / 1000;
+        denom = denom / 1000;
+    }
+    if denom <= 0 { return 1000; }
+    return u * 1000 / denom;
+}
 fn device_mem_used_per_mille() -> Int {
     let total = device_mem_total_kb();
     let available = device_mem_available_kb();
@@ -180,7 +203,7 @@ fn device_mem_used_per_mille() -> Int {
     if used < 0 {
         used = 0;
     }
-    return used * 1000 / total;
+    return device_per_mille(used, total);
 }
 // Logical CPUs: "processor" entries in /proc/cpuinfo, falling
 // back to cpuN lines in /proc/stat. -1 when neither is readable.
@@ -401,7 +424,7 @@ fn device_mem_pressure_milli() -> Int {
     if total <= 0 || avail < 0 { return 0 - 1; }
     var used = total - avail;
     if used < 0 { used = 0; }
-    return used * 1000 / total;
+    return device_per_mille(used, total);
 }
 // Human uptime "2d 3h 4m" / "3h 4m" / "4m 5s" / "5s".
 fn device_format_uptime(seconds: Int) -> String {
@@ -498,7 +521,7 @@ fn device_swap_used_per_mille_from(content: &String) -> Int {
     var used = total - free;
     if used < 0 { used = 0; }
     if used > total { used = total; }
-    return used * 1000 / total;
+    return device_per_mille(used, total);
 }
 fn device_swap_used_per_mille() -> Int {
     return device_swap_used_per_mille_from(
@@ -569,9 +592,19 @@ fn device_parse_cpu_times(content: &String,
                 return device_cpu_times_invalid();
             }
             while fields.len() < 10 { fields.push(0); }
-            let total = fields[0] + fields[1] + fields[2]
-                + fields[3] + fields[4] + fields[5] + fields[6]
-                + fields[7];
+            // closure58-b: each field saturates at
+            // INT_MAX in the parser, so summing two huge
+            // fields trapped; saturate the total instead.
+            var total = 0;
+            var fi = 0;
+            while fi < 8 {
+                if fields[fi] > 9223372036854775807 - total {
+                    total = 9223372036854775807;
+                } else {
+                    total = total + fields[fi];
+                }
+                fi = fi + 1;
+            }
             return DeviceCpuTimes {
                 valid: true,
                 user: fields[0], nice: fields[1],
@@ -580,7 +613,11 @@ fn device_parse_cpu_times(content: &String,
                 softirq: fields[6], steal: fields[7],
                 guest: fields[8], guest_nice: fields[9],
                 total: total,
-                busy: total - fields[3] - fields[4]
+                busy: if total - fields[3] < fields[4] {
+                    0
+                } else {
+                    total - fields[3] - fields[4]
+                }
             };
         }
         line_start = line_end + 1;
@@ -663,8 +700,22 @@ fn device_parse_battery(type_text: &String,
                         capacity_text: &String,
                         status_text: &String) -> DeviceBattery {
     let kind = device_trim(type_text);
-    let cap = device_parse_uint_from(
-        &device_trim(capacity_text), 0);
+    // closure58-b: "50abc" parsed as a present 50%
+    // battery; the sysfs file holds digits only, so
+    // anything else is unparseable, not a reading.
+    let cap_text = device_trim(capacity_text);
+    var cap_digits = cap_text.len() > 0;
+    var ci = 0;
+    while ci < cap_text.len() {
+        let cb = cap_text.byte_at(ci);
+        if cb < 48 || cb > 57 { cap_digits = false; }
+        ci = ci + 1;
+    }
+    let cap = if cap_digits {
+        device_parse_uint_from(&cap_text, 0)
+    } else {
+        0 - 1
+    };
     let status = device_trim(status_text);
     if kind != "Battery" || cap < 0 || cap > 100 {
         return DeviceBattery {
@@ -701,12 +752,25 @@ fn device_battery() -> DeviceBattery {
 fn device_parse_thermal_milli_c(text: &String) -> Int {
     let t = device_trim(text);
     if t.len() == 0 { return 0 - 1; }
+    // closure58-b: "45000abc" read as 45000; the whole
+    // trimmed text must be an optionally-signed integer.
+    var start = 0;
+    var negative = false;
     if t.byte_at(0) == 45 {
-        let v = device_parse_uint_from(&t, 1);
-        if v < 0 { return 0 - 1; }
-        return 0 - v;
+        negative = true;
+        start = 1;
     }
-    return device_parse_uint_from(&t, 0);
+    if start >= t.len() { return 0 - 1; }
+    var i = start;
+    while i < t.len() {
+        let b = t.byte_at(i);
+        if b < 48 || b > 57 { return 0 - 1; }
+        i = i + 1;
+    }
+    let v = device_parse_uint_from(&t, start);
+    if v < 0 { return 0 - 1; }
+    if negative { return 0 - v; }
+    return v;
 }
 fn device_thermal_milli_c() -> Int {
     return device_parse_thermal_milli_c(&device_read(
@@ -1015,7 +1079,9 @@ fn device_parse_process_stat(content: &String,
         state: device_copy(&rest[0]),
         ppid: ppid,
         threads: threads,
-        rss_kb: rss_pages * page
+        // closure58-b: saturate instead of trapping on
+        // a huge rss field (the parser saturates pages).
+        rss_kb: device_blocks_bytes(rss_pages, page)
     };
 }
 fn device_process(pid: Int) -> DeviceProcess {
@@ -1186,24 +1252,45 @@ fn device_parse_disk_usage(fields: &List<Int>, path: &String)
     let total = device_blocks_bytes(fields[3], unit);
     let free_b = device_blocks_bytes(fields[4], unit);
     let avail = device_blocks_bytes(fields[5], unit);
-    var used_blocks = fields[3] - fields[4];
+    // closure58-b: negative/forged block counts trapped
+    // in total-free and used+available (INT_MIN free,
+    // INT_MAX available); clamp counts at 0 and saturate
+    // the denominator.
+    var total_blocks = fields[3];
+    if total_blocks < 0 { total_blocks = 0; }
+    var free_blocks = fields[4];
+    if free_blocks < 0 { free_blocks = 0; }
+    var avail_blocks = fields[5];
+    if avail_blocks < 0 { avail_blocks = 0; }
+    var used_blocks = total_blocks - free_blocks;
     if used_blocks < 0 { used_blocks = 0; }
     let used = device_blocks_bytes(used_blocks, unit);
     var percent = 0 - 1;
     // Capacity denominator in blocks (overflow-free): used
     // blocks over used+available blocks, df rounding up.
-    let denom_blocks = used_blocks + fields[5];
+    var denom_blocks = 9223372036854775807;
+    if avail_blocks <= 9223372036854775807 - used_blocks {
+        denom_blocks = used_blocks + avail_blocks;
+    }
     if denom_blocks > 0 && used_blocks >= 0 {
         // used_blocks * 10000 can overflow on huge filesystems;
         // scale both sides down until it cannot.
         var numer = used_blocks;
         var denom = denom_blocks;
+        // closure58-b: numer*10000 + denom - 1 overflowed
+        // for a huge denom (used=1, available=INT_MAX
+        // trapped); divide first, then round up on the
+        // remainder, so no denom-sized addition happens.
         while numer > 922337203685477 {
             numer = numer / 2;
             denom = denom / 2;
         }
         if denom > 0 {
-            percent = (numer * 10000 + denom - 1) / denom;
+            let scaled = numer * 10000;
+            percent = scaled / denom;
+            if scaled % denom > 0 {
+                percent = percent + 1;
+            }
             if percent > 10000 { percent = 10000; }
         }
     }

@@ -255,25 +255,42 @@ fn diff_unified_impl(a: &List<String>, b: &List<String>,
         context: Int, a_name: &String, b_name: &String,
         a_no_nl: Bool, b_no_nl: Bool) -> String {
     var ops = diff_lines(a, b);
-    if a_no_nl != b_no_nl && ops.len() > 0
-        && ops[ops.len() - 1].kind == DIFF_EQUAL {
-        // Same last line, different terminator: show it as a
-        // delete/insert pair so the marker has a line to
-        // attach to.
-        var split_ops: List<DiffOp> = [];
-        var t = 0;
-        while t + 1 < ops.len() {
-            split_ops.push(diff_op_clone(&ops[t]));
-            t = t + 1;
+    // closure59-b: an equal line that ends one side without a
+    // newline but is terminated on the other side is not the
+    // same line: show it as a delete/insert pair (GNU diff
+    // does), so the "\ No newline" marker attaches to the
+    // changed line instead of a context line. The old code
+    // only split when that line was the last op, so "a" vs
+    // "a\nb\n" printed the marker after the context " a".
+    var split_ops: List<DiffOp> = [];
+    var sa = 0;
+    var sb = 0;
+    var st = 0;
+    while st < ops.len() {
+        let op = diff_op_clone(&ops[st]);
+        let op_kind = op.kind;
+        let last_a = op.kind != DIFF_INSERT
+            && sa == a.len() - 1;
+        let last_b = op.kind != DIFF_DELETE
+            && sb == b.len() - 1;
+        if op.kind == DIFF_EQUAL
+            && (last_a && a_no_nl) != (last_b && b_no_nl) {
+            split_ops.push(DiffOp { kind: DIFF_DELETE,
+                text: op.text.slice(0, op.text.len()) });
+            split_ops.push(DiffOp { kind: DIFF_INSERT,
+                text: op.text.slice(0, op.text.len()) });
+        } else {
+            split_ops.push(op);
         }
-        split_ops.push(DiffOp { kind: DIFF_DELETE,
-            text: ops[ops.len() - 1].text.slice(
-                0, ops[ops.len() - 1].text.len()) });
-        split_ops.push(DiffOp { kind: DIFF_INSERT,
-            text: ops[ops.len() - 1].text.slice(
-                0, ops[ops.len() - 1].text.len()) });
-        ops = split_ops;
+        if op_kind != DIFF_INSERT {
+            sa = sa + 1;
+        }
+        if op_kind != DIFF_DELETE {
+            sb = sb + 1;
+        }
+        st = st + 1;
     }
+    ops = split_ops;
     if diff_count_kind(&ops, DIFF_DELETE) == 0
         && diff_count_kind(&ops, DIFF_INSERT) == 0 {
         return "";
@@ -281,6 +298,11 @@ fn diff_unified_impl(a: &List<String>, b: &List<String>,
     var ctx = context;
     if ctx < 0 {
         ctx = 0;
+    }
+    // closure59-b: clamp context to the script length; a
+    // context of INT_MAX trapped in 2*ctx below.
+    if ctx > ops.len() {
+        ctx = ops.len();
     }
     // Positions: a_pos[k]/b_pos[k] are the a/b line indexes before
     // op k.
