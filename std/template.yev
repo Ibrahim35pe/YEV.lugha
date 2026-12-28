@@ -282,6 +282,28 @@ fn tpl_join_pieces(parts: &List<String>) -> String {
     return cur[0].slice(0, cur[0].len());
 }
 
+
+// closure63-b: byte-wise prefix test. The previous
+// s.slice(at, at + prefix.len()) == prefix trapped with
+// "string slice is not on a UTF-8 character boundary"
+// whenever the compared text had a multi-byte character
+// (e.g. Arabic) straddling either bound; this broke
+// replace/split/startswith/endswith/find/`in` and the
+// for-tag scans on Arabic text.
+fn tpl_bytes_eq_at(s: &String, at: Int, prefix: &String) -> Bool {
+    if at < 0 || at + prefix.len() > s.len() {
+        return false;
+    }
+    var i = 0;
+    while i < prefix.len() {
+        if s.byte_at(at + i) != prefix.byte_at(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
 fn tpl_trim(s: &String) -> String {
     var start = 0;
     while start < s.len() && (s.byte_at(start) == 32 || s.byte_at(start) == 9 || s.byte_at(start) == 10 || s.byte_at(start) == 13) {
@@ -343,7 +365,7 @@ fn tpl_int_to_string(n: Int) -> String {
         if d < 0 {
             d = 0 - d;
         }
-        out = digits.slice(d, d + 1) + out;
+        out = byte_string(digits.byte_at(d)) + out;
         x = x / 10;
     }
     if n < 0 {
@@ -850,7 +872,7 @@ fn tpl_parse_string_literal(text: &String) -> Option<String> {
             } else if esc == 114 {
                 pieces.push("\r");
             } else {
-                pieces.push(t.slice(i + 1, i + 2));
+                pieces.push(byte_string(t.byte_at(i + 1)));
             }
             i = i + 2;
             run_start = i;
@@ -962,7 +984,7 @@ fn tpl_parse_nodes(p: &mut TplNodeParser, stop_words: &List<String>) -> List<Tpl
                     if c == 41 || c == 93 || c == 125 {
                         depth = depth - 1;
                     }
-                    if depth == 0 && rest.slice(scan, scan + 4) == " in " {
+                    if depth == 0 && tpl_bytes_eq_at(&rest, scan, &" in ") {
                         in_at = scan;
                     }
                     scan = scan + 1;
@@ -985,7 +1007,7 @@ fn tpl_parse_nodes(p: &mut TplNodeParser, stop_words: &List<String>) -> List<Tpl
                     if c == 41 || c == 93 || c == 125 {
                         depth = depth - 1;
                     }
-                    if depth == 0 && iterable.slice(scan, scan + 4) == " if " {
+                    if depth == 0 && tpl_bytes_eq_at(&iterable, scan, &" if ") {
                         if_at = scan;
                     }
                     scan = scan + 1;
@@ -1223,10 +1245,10 @@ fn tpl_parse_nodes(p: &mut TplNodeParser, stop_words: &List<String>) -> List<Tpl
                     return tpl_clone_nodes(&nodes);
                 }
                 var with_context = "";
-                if tail.len() > 13 && tail.slice(tail.len() - 13, tail.len()) == " with context" {
+                if tail.len() > 13 && tpl_bytes_eq_at(&tail, tail.len() - 13, &" with context") {
                     with_context = "with";
                     tail = tpl_trim(&tail.slice(0, tail.len() - 13));
-                } else if tail.len() > 16 && tail.slice(tail.len() - 16, tail.len()) == " without context" {
+                } else if tail.len() > 16 && tpl_bytes_eq_at(&tail, tail.len() - 16, &" without context") {
                     tail = tpl_trim(&tail.slice(0, tail.len() - 16));
                 }
                 if word == "import" {
@@ -2378,7 +2400,7 @@ fn tpl_urlencode(s: &String) -> String {
     while i < s.len() {
         let b = s.byte_at(i);
         if b >= 65 && b <= 90 || b >= 97 && b <= 122 || b >= 48 && b <= 57 || b == 45 || b == 95 || b == 46 || b == 126 {
-            pieces.push(s.slice(i, i + 1));
+            pieces.push(byte_string(s.byte_at(i)));
         } else {
             pieces.push("%" + hex.slice(b / 16, b / 16 + 1) + hex.slice(b % 16, b % 16 + 1));
         }
@@ -2551,7 +2573,7 @@ fn tpl_json_escape(s: &String) -> String {
             let hex = "0123456789abcdef";
             pieces.push("\\u00" + hex.slice(b / 16, b / 16 + 1) + hex.slice(b % 16, b % 16 + 1));
         } else {
-            pieces.push(s.slice(i, i + 1));
+            pieces.push(byte_string(s.byte_at(i)));
         }
         i = i + 1;
     }
@@ -2907,7 +2929,7 @@ fn tpl_apply_filter(ctx: &mut TplRenderCtx, p: &TplExprParser, value: &TplValue,
         var i = 0;
         var run_start = 0;
         while i + from.len() <= text.len() {
-            if text.slice(i, i + from.len()) == from && (max_count < 0 || replaced < max_count) {
+            if tpl_bytes_eq_at(&text, i, &from) && (max_count < 0 || replaced < max_count) {
                 replaced = replaced + 1;
                 if i > run_start {
                     pieces.push(text.slice(run_start, i));
@@ -3060,6 +3082,12 @@ fn tpl_apply_filter(ctx: &mut TplRenderCtx, p: &TplExprParser, value: &TplValue,
     }
     if name == "abs" {
         if value.kind == TPL_INT {
+            if value.i == 0 - 9223372036854775807 - 1 {
+                // closure63-b: |Int::MIN| is not an Int;
+                // report it instead of trapping.
+                tpl_expr_error(ctx, p, "integer overflow");
+                return tpl_null();
+            }
             if value.i < 0 {
                 return tpl_int(0 - value.i);
             }
@@ -3082,7 +3110,23 @@ fn tpl_apply_filter(ctx: &mut TplRenderCtx, p: &TplExprParser, value: &TplValue,
         var precision = 0;
         let precision_at = tpl_filter_arg(args, arg_names, 0, &"precision");
         if precision_at >= 0 && tpl_is_number(&args[precision_at]) {
-            precision = toInt(tpl_as_float(&args[precision_at]));
+            // closure63-b: clamp instead of trapping in
+            // toInt or looping precision times.
+            if args[precision_at].kind == TPL_INT {
+                precision = args[precision_at].i;
+            } else if args[precision_at].f > 400.0 {
+                precision = 401;
+            } else if args[precision_at].f < -400.0 {
+                precision = 0 - 401;
+            } else {
+                precision = toInt(args[precision_at].f);
+            }
+        }
+        if precision > 400 {
+            return tpl_float(tpl_as_float(value));
+        }
+        if precision < -400 {
+            return tpl_float(0.0);
         }
         var method = "common";
         let method_at = tpl_filter_arg(args, arg_names, 1, &"method");
@@ -3100,6 +3144,12 @@ fn tpl_apply_filter(ctx: &mut TplRenderCtx, p: &TplExprParser, value: &TplValue,
             fi = fi - 1;
         }
         let scaled = tpl_as_float(value) * factor;
+        if tpl_is_nan(scaled) || scaled > 9007199254740992.0
+            || scaled < -9007199254740992.0 {
+            // Already integral at this magnitude (or
+            // inf/NaN): Jinja returns the value itself.
+            return tpl_float(tpl_as_float(value));
+        }
         var rounded = toInt(scaled);
         if method == "floor" {
             if toFloat(rounded) > scaled {
@@ -3654,12 +3704,15 @@ fn tpl_apply_filter(ctx: &mut TplRenderCtx, p: &TplExprParser, value: &TplValue,
         }
         if name == "sum" {
             var total: Float = 0.0;
+            var int_total = 0;
             var all_int = true;
             let start_at = tpl_filter_arg(args, arg_names, 1, &"start");
             if start_at >= 0 && tpl_is_number(&args[start_at]) {
                 total = tpl_as_float(&args[start_at]);
                 if args[start_at].kind == TPL_FLOAT {
                     all_int = false;
+                } else {
+                    int_total = args[start_at].i;
                 }
             }
             var i = 0;
@@ -3674,12 +3727,24 @@ fn tpl_apply_filter(ctx: &mut TplRenderCtx, p: &TplExprParser, value: &TplValue,
                 }
                 if item.kind == TPL_FLOAT {
                     all_int = false;
+                } else if all_int {
+                    // closure63-b: exact checked Int sum;
+                    // the Float total lost integers past
+                    // 2^53 and toInt trapped past Int::MAX.
+                    match tpl_checked_add(int_total, item.i) {
+                        Some(next) => { int_total = next; },
+                        None => {
+                            tpl_expr_error(ctx, p,
+                                "integer overflow");
+                            return tpl_null();
+                        },
+                    };
                 }
                 total = total + tpl_as_float(&item);
                 i = i + 1;
             }
             if all_int {
-                return tpl_int(toInt(total));
+                return tpl_int(int_total);
             }
             return tpl_float(total);
         }
@@ -3787,9 +3852,9 @@ fn tpl_apply_filter(ctx: &mut TplRenderCtx, p: &TplExprParser, value: &TplValue,
                 pieces.push(" ");
             }
             let word = words[i].slice(0, words[i].len());
-            if word.len() > 7 && word.slice(0, 7) == "http://" || word.len() > 8 && word.slice(0, 8) == "https://" || word.len() > 4 && word.slice(0, 4) == "www." {
+            if word.len() > 7 && tpl_bytes_eq_at(&word, 0, &"http://") || word.len() > 8 && tpl_bytes_eq_at(&word, 0, &"https://") || word.len() > 4 && tpl_bytes_eq_at(&word, 0, &"www.") {
                 var href = word.slice(0, word.len());
-                if word.slice(0, 4) == "www." {
+                if tpl_bytes_eq_at(&word, 0, &"www.") {
                     href = "http://" + href;
                 }
                 pieces.push("<a href=\"" + tpl_escape_html(&href) + "\">" + tpl_escape_html(&word) + "</a>");
@@ -4214,13 +4279,15 @@ fn tpl_call_builtin(ctx: &mut TplRenderCtx, p: &TplExprParser, value: &TplValue,
         var start = 0;
         var stop = 0;
         var step = 1;
+        // closure63-b: Int arguments stay Int; routing
+        // Int::MAX through Float made toInt trap.
         if args.len() == 1 {
-            stop = toInt(tpl_as_float(&args[0]));
+            stop = tpl_arg_int(&args[0]);
         } else if args.len() >= 2 {
-            start = toInt(tpl_as_float(&args[0]));
-            stop = toInt(tpl_as_float(&args[1]));
+            start = tpl_arg_int(&args[0]);
+            stop = tpl_arg_int(&args[1]);
             if args.len() > 2 {
-                step = toInt(tpl_as_float(&args[2]));
+                step = tpl_arg_int(&args[2]);
             }
         }
         if step == 0 {
@@ -4232,8 +4299,12 @@ fn tpl_call_builtin(ctx: &mut TplRenderCtx, p: &TplExprParser, value: &TplValue,
         var guard_count = 0;
         while (step > 0 && current < stop || step < 0 && current > stop) && guard_count < 1000000 {
             out.items.push(tpl_int(current));
-            current = current + step;
             guard_count = guard_count + 1;
+            // Stop instead of overflowing past Int::MAX/MIN.
+            match tpl_checked_add(current, step) {
+                Some(next) => { current = next; },
+                None => { current = stop; },
+            };
         }
         return tpl_clone(&out);
     }
@@ -4276,7 +4347,7 @@ fn tpl_call_builtin(ctx: &mut TplRenderCtx, p: &TplExprParser, value: &TplValue,
         }
         return tpl_clone(&args[at]);
     }
-    if value.s.len() > 8 && value.s.slice(0, 8) == "changed-" {
+    if value.s.len() > 8 && tpl_bytes_eq_at(&value.s, 0, &"changed-") {
         var pieces: List<String> = [];
         var i = 0;
         while i < args.len() {
@@ -4304,7 +4375,7 @@ fn tpl_call_builtin(ctx: &mut TplRenderCtx, p: &TplExprParser, value: &TplValue,
         ctx.changed_vals[at] = key.slice(0, key.len());
         return tpl_bool(true);
     }
-    if value.s.len() > 7 && value.s.slice(0, 7) == "method:" && value.items.len() > 0 {
+    if value.s.len() > 7 && tpl_bytes_eq_at(&value.s, 0, &"method:") && value.items.len() > 0 {
         let method = value.s.slice(7, value.s.len());
         let receiver = tpl_clone(&value.items[0]);
         var no_names: List<String> = [];
@@ -4356,7 +4427,7 @@ fn tpl_call_builtin(ctx: &mut TplRenderCtx, p: &TplExprParser, value: &TplValue,
                 var start = 0;
                 var i = 0;
                 while i + sep.len() <= receiver.s.len() {
-                    if receiver.s.slice(i, i + sep.len()) == sep {
+                    if tpl_bytes_eq_at(&receiver.s, i, &sep) {
                         out.items.push(tpl_string(&receiver.s.slice(start, i)));
                         i = i + sep.len();
                         start = i;
@@ -4384,14 +4455,14 @@ fn tpl_call_builtin(ctx: &mut TplRenderCtx, p: &TplExprParser, value: &TplValue,
                 }
                 let needle = tpl_stringify(ctx, p, &args[0]);
                 if method == "startswith" {
-                    return tpl_bool(receiver.s.len() >= needle.len() && receiver.s.slice(0, needle.len()) == needle);
+                    return tpl_bool(receiver.s.len() >= needle.len() && tpl_bytes_eq_at(&receiver.s, 0, &needle));
                 }
                 if method == "endswith" {
-                    return tpl_bool(receiver.s.len() >= needle.len() && receiver.s.slice(receiver.s.len() - needle.len(), receiver.s.len()) == needle);
+                    return tpl_bool(tpl_bytes_eq_at(&receiver.s, receiver.s.len() - needle.len(), &needle));
                 }
                 var i = 0;
                 while i + needle.len() <= receiver.s.len() {
-                    if receiver.s.slice(i, i + needle.len()) == needle {
+                    if tpl_bytes_eq_at(&receiver.s, i, &needle) {
                         return tpl_int(i);
                     }
                     i = i + 1;
@@ -4641,6 +4712,110 @@ fn tpl_parse_call_args(ctx: &mut TplRenderCtx, frames: &mut List<TplValue>, p: &
     }
 }
 
+// closure63-b: checked Int arithmetic. Overflow in a
+// template expression is a template error (like division
+// by zero), never a runtime trap that kills the caller:
+// {{ 9223372036854775807 + 1 }}, {{ -n }} and {{ n|abs }}
+// for n = Int::MIN all trapped before.
+fn tpl_checked_add(a: Int, b: Int) -> Option<Int> {
+    if b > 0 && a > 9223372036854775807 - b {
+        return Option::None;
+    }
+    if b < 0 && a < 0 - 9223372036854775807 - 1 - b {
+        return Option::None;
+    }
+    return Option::Some(a + b);
+}
+fn tpl_checked_sub(a: Int, b: Int) -> Option<Int> {
+    if b < 0 && a > 9223372036854775807 + b {
+        return Option::None;
+    }
+    if b > 0 && a < 0 - 9223372036854775807 - 1 + b {
+        return Option::None;
+    }
+    return Option::Some(a - b);
+}
+fn tpl_checked_mul(a: Int, b: Int) -> Option<Int> {
+    if a == 0 || b == 0 {
+        return Option::Some(0);
+    }
+    if a == 0 - 1 {
+        if b == 0 - 9223372036854775807 - 1 {
+            return Option::None;
+        }
+        return Option::Some(0 - b);
+    }
+    if b == 0 - 1 {
+        if a == 0 - 9223372036854775807 - 1 {
+            return Option::None;
+        }
+        return Option::Some(0 - a);
+    }
+    if a > 0 {
+        if b > 9223372036854775807 / a
+            || b < (0 - 9223372036854775807 - 1) / a {
+            return Option::None;
+        }
+    } else {
+        if b > (0 - 9223372036854775807 - 1) / a
+            || b < 9223372036854775807 / a {
+            return Option::None;
+        }
+    }
+    return Option::Some(a * b);
+}
+// Int argument without a Float round-trip; Float
+// arguments clamp to the Int range instead of trapping.
+fn tpl_arg_int(value: &TplValue) -> Int {
+    if value.kind == TPL_INT {
+        return value.i;
+    }
+    if tpl_is_nan(value.f) {
+        return 0;
+    }
+    if value.f >= 9223372036854775808.0 {
+        return 9223372036854775807;
+    }
+    if value.f <= -9223372036854775809.0 {
+        return 0 - 9223372036854775807 - 1;
+    }
+    return toInt(value.f);
+}
+// Python float %: exact fmod reduction, then the sign
+// adjustment. The old af - bf * toInt(af / bf) trapped
+// whenever the quotient left the Int range (1e300 % 7).
+fn tpl_float_mod(af: Float, bf: Float) -> Float {
+    if tpl_is_nan(af) || tpl_is_nan(bf) || bf == 0.0
+        || af > 1.7976931348623157e308
+        || af < -1.7976931348623157e308 {
+        return 0.0 / 0.0;
+    }
+    var r = af;
+    if r < 0.0 {
+        r = 0.0 - r;
+    }
+    var ay = bf;
+    if ay < 0.0 {
+        ay = 0.0 - ay;
+    }
+    if ay <= 1.7976931348623157e308 {
+        while r >= ay {
+            var scaled = ay;
+            while scaled * 2.0 <= r {
+                scaled = scaled * 2.0;
+            }
+            r = r - scaled;
+        }
+    }
+    if af < 0.0 {
+        r = 0.0 - r;
+    }
+    if r != 0.0 && r < 0.0 != (bf < 0.0) {
+        r = r + bf;
+    }
+    return r;
+}
+
 fn tpl_arith(ctx: &mut TplRenderCtx, p: &TplExprParser, op: &String, a: &TplValue, b: &TplValue) -> TplValue {
     if a.kind == TPL_UNDEFINED || b.kind == TPL_UNDEFINED {
         tpl_expr_error(ctx, p, "arithmetic on an undefined value");
@@ -4685,18 +4860,29 @@ fn tpl_arith(ctx: &mut TplRenderCtx, p: &TplExprParser, op: &String, a: &TplValu
         return tpl_null();
     }
     if a.kind == TPL_INT && b.kind == TPL_INT && op != "/" {
-        if op == "+" {
-            return tpl_int(a.i + b.i);
-        }
-        if op == "-" {
-            return tpl_int(a.i - b.i);
-        }
-        if op == "*" {
-            return tpl_int(a.i * b.i);
+        if op == "+" || op == "-" || op == "*" {
+            var checked = tpl_checked_add(a.i, b.i);
+            if op == "-" {
+                checked = tpl_checked_sub(a.i, b.i);
+            }
+            if op == "*" {
+                checked = tpl_checked_mul(a.i, b.i);
+            }
+            match checked {
+                Some(n) => { return tpl_int(n); },
+                None => {
+                    tpl_expr_error(ctx, p, "integer overflow");
+                    return tpl_null();
+                },
+            };
         }
         if op == "//" {
             if b.i == 0 {
                 tpl_expr_error(ctx, p, "division by zero");
+                return tpl_null();
+            }
+            if a.i == 0 - 9223372036854775807 - 1 && b.i == 0 - 1 {
+                tpl_expr_error(ctx, p, "integer overflow");
                 return tpl_null();
             }
             var q = a.i / b.i;
@@ -4710,6 +4896,9 @@ fn tpl_arith(ctx: &mut TplRenderCtx, p: &TplExprParser, op: &String, a: &TplValu
                 tpl_expr_error(ctx, p, "division by zero");
                 return tpl_null();
             }
+            if a.i == 0 - 9223372036854775807 - 1 && b.i == 0 - 1 {
+                return tpl_int(0);
+            }
             var r = a.i % b.i;
             if r != 0 && r < 0 != (b.i < 0) {
                 r = r + b.i;
@@ -4718,12 +4907,35 @@ fn tpl_arith(ctx: &mut TplRenderCtx, p: &TplExprParser, op: &String, a: &TplValu
         }
         if op == "**" {
             if b.i < 0 {
+                if b.i < -10000 {
+                    // Underflows to 0 (or is exactly +-1);
+                    // negating Int::MIN trapped and the
+                    // linear loop hung on huge exponents.
+                    if a.i == 1 {
+                        return tpl_float(1.0);
+                    }
+                    if a.i == 0 - 1 {
+                        if b.i % 2 == 0 {
+                            return tpl_float(1.0);
+                        }
+                        return tpl_float(-1.0);
+                    }
+                    if a.i == 0 {
+                        return tpl_float(1.0 / 0.0);
+                    }
+                    return tpl_float(0.0);
+                }
                 var result: Float = 1.0;
                 var base = toFloat(a.i);
                 var e = 0 - b.i;
                 while e > 0 {
-                    result = result * base;
-                    e = e - 1;
+                    if e % 2 == 1 {
+                        result = result * base;
+                    }
+                    e = e / 2;
+                    if e > 0 {
+                        base = base * base;
+                    }
                 }
                 return tpl_float(1.0 / result);
             }
@@ -4732,11 +4944,25 @@ fn tpl_arith(ctx: &mut TplRenderCtx, p: &TplExprParser, op: &String, a: &TplValu
             var base = a.i;
             while e > 0 {
                 if e % 2 == 1 {
-                    result = result * base;
+                    match tpl_checked_mul(result, base) {
+                        Some(n) => { result = n; },
+                        None => {
+                            tpl_expr_error(ctx, p,
+                                "integer overflow");
+                            return tpl_null();
+                        },
+                    };
                 }
                 e = e / 2;
                 if e > 0 {
-                    base = base * base;
+                    match tpl_checked_mul(base, base) {
+                        Some(n) => { base = n; },
+                        None => {
+                            tpl_expr_error(ctx, p,
+                                "integer overflow");
+                            return tpl_null();
+                        },
+                    };
                 }
             }
             return tpl_int(result);
@@ -4766,6 +4992,12 @@ fn tpl_arith(ctx: &mut TplRenderCtx, p: &TplExprParser, op: &String, a: &TplValu
             return tpl_null();
         }
         var q = af / bf;
+        if tpl_is_nan(q) || q >= 4503599627370496.0
+            || q <= -4503599627370496.0 {
+            // Integral already at this magnitude (or
+            // inf/NaN); toInt(q) trapped on 1e300 // 1.
+            return tpl_float(q);
+        }
         var qi = toInt(q);
         if toFloat(qi) > q {
             qi = qi - 1;
@@ -4777,20 +5009,30 @@ fn tpl_arith(ctx: &mut TplRenderCtx, p: &TplExprParser, op: &String, a: &TplValu
             tpl_expr_error(ctx, p, "division by zero");
             return tpl_null();
         }
-        var q = af / bf;
-        var qi = toInt(q);
-        if toFloat(qi) > q {
-            qi = qi - 1;
-        }
-        return tpl_float(af - bf * toFloat(qi));
+        return tpl_float(tpl_float_mod(af, bf));
     }
     if op == "**" {
-        if bf == toFloat(toInt(bf)) && bf >= 0.0 && bf < 10000.0 {
+        // Guard the range before toInt: a NaN or huge
+        // exponent trapped in the old condition itself.
+        if bf >= -10000.0 && bf < 10000.0
+            && bf == toFloat(toInt(bf)) {
             var result: Float = 1.0;
+            var base = af;
             var e = toInt(bf);
+            if e < 0 {
+                e = 0 - e;
+            }
             while e > 0 {
-                result = result * af;
-                e = e - 1;
+                if e % 2 == 1 {
+                    result = result * base;
+                }
+                e = e / 2;
+                if e > 0 {
+                    base = base * base;
+                }
+            }
+            if bf < 0.0 {
+                return tpl_float(1.0 / result);
             }
             return tpl_float(result);
         }
@@ -4830,6 +5072,10 @@ fn tpl_parse_unary(ctx: &mut TplRenderCtx, frames: &mut List<TplValue>, p: &mut 
         }
         var value = tpl_null();
         if operand.kind == TPL_INT {
+            if operand.i == 0 - 9223372036854775807 - 1 {
+                tpl_expr_error(ctx, p, "integer overflow");
+                return tpl_null();
+            }
             value = tpl_int(0 - operand.i);
         } else if operand.kind == TPL_FLOAT {
             value = tpl_float(0.0 - operand.f);
@@ -4964,7 +5210,7 @@ fn tpl_compare(ctx: &mut TplRenderCtx, p: &TplExprParser, op: &String, a: &TplVa
             } else {
                 var i = 0;
                 while i + a.s.len() <= b.s.len() && !found {
-                    if b.s.slice(i, i + a.s.len()) == a.s {
+                    if tpl_bytes_eq_at(&b.s, i, &a.s) {
                         found = true;
                     }
                     i = i + 1;
@@ -5077,14 +5323,23 @@ fn tpl_parse_comparison(ctx: &mut TplRenderCtx, frames: &mut List<TplValue>, p: 
     }
     var op = "";
     if p.pos + 1 < p.text.len() {
-        let two = p.text.slice(p.pos, p.pos + 2);
-        if two == "==" || two == "!=" || two == "<=" || two == ">=" {
-            op = two;
+        // closure63-b: byte test, not a two-byte slice,
+        // which trapped when the next token was Arabic.
+        if tpl_bytes_eq_at(&p.text, p.pos, &"==") {
+            op = "==";
+        } else if tpl_bytes_eq_at(&p.text, p.pos, &"!=") {
+            op = "!=";
+        } else if tpl_bytes_eq_at(&p.text, p.pos, &"<=") {
+            op = "<=";
+        } else if tpl_bytes_eq_at(&p.text, p.pos, &">=") {
+            op = ">=";
+        }
+        if op.len() > 0 {
             p.pos = p.pos + 2;
         }
     }
     if op.len() == 0 && p.pos < p.text.len() && (p.text.byte_at(p.pos) == 60 || p.text.byte_at(p.pos) == 62) {
-        op = p.text.slice(p.pos, p.pos + 1);
+        op = byte_string(p.text.byte_at(p.pos));
         p.pos = p.pos + 1;
     }
     if op.len() == 0 {
@@ -5750,7 +6005,7 @@ fn tpl_render_nodes(ctx: &mut TplRenderCtx, frames: &mut List<TplValue>, nodes: 
                 var at = 0 - 1;
                 var scan = 0;
                 while scan + marker.len() <= expr_text.len() && at < 0 {
-                    if expr_text.slice(scan, scan + marker.len()) == marker {
+                    if tpl_bytes_eq_at(&expr_text, scan, &marker) {
                         at = scan;
                     }
                     scan = scan + 1;
