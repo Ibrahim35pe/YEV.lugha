@@ -236,6 +236,11 @@ fn bio_lockout_remaining(engine: &BioEngine, now: Int) -> Int {
     if now >= engine.lockout_until {
         return 0;
     }
+    // closure56-b: saturate the subtraction.
+    if now < 0 && engine.lockout_until
+            > 9223372036854775807 + now {
+        return 9223372036854775807;
+    }
     return engine.lockout_until - now;
 }
 // Lockout duration for the n-th lockout: 30s doubling, capped.
@@ -315,6 +320,9 @@ fn bio_prompt_result(engine: &mut BioEngine, outcome: Int,
     }
     engine.prompting = false;
     if now < engine.prompt_started_at
+        || (engine.prompt_started_at < 0 && now
+            > 9223372036854775807
+                + engine.prompt_started_at)
         || now - engine.prompt_started_at
             > BIO_PROMPT_TIMEOUT_SECONDS {
         // Regressed clock or a stale verdict long after the OS
@@ -343,11 +351,18 @@ fn bio_prompt_result(engine: &mut BioEngine, outcome: Int,
         engine.total_successes = engine.total_successes + 1;
         let id = engine.next_token_id;
         engine.next_token_id = engine.next_token_id + 1;
+        // closure56-b: saturate expiry; success near
+        // INT_MAX trapped instead of issuing the token.
+        var expires_at = 9223372036854775807;
+        if now <= 9223372036854775807
+                - BIO_TOKEN_TTL_SECONDS {
+            expires_at = now + BIO_TOKEN_TTL_SECONDS;
+        }
         engine.tokens.push(BioToken {
             id: id,
             operation: bio_copy(&engine.prompt_operation),
             issued_at: now,
-            expires_at: now + BIO_TOKEN_TTL_SECONDS,
+            expires_at: expires_at,
             enrollment_version: engine.enrollment_version,
             used: false,
             revoked: false
@@ -368,8 +383,13 @@ fn bio_prompt_result(engine: &mut BioEngine, outcome: Int,
 }
 fn bio_start_lockout(engine: &mut BioEngine, now: Int) -> Unit {
     engine.lockout_count = engine.lockout_count + 1;
-    engine.lockout_until = now
-        + bio_lockout_duration(engine.lockout_count);
+    // closure56-b: saturate; lockout near INT_MAX trapped.
+    let duration = bio_lockout_duration(engine.lockout_count);
+    if now > 9223372036854775807 - duration {
+        engine.lockout_until = 9223372036854775807;
+    } else {
+        engine.lockout_until = now + duration;
+    }
     engine.failed_attempts = 0;
     // A lockout also kills outstanding tokens: whatever was
     // authorized before the failures must be re-proven.
@@ -419,6 +439,7 @@ fn bio_consume_token(engine: &mut BioEngine, token_id: Int,
     let revoked = engine.tokens[at].revoked;
     let version = engine.tokens[at].enrollment_version;
     let expires = engine.tokens[at].expires_at;
+    let issued = engine.tokens[at].issued_at;
     let bound = bio_copy(&engine.tokens[at].operation);
     if used || revoked {
         return false;
@@ -426,7 +447,9 @@ fn bio_consume_token(engine: &mut BioEngine, token_id: Int,
     if version != engine.enrollment_version {
         return false;
     }
-    if now > expires {
+    // closure56-b: a token is not spendable before it was
+    // issued (regressed/different clock).
+    if now < issued || now > expires {
         return false;
     }
     if bound != operation {
@@ -444,6 +467,7 @@ fn bio_token_valid(engine: &BioEngine, token_id: Int,
     let token = &engine.tokens[at];
     return !token.used && !token.revoked
         && token.enrollment_version == engine.enrollment_version
+        && now >= token.issued_at
         && now <= token.expires_at
         && token.operation == operation;
 }
@@ -555,7 +579,13 @@ fn bio_token_remaining(engine: &BioEngine, token_id: Int,
     if at < 0 { return 0 - 1; }
     let token = &engine.tokens[at];
     if token.used || token.revoked { return 0; }
-    if now > token.expires_at { return 0; }
+    if now < token.issued_at || now > token.expires_at {
+        return 0;
+    }
+    if now < 0 && token.expires_at
+            > 9223372036854775807 + now {
+        return 9223372036854775807;
+    }
     return token.expires_at - now;
 }
 // Same, in milliseconds, for UI countdowns.
@@ -563,6 +593,11 @@ fn bio_token_remaining_ms(engine: &BioEngine, token_id: Int,
                           now: Int) -> Int {
     let seconds = bio_token_remaining(engine, token_id, now);
     if seconds < 0 { return 0 - 1; }
+    // closure56-b: saturate; seconds * 1000 trapped for a
+    // far-future expiry.
+    if seconds > 9223372036854775807 / 1000 {
+        return 9223372036854775807;
+    }
     return seconds * 1000;
 }
 // Live (unused, unrevoked, unexpired, current enrollment)
@@ -575,6 +610,7 @@ fn bio_live_token_count(engine: &BioEngine, now: Int) -> Int {
         if !token.used && !token.revoked
             && token.enrollment_version
                 == engine.enrollment_version
+            && now >= token.issued_at
             && now <= token.expires_at {
             n = n + 1;
         }

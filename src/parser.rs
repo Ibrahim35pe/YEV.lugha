@@ -60,9 +60,24 @@ pub struct Parser {
     /// the candidate, exactly as for free functions.
     method_sigs: std::collections::HashMap<String, Vec<CallSig>>,
     /// Hoisted local functions (`fn` inside a block),
-    /// mangled to `$local$N$name` and appended as items.
+    /// mangled to `$local$<frame>$name` and appended as
+    /// items (closure56-a). Every block gets a frame
+    /// recording the local functions declared directly in
+    /// it (original name -> mangled name; overloads in one
+    /// block share the mangled name so the checker resolves
+    /// them by parameter types, exactly like top-level
+    /// overloads). Frames are kept after their block closes
+    /// so a local function's body can be renamed once the
+    /// whole file is parsed, when every sibling and
+    /// enclosing local is known (hoisting: mutual recursion
+    /// and forward references work).
     local_fns: Vec<Item>,
-    local_fn_counter: usize,
+    local_frames: Vec<Vec<(String, String)>>,
+    local_frame_stack: Vec<usize>,
+    /// Deferred body renames: (index into `local_fns`,
+    /// enclosing frame chain innermost-last, parameter
+    /// names that shadow locals of the same name).
+    local_fn_renames: Vec<(usize, Vec<usize>, Vec<String>)>,
     /// Positive while parsing a `generator fn` body (reset inside a
     /// closure body, where `yield` is not allowed).
     in_generator: usize,
@@ -798,7 +813,9 @@ impl Parser {
             fn_sigs: std::collections::HashMap::new(),
             method_sigs: std::collections::HashMap::new(),
             local_fns: Vec::new(),
-            local_fn_counter: 0,
+            local_frames: Vec::new(),
+            local_frame_stack: Vec::new(),
+            local_fn_renames: Vec::new(),
             in_generator: 0,
             in_actor: false,
             let_pattern_depth: 0,
@@ -1369,6 +1386,19 @@ impl Parser {
             let end = self.prev_span();
             for item in &mut items[first_new..] {
                 set_item_end(item, end);
+            }
+        }
+        // Closure56-a: rename local-function bodies now
+        // that every frame is complete, so a body can call
+        // sibling and enclosing locals declared after it
+        // (mutual recursion). Parameters shadow locals.
+        for (index, chain, params) in std::mem::take(&mut self.local_fn_renames) {
+            let mut rename = self.local_rename_map(&chain);
+            for param in &params {
+                rename.remove(param);
+            }
+            if let Some(Item::Fn(decl)) = self.local_fns.get_mut(index) {
+                rename_names_block(&mut decl.body, &rename);
             }
         }
         items.extend(std::mem::take(&mut self.local_fns));
@@ -6617,11 +6647,31 @@ impl Parser {
         r
     }
 
+    /// Rename map for the local functions visible through
+    /// `chain` (frame ids, outermost first): an inner
+    /// block's local shadows an enclosing one of the same
+    /// name, and any local shadows a top-level function.
+    fn local_rename_map(&self, chain: &[usize]) -> std::collections::HashMap<String, Expr> {
+        let mut map = std::collections::HashMap::new();
+        for &frame in chain {
+            if let Some(locals) = self.local_frames.get(frame) {
+                for (original, mangled) in locals {
+                    map.insert(original.clone(), name_ex(mangled, Span::default()));
+                }
+            }
+        }
+        map
+    }
+
     fn parse_block_inner(&mut self) -> PResult<Block> {
         let span = self.expect(&Tok::LBrace, "`{`")?;
         let saved = self.no_struct_lit;
         self.no_struct_lit = false;
+        // Closure56-a: one local-function frame per block.
+        self.local_frames.push(Vec::new());
+        self.local_frame_stack.push(self.local_frames.len() - 1);
         let contents = self.parse_block_contents();
+        self.local_frame_stack.pop();
         let (mut stmts, mut tail) = match contents {
             Ok(pair) => pair,
             Err(e) => {
@@ -6667,6 +6717,18 @@ impl Parser {
             if let Some(last) = stmts.last_mut() {
                 let end = self.prev_span();
                 set_stmt_end(last, end);
+            }
+            // Closure56-a: a local function may carry the
+            // same modifiers as a top-level one (`pure fn`,
+            // `inline fn`, `tailrec fn`, `generator fn`,
+            // `lazy generator fn`); only plain `fn`/`async
+            // fn` used to be recognised in a block, so the
+            // modifier forms were parse errors.
+            if self.at_fn_modifier_decl()
+                || self.at_generator_decl()
+                || self.at_lazy_generator_decl()
+            {
+                return self.finish_local_fn(stmts);
             }
             match self.peek() {
                 Tok::Let | Tok::Var => {
@@ -7146,29 +7208,102 @@ impl Parser {
     }
 
     /// Local function declaration inside a block: hoisted
-    /// to a mangled top-level function (recursion works;
-    /// it cannot capture locals — pass them as parameters).
-    /// Calls in the rest of the block are renamed.
+    /// to a mangled top-level function (it cannot capture
+    /// locals — pass them as parameters). Closure56-a:
+    /// hoisting is real now. The declaration is registered
+    /// in its block's frame; uses in the rest of the block
+    /// and in the statements before it (the guide has
+    /// always said local functions are hoisted) are renamed
+    /// through the visible frame chain, and the body itself
+    /// is renamed at the end of the parse, when sibling and
+    /// enclosing locals declared later are known too — so
+    /// mutual recursion, a sibling calling an earlier (or
+    /// later) local, and a nested local calling an enclosing
+    /// one all resolve, and a local shadows a top-level
+    /// function of the same name everywhere in its scope.
+    /// Overloads in one block share the mangled name, so
+    /// they resolve by parameter types and a duplicate
+    /// signature is diagnosed, instead of the last
+    /// declaration silently winning every call.
     fn finish_local_fn(&mut self, mut stmts: Vec<Stmt>) -> PResult<(Vec<Stmt>, Option<Box<Expr>>)> {
         self.meta_expanded = true;
-        let (mut decl, meta, extra) = self.parse_fn(None, Vec::new(), false)?;
+        let (mut decl, meta, mut extra) = self.parse_fn(None, Vec::new(), false)?;
         if self.preserve_source {
             stmts.push(Stmt::LocalFn(Box::new(decl)));
             let (rest_stmts, rest_tail) = self.parse_block_contents()?;
             stmts.extend(rest_stmts);
             return Ok((stmts, rest_tail));
         }
+        if decl.is_static {
+            return Err(Diagnostic::new(
+                decl.span,
+                "E002",
+                "`static` is only for associated methods in an `impl` or `class`; a local function cannot be `static`",
+            ));
+        }
         let original = decl.name.clone();
-        self.local_fn_counter += 1;
-        let mangled = format!("$local${}${}", self.local_fn_counter, original);
+        if self.local_frame_stack.is_empty() {
+            self.local_frames.push(Vec::new());
+            self.local_frame_stack.push(self.local_frames.len() - 1);
+        }
+        let frame = *self.local_frame_stack.last().unwrap();
+        let mangled = match self.local_frames[frame]
+            .iter()
+            .find(|(name, _)| *name == original)
+        {
+            Some((_, mangled)) => mangled.clone(),
+            None => {
+                let mangled = format!("$local${frame}${original}");
+                self.local_frames[frame].push((original.clone(), mangled.clone()));
+                mangled
+            }
+        };
         decl.name = mangled.clone();
-        let rename: std::collections::HashMap<String, Expr> =
-            [(original.clone(), name_ex(&mangled, decl.span))]
-                .into_iter()
-                .collect();
-        rename_names_block(&mut decl.body, &rename);
+        // Synthetic companions (contract inner, lazy
+        // generator producer) are named after the written
+        // name; two same-named locals in different blocks
+        // collided on `$contract$f` and leaked the internal
+        // name in a duplicate-overload diagnostic. Rename
+        // them after the mangled name and fix references.
+        let mut companion_rename: std::collections::HashMap<String, Expr> =
+            std::collections::HashMap::new();
+        for inner in &mut extra {
+            for prefix in ["$contract$", "$lazy$"] {
+                if inner.name == format!("{prefix}{original}") {
+                    let renamed = format!("{prefix}{mangled}");
+                    companion_rename.insert(inner.name.clone(), name_ex(&renamed, inner.span));
+                    inner.name = renamed;
+                }
+            }
+        }
+        if !companion_rename.is_empty() {
+            rename_names_block(&mut decl.body, &companion_rename);
+            for inner in &mut extra {
+                rename_names_block(&mut inner.body, &companion_rename);
+            }
+        }
+        // The named/default/variadic candidate `parse_fn`
+        // registered under the written name belongs to this
+        // local; move it under the mangled name so it
+        // neither resolves top-level calls of the same name
+        // nor is shadowed by them.
+        if let Some(candidates) = self.fn_sigs.get_mut(&original) {
+            if let Some(candidate) = candidates.pop() {
+                self.fn_sigs
+                    .entry(mangled.clone())
+                    .or_default()
+                    .push(candidate);
+            }
+        }
+        let chain = self.local_frame_stack.clone();
+        let params: Vec<String> = decl.params.iter().map(|(n, _, _)| n.clone()).collect();
+        self.local_fn_renames
+            .push((self.local_fns.len(), chain.clone(), params));
         self.local_fns.push(Item::Fn(decl));
         for inner in extra {
+            let params: Vec<String> = inner.params.iter().map(|(n, _, _)| n.clone()).collect();
+            self.local_fn_renames
+                .push((self.local_fns.len(), chain.clone(), params));
             self.local_fns.push(Item::Fn(inner));
         }
         self.local_fns.extend(meta);
@@ -7178,9 +7313,26 @@ impl Parser {
             tail: rest_tail.take(),
             span: self.span(),
         };
+        // Uses after this declaration: every local visible
+        // here (enclosing frames as declared so far, this
+        // block's locals declared so far — a later sibling
+        // is renamed when its own declaration is reached,
+        // through the segment before it and its rest).
+        let rename = self.local_rename_map(&chain);
         rename_names_block(&mut rest_block, &rename);
-        stmts.extend(rest_block.stmts);
-        Ok((stmts, rest_block.tail))
+        // Uses before this declaration in the same block:
+        // the rest of the block has been parsed by now, so
+        // this block's frame is complete and forward
+        // references to any of its locals resolve.
+        let mut before_block = Block {
+            stmts: std::mem::take(&mut stmts),
+            tail: None,
+            span: self.span(),
+        };
+        rename_names_block(&mut before_block, &rename);
+        let mut out = before_block.stmts;
+        out.extend(rest_block.stmts);
+        Ok((out, rest_block.tail))
     }
 
     fn finish_let_pattern(&mut self, stmts: Vec<Stmt>) -> PResult<(Vec<Stmt>, Option<Box<Expr>>)> {
@@ -10135,11 +10287,29 @@ fn rename_type_names(ty: &mut TypeExpr, map: &std::collections::HashMap<String, 
     }
 }
 
+/// `map` without the names `bound` binds: a pattern, loop
+/// or select binding shadows a renamed (local) function of
+/// the same name inside its scope (closure56-a — renaming
+/// through the binding turned the bound variable into the
+/// mangled function name and the program failed with
+/// `unknown name $local$1$f`).
+fn rename_map_without(
+    map: &std::collections::HashMap<String, Expr>,
+    bound: &[String],
+) -> std::collections::HashMap<String, Expr> {
+    map.iter()
+        .filter(|(k, _)| !bound.contains(k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
 fn rename_names(e: &mut Expr, map: &std::collections::HashMap<String, Expr>) {
     match &mut e.kind {
         ExprKind::Name(n) => {
             if let Some(replacement) = map.get(n) {
+                let span = e.span;
                 *e = replacement.clone();
+                e.span = span;
             } else if let Some(new) = rename_scope_set_name(n, map) {
                 *n = new;
             }
@@ -10158,10 +10328,37 @@ fn rename_names(e: &mut Expr, map: &std::collections::HashMap<String, Expr>) {
         | ExprKind::Try(i)
         | ExprKind::Await(i)
         | ExprKind::Yield(i)
+        | ExprKind::YieldFrom(i)
+        | ExprKind::Spread(i)
+        | ExprKind::DeferExpr(i)
+        | ExprKind::NamedArg(_, i)
         | ExprKind::Field(i, _) => rename_names(i, map),
-        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+        ExprKind::Binary(_, a, b)
+        | ExprKind::Index(a, b)
+        | ExprKind::Coalesce(a, b)
+        | ExprKind::Pipeline(a, b) => {
             rename_names(a, map);
             rename_names(b, map);
+        }
+        ExprKind::SafeNav(base, _, args) => {
+            rename_names(base, map);
+            if let Some(args) = args {
+                for a in args {
+                    rename_names(a, map);
+                }
+            }
+        }
+        ExprKind::MacroCall(_, args) => {
+            for a in args {
+                rename_names(a, map);
+            }
+        }
+        ExprKind::Interp(segs) => {
+            for seg in segs {
+                if let InterpSeg::Expr(inner) = seg {
+                    rename_names(inner, map);
+                }
+            }
         }
         ExprKind::Call(callee, args) => {
             rename_names(callee, map);
@@ -10186,7 +10383,7 @@ fn rename_names(e: &mut Expr, map: &std::collections::HashMap<String, Expr>) {
                 rename_names(a, map);
             }
         }
-        ExprKind::ListLit(args) | ExprKind::TupleLit(args) => {
+        ExprKind::ListLit(args) | ExprKind::TupleLit(args) | ExprKind::SpreadList(args) => {
             for a in args {
                 rename_names(a, map);
             }
@@ -10201,17 +10398,38 @@ fn rename_names(e: &mut Expr, map: &std::collections::HashMap<String, Expr>) {
             rename_names_block(t, map);
             rename_names_block(el, map);
         }
-        ExprKind::Match(scrut, arms) => {
+        ExprKind::Match(scrut, arms) | ExprKind::When(scrut, arms) => {
             rename_names(scrut, map);
             for arm in arms {
+                let mut bound = Vec::new();
+                collect_pattern_bindings(&arm.pattern, &mut bound);
+                let inner = rename_map_without(map, &bound);
                 if let Some(g) = &mut arm.guard {
-                    rename_names(g, map);
+                    rename_names(g, &inner);
                 }
                 match &mut arm.body {
-                    ArmBody::Expr(e) => rename_names(e, map),
-                    ArmBody::Block(b) => rename_names_block(b, map),
+                    ArmBody::Expr(e) => rename_names(e, &inner),
+                    ArmBody::Block(b) => rename_names_block(b, &inner),
                 }
             }
+        }
+        ExprKind::IfLet(segs, then, els) => {
+            let mut bound = Vec::new();
+            for seg in segs {
+                match seg {
+                    LetChainSeg::Pattern(pattern, value, _) => {
+                        rename_names(value, map);
+                        collect_pattern_bindings(pattern, &mut bound);
+                    }
+                    LetChainSeg::Cond(cond) => {
+                        let inner = rename_map_without(map, &bound);
+                        rename_names(cond, &inner);
+                    }
+                }
+            }
+            let inner = rename_map_without(map, &bound);
+            rename_names_block(then, &inner);
+            rename_names_block(els, map);
         }
         ExprKind::Block(b) | ExprKind::Defer(b) => rename_names_block(b, map),
         ExprKind::Guard { cond, els } => {
@@ -10220,7 +10438,29 @@ fn rename_names(e: &mut Expr, map: &std::collections::HashMap<String, Expr>) {
         }
         ExprKind::Select(arms) => {
             for arm in arms {
-                rename_names_block(&mut arm.body, map);
+                let binding = match &mut arm.kind {
+                    SelectArmKind::Recv { binding, channel } => {
+                        rename_names(channel, map);
+                        binding.clone()
+                    }
+                    SelectArmKind::Send {
+                        binding,
+                        channel,
+                        value,
+                    } => {
+                        rename_names(channel, map);
+                        rename_names(value, map);
+                        binding.clone()
+                    }
+                    SelectArmKind::Timeout(ms) => {
+                        rename_names(ms, map);
+                        None
+                    }
+                    SelectArmKind::Default => None,
+                };
+                let bound: Vec<String> = binding.into_iter().collect();
+                let inner = rename_map_without(map, &bound);
+                rename_names_block(&mut arm.body, &inner);
             }
         }
         _ => {}
@@ -10230,9 +10470,14 @@ fn rename_names(e: &mut Expr, map: &std::collections::HashMap<String, Expr>) {
 fn rename_names_block(b: &mut Block, map: &std::collections::HashMap<String, Expr>) {
     let mut map = map.clone();
     for stmt in &mut b.stmts {
-        let shadowed = match stmt {
-            Stmt::Let { name, .. } if map.contains_key(name) => Some(name.clone()),
-            _ => None,
+        // Bindings introduced by this statement shadow a
+        // renamed function of the same name from here on
+        // (closure56-a: `let (f, g) = ...` after `fn f`
+        // used to rename the tuple binding's uses).
+        let shadowed: Vec<String> = match stmt {
+            Stmt::Let { name, .. } => vec![name.clone()],
+            Stmt::LetTuple { names, .. } => names.clone(),
+            _ => Vec::new(),
         };
         match stmt {
             Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } => rename_names(value, &map),
@@ -10261,23 +10506,137 @@ fn rename_names_block(b: &mut Block, map: &std::collections::HashMap<String, Exp
                     }
                 }
             }
-            Stmt::While { cond, body, .. } => {
+            Stmt::While {
+                cond,
+                body,
+                invariants,
+                variant,
+                ..
+            } => {
                 rename_names(cond, &map);
+                for inv in invariants {
+                    rename_names(inv, &map);
+                }
+                if let Some(variant) = variant {
+                    rename_names(variant, &map);
+                }
                 rename_names_block(body, &map);
             }
-            Stmt::For { from, to, body, .. } => {
+            Stmt::For {
+                name,
+                from,
+                to,
+                body,
+                invariants,
+                variant,
+                ..
+            } => {
                 rename_names(from, &map);
                 rename_names(to, &map);
-                rename_names_block(body, &map);
+                let inner = rename_map_without(&map, std::slice::from_ref(name));
+                for inv in invariants {
+                    rename_names(inv, &inner);
+                }
+                if let Some(variant) = variant {
+                    rename_names(variant, &inner);
+                }
+                rename_names_block(body, &inner);
             }
-            Stmt::ForEach { iter, body, .. } => {
+            Stmt::ForEach {
+                name,
+                iter,
+                body,
+                invariants,
+                variant,
+                ..
+            } => {
                 rename_names(iter, &map);
-                rename_names_block(body, &map);
+                let inner = rename_map_without(&map, std::slice::from_ref(name));
+                for inv in invariants {
+                    rename_names(inv, &inner);
+                }
+                if let Some(variant) = variant {
+                    rename_names(variant, &inner);
+                }
+                rename_names_block(body, &inner);
+            }
+            Stmt::IfLet {
+                segs, then, els, ..
+            } => {
+                let mut bound = Vec::new();
+                for seg in segs {
+                    match seg {
+                        LetChainSeg::Pattern(pattern, value, _) => {
+                            rename_names(value, &map);
+                            collect_pattern_bindings(pattern, &mut bound);
+                        }
+                        LetChainSeg::Cond(cond) => {
+                            let inner = rename_map_without(&map, &bound);
+                            rename_names(cond, &inner);
+                        }
+                    }
+                }
+                let inner = rename_map_without(&map, &bound);
+                rename_names_block(then, &inner);
+                if let Some(e) = els {
+                    match &mut **e {
+                        StmtOrBlock::Block(b) => rename_names_block(b, &map),
+                        StmtOrBlock::If(s) => {
+                            let mut holder = Block {
+                                stmts: vec![(**s).clone()],
+                                tail: None,
+                                span: e_span(s),
+                            };
+                            rename_names_block(&mut holder, &map);
+                            **s = holder.stmts.remove(0);
+                        }
+                    }
+                }
+            }
+            Stmt::WhileLet { segs, body, .. } => {
+                let mut bound = Vec::new();
+                for seg in segs {
+                    match seg {
+                        LetChainSeg::Pattern(pattern, value, _) => {
+                            rename_names(value, &map);
+                            collect_pattern_bindings(pattern, &mut bound);
+                        }
+                        LetChainSeg::Cond(cond) => {
+                            let inner = rename_map_without(&map, &bound);
+                            rename_names(cond, &inner);
+                        }
+                    }
+                }
+                let inner = rename_map_without(&map, &bound);
+                rename_names_block(body, &inner);
+            }
+            Stmt::LetPattern {
+                pattern,
+                value,
+                els,
+                ..
+            } => {
+                rename_names(value, &map);
+                if let Some(els) = els {
+                    rename_names_block(els, &map);
+                }
+                let mut bound = Vec::new();
+                collect_pattern_bindings(pattern, &mut bound);
+                for name in bound {
+                    map.remove(&name);
+                }
+            }
+            Stmt::GuardLet {
+                name, value, els, ..
+            } => {
+                rename_names(value, &map);
+                rename_names_block(els, &map);
+                map.remove(name);
             }
             _ => {}
         }
-        if let Some(name) = shadowed {
-            map.remove(&name);
+        for name in &shadowed {
+            map.remove(name);
         }
     }
     if let Some(tail) = &mut b.tail {
