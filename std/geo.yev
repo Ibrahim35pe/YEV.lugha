@@ -43,6 +43,64 @@ fn geo_abs(x: Float) -> Float {
     }
     return x;
 }
+// closure64-b: truncation without toInt, which traps
+// ("conversion overflow") for |x| past Int range --
+// geo_normalize_lon(1e30), geo_sin(inf) and friends
+// trapped instead of returning a value/NaN. At |x| >=
+// 2^52 a Float is already integral.
+fn geo_is_inf(x: Float) -> Bool {
+    return x != 0.0 && x * 2.0 == x && !geo_is_nan(x);
+}
+fn geo_trunc_float(x: Float) -> Float {
+    if geo_is_nan(x) || geo_is_inf(x)
+        || geo_abs(x) >= 4503599627370496.0 {
+        return x;
+    }
+    return toFloat(toInt(x));
+}
+// closure64-b: byte-wise prefix test; slice(i, i + n)
+// traps inside multi-byte text.
+fn geo_bytes_eq_at(text: &String, at: Int,
+        needle: &String) -> Bool {
+    if at < 0 || at + needle.len() > text.len() {
+        return false;
+    }
+    var i = 0;
+    while i < needle.len() {
+        if text.byte_at(at + i) != needle.byte_at(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// Exact remainder modulo 360 for finite x (closure64-b):
+// trunc(x / 360) * 360 rounds back to x itself at 1e30,
+// giving 0 instead of the exact 16. Subtracting the
+// largest 360 * 2^k not past |x| is exact by Sterbenz
+// for the integer-valued huge case; below 2^52 the
+// truncating form is already exact enough.
+fn geo_fmod_360(x: Float) -> Float {
+    var v = x;
+    if geo_abs(v) < 360.0 {
+        return v;
+    }
+    if geo_abs(v) < 4503599627370496.0 {
+        return v - geo_trunc_float(v / 360.0) * 360.0;
+    }
+    while geo_abs(v) >= 360.0 {
+        var m = 360.0;
+        while m * 2.0 <= geo_abs(v) {
+            m = m * 2.0;
+        }
+        if v > 0.0 {
+            v = v - m;
+        } else {
+            v = v + m;
+        }
+    }
+    return v;
+}
 fn geo_clamp(x: Float, lo: Float, hi: Float) -> Float {
     if geo_is_nan(x) {
         return x;
@@ -102,7 +160,14 @@ fn geo_reduce_angle(x: Float) -> Float {
     let two_pi = 2.0 * GEO_PI;
     var r = x;
     if geo_abs(r) > GEO_PI {
-        let turns = toFloat(toInt(r / two_pi));
+        // closure64-b: past ~1e15 the quotient no longer
+        // pins the residue (and toInt trapped outright);
+        // NaN is the honest result, like math.sin(inf)
+        // being a domain error in Python.
+        if geo_is_inf(r) || geo_abs(r) > 1e15 {
+            return 0.0 / 0.0;
+        }
+        let turns = geo_trunc_float(r / two_pi);
         r = r - turns * two_pi;
         if r > GEO_PI {
             r = r - two_pi;
@@ -186,6 +251,33 @@ fn geo_atan2(y: Float, x: Float) -> Float {
     if geo_is_nan(y) || geo_is_nan(x) {
         return 0.0 / 0.0;
     }
+    // closure64-b: IEEE infinities (Python math.atan2):
+    // atan2(inf, inf) is pi/4, not NaN from inf/inf.
+    if geo_is_inf(y) && geo_is_inf(x) {
+        var q = GEO_PI / 4.0;
+        if x < 0.0 {
+            q = 3.0 * GEO_PI / 4.0;
+        }
+        if y < 0.0 {
+            q = 0.0 - q;
+        }
+        return q;
+    }
+    if geo_is_inf(y) {
+        if y > 0.0 {
+            return GEO_PI / 2.0;
+        }
+        return 0.0 - GEO_PI / 2.0;
+    }
+    if geo_is_inf(x) {
+        if x > 0.0 {
+            return 0.0;
+        }
+        if y < 0.0 {
+            return 0.0 - GEO_PI;
+        }
+        return GEO_PI;
+    }
     if x > 0.0 {
         return geo_atan(y / x);
     }
@@ -229,13 +321,10 @@ fn geo_clamp_lat(lat: Float) -> Float {
 }
 // Wrap longitude into [-180, 180). 180 itself becomes -180.
 fn geo_normalize_lon(lon: Float) -> Float {
-    if geo_is_nan(lon) {
-        return lon;
+    if geo_is_nan(lon) || geo_is_inf(lon) {
+        return 0.0 / 0.0;
     }
-    var v = lon;
-    if geo_abs(v) >= 360.0 {
-        v = v - toFloat(toInt(v / 360.0)) * 360.0;
-    }
+    var v = geo_fmod_360(lon);
     while v >= 180.0 {
         v = v - 360.0;
     }
@@ -312,7 +401,11 @@ fn geo_bearing_deg(a: &GeoPoint, b: &GeoPoint) -> Float {
 fn geo_destination(from: &GeoPoint, bearing_deg: Float,
                    distance_km: Float) -> GeoPoint {
     let angular = distance_km / GEO_EARTH_RADIUS_KM;
-    let bearing = geo_deg_to_rad(bearing_deg);
+    // closure64-b: a huge-but-finite bearing (1e30)
+    // normalizes first; feeding it raw to geo_sin
+    // trapped / loses the residue.
+    let bearing = geo_deg_to_rad(
+        geo_bearing_normalize(bearing_deg));
     let lat1 = geo_deg_to_rad(from.lat);
     let lon1 = geo_deg_to_rad(from.lon);
     let sin_lat2 = geo_sin(lat1) * geo_cos(angular)
@@ -455,13 +548,15 @@ fn geo_format_coord(x: Float) -> String {
         }
         return "-inf";
     }
+    // closure64-b: guard before toInt -- it traps on
+    // huge finite x, and the old fallback printed
+    // 0.000000 for a huge coordinate. Past the exact
+    // integer range, print the Float itself.
+    if geo_abs(x) >= 9007199254740992.0 {
+        return to_string(x);
+    }
     let scaled = geo_abs(x) * 1000000.0 + 0.5;
     var units = toInt(scaled);
-    // toInt saturates/truncates implementation-side for huge x;
-    // coordinates are small, so this only guards absurd inputs.
-    if scaled > 9007199254740992.0 {
-        units = 0;
-    }
     let whole = units / 1000000;
     var frac = units % 1000000;
     var out = "";
@@ -630,13 +725,10 @@ fn geo_ln(x: Float) -> Float {
     return 2.0 * sum + toFloat(k) * GEO_LN2;
 }
 fn geo_bearing_normalize(deg: Float) -> Float {
-    if geo_is_nan(deg) {
-        return deg;
+    if geo_is_nan(deg) || geo_is_inf(deg) {
+        return 0.0 / 0.0;
     }
-    var d = deg;
-    if geo_abs(d) >= 360.0 {
-        d = d - toFloat(toInt(d / 360.0)) * 360.0;
-    }
+    var d = geo_fmod_360(deg);
     while d < 0.0 {
         d = d + 360.0;
     }
@@ -1514,6 +1606,10 @@ fn geo_format_dms(value: Float, is_lat: Bool) -> String {
     if !is_lat && value < 0.0 {
         hemisphere = "W";
     }
+    // closure64-b: toInt trapped for huge finite values.
+    if geo_abs(value) >= 1e12 {
+        return to_string(value) + hemisphere;
+    }
     // Total centiseconds of arc, rounded half away from zero.
     let total = toInt(geo_abs(value) * 360000.0 + 0.5);
     let degrees = total / 360000;
@@ -2150,7 +2246,7 @@ fn geo_json_escape(s: &String) -> String {
             out += hex.slice(b / 16, b / 16 + 1);
             out += hex.slice(b % 16, b % 16 + 1);
         } else {
-            out += s.slice(i, i + 1);
+            out += byte_string(s.byte_at(i));
         }
         i = i + 1;
     }
@@ -2339,7 +2435,7 @@ fn geo_find_substring(text: &String, needle: &String) -> Int {
     }
     var i = 0;
     while i + needle.len() <= text.len() {
-        if text.slice(i, i + needle.len()) == needle {
+        if geo_bytes_eq_at(text, i, needle) {
             return i;
         }
         i = i + 1;
@@ -2352,6 +2448,27 @@ fn geo_find_substring(text: &String, needle: &String) -> Int {
 // must be exactly [lon, lat] pairs, checked by bracket depth
 // counting against the number count.
 fn geo_geojson_parse(text: &String) -> GeoGeometry {
+    // closure64-b: trailing/leading junk was accepted
+    // ("{...} junk" parsed ok); a GeoJSON text is one
+    // object.
+    var lo = 0;
+    var hi = text.len();
+    while lo < hi && (text.byte_at(lo) == 32
+        || text.byte_at(lo) == 9 || text.byte_at(lo) == 10
+        || text.byte_at(lo) == 13) {
+        lo = lo + 1;
+    }
+    while hi > lo && (text.byte_at(hi - 1) == 32
+        || text.byte_at(hi - 1) == 9
+        || text.byte_at(hi - 1) == 10
+        || text.byte_at(hi - 1) == 13) {
+        hi = hi - 1;
+    }
+    if lo >= hi || text.byte_at(lo) != 123
+        || text.byte_at(hi - 1) != 125 {
+        return geo_geometry_error(
+            &"GeoJSON text is not a single object");
+    }
     var kind = "";
     if geo_find_substring(text, &"\"Polygon\"") >= 0 {
         kind = "Polygon";
@@ -2414,6 +2531,21 @@ fn geo_geojson_parse(text: &String) -> GeoGeometry {
             &"GeoJSON coordinates array is unbalanced");
     }
     let coords = text.slice(start, end + 1);
+    // closure64-b: letters inside coordinates were
+    // silently skipped by the number scanner.
+    var ci = 0;
+    while ci < coords.len() {
+        let cb = coords.byte_at(ci);
+        if !((cb >= 48 && cb <= 57) || cb == 46 || cb == 45
+            || cb == 43 || cb == 101 || cb == 69
+            || cb == 91 || cb == 93 || cb == 44
+            || cb == 32 || cb == 9 || cb == 10
+            || cb == 13) {
+            return geo_geometry_error(
+                &"GeoJSON coordinates contain invalid characters");
+        }
+        ci = ci + 1;
+    }
     let numbers = geo_scan_numbers(&coords, 0);
     if numbers.len() == 0 || numbers.len() % 2 != 0 {
         return geo_geometry_error(
@@ -2539,13 +2671,9 @@ fn geo_wkt_parse(text: &String) -> GeoGeometry {
         if b >= 97 && b <= 122 {
             b = b - 32;
         }
-        upper += text.slice(i, i + 1);
-        if b != text.byte_at(i) {
-            // Rebuild with the uppercased byte.
-            upper = upper.slice(0, upper.len() - 1);
-            let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-            upper += letters.slice(b - 65, b - 64);
-        }
+        // closure64-b: byte copy (Arabic WKT text must
+        // reach the parser's error path, not trap).
+        upper += byte_string(b);
         i = i + 1;
     }
     var kind = "";
@@ -2572,8 +2700,39 @@ fn geo_wkt_parse(text: &String) -> GeoGeometry {
     var numbers_seen = 0;
     i = prefix_len;
     var max_depth = 0;
+    // closure64-b: "POINTX (1 2)", "POINT (1a 2)" and
+    // "POINT (1 2) junk" all parsed ok -- letters and
+    // trailing content were silently skipped. Only
+    // whitespace may precede the first '(' and follow
+    // the closing ')', and inside only number/structure
+    // bytes may appear.
+    var seen_open = false;
+    var closed = false;
     while i < text.len() {
         let b = text.byte_at(i);
+        let is_ws = b == 32 || b == 9 || b == 10 || b == 13;
+        if closed && !is_ws {
+            return geo_geometry_error(
+                &"WKT trailing content after geometry");
+        }
+        if !seen_open && b != 40 && !is_ws {
+            return geo_geometry_error(
+                &"WKT type must be followed by coordinates");
+        }
+        if kind == "Point" && b == 44 {
+            return geo_geometry_error(
+                &"WKT Point coordinates are space separated");
+        }
+        if seen_open && !closed
+            && !((b >= 48 && b <= 57) || b == 46 || b == 45
+                || b == 43 || b == 101 || b == 69
+                || b == 40 || b == 41 || b == 44 || is_ws) {
+            return geo_geometry_error(
+                &"WKT coordinates contain invalid characters");
+        }
+        if b == 40 {
+            seen_open = true;
+        }
         if b == 40 {
             depth = depth + 1;
             if depth > max_depth {
@@ -2587,6 +2746,9 @@ fn geo_wkt_parse(text: &String) -> GeoGeometry {
             if depth < 0 {
                 return geo_geometry_error(
                     &"WKT parentheses are unbalanced");
+            }
+            if depth == 0 {
+                closed = true;
             }
         } else if (b >= 48 && b <= 57)
             && !(text.byte_at(i - 1) >= 48
@@ -2987,7 +3149,7 @@ fn geo_wkt_parse_empty(text: &String) -> GeoGeometry {
             let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
             upper += letters.slice(b - 65, b - 64);
         } else {
-            upper += text.slice(i, i + 1);
+            upper += byte_string(text.byte_at(i));
         }
         i = i + 1;
     }
@@ -4013,7 +4175,7 @@ fn geo_ascii_lower(text: &String) -> String {
         if b >= 65 && b <= 90 {
             out += byte_string(b + 32);
         } else {
-            out += text.slice(i, i + 1);
+            out += byte_string(text.byte_at(i));
         }
         i = i + 1;
     }
@@ -4315,11 +4477,11 @@ fn geo_json_string_value(text: &String, from: Int)
                 out += geo_codepoint_string(code);
                 i = i + advance;
             } else {
-                out += text.slice(i + 1, i + 2);
+                out += byte_string(text.byte_at(i + 1));
                 i = i + 2;
             }
         } else {
-            out += text.slice(i, i + 1);
+            out += byte_string(text.byte_at(i));
             i = i + 1;
         }
     }
@@ -5132,7 +5294,7 @@ fn geo_ascii_upper(text: &String) -> String {
             let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
             out += letters.slice(b - 97, b - 96);
         } else {
-            out += text.slice(i, i + 1);
+            out += byte_string(text.byte_at(i));
         }
         i = i + 1;
     }
@@ -5989,7 +6151,7 @@ fn geo_strip_coordinates(text: &String,
             if end < 0 {
                 // Not a number start (a bare '.' or sign):
                 // copy it; the delegate parser refuses it.
-                out += text.slice(i, i + 1);
+                out += byte_string(text.byte_at(i));
                 i = i + 1;
             } else {
                 if depth != want_depth {
@@ -6026,7 +6188,7 @@ fn geo_strip_coordinates(text: &String,
                 i = end;
             }
         } else {
-            out += text.slice(i, i + 1);
+            out += byte_string(text.byte_at(i));
             i = i + 1;
         }
     }
@@ -6505,8 +6667,7 @@ fn geo_wkt_parse_any_dim(text: &String)
             while t < types.len() && !matched {
                 let name = &types[t];
                 if i + name.len() <= rest.len()
-                    && upper.slice(i, i + name.len())
-                        == name {
+                    && geo_bytes_eq_at(&upper, i, name) {
                     var j = i + name.len();
                     // Marker may be attached or follow
                     // whitespace; a following letter that
@@ -6560,7 +6721,7 @@ fn geo_wkt_parse_any_dim(text: &String)
             }
         }
         if !matched {
-            cleaned += rest.slice(i, i + 1);
+            cleaned += byte_string(rest.byte_at(i));
             i = i + 1;
         }
     }
@@ -6628,7 +6789,7 @@ fn geo_wkt_parse_any_dim(text: &String)
                     group_fourth = 0.0 / 0.0;
                 }
             }
-            stripped += cleaned.slice(i, i + 1);
+            stripped += byte_string(cleaned.byte_at(i));
             i = i + 1;
         }
     }

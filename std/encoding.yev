@@ -397,7 +397,10 @@ fn base64_url_decode(s: &String) -> Option<String> {
             // Standard-alphabet characters are not urlsafe input.
             return Option::None;
         } else {
-            translated += s.slice(i, i + 1);
+            // closure64-b: byte copy; a multi-byte character
+            // is invalid base64url and must yield None from
+            // the strict decoder, not trap on a slice.
+            translated += byte_string(b);
         }
         i = i + 1;
     }
@@ -776,7 +779,9 @@ fn form_url_decode(s: &String) -> Option<String> {
             pieces.push(byte_string(hi * 16 + lo));
             i = i + 3;
         } else {
-            pieces.push(s.slice(i, i + 1));
+            // closure64-b: byte copy so literal multi-byte
+            // text survives form decoding (unquote_plus).
+            pieces.push(byte_string(b));
             i = i + 1;
         }
     }
@@ -793,7 +798,9 @@ fn encoding_rot13(s: &String) -> String {
         } else if b >= 97 && b <= 122 {
             pieces.push(byte_string(97 + (b - 97 + 13) % 26));
         } else {
-            pieces.push(s.slice(i, i + 1));
+            // closure64-b: byte copy; non-ASCII letters pass
+            // through ROT13 unchanged instead of trapping.
+            pieces.push(byte_string(b));
         }
         i = i + 1;
     }
