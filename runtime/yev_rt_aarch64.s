@@ -4601,6 +4601,11 @@ yev_rt_string_repeat:
     bl yev_rt_alloc_zero
     cbz x0, .Loom
     str x0, [x21]
+    // closure57-d: "".repeat(huge) looped count times
+    // copying 0 bytes -- an unbounded hang. Empty
+    // stays empty (see x86-64 note).
+    ldr x0, [x19, 8]
+    cbz x0, .La64_rep_done
     mov x22, 0
 .La64_rep_loop:
     cmp x22, x20
