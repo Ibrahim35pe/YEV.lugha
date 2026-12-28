@@ -115,7 +115,7 @@ codec=h264
 
 ## Functions
 
-179 top-level functions. Methods on the types above are documented by their declarations in `std/video.yev` and by `yevc doc std/video.yev`.
+180 top-level functions. Methods on the types above are documented by their declarations in `std/video.yev` and by `yevc doc std/video.yev`.
 
 ```text
 fn vid_copy(s: &String) -> String
@@ -207,6 +207,7 @@ fn vid_abr_switch_decision(ladder: &List<VidRendition>, current: Int, target: In
 fn vid_standard_ladder(source_height: Int, codec: Int) -> List<VidRendition>
 fn vid_quality_label(height: Int) -> String
 fn vid_hls_attr(line: &String, key: &String) -> String
+fn vid_hls_header_ok(line: &String) -> Bool
 fn vid_hls_master_parse(text: &String) -> VidHlsMaster
 fn vid_hls_ladder(master: &VidHlsMaster) -> List<VidRendition>
 fn vid_hls_media_parse(text: &String) -> VidHlsMedia

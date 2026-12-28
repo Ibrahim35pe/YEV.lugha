@@ -1,0 +1,100 @@
+// Outside-developer trial for closure batch 55 track A:
+// trait default methods (inherited, overridden, through
+// `dyn` and through a trait bound, on a generic trait)
+// and the owner-named `self` form. The rejected shapes
+// (`self: Int` in an impl, a missing required method)
+// are asserted in scripts/check_closure55_a.py.
+//
+// Run: ./target/release/yevc build examples/closure55_a.yev
+//        -o ./closure55_a && ./closure55_a
+trait Greeter {
+    fn name(self: &Self) -> String;
+    fn greet(self: &Self) -> String {
+        return "hi " + self.name();
+    }
+}
+
+struct Person {
+    n: String,
+}
+
+impl Greeter for Person {
+    fn name(self: &Self) -> String {
+        return f"{self.n}";
+    }
+}
+
+struct Robot {
+    id: Int,
+}
+
+impl Greeter for Robot {
+    fn name(self: &Self) -> String {
+        return "bot" + to_string(self.id);
+    }
+    fn greet(self: &Self) -> String {
+        return "beep " + self.name();
+    }
+}
+
+trait Shape {
+    fn area(self: &Self) -> Int;
+    fn describe(self: &Self) -> String {
+        return "area=" + to_string(self.area());
+    }
+}
+
+struct Square {
+    side: Int,
+}
+
+impl Shape for Square {
+    fn area(self: &Self) -> Int {
+        return self.side * self.side;
+    }
+}
+
+fn shout<T: Greeter>(value: &T) -> String {
+    return value.greet() + "!";
+}
+
+trait Converter<T> {
+    fn convert(self: &Self, value: T) -> Int;
+    fn twice(self: &Self, value: T) -> Int {
+        let held: T = value;
+        return self.convert(held) * 2;
+    }
+}
+
+struct Length {}
+
+impl Converter<String> for Length {
+    fn convert(self: &Self, value: String) -> Int {
+        return value.len();
+    }
+}
+
+struct Counter {
+    n: Int,
+}
+
+impl Counter {
+    fn value(self: &Counter) -> Int {
+        return self.n;
+    }
+}
+
+fn main() -> Int {
+    let person = Person { n: "Sara" };
+    let robot = Robot { id: 7 };
+    println(person.greet());
+    println(robot.greet());
+    println(shout(&person));
+    let shape: dyn Shape = Square { side: 3 };
+    println(shape.describe());
+    let length = Length {};
+    println("twice=" + to_string(length.twice("hello")));
+    let counter = Counter { n: 42 };
+    println("counter=" + to_string(counter.value()));
+    return 0;
+}

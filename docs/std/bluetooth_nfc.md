@@ -110,7 +110,7 @@ mtu=517
 
 ## Functions
 
-65 top-level functions. Methods on the types above are documented by their declarations in `std/bluetooth_nfc.yev` and by `yevc doc std/bluetooth_nfc.yev`.
+66 top-level functions. Methods on the types above are documented by their declarations in `std/bluetooth_nfc.yev` and by `yevc doc std/bluetooth_nfc.yev`.
 
 ```text
 fn btn_copy(s: &String) -> String
@@ -155,6 +155,7 @@ fn btn_error_name(code: Int) -> String
 fn btn_bytes_of(s: &String) -> List<Int>
 fn btn_string_of(bytes: &List<Int>) -> String
 fn btn_byte_string(b: Int) -> String
+fn btn_ndef_record_shape_ok(rec: &BtnNdefRecord) -> Bool
 fn btn_ndef_encode(records: &List<BtnNdefRecord>) -> List<Int>
 fn btn_ndef_encode_chunked(records: &List<BtnNdefRecord>, max_chunk: Int) -> List<Int>
 fn btn_ndef_decode(bytes: &List<Int>) -> BtnNdefResult

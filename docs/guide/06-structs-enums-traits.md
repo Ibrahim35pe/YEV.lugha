@@ -41,6 +41,31 @@ fn main() -> Int {
 total 4.75
 ```
 
+A trait method may carry a default body instead of `;`.
+Every implementation inherits it unless it provides its
+own, and the body may call the trait's required methods:
+
+```yev
+trait Greeter {
+    fn name(self: &Self) -> String;
+    fn greet(self: &Self) -> String {
+        return "hi " + self.name();
+    }
+}
+struct Person { n: String }
+impl Greeter for Person {
+    fn name(self: &Self) -> String { return f"{self.n}"; }
+}
+fn main() -> Int {
+    println(Person { n: "Sara" }.greet());
+    return 0;
+}
+```
+
+```output
+hi Sara
+```
+
 Operator overloading is by method convention: `a + b` calls
 `a.add(&b)` (likewise `sub`/`mul`/`div`/`rem`, comparisons, unary
 `neg`/`not`, indexing via `get`). The right operand is borrowed,

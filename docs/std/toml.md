@@ -2,7 +2,7 @@
 
 YEV standard library: TOML parser and serializer (written in YEV).
 
-Implements TOML 1.0: key/value pairs, dotted keys, [tables],
+Implements TOML 1.1 (a superset of 1.0): key/value pairs, dotted keys, [tables],
 [[arrays of tables]], basic/literal strings (single- and
 multi-line, with \u/\U escapes and line-ending backslash),
 integers (decimal/hex/octal/binary, underscores), floats
@@ -22,8 +22,11 @@ second, offset).
 arbitrary size); closure21-c's toml_parse_with_bigints
 keeps overflow integers exactly as TOML_BIGINT.
 * Nesting depth is capped at 128.
-* Inline tables follow TOML 1.0: no newlines between braces
-(newlines inside a nested array value are still allowed).
+* Inline tables follow TOML 1.1: newlines, comments and a
+trailing comma are allowed between pairs (a key and its
+value still sit on one line), as are the 1.1 `\e` / `\xHH`
+escapes and optional seconds in times. Python's tomllib
+(1.0) rejects those forms.
 * The serializer emits a canonical layout (scalars/arrays first,
 then sub-tables, then arrays of tables); comments and original
 formatting are not preserved.
