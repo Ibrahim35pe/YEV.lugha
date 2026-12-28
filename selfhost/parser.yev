@@ -336,6 +336,11 @@ fn check_depth(src: &String, pos: Int, depth: Int) -> Int {
 fn skip_space(src: &String, pos: Int) -> Int {
     var i: Int = pos;
     let n: Int = src.len();
+    // Skip a UTF-8 BOM (EF BB BF) at the start of the file.
+    if i == 0 && n >= 3 && src.byte_at(0) == 239
+        && src.byte_at(1) == 187 && src.byte_at(2) == 191 {
+        i = 3;
+    }
     var scanning: Bool = true;
     while scanning {
         if i < n && is_space(src.byte_at(i)) {
@@ -6280,6 +6285,11 @@ fn meta_tokenize(src: &String) -> List<MTok> {
     var toks: List<MTok> = [];
     let n: Int = src.len();
     var i: Int = 0;
+    // Skip a UTF-8 BOM (EF BB BF) at the start of the file.
+    if n >= 3 && src.byte_at(0) == 239 && src.byte_at(1) == 187
+        && src.byte_at(2) == 191 {
+        i = 3;
+    }
     var line: Int = 1;
     var line_start: Int = 0;
     while i < n {
@@ -43290,8 +43300,14 @@ fn main() -> Int {
     var imp_i: Int = 0;
     while imp_i < imp_paths.len() {
         YevCurFile::path = dup(&imp_paths[imp_i]);
+        // Full meta expansion, as for the main file:
+        // lt_desugar alone leaves `macro`, `@deprecated`,
+        // `pub` etc. in place and parse_program rejects
+        // imported files that use them (closure38-d).
         let imp_expanded: String =
-            lt_desugar(&imp_srcs[imp_i]);
+            lt_expand_file_with_extern(&imp_srcs[imp_i],
+                                       &imp_paths[imp_i],
+                                       0, 0);
         parse_program(&imp_expanded, 0);
         imp_i = imp_i + 1;
     }

@@ -198,6 +198,11 @@ fn main() -> Int {
     };
     let n: Int = source.len();
     var i: Int = 0;
+    // Skip a UTF-8 BOM (EF BB BF) at the start of the file.
+    if n >= 3 && source.byte_at(0) == 239
+        && source.byte_at(1) == 187 && source.byte_at(2) == 191 {
+        i = 3;
+    }
     while i < n {
         let b: Int = source.byte_at(i);
         if is_space(b) {
