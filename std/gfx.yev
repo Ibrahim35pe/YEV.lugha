@@ -1372,6 +1372,18 @@ fn gfx_parse_ppm(data: &String) -> Option<GfxCanvas> {
     if kind != 54 && kind != 51 {
         return Option::None;
     }
+    // The magic must be followed by whitespace or a comment
+    // (closure53-c): "P61 1 255" used to parse as a 1x1 image
+    // because the width scanner simply started at the glued
+    // digit. Netpbm requires a separator after the magic.
+    if data.len() < 3 {
+        return Option::None;
+    }
+    let sep0 = data.byte_at(2);
+    if sep0 != 32 && sep0 != 9 && sep0 != 10 && sep0 != 13
+        && sep0 != 35 {
+        return Option::None;
+    }
     let (w, s1) = gfx_ppm_read_uint(data, 2);
     if !s1.ok {
         return Option::None;
@@ -1445,6 +1457,13 @@ fn gfx_parse_ppm(data: &String) -> Option<GfxCanvas> {
                                    gfx_ppm_scale(b, maxval));
         i = i + 1;
     }
+    // Only whitespace/comments may follow a P3 raster
+    // (closure53-c): extra sample tokens were silently
+    // ignored, so a file whose header understated its size
+    // decoded to a cropped image instead of failing.
+    if gfx_ppm_skip_ws(data, pos) < data.len() {
+        return Option::None;
+    }
     return Option::Some(canvas);
 }
 // Load a PPM file (P6 or P3); None when the file is missing or
@@ -1496,14 +1515,25 @@ fn gfx_utf8_decode(s: &String) -> List<Int> {
             out.push((b0 & 31) * 64 + (s.byte_at(i + 1) & 63));
             i = i + 2;
         } else if b0 >= 224 && b0 <= 239 && i + 2 < s.len()
-            && s.byte_at(i + 1) >= 128 && s.byte_at(i + 1) <= 191
+            // Strict second-byte ranges (closure52-c): E0 needs
+            // A0..BF (else overlong) and ED needs 80..9F (else a
+            // UTF-16 surrogate). The old any-continuation check
+            // decoded E0 80 80 to U+0000 and ED A0 80 to the
+            // surrogate U+D800, which then flowed into shaping,
+            // bidi and the editor as if it were a real letter.
+            && s.byte_at(i + 1) >= (if b0 == 224 { 160 } else { 128 })
+            && s.byte_at(i + 1) <= (if b0 == 237 { 159 } else { 191 })
             && s.byte_at(i + 2) >= 128 && s.byte_at(i + 2) <= 191 {
             out.push((b0 & 15) * 4096
                 + (s.byte_at(i + 1) & 63) * 64
                 + (s.byte_at(i + 2) & 63));
             i = i + 3;
         } else if b0 >= 240 && b0 <= 244 && i + 3 < s.len()
-            && s.byte_at(i + 1) >= 128 && s.byte_at(i + 1) <= 191
+            // F0 needs 90..BF (else overlong) and F4 needs
+            // 80..8F (else past U+10FFFF): F0 80 80 80 used to
+            // decode to U+0000 and F4 90 80 80 to U+110000.
+            && s.byte_at(i + 1) >= (if b0 == 240 { 144 } else { 128 })
+            && s.byte_at(i + 1) <= (if b0 == 244 { 143 } else { 191 })
             && s.byte_at(i + 2) >= 128 && s.byte_at(i + 2) <= 191
             && s.byte_at(i + 3) >= 128 && s.byte_at(i + 3) <= 191 {
             out.push((b0 & 7) * 262144
@@ -2611,6 +2641,18 @@ fn gfx_transform_apply(t: &GfxTransform, x: Int, y: Int) -> (Int, Int) {
     return (gfx_div_round(t.a * x + t.c * y, 1000) + t.tx,
             gfx_div_round(t.b * x + t.d * y, 1000) + t.ty);
 }
+// Milli-pixel twin (closure54-c): bitmap inverse mapping needs
+// destination pixel centres and source extent coordinates, not
+// whole-pixel texel centres. A 2x2 bitmap scaled 2x used to
+// cover only 3x3 destination pixels because its bounds were the
+// transformed texel centres (1,1) instead of the extent (2,2).
+fn gfx_transform_apply_milli(t: &GfxTransform, x_milli: Int,
+                             y_milli: Int) -> (Int, Int) {
+    return (gfx_div_round(t.a * x_milli + t.c * y_milli, 1000)
+                + t.tx * 1000,
+            gfx_div_round(t.b * x_milli + t.d * y_milli, 1000)
+                + t.ty * 1000);
+}
 // Composition: apply `inner` first, then `outer`.
 fn gfx_transform_compose(outer: &GfxTransform,
                          inner: &GfxTransform) -> GfxTransform {
@@ -2755,9 +2797,16 @@ fn gfx_path_flatten(p: &GfxPath) -> (List<Int>, List<Int>) {
             i = i + 3;
         } else if kind == GFX_PATH_LINE {
             if !have {
-                starts.push(0);
-                pts.push(0);
-                pts.push(0);
+                // Implicit subpath start at the current point
+                // (closure52-c): (0,0) before any move, the
+                // closed subpath's start after a close. The old
+                // code hardcoded (0,0) here and never started a
+                // new subpath after close at all, so a line
+                // after close was joined to the previous
+                // subpath in fill/contains/length.
+                starts.push(pts.len() / 2);
+                pts.push(cx);
+                pts.push(cy);
                 have = true;
             }
             cx = p.segs[i + 1];
@@ -2766,6 +2815,12 @@ fn gfx_path_flatten(p: &GfxPath) -> (List<Int>, List<Int>) {
             pts.push(cy);
             i = i + 3;
         } else if kind == GFX_PATH_QUAD {
+            if !have {
+                starts.push(pts.len() / 2);
+                pts.push(cx);
+                pts.push(cy);
+                have = true;
+            }
             let qx = p.segs[i + 1];
             let qy = p.segs[i + 2];
             let ex = p.segs[i + 3];
@@ -2791,6 +2846,12 @@ fn gfx_path_flatten(p: &GfxPath) -> (List<Int>, List<Int>) {
             cy = ey;
             i = i + 5;
         } else if kind == GFX_PATH_CUBIC {
+            if !have {
+                starts.push(pts.len() / 2);
+                pts.push(cx);
+                pts.push(cy);
+                have = true;
+            }
             let c1x = p.segs[i + 1];
             let c1y = p.segs[i + 2];
             let c2x = p.segs[i + 3];
@@ -2831,6 +2892,9 @@ fn gfx_path_flatten(p: &GfxPath) -> (List<Int>, List<Int>) {
                 cx = sx;
                 cy = sy;
             }
+            // The next drawing segment opens a fresh subpath
+            // at the closed start point (canvas semantics).
+            have = false;
             i = i + 1;
         }
     }
@@ -2871,7 +2935,11 @@ fn gfx_path_bounds(p: &GfxPath) -> (Int, Int, Int, Int) {
 // lengths, integer sqrt per segment).
 fn gfx_path_length(p: &GfxPath) -> Int {
     let (pts, starts) = gfx_path_flatten(p);
-    var total = 0;
+    // Accumulate in milli-pixels and round once (closure52-c):
+    // rounding each segment made 100 diagonal (1,1) steps read
+    // 100 instead of 141 -- every many-small-segment curve
+    // (flattened circles, dash patterns) read short.
+    var total_milli = 0;
     var i = 1;
     while i * 2 + 1 < pts.len() {
         var is_start = false;
@@ -2885,12 +2953,12 @@ fn gfx_path_length(p: &GfxPath) -> Int {
         if !is_start {
             let dx = pts[i * 2] - pts[(i - 1) * 2];
             let dy = pts[i * 2 + 1] - pts[(i - 1) * 2 + 1];
-            total = total + gfx_div_round(
-                gfx_isqrt((dx * dx + dy * dy) * 1000000), 1000);
+            total_milli = total_milli
+                + gfx_isqrt((dx * dx + dy * dy) * 1000000);
         }
         i = i + 1;
     }
-    return total;
+    return gfx_div_round(total_milli, 1000);
 }
 const GFX_FILL_NONZERO: Int = 0;
 const GFX_FILL_EVEN_ODD: Int = 1;
@@ -2974,8 +3042,10 @@ fn gfx_max_int(a: Int, b: Int) -> Int {
 }
 // Scanline fill of a path with a solid colour and alpha. The scan
 // box clips to the canvas first, so off-canvas paths cost nothing.
-// Flattened once (closure50-c, see gfx_path_contains_flat); the
-// hard-edged pixels are exactly the old ones.
+// Flattened once (closure50-c, see gfx_path_contains_flat).
+// Pixel-centre sampling (closure54-c): testing the pixel corner
+// made a 10x10 rect path fill 11x11=121 pixels, one row and
+// column more than the AA fill of the same path.
 fn gfx_fill_path(canvas: &mut GfxCanvas, p: &GfxPath, color: Int,
                  alpha: Int, rule: Int) -> Unit {
     let (pts, starts) = gfx_path_flatten(p);
@@ -2994,16 +3064,16 @@ fn gfx_fill_path(canvas: &mut GfxCanvas, p: &GfxPath, color: Int,
         if pts[i + 1] > max_y { max_y = pts[i + 1]; }
         i = i + 2;
     }
-    var y0 = gfx_max_int(min_y, 0);
+    var y0 = gfx_max_int(min_y - 1, 0);
     var y1 = gfx_min_int(max_y, canvas.h - 1);
-    var x0 = gfx_max_int(min_x, 0);
+    var x0 = gfx_max_int(min_x - 1, 0);
     var x1 = gfx_min_int(max_x, canvas.w - 1);
     var y = y0;
     while y <= y1 {
         var x = x0;
         while x <= x1 {
-            if gfx_path_contains_flat(&pts, &starts, x * 1000,
-                                      y * 1000, rule) {
+            if gfx_path_contains_flat(&pts, &starts, x * 1000 + 500,
+                                      y * 1000 + 500, rule) {
                 canvas.blend_pixel(x, y, color, alpha);
             }
             x = x + 1;
@@ -3750,12 +3820,16 @@ fn gfx_draw_arc_aa(canvas: &mut GfxCanvas, cx: Int, cy: Int,
     let sweep = gfx_clamp_int(sweep_milli_deg, 0 - 360000,
                               360000);
     let full = sweep >= 360000 || sweep <= 0 - 360000;
-    let ex0 = cx + r * gfx_cos_milli(start_milli_deg) / 1000;
-    let ey0 = cy + r * gfx_sin_milli(start_milli_deg) / 1000;
-    let ex1 = cx + r * gfx_cos_milli(start_milli_deg + sweep)
-        / 1000;
-    let ey1 = cy + r * gfx_sin_milli(start_milli_deg + sweep)
-        / 1000;
+    // Endpoints in milli-pixels (closure53-c): whole-pixel
+    // truncation toward zero shifted each round cap centre
+    // by up to a pixel, so a cap could sit visibly off the
+    // arc it terminates. The pie fill already used milli.
+    let ex0 = cx * 1000 + r * gfx_cos_milli(start_milli_deg);
+    let ey0 = cy * 1000 + r * gfx_sin_milli(start_milli_deg);
+    let ex1 = cx * 1000
+        + r * gfx_cos_milli(start_milli_deg + sweep);
+    let ey1 = cy * 1000
+        + r * gfx_sin_milli(start_milli_deg + sweep);
     let pad = r + thickness / 2 + 2;
     var y = gfx_max_int(cy - pad, 0);
     let y_end = gfx_min_int(cy + pad, canvas.h - 1);
@@ -3783,12 +3857,12 @@ fn gfx_draw_arc_aa(canvas: &mut GfxCanvas, cx: Int, cy: Int,
                     inside = rel >= 360000 + sweep;
                 }
                 if !inside {
-                    let d0 = gfx_isqrt((x - ex0) * (x - ex0)
-                        * 1000000 + (y - ey0) * (y - ey0)
-                        * 1000000);
-                    let d1 = gfx_isqrt((x - ex1) * (x - ex1)
-                        * 1000000 + (y - ey1) * (y - ey1)
-                        * 1000000);
+                    let d0 = gfx_isqrt(
+                        (x * 1000 - ex0) * (x * 1000 - ex0)
+                        + (y * 1000 - ey0) * (y * 1000 - ey0));
+                    let d1 = gfx_isqrt(
+                        (x * 1000 - ex1) * (x * 1000 - ex1)
+                        + (y * 1000 - ey1) * (y * 1000 - ey1));
                     d = gfx_min_int(d0, d1);
                 }
             }
@@ -3895,13 +3969,27 @@ fn gfx_draw_ellipse_aa(canvas: &mut GfxCanvas, cx: Int,
         return;
     }
     if rx == 0 {
-        gfx_draw_line_aa(canvas, cx, cy - ry, cx, cy + ry,
-                         color);
+        // Degenerate axis honours alpha (closure55-c):
+        // the AA line has no alpha, so a translucent
+        // ellipse outline painted opaque (centre pixel
+        // 0 instead of the 128 blend).
+        if alpha >= 255 {
+            gfx_draw_line_aa(canvas, cx, cy - ry, cx, cy + ry,
+                             color);
+        } else {
+            gfx_draw_line_alpha(canvas, cx, cy - ry, cx,
+                                cy + ry, color, alpha, 1);
+        }
         return;
     }
     if ry == 0 {
-        gfx_draw_line_aa(canvas, cx - rx, cy, cx + rx, cy,
-                         color);
+        if alpha >= 255 {
+            gfx_draw_line_aa(canvas, cx - rx, cy, cx + rx, cy,
+                             color);
+        } else {
+            gfx_draw_line_alpha(canvas, cx - rx, cy, cx + rx,
+                                cy, color, alpha, 1);
+        }
         return;
     }
     let rmin = gfx_min_int(rx, ry);
@@ -3912,8 +4000,8 @@ fn gfx_draw_ellipse_aa(canvas: &mut GfxCanvas, cx: Int,
     while y <= y_end {
         var x = x_lo;
         while x <= x_hi {
-            let qx = (x - cx) * 1000 / rx;
-            let qy = (y - cy) * 1000 / ry;
+            let qx = gfx_div_round((x - cx) * 1000, rx);
+            let qy = gfx_div_round((y - cy) * 1000, ry);
             let q = gfx_isqrt(qx * qx + qy * qy);
             var off = (q - 1000) * rmin;
             if off < 0 {
@@ -4310,11 +4398,23 @@ fn gfx_fill_ellipse_aa(canvas: &mut GfxCanvas, cx: Int, cy: Int,
         return;
     }
     if rx == 0 {
-        gfx_draw_line_aa(canvas, cx, cy - ry, cx, cy + ry, color);
+        if alpha >= 255 {
+            gfx_draw_line_aa(canvas, cx, cy - ry, cx, cy + ry,
+                             color);
+        } else {
+            gfx_draw_line_alpha(canvas, cx, cy - ry, cx,
+                                cy + ry, color, alpha, 1);
+        }
         return;
     }
     if ry == 0 {
-        gfx_draw_line_aa(canvas, cx - rx, cy, cx + rx, cy, color);
+        if alpha >= 255 {
+            gfx_draw_line_aa(canvas, cx - rx, cy, cx + rx, cy,
+                             color);
+        } else {
+            gfx_draw_line_alpha(canvas, cx - rx, cy, cx + rx,
+                                cy, color, alpha, 1);
+        }
         return;
     }
     var y = cy - ry - 1;
@@ -4331,8 +4431,8 @@ fn gfx_fill_ellipse_aa(canvas: &mut GfxCanvas, cx: Int, cy: Int,
         while x <= x_end {
             let dx = x - cx;
             // q in per-mille: sqrt((dx*1000/rx)^2 + ...).
-            let qx = dx * 1000 / rx;
-            let qy = dy * 1000 / ry;
+            let qx = gfx_div_round(dx * 1000, rx);
+            let qy = gfx_div_round(dy * 1000, ry);
             let q = gfx_isqrt(qx * qx + qy * qy);
             let eff = gfx_cov_alpha(
                 500 - (q - 1000) * rmin, alpha);
@@ -4425,6 +4525,14 @@ fn gfx_blit_scaled_smooth(canvas: &mut GfxCanvas, src: &GfxCanvas,
     var x_hi = dw;
     if dx + dw > canvas.w { x_hi = canvas.w - dx; }
     let box = dw <= src.w && dh <= src.h;
+    // Mixed scale (closure55-c): down on one axis, up on
+    // the other fell into the bilinear branch, so the
+    // downscaled axis point-sampled and aliased (an
+    // 8x1 strip [0,0,0,255,...] drawn 2x4 read 0/255
+    // instead of the area averages 64/255). Per-axis
+    // resample weights (box down, tent up) compose.
+    let mixed = (dw < src.w && dh > src.h)
+        || (dw > src.w && dh < src.h);
     while y < y_end {
         var x = x_lo;
         while x < x_hi {
@@ -4432,7 +4540,27 @@ fn gfx_blit_scaled_smooth(canvas: &mut GfxCanvas, src: &GfxCanvas,
             var gsum = 0;
             var bsum = 0;
             var wsum = 0;
-            if box {
+            if mixed {
+                let xw = gfx_resample_weights(x, dw, src.w);
+                let yw = gfx_resample_weights(y, dh, src.h);
+                var j = 0;
+                while j < yw.1.len() {
+                    var i2 = 0;
+                    while i2 < xw.1.len() {
+                        let c = src.pixels[
+                            (yw.0 + j) * src.w + xw.0 + i2];
+                        if c != transparent {
+                            let wgt = xw.1[i2] * yw.1[j] / 1000;
+                            rsum = rsum + gfx_red_of(c) * wgt;
+                            gsum = gsum + gfx_green_of(c) * wgt;
+                            bsum = bsum + gfx_blue_of(c) * wgt;
+                            wsum = wsum + wgt;
+                        }
+                        i2 = i2 + 1;
+                    }
+                    j = j + 1;
+                }
+            } else if box {
                 // Source rect for this dst pixel, milli-px.
                 let sx0 = x * src.w * 1000 / dw;
                 let sx1 = (x + 1) * src.w * 1000 / dw;
@@ -4681,8 +4809,25 @@ fn gfx_gradient_sample_eased(g: &GfxGradient, t_mille: Int,
         return (GFX_BLACK, 255);
     }
     let t = gfx_clamp_int(t_mille, 0, 1000);
-    if t <= g.stops[0] {
+    if t < g.stops[0] {
         return (g.stops[1], g.stops[2]);
+    }
+    // Hard stop (closure52-c): two stops at one position are
+    // an instant colour change, and at exactly that position
+    // the later stop wins (CSS). The old t <= p1 segment test
+    // returned the earlier colour at the stop itself, so a
+    // red-to-blue hard stop at 500 sampled red at 500 and the
+    // boundary pixel of every hard-stop fill was wrong.
+    var hi = 0;
+    var hard = 0 - 1;
+    while hi < g.stops.len() {
+        if g.stops[hi] == t {
+            hard = hi;
+        }
+        hi = hi + 3;
+    }
+    if hard >= 0 {
+        return (g.stops[hard + 1], g.stops[hard + 2]);
     }
     var i = 0;
     while i + 3 < g.stops.len() {
@@ -4819,30 +4964,43 @@ fn gfx_fill_rect_gradient(canvas: &mut GfxCanvas, x: Int, y: Int,
 fn gfx_fill_circle_gradient(canvas: &mut GfxCanvas, cx: Int,
                             cy: Int, r: Int,
                             g: &GfxGradient) -> Unit {
-    var yy = cy - r;
+    if r < 0 {
+        return;
+    }
+    // Anti-aliased rim (closure54-c): the integer
+    // dx*dx+dy*dy <= r*r test had zero partial-coverage
+    // pixels, unlike the AA circle and rounded-rect gradient
+    // fills, so a gradient disc staircased against its card.
+    // Coverage scales the sampled alpha exactly as there.
+    var yy = cy - r - 1;
     if yy < 0 {
         yy = 0;
     }
-    var y_end = cy + r;
+    var y_end = cy + r + 1;
     if y_end >= canvas.h {
         y_end = canvas.h - 1;
     }
     while yy <= y_end {
-        var xx = cx - r;
+        var xx = cx - r - 1;
         if xx < 0 {
             xx = 0;
         }
-        var x_end = cx + r;
+        var x_end = cx + r + 1;
         if x_end >= canvas.w {
             x_end = canvas.w - 1;
         }
         while xx <= x_end {
             let dx = xx - cx;
             let dy = yy - cy;
-            if dx * dx + dy * dy <= r * r {
+            let dist = gfx_isqrt((dx * dx + dy * dy) * 1000000);
+            let cov = gfx_clamp_int(500 - (dist - r * 1000), 0, 1000);
+            if cov > 0 {
                 let sample = gfx_gradient_sample(
                     g, gfx_gradient_t_at_pixel(g, xx, yy));
-                canvas.blend_pixel(xx, yy, sample.0, sample.1);
+                let eff = (sample.1 * cov + 500) / 1000;
+                if eff > 0 {
+                    canvas.blend_pixel(xx, yy, sample.0, eff);
+                }
             }
             xx = xx + 1;
         }
@@ -4925,8 +5083,30 @@ fn gfx_brush_gradient(g: GfxGradient) -> GfxBrush {
 }
 fn gfx_brush_sample(b: &GfxBrush, x: Int, y: Int) -> (Int, Int) {
     if b.kind == GFX_BRUSH_GRADIENT {
-        return gfx_gradient_sample(&b.gradient,
-                                   gfx_gradient_t_at(&b.gradient, x, y));
+        // Brush opacity multiplies the gradient alpha
+        // (closure55-c): a gradient brush set to alpha
+        // 128 sampled 255, so translucent gradient fills
+        // painted opaque while solid brushes honoured it.
+        let sample = gfx_gradient_sample(
+            &b.gradient, gfx_gradient_t_at(&b.gradient, x, y));
+        return (sample.0, gfx_alpha_mul(sample.1, b.alpha));
+    }
+    return (b.color, b.alpha);
+}
+// Brush colour at a pixel centre (closure53-c): fill loops
+// pass pixel indices, and sampling the gradient at the
+// integer corner shifted brush fills half a pixel against
+// gfx_fill_rect_gradient (a 0..100 black-to-white brush
+// fill read 0/252 at the ends where the gradient fill read
+// the area-centre 1/254). gfx_brush_sample keeps point
+// semantics.
+fn gfx_brush_sample_pixel(b: &GfxBrush, x: Int,
+                          y: Int) -> (Int, Int) {
+    if b.kind == GFX_BRUSH_GRADIENT {
+        let sample = gfx_gradient_sample(
+            &b.gradient,
+            gfx_gradient_t_at_pixel(&b.gradient, x, y));
+        return (sample.0, gfx_alpha_mul(sample.1, b.alpha));
     }
     return (b.color, b.alpha);
 }
@@ -4954,7 +5134,7 @@ fn gfx_fill_rect_brush(canvas: &mut GfxCanvas, x: Int, y: Int,
             x_end = canvas.w;
         }
         while xx < x_end {
-            let sample = gfx_brush_sample(b, xx, yy);
+            let sample = gfx_brush_sample_pixel(b, xx, yy);
             canvas.blend_pixel(xx, yy, sample.0, sample.1);
             xx = xx + 1;
         }
@@ -4980,7 +5160,17 @@ struct GfxShader {
 // Catalog function: createShader.
 fn createShader(kind: Int, color_a: Int, color_b: Int,
                 cell: Int) -> GfxShader {
-    var gradient = gfx_gradient_linear(0, 0, 100, 0);
+    // A radial shader is radial (closure53-c): it used to
+    // build the same linear gradient as GFX_SHADER_LINEAR,
+    // so sample(0, 100) read color_a (black) where a radial
+    // ramp centred at the origin with radius `cell` must
+    // read color_b. `cell` is the radius here, the cell
+    // size for checker/stripes.
+    var gradient = if kind == GFX_SHADER_RADIAL {
+        gfx_gradient_radial(0, 0, gfx_max_int(cell, 1))
+    } else {
+        gfx_gradient_linear(0, 0, 100, 0)
+    };
     gfx_gradient_add_stop(&mut gradient, 0, color_a, 255);
     gfx_gradient_add_stop(&mut gradient, 1000, color_b, 255);
     return GfxShader {
@@ -5005,10 +5195,27 @@ fn gfx_shader_sample(s: &GfxShader, x: Int, y: Int) -> (Int, Int) {
         return (s.color_b, s.alpha);
     }
     if s.kind == GFX_SHADER_LINEAR || s.kind == GFX_SHADER_RADIAL {
-        return gfx_gradient_sample(
+        // Shader opacity multiplies gradient alpha too
+        // (closure55-c), as checker/stripes already did.
+        let sample = gfx_gradient_sample(
             &s.gradient, gfx_gradient_t_at(&s.gradient, x, y));
+        return (sample.0, gfx_alpha_mul(sample.1, s.alpha));
     }
     return (s.color_a, s.alpha);
+}
+// Shader colour at a pixel centre, for fill loops (see
+// gfx_brush_sample_pixel): gradient shaders sample the
+// pixel area centre; checker/stripes cells are unchanged
+// by the half-pixel offset.
+fn gfx_shader_sample_pixel(s: &GfxShader, x: Int,
+                           y: Int) -> (Int, Int) {
+    if s.kind == GFX_SHADER_LINEAR || s.kind == GFX_SHADER_RADIAL {
+        let sample = gfx_gradient_sample(
+            &s.gradient,
+            gfx_gradient_t_at_pixel(&s.gradient, x, y));
+        return (sample.0, gfx_alpha_mul(sample.1, s.alpha));
+    }
+    return gfx_shader_sample(s, x, y);
 }
 fn gfx_floor_div(a: Int, b: Int) -> Int {
     var q = a / b;
@@ -5037,7 +5244,7 @@ fn gfx_fill_rect_shader(canvas: &mut GfxCanvas, x: Int, y: Int,
             x_end = canvas.w;
         }
         while xx < x_end {
-            let sample = gfx_shader_sample(s, xx, yy);
+            let sample = gfx_shader_sample_pixel(s, xx, yy);
             canvas.blend_pixel(xx, yy, sample.0, sample.1);
             xx = xx + 1;
         }
@@ -5355,10 +5562,14 @@ fn drawImage(canvas: &mut GfxCanvas, bitmap: &GfxBitmap, dx: Int,
         return;
     }
     while yy < y_end {
-        let v = if dh > 1 { yy * 1000 / (dh - 1) } else { 0 };
+        // Destination pixel centres (closure54-c): the old
+        // yy/(dh-1) endpoint mapping sampled u=0 for a 1px
+        // draw (the corner texel of a 3-texel bitmap instead
+        // of its centre) and truncated every other step.
+        let v = gfx_div_round((2 * yy + 1) * 500, dh);
         var xx = x_lo;
         while xx < x_hi {
-            let u = if dw > 1 { xx * 1000 / (dw - 1) } else { 0 };
+            let u = gfx_div_round((2 * xx + 1) * 500, dw);
             let sample = gfx_bitmap_sample(bitmap, u, v, wrap, filter);
             let alpha = gfx_alpha_mul(sample.1, opacity);
             canvas.blend_pixel(dx + xx, dy + yy, sample.0, alpha);
@@ -5385,19 +5596,27 @@ fn gfx_draw_bitmap_transformed(canvas: &mut GfxCanvas,
     if bw <= 0 || bh <= 0 {
         return false;
     }
-    // Transformed corners bound the destination scan box.
-    let c0 = gfx_transform_apply(transform, 0, 0);
-    let c1 = gfx_transform_apply(transform, bw - 1, 0);
-    let c2 = gfx_transform_apply(transform, 0, bh - 1);
-    let c3 = gfx_transform_apply(transform, bw - 1, bh - 1);
-    var min_x = gfx_min_int(gfx_min_int(c0.0, c1.0),
-                            gfx_min_int(c2.0, c3.0));
-    var max_x = gfx_max_int(gfx_max_int(c0.0, c1.0),
-                            gfx_max_int(c2.0, c3.0));
-    var min_y = gfx_min_int(gfx_min_int(c0.1, c1.1),
-                            gfx_min_int(c2.1, c3.1));
-    var max_y = gfx_max_int(gfx_max_int(c0.1, c1.1),
-                            gfx_max_int(c2.1, c3.1));
+    // Transformed extent corners bound the destination scan
+    // box (closure54-c): bounding by texel centres (bw-1,
+    // bh-1) shrank a 2x2 bitmap at 2x to 3x3 destination
+    // pixels; the bitmap extent is (bw, bh).
+    let c0 = gfx_transform_apply_milli(transform, 0, 0);
+    let c1 = gfx_transform_apply_milli(transform, bw * 1000, 0);
+    let c2 = gfx_transform_apply_milli(transform, 0, bh * 1000);
+    let c3 = gfx_transform_apply_milli(transform, bw * 1000,
+                                       bh * 1000);
+    var min_x = gfx_floor_div(
+        gfx_min_int(gfx_min_int(c0.0, c1.0),
+                    gfx_min_int(c2.0, c3.0)), 1000);
+    var max_x = gfx_ceil_div1000(
+        gfx_max_int(gfx_max_int(c0.0, c1.0),
+                    gfx_max_int(c2.0, c3.0))) - 1;
+    var min_y = gfx_floor_div(
+        gfx_min_int(gfx_min_int(c0.1, c1.1),
+                    gfx_min_int(c2.1, c3.1)), 1000);
+    var max_y = gfx_ceil_div1000(
+        gfx_max_int(gfx_max_int(c0.1, c1.1),
+                    gfx_max_int(c2.1, c3.1))) - 1;
     if min_x < 0 {
         min_x = 0;
     }
@@ -5414,17 +5633,23 @@ fn gfx_draw_bitmap_transformed(canvas: &mut GfxCanvas,
     while y <= max_y {
         var x = min_x;
         while x <= max_x {
-            let src = gfx_transform_apply(&inv, x, y);
-            if src.0 >= 0 && src.0 < bw && src.1 >= 0 && src.1 < bh {
+            // Inverse-map the destination pixel centre into
+            // source extent coordinates, then convert to the
+            // texel-centre UV convention gfx_bitmap_sample
+            // uses (u=0 first centre, u=1000 last centre).
+            let src = gfx_transform_apply_milli(
+                &inv, x * 1000 + 500, y * 1000 + 500);
+            if src.0 >= 0 && src.0 < bw * 1000
+                && src.1 >= 0 && src.1 < bh * 1000 {
                 let u = if bw > 1 {
-                    src.0 * 1000 / (bw - 1)
+                    gfx_div_round(src.0 - 500, bw - 1)
                 } else {
-                    0
+                    500
                 };
                 let v = if bh > 1 {
-                    src.1 * 1000 / (bh - 1)
+                    gfx_div_round(src.1 - 500, bh - 1)
                 } else {
-                    0
+                    500
                 };
                 let sample = gfx_bitmap_sample(bitmap, u, v,
                                                GFX_WRAP_CLAMP, filter);
@@ -5552,7 +5777,11 @@ fn gfx_rect_intersect(a: &GfxRect, b: &GfxRect) -> GfxRect {
     let x1 = gfx_min_int(a.x + a.w, b.x + b.w);
     let y1 = gfx_min_int(a.y + a.h, b.y + b.h);
     if x1 <= x0 || y1 <= y0 {
-        return gfx_rect_new(0, 0, 0, 0);
+        // Keep the empty rect where the overlap would have
+        // been (closure54-c): returning (0,0) moved a dirty
+        // rect to the origin, so a later union painted the
+        // wrong corner of the screen.
+        return gfx_rect_new(x0, y0, 0, 0);
     }
     return gfx_rect_new(x0, y0, x1 - x0, y1 - y0);
 }
@@ -5560,6 +5789,12 @@ fn gfx_rect_contains(r: &GfxRect, x: Int, y: Int) -> Bool {
     return x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h;
 }
 fn gfx_rect_expand(r: &GfxRect, amount: Int) -> GfxRect {
+    // An empty rect stays empty (closure54-c): expanding a
+    // 0x0 dirty rect by 5 resurrected it as 10x10 of phantom
+    // damage.
+    if gfx_rect_is_empty(r) {
+        return gfx_rect_new(r.x, r.y, 0, 0);
+    }
     return gfx_rect_new(r.x - amount, r.y - amount,
                         r.w + 2 * amount, r.h + 2 * amount);
 }
@@ -5744,14 +5979,17 @@ fn gfx_should_render(stats: &GfxFrameStats, now_ms: Int,
         return true;
     }
     let hz = gfx_clamp_int(vsync_hz, 1, 480);
-    let interval = 1000 / hz;
-    return now_ms - stats.last_begin_ms >= interval;
+    // Exact interval (closure51-c): 1000/60 truncated to 16ms
+    // rendered at 62.5fps against a 60Hz vsync (144Hz: 6ms
+    // instead of 6.94). Compare in scaled time instead.
+    return (now_ms - stats.last_begin_ms) * hz >= 1000;
 }
 fn gfx_frame_fps_mille(stats: &GfxFrameStats) -> Int {
     if stats.frame_no <= 0 || stats.total_ms <= 0 {
         return 0;
     }
-    return stats.frame_no * 1000000 / stats.total_ms;
+    return gfx_div_round(stats.frame_no * 1000000,
+                         stats.total_ms);
 }
 
 // --- Rendering context: transform/clip stack + frame lifecycle ---
@@ -5767,6 +6005,7 @@ struct GfxContext {
     paint: GfxPaint,
     saved_transforms: List<GfxTransform>,
     saved_clips: List<GfxRect>,
+    saved_paints: List<GfxPaint>,
     stats: GfxFrameStats,
     in_frame: Bool,
     frame_begin_ms: Int,
@@ -5780,6 +6019,7 @@ fn gfx_context_new(w: Int, h: Int, bg: Int) -> GfxContext {
         paint: gfx_paint_new(GFX_BLACK),
         saved_transforms: [],
         saved_clips: [],
+        saved_paints: [],
         stats: gfx_frame_stats_new(),
         in_frame: false,
         frame_begin_ms: 0,
@@ -5789,6 +6029,11 @@ fn gfx_context_new(w: Int, h: Int, bg: Int) -> GfxContext {
 fn gfx_context_save(ctx: &mut GfxContext) -> Unit {
     ctx.saved_transforms.push(ctx.transform);
     ctx.saved_clips.push(ctx.clip);
+    // The paint is part of the saved state (closure53-c):
+    // save/red/blue/restore used to keep drawing blue, so a
+    // scoped colour change leaked into everything after it
+    // -- the exact leak save/restore exists to prevent.
+    ctx.saved_paints.push(ctx.paint);
 }
 fn gfx_context_restore(ctx: &mut GfxContext) -> Bool {
     match ctx.saved_transforms.pop() {
@@ -5802,6 +6047,13 @@ fn gfx_context_restore(ctx: &mut GfxContext) -> Bool {
     match ctx.saved_clips.pop() {
         Some(c) => {
             ctx.clip = c;
+        },
+        None => {
+        },
+    };
+    match ctx.saved_paints.pop() {
+        Some(paint) => {
+            ctx.paint = paint;
         },
         None => {
         },
@@ -5831,12 +6083,33 @@ fn gfx_context_rotate(ctx: &mut GfxContext,
 // space (its transformed bounds are what clips, conservatively).
 fn gfx_context_clip_rect(ctx: &mut GfxContext, x: Int, y: Int,
                          w: Int, h: Int) -> Unit {
+    // A non-positive size clips to nothing (closure54-c):
+    // bounding all four corners turned a -20x-10 clip into
+    // the mirrored +20x+10 rect, so "clip away" painted.
+    if w <= 0 || h <= 0 {
+        let origin = gfx_transform_apply(&ctx.transform, x, y);
+        ctx.clip = gfx_rect_intersect(
+            &ctx.clip, &gfx_rect_new(origin.0, origin.1, 0, 0));
+        return;
+    }
+    // All four corners (closure53-c): the diagonal pair
+    // alone does not bound a rotated rect -- a 100x10 clip
+    // rotated 45 degrees read x 0..64 where the true bounds
+    // are x -7..71, so the "conservative" clip cut the
+    // shape it was meant to contain.
     let c0 = gfx_transform_apply(&ctx.transform, x, y);
-    let c1 = gfx_transform_apply(&ctx.transform, x + w, y + h);
-    let rect = gfx_rect_new(gfx_min_int(c0.0, c1.0),
-                            gfx_min_int(c0.1, c1.1),
-                            gfx_abs_mille(c1.0 - c0.0),
-                            gfx_abs_mille(c1.1 - c0.1));
+    let c1 = gfx_transform_apply(&ctx.transform, x + w, y);
+    let c2 = gfx_transform_apply(&ctx.transform, x, y + h);
+    let c3 = gfx_transform_apply(&ctx.transform, x + w, y + h);
+    let x0 = gfx_min_int(gfx_min_int(c0.0, c1.0),
+                         gfx_min_int(c2.0, c3.0));
+    let y0 = gfx_min_int(gfx_min_int(c0.1, c1.1),
+                         gfx_min_int(c2.1, c3.1));
+    let x1 = gfx_max_int(gfx_max_int(c0.0, c1.0),
+                         gfx_max_int(c2.0, c3.0));
+    let y1 = gfx_max_int(gfx_max_int(c0.1, c1.1),
+                         gfx_max_int(c2.1, c3.1));
+    let rect = gfx_rect_new(x0, y0, x1 - x0, y1 - y0);
     ctx.clip = gfx_rect_intersect(&ctx.clip, &rect);
 }
 fn gfx_context_note_draw(ctx: &mut GfxContext, bounds: &GfxRect) -> Unit {
@@ -5888,6 +6161,14 @@ fn gfx_context_pixel(ctx: &mut GfxContext, x: Int, y: Int,
 fn gfx_context_fill_rect(ctx: &mut GfxContext, x: Int, y: Int,
                          w: Int, h: Int, color: Int,
                          alpha: Int) -> Unit {
+    if w <= 0 || h <= 0 {
+        // Empty, not mirrored (closure54-c): corner-bounding
+        // drew a -20x-10 rect as +20x+10 (200 ink pixels).
+        let origin = gfx_transform_apply(&ctx.transform, x, y);
+        gfx_context_note_draw(
+            ctx, &gfx_rect_new(origin.0, origin.1, 0, 0));
+        return;
+    }
     let c0 = gfx_transform_apply(&ctx.transform, x, y);
     let c1 = gfx_transform_apply(&ctx.transform, x + w, y);
     let c2 = gfx_transform_apply(&ctx.transform, x, y + h);
@@ -5947,10 +6228,14 @@ fn drawLine(ctx: &mut GfxContext, x0: Int, y0: Int, x1: Int,
             y1: Int) -> Unit {
     let a = gfx_transform_apply(&ctx.transform, x0, y0);
     let b = gfx_transform_apply(&ctx.transform, x1, y1);
-    let bounds = gfx_rect_new(gfx_min_int(a.0, b.0),
-                              gfx_min_int(a.1, b.1),
-                              gfx_abs_mille(b.0 - a.0) + 1,
-                              gfx_abs_mille(b.1 - a.1) + 1);
+    // Dirty bounds include the stroke (closure54-c): a
+    // width-11 line reported h=1, so a presenter blitting
+    // the dirty rect left most of the stroke stale.
+    let pad = gfx_max_int(ctx.paint.stroke_width, 1) / 2;
+    let bounds = gfx_rect_new(gfx_min_int(a.0, b.0) - pad,
+                              gfx_min_int(a.1, b.1) - pad,
+                              gfx_abs_mille(b.0 - a.0) + 1 + 2 * pad,
+                              gfx_abs_mille(b.1 - a.1) + 1 + 2 * pad);
     gfx_context_note_draw(ctx, &bounds);
     gfx_draw_line_thick_aa_clipped(
         &mut ctx.canvas, a.0, a.1, b.0, b.1, ctx.paint.color,
@@ -5960,6 +6245,14 @@ fn drawLine(ctx: &mut GfxContext, x0: Int, y0: Int, x1: Int,
 // Catalog function: drawRect (paint style decides fill/stroke).
 fn drawRect(ctx: &mut GfxContext, x: Int, y: Int, w: Int,
             h: Int) -> Unit {
+    if w <= 0 || h <= 0 {
+        // Empty rect draws nothing in either style
+        // (closure54-c); the stroke path mirrored it.
+        let origin = gfx_transform_apply(&ctx.transform, x, y);
+        gfx_context_note_draw(
+            ctx, &gfx_rect_new(origin.0, origin.1, 0, 0));
+        return;
+    }
     if ctx.paint.style == GFX_PAINT_FILL
         || ctx.paint.style == GFX_PAINT_FILL_STROKE {
         gfx_context_fill_rect(ctx, x, y, w, h, ctx.paint.color,
@@ -6017,6 +6310,9 @@ fn drawRect(ctx: &mut GfxContext, x: Int, y: Int, w: Int,
 // ignoring the y scale entirely.
 fn drawCircle(ctx: &mut GfxContext, cx: Int, cy: Int,
               r: Int) -> Unit {
+    if r < 0 {
+        return;
+    }
     let centre = gfx_transform_apply(&ctx.transform, cx, cy);
     let edge_x = gfx_transform_apply(&ctx.transform, cx + r, cy);
     let edge_y = gfx_transform_apply(&ctx.transform, cx, cy + r);
@@ -6026,8 +6322,21 @@ fn drawCircle(ctx: &mut GfxContext, cx: Int, cy: Int,
     let ry = gfx_isqrt((edge_y.0 - centre.0)
         * (edge_y.0 - centre.0)
         + (edge_y.1 - centre.1) * (edge_y.1 - centre.1));
-    let bounds = gfx_rect_new(centre.0 - rx, centre.1 - ry,
-                              2 * rx + 1, 2 * ry + 1);
+    // A stroke thicker than the diameter paints a disc of
+    // radius t/2 (arc centre clamped to 0); dirty bounds
+    // must cover that, not just the nominal circle.
+    var bound_pad = 0;
+    if ctx.paint.style != GFX_PAINT_FILL {
+        let t0 = gfx_max_int(ctx.paint.stroke_width, 1);
+        let rmin0 = gfx_min_int(rx, ry);
+        if t0 > 2 * rmin0 {
+            bound_pad = t0 / 2 - rmin0 + 1;
+        }
+    }
+    let bounds = gfx_rect_new(centre.0 - rx - bound_pad,
+                              centre.1 - ry - bound_pad,
+                              2 * rx + 1 + 2 * bound_pad,
+                              2 * ry + 1 + 2 * bound_pad);
     gfx_context_note_draw(ctx, &bounds);
     // Draw into a scratch when the clip cuts the shape, so
     // AA coverage is composited once and clipped exactly.
@@ -6083,11 +6392,15 @@ fn drawCircle(ctx: &mut GfxContext, cx: Int, cy: Int,
         var xx = centre.0 - rx - 1;
         while xx <= centre.0 + rx + 1 {
             if gfx_rect_contains(&ctx.clip, xx, yy) {
+                // Rounded, not truncated toward zero
+                // (closure54-c): truncation made the left
+                // half of a clipped circle systematically
+                // wider than the right.
                 let qx = if rx > 0 {
-                    (xx - centre.0) * 1000 / rx
+                    gfx_div_round((xx - centre.0) * 1000, rx)
                 } else { 0 };
                 let qy = if ry > 0 {
-                    (yy - centre.1) * 1000 / ry
+                    gfx_div_round((yy - centre.1) * 1000, ry)
                 } else { 0 };
                 let q = gfx_isqrt(qx * qx + qy * qy);
                 let rmin = gfx_max_int(gfx_min_int(rx, ry), 1);
@@ -6105,7 +6418,12 @@ fn drawCircle(ctx: &mut GfxContext, cx: Int, cy: Int,
                     || ctx.paint.style
                         == GFX_PAINT_FILL_STROKE {
                     let t = gfx_max_int(ctx.paint.stroke_width, 1);
-                    var off = (q - 1000) * rmin;
+                    // Same annulus as the unclipped arc
+                    // stroke (closure54-c): ring centre at
+                    // r - t/2, so clipping a circle no
+                    // longer changes its outer radius.
+                    let ring = gfx_max_int(rmin * 1000 - t * 500, 0);
+                    var off = q * rmin - ring;
                     if off < 0 {
                         off = 0 - off;
                     }
@@ -6149,9 +6467,16 @@ fn drawPath(ctx: &mut GfxContext, path: &GfxPath) -> Unit {
         i = i + 1;
     }
     let bounds = gfx_path_bounds(&moved);
+    // Dirty bounds include stroke width and AA fringe
+    // (closure54-c): a width-11 path stroke reported h=1.
+    var pad = 1;
+    if ctx.paint.style != GFX_PAINT_FILL {
+        pad = gfx_max_int(ctx.paint.stroke_width, 1) / 2 + 1;
+    }
     gfx_context_note_draw(
-        ctx, &gfx_rect_new(bounds.0, bounds.1, bounds.2 + 1,
-                           bounds.3 + 1));
+        ctx, &gfx_rect_new(bounds.0 - pad, bounds.1 - pad,
+                           bounds.2 + 1 + 2 * pad,
+                           bounds.3 + 1 + 2 * pad));
     if ctx.paint.style == GFX_PAINT_FILL
         || ctx.paint.style == GFX_PAINT_FILL_STROKE {
         // AA fill through the clip (closure50-c): the old
@@ -10178,6 +10503,7 @@ fn gfx_font_meta(cp: Int) -> List<Int> {
 //     centred rather than anchor-based, no colour emoji).
 fn gfx_text_is_arabic(cp: Int) -> Bool {
     return (cp >= 1536 && cp <= 1791) || (cp >= 1872 && cp <= 1919)
+        || (cp >= 2208 && cp <= 2303)
         || (cp >= 64336 && cp <= 65023) || (cp >= 65136 && cp <= 65279);
 }
 // Arabic scale matched to Latin: Arabic cell is 16 units tall with
@@ -10203,7 +10529,97 @@ const GFX_BD_ET: Int = 8;
 const GFX_BD_ES: Int = 9;
 const GFX_BD_CS: Int = 10;
 const GFX_BD_BN: Int = 11;
+// Spacing marks (Unicode Mc, major Indic/SE-Asian vowel
+// signs): they belong to their base cluster (closure54-c:
+// Devanagari U+093E split from its consonant, so wrap,
+// ellipsis and editor backspace could strand it). The
+// embedded font has no Indic glyphs, so a spacing mark with
+// no glyph also takes no advance instead of a '?' width.
+fn gfx_is_spacing_mark(cp: Int) -> Bool {
+    return (cp >= 2366 && cp <= 2368)
+        || (cp >= 2377 && cp <= 2380) || cp == 2382 || cp == 2383
+        || (cp >= 2494 && cp <= 2496) || cp == 2503 || cp == 2504
+        || cp == 2507 || cp == 2508 || cp == 2519
+        || (cp >= 2622 && cp <= 2624) || cp == 2631 || cp == 2632
+        || cp == 2635 || cp == 2636
+        || cp == 2750 || cp == 2751 || cp == 2752 || cp == 2761
+        || (cp >= 2878 && cp <= 2880) || cp == 2887 || cp == 2888
+        || cp == 2891 || cp == 2892 || cp == 2903
+        || (cp >= 3006 && cp <= 3008)
+        || (cp >= 3014 && cp <= 3016)
+        || (cp >= 3018 && cp <= 3020) || cp == 3031
+        || (cp >= 3134 && cp <= 3136)
+        || (cp >= 3146 && cp <= 3148)
+        || (cp >= 3262 && cp <= 3268)
+        || (cp >= 3270 && cp <= 3272)
+        || (cp >= 3274 && cp <= 3276) || cp == 3285 || cp == 3286
+        || (cp >= 3390 && cp <= 3392)
+        || (cp >= 3398 && cp <= 3400)
+        || (cp >= 3402 && cp <= 3404) || cp == 3415
+        || cp == 3535 || cp == 3536 || cp == 3540 || cp == 3542
+        || cp == 3632 || cp == 3634 || cp == 3635 || cp == 3653
+        || cp == 4139 || cp == 4140 || cp == 4145
+        || (cp >= 4155 && cp <= 4158)
+        || cp == 6070 || (cp >= 6078 && cp <= 6085)
+        || cp == 6087 || cp == 6088;
+}
+// Virama/coeng signs: the following consonant joins the
+// same cluster (closure54-c: a conjunct split after the
+// virama, leaving half the ligature on the next line).
+fn gfx_is_virama(cp: Int) -> Bool {
+    return cp == 2381 || cp == 2509 || cp == 2637 || cp == 2765
+        || cp == 2893 || cp == 3021 || cp == 3149 || cp == 3277
+        || cp == 3405 || cp == 3530 || cp == 4153 || cp == 6090
+        || cp == 6980;
+}
+// Combining marks (Unicode Mn/Me, the major blocks): they take
+// the direction/level of their base letter (UAX #9 class NSM),
+// add no advance, and must never split from their base cluster.
+// Before closure51-c only Arabic vowel marks and U+0300..036F
+// counted, so Hebrew points were strong R (a pointed word's
+// marks anchored neutrals/numbers as if letters) and Indic/Thai
+// vowel signs were neutrals that could reorder away from their
+// base inside RTL text.
+fn gfx_is_combining_mark(cp: Int) -> Bool {
+    return (cp >= 768 && cp <= 879)
+        || (cp >= 1155 && cp <= 1161)
+        || (cp >= 1425 && cp <= 1469 && cp != 1470)
+        || cp == 1471 || cp == 1473 || cp == 1474
+        || cp == 1476 || cp == 1477 || cp == 1479
+        || (cp >= 1552 && cp <= 1562)
+        || (cp >= 1611 && cp <= 1631) || cp == 1648
+        || (cp >= 1750 && cp <= 1764)
+        || cp == 1767 || cp == 1768
+        || (cp >= 1770 && cp <= 1773)
+        || (cp >= 1840 && cp <= 1866)
+        || (cp >= 1958 && cp <= 1968)
+        || (cp >= 2027 && cp <= 2035)
+        || (cp >= 2070 && cp <= 2093)
+        || (cp >= 2137 && cp <= 2139)
+        || (cp >= 2259 && cp <= 2303)
+        || (cp >= 2362 && cp <= 2364)
+        || (cp >= 2369 && cp <= 2376) || cp == 2381
+        || (cp >= 2385 && cp <= 2391)
+        || cp == 3633 || (cp >= 3636 && cp <= 3642)
+        || (cp >= 3655 && cp <= 3662)
+        || cp == 3761 || (cp >= 3764 && cp <= 3772)
+        || (cp >= 3953 && cp <= 3966)
+        || (cp >= 4141 && cp <= 4151)
+        || (cp >= 6068 && cp <= 6099)
+        || (cp >= 8400 && cp <= 8447)
+        || (cp >= 65024 && cp <= 65039)
+        || (cp >= 127995 && cp <= 127999);
+}
 fn gfx_bidi_class(cp: Int) -> Int {
+    // Controls and soft hyphen are BN (closure54-c): bell,
+    // ESC and DEL measured and drew as '?' glyphs, and a
+    // soft hyphen was always visible even when no line
+    // break took it. BN takes no advance and draws nothing;
+    // wrap turns a taken soft-hyphen break into a hyphen.
+    if (cp < 32 && cp != 9 && cp != 10 && cp != 13)
+        || (cp >= 127 && cp <= 159) || cp == 173 {
+        return GFX_BD_BN;
+    }
     // Explicit marks (closure50-c): LRM is a strong L, RLM a
     // strong R and ALM a strong AL in UAX #9 -- they exist
     // precisely to anchor neighbouring neutrals/numbers, so
@@ -10221,20 +10637,55 @@ fn gfx_bidi_class(cp: Int) -> Int {
     if cp == 8203 || cp == 8204 || cp == 8205 || cp == 65279
         || cp == 8288
         || (cp >= 8234 && cp <= 8238)
-        || (cp >= 8294 && cp <= 8297) {
+        || (cp >= 8294 && cp <= 8297)
+        || (cp >= 917760 && cp <= 917999) {
         return GFX_BD_BN;
     }
     if cp == 32 || cp == 9 || cp == 160 {
         return GFX_BD_WS;
     }
-    if cp >= 48 && cp <= 57 {
+    if (cp >= 48 && cp <= 57)
+        || (cp >= 65296 && cp <= 65305)
+        // Decimal digits of the major Indic/SE-Asian
+        // scripts are EN (closure55-c): Devanagari,
+        // Bengali, Thai etc. fell into the strong-L
+        // script ranges below, so inside Arabic text a
+        // Hindi number anchored neutrals as a Latin word
+        // and W2/W7 never applied to it. Superscripts
+        // and vulgar fractions are EN in UAX #9 too.
+        || (cp >= 2406 && cp <= 2415)
+        || (cp >= 2534 && cp <= 2543)
+        || (cp >= 2662 && cp <= 2671)
+        || (cp >= 2790 && cp <= 2799)
+        || (cp >= 2918 && cp <= 2927)
+        || (cp >= 3046 && cp <= 3055)
+        || (cp >= 3174 && cp <= 3183)
+        || (cp >= 3302 && cp <= 3311)
+        || (cp >= 3430 && cp <= 3439)
+        || (cp >= 3664 && cp <= 3673)
+        || (cp >= 3792 && cp <= 3801)
+        || (cp >= 3872 && cp <= 3881)
+        || (cp >= 4160 && cp <= 4169)
+        || (cp >= 6112 && cp <= 6121)
+        || (cp >= 6160 && cp <= 6169)
+        || (cp >= 6470 && cp <= 6479)
+        || (cp >= 6608 && cp <= 6617)
+        || (cp >= 6784 && cp <= 6793)
+        || (cp >= 6992 && cp <= 7001)
+        || (cp >= 7088 && cp <= 7097)
+        || (cp >= 7232 && cp <= 7241)
+        || (cp >= 7248 && cp <= 7257)
+        || cp == 178 || cp == 179 || cp == 185
+        || (cp >= 188 && cp <= 190) {
+        // Fullwidth digits are EN too (closure54-c); they
+        // fell through to neutral and reordered in RTL text.
         return GFX_BD_EN;
     }
     if (cp >= 1632 && cp <= 1641) || (cp >= 1776 && cp <= 1785) {
         return GFX_BD_AN;
     }
-    if gfx_arabic_joining(cp) == GFX_AR_JOIN_TRANSPARENT
-        || (cp >= 768 && cp <= 879) {
+    if gfx_is_combining_mark(cp) || gfx_is_spacing_mark(cp)
+        || gfx_arabic_joining(cp) == GFX_AR_JOIN_TRANSPARENT {
         return GFX_BD_NSM;
     }
     if gfx_text_is_arabic(cp) {
@@ -10251,25 +10702,57 @@ fn gfx_bidi_class(cp: Int) -> Int {
         }
         return GFX_BD_AL;
     }
-    if (cp >= 1424 && cp <= 1535) || (cp >= 64285 && cp <= 64335) {
+    // Strong RTL scripts beyond Arabic (closure51-c): Hebrew,
+    // Syriac, Thaana, NKo, Samaritan, Mandaic and the Hebrew
+    // presentation forms. These used to be ON (or, for Hebrew,
+    // the only one covered), so a Syriac word inside Latin text
+    // was drawn in logical order -- backwards.
+    if (cp >= 1424 && cp <= 1535) || (cp >= 1792 && cp <= 1871)
+        || (cp >= 1920 && cp <= 2047) || (cp >= 2048 && cp <= 2143)
+        || (cp >= 64285 && cp <= 64335) {
         return GFX_BD_R;
     }
-    if cp == 36 || cp == 37 || cp == 163 || cp == 165
-        || cp == 8364 {
+    // Terminators/separators incl. fullwidth forms and
+    // per-mille (closure55-c): "12\u2030" and a fullwidth
+    // price detached from their number in RTL text.
+    if cp == 36 || cp == 37 || cp == 162 || cp == 163
+        || cp == 164 || cp == 165 || cp == 8364
+        || cp == 8240 || cp == 8241
+        || (cp >= 8352 && cp <= 8383)
+        || cp == 65284 || cp == 65504 || cp == 65505
+        || cp == 65509 || cp == 65510 {
         return GFX_BD_ET;
     }
-    if cp == 45 || cp == 8722 || cp == 43 {
+    if cp == 45 || cp == 8722 || cp == 43
+        || cp == 65291 || cp == 65293 {
         return GFX_BD_ES;
     }
-    if cp == 44 || cp == 46 || cp == 47 || cp == 58 || cp == 59 {
+    if cp == 44 || cp == 46 || cp == 47 || cp == 58 || cp == 59
+        || cp == 65292 || cp == 65294 || cp == 65306
+        || cp == 65307 {
         return GFX_BD_CS;
     }
+    // Strong LTR scripts (closure51-c): the old table stopped at
+    // Armenian, so Georgian, Indic, Thai/Lao, Tibetan, Myanmar,
+    // Ethiopic, Cherokee, Khmer, Mongolian, Hangul jamo and CJK
+    // extension letters were neutrals -- inside an Arabic
+    // paragraph a Georgian or Hindi word resolved to the RTL
+    // direction and was drawn reversed (measured:
+    // "مرحبا აბგ عالم" visual order flipped the Georgian word).
     if (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)
+        || cp == 170 || cp == 186
         || (cp >= 192 && cp <= 687 && cp != 215 && cp != 247)
-        || (cp >= 880 && cp <= 8191 && cp < 1424)
-        || (cp >= 12352 && cp <= 12543)
-        || (cp >= 19968 && cp <= 40959)
-        || (cp >= 44032 && cp <= 55215) {
+        || (cp >= 880 && cp <= 1423)
+        || (cp >= 2304 && cp <= 3583)
+        || (cp >= 3584 && cp <= 4351)
+        || (cp >= 4352 && cp <= 4991)
+        || (cp >= 5024 && cp <= 6319)
+        || (cp >= 12352 && cp <= 12783)
+        || (cp >= 13312 && cp <= 40959)
+        || (cp >= 44032 && cp <= 55215)
+        || (cp >= 63744 && cp <= 64255)
+        || (cp >= 65313 && cp <= 65370)
+        || (cp >= 131072 && cp <= 196607) {
         return GFX_BD_L;
     }
     return GFX_BD_ON;
@@ -10409,23 +10892,27 @@ fn gfx_bidi_levels(cps: &List<Int>, base_rtl: Bool) -> List<Int> {
                 || types[end] == GFX_BD_WS) {
                 end = end + 1;
             }
+            // Look through NSM/BN for the anchoring type
+            // (closure54-c): a neutral after a vowel mark or
+            // control resolved to the paragraph direction
+            // instead of its base letter's direction.
             var before_dir = base;
-            if i > 0 {
-                let t = types[i - 1];
-                if t == GFX_BD_L {
-                    before_dir = 0;
-                } else if t != GFX_BD_NSM && t != GFX_BD_BN {
-                    before_dir = 1;
-                }
+            var bj = i - 1;
+            while bj >= 0 && (types[bj] == GFX_BD_NSM
+                || types[bj] == GFX_BD_BN) {
+                bj = bj - 1;
+            }
+            if bj >= 0 {
+                before_dir = if types[bj] == GFX_BD_L { 0 } else { 1 };
             }
             var after_dir = base;
-            if end < n {
-                let t = types[end];
-                if t == GFX_BD_L {
-                    after_dir = 0;
-                } else if t != GFX_BD_NSM && t != GFX_BD_BN {
-                    after_dir = 1;
-                }
+            var aj = end;
+            while aj < n && (types[aj] == GFX_BD_NSM
+                || types[aj] == GFX_BD_BN) {
+                aj = aj + 1;
+            }
+            if aj < n {
+                after_dir = if types[aj] == GFX_BD_L { 0 } else { 1 };
             }
             let dir = if before_dir == after_dir {
                 before_dir
@@ -10528,6 +11015,38 @@ fn gfx_bidi_mirror(cp: Int) -> Int {
     if cp == 62 { return 60; }
     if cp == 171 { return 187; }
     if cp == 187 { return 171; }
+    if cp == 8249 { return 8250; }
+    if cp == 8250 { return 8249; }
+    // Paired brackets beyond ASCII (closure55-c): CJK,
+    // fullwidth, mathematical and ornamental pairs kept
+    // their LTR shape inside RTL text, so an Arabic
+    // quote in 《》 or a formula in ⟨⟩ pointed the
+    // wrong way. Adjacent codepoint pairs swap by
+    // parity; the rest are listed.
+    if cp >= 12296 && cp <= 12305 {
+        return if cp % 2 == 0 { cp + 1 } else { cp - 1 };
+    }
+    if cp == 12308 || cp == 12310 { return cp + 1; }
+    if cp == 12309 || cp == 12311 { return cp - 1; }
+    if cp == 65288 { return 65289; }
+    if cp == 65289 { return 65288; }
+    if cp == 65339 { return 65341; }
+    if cp == 65341 { return 65339; }
+    if cp == 65371 { return 65373; }
+    if cp == 65373 { return 65371; }
+    if cp >= 10214 && cp <= 10223 {
+        return if cp % 2 == 0 { cp + 1 } else { cp - 1 };
+    }
+    if cp >= 10627 && cp <= 10648 {
+        return if cp % 2 == 1 { cp + 1 } else { cp - 1 };
+    }
+    if cp >= 10088 && cp <= 10101 {
+        return if cp % 2 == 0 { cp + 1 } else { cp - 1 };
+    }
+    if cp == 8317 { return 8318; }
+    if cp == 8318 { return 8317; }
+    if cp == 8333 { return 8334; }
+    if cp == 8334 { return 8333; }
     return cp;
 }
 // One line of text in visual order (brackets mirrored), for
@@ -10641,11 +11160,17 @@ fn gfx_font_advance_milli(cp: Int, scale_milli: Int) -> Int {
 }
 fn gfx_text_cp_advance_milli(cp: Int, scale_milli: Int) -> Int {
     if gfx_bidi_class(cp) == GFX_BD_BN
+        || gfx_bidi_class(cp) == GFX_BD_NSM
         || gfx_arabic_joining(cp) == GFX_AR_JOIN_TRANSPARENT
-        || (cp >= 768 && cp <= 879) || cp == 13 {
+        || cp == 13 {
+        return 0;
+    }
+    if gfx_is_spacing_mark(cp) && gfx_font_meta(cp).len() == 0 {
         return 0;
     }
     if cp == 9 {
+        // Nominal tab width; line layout uses tab stops
+        // (gfx_tab_advance_milli) so columns align.
         return 4 * gfx_font_advance_milli(32, scale_milli);
     }
     // Shaped Arabic codepoints advance as their presentation
@@ -10655,6 +11180,28 @@ fn gfx_text_cp_advance_milli(cp: Int, scale_milli: Int) -> Int {
         return gfx_font_advance_milli(base, scale_milli);
     }
     return gfx_font_advance_milli(cp, scale_milli);
+}
+// Tab advance from a line position (milli-pixels from the line
+// start): advance to the next multiple of 4 spaces, at least one
+// space (closure51-c). A fixed 4-space tab made "a\tb" and
+// "aa\tb" land their second column at different x, so tabulated
+// labels/code never aligned. Measurement (logical position) and
+// drawing (visual position) both use this; they agree except
+// for a tab inside an RTL run, where the drawn columns align
+// visually and the measured width can differ by the tab slack.
+fn gfx_tab_advance_milli(pos_milli: Int, scale_milli: Int) -> Int {
+    let unit = 4 * gfx_font_advance_milli(32, scale_milli);
+    if unit <= 0 {
+        return 0;
+    }
+    var rem = pos_milli % unit;
+    if rem < 0 {
+        rem = rem + unit;
+    }
+    if rem == 0 {
+        return unit;
+    }
+    return unit - rem;
 }
 // Latin kerning (closure48-b): pair adjustment in em units
 // (1000 = 1 em), 0 for pairs that do not kern. The embedded
@@ -10842,6 +11389,37 @@ fn gfx_compose_pair(base: Int, mark: Int) -> Int {
     } else if base == 87 || base == 119 {
         if mark == 770 { out = if base == 87 { 372 } else { 373 }; }
     }
+    // Greek tonos/dialytika (closure53-c): the embedded font
+    // gained Greek in closure50-c but composition stayed
+    // Latin-only, so decomposed alpha + U+0301 drew the bare
+    // letter and dropped the tonos. Same for Cyrillic
+    // breve/diaeresis (i + U+0306 is short i).
+    if base == 945 && mark == 769 { out = 940; }
+    if base == 949 && mark == 769 { out = 941; }
+    if base == 951 && mark == 769 { out = 942; }
+    if base == 953 && mark == 769 { out = 943; }
+    if base == 959 && mark == 769 { out = 972; }
+    if base == 965 && mark == 769 { out = 973; }
+    if base == 969 && mark == 769 { out = 974; }
+    if base == 913 && mark == 769 { out = 902; }
+    if base == 917 && mark == 769 { out = 904; }
+    if base == 919 && mark == 769 { out = 905; }
+    if base == 921 && mark == 769 { out = 906; }
+    if base == 927 && mark == 769 { out = 908; }
+    if base == 933 && mark == 769 { out = 910; }
+    if base == 937 && mark == 769 { out = 911; }
+    if base == 953 && mark == 776 { out = 970; }
+    if base == 965 && mark == 776 { out = 971; }
+    if base == 921 && mark == 776 { out = 938; }
+    if base == 933 && mark == 776 { out = 939; }
+    if base == 970 && mark == 769 { out = 912; }
+    if base == 971 && mark == 769 { out = 944; }
+    if base == 1080 && mark == 774 { out = 1081; }
+    if base == 1048 && mark == 774 { out = 1049; }
+    if base == 1077 && mark == 776 { out = 1105; }
+    if base == 1045 && mark == 776 { out = 1025; }
+    if base == 1110 && mark == 776 { out = 1111; }
+    if base == 1030 && mark == 776 { out = 1031; }
     if out >= 0 && gfx_font_meta(out).len() == 0 {
         return 0 - 1;
     }
@@ -10856,10 +11434,29 @@ fn gfx_text_compose_cps(cps: &List<Int>) -> List<Int> {
     while i < cps.len() {
         if i + 1 < cps.len() && cps[i + 1] >= 768
             && cps[i + 1] <= 879 {
-            let composed = gfx_compose_pair(cps[i], cps[i + 1]);
+            var composed = gfx_compose_pair(cps[i], cps[i + 1]);
             if composed >= 0 {
+                // Further marks may compose onto the result
+                // (closure53-c): iota + dialytika + tonos is
+                // one glyph, not a composed letter plus a
+                // dropped mark. A mark that does not compose
+                // stays for the next round.
+                var consumed = 2;
+                var chaining = true;
+                while chaining && i + consumed < cps.len()
+                    && cps[i + consumed] >= 768
+                    && cps[i + consumed] <= 879 {
+                    let again = gfx_compose_pair(
+                        composed, cps[i + consumed]);
+                    if again < 0 {
+                        chaining = false;
+                    } else {
+                        composed = again;
+                        consumed = consumed + 1;
+                    }
+                }
                 out.push(composed);
-                i = i + 2;
+                i = i + consumed;
             } else {
                 out.push(cps[i]);
                 i = i + 1;
@@ -10884,7 +11481,9 @@ fn gfx_text_line_width_milli(cps: &List<Int>,
         let cp = pairs[i];
         let form = pairs[i + 1];
         let base = gfx_arabic_form_base(cp);
-        if base >= 0 {
+        if cp == 9 {
+            w = w + gfx_tab_advance_milli(w, scale_milli);
+        } else if base >= 0 {
             w = w + gfx_font_advance_milli(base + form, scale_milli);
         } else {
             w = w + gfx_text_cp_advance_milli(cp, scale_milli);
@@ -10897,7 +11496,8 @@ fn gfx_text_line_width_milli(cps: &List<Int>,
         // that are neighbours in the line).
         if gfx_arabic_joining(cp) == GFX_AR_JOIN_TRANSPARENT
             || gfx_bidi_class(cp) == GFX_BD_BN
-            || (cp >= 768 && cp <= 879) {
+            || gfx_bidi_class(cp) == GFX_BD_NSM
+            || cp == 9 {
             prev = 0 - 1;
         } else {
             prev = cp;
@@ -11291,6 +11891,19 @@ fn gfx_draw_text_direct(canvas: &mut GfxCanvas, x: Int, y: Int,
                         == GFX_AR_JOIN_TRANSPARENT
                     || (cp >= 768 && cp <= 879) || cp == 13 {
                     oi = oi + 1;
+                } else if gfx_bidi_class(cp) == GFX_BD_NSM {
+                    // Combining mark with a real glyph (Hebrew
+                    // points): zero advance, ink placed by the
+                    // glyph outline relative to the origin, as
+                    // before. A mark with no glyph is skipped
+                    // instead of drawing a spacing '?' over the
+                    // base letter (closure51-c).
+                    if gfx_font_meta(cp).len() > 0 {
+                        gfx_font_draw_glyph(canvas, cx_milli,
+                                            baseline, cp, color,
+                                            scale_milli);
+                    }
+                    oi = oi + 1;
                 } else {
                     var shown = cp;
                     if levels[at] % 2 == 1 {
@@ -11307,8 +11920,15 @@ fn gfx_draw_text_direct(canvas: &mut GfxCanvas, x: Int, y: Int,
                                             baseline, shown,
                                             color, scale_milli);
                     }
-                    cx_milli = cx_milli
-                        + gfx_text_cp_advance_milli(cp, scale_milli);
+                    if cp == 9 {
+                        cx_milli = cx_milli
+                            + gfx_tab_advance_milli(
+                                cx_milli - x * 1000, scale_milli);
+                    } else {
+                        cx_milli = cx_milli
+                            + gfx_text_cp_advance_milli(
+                                cp, scale_milli);
+                    }
                     prev_at = at;
                     prev_cp = cp;
                     oi = oi + 1;
@@ -11588,6 +12208,63 @@ fn gfx_draw_text_milli(canvas: &mut GfxCanvas, x: Int, y: Int,
         canvas, x, y, text, color, scale_milli,
         0, 0, canvas.w, canvas.h);
 }
+// Text with an overall opacity (closure53-c): the clipped
+// draw had no alpha at all, so a translucent paint drew
+// fully opaque text. Coverage is rendered once into a
+// scratch (white on black, through the same cache path)
+// and composited at coverage x alpha, so alpha 0 draws
+// nothing and alpha 128 halves every glyph pixel exactly
+// as the shape fills do. Returns the advance width.
+fn gfx_draw_text_milli_clipped_alpha(
+        canvas: &mut GfxCanvas, x: Int, y: Int, text: &String,
+        color: Int, alpha: Int, scale_milli: Int,
+        clip_x: Int, clip_y: Int, clip_w: Int,
+        clip_h: Int) -> Int {
+    let a = gfx_clamp_byte(alpha);
+    if a >= 255 {
+        return gfx_draw_text_milli_clipped(
+            canvas, x, y, text, color, scale_milli,
+            clip_x, clip_y, clip_w, clip_h);
+    }
+    let width = gfx_measure_text_milli(text, scale_milli);
+    if a <= 0 || width <= 0 {
+        return width;
+    }
+    let height = gfx_text_height_milli(text, scale_milli);
+    let pad_x = 2 * scale_milli / 1000 + 2;
+    let pad_top = 4 * scale_milli / 1000 + 2;
+    let pad_bottom = 2 * scale_milli / 1000 + 2;
+    var scratch = gfx_canvas_new(width + 2 * pad_x,
+                                 height + pad_top + pad_bottom,
+                                 GFX_BLACK);
+    if scratch.is_empty() {
+        return width;
+    }
+    let _ = gfx_draw_text_milli_clipped(
+        &mut scratch, pad_x, pad_top, text, GFX_WHITE,
+        scale_milli, 0, 0, scratch.w, scratch.h);
+    var sy = 0;
+    while sy < scratch.h {
+        var sx = 0;
+        while sx < scratch.w {
+            let cov = gfx_red_of(
+                scratch.pixels[sy * scratch.w + sx]);
+            if cov > 0 {
+                let dx = x - pad_x + sx;
+                let dy = y - pad_top + sy;
+                if dx >= clip_x && dy >= clip_y
+                    && dx < clip_x + clip_w
+                    && dy < clip_y + clip_h {
+                    canvas.blend_pixel(
+                        dx, dy, color, gfx_alpha_mul(cov, a));
+                }
+            }
+            sx = sx + 1;
+        }
+        sy = sy + 1;
+    }
+    return width;
+}
 fn gfx_draw_text_unicode(canvas: &mut GfxCanvas, x: Int, y: Int,
                          text: &String, color: Int,
                          scale: Int) -> Int {
@@ -11672,8 +12349,48 @@ fn gfx_cps_to_string(cps: &List<Int>, start: Int,
     return gfx_join_pieces(parts);
 }
 // End index (exclusive) of the cluster starting at `start`.
+// Prepend characters (UAX #29 GB9b): format signs that
+// bind to the following base, never split before it.
+fn gfx_is_prepend(cp: Int) -> Bool {
+    return (cp >= 1536 && cp <= 1541) || cp == 1757
+        || cp == 1807 || cp == 2192 || cp == 2193
+        || cp == 2274 || cp == 3406
+        || (cp >= 70082 && cp <= 70085);
+}
 fn gfx_text_cluster_end(cps: &List<Int>, start: Int) -> Int {
     var i = start + 1;
+    // Prepend chain + base is one cluster (closure55-c):
+    // U+0600 ARABIC NUMBER SIGN split from its number,
+    // so wrap/backspace could strand it.
+    while start < cps.len() && i <= cps.len()
+        && gfx_is_prepend(cps[i - 1]) && i < cps.len() {
+        i = i + 1;
+    }
+    // CRLF is one cluster (closure51-c): splitting it left a
+    // stray CR at a wrap/ellipsis/editor boundary.
+    if start < cps.len() && cps[start] == 13
+        && i < cps.len() && cps[i] == 10 {
+        return i + 1;
+    }
+    // Hangul jamo: initial + medial (+ trailing) is one syllable
+    // cluster, never split between jamo.
+    if start < cps.len() && cps[start] >= 4352
+        && cps[start] <= 4447 && i < cps.len()
+        && cps[i] >= 4448 && cps[i] <= 4519 {
+        i = i + 1;
+        if i < cps.len() && cps[i] >= 4520 && cps[i] <= 4607 {
+            i = i + 1;
+        }
+    }
+    // Precomposed Hangul LV syllable + trailing jamo is one
+    // cluster (closure54-c); only the decomposed L+V(+T)
+    // sequence was kept together before.
+    if start < cps.len() && cps[start] >= 44032
+        && cps[start] <= 55203
+        && (cps[start] - 44032) % 28 == 0 && i < cps.len()
+        && cps[i] >= 4520 && cps[i] <= 4607 {
+        i = i + 1;
+    }
     // Regional indicators pair up into one flag cluster
     // (closure50-c): splitting a pair across a wrap/ellipsis
     // boundary drew two letter-boxes instead of the flag.
@@ -11700,29 +12417,57 @@ fn gfx_text_cluster_end(cps: &List<Int>, start: Int) -> Int {
         while i < cps.len()
             && (gfx_arabic_joining(cps[i])
                     == GFX_AR_JOIN_TRANSPARENT
-                || (cps[i] >= 768 && cps[i] <= 879)
-                // Variation selectors, emoji skin-tone
-                // modifiers, enclosing keycap/marks and tag
-                // characters belong to the base cluster
-                // (closure50-c: all measured as splitting).
-                || (cps[i] >= 65024 && cps[i] <= 65039)
-                || (cps[i] >= 917760 && cps[i] <= 917999)
-                || (cps[i] >= 127995 && cps[i] <= 127999)
-                || cps[i] == 8419
-                || (cps[i] >= 8400 && cps[i] <= 8447)) {
+                // Combining marks of every script (closure51-c:
+                // Hebrew points, Indic/Thai vowel signs split
+                // from their base before), variation selectors,
+                // skin-tone modifiers, enclosing marks and tag
+                // characters belong to the base cluster.
+                || gfx_is_combining_mark(cps[i])
+                || gfx_is_spacing_mark(cps[i])
+                || (cps[i] >= 917760 && cps[i] <= 917999)) {
             i = i + 1;
         }
+        // A virama pulls the next consonant into the
+        // conjunct cluster (closure54-c), including the
+        // virama+ZWJ+consonant spelling (closure55-c:
+        // the ZWJ was pulled in as if it were the
+        // consonant and the real consonant split off).
+        if i > start && i < cps.len()
+            && (gfx_is_virama(cps[i - 1])
+                || (cps[i - 1] == 8205 && i - 2 >= start
+                    && gfx_is_virama(cps[i - 2]))) {
+            i = i + 1;
+            again = true;
+        }
         // ZWJ/ZWNJ stay with the cluster; ZWJ also pulls the
-        // next base letter in (it joins the two).
+        // next base letter in (it joins the two). A
+        // trailing ZWJ stays too (closure55-c): backspace
+        // over "a+ZWJ" left the joiner behind to fuse
+        // with whatever was typed next.
         if i < cps.len() && cps[i] == 8204 {
             i = i + 1;
         }
-        if i < cps.len() && cps[i] == 8205 && i + 1 < cps.len() {
-            i = i + 2;
-            again = true;
+        if i < cps.len() && cps[i] == 8205 {
+            if i + 1 < cps.len() {
+                i = i + 2;
+                again = true;
+            } else {
+                i = i + 1;
+            }
         }
     }
     return i;
+}
+// A wrapped line that ends at a taken soft-hyphen break
+// shows a real hyphen; an untaken soft hyphen stays
+// invisible (closure54-c).
+fn gfx_wrap_line_string(cps: &List<Int>, start: Int, end: Int,
+                        broken: Bool) -> String {
+    if broken && end > start && end <= cps.len()
+        && cps[end - 1] == 173 {
+        return gfx_cps_to_string(cps, start, end - 1) + "-";
+    }
+    return gfx_cps_to_string(cps, start, end);
 }
 // Text shortened with a trailing ellipsis so its measured
 // width fits max_w pixels at scale_milli. Returns the text
@@ -11758,7 +12503,8 @@ fn gfx_ellipsize_milli(text: &String, max_w: Int,
     while end < cps.len() {
         let next = gfx_text_cluster_end(&cps, end);
         var cand_end = next;
-        while cand_end > 0 && cps[cand_end - 1] == 32 {
+        while cand_end > 0 && (cps[cand_end - 1] == 32
+            || cps[cand_end - 1] == 173) {
             cand_end = cand_end - 1;
         }
         let cand = gfx_cps_to_string(&cps, 0, cand_end) + "…";
@@ -11838,15 +12584,21 @@ fn gfx_wrap_text_milli(text: &String, max_w: Int,
         if word_end > i {
             var placed = false;
             if line_start >= 0 {
-                let cand = gfx_cps_to_string(&cps, line_start,
+                var cand = gfx_cps_to_string(&cps, line_start,
                                              word_end);
+                // Reserve the hyphen a taken soft-hyphen
+                // break would draw (closure54-c).
+                if word_end < cps.len() && word_end > line_start
+                    && cps[word_end - 1] == 173 {
+                    cand = cand + "-";
+                }
                 if gfx_measure_text_milli(&cand, scale_milli)
                     <= max_w {
                     line_end = word_end;
                     placed = true;
                 } else {
-                    lines.push(gfx_cps_to_string(
-                        &cps, line_start, line_end));
+                    lines.push(gfx_wrap_line_string(
+                        &cps, line_start, line_end, true));
                     line_start = 0 - 1;
                 }
             }
@@ -11855,6 +12607,10 @@ fn gfx_wrap_text_milli(text: &String, max_w: Int,
                 var wstart = i;
                 var whole = gfx_cps_to_string(&cps, wstart,
                                               word_end);
+                if word_end < cps.len() && word_end > wstart
+                    && cps[word_end - 1] == 173 {
+                    whole = whole + "-";
+                }
                 while gfx_measure_text_milli(&whole, scale_milli)
                     > max_w {
                     var cut = wstart;
@@ -11862,8 +12618,13 @@ fn gfx_wrap_text_milli(text: &String, max_w: Int,
                     while cut < word_end {
                         let next = gfx_text_cluster_end(
                             &cps, cut);
-                        let part = gfx_cps_to_string(
+                        var part = gfx_cps_to_string(
                             &cps, wstart, next);
+                        if next < cps.len() && next > wstart
+                            && (cps[next - 1] == 173
+                                || cps[next] == 173) {
+                            part = part + "-";
+                        }
                         if gfx_measure_text_milli(
                                 &part, scale_milli) <= max_w
                             || best == wstart {
@@ -11878,11 +12639,21 @@ fn gfx_wrap_text_milli(text: &String, max_w: Int,
                             cut = word_end;
                         }
                     }
-                    lines.push(gfx_cps_to_string(
-                        &cps, wstart, best));
-                    wstart = best;
+                    var emit_end = best;
+                    var next_start = best;
+                    if best < word_end && cps[best] == 173 {
+                        emit_end = best + 1;
+                        next_start = best + 1;
+                    }
+                    lines.push(gfx_wrap_line_string(
+                        &cps, wstart, emit_end, true));
+                    wstart = next_start;
                     whole = gfx_cps_to_string(&cps, wstart,
                                               word_end);
+                    if word_end < cps.len() && word_end > wstart
+                        && cps[word_end - 1] == 173 {
+                        whole = whole + "-";
+                    }
                 }
                 if wstart < word_end {
                     line_start = wstart;
@@ -11904,6 +12675,14 @@ fn gfx_wrap_text_milli(text: &String, max_w: Int,
     if line_start >= 0 {
         lines.push(gfx_cps_to_string(&cps, line_start, line_end));
     }
+    // A trailing newline ends a final empty line
+    // (closure53-c, the gfx twin of the closure52-c ui
+    // fix): "a\n" wrapped to one line here while the
+    // max_w <= 0 path above returned two, so the measured
+    // height depended on which path a caller took.
+    if cps.len() > 0 && cps[cps.len() - 1] == 10 {
+        lines.push("");
+    }
     if lines.len() == 0 {
         lines.push("");
     }
@@ -11916,12 +12695,24 @@ fn gfx_wrap_text_milli(text: &String, max_w: Int,
 fn drawText(ctx: &mut GfxContext, x: Int, y: Int, text: &String,
             scale: Int) -> Unit {
     let origin = gfx_transform_apply(&ctx.transform, x, y);
-    let w = gfx_measure_text_unicode(text, scale);
-    let h = gfx_text_height_unicode(text, scale);
+    // Transform scale and paint alpha apply to text too
+    // (closure53-c): a 2x context scale drew text at 1x
+    // (measured ink to x=8 where the scaled advance is 18)
+    // and a translucent paint drew opaque glyphs. The
+    // horizontal axis length is the glyph scale; glyphs
+    // stay axis-aligned under rotation (documented above).
+    let axis = gfx_isqrt_round(ctx.transform.a * ctx.transform.a
+        + ctx.transform.b * ctx.transform.b);
+    var scale_milli = scale * axis;
+    if scale_milli <= 0 {
+        scale_milli = scale * 1000;
+    }
+    let w = gfx_measure_text_milli(text, scale_milli);
+    let h = gfx_text_height_milli(text, scale_milli);
     gfx_context_note_draw(ctx, &gfx_rect_new(origin.0, origin.1, w, h));
-    let _ = gfx_draw_text_milli_clipped(
+    let _ = gfx_draw_text_milli_clipped_alpha(
         &mut ctx.canvas, origin.0, origin.1, text,
-        ctx.paint.color, scale * 1000,
+        ctx.paint.color, ctx.paint.alpha, scale_milli,
         ctx.clip.x, ctx.clip.y, ctx.clip.w, ctx.clip.h);
 }
 

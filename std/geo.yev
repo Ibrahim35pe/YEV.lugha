@@ -2269,26 +2269,51 @@ fn geo_scan_numbers(text: &String, from: Int)
                     }
                     k = k + 1;
                 }
+                // closure53-b: cap the exponent and scale in
+                // exact 1e22 chunks (the shape closure52-b gave
+                // graphics3d/ml, left here for its own pass).
+                // The old loop ran exp times (1e999999999 hung
+                // the GeoJSON scanner), overflowed exp itself
+                // on many digits, and made 0e400 = NaN (0 * inf)
+                // and 5e-324 = 0 (division by an infinite
+                // factor) where Python float() / JSON give 0.0
+                // and the smallest subnormal.
                 var exp = 0;
                 var exp_digits = 0;
                 while k < text.len()
                     && text.byte_at(k) >= 48
                     && text.byte_at(k) <= 57 {
-                    exp = exp * 10 + (text.byte_at(k) - 48);
+                    if exp < 100000 {
+                        exp = exp * 10 + (text.byte_at(k) - 48);
+                    }
                     exp_digits = exp_digits + 1;
                     k = k + 1;
                 }
                 if exp_digits > 0 {
-                    var factor = 1.0;
-                    var e = 0;
-                    while e < exp {
-                        factor *= 10.0;
-                        e = e + 1;
+                    while exp >= 22 && value != 0.0
+                        && !(value * 2.0 == value) {
+                        if exp_sign > 0 {
+                            value = value
+                                * 10000000000000000000000.0;
+                        } else {
+                            value = value
+                                / 10000000000000000000000.0;
+                        }
+                        exp = exp - 22;
                     }
-                    if exp_sign > 0 {
-                        value *= factor;
-                    } else {
-                        value /= factor;
+                    if value != 0.0
+                        && !(value * 2.0 == value) {
+                        var factor = 1.0;
+                        var e = 0;
+                        while e < exp {
+                            factor *= 10.0;
+                            e = e + 1;
+                        }
+                        if exp_sign > 0 {
+                            value *= factor;
+                        } else {
+                            value /= factor;
+                        }
                     }
                     j = k;
                 }
