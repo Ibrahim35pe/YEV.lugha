@@ -1063,25 +1063,185 @@ fn valid_slug_is_valid(s: &String) -> Bool {
     }
     return true;
 }
+// Transliteration of one codepoint for valid_slugify
+// (closure49-b): Latin-1 / Latin Extended-A letters fold to
+// their ASCII base ("Café Über" -> "cafe-uber", like Django's
+// slugify; previously every accented letter was dropped,
+// giving "caf-ber"). Returns "" for a separator, or the
+// one-byte marker "\u{1}" for a combining mark, which is
+// dropped without becoming a separator ("cafe\u{301}x" ->
+// "cafex"). Scripts without an ASCII folding (Arabic, CJK,
+// ...) stay separators, stated plainly.
+fn valid_slugify_fold(cp: Int) -> String {
+    if cp >= 768 && cp <= 879 {
+        return "\u{1}";
+    }
+    if (cp >= 192 && cp <= 197) || (cp >= 224 && cp <= 229)
+        || cp == 256 || cp == 257 || cp == 258 || cp == 259
+        || cp == 260 || cp == 261 || cp == 461 || cp == 462
+        || (cp >= 7840 && cp <= 7863) {
+        return "a";
+    }
+    if cp == 198 || cp == 230 {
+        return "ae";
+    }
+    if cp == 199 || cp == 231 || (cp >= 262 && cp <= 269) {
+        return "c";
+    }
+    if cp == 208 || cp == 240 || (cp >= 270 && cp <= 273) {
+        return "d";
+    }
+    if (cp >= 200 && cp <= 203) || (cp >= 232 && cp <= 235)
+        || (cp >= 274 && cp <= 283) || cp == 399 || cp == 477
+        || (cp >= 7864 && cp <= 7879) {
+        return "e";
+    }
+    if cp == 402 {
+        return "f";
+    }
+    if cp >= 284 && cp <= 291 {
+        return "g";
+    }
+    if cp >= 292 && cp <= 295 {
+        return "h";
+    }
+    if (cp >= 204 && cp <= 207) || (cp >= 236 && cp <= 239)
+        || (cp >= 296 && cp <= 305) || (cp >= 7880 && cp <= 7883) {
+        return "i";
+    }
+    if cp == 306 || cp == 307 {
+        return "ij";
+    }
+    if cp == 308 || cp == 309 {
+        return "j";
+    }
+    if cp >= 310 && cp <= 312 {
+        return "k";
+    }
+    if cp >= 313 && cp <= 322 {
+        return "l";
+    }
+    if cp == 209 || cp == 241 || (cp >= 323 && cp <= 331) {
+        return "n";
+    }
+    if (cp >= 210 && cp <= 214) || (cp >= 242 && cp <= 246)
+        || cp == 216 || cp == 248 || (cp >= 332 && cp <= 337)
+        || cp == 416 || cp == 417 || (cp >= 7884 && cp <= 7907) {
+        return "o";
+    }
+    if cp == 338 || cp == 339 {
+        return "oe";
+    }
+    if cp >= 340 && cp <= 345 {
+        return "r";
+    }
+    if (cp >= 346 && cp <= 353) || cp == 383 || cp == 536
+        || cp == 537 {
+        return "s";
+    }
+    if cp == 223 {
+        return "ss";
+    }
+    if (cp >= 354 && cp <= 359) || cp == 538 || cp == 539 {
+        return "t";
+    }
+    if cp == 222 || cp == 254 {
+        return "th";
+    }
+    if (cp >= 217 && cp <= 220) || (cp >= 249 && cp <= 252)
+        || (cp >= 360 && cp <= 371) || cp == 431 || cp == 432
+        || (cp >= 7908 && cp <= 7921) {
+        return "u";
+    }
+    if cp == 372 || cp == 373 {
+        return "w";
+    }
+    if cp == 221 || cp == 253 || cp == 255 || cp == 374
+        || cp == 375 || cp == 376 || (cp >= 7922 && cp <= 7929) {
+        return "y";
+    }
+    if cp >= 377 && cp <= 382 {
+        return "z";
+    }
+    if cp == 452 || cp == 453 || cp == 454 {
+        return "dz";
+    }
+    if cp == 455 || cp == 456 || cp == 457 {
+        return "lj";
+    }
+    if cp == 458 || cp == 459 || cp == 460 {
+        return "nj";
+    }
+    return "";
+}
 // ASCII slugify: lowercase, every run of non-[a-z0-9] becomes one
-// "-", leading/trailing dashes trimmed. Non-ASCII bytes are
-// separators (no transliteration -- stated plainly).
+// "-", leading/trailing dashes trimmed. Latin letters with
+// diacritics transliterate to their ASCII base (above).
 fn valid_slugify(s: &String) -> String {
     var out = "";
     var pending_dash = false;
     var i = 0;
     while i < s.len() {
-        let b = valid_lower_byte(s.byte_at(i));
-        if (b >= 97 && b <= 122) || valid_is_digit(b) {
+        let b = s.byte_at(i);
+        var text = "";
+        var advance = 1;
+        var drop = false;
+        if b < 128 {
+            let lower = valid_lower_byte(b);
+            if (lower >= 97 && lower <= 122)
+                || valid_is_digit(lower) {
+                text = byte_string(lower);
+            }
+        } else {
+            // Decode one UTF-8 codepoint; an invalid sequence
+            // is one separator byte.
+            var cp = 0 - 1;
+            if b >= 194 && b <= 223 && i + 1 < s.len()
+                && s.byte_at(i + 1) >= 128
+                && s.byte_at(i + 1) <= 191 {
+                cp = (b - 192) * 64 + (s.byte_at(i + 1) - 128);
+                advance = 2;
+            } else if b >= 224 && b <= 239 && i + 2 < s.len()
+                && s.byte_at(i + 1) >= 128
+                && s.byte_at(i + 1) <= 191
+                && s.byte_at(i + 2) >= 128
+                && s.byte_at(i + 2) <= 191 {
+                cp = (b - 224) * 4096
+                    + (s.byte_at(i + 1) - 128) * 64
+                    + (s.byte_at(i + 2) - 128);
+                advance = 3;
+            } else if b >= 240 && b <= 244 && i + 3 < s.len()
+                && s.byte_at(i + 1) >= 128
+                && s.byte_at(i + 1) <= 191
+                && s.byte_at(i + 2) >= 128
+                && s.byte_at(i + 2) <= 191
+                && s.byte_at(i + 3) >= 128
+                && s.byte_at(i + 3) <= 191 {
+                cp = (b - 240) * 262144
+                    + (s.byte_at(i + 1) - 128) * 4096
+                    + (s.byte_at(i + 2) - 128) * 64
+                    + (s.byte_at(i + 3) - 128);
+                advance = 4;
+            }
+            if cp >= 0 {
+                let folded = valid_slugify_fold(cp);
+                if folded == "\u{1}" {
+                    drop = true;
+                } else {
+                    text = folded;
+                }
+            }
+        }
+        if text.len() > 0 {
             if pending_dash && out.len() > 0 {
                 out += "-";
             }
             pending_dash = false;
-            out += byte_string(b);
-        } else {
+            out += text;
+        } else if !drop {
             pending_dash = true;
         }
-        i = i + 1;
+        i = i + advance;
     }
     return out;
 }

@@ -931,13 +931,203 @@ fn url_percent_normalize(s: &String) -> String {
     }
     return out;
 }
+// One IPv6 group as lowercase hex without leading zeros.
+fn url_hex_group(value: Int) -> String {
+    if value == 0 {
+        return "0";
+    }
+    let digits = "0123456789abcdef";
+    var out = "";
+    var v = value;
+    while v > 0 {
+        let d = v % 16;
+        out = digits.slice(d, d + 1) + &out;
+        v = v / 16;
+    }
+    return out;
+}
+// RFC 5952 canonical text form of a bracketed IPv6 host
+// (closure49-b): lowercase, no leading zeros, the longest run
+// of two or more zero groups compressed to "::" (first run on
+// a tie, a single zero group never compressed), and the
+// IPv4-mapped / compatible forms written mixed
+// ("::ffff:192.0.2.1"). A zone id is kept. Anything that is
+// not a valid bracketed literal is returned unchanged, so
+// url_normalize can call this on every host. Before this,
+// "[0:0:0:0:0:0:0:1]" and "[::1]" normalised differently and
+// url_equivalent called the same host different.
+fn url_ipv6_canonical(host: &String) -> String {
+    if host.len() < 4 || host.byte_at(0) != 91
+        || host.byte_at(host.len() - 1) != 93
+        || !url_ipv6_literal_ok(host) {
+        return host.slice(0, host.len());
+    }
+    var inner = host.slice(1, host.len() - 1);
+    var zone = "";
+    var zi = 0;
+    while zi + 2 < inner.len() {
+        if inner.byte_at(zi) == 37 && inner.byte_at(zi + 1) == 50
+            && inner.byte_at(zi + 2) == 53 {
+            zone = inner.slice(zi, inner.len());
+            inner = inner.slice(0, zi);
+            zi = inner.len();
+        } else {
+            zi = zi + 1;
+        }
+    }
+    // Split into head/tail group values around "::".
+    var head: List<Int> = [];
+    var tail: List<Int> = [];
+    var in_tail = false;
+    var start = 0;
+    var i = 0;
+    while i <= inner.len() {
+        if i == inner.len() || inner.byte_at(i) == 58 {
+            let token = inner.slice(start, i);
+            if token.len() == 0 {
+                // An empty token is part of "::"; the second
+                // empty token of a leading/trailing "::" adds
+                // nothing once in_tail is set.
+                in_tail = true;
+            } else if url_index_of(&token, 46, 0) >= 0 {
+                // IPv4 tail: two groups.
+                var octets: List<Int> = [];
+                var ostart = 0;
+                var oi = 0;
+                while oi <= token.len() {
+                    if oi == token.len()
+                        || token.byte_at(oi) == 46 {
+                        var value = 0;
+                        var oj = ostart;
+                        while oj < oi {
+                            value = value * 10
+                                + (token.byte_at(oj) - 48);
+                            oj = oj + 1;
+                        }
+                        octets.push(value);
+                        ostart = oi + 1;
+                    }
+                    oi = oi + 1;
+                }
+                if in_tail {
+                    tail.push(octets[0] * 256 + octets[1]);
+                    tail.push(octets[2] * 256 + octets[3]);
+                } else {
+                    head.push(octets[0] * 256 + octets[1]);
+                    head.push(octets[2] * 256 + octets[3]);
+                }
+            } else {
+                var value = 0;
+                var j = 0;
+                while j < token.len() {
+                    value = value * 16
+                        + url_hex_value(token.byte_at(j));
+                    j = j + 1;
+                }
+                if in_tail {
+                    tail.push(value);
+                } else {
+                    head.push(value);
+                }
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    var groups: List<Int> = [];
+    var gi = 0;
+    while gi < head.len() {
+        groups.push(head[gi]);
+        gi = gi + 1;
+    }
+    while groups.len() + tail.len() < 8 {
+        groups.push(0);
+    }
+    gi = 0;
+    while gi < tail.len() {
+        groups.push(tail[gi]);
+        gi = gi + 1;
+    }
+    // Mixed notation for IPv4-mapped (::ffff:a.b.c.d) and
+    // compatible (::a.b.c.d, except :: and ::1) addresses.
+    var mixed = false;
+    if groups[0] == 0 && groups[1] == 0 && groups[2] == 0
+        && groups[3] == 0 && groups[4] == 0
+        && (groups[5] == 65535
+            || (groups[5] == 0
+                && (groups[6] != 0 || groups[7] > 1))) {
+        mixed = true;
+    }
+    let rendered = if mixed { 6 } else { 8 };
+    // Longest zero run of length >= 2 among rendered groups.
+    var best_at = 0 - 1;
+    var best_len = 0;
+    var run_at = 0 - 1;
+    var run_len = 0;
+    gi = 0;
+    while gi < rendered {
+        if groups[gi] == 0 {
+            if run_at < 0 {
+                run_at = gi;
+                run_len = 1;
+            } else {
+                run_len = run_len + 1;
+            }
+            if run_len > best_len {
+                best_len = run_len;
+                best_at = run_at;
+            }
+        } else {
+            run_at = 0 - 1;
+            run_len = 0;
+        }
+        gi = gi + 1;
+    }
+    if best_len < 2 {
+        best_at = 0 - 1;
+    }
+    var out = "[";
+    gi = 0;
+    var need_colon = false;
+    while gi < rendered {
+        if gi == best_at {
+            out += "::";
+            need_colon = false;
+            gi = gi + best_len;
+        } else {
+            if need_colon {
+                out += ":";
+            }
+            out += url_hex_group(groups[gi]);
+            need_colon = true;
+            gi = gi + 1;
+        }
+    }
+    if mixed {
+        if need_colon {
+            out += ":";
+        }
+        out += to_string(groups[6] / 256);
+        out += ".";
+        out += to_string(groups[6] % 256);
+        out += ".";
+        out += to_string(groups[7] / 256);
+        out += ".";
+        out += to_string(groups[7] % 256);
+    }
+    out += zone;
+    out += "]";
+    return out;
+}
 // RFC 3986 6.2.2 syntax-based normalisation: lowercase scheme/host,
 // drop a default port, remove dot segments, percent-normalise, and
-// give an authority URL with an empty path the path "/".
+// give an authority URL with an empty path the path "/". An IPv6
+// host is written in RFC 5952 canonical form (above).
 fn url_normalize(u: &Url) -> Url {
     var out = url_clone(u);
     out.scheme = url_lower(&u.scheme);
-    out.host = url_lower(&url_percent_normalize(&u.host));
+    out.host = url_ipv6_canonical(
+        &url_lower(&url_percent_normalize(&u.host)));
     if out.port >= 0 && out.port == url_default_port(&out.scheme) {
         out.port = 0 - 1;
     }

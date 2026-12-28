@@ -252,10 +252,12 @@ fn main() -> Int {
         gi = gi + 1;
     }
     mui_layout(&mut app4);
+    // closure49-c: grid remainder distributed (no dead strip),
+    // first column 115, second starts at 8+115-1=122+1=123.
     check_int(&mut c, &"grid cell w", mui_get_w(&app4, cells[0]),
-              114);
+              115);
     check_int(&mut c, &"grid cell1 x", mui_get_x(&app4, cells[1]),
-              122);
+              123);
     check_int(&mut c, &"grid cell3 y", mui_get_y(&app4, cells[3]),
               58);
     check_int(&mut c, &"grid cell6 y", mui_get_y(&app4, cells[6]),

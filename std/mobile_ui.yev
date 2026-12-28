@@ -757,6 +757,16 @@ fn mui_line_height(app: &MuiApp, style: Int) -> Int {
 }
 // Wrapped height of text in a width: explicit newlines plus
 // soft wraps at the available width.
+fn mui_has_newline(text: &String) -> Bool {
+    var i = 0;
+    while i < text.len() {
+        if text.byte_at(i) == 10 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
 fn mui_text_height(app: &MuiApp, text: &String, style: Int,
                    avail_w: Int) -> Int {
     if text.len() == 0 {
@@ -770,6 +780,14 @@ fn mui_text_height(app: &MuiApp, text: &String, style: Int,
             lines = lines + 1;
         }
         i = i + 1;
+    }
+    if avail_w > 0 && lines == 1
+        && mui_text_width(app, text, style) <= avail_w {
+        // Single line that fits (closure49-c): wrapping it
+        // re-measured every candidate line (1.45ms for one
+        // label) and layout asks this for every text node on
+        // every frame -- that was ~99% of layout cost.
+        return line_h;
     }
     if avail_w > 0 {
         // The renderer's own wrap (closure48-b):
@@ -1803,8 +1821,19 @@ fn mui_measure(app: &MuiApp, id: Int, avail_w: Int,
         w = mui_text_width(app, &app.nodes[at].text, style);
         if avail_w > 0 && w > avail_w {
             w = avail_w;
+            h = mui_text_height(app, &app.nodes[at].text, style,
+                                avail_w);
+        } else if mui_has_newline(&app.nodes[at].text) {
+            h = mui_text_height(app, &app.nodes[at].text, style,
+                                avail_w);
+        } else {
+            // Fits on one line: height is the line height,
+            // no second measurement (closure49-c).
+            h = mui_line_height(app, style);
+            if app.nodes[at].text.len() == 0 {
+                h = 0;
+            }
         }
-        h = mui_text_height(app, &app.nodes[at].text, style, avail_w);
         if h == 0 {
             h = mui_line_height(app, style);
         }
@@ -2315,6 +2344,67 @@ fn mui_justify_place(justify: Int, leftover: Int,
     return (0, 0);
 }
 
+// Remainder-exact justification (closure49-c).
+// mui_justify_place returns one extra-gap size, so leftover
+// that does not divide evenly was dropped: space-between
+// with 10dp over 3 gaps placed gaps of 3,3,3 and the last
+// child sat 1dp short of the end edge (measured). Arrange
+// now distributes the remainder 1dp to the first gaps, so
+// the last child is flush and gaps differ by at most 1dp.
+// Space-around distributes over 2*count half-slots the same
+// way, so start/gaps/end sum to the leftover exactly.
+fn mui_justify_start(justify: Int, leftover: Int,
+                      count: Int) -> Int {
+    if leftover <= 0 || count <= 0 {
+        return 0;
+    }
+    if justify == MUI_JUSTIFY_CENTER {
+        return leftover / 2;
+    }
+    if justify == MUI_JUSTIFY_END {
+        return leftover;
+    }
+    if justify == MUI_JUSTIFY_SPACE_AROUND {
+        let slots = 2 * count;
+        var first = leftover / slots;
+        if leftover % slots > 0 {
+            first = first + 1;
+        }
+        return first;
+    }
+    return 0;
+}
+// Extra space after child `index` (0-based) beyond the gap.
+fn mui_justify_gap_after(justify: Int, leftover: Int,
+                         count: Int, index: Int) -> Int {
+    if leftover <= 0 || count <= 0 || index >= count - 1 {
+        return 0;
+    }
+    if justify == MUI_JUSTIFY_SPACE_BETWEEN && count > 1 {
+        let gaps = count - 1;
+        var extra = leftover / gaps;
+        if index < leftover % gaps {
+            extra = extra + 1;
+        }
+        return extra;
+    }
+    if justify == MUI_JUSTIFY_SPACE_AROUND {
+        let slots = 2 * count;
+        let base = leftover / slots;
+        let rem = leftover % slots;
+        // Gap = trailing half-slot of child i + leading
+        // half-slot of child i+1 (slots 2i+1 and 2i+2).
+        var extra = 2 * base;
+        if 2 * index + 1 < rem {
+            extra = extra + 1;
+        }
+        if 2 * index + 2 < rem {
+            extra = extra + 1;
+        }
+        return extra;
+    }
+    return 0;
+}
 // Smallest main-axis size a child may shrink to when its
 // column/row overflows: its min size, but never below a
 // usable floor (24dp tall / 32dp wide) and never above its
@@ -2526,9 +2616,8 @@ fn mui_arrange_column(app: &mut MuiApp, id: Int, x: Int, y: Int,
                             0 - leftover, true);
         leftover = 0;
     }
-    let placed = mui_justify_place(justify, leftover,
-                                   children.len());
-    var cy = inner_y + placed.0;
+    var cy = inner_y + mui_justify_start(justify, leftover,
+                                         children.len());
     i = 0;
     while i < children.len() {
         // Stretch fills the column, except fixed-size kinds
@@ -2549,7 +2638,9 @@ fn mui_arrange_column(app: &mut MuiApp, id: Int, x: Int, y: Int,
                                     widths[i]);
         mui_arrange(app, children[i], cross.0, cy, cross.1,
                     heights[i], depth + 1);
-        cy = cy + heights[i] + gap + placed.1;
+        cy = cy + heights[i] + gap
+            + mui_justify_gap_after(justify, leftover,
+                                    children.len(), i);
         i = i + 1;
     }
     let at2 = mui_index(app, id);
@@ -2696,12 +2787,12 @@ fn mui_arrange_row(app: &mut MuiApp, id: Int, x: Int, y: Int,
         }
         leftover = 0;
     }
-    let placed = mui_justify_place(justify, leftover,
+    let jstart = mui_justify_start(justify, leftover,
                                    children.len());
     // RTL mirrors the main axis: first child at the right edge.
-    var cx = inner_x + placed.0;
+    var cx = inner_x + jstart;
     if app.rtl {
-        cx = inner_x + inner_w - placed.0;
+        cx = inner_x + inner_w - jstart;
     }
     i = 0;
     while i < children.len() {
@@ -2713,10 +2804,12 @@ fn mui_arrange_row(app: &mut MuiApp, id: Int, x: Int, y: Int,
         }
         mui_arrange(app, children[i], child_x, cross.0, widths[i],
                     cross.1, depth + 1);
+        let jgap = mui_justify_gap_after(justify, leftover,
+                                         children.len(), i);
         if app.rtl {
-            cx = cx - widths[i] - gap - placed.1;
+            cx = cx - widths[i] - gap - jgap;
         } else {
-            cx = cx + widths[i] + gap + placed.1;
+            cx = cx + widths[i] + gap + jgap;
         }
         i = i + 1;
     }
@@ -2741,6 +2834,12 @@ fn mui_arrange_grid(app: &mut MuiApp, id: Int, x: Int, y: Int,
     let gap = app.nodes[at].gap;
     let cols = mui_max(app.nodes[at].columns, 1);
     let cell_w = mui_grid_cell_w(app, id, w);
+    // Remainder distribution (closure49-c): cell_w floors,
+    // so a 100dp grid in 3 columns left a 1dp dead strip at
+    // the end edge. The first `rem` columns get +1dp, so
+    // columns + gaps + padding fill the width exactly.
+    let inner_w = mui_max(w - padding * 2 - gap * (cols - 1), 0);
+    let rem = inner_w - cell_w * cols;
     let children = mui_flow_children(app, id);
     var cy = y + padding;
     var i = 0;
@@ -2756,13 +2855,22 @@ fn mui_arrange_grid(app: &mut MuiApp, id: Int, x: Int, y: Int,
         j = i;
         while j < children.len() && j < i + cols {
             let col = j - i;
-            var cell_x = x + padding + col * (cell_w + gap);
-            if app.rtl {
-                cell_x = x + w - padding - (col + 1) * cell_w
-                    - col * gap;
+            var col_w = cell_w;
+            if col < rem {
+                col_w = col_w + 1;
             }
-            let m = mui_measure(app, children[j], cell_w, 0);
-            mui_arrange(app, children[j], cell_x, cy, cell_w, m.1,
+            var before = col;
+            if before > rem {
+                before = rem;
+            }
+            var cell_x = x + padding + col * (cell_w + gap)
+                + before;
+            if app.rtl {
+                cell_x = x + w - padding
+                    - (cell_x - x - padding) - col_w;
+            }
+            let m = mui_measure(app, children[j], col_w, 0);
+            mui_arrange(app, children[j], cell_x, cy, col_w, m.1,
                         depth + 1);
             j = j + 1;
         }
@@ -5392,9 +5500,12 @@ fn mui_arc_inset_px(r: Int, h: Int, yy: Int) -> Int {
     }
     return 0;
 }
-// Rounded fill in dp, one fill_rect span per pixel row (the
-// same per-pixel cost as the square fill it replaces; no
-// per-pixel alpha blend at alpha 255).
+// Rounded fill in dp (closure49-c): interior rows are one
+// span fill as before, but corner squares blend by analytic
+// SDF coverage (gfx_rounded_rect_sd_mille, closure48-a).
+// The old arc-inset spans gave every card/button a hard
+// staircase corner -- measured on a rendered card, corner
+// pixels were only background/outline/surface, no blends.
 fn mui_fill_rounded_dp(app: &MuiApp, canvas: &mut GfxCanvas,
                        x: Int, y: Int, w: Int, h: Int,
                        radius_dp: Int, color: Int) -> Unit {
@@ -5411,15 +5522,14 @@ fn mui_fill_rounded_dp(app: &MuiApp, canvas: &mut GfxCanvas,
         canvas.fill_rect(px, py, pw, ph, color);
         return;
     }
-    var yy = 0;
-    while yy < ph {
-        let inset = mui_arc_inset_px(r, ph, yy);
-        canvas.fill_rect(px + inset, py + yy,
-                         mui_max(pw - inset * 2, 0), 1, color);
-        yy = yy + 1;
-    }
+    // Delegate to the gfx AA fill: span interior, SDF only
+    // on the corner arc band (gfx_corner_band).
+    gfx_fill_rounded_rect(canvas, px, py, pw, ph, r, color, 255);
 }
-// Rounded outline in dp (thickness in dp, grows inward).
+// Rounded outline in dp (thickness in dp, grows inward):
+// coverage is outer minus inner SDF coverage on the arc
+// bands (both edges anti-alias, corners concentric), spans
+// elsewhere.
 fn mui_stroke_rounded_dp(app: &MuiApp, canvas: &mut GfxCanvas,
                          x: Int, y: Int, w: Int, h: Int,
                          radius_dp: Int, color: Int,
@@ -5438,19 +5548,114 @@ fn mui_stroke_rounded_dp(app: &MuiApp, canvas: &mut GfxCanvas,
         canvas.draw_rect(px, py, pw, ph, color, t);
         return;
     }
+    if t * 2 >= mui_min(pw, ph) {
+        gfx_fill_rounded_rect(canvas, px, py, pw, ph, r, color,
+                              255);
+        return;
+    }
+    let r_mille = gfx_rounded_rect_radius_mille(pw, ph, r);
+    var r_in = r_mille - t * 1000;
+    if r_in < 0 {
+        r_in = 0;
+    }
     var yy = 0;
     while yy < ph {
-        let inset = mui_arc_inset_px(r, ph, yy);
-        if yy < t || yy >= ph - t {
-            canvas.fill_rect(px + inset, py + yy,
-                             mui_max(pw - inset * 2, 0), 1,
-                             color);
+        let in_band = yy < t || yy >= ph - t;
+        if yy < r || yy >= ph - r {
+            let yfe = if yy < r { yy } else { ph - 1 - yy };
+            let band_o = gfx_corner_band(r_mille, yfe, r);
+            // Inner arc band in outer xx coordinates.
+            var lo_i = t;
+            var hi_i = t;
+            if !in_band && r_in > 0 {
+                let band_i = gfx_corner_band(
+                    r_in, yfe - t, (r_in + 999) / 1000);
+                lo_i = t + band_i.0;
+                hi_i = t + band_i.1;
+            }
+            var side = 0;
+            while side < 2 {
+                // Partial-coverage pixels: outer band, plus
+                // inner band when not in the top/bottom band.
+                var lo = band_o.0;
+                var hi = band_o.1;
+                if !in_band && hi_i > hi {
+                    hi = hi_i;
+                }
+                if in_band || band_o.1 >= lo_i {
+                    // Bands overlap (or no inner arc): one
+                    // SDF-diff pass over the union.
+                    var rx = lo;
+                    while rx < hi {
+                        mui_stroke_corner_px(
+                            canvas, px, py, pw, ph, r_mille, r_in,
+                            t, rx, yy, side, color);
+                        rx = rx + 1;
+                    }
+                } else {
+                    var rx = band_o.0;
+                    while rx < band_o.1 {
+                        mui_stroke_corner_px(
+                            canvas, px, py, pw, ph, r_mille, r_in,
+                            t, rx, yy, side, color);
+                        rx = rx + 1;
+                    }
+                    // Fully stroked span between the bands.
+                    if lo_i > band_o.1 {
+                        let sx = if side == 0 {
+                            px + band_o.1
+                        } else {
+                            px + pw - lo_i
+                        };
+                        canvas.fill_rect(sx, py + yy,
+                                         lo_i - band_o.1, 1,
+                                         color);
+                    }
+                    rx = lo_i;
+                    while rx < hi_i {
+                        mui_stroke_corner_px(
+                            canvas, px, py, pw, ph, r_mille, r_in,
+                            t, rx, yy, side, color);
+                        rx = rx + 1;
+                    }
+                }
+                side = side + 1;
+            }
+            if in_band && pw > 2 * band_o.1 {
+                canvas.fill_rect(px + band_o.1, py + yy,
+                                 pw - 2 * band_o.1, 1, color);
+            }
+        } else if in_band {
+            canvas.fill_rect(px, py + yy, pw, 1, color);
         } else {
-            canvas.fill_rect(px + inset, py + yy, t, 1, color);
-            canvas.fill_rect(px + pw - inset - t, py + yy, t, 1,
-                             color);
+            canvas.fill_rect(px, py + yy, t, 1, color);
+            canvas.fill_rect(px + pw - t, py + yy, t, 1, color);
         }
         yy = yy + 1;
+    }
+}
+// One stroke pixel at corner-relative (rx, yy), side 0 =
+// left, 1 = right (mirrored): outer-minus-inner coverage.
+fn mui_stroke_corner_px(canvas: &mut GfxCanvas, px: Int, py: Int,
+                        pw: Int, ph: Int, r_mille: Int,
+                        r_in: Int, t: Int, rx: Int, yy: Int,
+                        side: Int, color: Int) -> Unit {
+    let ax = if side == 0 { px + rx } else { px + pw - 1 - rx };
+    let sd_o = gfx_rounded_rect_sd_mille(ax, py + yy, px, py, pw,
+                                         ph, r_mille);
+    let cov_o = mui_clamp(500 - sd_o, 0, 1000);
+    if cov_o <= 0 {
+        return;
+    }
+    let sd_i = gfx_rounded_rect_sd_mille(
+        ax, py + yy, px + t, py + t, pw - 2 * t, ph - 2 * t,
+        r_in);
+    let cov_i = mui_clamp(500 - sd_i, 0, 1000);
+    let eff = gfx_cov_alpha(cov_o - cov_i, 255);
+    if eff >= 255 {
+        canvas.set_pixel(ax, py + yy, color);
+    } else if eff > 0 {
+        canvas.blend_pixel(ax, py + yy, color, eff);
     }
 }
 // Soft elevation: a few alpha rows under the bottom edge,
@@ -5479,7 +5684,11 @@ fn mui_draw_elevation(app: &MuiApp, canvas: &mut GfxCanvas,
     }
     var i = 0;
     while i < rows {
-        let a = alpha * (rows - i) / rows;
+        // Smoothstep falloff (closure49-c): linear steps
+        // banded visibly at phone density; first row keeps
+        // the full alpha, the tail fades to near zero.
+        let a = alpha * gfx_smoothstep_mille(
+            (rows - i) * 1000 / rows) / 1000;
         let inset = radius_dp * 2 / 3 + i * 2;
         let sx = mui_dp_to_px(app, x + inset);
         let sy = mui_dp_to_px(app, y + h + i);
@@ -5499,10 +5708,15 @@ fn mui_draw_elevation(app: &MuiApp, canvas: &mut GfxCanvas,
                 while xx < x_end {
                     let at_px = row_y * canvas.w + xx;
                     let col = canvas.pixels[at_px];
+                    // Rounded (closure49-c): truncation
+                    // darkened every shadowed pixel by up
+                    // to 1 LSB per channel.
                     canvas.pixels[at_px] =
-                        ((((col >> 16) & 255) * inv / 255) << 16)
-                        | ((((col >> 8) & 255) * inv / 255) << 8)
-                        | ((col & 255) * inv / 255);
+                        (((((col >> 16) & 255) * inv + 127) / 255)
+                            << 16)
+                        | (((((col >> 8) & 255) * inv + 127) / 255)
+                            << 8)
+                        | (((col & 255) * inv + 127) / 255);
                     xx = xx + 1;
                 }
             }
@@ -5521,17 +5735,17 @@ fn mui_draw_icon(app: &MuiApp, canvas: &mut GfxCanvas, icon: Int,
     let cx = px + ps / 2;
     let cy = py + ps / 2;
     if icon == MUI_ICON_HOME {
-        canvas.fill_triangle(px, cy, cx, py, px + ps, cy, color);
+        gfx_fill_triangle_aa(canvas, px, cy, cx, py, px + ps, cy, color, 255);
         canvas.fill_rect(px + ps / 5, cy, ps * 3 / 5, ps / 2,
                          color);
     } else if icon == MUI_ICON_SEARCH {
-        canvas.draw_circle(px + ps * 2 / 5, py + ps * 2 / 5,
-                           ps / 3, color);
+        gfx_draw_circle_aa(canvas, px + ps * 2 / 5, py + ps * 2 / 5,
+                           ps / 3, color, 255);
         canvas.draw_line(px + ps * 3 / 5, py + ps * 3 / 5,
                          px + ps - t, py + ps - t, color, t + 1);
     } else if icon == MUI_ICON_SETTINGS {
-        canvas.draw_circle(cx, cy, ps / 3, color);
-        canvas.fill_circle(cx, cy, mui_max(ps / 8, 1), color);
+        gfx_draw_circle_aa(canvas, cx, cy, ps / 3, color, 255);
+        gfx_fill_circle_aa(canvas, cx, cy, mui_max(ps / 8, 1), color, 255);
         canvas.draw_line(cx, py, cx, py + ps / 4, color, t + 1);
         canvas.draw_line(cx, py + ps * 3 / 4, cx, py + ps, color,
                          t + 1);
@@ -5554,23 +5768,23 @@ fn mui_draw_icon(app: &MuiApp, canvas: &mut GfxCanvas, icon: Int,
         canvas.draw_line(px + ps * 2 / 5, py + ps * 3 / 4,
                          px + ps * 5 / 6, py + ps / 4, color, t + 1);
     } else if icon == MUI_ICON_HEART {
-        canvas.fill_circle(px + ps / 3, py + ps / 3, ps / 4,
-                           color);
-        canvas.fill_circle(px + ps * 2 / 3, py + ps / 3, ps / 4,
-                           color);
-        canvas.fill_triangle(px + ps / 8, py + ps * 2 / 5,
+        gfx_fill_circle_aa(canvas, px + ps / 3, py + ps / 3, ps / 4,
+                           color, 255);
+        gfx_fill_circle_aa(canvas, px + ps * 2 / 3, py + ps / 3, ps / 4,
+                           color, 255);
+        gfx_fill_triangle_aa(canvas, px + ps / 8, py + ps * 2 / 5,
                              px + ps * 7 / 8, py + ps * 2 / 5, cx,
-                             py + ps - t, color);
+                             py + ps - t, color, 255);
     } else if icon == MUI_ICON_STAR {
-        canvas.fill_triangle(cx, py, px + ps / 5, py + ps * 4 / 5,
+        gfx_fill_triangle_aa(canvas, cx, py, px + ps / 5, py + ps * 4 / 5,
                              px + ps * 4 / 5, py + ps * 4 / 5,
-                             color);
-        canvas.fill_triangle(cx, py + ps, px + ps / 5,
+                             color, 255);
+        gfx_fill_triangle_aa(canvas, cx, py + ps, px + ps / 5,
                              py + ps / 5, px + ps * 4 / 5,
-                             py + ps / 5, color);
+                             py + ps / 5, color, 255);
     } else if icon == MUI_ICON_PERSON {
-        canvas.fill_circle(cx, py + ps / 3, ps / 4, color);
-        canvas.fill_ellipse(cx, py + ps, ps / 3, ps / 3, color);
+        gfx_fill_circle_aa(canvas, cx, py + ps / 3, ps / 4, color, 255);
+        gfx_fill_ellipse_aa(canvas, cx, py + ps, ps / 3, ps / 3, color, 255);
     } else if icon == MUI_ICON_MENU {
         var i = 0;
         while i < 3 {
@@ -5590,11 +5804,11 @@ fn mui_draw_icon(app: &MuiApp, canvas: &mut GfxCanvas, icon: Int,
         canvas.fill_rect(px + ps / 6, py + ps / 5, ps * 2 / 3,
                          ps / 5, color);
     } else if icon == MUI_ICON_CLOCK {
-        canvas.draw_circle(cx, cy, ps / 2 - t, color);
+        gfx_draw_circle_aa(canvas, cx, cy, ps / 2 - t, color, 255);
         canvas.draw_line(cx, cy, cx, py + ps / 4, color, t);
         canvas.draw_line(cx, cy, px + ps * 3 / 4, cy, color, t);
     } else {
-        canvas.fill_circle(cx, cy, mui_max(ps / 4, 1), color);
+        gfx_fill_circle_aa(canvas, cx, cy, mui_max(ps / 4, 1), color, 255);
     }
 }
 fn mui_chart_color(app: &MuiApp, index: Int) -> Int {
@@ -5670,16 +5884,16 @@ fn mui_render_chart(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
                 }
                 i = i + 1;
             }
-            canvas.fill_triangle(
+            gfx_fill_triangle_aa(canvas, 
                 cx, cy,
                 cx + r * cos_t[step] / 1000,
                 cy + r * sin_t[step] / 1000,
                 cx + r * cos_t[step + 1] / 1000,
                 cy + r * sin_t[step + 1] / 1000,
-                mui_chart_color(app, slice));
+                mui_chart_color(app, slice), 255);
             step = step + 1;
         }
-        canvas.fill_circle(cx, cy, r / 2, app.scheme.surface);
+        gfx_fill_circle_aa(canvas, cx, cy, r / 2, app.scheme.surface, 255);
         return;
     }
     // Baseline.
@@ -5705,10 +5919,10 @@ fn mui_render_chart(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
                                  app.scheme.primary,
                                  mui_max(mui_dp_to_px(app, 2), 1));
             }
-            canvas.fill_circle(mui_dp_to_px(app, px),
+            gfx_fill_circle_aa(canvas, mui_dp_to_px(app, px),
                                mui_dp_to_px(app, py),
                                mui_max(mui_dp_to_px(app, 3), 1),
-                               app.scheme.primary);
+                               app.scheme.primary, 255);
             prev_x = px;
             prev_y = py;
             i = i + 1;
@@ -5860,23 +6074,23 @@ fn mui_render_node(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
                                mui_dp_to_px(app, h),
                                app.scheme.primary_container, bg);
         // Placeholder landscape: sun + mountains.
-        canvas.fill_circle(mui_dp_to_px(app, x + w * 3 / 4),
+        gfx_fill_circle_aa(canvas, mui_dp_to_px(app, x + w * 3 / 4),
                            mui_dp_to_px(app, y + h / 4),
                            mui_max(mui_dp_to_px(app, h / 8), 1),
-                           gfx_rgb(234, 179, 8));
-        canvas.fill_triangle(mui_dp_to_px(app, x),
+                           gfx_rgb(234, 179, 8), 255);
+        gfx_fill_triangle_aa(canvas, mui_dp_to_px(app, x),
                              mui_dp_to_px(app, y + h),
                              mui_dp_to_px(app, x + w / 3),
                              mui_dp_to_px(app, y + h / 2),
                              mui_dp_to_px(app, x + w * 2 / 3),
                              mui_dp_to_px(app, y + h),
-                             app.scheme.on_surface_variant);
-        canvas.fill_triangle(mui_dp_to_px(app, x + w / 3),
+                             app.scheme.on_surface_variant, 255);
+        gfx_fill_triangle_aa(canvas, mui_dp_to_px(app, x + w / 3),
                              mui_dp_to_px(app, y + h),
                              mui_dp_to_px(app, x + w * 2 / 3),
                              mui_dp_to_px(app, y + h / 3),
                              mui_dp_to_px(app, x + w),
-                             mui_dp_to_px(app, y + h), primary);
+                             mui_dp_to_px(app, y + h), primary, 255);
         mui_stroke_dp(app, canvas, x, y, w, h, outline);
     } else if kind == MUI_BUTTON {
         var fill = bg;
@@ -6032,15 +6246,15 @@ fn mui_render_node(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
         } else {
             let cx = mui_dp_to_px(app, box_x + box / 2);
             let cy = mui_dp_to_px(app, y + h / 2);
-            canvas.fill_circle(cx, cy, mui_dp_to_px(app, box / 2),
-                               bg);
-            canvas.draw_circle(cx, cy, mui_dp_to_px(app, box / 2),
+            gfx_fill_circle_aa(canvas, cx, cy, mui_dp_to_px(app, box / 2),
+                               bg, 255);
+            gfx_draw_circle_aa(canvas, cx, cy, mui_dp_to_px(app, box / 2),
                                if app.nodes[at].checked { primary }
-                               else { outline });
+                               else { outline }, 255);
             if app.nodes[at].checked {
-                canvas.fill_circle(cx, cy,
+                gfx_fill_circle_aa(canvas, cx, cy,
                                    mui_dp_to_px(app, box / 4),
-                                   primary);
+                                   primary, 255);
             }
         }
         let label_w = mui_max(w - box - 12, 1);
@@ -6074,15 +6288,15 @@ fn mui_render_node(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
         }
         // Thumb shadow + ring so it reads as a raised knob
         // on both track colours.
-        canvas.fill_circle(mui_dp_to_px(app, thumb_x + 12),
+        gfx_fill_circle_aa(canvas, mui_dp_to_px(app, thumb_x + 12),
                            mui_dp_to_px(app, y + h / 2 + 1),
                            mui_dp_to_px(app, 12),
                            gfx_lerp_color(
                                app.scheme.surface_variant,
-                               GFX_BLACK, 350));
+                               GFX_BLACK, 350), 255);
         // Knob stays light in dark mode when on (the dark
         // surface colour read as a hole in the track).
-        canvas.fill_circle(
+        gfx_fill_circle_aa(canvas, 
             mui_dp_to_px(app, thumb_x + 12),
             mui_dp_to_px(app, y + h / 2),
             mui_dp_to_px(app, 12),
@@ -6090,10 +6304,10 @@ fn mui_render_node(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
                 app.scheme.on_surface
             } else {
                 app.scheme.surface
-            });
-        canvas.draw_circle(mui_dp_to_px(app, thumb_x + 12),
+            }, 255);
+        gfx_draw_circle_aa(canvas, mui_dp_to_px(app, thumb_x + 12),
                            mui_dp_to_px(app, y + h / 2),
-                           mui_dp_to_px(app, 12), outline);
+                           mui_dp_to_px(app, 12), outline, 255);
         let label_w = mui_max(w - track_w - 12, 1);
         let label_x = if app.rtl { x } else { x + track_w + 8 };
         mui_draw_fitted(app, canvas, label_x,
@@ -6115,19 +6329,19 @@ fn mui_render_node(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
             mui_fill_rounded_dp(app, canvas, x, cy - 3, frac_w,
                                 6, 3, primary);
         }
-        canvas.fill_circle(mui_dp_to_px(app, thumb_x),
+        gfx_fill_circle_aa(canvas, mui_dp_to_px(app, thumb_x),
                            mui_dp_to_px(app, cy + 1),
                            mui_dp_to_px(app, 10),
                            gfx_lerp_color(
                                app.scheme.surface_variant,
-                               GFX_BLACK, 350));
-        canvas.fill_circle(mui_dp_to_px(app, thumb_x),
+                               GFX_BLACK, 350), 255);
+        gfx_fill_circle_aa(canvas, mui_dp_to_px(app, thumb_x),
                            mui_dp_to_px(app, cy),
-                           mui_dp_to_px(app, 10), primary);
-        canvas.fill_circle(mui_dp_to_px(app, thumb_x),
+                           mui_dp_to_px(app, 10), primary, 255);
+        gfx_fill_circle_aa(canvas, mui_dp_to_px(app, thumb_x),
                            mui_dp_to_px(app, cy),
                            mui_dp_to_px(app, 4),
-                           app.scheme.on_primary);
+                           app.scheme.on_primary, 255);
     } else if kind == MUI_CARD || kind == MUI_DIALOG
         || kind == MUI_BOTTOM_SHEET || kind == MUI_MENU
         || kind == MUI_DRAWER {
@@ -6252,9 +6466,9 @@ fn mui_render_node(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
     } else if kind == MUI_AVATAR {
         let cx = mui_dp_to_px(app, x + w / 2);
         let cy = mui_dp_to_px(app, y + h / 2);
-        canvas.fill_circle(cx, cy, mui_dp_to_px(app, w / 2), bg);
-        canvas.draw_circle(cx, cy, mui_dp_to_px(app, w / 2),
-                           outline);
+        gfx_fill_circle_aa(canvas, cx, cy, mui_dp_to_px(app, w / 2), bg, 255);
+        gfx_draw_circle_aa(canvas, cx, cy, mui_dp_to_px(app, w / 2),
+                           outline, 255);
         mui_draw_centered(app, canvas, x, y, w, h, &app.nodes[at].text, fg,
                           MUI_TEXT_SUBTITLE);
     } else if kind == MUI_BADGE {
@@ -6293,12 +6507,12 @@ fn mui_render_node(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
                 14, 0, 0 - 14];
             var i = 0;
             while i < 8 {
-                canvas.fill_circle(
+                gfx_fill_circle_aa(canvas, 
                     mui_dp_to_px(app, cx + dirs_x[i]),
                     mui_dp_to_px(app, cy + dirs_y[i]),
                     mui_max(mui_dp_to_px(app, 4), 1),
                     if i == active { primary }
-                    else { app.scheme.surface_variant });
+                    else { app.scheme.surface_variant }, 255);
                 i = i + 1;
             }
         } else {
@@ -6336,13 +6550,13 @@ fn mui_render_node(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
         }
         if kind == MUI_VIDEO_NODE {
             // Play triangle.
-            canvas.fill_triangle(
+            gfx_fill_triangle_aa(canvas, 
                 mui_dp_to_px(app, x + w / 2 - 10),
                 mui_dp_to_px(app, y + h / 2 - 14),
                 mui_dp_to_px(app, x + w / 2 - 10),
                 mui_dp_to_px(app, y + h / 2 + 14),
                 mui_dp_to_px(app, x + w / 2 + 16),
-                mui_dp_to_px(app, y + h / 2), primary);
+                mui_dp_to_px(app, y + h / 2), primary, 255);
         }
     } else if kind == MUI_STATUS_BAR {
         mui_fill_dp(app, canvas, x, y, w, h, bg);
