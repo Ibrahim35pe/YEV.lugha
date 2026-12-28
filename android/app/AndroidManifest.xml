@@ -74,9 +74,16 @@
         android:supportsRtl="true"
         android:usesCleartextTraffic="false"
         android:theme="@android:style/Theme.Material.NoActionBar">
+        <!-- windowLayoutInDisplayCutoutMode=shortEdges
+             (closure38-a): the surface uses the full panel
+             including the notch/punch-hole area in both
+             orientations instead of system letterboxing;
+             YEV layout respects the safe-area insets the
+             shim reports (system bars + cutout + IME). -->
         <activity android:name="com.yev.tasks.YevActivity"
             android:exported="true"
             android:launchMode="singleTop"
+            android:windowLayoutInDisplayCutoutMode="shortEdges"
             android:windowSoftInputMode="adjustResize"
             android:configChanges="orientation|keyboardHidden|screenSize|density|uiMode|locale|layoutDirection|fontScale|screenLayout|smallestScreenSize">
             <meta-data android:name="android.app.lib_name"

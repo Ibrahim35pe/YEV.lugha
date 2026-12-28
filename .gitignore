@@ -2,3 +2,6 @@ __pycache__/
 *.pyc
 target/
 android/app/build/
+# check_closure_docs.py extracts doc code blocks next to the
+# .md file (relative imports); a killed run leaves these behind.
+docs/**/.check_closure_docs_*.yev

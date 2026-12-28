@@ -531,6 +531,108 @@ int main(void) {
           yev_hs_may_recover(YEV_ADAPTER_NFC, 1,
                              YEV_PERM_GRANTED, 0, 0, 1) == 0);
 
+
+    /* closure38-a: frame cap / density / letterbox geometry.
+     * Common panels: the cap scales both axes equally, so
+     * nothing is cropped; only sharpness is traded. */
+    {
+        int fw, fh;
+        yev_frame_size(1080, 2400, &fw, &fh);
+        CHECK("frame 1080x2400 -> 810x1800",
+              fw == 810 && fh == 1800);
+        yev_frame_size(1440, 3120, &fw, &fh);
+        CHECK("frame 1440x3120 -> 810x1755",
+              fw == 810 && fh == 1755);
+        yev_frame_size(720, 1600, &fw, &fh);
+        CHECK("frame 720x1600 uncapped", fw == 720 && fh == 1600);
+        yev_frame_size(2400, 1080, &fw, &fh);
+        CHECK("frame landscape 2400x1080 -> 1800x810",
+              fw == 1800 && fh == 810);
+        yev_frame_size(0, 0, &fw, &fh);
+        CHECK("frame degenerate size clamps to 1x1",
+              fw == 1 && fh == 1);
+        /* Aspect preserved within rounding for odd sizes. */
+        yev_frame_size(1242, 2688, &fw, &fh);
+        CHECK("frame odd size keeps aspect",
+              fw == 698 && fh == 1512);
+    }
+    CHECK("density dpi buckets",
+          yev_density_milli_from_dpi(160) == 1000 &&
+          yev_density_milli_from_dpi(320) == 2000 &&
+          yev_density_milli_from_dpi(420) == 2625 &&
+          yev_density_milli_from_dpi(560) == 3500);
+    CHECK("density ANY/NONE guarded",
+          yev_density_milli_from_dpi(0) == 1000 &&
+          yev_density_milli_from_dpi(0xFFFE) == 1000 &&
+          yev_density_milli_from_dpi(-1) == 1000);
+    CHECK("px_to_dp rounds to nearest",
+          yev_px_to_dp(1080, 2625) == 411 &&
+          yev_px_to_dp(1440, 3500) == 411 &&
+          yev_px_to_dp(720, 2000) == 360 &&
+          yev_px_to_dp(3, 2000) == 2 &&
+          yev_px_to_dp(-3, 2000) == -2 &&
+          yev_px_to_dp(100, 0) == 100);
+    /* Effective density: layout fits both axes. For
+     * 1080x2400@2.625 (411x914dp, frame 810x1800) the
+     * height density (1969) is the min, so the 914dp
+     * column ends at 1799.7px, inside the 1800px frame;
+     * width-only density (1970) ended at 1800.6px. */
+    CHECK("effective density is min of axes",
+          yev_effective_density_milli(810, 1800, 411, 914) ==
+              1969 &&
+          yev_effective_density_milli(810, 1755, 411, 891) ==
+              1970 &&
+          yev_effective_density_milli(720, 1600, 360, 800) ==
+              2000 &&
+          yev_effective_density_milli(810, 1800, 0, 0) == 1000);
+    {
+        int dx, dy, dw, dh;
+        yev_letterbox_rect(810, 1800, 1080, 2400,
+                           &dx, &dy, &dw, &dh);
+        CHECK("letterbox same aspect fills buffer",
+              dx == 0 && dy == 0 && dw == 1080 && dh == 2400);
+        /* Rotation race: portrait frame, landscape buffer. */
+        yev_letterbox_rect(810, 1800, 2400, 1080,
+                           &dx, &dy, &dw, &dh);
+        CHECK("letterbox rotation race centres frame",
+              dh == 1080 && dw == 486 && dx == 957 && dy == 0);
+        yev_letterbox_rect(1800, 810, 1080, 2400,
+                           &dx, &dy, &dw, &dh);
+        CHECK("letterbox landscape frame in portrait buffer",
+              dw == 1080 && dh == 486 && dx == 0 && dy == 957);
+        yev_letterbox_rect(0, 0, 1080, 2400, &dx, &dy, &dw, &dh);
+        CHECK("letterbox degenerate frame fills",
+              dw == 1080 && dh == 2400);
+    }
+    CHECK("window formats writable set",
+          yev_window_format_writable(1) &&
+          yev_window_format_writable(2) &&
+          yev_window_format_writable(4) &&
+          yev_window_format_writable(5) &&
+          !yev_window_format_writable(3) &&
+          !yev_window_format_writable(0) &&
+          yev_window_format_bpp(4) == 2 &&
+          yev_window_format_bpp(1) == 4 &&
+          yev_window_format_bpp(3) == 0);
+
+    {
+        char buf[64];
+        int n = yev_crash_format(buf, (int)sizeof(buf), 11,
+                                 YEV_STAGE_FIRST_FRAME);
+        CHECK("crash record format",
+              n == 28
+                  && strcmp(buf,
+                            "YEVCrash1 signal=11 stage=5\n")
+                         == 0);
+        n = yev_crash_format(buf, (int)sizeof(buf), 0,
+                             YEV_STAGE_JAVA);
+        CHECK("crash record panic format",
+              strcmp(buf, "YEVCrash1 signal=0 stage=12\n")
+                  == 0);
+        CHECK("crash record tiny buffer refused",
+              yev_crash_format(buf, 8, 11, 5) == 0);
+    }
+
     printf("CHECKS passed=%d failed=%d\n", passed, failed);
     if (failed == 0) {
         printf("ANDROID LOGIC HOST TEST PASSED\n");

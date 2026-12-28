@@ -45,18 +45,234 @@
 #include <android/native_activity.h>
 #include <android/native_window.h>
 #include <android/sensor.h>
+#include <fcntl.h>
 #include <jni.h>
 #include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "yev_android_logic.h"
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "YEV", __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "YEV", __VA_ARGS__)
+
+/* ---------- crash self-report (closure43 addition) ----------
+ * The user cannot read logcat. On a fatal signal this handler
+ * writes "YEVCrash1 signal=<n> stage=<n>" to
+ * <internal>/yev_crash.txt; on the next launch the YEV app
+ * reads it and shows the reason on screen (Arabic) with a
+ * dismiss button, so the user can screenshot it. Breadcrumb
+ * stages (yev_android_logic.h YEV_STAGE_*) are updated at
+ * startup milestones: entered, GC registration, app create,
+ * window, first frame, running, input, lifecycle.
+ *
+ * Async-signal-safety: the handler only calls open, write,
+ * lseek, ftruncate, fsync, close, sigaction, signal, raise
+ * and _exit (all on the POSIX async-signal-safe list) plus
+ * yev_crash_format (pure arithmetic, no libc). The path is
+ * precomputed and the fd pre-opened at install time (no
+ * O_TRUNC: an undismissed previous report survives until
+ * the app reads it; dismiss truncates the file to empty,
+ * which keeps the pre-opened fd valid). The handler also
+ * re-opens by path, so even an externally deleted file is
+ * recreated. SIGUSR2 is NOT touched (GC stop-the-world).
+ *
+ * Chaining: ART installs its own SIGSEGV handler for
+ * implicit null checks and debuggerd handles SIGABRT; both
+ * must keep working. The previous handler is called after
+ * the record is written; if it returns (the fault was
+ * handled, e.g. an implicit check), the record is cleared
+ * again so no false report shows next launch. If it does
+ * not return, or there was none, the default disposition is
+ * restored and the signal re-raised so Android still shows
+ * its crash dialog and writes a tombstone. */
+static volatile sig_atomic_t crash_stage = YEV_STAGE_ENTERED;
+static volatile sig_atomic_t crash_in_handler = 0;
+static volatile sig_atomic_t crash_installed = 0;
+static int crash_fd = -1;
+static char crash_path[1024];
+static char crash_altstack[65536];
+static struct sigaction crash_prev[32];
+
+static void crash_set_stage(int stage) {
+    crash_stage = stage;
+}
+
+static void crash_write_record(int signal_no) {
+    char buf[64];
+    int n = yev_crash_format(buf, (int)sizeof(buf), signal_no,
+                             (int)crash_stage);
+    if (n <= 0) return;
+    int fd = -1;
+    if (crash_path[0] != '\0') {
+        fd = open(crash_path, O_WRONLY | O_CREAT | O_TRUNC,
+                  0600);
+    }
+    if (fd < 0) fd = crash_fd;
+    if (fd < 0) return;
+    if (fd == crash_fd) {
+        if (lseek(fd, 0, SEEK_SET) < 0) return;
+    }
+    ssize_t done = write(fd, buf, (size_t)n);
+    (void)done;
+    if (fd == crash_fd) {
+        int truncated = ftruncate(fd, n);
+        (void)truncated;
+    }
+    int synced = fsync(fd);
+    (void)synced;
+    if (fd != crash_fd) {
+        int closed = close(fd);
+        (void)closed;
+    }
+}
+
+static void crash_clear_record(void) {
+    int fd = -1;
+    if (crash_path[0] != '\0') {
+        fd = open(crash_path, O_WRONLY | O_TRUNC, 0600);
+    }
+    if (fd < 0) fd = crash_fd;
+    if (fd < 0) return;
+    if (fd == crash_fd) {
+        if (lseek(fd, 0, SEEK_SET) >= 0) {
+            int truncated = ftruncate(fd, 0);
+            (void)truncated;
+        }
+    }
+    int synced = fsync(fd);
+    (void)synced;
+    if (fd != crash_fd) {
+        int closed = close(fd);
+        (void)closed;
+    }
+}
+
+static void crash_signal_handler(int sig, siginfo_t* info,
+                                 void* ucontext) {
+    if (crash_in_handler) {
+        signal(sig, SIG_DFL);
+        raise(sig);
+        _exit(128 + sig);
+    }
+    crash_in_handler = 1;
+    crash_write_record(sig);
+    if (sig >= 0 && sig < 32) {
+        struct sigaction* prev = &crash_prev[sig];
+        if ((prev->sa_flags & SA_SIGINFO) != 0 &&
+            prev->sa_sigaction != NULL) {
+            prev->sa_sigaction(sig, info, ucontext);
+            /* Handled (e.g. ART implicit check): no crash. */
+            crash_clear_record();
+            crash_in_handler = 0;
+            return;
+        }
+        if (prev->sa_handler != NULL &&
+            prev->sa_handler != SIG_DFL &&
+            prev->sa_handler != SIG_IGN) {
+            prev->sa_handler(sig);
+            crash_clear_record();
+            crash_in_handler = 0;
+            return;
+        }
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+    _exit(128 + sig);
+}
+
+/* Install once per process (recreation only refreshes the
+ * path/fd/stage; handlers and the alt stack stay). Called at
+ * the very start of ANativeActivity_onCreate, before GC
+ * registration, so even a startup abort is recorded. */
+static void crash_install(const char* internal) {
+    crash_stage = YEV_STAGE_ENTERED;
+    if (!internal || internal[0] == '\0') internal = ".";
+    snprintf(crash_path, sizeof(crash_path),
+             "%s/yev_crash.txt", internal);
+    int fd = open(crash_path, O_WRONLY | O_CREAT, 0600);
+    if (fd >= 0) {
+        if (crash_fd >= 0) close(crash_fd);
+        crash_fd = fd;
+    }
+    if (crash_installed) return;
+    crash_installed = 1;
+    stack_t alt;
+    alt.ss_sp = crash_altstack;
+    alt.ss_size = sizeof(crash_altstack);
+    alt.ss_flags = 0;
+    sigaltstack(&alt, NULL);
+    static const int signals[] = {SIGSEGV, SIGABRT, SIGBUS,
+                                  SIGILL, SIGFPE, SIGTRAP};
+    for (size_t i = 0; i < sizeof(signals) / sizeof(signals[0]);
+         i++) {
+        int sig = signals[i];
+        struct sigaction action;
+        memset(&action, 0, sizeof(action));
+        action.sa_sigaction = crash_signal_handler;
+        sigemptyset(&action.sa_mask);
+        /* closure44: block the other fatal signals while
+         * handling one, so a second thread cannot re-enter
+         * mid-write. */
+        for (size_t j = 0;
+             j < sizeof(signals) / sizeof(signals[0]); j++) {
+            sigaddset(&action.sa_mask, signals[j]);
+        }
+        /* SA_ONSTACK: a stack-overflow SIGSEGV still gets a
+         * usable stack. No SA_RESETHAND: chaining/clearing
+         * above decides whether this was a real crash. */
+        action.sa_flags = SA_SIGINFO | SA_ONSTACK;
+        if (sigaction(sig, &action, &crash_prev[sig]) != 0) {
+            memset(&crash_prev[sig], 0,
+                   sizeof(crash_prev[sig]));
+        }
+    }
+}
+
+/* Normal-context record for runtime die/panic (signal 0):
+ * same file/format, with a sanitised one-line message. */
+static void crash_write_message(const char* message) {
+    if (crash_path[0] == '\0' && crash_fd < 0) return;
+    char buf[256];
+    int n = yev_crash_format(buf, (int)sizeof(buf), 0,
+                             (int)crash_stage);
+    if (n <= 0) return;
+    /* Replace the trailing newline with " msg=...\n". */
+    n--;
+    static const char tag[] = " msg=";
+    for (size_t i = 0; tag[i] != '\0' && n < 240; i++) {
+        buf[n++] = tag[i];
+    }
+    if (message) {
+        for (size_t i = 0; message[i] != '\0' && n < 240;
+             i++) {
+            char ch = message[i];
+            if (ch == '\n' || ch == '\r') ch = ' ';
+            buf[n++] = ch;
+        }
+    }
+    buf[n++] = '\n';
+    int fd = open(crash_path, O_WRONLY | O_CREAT | O_TRUNC,
+                  0600);
+    if (fd < 0) fd = crash_fd;
+    if (fd < 0) return;
+    if (fd == crash_fd) lseek(fd, 0, SEEK_SET);
+    ssize_t done = write(fd, buf, (size_t)n);
+    (void)done;
+    if (fd == crash_fd) {
+        int truncated = ftruncate(fd, n);
+        (void)truncated;
+    }
+    int synced = fsync(fd);
+    (void)synced;
+    if (fd != crash_fd) close(fd);
+}
 
 /* YEV runtime / app entry points (mangled names, ABI 0).
  * String and List layout: { void* ptr; int64 len; int64 cap; },
@@ -69,6 +285,22 @@ typedef struct {
 } YevSeq;
 
 extern YevSeq* yev_rt_string_from(const char* bytes, int64_t len);
+extern void* yev_rt_alloc_zero(int64_t size);
+/* GC thread registration (closure38-e). The YEV allocator
+ * only collects when the allocating thread is registered:
+ * yev_gc_collect skips collection when it cannot find the
+ * caller's stack top, because it cannot scan that stack for
+ * roots. A standalone executable registers its main thread
+ * from _start (yev_gc_init_main), but a shared library has
+ * no _start, so this bridge must register every long-lived
+ * thread that calls YEV (main, bridge, sensor) itself.
+ * Without it collection was skipped forever in libyev.so
+ * and every rendered frame leaked ~30 MB of heap until
+ * Android killed the process (the v1.2.3 exit on device). */
+extern void yev_gc_spawn_begin(void);
+extern void yev_gc_spawn_abort(void);
+extern void yev_gc_thread_register(void* stack_top, void* root);
+extern void yev_gc_thread_exit(void);
 extern void* _YEVyev__android__create(YevSeq* state_path, int64_t w_dp,
                                       int64_t h_dp, int64_t density_milli,
                                       int64_t rtl, int64_t system_dark);
@@ -146,7 +378,17 @@ typedef struct {
     int input_attached;
     int dirty;
     int density_milli;
+    int night;
+    /* Window size reported by framework callbacks; applied to
+     * YEV by the bridge thread so the main thread never blocks
+     * on the render mutex (closure37: black screen + hang).
+     * Packed into one atomic (w<<32 | h): two plain int stores
+     * could be read torn (new height + old width after a
+     * rotation), leaving a wrong-aspect layout that crops
+     * until the next resize event (closure38-a). */
+    _Atomic int64_t pending_size;
     int pending_permission;
+    int pending_probe;
     int perm_known_code;
     char internal_path[1024];
     ASensorManager* sensor_manager;
@@ -165,21 +407,185 @@ typedef struct {
     char* pending_route;
     char* pending_shared;
     pthread_mutex_t mutex;
+    /* GC root box: a YEV-heap object registered as the root
+     * of every bridge thread. Slot 0 holds the app handle
+     * (g.app itself lives in bridge .bss, which the
+     * collector's .bss scan does not cover: that scan is
+     * bounded by the generated code's yev_bss_start/end),
+     * slot 1 holds a transient String being handed to YEV
+     * from a JNI thread that may not be registered. */
+    void** gc_root_box;
 } Bridge;
 
 static Bridge g;
 
+/* Register the calling thread with the YEV GC using its
+ * exact stack bounds, so the collector can scan this stack
+ * for roots and stop this thread with its SIGUSR2
+ * handshake while another thread collects. Registration is
+ * idempotent per thread in the runtime (activity recreation
+ * re-registers the main thread). spawn_begin/thread_register
+ * are the runtime's pair: begin announces a thread that is
+ * about to exist so collection skips until it registers. */
+/* Stack top of the calling thread, or NULL. The main
+ * thread must NOT use pthread_getattr_np: bionic's
+ * implementation for the main thread re-reads
+ * /proc/self/maps itself and SIGABRTs when that read or
+ * parse fails (Chromium hit the same abort and reads the
+ * maps itself for exactly this reason) — an immediate
+ * exit on tap, before the app is even created, with no
+ * chance to handle the error. Parse the maps here with a
+ * graceful failure instead: find the mapping containing a
+ * stack address and use its end as the scan bound. For
+ * threads this bridge created, pthread_getattr_np reads
+ * pthread state only and is safe. */
+static void* current_stack_top(void) {
+    volatile char marker = 0;
+    uintptr_t sp = (uintptr_t)&marker;
+    (void)marker;
+    if (gettid() != getpid()) {
+        pthread_attr_t attr;
+        void* stack_addr = NULL;
+        size_t stack_size = 0;
+        if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+            pthread_attr_getstack(&attr, &stack_addr,
+                                  &stack_size);
+            pthread_attr_destroy(&attr);
+        }
+        if (stack_addr && stack_size != 0) {
+            return (char*)stack_addr + stack_size;
+        }
+        /* Fall through to the maps parse. */
+    }
+    FILE* maps = fopen("/proc/self/maps", "r");
+    if (!maps) return NULL;
+    char line[512];
+    void* top = NULL;
+    while (fgets(line, sizeof(line), maps)) {
+        unsigned long long lo = 0, hi = 0;
+        char perms[8] = {0};
+        if (sscanf(line, "%llx-%llx %7s", &lo, &hi,
+                   perms) != 3) {
+            continue;
+        }
+        if (perms[0] == 'r' && perms[1] == 'w' &&
+            sp >= (uintptr_t)lo && sp < (uintptr_t)hi) {
+            top = (void*)(uintptr_t)hi;
+            break;
+        }
+    }
+    fclose(maps);
+    return top;
+}
+
+static void gc_register_current_thread(const char* who,
+                                       int completes_spawn) {
+    void* stack_top = current_stack_top();
+    if (!stack_top) {
+        LOGE("gc: no stack bounds for %s thread; "
+             "collection will be skipped on it", who);
+        if (completes_spawn) yev_gc_spawn_abort();
+        return;
+    }
+    if (!completes_spawn) yev_gc_spawn_begin();
+    yev_gc_thread_register(stack_top, g.gc_root_box);
+    LOGI("gc: registered %s thread stack_top=%p", who,
+         stack_top);
+}
+
+/* Transient GC root for a String created on a JNI thread
+ * that may not be GC-registered: while slot 1 holds it,
+ * a collection on another thread cannot free it. Caller
+ * holds g.mutex (so only one transient root at a time). */
+static void gc_set_transient_root(void* value) {
+    if (g.gc_root_box) g.gc_root_box[1] = value;
+}
+
+/* Create a bridge-owned thread with a host-sized stack.
+ * The bionic pthread default (1 MiB) is far below the
+ * 8 MiB main/host stack YEV call chains are exercised on;
+ * deep layout/text recursion could overflow it and exit
+ * with SIGSEGV long before the runtime depth guard. */
+static int create_bridge_thread(pthread_t* thread,
+                                void* (*start)(void*)) {
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 8 * 1024 * 1024);
+    /* closure42: the spawner announces the thread before
+     * it exists, so a collection cannot run while the new
+     * thread holds YEV pointers but is not yet registered
+     * (the child used to announce itself, too late). The
+     * child's registration completes the spawn; on create
+     * failure the announcement is aborted here. */
+    yev_gc_spawn_begin();
+    int result = pthread_create(thread, &attr, start, NULL);
+    pthread_attr_destroy(&attr);
+    if (result != 0) yev_gc_spawn_abort();
+    return result;
+}
+
 /* ---------- JNI helpers (exceptions cleared, never fatal) ---------- */
 
+/* Set only on threads this bridge attached itself (bridge,
+ * sensor): those must DetachCurrentThread before exiting or
+ * ART keeps the thread's JNI local-reference table (and, on
+ * some versions, aborts the exiting thread). Threads the JVM
+ * attached (main, shim callbacks) never set it and must not
+ * detach. Local refs created on an attached thread are NOT
+ * freed when the native call returns -- there is no returning
+ * Java frame -- so every helper below deletes each local ref
+ * it creates, on every path (closure39-c: call_activity_void
+ * runs per redraw and leaked its jclass each time). */
+static _Thread_local int jni_attached_by_bridge;
+
 static JNIEnv* jni_env(void) {
+    if (!g.activity || !g.activity->vm) return NULL;
     JNIEnv* env = NULL;
     JavaVM* vm = g.activity->vm;
     if ((*vm)->GetEnv(vm, (void**)&env, JNI_VERSION_1_6) != JNI_OK) {
         if ((*vm)->AttachCurrentThread(vm, &env, NULL) != JNI_OK) {
             return NULL;
         }
+        jni_attached_by_bridge = 1;
     }
     return env;
+}
+
+static void jni_detach_current_thread(void) {
+    if (!jni_attached_by_bridge) return;
+    jni_attached_by_bridge = 0;
+    if (g.activity && g.activity->vm) {
+        (*g.activity->vm)->DetachCurrentThread(g.activity->vm);
+    }
+}
+
+/* Runtime fatal/panic sink (closure39-c). The libc runtimes
+ * (runtime/yev_rt.s, runtime/yev_rt_aarch64.s) weak-reference
+ * these two symbols and call them, when present, before the
+ * fprintf(stderr) + exit(101) they always did: on Android
+ * stderr goes nowhere visible, so a YEV panic/die left no
+ * trace in logcat. On host builds the weak symbols resolve
+ * to NULL and behaviour is unchanged. The message is the
+ * runtime's own (panic text is app data the app itself
+ * raised; it is logged at FATAL like a native crash). */
+void yev_rt_android_log_die(const char* message) {
+    crash_write_message(message ? message : "runtime die");
+    __android_log_print(ANDROID_LOG_FATAL, "YEV", "yev: %s",
+                        message ? message : "(null)");
+}
+
+void yev_rt_android_log_panic(const char* bytes, int64_t len) {
+    if (!bytes || len < 0) len = 0;
+    {
+        char message[160];
+        int64_t shown = len > 150 ? 150 : len;
+        memcpy(message, bytes ? bytes : "", (size_t)shown);
+        message[shown] = '\0';
+        crash_write_message(message);
+    }
+    __android_log_print(ANDROID_LOG_FATAL, "YEV",
+                        "yev panic: %.*s", (int)len,
+                        bytes ? bytes : "");
 }
 
 static int jni_clear_exception(JNIEnv* env) {
@@ -220,9 +626,11 @@ static char* jstring_dup(JNIEnv* env, jstring value) {
  * method (plain NativeActivity) is not an error. */
 static void call_activity_void(const char* method) {
     JNIEnv* env = jni_env();
-    if (!env || !g.activity) return;
+    if (!env || !g.activity || !g.activity->clazz) return;
     jclass cls = (*env)->GetObjectClass(env, g.activity->clazz);
-    jmethodID mid = (*env)->GetMethodID(env, cls, method, "()V");
+    jmethodID mid = cls
+        ? (*env)->GetMethodID(env, cls, method, "()V") : NULL;
+    (*env)->DeleteLocalRef(env, cls);
     if (!mid || jni_clear_exception(env)) return;
     (*env)->CallVoidMethod(env, g.activity->clazz, mid);
     jni_clear_exception(env);
@@ -231,13 +639,16 @@ static void call_activity_void(const char* method) {
 static void call_activity_string(const char* method,
                                  const char* value) {
     JNIEnv* env = jni_env();
-    if (!env || !g.activity) return;
+    if (!env || !g.activity || !g.activity->clazz) return;
     jclass cls = (*env)->GetObjectClass(env, g.activity->clazz);
-    jmethodID mid = (*env)->GetMethodID(
-        env, cls, method, "(Ljava/lang/String;)V");
+    jmethodID mid = cls ? (*env)->GetMethodID(
+        env, cls, method, "(Ljava/lang/String;)V") : NULL;
+    (*env)->DeleteLocalRef(env, cls);
     if (!mid || jni_clear_exception(env)) return;
     jstring text = (*env)->NewStringUTF(env, value ? value : "");
-    (*env)->CallVoidMethod(env, g.activity->clazz, mid, text);
+    if (text) {
+        (*env)->CallVoidMethod(env, g.activity->clazz, mid, text);
+    }
     jni_clear_exception(env);
     (*env)->DeleteLocalRef(env, text);
 }
@@ -264,11 +675,20 @@ static void drain_announcements(void) {
 
 /* Activity.checkSelfPermission(String) -> int (0 = granted). */
 static int check_permission(JNIEnv* env, const char* permission) {
+    if (!env || !g.activity || !g.activity->clazz || !permission) {
+        return -1;
+    }
     jclass cls = (*env)->GetObjectClass(env, g.activity->clazz);
-    jmethodID mid = (*env)->GetMethodID(env, cls, "checkSelfPermission",
-                                        "(Ljava/lang/String;)I");
+    jmethodID mid = cls ? (*env)->GetMethodID(
+        env, cls, "checkSelfPermission",
+        "(Ljava/lang/String;)I") : NULL;
+    (*env)->DeleteLocalRef(env, cls);
     if (!mid || jni_clear_exception(env)) return -1;
     jstring name = (*env)->NewStringUTF(env, permission);
+    if (!name) {
+        jni_clear_exception(env);
+        return -1;
+    }
     jint result = (*env)->CallIntMethod(env, g.activity->clazz, mid, name);
     (*env)->DeleteLocalRef(env, name);
     if (jni_clear_exception(env)) return -1;
@@ -277,12 +697,20 @@ static int check_permission(JNIEnv* env, const char* permission) {
 
 /* Activity.shouldShowRequestPermissionRationale(String) -> bool. */
 static int should_show_rationale(JNIEnv* env, const char* permission) {
+    if (!env || !g.activity || !g.activity->clazz || !permission) {
+        return 0;
+    }
     jclass cls = (*env)->GetObjectClass(env, g.activity->clazz);
-    jmethodID mid = (*env)->GetMethodID(
+    jmethodID mid = cls ? (*env)->GetMethodID(
         env, cls, "shouldShowRequestPermissionRationale",
-        "(Ljava/lang/String;)Z");
+        "(Ljava/lang/String;)Z") : NULL;
+    (*env)->DeleteLocalRef(env, cls);
     if (!mid || jni_clear_exception(env)) return 0;
     jstring name = (*env)->NewStringUTF(env, permission);
+    if (!name) {
+        jni_clear_exception(env);
+        return 0;
+    }
     jboolean result =
         (*env)->CallBooleanMethod(env, g.activity->clazz, mid, name);
     (*env)->DeleteLocalRef(env, name);
@@ -297,6 +725,7 @@ static int should_show_rationale(JNIEnv* env, const char* permission) {
  * poll_permission_result). This is the platform truth, surfaced
  * to YEV as an explicit input, not hidden. */
 static void request_notification_permission(void) {
+    if (!g.activity || !g.app) return;
     if (g.activity->sdkVersion < 33) {
         /* POST_NOTIFICATIONS is a runtime permission only from
          * API 33; before that it is granted at install time. */
@@ -317,16 +746,24 @@ static void request_notification_permission(void) {
         return;
     }
     jclass string_cls = (*env)->FindClass(env, "java/lang/String");
-    jobjectArray perms = (*env)->NewObjectArray(env, 1, string_cls, NULL);
+    jobjectArray perms = string_cls
+        ? (*env)->NewObjectArray(env, 1, string_cls, NULL) : NULL;
+    (*env)->DeleteLocalRef(env, string_cls);
     jstring name =
         (*env)->NewStringUTF(env, "android.permission.POST_NOTIFICATIONS");
-    (*env)->SetObjectArrayElement(env, perms, 0, name);
+    if (perms && name) {
+        (*env)->SetObjectArrayElement(env, perms, 0, name);
+    }
     jclass cls = (*env)->GetObjectClass(env, g.activity->clazz);
-    jmethodID mid = (*env)->GetMethodID(env, cls, "requestPermissions",
-                                        "([Ljava/lang/String;I)V");
-    if (mid && !jni_clear_exception(env)) {
+    jmethodID mid = cls ? (*env)->GetMethodID(
+        env, cls, "requestPermissions",
+        "([Ljava/lang/String;I)V") : NULL;
+    (*env)->DeleteLocalRef(env, cls);
+    if (perms && name && mid && !jni_clear_exception(env)) {
         g.pending_permission = 1;
         (*env)->CallVoidMethod(env, g.activity->clazz, mid, perms, 1001);
+        jni_clear_exception(env);
+    } else {
         jni_clear_exception(env);
     }
     (*env)->DeleteLocalRef(env, name);
@@ -386,19 +823,29 @@ static void poll_permission_result(void) {
 static jobject make_route_pending_intent(JNIEnv* env,
                                          const char* route,
                                          int request_code) {
+    if (!env || !g.activity || !g.activity->clazz || !route) {
+        return NULL;
+    }
     jclass intent_cls = (*env)->FindClass(env, "android/content/Intent");
     jclass activity_cls =
         (*env)->FindClass(env, "com/yev/tasks/YevActivity");
     if (!intent_cls || !activity_cls || jni_clear_exception(env)) {
+        (*env)->DeleteLocalRef(env, intent_cls);
+        (*env)->DeleteLocalRef(env, activity_cls);
         return NULL;
     }
     jmethodID ctor = (*env)->GetMethodID(
         env, intent_cls, "<init>",
         "(Landroid/content/Context;Ljava/lang/Class;)V");
-    jobject intent = (*env)->NewObject(env, intent_cls, ctor,
-                                       g.activity->clazz,
-                                       activity_cls);
-    if (!intent || jni_clear_exception(env)) return NULL;
+    jobject intent = ctor ? (*env)->NewObject(
+        env, intent_cls, ctor, g.activity->clazz, activity_cls)
+        : NULL;
+    (*env)->DeleteLocalRef(env, activity_cls);
+    if (!intent || jni_clear_exception(env)) {
+        (*env)->DeleteLocalRef(env, intent);
+        (*env)->DeleteLocalRef(env, intent_cls);
+        return NULL;
+    }
     jmethodID set_action = (*env)->GetMethodID(
         env, intent_cls, "setAction",
         "(Ljava/lang/String;)Landroid/content/Intent;");
@@ -409,26 +856,44 @@ static jobject make_route_pending_intent(JNIEnv* env,
     jmethodID add_flags = (*env)->GetMethodID(
         env, intent_cls, "addFlags",
         "(I)Landroid/content/Intent;");
+    (*env)->DeleteLocalRef(env, intent_cls);
     jstring action = (*env)->NewStringUTF(env, "com.yev.tasks.OPEN_ROUTE");
     jstring extra_name = (*env)->NewStringUTF(env, YEV_NOTIF_EXTRA_ROUTE);
     jstring extra_value = (*env)->NewStringUTF(env, route);
-    (*env)->CallObjectMethod(env, intent, set_action, action);
-    (*env)->CallObjectMethod(env, intent, put_extra, extra_name,
-                             extra_value);
+    /* Each fluent call returns `this` as a NEW local ref;
+     * discarding it leaks one ref per call. */
+    if (set_action) {
+        (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
+            env, intent, set_action, action));
+    }
+    if (put_extra) {
+        (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
+            env, intent, put_extra, extra_name, extra_value));
+    }
     /* FLAG_ACTIVITY_NEW_TASK | CLEAR_TOP | SINGLE_TOP */
-    (*env)->CallObjectMethod(env, intent, add_flags,
-                             0x10000000 | 0x04000000 | 0x20000000);
+    if (add_flags) {
+        (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
+            env, intent, add_flags,
+            0x10000000 | 0x04000000 | 0x20000000));
+    }
     (*env)->DeleteLocalRef(env, action);
     (*env)->DeleteLocalRef(env, extra_name);
     (*env)->DeleteLocalRef(env, extra_value);
-    if (jni_clear_exception(env)) return NULL;
+    if (jni_clear_exception(env)) {
+        (*env)->DeleteLocalRef(env, intent);
+        return NULL;
+    }
     jclass pending_cls =
         (*env)->FindClass(env, "android/app/PendingIntent");
-    jmethodID get_activity = (*env)->GetStaticMethodID(
+    jmethodID get_activity = pending_cls ? (*env)->GetStaticMethodID(
         env, pending_cls, "getActivity",
         "(Landroid/content/Context;ILandroid/content/Intent;I)"
-        "Landroid/app/PendingIntent;");
-    if (!get_activity || jni_clear_exception(env)) return NULL;
+        "Landroid/app/PendingIntent;") : NULL;
+    if (!get_activity || jni_clear_exception(env)) {
+        (*env)->DeleteLocalRef(env, pending_cls);
+        (*env)->DeleteLocalRef(env, intent);
+        return NULL;
+    }
     /* FLAG_UPDATE_CURRENT, plus FLAG_IMMUTABLE from API 23
      * (required for targetSdk 31+). */
     int flags = 0x08000000;
@@ -436,8 +901,12 @@ static jobject make_route_pending_intent(JNIEnv* env,
     jobject pending = (*env)->CallStaticObjectMethod(
         env, pending_cls, get_activity, g.activity->clazz,
         request_code, intent, flags);
+    (*env)->DeleteLocalRef(env, pending_cls);
     (*env)->DeleteLocalRef(env, intent);
-    if (jni_clear_exception(env)) return NULL;
+    if (jni_clear_exception(env)) {
+        (*env)->DeleteLocalRef(env, pending);
+        return NULL;
+    }
     return pending;
 }
 
@@ -447,24 +916,26 @@ static void create_notification_channel(JNIEnv* env,
                                         const char* id,
                                         const char* name,
                                         int importance) {
-    if (g.activity->sdkVersion < 26) return;
+    if (!env || !g.activity || g.activity->sdkVersion < 26) return;
     jclass channel_cls =
         (*env)->FindClass(env, "android/app/NotificationChannel");
-    jmethodID ctor = (*env)->GetMethodID(
+    jmethodID ctor = channel_cls ? (*env)->GetMethodID(
         env, channel_cls, "<init>",
-        "(Ljava/lang/String;Ljava/lang/CharSequence;I)V");
+        "(Ljava/lang/String;Ljava/lang/CharSequence;I)V") : NULL;
     jstring channel_id = (*env)->NewStringUTF(env, id);
     jstring channel_name = (*env)->NewStringUTF(env, name);
-    jobject channel = (*env)->NewObject(env, channel_cls, ctor,
-                                        channel_id, channel_name,
-                                        importance);
+    jobject channel = (ctor && channel_id && channel_name)
+        ? (*env)->NewObject(env, channel_cls, ctor,
+                            channel_id, channel_name, importance)
+        : NULL;
     jmethodID create = (*env)->GetMethodID(
         env, manager_cls, "createNotificationChannel",
         "(Landroid/app/NotificationChannel;)V");
-    if (create && !jni_clear_exception(env)) {
+    if (channel && create && !jni_clear_exception(env)) {
         (*env)->CallVoidMethod(env, manager, create, channel);
-        jni_clear_exception(env);
     }
+    jni_clear_exception(env);
+    (*env)->DeleteLocalRef(env, channel_cls);
     (*env)->DeleteLocalRef(env, channel_id);
     (*env)->DeleteLocalRef(env, channel_name);
     (*env)->DeleteLocalRef(env, channel);
@@ -478,17 +949,21 @@ static void create_notification_channel(JNIEnv* env,
  * (mobile spec 8.3). */
 static void post_notification(void) {
     JNIEnv* env = jni_env();
-    if (!env) return;
+    if (!env || !g.activity || !g.activity->clazz) return;
     jclass cls = (*env)->GetObjectClass(env, g.activity->clazz);
-    jmethodID get_service = (*env)->GetMethodID(
+    jmethodID get_service = cls ? (*env)->GetMethodID(
         env, cls, "getSystemService",
-        "(Ljava/lang/String;)Ljava/lang/Object;");
+        "(Ljava/lang/String;)Ljava/lang/Object;") : NULL;
+    (*env)->DeleteLocalRef(env, cls);
     if (!get_service || jni_clear_exception(env)) return;
     jstring svc_name = (*env)->NewStringUTF(env, "notification");
-    jobject manager = (*env)->CallObjectMethod(env, g.activity->clazz,
-                                               get_service, svc_name);
+    jobject manager = svc_name ? (*env)->CallObjectMethod(
+        env, g.activity->clazz, get_service, svc_name) : NULL;
     (*env)->DeleteLocalRef(env, svc_name);
-    if (!manager || jni_clear_exception(env)) return;
+    if (!manager || jni_clear_exception(env)) {
+        (*env)->DeleteLocalRef(env, manager);
+        return;
+    }
     jclass manager_cls = (*env)->GetObjectClass(env, manager);
     create_notification_channel(env, manager, manager_cls,
                                 YEV_NOTIF_CHANNEL_REMINDERS,
@@ -501,23 +976,33 @@ static void post_notification(void) {
 
     jclass builder_cls =
         (*env)->FindClass(env, "android/app/Notification$Builder");
-    jobject builder;
-    if (g.activity->sdkVersion >= 26) {
+    jobject builder = NULL;
+    if (builder_cls && g.activity->sdkVersion >= 26) {
         jmethodID ctor = (*env)->GetMethodID(
             env, builder_cls, "<init>",
             "(Landroid/content/Context;Ljava/lang/String;)V");
         jstring channel_id =
             (*env)->NewStringUTF(env, YEV_NOTIF_CHANNEL_REMINDERS);
-        builder = (*env)->NewObject(env, builder_cls, ctor,
-                                    g.activity->clazz, channel_id);
+        if (ctor && channel_id) {
+            builder = (*env)->NewObject(env, builder_cls, ctor,
+                                        g.activity->clazz, channel_id);
+        }
         (*env)->DeleteLocalRef(env, channel_id);
-    } else {
+    } else if (builder_cls) {
         jmethodID ctor = (*env)->GetMethodID(
             env, builder_cls, "<init>", "(Landroid/content/Context;)V");
-        builder = (*env)->NewObject(env, builder_cls, ctor,
-                                    g.activity->clazz);
+        if (ctor) {
+            builder = (*env)->NewObject(env, builder_cls, ctor,
+                                        g.activity->clazz);
+        }
     }
-    if (!builder || jni_clear_exception(env)) return;
+    if (!builder || jni_clear_exception(env)) {
+        (*env)->DeleteLocalRef(env, builder);
+        (*env)->DeleteLocalRef(env, builder_cls);
+        (*env)->DeleteLocalRef(env, manager_cls);
+        (*env)->DeleteLocalRef(env, manager);
+        return;
+    }
 
     const char* builder_sig =
         "(Ljava/lang/CharSequence;)Landroid/app/Notification$Builder;";
@@ -550,34 +1035,46 @@ static void post_notification(void) {
         "Landroid/app/Notification$Builder;");
     jmethodID build = (*env)->GetMethodID(
         env, builder_cls, "build", "()Landroid/app/Notification;");
+    (*env)->DeleteLocalRef(env, builder_cls);
     jstring title = (*env)->NewStringUTF(env, "مهامي");
     jstring text =
         (*env)->NewStringUTF(env, "إشعارات التذكير مفعّلة");
     jstring category =
         (*env)->NewStringUTF(env, YEV_NOTIF_CATEGORY_REMINDER);
-    (*env)->CallObjectMethod(env, builder, set_title, title);
-    (*env)->CallObjectMethod(env, builder, set_text, text);
-    (*env)->CallObjectMethod(env, builder, set_category, category);
+    /* Fluent setters return `this` as a new local ref each;
+     * delete every return or each notification leaks ~10. */
+    if (set_title) (*env)->DeleteLocalRef(env,
+        (*env)->CallObjectMethod(env, builder, set_title, title));
+    if (set_text) (*env)->DeleteLocalRef(env,
+        (*env)->CallObjectMethod(env, builder, set_text, text));
+    if (set_category) (*env)->DeleteLocalRef(env,
+        (*env)->CallObjectMethod(env, builder, set_category, category));
     /* android.R.drawable.ic_dialog_info */
-    (*env)->CallObjectMethod(env, builder, set_icon, 17301659);
-    (*env)->CallObjectMethod(env, builder, set_auto_cancel, JNI_TRUE);
+    if (set_icon) (*env)->DeleteLocalRef(env,
+        (*env)->CallObjectMethod(env, builder, set_icon, 17301659));
+    if (set_auto_cancel) (*env)->DeleteLocalRef(env,
+        (*env)->CallObjectMethod(env, builder, set_auto_cancel, JNI_TRUE));
     /* VISIBILITY_PRIVATE: generic on the lock screen. */
-    (*env)->CallObjectMethod(env, builder, set_visibility, 0);
+    if (set_visibility) (*env)->DeleteLocalRef(env,
+        (*env)->CallObjectMethod(env, builder, set_visibility, 0));
     /* PRIORITY_DEFAULT for pre-channel devices. */
-    (*env)->CallObjectMethod(env, builder, set_priority, 0);
+    if (set_priority) (*env)->DeleteLocalRef(env,
+        (*env)->CallObjectMethod(env, builder, set_priority, 0));
     jobject tap = make_route_pending_intent(
         env, YEV_NOTIF_ROUTE_OPEN, 3001);
     if (tap) {
-        (*env)->CallObjectMethod(env, builder, set_content_intent,
-                                 tap);
+        if (set_content_intent) (*env)->DeleteLocalRef(env,
+            (*env)->CallObjectMethod(env, builder, set_content_intent,
+                                     tap));
         (*env)->DeleteLocalRef(env, tap);
     }
     jobject open_action = make_route_pending_intent(
         env, YEV_NOTIF_ROUTE_OPEN, 3002);
     if (open_action) {
         jstring label = (*env)->NewStringUTF(env, "المتبقية");
-        (*env)->CallObjectMethod(env, builder, add_action,
-                                 17301659, label, open_action);
+        if (add_action) (*env)->DeleteLocalRef(env,
+            (*env)->CallObjectMethod(env, builder, add_action,
+                                     17301659, label, open_action));
         (*env)->DeleteLocalRef(env, label);
         (*env)->DeleteLocalRef(env, open_action);
     }
@@ -585,25 +1082,32 @@ static void post_notification(void) {
         env, YEV_NOTIF_ROUTE_DONE, 3003);
     if (done_action) {
         jstring label = (*env)->NewStringUTF(env, "المنجزة");
-        (*env)->CallObjectMethod(env, builder, add_action,
-                                 17301659, label, done_action);
+        if (add_action) (*env)->DeleteLocalRef(env,
+            (*env)->CallObjectMethod(env, builder, add_action,
+                                     17301659, label, done_action));
         (*env)->DeleteLocalRef(env, label);
         (*env)->DeleteLocalRef(env, done_action);
     }
     jni_clear_exception(env);
-    jobject notification = (*env)->CallObjectMethod(env, builder, build);
+    jobject notification = build
+        ? (*env)->CallObjectMethod(env, builder, build) : NULL;
     (*env)->DeleteLocalRef(env, title);
     (*env)->DeleteLocalRef(env, text);
     (*env)->DeleteLocalRef(env, category);
-    if (!notification || jni_clear_exception(env)) return;
-    jmethodID notify = (*env)->GetMethodID(
-        env, manager_cls, "notify", "(ILandroid/app/Notification;)V");
-    if (notify && !jni_clear_exception(env)) {
-        (*env)->CallVoidMethod(env, manager, notify, 1001, notification);
+    if (notification && !jni_clear_exception(env)) {
+        jmethodID notify = (*env)->GetMethodID(
+            env, manager_cls, "notify", "(ILandroid/app/Notification;)V");
+        if (notify && !jni_clear_exception(env)) {
+            (*env)->CallVoidMethod(env, manager, notify, 1001,
+                                   notification);
+            jni_clear_exception(env);
+        }
+    } else {
         jni_clear_exception(env);
     }
     (*env)->DeleteLocalRef(env, notification);
     (*env)->DeleteLocalRef(env, builder);
+    (*env)->DeleteLocalRef(env, manager_cls);
     (*env)->DeleteLocalRef(env, manager);
 }
 
@@ -614,27 +1118,31 @@ static void post_notification(void) {
  * normal, install-time permission in the manifest. */
 static void haptic_tick(void) {
     JNIEnv* env = jni_env();
-    if (!env) return;
+    if (!env || !g.activity || !g.activity->clazz) return;
     pthread_mutex_lock(&g.mutex);
     int preset = g.app
         ? (int)_YEVyev__android__haptic__pattern(g.app) : 0;
     pthread_mutex_unlock(&g.mutex);
     jclass cls = (*env)->GetObjectClass(env, g.activity->clazz);
-    jmethodID get_service = (*env)->GetMethodID(
+    jmethodID get_service = cls ? (*env)->GetMethodID(
         env, cls, "getSystemService",
-        "(Ljava/lang/String;)Ljava/lang/Object;");
-    jmethodID get_resolver = (*env)->GetMethodID(
+        "(Ljava/lang/String;)Ljava/lang/Object;") : NULL;
+    jmethodID get_resolver = cls ? (*env)->GetMethodID(
         env, cls, "getContentResolver",
-        "()Landroid/content/ContentResolver;");
+        "()Landroid/content/ContentResolver;") : NULL;
+    (*env)->DeleteLocalRef(env, cls);
     if (!get_service || !get_resolver ||
         jni_clear_exception(env)) {
         return;
     }
     jstring svc_name = (*env)->NewStringUTF(env, "vibrator");
-    jobject vibrator = (*env)->CallObjectMethod(env, g.activity->clazz,
-                                                get_service, svc_name);
+    jobject vibrator = svc_name ? (*env)->CallObjectMethod(
+        env, g.activity->clazz, get_service, svc_name) : NULL;
     (*env)->DeleteLocalRef(env, svc_name);
-    if (!vibrator || jni_clear_exception(env)) return;
+    if (!vibrator || jni_clear_exception(env)) {
+        (*env)->DeleteLocalRef(env, vibrator);
+        return;
+    }
     jclass vibrator_cls = (*env)->GetObjectClass(env, vibrator);
     jmethodID has_vibrator = (*env)->GetMethodID(
         env, vibrator_cls, "hasVibrator", "()Z");
@@ -657,38 +1165,50 @@ static void haptic_tick(void) {
         env, g.activity->clazz, get_resolver);
     jclass settings_cls =
         (*env)->FindClass(env, "android/provider/Settings$System");
-    jmethodID get_int = (*env)->GetStaticMethodID(
+    jmethodID get_int = settings_cls ? (*env)->GetStaticMethodID(
         env, settings_cls, "getInt",
-        "(Landroid/content/ContentResolver;Ljava/lang/String;I)I");
+        "(Landroid/content/ContentResolver;Ljava/lang/String;I)I")
+        : NULL;
     if (resolver && get_int && !jni_clear_exception(env)) {
         jstring key =
             (*env)->NewStringUTF(env, "haptic_feedback_enabled");
-        user_enabled = (*env)->CallStaticIntMethod(
-            env, settings_cls, get_int, resolver, key, 1) != 0;
+        if (key) {
+            user_enabled = (*env)->CallStaticIntMethod(
+                env, settings_cls, get_int, resolver, key, 1) != 0;
+        }
         (*env)->DeleteLocalRef(env, key);
         jni_clear_exception(env);
+    } else {
+        jni_clear_exception(env);
     }
+    (*env)->DeleteLocalRef(env, settings_cls);
+    (*env)->DeleteLocalRef(env, resolver);
     /* Ringer mode: 0 = silent suppresses feedback haptics. */
     int silent = 0;
     jstring audio_name = (*env)->NewStringUTF(env, "audio");
-    jobject audio = (*env)->CallObjectMethod(env, g.activity->clazz,
-                                             get_service, audio_name);
+    jobject audio = audio_name ? (*env)->CallObjectMethod(
+        env, g.activity->clazz, get_service, audio_name) : NULL;
     (*env)->DeleteLocalRef(env, audio_name);
     if (audio && !jni_clear_exception(env)) {
         jclass audio_cls = (*env)->GetObjectClass(env, audio);
-        jmethodID ringer = (*env)->GetMethodID(
-            env, audio_cls, "getRingerMode", "()I");
+        jmethodID ringer = audio_cls ? (*env)->GetMethodID(
+            env, audio_cls, "getRingerMode", "()I") : NULL;
+        (*env)->DeleteLocalRef(env, audio_cls);
         if (ringer && !jni_clear_exception(env)) {
             silent = (*env)->CallIntMethod(env, audio, ringer) == 0;
+            jni_clear_exception(env);
         }
-        (*env)->DeleteLocalRef(env, audio);
+    } else {
+        jni_clear_exception(env);
     }
+    (*env)->DeleteLocalRef(env, audio);
     int verdict = yev_hap_decide(preset,
                                  YEV_HAP_CATEGORY_FEEDBACK,
                                  has_hw, user_enabled, silent, 0);
     if (verdict != YEV_HAP_PLAY) {
         LOGI("haptic suppressed: preset=%d verdict=%d",
              preset, verdict);
+        (*env)->DeleteLocalRef(env, vibrator_cls);
         (*env)->DeleteLocalRef(env, vibrator);
         return;
     }
@@ -697,26 +1217,38 @@ static void haptic_tick(void) {
     int n = yev_hap_waveform(preset, amplitude_control, 100,
                              timings, amplitudes);
     if (n <= 0) {
+        (*env)->DeleteLocalRef(env, vibrator_cls);
         (*env)->DeleteLocalRef(env, vibrator);
         return;
     }
     jlongArray jtimings = (*env)->NewLongArray(env, n);
+    if (!jtimings) {
+        jni_clear_exception(env);
+        (*env)->DeleteLocalRef(env, vibrator_cls);
+        (*env)->DeleteLocalRef(env, vibrator);
+        return;
+    }
     (*env)->SetLongArrayRegion(env, jtimings, 0, n,
                                (const jlong*)timings);
     if (g.activity->sdkVersion >= 26) {
         jintArray jamplitudes = (*env)->NewIntArray(env, n);
-        (*env)->SetIntArrayRegion(env, jamplitudes, 0, n,
-                                  (const jint*)amplitudes);
+        if (jamplitudes) {
+            (*env)->SetIntArrayRegion(env, jamplitudes, 0, n,
+                                      (const jint*)amplitudes);
+        } else {
+            jni_clear_exception(env);
+        }
         jclass effect_cls =
             (*env)->FindClass(env, "android/os/VibrationEffect");
-        jmethodID create_waveform = (*env)->GetStaticMethodID(
-            env, effect_cls, "createWaveform",
-            "([J[II)Landroid/os/VibrationEffect;");
+        jmethodID create_waveform = effect_cls
+            ? (*env)->GetStaticMethodID(
+                env, effect_cls, "createWaveform",
+                "([J[II)Landroid/os/VibrationEffect;") : NULL;
         jni_clear_exception(env);
         jmethodID vibrate_effect = (*env)->GetMethodID(
             env, vibrator_cls, "vibrate",
             "(Landroid/os/VibrationEffect;)V");
-        if (create_waveform && vibrate_effect &&
+        if (jamplitudes && create_waveform && vibrate_effect &&
             !jni_clear_exception(env)) {
             jobject effect = (*env)->CallStaticObjectMethod(
                 env, effect_cls, create_waveform, jtimings,
@@ -725,9 +1257,12 @@ static void haptic_tick(void) {
                 (*env)->CallVoidMethod(env, vibrator,
                                        vibrate_effect, effect);
                 jni_clear_exception(env);
-                (*env)->DeleteLocalRef(env, effect);
+            } else {
+                jni_clear_exception(env);
             }
+            (*env)->DeleteLocalRef(env, effect);
         }
+        (*env)->DeleteLocalRef(env, effect_cls);
         (*env)->DeleteLocalRef(env, jamplitudes);
     } else {
         jmethodID vibrate = (*env)->GetMethodID(
@@ -739,6 +1274,7 @@ static void haptic_tick(void) {
         }
     }
     (*env)->DeleteLocalRef(env, jtimings);
+    (*env)->DeleteLocalRef(env, vibrator_cls);
     (*env)->DeleteLocalRef(env, vibrator);
 }
 
@@ -747,25 +1283,38 @@ static void haptic_tick(void) {
  * documented, not hidden. Caller frees the returned string. */
 static char* intent_data_uri(void) {
     JNIEnv* env = jni_env();
-    if (!env) return NULL;
+    if (!env || !g.activity || !g.activity->clazz) return NULL;
     jclass cls = (*env)->GetObjectClass(env, g.activity->clazz);
-    jmethodID get_intent = (*env)->GetMethodID(
-        env, cls, "getIntent", "()Landroid/content/Intent;");
+    jmethodID get_intent = cls ? (*env)->GetMethodID(
+        env, cls, "getIntent", "()Landroid/content/Intent;") : NULL;
+    (*env)->DeleteLocalRef(env, cls);
     if (!get_intent || jni_clear_exception(env)) return NULL;
     jobject intent =
         (*env)->CallObjectMethod(env, g.activity->clazz, get_intent);
-    if (!intent || jni_clear_exception(env)) return NULL;
+    if (!intent || jni_clear_exception(env)) {
+        (*env)->DeleteLocalRef(env, intent);
+        return NULL;
+    }
     jclass intent_cls = (*env)->GetObjectClass(env, intent);
-    jmethodID get_data = (*env)->GetMethodID(
-        env, intent_cls, "getDataString", "()Ljava/lang/String;");
-    if (!get_data || jni_clear_exception(env)) return NULL;
+    jmethodID get_data = intent_cls ? (*env)->GetMethodID(
+        env, intent_cls, "getDataString", "()Ljava/lang/String;")
+        : NULL;
+    (*env)->DeleteLocalRef(env, intent_cls);
+    if (!get_data || jni_clear_exception(env)) {
+        (*env)->DeleteLocalRef(env, intent);
+        return NULL;
+    }
     jstring data = (jstring)(*env)->CallObjectMethod(env, intent, get_data);
-    if (!data || jni_clear_exception(env)) return NULL;
+    (*env)->DeleteLocalRef(env, intent);
+    if (!data || jni_clear_exception(env)) {
+        (*env)->DeleteLocalRef(env, data);
+        return NULL;
+    }
     const char* utf = (*env)->GetStringUTFChars(env, data, NULL);
     char* copy = utf ? strdup(utf) : NULL;
     if (utf) (*env)->ReleaseStringUTFChars(env, data, utf);
+    jni_clear_exception(env);
     (*env)->DeleteLocalRef(env, data);
-    (*env)->DeleteLocalRef(env, intent);
     return copy;
 }
 
@@ -819,20 +1368,36 @@ static void push_sensor_capabilities(void) {
  * error mapping) is pure and host-tested in the logic header
  * / std/device_adapters.yev. */
 static int has_system_feature(JNIEnv* env, const char* feature) {
+    if (!env || !g.activity || !g.activity->clazz || !feature) {
+        return 0;
+    }
     jclass cls = (*env)->GetObjectClass(env, g.activity->clazz);
-    jmethodID get_pm = (*env)->GetMethodID(
+    jmethodID get_pm = cls ? (*env)->GetMethodID(
         env, cls, "getPackageManager",
-        "()Landroid/content/pm/PackageManager;");
+        "()Landroid/content/pm/PackageManager;") : NULL;
+    (*env)->DeleteLocalRef(env, cls);
     if (!get_pm || jni_clear_exception(env)) return 0;
     jobject pm = (*env)->CallObjectMethod(env, g.activity->clazz,
                                           get_pm);
-    if (!pm || jni_clear_exception(env)) return 0;
+    if (!pm || jni_clear_exception(env)) {
+        (*env)->DeleteLocalRef(env, pm);
+        return 0;
+    }
     jclass pm_cls = (*env)->GetObjectClass(env, pm);
-    jmethodID has = (*env)->GetMethodID(
+    jmethodID has = pm_cls ? (*env)->GetMethodID(
         env, pm_cls, "hasSystemFeature",
-        "(Ljava/lang/String;)Z");
-    if (!has || jni_clear_exception(env)) return 0;
+        "(Ljava/lang/String;)Z") : NULL;
+    (*env)->DeleteLocalRef(env, pm_cls);
+    if (!has || jni_clear_exception(env)) {
+        (*env)->DeleteLocalRef(env, pm);
+        return 0;
+    }
     jstring name = (*env)->NewStringUTF(env, feature);
+    if (!name) {
+        jni_clear_exception(env);
+        (*env)->DeleteLocalRef(env, pm);
+        return 0;
+    }
     jboolean result = (*env)->CallBooleanMethod(env, pm, has,
                                                 name);
     (*env)->DeleteLocalRef(env, name);
@@ -844,28 +1409,44 @@ static int has_system_feature(JNIEnv* env, const char* feature) {
 static int gles_version_milli(JNIEnv* env) {
     /* ActivityManager.getDeviceConfigurationInfo()
      * .reqGlEsVersion: packed 0xMMMMmmmm (major<<16|minor). */
+    if (!env || !g.activity || !g.activity->clazz) return 0;
     jclass cls = (*env)->GetObjectClass(env, g.activity->clazz);
-    jmethodID get_svc = (*env)->GetMethodID(
+    jmethodID get_svc = cls ? (*env)->GetMethodID(
         env, cls, "getSystemService",
-        "(Ljava/lang/String;)Ljava/lang/Object;");
+        "(Ljava/lang/String;)Ljava/lang/Object;") : NULL;
+    (*env)->DeleteLocalRef(env, cls);
     if (!get_svc || jni_clear_exception(env)) return 0;
     jstring svc_name = (*env)->NewStringUTF(env, "activity");
-    jobject am = (*env)->CallObjectMethod(env, g.activity->clazz,
-                                          get_svc, svc_name);
+    jobject am = svc_name ? (*env)->CallObjectMethod(
+        env, g.activity->clazz, get_svc, svc_name) : NULL;
     (*env)->DeleteLocalRef(env, svc_name);
-    if (!am || jni_clear_exception(env)) return 0;
+    if (!am || jni_clear_exception(env)) {
+        (*env)->DeleteLocalRef(env, am);
+        return 0;
+    }
     jclass am_cls = (*env)->GetObjectClass(env, am);
-    jmethodID get_info = (*env)->GetMethodID(
+    jmethodID get_info = am_cls ? (*env)->GetMethodID(
         env, am_cls, "getDeviceConfigurationInfo",
-        "()Landroid/content/pm/ConfigurationInfo;");
-    if (!get_info || jni_clear_exception(env)) return 0;
+        "()Landroid/content/pm/ConfigurationInfo;") : NULL;
+    (*env)->DeleteLocalRef(env, am_cls);
+    if (!get_info || jni_clear_exception(env)) {
+        (*env)->DeleteLocalRef(env, am);
+        return 0;
+    }
     jobject info = (*env)->CallObjectMethod(env, am, get_info);
     (*env)->DeleteLocalRef(env, am);
-    if (!info || jni_clear_exception(env)) return 0;
+    if (!info || jni_clear_exception(env)) {
+        (*env)->DeleteLocalRef(env, info);
+        return 0;
+    }
     jclass info_cls = (*env)->GetObjectClass(env, info);
-    jfieldID field = (*env)->GetFieldID(env, info_cls,
-                                        "reqGlEsVersion", "I");
-    if (!field || jni_clear_exception(env)) return 0;
+    jfieldID field = info_cls ? (*env)->GetFieldID(
+        env, info_cls, "reqGlEsVersion", "I") : NULL;
+    (*env)->DeleteLocalRef(env, info_cls);
+    if (!field || jni_clear_exception(env)) {
+        (*env)->DeleteLocalRef(env, info);
+        return 0;
+    }
     jint packed = (*env)->GetIntField(env, info, field);
     (*env)->DeleteLocalRef(env, info);
     if (jni_clear_exception(env)) return 0;
@@ -1012,6 +1593,7 @@ static int sensor_callback(int fd, int events, void* data) {
 
 static void* sensor_thread(void* unused) {
     (void)unused;
+    gc_register_current_thread("sensor", 1);
     g.sensor_looper =
         ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
     g.sensor_queue = ASensorManager_createEventQueue(
@@ -1068,6 +1650,8 @@ static void* sensor_thread(void* unused) {
                                          g.sensor_queue);
         g.sensor_queue = NULL;
     }
+    yev_gc_thread_exit();
+    jni_detach_current_thread();
     return NULL;
 }
 
@@ -1116,8 +1700,8 @@ static void refresh_sensors(void) {
     }
     g.sensors_wanted_mask = wanted;
     g.sensors_running = 1;
-    if (pthread_create(&g.sensor_thread, NULL, sensor_thread,
-                       NULL) == 0) {
+    if (create_bridge_thread(&g.sensor_thread,
+                             sensor_thread) == 0) {
         g.sensor_thread_started = 1;
     } else {
         g.sensors_running = 0;
@@ -1139,6 +1723,7 @@ static void refresh_sensors(void) {
 #define YEV_SECURE_ALIAS "yev_tasks_backup"
 
 static int secure_exception_outcome(JNIEnv* env) {
+    if (!env) return YEV_OUTCOME_UNAVAILABLE;
     if (!(*env)->ExceptionCheck(env)) return YEV_OUTCOME_OK;
     jthrowable thrown = (*env)->ExceptionOccurred(env);
     (*env)->ExceptionClear(env);
@@ -1158,135 +1743,206 @@ static int secure_exception_outcome(JNIEnv* env) {
                    (*env)->IsInstanceOf(env, thrown, bad_tag)) {
             outcome = YEV_OUTCOME_INTEGRITY;
         }
+        (*env)->DeleteLocalRef(env, invalidated);
+        (*env)->DeleteLocalRef(env, bad_tag);
         (*env)->DeleteLocalRef(env, thrown);
     }
     jni_clear_exception(env);
     return outcome;
 }
 
+/* Returns a local ref to the key; caller DeleteLocalRefs it.
+ * Every other local ref created here is deleted here, on
+ * every path (closure39-c). */
 static jobject secure_key(JNIEnv* env, int* outcome) {
     *outcome = YEV_OUTCOME_UNAVAILABLE;
+    if (!env || !g.activity) return NULL;
+    jobject key = NULL;
+    jobject keystore = NULL;
+    jobject generator = NULL;
+    jobject builder = NULL;
+    jobject spec = NULL;
+    jobject generated = NULL;
+    jobjectArray modes = NULL;
+    jobjectArray paddings = NULL;
+    jstring alias = NULL;
     jclass keystore_cls =
         (*env)->FindClass(env, "java/security/KeyStore");
-    jmethodID get_instance = (*env)->GetStaticMethodID(
-        env, keystore_cls, "getInstance",
-        "(Ljava/lang/String;)Ljava/security/KeyStore;");
+    jmethodID get_instance = keystore_cls
+        ? (*env)->GetStaticMethodID(
+            env, keystore_cls, "getInstance",
+            "(Ljava/lang/String;)Ljava/security/KeyStore;") : NULL;
     jstring store_name = (*env)->NewStringUTF(env, "AndroidKeyStore");
-    jobject keystore = (*env)->CallStaticObjectMethod(
-        env, keystore_cls, get_instance, store_name);
+    if (get_instance && store_name) {
+        keystore = (*env)->CallStaticObjectMethod(
+            env, keystore_cls, get_instance, store_name);
+    }
     (*env)->DeleteLocalRef(env, store_name);
-    if (!keystore || jni_clear_exception(env)) return NULL;
+    if (!keystore || jni_clear_exception(env)) goto done;
     jmethodID load = (*env)->GetMethodID(
         env, keystore_cls, "load",
         "(Ljava/security/KeyStore$LoadStoreParameter;)V");
+    if (!load) {
+        jni_clear_exception(env);
+        goto done;
+    }
     (*env)->CallVoidMethod(env, keystore, load, NULL);
-    if (jni_clear_exception(env)) return NULL;
+    if (jni_clear_exception(env)) goto done;
     jmethodID contains = (*env)->GetMethodID(
         env, keystore_cls, "containsAlias",
         "(Ljava/lang/String;)Z");
-    jstring alias = (*env)->NewStringUTF(env, YEV_SECURE_ALIAS);
+    alias = (*env)->NewStringUTF(env, YEV_SECURE_ALIAS);
+    if (!contains || !alias) {
+        jni_clear_exception(env);
+        goto done;
+    }
     int exists = (*env)->CallBooleanMethod(env, keystore, contains,
                                            alias) == JNI_TRUE;
-    if (jni_clear_exception(env)) {
-        (*env)->DeleteLocalRef(env, alias);
-        return NULL;
-    }
+    if (jni_clear_exception(env)) goto done;
     if (!exists) {
         jclass generator_cls =
             (*env)->FindClass(env, "javax/crypto/KeyGenerator");
-        jmethodID gen_instance = (*env)->GetStaticMethodID(
-            env, generator_cls, "getInstance",
-            "(Ljava/lang/String;Ljava/lang/String;)"
-            "Ljavax/crypto/KeyGenerator;");
+        jmethodID gen_instance = generator_cls
+            ? (*env)->GetStaticMethodID(
+                env, generator_cls, "getInstance",
+                "(Ljava/lang/String;Ljava/lang/String;)"
+                "Ljavax/crypto/KeyGenerator;") : NULL;
         jstring aes = (*env)->NewStringUTF(env, "AES");
         jstring store = (*env)->NewStringUTF(env, "AndroidKeyStore");
-        jobject generator = (*env)->CallStaticObjectMethod(
-            env, generator_cls, gen_instance, aes, store);
+        if (gen_instance && aes && store) {
+            generator = (*env)->CallStaticObjectMethod(
+                env, generator_cls, gen_instance, aes, store);
+        }
         (*env)->DeleteLocalRef(env, aes);
         (*env)->DeleteLocalRef(env, store);
         if (!generator || jni_clear_exception(env)) {
-            (*env)->DeleteLocalRef(env, alias);
-            return NULL;
+            (*env)->DeleteLocalRef(env, generator_cls);
+            goto done;
         }
         jclass spec_builder_cls = (*env)->FindClass(
             env,
             "android/security/keystore/KeyGenParameterSpec$Builder");
-        jmethodID spec_ctor = (*env)->GetMethodID(
-            env, spec_builder_cls, "<init>",
-            "(Ljava/lang/String;I)V");
+        jmethodID spec_ctor = spec_builder_cls
+            ? (*env)->GetMethodID(env, spec_builder_cls, "<init>",
+                                  "(Ljava/lang/String;I)V") : NULL;
         /* PURPOSE_ENCRYPT | PURPOSE_DECRYPT = 3 */
-        jobject builder = (*env)->NewObject(
-            env, spec_builder_cls, spec_ctor, alias, 3);
+        if (spec_ctor) {
+            builder = (*env)->NewObject(
+                env, spec_builder_cls, spec_ctor, alias, 3);
+        }
         jclass string_cls = (*env)->FindClass(env, "java/lang/String");
-        jobjectArray modes =
-            (*env)->NewObjectArray(env, 1, string_cls, NULL);
+        if (string_cls) {
+            modes = (*env)->NewObjectArray(env, 1, string_cls, NULL);
+            paddings =
+                (*env)->NewObjectArray(env, 1, string_cls, NULL);
+        }
+        (*env)->DeleteLocalRef(env, string_cls);
         jstring gcm = (*env)->NewStringUTF(env, "GCM");
-        (*env)->SetObjectArrayElement(env, modes, 0, gcm);
-        jobjectArray paddings =
-            (*env)->NewObjectArray(env, 1, string_cls, NULL);
+        if (modes && gcm) {
+            (*env)->SetObjectArrayElement(env, modes, 0, gcm);
+        }
         jstring no_padding = (*env)->NewStringUTF(env, "NoPadding");
-        (*env)->SetObjectArrayElement(env, paddings, 0, no_padding);
-        jmethodID set_modes = (*env)->GetMethodID(
-            env, spec_builder_cls, "setBlockModes",
-            "([Ljava/lang/String;)"
-            "Landroid/security/keystore/"
-            "KeyGenParameterSpec$Builder;");
-        jmethodID set_paddings = (*env)->GetMethodID(
-            env, spec_builder_cls, "setEncryptionPaddings",
-            "([Ljava/lang/String;)"
-            "Landroid/security/keystore/"
-            "KeyGenParameterSpec$Builder;");
-        jmethodID set_key_size = (*env)->GetMethodID(
-            env, spec_builder_cls, "setKeySize",
-            "(I)Landroid/security/keystore/"
-            "KeyGenParameterSpec$Builder;");
-        (*env)->CallObjectMethod(env, builder, set_modes, modes);
-        (*env)->CallObjectMethod(env, builder, set_paddings,
-                                 paddings);
-        (*env)->CallObjectMethod(env, builder, set_key_size, 256);
+        if (paddings && no_padding) {
+            (*env)->SetObjectArrayElement(env, paddings, 0,
+                                          no_padding);
+        }
+        jmethodID set_modes = spec_builder_cls
+            ? (*env)->GetMethodID(
+                env, spec_builder_cls, "setBlockModes",
+                "([Ljava/lang/String;)"
+                "Landroid/security/keystore/"
+                "KeyGenParameterSpec$Builder;") : NULL;
+        jmethodID set_paddings = spec_builder_cls
+            ? (*env)->GetMethodID(
+                env, spec_builder_cls, "setEncryptionPaddings",
+                "([Ljava/lang/String;)"
+                "Landroid/security/keystore/"
+                "KeyGenParameterSpec$Builder;") : NULL;
+        jmethodID set_key_size = spec_builder_cls
+            ? (*env)->GetMethodID(
+                env, spec_builder_cls, "setKeySize",
+                "(I)Landroid/security/keystore/"
+                "KeyGenParameterSpec$Builder;") : NULL;
+        if (!builder || !modes || !paddings || !gcm ||
+            !no_padding || !set_modes || !set_paddings ||
+            !set_key_size || jni_clear_exception(env)) {
+            (*env)->DeleteLocalRef(env, gcm);
+            (*env)->DeleteLocalRef(env, no_padding);
+            (*env)->DeleteLocalRef(env, spec_builder_cls);
+            (*env)->DeleteLocalRef(env, generator_cls);
+            goto done;
+        }
+        /* Fluent setters return `this` as new local refs. */
+        (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
+            env, builder, set_modes, modes));
+        (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
+            env, builder, set_paddings, paddings));
+        (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
+            env, builder, set_key_size, 256));
         if (g.activity->sdkVersion >= 28) {
             jmethodID set_unlocked = (*env)->GetMethodID(
                 env, spec_builder_cls, "setUnlockedDeviceRequired",
                 "(Z)Landroid/security/keystore/"
                 "KeyGenParameterSpec$Builder;");
             if (set_unlocked && !jni_clear_exception(env)) {
-                (*env)->CallObjectMethod(env, builder, set_unlocked,
-                                         JNI_TRUE);
+                (*env)->DeleteLocalRef(env,
+                    (*env)->CallObjectMethod(
+                        env, builder, set_unlocked, JNI_TRUE));
             }
             jni_clear_exception(env);
         }
         jmethodID build_spec = (*env)->GetMethodID(
             env, spec_builder_cls, "build",
             "()Landroid/security/keystore/KeyGenParameterSpec;");
-        jobject spec =
-            (*env)->CallObjectMethod(env, builder, build_spec);
+        if (build_spec && !jni_clear_exception(env)) {
+            spec = (*env)->CallObjectMethod(env, builder,
+                                            build_spec);
+        }
+        (*env)->DeleteLocalRef(env, spec_builder_cls);
         jmethodID init = (*env)->GetMethodID(
             env, generator_cls, "init",
             "(Ljava/security/spec/AlgorithmParameterSpec;)V");
         jmethodID generate = (*env)->GetMethodID(
             env, generator_cls, "generateKey",
             "()Ljavax/crypto/SecretKey;");
-        (*env)->CallVoidMethod(env, generator, init, spec);
-        jobject generated =
-            (*env)->CallObjectMethod(env, generator, generate);
+        (*env)->DeleteLocalRef(env, generator_cls);
         (*env)->DeleteLocalRef(env, gcm);
         (*env)->DeleteLocalRef(env, no_padding);
-        (*env)->DeleteLocalRef(env, modes);
-        (*env)->DeleteLocalRef(env, paddings);
-        if (!generated || jni_clear_exception(env)) {
-            (*env)->DeleteLocalRef(env, alias);
-            return NULL;
+        if (!spec || !init || !generate ||
+            jni_clear_exception(env)) {
+            goto done;
         }
-        (*env)->DeleteLocalRef(env, generated);
+        (*env)->CallVoidMethod(env, generator, init, spec);
+        if (!jni_clear_exception(env)) {
+            generated =
+                (*env)->CallObjectMethod(env, generator, generate);
+        }
+        if (!generated || jni_clear_exception(env)) goto done;
     }
     jmethodID get_key = (*env)->GetMethodID(
         env, keystore_cls, "getKey",
         "(Ljava/lang/String;[C)Ljava/security/Key;");
-    jobject key = (*env)->CallObjectMethod(env, keystore, get_key,
-                                           alias, NULL);
-    (*env)->DeleteLocalRef(env, alias);
-    if (!key || jni_clear_exception(env)) return NULL;
+    if (get_key && !jni_clear_exception(env)) {
+        key = (*env)->CallObjectMethod(env, keystore, get_key,
+                                       alias, NULL);
+    }
+    if (!key || jni_clear_exception(env)) {
+        (*env)->DeleteLocalRef(env, key);
+        key = NULL;
+        goto done;
+    }
     *outcome = YEV_OUTCOME_OK;
+done:
+    jni_clear_exception(env);
+    (*env)->DeleteLocalRef(env, generated);
+    (*env)->DeleteLocalRef(env, spec);
+    (*env)->DeleteLocalRef(env, builder);
+    (*env)->DeleteLocalRef(env, modes);
+    (*env)->DeleteLocalRef(env, paddings);
+    (*env)->DeleteLocalRef(env, generator);
+    (*env)->DeleteLocalRef(env, alias);
+    (*env)->DeleteLocalRef(env, keystore);
+    (*env)->DeleteLocalRef(env, keystore_cls);
     return key;
 }
 
@@ -1316,76 +1972,119 @@ static int secure_backup_write(void) {
     }
     int outcome = YEV_OUTCOME_UNAVAILABLE;
     jobject key = secure_key(env, &outcome);
-    if (!key) {
-        memset(payload, 0, payload_len);
-        free(payload);
-        return outcome;
-    }
-    jclass cipher_cls = (*env)->FindClass(env, "javax/crypto/Cipher");
-    jmethodID get_cipher = (*env)->GetStaticMethodID(
-        env, cipher_cls, "getInstance",
-        "(Ljava/lang/String;)Ljavax/crypto/Cipher;");
+    jobject cipher = NULL;
+    jbyteArray iv = NULL;
+    jbyteArray plain = NULL;
+    jbyteArray cipher_text = NULL;
+    jclass cipher_cls = NULL;
+    if (!key) goto done;
+    cipher_cls = (*env)->FindClass(env, "javax/crypto/Cipher");
+    jmethodID get_cipher = cipher_cls
+        ? (*env)->GetStaticMethodID(
+            env, cipher_cls, "getInstance",
+            "(Ljava/lang/String;)Ljavax/crypto/Cipher;") : NULL;
     jstring transform =
         (*env)->NewStringUTF(env, "AES/GCM/NoPadding");
-    jobject cipher = (*env)->CallStaticObjectMethod(
-        env, cipher_cls, get_cipher, transform);
+    if (get_cipher && transform) {
+        cipher = (*env)->CallStaticObjectMethod(
+            env, cipher_cls, get_cipher, transform);
+    }
     (*env)->DeleteLocalRef(env, transform);
-    jmethodID init = (*env)->GetMethodID(
-        env, cipher_cls, "init", "(ILjava/security/Key;)V");
+    jmethodID init = cipher_cls ? (*env)->GetMethodID(
+        env, cipher_cls, "init", "(ILjava/security/Key;)V") : NULL;
+    if (!cipher || !init) {
+        jni_clear_exception(env);
+        outcome = YEV_OUTCOME_UNAVAILABLE;
+        goto done;
+    }
     (*env)->CallVoidMethod(env, cipher, init, 1, key);
     outcome = secure_exception_outcome(env);
-    if (outcome != YEV_OUTCOME_OK) {
-        memset(payload, 0, payload_len);
-        free(payload);
-        return outcome;
-    }
+    if (outcome != YEV_OUTCOME_OK) goto done;
     jmethodID get_iv = (*env)->GetMethodID(env, cipher_cls, "getIV",
                                            "()[B");
-    jbyteArray iv = (jbyteArray)(*env)->CallObjectMethod(
-        env, cipher, get_iv);
+    if (get_iv && !jni_clear_exception(env)) {
+        iv = (jbyteArray)(*env)->CallObjectMethod(env, cipher,
+                                                  get_iv);
+    }
     jmethodID do_final = (*env)->GetMethodID(
         env, cipher_cls, "doFinal", "([B)[B");
-    jbyteArray plain = (*env)->NewByteArray(env, (jsize)payload_len);
-    (*env)->SetByteArrayRegion(env, plain, 0, (jsize)payload_len,
-                               (const jbyte*)payload);
+    plain = (*env)->NewByteArray(env, (jsize)payload_len);
+    if (plain) {
+        (*env)->SetByteArrayRegion(env, plain, 0,
+                                   (jsize)payload_len,
+                                   (const jbyte*)payload);
+    }
     memset(payload, 0, payload_len);
     free(payload);
-    jbyteArray cipher_text = (jbyteArray)(*env)->CallObjectMethod(
+    payload = NULL;
+    if (!do_final || !plain || jni_clear_exception(env)) {
+        outcome = YEV_OUTCOME_UNAVAILABLE;
+        goto done;
+    }
+    cipher_text = (jbyteArray)(*env)->CallObjectMethod(
         env, cipher, do_final, plain);
     outcome = secure_exception_outcome(env);
     if (outcome != YEV_OUTCOME_OK || !iv || !cipher_text) {
-        return outcome != YEV_OUTCOME_OK
-            ? outcome : YEV_OUTCOME_UNAVAILABLE;
+        if (outcome == YEV_OUTCOME_OK) {
+            outcome = YEV_OUTCOME_UNAVAILABLE;
+        }
+        goto done;
     }
     jsize iv_len = (*env)->GetArrayLength(env, iv);
     jsize cipher_len = (*env)->GetArrayLength(env, cipher_text);
-    if (iv_len <= 0 || iv_len > 64) return YEV_OUTCOME_UNAVAILABLE;
+    if (iv_len <= 0 || iv_len > 64 || cipher_len < 0) {
+        outcome = YEV_OUTCOME_UNAVAILABLE;
+        goto done;
+    }
     char path[1100];
     char tmp_path[1120];
     secure_backup_path(path, sizeof(path));
     snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
     FILE* file = fopen(tmp_path, "wb");
-    if (!file) return YEV_OUTCOME_UNAVAILABLE;
+    if (!file) {
+        outcome = YEV_OUTCOME_UNAVAILABLE;
+        goto done;
+    }
     jbyte* iv_bytes = (*env)->GetByteArrayElements(env, iv, NULL);
     jbyte* cipher_bytes =
         (*env)->GetByteArrayElements(env, cipher_text, NULL);
-    int ok = fwrite("YEVSEC1\n", 1, 8, file) == 8 &&
+    int ok = iv_bytes && cipher_bytes &&
+             fwrite("YEVSEC1\n", 1, 8, file) == 8 &&
              fputc((int)iv_len, file) != EOF &&
              fwrite(iv_bytes, 1, (size_t)iv_len, file) ==
                  (size_t)iv_len &&
              fwrite(cipher_bytes, 1, (size_t)cipher_len, file) ==
                  (size_t)cipher_len;
-    (*env)->ReleaseByteArrayElements(env, iv, iv_bytes, JNI_ABORT);
-    (*env)->ReleaseByteArrayElements(env, cipher_text, cipher_bytes,
-                                     JNI_ABORT);
+    if (iv_bytes) {
+        (*env)->ReleaseByteArrayElements(env, iv, iv_bytes,
+                                         JNI_ABORT);
+    }
+    if (cipher_bytes) {
+        (*env)->ReleaseByteArrayElements(env, cipher_text,
+                                         cipher_bytes, JNI_ABORT);
+    }
+    jni_clear_exception(env);
     if (fclose(file) != 0) ok = 0;
     if (!ok || rename(tmp_path, path) != 0) {
         remove(tmp_path);
-        return YEV_OUTCOME_UNAVAILABLE;
+        outcome = YEV_OUTCOME_UNAVAILABLE;
+        goto done;
     }
     LOGI("secure backup written: %d ciphertext bytes",
          (int)cipher_len);
-    return YEV_OUTCOME_OK;
+    outcome = YEV_OUTCOME_OK;
+done:
+    if (payload) {
+        memset(payload, 0, payload_len);
+        free(payload);
+    }
+    (*env)->DeleteLocalRef(env, cipher_text);
+    (*env)->DeleteLocalRef(env, plain);
+    (*env)->DeleteLocalRef(env, iv);
+    (*env)->DeleteLocalRef(env, cipher);
+    (*env)->DeleteLocalRef(env, cipher_cls);
+    (*env)->DeleteLocalRef(env, key);
+    return outcome;
 }
 
 static int secure_restore_read(void) {
@@ -1418,72 +2117,114 @@ static int secure_restore_read(void) {
     }
     int outcome = YEV_OUTCOME_UNAVAILABLE;
     jobject key = secure_key(env, &outcome);
-    if (!key) {
-        free(data);
-        return outcome;
-    }
-    jclass cipher_cls = (*env)->FindClass(env, "javax/crypto/Cipher");
-    jmethodID get_cipher = (*env)->GetStaticMethodID(
-        env, cipher_cls, "getInstance",
-        "(Ljava/lang/String;)Ljavax/crypto/Cipher;");
+    jobject cipher = NULL;
+    jobject spec = NULL;
+    jbyteArray iv = NULL;
+    jbyteArray cipher_text = NULL;
+    jbyteArray plain = NULL;
+    jclass cipher_cls = NULL;
+    jclass spec_cls = NULL;
+    int64_t flags = 0;
+    int have_flags = 0;
+    if (!key) goto done;
+    cipher_cls = (*env)->FindClass(env, "javax/crypto/Cipher");
+    jmethodID get_cipher = cipher_cls
+        ? (*env)->GetStaticMethodID(
+            env, cipher_cls, "getInstance",
+            "(Ljava/lang/String;)Ljavax/crypto/Cipher;") : NULL;
     jstring transform =
         (*env)->NewStringUTF(env, "AES/GCM/NoPadding");
-    jobject cipher = (*env)->CallStaticObjectMethod(
-        env, cipher_cls, get_cipher, transform);
+    if (get_cipher && transform) {
+        cipher = (*env)->CallStaticObjectMethod(
+            env, cipher_cls, get_cipher, transform);
+    }
     (*env)->DeleteLocalRef(env, transform);
-    jclass spec_cls =
+    spec_cls =
         (*env)->FindClass(env, "javax/crypto/spec/GCMParameterSpec");
-    jmethodID spec_ctor = (*env)->GetMethodID(
-        env, spec_cls, "<init>", "(I[B)V");
-    jbyteArray iv = (*env)->NewByteArray(env, iv_len);
-    (*env)->SetByteArrayRegion(env, iv, 0, iv_len,
-                               (const jbyte*)(data + 9));
-    jobject spec = (*env)->NewObject(env, spec_cls, spec_ctor, 128,
-                                     iv);
-    jmethodID init = (*env)->GetMethodID(
+    jmethodID spec_ctor = spec_cls ? (*env)->GetMethodID(
+        env, spec_cls, "<init>", "(I[B)V") : NULL;
+    iv = (*env)->NewByteArray(env, iv_len);
+    if (iv) {
+        (*env)->SetByteArrayRegion(env, iv, 0, iv_len,
+                                   (const jbyte*)(data + 9));
+    }
+    if (spec_ctor && iv && !jni_clear_exception(env)) {
+        spec = (*env)->NewObject(env, spec_cls, spec_ctor, 128, iv);
+    }
+    jmethodID init = cipher_cls ? (*env)->GetMethodID(
         env, cipher_cls, "init",
         "(ILjava/security/Key;"
-        "Ljava/security/spec/AlgorithmParameterSpec;)V");
+        "Ljava/security/spec/AlgorithmParameterSpec;)V") : NULL;
+    if (!cipher || !spec || !init) {
+        jni_clear_exception(env);
+        outcome = YEV_OUTCOME_UNAVAILABLE;
+        goto done;
+    }
     (*env)->CallVoidMethod(env, cipher, init, 2, key, spec);
     outcome = secure_exception_outcome(env);
-    if (outcome != YEV_OUTCOME_OK) {
-        free(data);
-        return outcome;
-    }
+    if (outcome != YEV_OUTCOME_OK) goto done;
     size_t cipher_len = len - 9 - (size_t)iv_len;
-    jbyteArray cipher_text =
-        (*env)->NewByteArray(env, (jsize)cipher_len);
-    (*env)->SetByteArrayRegion(env, cipher_text, 0,
-                               (jsize)cipher_len,
-                               (const jbyte*)(data + 9 + iv_len));
+    cipher_text = (*env)->NewByteArray(env, (jsize)cipher_len);
+    if (cipher_text) {
+        (*env)->SetByteArrayRegion(env, cipher_text, 0,
+                                   (jsize)cipher_len,
+                                   (const jbyte*)(data + 9 + iv_len));
+    }
     free(data);
+    data = NULL;
     jmethodID do_final = (*env)->GetMethodID(
         env, cipher_cls, "doFinal", "([B)[B");
-    jbyteArray plain = (jbyteArray)(*env)->CallObjectMethod(
+    if (!do_final || !cipher_text || jni_clear_exception(env)) {
+        outcome = YEV_OUTCOME_UNAVAILABLE;
+        goto done;
+    }
+    plain = (jbyteArray)(*env)->CallObjectMethod(
         env, cipher, do_final, cipher_text);
     outcome = secure_exception_outcome(env);
     if (outcome != YEV_OUTCOME_OK || !plain) {
-        return outcome != YEV_OUTCOME_OK
-            ? outcome : YEV_OUTCOME_UNAVAILABLE;
+        if (outcome == YEV_OUTCOME_OK) {
+            outcome = YEV_OUTCOME_UNAVAILABLE;
+        }
+        goto done;
     }
     jsize plain_len = (*env)->GetArrayLength(env, plain);
     if (plain_len < 0 || plain_len > YEV_SECURE_MAX_BYTES) {
-        return 6; /* SEC_ERR_TOO_BIG */
+        outcome = 6; /* SEC_ERR_TOO_BIG */
+        goto done;
     }
     char* payload = (char*)malloc((size_t)plain_len + 1);
-    if (!payload) return YEV_OUTCOME_UNAVAILABLE;
+    if (!payload) {
+        outcome = YEV_OUTCOME_UNAVAILABLE;
+        goto done;
+    }
     (*env)->GetByteArrayRegion(env, plain, 0, plain_len,
                                (jbyte*)payload);
     payload[plain_len] = '\0';
+    pthread_mutex_lock(&g.mutex);
     YevSeq* seq = yev_rt_string_from(payload, plain_len);
+    gc_set_transient_root(seq);
     memset(payload, 0, (size_t)plain_len);
     free(payload);
-    pthread_mutex_lock(&g.mutex);
-    int64_t flags = g.app
+    flags = g.app
         ? _YEVyev__android__secure__restore(g.app, seq) : 0;
+    gc_set_transient_root(NULL);
     pthread_mutex_unlock(&g.mutex);
-    handle_flags(flags);
-    return YEV_OUTCOME_OK;
+    have_flags = 1;
+    outcome = YEV_OUTCOME_OK;
+done:
+    free(data);
+    (*env)->DeleteLocalRef(env, plain);
+    (*env)->DeleteLocalRef(env, cipher_text);
+    (*env)->DeleteLocalRef(env, iv);
+    (*env)->DeleteLocalRef(env, spec);
+    (*env)->DeleteLocalRef(env, spec_cls);
+    (*env)->DeleteLocalRef(env, cipher);
+    (*env)->DeleteLocalRef(env, cipher_cls);
+    (*env)->DeleteLocalRef(env, key);
+    /* Flags after refs are gone: handle_flags re-enters JNI
+     * (redraw/a11y) and must not stack refs on this frame. */
+    if (have_flags) handle_flags(flags);
+    return outcome;
 }
 
 /* ---------- flag handling ---------- */
@@ -1501,11 +2242,11 @@ static void handle_flags(int64_t flags) {
         /* The semantic tree changed with the frame. */
         call_activity_void("yevA11yChanged");
     }
-    if (flags & YEV_FLAG_SHOW_KEYBOARD) {
+    if ((flags & YEV_FLAG_SHOW_KEYBOARD) && g.activity) {
         ANativeActivity_showSoftInput(
             g.activity, ANATIVEACTIVITY_SHOW_SOFT_INPUT_FORCED);
     }
-    if (flags & YEV_FLAG_HIDE_KEYBOARD) {
+    if ((flags & YEV_FLAG_HIDE_KEYBOARD) && g.activity) {
         ANativeActivity_hideSoftInput(
             g.activity, ANATIVEACTIVITY_HIDE_SOFT_INPUT_NOT_ALWAYS);
     }
@@ -1594,10 +2335,12 @@ Java_com_yev_tasks_YevActivity_nativeWarmIntent(
         return;
     }
     if (uri_copy && uri_copy[0]) {
+        pthread_mutex_lock(&g.mutex);
         YevSeq* link = yev_rt_string_from(
             uri_copy, (int64_t)strlen(uri_copy));
-        pthread_mutex_lock(&g.mutex);
+        gc_set_transient_root(link);
         int64_t result = _YEVyev__android__deep__link(g.app, link);
+        gc_set_transient_root(NULL);
         pthread_mutex_unlock(&g.mutex);
         LOGI("warm deep link -> %lld", (long long)result);
         if (result > 0) handle_flags(result);
@@ -1605,10 +2348,12 @@ Java_com_yev_tasks_YevActivity_nativeWarmIntent(
         char link_text[128];
         snprintf(link_text, sizeof(link_text),
                  "yevtasks://app%s", route_copy);
+        pthread_mutex_lock(&g.mutex);
         YevSeq* link = yev_rt_string_from(
             link_text, (int64_t)strlen(link_text));
-        pthread_mutex_lock(&g.mutex);
+        gc_set_transient_root(link);
         int64_t result = _YEVyev__android__deep__link(g.app, link);
+        gc_set_transient_root(NULL);
         pthread_mutex_unlock(&g.mutex);
         LOGI("notification route %s -> %lld", route_copy,
              (long long)result);
@@ -1618,11 +2363,13 @@ Java_com_yev_tasks_YevActivity_nativeWarmIntent(
     }
     if (shared_copy && shared_copy[0]) {
         if (strlen(shared_copy) <= YEV_SHARE_MAX_BYTES) {
+            pthread_mutex_lock(&g.mutex);
             YevSeq* text = yev_rt_string_from(
                 shared_copy, (int64_t)strlen(shared_copy));
-            pthread_mutex_lock(&g.mutex);
+            gc_set_transient_root(text);
             int64_t flags =
                 _YEVyev__android__shared__text(g.app, text);
+            gc_set_transient_root(NULL);
             pthread_mutex_unlock(&g.mutex);
             handle_flags(flags);
         } else {
@@ -1661,10 +2408,12 @@ Java_com_yev_tasks_YevActivity_nativeFileResult(
         outcome = YEV_OUTCOME_TOO_BIG;
         safe = "";
     }
-    YevSeq* seq = yev_rt_string_from(safe, (int64_t)strlen(safe));
     pthread_mutex_lock(&g.mutex);
+    YevSeq* seq = yev_rt_string_from(safe, (int64_t)strlen(safe));
+    gc_set_transient_root(seq);
     int64_t flags =
         _YEVyev__android__file__result(g.app, op, outcome, seq);
+    gc_set_transient_root(NULL);
     pthread_mutex_unlock(&g.mutex);
     free(copy);
     if (flags > 0) handle_flags(flags);
@@ -1721,11 +2470,13 @@ Java_com_yev_tasks_YevActivity_nativeA11yAction(
     if (action == YEV_A11Y_SET_TEXT) {
         char* copy = jstring_dup(env, arg);
         const char* safe = copy ? copy : "";
+        pthread_mutex_lock(&g.mutex);
         YevSeq* seq =
             yev_rt_string_from(safe, (int64_t)strlen(safe));
-        pthread_mutex_lock(&g.mutex);
+        gc_set_transient_root(seq);
         flags = _YEVyev__android__a11y__set__text(g.app, index,
                                                   seq);
+        gc_set_transient_root(NULL);
         pthread_mutex_unlock(&g.mutex);
         free(copy);
     } else {
@@ -1755,90 +2506,307 @@ Java_com_yev_tasks_YevActivity_nativeExportText(JNIEnv* env,
 
 /* ---------- rendering ---------- */
 
-/* Cap the YEV frame so a high-resolution panel cannot force an
- * unbounded pixel list; the blit scales nearest-neighbour to the
- * real window. Layout in YEV still uses the true dp size. */
-static void frame_size(int win_w, int win_h, int* out_w, int* out_h) {
-    const int max_dim = 1920;
-    const int max_pixels = 1080 * 1920;
-    int w = win_w;
-    int h = win_h;
-    while (w > max_dim || h > max_dim || w * h > max_pixels) {
-        w = w * 3 / 4;
-        h = h * 3 / 4;
+/* Write one pixel in the buffer's own format. Callers
+ * validate the format with yev_window_format_writable()
+ * first; unknown formats are never written. */
+static void buffer_put_pixel(ANativeWindow_Buffer* buffer,
+                             int x, int y,
+                             int r, int gg, int b) {
+    if (r < 0) r = 0;
+    if (r > 255) r = 255;
+    if (gg < 0) gg = 0;
+    if (gg > 255) gg = 255;
+    if (b < 0) b = 0;
+    if (b > 255) b = 255;
+    if (buffer->format == WINDOW_FORMAT_RGB_565) {
+        uint16_t* row =
+            (uint16_t*)buffer->bits + y * buffer->stride;
+        row[x] = (uint16_t)(((r >> 3) << 11) |
+                            ((gg >> 2) << 5) | (b >> 3));
+    } else if (buffer->format == YEV_WINDOW_FORMAT_BGRA_8888) {
+        /* Bytes B,G,R,A. */
+        uint32_t* row =
+            (uint32_t*)buffer->bits + y * buffer->stride;
+        row[x] = (uint32_t)b | ((uint32_t)gg << 8) |
+                 ((uint32_t)r << 16) | 0xFF000000u;
+    } else {
+        /* RGBA_8888 / RGBX_8888: bytes R,G,B,A. */
+        uint32_t* row =
+            (uint32_t*)buffer->bits + y * buffer->stride;
+        row[x] = (uint32_t)r | ((uint32_t)gg << 8) |
+                 ((uint32_t)b << 16) | 0xFF000000u;
     }
-    *out_w = w > 0 ? w : 1;
-    *out_h = h > 0 ? h : 1;
 }
 
-static void render_locked(void) {
-    if (!g.window || !g.app) return;
-    ANativeWindow_Buffer buffer;
-    if (ANativeWindow_lock(g.window, &buffer, NULL) != 0) return;
-    int fw, fh;
-    frame_size(buffer.width, buffer.height, &fw, &fh);
-    YevSeq* frame = _YEVyev__android__frame(g.app, fw, fh);
-    if (frame && frame->ptr && frame->len >= (int64_t)fw * fh) {
-        const int64_t* pixels = (const int64_t*)frame->ptr;
-        for (int y = 0; y < buffer.height; y++) {
-            /* Bilinear upscale (was nearest-neighbour, which
-             * made text edges visibly blocky on device). */
-            float fy = (y + 0.5f) * fh / buffer.height - 0.5f;
-            int sy = (int)fy;
-            float ty = fy - sy;
-            if (sy < 0) { sy = 0; ty = 0; }
-            if (sy > fh - 2) { sy = fh - 2; ty = 1; }
-            if (fh < 2) { sy = 0; ty = 0; }
-            for (int x = 0; x < buffer.width; x++) {
-                float fx = (x + 0.5f) * fw / buffer.width - 0.5f;
-                int sx = (int)fx;
-                float tx = fx - sx;
-                if (sx < 0) { sx = 0; tx = 0; }
-                if (sx > fw - 2) { sx = fw - 2; tx = 1; }
-                if (fw < 2) { sx = 0; tx = 0; }
-                int dx = fw > 1 ? 1 : 0;
-                int dy = fh > 1 ? fw : 0;
-                int64_t p00 = pixels[sy * fw + sx];
-                int64_t p10 = pixels[sy * fw + sx + dx];
-                int64_t p01 = pixels[sy * fw + sx + dy];
-                int64_t p11 = pixels[sy * fw + sx + dy + dx];
-                int r = 0, gg = 0, b = 0;
-                const int64_t ps[4] = {p00, p10, p01, p11};
-                const float ws[4] = {(1 - tx) * (1 - ty),
-                                     tx * (1 - ty),
-                                     (1 - tx) * ty, tx * ty};
-                for (int k = 0; k < 4; k++) {
-                    int64_t rgb = ps[k] & 0xFFFFFF;
-                    r += (int)(((rgb >> 16) & 0xFF) * ws[k]);
-                    gg += (int)(((rgb >> 8) & 0xFF) * ws[k]);
-                    b += (int)((rgb & 0xFF) * ws[k]);
+/* A locked buffer is writable only with real geometry:
+ * bits present, positive size, stride (in pixels) covering
+ * the width, and a format the blit understands. */
+static int buffer_writable(ANativeWindow_Buffer* buffer) {
+    return buffer->bits != NULL && buffer->width > 0 &&
+           buffer->height > 0 &&
+           buffer->stride >= buffer->width &&
+           yev_window_format_writable(buffer->format);
+}
+
+
+/* Fill a rectangle of the window buffer (letterbox bars). */
+static void buffer_fill_rect(ANativeWindow_Buffer* buffer,
+                             int x, int y, int w, int h,
+                             int r, int gg, int b) {
+    for (int yy = y; yy < y + h; yy++) {
+        for (int xx = x; xx < x + w; xx++) {
+            buffer_put_pixel(buffer, xx, yy, r, gg, b);
+        }
+    }
+}
+
+/* Blit a fw x fh 0xRRGGBB frame into the destination rect
+ * (closure46-perf). Fast paths first: 1:1 direct convert
+ * and integer-scale replication; the general bilinear path
+ * precomputes the column mapping once and uses integer
+ * weights (the old loop did two float divisions and built
+ * two arrays per pixel over the whole 1080x2400 buffer).
+ * Integer weights round instead of truncating, so a
+ * channel may differ by at most 1 from the old float path. */
+static void blit_frame(ANativeWindow_Buffer* buffer,
+                       const int64_t* pixels, int fw, int fh,
+                       int dx, int dy, int dw, int dh) {
+    if (dw == fw && dh == fh) {
+        for (int y = 0; y < fh; y++) {
+            const int64_t* src = pixels + (size_t)y * fw;
+            if (buffer->format == WINDOW_FORMAT_RGB_565) {
+                uint16_t* row = (uint16_t*)buffer->bits +
+                    (size_t)(dy + y) * buffer->stride + dx;
+                for (int x = 0; x < fw; x++) {
+                    int64_t p = src[x] & 0xFFFFFF;
+                    row[x] = (uint16_t)(
+                        (((p >> 19) & 0x1F) << 11) |
+                        (((p >> 10) & 0x3F) << 5) |
+                        ((p >> 3) & 0x1F));
                 }
-                if (buffer.format == WINDOW_FORMAT_RGB_565) {
-                    uint16_t* row =
-                        (uint16_t*)buffer.bits + y * buffer.stride;
-                    row[x] = (uint16_t)(((r >> 3) << 11) |
-                                        ((gg >> 2) << 5) | (b >> 3));
-                } else {
-                    /* RGBA_8888 / RGBX_8888: bytes R,G,B,A. */
-                    uint32_t* row =
-                        (uint32_t*)buffer.bits + y * buffer.stride;
-                    row[x] = (uint32_t)r | ((uint32_t)gg << 8) |
-                             ((uint32_t)b << 16) | 0xFF000000u;
+            } else if (buffer->format ==
+                       YEV_WINDOW_FORMAT_BGRA_8888) {
+                uint32_t* row = (uint32_t*)buffer->bits +
+                    (size_t)(dy + y) * buffer->stride + dx;
+                for (int x = 0; x < fw; x++) {
+                    row[x] = (uint32_t)(src[x] & 0xFFFFFF) |
+                             0xFF000000u;
+                }
+            } else {
+                uint32_t* row = (uint32_t*)buffer->bits +
+                    (size_t)(dy + y) * buffer->stride + dx;
+                for (int x = 0; x < fw; x++) {
+                    int64_t p = src[x] & 0xFFFFFF;
+                    row[x] = (uint32_t)(((p & 0xFF) << 16) |
+                                        (p & 0xFF00) |
+                                        ((p >> 16) & 0xFF)) |
+                             0xFF000000u;
                 }
             }
         }
+        return;
+    }
+    if (fw > 0 && fh > 0 && dw % fw == 0 && dh % fh == 0 &&
+        dw / fw == dh / fh) {
+        int k = dw / fw;
+        for (int y = 0; y < dh; y++) {
+            const int64_t* src =
+                pixels + (size_t)(y / k) * fw;
+            for (int x = 0; x < dw; x++) {
+                int64_t p = src[x / k] & 0xFFFFFF;
+                buffer_put_pixel(buffer, dx + x, dy + y,
+                                 (int)((p >> 16) & 0xFF),
+                                 (int)((p >> 8) & 0xFF),
+                                 (int)(p & 0xFF));
+            }
+        }
+        return;
+    }
+    /* General bilinear: column source index + weight are
+     * the same for every row; compute once. Sample-position
+     * clamping matches the old float loop (closure38-a). */
+    int* col_sx = (int*)malloc((size_t)dw * sizeof(int));
+    int* col_tx = (int*)malloc((size_t)dw * sizeof(int));
+    if (!col_sx || !col_tx) {
+        free(col_sx);
+        free(col_tx);
+        return;
+    }
+    for (int x = 0; x < dw; x++) {
+        float fx = (x + 0.5f) * fw / dw - 0.5f;
+        if (fx < 0) fx = 0;
+        if (fx > fw - 1) fx = (float)(fw - 1);
+        int sx = (int)fx;
+        float tx = fx - sx;
+        if (sx > fw - 2) { sx = fw - 2; tx = 1; }
+        if (fw < 2) { sx = 0; tx = 0; }
+        col_sx[x] = sx;
+        int w = (int)(tx * 256.0f + 0.5f);
+        col_tx[x] = w > 256 ? 256 : w;
+    }
+    int ddx = fw > 1 ? 1 : 0;
+    int ddy = fh > 1 ? fw : 0;
+    for (int y = 0; y < dh; y++) {
+        float fy = (y + 0.5f) * fh / dh - 0.5f;
+        if (fy < 0) fy = 0;
+        if (fy > fh - 1) fy = (float)(fh - 1);
+        int sy = (int)fy;
+        float ty = fy - sy;
+        if (sy > fh - 2) { sy = fh - 2; ty = 1; }
+        if (fh < 2) { sy = 0; ty = 0; }
+        int wy = (int)(ty * 256.0f + 0.5f);
+        if (wy > 256) wy = 256;
+        const int64_t* row0 = pixels + (size_t)sy * fw;
+        const int64_t* row1 = row0 + ddy;
+        for (int x = 0; x < dw; x++) {
+            int sx = col_sx[x];
+            int wx = col_tx[x];
+            int w00 = (256 - wx) * (256 - wy);
+            int w10 = wx * (256 - wy);
+            int w01 = (256 - wx) * wy;
+            int w11 = wx * wy;
+            int64_t p00 = row0[sx] & 0xFFFFFF;
+            int64_t p10 = row0[sx + ddx] & 0xFFFFFF;
+            int64_t p01 = row1[sx] & 0xFFFFFF;
+            int64_t p11 = row1[sx + ddx] & 0xFFFFFF;
+            /* SWAR: R and B interpolated together in one
+             * 64-bit accumulator (field sums stay below
+             * 2^24, so no cross-field carry), G apart. */
+            int64_t rb = (((p00 & 0xFF00FF) * w00 +
+                           (p10 & 0xFF00FF) * w10 +
+                           (p01 & 0xFF00FF) * w01 +
+                           (p11 & 0xFF00FF) * w11 +
+                           0x80008000LL) >> 16) & 0xFF00FF;
+            int64_t gg = ((((p00 >> 8) & 0xFF) * w00 +
+                            ((p10 >> 8) & 0xFF) * w10 +
+                            ((p01 >> 8) & 0xFF) * w01 +
+                            ((p11 >> 8) & 0xFF) * w11 +
+                            32768) >> 16) & 0xFF;
+            int64_t p = rb | (gg << 8);
+            if (buffer->format == WINDOW_FORMAT_RGB_565) {
+                uint16_t* row = (uint16_t*)buffer->bits +
+                    (size_t)(dy + y) * buffer->stride + dx;
+                row[x] = (uint16_t)((((p >> 19) & 0x1F) << 11) |
+                                    (((p >> 10) & 0x3F) << 5) |
+                                    ((p >> 3) & 0x1F));
+            } else if (buffer->format ==
+                       YEV_WINDOW_FORMAT_BGRA_8888) {
+                uint32_t* row = (uint32_t*)buffer->bits +
+                    (size_t)(dy + y) * buffer->stride + dx;
+                row[x] = (uint32_t)p | 0xFF000000u;
+            } else {
+                uint32_t* row = (uint32_t*)buffer->bits +
+                    (size_t)(dy + y) * buffer->stride + dx;
+                row[x] = (uint32_t)(((p & 0xFF) << 16) |
+                                    (p & 0xFF00) |
+                                    ((p >> 16) & 0xFF)) |
+                         0xFF000000u;
+            }
+        }
+    }
+    free(col_sx);
+    free(col_tx);
+}
+
+static int crash_first_frame_done = 0;
+
+static void render_locked(void) {
+    if (!g.window || !g.app) return;
+    crash_set_stage(crash_first_frame_done
+                        ? YEV_STAGE_RENDER
+                        : YEV_STAGE_FIRST_FRAME);
+    /* Generate the YEV frame BEFORE locking the window.
+     * Locking first (the old order) held the only buffer for
+     * the whole render, so the compositor had nothing to show
+     * but black until the first frame finished (closure37). */
+    int win_w = ANativeWindow_getWidth(g.window);
+    int win_h = ANativeWindow_getHeight(g.window);
+    if (win_w <= 0 || win_h <= 0) return;
+    int fw, fh;
+    yev_frame_size(win_w, win_h, &fw, &fh);
+    YevSeq* frame = _YEVyev__android__frame(g.app, fw, fh);
+    ANativeWindow_Buffer buffer;
+    if (ANativeWindow_lock(g.window, &buffer, NULL) != 0) return;
+    if (!buffer_writable(&buffer)) {
+        /* Never write an unknown format as 32-bit RGBA (that
+         * overflows e.g. an RGB_888 buffer). Post the buffer
+         * untouched once, re-request RGBA_8888 geometry and
+         * redraw; the next lock should be writable. */
+        LOGE("unwritable window buffer: %dx%d stride=%d "
+             "format=%d bits=%p",
+             buffer.width, buffer.height, buffer.stride,
+             buffer.format, buffer.bits);
+        ANativeWindow_unlockAndPost(g.window);
+        ANativeWindow_setBuffersGeometry(
+            g.window, 0, 0, WINDOW_FORMAT_RGBA_8888);
+        g.dirty = 1;
+        return;
+    }
+    if (frame && frame->ptr && frame->len >= (int64_t)fw * fh) {
+        const int64_t* pixels = (const int64_t*)frame->ptr;
+        /* Aspect-preserving destination: normally the whole
+         * buffer; after a resize/rotation race the frame and
+         * buffer aspects differ and letterboxing beats one
+         * stretched frame (closure38-a). */
+        int dx, dy, dw, dh;
+        yev_letterbox_rect(fw, fh, buffer.width, buffer.height,
+                           &dx, &dy, &dw, &dh);
+        if (dx > 0 || dy > 0 || dw < buffer.width ||
+            dh < buffer.height) {
+            int64_t corner = pixels[0] & 0xFFFFFF;
+            int br = (int)((corner >> 16) & 0xFF);
+            int bgc = (int)((corner >> 8) & 0xFF);
+            int bb = (int)(corner & 0xFF);
+            /* Fill only the bars (closure46-perf): the old
+             * code filled the whole buffer, then blitted
+             * over it. */
+            buffer_fill_rect(&buffer, 0, 0, buffer.width, dy,
+                             br, bgc, bb);
+            buffer_fill_rect(&buffer, 0, dy + dh,
+                             buffer.width,
+                             buffer.height - dy - dh,
+                             br, bgc, bb);
+            buffer_fill_rect(&buffer, 0, dy, dx, dh,
+                             br, bgc, bb);
+            buffer_fill_rect(&buffer, dx + dw, dy,
+                             buffer.width - dx - dw, dh,
+                             br, bgc, bb);
+            /* Re-dirty only when a resize is actually
+             * pending (closure46-perf): a capped frame
+             * (810x1800 on a 1080x2400 panel) letterboxes
+             * by a pixel or two permanently, and the old
+             * unconditional g.dirty = 1 made the bridge
+             * re-render forever at full frame cost. */
+            if (atomic_load(&g.pending_size) != 0) {
+                g.dirty = 1;
+            }
+        }
+        blit_frame(&buffer, pixels, fw, fh, dx, dy, dw, dh);
     }
     ANativeWindow_unlockAndPost(g.window);
+    if (!crash_first_frame_done && g.internal_path[0]) {
+        /* closure44: first frame posted = startup survived;
+         * clear the Java launcher's starting marker so the
+         * next launch does not report a false early death. */
+        char marker[1100];
+        snprintf(marker, sizeof(marker), "%s/yev_starting.txt",
+                 g.internal_path);
+        unlink(marker);
+    }
+    crash_first_frame_done = 1;
+    crash_set_stage(YEV_STAGE_RUNNING);
 }
 
 /* ---------- input ---------- */
 
 static int px_to_dp(float px) {
     int density = g.density_milli > 0 ? g.density_milli : 1000;
-    return (int)(px * 1000.0f / (float)density);
+    int px_i = (int)(px >= 0 ? px + 0.5f : px - 0.5f);
+    return yev_px_to_dp(px_i, density);
 }
 
 static void handle_input_event(AInputEvent* event) {
+    crash_set_stage(YEV_STAGE_INPUT);
     int32_t type = AInputEvent_getType(event);
     int64_t flags = 0;
     if (type == AINPUT_EVENT_TYPE_MOTION) {
@@ -1920,10 +2888,20 @@ static void handle_input_event(AInputEvent* event) {
         pthread_mutex_unlock(&g.mutex);
     }
     if (flags) handle_flags(flags);
+    crash_set_stage(YEV_STAGE_RUNNING);
 }
 
 static void* bridge_thread(void* unused) {
     (void)unused;
+    /* closure44: own alt stack so SA_ONSTACK crash handling
+     * works on this thread too, not only the main thread. */
+    static char bridge_altstack[65536];
+    stack_t alt;
+    alt.ss_sp = bridge_altstack;
+    alt.ss_size = sizeof(bridge_altstack);
+    alt.ss_flags = 0;
+    sigaltstack(&alt, NULL);
+    gc_register_current_thread("bridge", 1);
     g.looper = ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
     while (g.running) {
         pthread_mutex_lock(&g.mutex);
@@ -1931,13 +2909,49 @@ static void* bridge_thread(void* unused) {
             AInputQueue_attachLooper(g.input_queue, g.looper, 1, NULL, NULL);
             g.input_attached = 1;
         }
+        int64_t pending =
+            atomic_exchange(&g.pending_size, 0);
+        if (pending != 0 && g.app) {
+            int density = g.density_milli > 0 ? g.density_milli : 1000;
+            int pending_w = (int)(pending >> 32);
+            int pending_h = (int)(pending & 0xFFFFFFFF);
+            _YEVyev__android__resize(
+                g.app, yev_px_to_dp(pending_w, density),
+                yev_px_to_dp(pending_h, density), density);
+            g.dirty = 1;
+        } else if (pending != 0) {
+            /* App not created yet: keep the size for the
+             * first loop pass after creation. */
+            atomic_store(&g.pending_size, pending);
+        }
         int should_render = g.dirty && g.window != NULL;
+        int do_probe = 0;
         if (should_render) {
-            render_locked();
+            /* closure40: clear before rendering, not after:
+             * render_locked re-sets dirty when the buffer is
+             * unwritable or letterboxed, and clearing after
+             * discarded that redraw, leaving a blank window. */
             g.dirty = 0;
+            render_locked();
+            if (crash_first_frame_done && g.pending_probe) {
+                g.pending_probe = 0;
+                do_probe = 1;
+            }
         }
         AInputQueue* queue = g.input_queue;
         pthread_mutex_unlock(&g.mutex);
+        if (do_probe) {
+            /* closure46: probe AFTER unlocking. Both push_*
+             * helpers lock g.mutex themselves; calling them
+             * above (closure44) self-deadlocked the bridge
+             * thread on its own non-recursive mutex right
+             * after the first frame: UI rendered once, input
+             * was never drained (dead buttons), and every
+             * main-thread callback then blocked on the mutex
+             * forever (ANR "لا يستجيب" on device). */
+            push_sensor_capabilities();
+            push_adapter_facts();
+        }
 
         int ident = ALooper_pollOnce(250, NULL, NULL, NULL);
         if (ident == 1 && queue) {
@@ -1951,6 +2965,11 @@ static void* bridge_thread(void* unused) {
             }
         }
     }
+    yev_gc_thread_exit();
+    /* This thread attached to the JVM for handle_flags /
+     * call_activity_void; detach before exiting so ART can
+     * drop its local-reference table (closure39-c). */
+    jni_detach_current_thread();
     return NULL;
 }
 
@@ -1961,13 +2980,14 @@ static void read_configuration(int* density_milli, int* rtl,
     *density_milli = 1000;
     *rtl = 0;
     *night = 0;
+    if (!g.activity || !g.activity->assetManager) return;
     AConfiguration* config = AConfiguration_new();
     if (!config) return;
     AConfiguration_fromAssetManager(config, g.activity->assetManager);
     int32_t dpi = AConfiguration_getDensity(config);
-    if (dpi > 0) {
-        *density_milli = dpi * 1000 / 160;
-    }
+    /* Guarded: DENSITY_ANY/NONE are not physical densities
+     * (closure38-a, yev_density_milli_from_dpi). */
+    *density_milli = yev_density_milli_from_dpi(dpi);
     char language[3] = {0, 0, 0};
     AConfiguration_getLanguage(config, language);
     if ((language[0] == 'a' && language[1] == 'r') ||
@@ -1984,21 +3004,29 @@ static void read_configuration(int* density_milli, int* rtl,
     AConfiguration_delete(config);
 }
 
+/* Framework callbacks run on the main thread: record the new
+ * size and let the bridge thread apply it. Blocking here on
+ * the render mutex froze the main thread behind a slow frame
+ * (closure37 black screen + severe hang). */
 static void resize_to_window(void) {
-    if (!g.window || !g.app) return;
+    if (!g.window) return;
     int32_t w = ANativeWindow_getWidth(g.window);
     int32_t h = ANativeWindow_getHeight(g.window);
     if (w <= 0 || h <= 0) return;
-    int density = g.density_milli > 0 ? g.density_milli : 1000;
-    pthread_mutex_lock(&g.mutex);
-    _YEVyev__android__resize(g.app, w * 1000 / density,
-                             h * 1000 / density, density);
+    atomic_store(&g.pending_size,
+                 ((int64_t)w << 32) | (uint32_t)h);
     g.dirty = 1;
-    pthread_mutex_unlock(&g.mutex);
     if (g.looper) ALooper_wake(g.looper);
 }
 
 static void send_lifecycle(int code) {
+    if (code == LC_PAUSE || code == LC_STOP) {
+        crash_set_stage(YEV_STAGE_PAUSE);
+    } else if (code == LC_DESTROY) {
+        crash_set_stage(YEV_STAGE_DESTROY);
+    } else {
+        crash_set_stage(YEV_STAGE_LIFECYCLE);
+    }
     if (!g.app) return;
     pthread_mutex_lock(&g.mutex);
     int64_t flags = _YEVyev__android__lifecycle(g.app, code);
@@ -2053,13 +3081,42 @@ static void on_stop(ANativeActivity* activity) {
 static void on_destroy(ANativeActivity* activity) {
     (void)activity;
     stop_sensors();
+    /* LC_DESTROY first, while activity/app are still valid:
+     * handle_flags may call back into Java. */
     send_lifecycle(LC_DESTROY);
     g.running = 0;
     if (g.looper) ALooper_wake(g.looper);
-    if (g.thread_started) {
+    if (g.thread_started &&
+        !pthread_equal(pthread_self(), g.thread)) {
         pthread_join(g.thread, NULL);
         g.thread_started = 0;
     }
+    /* Null the handles only after the bridge/sensor threads
+     * are joined (closure39-c): a shim callback or lifecycle
+     * call racing destroy then sees NULL and returns instead
+     * of dereferencing a dead activity/app. The YEV app
+     * object itself is GC-owned and simply becomes
+     * unreachable; onCreate memsets g for the next instance.
+     * g.mutex stays initialised for any late window/input
+     * callback that still locks it. */
+    pthread_mutex_lock(&g.mutex);
+    g.app = NULL;
+    if (g.gc_root_box) {
+        g.gc_root_box[0] = NULL;
+        g.gc_root_box[1] = NULL;
+    }
+    g.window = NULL;
+    g.input_queue = NULL;
+    g.input_attached = 0;
+    pthread_mutex_unlock(&g.mutex);
+    g.looper = NULL;
+    g.activity = NULL;
+    free(g.pending_route);
+    free(g.pending_shared);
+    g.pending_route = NULL;
+    g.pending_shared = NULL;
+    g.has_pending_os = 0;
+    g.pending_permission = 0;
 }
 static void on_window_focus_changed(ANativeActivity* activity,
                                     int has_focus) {
@@ -2071,12 +3128,32 @@ static void on_window_created(ANativeActivity* activity,
                               ANativeWindow* window) {
     (void)activity;
     ANativeWindow_acquire(window);
-    ANativeWindow_setBuffersGeometry(window, 0, 0,
-                                     WINDOW_FORMAT_RGBA_8888);
+    if (ANativeWindow_setBuffersGeometry(
+            window, 0, 0, WINDOW_FORMAT_RGBA_8888) != 0) {
+        LOGE("setBuffersGeometry(RGBA_8888) failed");
+    }
+    /* Post a plain background immediately so the user never
+     * stares at a black window while the first YEV frame is
+     * generated (closure37). Format-aware (closure38-a):
+     * the old fill always wrote 32-bit pixels, overflowing
+     * an RGB_565 buffer if geometry was not applied. */
+    ANativeWindow_Buffer buffer;
+    if (ANativeWindow_lock(window, &buffer, NULL) == 0) {
+        if (buffer_writable(&buffer)) {
+            int v = g.night ? 0x12 : 0xFF;
+            for (int y = 0; y < buffer.height; y++) {
+                for (int x = 0; x < buffer.width; x++) {
+                    buffer_put_pixel(&buffer, x, y, v, v, v);
+                }
+            }
+        }
+        ANativeWindow_unlockAndPost(window);
+    }
     pthread_mutex_lock(&g.mutex);
     g.window = window;
     g.dirty = 1;
     pthread_mutex_unlock(&g.mutex);
+    crash_set_stage(YEV_STAGE_WINDOW);
     resize_to_window();
 }
 static void on_window_resized(ANativeActivity* activity,
@@ -2089,11 +3166,10 @@ static void on_window_redraw_needed(ANativeActivity* activity,
                                     ANativeWindow* window) {
     (void)activity;
     (void)window;
-    pthread_mutex_lock(&g.mutex);
+    /* Never render on the main thread: mark dirty and let the
+     * bridge thread draw (closure37). */
     g.dirty = 1;
-    if (g.window) render_locked();
-    g.dirty = 0;
-    pthread_mutex_unlock(&g.mutex);
+    if (g.looper) ALooper_wake(g.looper);
 }
 static void on_window_destroyed(ANativeActivity* activity,
                                 ANativeWindow* window) {
@@ -2134,6 +3210,7 @@ static void on_configuration_changed(ANativeActivity* activity) {
     int density, rtl, night;
     read_configuration(&density, &rtl, &night);
     g.density_milli = density;
+    g.night = night;
     send_lifecycle(LC_CONFIG_CHANGED);
     resize_to_window();
 }
@@ -2148,11 +3225,33 @@ void ANativeActivity_onCreate(ANativeActivity* activity, void* saved_state,
      * build dies on tap, logcat shows whether native entry
      * was reached at all (closure36-f). */
     LOGI("ANativeActivity_onCreate entered");
+    if (!activity || !activity->callbacks) return;
+    /* Crash self-report first, before GC registration or any
+     * YEV allocation: a startup abort must still leave the
+     * record the next launch shows on screen. */
+    crash_install(activity->internalDataPath);
+    crash_first_frame_done = 0; /* closure44: per-creation */
+    crash_set_stage(YEV_STAGE_GC_REGISTER);
     memset(&g, 0, sizeof(g));
+    atomic_init(&g.pending_size, 0);
     pthread_mutex_init(&g.mutex, NULL);
     g.activity = activity;
     g.running = 1;
     g.perm_known_code = -1;
+    /* GC root box + main-thread registration BEFORE the
+     * first YEV allocation below (closure38-e: without a
+     * registered thread the collector skips forever and
+     * the heap grows ~30 MB per frame until Android kills
+     * the app). Register first with a NULL root, then
+     * allocate the box and re-register (idempotent slot
+     * update) so even the box allocation itself runs on a
+     * registered thread with a current root (closure42:
+     * on recreation the previous root was already cleared
+     * by on_destroy). */
+    gc_register_current_thread("main", 0);
+    g.gc_root_box = (void**)yev_rt_alloc_zero(64);
+    gc_register_current_thread("main", 0);
+    crash_set_stage(YEV_STAGE_CREATE_APP);
 
     /* Fill the framework-owned callback table in place. The
      * header forbids replacing activity->callbacks itself. */
@@ -2177,6 +3276,7 @@ void ANativeActivity_onCreate(ANativeActivity* activity, void* saved_state,
     int density, rtl, night;
     read_configuration(&density, &rtl, &night);
     g.density_milli = density;
+    g.night = night;
 
     char state_path[1024];
     const char* internal = activity->internalDataPath;
@@ -2188,6 +3288,8 @@ void ANativeActivity_onCreate(ANativeActivity* activity, void* saved_state,
     YevSeq* path = yev_rt_string_from(state_path,
                                       (int64_t)strlen(state_path));
     g.app = _YEVyev__android__create(path, 360, 640, density, rtl, night);
+    crash_set_stage(YEV_STAGE_APP_CREATED);
+    if (g.gc_root_box) g.gc_root_box[0] = g.app;
     LOGI("created: sdk=%d density_milli=%d rtl=%d night=%d "
          "saved_state=%zu state=%s",
          activity->sdkVersion, density, rtl, night, saved_state_size,
@@ -2204,8 +3306,12 @@ void ANativeActivity_onCreate(ANativeActivity* activity, void* saved_state,
         free(uri);
     }
 
-    push_sensor_capabilities();
-    push_adapter_facts();
+    /* closure44: sensor/adapter JNI probing deferred until
+     * after the first posted frame (bridge thread below).
+     * It sat between tap and first frame, so any fault in
+     * it killed the app before anything was visible and
+     * before the crash banner could ever render. */
+    g.pending_probe = 1;
     if (g.has_pending_os) {
         g.has_pending_os = 0;
         pthread_mutex_lock(&g.mutex);
@@ -2241,7 +3347,7 @@ void ANativeActivity_onCreate(ANativeActivity* activity, void* saved_state,
         free(route);
         free(shared);
     }
-    if (pthread_create(&g.thread, NULL, bridge_thread, NULL) == 0) {
+    if (create_bridge_thread(&g.thread, bridge_thread) == 0) {
         g.thread_started = 1;
     } else {
         LOGE("failed to start bridge thread");

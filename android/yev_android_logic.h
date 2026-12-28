@@ -1560,4 +1560,219 @@ static inline int yev_hs_error_retryable(int category,
     return 0;
 }
 
+/* ---- closure38-a: frame / density / safe-area geometry ---- */
+/* Pure geometry shared by the bridge and the host test.
+ * The bridge supplies window/buffer facts; this section
+ * decides the capped frame size, dp conversions and the
+ * aspect-preserving blit rectangle, so the clipping math
+ * for real panels is verified on the host. */
+
+/* Cap the YEV frame so a high-resolution panel cannot force
+ * an unbounded pixel list; the blit upscales (bilinear) to
+ * the real window. Layout in YEV still uses the true dp
+ * size, and yev_android_frame renders at the frame's
+ * effective density, so the cap costs sharpness, never
+ * field of view: both axes scale by the same 3/4 steps.
+ * Examples (host-tested): 1080x2400 -> 810x1800 (1.333x),
+ * 1440x3120 -> 810x1755 (1.778x), 720x1600 -> 720x1600. */
+enum {
+    YEV_FRAME_MAX_DIM = 1920,
+    YEV_FRAME_MAX_PIXELS = 1080 * 1920
+};
+static inline void yev_frame_size(int win_w, int win_h,
+                                  int* out_w, int* out_h) {
+    int w = win_w;
+    int h = win_h;
+    while (w > YEV_FRAME_MAX_DIM || h > YEV_FRAME_MAX_DIM ||
+           (int64_t)w * h > YEV_FRAME_MAX_PIXELS) {
+        w = w * 3 / 4;
+        h = h * 3 / 4;
+    }
+    *out_w = w > 0 ? w : 1;
+    *out_h = h > 0 ? h : 1;
+}
+
+/* AConfiguration_getDensity() densityDpi -> density_milli.
+ * Guard the range: ACONFIGURATION_DENSITY_ANY (0xFFFE) and
+ * _NONE (0) are not physical densities; feeding 65534 dpi
+ * through would shrink the layout to a few dp and crop
+ * almost everything. Real buckets are 120..640 dpi; the
+ * accepted window leaves room for non-bucket OEM values. */
+static inline int yev_density_milli_from_dpi(int dpi) {
+    if (dpi < 72 || dpi > 960) return 1000;
+    return (dpi * 1000 + 80) / 160;
+}
+
+/* px -> dp, rounded to nearest (symmetric for negatives),
+ * matching mui_px_to_dp and the Java shim's Math.round.
+ * Truncation (the old bridge code) biased every touch and
+ * the layout size down by up to 1 dp. */
+static inline int yev_px_to_dp(int px, int density_milli) {
+    if (density_milli <= 0) density_milli = 1000;
+    if (px >= 0) {
+        return (int)(((int64_t)px * 1000 + density_milli / 2) /
+                     density_milli);
+    }
+    return -(int)(((int64_t)-px * 1000 + density_milli / 2) /
+                  density_milli);
+}
+
+/* Effective render density (milli) for a capped frame:
+ * the smaller of the width/height densities, so the dp
+ * layout fits inside the canvas on BOTH axes. Using the
+ * width alone (the old yev_android_frame) cropped the
+ * bottom by a pixel or two whenever the truncated dp
+ * aspect differed from the frame aspect; the min leaves
+ * at most a background-coloured strip instead. */
+static inline int yev_effective_density_milli(int frame_w,
+                                              int frame_h,
+                                              int w_dp,
+                                              int h_dp) {
+    if (w_dp <= 0 || h_dp <= 0) return 1000;
+    int by_w = (int)(((int64_t)frame_w * 1000 + w_dp / 2) / w_dp);
+    int by_h = (int)(((int64_t)frame_h * 1000 + h_dp / 2) / h_dp);
+    int eff = by_w < by_h ? by_w : by_h;
+    return eff > 0 ? eff : 1;
+}
+
+/* Aspect-preserving destination rectangle for blitting a
+ * fw x fh frame into a bw x bh window buffer (letterbox).
+ * Normally frame and buffer share the window aspect and
+ * this is the full buffer; after a resize/rotation race
+ * (frame generated for the old size, buffer already the
+ * new size) it prevents one stretched/distorted frame.
+ * The caller fills the bars outside the rectangle. */
+static inline void yev_letterbox_rect(int fw, int fh,
+                                      int bw, int bh,
+                                      int* out_x, int* out_y,
+                                      int* out_w, int* out_h) {
+    if (fw <= 0 || fh <= 0 || bw <= 0 || bh <= 0) {
+        *out_x = 0;
+        *out_y = 0;
+        *out_w = bw > 0 ? bw : 0;
+        *out_h = bh > 0 ? bh : 0;
+        return;
+    }
+    int dw = bw;
+    int dh = (int)((int64_t)bw * fh / fw);
+    if (dh > bh) {
+        dh = bh;
+        dw = (int)((int64_t)bh * fw / fh);
+    }
+    if (dw < 1) dw = 1;
+    if (dh < 1) dh = 1;
+    *out_x = (bw - dw) / 2;
+    *out_y = (bh - dh) / 2;
+    *out_w = dw;
+    *out_h = dh;
+}
+
+/* ANativeWindow_Buffer formats the blit can write safely
+ * (android/native_window.h WINDOW_FORMAT_* values; BGRA
+ * is HAL_PIXEL_FORMAT_BGRA_8888, seen on some devices).
+ * Anything else (RGB_888, RGBA_4444, ...) must not be
+ * written as if it were 32-bit RGBA: that overflows the
+ * buffer or scrambles channels. The bridge re-requests
+ * RGBA_8888 geometry and skips the write instead. */
+enum {
+    YEV_WINDOW_FORMAT_RGBA_8888 = 1,
+    YEV_WINDOW_FORMAT_RGBX_8888 = 2,
+    YEV_WINDOW_FORMAT_RGB_565 = 4,
+    YEV_WINDOW_FORMAT_BGRA_8888 = 5
+};
+static inline int yev_window_format_writable(int format) {
+    return format == YEV_WINDOW_FORMAT_RGBA_8888 ||
+           format == YEV_WINDOW_FORMAT_RGBX_8888 ||
+           format == YEV_WINDOW_FORMAT_RGB_565 ||
+           format == YEV_WINDOW_FORMAT_BGRA_8888;
+}
+/* Bytes per pixel for a writable format, else 0. */
+static inline int yev_window_format_bpp(int format) {
+    if (format == YEV_WINDOW_FORMAT_RGB_565) return 2;
+    if (yev_window_format_writable(format)) return 4;
+    return 0;
+}
+
+
+/* ---- crash self-report (closure43 addition) ----
+ * The user cannot read logcat, so the bridge records a fatal
+ * signal + the last startup breadcrumb stage into
+ * <internal>/yev_crash.txt; on the next launch the YEV app
+ * reads that file and shows the reason on screen (Arabic)
+ * with a dismiss button, so the user can screenshot it.
+ * Record format (one line):
+ *   YEVCrash1 signal=<n> stage=<n>[ msg=<text>]
+ * signal 0 = runtime die/panic or Java exception (msg set).
+ * Stage codes are shown to the user, so they are stable. */
+enum {
+    YEV_STAGE_ENTERED = 0,     /* ANativeActivity_onCreate */
+    YEV_STAGE_GC_REGISTER = 1, /* GC thread registration */
+    YEV_STAGE_CREATE_APP = 2,  /* yev_android_create call */
+    YEV_STAGE_APP_CREATED = 3, /* create returned */
+    YEV_STAGE_WINDOW = 4,      /* native window created */
+    YEV_STAGE_FIRST_FRAME = 5, /* rendering first frame */
+    YEV_STAGE_RUNNING = 6,     /* idle / frame posted */
+    YEV_STAGE_INPUT = 7,       /* handling touch/key */
+    YEV_STAGE_PAUSE = 8,       /* pause/stop lifecycle */
+    YEV_STAGE_DESTROY = 9,     /* destroy lifecycle */
+    YEV_STAGE_RENDER = 10,     /* rendering a later frame */
+    YEV_STAGE_LIFECYCLE = 11,  /* other lifecycle event */
+    YEV_STAGE_JAVA = 12        /* Java shim exception */
+};
+
+/* Format the signal record into buf (no NUL needed by the
+ * caller; one is written when it fits). Hand-rolled integer
+ * formatting with no libc calls beyond none at all, so the
+ * bridge signal handler can use it: only async-signal-safe
+ * operations (write/lseek/ftruncate/fsync/open) happen
+ * around it. Returns the record length, or 0 if cap is too
+ * small for the fixed part. */
+static inline int yev_crash_format(char* buf, int cap,
+                                   int signal_no, int stage) {
+    static const char head[] = "YEVCrash1 signal=";
+    static const char mid[] = " stage=";
+    int n = 0;
+    int i;
+    for (i = 0; head[i] != '\0'; i++) {
+        if (n >= cap) return 0;
+        buf[n++] = head[i];
+    }
+    {
+        char digits[12];
+        int d = 0;
+        int v = signal_no < 0 ? 0 : signal_no;
+        if (v == 0) digits[d++] = '0';
+        while (v > 0) {
+            digits[d++] = (char)('0' + v % 10);
+            v /= 10;
+        }
+        while (d > 0) {
+            if (n >= cap) return 0;
+            buf[n++] = digits[--d];
+        }
+    }
+    for (i = 0; mid[i] != '\0'; i++) {
+        if (n >= cap) return 0;
+        buf[n++] = mid[i];
+    }
+    {
+        char digits[12];
+        int d = 0;
+        int v = stage < 0 ? 0 : stage;
+        if (v == 0) digits[d++] = '0';
+        while (v > 0) {
+            digits[d++] = (char)('0' + v % 10);
+            v /= 10;
+        }
+        while (d > 0) {
+            if (n >= cap) return 0;
+            buf[n++] = digits[--d];
+        }
+    }
+    if (n >= cap) return 0;
+    buf[n++] = '\n';
+    if (n < cap) buf[n] = '\0';
+    return n;
+}
+
 #endif /* YEV_ANDROID_LOGIC_H */

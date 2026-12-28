@@ -770,7 +770,12 @@ final class YevHardwareSessions {
                 || width <= 0 || height <= 0) {
             return OUT_ERROR;
         }
-        videoRecorder = new MediaRecorder(activity);
+        // MediaRecorder(Context) is API 31+; the no-arg
+        // constructor is the pre-31 path (closure40: the
+        // unguarded call threw NoSuchMethodError on API 30).
+        videoRecorder = Build.VERSION.SDK_INT >= 31
+            ? new MediaRecorder(activity)
+            : new MediaRecorder();
         try {
             videoRecorder.setAudioSource(
                     MediaRecorder.AudioSource.MIC);

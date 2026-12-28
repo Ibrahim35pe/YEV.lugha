@@ -8,6 +8,7 @@
     <application android:label="YEV" android:hasCode="false">
         <activity android:name="android.app.NativeActivity"
             android:exported="true"
+            android:windowLayoutInDisplayCutoutMode="shortEdges"
             android:configChanges="orientation|keyboardHidden|screenSize">
             <meta-data android:name="android.app.lib_name" android:value="yev" />
             <intent-filter>

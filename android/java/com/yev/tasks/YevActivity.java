@@ -4,9 +4,11 @@ import android.app.Activity;
 import android.app.NativeActivity;
 import android.app.UiModeManager;
 import android.content.ActivityNotFoundException;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
+import android.graphics.Insets;
 import android.graphics.Rect;
 import android.net.Uri;
 import android.os.Build;
@@ -22,6 +24,8 @@ import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityNodeProvider;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -91,6 +95,12 @@ public class YevActivity extends NativeActivity {
     private int lastInsetT;
     private int lastInsetR;
     private int lastInsetB;
+    // closure46: last OS-settings tuple actually sent native.
+    // pushOsSettings fires on every insets dispatch (each
+    // keyboard-animation frame); an unchanged tuple must not
+    // re-enter native code on the main thread and contend
+    // for the bridge mutex behind a rendering frame.
+    private int[] lastOsSettings;
 
     // ---- native entry points (yev_android_bridge.c) ----
     private native void nativeWarmIntent(String uri,
@@ -109,8 +119,61 @@ public class YevActivity extends NativeActivity {
                                             String arg);
     private native String nativeExportText();
 
+    // Crash self-report (closure43): the user cannot read
+    // logcat. An uncaught Java exception is recorded in the
+    // same <files>/yev_crash.txt the native bridge writes
+    // (signal=0 stage=12 msg=...); the YEV app shows it on
+    // the next launch with a dismiss button. Installed
+    // before super.onCreate so shim/startup failures count.
+    private void installCrashReporter() {
+        final Thread.UncaughtExceptionHandler previous =
+                Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler(
+                new Thread.UncaughtExceptionHandler() {
+                    @Override
+                    public void uncaughtException(
+                            Thread thread, Throwable error) {
+                        try {
+                            String message = error.getClass()
+                                    .getSimpleName()
+                                    + ": "
+                                    + String.valueOf(
+                                            error.getMessage());
+                            message = message
+                                    .replace('\n', ' ')
+                                    .replace('\r', ' ');
+                            if (message.length() > 160) {
+                                message = message
+                                        .substring(0, 160);
+                            }
+                            String record = "YEVCrash1"
+                                    + " signal=0 stage=12 msg="
+                                    + message + "\n";
+                            File file = new File(getFilesDir(),
+                                    "yev_crash.txt");
+                            FileOutputStream out =
+                                    new FileOutputStream(file);
+                            try {
+                                out.write(record.getBytes(
+                                        "UTF-8"));
+                                out.getFD().sync();
+                            } finally {
+                                out.close();
+                            }
+                        } catch (Throwable ignored) {
+                            // Never mask the original crash.
+                        }
+                        if (previous != null) {
+                            previous.uncaughtException(
+                                    thread, error);
+                        }
+                    }
+                });
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        installCrashReporter();
         super.onCreate(savedInstanceState);
         installEdgeToEdge();
         installAccessibilityHost();
@@ -214,18 +277,67 @@ public class YevActivity extends NativeActivity {
 
     // ---- called from native code (any thread) ----
 
+    // Closure45 (phone crash report stage=12): sending an
+    // accessibility event while accessibility is OFF throws
+    // IllegalStateException("Accessibility off. Did you
+    // forget to check that?") from AccessibilityManager and
+    // kills the app on devices with no a11y service running
+    // (Ibrahim's Samsung SM-A315F). Every event send and
+    // announcement must check isEnabled() first and swallow
+    // the race where it turns off between check and send.
+    private boolean accessibilityEnabled() {
+        try {
+            AccessibilityManager manager =
+                (AccessibilityManager) getSystemService(
+                    Context.ACCESSIBILITY_SERVICE);
+            return manager != null && manager.isEnabled();
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    private void sendA11yEventUnchecked(AccessibilityEvent event) {
+        if (a11yHost == null || !accessibilityEnabled()) {
+            event.recycle();
+            return;
+        }
+        try {
+            a11yHost.sendAccessibilityEventUnchecked(event);
+        } catch (IllegalStateException e) {
+            // Accessibility turned off between check and send.
+            try {
+                event.recycle();
+            } catch (RuntimeException ignored) {
+            }
+        }
+    }
+
     public void yevAnnounce(final String message) {
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
+                if (!accessibilityEnabled()) {
+                    return;
+                }
                 View host = a11yHost != null ? a11yHost
                     : getWindow().getDecorView();
-                host.announceForAccessibility(message);
+                try {
+                    host.announceForAccessibility(message);
+                } catch (IllegalStateException e) {
+                    // Accessibility off: announcement is moot.
+                }
             }
         });
     }
 
     public void yevA11yChanged() {
+        // closure46: no a11y service = no event will be sent
+        // (closure45 guard); skip the main-looper post and
+        // cache invalidation entirely instead of doing them
+        // on every redraw.
+        if (!accessibilityEnabled()) {
+            return;
+        }
         cachedTree = null;
         runOnUiThread(new Runnable() {
             @Override
@@ -251,8 +363,7 @@ public class YevActivity extends NativeActivity {
                             AccessibilityEvent
                                 .CONTENT_CHANGE_TYPE_SUBTREE);
                         event.setSource(a11yHost);
-                        a11yHost.sendAccessibilityEventUnchecked(
-                            event);
+                        sendA11yEventUnchecked(event);
                     }
                 }, 50);
             }
@@ -463,6 +574,29 @@ public class YevActivity extends NativeActivity {
                     @Override
                     public WindowInsets onApplyWindowInsets(
                             View view, WindowInsets insets) {
+                        if (Build.VERSION.SDK_INT >= 30) {
+                            // closure38-a: edge-to-edge
+                            // (decorFitsSystemWindows=false)
+                            // disables adjustResize, so the
+                            // IME inset must be reported as
+                            // part of the safe area or the
+                            // system keyboard covers the
+                            // bottom controls. getInsets()
+                            // takes the per-side maximum of
+                            // system bars, display cutout
+                            // (notch/punch-hole) and IME.
+                            Insets safe = insets.getInsets(
+                                WindowInsets.Type.systemBars()
+                                    | WindowInsets.Type
+                                          .displayCutout()
+                                    | WindowInsets.Type.ime());
+                            lastInsetL = safe.left;
+                            lastInsetT = safe.top;
+                            lastInsetR = safe.right;
+                            lastInsetB = safe.bottom;
+                            pushOsSettings();
+                            return insets;
+                        }
                         lastInsetL = insets
                             .getSystemWindowInsetLeft();
                         lastInsetT = insets
@@ -548,10 +682,17 @@ public class YevActivity extends NativeActivity {
                 bits |= OS_TOUCH_EXPLORATION;
             }
         }
-        nativeOsSettings(fontScaleMilli,
-                         pxToDp(lastInsetL), pxToDp(lastInsetT),
-                         pxToDp(lastInsetR), pxToDp(lastInsetB),
-                         bits);
+        int[] tuple = {fontScaleMilli, pxToDp(lastInsetL),
+                       pxToDp(lastInsetT), pxToDp(lastInsetR),
+                       pxToDp(lastInsetB), bits};
+        if (lastOsSettings != null
+                && java.util.Arrays.equals(lastOsSettings,
+                                          tuple)) {
+            return;
+        }
+        lastOsSettings = tuple;
+        nativeOsSettings(tuple[0], tuple[1], tuple[2],
+                         tuple[3], tuple[4], tuple[5]);
     }
 
     // ---- TalkBack virtual hierarchy ----
@@ -712,7 +853,7 @@ public class YevActivity extends NativeActivity {
         AccessibilityEvent event = AccessibilityEvent.obtain(type);
         event.setSource(a11yHost, virtualViewId);
         event.setPackageName(getPackageName());
-        a11yHost.sendAccessibilityEventUnchecked(event);
+        sendA11yEventUnchecked(event);
     }
 
     private AccessibilityNodeInfo hostNodeInfo() {

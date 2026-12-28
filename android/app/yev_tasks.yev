@@ -492,6 +492,16 @@ fn yev_rebuild(app: &mut YevTasksApp) -> Unit {
         ui.scheme.on_error = 16777215;
     }
     let root = mui_root(&ui);
+    // Closure38-c/e layout: content keeps 16dp side margins
+    // (single inset; root padding removed at merge to avoid
+    // double 32dp inset, bars full-bleed); list viewport
+    // shrinks before fixed
+    // controls overflow (mobile_ui column rule); secondary
+    // controls hide while the Arabic keyboard is open or
+    // the usable height is short (system keyboard /
+    // landscape), so nothing is pushed off the bottom edge.
+    let avail_h = app.screen_h_dp - app.safe_t - app.safe_b;
+    let compact = app.keyboard_open || avail_h < 560;
     let _bar = mui_app_bar(&mut ui, root, &"مهامي");
     let (open, finished) = yev_counts(app);
     var progress = 0;
@@ -501,8 +511,12 @@ fn yev_rebuild(app: &mut YevTasksApp) -> Unit {
     let summary = "المتبقية: " + to_string(open)
         + "  المنجزة: " + to_string(finished)
         + "  التقدم: " + to_string(progress) + "%";
-    let _summary = mui_text(&mut ui, root, &summary);
+    if !(app.keyboard_open && avail_h < 560) {
+        let summary_id = mui_text(&mut ui, root, &summary);
+        mui_set_margin(&mut ui, summary_id, 16, 0, 16, 0);
+    }
     let row = mui_row(&mut ui, root);
+    mui_set_margin(&mut ui, row, 16, 0, 16, 0);
     var input_label = "مهمة جديدة";
     var input_hint = "اكتب المهمة هنا";
     if app.tab == 3 {
@@ -512,8 +526,17 @@ fn yev_rebuild(app: &mut YevTasksApp) -> Unit {
     app.input_id = mui_input(&mut ui, row, &input_label,
                              &input_hint);
     mui_set_text(&mut ui, app.input_id, &app.draft);
+    // Input takes the row's leftover width instead of a fixed
+    // 240dp that left a dead gap at the trailing edge.
+    mui_set_flex(&mut ui, app.input_id, 1);
     app.add_id = mui_button(&mut ui, row, &"إضافة");
-    app.tabbar_id = mui_tab_bar(&mut ui, root);
+    app.tabbar_id = 0 - 1;
+    if app.keyboard_open && avail_h < 560 {
+        // Short screen + keyboard: tabs return when it closes.
+    } else {
+        app.tabbar_id = mui_tab_bar(&mut ui, root);
+    }
+    if app.tabbar_id >= 0 {
     let _t0 = mui_tab(&mut ui, app.tabbar_id, &"الكل",
                       MUI_ICON_HOME);
     let _t1 = mui_tab(&mut ui, app.tabbar_id, &"المتبقية",
@@ -523,12 +546,23 @@ fn yev_rebuild(app: &mut YevTasksApp) -> Unit {
     let _t3 = mui_tab(&mut ui, app.tabbar_id, &"ملاحظات",
                       MUI_ICON_STAR);
     let _sel = mui_select_tab(&mut ui, app.tabbar_id, app.tab);
+    }
     let scroll = mui_scroll(&mut ui, root);
-    // Bound the list height: an unbounded Scroll measures the
-    // full screen and pushes the controls below it off-screen
-    // (seen in the closure34 screenshot).
+    mui_set_margin(&mut ui, scroll, 16, 0, 16, 0);
+    // The list takes exactly the height left by the fixed
+    // controls (flex), instead of a fixed 34% of the screen
+    // (closure38-a): at 360x800dp with safe insets the old
+    // 34% pushed the keyboard toggle below the safe area,
+    // and with the in-app keyboard open whole keyboard rows
+    // were clipped off-screen. Flex + the column overflow
+    // shrink (and closure38-c scroll-viewport shrink for
+    // non-flex scrolls) keep every control inside the safe
+    // rect on short/landscape/split screens; on tall phones
+    // the list simply grows. pref_h stays as the measure
+    // hint bounding the non-flex measure.
     mui_set_pref_size(&mut ui, scroll, 0,
                       app.screen_h_dp * 34 / 100);
+    mui_set_flex(&mut ui, scroll, 1);
     app.row_ids = [];
     app.row_task = [];
     app.note_ids = [];
@@ -542,9 +576,10 @@ fn yev_rebuild(app: &mut YevTasksApp) -> Unit {
             ni = ni + 1;
         }
         if app.notes.len() == 0 {
-            let _empty_notes = mui_empty_state(
+            let empty_notes = mui_empty_state(
                 &mut ui, scroll, &"لا ملاحظات بعد",
                 &"اكتب ملاحظة من الأعلى واضغط إضافة");
+            mui_set_pref_size(&mut ui, empty_notes, 0, 120);
         }
     }
     var shown = 0;
@@ -560,12 +595,23 @@ fn yev_rebuild(app: &mut YevTasksApp) -> Unit {
         i = i + 1;
     }
     if shown == 0 && app.tab != 3 {
-        let _empty = mui_empty_state(&mut ui, scroll,
-                                     &"لا مهام هنا",
-                                     &"أضف أول مهمة من الأعلى");
+        let empty_id = mui_empty_state(&mut ui, scroll,
+                                       &"لا مهام هنا",
+                                       &"أضف أول مهمة من الأعلى");
+        mui_set_pref_size(&mut ui, empty_id, 0, 120);
     }
+    app.dark_id = 0 - 1;
+    app.notify_id = 0 - 1;
+    app.share_id = 0 - 1;
+    app.import_id = 0 - 1;
+    app.export_id = 0 - 1;
+    app.secure_id = 0 - 1;
+    app.restore_id = 0 - 1;
+    app.sensors_id = 0 - 1;
+    if !compact {
     app.dark_id = mui_switch(&mut ui, root, &"الوضع الليلي",
                              app.dark);
+    mui_set_margin(&mut ui, app.dark_id, 16, 0, 16, 0);
     let perm_state = mob_perm_state(&app.broker,
                                     &"notifications");
     var perm_label = "تفعيل إشعارات التذكير";
@@ -581,19 +627,26 @@ fn yev_rebuild(app: &mut YevTasksApp) -> Unit {
         perm_label = "متابعة: تفعيل الإشعارات";
     }
     app.notify_id = mui_button(&mut ui, root, &perm_label);
+    mui_set_margin(&mut ui, app.notify_id, 16, 0, 16, 0);
     if app.sensors_on {
         let sensor_line = "المستشعرات: حركة "
             + to_string(app.last_accel_milli / 1000)
             + " إضاءة " + to_string(app.last_light_lux)
             + " قرب " + to_string(app.last_proximity_cm);
-        let _sensors_text = mui_text(&mut ui, root,
-                                     &sensor_line);
+        let sensors_text = mui_text(&mut ui, root,
+                                    &sensor_line);
+        mui_set_margin(&mut ui, sensors_text, 16, 0, 16, 0);
     }
     let tools_row = mui_row(&mut ui, root);
+    mui_set_margin(&mut ui, tools_row, 16, 0, 16, 0);
     app.share_id = mui_button(&mut ui, tools_row, &"مشاركة");
     app.import_id = mui_button(&mut ui, tools_row, &"استيراد");
     app.export_id = mui_button(&mut ui, tools_row, &"تصدير");
+    mui_set_flex(&mut ui, app.share_id, 1);
+    mui_set_flex(&mut ui, app.import_id, 1);
+    mui_set_flex(&mut ui, app.export_id, 1);
     let tools_row2 = mui_row(&mut ui, root);
+    mui_set_margin(&mut ui, tools_row2, 16, 0, 16, 0);
     app.secure_id = mui_button(&mut ui, tools_row2,
                                &"نسخة سرية");
     app.restore_id = mui_button(&mut ui, tools_row2,
@@ -604,6 +657,10 @@ fn yev_rebuild(app: &mut YevTasksApp) -> Unit {
     }
     app.sensors_id = mui_button(&mut ui, tools_row2,
                                 &sensors_label);
+    mui_set_flex(&mut ui, app.secure_id, 2);
+    mui_set_flex(&mut ui, app.restore_id, 2);
+    mui_set_flex(&mut ui, app.sensors_id, 3);
+    }
     app.kb_ids = [];
     app.kb_texts = [];
     if app.keyboard_open {
@@ -617,13 +674,17 @@ fn yev_rebuild(app: &mut YevTasksApp) -> Unit {
             "ظ", "ع", "غ", "ف", "ق", "ك", "ل", "م",
             "ن", "ه", "و", "ي", "ة", "ى", "ؤ", "ئ"
         ];
+        let key_h = if avail_h < 560 { 38 } else { 48 };
         var r = 0;
         while r < 4 {
             let krow = mui_row(&mut ui, root);
+            mui_set_margin(&mut ui, krow, 16, 0, 16, 0);
+            mui_set_gap(&mut ui, krow, 4);
             var col = 0;
             while col < 8 {
                 let letter = yev_copy(&letters[r * 8 + col]);
                 let id = mui_button(&mut ui, krow, &letter);
+                mui_set_pref_size(&mut ui, id, 0, key_h);
                 app.kb_ids.push(id);
                 app.kb_texts.push(yev_copy(&letter));
                 col = col + 1;
@@ -631,16 +692,25 @@ fn yev_rebuild(app: &mut YevTasksApp) -> Unit {
             r = r + 1;
         }
         let krow2 = mui_row(&mut ui, root);
+        mui_set_margin(&mut ui, krow2, 16, 0, 16, 16);
+        mui_set_gap(&mut ui, krow2, 4);
         let space_id = mui_button(&mut ui, krow2, &"مسافة");
+        mui_set_pref_size(&mut ui, space_id, 0, key_h);
         app.kb_ids.push(space_id);
         app.kb_texts.push(" ");
         let back_id = mui_button(&mut ui, krow2, &"حذف");
+        mui_set_pref_size(&mut ui, back_id, 0, key_h);
         app.kb_ids.push(back_id);
         app.kb_texts.push("");
         app.kb_toggle_id = mui_button(&mut ui, krow2, &"تم");
+        mui_set_pref_size(&mut ui, app.kb_toggle_id, 0, key_h);
+        mui_set_flex(&mut ui, space_id, 2);
+        mui_set_flex(&mut ui, back_id, 1);
+        mui_set_flex(&mut ui, app.kb_toggle_id, 1);
     } else {
         app.kb_toggle_id = mui_button(&mut ui, root,
                                       &"لوحة المفاتيح العربية");
+        mui_set_margin(&mut ui, app.kb_toggle_id, 16, 0, 16, 16);
     }
     app.toast_id = mui_toast(&mut ui, root);
     mui_layout(&mut ui);
@@ -830,6 +900,11 @@ fn yev_kb_tap(app: &mut YevTasksApp, node_id: Int) -> Bool {
             }
             yev_rebuild(app);
             mui_set_focus(&mut app.ui, app.input_id);
+            // The in-YEV keyboard replaces the system one:
+            // focusing the input must not also raise the mui
+            // keyboard inset, which shrank the root and pushed
+            // the keys below it (closure38-c).
+            mui_keyboard_hide(&mut app.ui);
             return true;
         }
         i = i + 1;
@@ -1189,10 +1264,20 @@ fn yev_android_frame(app: &mut YevTasksApp, w_px: Int,
     // maps onto the (possibly capped) canvas exactly; using
     // the true panel density here cropped the UI to the
     // top-left corner on high-resolution phones (closure35).
+    // closure38-a: use the smaller of the width/height
+    // densities (rounded), mirroring
+    // yev_effective_density_milli in the adapter logic, so
+    // the layout fits inside the canvas on both axes even
+    // when the truncated dp aspect differs from the frame
+    // aspect by a pixel.
     let saved_density = app.ui.density_milli;
-    if app.screen_w_dp > 0 {
+    if app.screen_w_dp > 0 && app.screen_h_dp > 0 {
+        let by_w = (w_px * 1000 + app.screen_w_dp / 2)
+            / app.screen_w_dp;
+        let by_h = (h_px * 1000 + app.screen_h_dp / 2)
+            / app.screen_h_dp;
         mui_set_density_milli(&mut app.ui,
-                              w_px * 1000 / app.screen_w_dp);
+                              mui_min(by_w, by_h));
     }
     var canvas = gfx_canvas_new(w_px, h_px, 0);
     mui_render(&mut app.ui, &mut canvas);
@@ -1230,7 +1315,11 @@ fn yev_android_os_settings(app: &mut YevTasksApp,
     app.safe_l = mui_clamp(safe_l, 0, 200);
     app.safe_t = mui_clamp(safe_t, 0, 200);
     app.safe_r = mui_clamp(safe_r, 0, 200);
-    app.safe_b = mui_clamp(safe_b, 0, 200);
+    // Bottom inset includes the system IME height on
+    // API 30+ (closure38-a), which is ~300dp on phones;
+    // the old 200dp cap left controls under the keyboard.
+    // mui_safe_rect caps it against the screen height.
+    app.safe_b = mui_clamp(safe_b, 0, 800);
     app.os_bits = os_bits & 63;
     app.draft = mui_get_text(&app.ui, app.input_id);
     yev_rebuild(app);
@@ -2099,6 +2188,43 @@ fn main() -> Int {
     let _kb_close = tap_node(&mut app3, app3.kb_toggle_id);
     check(&mut c, &"arabic keyboard closes",
           !app3.keyboard_open);
+
+    // closure38-a clipping: 360x800dp (1080x2400@3.0 and
+    // 720x1600@2.0) with status/nav safe insets. Every
+    // control, including all 34 in-app keyboard keys, must
+    // lie inside the safe rect (0..360 x 24..784); before
+    // the fix the toggle bottom was 803 and keyboard keys
+    // ran to x=-208.
+    let _rs38 = yev_android_resize(&mut app3, 360, 800, 3000);
+    let _os38 = yev_android_os_settings(&mut app3, 1000, 0,
+                                        24, 0, 16, 0);
+    mui_layout(&mut app3.ui);
+    check(&mut c, &"closure38 toggle inside safe area",
+          mui_get_y(&app3.ui, app3.kb_toggle_id)
+              + mui_get_h(&app3.ui, app3.kb_toggle_id) <= 784);
+    let _kb38 = tap_node(&mut app3, app3.kb_toggle_id);
+    mui_layout(&mut app3.ui);
+    var kb_inside = app3.keyboard_open
+        && app3.kb_ids.len() == 34;
+    var ki = 0;
+    while ki < app3.kb_ids.len() {
+        let kx = mui_get_x(&app3.ui, app3.kb_ids[ki]);
+        let ky = mui_get_y(&app3.ui, app3.kb_ids[ki]);
+        let kw = mui_get_w(&app3.ui, app3.kb_ids[ki]);
+        let kh = mui_get_h(&app3.ui, app3.kb_ids[ki]);
+        if kx < 0 || ky < 24 || kx + kw > 360
+            || ky + kh > 784 || kw <= 0 || kh <= 0 {
+            kb_inside = false;
+        }
+        ki = ki + 1;
+    }
+    check(&mut c, &"closure38 keyboard keys inside safe area",
+          kb_inside);
+    let _kb38_close = tap_node(&mut app3, app3.kb_toggle_id);
+    let frame38 = yev_android_frame(&mut app3, 810, 1800);
+    check(&mut c, &"closure38 capped frame size",
+          frame38.len() == 810 * 1800
+              && app3.ui.density_milli == 3000);
 
     // ---- wave 11: OS settings, a11y, files, secure, sensors ----
     let path4 = "/tmp/yev-tasks-host-state4.txt";
