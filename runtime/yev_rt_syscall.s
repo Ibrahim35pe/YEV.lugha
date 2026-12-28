@@ -4045,6 +4045,11 @@ yev_rt_string_repeat:
     lea rdi, [rax + 1]
     call yev_rt_alloc_zero
     mov [r13], rax
+    # closure57-d: "".repeat(huge) looped count times
+    # copying 0 bytes -- an unbounded hang (verified:
+    # repeat(9e18) never returned). Empty stays empty.
+    cmp qword ptr [rbx + 8], 0
+    je .Lw4_rep_done
     xor r14d, r14d
 .Lw4_rep_loop:
     cmp r14, r12

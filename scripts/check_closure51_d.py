@@ -81,10 +81,13 @@ check("sensor enable bails when stop requested",
       "if (!g.sensors_running) break;" in bridge)
 
 # 4. Capped JNI string dup before copy.
+# closure57-d: most callers moved to the exact-length
+# jstring_dup_capped_len (modified-UTF-8 transcoding);
+# the length-first cap contract is unchanged.
 check("capped jstring dup checks length first",
       "jstring_dup_capped" in bridge
       and "GetStringUTFLength" in bridge
-      and bridge.count("jstring_dup_capped(") >= 6)
+      and bridge.count("jstring_dup_capped") >= 6)
 warm = bridge.split("YevActivity_nativeWarmIntent")[1].split(
     "nativePermissionResult")[0]
 check("warm intent strings capped",
