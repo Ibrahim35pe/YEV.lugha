@@ -1346,6 +1346,17 @@ pub fn fn_base_name(name: &str) -> &str {
 /// the written base name; overload keys display
 /// without their `$ovN` suffix.
 pub fn fn_display_name(name: &str) -> String {
+    // Closure56-a: a hoisted local function
+    // (`$local$<frame>$name`, and its contract inner
+    // `$contract$$local$<frame>$name`) displays under its
+    // written name, never the mangled form.
+    for prefix in ["$contract$$local$", "$local$"] {
+        if let Some(rest) = name.strip_prefix(prefix) {
+            if let Some((_, base)) = rest.split_once('$') {
+                return base.split("$ov").next().unwrap_or(base).to_string();
+            }
+        }
+    }
     if let Some(rest) = name.strip_prefix("$scope$") {
         if let Some((hash, base)) = rest.split_once('$') {
             if hash.len() == 16 && hash.chars().all(|c| c.is_ascii_hexdigit()) {

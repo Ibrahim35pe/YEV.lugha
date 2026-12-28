@@ -683,10 +683,24 @@ fn xml_escape(s: &str) -> String {
 /// resources are literal and keep their spaces) and let
 /// the caller set formatted="false".
 fn android_string_value(s: &str) -> String {
+    // closure56-d: an apostrophe anywhere made aapt2
+    // reject the string outright ("unescaped apostrophe
+    // in string": "Bob's App" could not build), a
+    // backslash was silently eaten as an escape
+    // ("C:\\path" shipped as "C:path"), and interior
+    // newline/tab whitespace was collapsed. All verified
+    // against aapt2 compile+link+dump; quoting keeps
+    // each literal (the quoted path below already
+    // escapes backslashes and quotes for aapt2).
     let needs_quote = s.starts_with('@')
         || s.starts_with('?')
         || s.starts_with(char::is_whitespace)
-        || s.ends_with(char::is_whitespace);
+        || s.ends_with(char::is_whitespace)
+        || s.contains('\'')
+        || s.contains('\\')
+        || s.contains('\n')
+        || s.contains('\r')
+        || s.contains('\t');
     if !needs_quote {
         return xml_escape(s);
     }
@@ -5998,6 +6012,23 @@ mod tests {
             .unwrap();
         assert!(strings.contains("formatted=\"false\""), "{strings}");
         assert!(strings.contains("50% off %s sale"), "{strings}");
+    }
+
+    #[test]
+    fn closure56d_android_string_value() {
+        // Apostrophe / backslash / interior whitespace
+        // names are quoted so aapt2 keeps them literal
+        // (verified compile+link+dump: unquoted
+        // "Bob's App" fails compile, "C:\\path" ships
+        // as "C:path").
+        // xml_escape renders ' as &apos;; the XML parser resolves
+        // it back inside the quotes, so the label is Bob's App
+        // (verified against aapt2 compile+link+dump).
+        assert_eq!(android_string_value("Bob's App"), "\"Bob&apos;s App\"");
+        assert_eq!(android_string_value("C:\\path"), "\"C:\\\\path\"");
+        assert_eq!(android_string_value("line1\nline2"), "\"line1\nline2\"");
+        // Ordinary names still stay plain.
+        assert_eq!(android_string_value("My App"), "My App");
     }
 
     #[test]
