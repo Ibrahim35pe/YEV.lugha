@@ -191,7 +191,10 @@ EXPECT = {
     "grid101_0": 34, "grid101_1": 34, "grid101_2": 33,
     "flexshrink_0": 99, "flexshrink_2": 100,
     "fling1000": 208, "fling2000": 417, "fling_neg": -208,
-    "pinch_rot80": 80160, "pinch_rot45": 45000,
+    # 80159 is the true atan2(98, 17) = 80158.87
+    # milli-deg (closure63-c); 80160 pinned the old
+    # truncated-table CORDIC error.
+    "pinch_rot80": 80159, "pinch_rot45": 45000,
     "pinch_small_scale": 943,
     "ed_cluster_len": 0, "ed_word_left_comma": 6,
     "ed_move_left_cluster": 1,

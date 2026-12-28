@@ -1,0 +1,35 @@
+// Closure batch 63 track A: generic type aliases and
+// destructuring `for` patterns.
+type Box<T> = List<T>;
+
+type Pairs<T> = Box<(T, T)>;
+
+type Maybe<T> = Option<T>;
+
+struct Point {
+    x: Int,
+    y: Int,
+}
+
+fn main() -> Int {
+    var pairs: Pairs<Int> = [(1, 2), (3, 4)];
+    var total = 0;
+    for (a, b) in pairs {
+        total += a * b;
+    }
+    println("pairs=" + to_string(total));
+    var points: Box<Point> = [Point { x: 1, y: 2 }, Point { x: 3, y: 4 }];
+    var area = 0;
+    for Point { x, y } in points {
+        area += x * y;
+    }
+    println("area=" + to_string(area));
+    let maybe: Maybe<Int> = Option::Some(7);
+    println("maybe=" + to_string(maybe ?? 0));
+    var count = 0;
+    for _ in pairs {
+        count += 1;
+    }
+    println("count=" + to_string(count));
+    return 0;
+}

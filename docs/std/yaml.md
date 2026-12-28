@@ -116,7 +116,7 @@ port: 8080
 
 ## Functions
 
-112 top-level functions. Methods on the types above are documented by their declarations in `std/yaml.yev` and by `yevc doc std/yaml.yev`.
+113 top-level functions. Methods on the types above are documented by their declarations in `std/yaml.yev` and by `yevc doc std/yaml.yev`.
 
 ```text
 fn yaml_make(kind: Int) -> YamlValue
@@ -163,6 +163,7 @@ fn yaml_line_indent(line: &String) -> Int
 fn yaml_quote_opens(text: &String, at: Int) -> Bool
 fn yaml_strip_comment(text: &String) -> String
 fn yaml_line_content(line: &String) -> String
+fn yaml_bytes_eq_at(s: &String, at: Int, prefix: &String) -> Bool
 fn yaml_is_doc_marker(content: &String) -> Bool
 fn yaml_peek(p: &mut YamlParser) -> Int
 fn yaml_anchor_set(p: &mut YamlParser, name: &String, value: &YamlValue) -> Unit

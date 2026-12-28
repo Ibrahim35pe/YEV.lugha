@@ -814,6 +814,12 @@ pub struct TraitMethod {
 pub struct TypeAliasDecl {
     pub name: String,
     pub span: Span,
+    /// Generic parameters with optional trait bounds
+    /// (closure63-a): `type Box<T> = List<T>;`,
+    /// `type Sorted<T: Ord> = List<T>;`. Empty for a
+    /// plain alias. Bounds are stored joined with `+`
+    /// exactly as `parse_type_params` records them.
+    pub type_params: Vec<(String, Option<String>)>,
     pub ty: TypeExpr,
     /// Annotations as written (`@deprecated(...)`);
     /// formatter only (closure23 round 2).
@@ -902,6 +908,17 @@ pub enum Stmt {
     },
     ForEach {
         name: String,
+        /// Destructuring pattern (closure63-a):
+        /// `for (a, b) in pairs { ... }`,
+        /// `for Point { x, y } in points { ... }`.
+        /// When present, `name` is the synthetic
+        /// `$for_item` element binding and the pattern
+        /// binds the body's names; the pattern must be
+        /// exhaustive over the element type (checked
+        /// like a one-arm match), so a refutable
+        /// pattern is a diagnostic, never a silent
+        /// skip. `None` is the plain `for x in xs`.
+        pattern: Option<Pattern>,
         span: Span,
         iter: Expr,
         body: Block,
@@ -1448,6 +1465,50 @@ pub enum Pattern {
 }
 
 impl Pattern {
+    /// Every name this pattern binds, in written
+    /// order (closure63-a; used by the `for`-pattern
+    /// scope walks in rename/free-variable/debugger/
+    /// LSP passes, which must treat the pattern's
+    /// bindings as the loop's bound names).
+    pub fn binding_names(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        self.collect_binding_names(&mut out);
+        out
+    }
+
+    fn collect_binding_names(&self, out: &mut Vec<String>) {
+        match self {
+            Pattern::Wildcard | Pattern::Literal(_) | Pattern::Range { .. } => {}
+            Pattern::Binding(name) => out.push(name.clone()),
+            Pattern::Variant(_, subs) | Pattern::Tuple(subs) => {
+                for sub in subs {
+                    sub.collect_binding_names(out);
+                }
+            }
+            Pattern::Or(alts) => {
+                // Or-pattern alternatives bind the same
+                // names (checker-enforced); record each
+                // name once.
+                for alt in alts {
+                    for name in alt.binding_names() {
+                        if !out.contains(&name) {
+                            out.push(name);
+                        }
+                    }
+                }
+            }
+            Pattern::At(name, inner) => {
+                out.push(name.clone());
+                inner.collect_binding_names(out);
+            }
+            Pattern::Struct { fields, .. } => {
+                for (_, sub) in fields {
+                    sub.collect_binding_names(out);
+                }
+            }
+        }
+    }
+
     /// Payload sub-patterns for generated variant patterns
     /// that bind each payload to a name (`_` is a wildcard).
     pub fn bindings(names: Vec<String>) -> Vec<Pattern> {

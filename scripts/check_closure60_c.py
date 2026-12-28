@@ -137,9 +137,12 @@ fn main() -> Int {
     kv(&"angle_tiny_par", toInt(g3_vec_angle_deg(
         &g3_vec(1.0e-200, 0.0, 0.0),
         &g3_vec(1.0e-200, 0.0, 0.0)) * 1000.0));
+    // Rounded milli-degrees (closure63-c): the
+    // atan2(|cross|, dot) angle is 44.999999999, which
+    // truncated to 44999; the value is exact to 1e-9.
     kv(&"angle_huge_45", toInt(g3_vec_angle_deg(
         &g3_vec(1.0e200, 0.0, 0.0),
-        &g3_vec(1.0e200, 1.0e200, 0.0)) * 1000.0));
+        &g3_vec(1.0e200, 1.0e200, 0.0)) * 1000.0 + 0.5));
     let q = G3Quat { x: 1.0e200, y: 0.0, z: 0.0, w: 1.0e200 };
     kv(&"quat_norm_huge_x",
        toInt(g3_quat_normalize(&q).x * 1000.0));
