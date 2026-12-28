@@ -50,9 +50,13 @@ public class YevLauncher extends Activity {
                         new ByteArrayOutputStream();
                 byte[] buf = new byte[1024];
                 int n;
-                while ((n = in.read(buf)) > 0
-                        && out.size() < 4096) {
-                    out.write(buf, 0, n);
+                // closure61-d: the 4096 cap was checked
+                // before writing a whole 1024-byte chunk,
+                // so up to 5119 bytes were read/copied.
+                while (out.size() < 4096
+                        && (n = in.read(buf)) > 0) {
+                    out.write(buf, 0,
+                        Math.min(n, 4096 - out.size()));
                 }
                 String text = out.toString("UTF-8").trim();
                 return text.isEmpty() ? null : text;
@@ -82,9 +86,9 @@ public class YevLauncher extends Activity {
             return;
         }
         proceeded = true;
+        File marker = new File(getFilesDir(),
+                "yev_starting.txt");
         try {
-            File marker = new File(getFilesDir(),
-                    "yev_starting.txt");
             FileOutputStream out = new FileOutputStream(marker);
             try {
                 out.write("starting\n".getBytes("UTF-8"));
@@ -132,6 +136,15 @@ public class YevLauncher extends Activity {
                 }
                 intent.setDataAndType(incoming.getData(),
                                       incoming.getType());
+                // closure62-d: a shared stream can ride
+                // in ClipData (with its URI grant); it
+                // was dropped at this hop, so the grant
+                // flags forwarded below pointed at
+                // nothing.
+                if (incoming.getClipData() != null) {
+                    intent.setClipData(
+                        incoming.getClipData());
+                }
                 java.util.Set<String> categories =
                         incoming.getCategories();
                 if (categories != null) {
@@ -157,6 +170,12 @@ public class YevLauncher extends Activity {
             // closure54-d: a launcher that crashes here
             // defeats its own purpose (showing the crash
             // report); finishing is the safe exit.
+            // closure60-d: the starting marker written
+            // above survived this failure, so the next
+            // launch showed a false "died while
+            // starting" report for a start that never
+            // happened. Clear it; YevActivity never ran.
+            truncate(marker);
         }
         finish();
     }

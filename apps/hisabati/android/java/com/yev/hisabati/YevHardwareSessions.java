@@ -408,7 +408,18 @@ final class YevHardwareSessions {
     int startLocation(long minTimeMs, float minDistanceM,
                       boolean precise,
                       LocationCallback callback) {
-        if (callback == null) {
+        // closure60-d: negative/NaN cadence values were
+        // passed to requestLocationUpdates, whose
+        // IllegalArgumentException surfaced as OUT_ERROR
+        // only after stopLocation() had already torn
+        // down the live subscription below -- a bad
+        // restart killed a working session. Validate
+        // before touching anything (same order as the
+        // closure59-d null checks).
+        if (callback == null || minTimeMs < 0
+                || minDistanceM < 0
+                || minDistanceM != minDistanceM
+                || minDistanceM == Float.POSITIVE_INFINITY) {
             return OUT_ERROR;
         }
         String permission = precise
@@ -464,7 +475,11 @@ final class YevHardwareSessions {
                 // closure53-d: queued fixes from a stopped
                 // / replaced subscription delivered as if
                 // current.
-                if (locationListener == self[0]) {
+                // closure61-d: a null fix NPE'd here (the
+                // NFC/sensor callbacks were guarded in
+                // closure60-d, this one was not).
+                if (location != null
+                        && locationListener == self[0]) {
                     callback.onLocation(
                             location.getLatitude(),
                             location.getLongitude(),
@@ -483,6 +498,45 @@ final class YevHardwareSessions {
                 if (locationListener == self[0]) {
                     callback.onOutcome(OUT_UNAVAILABLE);
                 }
+            }
+
+            // closure61-d: LocationListener's default
+            // methods exist only on newer Android (the
+            // android-34 jar shows defaults; onProvider-
+            // Enabled/onStatusChanged are API 1 interface
+            // methods with no default on API 21-29, and
+            // minSdk is 21). Implementing only the two
+            // methods above meant the framework calling
+            // either of these threw AbstractMethodError
+            // in the app process on older devices.
+            // Implement the whole interface explicitly.
+            @Override
+            public void onProviderEnabled(String p) {
+                if (locationListener == self[0]) {
+                    callback.onOutcome(OUT_OK);
+                }
+            }
+
+            @Override
+            public void onStatusChanged(String provider,
+                                        int status,
+                                        android.os.Bundle extras) {
+                // Deprecated transient status; provider
+                // enable/disable above is the signal.
+            }
+
+            @Override
+            public void onLocationChanged(
+                    java.util.List<Location> locations) {
+                if (locations != null) {
+                    for (Location location : locations) {
+                        onLocationChanged(location);
+                    }
+                }
+            }
+
+            @Override
+            public void onFlushComplete(int requestCode) {
             }
         };
         locationListener = self[0];
@@ -521,7 +575,12 @@ final class YevHardwareSessions {
      * a dedicated thread. stopAudio() ends the stream.
      */
     int startAudio(int sampleRateHz, AudioCallback callback) {
-        if (callback == null) {
+        // closure60-d: an out-of-range rate read as
+        // OUT_UNAVAILABLE (getMinBufferSize error)
+        // instead of the caller error playPcm already
+        // names OUT_ERROR for the same range.
+        if (callback == null || sampleRateHz < 8000
+                || sampleRateHz > 192000) {
             return OUT_ERROR;
         }
         if (!granted(Manifest.permission.RECORD_AUDIO)) {
@@ -820,6 +879,14 @@ final class YevHardwareSessions {
                             result.getDevice().getAddress(),
                             result.getRssi());
                 } catch (SecurityException e) {
+                    // closure60-d: the scan stayed live, so
+                    // every later sighting re-delivered
+                    // OUT_PERMISSION_DENIED (outcome spam)
+                    // while activeKinds kept reporting a
+                    // working scan that could never report
+                    // an address. End the session, deliver
+                    // once.
+                    stopBluetoothScan();
                     callback.onOutcome(
                             OUT_PERMISSION_DENIED);
                 }
@@ -913,7 +980,10 @@ final class YevHardwareSessions {
                         // closure53-d: a tag queued before
                         // stop/restart delivered to the old
                         // callback as a live read.
-                        if (nfcSession == session) {
+                        if (nfcSession == session
+                                && tag != null) {
+                            // closure60-d: a null tag NPE'd
+                            // in the reader callback.
                             callback.onTag(
                                     tag.getTechList());
                         }
@@ -1223,6 +1293,20 @@ final class YevHardwareSessions {
                             String outputPath,
                             int width, int height,
                             int bitRate, int frameRate) {
+        // closure60-d: caller errors were checked only
+        // after permission/BUSY, so a null path with no
+        // grant read as PERMISSION_DENIED and an absurd
+        // size/rate reached MediaRecorder.prepare()
+        // (native allocation attempt) instead of a named
+        // outcome. Validate first, with caps far above
+        // any phone encoder.
+        if (outputPath == null || outputPath.isEmpty()
+                || width <= 0 || width > 7680
+                || height <= 0 || height > 4320
+                || bitRate <= 0 || bitRate > 100000000
+                || frameRate <= 0 || frameRate > 240) {
+            return OUT_ERROR;
+        }
         if (!granted(Manifest.permission.CAMERA)
                 || !granted(Manifest.permission
                         .RECORD_AUDIO)) {
@@ -1230,11 +1314,6 @@ final class YevHardwareSessions {
         }
         if (videoRecorder != null) {
             return OUT_BUSY;
-        }
-        if (outputPath == null
-                || width <= 0 || height <= 0
-                || bitRate <= 0 || frameRate <= 0) {
-            return OUT_ERROR;
         }
         // MediaRecorder(Context) is API 31+; the no-arg
         // constructor is the pre-31 path (closure40: the
@@ -1559,7 +1638,11 @@ final class YevHardwareSessions {
                 // closure53-d: queued samples from a
                 // stopped/replaced listener delivered as
                 // current.
-                if (sensorListener == sensorSelf[0]) {
+                if (sensorListener == sensorSelf[0]
+                        && event != null
+                        && event.values != null) {
+                    // closure60-d: a null event/values
+                    // NPE'd on the main handler.
                     callback.onSample(event.values.clone(),
                             event.timestamp);
                 }

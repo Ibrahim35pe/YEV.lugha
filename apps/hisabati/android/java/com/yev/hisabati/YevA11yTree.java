@@ -3,7 +3,6 @@ package com.yev.hisabati;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -153,13 +152,20 @@ public final class YevA11yTree {
                 break;
             }
             int nl = encoded.indexOf('\n', pos);
-            String line = nl < 0
-                ? encoded.substring(pos)
-                : encoded.substring(pos, nl);
-            pos = nl < 0 ? encoded.length() + 1 : nl + 1;
-            if (line.length() > 16384) {
+            int lineEnd = nl < 0 ? encoded.length() : nl;
+            // closure60-d: the length check ran AFTER
+            // substring, so one overlong line (the native
+            // copy allows 64 MiB) was still copied whole
+            // on the TalkBack binder thread before being
+            // skipped -- the allocation closure59-d meant
+            // to bound. Measure in place, copy only a
+            // line that will actually be parsed.
+            if (lineEnd - pos > 16384) {
+                pos = nl < 0 ? encoded.length() + 1 : nl + 1;
                 continue;
             }
+            String line = encoded.substring(pos, lineEnd);
+            pos = nl < 0 ? encoded.length() + 1 : nl + 1;
             Node node = parseLine(line);
             if (node == null || node.index < 0) {
                 // closure54-d: a negative index collides
@@ -413,26 +419,127 @@ public final class YevA11yTree {
     /** Case-insensitive substring search over label+value,
      * for findAccessibilityNodeInfosByText. */
     public List<Integer> findByText(String query) {
+        return findByText(query, -1);
+    }
+
+    /** closure61-d: findAccessibilityNodeInfosByText is
+     * scoped to the subtree rooted at the virtual view
+     * id the service asked about; the shim ignored the
+     * scope and returned matches from the whole tree.
+     * rootIndex < 0 searches everything (host); an
+     * unknown root matches nothing. */
+    public List<Integer> findByText(String query,
+                                    int rootIndex) {
         List<Integer> out = new ArrayList<Integer>();
         if (query == null || query.length() == 0) {
             return out;
         }
-        // closure53-d: default-locale lowercasing breaks
-        // matching under e.g. Turkish locale (I/i), and
-        // an unbounded query from the a11y service was
-        // lowercased/copied whole per node.
+        // closure53-d: an unbounded query from the a11y
+        // service was copied whole per node; matching
+        // must also stay locale-independent (Turkish
+        // I/i), which regionMatches' character folding
+        // is.
         if (query.length() > 512) {
             return out;
         }
-        String needle = query.toLowerCase(Locale.ROOT);
+        // closure60-d: lowercasing label+value allocated
+        // two copies of every node's spoken text (up to
+        // 8192 nodes x 4096 chars) on every TalkBack
+        // search, on a binder thread. regionMatches
+        // compares case-insensitively in place.
+        if (rootIndex >= 0 && byIndex(rootIndex) == null) {
+            return out;
+        }
         for (int i = 0; i < nodes.size(); i++) {
             Node node = nodes.get(i);
-            if (node.label.toLowerCase(Locale.ROOT)
-                        .indexOf(needle) >= 0
-                    || node.value.toLowerCase(Locale.ROOT)
-                        .indexOf(needle) >= 0) {
+            if (rootIndex >= 0
+                    && !inSubtree(node, rootIndex)) {
+                continue;
+            }
+            if (containsIgnoreCase(node.label, query)
+                    || containsIgnoreCase(node.value, query)) {
                 out.add(Integer.valueOf(node.index));
             }
+        }
+        return out;
+    }
+
+    private boolean inSubtree(Node node, int rootIndex) {
+        Node cur = node;
+        // Parent links are cycle-free after parse; the
+        // bound is defence in depth on a binder thread.
+        for (int depth = 0; cur != null
+                && depth <= nodes.size(); depth++) {
+            if (cur.index == rootIndex) {
+                return true;
+            }
+            cur = cur.parent < 0 ? null
+                : byIndex(cur.parent);
+        }
+        return false;
+    }
+
+    /** Spoken state for TalkBack (API 30 state
+     * description), or null when the node has none.
+     * closure61-d: STATE_EXPANDED and STATE_REQUIRED
+     * were computed by every app, carried in the tree
+     * format and parsed here, then dropped -- an open
+     * dropdown/dialog and a required field announced
+     * exactly like a closed/optional one. */
+    public static String stateDescriptionFor(Node node) {
+        StringBuilder out = new StringBuilder();
+        if (node.role == ROLE_SWITCH) {
+            out.append(node.has(STATE_CHECKED)
+                ? "مفعّل" : "متوقف");
+        } else if (node.has(STATE_CHECKABLE)) {
+            out.append(node.has(STATE_CHECKED)
+                ? "منجزة" : "غير منجزة");
+        } else if (node.role == ROLE_TAB) {
+            out.append(node.has(STATE_SELECTED)
+                ? "محدد" : "غير محدد");
+        }
+        if (node.has(STATE_EXPANDED)) {
+            if (out.length() > 0) {
+                out.append("، ");
+            }
+            out.append("موسّع");
+        }
+        if (node.has(STATE_REQUIRED)) {
+            if (out.length() > 0) {
+                out.append("، ");
+            }
+            out.append("مطلوب");
+        }
+        return out.length() == 0 ? null : out.toString();
+    }
+
+    private static boolean containsIgnoreCase(
+            String text, String needle) {
+        int max = text.length() - needle.length();
+        for (int i = 0; i <= max; i++) {
+            if (text.regionMatches(true, i, needle, 0,
+                                   needle.length())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Every root node, in tree order. Orphans and cycle
+     * members are detached to roots by parse(), so a
+     * malformed/stale tree can have several; the host
+     * must advertise all of them or TalkBack can never
+     * reach the later subtrees (closure60-d: hostNodeInfo
+     * added only root()). */
+    public List<Node> roots() {
+        List<Node> out = new ArrayList<Node>();
+        for (int i = 0; i < nodes.size(); i++) {
+            if (nodes.get(i).parent < 0) {
+                out.add(nodes.get(i));
+            }
+        }
+        if (out.isEmpty() && !nodes.isEmpty()) {
+            out.add(nodes.get(0));
         }
         return out;
     }
