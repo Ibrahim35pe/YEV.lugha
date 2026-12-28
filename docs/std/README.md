@@ -47,7 +47,7 @@ New to the language? Start with the [language guide](../guide/README.md).
 | [`game`](game.md) | (3) | 252 | YEV standard library: 2D game core (written in YEV). |
 | [`generator`](generator.md) | (3) | 12 | YEV standard library: lazy generator combinators |
 | [`geo`](geo.md) | (3) | 180 | YEV standard library: geography (written in YEV). |
-| [`gfx`](gfx.md) | (2) | 182 | YEV graphics engine (written in YEV): a software framebuffer / |
+| [`gfx`](gfx.md) | (2) | 183 | YEV graphics engine (written in YEV): a software framebuffer / |
 | [`glob`](glob.md) | (3) | 17 | YEV standard library: glob / fnmatch pattern matching (written in |
 | [`gpu`](gpu.md) | (3) | 16 | YEV GPU decision layer (written in YEV): capability tiers, |
 | [`graphics3d`](graphics3d.md) | (2) | 184 | YEV graphics 3D engine (written in YEV): vectors, 4x4 matrices, |
@@ -74,7 +74,7 @@ New to the language? Start with the [language guide](../guide/README.md).
 | [`media_session`](media_session.md) | (3) | 71 | YEV media session engine (written in YEV): the |
 | [`ml`](ml.md) | (3) | 293 | YEV ML engine (written in YEV): small, real, trainable models -- |
 | [`mobile`](mobile.md) | (3) | 158 | YEV mobile engine (written in YEV): the platform-independent core |
-| [`mobile_ui`](mobile_ui.md) | (2) | 396 | YEV mobile UI engine (written in YEV): the phone-interface |
+| [`mobile_ui`](mobile_ui.md) | (2) | 407 | YEV mobile UI engine (written in YEV): the phone-interface |
 | [`mqtt`](mqtt.md) | (3) | 49 | YEV MQTT engine (written in YEV): MQTT 3.1.1 (OASIS) client |
 | [`mqtt5`](mqtt5.md) | (3) | 116 | YEV MQTT 5.0 engine (written in YEV): client + wire codec, |
 | [`mqtt_broker`](mqtt_broker.md) | (3) | 129 | YEV MQTT broker (written in YEV): MQTT 5.0 and 3.1.1 on |

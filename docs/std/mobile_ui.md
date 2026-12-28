@@ -114,7 +114,7 @@ text=42
 
 ## Functions
 
-396 top-level functions. Methods on the types above are documented by their declarations in `std/mobile_ui.yev` and by `yevc doc std/mobile_ui.yev`.
+407 top-level functions. Methods on the types above are documented by their declarations in `std/mobile_ui.yev` and by `yevc doc std/mobile_ui.yev`.
 
 ```text
 fn mui_default_tokens() -> MuiTokens
@@ -271,6 +271,8 @@ fn mui_measure_grid(app: &MuiApp, id: Int, avail_w: Int, avail_h: Int) -> (Int, 
 fn mui_set_rect(app: &mut MuiApp, id: Int, x: Int, y: Int, w: Int, h: Int) -> Unit
 fn mui_align_place(align: Int, start: Int, extent: Int, size: Int) -> (Int, Int)
 fn mui_justify_place(justify: Int, leftover: Int, count: Int) -> (Int, Int)
+fn mui_shrink_floor(app: &MuiApp, id: Int, vertical: Bool, size: Int) -> Int
+fn mui_shrink_overflow(app: &MuiApp, children: &List<Int>, sizes: &mut List<Int>, overflow: Int, vertical: Bool) -> Unit
 fn mui_arrange_column(app: &mut MuiApp, id: Int, x: Int, y: Int, w: Int, h: Int, depth: Int) -> Unit
 fn mui_arrange_row(app: &mut MuiApp, id: Int, x: Int, y: Int, w: Int, h: Int, depth: Int) -> Unit
 fn mui_arrange_grid(app: &mut MuiApp, id: Int, x: Int, y: Int, w: Int, h: Int, depth: Int) -> Unit
@@ -316,6 +318,7 @@ fn mui_tick(app: &mut MuiApp, dt_ms: Int) -> Unit
 fn mui_now_ms(app: &MuiApp) -> Int
 fn mui_top_modal(app: &MuiApp) -> Int
 fn mui_contains(app: &MuiApp, id: Int, x: Int, y: Int) -> Bool
+fn mui_point_in_viewports(app: &MuiApp, id: Int, x: Int, y: Int) -> Bool
 fn mui_hit_test(app: &MuiApp, x: Int, y: Int) -> Int
 fn mui_slider_set_from_x(app: &mut MuiApp, id: Int, x: Int) -> Unit
 fn mui_activate(app: &mut MuiApp, id: Int, x: Int, y: Int) -> Unit
@@ -372,6 +375,14 @@ fn mui_resolved_bg(app: &MuiApp, id: Int) -> Int
 fn mui_maybe_disabled(color: Int, enabled: Bool) -> Int
 fn mui_render_scale_milli(app: &MuiApp, style: Int) -> Int
 fn mui_render_text_scale(app: &MuiApp, style: Int) -> Int
+fn mui_cp_byte_offset(text: &String, k: Int) -> Int
+fn mui_fit_text(app: &MuiApp, text: &String, style: Int, max_w: Int) -> String
+fn mui_fit_text_tail(app: &MuiApp, text: &String, style: Int, max_w: Int) -> String
+fn mui_words(text: &String) -> List<String>
+fn mui_wrap_line_count(app: &MuiApp, text: &String, style: Int, max_w: Int) -> Int
+fn mui_draw_wrapped(app: &MuiApp, canvas: &mut GfxCanvas, x: Int, y: Int, w: Int, text: &String, color: Int, style: Int, align: Int, max_lines: Int) -> Unit
+fn mui_draw_fitted(app: &MuiApp, canvas: &mut GfxCanvas, x: Int, y: Int, max_w: Int, text: &String, color: Int, style: Int) -> Unit
+fn mui_wrap_lines(app: &MuiApp, text: &String, style: Int, max_w: Int) -> List<String>
 fn mui_draw_text_dp(app: &MuiApp, canvas: &mut GfxCanvas, x: Int, y: Int, text: &String, color: Int, style: Int) -> Unit
 fn mui_draw_centered(app: &MuiApp, canvas: &mut GfxCanvas, x: Int, y: Int, w: Int, h: Int, text: &String, color: Int, style: Int) -> Unit
 fn mui_fill_dp(app: &MuiApp, canvas: &mut GfxCanvas, x: Int, y: Int, w: Int, h: Int, color: Int) -> Unit

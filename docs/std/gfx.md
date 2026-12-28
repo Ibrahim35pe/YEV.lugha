@@ -89,7 +89,7 @@ canvas=4x3
 
 ## Functions
 
-182 top-level functions. Methods on the types above are documented by their declarations in `std/gfx.yev` and by `yevc doc std/gfx.yev`.
+183 top-level functions. Methods on the types above are documented by their declarations in `std/gfx.yev` and by `yevc doc std/gfx.yev`.
 
 ```text
 fn gfx_clamp_byte(v: Int) -> Int
@@ -132,6 +132,7 @@ fn gfx_ar_circle(canvas: &mut GfxCanvas, cx: Int, cy: Int, r: Int, color: Int, s
 fn gfx_ar_dot(canvas: &mut GfxCanvas, x: Int, y: Int, color: Int, scale: Int) -> Unit
 fn gfx_ar_dots(canvas: &mut GfxCanvas, cx: Int, y: Int, count: Int, color: Int, scale: Int) -> Unit
 fn gfx_ar_draw_glyph(canvas: &mut GfxCanvas, x: Int, y: Int, cp: Int, form: Int, color: Int, scale: Int) -> Unit
+fn gfx_arabic_text_height(scale: Int) -> Int
 fn gfx_draw_arabic(canvas: &mut GfxCanvas, x: Int, y: Int, text: &String, color: Int, scale: Int) -> Int
 fn gfx_div_round(n: Int, d: Int) -> Int
 fn gfx_clamp_int(v: Int, lo: Int, hi: Int) -> Int
@@ -240,11 +241,6 @@ fn drawLine(ctx: &mut GfxContext, x0: Int, y0: Int, x1: Int, y1: Int) -> Unit
 fn drawRect(ctx: &mut GfxContext, x: Int, y: Int, w: Int, h: Int) -> Unit
 fn drawCircle(ctx: &mut GfxContext, cx: Int, cy: Int, r: Int) -> Unit
 fn drawPath(ctx: &mut GfxContext, path: &GfxPath) -> Unit
-fn gfx_font_data_0() -> String
-fn gfx_font_data_1() -> String
-fn gfx_font_data_2() -> String
-fn gfx_font_data_3() -> String
-fn gfx_font_data_4() -> String
 fn gfx_font_data() -> String
 fn gfx_font_meta(cp: Int) -> List<Int>
 fn gfx_text_is_arabic(cp: Int) -> Bool
@@ -269,8 +265,13 @@ fn gfx_text_height_unicode(text: &String, scale: Int) -> Int
 fn gfx_ceil_div1000(v: Int) -> Int
 fn gfx_font_draw_glyph(canvas: &mut GfxCanvas, origin_milli_x: Int, baseline_milli_y: Int, cp: Int, color: Int, scale_milli: Int) -> Unit
 fn gfx_draw_text_direct(canvas: &mut GfxCanvas, x: Int, y: Int, text: &String, color: Int, scale_milli: Int) -> Int
+fn gfx_draw_text_milli_clipped(canvas: &mut GfxCanvas, x: Int, y: Int, text: &String, color: Int, scale_milli: Int, clip_x: Int, clip_y: Int, clip_w: Int, clip_h: Int) -> Int
 fn gfx_draw_text_milli(canvas: &mut GfxCanvas, x: Int, y: Int, text: &String, color: Int, scale_milli: Int) -> Int
 fn gfx_draw_text_unicode(canvas: &mut GfxCanvas, x: Int, y: Int, text: &String, color: Int, scale: Int) -> Int
+fn gfx_cps_to_string(cps: &List<Int>, start: Int, end: Int) -> String
+fn gfx_text_cluster_end(cps: &List<Int>, start: Int) -> Int
+fn gfx_ellipsize_milli(text: &String, max_w: Int, scale_milli: Int) -> String
+fn gfx_wrap_text_milli(text: &String, max_w: Int, scale_milli: Int) -> List<String>
 fn drawText(ctx: &mut GfxContext, x: Int, y: Int, text: &String, scale: Int) -> Unit
 fn gfx_canvas_diff_rect(a: &GfxCanvas, b: &GfxCanvas) -> GfxRect
 fn gfx_canvas_equal(a: &GfxCanvas, b: &GfxCanvas) -> Bool

@@ -861,3 +861,110 @@ docs/closure36-{a,b,c,d,e,f}.md. Counter unchanged: 118 units,
 5 complete in full, 32 except device proof, chapters 0/31,
 stages 1-13 zero closable-here. Check sweep 153 pass /
 74 fail / 8 timeout pre-existing stale checks named in 36-a.
+
+## Closure batch 37 (2026-12-27) — black screen + severe hang
+v1.2.2 on device: black screen, severe hang. Root cause
+measured: font table was five literal-concat functions joined
+at runtime on every glyph (~15 ms/glyph host, frame ~2.3 s);
+bridge locked the window before generating the frame and
+rendered/blocked on the main thread. Fixes: compiler folds
+literal `+` chains into static strings; single literal-chain
+gfx_font_data (bytes unchanged); text supersampling 4x->2x +
+direct-pixel downsample; bridge generates frame before window
+lock, redraw/resize deferred to bridge thread, background
+posted on window creation. Frame ~70 ms host, host test 89/89,
+cargo 150/150, fmt/clippy clean, check_closure37/36 0 failures.
+APK v1.2.3 vc5. Detail: docs/closure37.md. No push.
+
+## Closure batch 38 track E (2026-12-28) — app still exits
+v1.2.3 on device still exited; clipping remained. Root cause
+measured on the exact shipped x86_64 libyev.so: no thread was
+GC-registered in the .so (no _start, bridge never registered),
+yev_gc_collect skips forever without a caller stack top, so
+every frame leaked ~29.5 MB (RSS 37->354 MB over 12 frames,
+yev_stack_base=0) until Android killed the process. Fix:
+bridge registers main/bridge/sensor threads with exact stack
+bounds + GC-heap root box for the app handle + transient JNI
+root, 8 MiB bridge stacks; runtime registration idempotent
+per tid (all three runtimes); root padding 16dp for clipping.
+With registration RSS plateaus ~44-60 MB over 30 frames.
+Host 89/89, cargo 150/150, check_closure38_e/36 0 failures,
+arm64 Unicorn create sequence OK. APK v1.2.4 vc6 same cert,
+sha256 83cfb0bf…. Detail: docs/closure38-e.md. No push.
+
+## Closure batch 38-a (2026-12-28) — frame/density/safe-area clipping
+v1.2.3 works on device, clipping remains. Root causes verified
+by probe at 360x800dp: mui flex_shrink stored but never applied
+(column children below safe area, toggle bottom 803>784;
+8-key keyboard row 568dp wide, last key x=-208), tasks list
+fixed 34% height, width-only effective frame density +
+750..4000 density clamp cropping, IME inset unreported under
+edge-to-edge (adjustResize defeated) + safe_b clamped 200dp,
+no cutout mode (landscape letterbox), torn pending resize,
+unguarded density ANY/NONE, bilinear edge extrapolation,
+32-bit fill into possible RGB_565 buffer, unknown buffer
+formats written as RGBA, resize-race stretch, long labels
+and unwrapped text clipping. Fixes: overflow shrink +
+cross-axis containment + scroll flex, min-axis effective
+density + clamp 250..8000, systemBars|cutout|ime insets +
+safe_b 800 + safe-rect cap, shortEdges, atomic pending size,
+density guard, rounded px->dp, clamped bilinear, validated
+buffer formats (RGBA/RGBX/565/BGRA) + letterbox blit,
+ellipsis fit + wrapped text. Panels host-tested:
+1080x2400@2.625/3.0, 1440x3120@3.5, 720x1600@2.0, landscape.
+Remainders named: scroll partial-row viewport clip (needs
+GfxCanvas clip rect), device proof. Verification: check_closure38_a 0 failures, host
+logic 89/89, yev_tasks 92/92, mobile_ui 323/323, NDK clang
++ javac clean, cargo fmt clean, cargo test 150/150,
+check_closure37 0 failures. Detail: docs/closure38-a.md.
+No push.
+
+## Closure batch 38 merged (2026-12-28) — exit + clipping
+Correction: v1.2.3 still exited on device. Track E root
+cause: no GC-registered thread in libyev.so, collect
+skipped forever, ~29.5MB leaked/frame, Android killed
+process. Bridge registers main/bridge/sensor threads.
+Tracks A/B/C: flex_shrink overflow, density/safe-area/
+IME, text line box 11->13 + clip/wrap/ellipsis, RTL
+mirroring/margins/scroll clip/keyboard fit. Track D:
+BOM, self-host import parity, stale docs/checks.
+Merged verification: cargo 151/151, fmt/clippy clean,
+check_closure38 a-e 0 failures, host 92/92.
+APK v1.2.5 vc7 sha256 81d1442b... Screenshot host
+mui_render 780x1688 full frame no clipping.
+Detail: docs/closure38-{a,b,c,d,e}.md. No push.
+
+## Closure batch 43 (2026-12-28) — new app «حساباتي»
+Ibrahim: delete مهامي, make a new app. حساباتي
+(com.yev.hisabati v1.0.0 vc1) at apps/hisabati/ via
+`yevc mobile init`/`mobile build`: Arabic RTL expense/income
+tracker (amount+label, numeric pad + Arabic keyboard,
+8 categories, totals/balance, filter tabs, tap-to-delete,
+dark mode), YEVHISAB1 checksummed persistence, VIBRATE only,
+no INTERNET. Generated bridge is include_str of the fixed
+bridge (batch37-42 fixes verified in the generated copy);
+generator manifest fixed to emit closure38-a cutout
+shortEdges. Host self-test 70/70, mobile check 0 errors,
+check_closure43 0 failures, cargo fmt/clippy clean,
+cargo test --release 153/153, APK sha256 c1d51f3d…
+(reproducible), screenshot host-rendered. Crash self-report added: signal handler + breadcrumb stages -> yev_crash.txt, Arabic banner + dismiss next launch (simulated-crash screenshot host-rendered). Phone verdict
+pending. Detail: docs/closure43.md. No push.
+
+## Batch 44
+حساباتي crashed on phone too; crash banner unreachable by
+construction (rendered inside crashing startup). Pure-Java
+YevLauncher now shows previous crash before native load +
+starting marker; sensor/adapter probing deferred past
+first frame; io_watch_open x19 clobber fixed. Six named
+defects verified fixed in shipped lib; emulator claim
+unverifiable here (no KVM/system image). حساباتي v1.0.1
+vc2. See docs/closure44.md.
+
+## Batch 45
+Phone crash report via launcher dialog: YEVCrash1 signal=0
+stage=12 IllegalStateException "Accessibility off" — a11y
+events sent while no service runs (external item 10).
+accessibilityEnabled() isEnabled guard + IllegalState catch
+on every unchecked send and announcement, template + app
+copy. حساباتي v1.0.2 vc3, check_closure45 0 failures,
+cargo test 153/153. See docs/closure45.md. No push.
