@@ -239,7 +239,7 @@ fn yaml_int_to_string(n: Int) -> String {
         if d < 0 {
             d = 0 - d;
         }
-        out = digits.slice(d, d + 1) + out;
+        out = byte_string(digits.byte_at(d)) + out;
         x = x / 10;
     }
     if n < 0 {
@@ -973,8 +973,30 @@ fn yaml_line_content(line: &String) -> String {
     return yaml_strip_comment(line);
 }
 
+
+// closure63-b: byte-wise prefix test. The previous
+// s.slice(at, at + prefix.len()) == prefix trapped with
+// "string slice is not on a UTF-8 character boundary"
+// whenever the compared text had a multi-byte character
+// (e.g. Arabic) straddling either bound.
+fn yaml_bytes_eq_at(s: &String, at: Int, prefix: &String) -> Bool {
+    if at < 0 || at + prefix.len() > s.len() {
+        return false;
+    }
+    var i = 0;
+    while i < prefix.len() {
+        if s.byte_at(at + i) != prefix.byte_at(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
 fn yaml_is_doc_marker(content: &String) -> Bool {
-    return content == "---" || content == "..." || content.len() > 4 && content.slice(0, 4) == "--- " || content.len() > 4 && content.slice(0, 4) == "... ";
+    return content == "---" || content == "..."
+        || yaml_bytes_eq_at(content, 0, &"--- ")
+        || yaml_bytes_eq_at(content, 0, &"... ");
 }
 
 // Index of the next significant (non-blank, non-comment) line at
@@ -1533,6 +1555,39 @@ fn yaml_apply_tag_inner(p: &mut YamlParser, raw: &String, value: &YamlValue) -> 
         out.tag = "";
         return yaml_clone(&out);
     }
+    // closure63-b: an explicit core tag resolves a quoted
+    // scalar's text (!!int "12" is 12, as in PyYAML); the
+    // tag, not the quoting style, decides the type. Core
+    // schema spellings only (!!bool yes stays an error).
+    if out.kind == YAML_STRING {
+        if tag == "tag:yaml.org,2002:int" {
+            match yaml_resolve_int(&out.s) {
+                Some(n) => { return yaml_int(n); },
+                None => { },
+            };
+        } else if tag == "tag:yaml.org,2002:float" {
+            match yaml_resolve_float(&out.s) {
+                Some(x) => { return yaml_float(x); },
+                None => { },
+            };
+            match yaml_resolve_int(&out.s) {
+                Some(n) => { return yaml_float(toFloat(n)); },
+                None => { },
+            };
+        } else if tag == "tag:yaml.org,2002:bool" {
+            if out.s == "true" || out.s == "True" || out.s == "TRUE" {
+                return yaml_bool(true);
+            }
+            if out.s == "false" || out.s == "False" || out.s == "FALSE" {
+                return yaml_bool(false);
+            }
+        } else if tag == "tag:yaml.org,2002:null" {
+            if out.s == "~" || out.s == "null" || out.s == "Null"
+                || out.s == "NULL" || out.s == "" {
+                return yaml_null();
+            }
+        }
+    }
     if tag == "tag:yaml.org,2002:seq" && out.kind == YAML_SEQ {
         out.tag = "";
         return yaml_clone(&out);
@@ -1618,7 +1673,7 @@ fn yaml_apply_tag_inner(p: &mut YamlParser, raw: &String, value: &YamlValue) -> 
         out.tag = tag.slice(0, tag.len());
         return yaml_clone(&out);
     }
-    if tag.len() >= 18 && tag.slice(0, 18) == "tag:yaml.org,2002:" {
+    if yaml_bytes_eq_at(&tag, 0, &"tag:yaml.org,2002:") {
         p.error = "yaml: tag '" + raw + "' does not match the value";
         return yaml_null();
     }
@@ -2637,12 +2692,12 @@ fn yaml_parse_all_mode(s: &String, graph: Bool) -> Result<List<YamlValue>, Strin
                 saw_directive = true;
                 let directive = content.slice(0, content.len());
                 p.pos = at + 1;
-                if directive.len() > 6 && directive.slice(0, 6) == "%YAML " {
+                if directive.len() > 6 && yaml_bytes_eq_at(&directive, 0, &"%YAML ") {
                     let version = yaml_trim(&directive.slice(6, directive.len()));
                     if version.len() < 3 || version.byte_at(0) != 49 || version.byte_at(1) != 46 {
                         return Result::Err("yaml: unsupported YAML version '" + version + "'");
                     }
-                } else if directive.len() > 5 && directive.slice(0, 5) == "%TAG " {
+                } else if directive.len() > 5 && yaml_bytes_eq_at(&directive, 0, &"%TAG ") {
                     let rest = yaml_trim(&directive.slice(5, directive.len()));
                     var split = 0;
                     while split < rest.len() && rest.byte_at(split) != 32 {
@@ -2681,7 +2736,7 @@ fn yaml_parse_all_mode(s: &String, graph: Bool) -> Result<List<YamlValue>, Strin
                 at = next_dir;
                 content = yaml_line_content(&p.raw[next_dir]);
                 if !(content.len() > 0 && content.byte_at(0) == 37) {
-                    if content != "---" && !(content.len() > 4 && content.slice(0, 4) == "--- ") {
+                    if content != "---" && !yaml_bytes_eq_at(&content, 0, &"--- ") {
                         return Result::Err("yaml: directives must be followed by '---'");
                     }
                     // Fall through with p.pos on the --- line; the
@@ -2714,7 +2769,7 @@ fn yaml_parse_all_mode(s: &String, graph: Bool) -> Result<List<YamlValue>, Strin
                         }
                         docs.push(doc);
                     }
-                } else if content.len() > 4 && content.slice(0, 4) == "--- " {
+                } else if yaml_bytes_eq_at(&content, 0, &"--- ") {
                     // "--- value" on one line: rewrite and parse.
                     p.raw[at] = content.slice(4, content.len());
                     p.pos = at;
@@ -2741,7 +2796,7 @@ fn yaml_parse_all_mode(s: &String, graph: Bool) -> Result<List<YamlValue>, Strin
                     let after_content = yaml_line_content(&p.raw[after]);
                     if after_content == "..." {
                         p.pos = after + 1;
-                    } else if after_content != "---" && !(after_content.len() > 4 && after_content.slice(0, 4) == "--- ") && !(after_content.len() > 0 && after_content.byte_at(0) == 37) {
+                    } else if after_content != "---" && !yaml_bytes_eq_at(&after_content, 0, &"--- ") && !(after_content.len() > 0 && after_content.byte_at(0) == 37) {
                         return Result::Err("yaml: line " + yaml_int_to_string(after + 1) + ": unexpected content after document");
                     }
                 }
@@ -3223,7 +3278,7 @@ fn yaml_graph_convert(b: &mut YamlGraphBuilder, v: &YamlValue) -> Int {
         while end < tag.len() && tag.byte_at(end) != 1 {
             end = end + 1;
         }
-        if end < tag.len() && end > 8 && tag.slice(1, 8) == "anchor:" {
+        if end < tag.len() && end > 8 && yaml_bytes_eq_at(&tag, 1, &"anchor:") {
             anchor = tag.slice(8, end);
             tag = tag.slice(end + 1, tag.len());
         }
