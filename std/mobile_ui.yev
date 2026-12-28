@@ -506,6 +506,21 @@ fn mui_pad2(n: Int) -> String {
     }
     return gfx_int_to_string(n);
 }
+// Four-digit zero-padded year (closure52-c): mui_format_date
+// printed year 999 as "999-01-02", which is not the ISO date
+// the picker value round-trips through.
+fn mui_pad4(n: Int) -> String {
+    if n >= 0 && n < 10 {
+        return "000" + gfx_int_to_string(n);
+    }
+    if n >= 0 && n < 100 {
+        return "00" + gfx_int_to_string(n);
+    }
+    if n >= 0 && n < 1000 {
+        return "0" + gfx_int_to_string(n);
+    }
+    return gfx_int_to_string(n);
+}
 
 // A new app for a screen of w x h dp. The root is a Column that
 // fills the safe area (minus the keyboard inset); build the
@@ -1355,14 +1370,36 @@ fn mui_set_visible(app: &mut MuiApp, id: Int, visible: Bool) -> Unit {
     let at = mui_index(app, id);
     if at >= 0 {
         app.nodes[at].visible = visible;
+        if !visible {
+            // Focus/press cannot stay inside a hidden
+            // subtree (closure54-c).
+            if app.focus_id >= 0
+                && mui_is_descendant(app, app.focus_id, id) {
+                mui_set_focus(app, 0 - 1);
+            }
+            if app.pressed_id >= 0
+                && mui_is_descendant(app, app.pressed_id, id) {
+                app.pressed_id = 0 - 1;
+            }
+        }
     }
 }
 fn mui_set_enabled(app: &mut MuiApp, id: Int, enabled: Bool) -> Unit {
     let at = mui_index(app, id);
     if at >= 0 {
         app.nodes[at].enabled = enabled;
-        if !enabled && app.focus_id == id {
-            app.focus_id = 0 - 1;
+        if !enabled {
+            // Disabling a container disables its subtree
+            // (closure54-c): focus/press inside it clear,
+            // not only focus on the container itself.
+            if app.focus_id >= 0
+                && mui_is_descendant(app, app.focus_id, id) {
+                mui_set_focus(app, 0 - 1);
+            }
+            if app.pressed_id >= 0
+                && mui_is_descendant(app, app.pressed_id, id) {
+                app.pressed_id = 0 - 1;
+            }
         }
     }
 }
@@ -1477,6 +1514,12 @@ fn mui_set_range(app: &mut MuiApp, id: Int, min_value: Int,
         app.nodes[at].min_value = min_value;
         app.nodes[at].max_value = mui_max(max_value, min_value);
         app.nodes[at].step = mui_max(step, 1);
+        if app.nodes[at].kind == MUI_SLIDER {
+            // Re-clamp/re-snap the current value
+            // (closure54-c): shrinking max 100->40 left a
+            // slider sitting at 90, outside its own range.
+            mui_set_value(app, id, app.nodes[at].value);
+        }
     }
 }
 // Slider values clamp to range and snap to step; progress clamps
@@ -1492,7 +1535,11 @@ fn mui_set_value(app: &mut MuiApp, id: Int, value: Int) -> Unit {
         v = mui_clamp(v, app.nodes[at].min_value,
                       app.nodes[at].max_value);
         let step = app.nodes[at].step;
-        if step > 1 {
+        if step > 1 && v != app.nodes[at].min_value
+            && v != app.nodes[at].max_value {
+            // Endpoints stay reachable (closure54-c):
+            // range 0..100 step 30 snapped set_value(100)
+            // to 90, so the maximum could never be chosen.
             let rel = v - app.nodes[at].min_value;
             v = app.nodes[at].min_value
                 + ((rel + step / 2) / step) * step;
@@ -1659,23 +1706,34 @@ fn mui_chart_sum(app: &MuiApp, id: Int) -> Int {
     }
     return total;
 }
-// Bar height in dp for a plot area of plot_h dp (the renderer
-// uses exactly this, so tests can assert chart geometry).
+// Bar height in dp for a plot area of plot_h dp: the
+// magnitude of the value on the renderer's zero-baseline
+// scale (range = peak - trough, both including zero), so
+// tests can assert chart geometry. Negative bars hang
+// below the baseline with this height (closure53-c: the
+// old peak-only scale read every negative bar as 0 and an
+// all-negative chart as empty, while the renderer drew
+// them -- data [-10, 0, 10] at plot 100 read 0/0/100
+// instead of 50/0/50).
 fn mui_chart_bar_height(app: &MuiApp, id: Int, index: Int,
                         plot_h: Int) -> Int {
     let at = mui_index(app, id);
-    if at < 0 || index < 0 || index >= app.nodes[at].data.len() {
+    if at < 0 || index < 0 || index >= app.nodes[at].data.len()
+        || plot_h <= 0 {
         return 0;
     }
-    let peak = mui_chart_max(app, id);
-    if peak <= 0 || plot_h <= 0 {
+    let range = mui_chart_max(app, id) - mui_chart_min(app, id);
+    if range <= 0 {
         return 0;
     }
-    let v = mui_max(app.nodes[at].data[index], 0);
+    var v = app.nodes[at].data[index];
+    if v < 0 {
+        v = 0 - v;
+    }
     // Rounded (closure50-c): truncation understated every
     // bar by up to a dp (1 of peak 3 at plot 164 gave 54,
     // exact 54.67).
-    return (v * plot_h + peak / 2) / peak;
+    return (v * plot_h + range / 2) / range;
 }
 
 // Direct children in add order. Overlay kinds are flow-excluded
@@ -1940,7 +1998,10 @@ fn mui_measure(app: &MuiApp, id: Int, avail_w: Int,
     } else if kind == MUI_BADGE {
         let shown = mui_badge_text(app, id);
         w = mui_max(20, mui_text_width(app, &shown, style) + 12);
-        h = 20;
+        // Height follows dynamic type (closure55-c): a
+        // fixed 20dp badge clipped its own caption line
+        // (36dp at font scale 2.0).
+        h = mui_max(20, mui_line_height(app, style) + 2);
     } else if kind == MUI_PROGRESS {
         w = if avail_w > 0 { avail_w } else { 200 };
         h = if app.nodes[at].value2 > 0 { app.nodes[at].value2 }
@@ -1965,7 +2026,11 @@ fn mui_measure(app: &MuiApp, id: Int, avail_w: Int,
         h = touch;
     } else if kind == MUI_APP_BAR {
         w = if avail_w > 0 { avail_w } else { app.screen_w };
-        h = app.tokens.appbar_h;
+        // Title line at large dynamic type outgrows the
+        // token height (66dp line in a 56dp bar at font
+        // scale 2.0, closure55-c).
+        h = mui_max(app.tokens.appbar_h,
+                    mui_line_height(app, style) + 16);
     } else if kind == MUI_TAB_BAR {
         w = if avail_w > 0 { avail_w } else { app.screen_w };
         h = app.tokens.tabbar_h;
@@ -2077,11 +2142,16 @@ fn mui_measure(app: &MuiApp, id: Int, avail_w: Int,
         h = if pref_h > 0 { pref_h } else { w * 9 / 16 };
     } else if kind == MUI_STATUS_BAR {
         w = if avail_w > 0 { avail_w } else { app.screen_w };
-        h = 24;
+        h = mui_max(24, mui_line_height(app, MUI_TEXT_CAPTION)
+                    + 6);
     } else if kind == MUI_TOOLTIP {
         w = mui_text_width(app, &app.nodes[at].text,
                            MUI_TEXT_CAPTION) + 16;
-        h = 28;
+        // Fixed 28dp clipped the 36dp caption line at
+        // font scale 2.0 (closure55-c); 28 at scale 1.0
+        // is line 18 + 10 padding, kept exact.
+        h = mui_max(28, mui_line_height(app, MUI_TEXT_CAPTION)
+                    + 10);
     } else if kind == MUI_SHEET || kind == MUI_CONTEXT_MENU {
         w = if kind == MUI_SHEET { app.screen_w } else { 220 };
         let inner = mui_measure_column(app, id, w, 0);
@@ -2137,19 +2207,26 @@ fn mui_measure(app: &MuiApp, id: Int, avail_w: Int,
         && kind != MUI_MAP_VIEW {
         h = pref_h;
     }
-    // Aspect ratio (per-mille w/h) derives the missing side.
-    if app.nodes[at].aspect_mille > 0 && w > 0 {
-        h = w * 1000 / app.nodes[at].aspect_mille;
-    }
-    // minSize / maxSize constraints (0 max = unconstrained).
+    // Width constraints first, then aspect derives the
+    // height from the constrained width (closure55-c):
+    // aspect ran before min/max, so min_w 100 on a 2:1
+    // node measured 100x16 (the height of its
+    // unconstrained ~32dp width) instead of 100x50, and
+    // an explicit pref_h was overwritten by the ratio
+    // it was meant to override. Height constraints then
+    // clamp the derived height (constraints win over
+    // the ratio, as in CSS).
     if app.nodes[at].min_w > 0 && w < app.nodes[at].min_w {
         w = app.nodes[at].min_w;
     }
-    if app.nodes[at].min_h > 0 && h < app.nodes[at].min_h {
-        h = app.nodes[at].min_h;
-    }
     if app.nodes[at].max_w > 0 && w > app.nodes[at].max_w {
         w = app.nodes[at].max_w;
+    }
+    if app.nodes[at].aspect_mille > 0 && w > 0 && pref_h <= 0 {
+        h = gfx_div_round(w * 1000, app.nodes[at].aspect_mille);
+    }
+    if app.nodes[at].min_h > 0 && h < app.nodes[at].min_h {
+        h = app.nodes[at].min_h;
     }
     if app.nodes[at].max_h > 0 && h > app.nodes[at].max_h {
         h = app.nodes[at].max_h;
@@ -2308,12 +2385,23 @@ fn mui_measure_grid(app: &MuiApp, id: Int, avail_w: Int,
     let padding = app.nodes[at].padding;
     let gap = app.nodes[at].gap;
     let cell_w = mui_grid_cell_w(app, id, avail_w);
+    // Remainder columns are 1dp wider at arrange time
+    // (closure49-c); measure at the arranged width too
+    // (closure55-c), or a wrapping cell in a remainder
+    // column measured taller than it arranges and the
+    // grid reserved a phantom line.
+    let grid_inner_w = mui_max(
+        (if avail_w > 0 { avail_w } else { app.screen_w })
+            - padding * 2 - gap * (cols - 1), 0);
+    let grid_rem = grid_inner_w - cell_w * cols;
     let children = mui_flow_children(app, id);
     var h = padding * 2;
     var row_h = 0;
     var i = 0;
     while i < children.len() {
-        let m = mui_measure(app, children[i], cell_w, 0);
+        let col_w = cell_w
+            + (if i % cols < grid_rem { 1 } else { 0 });
+        let m = mui_measure(app, children[i], col_w, 0);
         row_h = mui_max(row_h, m.1);
         if (i + 1) % cols == 0 || i == children.len() - 1 {
             h = h + row_h;
@@ -2554,6 +2642,109 @@ fn mui_shrink_overflow(app: &MuiApp, children: &List<Int>,
     }
 }
 
+// Main-axis flex resolution for arrange (closure55-c):
+// flex_basis, min and max were stored and honoured by
+// mui_measure / mui_flex_resolve but ignored by the actual
+// column/row arrange, which split the whole leftover by
+// weight from a zero base -- two flex children in 200dp
+// arranged 100/100 even with basis 50 on the first (CSS:
+// 125/75), with max_h 60 on the first (60/140) or with
+// min_h 150 on the first (150/50). Bases are the explicit
+// flex_basis (0 = the historical share-only behaviour);
+// grow shares the space left after fixed children and
+// bases; a child whose share would cross its min/max
+// freezes at the clamp and the remainder redistributes
+// among the rest (the CSS freeze loop), so sizes sum to
+// the available space whenever the clamps allow it.
+fn mui_flex_main_sizes(app: &MuiApp, children: &List<Int>,
+                       weights: &List<Int>,
+                       bases: &List<Int>, available: Int,
+                       vertical: Bool) -> List<Int> {
+    var sizes: List<Int> = [];
+    var frozen: List<Int> = [];
+    var i = 0;
+    while i < children.len() {
+        sizes.push(mui_max(bases[i], 0));
+        frozen.push(if weights[i] > 0 { 0 } else { 1 });
+        i = i + 1;
+    }
+    var rounds = 0;
+    var done = false;
+    while !done && rounds <= children.len() {
+        rounds = rounds + 1;
+        var used = 0;
+        var weight_total = 0;
+        i = 0;
+        while i < children.len() {
+            if frozen[i] == 1 {
+                used = used + sizes[i];
+            } else {
+                used = used + mui_max(bases[i], 0);
+                weight_total = weight_total + weights[i];
+            }
+            i = i + 1;
+        }
+        if weight_total <= 0 {
+            done = true;
+        }
+        let remaining = if done { 0 } else { available - used };
+        var shares: List<Int> = [];
+        if remaining > 0 {
+            var live_weights: List<Int> = [];
+            i = 0;
+            while i < children.len() {
+                live_weights.push(
+                    if frozen[i] == 1 { 0 } else { weights[i] });
+                i = i + 1;
+            }
+            shares = mui_distribute(remaining, &live_weights);
+        } else {
+            i = 0;
+            while i < children.len() {
+                shares.push(0);
+                i = i + 1;
+            }
+        }
+        var froze_any = false;
+        i = 0;
+        while i < children.len() {
+            if frozen[i] == 0 {
+                var cand = mui_max(bases[i], 0) + shares[i];
+                let cat = mui_index(app, children[i]);
+                if cat >= 0 {
+                    let lo = if vertical {
+                        app.nodes[cat].min_h
+                    } else {
+                        app.nodes[cat].min_w
+                    };
+                    let hi = if vertical {
+                        app.nodes[cat].max_h
+                    } else {
+                        app.nodes[cat].max_w
+                    };
+                    var clamped = cand;
+                    if lo > 0 && clamped < lo {
+                        clamped = lo;
+                    }
+                    if hi > 0 && clamped > hi {
+                        clamped = hi;
+                    }
+                    if clamped != cand {
+                        cand = clamped;
+                        frozen[i] = 1;
+                        froze_any = true;
+                    }
+                }
+                sizes[i] = cand;
+            }
+            i = i + 1;
+        }
+        if !froze_any {
+            done = true;
+        }
+    }
+    return sizes;
+}
 fn mui_arrange_column(app: &mut MuiApp, id: Int, x: Int, y: Int,
                       w: Int, h: Int, depth: Int) -> Unit {
     let at = mui_index(app, id);
@@ -2572,20 +2763,19 @@ fn mui_arrange_column(app: &mut MuiApp, id: Int, x: Int, y: Int,
     // Measure pass: fixed heights and total flex.
     var heights: List<Int> = [];
     var widths: List<Int> = [];
-    var fixed = 0;
-    var flex_total = 0;
+    var weights: List<Int> = [];
+    var bases: List<Int> = [];
     var i = 0;
     while i < children.len() {
         let cat = mui_index(app, children[i]);
         let flex = app.nodes[cat].flex;
         let m = mui_measure(app, children[i], inner_w, inner_h);
         widths.push(m.0);
+        weights.push(flex);
         if flex > 0 {
-            heights.push(0);
-            flex_total = flex_total + flex;
+            bases.push(app.nodes[cat].flex_basis);
         } else {
-            heights.push(m.1);
-            fixed = fixed + m.1;
+            bases.push(m.1);
         }
         i = i + 1;
     }
@@ -2594,6 +2784,14 @@ fn mui_arrange_column(app: &mut MuiApp, id: Int, x: Int, y: Int,
     } else {
         0
     };
+    heights = mui_flex_main_sizes(app, &children, &weights,
+                                  &bases, inner_h - gaps, true);
+    var fixed = 0;
+    i = 0;
+    while i < heights.len() {
+        fixed = fixed + heights[i];
+        i = i + 1;
+    }
     var leftover = inner_h - fixed - gaps;
     if leftover < 0 {
         // Scroll/LazyList children are viewports: they shrink
@@ -2626,34 +2824,6 @@ fn mui_arrange_column(app: &mut MuiApp, id: Int, x: Int, y: Int,
             }
             pass = pass + 1;
         }
-    }
-    if flex_total > 0 && leftover > 0 {
-        var given = 0;
-        i = 0;
-        while i < children.len() {
-            let cat = mui_index(app, children[i]);
-            if app.nodes[cat].flex > 0 {
-                var share = leftover * app.nodes[cat].flex
-                    / flex_total;
-                // Last flex child absorbs the rounding remainder.
-                var is_last_flex = true;
-                var j = i + 1;
-                while j < children.len() {
-                    let jat = mui_index(app, children[j]);
-                    if app.nodes[jat].flex > 0 {
-                        is_last_flex = false;
-                    }
-                    j = j + 1;
-                }
-                if is_last_flex {
-                    share = leftover - given;
-                }
-                heights[i] = share;
-                given = given + share;
-            }
-            i = i + 1;
-        }
-        leftover = 0;
     }
     if leftover < 0 {
         mui_shrink_overflow(app, &children, &mut heights,
@@ -2718,8 +2888,8 @@ fn mui_arrange_row(app: &mut MuiApp, id: Int, x: Int, y: Int,
     let children = mui_flow_children(app, id);
     var widths: List<Int> = [];
     var heights: List<Int> = [];
-    var fixed = 0;
-    var flex_total = 0;
+    var weights: List<Int> = [];
+    var bases: List<Int> = [];
     var i = 0;
     while i < children.len() {
         let cat = mui_index(app, children[i]);
@@ -2730,12 +2900,13 @@ fn mui_arrange_row(app: &mut MuiApp, id: Int, x: Int, y: Int,
         }
         let m = mui_measure(app, children[i], 0, inner_h);
         heights.push(m.1);
-        if flex > 0 {
-            widths.push(0);
-            flex_total = flex_total + flex;
+        weights.push(flex);
+        if flex > 0 && app.nodes[cat].flex > 0 {
+            bases.push(app.nodes[cat].flex_basis);
+        } else if flex > 0 {
+            bases.push(0);
         } else {
-            widths.push(m.0);
-            fixed = fixed + m.0;
+            bases.push(m.0);
         }
         i = i + 1;
     }
@@ -2744,39 +2915,18 @@ fn mui_arrange_row(app: &mut MuiApp, id: Int, x: Int, y: Int,
     } else {
         0
     };
-    var leftover = inner_w - fixed - gaps;
-    if flex_total > 0 && leftover > 0 {
-        var given = 0;
-        i = 0;
-        while i < children.len() {
-            let cat = mui_index(app, children[i]);
-            var flex = app.nodes[cat].flex;
-            if kind == MUI_TAB_BAR || kind == MUI_NAVIGATION_BAR {
-                flex = 1;
-            }
-            if flex > 0 {
-                var share = leftover * flex / flex_total;
-                var is_last_flex = true;
-                var j = i + 1;
-                while j < children.len() {
-                    let jat = mui_index(app, children[j]);
-                    if app.nodes[jat].flex > 0
-                        || kind == MUI_TAB_BAR
-                        || kind == MUI_NAVIGATION_BAR {
-                        is_last_flex = false;
-                    }
-                    j = j + 1;
-                }
-                if is_last_flex {
-                    share = leftover - given;
-                }
-                widths[i] = share;
-                given = given + share;
-            }
-            i = i + 1;
-        }
-        leftover = 0;
+    // Basis/min/max-aware resolution, as in the column
+    // arrange (closure55-c); tab/navigation bars still
+    // divide equally through the same path.
+    widths = mui_flex_main_sizes(app, &children, &weights,
+                                &bases, inner_w - gaps, false);
+    var fixed = 0;
+    i = 0;
+    while i < widths.len() {
+        fixed = fixed + widths[i];
+        i = i + 1;
     }
+    var leftover = inner_w - fixed - gaps;
     if leftover < 0 {
         // Overflow shrink, both mechanisms (closure38-a + c):
         // first flex_shrink-proportional shrink respecting
@@ -2892,7 +3042,9 @@ fn mui_arrange_grid(app: &mut MuiApp, id: Int, x: Int, y: Int,
         var row_h = 0;
         var j = i;
         while j < children.len() && j < i + cols {
-            let m = mui_measure(app, children[j], cell_w, 0);
+            let col_w = cell_w
+                + (if j - i < rem { 1 } else { 0 });
+            let m = mui_measure(app, children[j], col_w, 0);
             row_h = mui_max(row_h, m.1);
             j = j + 1;
         }
@@ -2923,7 +3075,16 @@ fn mui_arrange_grid(app: &mut MuiApp, id: Int, x: Int, y: Int,
     }
     let at2 = mui_index(app, id);
     app.nodes[at2].content_w = w;
-    app.nodes[at2].content_h = cy - y;
+    // Content height matches mui_measure_grid
+    // (closure55-c): cy ran one gap past the last row
+    // and counted only the top padding, so a grid with
+    // padding 10 / gap 8 reported content 66 against a
+    // measured 68 and a scroll parent clipped 2dp.
+    app.nodes[at2].content_h = if children.len() == 0 {
+        padding * 2
+    } else {
+        cy - gap - y + padding
+    };
 }
 
 fn mui_arrange_stack(app: &mut MuiApp, id: Int, x: Int, y: Int,
@@ -3013,8 +3174,14 @@ fn mui_lazy_visible_count(app: &MuiApp, id: Int) -> Int {
     if at < 0 || app.nodes[at].item_h <= 0 {
         return 0;
     }
-    let rows = (app.nodes[at].h + app.nodes[at].item_h - 1)
-        / app.nodes[at].item_h;
+    // Scroll phase counts (closure54-c): at offset 50
+    // with 100dp rows in a 100dp viewport two rows are
+    // partly visible, not one.
+    let phase = app.nodes[at].scroll_y % app.nodes[at].item_h;
+    let rows = if app.nodes[at].h <= 0 { 0 } else {
+        (phase + app.nodes[at].h + app.nodes[at].item_h - 1)
+            / app.nodes[at].item_h
+    };
     let remaining = app.nodes[at].item_count
         - mui_lazy_first_visible(app, id);
     return mui_clamp(rows, 0, mui_max(remaining, 0));
@@ -3453,6 +3620,50 @@ fn mui_is_effectively_visible(app: &MuiApp, id: Int) -> Bool {
     return true;
 }
 
+// True when the node and every ancestor are enabled
+// (closure54-c): disabling a card/panel/form left its
+// children tappable, focusable, activatable and drawn at
+// full strength -- only the node's own flag was checked,
+// the mui twin of the closure51-c ui fix.
+fn mui_is_effectively_enabled(app: &MuiApp, id: Int) -> Bool {
+    var cur = id;
+    var depth = 0;
+    while cur >= 0 && depth <= app.nodes.len() {
+        let at = mui_index(app, cur);
+        if at < 0 || !app.nodes[at].enabled {
+            return false;
+        }
+        cur = app.nodes[at].parent;
+        depth = depth + 1;
+    }
+    return cur < 0;
+}
+// Shown = visible chain + open modal ancestors, without
+// scroll clipping / root-rect tests (closure54-c).
+// Keyboard input and programmatic/accessibility
+// activation use this: a focused field clipped by its
+// scroll container must still accept typing (focusing
+// scrolls it into view), while a hidden or closed-modal
+// node must not. Pointer paths keep the stricter
+// mui_is_effectively_visible.
+fn mui_is_shown(app: &MuiApp, id: Int) -> Bool {
+    var cur = id;
+    var depth = 0;
+    while cur >= 0 && depth <= app.nodes.len() {
+        let at = mui_index(app, cur);
+        if at < 0 || !app.nodes[at].visible {
+            return false;
+        }
+        if mui_is_modal_kind(app.nodes[at].kind)
+            && !app.nodes[at].is_open {
+            return false;
+        }
+        cur = app.nodes[at].parent;
+        depth = depth + 1;
+    }
+    return cur < 0;
+}
+
 // --- Focus ---
 fn mui_focused(app: &MuiApp) -> Int {
     return app.focus_id;
@@ -3468,21 +3679,9 @@ fn mui_set_focus(app: &mut MuiApp, id: Int) -> Unit {
         // Shown = visible chain + open modal ancestors. Scroll
         // clipping does NOT block focus: focusing scrolls the
         // field into view (mui_ensure_visible).
-        var shown = at >= 0 && app.nodes[at].enabled;
-        var cur = id;
-        var depth = 0;
-        while shown && cur >= 0 && depth <= app.nodes.len() {
-            let cat = mui_index(app, cur);
-            if cat < 0 || !app.nodes[cat].visible {
-                shown = false;
-            } else if mui_is_modal_kind(app.nodes[cat].kind)
-                && !app.nodes[cat].is_open {
-                shown = false;
-            } else {
-                cur = app.nodes[cat].parent;
-            }
-            depth = depth + 1;
-        }
+        let shown = at >= 0
+            && mui_is_effectively_enabled(app, id)
+            && mui_is_shown(app, id);
         if !shown {
             return;
         }
@@ -3539,7 +3738,7 @@ fn mui_collect_focus(app: &MuiApp, id: Int, out: &mut List<Int>,
     if at < 0 || !mui_is_effectively_visible(app, id) {
         return;
     }
-    if app.nodes[at].enabled
+    if mui_is_effectively_enabled(app, id)
         && (mui_is_interactive_kind(app.nodes[at].kind)
             || app.nodes[at].clickable) {
         // Avoid duplicates when an overlay sits inside the root.
@@ -3659,7 +3858,12 @@ fn mui_ensure_visible(app: &mut MuiApp, id: Int) -> Bool {
 // Select a radio: every other radio in the same group unchecks.
 fn mui_select_radio(app: &mut MuiApp, id: Int) -> Unit {
     let at = mui_index(app, id);
-    if at < 0 {
+    if at < 0 || app.nodes[at].kind != MUI_RADIO
+        || !mui_is_effectively_enabled(app, id) {
+        // A disabled radio cannot be selected
+        // (closure54-c). Visibility is not required:
+        // initial checked state is set at construction,
+        // possibly under a not-yet-shown ancestor.
         return;
     }
     let group = app.nodes[at].group_id;
@@ -3697,6 +3901,15 @@ fn mui_select_tab(app: &mut MuiApp, bar_id: Int, index: Int) -> Bool {
     }
     if index < 0 || index >= tabs.len() {
         return false;
+    }
+    if !mui_is_effectively_enabled(app, tabs[index]) {
+        // A disabled tab cannot be selected (closure54-c);
+        // programmatic selection of a hidden tab remains
+        // state-setting, like mui_set_selected.
+        return false;
+    }
+    if mui_selected_tab(app, bar_id) == index {
+        return true;
     }
     i = 0;
     while i < tabs.len() {
@@ -3882,7 +4095,7 @@ fn mui_hit_test(app: &MuiApp, x: Int, y: Int) -> Int {
     var i = app.nodes.len() - 1;
     while i >= 0 {
         let id = app.nodes[i].id;
-        if app.nodes[i].enabled
+        if mui_is_effectively_enabled(app, id)
             && (mui_is_interactive_kind(app.nodes[i].kind)
                 || app.nodes[i].clickable)
             && mui_is_effectively_visible(app, id)
@@ -3897,7 +4110,9 @@ fn mui_hit_test(app: &MuiApp, x: Int, y: Int) -> Int {
 }
 fn mui_slider_set_from_x(app: &mut MuiApp, id: Int, x: Int) -> Unit {
     let at = mui_index(app, id);
-    if at < 0 || app.nodes[at].w <= 1 {
+    if at < 0 || app.nodes[at].w <= 1
+        || !mui_is_effectively_enabled(app, id)
+        || !mui_is_effectively_visible(app, id) {
         return;
     }
     let lo = app.nodes[at].min_value;
@@ -3925,7 +4140,8 @@ fn mui_slider_set_from_x(app: &mut MuiApp, id: Int, x: Int) -> Unit {
 // Activate a node the way a tap / Space / Enter does.
 fn mui_activate(app: &mut MuiApp, id: Int, x: Int, y: Int) -> Unit {
     let at = mui_index(app, id);
-    if at < 0 || !app.nodes[at].enabled {
+    if at < 0 || !mui_is_effectively_enabled(app, id)
+        || !mui_is_shown(app, id) {
         return;
     }
     let kind = app.nodes[at].kind;
@@ -4041,8 +4257,9 @@ fn mui_touch_up(app: &mut MuiApp, x: Int, y: Int) -> Unit {
     let dx = x - app.press_x;
     let dy = y - app.press_y;
     let held = app.time_ms - app.press_time_ms;
-    if mui_abs(dx) >= MUI_SWIPE_MIN_DP
-        || mui_abs(dy) >= MUI_SWIPE_MIN_DP {
+    // Euclidean slop (closure54-c): a (34,34) diagonal is
+    // 48.1dp of travel but read as a tap per-axis.
+    if dx * dx + dy * dy >= MUI_SWIPE_MIN_DP * MUI_SWIPE_MIN_DP {
         var direction = MUI_SWIPE_RIGHT;
         if mui_abs(dx) >= mui_abs(dy) {
             direction = if dx < 0 { MUI_SWIPE_LEFT }
@@ -4074,12 +4291,17 @@ fn mui_tap(app: &mut MuiApp, x: Int, y: Int) -> Unit {
 fn mui_tap_node(app: &mut MuiApp, id: Int) -> Bool {
     mui_layout(app);
     let at = mui_index(app, id);
-    if at < 0 {
+    if at < 0 || !mui_is_effectively_visible(app, id)
+        || !mui_is_effectively_enabled(app, id) {
+        // Hidden/disabled nodes report failure instead of
+        // a phantom successful tap (closure54-c).
         return false;
     }
-    mui_tap(app, app.nodes[at].x + app.nodes[at].w / 2,
-            app.nodes[at].y + app.nodes[at].h / 2);
-    return true;
+    let cx = app.nodes[at].x + app.nodes[at].w / 2;
+    let cy = app.nodes[at].y + app.nodes[at].h / 2;
+    let hit = mui_hit_test(app, cx, cy);
+    mui_tap(app, cx, cy);
+    return hit == id;
 }
 
 // --- Key injection ---
@@ -4103,7 +4325,8 @@ fn mui_key(app: &mut MuiApp, key: Int) -> Unit {
         return;
     }
     let at = mui_index(app, app.focus_id);
-    if at < 0 {
+    if at < 0 || !mui_is_effectively_enabled(app, app.focus_id)
+        || !mui_is_shown(app, app.focus_id) {
         return;
     }
     let kind = app.nodes[at].kind;
@@ -4111,13 +4334,18 @@ fn mui_key(app: &mut MuiApp, key: Int) -> Unit {
         if key == MUI_KEY_BACKSPACE {
             let text = mui_copy(&app.nodes[at].text);
             if text.len() > 0 {
-                // Remove one codepoint, not one byte (Arabic text
-                // used to corrupt into invalid UTF-8).
-                var cut = text.len() - 1;
-                while cut > 0
-                    && (text.byte_at(cut) & 192) == 128 {
-                    cut = cut - 1;
+                // Remove one cluster (closure54-c): one
+                // codepoint left a lone regional indicator
+                // from a flag and stripped Arabic vowel
+                // marks one at a time, unlike the editor.
+                let cps = gfx_utf8_decode(&text);
+                var cut_cp = 0;
+                var scan = 0;
+                while scan < cps.len() {
+                    cut_cp = scan;
+                    scan = gfx_text_cluster_end(&cps, scan);
                 }
+                let cut = mui_cp_byte_offset(&text, cut_cp);
                 app.nodes[at].text = text.slice(0, cut);
                 mui_emit(app, MUI_EVENT_CHANGE, app.focus_id, 0, 0,
                          app.nodes[at].text.len());
@@ -4128,10 +4356,13 @@ fn mui_key(app: &mut MuiApp, key: Int) -> Unit {
             } else {
                 mui_submit_field(app, app.focus_id);
             }
-        } else if key >= 32 && key < 1114112
-            && !(key >= 55296 && key <= 57343) {
-            // Printable codepoints, not just ASCII: Arabic and any
-            // other script type into fields (closure fix).
+        } else if key >= 32 && key != 127 && key < 1114112
+            && !(key >= 55296 && key <= 57343)
+            && !(key >= MUI_KEY_LEFT && key <= MUI_KEY_SHIFT_TAB) {
+            // Printable codepoints, not just ASCII: Arabic
+            // and any other script type into fields. The
+            // reserved navigation codes and DEL are not
+            // text (closure54-c: Left inserted U+03E9).
             mui_insert_text(app, app.focus_id, key);
         }
         return;
@@ -4211,7 +4442,7 @@ fn mui_time_valid(hour: Int, minute: Int) -> Bool {
     return hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59;
 }
 fn mui_format_date(year: Int, month: Int, day: Int) -> String {
-    var out = gfx_int_to_string(year);
+    var out = mui_pad4(year);
     out += "-";
     out += mui_pad2(month);
     out += "-";
@@ -4286,13 +4517,46 @@ fn mui_trimmed_len(text: &String) -> Int {
     }
     return end - start;
 }
+// The text with surrounding whitespace removed, for
+// validation (closure53-c): min_len counted the padding
+// ("  a  " passed min_len 3) while the email rule rejected
+// the same padding (" a@b.c " was invalid) -- one field,
+// two answers about whether spaces count. Validation now
+// judges the trimmed text everywhere; what the user typed
+// is left untouched.
+fn mui_trimmed(text: &String) -> String {
+    var start = 0;
+    var end = text.len();
+    while start < end && (text.byte_at(start) == 32
+        || text.byte_at(start) == 9 || text.byte_at(start) == 10
+        || text.byte_at(start) == 13) {
+        start = start + 1;
+    }
+    while end > start && (text.byte_at(end - 1) == 32
+        || text.byte_at(end - 1) == 9
+        || text.byte_at(end - 1) == 10
+        || text.byte_at(end - 1) == 13) {
+        end = end - 1;
+    }
+    return text.slice(start, end);
+}
 fn mui_email_valid(text: &String) -> Bool {
     var at = 0 - 1;
     var dot = 0 - 1;
     var i = 0;
     while i < text.len() {
         let b = text.byte_at(i);
-        if b == 32 || b == 9 {
+        if b == 32 || b == 9 || b < 32 {
+            return false;
+        }
+        // Dot rules (closure52-c): ".a@b.c", "a.@b.c", "a@.b.c"
+        // and "a@b..c" all validated before -- a dot may not
+        // lead the address, sit next to the @, or repeat.
+        if b == 46 && (i == 0 || text.byte_at(i - 1) == 46
+            || text.byte_at(i - 1) == 64) {
+            return false;
+        }
+        if b == 64 && i > 0 && text.byte_at(i - 1) == 46 {
             return false;
         }
         if b == 64 {
@@ -4306,7 +4570,34 @@ fn mui_email_valid(text: &String) -> Bool {
         }
         i = i + 1;
     }
-    return at > 0 && dot > at + 1 && dot < text.len() - 1;
+    if !(at > 0 && dot > at + 1 && dot < text.len() - 1) {
+        return false;
+    }
+    // Domain labels (closure53-c): "a@b_c.d" and "a@-b.c"
+    // validated -- an underscore is not a domain character
+    // and a label may not start or end with a hyphen.
+    var label_start = at + 1;
+    var j = at + 1;
+    while j <= text.len() {
+        if j == text.len() || text.byte_at(j) == 46 {
+            if j == label_start
+                || text.byte_at(label_start) == 45
+                || text.byte_at(j - 1) == 45 {
+                return false;
+            }
+            label_start = j + 1;
+        } else {
+            let b = text.byte_at(j);
+            let ok = (b >= 48 && b <= 57)
+                || (b >= 65 && b <= 90)
+                || (b >= 97 && b <= 122) || b == 45;
+            if !ok {
+                return false;
+            }
+        }
+        j = j + 1;
+    }
+    return true;
 }
 fn mui_number_valid(text: &String, integer_only: Bool) -> Bool {
     if text.len() == 0 {
@@ -4322,8 +4613,11 @@ fn mui_number_valid(text: &String, integer_only: Bool) -> Bool {
         let b = text.byte_at(i);
         if mui_is_digit(b) {
             digits = digits + 1;
-        } else if b == 46 && !integer_only && dots == 0
-            && digits > 0 {
+        } else if b == 46 && !integer_only && dots == 0 {
+            // ".5" is a number (closure53-c): requiring a
+            // digit before the dot rejected the form every
+            // calculator and JSON parser accepts. A lone
+            // dot still fails (no digits / trailing dot).
             dots = dots + 1;
         } else {
             return false;
@@ -4339,6 +4633,11 @@ fn mui_parse_int(text: &String) -> Int {
     if text.len() > 0 && text.byte_at(0) == 45 {
         sign = 0 - 1;
         i = 1;
+    } else if text.len() > 0 && text.byte_at(0) == 43 {
+        // mui_number_valid accepts a leading + (closure53-c:
+        // parse read "+5" as 0, so a validated field then
+        // range-checked against the wrong value).
+        i = 1;
     }
     var v = 0;
     while i < text.len() && mui_is_digit(text.byte_at(i)) {
@@ -4348,7 +4647,22 @@ fn mui_parse_int(text: &String) -> Int {
     return sign * v;
 }
 fn mui_phone_valid(text: &String) -> Bool {
+    // Structure, not just a digit count (closure53-c):
+    // "-------1234567" and "(((((1234567" validated. The
+    // number must start with a digit or +, end with a
+    // digit, and parentheses must balance.
+    if text.len() == 0 {
+        return false;
+    }
+    let first = text.byte_at(0);
+    if !mui_is_digit(first) && first != 43 {
+        return false;
+    }
+    if !mui_is_digit(text.byte_at(text.len() - 1)) {
+        return false;
+    }
     var digits = 0;
+    var parens = 0;
     var i = 0;
     while i < text.len() {
         let b = text.byte_at(i);
@@ -4356,14 +4670,21 @@ fn mui_phone_valid(text: &String) -> Bool {
             digits = digits + 1;
         } else if b == 43 && i == 0 {
             // leading +
-        } else if b == 32 || b == 45 || b == 40 || b == 41 {
+        } else if b == 40 {
+            parens = parens + 1;
+        } else if b == 41 {
+            parens = parens - 1;
+            if parens < 0 {
+                return false;
+            }
+        } else if b == 32 || b == 45 {
             // separators
         } else {
             return false;
         }
         i = i + 1;
     }
-    return digits >= 7 && digits <= 15;
+    return parens == 0 && digits >= 7 && digits <= 15;
 }
 // Validate one field, setting/clearing its error text. Empty
 // optional fields pass; required/empty and rule failures set a
@@ -4399,7 +4720,7 @@ fn mui_validate_field(app: &mut MuiApp, id: Int) -> Bool {
             error = "Invalid time";
         }
     } else {
-        let text = mui_copy(&app.nodes[at].text);
+        let text = mui_trimmed(&app.nodes[at].text);
         let trimmed = mui_trimmed_len(&text);
         if trimmed == 0 {
             if app.nodes[at].required
@@ -4407,10 +4728,17 @@ fn mui_validate_field(app: &mut MuiApp, id: Int) -> Bool {
                 error = "Required";
             }
         } else if app.nodes[at].min_len > 0
-            && text.len() < app.nodes[at].min_len {
+            && gfx_utf8_decode(&text).len()
+                < app.nodes[at].min_len {
+            // Codepoints, not bytes (closure52-c): max_len
+            // already counted codepoints at insert time, but
+            // validation counted UTF-8 bytes, so the 5-letter
+            // Arabic word مرحبا (10 bytes) passed a min_len of
+            // 6 and failed a max_len of 6.
             error = "Too short";
         } else if app.nodes[at].max_len > 0
-            && text.len() > app.nodes[at].max_len {
+            && gfx_utf8_decode(&text).len()
+                > app.nodes[at].max_len {
             error = "Too long";
         } else if app.nodes[at].validator == MUI_VALIDATE_EMAIL
             && !mui_email_valid(&text) {
@@ -4782,7 +5110,7 @@ fn mui_semantic_state(app: &MuiApp, id: Int) -> String {
         return "";
     }
     var out = "";
-    if app.nodes[at].enabled {
+    if mui_is_effectively_enabled(app, id) {
         out += "enabled";
     } else {
         out += "disabled";
@@ -4987,7 +5315,8 @@ fn mui_export_walk(app: &MuiApp, id: Int, parent_a11y: Int,
     if hint.len() > 0 {
         a11y_set_hint(tree, aid, &hint);
     }
-    a11y_set_enabled(tree, aid, app.nodes[at].enabled);
+    a11y_set_enabled(tree, aid,
+                     mui_is_effectively_enabled(app, id));
     a11y_set_visible(tree, aid, mui_is_effectively_visible(app, id));
     let kind = app.nodes[at].kind;
     if kind == MUI_CHECKBOX || kind == MUI_RADIO
@@ -5186,6 +5515,12 @@ fn mui_fit_text_tail(app: &MuiApp, text: &String, style: Int,
         return mui_copy(text);
     }
     let ellipsis = "…";
+    if mui_text_width(app, &ellipsis, style) > max_w {
+        // Even the ellipsis overflows (closure52-c): the old
+        // binary search bottomed out at zero kept clusters and
+        // returned the ellipsis anyway, wider than the field.
+        return "";
+    }
     // Cluster boundaries only (closure48-b): cutting by
     // codepoint could start the kept tail on a vowel mark
     // whose letter was trimmed, or on the alef half of a
@@ -6060,7 +6395,7 @@ fn mui_render_node_inner(app: &MuiApp, id: Int,
     let y = app.nodes[at].y;
     let w = app.nodes[at].w;
     let h = app.nodes[at].h;
-    let enabled = app.nodes[at].enabled;
+    let enabled = mui_is_effectively_enabled(app, id);
     let icon = app.nodes[at].icon;
     let text_style = app.nodes[at].text_style;
     let font_weight = app.nodes[at].font_weight;
@@ -6493,28 +6828,65 @@ fn mui_render_node_inner(app: &MuiApp, id: Int,
             // the title from the right edge only, so it
             // overlapped the back icon by ~8dp).
             let bar_children = mui_flow_children(app, id);
+            // Only contiguous leading actions reserve title
+            // space (closure54-c): taking the maximum inset
+            // over every child counted a trailing action
+            // (spacer + button at the far edge) as leading,
+            // shrinking the title to nothing. Trailing
+            // actions reserve their own side so a long
+            // title cannot draw under them.
             var lead = 0;
             var ci = 0;
-            while ci < bar_children.len() {
+            var lead_open = true;
+            while ci < bar_children.len() && lead_open {
                 let cat = mui_index(app, bar_children[ci]);
-                if cat >= 0 {
-                    if app.rtl {
-                        let inset = x + w
-                            - (app.nodes[cat].x
-                               + app.nodes[cat].w);
-                        if inset + app.nodes[cat].w > lead {
-                            lead = inset + app.nodes[cat].w;
-                        }
+                if cat < 0 || app.nodes[cat].kind == MUI_SPACER
+                    || app.nodes[cat].flex > 0 {
+                    lead_open = false;
+                } else {
+                    let inset = if app.rtl {
+                        x + w - (app.nodes[cat].x
+                            + app.nodes[cat].w)
                     } else {
-                        let inset = app.nodes[cat].x - x;
-                        if inset + app.nodes[cat].w > lead {
-                            lead = inset + app.nodes[cat].w;
-                        }
+                        app.nodes[cat].x - x
+                    };
+                    if inset > lead + 16 {
+                        lead_open = false;
+                    } else if inset + app.nodes[cat].w > lead {
+                        lead = inset + app.nodes[cat].w;
                     }
                 }
                 ci = ci + 1;
             }
-            let title_max = mui_max(w - 32 - lead, 0);
+            var trail = 0;
+            ci = bar_children.len() - 1;
+            var trail_open = true;
+            while ci >= 0 && trail_open {
+                let cat = mui_index(app, bar_children[ci]);
+                if cat < 0 || app.nodes[cat].kind == MUI_SPACER
+                    || app.nodes[cat].flex > 0 {
+                    trail_open = false;
+                } else {
+                    let inset = if app.rtl {
+                        app.nodes[cat].x - x
+                    } else {
+                        x + w - (app.nodes[cat].x
+                            + app.nodes[cat].w)
+                    };
+                    if inset > trail + 16 {
+                        trail_open = false;
+                    } else if inset + app.nodes[cat].w > trail {
+                        trail = inset + app.nodes[cat].w;
+                    }
+                }
+                ci = ci - 1;
+            }
+            // A lone action is leading, not both sides.
+            if lead > 0 && trail > 0
+                && lead + trail >= w {
+                trail = 0;
+            }
+            let title_max = mui_max(w - 32 - lead - trail, 0);
             let title = mui_fit_text_weighted(
                 app, &app.nodes[at].text, MUI_TEXT_TITLE,
                 title_max, font_weight);
@@ -7048,8 +7420,13 @@ fn mui_adaptive_cell_width(width_dp: Int, columns: Int,
     return usable / columns;
 }
 // Page a pager settles on: nearest page to the scroll offset,
-// but a fast fling (|velocity| >= 400 dp/s) moves one extra page
-// in the fling direction. Result clamped to 0..page_count-1.
+// but a fast fling (|velocity| >= 400 dp/s) settles on the next
+// page in the fling direction from the page being left.
+// (Closure52-c: the old nearest-plus-one double-counted a drag
+// already past halfway -- offset 350 on 200dp pages with a
+// forward fling skipped to page 3 instead of settling on 2,
+// the page the user was already most of the way to.)
+// Result clamped to 0..page_count-1.
 fn mui_pager_snap(offset_dp: Int, page_width_dp: Int,
                   velocity_dp_s: Int, page_count: Int) -> Int {
     if page_width_dp <= 0 || page_count <= 0 {
@@ -7061,9 +7438,20 @@ fn mui_pager_snap(offset_dp: Int, page_width_dp: Int,
             / page_width_dp);
     }
     if velocity_dp_s >= 400 {
-        page = page + 1;
+        // floor(offset / width) + 1, exact for negatives too.
+        page = if offset_dp >= 0 {
+            offset_dp / page_width_dp + 1
+        } else {
+            0 - ((0 - offset_dp + page_width_dp - 1)
+                / page_width_dp) + 1
+        };
     } else if velocity_dp_s <= 0 - 400 {
-        page = page - 1;
+        // ceil(offset / width) - 1.
+        page = if offset_dp >= 0 {
+            (offset_dp + page_width_dp - 1) / page_width_dp - 1
+        } else {
+            0 - ((0 - offset_dp) / page_width_dp) - 1
+        };
     }
     if page < 0 {
         page = 0;
@@ -7099,39 +7487,38 @@ fn mui_classify_gesture(dx_dp: Int, dy_dp: Int, duration_ms: Int,
     if ady < 0 {
         ady = 0 - ady;
     }
-    if adx < 12 && ady < 12 {
+    // Euclidean slop (closure53-c): a (11, 11) diagonal
+    // moves 15.6dp -- past the 12dp slop -- but each axis
+    // alone was under it, so diagonal drags read as taps.
+    if adx * adx + ady * ady < 144 {
         if duration_ms >= MUI_LONG_PRESS_MS {
             return MUI_GESTURE_LONG_PRESS;
         }
         return MUI_GESTURE_TAP;
     }
+    // A fling needs release velocity in the swipe
+    // direction (closure53-c): displacement +50dp with
+    // velocity -900dp/s (finger already moving back) read
+    // as FLING_RIGHT from the absolute velocity alone.
     if adx >= ady {
-        var av = velocity_x;
-        if av < 0 {
-            av = 0 - av;
-        }
         if dx_dp < 0 {
-            if av >= 800 {
+            if velocity_x <= 0 - 800 {
                 return MUI_GESTURE_FLING_LEFT;
             }
             return MUI_GESTURE_SWIPE_LEFT;
         }
-        if av >= 800 {
+        if velocity_x >= 800 {
             return MUI_GESTURE_FLING_RIGHT;
         }
         return MUI_GESTURE_SWIPE_RIGHT;
     }
-    var avy = velocity_y;
-    if avy < 0 {
-        avy = 0 - avy;
-    }
     if dy_dp < 0 {
-        if avy >= 800 {
+        if velocity_y <= 0 - 800 {
             return MUI_GESTURE_FLING_UP;
         }
         return MUI_GESTURE_SWIPE_UP;
     }
-    if avy >= 800 {
+    if velocity_y >= 800 {
         return MUI_GESTURE_FLING_DOWN;
     }
     return MUI_GESTURE_SWIPE_DOWN;
@@ -7880,11 +8267,21 @@ fn mui_lifecycle_move(lc: &mut MuiLifecycle, to_state: Int) -> Bool {
     return true;
 }
 fn mui_appear(app: &mut MuiApp, id: Int) -> Unit {
+    let at = mui_index(app, id);
+    if at < 0 || app.nodes[at].visible {
+        // Missing/already-visible: no phantom event
+        // (closure54-c).
+        return;
+    }
     mui_set_visible(app, id, true);
     mui_emit(app, MUI_EVENT_APPEAR, id, 0, 0, 0);
     mui_layout(app);
 }
 fn mui_disappear(app: &mut MuiApp, id: Int) -> Unit {
+    let at = mui_index(app, id);
+    if at < 0 || !app.nodes[at].visible {
+        return;
+    }
     mui_emit(app, MUI_EVENT_DISAPPEAR, id, 0, 0, 0);
     mui_set_visible(app, id, false);
     if app.focus_id >= 0 && mui_is_descendant(app, app.focus_id, id) {
@@ -8025,6 +8422,7 @@ fn mui_tooltip_anchor(app: &mut MuiApp, tooltip: Int,
 // nearest Scroll/LazyList under the point, else the focused one.
 fn mui_wheel(app: &mut MuiApp, x: Int, y: Int, delta_dp: Int) -> Int {
     mui_layout(app);
+    let modal = mui_top_modal(app);
     var target = 0 - 1;
     var i = app.nodes.len() - 1;
     while i >= 0 && target < 0 {
@@ -8032,10 +8430,28 @@ fn mui_wheel(app: &mut MuiApp, x: Int, y: Int, delta_dp: Int) -> Int {
         if (kind == MUI_SCROLL || kind == MUI_LAZY_LIST
             || kind == MUI_LIST_VIEW)
             && mui_is_effectively_visible(app, app.nodes[i].id)
-            && mui_contains(app, app.nodes[i].id, x, y) {
+            && mui_is_effectively_enabled(app, app.nodes[i].id)
+            && mui_contains(app, app.nodes[i].id, x, y)
+            && (modal < 0
+                || mui_is_descendant(app, app.nodes[i].id, modal)) {
             target = app.nodes[i].id;
         }
         i = i - 1;
+    }
+    if target < 0 {
+        // Documented fallback (closure52-c): the focused
+        // scrollable takes the wheel when the point is not
+        // over one; the old code returned -1 instead.
+        let fat = mui_index(app, app.focus_id);
+        if fat >= 0 {
+            let fkind = app.nodes[fat].kind;
+            if (fkind == MUI_SCROLL || fkind == MUI_LAZY_LIST
+                || fkind == MUI_LIST_VIEW)
+                && mui_is_effectively_enabled(app, app.focus_id)
+                && mui_is_effectively_visible(app, app.focus_id) {
+                target = app.focus_id;
+            }
+        }
     }
     if target < 0 {
         return 0 - 1;
@@ -8056,15 +8472,24 @@ struct MuiPinch {
 fn mui_pinch_recognize(x0: Int, y0: Int, x1: Int, y1: Int,
                        nx0: Int, ny0: Int, nx1: Int,
                        ny1: Int) -> MuiPinch {
-    let d0 = gfx_isqrt((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0));
-    let d1 = gfx_isqrt((nx1 - nx0) * (nx1 - nx0)
-        + (ny1 - ny0) * (ny1 - ny0));
-    let scale = if d0 > 0 { d1 * 1000 / d0 } else { 1000 };
-    // Angle of each pointer pair via atan2 approximation on the
-    // dominant axis is imprecise; use quadrant + ratio table-free
-    // CORDIC-free estimate: compare direction vectors' cross/dot
-    // and map through a small-angle series when close, else fall
-    // back to quadrant steps. Exact for axis-aligned rotations.
+    // Rounded distances (closure51-c): floor isqrt + truncated
+    // division biased the scale low (a 3px -> 2.83px pinch read
+    // 666 per-mille instead of 943).
+    // Milli-pixel distances: whole-pixel rounding still read
+    // a 3px -> 2.83px pinch as scale 1000.
+    let d0 = gfx_isqrt_round(((x1 - x0) * (x1 - x0)
+        + (y1 - y0) * (y1 - y0)) * 1000000);
+    let d1 = gfx_isqrt_round(((nx1 - nx0) * (nx1 - nx0)
+        + (ny1 - ny0) * (ny1 - ny0)) * 1000000);
+    let scale = if d0 > 0 {
+        gfx_div_round(d1 * 1000, d0)
+    } else {
+        1000
+    };
+    // Rotation via the exact CORDIC atan2 (closure51-c): the old
+    // atan series t - t^3/3 diverges for |t| > 1, so a 45-degree
+    // pinch read 38.2 degrees and an 80-degree pinch read
+    // -3326677 milli-degrees.
     let ax = x1 - x0;
     let ay = y1 - y0;
     let bx = nx1 - nx0;
@@ -8072,26 +8497,14 @@ fn mui_pinch_recognize(x0: Int, y0: Int, x1: Int, y1: Int,
     let cross = ax * by - ay * bx;
     let dot = ax * bx + ay * by;
     var rotation = 0;
-    if dot == 0 && cross != 0 {
-        rotation = if cross > 0 { 90000 } else { 0 - 90000 };
-    } else if dot < 0 && cross == 0 {
-        rotation = 180000;
-    } else if dot != 0 {
-        // tan(theta) = cross/dot; theta ~= atan via series on
-        // per-mille ratio, accurate within ~1 degree for |t|<=1.
-        let t = cross * 1000 / dot;
-        var milli_rad = t - t * t * t / 3000000;
-        if dot < 0 {
-            milli_rad = milli_rad
-                + if cross >= 0 { 3142 } else { 0 - 3142 };
-        }
-        rotation = milli_rad * 180000 / 3142;
+    if (ax != 0 || ay != 0) && (bx != 0 || by != 0) {
+        rotation = gfx_atan2_milli_deg(cross, dot);
     }
     return MuiPinch {
         scale_mille: scale,
         rotation_milli_deg: rotation,
-        centroid_x: (nx0 + nx1) / 2,
-        centroid_y: (ny0 + ny1) / 2
+        centroid_x: gfx_div_round(nx0 + nx1, 2),
+        centroid_y: gfx_div_round(ny0 + ny1, 2)
     };
 }
 // Game controller: d-pad moves focus spatially, A activates,
@@ -8186,6 +8599,62 @@ fn mui_controller_button(app: &mut MuiApp, button: Int) -> Int {
         mui_blur(app);
         return 0 - 1;
     }
+    if button == MUI_PAD_L1 || button == MUI_PAD_R1 {
+        // Shoulders switch tabs (closure53-c): documented
+        // above since the controller engine landed, but
+        // both buttons fell through to -1. Cycle the first
+        // tab/navigation bar, skipping disabled or hidden
+        // tabs; from no selection R1 takes the first tab
+        // and L1 the last.
+        var bar = 0 - 1;
+        var i = 0;
+        while i < app.nodes.len() && bar < 0 {
+            let kind = app.nodes[i].kind;
+            if (kind == MUI_TAB_BAR
+                || kind == MUI_NAVIGATION_BAR)
+                && mui_is_effectively_visible(
+                    app, app.nodes[i].id) {
+                bar = app.nodes[i].id;
+            }
+            i = i + 1;
+        }
+        if bar < 0 {
+            return 0 - 1;
+        }
+        let children = mui_children(app, bar);
+        var tabs: List<Int> = [];
+        i = 0;
+        while i < children.len() {
+            if mui_kind_of(app, children[i]) == MUI_TAB {
+                tabs.push(children[i]);
+            }
+            i = i + 1;
+        }
+        if tabs.len() == 0 {
+            return 0 - 1;
+        }
+        let step = if button == MUI_PAD_R1 { 1 } else { 0 - 1 };
+        var index = mui_selected_tab(app, bar);
+        var tries = 0;
+        while tries < tabs.len() {
+            index = index + step;
+            if index >= tabs.len() {
+                index = 0;
+            }
+            if index < 0 {
+                index = tabs.len() - 1;
+            }
+            let at = mui_index(app, tabs[index]);
+            if at >= 0
+                && mui_is_effectively_enabled(app, tabs[index])
+                && mui_is_effectively_visible(app, tabs[index]) {
+                mui_select_tab(app, bar, index);
+                return tabs[index];
+            }
+            tries = tries + 1;
+        }
+        return 0 - 1;
+    }
     return 0 - 1;
 }
 // Keyboard modifiers + shortcuts: a shortcut is (modifiers, key);
@@ -8221,6 +8690,13 @@ struct MuiDragSession {
 }
 fn mui_drag_start(app: &mut MuiApp, source: Int, x: Int,
                   y: Int) -> MuiDragSession {
+    if mui_index(app, source) < 0
+        || !mui_is_effectively_visible(app, source)
+        || !mui_is_effectively_enabled(app, source) {
+        return MuiDragSession {
+            source: source, x: x, y: y, active: false
+        };
+    }
     mui_emit(app, MUI_EVENT_DRAG_START, source, x, y, 0);
     return MuiDragSession {
         source: source, x: x, y: y, active: true
@@ -8239,6 +8715,7 @@ fn mui_drag_move(app: &mut MuiApp, session: &mut MuiDragSession,
     while i >= 0 && target < 0 {
         if app.nodes[i].kind == MUI_DROP_ZONE
             && mui_is_effectively_visible(app, app.nodes[i].id)
+            && mui_is_effectively_enabled(app, app.nodes[i].id)
             && mui_contains(app, app.nodes[i].id, x, y) {
             target = app.nodes[i].id;
         }
@@ -8270,20 +8747,30 @@ fn mui_drag_cancel(app: &mut MuiApp,
 // resting offset clamps to [0, max] with a bounce-back when the
 // fling overshoots. Pure arithmetic, compared with a Python model.
 fn mui_fling_distance(velocity_dp_s: Int, friction_mille: Int) -> Int {
-    var v = velocity_dp_s;
-    var distance = 0;
+    // Exact accumulation (closure51-c): the old loop truncated
+    // v*16/1000 and the decayed velocity every frame and stopped
+    // at |v| <= 10 with no tail, so a 1000dp/s fling at friction
+    // 920 travelled 169dp instead of the geometric-series
+    // 1000/(60*(1-0.92)) = 208dp -- every scroll fling landed
+    // ~19% short. Accumulate in milli-dp at a true 60fps frame,
+    // round the decay, and add the analytic tail once the
+    // velocity falls under the stop threshold.
+    let friction = mui_clamp(friction_mille, 0, 999);
+    var v_milli = velocity_dp_s * 1000;
+    var distance_milli = 0;
     var frames = 0;
-    while mui_abs(v) > 10 && frames < 600 {
-        distance = distance + v * 16 / 1000;
-        v = v * mui_clamp(friction_mille, 0, 999) / 1000;
+    while mui_abs(v_milli) > 10000 && frames < 600 {
+        distance_milli = distance_milli + v_milli / 60;
+        v_milli = gfx_div_round(v_milli * friction, 1000);
         frames = frames + 1;
     }
-    return distance;
-}
-fn mui_fling_rest_offset(offset: Int, velocity_dp_s: Int,
-                         max_offset: Int) -> Int {
-    let rest = offset + mui_fling_distance(velocity_dp_s, 920);
-    return mui_clamp(rest, 0, mui_max(max_offset, 0));
+    if frames < 600 && friction < 1000 {
+        // Remaining geometric tail: v/(60*(1-f)) dp.
+        distance_milli = distance_milli
+            + gfx_div_round(v_milli * 1000,
+                            60 * (1000 - friction));
+    }
+    return gfx_div_round(distance_milli, 1000);
 }
 fn mui_overscroll(offset: Int, max_offset: Int) -> Int {
     if offset < 0 {
@@ -8300,6 +8787,57 @@ fn mui_overscroll(offset: Int, max_offset: Int) -> Int {
 // leftover by flex weight, shrink overflow by shrink*basis weight
 // (the CSS flexbox algorithm, integer-exact with remainder to the
 // last item). Returns final sizes.
+// Largest-remainder distribution (closure51-c): floor shares
+// plus one extra unit to the largest fractional remainders
+// (ties to the earlier item). The old remainder-to-the-last
+// rule gave leftover 2 over three equal growers as 0/0/2 and
+// 101dp over three 1fr tracks as 33/33/35, so the last item
+// visibly jumped whenever the container resized by 1dp.
+fn mui_distribute(total: Int, weights: &List<Int>) -> List<Int> {
+    var shares: List<Int> = [];
+    var weight_total = 0;
+    var i = 0;
+    while i < weights.len() {
+        shares.push(0);
+        weight_total = weight_total + mui_max(weights[i], 0);
+        i = i + 1;
+    }
+    var remainders: List<Int> = [];
+    var given = 0;
+    i = 0;
+    while i < weights.len() {
+        let w = mui_max(weights[i], 0);
+        if total > 0 && weight_total > 0 {
+            shares[i] = total * w / weight_total;
+            remainders.push(total * w % weight_total);
+        } else {
+            remainders.push(0 - 1);
+        }
+        given = given + shares[i];
+        i = i + 1;
+    }
+    var left = total - given;
+    while left > 0 {
+        var best = 0 - 1;
+        i = 0;
+        while i < weights.len() {
+            if weights[i] > 0 && remainders[i] >= 0
+                && (best < 0
+                    || remainders[i] > remainders[best]) {
+                best = i;
+            }
+            i = i + 1;
+        }
+        if best < 0 {
+            left = 0;
+        } else {
+            shares[best] = shares[best] + 1;
+            remainders[best] = 0 - 1;
+            left = left - 1;
+        }
+    }
+    return shares;
+}
 fn mui_flex_resolve(bases: &List<Int>, grows: &List<Int>,
                     shrinks: &List<Int>, available: Int,
                     gap: Int) -> List<Int> {
@@ -8316,66 +8854,76 @@ fn mui_flex_resolve(bases: &List<Int>, grows: &List<Int>,
     }
     let leftover = available - total;
     if leftover > 0 {
-        var grow_total = 0;
+        let shares = mui_distribute(leftover, grows);
         i = 0;
-        while i < grows.len() {
-            grow_total = grow_total + mui_max(grows[i], 0);
+        while i < sizes.len() && i < shares.len() {
+            sizes[i] = sizes[i] + shares[i];
             i = i + 1;
-        }
-        if grow_total > 0 {
-            var given = 0;
-            i = 0;
-            while i < sizes.len() {
-                if grows[i] > 0 {
-                    var share = leftover * grows[i] / grow_total;
-                    var is_last = true;
-                    var j = i + 1;
-                    while j < sizes.len() {
-                        if grows[j] > 0 {
-                            is_last = false;
-                        }
-                        j = j + 1;
-                    }
-                    if is_last {
-                        share = leftover - given;
-                    }
-                    sizes[i] = sizes[i] + share;
-                    given = given + share;
-                }
-                i = i + 1;
-            }
         }
     } else if leftover < 0 {
-        var weight_total = 0;
+        // Iterative shrink with freezing (closure53-c, the
+        // CSS flexbox rule): a single proportional pass
+        // could cut an item below zero and lose the excess
+        // -- bases [10, 100], shrinks [10, 1], available 55
+        // resolved to [0, 73] (sum 73) instead of [0, 55],
+        // because the first item's 18dp of impossible cut
+        // was clamped away instead of redistributed.
+        var remaining = 0 - leftover;
+        var frozen: List<Int> = [];
         i = 0;
         while i < sizes.len() {
-            weight_total = weight_total
-                + mui_max(shrinks[i], 0) * sizes[i];
+            frozen.push(0);
             i = i + 1;
         }
-        if weight_total > 0 {
-            var taken = 0;
+        var rounds = 0;
+        while remaining > 0 && rounds <= sizes.len() {
+            var weights: List<Int> = [];
+            var any = false;
             i = 0;
             while i < sizes.len() {
-                let weight = mui_max(shrinks[i], 0) * sizes[i];
-                if weight > 0 {
-                    var cut = (0 - leftover) * weight / weight_total;
-                    var is_last = true;
-                    var j = i + 1;
-                    while j < sizes.len() {
-                        if mui_max(shrinks[j], 0) * sizes[j] > 0 {
-                            is_last = false;
-                        }
-                        j = j + 1;
-                    }
-                    if is_last {
-                        cut = (0 - leftover) - taken;
-                    }
-                    sizes[i] = mui_max(sizes[i] - cut, 0);
-                    taken = taken + cut;
+                let shrink = if i < shrinks.len() {
+                    mui_max(shrinks[i], 0)
+                } else {
+                    0
+                };
+                let w = if frozen[i] == 1 || sizes[i] <= 0 {
+                    0
+                } else {
+                    // Scaled shrink factor uses the base
+                    // size, not the partly-shrunk size.
+                    shrink * mui_max(bases[i], 0)
+                };
+                if w > 0 {
+                    any = true;
                 }
+                weights.push(w);
                 i = i + 1;
             }
+            if !any {
+                remaining = 0;
+            } else {
+                let cuts = mui_distribute(remaining, &weights);
+                var applied = 0;
+                i = 0;
+                while i < sizes.len() {
+                    if cuts[i] >= sizes[i] && sizes[i] > 0
+                        && weights[i] > 0 {
+                        applied = applied + sizes[i];
+                        sizes[i] = 0;
+                        frozen[i] = 1;
+                    } else {
+                        sizes[i] = sizes[i] - cuts[i];
+                        applied = applied + cuts[i];
+                    }
+                    i = i + 1;
+                }
+                if applied <= 0 {
+                    remaining = 0;
+                } else {
+                    remaining = remaining - applied;
+                }
+            }
+            rounds = rounds + 1;
         }
     }
     return sizes;
@@ -8385,16 +8933,21 @@ fn mui_flex_resolve(bases: &List<Int>, grows: &List<Int>,
 fn mui_grid_tracks(tracks: &List<Int>, available: Int,
                     gap: Int) -> List<Int> {
     var sizes: List<Int> = [];
+    var weights: List<Int> = [];
     var fixed = 0;
-    var fr_total = 0;
     var i = 0;
     while i < tracks.len() {
-        if tracks[i] > 0 {
+        if tracks[i] >= 0 {
+            // 0 is a fixed zero track (closure53-c): it
+            // used to fall into the fr branch with weight
+            // max(0, 1) = 1, so [0, -1] over 100dp laid
+            // out 50/50 instead of 0/100.
             sizes.push(tracks[i]);
+            weights.push(0);
             fixed = fixed + tracks[i];
         } else {
             sizes.push(0);
-            fr_total = fr_total + mui_max(0 - tracks[i], 1);
+            weights.push(0 - tracks[i]);
         }
         i = i + 1;
     }
@@ -8403,29 +8956,11 @@ fn mui_grid_tracks(tracks: &List<Int>, available: Int,
         gaps = gap * (tracks.len() - 1);
     }
     let leftover = mui_max(available - fixed - gaps, 0);
-    if fr_total > 0 {
-        var given = 0;
-        i = 0;
-        while i < tracks.len() {
-            if tracks[i] <= 0 {
-                let weight = mui_max(0 - tracks[i], 1);
-                var share = leftover * weight / fr_total;
-                var is_last = true;
-                var j = i + 1;
-                while j < tracks.len() {
-                    if tracks[j] <= 0 {
-                        is_last = false;
-                    }
-                    j = j + 1;
-                }
-                if is_last {
-                    share = leftover - given;
-                }
-                sizes[i] = share;
-                given = given + share;
-            }
-            i = i + 1;
-        }
+    let shares = mui_distribute(leftover, &weights);
+    i = 0;
+    while i < sizes.len() {
+        sizes[i] = sizes[i] + shares[i];
+        i = i + 1;
     }
     return sizes;
 }
@@ -8469,10 +9004,59 @@ fn mui_desc_index(descs: &List<MuiDesc>, key: &String) -> Int {
     }
     return 0 - 1;
 }
+// Parent identity by key (closure52-c): parent is an index
+// into the description list, so inserting a node at the front
+// shifts every parent index even though no node changed
+// parent. Comparing raw indices (and raw positions) made one
+// front insertion emit a MOVE patch for every existing node.
+// A node moves only when its parent key changes or its order
+// relative to the other surviving nodes changes.
+fn mui_desc_parent_same(old: &List<MuiDesc>, old_at: Int,
+                        new: &List<MuiDesc>,
+                        new_at: Int) -> Bool {
+    let op = old[old_at].parent;
+    let np = new[new_at].parent;
+    let o_valid = op >= 0 && op < old.len();
+    let n_valid = np >= 0 && np < new.len();
+    if o_valid != n_valid {
+        return false;
+    }
+    if !o_valid {
+        return true;
+    }
+    return old[op].key == new[np].key;
+}
 fn mui_reconcile(old: &List<MuiDesc>,
                  new: &List<MuiDesc>) -> List<MuiPatch> {
-    var patches: List<MuiPatch> = [];
+    // Rank of each node among the keys present in both lists:
+    // insertions/deletions of other nodes leave ranks equal,
+    // a real reorder changes them.
+    var old_rank: List<Int> = [];
+    var new_rank: List<Int> = [];
+    var rank = 0;
     var i = 0;
+    while i < old.len() {
+        if mui_desc_index(new, &old[i].key) >= 0 {
+            old_rank.push(rank);
+            rank = rank + 1;
+        } else {
+            old_rank.push(0 - 1);
+        }
+        i = i + 1;
+    }
+    rank = 0;
+    i = 0;
+    while i < new.len() {
+        if mui_desc_index(old, &new[i].key) >= 0 {
+            new_rank.push(rank);
+            rank = rank + 1;
+        } else {
+            new_rank.push(0 - 1);
+        }
+        i = i + 1;
+    }
+    var patches: List<MuiPatch> = [];
+    i = 0;
     while i < new.len() {
         let at = mui_desc_index(old, &new[i].key);
         if at < 0 {
@@ -8481,19 +9065,32 @@ fn mui_reconcile(old: &List<MuiDesc>,
                 kind: new[i].kind, text: mui_copy(&new[i].text),
                 parent: new[i].parent
             });
-        } else if old[at].kind != new[i].kind
-            || old[at].text != new[i].text {
-            patches.push(MuiPatch {
-                op: MUI_PATCH_UPDATE, key: mui_copy(&new[i].key),
-                kind: new[i].kind, text: mui_copy(&new[i].text),
-                parent: new[i].parent
-            });
-        } else if old[at].parent != new[i].parent || at != i {
-            patches.push(MuiPatch {
-                op: MUI_PATCH_MOVE, key: mui_copy(&new[i].key),
-                kind: new[i].kind, text: mui_copy(&new[i].text),
-                parent: new[i].parent
-            });
+        } else {
+            let moved = !mui_desc_parent_same(old, at, new, i)
+                || old_rank[at] != new_rank[i];
+            if old[at].kind != new[i].kind
+                || old[at].text != new[i].text {
+                patches.push(MuiPatch {
+                    op: MUI_PATCH_UPDATE,
+                    key: mui_copy(&new[i].key),
+                    kind: new[i].kind,
+                    text: mui_copy(&new[i].text),
+                    parent: new[i].parent
+                });
+            }
+            // Update and move are separate patches (closure52-c):
+            // the old else-if chain swallowed the move when the
+            // text also changed, so a reparented+edited node
+            // never moved in the retained tree.
+            if moved {
+                patches.push(MuiPatch {
+                    op: MUI_PATCH_MOVE,
+                    key: mui_copy(&new[i].key),
+                    kind: new[i].kind,
+                    text: mui_copy(&new[i].text),
+                    parent: new[i].parent
+                });
+            }
         }
         i = i + 1;
     }
@@ -8594,44 +9191,102 @@ fn mui_editor_insert(ed: &mut MuiTextEditor,
     ed.cursor = sel.0 + add.len();
     ed.anchor = ed.cursor;
 }
+// Cluster boundaries around a cursor (closure51-c): backspace,
+// delete and cursor movement used to step one codepoint, so
+// deleting a flag left a lone regional indicator, deleting an
+// Arabic letter stripped one vowel mark at a time, and the
+// cursor could sit inside a cluster. All steps now land on
+// gfx_text_cluster_end boundaries.
+fn mui_editor_cluster_start(cps: &List<Int>, at: Int) -> Int {
+    var start = 0;
+    var i = 0;
+    while i < at && i < cps.len() {
+        start = i;
+        i = gfx_text_cluster_end(cps, i);
+    }
+    // Start of the cluster ending at or containing `at`: at a
+    // boundary that is the previous cluster, which is what
+    // backspace and move-left need.
+    return start;
+}
 fn mui_editor_backspace(ed: &mut MuiTextEditor) -> Unit {
     let sel = mui_editor_selection(ed);
     if sel.0 == sel.1 {
         if sel.0 == 0 {
             return;
         }
-        ed.anchor = sel.0 - 1;
+        let cps = mui_editor_cps(ed);
+        ed.anchor = mui_editor_cluster_start(
+            &cps, mui_clamp(sel.0, 0, cps.len()));
+        if ed.anchor == sel.0 {
+            ed.anchor = sel.0 - 1;
+        }
         ed.cursor = sel.0;
     }
     mui_editor_insert(ed, &"");
 }
 fn mui_editor_delete(ed: &mut MuiTextEditor) -> Unit {
     let sel = mui_editor_selection(ed);
-    let n = mui_editor_cps(ed).len();
+    let cps = mui_editor_cps(ed);
+    let n = cps.len();
     if sel.0 == sel.1 {
         if sel.1 >= n {
             return;
         }
         ed.anchor = sel.0;
-        ed.cursor = sel.1 + 1;
+        ed.cursor = gfx_text_cluster_end(&cps, sel.1);
     }
     mui_editor_insert(ed, &"");
 }
 fn mui_editor_move(ed: &mut MuiTextEditor, delta: Int,
                    extend: Bool) -> Unit {
-    let n = mui_editor_cps(ed).len();
-    ed.cursor = mui_clamp(ed.cursor + delta, 0, n);
+    let cps = mui_editor_cps(ed);
+    let n = cps.len();
+    var at = mui_clamp(ed.cursor, 0, n);
+    if delta > 0 {
+        var steps = delta;
+        while steps > 0 && at < n {
+            at = gfx_text_cluster_end(&cps, at);
+            steps = steps - 1;
+        }
+    } else if delta < 0 {
+        var steps = 0 - delta;
+        while steps > 0 && at > 0 {
+            let prev = mui_editor_cluster_start(&cps, at);
+            at = if prev < at { prev } else { at - 1 };
+            steps = steps - 1;
+        }
+    }
+    ed.cursor = at;
     if !extend {
         ed.anchor = ed.cursor;
     }
 }
+// Word characters for word-left/right: letters/digits/marks of
+// any script; whitespace and punctuation (Latin and Arabic)
+// are boundaries (closure51-c: only the space counted before,
+// so word-left from the end of "hello,world" jumped to 0).
+fn mui_editor_is_word_cp(cp: Int) -> Bool {
+    if cp <= 32 || cp == 160 {
+        return false;
+    }
+    if (cp >= 33 && cp <= 47) || (cp >= 58 && cp <= 64)
+        || (cp >= 91 && cp <= 94) || cp == 96
+        || (cp >= 123 && cp <= 126)
+        || cp == 1548 || cp == 1563 || cp == 1567
+        || (cp >= 8208 && cp <= 8231)
+        || (cp >= 12289 && cp <= 12305) {
+        return false;
+    }
+    return true;
+}
 fn mui_editor_word_left(ed: &MuiTextEditor) -> Int {
     let cps = mui_editor_cps(ed);
     var i = mui_clamp(ed.cursor, 0, cps.len());
-    while i > 0 && cps[i - 1] == 32 {
+    while i > 0 && !mui_editor_is_word_cp(cps[i - 1]) {
         i = i - 1;
     }
-    while i > 0 && cps[i - 1] != 32 {
+    while i > 0 && mui_editor_is_word_cp(cps[i - 1]) {
         i = i - 1;
     }
     return i;
@@ -8639,10 +9294,10 @@ fn mui_editor_word_left(ed: &MuiTextEditor) -> Int {
 fn mui_editor_word_right(ed: &MuiTextEditor) -> Int {
     let cps = mui_editor_cps(ed);
     var i = mui_clamp(ed.cursor, 0, cps.len());
-    while i < cps.len() && cps[i] != 32 {
+    while i < cps.len() && mui_editor_is_word_cp(cps[i]) {
         i = i + 1;
     }
-    while i < cps.len() && cps[i] == 32 {
+    while i < cps.len() && !mui_editor_is_word_cp(cps[i]) {
         i = i + 1;
     }
     return i;
@@ -8671,6 +9326,15 @@ fn mui_canvas_registry_new() -> MuiCanvasRegistry {
 }
 fn mui_canvas_attach(reg: &mut MuiCanvasRegistry, node: Int,
                      w: Int, h: Int, bg: Int) -> Int {
+    // Re-attaching a node replaces its canvas
+    // (closure53-c): the duplicate entry stayed in the
+    // registry, mui_canvas_index kept returning the stale
+    // first canvas, and compositing drew both.
+    let existing = mui_canvas_index(reg, node);
+    if existing >= 0 {
+        reg.canvases[existing] = gfx_canvas_new(w, h, bg);
+        return existing;
+    }
     reg.node_ids.push(node);
     reg.canvases.push(gfx_canvas_new(w, h, bg));
     return reg.node_ids.len() - 1;
@@ -8694,12 +9358,20 @@ fn mui_canvas_composite(app: &MuiApp, reg: &MuiCanvasRegistry,
         if mui_is_effectively_visible(app, node) {
             let at = mui_index(app, node);
             if at >= 0 {
+                // Edge-difference size (closure53-c, the
+                // closure50-c seam fix this path missed):
+                // converting w alone at density 2625 left a
+                // 1px gap after a 10dp canvas at x=10dp.
                 canvas.blit_scaled(
                     &reg.canvases[i],
                     mui_dp_to_px(app, app.nodes[at].x),
                     mui_dp_to_px(app, app.nodes[at].y),
-                    mui_max(mui_dp_to_px(app, app.nodes[at].w), 0),
-                    mui_max(mui_dp_to_px(app, app.nodes[at].h), 0),
+                    mui_max(mui_dp_edge_px(
+                        app, app.nodes[at].x,
+                        app.nodes[at].w), 0),
+                    mui_max(mui_dp_edge_px(
+                        app, app.nodes[at].y,
+                        app.nodes[at].h), 0),
                     GFX_TRANSPARENT);
                 drawn = drawn + 1;
             }

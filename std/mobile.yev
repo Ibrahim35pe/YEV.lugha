@@ -2541,7 +2541,13 @@ fn mob_backoff_ms(attempt: Int, base_ms: Int, cap_ms: Int,
     var delay = base;
     var i = 0;
     while i < att && delay < cap {
-        delay = delay * 2;
+        // closure55-b: saturate at the cap instead of
+        // doubling past it (base 2^62, cap INT_MAX trapped).
+        if delay > cap / 2 {
+            delay = cap;
+        } else {
+            delay = delay * 2;
+        }
         i = i + 1;
     }
     if delay > cap {
@@ -2557,6 +2563,10 @@ fn mob_backoff_ms(attempt: Int, base_ms: Int, cap_ms: Int,
     var jitter = state % base;
     if jitter < 0 {
         jitter = 0 - jitter;
+    }
+    // closure55-b: delay + jitter saturates (cap INT_MAX).
+    if delay > 9223372036854775807 - jitter {
+        return 9223372036854775807;
     }
     return delay + jitter;
 }
