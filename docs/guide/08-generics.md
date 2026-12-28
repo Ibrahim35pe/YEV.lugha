@@ -45,6 +45,15 @@ checked at each use; a bare `Box` without type arguments, a
 wrong number of arguments, and a cyclic alias are compile
 errors.
 
+An alias also names the underlying type for construction,
+qualification and patterns: with `type P2 = Point;`,
+`P2 { x: 1, y: 2 }` builds a `Point`, `Shape2::Circle(5)`
+builds a `Shape`, `Maybe::None` (for
+`type Maybe = Option<Int>;`) needs no annotation, and
+`MyInt::MAX` reads the `Int` constant. A generic alias
+constructs with inference (`Box { value: "hi" }`), and its
+bounds are checked at construction.
+
 `?T` is shorthand for `Option<T>`. Generic classes can be extended
 (`class IntBox extends Box<Int>`, `class Square<T> extends
 Shape<T>`), nested (`Box<Box<Int>>`) and used heterogeneously

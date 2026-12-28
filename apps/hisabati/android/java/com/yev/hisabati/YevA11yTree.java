@@ -487,28 +487,41 @@ public final class YevA11yTree {
      * dropdown/dialog and a required field announced
      * exactly like a closed/optional one. */
     public static String stateDescriptionFor(Node node) {
+        // closure64-d: the spoken state was Arabic in
+        // every generated app (the template transform
+        // localises the notification/share strings but
+        // never reached this file), so TalkBack on an
+        // English phone announced Arabic state words.
+        // Arabic stays for Arabic locales; every other
+        // locale gets English, like the rest of the
+        // generated template.
+        boolean arabic = "ar".equals(
+            java.util.Locale.getDefault().getLanguage());
         StringBuilder out = new StringBuilder();
         if (node.role == ROLE_SWITCH) {
             out.append(node.has(STATE_CHECKED)
-                ? "مفعّل" : "متوقف");
+                ? (arabic ? "مفعّل" : "On")
+                : (arabic ? "متوقف" : "Off"));
         } else if (node.has(STATE_CHECKABLE)) {
             out.append(node.has(STATE_CHECKED)
-                ? "منجزة" : "غير منجزة");
+                ? (arabic ? "منجزة" : "Done")
+                : (arabic ? "غير منجزة" : "Not done"));
         } else if (node.role == ROLE_TAB) {
             out.append(node.has(STATE_SELECTED)
-                ? "محدد" : "غير محدد");
+                ? (arabic ? "محدد" : "Selected")
+                : (arabic ? "غير محدد" : "Not selected"));
         }
         if (node.has(STATE_EXPANDED)) {
             if (out.length() > 0) {
-                out.append("، ");
+                out.append(arabic ? "، " : ", ");
             }
-            out.append("موسّع");
+            out.append(arabic ? "موسّع" : "Expanded");
         }
         if (node.has(STATE_REQUIRED)) {
             if (out.length() > 0) {
-                out.append("، ");
+                out.append(arabic ? "، " : ", ");
             }
-            out.append("مطلوب");
+            out.append(arabic ? "مطلوب" : "Required");
         }
         return out.length() == 0 ? null : out.toString();
     }
@@ -558,8 +571,13 @@ public final class YevA11yTree {
         case ROLE_SWITCH:
             return "android.widget.Switch";
         case ROLE_SLIDER:
-        case ROLE_PROGRESSBAR:
             return "android.widget.SeekBar";
+        case ROLE_PROGRESSBAR:
+            // closure64-d: a progress bar announced as
+            // SeekBar told TalkBack it is adjustable;
+            // no scroll/adjust action is advertised or
+            // implemented for it.
+            return "android.widget.ProgressBar";
         case ROLE_TEXTFIELD:
             return "android.widget.EditText";
         case ROLE_IMAGE:

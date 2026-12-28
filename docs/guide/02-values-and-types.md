@@ -2,6 +2,12 @@
 
 YEV is statically typed with inference. `let` binds an immutable
 value, `var` a mutable one, `const` a compile-time constant.
+A const initializer is evaluated at compile time: one that
+certainly traps at compile time (integer overflow, division
+by zero, a shift out of range, a list index out of bounds)
+is a compile error, never a runtime panic at first use.
+Const initializers may use blocks and matches with their
+own bindings (`const X: Int = { let a = 3; a * 2 };`).
 There is no default null: absence is `Option<T>`, failure is
 `Result<T, E>` (chapter 9).
 

@@ -1151,3 +1151,15 @@ TalkBack API 21-29 obtain, volume keys, complete configChanges,
 BLE neverForLocation. Checks 63a-d 0 failures, fmt/clippy clean,
 cargo test 164/164. Detail: docs/closure63.md. No push,
 no app sent.
+
+## Batch 64
+Compiler/self-host parity priority: alias construction, exact
+Float16 literals, const evaluation/traps, Array inference; self-host
+parity for aliases/for-patterns/alias construction/nested variant
+patterns/Float16/const (16 dual-compiler probes); glob/encoding/
+json/decimal/geo Arabic slices, geo fmod/WKT honesty; HSL/HSV exact,
+U+0677 shaping, WCAG unrounded thresholds, Indic marks, MUI
+min-wins; locale honesty, session permission truth,
+background_location grantability. Checks 64a-d 0 failures,
+fmt/clippy clean, cargo test 165/165. Detail: docs/closure64.md.
+No push, no app sent.

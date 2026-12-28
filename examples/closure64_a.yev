@@ -1,0 +1,61 @@
+// Closure64-a: constructing through type aliases,
+// correctly rounded Float16 literals, compile-time
+// const evaluation, and Array<T, N> generic inference.
+struct Point {
+    x: Int,
+    y: Int
+}
+type P2 = Point;
+struct Pair<T> {
+    value: T
+}
+type IntPair = Pair<Int>;
+type Box<T> = Pair<T>;
+enum Shape {
+    Circle(Int),
+    Square(Int)
+}
+type Shape2 = Shape;
+type Maybe = Option<Int>;
+type MyInt = Int;
+
+const LIMIT: Int = {
+    let base = 40;
+    base + 2
+};
+const PICKED: Int = match Option::Some(3) {
+    Option::Some(v) => v + 1,
+    Option::None => 0
+};
+
+fn first<T>(a: Array<T, 3>) -> T {
+    return a[0];
+}
+
+fn main() -> Int {
+    let p = P2 { x: 1, y: 2 };
+    println("point=" + to_string(p.x + p.y));
+    let ip = IntPair { value: 7 };
+    let boxed = Box { value: "hi" };
+    println("pair=" + to_string(ip.value) + " box=" + boxed.value);
+    let shape = Shape2::Circle(5);
+    match shape {
+        Shape2::Circle(r) => println("circle=" + to_string(r)),
+        Shape2::Square(s) => println("square=" + to_string(s))
+    };
+    let none = Maybe::None;
+    match none {
+        Option::Some(v) => println("some=" + to_string(v)),
+        Option::None => println("none")
+    };
+    println("max=" + to_string(MyInt::MAX));
+    // Just above the midpoint between 1.0 and the next
+    // Float16: rounds up, not down to 1.
+    let f: Float16 = 1.00048828125000000001f16;
+    println("f16=" + to_string(f));
+    let tiny: Float16 = 0.00000003f16;
+    println("tiny=" + to_string(tiny));
+    println("const=" + to_string(LIMIT + PICKED));
+    println("first=" + to_string(first([7, 8, 9])));
+    return 0;
+}
