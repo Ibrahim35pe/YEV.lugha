@@ -111,6 +111,11 @@ fn anim_sqrt(x: Float) -> Float {
     if x <= 0.0 {
         return 0.0;
     }
+    if x > 1.7976931348623157e308 {
+        // +inf: the scale-down loop below never terminates
+        // on it (inf / 4 is still inf).
+        return x;
+    }
     var y = x;
     var scale: Float = 1.0;
     while y >= 4.0 {
@@ -413,9 +418,10 @@ fn anim_ease(kind: Int, t_in: Float) -> Float {
         return 0.0;
     }
     if kind == ANIM_EASE_STEP_START {
-        if t <= 0.0 {
-            return 0.0;
-        }
+        // CSS step-start is steps(1, jump-start): the jump
+        // happens at the start, so t == 0 already reads 1
+        // (closure59-c; anim_steps(1, ANIM_JUMP_START, 0)
+        // read 1 while this read 0).
         return 1.0;
     }
     return t;
@@ -1546,18 +1552,26 @@ fn anim_inverse_lerp(a: Float, b: Float, v: Float) -> Float {
 // through 0, not backwards through 180. Result in [0, 360).
 fn anim_lerp_angle_deg(a: Float, b: Float, t_in: Float) -> Float {
     let t = anim_clamp01(t_in);
+    // O(1) range reduction (closure59-c): the subtractive
+    // loops needed |angle| / 360 iterations, so an
+    // accumulated rotation of 3.6e11 degrees effectively
+    // hung. Delta lands in (-180, 180], result in [0, 360),
+    // exactly as the loops left them.
     var delta = b - a;
-    while delta > 180.0 {
+    delta = delta - anim_trunc_float(delta / 360.0) * 360.0;
+    if delta > 180.0 {
         delta = delta - 360.0;
     }
-    while delta <= 0.0 - 180.0 {
+    if delta <= 0.0 - 180.0 {
         delta = delta + 360.0;
     }
     var result = a + delta * t;
-    while result >= 360.0 {
+    result = result
+        - anim_trunc_float(result / 360.0) * 360.0;
+    if result >= 360.0 {
         result = result - 360.0;
     }
-    while result < 0.0 {
+    if result < 0.0 {
         result = result + 360.0;
     }
     return result;
@@ -1583,6 +1597,10 @@ fn anim_damp(current: Float, target: Float, lambda: Float,
 fn anim_cbrt(x: Float) -> Float {
     if x == 0.0 || x != x {
         return 0.0;
+    }
+    if x > 1.7976931348623157e308
+        || x < 0.0 - 1.7976931348623157e308 {
+        return x;
     }
     var sign: Float = 1.0;
     var v = x;

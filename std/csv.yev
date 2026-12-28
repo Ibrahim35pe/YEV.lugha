@@ -320,8 +320,14 @@ fn csv_format(rows: &List<List<String> >) -> Result<String, String> {
 // Delimiter variants (TSV and friends) share csv_parse's strict
 // quoting rules. The delimiter is a byte value; quote, CR and LF
 // are refused as delimiters with Err instead of mis-parsing.
+// closure59-b: NUL and non-ASCII bytes are refused too. A NUL
+// delimiter made csv_format_delimited emit text its own parser
+// rejects (NUL byte), and a byte >= 128 either splits a UTF-8
+// sequence in a field (e.g. 217, the first byte of Arabic
+// letters) or is emitted as a lone invalid UTF-8 byte, so the
+// formatted output could not round-trip.
 fn csv_delimiter_ok(delim: Int) -> Bool {
-    return delim >= 0 && delim <= 255 && delim != 34 && delim != 10
+    return delim >= 1 && delim <= 127 && delim != 34 && delim != 10
         && delim != 13;
 }
 fn csv_parse_delimited(s: &String, delim: Int)
@@ -721,50 +727,112 @@ const CSV_QUOTE_ALL: Int = 1;
 const CSV_QUOTE_NONNUMERIC: Int = 2;
 const CSV_QUOTE_NONE: Int = 3;
 
+// Width in bytes of the decimal digit at s[i], or 0 when there
+// is none. ASCII digits plus the Arabic-Indic (U+0660..U+0669)
+// and Extended Arabic-Indic (U+06F0..U+06F9) digits Python's
+// float() accepts (closure59-b).
+fn csv_digit_width(s: &String, i: Int) -> Int {
+    if i >= s.len() {
+        return 0;
+    }
+    let b = s.byte_at(i);
+    if b >= 48 && b <= 57 {
+        return 1;
+    }
+    if i + 1 < s.len() {
+        let b2 = s.byte_at(i + 1);
+        if b == 217 && b2 >= 160 && b2 <= 169 {
+            return 2;
+        }
+        if b == 219 && b2 >= 176 && b2 <= 185 {
+            return 2;
+        }
+    }
+    return 0;
+}
+// Scan a run of digits at s[i..] allowing single underscores
+// between digits (Python float() shape); returns the index just
+// past the run (a misplaced underscore ends the run, so the
+// caller rejects it as trailing garbage). The caller counts
+// digits by comparing indexes.
+fn csv_scan_digits(s: &String, start: Int) -> Int {
+    var i = start;
+    var prev_digit = false;
+    while i < s.len() {
+        let w = csv_digit_width(s, i);
+        if w > 0 {
+            i = i + w;
+            prev_digit = true;
+        } else if s.byte_at(i) == 95 && prev_digit
+            && csv_digit_width(s, i + 1) > 0 {
+            i = i + 1;
+            prev_digit = false;
+        } else {
+            return i;
+        }
+    }
+    return i;
+}
 fn csv_field_is_number(s: &String) -> Bool {
-    // Python float() shape, for QUOTE_NONNUMERIC: optional sign,
-    // digits with optional fraction/exponent, or inf/nan.
-    var i = 0;
-    if i < s.len() && (s.byte_at(i) == 43 || s.byte_at(i) == 45) {
+    // Python float() shape, for QUOTE_NONNUMERIC: optional
+    // surrounding whitespace and sign, digits with optional
+    // fraction/exponent, or inf/infinity/nan in any case.
+    // closure59-b: underscores between digits, surrounding
+    // whitespace, Arabic-Indic digits and mixed-case inf/nan
+    // were all reported non-numeric, so QUOTE_NONNUMERIC quoted
+    // fields Python float() parses (e.g. "1_000", "١٢٣").
+    var lo = 0;
+    var hi = s.len();
+    while lo < hi && (s.byte_at(lo) == 32 || s.byte_at(lo) == 9
+        || s.byte_at(lo) == 10 || s.byte_at(lo) == 13) {
+        lo = lo + 1;
+    }
+    while hi > lo && (s.byte_at(hi - 1) == 32
+        || s.byte_at(hi - 1) == 9 || s.byte_at(hi - 1) == 10
+        || s.byte_at(hi - 1) == 13) {
+        hi = hi - 1;
+    }
+    var i = lo;
+    if i < hi && (s.byte_at(i) == 43 || s.byte_at(i) == 45) {
         i = i + 1;
     }
-    let rest = s.slice(i, s.len());
-    if rest == "inf" || rest == "infinity" || rest == "nan"
-        || rest == "INF" || rest == "Infinity" || rest == "NaN" {
+    var rest = "";
+    var r = i;
+    while r < hi {
+        var b = s.byte_at(r);
+        if b >= 65 && b <= 90 {
+            b = b + 32;
+        }
+        rest = rest + byte_string(b);
+        r = r + 1;
+    }
+    if rest == "inf" || rest == "infinity" || rest == "nan" {
         return true;
     }
-    var digits = 0;
-    while i < s.len() && s.byte_at(i) >= 48 && s.byte_at(i) <= 57 {
-        digits = digits + 1;
+    let int_start = i;
+    i = csv_scan_digits(s, i);
+    var digits = i - int_start;
+    if i < hi && s.byte_at(i) == 46 {
         i = i + 1;
-    }
-    if i < s.len() && s.byte_at(i) == 46 {
-        i = i + 1;
-        while i < s.len() && s.byte_at(i) >= 48
-            && s.byte_at(i) <= 57 {
-            digits = digits + 1;
-            i = i + 1;
-        }
+        let frac_start = i;
+        i = csv_scan_digits(s, i);
+        digits = digits + (i - frac_start);
     }
     if digits == 0 {
         return false;
     }
-    if i < s.len() && (s.byte_at(i) == 101 || s.byte_at(i) == 69) {
+    if i < hi && (s.byte_at(i) == 101 || s.byte_at(i) == 69) {
         i = i + 1;
-        if i < s.len() && (s.byte_at(i) == 43 || s.byte_at(i) == 45) {
+        if i < hi && (s.byte_at(i) == 43 || s.byte_at(i) == 45) {
             i = i + 1;
         }
-        var exp_digits = 0;
-        while i < s.len() && s.byte_at(i) >= 48
-            && s.byte_at(i) <= 57 {
-            exp_digits = exp_digits + 1;
-            i = i + 1;
-        }
-        if exp_digits == 0 {
+        let exp_start = i;
+        i = csv_scan_digits(s, i);
+        if i == exp_start {
             return false;
         }
     }
-    return i == s.len();
+    return i == hi;
 }
 fn csv_quote_field(s: &String) -> String {
     var pieces: List<String> = ["\""];

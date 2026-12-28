@@ -111,7 +111,10 @@ fn dt_civil_from_days(days: Int) -> (Int, Int, Int) {
 // (any realistic timestamp, negative included).
 fn dt_from_unix_ms(ms: Int) -> DateTime {
     let days = dt_floor_div(ms, 86400000);
-    var rem = ms - days * 86400000;
+    // closure59-b: rem via floor_mod, not ms - days*86400000:
+    // that product underflows below INT_MIN for ms near
+    // INT_MIN and trapped.
+    var rem = dt_floor_mod(ms, 86400000);
     let (year, month, day) = dt_civil_from_days(days);
     let hour = rem / 3600000;
     rem = rem - hour * 3600000;
@@ -136,8 +139,16 @@ fn dt_from_unix_ms(ms: Int) -> DateTime {
 // arithmetic -- callers wanting strictness validate first.
 fn dt_to_unix_ms(dt: &DateTime) -> Int {
     let days = dt_days_from_civil(dt.year, dt.month, dt.day);
-    return days * 86400000 + dt.hour * 3600000 + dt.minute * 60000
+    let tod = dt.hour * 3600000 + dt.minute * 60000
         + dt.second * 1000 + dt.millisecond;
+    // closure59-b: days*86400000 underflows for the date
+    // dt_from_unix_ms(INT_MIN) produces (the product is below
+    // INT_MIN even though product+tod is not); shift one day
+    // into the time-of-day term for negative days.
+    if days < 0 && tod > 0 {
+        return (days + 1) * 86400000 + (tod - 86400000);
+    }
+    return days * 86400000 + tod;
 }
 // Current UTC date/time from the runtime clock.
 fn dt_now_utc() -> DateTime {
@@ -171,15 +182,19 @@ fn dt_pad(value: Int, width: Int) -> String {
     var v = value;
     if v < 0 {
         text = "-";
-        v = 0 - v;
     }
     let digits = "0123456789";
     var body = "";
     if v == 0 {
         body = "0";
     }
-    while v > 0 {
-        let d = v % 10;
+    // closure59-b: digits are taken from the (possibly
+    // negative) value directly; negating INT_MIN trapped.
+    while v != 0 {
+        var d = v % 10;
+        if d < 0 {
+            d = 0 - d;
+        }
         body = digits.slice(d, d + 1) + body;
         v = v / 10;
     }
@@ -376,27 +391,32 @@ fn dt_parse_iso(s: &String) -> Option<DateTime> {
             }
             second = ss;
             pos = pos + 2;
-            if pos < s.len() && s.byte_at(pos) == 46 {
+        }
+        // closure59-b: a fraction may follow the minutes
+        // directly ("T12:00.5") and may use a comma decimal
+        // separator ("T12:00:00,5"); Python fromisoformat
+        // accepts both, this parser rejected them.
+        if pos < s.len() && (s.byte_at(pos) == 46
+            || s.byte_at(pos) == 44) {
+            pos = pos + 1;
+            var digits = 0;
+            var frac = 0;
+            while pos < s.len() && s.byte_at(pos) >= 48
+                && s.byte_at(pos) <= 57 {
+                if digits < 3 {
+                    frac = frac * 10 + (s.byte_at(pos) - 48);
+                }
+                digits = digits + 1;
                 pos = pos + 1;
-                var digits = 0;
-                var frac = 0;
-                while pos < s.len() && s.byte_at(pos) >= 48
-                    && s.byte_at(pos) <= 57 {
-                    if digits < 3 {
-                        frac = frac * 10 + (s.byte_at(pos) - 48);
-                    }
-                    digits = digits + 1;
-                    pos = pos + 1;
-                }
-                if digits == 0 {
-                    return Option::None;
-                }
-                while digits < 3 {
-                    frac = frac * 10;
-                    digits = digits + 1;
-                }
-                millisecond = frac;
             }
+            if digits == 0 {
+                return Option::None;
+            }
+            while digits < 3 {
+                frac = frac * 10;
+                digits = digits + 1;
+            }
+            millisecond = frac;
         }
     }
     var offset_seconds = 0;
@@ -477,9 +497,12 @@ fn dt_parse_iso(s: &String) -> Option<DateTime> {
 // convention; time-of-day fields are preserved. Inputs are
 // assumed valid (dt_is_valid); results stay valid for valid input.
 fn dt_add_months(dt: &DateTime, months: Int) -> DateTime {
-    let total = dt.year * 12 + (dt.month - 1) + months;
-    let year = dt_floor_div(total, 12);
-    let month = dt_floor_mod(total, 12) + 1;
+    // closure59-b: decompose months into years+months first;
+    // dt.year*12 + months trapped for months near INT_MAX even
+    // though the resulting year fits in Int.
+    let month0 = dt.month - 1 + dt_floor_mod(months, 12);
+    let year = dt.year + dt_floor_div(months, 12) + month0 / 12;
+    let month = month0 % 12 + 1;
     var day = dt.day;
     let last = dt_days_in_month(year, month);
     if day > last {
@@ -492,18 +515,63 @@ fn dt_add_months(dt: &DateTime, months: Int) -> DateTime {
     };
 }
 fn dt_add_years(dt: &DateTime, years: Int) -> DateTime {
-    return dt_add_months(dt, years * 12);
-}
-// -1 / 0 / 1 ordering by instant.
-fn dt_compare(a: &DateTime, b: &DateTime) -> Int {
-    let diff = dt_diff_ms(a, b);
-    if diff < 0 {
-        return 0 - 1;
+    // closure59-b: not dt_add_months(dt, years*12), which
+    // trapped for years > INT_MAX/12 although the resulting
+    // year fits. Day clamps as in dt_add_months.
+    let year = dt.year + years;
+    var day = dt.day;
+    let last = dt_days_in_month(year, dt.month);
+    if last > 0 && day > last {
+        day = last;
     }
-    if diff > 0 {
+    return DateTime {
+        year: year, month: dt.month, day: day,
+        hour: dt.hour, minute: dt.minute, second: dt.second,
+        millisecond: dt.millisecond
+    };
+}
+// -1 / 0 / 1 ordering by instant. closure59-b: field-wise
+// comparison instead of dt_diff_ms, whose subtraction trapped
+// (or overflowed) for valid dates far apart (e.g. years
+// -200000000 vs 200000000). For valid dates the field order
+// is the instant order.
+fn dt_compare(a: &DateTime, b: &DateTime) -> Int {
+    if a.year != b.year {
+        if a.year < b.year { return 0 - 1; }
+        return 1;
+    }
+    if a.month != b.month {
+        if a.month < b.month { return 0 - 1; }
+        return 1;
+    }
+    if a.day != b.day {
+        if a.day < b.day { return 0 - 1; }
+        return 1;
+    }
+    if a.hour != b.hour {
+        if a.hour < b.hour { return 0 - 1; }
+        return 1;
+    }
+    if a.minute != b.minute {
+        if a.minute < b.minute { return 0 - 1; }
+        return 1;
+    }
+    if a.second != b.second {
+        if a.second < b.second { return 0 - 1; }
+        return 1;
+    }
+    if a.millisecond != b.millisecond {
+        if a.millisecond < b.millisecond { return 0 - 1; }
         return 1;
     }
     return 0;
+}
+fn dt_clone(dt: &DateTime) -> DateTime {
+    return DateTime {
+        year: dt.year, month: dt.month, day: dt.day,
+        hour: dt.hour, minute: dt.minute, second: dt.second,
+        millisecond: dt.millisecond
+    };
 }
 fn dt_equal(a: &DateTime, b: &DateTime) -> Bool {
     return dt_compare(a, b) == 0;
@@ -647,7 +715,10 @@ fn dt_age_years(birth: &DateTime, on: &DateTime) -> Int {
     }
     var years = on.year - birth.year;
     let anniversary = dt_add_years(birth, years);
-    if dt_days_between(&anniversary, on) < 0 {
+    // closure59-b: the anniversary instant, not just its
+    // date: born Dec 31 23:00, the first birthday completes
+    // at Dec 31 23:00 next year, not at 01:00 that day.
+    if years > 0 && dt_compare(&anniversary, on) > 0 {
         years = years - 1;
     }
     return years;
@@ -774,16 +845,18 @@ fn dt_start_of_year(dt: &DateTime) -> DateTime {
     };
 }
 fn dt_min(a: &DateTime, b: &DateTime) -> DateTime {
+    // closure59-b: clone, not dt_add_ms(x, 0), which trapped
+    // at the Int extremes of the millisecond range.
     if dt_compare(a, b) <= 0 {
-        return dt_add_ms(a, 0);
+        return dt_clone(a);
     }
-    return dt_add_ms(b, 0);
+    return dt_clone(b);
 }
 fn dt_max(a: &DateTime, b: &DateTime) -> DateTime {
     if dt_compare(a, b) >= 0 {
-        return dt_add_ms(a, 0);
+        return dt_clone(a);
     }
-    return dt_add_ms(b, 0);
+    return dt_clone(b);
 }
 
 // ---------- RFC 2822 / IMF-fixdate parsing (deepen8) ----------
@@ -1097,24 +1170,28 @@ fn dt_format_duration_ms(ms: Int) -> String {
     if ms == 0 {
         return "PT0S";
     }
+    // closure59-b: keep rest non-positive for negative ms;
+    // negating INT_MIN trapped. Components below are the
+    // magnitudes of the truncated quotients.
     var rest = ms;
     var out = "";
+    var sign = 1;
     if rest < 0 {
         out = "-";
-        rest = 0 - rest;
+        sign = 0 - 1;
     }
     out += "P";
-    let days = rest / 86400000;
-    rest = rest - days * 86400000;
+    let days = sign * (rest / 86400000);
+    rest = rest - sign * days * 86400000;
     if days > 0 {
         out += dt_pad(days, 1) + "D";
     }
-    let hours = rest / 3600000;
-    rest = rest - hours * 3600000;
-    let minutes = rest / 60000;
-    rest = rest - minutes * 60000;
-    let seconds = rest / 1000;
-    let millis = rest - seconds * 1000;
+    let hours = sign * (rest / 3600000);
+    rest = rest - sign * hours * 3600000;
+    let minutes = sign * (rest / 60000);
+    rest = rest - sign * minutes * 60000;
+    let seconds = sign * (rest / 1000);
+    let millis = sign * (rest - sign * seconds * 1000);
     if hours > 0 || minutes > 0 || seconds > 0 || millis > 0 {
         out += "T";
         if hours > 0 {
@@ -1172,7 +1249,11 @@ fn dt_parse_duration_ms(s: &String) -> Option<Int> {
         var digits = 0;
         while pos < s.len() && s.byte_at(pos) >= 48
             && s.byte_at(pos) <= 57 {
-            if value > 100000000000 {
+            // closure59-b: the old 1e11 cap rejected
+            // durations that fit Int easily (P200000000D);
+            // only true overflow is None, as documented.
+            if value > (9223372036854775807
+                - (s.byte_at(pos) - 48)) / 10 {
                 return Option::None;
             }
             value = value * 10 + (s.byte_at(pos) - 48);
@@ -1240,10 +1321,14 @@ fn dt_parse_duration_ms(s: &String) -> Option<Int> {
         if has_frac && unit != 83 {
             return Option::None;
         }
-        if value > 9000000000000 / unit_ms {
+        if value > (9223372036854775807 - total) / unit_ms {
             return Option::None;
         }
-        total = total + value * unit_ms + frac_ms;
+        total = total + value * unit_ms;
+        if frac_ms > 9223372036854775807 - total {
+            return Option::None;
+        }
+        total = total + frac_ms;
         any = true;
     }
     if !any {

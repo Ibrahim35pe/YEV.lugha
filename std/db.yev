@@ -167,8 +167,11 @@ fn db_value_to_string(v: &DbValue) -> String {
             sign = "-";
             x = 0.0 - x;
         }
-        if x >= 1000000000000000.0 {
-            // Scientific display beyond 1e15: d.dddddd e<exp>.
+        if x >= 9223372036854.0 {
+            // Scientific display beyond ~9.2e12 (closure58-b:
+            // the fixed-point path scales by 1e6 into an
+            // Int, which trapped in toInt from ~9.2e12 up
+            // to the old 1e15 threshold): d.dddddd e<exp>.
             var mantissa = x;
             var exp = 0;
             while mantissa >= 10.0 {
@@ -282,7 +285,15 @@ fn db_value_compare(a: &DbValue, b: &DbValue) -> Int {
         if a.kind == DB_INT {
             return db_compare_int_float(a.i, b.f);
         }
-        return 0 - db_compare_int_float(b.i, a.f);
+        if b.kind == DB_INT {
+            return 0 - db_compare_int_float(b.i, a.f);
+        }
+        // closure58-b: both floats and equal as floats
+        // (the fa/fb checks above) -- this used to fall
+        // through to comparing b.i (0) against a.f, so
+        // 5.0 compared greater than 5.0 and WHERE x = 5.0
+        // matched nothing.
+        return 0;
     }
     let rank_a = db_kind_rank(a.kind);
     let rank_b = db_kind_rank(b.kind);
@@ -986,8 +997,12 @@ fn db_decode_float(s: &String) -> Option<DbValue> {
     if !sign.ok || !exp.ok || !mantissa.ok {
         return Option::None;
     }
+    // closure58-b: a finite encoding's exponent is at
+    // most 1023 (db_encode_float writes Finf separately);
+    // exp 1200 used to decode to infinity, a value the
+    // encoder would never write in this form.
     if (sign.value != 0 && sign.value != 1)
-        || exp.value < 0 - 1200 || exp.value > 1200
+        || exp.value < 0 - 1200 || exp.value > 1023
         || mantissa.value < 0
         || mantissa.value >= 4503599627370496 {
         return Option::None;

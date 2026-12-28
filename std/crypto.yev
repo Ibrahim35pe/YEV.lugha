@@ -186,7 +186,13 @@ fn crypto_hkdf_extract(salt: &List<Int>, ikm: &List<Int>) -> List<Int> {
 
 // HKDF-Expand(PRK, info, L), L in 1..8160 (255 * HashLen).
 fn crypto_hkdf_expand(prk: &List<Int>, info: &List<Int>, length: Int) -> Option<List<Int>> {
-    if prk.len() != 32 || length < 1 || length > 8160 {
+    // closure58-b: out-of-range bytes were truncated by
+    // byte_string, so info [256] derived the same key
+    // as info [0]; the header promises None on
+    // out-of-range bytes.
+    if prk.len() != 32 || length < 1 || length > 8160
+        || !crypto_bytes_valid(prk)
+        || !crypto_bytes_valid(info) {
         return Option::None;
     }
     let prk_text = crypto_string_of(prk);
@@ -853,6 +859,9 @@ fn crypto_bn_from_bytes_be(bytes: &List<Int>) -> List<Int> {
 
 // Exactly length bytes, big-endian; None when x does not fit.
 fn crypto_bn_to_bytes_be(x: &List<Int>, length: Int) -> Option<List<Int>> {
+    if length < 0 {
+        return Option::None;
+    }
     var out = crypto_zeros(length);
     var i = 0;
     while i < x.len() {
@@ -975,15 +984,29 @@ fn crypto_bn_mul(a: &List<Int>, b: &List<Int>) -> List<Int> {
     return crypto_bn_trim(&wide);
 }
 
+// closure58-b: shifts of 16+ bits used to produce
+// unnormalised or negative limbs (1 << 32 gave
+// [0, 65536], 1 << 63 a negative limb) instead of the
+// bignum Python's bigint shift gives; decompose into
+// whole-limb plus within-limb shifts. A negative count
+// clamps to 0 (no error channel in the signature);
+// internal callers pass 0..15 and are unchanged.
 fn crypto_bn_shl_bits(x: &List<Int>, bits: Int) -> List<Int> {
-    if bits == 0 {
+    if bits <= 0 {
         return crypto_bn_trim(x);
     }
+    let limb_shift = bits / 16;
+    let bit_shift = bits % 16;
     var out: List<Int> = [];
-    var carry = 0;
     var i = 0;
+    while i < limb_shift {
+        out.push(0);
+        i = i + 1;
+    }
+    var carry = 0;
+    i = 0;
     while i < x.len() {
-        let total = x[i] << bits | carry;
+        let total = x[i] << bit_shift | carry;
         out.push(total & 65535);
         carry = total >> 16;
         i = i + 1;
@@ -995,17 +1018,24 @@ fn crypto_bn_shl_bits(x: &List<Int>, bits: Int) -> List<Int> {
 }
 
 fn crypto_bn_shr_bits(x: &List<Int>, bits: Int) -> List<Int> {
-    if bits == 0 {
+    if bits <= 0 {
         return crypto_bn_trim(x);
     }
-    var out = crypto_zeros(x.len());
-    var i = x.len() - 1;
-    var carry = 0;
-    while i >= 0 {
-        let total = carry << 16 | x[i];
-        out[i] = total >> bits;
-        carry = total & (1 << bits) - 1;
-        i = i - 1;
+    let limb_shift = bits / 16;
+    let bit_shift = bits % 16;
+    if limb_shift >= x.len() {
+        return crypto_bn_zero();
+    }
+    var out: List<Int> = [];
+    var i = limb_shift;
+    while i < x.len() {
+        var limb = x[i] >> bit_shift;
+        if bit_shift > 0 && i + 1 < x.len() {
+            limb = limb
+                | (x[i + 1] << (16 - bit_shift)) & 65535;
+        }
+        out.push(limb);
+        i = i + 1;
     }
     return crypto_bn_trim(&out);
 }
@@ -2167,7 +2197,9 @@ fn crypto_hkdf_extract384(salt: &List<Int>, ikm: &List<Int>) -> List<Int> {
 }
 
 fn crypto_hkdf_expand384(prk: &List<Int>, info: &List<Int>, length: Int) -> Option<List<Int>> {
-    if prk.len() != 48 || length < 1 || length > 12240 {
+    if prk.len() != 48 || length < 1 || length > 12240
+        || !crypto_bytes_valid(prk)
+        || !crypto_bytes_valid(info) {
         return Option::None;
     }
     let prk_text = crypto_string_of(prk);
@@ -2747,6 +2779,14 @@ fn crypto_hash_len(hash_id: Int) -> Int {
 }
 
 fn crypto_mgf1_hash(hash_id: Int, seed: &List<Int>, length: Int) -> List<Int> {
+    // closure58-b: an unknown hash_id made every digest
+    // empty, so the loop never filled `out` and hung
+    // forever; report the empty mask instead, as
+    // crypto_hash_bytes does for the same input.
+    if crypto_hash_len(hash_id) == 0 || length < 0
+        || !crypto_bytes_valid(seed) {
+        return [];
+    }
     var out: List<Int> = [];
     var counter = 0;
     while out.len() < length {
@@ -3622,7 +3662,9 @@ fn crypto_hmac_hash(hash_id: Int, key: &List<Int>, message: &List<Int>) -> List<
 }
 
 fn crypto_pbkdf2(hash_id: Int, password: &List<Int>, salt: &List<Int>, iterations: Int, dklen: Int) -> Option<List<Int>> {
-    if crypto_hash_len(hash_id) == 0 || iterations < 1 || iterations > 10000000 || dklen < 1 || dklen > 1024 {
+    if crypto_hash_len(hash_id) == 0 || iterations < 1 || iterations > 10000000 || dklen < 1 || dklen > 1024
+        || !crypto_bytes_valid(password)
+        || !crypto_bytes_valid(salt) {
         return Option::None;
     }
     var out: List<Int> = [];
