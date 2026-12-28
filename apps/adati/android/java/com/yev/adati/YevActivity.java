@@ -473,13 +473,26 @@ public class YevActivity extends NativeActivity {
     //      storage permission; the grant is per-URI) ----
 
     private void handleImportResult(int resultCode,
-                                    Intent data) {
+                                    final Intent data) {
         if (resultCode != Activity.RESULT_OK || data == null
                 || data.getData() == null) {
             nativeFileResult(1, OUTCOME_CANCELLED, "");
             return;
         }
-        Uri uri = data.getData();
+        // closure49-d: SAF reads (up to 16 MiB, possibly a
+        // slow/cloud provider) ran on the main thread in
+        // onActivityResult: an ANR waiting to happen. Read on
+        // a worker thread; nativeFileResult serialises YEV
+        // access under the bridge mutex from any thread.
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                importFromUri(data.getData());
+            }
+        }, "yev-import").start();
+    }
+
+    private void importFromUri(Uri uri) {
         InputStream in = null;
         try {
             in = getContentResolver().openInputStream(uri);
@@ -517,13 +530,22 @@ public class YevActivity extends NativeActivity {
     }
 
     private void handleExportResult(int resultCode,
-                                    Intent data) {
+                                    final Intent data) {
         if (resultCode != Activity.RESULT_OK || data == null
                 || data.getData() == null) {
             nativeFileResult(2, OUTCOME_CANCELLED, "");
             return;
         }
-        Uri uri = data.getData();
+        // closure49-d: same main-thread I/O hazard as import.
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                exportToUri(data.getData());
+            }
+        }, "yev-export").start();
+    }
+
+    private void exportToUri(Uri uri) {
         OutputStream out = null;
         try {
             out = getContentResolver()

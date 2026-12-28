@@ -376,7 +376,36 @@ typedef struct {
     ANativeWindow* window;
     AInputQueue* input_queue;
     int input_attached;
+    /* closure49-d: serialises bridge-thread input draining
+     * against on_input_queue_destroyed. The bridge used to
+     * capture g.input_queue, unlock, poll up to 250 ms, then
+     * drain the captured pointer; the framework frees the
+     * queue after the destroyed callback returns, so a
+     * destroy during the poll was a use-after-free. The
+     * destroyed callback now waits on this mutex, and the
+     * bridge revalidates the queue under it before draining.
+     * Lock order: input_mutex -> mutex, never the reverse. */
+    pthread_mutex_t input_mutex;
+    /* closure49-d: single-active-pointer touch tracking
+     * (yev_touch_decide) + coalesced MOVE. A drag flood used
+     * to call YEV + handle_flags (JNI a11y notify, announce
+     * poll) for every queued MOVE; only the latest position
+     * before the next non-MOVE event / end of drain matters. */
+    int active_pointer_id;
+    int pending_move_valid;
+    int pending_move_x;
+    int pending_move_y;
     int dirty;
+    /* closure49-d: last render could not post a usable
+     * frame (unwritable buffer / unusable YEV frame); retry
+     * on the 250 ms heartbeat instead of spinning. */
+    int render_blocked;
+    /* closure49-d: sensor refresh is deferred to the bridge
+     * thread (see request_sensor_refresh); foreground gates
+     * starting sensors from a deferred refresh that lands
+     * after pause. */
+    int foreground;
+    int pending_sensor_refresh;
     int density_milli;
     int night;
     /* Window size reported by framework callbacks; applied to
@@ -660,8 +689,9 @@ static void drain_announcements(void) {
     if (!g.app) return;
     for (int i = 0; i < 8; i++) {
         pthread_mutex_lock(&g.mutex);
-        YevSeq* message =
-            _YEVyev__android__poll__announcement(g.app);
+        YevSeq* message = g.app
+            ? _YEVyev__android__poll__announcement(g.app)
+            : NULL;
         char* copy = yev_string_dup(message);
         pthread_mutex_unlock(&g.mutex);
         if (!copy || copy[0] == '\0') {
@@ -730,7 +760,8 @@ static void request_notification_permission(void) {
         /* POST_NOTIFICATIONS is a runtime permission only from
          * API 33; before that it is granted at install time. */
         pthread_mutex_lock(&g.mutex);
-        int64_t flags = _YEVyev__android__permission__result(g.app, 1);
+        int64_t flags = g.app
+            ? _YEVyev__android__permission__result(g.app, 1) : 0;
         g.dirty = 1;
         pthread_mutex_unlock(&g.mutex);
         (void)flags;
@@ -740,7 +771,7 @@ static void request_notification_permission(void) {
     if (!env) return;
     if (check_permission(env, "android.permission.POST_NOTIFICATIONS") == 0) {
         pthread_mutex_lock(&g.mutex);
-        _YEVyev__android__permission__result(g.app, 1);
+        if (g.app) _YEVyev__android__permission__result(g.app, 1);
         g.dirty = 1;
         pthread_mutex_unlock(&g.mutex);
         return;
@@ -785,8 +816,9 @@ static void poll_permission_result(void) {
         int64_t code = yev_permission_outcome(granted, rationale);
         g.perm_known_code = (int)code;
         pthread_mutex_lock(&g.mutex);
-        int64_t flags =
-            _YEVyev__android__permission__result(g.app, code);
+        int64_t flags = g.app
+            ? _YEVyev__android__permission__result(g.app, code)
+            : 0;
         pthread_mutex_unlock(&g.mutex);
         handle_flags(flags | YEV_FLAG_REDRAW);
         return;
@@ -810,8 +842,8 @@ static void poll_permission_result(void) {
     if (code == g.perm_known_code) return;
     g.perm_known_code = code;
     pthread_mutex_lock(&g.mutex);
-    int64_t flags =
-        _YEVyev__android__permission__state(g.app, code);
+    int64_t flags = g.app
+        ? _YEVyev__android__permission__state(g.app, code) : 0;
     pthread_mutex_unlock(&g.mutex);
     if (flags) handle_flags(flags);
 }
@@ -1352,7 +1384,7 @@ static void push_sensor_capabilities(void) {
     if (!g.app) return;
     int mask = sensor_capability_mask();
     pthread_mutex_lock(&g.mutex);
-    _YEVyev__android__sensor__capabilities(g.app, mask);
+    if (g.app) _YEVyev__android__sensor__capabilities(g.app, mask);
     pthread_mutex_unlock(&g.mutex);
 }
 
@@ -1518,8 +1550,10 @@ static void push_adapter_facts(void) {
     LOGI("adapter facts=%d gles_milli=%d gpu_tier<=%d sdk=%d",
          facts, gles, tier, g.activity->sdkVersion);
     pthread_mutex_lock(&g.mutex);
-    _YEVyev__android__adapter__facts(g.app, facts, gles,
-                                     g.activity->sdkVersion);
+    if (g.app) {
+        _YEVyev__android__adapter__facts(g.app, facts, gles,
+                                         g.activity->sdkVersion);
+    }
     pthread_mutex_unlock(&g.mutex);
 }
 
@@ -1571,12 +1605,11 @@ static int sensor_callback(int fd, int events, void* data) {
             y = 0.0f;
             z = 0.0f;
         }
-        int64_t x_milli = (int64_t)(x * 1000.0f +
-            (x >= 0 ? 0.5f : -0.5f));
-        int64_t y_milli = (int64_t)(y * 1000.0f +
-            (y >= 0 ? 0.5f : -0.5f));
-        int64_t z_milli = (int64_t)(z * 1000.0f +
-            (z >= 0 ? 0.5f : -0.5f));
+        /* closure49-d: NaN/Inf-safe conversion (the raw
+         * cast is UB and yielded INT64_MIN readings). */
+        int64_t x_milli = yev_sensor_milli(x);
+        int64_t y_milli = yev_sensor_milli(y);
+        int64_t z_milli = yev_sensor_milli(z);
         pthread_mutex_lock(&g.mutex);
         int64_t flags = g.app
             ? _YEVyev__android__sensor__event(
@@ -1599,6 +1632,21 @@ static void* sensor_thread(void* unused) {
     g.sensor_queue = ASensorManager_createEventQueue(
         g.sensor_manager, g.sensor_looper, 2, sensor_callback,
         NULL);
+    if (!g.sensor_queue) {
+        /* closure49-d: enableSensor(NULL queue) below would
+         * crash; report unavailable and exit cleanly. */
+        LOGE("sensor event queue creation failed");
+        pthread_mutex_lock(&g.mutex);
+        if (g.app) {
+            _YEVyev__android__sensor__status(
+                g.app, YEV_SENS_ACCELEROMETER,
+                3 /* SENS_UNAVAILABLE */);
+        }
+        pthread_mutex_unlock(&g.mutex);
+        yev_gc_thread_exit();
+        jni_detach_current_thread();
+        return NULL;
+    }
     /* Enable the wanted sensors now that the queue exists. */
     int wanted = g.sensors_wanted_mask;
     for (int std_type = 1; std_type < 14; std_type++) {
@@ -1673,8 +1721,16 @@ static void stop_sensors(void) {
 static void refresh_sensors(void) {
     if (!g.app) return;
     pthread_mutex_lock(&g.mutex);
-    int wanted = (int)_YEVyev__android__sensors__wanted(g.app);
+    int wanted = g.app
+        ? (int)_YEVyev__android__sensors__wanted(g.app) : 0;
     pthread_mutex_unlock(&g.mutex);
+    if (!g.foreground) {
+        /* closure49-d: a deferred refresh landing after
+         * pause must not restart sensors in the background;
+         * on_resume re-requests. */
+        stop_sensors();
+        return;
+    }
     push_sensor_capabilities();
     push_adapter_facts();
     if (wanted == 0) {
@@ -1692,9 +1748,11 @@ static void refresh_sensors(void) {
     }
     if (!g.sensor_manager) {
         pthread_mutex_lock(&g.mutex);
-        _YEVyev__android__sensor__status(
-            g.app, YEV_SENS_ACCELEROMETER,
-            3 /* SENS_UNAVAILABLE */);
+        if (g.app) {
+            _YEVyev__android__sensor__status(
+                g.app, YEV_SENS_ACCELEROMETER,
+                3 /* SENS_UNAVAILABLE */);
+        }
         pthread_mutex_unlock(&g.mutex);
         return;
     }
@@ -1707,6 +1765,22 @@ static void refresh_sensors(void) {
         g.sensors_running = 0;
         LOGE("failed to start sensor thread");
     }
+}
+
+/* closure49-d: defer sensor refresh to the bridge thread.
+ * refresh_sensors joins/creates the sensor thread and probes
+ * adapter facts over JNI (PackageManager IPCs). Called
+ * directly it ran on the main thread every on_resume (jank /
+ * ANR risk behind a rendering frame), and from the sensor
+ * thread itself via FLAG_SENSORS_CHANGED, where stop_sensors
+ * could not join itself and refresh then overwrote
+ * g.sensor_thread while the old thread still owned
+ * g.sensor_queue/g.sensor_looper (two sensor threads racing
+ * on the same globals). The bridge thread is the one thread
+ * that never needs joining here. */
+static void request_sensor_refresh(void) {
+    g.pending_sensor_refresh = 1;
+    if (g.looper) ALooper_wake(g.looper);
 }
 
 /* ---------- secure storage (Android Keystore) ----------
@@ -2064,6 +2138,11 @@ static int secure_backup_write(void) {
                                          cipher_bytes, JNI_ABORT);
     }
     jni_clear_exception(env);
+    /* closure49-d: fsync before rename, or a power loss can
+     * leave the renamed backup empty/partial (rename metadata
+     * durable, file data not) and restore then fails GCM. */
+    if (ok && fflush(file) != 0) ok = 0;
+    if (ok && fsync(fileno(file)) != 0) ok = 0;
     if (fclose(file) != 0) ok = 0;
     if (!ok || rename(tmp_path, path) != 0) {
         remove(tmp_path);
@@ -2099,7 +2178,16 @@ static int secure_restore_read(void) {
         return YEV_OUTCOME_UNAVAILABLE;
     }
     size_t len = fread(data, 1, YEV_SECURE_MAX_BYTES + 4096, file);
+    /* closure49-d: an oversized file used to truncate
+     * silently and surface as a GCM integrity failure;
+     * report too-big distinctly. */
+    int oversized = len == YEV_SECURE_MAX_BYTES + 4096 &&
+                    fgetc(file) != EOF;
     fclose(file);
+    if (oversized) {
+        free(data);
+        return 6; /* SEC_ERR_TOO_BIG */
+    }
     if (len < 9 || memcmp(data, "YEVSEC1\n", 8) != 0) {
         free(data);
         return YEV_OUTCOME_INTEGRITY;
@@ -2308,7 +2396,7 @@ static void handle_flags(int64_t flags) {
         }
     }
     if (flags & YEV_FLAG_SENSORS_CHANGED) {
-        refresh_sensors();
+        request_sensor_refresh();
     }
     drain_announcements();
 }
@@ -2339,7 +2427,8 @@ Java_com_yev_adati_YevActivity_nativeWarmIntent(
         YevSeq* link = yev_rt_string_from(
             uri_copy, (int64_t)strlen(uri_copy));
         gc_set_transient_root(link);
-        int64_t result = _YEVyev__android__deep__link(g.app, link);
+        int64_t result = g.app
+            ? _YEVyev__android__deep__link(g.app, link) : -1;
         gc_set_transient_root(NULL);
         pthread_mutex_unlock(&g.mutex);
         LOGI("warm deep link -> %lld", (long long)result);
@@ -2352,7 +2441,8 @@ Java_com_yev_adati_YevActivity_nativeWarmIntent(
         YevSeq* link = yev_rt_string_from(
             link_text, (int64_t)strlen(link_text));
         gc_set_transient_root(link);
-        int64_t result = _YEVyev__android__deep__link(g.app, link);
+        int64_t result = g.app
+            ? _YEVyev__android__deep__link(g.app, link) : -1;
         gc_set_transient_root(NULL);
         pthread_mutex_unlock(&g.mutex);
         LOGI("notification route %s -> %lld", route_copy,
@@ -2367,8 +2457,8 @@ Java_com_yev_adati_YevActivity_nativeWarmIntent(
             YevSeq* text = yev_rt_string_from(
                 shared_copy, (int64_t)strlen(shared_copy));
             gc_set_transient_root(text);
-            int64_t flags =
-                _YEVyev__android__shared__text(g.app, text);
+            int64_t flags = g.app
+                ? _YEVyev__android__shared__text(g.app, text) : 0;
             gc_set_transient_root(NULL);
             pthread_mutex_unlock(&g.mutex);
             handle_flags(flags);
@@ -2390,8 +2480,8 @@ Java_com_yev_adati_YevActivity_nativePermissionResult(
     g.pending_permission = 0;
     g.perm_known_code = code;
     pthread_mutex_lock(&g.mutex);
-    int64_t flags =
-        _YEVyev__android__permission__result(g.app, code);
+    int64_t flags = g.app
+        ? _YEVyev__android__permission__result(g.app, code) : 0;
     pthread_mutex_unlock(&g.mutex);
     handle_flags(flags | YEV_FLAG_REDRAW);
 }
@@ -2411,8 +2501,9 @@ Java_com_yev_adati_YevActivity_nativeFileResult(
     pthread_mutex_lock(&g.mutex);
     YevSeq* seq = yev_rt_string_from(safe, (int64_t)strlen(safe));
     gc_set_transient_root(seq);
-    int64_t flags =
-        _YEVyev__android__file__result(g.app, op, outcome, seq);
+    int64_t flags = g.app
+        ? _YEVyev__android__file__result(g.app, op, outcome, seq)
+        : 0;
     gc_set_transient_root(NULL);
     pthread_mutex_unlock(&g.mutex);
     free(copy);
@@ -2437,9 +2528,9 @@ Java_com_yev_adati_YevActivity_nativeOsSettings(
         return;
     }
     pthread_mutex_lock(&g.mutex);
-    int64_t flags = _YEVyev__android__os__settings(
+    int64_t flags = g.app ? _YEVyev__android__os__settings(
         g.app, font_scale_milli, safe_l, safe_t, safe_r, safe_b,
-        os_bits);
+        os_bits) : 0;
     pthread_mutex_unlock(&g.mutex);
     handle_flags(flags);
 }
@@ -2450,7 +2541,8 @@ Java_com_yev_adati_YevActivity_nativeA11yTree(JNIEnv* env,
     (void)thiz;
     if (!g.app) return (*env)->NewStringUTF(env, "");
     pthread_mutex_lock(&g.mutex);
-    YevSeq* tree = _YEVyev__android__a11y__tree(g.app);
+    YevSeq* tree = g.app ? _YEVyev__android__a11y__tree(g.app)
+                         : NULL;
     char* copy = yev_string_dup(tree);
     pthread_mutex_unlock(&g.mutex);
     jstring result = (*env)->NewStringUTF(env, copy ? copy : "");
@@ -2474,15 +2566,17 @@ Java_com_yev_adati_YevActivity_nativeA11yAction(
         YevSeq* seq =
             yev_rt_string_from(safe, (int64_t)strlen(safe));
         gc_set_transient_root(seq);
-        flags = _YEVyev__android__a11y__set__text(g.app, index,
-                                                  seq);
+        flags = g.app ? _YEVyev__android__a11y__set__text(
+                            g.app, index, seq)
+                      : -1;
         gc_set_transient_root(NULL);
         pthread_mutex_unlock(&g.mutex);
         free(copy);
     } else {
         pthread_mutex_lock(&g.mutex);
-        flags = _YEVyev__android__a11y__action(g.app, index,
-                                               action);
+        flags = g.app ? _YEVyev__android__a11y__action(
+                            g.app, index, action)
+                      : -1;
         pthread_mutex_unlock(&g.mutex);
     }
     if (flags < 0) return JNI_FALSE;
@@ -2496,7 +2590,8 @@ Java_com_yev_adati_YevActivity_nativeExportText(JNIEnv* env,
     (void)thiz;
     if (!g.app) return (*env)->NewStringUTF(env, "");
     pthread_mutex_lock(&g.mutex);
-    YevSeq* text = _YEVyev__android__share__text(g.app);
+    YevSeq* text = g.app ? _YEVyev__android__share__text(g.app)
+                         : NULL;
     char* copy = yev_string_dup(text);
     pthread_mutex_unlock(&g.mutex);
     jstring result = (*env)->NewStringUTF(env, copy ? copy : "");
@@ -2740,6 +2835,7 @@ static void render_locked(void) {
         ANativeWindow_setBuffersGeometry(
             g.window, 0, 0, WINDOW_FORMAT_RGBA_8888);
         g.dirty = 1;
+        g.render_blocked = 1; /* closure49-d: heartbeat retry */
         return;
     }
     if (frame && frame->ptr && frame->len >= (int64_t)fw * fh) {
@@ -2782,6 +2878,20 @@ static void render_locked(void) {
             }
         }
         blit_frame(&buffer, pixels, fw, fh, dx, dy, dw, dh);
+        g.render_blocked = 0;
+    } else {
+        /* closure49-d: an unusable YEV frame (NULL/short)
+         * used to post the untouched buffer and clear dirty,
+         * leaving a stale/black window until the next input.
+         * Retry on the heartbeat; a transient failure
+         * recovers without user input, a persistent one does
+         * not spin. */
+        LOGE("unusable YEV frame: %p len=%lld want=%lld",
+             (void*)frame,
+             frame ? (long long)frame->len : -1LL,
+             (long long)fw * fh);
+        g.dirty = 1;
+        g.render_blocked = 1;
     }
     ANativeWindow_unlockAndPost(g.window);
     if (!crash_first_frame_done && g.internal_path[0]) {
@@ -2805,23 +2915,84 @@ static int px_to_dp(float px) {
     return yev_px_to_dp(px_i, density);
 }
 
+/* closure49-d: deliver the coalesced MOVE (latest position
+ * only). Called before any non-MOVE event and at the end of
+ * an input drain, so ordering vs down/up/key is preserved. */
+static void flush_pending_move(void) {
+    if (!g.pending_move_valid) return;
+    g.pending_move_valid = 0;
+    pthread_mutex_lock(&g.mutex);
+    int64_t flags = g.app ? _YEVyev__android__touch(
+                                g.app, 2, g.pending_move_x,
+                                g.pending_move_y)
+                          : 0;
+    pthread_mutex_unlock(&g.mutex);
+    if (flags) handle_flags(flags);
+}
+
+/* Index of pointer_id in this event, or -1. */
+static int motion_pointer_index(AInputEvent* event,
+                                int pointer_id) {
+    size_t count = AMotionEvent_getPointerCount(event);
+    for (size_t i = 0; i < count; i++) {
+        if (AMotionEvent_getPointerId(event, i) == pointer_id) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
 static void handle_input_event(AInputEvent* event) {
     crash_set_stage(YEV_STAGE_INPUT);
     int32_t type = AInputEvent_getType(event);
     int64_t flags = 0;
     if (type == AINPUT_EVENT_TYPE_MOTION) {
-        int32_t action =
-            AMotionEvent_getAction(event) & AMOTION_EVENT_ACTION_MASK;
-        int x = px_to_dp(AMotionEvent_getX(event, 0));
-        int y = px_to_dp(AMotionEvent_getY(event, 0));
+        int32_t raw_action = AMotionEvent_getAction(event);
+        int32_t action = raw_action & AMOTION_EVENT_ACTION_MASK;
+        size_t changed = (size_t)((raw_action &
+            AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >>
+            AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT);
+        if (changed >= AMotionEvent_getPointerCount(event)) {
+            changed = 0;
+        }
+        int pointer_id =
+            AMotionEvent_getPointerId(event, changed);
+        int new_active = g.active_pointer_id;
+        int act = yev_touch_decide(action, pointer_id,
+                                   g.active_pointer_id,
+                                   &new_active);
+        if (act == YEV_TOUCH_ACT_MOVE) {
+            int index = motion_pointer_index(
+                event, g.active_pointer_id);
+            if (index >= 0) {
+                /* Coalesce: remember, deliver at drain end. */
+                g.pending_move_x =
+                    px_to_dp(AMotionEvent_getX(event, index));
+                g.pending_move_y =
+                    px_to_dp(AMotionEvent_getY(event, index));
+                g.pending_move_valid = 1;
+            }
+            crash_set_stage(YEV_STAGE_RUNNING);
+            return;
+        }
+        if (act == YEV_TOUCH_ACT_IGNORE) {
+            crash_set_stage(YEV_STAGE_RUNNING);
+            return;
+        }
+        flush_pending_move();
+        g.active_pointer_id = new_active;
+        int index = (int)changed;
+        if (act == YEV_TOUCH_ACT_END &&
+            action == AMOTION_EVENT_ACTION_CANCEL) {
+            int owner = motion_pointer_index(event, pointer_id);
+            if (owner >= 0) index = owner;
+        }
+        int x = px_to_dp(AMotionEvent_getX(event, index));
+        int y = px_to_dp(AMotionEvent_getY(event, index));
         pthread_mutex_lock(&g.mutex);
-        if (action == AMOTION_EVENT_ACTION_DOWN) {
-            flags = _YEVyev__android__touch(g.app, 0, x, y);
-        } else if (action == AMOTION_EVENT_ACTION_UP ||
-                   action == AMOTION_EVENT_ACTION_CANCEL) {
-            flags = _YEVyev__android__touch(g.app, 1, x, y);
-        } else if (action == AMOTION_EVENT_ACTION_MOVE) {
-            flags = _YEVyev__android__touch(g.app, 2, x, y);
+        if (g.app) {
+            flags = _YEVyev__android__touch(
+                g.app, act == YEV_TOUCH_ACT_BEGIN ? 0 : 1, x, y);
         }
         pthread_mutex_unlock(&g.mutex);
     } else if (type == AINPUT_EVENT_TYPE_KEY &&
@@ -2849,8 +3020,11 @@ static void handle_input_event(AInputEvent* event) {
         } else if (keycode == AKEYCODE_MINUS) {
             unicode = '-';
         }
+        flush_pending_move();
         pthread_mutex_lock(&g.mutex);
-        if (keycode == AKEYCODE_DEL) {
+        if (!g.app) {
+            /* Destroy raced input: drop the key. */
+        } else if (keycode == AKEYCODE_DEL) {
             flags = _YEVyev__android__key(g.app, 8);
         } else if (keycode == AKEYCODE_ENTER ||
                    keycode == AKEYCODE_NUMPAD_ENTER) {
@@ -2938,8 +3112,14 @@ static void* bridge_thread(void* unused) {
                 do_probe = 1;
             }
         }
-        AInputQueue* queue = g.input_queue;
+        /* closure49-d: frame pacing + deferred sensor
+         * refresh, decided under the mutex. */
+        int poll_ms = yev_poll_timeout_ms(
+            g.dirty, g.window != NULL, g.render_blocked);
+        int do_sensor_refresh = g.pending_sensor_refresh;
+        g.pending_sensor_refresh = 0;
         pthread_mutex_unlock(&g.mutex);
+        if (do_sensor_refresh) refresh_sensors();
         if (do_probe) {
             /* closure46: probe AFTER unlocking. Both push_*
              * helpers lock g.mutex themselves; calling them
@@ -2953,16 +3133,29 @@ static void* bridge_thread(void* unused) {
             push_adapter_facts();
         }
 
-        int ident = ALooper_pollOnce(250, NULL, NULL, NULL);
-        if (ident == 1 && queue) {
-            AInputEvent* event = NULL;
-            while (AInputQueue_getEvent(queue, &event) >= 0) {
-                if (AInputQueue_preDispatchEvent(queue, event)) {
-                    continue;
+        int ident = ALooper_pollOnce(poll_ms, NULL, NULL, NULL);
+        if (ident == 1) {
+            /* closure49-d: drain under input_mutex after
+             * revalidating the queue is still the live one;
+             * on_input_queue_destroyed waits on the same
+             * mutex, so the framework cannot free the queue
+             * mid-drain (the old captured-pointer drain could
+             * use it after free). */
+            pthread_mutex_lock(&g.input_mutex);
+            AInputQueue* queue = g.input_queue;
+            if (queue && g.input_attached) {
+                AInputEvent* event = NULL;
+                while (AInputQueue_getEvent(queue, &event) >= 0) {
+                    if (AInputQueue_preDispatchEvent(queue,
+                                                     event)) {
+                        continue;
+                    }
+                    handle_input_event(event);
+                    AInputQueue_finishEvent(queue, event, 1);
                 }
-                handle_input_event(event);
-                AInputQueue_finishEvent(queue, event, 1);
+                flush_pending_move();
             }
+            pthread_mutex_unlock(&g.input_mutex);
         }
     }
     yev_gc_thread_exit();
@@ -3019,6 +3212,21 @@ static void resize_to_window(void) {
     if (g.looper) ALooper_wake(g.looper);
 }
 
+/* closure49-d: clear the launcher starting marker whenever
+ * the activity is demonstrably alive, not only after the
+ * first frame. Tapping the icon while the app already runs
+ * rewrites the marker and starts the singleTop activity; if
+ * no redraw followed, the marker survived a normal exit and
+ * the next launch showed a false "died while starting"
+ * dialog. */
+static void clear_starting_marker(void) {
+    if (!g.internal_path[0]) return;
+    char marker[1100];
+    snprintf(marker, sizeof(marker), "%s/yev_starting.txt",
+             g.internal_path);
+    unlink(marker);
+}
+
 static void send_lifecycle(int code) {
     if (code == LC_PAUSE || code == LC_STOP) {
         crash_set_stage(YEV_STAGE_PAUSE);
@@ -3029,7 +3237,8 @@ static void send_lifecycle(int code) {
     }
     if (!g.app) return;
     pthread_mutex_lock(&g.mutex);
-    int64_t flags = _YEVyev__android__lifecycle(g.app, code);
+    int64_t flags = g.app
+        ? _YEVyev__android__lifecycle(g.app, code) : 0;
     pthread_mutex_unlock(&g.mutex);
     handle_flags(flags);
 }
@@ -3042,10 +3251,15 @@ static void on_start(ANativeActivity* activity) {
 }
 static void on_resume(ANativeActivity* activity) {
     (void)activity;
+    g.foreground = 1;
+    clear_starting_marker();
     send_lifecycle(LC_RESUME);
     poll_permission_result();
-    /* Sensors are foreground-only; restart if still wanted. */
-    refresh_sensors();
+    /* Sensors are foreground-only; restart if still wanted.
+     * closure49-d: deferred to the bridge thread so the
+     * JNI adapter probe + sensor join/create never run on
+     * the main thread. */
+    request_sensor_refresh();
 }
 static void* on_save_instance_state(ANativeActivity* activity,
                                     size_t* out_size) {
@@ -3070,16 +3284,20 @@ static void* on_save_instance_state(ANativeActivity* activity,
 }
 static void on_pause(ANativeActivity* activity) {
     (void)activity;
+    g.foreground = 0;
     stop_sensors();
     send_lifecycle(LC_PAUSE);
 }
 static void on_stop(ANativeActivity* activity) {
     (void)activity;
+    g.foreground = 0;
     stop_sensors();
     send_lifecycle(LC_STOP);
 }
 static void on_destroy(ANativeActivity* activity) {
     (void)activity;
+    g.foreground = 0;
+    g.pending_sensor_refresh = 0;
     stop_sensors();
     /* LC_DESTROY first, while activity/app are still valid:
      * handle_flags may call back into Java. */
@@ -3152,6 +3370,7 @@ static void on_window_created(ANativeActivity* activity,
     pthread_mutex_lock(&g.mutex);
     g.window = window;
     g.dirty = 1;
+    g.render_blocked = 0;
     pthread_mutex_unlock(&g.mutex);
     crash_set_stage(YEV_STAGE_WINDOW);
     resize_to_window();
@@ -3169,6 +3388,7 @@ static void on_window_redraw_needed(ANativeActivity* activity,
     /* Never render on the main thread: mark dirty and let the
      * bridge thread draw (closure37). */
     g.dirty = 1;
+    g.render_blocked = 0;
     if (g.looper) ALooper_wake(g.looper);
 }
 static void on_window_destroyed(ANativeActivity* activity,
@@ -3191,13 +3411,19 @@ static void on_input_queue_created(ANativeActivity* activity,
 static void on_input_queue_destroyed(ANativeActivity* activity,
                                      AInputQueue* queue) {
     (void)activity;
+    /* closure49-d: wait for any in-progress drain; the
+     * framework frees the queue when this callback returns. */
+    pthread_mutex_lock(&g.input_mutex);
     pthread_mutex_lock(&g.mutex);
     if (g.input_queue == queue) {
         if (g.input_attached) AInputQueue_detachLooper(queue);
         g.input_queue = NULL;
         g.input_attached = 0;
+        g.active_pointer_id = -1;
+        g.pending_move_valid = 0;
     }
     pthread_mutex_unlock(&g.mutex);
+    pthread_mutex_unlock(&g.input_mutex);
 }
 static void on_content_rect_changed(ANativeActivity* activity,
                                     const ARect* rect) {
@@ -3235,6 +3461,8 @@ void ANativeActivity_onCreate(ANativeActivity* activity, void* saved_state,
     memset(&g, 0, sizeof(g));
     atomic_init(&g.pending_size, 0);
     pthread_mutex_init(&g.mutex, NULL);
+    pthread_mutex_init(&g.input_mutex, NULL);
+    g.active_pointer_id = -1;
     g.activity = activity;
     g.running = 1;
     g.perm_known_code = -1;

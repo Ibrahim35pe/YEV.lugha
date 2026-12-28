@@ -1560,6 +1560,104 @@ static inline int yev_hs_error_retryable(int category,
     return 0;
 }
 
+
+/* ---- closure49-d: touch / sensor / frame-pacing policy ---- */
+/* Pure decisions the bridge applies to platform facts, host-
+ * tested in android/tests/test_android_logic.c. */
+
+/* Android AMOTION_EVENT_ACTION_* masked values. */
+enum {
+    YEV_AMOTION_DOWN = 0,
+    YEV_AMOTION_UP = 1,
+    YEV_AMOTION_MOVE = 2,
+    YEV_AMOTION_CANCEL = 3,
+    YEV_AMOTION_POINTER_DOWN = 5,
+    YEV_AMOTION_POINTER_UP = 6
+};
+/* What the bridge forwards to YEV (yev_android_touch action
+ * 0/1/2 = down/up/move), or ignore. */
+enum {
+    YEV_TOUCH_ACT_IGNORE = 0,
+    YEV_TOUCH_ACT_BEGIN = 1,
+    YEV_TOUCH_ACT_MOVE = 2,
+    YEV_TOUCH_ACT_END = 3
+};
+
+/* Single-active-pointer policy (closure49-d). The old bridge
+ * always read pointer index 0 and ignored POINTER_UP, so a
+ * second finger lifting (or the first lifting while a second
+ * remained) made the reported position jump to the other
+ * finger mid-gesture: scroll/slider jumps and taps landing
+ * where no finger released. Now the first pointer owns the
+ * gesture until it lifts; other pointers are ignored, and
+ * the gesture ends when the owner lifts even if other
+ * fingers remain down. *out_active is the owner after the
+ * event (-1 = none). pointer_id is the changing pointer for
+ * DOWN/UP/POINTER_*; MOVE carries every pointer, so the
+ * bridge looks the owner up by id and ignores the event if
+ * the owner is absent. */
+static inline int yev_touch_decide(int android_action,
+                                   int pointer_id,
+                                   int active_pointer_id,
+                                   int* out_active) {
+    *out_active = active_pointer_id;
+    switch (android_action) {
+    case YEV_AMOTION_DOWN:
+        if (active_pointer_id >= 0) return YEV_TOUCH_ACT_IGNORE;
+        *out_active = pointer_id;
+        return YEV_TOUCH_ACT_BEGIN;
+    case YEV_AMOTION_POINTER_DOWN:
+        return YEV_TOUCH_ACT_IGNORE;
+    case YEV_AMOTION_MOVE:
+        return active_pointer_id >= 0 ? YEV_TOUCH_ACT_MOVE
+                                      : YEV_TOUCH_ACT_IGNORE;
+    case YEV_AMOTION_POINTER_UP:
+        if (pointer_id != active_pointer_id) {
+            return YEV_TOUCH_ACT_IGNORE;
+        }
+        *out_active = -1;
+        return YEV_TOUCH_ACT_END;
+    case YEV_AMOTION_UP:
+        if (active_pointer_id < 0) return YEV_TOUCH_ACT_IGNORE;
+        *out_active = -1;
+        return YEV_TOUCH_ACT_END;
+    case YEV_AMOTION_CANCEL:
+        /* Always end: clears any pressed state in YEV even
+         * if the owner tracking already ended the gesture. */
+        *out_active = -1;
+        return YEV_TOUCH_ACT_END;
+    default:
+        return YEV_TOUCH_ACT_IGNORE;
+    }
+}
+
+/* Sensor float -> milli-units (closure49-d). Some sensors
+ * report NaN/Inf (uninitialised fusion, absent axis); the
+ * old (int64_t)(x * 1000.0f) cast of NaN/Inf is undefined
+ * behaviour in C and on AArch64 produced INT64_MIN, which
+ * YEV then treated as a real reading. Non-finite becomes 0
+ * (no reading), finite values clamp far outside any real
+ * sensor range so the cast can never overflow. */
+static inline int64_t yev_sensor_milli(float value) {
+    double v = (double)value;
+    if (v != v) return 0; /* NaN */
+    if (v > 4.0e12) v = 4.0e12;
+    if (v < -4.0e12) v = -4.0e12;
+    return (int64_t)(v * 1000.0 + (v >= 0 ? 0.5 : -0.5));
+}
+
+/* Bridge-thread poll timeout (closure49-d). Dirty with a
+ * window renders on the next loop pass, so polling first
+ * only added up to 250 ms to a resize/letterbox redraw that
+ * render_locked itself re-dirtied. But a blocked render
+ * (unwritable buffer format, unusable frame) must retry on
+ * the slow heartbeat, not spin lock/post/setGeometry. */
+static inline int yev_poll_timeout_ms(int dirty, int has_window,
+                                      int render_blocked) {
+    if (dirty && has_window && !render_blocked) return 0;
+    return 250;
+}
+
 /* ---- closure38-a: frame / density / safe-area geometry ---- */
 /* Pure geometry shared by the bridge and the host test.
  * The bridge supplies window/buffer facts; this section

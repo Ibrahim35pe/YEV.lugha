@@ -633,6 +633,72 @@ int main(void) {
               yev_crash_format(buf, 8, 11, 5) == 0);
     }
 
+    /* closure49-d: single-active-pointer touch policy. */
+    {
+        int active = -1;
+        int out = -99;
+        CHECK("touch down begins and owns",
+              yev_touch_decide(YEV_AMOTION_DOWN, 3, active,
+                               &out) == YEV_TOUCH_ACT_BEGIN
+                  && out == 3);
+        active = out;
+        CHECK("touch second finger ignored",
+              yev_touch_decide(YEV_AMOTION_POINTER_DOWN, 4,
+                               active, &out)
+                      == YEV_TOUCH_ACT_IGNORE
+                  && out == 3);
+        CHECK("touch move while owned",
+              yev_touch_decide(YEV_AMOTION_MOVE, 4, active,
+                               &out) == YEV_TOUCH_ACT_MOVE
+                  && out == 3);
+        CHECK("touch non-owner lift ignored",
+              yev_touch_decide(YEV_AMOTION_POINTER_UP, 4,
+                               active, &out)
+                      == YEV_TOUCH_ACT_IGNORE
+                  && out == 3);
+        CHECK("touch owner lift ends gesture",
+              yev_touch_decide(YEV_AMOTION_POINTER_UP, 3,
+                               active, &out)
+                      == YEV_TOUCH_ACT_END
+                  && out == -1);
+        CHECK("touch final up after end ignored",
+              yev_touch_decide(YEV_AMOTION_UP, 4, -1, &out)
+                  == YEV_TOUCH_ACT_IGNORE);
+        CHECK("touch move with no owner ignored",
+              yev_touch_decide(YEV_AMOTION_MOVE, 0, -1, &out)
+                  == YEV_TOUCH_ACT_IGNORE);
+        CHECK("touch cancel always ends",
+              yev_touch_decide(YEV_AMOTION_CANCEL, 0, -1, &out)
+                      == YEV_TOUCH_ACT_END
+                  && out == -1);
+        CHECK("touch down while owned ignored",
+              yev_touch_decide(YEV_AMOTION_DOWN, 5, 3, &out)
+                      == YEV_TOUCH_ACT_IGNORE
+                  && out == 3);
+    }
+    /* closure49-d: sensor milli conversion. */
+    {
+        volatile float zero = 0.0f;
+        float nan_v = zero / zero;
+        float inf_v = 1.0f / zero;
+        CHECK("sensor milli normal",
+              yev_sensor_milli(1.5f) == 1500
+                  && yev_sensor_milli(-0.25f) == -250
+                  && yev_sensor_milli(0.0f) == 0);
+        CHECK("sensor milli NaN/Inf safe",
+              yev_sensor_milli(nan_v) == 0
+                  && yev_sensor_milli(inf_v) == 4000000000000000LL
+                  && yev_sensor_milli(-inf_v)
+                         == -4000000000000000LL);
+    }
+    /* closure49-d: frame-pacing poll timeout. */
+    CHECK("poll immediate when dirty with window",
+          yev_poll_timeout_ms(1, 1, 0) == 0);
+    CHECK("poll heartbeat when blocked/idle/no window",
+          yev_poll_timeout_ms(1, 1, 1) == 250
+              && yev_poll_timeout_ms(0, 1, 0) == 250
+              && yev_poll_timeout_ms(1, 0, 0) == 250);
+
     printf("CHECKS passed=%d failed=%d\n", passed, failed);
     if (failed == 0) {
         printf("ANDROID LOGIC HOST TEST PASSED\n");
