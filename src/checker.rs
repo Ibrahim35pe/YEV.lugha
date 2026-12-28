@@ -3953,7 +3953,11 @@ impl Checker {
         self.resolve_type_clone_params(te, &[])
     }
 
-    fn resolve_type_clone_params(&self, te: &TypeExpr, extra_params: &[String]) -> Option<Type> {
+    pub(crate) fn resolve_type_clone_params(
+        &self,
+        te: &TypeExpr,
+        extra_params: &[String],
+    ) -> Option<Type> {
         match te {
             TypeExpr::Named(name, _) => match name.as_str() {
                 "Bool" | "Int" | "Int64" | "Int8" | "Int16" | "Int32" | "Byte" | "UInt8"
@@ -4152,6 +4156,356 @@ impl Checker {
             Some(tail) => self.guess_type(tail),
             None => Some(Type::Unit),
         }
+    }
+
+    /// Closure58-a: an expression whose type cannot be
+    /// inferred without an expected type (`Option::None`,
+    /// `Result::Ok(x)` / `Err(x)` — one side is always
+    /// unknown — an empty list, or a compound form
+    /// containing one). Expected-type propagation already
+    /// covered arguments, returns, fields and later
+    /// match arms / list elements, but a sibling that
+    /// plainly fixes the type did not: `x == Option::None`,
+    /// `if c { Option::None } else { Option::Some(1) }`
+    /// (either order), a first match arm / list element
+    /// of `Option::None`, and `Option::None ?? 7` all drew
+    /// "cannot infer …; annotate the type". The sites
+    /// below pass the sibling's guessed type as the
+    /// expected type for exactly these forms, so a
+    /// program that checked before checks identically.
+    ///
+    /// Closure59-a: the same for a generic enum/struct
+    /// constructor whose payload does not fix every type
+    /// parameter (`MyOpt::None`, `E::A(1)` for
+    /// `enum E<T, U> { A(T), B(U) }`, a phantom-parameter
+    /// struct literal), and siblings that each fix only
+    /// part of the type (`Result::Ok(1)` beside
+    /// `Result::Err("e")`) merge their partial guesses.
+    pub(crate) fn expr_needs_hint(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Qualified(parts) => {
+                parts.len() == 2
+                    && ((parts[0] == "Option" && parts[1] == "None")
+                        || self
+                            .enum_templates
+                            .get(&parts[0])
+                            .is_some_and(|tpl| tpl.variants.iter().any(|(n, _, _)| n == &parts[1])))
+            }
+            ExprKind::Call(callee, args) => match &callee.kind {
+                ExprKind::Qualified(parts) if parts.len() == 2 => {
+                    (parts[0] == "Result" && (parts[1] == "Ok" || parts[1] == "Err"))
+                        || (parts[0] == "Option"
+                            && parts[1] == "Some"
+                            && args.first().is_some_and(|a| self.expr_needs_hint(a)))
+                        || self.generic_ctor_needs_hint(&parts[0], &parts[1], args)
+                }
+                _ => false,
+            },
+            ExprKind::StructLit(name, fields) => {
+                fields.iter().any(|(_, v, _)| self.expr_needs_hint(v))
+                    || self.struct_templates.get(name).is_some_and(|tpl| {
+                        tpl.type_params.iter().any(|p| {
+                            !tpl.fields
+                                .iter()
+                                .any(|(_, fty, _)| Self::type_expr_mentions(fty, p))
+                        })
+                    })
+            }
+            ExprKind::ListLit(elems) => {
+                elems.is_empty() || elems.iter().any(|e| self.expr_needs_hint(e))
+            }
+            ExprKind::TupleLit(elems) => elems.iter().any(|e| self.expr_needs_hint(e)),
+            ExprKind::If(_, then, els) => self.block_needs_hint(then) || self.block_needs_hint(els),
+            ExprKind::Match(scrut, arms) | ExprKind::When(scrut, arms) => {
+                self.expr_needs_hint(scrut)
+                    || arms.iter().any(|arm| match &arm.body {
+                        ArmBody::Expr(e) => self.expr_needs_hint(e),
+                        ArmBody::Block(b) => self.block_needs_hint(b),
+                    })
+            }
+            ExprKind::Block(b) => self.block_needs_hint(b),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn block_needs_hint(&self, b: &Block) -> bool {
+        b.tail.as_deref().is_some_and(|e| self.expr_needs_hint(e))
+    }
+
+    fn type_expr_mentions(ty: &TypeExpr, name: &str) -> bool {
+        match ty {
+            TypeExpr::Named(n, _) => n == name,
+            TypeExpr::Option(t, _) | TypeExpr::List(t, _) | TypeExpr::Ref(_, t, _) => {
+                Self::type_expr_mentions(t, name)
+            }
+            TypeExpr::Result(a, b, _) => {
+                Self::type_expr_mentions(a, name) || Self::type_expr_mentions(b, name)
+            }
+            TypeExpr::Tuple(ts, _) => ts.iter().any(|t| Self::type_expr_mentions(t, name)),
+            TypeExpr::Generic(_, ts, _) => ts.iter().any(|t| Self::type_expr_mentions(t, name)),
+            TypeExpr::Fn(ps, r, _) => {
+                ps.iter().any(|t| Self::type_expr_mentions(t, name))
+                    || Self::type_expr_mentions(r, name)
+            }
+        }
+    }
+
+    /// A generic enum constructor needs a hint when some
+    /// type parameter is not mentioned by the variant's
+    /// payload (so the arguments cannot fix it), or an
+    /// argument itself needs a hint.
+    fn generic_ctor_needs_hint(&self, owner: &str, variant: &str, args: &[Expr]) -> bool {
+        let Some(tpl) = self.enum_templates.get(owner) else {
+            return false;
+        };
+        let Some((_, payload, _)) = tpl.variants.iter().find(|(n, _, _)| n == variant) else {
+            return false;
+        };
+        args.iter().any(|a| self.expr_needs_hint(a))
+            || tpl
+                .type_params
+                .iter()
+                .any(|p| !payload.iter().any(|pty| Self::type_expr_mentions(pty, p)))
+    }
+
+    /// Closure59-a: merge two partial type guesses, filling
+    /// `Error` holes from the other side (`Result<Int,
+    /// Error>` + `Result<Error, String>`). `None` when the
+    /// shapes disagree.
+    pub(crate) fn merge_partial(a: &Type, b: &Type) -> Option<Type> {
+        match (a, b) {
+            (Type::Error, _) => Some(b.clone()),
+            (_, Type::Error) => Some(a.clone()),
+            (Type::Never, _) => Some(b.clone()),
+            (_, Type::Never) => Some(a.clone()),
+            (Type::Option(x), Type::Option(y)) => {
+                Some(Type::Option(Box::new(Self::merge_partial(x, y)?)))
+            }
+            (Type::Result(x1, y1), Type::Result(x2, y2)) => Some(Type::Result(
+                Box::new(Self::merge_partial(x1, x2)?),
+                Box::new(Self::merge_partial(y1, y2)?),
+            )),
+            (Type::List(x), Type::List(y)) => {
+                Some(Type::List(Box::new(Self::merge_partial(x, y)?)))
+            }
+            (Type::Array(x, n), Type::Array(y, m)) if n == m => {
+                Some(Type::Array(Box::new(Self::merge_partial(x, y)?), *n))
+            }
+            (Type::Tuple(xs), Type::Tuple(ys)) if xs.len() == ys.len() => {
+                let mut out = Vec::new();
+                for (x, y) in xs.iter().zip(ys.iter()) {
+                    out.push(Self::merge_partial(x, y)?);
+                }
+                Some(Type::Tuple(out))
+            }
+            (Type::Ref(m1, x), Type::Ref(m2, y)) if m1 == m2 => {
+                Some(Type::Ref(*m1, Box::new(Self::merge_partial(x, y)?)))
+            }
+            (Type::Named(x), Type::Named(y)) => {
+                if x == y {
+                    return Some(a.clone());
+                }
+                let (base_x, args_x) = generic_instance(x)?;
+                let (base_y, args_y) = generic_instance(y)?;
+                if base_x != base_y || args_x.len() != args_y.len() {
+                    return None;
+                }
+                let mut merged = Vec::new();
+                for (x, y) in args_x.iter().zip(args_y.iter()) {
+                    merged.push(Self::merge_partial(x, y)?);
+                }
+                let encoded = format!(
+                    "{}${}",
+                    base_x,
+                    merged.iter().map(type_code).collect::<Vec<_>>().join("$")
+                );
+                register_generic_instance(&encoded, &base_x, &merged);
+                Some(Type::Named(encoded))
+            }
+            _ if a == b => Some(a.clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn type_is_complete(ty: &Type) -> bool {
+        match ty {
+            Type::Error => false,
+            Type::Option(t) | Type::List(t) | Type::Array(t, _) | Type::Ref(_, t) => {
+                Self::type_is_complete(t)
+            }
+            Type::Result(a, b) => Self::type_is_complete(a) && Self::type_is_complete(b),
+            Type::Tuple(ts) => ts.iter().all(Self::type_is_complete),
+            Type::Fn(_, ps, r) => {
+                ps.iter().all(Self::type_is_complete) && Self::type_is_complete(r)
+            }
+            Type::Named(name) => generic_instance(name)
+                .map(|(_, args)| args.iter().all(Self::type_is_complete))
+                .unwrap_or(true),
+            Type::Dyn(_, binds) => binds.iter().all(|(_, t)| Self::type_is_complete(t)),
+            _ => true,
+        }
+    }
+
+    /// The merged complete type fixed jointly by sibling
+    /// expressions, if they fix one.
+    pub(crate) fn sibling_merged_type<'a>(
+        &self,
+        exprs: impl Iterator<Item = &'a Expr>,
+    ) -> Option<Type> {
+        let mut acc: Option<Type> = None;
+        for e in exprs {
+            if let Some(partial) = self.partial_guess_type(e) {
+                acc = Some(match acc {
+                    None => partial,
+                    Some(prev) => Self::merge_partial(&prev, &partial)?,
+                });
+            }
+        }
+        acc.filter(|t| Self::type_is_complete(t) && *t != Type::Never)
+    }
+
+    /// A type guess that may contain `Error` holes where a
+    /// constructor does not fix a parameter (`Result::Ok(1)`
+    /// guesses `Result<Int, Error>`).
+    pub(crate) fn partial_guess_type(&self, e: &Expr) -> Option<Type> {
+        if let Some(t) = self.guess_type(e) {
+            if Self::type_is_complete(&t) {
+                return Some(t);
+            }
+        }
+        match &e.kind {
+            ExprKind::Qualified(parts) if parts.len() == 2 => {
+                if parts[0] == "Option" && parts[1] == "None" {
+                    return Some(Type::Option(Box::new(Type::Error)));
+                }
+                self.partial_generic_ctor(&parts[0], &parts[1], &[])
+            }
+            ExprKind::Call(callee, args) => match &callee.kind {
+                ExprKind::Qualified(parts) if parts.len() == 2 => {
+                    match (parts[0].as_str(), parts[1].as_str()) {
+                        ("Option", "Some") => Some(Type::Option(Box::new(
+                            self.partial_guess_type(args.first()?)?,
+                        ))),
+                        ("Result", "Ok") => Some(Type::Result(
+                            Box::new(self.partial_guess_type(args.first()?)?),
+                            Box::new(Type::Error),
+                        )),
+                        ("Result", "Err") => Some(Type::Result(
+                            Box::new(Type::Error),
+                            Box::new(self.partial_guess_type(args.first()?)?),
+                        )),
+                        _ => self.partial_generic_ctor(&parts[0], &parts[1], args),
+                    }
+                }
+                _ => None,
+            },
+            ExprKind::StructLit(name, fields) => {
+                let tpl = self.struct_templates.get(name)?;
+                let mut subst: HashMap<String, Type> = HashMap::new();
+                for (fname, value, _) in fields {
+                    if let Some((_, fty, _)) = tpl.fields.iter().find(|(n, _, _)| n == fname) {
+                        if let Some(pattern) = self.resolve_type_clone_params(fty, &tpl.type_params)
+                        {
+                            if let Some(actual) = self.partial_guess_type(value) {
+                                Self::unify(&pattern, &actual, &mut subst);
+                            }
+                        }
+                    }
+                }
+                let arg_tys: Vec<Type> = tpl
+                    .type_params
+                    .iter()
+                    .map(|n| subst.get(n).cloned().unwrap_or(Type::Error))
+                    .collect();
+                let encoded = format!(
+                    "{}${}",
+                    name,
+                    arg_tys.iter().map(type_code).collect::<Vec<_>>().join("$")
+                );
+                register_generic_instance(&encoded, name, &arg_tys);
+                Some(Type::Named(encoded))
+            }
+            ExprKind::ListLit(elems) => {
+                if elems.is_empty() {
+                    return Some(Type::List(Box::new(Type::Error)));
+                }
+                let mut acc: Option<Type> = None;
+                for elem in elems {
+                    if let Some(partial) = self.partial_guess_type(elem) {
+                        acc = Some(match acc {
+                            None => partial,
+                            Some(prev) => Self::merge_partial(&prev, &partial)?,
+                        });
+                    }
+                }
+                acc.map(|t| Type::List(Box::new(t)))
+            }
+            ExprKind::TupleLit(elems) => {
+                let mut ts = Vec::new();
+                for elem in elems {
+                    ts.push(self.partial_guess_type(elem)?);
+                }
+                Some(Type::Tuple(ts))
+            }
+            ExprKind::If(_, then, els) => {
+                let a = then
+                    .tail
+                    .as_deref()
+                    .and_then(|e| self.partial_guess_type(e));
+                let b = els.tail.as_deref().and_then(|e| self.partial_guess_type(e));
+                match (a, b) {
+                    (Some(a), Some(b)) => Self::merge_partial(&a, &b),
+                    (a, b) => a.or(b),
+                }
+            }
+            ExprKind::Match(_, arms) | ExprKind::When(_, arms) => {
+                let mut acc: Option<Type> = None;
+                for arm in arms {
+                    let partial = match &arm.body {
+                        ArmBody::Expr(e) => self.partial_guess_type(e),
+                        ArmBody::Block(b) => {
+                            b.tail.as_deref().and_then(|e| self.partial_guess_type(e))
+                        }
+                    };
+                    if let Some(partial) = partial {
+                        acc = Some(match acc {
+                            None => partial,
+                            Some(prev) => Self::merge_partial(&prev, &partial)?,
+                        });
+                    }
+                }
+                acc
+            }
+            ExprKind::Block(b) => b.tail.as_deref().and_then(|e| self.partial_guess_type(e)),
+            _ => self.guess_type(e),
+        }
+    }
+
+    fn partial_generic_ctor(&self, owner: &str, variant: &str, args: &[Expr]) -> Option<Type> {
+        let tpl = self.enum_templates.get(owner)?;
+        let (_, payload, _) = tpl.variants.iter().find(|(n, _, _)| n == variant)?;
+        let payload_tys: Vec<Type> = payload
+            .iter()
+            .map(|t| self.resolve_type_clone_params(t, &tpl.type_params))
+            .collect::<Option<Vec<_>>>()?;
+        let mut subst: HashMap<String, Type> = HashMap::new();
+        for (arg, pattern) in args.iter().zip(payload_tys.iter()) {
+            if let Some(actual) = self.partial_guess_type(arg) {
+                Self::unify(pattern, &actual, &mut subst);
+            }
+        }
+        let arg_tys: Vec<Type> = tpl
+            .type_params
+            .iter()
+            .map(|n| subst.get(n).cloned().unwrap_or(Type::Error))
+            .collect();
+        let encoded = format!(
+            "{}${}",
+            owner,
+            arg_tys.iter().map(type_code).collect::<Vec<_>>().join("$")
+        );
+        register_generic_instance(&encoded, owner, &arg_tys);
+        Some(Type::Named(encoded))
     }
 
     /// Best-effort type of an expression without checking it (no moves,
@@ -8521,7 +8875,7 @@ impl Checker {
                         }
                     };
                     Arm {
-                        pattern: Pattern::Variant(vname.clone(), binds),
+                        pattern: Pattern::Variant(vname.clone(), Pattern::bindings(binds)),
                         guard: None,
                         body: ArmBody::Expr(body),
                         span,
@@ -8672,7 +9026,10 @@ impl Checker {
                         Box::new(value),
                         vec![
                             Arm {
-                                pattern: Pattern::Variant("Some".into(), vec!["$v".into()]),
+                                pattern: Pattern::Variant(
+                                    "Some".into(),
+                                    Pattern::bindings(vec!["$v".into()]),
+                                ),
                                 guard: None,
                                 body: ArmBody::Expr(derive_ex(
                                     ExprKind::Call(
@@ -8712,7 +9069,10 @@ impl Checker {
                         Box::new(value),
                         vec![
                             Arm {
-                                pattern: Pattern::Variant("Ok".into(), vec!["$v".into()]),
+                                pattern: Pattern::Variant(
+                                    "Ok".into(),
+                                    Pattern::bindings(vec!["$v".into()]),
+                                ),
                                 guard: None,
                                 body: ArmBody::Expr(derive_ex(
                                     ExprKind::Call(
@@ -8727,7 +9087,10 @@ impl Checker {
                                 span,
                             },
                             Arm {
-                                pattern: Pattern::Variant("Err".into(), vec!["$e".into()]),
+                                pattern: Pattern::Variant(
+                                    "Err".into(),
+                                    Pattern::bindings(vec!["$e".into()]),
+                                ),
                                 guard: None,
                                 body: ArmBody::Expr(derive_ex(
                                     ExprKind::Call(
@@ -9055,7 +9418,7 @@ impl Checker {
                             })
                             .collect();
                         Arm {
-                            pattern: Pattern::Variant(vname.clone(), binds),
+                            pattern: Pattern::Variant(vname.clone(), Pattern::bindings(binds)),
                             guard: None,
                             body: ArmBody::Expr(variant_call(vname, args)),
                             span,
@@ -9099,7 +9462,10 @@ impl Checker {
                                 Box::new(derive_name("other", span)),
                                 vec![
                                     Arm {
-                                        pattern: Pattern::Variant(vname.clone(), bbinds),
+                                        pattern: Pattern::Variant(
+                                            vname.clone(),
+                                            Pattern::bindings(bbinds),
+                                        ),
                                         guard: None,
                                         body: ArmBody::Expr(cmp),
                                         span,
@@ -9115,7 +9481,7 @@ impl Checker {
                             span,
                         );
                         Arm {
-                            pattern: Pattern::Variant(vname.clone(), abinds),
+                            pattern: Pattern::Variant(vname.clone(), Pattern::bindings(abinds)),
                             guard: None,
                             body: ArmBody::Expr(inner),
                             span,
@@ -9169,7 +9535,7 @@ impl Checker {
                                 .unwrap()
                         };
                         Arm {
-                            pattern: Pattern::Variant(vname.clone(), binds),
+                            pattern: Pattern::Variant(vname.clone(), Pattern::bindings(binds)),
                             guard: None,
                             body: ArmBody::Expr(body),
                             span,
@@ -9347,7 +9713,7 @@ impl Checker {
                                 )
                             };
                             Arm {
-                                pattern: Pattern::Variant(vname.clone(), binds),
+                                pattern: Pattern::Variant(vname.clone(), Pattern::bindings(binds)),
                                 guard: None,
                                 body: ArmBody::Expr(body),
                                 span,
@@ -12287,14 +12653,60 @@ impl Checker {
                     self.check_pure_expr(arg, fname, pure_keys);
                 }
             }
-            ExprKind::Unary(_, inner)
-            | ExprKind::Try(inner)
-            | ExprKind::Field(inner, _)
-            | ExprKind::Await(inner) => {
+            ExprKind::Unary(_, inner) | ExprKind::Try(inner) | ExprKind::Await(inner) => {
                 if matches!(e.kind, ExprKind::Await(_)) {
                     self.err(e.span, "E102", format!("`pure fn {fname}` cannot `await`"));
                 }
                 self.check_pure_expr(inner, fname, pure_keys);
+            }
+            ExprKind::Field(inner, method) => {
+                // Closure59-a: taking a method as a value
+                // hands its effect to the caller, exactly
+                // like taking a function as a value. The
+                // recorded selection distinguishes a bound
+                // method from a plain field read.
+                if let Some(key) = self
+                    .overload_call_keys
+                    .get(&(e.span.line, e.span.col))
+                    .cloned()
+                {
+                    if !pure_keys.contains(&key) {
+                        self.err(
+                            e.span,
+                            "E102",
+                            format!(
+                                "`pure fn {fname}` cannot take method `{method}` as a value, which is not declared `pure`"
+                            ),
+                        );
+                    }
+                }
+                self.check_pure_expr(inner, fname, pure_keys);
+            }
+            ExprKind::Qualified(parts) => {
+                // Closure59-a: an associated function taken
+                // as a value, judged by its recorded
+                // selection (a unit variant/constant has
+                // none and stays allowed).
+                if let Some(key) = self
+                    .overload_call_keys
+                    .get(&(e.span.line, e.span.col))
+                    .cloned()
+                {
+                    if !pure_keys.contains(&key) {
+                        self.err(
+                            e.span,
+                            "E102",
+                            format!(
+                                "`pure fn {fname}` cannot take `{}` as a value, which is not declared `pure`",
+                                parts
+                                    .iter()
+                                    .map(|part| fn_display_name(part))
+                                    .collect::<Vec<_>>()
+                                    .join("::")
+                            ),
+                        );
+                    }
+                }
             }
             ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
                 self.check_pure_expr(a, fname, pure_keys);
@@ -14612,6 +15024,274 @@ impl Checker {
         }
     }
 
+    /// Closure59-a: a bound method value (`let f = p.get;`),
+    /// the remainder named in closure58-a. Resolves the
+    /// method a field-position name denotes, without a call:
+    /// inherent/trait/extension/class methods, `dyn`
+    /// dispatch, and trait-bound methods. `Ok(sig)` is the
+    /// bound signature (receiver first); `Err(message)` is a
+    /// clean diagnostic for a method that exists but cannot
+    /// be a value yet; `None` means no such method (the
+    /// caller reports the missing field as before, or the
+    /// builtin-method diagnostic).
+    pub(crate) fn method_value_sig(
+        &mut self,
+        base_ty: &Type,
+        method: &str,
+        expected: Option<&Type>,
+    ) -> Option<Result<(String, String, FnSig), String>> {
+        let derefed = base_ty.deref();
+        if let Type::Dyn(trait_name, dyn_binds) = &derefed {
+            let sig = self.dyn_method_sig(trait_name, dyn_binds, method)?;
+            let owner = self
+                .trait_method_owner(trait_name, method)
+                .map(|(o, _, _)| o)
+                .unwrap_or_else(|| trait_name.clone());
+            if sig.params.is_empty() {
+                return Some(Err(format!(
+                    "`{method}` is an associated function of trait `{trait_name}`; it has no receiver to bind"
+                )));
+            }
+            return Some(Ok((owner.clone(), format!("{owner}${method}"), sig)));
+        }
+        if let Type::Param(pname) = &derefed {
+            let bound = self
+                .current_type_params
+                .iter()
+                .find(|(n, _)| n == pname)
+                .and_then(|(_, b)| b.clone())?;
+            let (trait_name, tdecl, m) = self.bound_method(&bound, method)?;
+            if m.params
+                .first()
+                .map(|(n, _, _)| n != "self")
+                .unwrap_or(true)
+            {
+                return Some(Err(format!(
+                    "`{method}` is an associated function of trait `{trait_name}`; it has no receiver to bind"
+                )));
+            }
+            if !m.type_params.is_empty() && expected.is_none() {
+                return Some(Err(format!(
+                    "generic method `{method}` used as a value needs an expected fn type; annotate the binding"
+                )));
+            }
+            let raw = self.trait_method_sig(&tdecl, &m);
+            let mut subst: HashMap<String, Type> = HashMap::new();
+            subst.insert("Self".to_string(), Type::Param(pname.clone()));
+            self.bound_assoc_subst(&bound, pname, &trait_name, &mut subst);
+            let sig = FnSig {
+                params: raw.params.iter().map(|t| subst_type(t, &subst)).collect(),
+                ret: subst_type(&raw.ret, &subst),
+                is_async: raw.is_async,
+            };
+            return Some(Ok((
+                trait_name.clone(),
+                format!("{trait_name}${method}"),
+                sig,
+            )));
+        }
+        let owner = match &derefed {
+            Type::Named(n) => n.clone(),
+            other => Self::type_owner_name(other)?,
+        };
+        let candidates: Vec<(String, String, bool)> = self
+            .method_candidates(&owner, method)
+            .into_iter()
+            .filter(|(_, _, has_self)| *has_self)
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        let expected_params: Option<Vec<Type>> = match expected {
+            Some(Type::Fn(_, params, _)) => Some(params.clone()),
+            _ => None,
+        };
+        if candidates.len() > 1 && expected_params.is_none() {
+            // A single non-generic candidate beside generic
+            // fallbacks still fixes the type.
+            let concrete: Vec<_> = candidates
+                .iter()
+                .filter(|(_, key, _)| !self.generic_fns.contains_key(key))
+                .collect();
+            if concrete.len() != 1 {
+                return Some(Err(format!(
+                    "overloaded method `{method}` used as a value needs an expected fn type; annotate the binding"
+                )));
+            }
+        }
+        if candidates.len() == 1
+            && self.generic_fns.contains_key(&candidates[0].1)
+            && expected_params.is_none()
+        {
+            return Some(Err(format!(
+                "generic method `{method}` used as a value needs an expected fn type; annotate the binding"
+            )));
+        }
+        let arg_tys: Vec<Option<Type>> = expected_params
+            .as_ref()
+            .map(|ps| ps.iter().cloned().map(Some).collect())
+            .unwrap_or_default();
+        let (decl_owner, sig, key) = self.method_sig_for_args(&owner, method, &arg_tys)?;
+        Some(Ok((decl_owner, key, sig)))
+    }
+
+    /// Type of a bound method value, with the diagnostics a
+    /// direct call would produce (visibility, deprecation,
+    /// receiver mutability). `None` when `field` is not a
+    /// method of the receiver type.
+    fn check_method_value(
+        &mut self,
+        span: Span,
+        base: &Expr,
+        base_ty: &Type,
+        field: &str,
+        expected: Option<&Type>,
+    ) -> Option<Type> {
+        let resolved = self.method_value_sig(base_ty, field, expected)?;
+        let (decl_owner, key, sig) = match resolved {
+            Ok(v) => v,
+            Err(message) => {
+                self.err(span, "E102", message);
+                return Some(Type::Error);
+            }
+        };
+        if field == "drop" {
+            self.err(
+                span,
+                "E102",
+                format!(
+                    "`{decl_owner}::drop` is a destructor and runs automatically when the value leaves scope; it cannot be used as a value"
+                ),
+            );
+            return Some(Type::Error);
+        }
+        if let Some(decl) = self.method_decl_by_key.get(&key).cloned() {
+            self.check_visibility(
+                span,
+                decl.vis.unwrap_or(crate::ast::Visibility::Public),
+                &decl_owner,
+                &format!("method `{field}`"),
+            );
+            if decl.variadic {
+                self.err(
+                    span,
+                    "E102",
+                    format!(
+                        "variadic method `{field}` cannot be used as a value yet; wrap it in a closure"
+                    ),
+                );
+                return Some(Type::Error);
+            }
+        }
+        if sig.is_async {
+            self.err(
+                span,
+                "E102",
+                format!(
+                    "async method `{field}` cannot be used as a value yet; wrap it in an async closure"
+                ),
+            );
+            return Some(Type::Error);
+        }
+        let Some(self_ty) = sig.params.first().cloned() else {
+            return Some(Type::Error);
+        };
+        match &self_ty {
+            Type::Ref(true, _) => {
+                self.check_mutable_base(
+                    span,
+                    base,
+                    base_ty,
+                    &format!("bind `&mut self` method `{field}`"),
+                    false,
+                );
+            }
+            Type::Ref(false, _) => {}
+            _ => {
+                self.err(
+                    span,
+                    "E102",
+                    format!(
+                        "method `{field}` takes `self` by value, so it cannot be bound as a value (each call would consume the receiver); wrap it in a closure"
+                    ),
+                );
+                return Some(Type::Error);
+            }
+        }
+        if field == "clone"
+            && self
+                .trait_impls
+                .contains(&("Clone".to_string(), decl_owner.clone()))
+        {
+            self.check_trait_bound(span, &base_ty.deref(), "Clone", "Self");
+        }
+        self.check_deprecated(span, &key, &format!("method `{decl_owner}::{field}`"));
+        // Closure58-a trait-annotation rule, applied to
+        // binding the method as a value.
+        let mut trait_keys: Vec<String> = self
+            .trait_impls
+            .iter()
+            .filter(|(_, ty)| {
+                ty == &decl_owner
+                    || ty
+                        == &match base_ty.deref() {
+                            Type::Named(n) => n,
+                            other => Self::type_owner_name(&other).unwrap_or_default(),
+                        }
+            })
+            .filter_map(|(tr, _)| {
+                self.trait_method_owner(tr, field)
+                    .map(|(o, _, _)| format!("{o}${field}"))
+            })
+            .filter(|tk| tk != &key)
+            .collect();
+        trait_keys.sort();
+        trait_keys.dedup();
+        if !self.deprecated.contains_key(&key) {
+            for tk in trait_keys {
+                let display = tk.replace('$', "::");
+                self.check_deprecated(span, &tk, &format!("method `{display}`"));
+            }
+        }
+        // Closure59-a: a generic method bound under an
+        // expected fn type records its instantiation at
+        // this span, exactly as a direct generic call
+        // does; the YIR wrapper body is a call at the same
+        // span and lowers the mangled instantiation
+        // (without this it lowered the template twice and
+        // the assembler rejected a duplicate label).
+        if let Some(decl) = self.generic_fns.get(&key).cloned() {
+            if let Some(Type::Fn(_, exp_params, exp_ret)) = expected {
+                let mut subst: HashMap<String, Type> = HashMap::new();
+                for (pattern, actual) in sig.params.iter().skip(1).zip(exp_params.iter()) {
+                    Self::unify(pattern, actual, &mut subst);
+                }
+                Self::unify(&sig.ret, exp_ret, &mut subst);
+                if decl.type_params.iter().all(|(n, _)| subst.contains_key(n)) {
+                    let arg_tys: Vec<Type> = decl
+                        .type_params
+                        .iter()
+                        .map(|(n, _)| subst[n].clone())
+                        .collect();
+                    self.call_instantiations
+                        .insert((span.line, span.col, key.clone()), (key.clone(), arg_tys));
+                }
+            }
+        }
+        self.overload_call_keys.insert((span.line, span.col), key);
+        let params: Vec<Type> = match expected {
+            // A generic method bound under an expected fn
+            // type takes that type exactly.
+            Some(Type::Fn(_, ps, _)) if sig.params.iter().any(type_contains_param) => ps.clone(),
+            _ => sig.params.iter().skip(1).cloned().collect(),
+        };
+        let ret = match expected {
+            Some(Type::Fn(_, _, r)) if type_contains_param(&sig.ret) => (**r).clone(),
+            _ => sig.ret.clone(),
+        };
+        Some(Type::Fn(false, params, Box::new(ret)))
+    }
+
     /// Read type of `base.field`: a real field, or a computed
     /// property's getter return type. A setter-only property is
     /// write-only and reading it is E104.
@@ -15048,6 +15728,19 @@ impl Checker {
         }
     }
 
+    /// Closure58-a: borrowed check with a sibling type
+    /// hint for the forms that need one (`x == Option::None`
+    /// infers the `None` from `x`). Places keep the plain
+    /// borrowed path; only a non-place form can need a hint.
+    fn check_expr_borrowed_hint(&mut self, e: &Expr, hint: Option<&Type>) -> Type {
+        match &e.kind {
+            ExprKind::Name(_) | ExprKind::Field(..) | ExprKind::Index(..) => {
+                self.check_expr_borrowed(e)
+            }
+            _ => self.check_expr(e, hint),
+        }
+    }
+
     pub fn check_expr(&mut self, e: &Expr, expected: Option<&Type>) -> Type {
         let discarded = std::mem::take(&mut self.discard_stmt);
         match &e.kind {
@@ -15139,6 +15832,51 @@ impl Checker {
                         }
                     }
                 }
+                // Closure58-a: a function name is a value
+                // even without an expected `fn` type:
+                // `let f = inc;` used to draw "unknown name
+                // `inc`" (and leak the mangled
+                // `$local$0$inc` for a local function),
+                // although `apply(inc, x)` and an annotated
+                // binding already worked. A single
+                // non-generic declaration fixes the type;
+                // an overloaded or generic name gets that
+                // diagnostic by name instead.
+                if self.lookup(name).is_none()
+                    && !matches!(expected, Some(Type::Fn(..)))
+                    && (self.fns.contains_key(name) || self.overloads.contains_key(name))
+                {
+                    if self.overloads.contains_key(name) {
+                        self.err(
+                            e.span,
+                            "E102",
+                            format!(
+                                "overloaded function `{}` used as a value needs an expected fn type; annotate the binding, as in `let f: fn(Int) -> Int = {};`",
+                                fn_display_name(name),
+                                fn_display_name(name)
+                            ),
+                        );
+                        return Type::Error;
+                    }
+                    if self.generic_fns.contains_key(name) {
+                        self.err(
+                            e.span,
+                            "E102",
+                            format!(
+                                "generic function `{}` cannot be used as a value",
+                                fn_display_name(name)
+                            ),
+                        );
+                        return Type::Error;
+                    }
+                    if let Some(sig) = self.fns.get(name).cloned() {
+                        return Type::Fn(
+                            sig.is_async,
+                            sig.params.clone(),
+                            Box::new(sig.ret.clone()),
+                        );
+                    }
+                }
                 self.check_name(e.span, name, true)
             }
             ExprKind::Lambda { params, ret, body } => {
@@ -15222,7 +15960,7 @@ impl Checker {
                 self.check_expr(inner, expected)
             }
             ExprKind::Qualified(parts) => {
-                self.check_qualified(e.span, parts, &[], expected, discarded)
+                self.check_qualified(e.span, parts, &[], expected, discarded, true)
             }
             ExprKind::Unary(op, inner) => self.check_unary(e.span, *op, inner, expected),
             ExprKind::Binary(op, lhs, rhs) => self.check_binary(e.span, *op, lhs, rhs),
@@ -15286,6 +16024,28 @@ impl Checker {
             }
             ExprKind::Field(base, field) => {
                 let bt = self.check_expr_borrowed(base);
+                // Closure59-a: `let f = p.get;` binds the
+                // method when no field/property of that
+                // name exists (a real field or property
+                // keeps its meaning).
+                if self.readable_field_type(&bt, field).is_none()
+                    && self.property_sig(&bt, field, true).is_none()
+                    && !self.is_super_base(base)
+                {
+                    if let Some(ty) = self.check_method_value(e.span, base, &bt, field, expected) {
+                        return ty;
+                    }
+                    if self.guess_method_type(&bt.deref(), field, &[]).is_some() {
+                        self.err(
+                            e.span,
+                            "E102",
+                            format!(
+                                "builtin method `{field}` cannot be used as a value yet; wrap it in a closure"
+                            ),
+                        );
+                        return Type::Error;
+                    }
+                }
                 let ft = self.field_type(e.span, &bt, field);
                 // A computed property read is a getter call returning
                 // a fresh owned value: it neither moves the root nor
@@ -15496,7 +16256,15 @@ impl Checker {
                     });
                 let concrete_name = if let Some(param_names) = generic_params {
                     match expected {
-                        Some(Type::Named(n)) if n.starts_with(&format!("{name}$")) => n.clone(),
+                        Some(Type::Named(n)) if n.starts_with(&format!("{name}$")) => {
+                            if let Some((base, arg_tys)) = generic_instance(n) {
+                                if base == *name && Self::type_is_complete(&Type::Named(n.clone()))
+                                {
+                                    self.instantiate_named(name, &arg_tys, e.span);
+                                }
+                            }
+                            n.clone()
+                        }
                         _ => {
                             let patterns: Vec<Option<Type>> = if let Some(tpl) =
                                 self.struct_templates.get(name).cloned()
@@ -15780,7 +16548,19 @@ impl Checker {
                         }
                     };
                 }
-                let first = self.check_expr(&elems[0], expected_elem.as_ref());
+                // Closure58-a: `[Option::None, Option::Some(1)]`
+                // infers from the later element, exactly as
+                // the reversed order already did.
+                let sibling_elem = if expected_elem.is_none() && self.expr_needs_hint(&elems[0]) {
+                    // Closure59-a: elements may jointly fix
+                    // the type (`[Result::Ok(1),
+                    // Result::Err("e")]`).
+                    self.sibling_merged_type(elems.iter())
+                } else {
+                    None
+                };
+                let first_expected = expected_elem.clone().or(sibling_elem);
+                let first = self.check_expr(&elems[0], first_expected.as_ref());
                 if self.contains_ref(&first) {
                     self.err(e.span, "E203", "a list cannot store borrowed values");
                 }
@@ -15814,11 +16594,28 @@ impl Checker {
             ExprKind::If(cond, then, els) => {
                 let ct = self.check_expr(cond, Some(&Type::Bool));
                 self.expect_type(cond.span, &Type::Bool, &ct, "if condition");
+                // Closure58-a: a branch that needs an
+                // expected type (`Option::None`, `[]`, …)
+                // takes it from the sibling branch when the
+                // context provides none, in either order.
+                let sibling = if expected.is_none()
+                    && (self.block_needs_hint(then) || self.block_needs_hint(els))
+                {
+                    self.sibling_merged_type(
+                        [then.tail.as_deref(), els.tail.as_deref()]
+                            .into_iter()
+                            .flatten(),
+                    )
+                } else {
+                    None
+                };
+                let then_expected = expected.cloned().or_else(|| sibling.clone());
+                let else_expected = expected.cloned().or(sibling);
                 let before = self.snapshot_moved();
-                let tt = self.check_block(then, expected);
+                let tt = self.check_block(then, then_expected.as_ref());
                 let after_then = self.snapshot_moved();
                 self.restore_moved(&before);
-                let et = self.check_block(els, expected);
+                let et = self.check_block(els, else_expected.as_ref());
                 let after_else = self.snapshot_moved();
                 self.merge_moved(&after_then, &after_else);
                 self.branch_result(e.span, tt, et, "if branches")
@@ -15991,8 +16788,19 @@ impl Checker {
             self.check_deprecated(span, name, &format!("const `{name}`"));
             return ty;
         }
+        // Closure58-a: an internal `$…` name (the
+        // `$coalesce`/`$safe` desugaring bindings when
+        // their scrutinee already errored) must never
+        // leak as a secondary "unknown name"; the
+        // primary diagnostic has already been reported.
+        // A mangled local-function name displays under
+        // its written name.
+        let display = fn_display_name(name);
+        if display.starts_with('$') {
+            return Type::Error;
+        }
         let hint = self.name_hint(name);
-        self.err(span, "E101", format!("unknown name `{name}`{hint}"));
+        self.err(span, "E101", format!("unknown name `{display}`{hint}"));
         Type::Error
     }
 
@@ -16130,8 +16938,14 @@ impl Checker {
                 // struct passes `&[]` as the allowed-field
                 // list). Place expressions keep the borrowed
                 // check so `&x` still does not move `x`.
-                let t = match (expected, &inner.kind) {
-                    (Some(Type::Ref(_, inner_ty)), ExprKind::ListLit(_)) => {
+                // Closure59-a: same propagation for any
+                // hint-needing inner (`&MyOpt::None` as an
+                // `eq` argument, `&Option::None`, …).
+                let t = match expected {
+                    Some(Type::Ref(_, inner_ty))
+                        if matches!(inner.kind, ExprKind::ListLit(_))
+                            || self.expr_needs_hint(inner) =>
+                    {
                         self.check_expr(inner, Some(inner_ty))
                     }
                     _ => self.check_expr_borrowed(inner),
@@ -16328,8 +17142,19 @@ impl Checker {
                 Type::Bool
             }
             BinOp::Eq | BinOp::NotEq => {
-                let lt = self.check_expr_borrowed(lhs);
-                let rt = self.check_expr_borrowed(rhs);
+                // Closure58-a: `x == Option::None` /
+                // `xs == []` (either order) infer the
+                // hint-needing side from its sibling.
+                let sibling = if self.expr_needs_hint(lhs) || self.expr_needs_hint(rhs) {
+                    self.sibling_merged_type([lhs, rhs].into_iter())
+                        .map(|t| t.deref())
+                } else {
+                    None
+                };
+                let lhs_hint = sibling.clone();
+                let rhs_hint = sibling;
+                let lt = self.check_expr_borrowed_hint(lhs, lhs_hint.as_ref());
+                let rt = self.check_expr_borrowed_hint(rhs, rhs_hint.as_ref());
                 let (ld, rd) = (lt.deref(), rt.deref());
                 if ld != rd && ld != Type::Error && rd != Type::Error {
                     self.err(
@@ -16454,6 +17279,7 @@ impl Checker {
         args: &[Expr],
         expected: Option<&Type>,
         discarded: bool,
+        as_value: bool,
     ) -> Type {
         if parts.len() != 2 {
             self.err(span, "E101", format!("unknown name `{}`", parts.join("::")));
@@ -16551,6 +17377,18 @@ impl Checker {
                         ret: subst_type(&raw.ret, &subst),
                         is_async: raw.is_async,
                     };
+                    let key = format!("{bound}${variant}");
+                    self.overload_call_keys
+                        .insert((span.line, span.col), key.clone());
+                    self.check_deprecated(span, &key, &format!("function `{bound}::{variant}`"));
+                    if as_value {
+                        // Closure59-a: `T::assoc` as a value.
+                        return Type::Fn(
+                            sig.is_async,
+                            sig.params.clone(),
+                            Box::new(sig.ret.clone()),
+                        );
+                    }
                     if args.len() != sig.params.len() {
                         self.err(
                             span,
@@ -16568,11 +17406,7 @@ impl Checker {
                     for arg in args.iter().skip(sig.params.len()) {
                         self.check_expr(arg, None);
                     }
-                    let key = format!("{bound}${variant}");
                     self.note_pure_args(&key, args, 0);
-                    self.overload_call_keys
-                        .insert((span.line, span.col), key.clone());
-                    self.check_deprecated(span, &key, &format!("function `{bound}::{variant}`"));
                     self.check_must_use(span, &key, &format!("`{bound}::{variant}`"), discarded);
                     return self.call_result(&sig);
                 }
@@ -16652,6 +17486,26 @@ impl Checker {
         }
         match (owner.as_str(), variant.as_str()) {
             ("Option", "Some") => {
+                if as_value {
+                    // Closure59-a: constructor as a value,
+                    // fixed by the expected fn type.
+                    return match expected {
+                        Some(Type::Fn(false, params, ret))
+                            if params.len() == 1
+                                && matches!(&**ret, Type::Option(t) if **t == params[0]) =>
+                        {
+                            expected.cloned().unwrap()
+                        }
+                        _ => {
+                            self.err(
+                                span,
+                                "E102",
+                                "constructor `Option::Some` used as a value needs an expected fn type; annotate the binding",
+                            );
+                            Type::Error
+                        }
+                    };
+                }
                 let inner_expected = match expected {
                     Some(Type::Option(t)) => Some((**t).clone()),
                     _ => None,
@@ -16692,6 +17546,28 @@ impl Checker {
                 }
             }
             ("Result", "Ok") | ("Result", "Err") => {
+                if as_value {
+                    return match expected {
+                        Some(Type::Fn(false, params, ret))
+                            if params.len() == 1
+                                && matches!(&**ret, Type::Result(a, b)
+                                    if (variant == "Ok" && **a == params[0])
+                                        || (variant == "Err" && **b == params[0])) =>
+                        {
+                            expected.cloned().unwrap()
+                        }
+                        _ => {
+                            self.err(
+                                span,
+                                "E102",
+                                format!(
+                                    "constructor `Result::{variant}` used as a value needs an expected fn type; annotate the binding"
+                                ),
+                            );
+                            Type::Error
+                        }
+                    };
+                }
                 let (ok_expected, err_expected) = match expected {
                     Some(Type::Result(a, b)) => (Some((**a).clone()), Some((**b).clone())),
                     _ => (None, None),
@@ -16758,7 +17634,46 @@ impl Checker {
                         .into_iter()
                         .filter(|(_, _, hs)| !*hs)
                         .collect();
-                    if assoc_candidates.len() > 1 {
+                    if assoc_candidates.len() > 1 && as_value {
+                        // Closure59-a: choose by the expected
+                        // fn type; without one it is ambiguous.
+                        let chosen = match expected {
+                            Some(Type::Fn(_, params, ret)) => assoc_candidates
+                                .iter()
+                                .find(|(_, k, _)| {
+                                    self.fns.get(k).is_some_and(|sig| {
+                                        sig.params.len() == params.len()
+                                            && sig
+                                                .params
+                                                .iter()
+                                                .zip(params.iter())
+                                                .all(|(sp, ep)| self.type_accepts(sp, ep))
+                                            && self.type_accepts(ret, &sig.ret)
+                                    })
+                                })
+                                .cloned(),
+                            _ => None,
+                        };
+                        match chosen {
+                            Some((chosen_owner, chosen_key, _)) => {
+                                decl_owner = chosen_owner;
+                                key = chosen_key;
+                                has_self = false;
+                                self.overload_call_keys
+                                    .insert((span.line, span.col), key.clone());
+                            }
+                            None => {
+                                self.err(
+                                    span,
+                                    "E102",
+                                    format!(
+                                        "overloaded associated function `{owner}::{variant}` used as a value needs an expected fn type; annotate the binding"
+                                    ),
+                                );
+                                return Type::Error;
+                            }
+                        }
+                    } else if assoc_candidates.len() > 1 {
                         match self.choose_method_overload(span, owner, variant, args, 0) {
                             Some((chosen, chosen_owner)) => {
                                 key = chosen;
@@ -16802,20 +17717,63 @@ impl Checker {
                         }
                     }
                     self.check_deprecated(span, &key, &format!("function `{owner}::{variant}`"));
-                    self.check_must_use(span, &key, &format!("`{owner}::{variant}`"), discarded);
+                    if !as_value {
+                        self.check_must_use(
+                            span,
+                            &key,
+                            &format!("`{owner}::{variant}`"),
+                            discarded,
+                        );
+                    }
+                    if as_value
+                        && self
+                            .method_decl_by_key
+                            .get(&key)
+                            .is_some_and(|decl| decl.variadic)
+                    {
+                        self.err(
+                            span,
+                            "E102",
+                            format!(
+                                "variadic associated function `{owner}::{variant}` cannot be used as a value yet; wrap it in a closure"
+                            ),
+                        );
+                        return Type::Error;
+                    }
                     if has_self {
                         self.err(
                             span,
                             "E102",
-                            format!("`{owner}::{variant}` is a method; call it on a value"),
+                            format!(
+                                "`{owner}::{variant}` is a method; call it on a value or bind it from a value (`let f = value.{variant};`)"
+                            ),
                         );
+                        if as_value {
+                            return Type::Error;
+                        }
                     }
                     let sig = self.fns.get(&key).cloned().unwrap();
                     // Associated function on a generic type: infer
                     // the owner's type arguments (below). An async
                     // associated fn's expected type is `Task<Owner<..>>`.
+                    let expected_fn: Option<(Vec<Type>, Type)> = if as_value {
+                        match expected {
+                            Some(Type::Fn(_, ps, r)) => Some((ps.clone(), (**r).clone())),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
                     let expected_owned;
-                    let expected = if sig.is_async {
+                    let expected = if as_value {
+                        // Closure59-a: the expected fn type's
+                        // return type fixes the owner instance.
+                        expected_owned = match expected {
+                            Some(Type::Fn(_, _, ret)) => Some((**ret).clone()),
+                            _ => None,
+                        };
+                        expected_owned.as_ref()
+                    } else if sig.is_async {
                         expected_owned = match expected {
                             Some(Type::Named(n)) => Self::task_elem(n),
                             _ => None,
@@ -16845,6 +17803,11 @@ impl Checker {
                     if subst.len() < tpl_params.len() {
                         if let Some(exp) = expected {
                             Self::unify(&sig.ret, exp, &mut subst);
+                        }
+                    }
+                    if let Some((params, _)) = &expected_fn {
+                        for (pattern, actual) in sig.params.iter().zip(params.iter()) {
+                            Self::unify(pattern, actual, &mut subst);
                         }
                     }
                     let mut prechecked: Option<Vec<Type>> = None;
@@ -16914,6 +17877,31 @@ impl Checker {
                                 .insert((span.line, span.col), concrete);
                         }
                     }
+                    if as_value {
+                        // Closure59-a: associated function as
+                        // a value. A generic one takes the
+                        // expected fn type exactly.
+                        if type_contains_param(&sig.ret)
+                            || sig.params.iter().any(type_contains_param)
+                        {
+                            if let Some((params, ret)) = expected_fn {
+                                return Type::Fn(sig.is_async, params, Box::new(ret));
+                            }
+                            self.err(
+                                span,
+                                "E102",
+                                format!(
+                                    "generic associated function `{owner}::{variant}` used as a value needs an expected fn type; annotate the binding"
+                                ),
+                            );
+                            return Type::Error;
+                        }
+                        return Type::Fn(
+                            sig.is_async,
+                            sig.params.clone(),
+                            Box::new(sig.ret.clone()),
+                        );
+                    }
                     if type_contains_param(&sig.ret) || sig.params.iter().any(type_contains_param) {
                         self.err(
                             span,
@@ -16954,8 +17942,48 @@ impl Checker {
                 // Enum variant, possibly generic: infer the concrete
                 // instantiation from the expected type or the payload.
                 let mut prechecked: Option<Vec<Type>> = None;
+                // Closure59-a: the expected type may arrive
+                // through a borrow (`a == MyOpt::None` passes
+                // `&MyOpt<Int>` to `eq`).
+                let expected_deref;
+                let expected = match expected {
+                    Some(Type::Ref(_, inner)) => {
+                        expected_deref = (**inner).clone();
+                        Some(&expected_deref)
+                    }
+                    other => other,
+                };
+                let expected_ret_named: Option<String> = match expected {
+                    Some(Type::Fn(_, _, ret)) if as_value => match &**ret {
+                        Type::Named(n) => Some(n.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
                 let concrete_owner = match expected {
+                    Some(Type::Fn(_, _, _))
+                        if as_value
+                            && expected_ret_named.as_ref().is_some_and(|n| {
+                                n == owner || n.starts_with(&format!("{owner}$"))
+                            }) =>
+                    {
+                        let n = expected_ret_named.clone().unwrap();
+                        if let Some((base, arg_tys)) = generic_instance(&n) {
+                            if base == *owner && Self::type_is_complete(&Type::Named(n.clone())) {
+                                self.instantiate_named(owner, &arg_tys, span);
+                            }
+                        }
+                        n
+                    }
                     Some(Type::Named(n)) if n == owner || n.starts_with(&format!("{owner}$")) => {
+                        // Closure59-a: a sibling-supplied
+                        // hint may name an instance nothing
+                        // has instantiated yet.
+                        if let Some((base, arg_tys)) = generic_instance(n) {
+                            if base == *owner && Self::type_is_complete(&Type::Named(n.clone())) {
+                                self.instantiate_named(owner, &arg_tys, span);
+                            }
+                        }
                         n.clone()
                     }
                     _ if self.enum_templates.contains_key(owner) => {
@@ -17045,6 +18073,33 @@ impl Checker {
                     match info.variants.iter().find(|(n, _)| n == variant) {
                         Some((_, payload)) => {
                             let payload = payload.clone();
+                            if as_value && !payload.is_empty() {
+                                // Closure59-a: variant
+                                // constructor as a value, fixed
+                                // by the expected fn type.
+                                return match expected {
+                                    Some(Type::Fn(false, params, ret))
+                                        if params.len() == payload.len()
+                                            && matches!(&**ret, Type::Named(n) if n == &concrete_owner)
+                                            && params
+                                                .iter()
+                                                .zip(payload.iter())
+                                                .all(|(a, b)| self.type_accepts(b, a)) =>
+                                    {
+                                        expected.cloned().unwrap()
+                                    }
+                                    _ => {
+                                        self.err(
+                                            span,
+                                            "E102",
+                                            format!(
+                                                "constructor `{owner}::{variant}` used as a value needs an expected fn type; annotate the binding"
+                                            ),
+                                        );
+                                        Type::Error
+                                    }
+                                };
+                            }
                             if args.len() != payload.len() {
                                 self.err(
                                     span,
@@ -18197,7 +19252,7 @@ impl Checker {
             return self.check_method_ex(span, base, method, args, discarded, expected, None);
         }
         if let ExprKind::Qualified(parts) = &callee.kind {
-            return self.check_qualified(span, parts, args, expected, discarded);
+            return self.check_qualified(span, parts, args, expected, discarded, false);
         }
         self.check_simultaneous_borrows(span, &args.iter().collect::<Vec<_>>());
         if let ExprKind::Name(name) = &callee.kind {
@@ -19116,7 +20171,13 @@ impl Checker {
                 .get(key)
                 .map(|d| d.variadic)
                 .unwrap_or(false);
-            let mut score: i64 = 0;
+            // Closure59-a: a candidate declared on the
+            // receiver's exact generic instance beats
+            // template/other-instance candidates when the
+            // argument itself needs a hint (`a == MyOpt::None`
+            // scored every `eq` candidate 0 and reported a
+            // spurious ambiguity).
+            let mut score: i64 = if decl_owner == owner { 1 } else { 0 };
             let mut ok = true;
             for (arg, (guess, pty)) in args.iter().zip(guesses.iter().zip(params.iter())) {
                 let variadic_marker = matches!(
@@ -19669,6 +20730,38 @@ impl Checker {
             self.note_pure_args(&key, args, 1);
             self.check_deprecated(span, &key, &format!("method `{decl_owner}::{method}`"));
             self.check_must_use(span, &key, &format!("`{decl_owner}::{method}`"), discarded);
+            // Closure58-a: an annotation on the trait
+            // method declaration governs a concrete call
+            // too, not only `dyn`/bound dispatch: a
+            // `@must_use`/`@deprecated` trait method whose
+            // implementation carried no annotation could
+            // be discarded / used freely through the
+            // concrete type. The implementation's own
+            // annotation, when present, is the one
+            // reported (no double diagnostic).
+            {
+                let mut trait_keys: Vec<String> = self
+                    .trait_impls
+                    .iter()
+                    .filter(|(_, ty)| ty == &decl_owner || ty == &owner)
+                    .filter_map(|(tr, _)| {
+                        self.trait_method_owner(tr, method)
+                            .map(|(o, _, _)| format!("{o}${method}"))
+                    })
+                    .filter(|tk| tk != &key)
+                    .collect();
+                trait_keys.sort();
+                trait_keys.dedup();
+                for tk in trait_keys {
+                    let display = tk.replace('$', "::");
+                    if !self.deprecated.contains_key(&key) {
+                        self.check_deprecated(span, &tk, &format!("method `{display}`"));
+                    }
+                    if !self.must_use.contains(&key) {
+                        self.check_must_use(span, &tk, &format!("`{display}`"), discarded);
+                    }
+                }
+            }
             let raw = self.fns.get(&key).cloned().unwrap();
             // Generic method (`fn wrap<T>(...)`): infer the
             // method's type arguments from the call arguments,
@@ -20500,15 +21593,28 @@ impl Checker {
                                 ),
                             );
                         }
-                        if let Some(b) = names.first() {
-                            if b != "_" {
-                                bindings.push((b.clone(), Type::Named(vname.clone())));
-                            }
+                        // Closure59-a: the payload is a
+                        // sub-pattern against the narrowed
+                        // class type.
+                        let mut sub_wild = names.is_empty();
+                        if let Some(sub) = names.first() {
+                            let mut sub_covered = HashSet::new();
+                            let mut wild = false;
+                            bindings.extend(self.pattern_bindings(
+                                span,
+                                sub,
+                                &Type::Named(vname.clone()),
+                                &mut sub_covered,
+                                &mut wild,
+                            ));
+                            sub_wild = wild;
                         }
-                        if self.is_subclass(&encoded, vname) {
-                            *has_wildcard = true;
-                        } else {
-                            covered.insert(format!("class:{vname}"));
+                        if sub_wild {
+                            if self.is_subclass(&encoded, vname) {
+                                *has_wildcard = true;
+                            } else {
+                                covered.insert(format!("class:{vname}"));
+                            }
                         }
                     }
                 } else {
@@ -20555,7 +21661,6 @@ impl Checker {
                                         );
                                     }
                                 }
-                                covered.insert(vname.clone());
                                 if names.len() != payload.len() {
                                     self.err(
                                         span,
@@ -20567,10 +21672,32 @@ impl Checker {
                                         ),
                                     );
                                 }
-                                for (b, pty) in names.iter().zip(payload.iter()) {
-                                    if b != "_" {
-                                        bindings.push((b.clone(), pty.clone()));
+                                // Closure59-a: recurse into
+                                // payload sub-patterns. The
+                                // variant counts as covered by
+                                // this arm only when every
+                                // sub-pattern is irrefutable;
+                                // joint coverage across arms
+                                // (`Some(Some(_))` +
+                                // `Some(None)` + `None`) is
+                                // decided by `patterns_cover`.
+                                let mut all_cover = names.len() == payload.len();
+                                for (sub, pty) in names.iter().zip(payload.iter()) {
+                                    let mut sub_covered = HashSet::new();
+                                    let mut sub_wild = false;
+                                    bindings.extend(self.pattern_bindings(
+                                        span,
+                                        sub,
+                                        pty,
+                                        &mut sub_covered,
+                                        &mut sub_wild,
+                                    ));
+                                    if !sub_wild {
+                                        all_cover = false;
                                     }
+                                }
+                                if all_cover {
+                                    covered.insert(vname.clone());
                                 }
                             }
                             None => {
@@ -21020,19 +22147,9 @@ impl Checker {
                 if !vs.iter().any(|(n, _)| n == variant) {
                     return None;
                 }
-                Some(CoverHead::Ctor(
-                    variant.to_string(),
-                    names
-                        .iter()
-                        .map(|n| {
-                            if n == "_" {
-                                Pattern::Wildcard
-                            } else {
-                                Pattern::Binding(n.clone())
-                            }
-                        })
-                        .collect(),
-                ))
+                // Closure59-a: payload sub-patterns
+                // participate in joint coverage.
+                Some(CoverHead::Ctor(variant.to_string(), names.clone()))
             }
             Pattern::Tuple(subs) => match ty {
                 Type::Tuple(ts) if subs.len() == ts.len() => {
@@ -21423,10 +22540,44 @@ impl Checker {
                 None => false,
             },
         };
+        // Closure58-a: `Option::None ?? 7` desugars to a
+        // match whose scrutinee needs a hint and whose
+        // `Some` arm returns the binding unchanged, so
+        // the fallback arm (or the match's own expected
+        // type) fixes the scrutinee as `Option<inner>`.
+        // The same shape written by hand
+        // (`match Option::None { Some(v) => v, None => 0 }`)
+        // infers identically.
+        let scrut_hint = if !borrowed && self.expr_needs_hint(scrutinee) && arms.len() == 2 {
+            let some_arm = arms.iter().find(|arm| {
+                matches!(&arm.pattern, Pattern::Variant(name, binds)
+                    if name == "Some" && binds.len() == 1
+                        && matches!(&binds[0], Pattern::Binding(bind)
+                            if matches!(&arm.body, ArmBody::Expr(e)
+                                if matches!(&e.kind, ExprKind::Name(n) if n == bind))))
+            });
+            let none_arm = arms.iter().find(|arm| {
+                matches!(&arm.pattern, Pattern::Variant(name, binds)
+                    if name == "None" && binds.is_empty())
+            });
+            match (some_arm, none_arm) {
+                (Some(_), Some(none_arm)) => expected
+                    .cloned()
+                    .or_else(|| match &none_arm.body {
+                        ArmBody::Expr(e) => self.guess_type(e),
+                        ArmBody::Block(b) => self.guess_block_type(b),
+                    })
+                    .filter(|t| *t != Type::Never && *t != Type::Error)
+                    .map(|inner| Type::Option(Box::new(inner))),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let st_raw = if borrowed {
             self.check_expr_borrowed(scrutinee)
         } else {
-            self.check_expr(scrutinee, None)
+            self.check_expr(scrutinee, scrut_hint.as_ref())
         };
         let st = st_raw.deref();
         let variants = self.variants_of(&st);
@@ -21442,6 +22593,18 @@ impl Checker {
         let mut int_intervals: Vec<(i128, i128)> = Vec::new();
         let mut result_ty: Option<Type> = None;
         let mut arm_states = Vec::new();
+        // Closure58-a: a first arm that needs a hint
+        // (`0 => Option::None, _ => Option::Some(2)`)
+        // takes it from a later arm, as later arms
+        // already took it from the first.
+        let sibling_hint = if expected.is_none() {
+            self.sibling_merged_type(arms.iter().filter_map(|arm| match &arm.body {
+                ArmBody::Expr(e) => Some(e),
+                ArmBody::Block(b) => b.tail.as_deref(),
+            }))
+        } else {
+            None
+        };
 
         for arm in arms {
             self.restore_moved(&guard_state);
@@ -21493,7 +22656,17 @@ impl Checker {
                 collect_int_intervals(&arm.pattern, min, max, false, &mut int_intervals);
             }
             guard_state = self.snapshot_moved();
-            let arm_expected = expected.cloned().or_else(|| result_ty.clone());
+            let arm_needs_hint = match &arm.body {
+                ArmBody::Expr(e) => self.expr_needs_hint(e),
+                ArmBody::Block(b) => self.block_needs_hint(b),
+            };
+            let arm_expected = expected.cloned().or_else(|| result_ty.clone()).or_else(|| {
+                if arm_needs_hint {
+                    sibling_hint.clone()
+                } else {
+                    None
+                }
+            });
             let arm_ty = match &arm.body {
                 ArmBody::Expr(e) => self.check_expr(e, arm_expected.as_ref()),
                 ArmBody::Block(b) => self.check_block(b, arm_expected.as_ref()),
@@ -21723,9 +22896,9 @@ fn pattern_bound_names(p: &Pattern, out: &mut HashSet<String>) {
         Pattern::Binding(n) => {
             out.insert(n.clone());
         }
-        Pattern::Variant(_, names) => {
-            for n in names {
-                out.insert(n.clone());
+        Pattern::Variant(_, subs) => {
+            for sub in subs {
+                pattern_bound_names(sub, out);
             }
         }
         Pattern::Tuple(subs) => {
@@ -21963,11 +23136,9 @@ pub fn collect_pattern_binding_names(pat: &Pattern, out: &mut Vec<String>) {
                 collect_pattern_binding_names(p, out);
             }
         }
-        Pattern::Variant(_, names) => {
-            for n in names {
-                if n != "_" {
-                    out.push(n.clone());
-                }
+        Pattern::Variant(_, subs) => {
+            for sub in subs {
+                collect_pattern_binding_names(sub, out);
             }
         }
         Pattern::At(n, inner) => {
@@ -22490,7 +23661,10 @@ fn derive_clone_value(value: Expr, ty: &Type, span: Span) -> Expr {
                     Box::new(value),
                     vec![
                         Arm {
-                            pattern: Pattern::Variant("Some".into(), vec!["$v".into()]),
+                            pattern: Pattern::Variant(
+                                "Some".into(),
+                                Pattern::bindings(vec!["$v".into()]),
+                            ),
                             guard: None,
                             body: ArmBody::Expr(some),
                             span,
@@ -22535,13 +23709,19 @@ fn derive_clone_value(value: Expr, ty: &Type, span: Span) -> Expr {
                     Box::new(value),
                     vec![
                         Arm {
-                            pattern: Pattern::Variant("Ok".into(), vec!["$v".into()]),
+                            pattern: Pattern::Variant(
+                                "Ok".into(),
+                                Pattern::bindings(vec!["$v".into()]),
+                            ),
                             guard: None,
                             body: ArmBody::Expr(ok_arm),
                             span,
                         },
                         Arm {
-                            pattern: Pattern::Variant("Err".into(), vec!["$e".into()]),
+                            pattern: Pattern::Variant(
+                                "Err".into(),
+                                Pattern::bindings(vec!["$e".into()]),
+                            ),
                             guard: None,
                             body: ArmBody::Expr(err_arm),
                             span,
@@ -22679,7 +23859,10 @@ fn derive_eq_value(a: Expr, b: Expr, ty: &Type, span: Span) -> Expr {
                     Box::new(b.clone()),
                     vec![
                         Arm {
-                            pattern: Pattern::Variant("Some".into(), vec!["$b".into()]),
+                            pattern: Pattern::Variant(
+                                "Some".into(),
+                                Pattern::bindings(vec!["$b".into()]),
+                            ),
                             guard: None,
                             body: ArmBody::Expr(derive_eq_value(
                                 derive_name("$a", span),
@@ -22724,7 +23907,10 @@ fn derive_eq_value(a: Expr, b: Expr, ty: &Type, span: Span) -> Expr {
                     Box::new(a),
                     vec![
                         Arm {
-                            pattern: Pattern::Variant("Some".into(), vec!["$a".into()]),
+                            pattern: Pattern::Variant(
+                                "Some".into(),
+                                Pattern::bindings(vec!["$a".into()]),
+                            ),
                             guard: None,
                             body: ArmBody::Expr(some_arm),
                             span,
@@ -22905,7 +24091,10 @@ fn derive_debug_value(value: Expr, ty: &Type, span: Span) -> Expr {
                     Box::new(value),
                     vec![
                         Arm {
-                            pattern: Pattern::Variant("Some".into(), vec!["$v".into()]),
+                            pattern: Pattern::Variant(
+                                "Some".into(),
+                                Pattern::bindings(vec!["$v".into()]),
+                            ),
                             guard: None,
                             body: ArmBody::Expr(some),
                             span,
@@ -23014,7 +24203,10 @@ fn derive_encode_value(value: Expr, ty: &Type, span: Span) -> Expr {
                     Box::new(value),
                     vec![
                         Arm {
-                            pattern: Pattern::Variant("Some".into(), vec!["$v".into()]),
+                            pattern: Pattern::Variant(
+                                "Some".into(),
+                                Pattern::bindings(vec!["$v".into()]),
+                            ),
                             guard: None,
                             body: ArmBody::Expr(some),
                             span,
@@ -23088,7 +24280,7 @@ fn derive_encode_value(value: Expr, ty: &Type, span: Span) -> Expr {
                                             Arm {
                                                 pattern: Pattern::Variant(
                                                     "Some".into(),
-                                                    vec!["$elem".into()],
+                                                    Pattern::bindings(vec!["$elem".into()]),
                                                 ),
                                                 guard: None,
                                                 body: ArmBody::Block(Block {

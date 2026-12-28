@@ -1271,15 +1271,13 @@ impl Ctx {
     ) {
         match pattern {
             Pattern::Binding(name) => out.push((name.clone(), scrut_ty.clone())),
-            Pattern::Variant(head, names) => {
+            Pattern::Variant(head, subs) => {
                 let payloads = self.variant_payload_types(head, scrut_ty);
-                for (index, name) in names.iter().enumerate() {
-                    out.push((
-                        name.clone(),
-                        payloads
-                            .as_ref()
-                            .and_then(|payloads| payloads.get(index).cloned()),
-                    ));
+                for (index, sub) in subs.iter().enumerate() {
+                    let payload_ty = payloads
+                        .as_ref()
+                        .and_then(|payloads| payloads.get(index).cloned());
+                    self.collect_pattern_types(sub, &payload_ty, out);
                 }
             }
             Pattern::Tuple(patterns) => {
@@ -2586,13 +2584,19 @@ impl Ctx {
                             Box::new(inner),
                             vec![
                                 Arm {
-                                    pattern: Pattern::Variant("Ok".to_string(), vec![v.clone()]),
+                                    pattern: Pattern::Variant(
+                                        "Ok".to_string(),
+                                        Pattern::bindings(vec![v.clone()]),
+                                    ),
                                     guard: None,
                                     body: ArmBody::Expr(name_expr(span, &v)),
                                     span,
                                 },
                                 Arm {
-                                    pattern: Pattern::Variant("Err".to_string(), vec![err.clone()]),
+                                    pattern: Pattern::Variant(
+                                        "Err".to_string(),
+                                        Pattern::bindings(vec![err.clone()]),
+                                    ),
                                     guard: None,
                                     body: ArmBody::Block(Block {
                                         stmts: self.capture_return_stmts(
@@ -2616,7 +2620,10 @@ impl Ctx {
                             Box::new(inner),
                             vec![
                                 Arm {
-                                    pattern: Pattern::Variant("Some".to_string(), vec![v.clone()]),
+                                    pattern: Pattern::Variant(
+                                        "Some".to_string(),
+                                        Pattern::bindings(vec![v.clone()]),
+                                    ),
                                     guard: None,
                                     body: ArmBody::Expr(name_expr(span, &v)),
                                     span,
