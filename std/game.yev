@@ -109,9 +109,46 @@ fn game_rand_range(world: &mut GameWorld, lo: Int, hi: Int) -> Int {
     if hi <= lo {
         return lo;
     }
+    // closure56-b: hi - lo trapped for lo = INT_MIN,
+    // hi = INT_MAX, and a 32-bit draw could never reach
+    // the upper part of a wider range. Ranges wider than
+    // half of Int use rejection on the raw draw (acceptance
+    // above 1/2, exactly uniform); widths above 2^32 use
+    // the full 64-bit draw modulo width, computed bit by
+    // bit so no intermediate overflows. Narrow ranges keep
+    // the exact historical sequence (replays match).
+    if lo < 0 && hi > 9223372036854775807 + lo {
+        var draw = game_rand_next(world);
+        while draw < lo || draw >= hi {
+            draw = game_rand_next(world);
+        }
+        return draw;
+    }
     let width = hi - lo;
-    let draw = (game_rand_next(world) >> 32) & 0xFFFFFFFF;
-    return lo + draw % width;
+    if width <= 4294967296 {
+        let draw = (game_rand_next(world) >> 32) & 0xFFFFFFFF;
+        return lo + draw % width;
+    }
+    let bits = game_rand_next(world);
+    var rem = 0;
+    var bit = 63;
+    while bit >= 0 {
+        // rem = (rem * 2 + bit_value) % width, doubling
+        // without overflow (rem < width).
+        if rem >= width - rem {
+            rem = rem - (width - rem);
+        } else {
+            rem = rem * 2;
+        }
+        if ((bits >> bit) & 1) == 1 {
+            rem = rem + 1;
+            if rem >= width {
+                rem = rem - width;
+            }
+        }
+        bit = bit - 1;
+    }
+    return lo + rem;
 }
 // Uniform float in [0, 1).
 fn game_rand_float(world: &mut GameWorld) -> Float {
@@ -274,7 +311,18 @@ fn game_damage(world: &mut GameWorld, id: Int, amount: Int) -> Int {
     if at < 0 || !world.entities[at].alive {
         return 0 - 1;
     }
-    world.entities[at].hp = world.entities[at].hp - amount;
+    // closure56-b: saturate; healing (negative damage) at
+    // INT_MAX hp trapped instead of staying at full.
+    var hp = world.entities[at].hp;
+    if amount < 0 && hp > 9223372036854775807 + amount {
+        hp = 9223372036854775807;
+    } else if amount > 0
+        && hp < 0 - 9223372036854775807 - 1 + amount {
+        hp = 0 - 9223372036854775807 - 1;
+    } else {
+        hp = hp - amount;
+    }
+    world.entities[at].hp = hp;
     if world.entities[at].hp <= 0 {
         world.entities[at].alive = false;
         world.entities[at].vx = 0.0;
@@ -283,7 +331,16 @@ fn game_damage(world: &mut GameWorld, id: Int, amount: Int) -> Int {
     return world.entities[at].hp;
 }
 fn game_add_score(world: &mut GameWorld, points: Int) -> Int {
-    world.score = world.score + points;
+    // closure56-b: saturate instead of trapping at INT_MAX.
+    if points > 0
+        && world.score > 9223372036854775807 - points {
+        world.score = 9223372036854775807;
+    } else if points < 0 && world.score
+        < 0 - 9223372036854775807 - 1 - points {
+        world.score = 0 - 9223372036854775807 - 1;
+    } else {
+        world.score = world.score + points;
+    }
     return world.score;
 }
 // Collect an entity: kills it and adds its score_value to the
@@ -298,7 +355,7 @@ fn game_collect(world: &mut GameWorld, id: Int) -> Int {
     world.entities[at].alive = false;
     world.entities[at].vx = 0.0;
     world.entities[at].vy = 0.0;
-    world.score = world.score + points;
+    game_add_score(world, points);
     return points;
 }
 
@@ -319,6 +376,11 @@ fn game_point_in_entity(e: &GameEntity, x: Float, y: Float) -> Bool {
 // moving circles.
 fn game_circle_overlap(ax: Float, ay: Float, ar: Float,
                        bx: Float, by: Float, br: Float) -> Bool {
+    // closure56-b: a negative or NaN radius is not a
+    // circle; squaring it used to invent overlap.
+    if ar < 0.0 || br < 0.0 || ar != ar || br != br {
+        return false;
+    }
     let dx = ax - bx;
     let dy = ay - by;
     let rr = ar + br;

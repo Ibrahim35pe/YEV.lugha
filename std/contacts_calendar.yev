@@ -635,7 +635,17 @@ struct CcDate {
 }
 // Inverse of cc_days_from_civil.
 fn cc_civil_from_days(days: Int) -> CcDate {
-    let z = days + 719468;
+    // closure56-b: clamp before the +719468 shift so extreme
+    // day counts saturate to the nearest representable date
+    // instead of trapping on overflow.
+    var clamped = days;
+    if clamped > 9223372036854775807 - 719468 {
+        clamped = 9223372036854775807 - 719468;
+    }
+    if clamped < 0 - 9223372036854775807 - 1 + 719468 {
+        clamped = 0 - 9223372036854775807 - 1 + 719468;
+    }
+    let z = clamped + 719468;
     var era = z / 146097;
     if z < 0 && z % 146097 != 0 {
         era = era - 1;
@@ -658,7 +668,9 @@ fn cc_civil_from_days(days: Int) -> CcDate {
 }
 // 0 = Monday .. 6 = Sunday. 1970-01-01 was a Thursday (= 3).
 fn cc_weekday(days: Int) -> Int {
-    var r = (days + 3) % 7;
+    // closure56-b: reduce first; days + 3 overflowed at
+    // INT_MAX even though the weekday is well defined.
+    var r = (days % 7 + 3) % 7;
     if r < 0 {
         r = r + 7;
     }
@@ -719,6 +731,12 @@ fn cc_event_add(cal: &mut CcCalendar, title: &String,
     if cc_trim(title).len() == 0 {
         return 0 - CC_ERR_BAD_NAME;
     }
+    // Sane epoch range (1900..2200) FIRST (closure56-b):
+    // absurd starts otherwise overflow the duration
+    // subtraction below instead of being refused.
+    if start_min < 0 - 36816480 || start_min > 121000000 {
+        return 0 - CC_ERR_BAD_TIME;
+    }
     if end_min <= start_min
         || end_min - start_min > 31 * CC_MINUTES_PER_DAY {
         return 0 - CC_ERR_BAD_TIME;
@@ -729,11 +747,6 @@ fn cc_event_add(cal: &mut CcCalendar, title: &String,
     if recur_kind < CC_RECUR_NONE
         || recur_kind > CC_RECUR_YEARLY {
         return 0 - CC_ERR_BAD_RECURRENCE;
-    }
-    // Sane epoch range (1900..2200): absurd starts otherwise
-    // overflow occurrence arithmetic instead of being refused.
-    if start_min < 0 - 36816480 || start_min > 121000000 {
-        return 0 - CC_ERR_BAD_TIME;
     }
     if recur_kind != CC_RECUR_NONE {
         if recur_interval < 1 || recur_interval > 366 {
@@ -849,13 +862,28 @@ fn cc_clone_event(e: &CcEvent) -> CcEvent {
 // (Jan 31 -> Feb 28/29 -> Mar 31: clamping does not drift,
 // because each occurrence is computed from the original date).
 fn cc_occurrence_start(event: &CcEvent, n: Int) -> Int {
-    if event.recur_kind == CC_RECUR_DAILY {
-        return event.start_min
-            + n * event.recur_interval * CC_MINUTES_PER_DAY;
-    }
-    if event.recur_kind == CC_RECUR_WEEKLY {
-        return event.start_min
-            + n * event.recur_interval * 7 * CC_MINUTES_PER_DAY;
+    if event.recur_kind == CC_RECUR_DAILY
+        || event.recur_kind == CC_RECUR_WEEKLY {
+        // closure56-b: saturate instead of trapping when a
+        // far-future window asks for an astronomical n (the
+        // saturated start is >= any window end, so expansion
+        // stops). Valid intervals are 1..366.
+        var step = event.recur_interval * CC_MINUTES_PER_DAY;
+        if event.recur_kind == CC_RECUR_WEEKLY {
+            step = step * 7;
+        }
+        if step <= 0 {
+            return event.start_min;
+        }
+        if n > 0 && n > (9223372036854775807
+                - event.start_min) / step {
+            return 9223372036854775807;
+        }
+        if n < 0 && n < (0 - 9223372036854775807 - 1
+                - event.start_min) / step {
+            return 0 - 9223372036854775807 - 1;
+        }
+        return event.start_min + n * step;
     }
     if event.recur_kind == CC_RECUR_MONTHLY {
         let local = event.start_min + event.tz_offset_min;
@@ -920,6 +948,26 @@ fn cc_event_occurrences(event: &CcEvent, window_start: Int,
         return empty;
     }
     var out: List<Int> = [];
+    // closure56-b: a forged/invalid event or an absurd
+    // monthly/yearly window must not overflow the skip-ahead
+    // arithmetic; daily/weekly saturate in
+    // cc_occurrence_start instead. The window bound is
+    // ~7.6 million years of minutes.
+    if event.start_min < 0 - 36816480
+        || event.start_min > 121000000
+        || event.end_min <= event.start_min
+        || event.end_min
+            > event.start_min + 31 * CC_MINUTES_PER_DAY {
+        var none1: List<Int> = [];
+        return none1;
+    }
+    if (event.recur_kind == CC_RECUR_MONTHLY
+            || event.recur_kind == CC_RECUR_YEARLY)
+        && (window_start > 4000000000000
+            || window_start < 0 - 4000000000000) {
+        var none2: List<Int> = [];
+        return none2;
+    }
     let duration = event.end_min - event.start_min;
     // First n that could overlap: occurrence start must be
     // > window_start - duration. Estimate per kind, then step
@@ -931,8 +979,8 @@ fn cc_event_occurrences(event: &CcEvent, window_start: Int,
         if event.recur_kind == CC_RECUR_WEEKLY {
             step = step * 7;
         }
-        if step > 0 && window_start - duration
-            > event.start_min {
+        if step > 0 && window_start
+            > event.start_min + duration {
             n = (window_start - duration - event.start_min)
                 / step;
         }
@@ -976,7 +1024,15 @@ fn cc_event_occurrences(event: &CcEvent, window_start: Int,
             } else if start >= window_end {
                 done = true;
             } else {
-                if start + duration > window_start {
+                // start + duration > window_start, without
+                // overflowing on a saturated start.
+                var overlaps = start > window_start;
+                if !overlaps && !(start < 0 && window_start
+                        > 9223372036854775807 + start) {
+                    overlaps = duration
+                        > window_start - start;
+                }
+                if overlaps {
                     out.push(start);
                 }
                 n = n + 1;
@@ -1033,6 +1089,9 @@ fn cc_free_slots(cal: &CcCalendar, window_start: Int,
         while j < occ.len() {
             var s = occ[j];
             var e = occ[j] + duration;
+            if occ[j] > 9223372036854775807 - duration {
+                e = 9223372036854775807;
+            }
             if s < window_start {
                 s = window_start;
             }

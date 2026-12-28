@@ -790,6 +790,12 @@ fn any_map_len(value: &Any) -> Int {
     if value.kind != ANY_MAP {
         return 0 - 1;
     }
+    // closure56-b: paired entries only; a forged box whose
+    // keys outnumber its items must not claim entries that
+    // any_map_get cannot return.
+    if value.items.len() < value.keys.len() {
+        return value.items.len();
+    }
     return value.keys.len();
 }
 
@@ -800,7 +806,7 @@ fn any_map_has(value: &Any, key: &String) -> Bool {
         return false;
     }
     var i = 0;
-    while i < value.keys.len() {
+    while i < value.keys.len() && i < value.items.len() {
         if value.keys[i] == key {
             return true;
         }
@@ -817,7 +823,7 @@ fn any_map_get(value: &Any, key: &String) -> Option<Any> {
         return Option::None;
     }
     var i = 0;
-    while i < value.keys.len() {
+    while i < value.keys.len() && i < value.items.len() {
         if value.keys[i] == key {
             return Option::Some(any_clone(&value.items[i]));
         }
