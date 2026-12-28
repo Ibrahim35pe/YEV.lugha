@@ -6782,6 +6782,22 @@ fn frontend_opts_preferred(
         forced_mangle.extend(newly_discovered);
         pin_names.extend(newly_pinned);
     };
+    // Closure55-a: a trait default method is synthesized
+    // into impls that omit it; per-file expansion covers
+    // a trait and impl in one file, this merged pass
+    // covers the pair split across files (idempotent).
+    // It runs before imported-default resolution so a
+    // synthesized body can use imported defaults too.
+    if let Err(mut d) = parser::synthesize_trait_defaults(&mut items, path) {
+        let (idx, real_line) = decode_line(d.span.line);
+        d.span.line = real_line.max(1);
+        let file = loader
+            .files
+            .get(idx)
+            .cloned()
+            .unwrap_or_else(|| path.to_string());
+        return Err(vec![FileDiag::new(&file, d)]);
+    }
     // Omitted default arguments in calls to imported free
     // functions (e.g. `assert(cond)` from std/core.yev) can
     // only be resolved once the imports are merged.
@@ -10781,11 +10797,22 @@ fn source_identifiers_fallback(source: &str) -> Vec<String> {
                 i += 1;
             }
         } else if c == '/' && chars.get(i + 1) == Some(&'*') {
-            i += 2;
-            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
-                i += 1;
+            // Closure53-a: block comments nest.
+            let mut comment_depth = 0usize;
+            while i < chars.len() {
+                if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                    comment_depth += 1;
+                    i += 2;
+                } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                    comment_depth -= 1;
+                    i += 2;
+                    if comment_depth == 0 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
             }
-            i += 2;
         } else if c == '"' || c == '\'' {
             let quote = c;
             i += 1;

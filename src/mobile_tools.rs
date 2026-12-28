@@ -218,7 +218,13 @@ pub fn permission_info(name: &str) -> Option<PermissionInfo> {
             dangerous: false,
         },
         "photos" => PermissionInfo {
-            android: &["android.permission.READ_MEDIA_IMAGES"],
+            // closure54-d: READ_MEDIA_IMAGES exists only
+            // from API 33; below that the grant is
+            // READ_EXTERNAL_STORAGE (maxSdk-capped).
+            android: &[
+                "android.permission.READ_MEDIA_IMAGES",
+                "android.permission.READ_EXTERNAL_STORAGE",
+            ],
             ios_usage_key: Some("NSPhotoLibraryUsageDescription"),
             implied_data: Some("photos"),
             dangerous: false,
@@ -236,7 +242,18 @@ pub fn permission_info(name: &str) -> Option<PermissionInfo> {
             dangerous: false,
         },
         "bluetooth" => PermissionInfo {
-            android: &["android.permission.BLUETOOTH_CONNECT"],
+            // closure54-d: only CONNECT was declared, but
+            // the hardware session checks BLUETOOTH_SCAN
+            // (API 31+) before scanning and pre-31 scanning
+            // needs BLUETOOTH_ADMIN: a declared "bluetooth"
+            // app could never scan. Legacy pair is capped
+            // with maxSdkVersion in the manifest writer.
+            android: &[
+                "android.permission.BLUETOOTH_SCAN",
+                "android.permission.BLUETOOTH_CONNECT",
+                "android.permission.BLUETOOTH",
+                "android.permission.BLUETOOTH_ADMIN",
+            ],
             ios_usage_key: Some("NSBluetoothAlwaysUsageDescription"),
             implied_data: None,
             dangerous: false,
@@ -250,7 +267,12 @@ pub fn permission_info(name: &str) -> Option<PermissionInfo> {
             dangerous: false,
         },
         "biometrics" => PermissionInfo {
-            android: &["android.permission.USE_BIOMETRIC"],
+            // closure54-d: USE_FINGERPRINT is the pre-28
+            // grant (maxSdk-capped in the manifest).
+            android: &[
+                "android.permission.USE_BIOMETRIC",
+                "android.permission.USE_FINGERPRINT",
+            ],
             ios_usage_key: Some("NSFaceIDUsageDescription"),
             implied_data: None,
             dangerous: false,
@@ -650,6 +672,32 @@ fn xml_escape(s: &str) -> String {
     out
 }
 
+/// Value for an Android `<string>` resource (closure55-d).
+/// A plain xml_escape was not enough for the app name:
+/// aapt2 read a leading `@string/...` / `?attr/...` as a
+/// resource reference (link failure, or silently another
+/// string as the app name), trimmed leading/trailing
+/// spaces, and rejected `%`-substitutions in a name like
+/// "50% off %s sale" at compile time. Quote the value
+/// when it could be misread (double-quoted string
+/// resources are literal and keep their spaces) and let
+/// the caller set formatted="false".
+fn android_string_value(s: &str) -> String {
+    let needs_quote = s.starts_with('@')
+        || s.starts_with('?')
+        || s.starts_with(char::is_whitespace)
+        || s.ends_with(char::is_whitespace);
+    if !needs_quote {
+        return xml_escape(s);
+    }
+    // Inside the quotes, aapt2 still processes backslash
+    // escapes, so escape backslashes first; a literal
+    // double quote must reach aapt2 as \" (written
+    // \&quot; in the XML source).
+    let escaped = xml_escape(&s.replace('\\', "\\\\")).replace("&quot;", "\\&quot;");
+    format!("\"{escaped}\"")
+}
+
 /// XML comment text: `--` is illegal inside comments.
 fn xml_comment(s: &str) -> String {
     xml_escape(&s.replace("--", "- -"))
@@ -704,6 +752,35 @@ fn ensure_generatable(cfg: &MobileConfig, platform: &str) -> MResult<()> {
             "invalid BundleIdentifier `{}` (need at least two dot-separated segments of letters/digits/hyphens, no underscores)",
             cfg.ios_id()
         )));
+    }
+    // closure54-d: generation did not validate SDK
+    // levels at all (build_android did, `mobile android`
+    // did not): min_android = "abc" silently defaulted,
+    // 0 / 999 / target < min produced an uninstallable
+    // manifest with no named error.
+    if platform == "android" {
+        for (key, raw) in [
+            ("min_android", &cfg.min_android),
+            ("target_android", &cfg.target_android),
+        ] {
+            if let Some(raw) = raw {
+                match raw.trim().parse::<u32>() {
+                    Ok(v) if (21..=35).contains(&v) => {}
+                    _ => {
+                        return Err(MobileError::refused(format!(
+                            "{key} `{raw}` is not a supported Android API level (21-35)"
+                        )));
+                    }
+                }
+            }
+        }
+        if cfg.target_android_sdk() < cfg.min_android_sdk() {
+            return Err(MobileError::refused(format!(
+                "target_android = {} is below min_android = {}",
+                cfg.target_android_sdk(),
+                cfg.min_android_sdk()
+            )));
+        }
     }
     for perm in dedup_permissions(cfg) {
         if permission_info(&perm.name).is_none() {
@@ -866,8 +943,19 @@ fn android_manifest_version(cfg: &MobileConfig, version_code: u32, version_name:
             continue;
         }
         for android_perm in info.android {
+            // closure54-d: legacy permissions are capped
+            // at the last API that uses them, so a modern
+            // target does not request obsolete grants.
+            let max_sdk = match *android_perm {
+                "android.permission.BLUETOOTH" | "android.permission.BLUETOOTH_ADMIN" => {
+                    " android:maxSdkVersion=\"30\""
+                }
+                "android.permission.READ_EXTERNAL_STORAGE" => " android:maxSdkVersion=\"32\"",
+                "android.permission.USE_FINGERPRINT" => " android:maxSdkVersion=\"27\"",
+                _ => "",
+            };
             out.push_str(&format!(
-                "    <!-- {}: {} -->\n    <uses-permission android:name=\"{}\" />\n",
+                "    <!-- {}: {} -->\n    <uses-permission android:name=\"{}\"{max_sdk} />\n",
                 xml_comment(&perm.name),
                 xml_comment(perm.reason.trim()),
                 android_perm
@@ -1046,9 +1134,11 @@ pub fn android_template_files(
             android_template_source(cfg, source).into_bytes(),
         );
     }
+    // closure55-d: formatted="false" + quoted-when-needed
+    // value; see android_string_value.
     let strings = format!(
-        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n    <string name=\"app_name\">{}</string>\n</resources>\n",
-        xml_escape(&cfg.display_name)
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n    <string name=\"app_name\" formatted=\"false\">{}</string>\n</resources>\n",
+        android_string_value(&cfg.display_name)
     );
     push(
         "android/res/values/strings.xml".to_string(),
@@ -1110,6 +1200,16 @@ fn load_icon_png(dir: &Path, cfg: &MobileConfig) -> MResult<Option<Vec<u8>>> {
             path.display()
         ))
     })?;
+    // closure54-d: an unbounded icon file was read and
+    // embedded whole into the APK; a launcher icon is
+    // never megabytes.
+    if bytes.len() > 8 * 1024 * 1024 {
+        return Err(MobileError::refused(format!(
+            "[mobile] icon {} is {} bytes; a launcher icon PNG must be at most 8 MiB",
+            path.display(),
+            bytes.len()
+        )));
+    }
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Err(MobileError::refused(format!(
             "[mobile] icon {} is not a PNG file; declare a PNG launcher icon or remove the icon key for a generated one",
@@ -2007,6 +2107,33 @@ pub fn check_project(dir: &Path, cfg: &MobileConfig) -> Vec<Finding> {
                 format!("min_android `{raw}` is not a supported Android API level (21-35)"),
             ),
         },
+    }
+    // closure54-d: target_android was never checked;
+    // an invalid or below-min target passed `mobile
+    // check` and only failed (or silently defaulted)
+    // at generation/build time.
+    if cfg.has_platform("android") {
+        if let Some(raw) = &cfg.target_android {
+            match raw.trim().parse::<u32>() {
+                Ok(v) if (21..=35).contains(&v) => {
+                    if v < cfg.min_android_sdk() {
+                        push(
+                            "error",
+                            "invalid-target-android",
+                            format!(
+                                "target_android = {v} is below min_android = {}",
+                                cfg.min_android_sdk()
+                            ),
+                        );
+                    }
+                }
+                _ => push(
+                    "error",
+                    "invalid-target-android",
+                    format!("target_android `{raw}` is not a supported Android API level (21-35)"),
+                ),
+            }
+        }
     }
     match &cfg.min_ios {
         None => {
@@ -3254,7 +3381,12 @@ fn inflate(data: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
         pos: 0,
         bit: 0,
     };
-    let mut out: Vec<u8> = Vec::with_capacity(expected_len);
+    // closure54-d: expected_len comes from the zip
+    // central directory; with_capacity on it let a
+    // corrupt/hostile archive force a multi-GB
+    // allocation, and output grew past expected before
+    // the final length check (decompression bomb).
+    let mut out: Vec<u8> = Vec::with_capacity(expected_len.min(1 << 20));
     loop {
         let last = reader.bits(1)? == 1;
         match reader.bits(2)? {
@@ -3272,6 +3404,9 @@ fn inflate(data: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
                 let chunk = data
                     .get(reader.pos..reader.pos + len)
                     .ok_or("deflate stored block ends early")?;
+                if out.len() + chunk.len() > expected_len {
+                    return Err("deflate output exceeds expected length".to_string());
+                }
                 out.extend_from_slice(chunk);
                 reader.pos += len;
             }
@@ -3346,7 +3481,12 @@ fn inflate(data: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
                 loop {
                     let symbol = literal.decode(&mut reader)?;
                     match symbol {
-                        0..=255 => out.push(symbol as u8),
+                        0..=255 => {
+                            if out.len() >= expected_len {
+                                return Err("deflate output exceeds expected length".into());
+                            }
+                            out.push(symbol as u8);
+                        }
                         256 => break,
                         257..=285 => {
                             let index = (symbol - 257) as usize;
@@ -3363,6 +3503,9 @@ fn inflate(data: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
                                 + reader.bits(DIST_EXTRA[dist_symbol])? as usize;
                             if dist > out.len() {
                                 return Err("deflate distance reaches before output".into());
+                            }
+                            if out.len() + length > expected_len {
+                                return Err("deflate output exceeds expected length".into());
                             }
                             let start = out.len() - dist;
                             for offset in 0..length {
@@ -3433,6 +3576,17 @@ fn zip_read_entries(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
             .get(at + 46..at + 46 + name_len)
             .ok_or("zip central directory ends early")?;
         let name = String::from_utf8_lossy(name_bytes).to_string();
+        // closure54-d: entry names flow into file writes
+        // (AAB module tree) and re-zipped APKs; a name
+        // with `..` segments or an absolute path wrote
+        // outside the bundle directory.
+        if name.starts_with('/')
+            || name.starts_with('\\')
+            || name.split('/').any(|seg| seg == "..")
+            || name.contains('\\')
+        {
+            return Err(format!("zip entry name {name:?} escapes the archive root"));
+        }
         if read_u32(data, local_offset)? != 0x0403_4b50 {
             return Err(format!("zip local header for {name} is corrupt"));
         }
@@ -3933,7 +4087,14 @@ fn show_command(program: &Path, args: &[String]) -> String {
         shown.push_str(arg);
     }
     if shown.len() > 300 {
-        shown.truncate(300);
+        // closure54-d: truncate(300) panics when byte 300
+        // is inside a multi-byte character (an Arabic
+        // project path in a tool command crashed yevc).
+        let mut cut = 300;
+        while !shown.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        shown.truncate(cut);
         shown.push_str(" ...");
     }
     shown
@@ -4387,14 +4548,44 @@ pub fn build_android(
         .unwrap_or_else(|| dir.join("build/android"));
     std::fs::create_dir_all(&out_dir)
         .map_err(|e| MobileError::io(format!("cannot create {}: {e}", out_dir.display())))?;
-    let work = std::env::temp_dir().join(format!(
-        "yev-mobile-build-{}-{}",
-        std::process::id(),
-        output_slug(cfg)
-    ));
-    let _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(&work)
-        .map_err(|e| MobileError::io(format!("cannot create {}: {e}", work.display())))?;
+    // closure54-d: the work dir was a predictable
+    // /tmp path (pid + slug) that was remove_dir_all'd
+    // and recreated: a pre-planted symlink there made
+    // the build delete/write through it. Claim a fresh
+    // unique directory with create_dir (fails if it
+    // already exists) instead.
+    let work = {
+        let mut claimed = None;
+        for attempt in 0..100u32 {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let candidate = std::env::temp_dir().join(format!(
+                "yev-mobile-build-{}-{}-{nanos}-{attempt}",
+                std::process::id(),
+                output_slug(cfg)
+            ));
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => {
+                    claimed = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    continue;
+                }
+                Err(e) => {
+                    return Err(MobileError::io(format!(
+                        "cannot create {}: {e}",
+                        candidate.display()
+                    )));
+                }
+            }
+        }
+        claimed.ok_or_else(|| {
+            MobileError::io("cannot claim a fresh build work directory".to_string())
+        })?
+    };
     let result = build_android_inner(
         dir,
         cfg,
@@ -4502,7 +4693,10 @@ fn build_android_inner(
                 let dname_name: String = cfg
                     .display_name
                     .chars()
-                    .filter(|c| !matches!(c, ',' | '=' | '+' | '"' | '<' | '>' | ';' | '\\'))
+                    .filter(|c| {
+                        !matches!(c, ',' | '=' | '+' | '"' | '<' | '>' | ';' | '\\')
+                            && !c.is_control()
+                    })
                     .collect();
                 println!("generating stable debug keystore: {}", path.display());
                 run_tool(
@@ -4584,10 +4778,30 @@ fn build_android_inner(
                 })?;
                 let combined =
                     entry.with_file_name(format!(".yev-android-entry-{}.yev", std::process::id()));
-                write_file(
-                    &combined,
-                    &format!("{source}\n{}", default_android_contract(cfg)),
-                )?;
+                // closure54-d: write_file follows symlinks;
+                // the predictable name beside the entry
+                // could be a pre-planted symlink and the
+                // build would overwrite its target. Claim
+                // it with create_new and refuse if present.
+                {
+                    use std::io::Write as _;
+                    let mut file = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&combined)
+                        .map_err(|e| {
+                            MobileError::io(format!(
+                                "cannot create {} (refusing to follow an existing file/symlink there): {e}",
+                                combined.display()
+                            ))
+                        })?;
+                    file.write_all(
+                        format!("{source}\n{}", default_android_contract(cfg)).as_bytes(),
+                    )
+                    .map_err(|e| {
+                        MobileError::io(format!("cannot write {}: {e}", combined.display()))
+                    })?;
+                }
                 notes.push(format!(
                     "entry {} defines no yev_android_* functions; the default template app was injected for this build (run `yevc mobile init` for a scaffold that includes it, or define the contract yourself)",
                     entry.display()
@@ -4995,6 +5209,12 @@ fn build_native_lib(
         "-Wall".to_string(),
         "-Wextra".to_string(),
         "-Werror".to_string(),
+        // closure54-d: standard native hardening was
+        // absent (no stack protector / fortify / full
+        // RELRO) on the shipped libyev.so.
+        "-fstack-protector-strong".to_string(),
+        "-D_FORTIFY_SOURCE=2".to_string(),
+        "-Wl,-z,relro,-z,now".to_string(),
         "-fno-ident".to_string(),
         "-Wdate-time".to_string(),
         // The YEV runtime references its own writable
@@ -5742,6 +5962,45 @@ mod tests {
     }
 
     #[test]
+    fn closure55d_android_string_value() {
+        // Ordinary names stay plain.
+        assert_eq!(android_string_value("عاداتي"), "عاداتي");
+        assert_eq!(android_string_value("A & B"), "A &amp; B");
+        // Reference-looking / padded names are quoted so
+        // aapt2 keeps them literal (verified against
+        // aapt2 compile+link: unquoted @string/foo fails
+        // the link, @android:string/ok silently renames
+        // the app, padding is trimmed).
+        assert_eq!(android_string_value("@string/foo"), "\"@string/foo\"");
+        assert_eq!(
+            android_string_value("@android:string/ok"),
+            "\"@android:string/ok\""
+        );
+        assert_eq!(android_string_value("?attr/foo"), "\"?attr/foo\"");
+        assert_eq!(android_string_value("  padded  "), "\"  padded  \"");
+        // Quotes/backslashes inside a quoted value reach
+        // aapt2 escaped, not as string delimiters.
+        assert_eq!(
+            android_string_value("@a \"b\" \\ c"),
+            "\"@a \\&quot;b\\&quot; \\\\ c\""
+        );
+        // The generated strings.xml carries
+        // formatted="false" so a %-name compiles.
+        let cfg = parse_mobile_config(
+            "[package]\nname = \"app\"\nversion = \"1.0.0\"\nentry = \"src/main.yev\"\n\n[mobile]\nname = \"50% off %s sale\"\nid = \"com.example.sale\"\nplatforms = [\"android\"]\nmin_android = 24\n",
+        )
+        .unwrap();
+        let files = android_template_files(&cfg, 1, "1.0.0", None);
+        let strings = files
+            .iter()
+            .find(|f| f.rel == "android/res/values/strings.xml")
+            .map(|f| String::from_utf8_lossy(&f.content).to_string())
+            .unwrap();
+        assert!(strings.contains("formatted=\"false\""), "{strings}");
+        assert!(strings.contains("50% off %s sale"), "{strings}");
+    }
+
+    #[test]
     fn cleartext_and_notification_checks() {
         assert_eq!(
             cleartext_hosts("get(\"http://api.insecure.test/v1\")"),
@@ -5851,5 +6110,53 @@ mod tests {
         assert!(err.message.contains("saved LR"), "{}", err.message);
         // Missing function is refused, not waved through.
         assert!(assert_fixed_string_from(b"main:\n    ret\n", "arm64-v8a").is_err());
+    }
+
+    #[test]
+    fn closure54d_sdk_and_permission_manifest() {
+        let base = "[package]\nname = \"x\"\n\n[mobile]\nid = \"com.example.x\"\nplatforms = [\"android\"]\nmin_android = 24\ntarget_android = 34\n\n[mobile.permissions]\nbluetooth = \"Find nearby devices you pair with.\"\n";
+        let cfg = parse_mobile_config(base).unwrap();
+        assert!(ensure_generatable(&cfg, "android").is_ok());
+        let manifest = android_manifest_version(&cfg, 1, "1.0");
+        // The session needs SCAN (API 31+) and CONNECT;
+        // legacy pair is maxSdk-capped.
+        assert!(manifest.contains("BLUETOOTH_SCAN"));
+        assert!(manifest.contains("BLUETOOTH_CONNECT"));
+        assert!(
+            manifest.contains("android.permission.BLUETOOTH_ADMIN\" android:maxSdkVersion=\"30\"")
+        );
+        for bad in [
+            base.replace("min_android = 24", "min_android = \"abc\""),
+            base.replace("min_android = 24", "min_android = 0"),
+            base.replace("target_android = 34", "target_android = 999"),
+            base.replace("target_android = 34", "target_android = 23"),
+        ] {
+            let cfg = parse_mobile_config(&bad).unwrap();
+            assert!(
+                ensure_generatable(&cfg, "android").is_err(),
+                "accepted bad SDK config: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn closure54d_show_command_and_zip_safety() {
+        // Byte 300 inside a multi-byte char must not panic.
+        let arg = "م".repeat(200);
+        let shown = show_command(Path::new("tool"), &[arg]);
+        assert!(shown.len() <= 304);
+        // Traversal entry names are refused on read.
+        let archive = zip_write_stored(&[("../evil".to_string(), b"x".to_vec())]);
+        assert!(zip_read_entries(&archive).is_err());
+        let archive = zip_write_stored(&[("/abs".to_string(), b"x".to_vec())]);
+        assert!(zip_read_entries(&archive).is_err());
+        // Inflate refuses output past the declared length
+        // during decompression, not only at the end.
+        let hex = "8b740d53c8cd4fcacc4955482acdcc4951c8cc4bcb492c495528492d2ed153881c951e95a69634032313330b2b1b3b072717370f2f1fbf80a090b088a898b884a494b48cac9cbc82a292b28aaa9aba86a696b68eae9ebe81a191b189a999b985a595b58dad9dbd83a393b38bab9bbb87a797b78faf9f7f4060507048685878446454744c6c5c7c426252724a6a5a7a466656764e6e5e7e4161517149695979456555754d6d5d7d436353734b6b5b7b476757774f6f5fff848993264f993a6dfa8c99b366cf993b6ffe82858b162f59ba6cf98a95ab56af59bb6efd868d9b366fd9ba6dfb8e9dbb76efd9bb6fff8183870e1f397aecf88993a74e9f397beefc858b972e5fb97aedfa8d9bb76edfb97beffe83878f1e3f79faecf98b97af5ebf79fbeefd878f9f3e7ff9faedfb8f9fbf7efff9fbef3f00";
+        let compressed: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        assert!(inflate(&compressed, 10).is_err());
     }
 }
