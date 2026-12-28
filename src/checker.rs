@@ -3452,6 +3452,77 @@ impl Checker {
         expanded
     }
 
+    /// Closure64-a: constructing through a type alias.
+    /// `type P2 = P; P2 { x: 1 }`, `E2::A(3)`, `P2::make()`,
+    /// `Maybe::None` for `type Maybe = Option<Int>;` and
+    /// the generic forms (`Box { ... }` / `Box::A(3)` for
+    /// `type Box<T> = Pair<T>;` / `= E<T>;`) all name the
+    /// underlying type, exactly as the alias does in type
+    /// position. This returns the alias's expansion (for a
+    /// generic alias, its template with parameters), or
+    /// `None` when `name` is not an alias.
+    fn alias_expansion(&mut self, name: &str, span: Span) -> Option<Type> {
+        if !self.alias_decls.contains_key(name) {
+            return None;
+        }
+        Some(self.resolve_alias(name, span))
+    }
+
+    /// Read-only form for the lowering/guess passes, which
+    /// run after checking has resolved every alias the
+    /// program constructs through.
+    pub fn alias_expansion_cached(&self, name: &str) -> Option<Type> {
+        self.aliases
+            .get(name)
+            .cloned()
+            .or_else(|| self.alias_templates.get(name).cloned())
+    }
+
+    pub fn alias_is_generic(&self, name: &str) -> bool {
+        self.alias_decls
+            .get(name)
+            .is_some_and(|d| !d.type_params.is_empty())
+    }
+
+    /// Owner name a qualified construction through an
+    /// alias canonicalizes to (`Pair$Int` -> `Pair`,
+    /// `Option<Int>` -> `Option`, `Int` -> `Int`).
+    pub fn alias_owner_name(ty: &Type) -> Option<String> {
+        Self::type_owner_name(&ty.deref())
+    }
+
+    /// After a generic alias construction inferred its
+    /// concrete expansion, check the alias parameters'
+    /// bounds against the inferred arguments (the same
+    /// check `expand_alias` runs in type position, so
+    /// `type Sorted<T: Speak> = Pair<T>; Sorted { ... }`
+    /// with a non-`Speak` element is diagnosed).
+    fn check_alias_bounds_for(&mut self, name: &str, expansion: &Type, span: Span) {
+        let Some(decl) = self.alias_decls.get(name).cloned() else {
+            return;
+        };
+        if decl.type_params.is_empty() {
+            return;
+        }
+        let template = self.resolve_alias(name, span);
+        let mut subst: HashMap<String, Type> = HashMap::new();
+        if !Self::unify(&template, expansion, &mut subst) {
+            return;
+        }
+        let arg_tys: Vec<Type> = decl
+            .type_params
+            .iter()
+            .map(|(n, _)| subst.get(n).cloned().unwrap_or(Type::Error))
+            .collect();
+        if arg_tys
+            .iter()
+            .any(|t| *t == Type::Error || type_contains_param(t))
+        {
+            return;
+        }
+        self.expand_alias(name, &arg_tys, span);
+    }
+
     fn resolve_named(&mut self, name: &str, span: Span) -> Type {
         if name != "Self" {
             self.check_deprecated_type(span, name);
@@ -3993,7 +4064,9 @@ impl Checker {
     /// final state, say — would otherwise have no fields.
     fn materialize_type(&mut self, ty: &Type, span: Span) {
         match ty {
-            Type::Option(t) | Type::List(t) | Type::Ref(_, t) => self.materialize_type(t, span),
+            Type::Option(t) | Type::List(t) | Type::Ref(_, t) | Type::Array(t, _) => {
+                self.materialize_type(t, span)
+            }
             Type::Result(a, b) => {
                 self.materialize_type(a, span);
                 self.materialize_type(b, span);
@@ -4041,6 +4114,19 @@ impl Checker {
             },
             (Type::Option(a), Type::Option(b)) => Self::unify(a, b, subst),
             (Type::List(a), Type::List(b)) => Self::unify(a, b, subst),
+            // Closure64-a: `Array<T, N>` unifies elementwise
+            // (the arm `subst_type` gained in closure63-a
+            // was missing here, so `first([7, 8, 9])` for
+            // `fn first<T>(a: Array<T, 3>)` could not infer
+            // `T` and checked the elements against bare `T`).
+            (Type::Array(a, n), Type::Array(b, m)) if n == m => Self::unify(a, b, subst),
+            // A list literal guesses as `List<elem>`; against
+            // an `Array<T, N>` parameter/field it still pins
+            // `T` (the literal is then checked against the
+            // concrete array type, length included, and a
+            // real `List` value still mismatches there).
+            (Type::Array(a, _), Type::List(b)) => Self::unify(a, b, subst),
+            (Type::List(a), Type::Array(b, _)) => Self::unify(a, b, subst),
             (Type::Result(a1, a2), Type::Result(b1, b2)) => {
                 Self::unify(a1, b1, subst) && Self::unify(a2, b2, subst)
             }
@@ -5168,6 +5254,51 @@ impl Checker {
     fn guess_qualified(&self, parts: &[String], args: &[Expr]) -> Option<Type> {
         if parts.len() != 2 {
             return None;
+        }
+        // Closure64-a: guess through an alias owner by
+        // canonicalizing to the underlying type; a plain
+        // alias pins the result (`IP::make()` guesses
+        // `Pair<Int>`, `E2::A(3)` guesses `E`).
+        if let Some(expansion) = self.alias_expansion_cached(&parts[0]) {
+            if let Some(owner_name) = Self::alias_owner_name(&expansion) {
+                if owner_name != parts[0] {
+                    let canonical = vec![owner_name.clone(), parts[1].clone()];
+                    let guessed = self.guess_qualified(&canonical, args)?;
+                    if !self.alias_is_generic(&parts[0]) {
+                        match &expansion {
+                            Type::Named(_) | Type::Option(_) | Type::Result(..)
+                                if matches!(guessed, Type::Named(_))
+                                    && self
+                                        .enums
+                                        .get(match &expansion {
+                                            Type::Named(n) => n.as_str(),
+                                            _ => "",
+                                        })
+                                        .is_some_and(|e| {
+                                            e.variants.iter().any(|(n, _)| n == &parts[1])
+                                        }) =>
+                            {
+                                return Some(expansion);
+                            }
+                            Type::Named(pinned) => {
+                                if let Some((base, arg_tys)) = generic_instance(pinned) {
+                                    let subst: HashMap<String, Type> = self
+                                        .impl_type_params(&base)
+                                        .iter()
+                                        .map(|(n, _)| n.clone())
+                                        .zip(arg_tys)
+                                        .collect();
+                                    if !subst.is_empty() {
+                                        return Some(subst_type(&guessed, &subst));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    return Some(guessed);
+                }
+            }
         }
         let (owner, variant) = (&parts[0], &parts[1]);
         if args.is_empty() {
@@ -6587,7 +6718,7 @@ impl Checker {
                     // run once before `main`, not a const
                     // expression.
                     if !c.name.starts_with("$static$") {
-                        self.check_const_form(&c.value);
+                        self.check_const_form(&c.value, &mut HashSet::new());
                     }
                     self.scopes.push(HashMap::new());
                     self.ret_ty = Type::Unit;
@@ -9357,6 +9488,9 @@ impl Checker {
                                 Box::new(paramize(b, owner, param_owner)),
                             ),
                             Type::List(t) => Type::List(Box::new(paramize(t, owner, param_owner))),
+                            Type::Array(t, n) => {
+                                Type::Array(Box::new(paramize(t, owner, param_owner)), *n)
+                            }
                             Type::Tuple(ts) => Type::Tuple(
                                 ts.iter().map(|t| paramize(t, owner, param_owner)).collect(),
                             ),
@@ -12118,11 +12252,11 @@ impl Checker {
                 }
             }
         }
+        self.eval_const_decls(&decls);
     }
-
     /// Const initializers are inlined at each use, so they must be
     /// pure constant expressions: no calls, closures, borrows or `?`.
-    fn check_const_form(&mut self, e: &Expr) {
+    fn check_const_form(&mut self, e: &Expr, bound: &mut HashSet<String>) {
         match &e.kind {
             ExprKind::Int(_)
             | ExprKind::Float(_)
@@ -12131,7 +12265,13 @@ impl Checker {
             | ExprKind::Bool(_)
             | ExprKind::Qualified(_) => {}
             ExprKind::Name(name) => {
-                if !self.consts.contains_key(name) {
+                // Closure64-a: names bound inside the
+                // initializer itself (block `let`, match-arm
+                // pattern bindings) are constant too; they
+                // were rejected as "not a const" although
+                // `check_const_block` explicitly allows the
+                // `let` bindings that introduce them.
+                if !bound.contains(name) && !self.consts.contains_key(name) {
                     self.err(
                         e.span,
                         "E102",
@@ -12143,49 +12283,70 @@ impl Checker {
                 if matches!(op, UnOp::Ref | UnOp::RefMut) {
                     self.err(e.span, "E203", "const initializer cannot create a borrow");
                 }
-                self.check_const_form(inner);
+                self.check_const_form(inner, bound);
             }
             ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
-                self.check_const_form(a);
-                self.check_const_form(b);
+                self.check_const_form(a, bound);
+                self.check_const_form(b, bound);
             }
-            ExprKind::Field(base, _) => self.check_const_form(base),
+            ExprKind::Field(base, _) => self.check_const_form(base, bound),
             ExprKind::StructLit(_, fields) => {
                 for (_, v, _) in fields {
-                    self.check_const_form(v);
+                    self.check_const_form(v, bound);
                 }
             }
             ExprKind::ListLit(items) | ExprKind::TupleLit(items) => {
                 for i in items {
-                    self.check_const_form(i);
+                    self.check_const_form(i, bound);
                 }
             }
             ExprKind::If(cond, then, els) => {
-                self.check_const_form(cond);
-                self.check_const_block(then);
-                self.check_const_block(els);
+                self.check_const_form(cond, bound);
+                self.check_const_block(then, &mut bound.clone());
+                self.check_const_block(els, &mut bound.clone());
             }
             ExprKind::Match(scrut, arms) => {
-                self.check_const_form(scrut);
+                self.check_const_form(scrut, bound);
                 for arm in arms {
+                    let mut arm_bound = bound.clone();
+                    for name in arm.pattern.binding_names() {
+                        arm_bound.insert(name);
+                    }
                     if let Some(g) = &arm.guard {
-                        self.check_const_form(g);
+                        self.check_const_form(g, &mut arm_bound);
                     }
                     match &arm.body {
-                        ArmBody::Expr(e) => self.check_const_form(e),
-                        ArmBody::Block(b) => self.check_const_block(b),
+                        ArmBody::Expr(e) => self.check_const_form(e, &mut arm_bound),
+                        ArmBody::Block(b) => self.check_const_block(b, &mut arm_bound),
                     }
                 }
             }
-            ExprKind::Block(b) => self.check_const_block(b),
+            ExprKind::Block(b) => self.check_const_block(b, &mut bound.clone()),
             ExprKind::Call(callee, args) => {
                 // Variant construction Option::Some(..) / E::V(..) is a
                 // constant; every other call is not.
+                if let ExprKind::Qualified(parts) = &callee.kind {
+                    if parts.len() == 2 {
+                        let owner = parts[0].clone();
+                        self.alias_expansion(&owner, e.span);
+                    }
+                }
                 let is_variant = matches!(&callee.kind, ExprKind::Qualified(parts)
-                    if parts.len() == 2
-                        && (parts[0] == "Option" || parts[0] == "Result"
-                            || self.enums.contains_key(&parts[0])
-                            || self.enum_templates.contains_key(&parts[0])));
+                if parts.len() == 2
+                    && (parts[0] == "Option" || parts[0] == "Result"
+                        || self.enums.contains_key(&parts[0])
+                        || self.enum_templates.contains_key(&parts[0])
+                        // Closure64-a: variant construction
+                        // through an alias is constant too.
+                        || self
+                            .alias_expansion_cached(&parts[0])
+                            .and_then(|t| Self::alias_owner_name(&t))
+                            .is_some_and(|owner| {
+                                owner == "Option"
+                                    || owner == "Result"
+                                    || self.enums.contains_key(&owner)
+                                    || self.enum_templates.contains_key(&owner)
+                            })));
                 if !is_variant {
                     self.err(
                         e.span,
@@ -12194,7 +12355,7 @@ impl Checker {
                     );
                 }
                 for a in args {
-                    self.check_const_form(a);
+                    self.check_const_form(a, bound);
                 }
             }
             ExprKind::GenericCall(name, _, args) => {
@@ -12203,12 +12364,12 @@ impl Checker {
                 // its inner result decides constness.
                 if name == "$reflect$typecheck" {
                     for a in args {
-                        self.check_const_form(a);
+                        self.check_const_form(a, bound);
                     }
                 } else {
                     self.err(e.span, "E102", "const initializer cannot call functions");
                     for a in args {
-                        self.check_const_form(a);
+                        self.check_const_form(a, bound);
                     }
                 }
             }
@@ -12234,21 +12395,21 @@ impl Checker {
                     "E102",
                     "`yield` is only allowed directly in a `generator fn` body",
                 );
-                self.check_const_form(inner);
+                self.check_const_form(inner, bound);
             }
             ExprKind::MacroCall(_, args) => {
                 self.err(e.span, "E102", "macro invocation was not expanded");
                 for arg in args {
-                    self.check_const_form(arg);
+                    self.check_const_form(arg, bound);
                 }
             }
             ExprKind::NamedArg(_, inner) | ExprKind::Spread(inner) => {
                 self.err(e.span, "E102", "named argument was not expanded");
-                self.check_const_form(inner);
+                self.check_const_form(inner, bound);
             }
             ExprKind::Try(inner) => {
                 self.err(e.span, "E102", "const initializer cannot use `?`");
-                self.check_const_form(inner);
+                self.check_const_form(inner, bound);
             }
             ExprKind::SafeNav(..)
             | ExprKind::Coalesce(..)
@@ -12262,13 +12423,20 @@ impl Checker {
         }
     }
 
-    fn check_const_block(&mut self, b: &Block) {
+    fn check_const_block(&mut self, b: &Block, bound: &mut HashSet<String>) {
         for stmt in &b.stmts {
             match stmt {
-                Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } => {
-                    self.check_const_form(value)
+                Stmt::Let { name, value, .. } => {
+                    self.check_const_form(value, bound);
+                    bound.insert(name.clone());
                 }
-                Stmt::Expr(e) => self.check_const_form(e),
+                Stmt::LetTuple { names, value, .. } => {
+                    self.check_const_form(value, bound);
+                    for name in names {
+                        bound.insert(name.clone());
+                    }
+                }
+                Stmt::Expr(e) => self.check_const_form(e, bound),
                 _ => {
                     self.err(
                         b.span,
@@ -12279,7 +12447,530 @@ impl Checker {
             }
         }
         if let Some(tail) = &b.tail {
-            self.check_const_form(tail);
+            self.check_const_form(tail, bound);
+        }
+    }
+
+    /// Closure64-a: evaluate const initializers at check
+    /// time. `const` is documented as a compile-time
+    /// constant, but a trapping initializer
+    /// (`const X: Int = 9223372036854775807 + 1;`,
+    /// `1 / 0`, `[1, 2][5]`, `1 << 64`) passed `yevc
+    /// check` and panicked at runtime when the const was
+    /// first used (and silently never evaluated when
+    /// unused). The evaluator below mirrors the runtime
+    /// semantics for the constant-expression forms
+    /// `check_const_form` admits -- short-circuit `&&`/`||`,
+    /// the taken `if`/`match` branch only, block `let`
+    /// bindings, chained consts -- and diagnoses a definite
+    /// trap at the trapping subexpression. Anything it
+    /// cannot model exactly is `Unknown` and produces no
+    /// diagnostic, so it can only reject programs that
+    /// would certainly panic.
+    fn eval_const_decls(&mut self, decls: &HashMap<String, &ConstDecl>) {
+        let mut memo: HashMap<String, Option<CVal>> = HashMap::new();
+        let mut steps = 0usize;
+        let mut names: Vec<String> = decls
+            .keys()
+            .filter(|n| !n.starts_with('$'))
+            .cloned()
+            .collect();
+        names.sort();
+        for name in names {
+            let mut visiting = HashSet::new();
+            self.eval_const_named(&name, decls, &mut memo, &mut visiting, &mut steps);
+        }
+    }
+
+    fn eval_const_named(
+        &mut self,
+        name: &str,
+        decls: &HashMap<String, &ConstDecl>,
+        memo: &mut HashMap<String, Option<CVal>>,
+        visiting: &mut HashSet<String>,
+        steps: &mut usize,
+    ) -> Option<CVal> {
+        if let Some(v) = memo.get(name) {
+            return v.clone();
+        }
+        let decl = decls.get(name)?;
+        if !visiting.insert(name.to_string()) {
+            return None; // cycle: already diagnosed
+        }
+        let env = HashMap::new();
+        let result = self.eval_const_expr(&decl.value, decls, memo, visiting, &env, steps);
+        visiting.remove(name);
+        let value = match result {
+            Ok(v) => v,
+            Err((span, message)) => {
+                self.err(
+                    span,
+                    "E102",
+                    format!("const `{name}` initializer traps at compile time: {message}"),
+                );
+                None
+            }
+        };
+        memo.insert(name.to_string(), value.clone());
+        value
+    }
+
+    fn eval_const_block(
+        &mut self,
+        b: &Block,
+        decls: &HashMap<String, &ConstDecl>,
+        memo: &mut HashMap<String, Option<CVal>>,
+        visiting: &mut HashSet<String>,
+        env: &HashMap<String, CVal>,
+        steps: &mut usize,
+    ) -> Result<Option<CVal>, (Span, String)> {
+        let mut env = env.clone();
+        for stmt in &b.stmts {
+            match stmt {
+                Stmt::Let { name, value, .. } => {
+                    match self.eval_const_expr(value, decls, memo, visiting, &env, steps)? {
+                        Some(v) => {
+                            env.insert(name.clone(), v);
+                        }
+                        None => return Ok(None),
+                    }
+                }
+                Stmt::LetTuple { names, value, .. } => {
+                    match self.eval_const_expr(value, decls, memo, visiting, &env, steps)? {
+                        Some(CVal::Tuple(items)) if items.len() == names.len() => {
+                            for (name, v) in names.iter().zip(items) {
+                                env.insert(name.clone(), v);
+                            }
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+                Stmt::Expr(e) => {
+                    self.eval_const_expr(e, decls, memo, visiting, &env, steps)?;
+                }
+                _ => return Ok(None),
+            }
+        }
+        match &b.tail {
+            Some(tail) => self.eval_const_expr(tail, decls, memo, visiting, &env, steps),
+            None => Ok(Some(CVal::Unit)),
+        }
+    }
+
+    fn eval_const_expr(
+        &mut self,
+        e: &Expr,
+        decls: &HashMap<String, &ConstDecl>,
+        memo: &mut HashMap<String, Option<CVal>>,
+        visiting: &mut HashSet<String>,
+        env: &HashMap<String, CVal>,
+        steps: &mut usize,
+    ) -> Result<Option<CVal>, (Span, String)> {
+        *steps += 1;
+        if *steps > 1_000_000 {
+            return Ok(None);
+        }
+        let unknown = Ok(None);
+        match &e.kind {
+            ExprKind::Int(v) => Ok(Some(CVal::int(*v as i128, Type::Int))),
+            ExprKind::Float(v) => Ok(Some(CVal::Float(*v, Type::Float))),
+            ExprKind::Num(v) => Ok(Some(match *v {
+                NumValue::Int8(x) => CVal::int(x as i128, Type::Int8),
+                NumValue::Int16(x) => CVal::int(x as i128, Type::Int16),
+                NumValue::Int32(x) => CVal::int(x as i128, Type::Int32),
+                NumValue::Byte(x) => CVal::int(x as i128, Type::Byte),
+                NumValue::UInt16(x) => CVal::int(x as i128, Type::UInt16),
+                NumValue::UInt32(x) => CVal::int(x as i128, Type::UInt32),
+                NumValue::UInt64(x) => CVal::int(x as i128, Type::UInt64),
+                NumValue::Int128(x) => CVal::int(x, Type::Int128),
+                NumValue::UInt128(x) => CVal::UInt(x, Type::UInt128),
+                NumValue::Float16(bits) => CVal::Float(crate::ast::f16_to_f64(bits), Type::Float16),
+                NumValue::Float32(x) => CVal::Float(x as f64, Type::Float32),
+                NumValue::Char(c) => CVal::Char(c),
+            })),
+            ExprKind::Str(s) => Ok(Some(CVal::Str(s.clone()))),
+            ExprKind::Bool(b) => Ok(Some(CVal::Bool(*b))),
+            ExprKind::Name(name) => {
+                if let Some(v) = env.get(name) {
+                    return Ok(Some(v.clone()));
+                }
+                if decls.contains_key(name) && !name.starts_with('$') {
+                    return Ok(self.eval_const_named(name, decls, memo, visiting, steps));
+                }
+                unknown
+            }
+            ExprKind::Qualified(parts) if parts.len() == 2 => {
+                let owner = self
+                    .alias_expansion(&parts[0], e.span)
+                    .and_then(|t| Self::alias_owner_name(&t))
+                    .unwrap_or_else(|| parts[0].clone());
+                if let Some((ty, value)) = associated_const(&owner, &parts[1]) {
+                    return Ok(Some(match value {
+                        AssocConst::Int(v) => {
+                            if ty == Type::UInt128 {
+                                CVal::UInt(v as u128, ty)
+                            } else {
+                                CVal::int(v, ty)
+                            }
+                        }
+                        AssocConst::Float(v) => CVal::Float(v, ty),
+                        AssocConst::Float32(v) => CVal::Float(v as f64, ty),
+                        AssocConst::Float16(bits) => CVal::Float(crate::ast::f16_to_f64(bits), ty),
+                        AssocConst::Char(c) => CVal::Char(c),
+                    }));
+                }
+                if owner == "Option" && parts[1] == "None" {
+                    return Ok(Some(CVal::Variant(owner, parts[1].clone(), Vec::new())));
+                }
+                if self.enums.contains_key(&owner) || self.enum_templates.contains_key(&owner) {
+                    return Ok(Some(CVal::Variant(owner, parts[1].clone(), Vec::new())));
+                }
+                unknown
+            }
+            ExprKind::Unary(op, inner) => {
+                let Some(v) = self.eval_const_expr(inner, decls, memo, visiting, env, steps)?
+                else {
+                    return unknown;
+                };
+                match (op, v) {
+                    (UnOp::Neg, CVal::Int(x, ty)) => {
+                        let Some(r) = x.checked_neg() else {
+                            return Err((e.span, "integer overflow".into()));
+                        };
+                        CVal::checked_int(r, ty)
+                            .map(Some)
+                            .ok_or_else(|| (e.span, "integer overflow".to_string()))
+                    }
+                    (UnOp::Neg, CVal::UInt(x, ty)) => {
+                        if x == 0 {
+                            Ok(Some(CVal::UInt(0, ty)))
+                        } else {
+                            Err((e.span, "integer overflow".into()))
+                        }
+                    }
+                    (UnOp::Neg, CVal::Float(x, ty)) => Ok(Some(CVal::Float(-x, ty))),
+                    (UnOp::Not, CVal::Bool(b)) => Ok(Some(CVal::Bool(!b))),
+                    (UnOp::BitNot, CVal::Int(x, ty)) => Ok(Some(CVal::int(!x, ty))),
+                    (UnOp::BitNot, CVal::UInt(x, ty)) => Ok(Some(CVal::UInt(!x, ty))),
+                    _ => unknown,
+                }
+            }
+            ExprKind::Binary(op, a, b) => {
+                // Short-circuit: the untaken side never traps.
+                if matches!(op, BinOp::And | BinOp::Or) {
+                    let Some(lhs) = self.eval_const_expr(a, decls, memo, visiting, env, steps)?
+                    else {
+                        return unknown;
+                    };
+                    let CVal::Bool(lhs) = lhs else {
+                        return unknown;
+                    };
+                    if (*op == BinOp::And && !lhs) || (*op == BinOp::Or && lhs) {
+                        return Ok(Some(CVal::Bool(lhs)));
+                    }
+                    return match self.eval_const_expr(b, decls, memo, visiting, env, steps)? {
+                        Some(CVal::Bool(rhs)) => Ok(Some(CVal::Bool(rhs))),
+                        _ => unknown,
+                    };
+                }
+                let Some(lhs) = self.eval_const_expr(a, decls, memo, visiting, env, steps)? else {
+                    return unknown;
+                };
+                let Some(rhs) = self.eval_const_expr(b, decls, memo, visiting, env, steps)? else {
+                    return unknown;
+                };
+                self.eval_const_binary(e.span, *op, lhs, rhs)
+            }
+            ExprKind::Index(base, idx) => {
+                let Some(base) = self.eval_const_expr(base, decls, memo, visiting, env, steps)?
+                else {
+                    return unknown;
+                };
+                let Some(idx) = self.eval_const_expr(idx, decls, memo, visiting, env, steps)?
+                else {
+                    return unknown;
+                };
+                let items = match base {
+                    CVal::List(items) | CVal::Tuple(items) => items,
+                    _ => return unknown,
+                };
+                let i = match idx {
+                    CVal::Int(x, _) => x,
+                    CVal::UInt(x, _) => {
+                        if x > i128::MAX as u128 {
+                            return Err((e.span, "list index out of bounds".into()));
+                        }
+                        x as i128
+                    }
+                    _ => return unknown,
+                };
+                if i < 0 || i as usize >= items.len() {
+                    return Err((e.span, "list index out of bounds".into()));
+                }
+                Ok(Some(items[i as usize].clone()))
+            }
+            ExprKind::Field(base, field) => {
+                let Some(base) = self.eval_const_expr(base, decls, memo, visiting, env, steps)?
+                else {
+                    return unknown;
+                };
+                match base {
+                    CVal::Struct(_, fields) => {
+                        Ok(fields.into_iter().find(|(n, _)| n == field).map(|(_, v)| v))
+                    }
+                    CVal::Tuple(items) => Ok(field
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|i| items.get(i).cloned())),
+                    _ => unknown,
+                }
+            }
+            ExprKind::StructLit(name, fields) => {
+                let canonical = self
+                    .alias_expansion(name, e.span)
+                    .and_then(|t| Self::alias_owner_name(&t))
+                    .unwrap_or_else(|| name.clone());
+                let mut out = Vec::new();
+                for (fname, value, _) in fields {
+                    match self.eval_const_expr(value, decls, memo, visiting, env, steps)? {
+                        Some(v) => out.push((fname.clone(), v)),
+                        None => return unknown,
+                    }
+                }
+                Ok(Some(CVal::Struct(canonical, out)))
+            }
+            ExprKind::ListLit(items) => {
+                let mut out = Vec::new();
+                for item in items {
+                    match self.eval_const_expr(item, decls, memo, visiting, env, steps)? {
+                        Some(v) => out.push(v),
+                        None => return unknown,
+                    }
+                }
+                Ok(Some(CVal::List(out)))
+            }
+            ExprKind::TupleLit(items) => {
+                let mut out = Vec::new();
+                for item in items {
+                    match self.eval_const_expr(item, decls, memo, visiting, env, steps)? {
+                        Some(v) => out.push(v),
+                        None => return unknown,
+                    }
+                }
+                Ok(Some(CVal::Tuple(out)))
+            }
+            ExprKind::If(cond, then, els) => {
+                match self.eval_const_expr(cond, decls, memo, visiting, env, steps)? {
+                    Some(CVal::Bool(true)) => {
+                        self.eval_const_block(then, decls, memo, visiting, env, steps)
+                    }
+                    Some(CVal::Bool(false)) => {
+                        self.eval_const_block(els, decls, memo, visiting, env, steps)
+                    }
+                    _ => unknown,
+                }
+            }
+            ExprKind::Match(scrut, arms) => {
+                let Some(scrut) = self.eval_const_expr(scrut, decls, memo, visiting, env, steps)?
+                else {
+                    return unknown;
+                };
+                for arm in arms {
+                    let mut arm_env = env.clone();
+                    if !const_pattern_match(&arm.pattern, &scrut, &mut arm_env) {
+                        continue;
+                    }
+                    if let Some(guard) = &arm.guard {
+                        match self.eval_const_expr(guard, decls, memo, visiting, &arm_env, steps)? {
+                            Some(CVal::Bool(true)) => {}
+                            Some(CVal::Bool(false)) => continue,
+                            _ => return unknown,
+                        }
+                    }
+                    return match &arm.body {
+                        ArmBody::Expr(body) => {
+                            self.eval_const_expr(body, decls, memo, visiting, &arm_env, steps)
+                        }
+                        ArmBody::Block(block) => {
+                            self.eval_const_block(block, decls, memo, visiting, &arm_env, steps)
+                        }
+                    };
+                }
+                unknown
+            }
+            ExprKind::Block(block) => {
+                self.eval_const_block(block, decls, memo, visiting, env, steps)
+            }
+            ExprKind::Call(callee, args) => {
+                let ExprKind::Qualified(parts) = &callee.kind else {
+                    return unknown;
+                };
+                if parts.len() != 2 {
+                    return unknown;
+                }
+                let owner = self
+                    .alias_expansion(&parts[0], e.span)
+                    .and_then(|t| Self::alias_owner_name(&t))
+                    .unwrap_or_else(|| parts[0].clone());
+                if owner != "Option"
+                    && owner != "Result"
+                    && !self.enums.contains_key(&owner)
+                    && !self.enum_templates.contains_key(&owner)
+                {
+                    return unknown;
+                }
+                let mut out = Vec::new();
+                for arg in args {
+                    match self.eval_const_expr(arg, decls, memo, visiting, env, steps)? {
+                        Some(v) => out.push(v),
+                        None => return unknown,
+                    }
+                }
+                Ok(Some(CVal::Variant(owner, parts[1].clone(), out)))
+            }
+            ExprKind::GenericCall(name, _, args) if name == "$reflect$typecheck" => {
+                match args.first() {
+                    Some(inner) => self.eval_const_expr(inner, decls, memo, visiting, env, steps),
+                    None => unknown,
+                }
+            }
+            _ => unknown,
+        }
+    }
+
+    fn eval_const_binary(
+        &mut self,
+        span: Span,
+        op: BinOp,
+        lhs: CVal,
+        rhs: CVal,
+    ) -> Result<Option<CVal>, (Span, String)> {
+        use std::cmp::Ordering;
+        match op {
+            BinOp::Eq => return Ok(Some(CVal::Bool(const_values_equal(&lhs, &rhs)))),
+            BinOp::NotEq => return Ok(Some(CVal::Bool(!const_values_equal(&lhs, &rhs)))),
+            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                let ord = match (&lhs, &rhs) {
+                    (CVal::Int(a, _), CVal::Int(b, _)) => Some(a.cmp(b)),
+                    (CVal::UInt(a, _), CVal::UInt(b, _)) => Some(a.cmp(b)),
+                    (CVal::Float(a, _), CVal::Float(b, _)) => a.partial_cmp(b),
+                    (CVal::Str(a), CVal::Str(b)) => Some(a.cmp(b)),
+                    (CVal::Char(a), CVal::Char(b)) => Some(a.cmp(b)),
+                    _ => None,
+                };
+                return Ok(ord.map(|o| {
+                    CVal::Bool(match op {
+                        BinOp::Lt => o == Ordering::Less,
+                        BinOp::Le => o != Ordering::Greater,
+                        BinOp::Gt => o == Ordering::Greater,
+                        _ => o != Ordering::Less,
+                    })
+                }));
+            }
+            _ => {}
+        }
+        match (lhs, rhs) {
+            (CVal::Str(a), CVal::Str(b)) if op == BinOp::Add => {
+                Ok(Some(CVal::Str(format!("{a}{b}"))))
+            }
+            (CVal::Float(a, ty), CVal::Float(b, ty2)) if ty == ty2 => {
+                let r = match op {
+                    BinOp::Add => a + b,
+                    BinOp::Sub => a - b,
+                    BinOp::Mul => a * b,
+                    BinOp::Div => a / b,
+                    BinOp::Mod => a % b,
+                    _ => return Ok(None),
+                };
+                // Round to the operand width, as the
+                // runtime arithmetic does.
+                let r = match ty {
+                    Type::Float32 => (r as f32) as f64,
+                    Type::Float16 => crate::ast::f16_to_f64(crate::ast::f64_to_f16_bits(r)),
+                    _ => r,
+                };
+                Ok(Some(CVal::Float(r, ty)))
+            }
+            (CVal::Int(a, ty), CVal::Int(b, ty2)) => {
+                if matches!(op, BinOp::Shl | BinOp::Shr) {
+                    return const_shift(span, op, CVal::Int(a, ty), b);
+                }
+                if ty != ty2 {
+                    return Ok(None);
+                }
+                let r = match op {
+                    BinOp::Add => a.checked_add(b),
+                    BinOp::Sub => a.checked_sub(b),
+                    BinOp::Mul => a.checked_mul(b),
+                    BinOp::Div => {
+                        if b == 0 {
+                            return Err((span, "division by zero".into()));
+                        }
+                        a.checked_div(b)
+                    }
+                    BinOp::Mod => {
+                        if b == 0 {
+                            return Err((span, "division by zero".into()));
+                        }
+                        a.checked_rem(b)
+                    }
+                    BinOp::BitAnd => Some(a & b),
+                    BinOp::BitOr => Some(a | b),
+                    BinOp::BitXor => Some(a ^ b),
+                    _ => return Ok(None),
+                };
+                match r.and_then(|v| CVal::checked_int(v, ty)) {
+                    Some(v) => Ok(Some(v)),
+                    None => Err((span, "integer overflow".into())),
+                }
+            }
+            (CVal::UInt(a, ty), CVal::UInt(b, ty2)) => {
+                if matches!(op, BinOp::Shl | BinOp::Shr) {
+                    if b > i128::MAX as u128 {
+                        return Err((span, "shift amount out of range".into()));
+                    }
+                    return const_shift(span, op, CVal::UInt(a, ty), b as i128);
+                }
+                if ty != ty2 {
+                    return Ok(None);
+                }
+                let r = match op {
+                    BinOp::Add => a.checked_add(b),
+                    BinOp::Sub => a.checked_sub(b),
+                    BinOp::Mul => a.checked_mul(b),
+                    BinOp::Div => {
+                        if b == 0 {
+                            return Err((span, "division by zero".into()));
+                        }
+                        a.checked_div(b)
+                    }
+                    BinOp::Mod => {
+                        if b == 0 {
+                            return Err((span, "division by zero".into()));
+                        }
+                        a.checked_rem(b)
+                    }
+                    BinOp::BitAnd => Some(a & b),
+                    BinOp::BitOr => Some(a | b),
+                    BinOp::BitXor => Some(a ^ b),
+                    _ => return Ok(None),
+                };
+                match r {
+                    Some(v) => Ok(Some(CVal::UInt(v, ty))),
+                    None => Err((span, "integer overflow".into())),
+                }
+            }
+            // Shift amount of a different integer type.
+            (CVal::Int(a, ty), CVal::UInt(b, _)) if matches!(op, BinOp::Shl | BinOp::Shr) => {
+                if b > i128::MAX as u128 {
+                    return Err((span, "shift amount out of range".into()));
+                }
+                const_shift(span, op, CVal::Int(a, ty), b as i128)
+            }
+            (CVal::UInt(a, ty), CVal::Int(b, _)) if matches!(op, BinOp::Shl | BinOp::Shr) => {
+                const_shift(span, op, CVal::UInt(a, ty), b)
+            }
+            _ => Ok(None),
         }
     }
 
@@ -16898,9 +17589,61 @@ impl Checker {
                     }
                     return Type::Error;
                 }
+                // Closure64-a: constructing through an alias
+                // names the underlying struct/class
+                // (`type P2 = P; P2 { x: 1 }`,
+                // `type IP = Pair<Int>; IP { x: 1 }`, and
+                // generic `type Box<T> = Pair<T>; Box { x: 1 }`
+                // with `T` inferred like `Pair { x: 1 }`).
+                // An alias for a non-struct type is a clean
+                // diagnostic naming what it expands to.
+                let alias_original = name.clone();
+                let mut alias_owned: Option<String> = None;
+                if let Some(expansion) = self.alias_expansion(name, e.span) {
+                    match &expansion {
+                        Type::Named(encoded) => {
+                            self.materialize_type(&expansion, e.span);
+                            alias_owned = Some(if self.alias_is_generic(name) {
+                                Self::base_owner_name(encoded)
+                            } else {
+                                encoded.clone()
+                            });
+                        }
+                        Type::Error => {
+                            for (_, v, _) in fields {
+                                self.check_expr(v, None);
+                            }
+                            return Type::Error;
+                        }
+                        other => {
+                            self.err(
+                                e.span,
+                                "E102",
+                                format!(
+                                    "`{name}` is an alias for {}, not a struct",
+                                    other.display()
+                                ),
+                            );
+                            for (_, v, _) in fields {
+                                self.check_expr(v, None);
+                            }
+                            return Type::Error;
+                        }
+                    }
+                }
+                let name = alias_owned.as_ref().unwrap_or(name);
                 // Closure16-e: constructing a deprecated type,
                 // or writing a deprecated field, is E205
-                // (owner's own methods exempt).
+                // (owner's own methods exempt). A deprecated
+                // alias reports under its own name as well.
+                if alias_owned.is_some() {
+                    let saved = self.current_fn_key.clone();
+                    if saved.is_none() {
+                        self.current_fn_key = Some(String::new());
+                    }
+                    self.check_deprecated_type(e.span, &alias_original);
+                    self.current_fn_key = saved;
+                }
                 {
                     let saved = self.current_fn_key.clone();
                     if saved.is_none() {
@@ -17187,6 +17930,13 @@ impl Checker {
                             format!("missing field `{fname}` in `{name}` literal"),
                         );
                     }
+                }
+                if alias_owned.is_some() {
+                    self.check_alias_bounds_for(
+                        &alias_original,
+                        &Type::Named(concrete_name.clone()),
+                        e.span,
+                    );
                 }
                 Type::Named(concrete_name)
             }
@@ -17963,6 +18713,32 @@ impl Checker {
         discarded: bool,
         as_value: bool,
     ) -> Type {
+        // Closure64-a: a generic alias construction checks
+        // the alias bounds against the inferred expansion,
+        // like the same alias in type position.
+        let alias_owner = if parts.len() == 2 && self.alias_is_generic(&parts[0]) {
+            Some(parts[0].clone())
+        } else {
+            None
+        };
+        let result = self.check_qualified_inner(span, parts, args, expected, discarded, as_value);
+        if let Some(owner) = alias_owner {
+            if result != Type::Error {
+                self.check_alias_bounds_for(&owner, &result, span);
+            }
+        }
+        result
+    }
+
+    fn check_qualified_inner(
+        &mut self,
+        span: Span,
+        parts: &[String],
+        args: &[Expr],
+        expected: Option<&Type>,
+        discarded: bool,
+        as_value: bool,
+    ) -> Type {
         if parts.len() != 2 {
             self.err(span, "E101", format!("unknown name `{}`", parts.join("::")));
             for a in args {
@@ -17997,6 +18773,55 @@ impl Checker {
         } else {
             parts
         };
+        // Closure64-a: `E2::A(3)` / `P2::make()` /
+        // `Maybe::None` / `MyInt::MAX` through an alias
+        // canonicalize to the underlying owner. A plain
+        // alias also pins the expected type for variant
+        // construction (so `Maybe::None` needs no
+        // annotation, and `IP::make()` infers `Pair<Int>`);
+        // associated functions keep the caller's expected
+        // type and take the pin as a substitution seed
+        // below.
+        let mut alias_pinned: Option<Type> = None;
+        let mut alias_expected_owned: Option<Type> = None;
+        let alias_parts;
+        let parts = if parts.len() == 2 {
+            match self.alias_expansion(&parts[0], span) {
+                Some(expansion) => match Self::alias_owner_name(&expansion) {
+                    Some(owner_name) => {
+                        let saved = self.current_fn_key.clone();
+                        if saved.is_none() {
+                            self.current_fn_key = Some(String::new());
+                        }
+                        self.check_deprecated_type(span, &parts[0]);
+                        self.current_fn_key = saved;
+                        if !self.alias_is_generic(&parts[0]) {
+                            let is_variant = match &expansion {
+                                Type::Option(_) | Type::Result(..) => true,
+                                Type::Named(encoded) => {
+                                    self.materialize_type(&expansion, span);
+                                    self.enums.get(encoded).is_some_and(|e| {
+                                        e.variants.iter().any(|(n, _)| n == &parts[1])
+                                    })
+                                }
+                                _ => false,
+                            };
+                            if is_variant && !matches!(expected, Some(Type::Fn(..))) {
+                                alias_expected_owned = Some(expansion.clone());
+                            }
+                        }
+                        alias_pinned = Some(expansion);
+                        alias_parts = vec![owner_name, parts[1].clone()];
+                        &alias_parts
+                    }
+                    None => parts,
+                },
+                None => parts,
+            }
+        } else {
+            parts
+        };
+        let expected = alias_expected_owned.as_ref().or(expected);
         let (owner, variant) = (&parts[0], &parts[1]);
         // `T::assoc(...)`: an associated function of the trait
         // bounding type parameter T (e.g. decode<T: DataDecode>
@@ -18473,6 +19298,20 @@ impl Checker {
                     // type cannot be named in an annotation.
                     let tpl_params = self.impl_type_params(owner);
                     let mut subst: HashMap<String, Type> = HashMap::new();
+                    // Closure64-a: `IP::make()` through
+                    // `type IP = Pair<Int>;` seeds the owner
+                    // arguments from the alias expansion.
+                    if let Some(Type::Named(pinned)) = &alias_pinned {
+                        if let Some((base, arg_tys)) = generic_instance(pinned) {
+                            if base == *owner {
+                                for ((name, _), ty) in tpl_params.iter().zip(arg_tys) {
+                                    if !type_contains_param(&ty) {
+                                        subst.entry(name.clone()).or_insert(ty);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if let Some(Type::Named(n)) = expected {
                         if let Some((base, arg_tys)) = generic_instance(n) {
                             if base == *owner {
@@ -22251,17 +23090,35 @@ impl Checker {
                 // tests the dynamic class and binds the value
                 // at the narrower type. The target must be
                 // related to the static type, as `downcast`.
+                // Closure64-a: a class pattern may name the
+                // class through an alias (`D2(d)` for
+                // `type D2 = Dog;`); canonicalize to the
+                // underlying class name.
+                let downcast_name: Option<String> = if pattern_owner.is_none() {
+                    if self.classes.contains_key(vname) {
+                        Some(vname.clone())
+                    } else {
+                        match self.alias_expansion(vname, span) {
+                            Some(Type::Named(encoded)) => {
+                                let base = Self::base_owner_name(&encoded);
+                                self.classes.contains_key(&base).then_some(base)
+                            }
+                            _ => None,
+                        }
+                    }
+                } else {
+                    None
+                };
                 let class_target = match st {
                     Type::Named(encoded)
-                        if pattern_owner.is_none()
-                            && self.classes.contains_key(vname)
-                            && self.classes.contains_key(encoded) =>
+                        if downcast_name.is_some() && self.classes.contains_key(encoded) =>
                     {
                         Some(encoded.clone())
                     }
                     _ => None,
                 };
                 if let Some(encoded) = class_target {
+                    let vname = downcast_name.as_deref().unwrap_or(vname);
                     if !self.is_subclass(vname, &encoded) && !self.is_subclass(&encoded, vname) {
                         self.err(
                             span,
@@ -22292,7 +23149,7 @@ impl Checker {
                             bindings.extend(self.pattern_bindings(
                                 span,
                                 sub,
-                                &Type::Named(vname.clone()),
+                                &Type::Named(vname.to_string()),
                                 &mut sub_covered,
                                 &mut wild,
                             ));
@@ -22308,16 +23165,34 @@ impl Checker {
                     }
                 } else {
                     if let Some(owner) = &pattern_owner {
-                        let owner_matches = match st {
-                            Type::Named(encoded) => {
-                                encoded == owner
-                                    || encoded.split('$').next() == Some(owner.as_str())
+                        // Closure64-a: the pattern owner may
+                        // be an alias for the scrutinee type
+                        // (`E2::A(v)`, `Maybe::Some(v)`, and
+                        // generic `Box::A(v)`).
+                        let alias_matches = match self.alias_expansion(owner, span) {
+                            Some(expansion) => {
+                                let mut subst: HashMap<String, Type> = HashMap::new();
+                                Self::unify(&expansion, st, &mut subst)
+                                    || match (&expansion, st) {
+                                        (Type::Named(a), Type::Named(b)) => {
+                                            Self::base_owner_name(a) == Self::base_owner_name(b)
+                                        }
+                                        _ => false,
+                                    }
                             }
-                            Type::Option(_) => owner == "Option",
-                            Type::Result(..) => owner == "Result",
-                            Type::Error => true,
-                            _ => false,
+                            None => false,
                         };
+                        let owner_matches = alias_matches
+                            || match st {
+                                Type::Named(encoded) => {
+                                    encoded == owner
+                                        || encoded.split('$').next() == Some(owner.as_str())
+                                }
+                                Type::Option(_) => owner == "Option",
+                                Type::Result(..) => owner == "Result",
+                                Type::Error => true,
+                                _ => false,
+                            };
                         if !owner_matches {
                             self.err(
                                 span,
@@ -22583,13 +23458,32 @@ impl Checker {
                     // `Animal` scrutinee tests the dynamic
                     // class, then binds Dog's (flattened)
                     // fields. Related classes only.
-                    let target = if base == *name {
+                    // Closure64-a: a struct pattern may
+                    // name the struct/class through an
+                    // alias (`P2 { x, .. }`, generic
+                    // `Box { x, .. }`, class downcast
+                    // `D2 { breed, .. }`).
+                    let alias_name: Option<String> = match self.alias_expansion(name, span) {
+                        Some(Type::Named(expanded)) => Some(Self::base_owner_name(&expanded)),
+                        _ => None,
+                    };
+                    let target = if base == *name || alias_name.as_deref() == Some(base.as_str()) {
                         Some(encoded.clone())
                     } else if self.classes.contains_key(name)
                         && self.classes.contains_key(encoded)
                         && (self.is_subclass(name, encoded) || self.is_subclass(encoded, name))
                     {
                         Some(name.clone())
+                    } else if let Some(alias_class) = &alias_name {
+                        if self.classes.contains_key(alias_class)
+                            && self.classes.contains_key(encoded)
+                            && (self.is_subclass(alias_class, encoded)
+                                || self.is_subclass(encoded, alias_class))
+                        {
+                            Some(alias_class.clone())
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     };
@@ -22854,7 +23748,15 @@ impl Checker {
                     .map(|(base, _)| base)
                     .unwrap_or_else(|| encoded.clone());
                 let head = name.rsplit("::").next().unwrap_or(name);
-                if head != base && head != encoded.as_str() {
+                // Closure64-a: struct pattern through an
+                // alias counts for joint coverage too.
+                let alias_head = self
+                    .alias_expansion_cached(head)
+                    .and_then(|t| Self::alias_owner_name(&t));
+                if head != base
+                    && head != encoded.as_str()
+                    && alias_head.as_deref() != Some(base.as_str())
+                {
                     return None;
                 }
                 if self.classes.contains_key(encoded) || self.classes.contains_key(&base) {
@@ -23817,7 +24719,9 @@ fn collect_free_expr(e: &Expr, bound: &mut HashSet<String>, free: &mut Vec<Strin
 pub fn type_contains_param(ty: &Type) -> bool {
     match ty {
         Type::Param(_) => true,
-        Type::Option(t) | Type::List(t) | Type::Ref(_, t) => type_contains_param(t),
+        Type::Option(t) | Type::List(t) | Type::Ref(_, t) | Type::Array(t, _) => {
+            type_contains_param(t)
+        }
         Type::Result(a, b) => type_contains_param(a) || type_contains_param(b),
         Type::Tuple(ts) => ts.iter().any(type_contains_param),
         Type::Fn(_, ps, r) => ps.iter().any(type_contains_param) || type_contains_param(r),
@@ -23856,6 +24760,233 @@ pub fn collect_pattern_binding_names(pat: &Pattern, out: &mut Vec<String>) {
 }
 
 /// Names referenced by a const initializer that are not locally bound.
+/// A compile-time constant value (closure64-a const
+/// evaluation). Integers carry their type so overflow
+/// is judged at the operand width; `UInt` is only
+/// `UInt128` (every narrower unsigned value fits the
+/// signed `Int` payload).
+#[derive(Clone, Debug)]
+enum CVal {
+    Int(i128, Type),
+    UInt(u128, Type),
+    Float(f64, Type),
+    Bool(bool),
+    Str(String),
+    Char(char),
+    List(Vec<CVal>),
+    Tuple(Vec<CVal>),
+    Struct(String, Vec<(String, CVal)>),
+    Variant(String, String, Vec<CVal>),
+    Unit,
+}
+
+impl CVal {
+    fn int(v: i128, ty: Type) -> CVal {
+        CVal::Int(v, ty)
+    }
+
+    /// `v` as a value of integer type `ty`, or `None`
+    /// when it overflows that type.
+    fn checked_int(v: i128, ty: Type) -> Option<CVal> {
+        let (min, max) = ty.int_range()?;
+        if ty == Type::Int128 {
+            return Some(CVal::Int(v, ty));
+        }
+        if v < min || v > max {
+            return None;
+        }
+        Some(CVal::Int(v, ty))
+    }
+}
+
+fn const_values_equal(a: &CVal, b: &CVal) -> bool {
+    match (a, b) {
+        (CVal::Int(x, _), CVal::Int(y, _)) => x == y,
+        (CVal::UInt(x, _), CVal::UInt(y, _)) => x == y,
+        (CVal::Float(x, _), CVal::Float(y, _)) => x == y,
+        (CVal::Bool(x), CVal::Bool(y)) => x == y,
+        (CVal::Str(x), CVal::Str(y)) => x == y,
+        (CVal::Char(x), CVal::Char(y)) => x == y,
+        (CVal::List(x), CVal::List(y)) | (CVal::Tuple(x), CVal::Tuple(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .zip(y.iter())
+                    .all(|(u, v)| const_values_equal(u, v))
+        }
+        (CVal::Struct(n1, f1), CVal::Struct(n2, f2)) => {
+            n1 == n2
+                && f1.len() == f2.len()
+                && f1.iter().all(|(name, v)| {
+                    f2.iter()
+                        .find(|(n, _)| n == name)
+                        .is_some_and(|(_, w)| const_values_equal(v, w))
+                })
+        }
+        (CVal::Variant(o1, v1, p1), CVal::Variant(o2, v2, p2)) => {
+            o1 == o2
+                && v1 == v2
+                && p1.len() == p2.len()
+                && p1
+                    .iter()
+                    .zip(p2.iter())
+                    .all(|(u, v)| const_values_equal(u, v))
+        }
+        (CVal::Unit, CVal::Unit) => true,
+        _ => false,
+    }
+}
+
+fn const_shift(
+    span: Span,
+    op: BinOp,
+    lhs: CVal,
+    amount: i128,
+) -> Result<Option<CVal>, (Span, String)> {
+    let bits = match &lhs {
+        CVal::Int(_, ty) | CVal::UInt(_, ty) => ty.int_bits().unwrap_or(64) as i128,
+        _ => return Ok(None),
+    };
+    if amount < 0 || amount >= bits {
+        return Err((span, "shift amount out of range".into()));
+    }
+    let amount = amount as u32;
+    match lhs {
+        CVal::Int(v, ty) => {
+            let r = if op == BinOp::Shl {
+                v.checked_shl(amount)
+            } else {
+                v.checked_shr(amount)
+            };
+            match r.and_then(|x| CVal::checked_int(x, ty)) {
+                Some(v) => Ok(Some(v)),
+                None => Err((span, "integer overflow".into())),
+            }
+        }
+        CVal::UInt(v, ty) => {
+            let r = if op == BinOp::Shl {
+                v.checked_shl(amount)
+            } else {
+                v.checked_shr(amount)
+            };
+            match r {
+                Some(x) => Ok(Some(CVal::UInt(x, ty))),
+                None => Err((span, "integer overflow".into())),
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Match a constant value against a pattern, collecting
+/// bindings. `false` means the arm does not match (or
+/// the pattern shape is not modelled, in which case the
+/// caller treats the whole match as unknown only when
+/// no arm matched).
+fn const_pattern_match(pattern: &Pattern, value: &CVal, env: &mut HashMap<String, CVal>) -> bool {
+    match pattern {
+        Pattern::Wildcard => true,
+        Pattern::Binding(name) => {
+            env.insert(name.clone(), value.clone());
+            true
+        }
+        Pattern::At(name, inner) => {
+            env.insert(name.clone(), value.clone());
+            const_pattern_match(inner, value, env)
+        }
+        Pattern::Literal(lit) => match (lit, value) {
+            (LitPat::Int(v), CVal::Int(x, _)) => *v as i128 == *x,
+            (LitPat::Num(n), _) => {
+                let lit_val = match *n {
+                    NumValue::Int8(x) => CVal::int(x as i128, Type::Int8),
+                    NumValue::Int16(x) => CVal::int(x as i128, Type::Int16),
+                    NumValue::Int32(x) => CVal::int(x as i128, Type::Int32),
+                    NumValue::Byte(x) => CVal::int(x as i128, Type::Byte),
+                    NumValue::UInt16(x) => CVal::int(x as i128, Type::UInt16),
+                    NumValue::UInt32(x) => CVal::int(x as i128, Type::UInt32),
+                    NumValue::UInt64(x) => CVal::int(x as i128, Type::UInt64),
+                    NumValue::Int128(x) => CVal::int(x, Type::Int128),
+                    NumValue::UInt128(x) => CVal::UInt(x, Type::UInt128),
+                    NumValue::Float16(bits) => {
+                        CVal::Float(crate::ast::f16_to_f64(bits), Type::Float16)
+                    }
+                    NumValue::Float32(x) => CVal::Float(x as f64, Type::Float32),
+                    NumValue::Char(c) => CVal::Char(c),
+                };
+                const_values_equal(&lit_val, value)
+            }
+            (LitPat::Str(s), CVal::Str(x)) => s == x,
+            (LitPat::Bool(b), CVal::Bool(x)) => b == x,
+            _ => false,
+        },
+        Pattern::Variant(vname, subs) => {
+            let variant = vname.rsplit("::").next().unwrap_or(vname);
+            match value {
+                CVal::Variant(_, name, payload) => {
+                    name == variant
+                        && subs.len() == payload.len()
+                        && subs
+                            .iter()
+                            .zip(payload.iter())
+                            .all(|(sub, v)| const_pattern_match(sub, v, env))
+                }
+                _ => false,
+            }
+        }
+        Pattern::Tuple(subs) => match value {
+            CVal::Tuple(items) => {
+                subs.len() == items.len()
+                    && subs
+                        .iter()
+                        .zip(items.iter())
+                        .all(|(sub, v)| const_pattern_match(sub, v, env))
+            }
+            _ => false,
+        },
+        Pattern::Or(alts) => alts.iter().any(|alt| {
+            let mut trial = env.clone();
+            if const_pattern_match(alt, value, &mut trial) {
+                *env = trial;
+                true
+            } else {
+                false
+            }
+        }),
+        Pattern::Range { lo, hi, inclusive } => {
+            let v = match value {
+                CVal::Int(x, _) => Some(*x),
+                CVal::Char(c) => Some(*c as i128),
+                CVal::UInt(x, _) if *x <= i128::MAX as u128 => Some(*x as i128),
+                _ => None,
+            };
+            let Some(v) = v else { return false };
+            if let Some(lo) = lo {
+                if v < lo.value {
+                    return false;
+                }
+            }
+            if let Some(hi) = hi {
+                if *inclusive {
+                    if v > hi.value {
+                        return false;
+                    }
+                } else if v >= hi.value {
+                    return false;
+                }
+            }
+            true
+        }
+        Pattern::Struct { fields, .. } => match value {
+            CVal::Struct(_, values) => fields.iter().all(|(name, sub)| {
+                values
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .is_some_and(|(_, v)| const_pattern_match(sub, v, env))
+            }),
+            _ => false,
+        },
+    }
+}
+
 fn collect_const_refs(e: &Expr, bound: &mut HashSet<String>, out: &mut Vec<String>) {
     match &e.kind {
         ExprKind::Name(n) => {

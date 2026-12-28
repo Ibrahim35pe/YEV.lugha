@@ -902,17 +902,23 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                     // `1f32` / `1e3f64`: an integer-form literal
                     // with a float suffix is a float literal.
                     if sfx == NumSuffix::F16 {
-                        match cleaned.parse::<f64>() {
-                            Ok(n) if n.is_finite() && n.abs() < 65520.0 => out.push(Token {
-                                tok: Tok::Num(NumValue::Float16(crate::ast::f64_to_f16_bits(n))),
+                        // Closure64-a: round the decimal
+                        // text directly to binary16; via
+                        // f64 it double-rounds at midpoints
+                        // (and tiny values in (2^-25, 2^-24)
+                        // became zero instead of the
+                        // smallest subnormal).
+                        match crate::ast::decimal_to_f16_bits(&cleaned) {
+                            Some(bits) if bits & 0x7c00 != 0x7c00 => out.push(Token {
+                                tok: Tok::Num(NumValue::Float16(bits)),
                                 span,
                             }),
-                            Ok(_) => errors.push(Diagnostic::new(
+                            Some(_) => errors.push(Diagnostic::new(
                                 span,
                                 "E001",
                                 format!("float literal `{shown}` is out of range for Float16"),
                             )),
-                            Err(_) => errors.push(Diagnostic::new(
+                            None => errors.push(Diagnostic::new(
                                 span,
                                 "E001",
                                 format!("invalid float literal `{shown}`"),
