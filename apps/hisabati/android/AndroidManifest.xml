@@ -20,7 +20,7 @@
         android:allowBackup="false"
         android:supportsRtl="true"
         android:usesCleartextTraffic="false"
-        android:theme="@android:style/Theme.Material.NoActionBar">
+        android:theme="@style/YevTheme">
         <activity android:name="com.yev.hisabati.YevActivity"
             android:exported="true"
             android:launchMode="singleTop"

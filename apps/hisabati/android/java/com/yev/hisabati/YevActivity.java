@@ -90,6 +90,22 @@ public class YevActivity extends NativeActivity {
     private static final int OS_A11Y_ENABLED = 8;
     private static final int OS_COLOR_INVERSION = 16;
     private static final int OS_BOLD_TEXT = 32;
+    // closure59-d: system dark / RTL while running (the
+    // closure58-d named remainder). Dark and RTL were
+    // seeded only at create (bridge read_configuration),
+    // and configChanges includes uiMode|locale|
+    // layoutDirection, so flipping the system theme or
+    // language while the app ran never reached YEV: the
+    // canvas kept the create-time theme/direction until
+    // process restart. The bits ride the existing
+    // OS-settings push (forced fresh on
+    // onConfigurationChanged and onResume, so a change
+    // made in Settings while paused also lands); each
+    // app applies them only when the system value
+    // actually changes, so routine insets pushes never
+    // override the user's own dark toggle.
+    private static final int OS_SYSTEM_DARK = 64;
+    private static final int OS_SYSTEM_RTL = 128;
 
     // closure51-d: set in onDestroy; worker-thread and
     // runOnUiThread callbacks of a destroyed instance
@@ -403,13 +419,34 @@ public class YevActivity extends NativeActivity {
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
-                if (!accessibilityEnabled()) {
+                // closure58-d: the one shim callback with
+                // no destroyed check (closure51-d added
+                // them elsewhere): a queued announcement
+                // ran on a destroyed instance and spoke
+                // through its detached host. And the text
+                // was uncapped -- the native copy allows
+                // 64 MiB, so a huge announcement was
+                // parcelled whole to the a11y service.
+                // Cap like the share/clipboard paths,
+                // keeping a surrogate pair whole
+                // (closure57-d).
+                if (destroyed || message == null
+                        || !accessibilityEnabled()) {
                     return;
+                }
+                String text = message;
+                if (text.length() > 512 * 1024) {
+                    int end = 512 * 1024;
+                    if (Character.isHighSurrogate(
+                            text.charAt(end - 1))) {
+                        end--;
+                    }
+                    text = text.substring(0, end);
                 }
                 View host = a11yHost != null ? a11yHost
                     : getWindow().getDecorView();
                 try {
-                    host.announceForAccessibility(message);
+                    host.announceForAccessibility(text);
                 } catch (IllegalStateException e) {
                     // Accessibility off: announcement is moot.
                 }
@@ -431,7 +468,11 @@ public class YevActivity extends NativeActivity {
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
-                if (a11yChangePending || a11yHost == null) {
+                // closure58-d: a queued change notice
+                // from a destroyed instance posted the
+                // delayed event on its detached host.
+                if (destroyed || a11yChangePending
+                        || a11yHost == null) {
                     return;
                 }
                 a11yChangePending = true;
@@ -441,7 +482,7 @@ public class YevActivity extends NativeActivity {
                     @Override
                     public void run() {
                         a11yChangePending = false;
-                        if (a11yHost == null) {
+                        if (destroyed || a11yHost == null) {
                             return;
                         }
                         AccessibilityEvent event =
@@ -707,6 +748,12 @@ public class YevActivity extends NativeActivity {
             // a RuntimeException killed the worker thread
             // uncaught -- process death, no outcome.
             deliverFileResult(1, OUTCOME_NOT_FOUND, "");
+        } catch (OutOfMemoryError e) {
+            // closure58-d: a 16 MiB import plus its String
+            // copy can OOM a low-memory device; that
+            // killed the process instead of delivering
+            // the named too-big outcome.
+            deliverFileResult(1, OUTCOME_TOO_BIG, "");
         } finally {
             if (in != null) {
                 try {
@@ -764,7 +811,12 @@ public class YevActivity extends NativeActivity {
             out.flush();
         } catch (SecurityException e) {
             outcome = OUTCOME_GRANT_DENIED;
-        } catch (IOException | RuntimeException e) {
+        } catch (IOException | RuntimeException
+                | OutOfMemoryError e) {
+            // closure58-d: getBytes on a huge export can
+            // OOM; name it instead of killing the process
+            // mid-export (the destination may already be
+            // truncated, but the app survives to say so).
             outcome = OUTCOME_NOT_FOUND;
         } finally {
             if (out != null) {
@@ -921,6 +973,23 @@ public class YevActivity extends NativeActivity {
         if (Build.VERSION.SDK_INT >= 31
                 && config.fontWeightAdjustment >= 300) {
             bits |= OS_BOLD_TEXT;
+        }
+        // closure59-d: same night fact the bridge seeds
+        // at create (AConfiguration uiMode night == YES;
+        // undefined reads as not-dark on both sides, so
+        // the first push is never a spurious change that
+        // would override a persisted dark choice).
+        // Layout direction is the platform's own RTL
+        // truth for the current locale (API 17+;
+        // minSdk 21).
+        if ((config.uiMode
+                & Configuration.UI_MODE_NIGHT_MASK)
+                == Configuration.UI_MODE_NIGHT_YES) {
+            bits |= OS_SYSTEM_DARK;
+        }
+        if (config.getLayoutDirection()
+                == View.LAYOUT_DIRECTION_RTL) {
+            bits |= OS_SYSTEM_RTL;
         }
         AccessibilityManager a11y = (AccessibilityManager)
             getSystemService(ACCESSIBILITY_SERVICE);

@@ -112,6 +112,45 @@ public class YevLauncher extends Activity {
         } catch (RuntimeException e) {
             // Proceed without the extras.
         }
+        // closure58-d: only the extras were forwarded.
+        // This activity is exported, so an explicit
+        // VIEW/SEND intent addressed to it (or a future
+        // manifest routing deep links/shares through
+        // the crash-report launcher) lost its action,
+        // data URI, MIME type and categories here:
+        // YevActivity.forwardIntent keys shared text
+        // off ACTION_SEND + type and the bridge reads
+        // the data URI, so the deep link / share
+        // silently vanished. Forward them, plus the
+        // URI-grant flags a shared stream needs (not
+        // the activity-launch flags, which describe
+        // this hop, not the next).
+        try {
+            if (incoming != null) {
+                if (incoming.getAction() != null) {
+                    intent.setAction(incoming.getAction());
+                }
+                intent.setDataAndType(incoming.getData(),
+                                      incoming.getType());
+                java.util.Set<String> categories =
+                        incoming.getCategories();
+                if (categories != null) {
+                    for (String category : categories) {
+                        intent.addCategory(category);
+                    }
+                }
+                intent.addFlags(incoming.getFlags()
+                        & (Intent.FLAG_GRANT_READ_URI_PERMISSION
+                           | Intent
+                               .FLAG_GRANT_WRITE_URI_PERMISSION
+                           | Intent
+                               .FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                           | Intent
+                               .FLAG_GRANT_PREFIX_URI_PERMISSION));
+            }
+        } catch (RuntimeException e) {
+            // Proceed with what was forwarded.
+        }
         try {
             startActivity(intent);
         } catch (RuntimeException e) {
