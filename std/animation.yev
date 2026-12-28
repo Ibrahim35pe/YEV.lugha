@@ -1464,6 +1464,28 @@ fn anim_linear_add(easing: &mut AnimLinearEasing, position: Float,
     }
     easing.stops.push(AnimStop { position: pos, value: value });
 }
+// Add a stop WITHOUT replacing an existing stop at the same
+// position: CSS linear() allows two stops at one position to
+// make a sharp jump (linear(0, 0.2 50%, 0.8 50%, 1) holds
+// towards 0.2, jumps to 0.8 at 50%, then continues to 1).
+// anim_linear_add keeps its replace-on-duplicate semantics;
+// this is the jump form. Insertion is stable, so stops at one
+// position keep their added order.
+fn anim_linear_add_jump(easing: &mut AnimLinearEasing,
+                        position: Float, value: Float) -> Unit {
+    let pos = anim_clamp01(position);
+    var i = 0;
+    while i < easing.stops.len() {
+        if easing.stops[i].position > pos {
+            easing.stops.insert(i, AnimStop {
+                position: pos, value: value
+            });
+            return;
+        }
+        i = i + 1;
+    }
+    easing.stops.push(AnimStop { position: pos, value: value });
+}
 fn anim_linear_count(easing: &AnimLinearEasing) -> Int {
     return easing.stops.len();
 }
@@ -1475,7 +1497,7 @@ fn anim_linear_value(easing: &AnimLinearEasing,
     if n == 0 {
         return t;
     }
-    if t <= easing.stops[0].position {
+    if t < easing.stops[0].position {
         return easing.stops[0].value;
     }
     if t >= easing.stops[n - 1].position {
@@ -1483,7 +1505,9 @@ fn anim_linear_value(easing: &AnimLinearEasing,
     }
     var i = 0;
     while i + 1 < n {
-        if t < easing.stops[i + 1].position {
+        if t < easing.stops[i + 1].position
+            && easing.stops[i + 1].position
+                > easing.stops[i].position {
             let span = easing.stops[i + 1].position
                 - easing.stops[i].position;
             let f = (t - easing.stops[i].position) / span;

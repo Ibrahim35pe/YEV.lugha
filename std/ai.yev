@@ -780,12 +780,23 @@ fn ai_local_logistic_classify(session: &mut AiSession,
 
 // ---- estimates (labelled as estimates) ----
 // Rough token estimate: ~4 chars/token, rounded up. An estimate
-// for budgeting, not a tokenizer.
+// for budgeting, not a tokenizer. Counts characters
+// (codepoints), not UTF-8 bytes, so Arabic text is not
+// charged double for its two-byte letters.
 fn ai_estimate_tokens(text: &String) -> Int {
     if text.len() == 0 {
         return 0;
     }
-    return (text.len() + 3) / 4;
+    var chars = 0;
+    var i = 0;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if b < 128 || b >= 192 {
+            chars = chars + 1;
+        }
+        i = i + 1;
+    }
+    return (chars + 3) / 4;
 }
 // Estimated remote cost in milli-units of currency at a price
 // per 1000 tokens; -1 for a negative price.
@@ -876,6 +887,26 @@ fn ai_chunk_text(text: &String, max_chars: Int) -> List<String> {
             else { j = j - 1; }
         }
         if brk == start { brk = end; }
+        // Never split a UTF-8 sequence: a hard cut backs off
+        // to the previous character boundary (Arabic letters
+        // are two bytes; cutting between them produced invalid
+        // chunks). If max_chars is smaller than one character,
+        // the whole character is taken instead.
+        if brk == end {
+            while brk > start && brk < text.len()
+                && text.byte_at(brk) >= 128
+                && text.byte_at(brk) < 192 {
+                brk = brk - 1;
+            }
+            if brk == start {
+                brk = end;
+                while brk < text.len()
+                    && text.byte_at(brk) >= 128
+                    && text.byte_at(brk) < 192 {
+                    brk = brk + 1;
+                }
+            }
+        }
         out.push(text.slice(start, brk));
         start = brk;
         while start < text.len()
