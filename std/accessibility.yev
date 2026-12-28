@@ -2094,19 +2094,89 @@ fn a11y_label_is_secret(label: &String) -> Bool {
 }
 // Scrub key=value / key: value secrets and Bearer tokens
 // from free text before it is announced or stored.
+// Scrub the credential following a Bearer/Basic scheme
+// word (case-insensitive), wherever it appears.
+fn a11y_scrub_auth_scheme(text: &String) -> String {
+    let schemes: List<String> = ["bearer", "basic"];
+    var out = text.slice(0, text.len());
+    var si = 0;
+    while si < schemes.len() {
+        var search_from = 0;
+        var searching = true;
+        while searching {
+            let lower = a11y_lower_text(&out);
+            var at = 0 - 1;
+            var i = search_from;
+            while i + schemes[si].len() <= lower.len()
+                && at < 0 {
+                if lower.slice(i, i + schemes[si].len())
+                    == schemes[si] {
+                    at = i;
+                }
+                i = i + 1;
+            }
+            if at < 0 {
+                searching = false;
+            } else {
+                var j = at + schemes[si].len();
+                var spaces = 0;
+                while j < out.len()
+                    && (out.byte_at(j) == 32
+                        || out.byte_at(j) == 9) {
+                    j = j + 1;
+                    spaces = spaces + 1;
+                }
+                var end = j;
+                while end < out.len()
+                    && out.byte_at(end) != 32
+                    && out.byte_at(end) != 9
+                    && out.byte_at(end) != 44
+                    && out.byte_at(end) != 59 {
+                    end = end + 1;
+                }
+                // A credential, not the ordinary word
+                // "bearer of news": require 4+ characters.
+                if spaces > 0 && end - j >= 4 {
+                    var rebuilt = out.slice(0, j);
+                    rebuilt += "***";
+                    rebuilt += out.slice(end, out.len());
+                    out = rebuilt;
+                    search_from = j + 3;
+                } else {
+                    search_from = at + schemes[si].len();
+                }
+            }
+        }
+        si = si + 1;
+    }
+    return out;
+}
 fn a11y_scrub_text(text: &String) -> String {
     let keys: List<String> = [
         "password", "passwd", "token", "secret",
         "api_key", "apikey", "authorization", "otp"
     ];
     var out = text.slice(0, text.len());
+    // closure55-b: "Authorization: Bearer <token>" -- the
+    // scheme word is the value the key pass below would
+    // scrub, leaving the token itself spoken. Scrub the
+    // credential after Bearer/Basic first.
+    out = a11y_scrub_auth_scheme(&out);
     var ki = 0;
     while ki < keys.len() {
-        let lower = a11y_lower_text(&out);
         var search_from = 0;
-        var rounds = 0;
-        while rounds < 16 {
-            rounds = rounds + 1;
+        var searching = true;
+        while searching {
+            // closure55-b: recompute the lowercase view after
+            // every replacement. It used to be computed once
+            // per key, so indices from the old text were
+            // applied to the rebuilt (shorter/longer) text
+            // and every occurrence after the first leaked
+            // whenever the first value was not exactly the
+            // "***" length. The 16-round cap leaked the
+            // 17th occurrence too; search_from always
+            // advances past a match, so no cap is needed.
+            let lower = a11y_lower_text(&out);
             var at = 0 - 1;
             var i = search_from;
             while i + keys[ki].len() <= lower.len()
@@ -2118,7 +2188,7 @@ fn a11y_scrub_text(text: &String) -> String {
                 i = i + 1;
             }
             if at < 0 {
-                rounds = 16;
+                searching = false;
             } else {
                 var j = at + keys[ki].len();
                 while j < out.len()

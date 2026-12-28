@@ -1,6 +1,6 @@
 //! M7 tools: lint warnings and project (yev.toml) support.
 use crate::ast::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// One lint warning. `line` is the raw span line (main.rs decodes the
 /// per-file line offset used for import attribution).
@@ -18,294 +18,995 @@ pub fn lint(prog: &Program) -> Vec<LintWarning> {
         .items
         .iter()
         .any(|i| matches!(i, Item::Fn(f) if f.name == "main"));
-    let mut called: HashSet<String> = HashSet::new();
+    // Closure54-a: who calls each name, by caller identity.
+    // The old set of called names had three holes: a
+    // function called only from a class method (or a class
+    // field default) was reported unused, a function that
+    // only calls itself counted as used, and an unused
+    // local function was reported under its hoisted
+    // internal name (`$local$1$inner`).
+    let mut called_by: HashMap<String, HashSet<String>> = HashMap::new();
+    fn note_calls(called_by: &mut HashMap<String, HashSet<String>>, caller: String, body: &Block) {
+        let mut names = HashSet::new();
+        collect_calls_block(body, &mut names);
+        for name in names {
+            called_by.entry(name).or_default().insert(caller.clone());
+        }
+    }
     for item in &prog.items {
         match item {
-            Item::Fn(f) => collect_calls_block(&f.body, &mut called),
+            Item::Fn(f) => note_calls(&mut called_by, format!("fn:{}", f.name), &f.body),
             Item::Impl(im) => {
                 for m in &im.methods {
-                    collect_calls_block(&m.body, &mut called);
+                    note_calls(
+                        &mut called_by,
+                        format!("impl:{}:{}", im.type_name, m.name),
+                        &m.body,
+                    );
+                }
+            }
+            Item::Class(c) => {
+                for field in &c.fields {
+                    if let Some(default) = &field.default {
+                        let mut names = HashSet::new();
+                        collect_calls_expr(default, &mut names);
+                        for name in names {
+                            called_by
+                                .entry(name)
+                                .or_default()
+                                .insert(format!("class:{}:field", c.name));
+                        }
+                    }
+                }
+                for m in &c.methods {
+                    note_calls(
+                        &mut called_by,
+                        format!("class:{}:{}", c.name, m.decl.name),
+                        &m.decl.body,
+                    );
+                }
+            }
+            Item::Const(k) => {
+                let mut names = HashSet::new();
+                collect_calls_expr(&k.value, &mut names);
+                for name in names {
+                    called_by
+                        .entry(name)
+                        .or_default()
+                        .insert(format!("const:{}", k.name));
                 }
             }
             _ => {}
         }
     }
     for item in &prog.items {
-        if let Item::Impl(im) = item {
-            for m in &im.methods {
-                lint_block(&m.body, &mut warnings);
+        match item {
+            Item::Impl(im) => {
+                for m in &im.methods {
+                    lint_block(&m.body, &mut warnings);
+                }
             }
+            Item::Class(c) => {
+                for m in &c.methods {
+                    lint_block(&m.decl.body, &mut warnings);
+                }
+            }
+            Item::Fn(f) => {
+                let self_caller = format!("fn:{}", f.name);
+                let used = called_by
+                    .get(&f.name)
+                    .is_some_and(|callers| callers.iter().any(|c| *c != self_caller));
+                // Synthetic declarations (`$async$...`,
+                // contract inners) are not the user's dead
+                // code; a hoisted local function is, under
+                // its written name.
+                let synthetic = f.name.starts_with('$') && !f.name.starts_with("$local$");
+                if !is_library && f.name != "main" && !used && !synthetic {
+                    warnings.push(LintWarning {
+                        line: f.span.line,
+                        col: f.span.col,
+                        message: format!("unused function `{}`", lint_fn_display(&f.name)),
+                    });
+                }
+                lint_block(&f.body, &mut warnings);
+            }
+            _ => {}
         }
-        if let Item::Fn(f) = item {
-            if !is_library && f.name != "main" && !called.contains(&f.name) {
-                warnings.push(LintWarning {
-                    line: f.span.line,
-                    col: f.span.col,
-                    message: format!("unused function `{}`", f.name),
-                });
+    }
+    // Closure53-a lint pass: unreachable match arms, pure
+    // expression statements (`a == 2;` for `a = 2;`), and a
+    // discarded `Result` from a same-file function. None of
+    // these was reported before: a dead arm, a no-op
+    // statement and an ignored error all passed `yevc lint`
+    // with "ok: no warnings".
+    let result_fns = result_returning_fns(prog);
+    for item in &prog.items {
+        match item {
+            Item::Fn(f) => lint_effects_block(&f.body, &result_fns, &mut warnings),
+            Item::Impl(im) => {
+                for m in &im.methods {
+                    lint_effects_block(&m.body, &result_fns, &mut warnings);
+                }
             }
-            lint_block(&f.body, &mut warnings);
+            Item::Class(c) => {
+                for m in &c.methods {
+                    lint_effects_block(&m.decl.body, &result_fns, &mut warnings);
+                }
+            }
+            _ => {}
         }
     }
     warnings
 }
 
-fn collect_calls_block(b: &Block, out: &mut HashSet<String>) {
-    for s in &b.stmts {
-        collect_calls_stmt(s, out);
+/// Display form of a function name in a lint warning: a
+/// hoisted local function (`$local$1$inner`) shows its
+/// written name, anything else goes through the checker's
+/// display-name decoding (closure54-a).
+fn lint_fn_display(name: &str) -> String {
+    if let Some(rest) = name.strip_prefix("$local$") {
+        if let Some((_, base)) = rest.split_once('$') {
+            return base.to_string();
+        }
     }
-    if let Some(t) = &b.tail {
-        collect_calls_expr(t, out);
+    crate::checker::fn_display_name(name)
+}
+
+/// Same-file names whose every declaration returns
+/// `Result<..>`: plain functions and methods separately
+/// (closure54-a: a discarded `s.go()` was silent while a
+/// discarded `go()` warned). A name with a non-`Result`
+/// overload or same-named method on another type could be
+/// the one a call resolves to, so it is excluded rather
+/// than guessed.
+struct ResultNames {
+    fns: HashSet<String>,
+    methods: HashSet<String>,
+}
+
+fn result_returning_fns(prog: &Program) -> ResultNames {
+    fn note<'a>(by_name: &mut HashMap<&'a str, bool>, name: &'a str, ret: &TypeExpr) {
+        let is_result = matches!(ret, TypeExpr::Result(..));
+        by_name
+            .entry(name)
+            .and_modify(|all| *all = *all && is_result)
+            .or_insert(is_result);
+    }
+    fn keep(by_name: HashMap<&str, bool>) -> HashSet<String> {
+        by_name
+            .into_iter()
+            .filter(|(_, all_result)| *all_result)
+            .map(|(name, _)| name.to_string())
+            .collect()
+    }
+    let mut fns: HashMap<&str, bool> = HashMap::new();
+    let mut methods: HashMap<&str, bool> = HashMap::new();
+    for item in &prog.items {
+        match item {
+            Item::Fn(f) => note(&mut fns, &f.name, &f.ret),
+            Item::Impl(im) => {
+                for m in &im.methods {
+                    note(&mut methods, &m.name, &m.ret);
+                }
+            }
+            Item::Class(c) => {
+                for m in &c.methods {
+                    note(&mut methods, &m.decl.name, &m.decl.ret);
+                }
+            }
+            _ => {}
+        }
+    }
+    ResultNames {
+        fns: keep(fns),
+        methods: keep(methods),
     }
 }
-fn collect_calls_stmt(s: &Stmt, out: &mut HashSet<String>) {
+
+fn lint_effects_block(b: &Block, result_fns: &ResultNames, warnings: &mut Vec<LintWarning>) {
+    for s in &b.stmts {
+        lint_effects_stmt(s, result_fns, warnings);
+    }
+    if let Some(t) = &b.tail {
+        lint_effects_expr(t, result_fns, warnings);
+    }
+}
+
+fn lint_effects_stmt(s: &Stmt, result_fns: &ResultNames, warnings: &mut Vec<LintWarning>) {
     match s {
-        Stmt::Let { value, .. } => collect_calls_expr(value, out),
-        Stmt::Assign { place, value, .. } => {
-            collect_calls_expr(place, out);
-            collect_calls_expr(value, out);
+        Stmt::Expr(e) => {
+            // A discarded `Result`: plain, qualified and
+            // generic calls resolve against same-file
+            // functions, a method call against same-file
+            // methods (closure54-a).
+            let discarded = match &e.kind {
+                ExprKind::Call(callee, _) => match &callee.kind {
+                    ExprKind::Name(name) if result_fns.fns.contains(name) => Some(name.clone()),
+                    ExprKind::Qualified(parts)
+                        if parts
+                            .last()
+                            .is_some_and(|name| result_fns.fns.contains(name)) =>
+                    {
+                        parts.last().cloned()
+                    }
+                    ExprKind::Field(_, name) if result_fns.methods.contains(name) => {
+                        Some(name.clone())
+                    }
+                    _ => None,
+                },
+                ExprKind::GenericCall(name, _, _) if result_fns.fns.contains(name) => {
+                    Some(name.clone())
+                }
+                _ => None,
+            };
+            if let Some(name) = discarded {
+                warnings.push(LintWarning {
+                    line: e.span.line,
+                    col: e.span.col,
+                    message: format!(
+                        "unused `Result` returned by `{name}`; handle the error or assign it to `_`"
+                    ),
+                });
+            } else if !matches!(e.kind, ExprKind::Call(..) | ExprKind::GenericCall(..))
+                && expr_is_pure(e)
+            {
+                warnings.push(LintWarning {
+                    line: e.span.line,
+                    col: e.span.col,
+                    message: "expression statement has no effect".into(),
+                });
+            }
+            lint_effects_expr(e, result_fns, warnings);
         }
-        Stmt::Return(Some(e), _) | Stmt::Expr(e) => collect_calls_expr(e, out),
+        Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } => {
+            lint_effects_expr(value, result_fns, warnings)
+        }
+        Stmt::Assign { place, value, .. } => {
+            lint_effects_expr(place, result_fns, warnings);
+            lint_effects_expr(value, result_fns, warnings);
+        }
+        Stmt::Return(Some(e), _) => lint_effects_expr(e, result_fns, warnings),
         Stmt::If {
             cond, then, els, ..
         } => {
-            collect_calls_expr(cond, out);
-            collect_calls_block(then, out);
-            if let Some(b) = els {
-                match &**b {
-                    StmtOrBlock::Block(b) => collect_calls_block(b, out),
-                    StmtOrBlock::If(s) => collect_calls_stmt(s, out),
+            lint_effects_expr(cond, result_fns, warnings);
+            lint_effects_block(then, result_fns, warnings);
+            if let Some(el) = els {
+                match &**el {
+                    StmtOrBlock::Block(b) => lint_effects_block(b, result_fns, warnings),
+                    StmtOrBlock::If(inner) => lint_effects_stmt(inner, result_fns, warnings),
                 }
             }
         }
         Stmt::While { cond, body, .. } => {
-            collect_calls_expr(cond, out);
-            collect_calls_block(body, out);
+            lint_effects_expr(cond, result_fns, warnings);
+            lint_effects_block(body, result_fns, warnings);
         }
         Stmt::For { from, to, body, .. } => {
-            collect_calls_expr(from, out);
-            collect_calls_expr(to, out);
-            collect_calls_block(body, out);
+            lint_effects_expr(from, result_fns, warnings);
+            lint_effects_expr(to, result_fns, warnings);
+            lint_effects_block(body, result_fns, warnings);
         }
         Stmt::ForEach { iter, body, .. } => {
-            collect_calls_expr(iter, out);
-            collect_calls_block(body, out);
+            lint_effects_expr(iter, result_fns, warnings);
+            lint_effects_block(body, result_fns, warnings);
         }
-        Stmt::LetTuple { value, .. } => collect_calls_expr(value, out),
-        _ => {}
+        Stmt::IfLet {
+            segs, then, els, ..
+        } => {
+            for seg in segs {
+                match seg {
+                    LetChainSeg::Pattern(_, value, _) | LetChainSeg::Cond(value) => {
+                        lint_effects_expr(value, result_fns, warnings)
+                    }
+                }
+            }
+            lint_effects_block(then, result_fns, warnings);
+            if let Some(el) = els {
+                match &**el {
+                    StmtOrBlock::Block(b) => lint_effects_block(b, result_fns, warnings),
+                    StmtOrBlock::If(inner) => lint_effects_stmt(inner, result_fns, warnings),
+                }
+            }
+        }
+        Stmt::WhileLet { segs, body, .. } => {
+            for seg in segs {
+                match seg {
+                    LetChainSeg::Pattern(_, value, _) | LetChainSeg::Cond(value) => {
+                        lint_effects_expr(value, result_fns, warnings)
+                    }
+                }
+            }
+            lint_effects_block(body, result_fns, warnings);
+        }
+        Stmt::LetPattern { value, els, .. } => {
+            lint_effects_expr(value, result_fns, warnings);
+            if let Some(b) = els {
+                lint_effects_block(b, result_fns, warnings);
+            }
+        }
+        Stmt::GuardLet { value, els, .. } => {
+            lint_effects_expr(value, result_fns, warnings);
+            lint_effects_block(els, result_fns, warnings);
+        }
+        Stmt::LocalFn(decl) => lint_effects_block(&decl.body, result_fns, warnings),
+        Stmt::Return(None, _) | Stmt::Break(..) | Stmt::Continue(..) => {}
     }
 }
-fn collect_calls_expr(e: &Expr, out: &mut HashSet<String>) {
+
+fn lint_effects_expr(e: &Expr, result_fns: &ResultNames, warnings: &mut Vec<LintWarning>) {
     match &e.kind {
-        ExprKind::Name(n) => {
-            out.insert(n.clone());
-        }
-        ExprKind::Call(callee, args) => {
-            if let ExprKind::Name(n) = &callee.kind {
-                out.insert(n.clone());
-            }
-            if let ExprKind::Field(_, n) = &callee.kind {
-                out.insert(n.clone());
-            }
-            if let ExprKind::Qualified(parts) = &callee.kind {
-                if let Some(n) = parts.last() {
-                    out.insert(n.clone());
-                }
-            }
-            collect_calls_expr(callee, out);
-            for a in args {
-                collect_calls_expr(a, out);
-            }
-        }
-        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
-            collect_calls_expr(a, out);
-            collect_calls_expr(b, out);
-        }
-        ExprKind::Unary(_, a) | ExprKind::Field(a, _) => collect_calls_expr(a, out),
-        ExprKind::ListLit(items) | ExprKind::TupleLit(items) => {
-            for i in items {
-                collect_calls_expr(i, out);
-            }
-        }
-        ExprKind::Try(inner) => collect_calls_expr(inner, out),
-        ExprKind::GenericCall(name, _, args) => {
-            out.insert(name.clone());
-            for a in args {
-                collect_calls_expr(a, out);
-            }
-        }
-        ExprKind::Lambda { body, .. } | ExprKind::AsyncLambda { body, .. } => {
-            collect_calls_expr(body, out)
-        }
-        ExprKind::Await(inner) | ExprKind::Yield(inner) => collect_calls_expr(inner, out),
-        ExprKind::Defer(b) => collect_calls_block(b, out),
-        ExprKind::Guard { cond, els } => {
-            collect_calls_expr(cond, out);
-            collect_calls_block(els, out);
-        }
-        ExprKind::Select(arms) => {
+        ExprKind::Match(scrut, arms) => {
+            lint_unreachable_arms(arms, warnings);
+            lint_effects_expr(scrut, result_fns, warnings);
             for arm in arms {
-                match &arm.kind {
-                    crate::ast::SelectArmKind::Recv { channel, .. } => {
-                        collect_calls_expr(channel, out)
-                    }
-                    crate::ast::SelectArmKind::Send { channel, value, .. } => {
-                        collect_calls_expr(channel, out);
-                        collect_calls_expr(value, out);
-                    }
-                    crate::ast::SelectArmKind::Timeout(e) => collect_calls_expr(e, out),
-                    crate::ast::SelectArmKind::Default => {}
+                if let Some(g) = &arm.guard {
+                    lint_effects_expr(g, result_fns, warnings);
                 }
-                collect_calls_block(&arm.body, out);
+                match &arm.body {
+                    ArmBody::Expr(body) => lint_effects_expr(body, result_fns, warnings),
+                    ArmBody::Block(b) => lint_effects_block(b, result_fns, warnings),
+                }
+            }
+        }
+        ExprKind::If(cond, then, els) => {
+            lint_effects_expr(cond, result_fns, warnings);
+            lint_effects_block(then, result_fns, warnings);
+            lint_effects_block(els, result_fns, warnings);
+        }
+        ExprKind::Block(b) | ExprKind::Defer(b) => lint_effects_block(b, result_fns, warnings),
+        ExprKind::Call(callee, args) => {
+            lint_effects_expr(callee, result_fns, warnings);
+            for a in args {
+                lint_effects_expr(a, result_fns, warnings);
+            }
+        }
+        ExprKind::GenericCall(_, _, args) | ExprKind::MacroCall(_, args) => {
+            for a in args {
+                lint_effects_expr(a, result_fns, warnings);
+            }
+        }
+        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) | ExprKind::Coalesce(a, b) => {
+            lint_effects_expr(a, result_fns, warnings);
+            lint_effects_expr(b, result_fns, warnings);
+        }
+        ExprKind::Unary(_, a)
+        | ExprKind::Field(a, _)
+        | ExprKind::Try(a)
+        | ExprKind::Await(a)
+        | ExprKind::Yield(a)
+        | ExprKind::YieldFrom(a)
+        | ExprKind::Spread(a)
+        | ExprKind::NamedArg(_, a)
+        | ExprKind::DeferExpr(a) => lint_effects_expr(a, result_fns, warnings),
+        ExprKind::ListLit(items) | ExprKind::TupleLit(items) | ExprKind::SpreadList(items) => {
+            for i in items {
+                lint_effects_expr(i, result_fns, warnings);
             }
         }
         ExprKind::StructLit(_, fields) => {
             for (_, v, _) in fields {
-                collect_calls_expr(v, out);
+                lint_effects_expr(v, result_fns, warnings);
             }
         }
-        ExprKind::If(c, t, el) => {
-            collect_calls_expr(c, out);
-            collect_calls_block(t, out);
-            collect_calls_block(el, out);
+        ExprKind::Lambda { body, .. } | ExprKind::AsyncLambda { body, .. } => {
+            lint_effects_expr(body, result_fns, warnings)
         }
-        ExprKind::Match(s, arms) => {
-            collect_calls_expr(s, out);
+        ExprKind::Guard { cond, els } => {
+            lint_effects_expr(cond, result_fns, warnings);
+            lint_effects_block(els, result_fns, warnings);
+        }
+        ExprKind::Select(arms) => {
+            for arm in arms {
+                match &arm.kind {
+                    SelectArmKind::Recv { channel, .. } => {
+                        lint_effects_expr(channel, result_fns, warnings)
+                    }
+                    SelectArmKind::Send { channel, value, .. } => {
+                        lint_effects_expr(channel, result_fns, warnings);
+                        lint_effects_expr(value, result_fns, warnings);
+                    }
+                    SelectArmKind::Timeout(t) => lint_effects_expr(t, result_fns, warnings),
+                    SelectArmKind::Default => {}
+                }
+                lint_effects_block(&arm.body, result_fns, warnings);
+            }
+        }
+        ExprKind::Interp(segs) => {
+            for seg in segs {
+                if let InterpSeg::Expr(inner) = seg {
+                    lint_effects_expr(inner, result_fns, warnings);
+                }
+            }
+        }
+        ExprKind::When(scrut, arms) => {
+            lint_effects_expr(scrut, result_fns, warnings);
             for arm in arms {
                 if let Some(g) = &arm.guard {
-                    collect_calls_expr(g, out);
+                    lint_effects_expr(g, result_fns, warnings);
                 }
                 match &arm.body {
-                    ArmBody::Expr(e) => collect_calls_expr(e, out),
-                    ArmBody::Block(b) => collect_calls_block(b, out),
+                    ArmBody::Expr(body) => lint_effects_expr(body, result_fns, warnings),
+                    ArmBody::Block(b) => lint_effects_block(b, result_fns, warnings),
                 }
             }
         }
-        ExprKind::Block(b) => collect_calls_block(b, out),
+        ExprKind::IfLet(segs, then, els) => {
+            for seg in segs {
+                match seg {
+                    LetChainSeg::Pattern(_, value, _) | LetChainSeg::Cond(value) => {
+                        lint_effects_expr(value, result_fns, warnings)
+                    }
+                }
+            }
+            lint_effects_block(then, result_fns, warnings);
+            lint_effects_block(els, result_fns, warnings);
+        }
+        ExprKind::SafeNav(base, _, args) => {
+            lint_effects_expr(base, result_fns, warnings);
+            if let Some(args) = args {
+                for a in args {
+                    lint_effects_expr(a, result_fns, warnings);
+                }
+            }
+        }
+        ExprKind::Pipeline(a, b) => {
+            lint_effects_expr(a, result_fns, warnings);
+            lint_effects_expr(b, result_fns, warnings);
+        }
         _ => {}
     }
 }
 
-fn names_in_block(b: &Block, out: &mut HashSet<String>) {
-    for s in &b.stmts {
-        names_in_stmt(s, out);
-    }
-    if let Some(t) = &b.tail {
-        names_in_expr(t, out);
+/// An expression with no call, no assignment and no
+/// trap-capable operation (index/div/mod/shift can panic,
+/// so they are not called effect-free): evaluating it as a
+/// statement cannot change anything.
+fn expr_is_pure(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Num(_)
+        | ExprKind::Str(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Name(_)
+        | ExprKind::Qualified(_) => true,
+        ExprKind::Unary(UnOp::Ref | UnOp::RefMut, _) => false,
+        ExprKind::Unary(_, a) | ExprKind::Field(a, _) => expr_is_pure(a),
+        ExprKind::Binary(op, a, b) => {
+            !matches!(op, BinOp::Div | BinOp::Mod | BinOp::Shl | BinOp::Shr)
+                && expr_is_pure(a)
+                && expr_is_pure(b)
+        }
+        ExprKind::ListLit(items) | ExprKind::TupleLit(items) => items.iter().all(expr_is_pure),
+        ExprKind::StructLit(_, fields) => fields.iter().all(|(_, v, _)| expr_is_pure(v)),
+        ExprKind::Interp(segs) => segs.iter().all(|seg| match seg {
+            InterpSeg::Text(_) => true,
+            InterpSeg::Expr(inner) => expr_is_pure(inner),
+        }),
+        ExprKind::If(cond, then, els) => {
+            expr_is_pure(cond) && block_is_pure(then) && block_is_pure(els)
+        }
+        ExprKind::Match(scrut, arms) => {
+            expr_is_pure(scrut)
+                && arms.iter().all(|arm| {
+                    arm.guard.as_ref().is_none_or(expr_is_pure)
+                        && match &arm.body {
+                            ArmBody::Expr(body) => expr_is_pure(body),
+                            ArmBody::Block(b) => block_is_pure(b),
+                        }
+                })
+        }
+        ExprKind::Block(b) => block_is_pure(b),
+        ExprKind::Lambda { .. } | ExprKind::AsyncLambda { .. } => true,
+        _ => false,
     }
 }
-fn names_in_stmt(s: &Stmt, out: &mut HashSet<String>) {
-    match s {
-        Stmt::Let { value, .. } => names_in_expr(value, out),
-        Stmt::Assign { place, value, .. } => {
-            names_in_expr(place, out);
-            names_in_expr(value, out);
+
+fn block_is_pure(b: &Block) -> bool {
+    b.stmts
+        .iter()
+        .all(|s| matches!(s, Stmt::Expr(e) if expr_is_pure(e)))
+        && b.tail.as_ref().is_none_or(|t| expr_is_pure(t))
+}
+
+/// A pattern that matches every value of its type, as far
+/// as syntax alone can tell (variant payloads are bindings
+/// only, so `Some(v)` covers every `Some` but is not a
+/// catch-all for the whole `Option`).
+fn pattern_is_catch_all(p: &Pattern) -> bool {
+    match p {
+        Pattern::Wildcard | Pattern::Binding(_) => true,
+        Pattern::At(_, inner) => pattern_is_catch_all(inner),
+        Pattern::Or(alts) => alts.iter().any(pattern_is_catch_all),
+        Pattern::Tuple(parts) => parts.iter().all(pattern_is_catch_all),
+        Pattern::Struct { fields, .. } => fields.iter().all(|(_, sub)| pattern_is_catch_all(sub)),
+        _ => false,
+    }
+}
+
+/// The closed integer interval a literal/range pattern
+/// covers, if it is one (`None` ends are open). Char
+/// literals and ranges share the codepoint interval
+/// space: every arm of a match has the same scrutinee
+/// type, so an integer interval and a char interval
+/// never meet in a program that passed the checker
+/// (closure54-a: `'a'..='c'` then `'b'`, and a suffixed
+/// literal inside an earlier range, were not reported).
+fn pattern_int_interval(p: &Pattern) -> Option<(Option<i128>, Option<i128>)> {
+    match p {
+        Pattern::Literal(LitPat::Int(n)) => Some((Some(*n as i128), Some(*n as i128))),
+        Pattern::Literal(LitPat::Num(v)) => {
+            let n: i128 = match v {
+                NumValue::Int8(n) => *n as i128,
+                NumValue::Int16(n) => *n as i128,
+                NumValue::Int32(n) => *n as i128,
+                NumValue::Byte(n) => *n as i128,
+                NumValue::UInt16(n) => *n as i128,
+                NumValue::UInt32(n) => *n as i128,
+                NumValue::UInt64(n) => *n as i128,
+                NumValue::Int128(n) => *n,
+                NumValue::UInt128(n) => i128::try_from(*n).ok()?,
+                NumValue::Char(c) => *c as i128,
+                NumValue::Float16(_) | NumValue::Float32(_) => return None,
+            };
+            Some((Some(n), Some(n)))
         }
-        Stmt::Return(Some(e), _) | Stmt::Expr(e) => names_in_expr(e, out),
+        Pattern::Range { lo, hi, inclusive } => {
+            let lo = lo.as_ref().map(|b| b.value);
+            let hi = hi
+                .as_ref()
+                .map(|b| if *inclusive { b.value } else { b.value - 1 });
+            Some((lo, hi))
+        }
+        Pattern::At(_, inner) => pattern_int_interval(inner),
+        _ => None,
+    }
+}
+
+/// Is `inner` covered by the union of `intervals`
+/// (closure54-a: `0..=5`, `6..=10`, then `3..=8` is
+/// unreachable even though no single earlier arm
+/// contains it)?
+fn interval_covered_by_union(
+    intervals: &[(Option<i128>, Option<i128>)],
+    inner: (Option<i128>, Option<i128>),
+) -> bool {
+    // Merge the earlier intervals (adjacent integer
+    // intervals merge: 0..=5 and 6..=10 cover 0..=10).
+    let mut sorted: Vec<(Option<i128>, Option<i128>)> = intervals.to_vec();
+    sorted.sort_by_key(|iv| iv.0.unwrap_or(i128::MIN));
+    let mut merged: Vec<(Option<i128>, Option<i128>)> = Vec::new();
+    for iv in sorted {
+        match merged.last_mut() {
+            Some(last) => {
+                let touches = match (last.1, iv.0) {
+                    (None, _) | (_, None) => true,
+                    (Some(hi), Some(lo)) => lo <= hi.saturating_add(1),
+                };
+                if touches {
+                    last.1 = match (last.1, iv.1) {
+                        (None, _) | (_, None) => None,
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                    };
+                } else {
+                    merged.push(iv);
+                }
+            }
+            None => merged.push(iv),
+        }
+    }
+    merged.iter().any(|outer| {
+        let lo_ok = match (outer.0, inner.0) {
+            (None, _) => true,
+            (Some(o), Some(i)) => o <= i,
+            (Some(_), None) => false,
+        };
+        let hi_ok = match (outer.1, inner.1) {
+            (None, _) => true,
+            (Some(o), Some(i)) => i <= o,
+            (Some(_), None) => false,
+        };
+        lo_ok && hi_ok
+    })
+}
+
+/// Syntactic duplicate key for a literal/variant pattern,
+/// including composites of them (`(1, 2)`, `P { x: 1 }`)
+/// and char/suffixed literals (closure54-a).
+fn pattern_dup_key(p: &Pattern) -> Option<String> {
+    match p {
+        Pattern::Literal(LitPat::Str(s)) => Some(format!("str:{s}")),
+        Pattern::Literal(LitPat::Bool(b)) => Some(format!("bool:{b}")),
+        Pattern::Literal(LitPat::Num(v)) => Some(format!("num:{}", v.render())),
+        Pattern::Literal(LitPat::Int(n)) => Some(format!("int:{n}")),
+        Pattern::Variant(name, _) => Some(format!("variant:{name}")),
+        Pattern::Tuple(parts) => {
+            let keys: Option<Vec<String>> = parts.iter().map(pattern_dup_key).collect();
+            keys.map(|keys| format!("tuple:({})", keys.join(",")))
+        }
+        Pattern::Struct { name, fields, rest } => {
+            let mut keys: Vec<String> = Vec::new();
+            for (field, sub) in fields {
+                keys.push(format!("{field}={}", pattern_dup_key(sub)?));
+            }
+            keys.sort();
+            Some(format!(
+                "struct:{name}{{{}}}{}",
+                keys.join(","),
+                if *rest { ".." } else { "" }
+            ))
+        }
+        Pattern::At(_, inner) => pattern_dup_key(inner),
+        _ => None,
+    }
+}
+
+/// Is every value `p` can match already covered by the
+/// earlier unguarded arms?
+fn pattern_covered(
+    p: &Pattern,
+    intervals: &[(Option<i128>, Option<i128>)],
+    dup_keys: &HashSet<String>,
+) -> bool {
+    match p {
+        Pattern::Or(alts) => {
+            !alts.is_empty()
+                && alts
+                    .iter()
+                    .all(|alt| pattern_covered(alt, intervals, dup_keys))
+        }
+        Pattern::At(_, inner) => pattern_covered(inner, intervals, dup_keys),
+        _ => {
+            if let Some(iv) = pattern_int_interval(p) {
+                if interval_covered_by_union(intervals, iv) {
+                    return true;
+                }
+            }
+            pattern_dup_key(p).is_some_and(|key| dup_keys.contains(&key))
+        }
+    }
+}
+
+fn record_pattern(
+    p: &Pattern,
+    intervals: &mut Vec<(Option<i128>, Option<i128>)>,
+    dup_keys: &mut HashSet<String>,
+) {
+    match p {
+        Pattern::Or(alts) => {
+            for alt in alts {
+                record_pattern(alt, intervals, dup_keys);
+            }
+        }
+        Pattern::At(_, inner) => record_pattern(inner, intervals, dup_keys),
+        _ => {
+            if let Some(iv) = pattern_int_interval(p) {
+                intervals.push(iv);
+            }
+            if let Some(key) = pattern_dup_key(p) {
+                dup_keys.insert(key);
+            }
+        }
+    }
+}
+
+fn lint_unreachable_arms(arms: &[Arm], warnings: &mut Vec<LintWarning>) {
+    let mut covered_all = false;
+    let mut intervals: Vec<(Option<i128>, Option<i128>)> = Vec::new();
+    let mut dup_keys: HashSet<String> = HashSet::new();
+    for arm in arms {
+        // `true` and `false` together cover every Bool,
+        // so a later arm is unreachable (closure54-a).
+        let bool_covered = dup_keys.contains("bool:true") && dup_keys.contains("bool:false");
+        let unreachable =
+            covered_all || bool_covered || pattern_covered(&arm.pattern, &intervals, &dup_keys);
+        if unreachable {
+            warnings.push(LintWarning {
+                line: arm.span.line,
+                col: arm.span.col,
+                message: "unreachable match arm".into(),
+            });
+            continue;
+        }
+        // A guarded arm may not match, so it covers nothing
+        // for the arms after it.
+        if arm.guard.is_none() {
+            if pattern_is_catch_all(&arm.pattern) {
+                covered_all = true;
+            }
+            record_pattern(&arm.pattern, &mut intervals, &mut dup_keys);
+        }
+    }
+}
+
+/// One complete traversal for the lint name collectors
+/// (closure54-a). The two hand-written walks it replaces
+/// each skipped statement/expression forms (if-let,
+/// while-let, let-pattern, guard-let, local functions,
+/// interpolation, coalesce, pipeline, safe navigation,
+/// spread, named arguments, `when`), so a use inside one
+/// of those was invisible: a variable used only there was
+/// reported unused, and a function called only there was
+/// reported unused. `visit` receives every name
+/// occurrence, plus call-target names (method, qualified
+/// and generic-call names) flagged `true`.
+fn walk_block(b: &Block, visit: &mut dyn FnMut(&str, bool)) {
+    for s in &b.stmts {
+        walk_stmt(s, visit);
+    }
+    if let Some(t) = &b.tail {
+        walk_expr(t, visit);
+    }
+}
+
+fn walk_stmt(s: &Stmt, visit: &mut dyn FnMut(&str, bool)) {
+    match s {
+        Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } => walk_expr(value, visit),
+        Stmt::Assign { place, value, .. } => {
+            walk_expr(place, visit);
+            walk_expr(value, visit);
+        }
+        Stmt::Return(Some(e), _) | Stmt::Expr(e) => walk_expr(e, visit),
+        Stmt::Return(None, _) | Stmt::Break(..) | Stmt::Continue(..) => {}
         Stmt::If {
             cond, then, els, ..
         } => {
-            names_in_expr(cond, out);
-            names_in_block(then, out);
-            if let Some(b) = els {
-                match &**b {
-                    StmtOrBlock::Block(b) => names_in_block(b, out),
-                    StmtOrBlock::If(s) => names_in_stmt(s, out),
+            walk_expr(cond, visit);
+            walk_block(then, visit);
+            if let Some(el) = els {
+                match &**el {
+                    StmtOrBlock::Block(b) => walk_block(b, visit),
+                    StmtOrBlock::If(inner) => walk_stmt(inner, visit),
                 }
             }
         }
-        Stmt::While { cond, body, .. } => {
-            names_in_expr(cond, out);
-            names_in_block(body, out);
+        Stmt::While {
+            cond,
+            body,
+            invariants,
+            variant,
+            ..
+        } => {
+            walk_expr(cond, visit);
+            for e in invariants {
+                walk_expr(e, visit);
+            }
+            if let Some(v) = variant {
+                walk_expr(v, visit);
+            }
+            walk_block(body, visit);
         }
-        Stmt::For { from, to, body, .. } => {
-            names_in_expr(from, out);
-            names_in_expr(to, out);
-            names_in_block(body, out);
+        Stmt::For {
+            from,
+            to,
+            body,
+            invariants,
+            variant,
+            ..
+        } => {
+            walk_expr(from, visit);
+            walk_expr(to, visit);
+            for e in invariants {
+                walk_expr(e, visit);
+            }
+            if let Some(v) = variant {
+                walk_expr(v, visit);
+            }
+            walk_block(body, visit);
         }
-        Stmt::ForEach { iter, body, .. } => {
-            names_in_expr(iter, out);
-            names_in_block(body, out);
+        Stmt::ForEach {
+            iter,
+            body,
+            invariants,
+            variant,
+            ..
+        } => {
+            walk_expr(iter, visit);
+            for e in invariants {
+                walk_expr(e, visit);
+            }
+            if let Some(v) = variant {
+                walk_expr(v, visit);
+            }
+            walk_block(body, visit);
         }
-        Stmt::LetTuple { value, .. } => names_in_expr(value, out),
-        _ => {}
+        Stmt::IfLet {
+            segs, then, els, ..
+        } => {
+            for seg in segs {
+                match seg {
+                    LetChainSeg::Pattern(_, value, _) | LetChainSeg::Cond(value) => {
+                        walk_expr(value, visit)
+                    }
+                }
+            }
+            walk_block(then, visit);
+            if let Some(el) = els {
+                match &**el {
+                    StmtOrBlock::Block(b) => walk_block(b, visit),
+                    StmtOrBlock::If(inner) => walk_stmt(inner, visit),
+                }
+            }
+        }
+        Stmt::WhileLet { segs, body, .. } => {
+            for seg in segs {
+                match seg {
+                    LetChainSeg::Pattern(_, value, _) | LetChainSeg::Cond(value) => {
+                        walk_expr(value, visit)
+                    }
+                }
+            }
+            walk_block(body, visit);
+        }
+        Stmt::LetPattern { value, els, .. } => {
+            walk_expr(value, visit);
+            if let Some(b) = els {
+                walk_block(b, visit);
+            }
+        }
+        Stmt::GuardLet { value, els, .. } => {
+            walk_expr(value, visit);
+            walk_block(els, visit);
+        }
+        Stmt::LocalFn(decl) => walk_block(&decl.body, visit),
     }
 }
-fn names_in_expr(e: &Expr, out: &mut HashSet<String>) {
+
+fn walk_expr(e: &Expr, visit: &mut dyn FnMut(&str, bool)) {
     match &e.kind {
-        ExprKind::Name(n) => {
-            out.insert(n.clone());
-        }
-        ExprKind::Call(c, args) => {
-            names_in_expr(c, out);
-            for a in args {
-                names_in_expr(a, out);
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Num(_)
+        | ExprKind::Str(_)
+        | ExprKind::Bool(_) => {}
+        ExprKind::Name(n) => visit(n, false),
+        ExprKind::Qualified(parts) => {
+            if let Some(n) = parts.last() {
+                visit(n, true);
             }
         }
-        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
-            names_in_expr(a, out);
-            names_in_expr(b, out);
-        }
-        ExprKind::Unary(_, a) | ExprKind::Field(a, _) => names_in_expr(a, out),
-        ExprKind::ListLit(items) | ExprKind::TupleLit(items) => {
-            for i in items {
-                names_in_expr(i, out);
-            }
-        }
-        ExprKind::Try(inner) => names_in_expr(inner, out),
-        ExprKind::GenericCall(_, _, args) => {
-            for a in args {
-                names_in_expr(a, out);
-            }
-        }
-        ExprKind::Lambda { body, .. } | ExprKind::AsyncLambda { body, .. } => {
-            names_in_expr(body, out)
-        }
-        ExprKind::Await(inner) | ExprKind::Yield(inner) => names_in_expr(inner, out),
-        ExprKind::Defer(b) => names_in_block(b, out),
-        ExprKind::Guard { cond, els } => {
-            names_in_expr(cond, out);
-            names_in_block(els, out);
-        }
-        ExprKind::Select(arms) => {
-            for arm in arms {
-                match &arm.kind {
-                    crate::ast::SelectArmKind::Recv { channel, .. } => names_in_expr(channel, out),
-                    crate::ast::SelectArmKind::Send { channel, value, .. } => {
-                        names_in_expr(channel, out);
-                        names_in_expr(value, out);
+        ExprKind::Call(callee, args) => {
+            match &callee.kind {
+                ExprKind::Field(_, n) => visit(n, true),
+                ExprKind::Qualified(parts) => {
+                    if let Some(n) = parts.last() {
+                        visit(n, true);
                     }
-                    crate::ast::SelectArmKind::Timeout(e) => names_in_expr(e, out),
-                    crate::ast::SelectArmKind::Default => {}
                 }
-                names_in_block(&arm.body, out);
+                _ => {}
+            }
+            walk_expr(callee, visit);
+            for a in args {
+                walk_expr(a, visit);
+            }
+        }
+        ExprKind::GenericCall(name, _, args) | ExprKind::MacroCall(name, args) => {
+            visit(name, true);
+            for a in args {
+                walk_expr(a, visit);
+            }
+        }
+        ExprKind::Binary(_, a, b)
+        | ExprKind::Index(a, b)
+        | ExprKind::Coalesce(a, b)
+        | ExprKind::Pipeline(a, b) => {
+            walk_expr(a, visit);
+            walk_expr(b, visit);
+        }
+        ExprKind::Unary(_, a)
+        | ExprKind::Field(a, _)
+        | ExprKind::Try(a)
+        | ExprKind::Await(a)
+        | ExprKind::Yield(a)
+        | ExprKind::YieldFrom(a)
+        | ExprKind::Spread(a)
+        | ExprKind::NamedArg(_, a)
+        | ExprKind::DeferExpr(a) => walk_expr(a, visit),
+        ExprKind::ListLit(items) | ExprKind::TupleLit(items) | ExprKind::SpreadList(items) => {
+            for i in items {
+                walk_expr(i, visit);
             }
         }
         ExprKind::StructLit(_, fields) => {
             for (_, v, _) in fields {
-                names_in_expr(v, out);
+                walk_expr(v, visit);
             }
         }
-        ExprKind::If(c, t, el) => {
-            names_in_expr(c, out);
-            names_in_block(t, out);
-            names_in_block(el, out);
+        ExprKind::Lambda { body, .. } | ExprKind::AsyncLambda { body, .. } => {
+            walk_expr(body, visit)
         }
-        ExprKind::Match(s, arms) => {
-            names_in_expr(s, out);
+        ExprKind::Defer(b) | ExprKind::Block(b) => walk_block(b, visit),
+        ExprKind::Guard { cond, els } => {
+            walk_expr(cond, visit);
+            walk_block(els, visit);
+        }
+        ExprKind::Select(arms) => {
+            for arm in arms {
+                match &arm.kind {
+                    SelectArmKind::Recv { channel, .. } => walk_expr(channel, visit),
+                    SelectArmKind::Send { channel, value, .. } => {
+                        walk_expr(channel, visit);
+                        walk_expr(value, visit);
+                    }
+                    SelectArmKind::Timeout(t) => walk_expr(t, visit),
+                    SelectArmKind::Default => {}
+                }
+                walk_block(&arm.body, visit);
+            }
+        }
+        ExprKind::If(cond, then, els) => {
+            walk_expr(cond, visit);
+            walk_block(then, visit);
+            walk_block(els, visit);
+        }
+        ExprKind::IfLet(segs, then, els) => {
+            for seg in segs {
+                match seg {
+                    LetChainSeg::Pattern(_, value, _) | LetChainSeg::Cond(value) => {
+                        walk_expr(value, visit)
+                    }
+                }
+            }
+            walk_block(then, visit);
+            walk_block(els, visit);
+        }
+        ExprKind::Match(scrut, arms) | ExprKind::When(scrut, arms) => {
+            walk_expr(scrut, visit);
             for arm in arms {
                 if let Some(g) = &arm.guard {
-                    names_in_expr(g, out);
+                    walk_expr(g, visit);
                 }
                 match &arm.body {
-                    ArmBody::Expr(e) => names_in_expr(e, out),
-                    ArmBody::Block(b) => names_in_block(b, out),
+                    ArmBody::Expr(body) => walk_expr(body, visit),
+                    ArmBody::Block(b) => walk_block(b, visit),
                 }
             }
         }
-        ExprKind::Block(b) => names_in_block(b, out),
-        _ => {}
+        ExprKind::Interp(segs) => {
+            for seg in segs {
+                if let InterpSeg::Expr(inner) = seg {
+                    walk_expr(inner, visit);
+                }
+            }
+        }
+        ExprKind::SafeNav(base, _, args) => {
+            walk_expr(base, visit);
+            if let Some(args) = args {
+                for a in args {
+                    walk_expr(a, visit);
+                }
+            }
+        }
     }
+}
+
+fn collect_calls_block(b: &Block, out: &mut HashSet<String>) {
+    walk_block(b, &mut |name, _| {
+        out.insert(name.to_string());
+    });
+}
+
+fn collect_calls_expr(e: &Expr, out: &mut HashSet<String>) {
+    walk_expr(e, &mut |name, _| {
+        out.insert(name.to_string());
+    });
+}
+
+fn names_in_stmt(s: &Stmt, out: &mut HashSet<String>) {
+    walk_stmt(s, &mut |name, call_target| {
+        if !call_target {
+            out.insert(name.to_string());
+        }
+    });
+}
+
+fn names_in_expr(e: &Expr, out: &mut HashSet<String>) {
+    walk_expr(e, &mut |name, call_target| {
+        if !call_target {
+            out.insert(name.to_string());
+        }
+    });
 }
 
 fn stmt_span(s: &Stmt) -> crate::diag::Span {
@@ -341,9 +1042,8 @@ fn lint_block(b: &Block, warnings: &mut Vec<LintWarning>) {
             });
             break;
         }
-        match s {
-            Stmt::Return(..) | Stmt::Break(_, _) | Stmt::Continue(_, _) => terminated = true,
-            Stmt::Let { name, span, .. } if !name.starts_with('_') => {
+        if let Stmt::Let { name, span, .. } = s {
+            if !name.starts_with('_') {
                 let mut used = HashSet::new();
                 for rest in &b.stmts[i + 1..] {
                     names_in_stmt(rest, &mut used);
@@ -359,27 +1059,412 @@ fn lint_block(b: &Block, warnings: &mut Vec<LintWarning>) {
                     });
                 }
             }
-            Stmt::If { then, els, .. } => {
-                lint_block(then, warnings);
-                if let Some(el) = els {
-                    match &**el {
-                        StmtOrBlock::Block(el) => lint_block(el, warnings),
-                        StmtOrBlock::If(inner) => {
-                            let wrap = Block {
-                                stmts: vec![(**inner).clone()],
-                                tail: None,
-                                span: stmt_span(inner),
-                            };
-                            lint_block(&wrap, warnings);
-                        }
+        }
+        // Closure54-a: nested blocks were only linted under
+        // if/while/for, so an unused variable or dead
+        // statement inside a match arm, an if-let body
+        // (desugared to a match), a defer block, a lambda
+        // body or a class method was never reported.
+        lint_nested_stmt(s, warnings);
+        if stmt_terminates(s) {
+            terminated = true;
+        }
+    }
+    if let Some(t) = &b.tail {
+        lint_expr_blocks(t, warnings);
+    }
+}
+
+/// Lint every block nested inside one statement (its own
+/// sub-blocks and blocks inside its expressions).
+fn lint_nested_stmt(s: &Stmt, warnings: &mut Vec<LintWarning>) {
+    match s {
+        Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } => lint_expr_blocks(value, warnings),
+        Stmt::Assign { place, value, .. } => {
+            lint_expr_blocks(place, warnings);
+            lint_expr_blocks(value, warnings);
+        }
+        Stmt::Return(Some(e), _) | Stmt::Expr(e) => lint_expr_blocks(e, warnings),
+        Stmt::Return(None, _) | Stmt::Break(..) | Stmt::Continue(..) => {}
+        Stmt::If {
+            cond, then, els, ..
+        } => {
+            lint_expr_blocks(cond, warnings);
+            lint_block(then, warnings);
+            if let Some(el) = els {
+                match &**el {
+                    StmtOrBlock::Block(b) => lint_block(b, warnings),
+                    StmtOrBlock::If(inner) => lint_nested_stmt(inner, warnings),
+                }
+            }
+        }
+        Stmt::While {
+            cond,
+            body,
+            invariants,
+            variant,
+            ..
+        } => {
+            lint_expr_blocks(cond, warnings);
+            for e in invariants {
+                lint_expr_blocks(e, warnings);
+            }
+            if let Some(v) = variant {
+                lint_expr_blocks(v, warnings);
+            }
+            lint_block(body, warnings);
+        }
+        Stmt::For {
+            from,
+            to,
+            body,
+            invariants,
+            variant,
+            ..
+        } => {
+            lint_expr_blocks(from, warnings);
+            lint_expr_blocks(to, warnings);
+            for e in invariants {
+                lint_expr_blocks(e, warnings);
+            }
+            if let Some(v) = variant {
+                lint_expr_blocks(v, warnings);
+            }
+            lint_block(body, warnings);
+        }
+        Stmt::ForEach {
+            iter,
+            body,
+            invariants,
+            variant,
+            ..
+        } => {
+            lint_expr_blocks(iter, warnings);
+            for e in invariants {
+                lint_expr_blocks(e, warnings);
+            }
+            if let Some(v) = variant {
+                lint_expr_blocks(v, warnings);
+            }
+            lint_block(body, warnings);
+        }
+        Stmt::IfLet {
+            segs, then, els, ..
+        } => {
+            for seg in segs {
+                match seg {
+                    LetChainSeg::Pattern(_, value, _) | LetChainSeg::Cond(value) => {
+                        lint_expr_blocks(value, warnings)
                     }
                 }
             }
-            Stmt::While { body, .. } | Stmt::For { body, .. } | Stmt::ForEach { body, .. } => {
-                lint_block(body, warnings)
+            lint_block(then, warnings);
+            if let Some(el) = els {
+                match &**el {
+                    StmtOrBlock::Block(b) => lint_block(b, warnings),
+                    StmtOrBlock::If(inner) => lint_nested_stmt(inner, warnings),
+                }
             }
-            _ => {}
         }
+        Stmt::WhileLet { segs, body, .. } => {
+            for seg in segs {
+                match seg {
+                    LetChainSeg::Pattern(_, value, _) | LetChainSeg::Cond(value) => {
+                        lint_expr_blocks(value, warnings)
+                    }
+                }
+            }
+            lint_block(body, warnings);
+        }
+        Stmt::LetPattern { value, els, .. } => {
+            lint_expr_blocks(value, warnings);
+            if let Some(b) = els {
+                lint_block(b, warnings);
+            }
+        }
+        Stmt::GuardLet { value, els, .. } => {
+            lint_expr_blocks(value, warnings);
+            lint_block(els, warnings);
+        }
+        Stmt::LocalFn(decl) => lint_block(&decl.body, warnings),
+    }
+}
+
+/// Lint every block nested inside an expression. A block
+/// found here is linted as a whole (which recurses into
+/// its own nested blocks), never walked twice.
+fn lint_expr_blocks(e: &Expr, warnings: &mut Vec<LintWarning>) {
+    match &e.kind {
+        ExprKind::Block(b) | ExprKind::Defer(b) => lint_block(b, warnings),
+        ExprKind::Match(scrut, arms) | ExprKind::When(scrut, arms) => {
+            lint_expr_blocks(scrut, warnings);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    lint_expr_blocks(g, warnings);
+                }
+                match &arm.body {
+                    ArmBody::Expr(body) => lint_expr_blocks(body, warnings),
+                    ArmBody::Block(b) => lint_block(b, warnings),
+                }
+            }
+        }
+        ExprKind::If(cond, then, els) => {
+            lint_expr_blocks(cond, warnings);
+            lint_block(then, warnings);
+            lint_block(els, warnings);
+        }
+        ExprKind::IfLet(segs, then, els) => {
+            for seg in segs {
+                match seg {
+                    LetChainSeg::Pattern(_, value, _) | LetChainSeg::Cond(value) => {
+                        lint_expr_blocks(value, warnings)
+                    }
+                }
+            }
+            lint_block(then, warnings);
+            lint_block(els, warnings);
+        }
+        ExprKind::Lambda { body, .. } | ExprKind::AsyncLambda { body, .. } => {
+            lint_expr_blocks(body, warnings)
+        }
+        ExprKind::Guard { cond, els } => {
+            lint_expr_blocks(cond, warnings);
+            lint_block(els, warnings);
+        }
+        ExprKind::Select(arms) => {
+            for arm in arms {
+                match &arm.kind {
+                    SelectArmKind::Recv { channel, .. } => lint_expr_blocks(channel, warnings),
+                    SelectArmKind::Send { channel, value, .. } => {
+                        lint_expr_blocks(channel, warnings);
+                        lint_expr_blocks(value, warnings);
+                    }
+                    SelectArmKind::Timeout(t) => lint_expr_blocks(t, warnings),
+                    SelectArmKind::Default => {}
+                }
+                lint_block(&arm.body, warnings);
+            }
+        }
+        ExprKind::Call(callee, args) => {
+            lint_expr_blocks(callee, warnings);
+            for a in args {
+                lint_expr_blocks(a, warnings);
+            }
+        }
+        ExprKind::GenericCall(_, _, args) | ExprKind::MacroCall(_, args) => {
+            for a in args {
+                lint_expr_blocks(a, warnings);
+            }
+        }
+        ExprKind::Binary(_, a, b)
+        | ExprKind::Index(a, b)
+        | ExprKind::Coalesce(a, b)
+        | ExprKind::Pipeline(a, b) => {
+            lint_expr_blocks(a, warnings);
+            lint_expr_blocks(b, warnings);
+        }
+        ExprKind::Unary(_, a)
+        | ExprKind::Field(a, _)
+        | ExprKind::Try(a)
+        | ExprKind::Await(a)
+        | ExprKind::Yield(a)
+        | ExprKind::YieldFrom(a)
+        | ExprKind::Spread(a)
+        | ExprKind::NamedArg(_, a)
+        | ExprKind::DeferExpr(a) => lint_expr_blocks(a, warnings),
+        ExprKind::ListLit(items) | ExprKind::TupleLit(items) | ExprKind::SpreadList(items) => {
+            for i in items {
+                lint_expr_blocks(i, warnings);
+            }
+        }
+        ExprKind::StructLit(_, fields) => {
+            for (_, v, _) in fields {
+                lint_expr_blocks(v, warnings);
+            }
+        }
+        ExprKind::Interp(segs) => {
+            for seg in segs {
+                if let InterpSeg::Expr(inner) = seg {
+                    lint_expr_blocks(inner, warnings);
+                }
+            }
+        }
+        ExprKind::SafeNav(base, _, args) => {
+            lint_expr_blocks(base, warnings);
+            if let Some(args) = args {
+                for a in args {
+                    lint_expr_blocks(a, warnings);
+                }
+            }
+        }
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Num(_)
+        | ExprKind::Str(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Name(_)
+        | ExprKind::Qualified(_) => {}
+    }
+}
+
+/// Does control ever fall through past this block?
+/// (Closure54-a: only a bare return/break/continue used
+/// to count, so a statement after an if/else whose both
+/// branches return, or after a match whose every arm
+/// returns, was not reported unreachable.)
+fn block_terminates(b: &Block) -> bool {
+    b.stmts.iter().any(stmt_terminates)
+}
+
+fn stmt_terminates(s: &Stmt) -> bool {
+    match s {
+        Stmt::Return(..) | Stmt::Break(..) | Stmt::Continue(..) => true,
+        Stmt::If { then, els, .. } => {
+            block_terminates(then)
+                && match els {
+                    Some(el) => match &**el {
+                        StmtOrBlock::Block(b) => block_terminates(b),
+                        StmtOrBlock::If(inner) => stmt_terminates(inner),
+                    },
+                    None => false,
+                }
+        }
+        Stmt::While { cond, body, .. } => {
+            matches!(cond.kind, ExprKind::Bool(true)) && !block_has_own_break(body)
+        }
+        Stmt::Expr(e) => expr_terminates(e),
+        _ => false,
+    }
+}
+
+fn expr_terminates(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Match(_, arms) | ExprKind::When(_, arms) => {
+            !arms.is_empty()
+                && arms.iter().all(|arm| match &arm.body {
+                    ArmBody::Expr(body) => expr_terminates(body),
+                    ArmBody::Block(b) => block_terminates(b),
+                })
+        }
+        ExprKind::If(_, then, els) => block_terminates(then) && block_terminates(els),
+        ExprKind::Block(b) => block_terminates(b),
+        _ => false,
+    }
+}
+
+/// A `break` that exits the loop whose body this is: not
+/// one inside a nested loop (a labelled break may target
+/// this loop, so it counts), and not one inside a lambda
+/// or local function (illegal there anyway).
+fn block_has_own_break(b: &Block) -> bool {
+    b.stmts.iter().any(stmt_has_own_break) || b.tail.as_ref().is_some_and(|t| expr_has_own_break(t))
+}
+
+fn stmt_has_own_break(s: &Stmt) -> bool {
+    match s {
+        Stmt::Break(label, _) => {
+            let _ = label;
+            true
+        }
+        Stmt::If { then, els, .. } => {
+            block_has_own_break(then)
+                || match els {
+                    Some(el) => match &**el {
+                        StmtOrBlock::Block(b) => block_has_own_break(b),
+                        StmtOrBlock::If(inner) => stmt_has_own_break(inner),
+                    },
+                    None => false,
+                }
+        }
+        Stmt::IfLet { then, els, .. } => {
+            block_has_own_break(then)
+                || match els {
+                    Some(el) => match &**el {
+                        StmtOrBlock::Block(b) => block_has_own_break(b),
+                        StmtOrBlock::If(inner) => stmt_has_own_break(inner),
+                    },
+                    None => false,
+                }
+        }
+        Stmt::LetPattern { els, .. } => els.as_ref().is_some_and(block_has_own_break),
+        Stmt::GuardLet { els, .. } => block_has_own_break(els),
+        Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } => expr_has_own_break(value),
+        Stmt::Assign { place, value, .. } => expr_has_own_break(place) || expr_has_own_break(value),
+        Stmt::Return(Some(e), _) | Stmt::Expr(e) => expr_has_own_break(e),
+        // A nested loop's unlabelled break is its own,
+        // but a labelled break inside it may target this
+        // loop, so it counts (conservatively).
+        Stmt::While { body, .. }
+        | Stmt::For { body, .. }
+        | Stmt::ForEach { body, .. }
+        | Stmt::WhileLet { body, .. } => block_has_labeled_break(body),
+        _ => false,
+    }
+}
+
+fn block_has_labeled_break(b: &Block) -> bool {
+    // Reuse the own-break walk, but only a labelled
+    // break at any depth counts here: approximate by
+    // scanning statements recursively for `break label`.
+    fn stmt_scan(s: &Stmt) -> bool {
+        match s {
+            Stmt::Break(Some(_), _) => true,
+            Stmt::If { then, els, .. } | Stmt::IfLet { then, els, .. } => {
+                block_scan(then)
+                    || match els {
+                        Some(el) => match &**el {
+                            StmtOrBlock::Block(b) => block_scan(b),
+                            StmtOrBlock::If(inner) => stmt_scan(inner),
+                        },
+                        None => false,
+                    }
+            }
+            Stmt::While { body, .. }
+            | Stmt::For { body, .. }
+            | Stmt::ForEach { body, .. }
+            | Stmt::WhileLet { body, .. } => block_scan(body),
+            Stmt::LetPattern { els, .. } => els.as_ref().is_some_and(block_scan),
+            Stmt::GuardLet { els, .. } => block_scan(els),
+            Stmt::Expr(e) => expr_scan(e),
+            _ => false,
+        }
+    }
+    fn block_scan(b: &Block) -> bool {
+        b.stmts.iter().any(stmt_scan)
+    }
+    fn expr_scan(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Block(b) | ExprKind::Defer(b) => block_scan(b),
+            ExprKind::Match(_, arms) | ExprKind::When(_, arms) => {
+                arms.iter().any(|arm| match &arm.body {
+                    ArmBody::Expr(body) => expr_scan(body),
+                    ArmBody::Block(b) => block_scan(b),
+                })
+            }
+            ExprKind::If(_, then, els) | ExprKind::IfLet(_, then, els) => {
+                block_scan(then) || block_scan(els)
+            }
+            _ => false,
+        }
+    }
+    block_scan(b)
+}
+
+fn expr_has_own_break(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Block(b) | ExprKind::Defer(b) => block_has_own_break(b),
+        ExprKind::Match(_, arms) | ExprKind::When(_, arms) => {
+            arms.iter().any(|arm| match &arm.body {
+                ArmBody::Expr(body) => expr_has_own_break(body),
+                ArmBody::Block(b) => block_has_own_break(b),
+            })
+        }
+        ExprKind::If(_, then, els) | ExprKind::IfLet(_, then, els) => {
+            block_has_own_break(then) || block_has_own_break(els)
+        }
+        ExprKind::Guard { els, .. } => block_has_own_break(els),
+        ExprKind::Select(arms) => arms.iter().any(|arm| block_has_own_break(&arm.body)),
+        _ => false,
     }
 }
 
@@ -3393,10 +4478,13 @@ pub fn generate_doc(prog: &Program, title: &str, source: &str) -> String {
                         .collect::<Vec<_>>()
                         .join(", ");
                     out.push_str(&format!(
-                        "- `fn {}({}) -> {}`\n",
+                        "- `fn {}({}) -> {}`{}\n",
                         m.name,
                         params,
-                        ty_str(&m.ret)
+                        ty_str(&m.ret),
+                        // Closure55-a: a default method is
+                        // inherited unless the impl overrides it.
+                        if m.body.is_some() { " (default)" } else { "" }
                     ));
                 }
             }
