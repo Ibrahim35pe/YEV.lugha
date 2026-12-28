@@ -176,9 +176,11 @@ fn ini_name_ok(name: &String, is_section: Bool) -> Bool {
         if b == 10 || b == 13 {
             return false;
         }
-        if is_section && (b == 91 || b == 93) {
-            return false;
-        }
+        // closure59-b: brackets in a section name are fine:
+        // the greedy header parse reads "[a]b]" back as
+        // section "a]b", so ini_set/ini_add_section/ini_merge
+        // refusing them dropped sections ini_parse and
+        // configparser both accept.
         if !is_section && (b == 61 || b == 58) {
             return false;
         }
@@ -210,6 +212,15 @@ fn ini_set(ini: &mut Ini, section: &String, key: &String, value: &String) -> Boo
             return false;
         }
         i = i + 1;
+    }
+    // closure59-b: a value ending in a newline has a trailing
+    // empty line, which the writer emits as an indented blank
+    // continuation that the parser reads as a pending blank
+    // and drops at EOF -- "a\n" silently round-tripped to
+    // "a". Reject it like the other non-round-tripping forms.
+    if value.len() > 0
+        && value.byte_at(value.len() - 1) == 10 {
+        return false;
     }
     // Values are trimmed on parse (first line and every
     // continuation line), so leading/trailing whitespace on any
@@ -327,15 +338,19 @@ fn ini_parse_impl(s: &String, strict: Bool) -> Result<Ini, String> {
             pending_blanks = 0;
             if trimmed.byte_at(0) == 91 {
                 // Section header: [name] with name verbatim.
+                // closure59-b: the LAST ']' closes the
+                // header, as configparser's greedy header
+                // regex does ("[s]extra]" is section
+                // "s]extra"); ini_parse used the first ']'
+                // and disagreed with both configparser and
+                // ini_parse_with_options_full.
                 var close = 0 - 1;
                 var i = 1;
                 while i < trimmed.len() {
                     if trimmed.byte_at(i) == 93 {
                         close = i;
-                        i = trimmed.len();
-                    } else {
-                        i = i + 1;
                     }
+                    i = i + 1;
                 }
                 if close <= 1 {
                     return Result::Err("ini: line " + ini_int_to_string(line_no) + ": malformed section header");

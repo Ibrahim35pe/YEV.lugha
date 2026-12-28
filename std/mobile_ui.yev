@@ -1668,12 +1668,18 @@ fn mui_chart_count(app: &MuiApp, id: Int) -> Int {
     }
     return app.nodes[at].data.len();
 }
+// True data extremes/sum (closure58-c): max/min used to
+// clamp through zero, so an all-negative chart reported
+// max 0 (and its screen-reader value said "max 0") and an
+// all-positive chart min 0; sum dropped negatives. The
+// zero baseline the renderer needs is clamped at the
+// scale sites below, not in the data queries.
 fn mui_chart_max(app: &MuiApp, id: Int) -> Int {
     let at = mui_index(app, id);
-    if at < 0 {
+    if at < 0 || app.nodes[at].data.len() == 0 {
         return 0;
     }
-    var best = 0;
+    var best = app.nodes[at].data[0];
     var i = 0;
     while i < app.nodes[at].data.len() {
         if app.nodes[at].data[i] > best {
@@ -1685,10 +1691,10 @@ fn mui_chart_max(app: &MuiApp, id: Int) -> Int {
 }
 fn mui_chart_min(app: &MuiApp, id: Int) -> Int {
     let at = mui_index(app, id);
-    if at < 0 {
+    if at < 0 || app.nodes[at].data.len() == 0 {
         return 0;
     }
-    var best = 0;
+    var best = app.nodes[at].data[0];
     var i = 0;
     while i < app.nodes[at].data.len() {
         if app.nodes[at].data[i] < best {
@@ -1706,9 +1712,7 @@ fn mui_chart_sum(app: &MuiApp, id: Int) -> Int {
     var total = 0;
     var i = 0;
     while i < app.nodes[at].data.len() {
-        if app.nodes[at].data[i] > 0 {
-            total = total + app.nodes[at].data[i];
-        }
+        total = total + app.nodes[at].data[i];
         i = i + 1;
     }
     return total;
@@ -1729,7 +1733,8 @@ fn mui_chart_bar_height(app: &MuiApp, id: Int, index: Int,
         || plot_h <= 0 {
         return 0;
     }
-    let range = mui_chart_max(app, id) - mui_chart_min(app, id);
+    let range = mui_max(mui_chart_max(app, id), 0)
+        - mui_min(mui_chart_min(app, id), 0);
     if range <= 0 {
         return 0;
     }
@@ -5927,24 +5932,29 @@ fn mui_fit_text_tail(app: &MuiApp, text: &String, style: Int,
 // Split into words on spaces/newlines. A newline also yields an
 // empty marker word so paragraph breaks survive wrapping.
 fn mui_words(text: &String) -> List<String> {
+    // Codepoint-based (closure58-c): the byte scan split
+    // only on ASCII whitespace, so an em space glued two
+    // words into one token for wrap/search consumers.
+    // Newlines still yield an empty token (paragraph mark).
+    let cps = gfx_utf8_decode(text);
     var words: List<String> = [];
     var start = 0 - 1;
     var i = 0;
-    while i <= text.len() {
-        var b = 32;
-        if i < text.len() {
-            b = text.byte_at(i);
+    while i <= cps.len() {
+        var cp = 32;
+        if i < cps.len() {
+            cp = cps[i];
         }
-        if b == 32 || b == 10 || b == 13 || b == 9 {
+        if gfx_is_break_space(cp) || cp == 10 || cp == 13 {
             if start >= 0 {
-                words.push(text.slice(start, i));
+                words.push(gfx_cps_to_string(&cps, start, i));
                 start = 0 - 1;
             }
-            if b == 10 || b == 13 {
+            if cp == 10 || cp == 13 {
                 words.push("");
                 // CRLF is one break (closure56-c).
-                if b == 13 && i + 1 < text.len()
-                    && text.byte_at(i + 1) == 10 {
+                if cp == 13 && i + 1 < cps.len()
+                    && cps[i + 1] == 10 {
                     i = i + 1;
                 }
             }
@@ -6579,7 +6589,13 @@ fn mui_chart_color(app: &MuiApp, index: Int) -> Int {
     // Dark themes get lifted series colours (closure48-c):
     // the light palette's green/purple/cyan sit under 3:1 on
     // the dark surface.
-    let slot = index % 6;
+    // Negative indices wrap into the palette (closure58-c):
+    // -2 % 6 is -2, which fell through to the last colour
+    // instead of slot 4.
+    var slot = index % 6;
+    if slot < 0 {
+        slot = slot + 6;
+    }
     if slot == 0 { return app.scheme.primary; }
     if slot == 1 {
         return if app.dark { gfx_rgb(74, 222, 128) }
@@ -6633,7 +6649,17 @@ fn mui_render_chart(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
         // slice is an AA pie wedge at its true milli-degree
         // boundaries, so small slices keep their area and
         // neighbours meet without gaps.
-        let total = mui_max(mui_chart_sum(app, id), 1);
+        // Pie shares are of the positive total; negative
+        // slices draw nothing (closure58-c: mui_chart_sum
+        // is the true sum now, so clamp here).
+        var positive_total = 0;
+        var pi = 0;
+        while pi < count {
+            positive_total = positive_total
+                + mui_max(app.nodes[at].data[pi], 0);
+            pi = pi + 1;
+        }
+        let total = mui_max(positive_total, 1);
         let cx = (mui_dp_to_px(app, x) + mui_dp_to_px(app, x + w))
             / 2;
         let cy = (mui_dp_to_px(app, y) + mui_dp_to_px(app, y + h))
@@ -6659,8 +6685,8 @@ fn mui_render_chart(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
     }
     // Value scale with a zero baseline (closure50-c):
     // negative values used to clamp to height 0 and vanish.
-    let peak = mui_chart_max(app, id);
-    let trough = mui_chart_min(app, id);
+    let peak = mui_max(mui_chart_max(app, id), 0);
+    let trough = mui_min(mui_chart_min(app, id), 0);
     let range = mui_max(peak - trough, 1);
     // Baseline y (dp) for value 0.
     let zero_y = plot_y + plot_h
@@ -8843,7 +8869,15 @@ fn mui_wheel(app: &mut MuiApp, x: Int, y: Int, delta_dp: Int) -> Int {
             if (fkind == MUI_SCROLL || fkind == MUI_LAZY_LIST
                 || fkind == MUI_LIST_VIEW)
                 && mui_is_effectively_enabled(app, app.focus_id)
-                && mui_is_effectively_visible(app, app.focus_id) {
+                && mui_is_effectively_visible(app, app.focus_id)
+                // The fallback honours the modal too
+                // (closure58-c): with a dialog open, the
+                // wheel over the dialog scrolled the focused
+                // list behind it, which the point-over path
+                // already refused.
+                && (modal < 0
+                    || mui_is_descendant(
+                        app, app.focus_id, modal)) {
                 target = app.focus_id;
             }
         }
@@ -9662,7 +9696,7 @@ fn mui_editor_move(ed: &mut MuiTextEditor, delta: Int,
 // are boundaries (closure51-c: only the space counted before,
 // so word-left from the end of "hello,world" jumped to 0).
 fn mui_editor_is_word_cp(cp: Int) -> Bool {
-    if cp <= 32 || cp == 160 {
+    if cp <= 32 || cp == 160 || gfx_is_break_space(cp) {
         return false;
     }
     if (cp >= 33 && cp <= 47) || (cp >= 58 && cp <= 64)

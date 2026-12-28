@@ -1155,6 +1155,13 @@ fn sinh_float(x: Float) -> Float {
         // catastrophically for negative x (1 + e near 0).
         return 0.0 - sinh_float(0.0 - x);
     }
+    if x > 709.0 {
+        // closure59-b: exp(x) overflows for x > ~709.78 but
+        // sinh(x) = exp(x)/2 * (1 - exp(-2x)) stays finite
+        // until x ~ 710.48; the correction factor is 1 at
+        // Float precision here.
+        return exp_float(x - MATH_LN2);
+    }
     if x > 20.0 || x < 0.0 - 20.0 {
         let e = exp_float(x);
         return (e - 1.0 / e) / 2.0;
@@ -1167,7 +1174,14 @@ fn cosh_float(x: Float) -> Float {
     if math_is_nan(x) {
         return x;
     }
-    let e = exp_float(abs_float(x));
+    let ax = abs_float(x);
+    if ax > 709.0 {
+        // closure59-b: as sinh_float, exp(ax) overflowed to
+        // Infinity for ax in (709.78, 710.48) where cosh is
+        // still finite (cosh(710) = 1.117e308).
+        return exp_float(ax - MATH_LN2);
+    }
+    let e = exp_float(ax);
     return (e + 1.0 / e) / 2.0;
 }
 fn tanh_float(x: Float) -> Float {
@@ -1311,11 +1325,14 @@ fn remainder_float(x: Float, y: Float) -> Float {
     if r > ay - r || (r == ay - r && q_odd) {
         out = r - ay;
     }
-    if x < 0.0 {
-        return 0.0 - out;
-    }
+    // closure59-b: a zero remainder takes x's sign
+    // (remainder(-4, 2) is -0.0, like Python); the old code
+    // returned +0.0 for negative x.
     if out == 0.0 {
         return copysign_float(0.0, x);
+    }
+    if x < 0.0 {
+        return 0.0 - out;
     }
     return out;
 }
@@ -1548,6 +1565,32 @@ fn math_erfc_positive(x: Float) -> Float {
     return exp_float(0.0 - xx + 0.5 * ln_float(xx)
         - 0.5723649429247001) * h;
 }
+// erf(x) for x > 0. closure59-b: for x^2 < 1.5 the series
+// value P(1/2, x^2) IS erf(x); computing it as
+// 1 - erfc_positive(x) cancelled catastrophically for small
+// x (erf(1e-12) was off by 5e-5 relative).
+fn math_erf_positive(x: Float) -> Float {
+    let xx = x * x;
+    if xx >= 1.5 {
+        return 1.0 - math_erfc_positive(x);
+    }
+    var ap = 0.5;
+    var sum = 2.0;
+    var del = sum;
+    var n = 0;
+    while n < 200 {
+        ap = ap + 1.0;
+        del = del * xx / ap;
+        sum = sum + del;
+        if abs_float(del) < abs_float(sum) * 1e-16 {
+            n = 200;
+        } else {
+            n = n + 1;
+        }
+    }
+    return sum * exp_float(0.0 - xx + 0.5 * ln_float(xx)
+        - 0.5723649429247001);
+}
 fn erf_float(x: Float) -> Float {
     if math_is_nan(x) {
         return x;
@@ -1561,7 +1604,7 @@ fn erf_float(x: Float) -> Float {
     if x < 0.0 {
         return 0.0 - erf_float(0.0 - x);
     }
-    return 1.0 - math_erfc_positive(x);
+    return math_erf_positive(x);
 }
 fn erfc_float(x: Float) -> Float {
     if math_is_nan(x) {
