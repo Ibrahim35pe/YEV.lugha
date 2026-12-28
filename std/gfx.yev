@@ -1586,7 +1586,7 @@ fn gfx_utf8_encode_one(cp: Int) -> String {
 // class) triples in one flat list.
 fn gfx_arabic_ext_table() -> List<Int> {
     return [
-        1649, 64336, 1, 1655, 64477, 0, 1657, 64358, 2, 1658, 64350, 2,
+        1649, 64336, 1, 1655, 64477, 1, 1657, 64358, 2, 1658, 64350, 2,
         1659, 64338, 2, 1662, 64342, 2, 1663, 64354, 2, 1664, 64346, 2,
         1667, 64374, 2, 1668, 64370, 2, 1670, 64378, 2, 1671, 64382, 2,
         1672, 64392, 1, 1676, 64388, 1, 1677, 64386, 1, 1678, 64390, 1,
@@ -1622,8 +1622,13 @@ fn gfx_arabic_joining(cp: Int) -> Int {
     }
     // Transparent marks: vowel signs and Quranic marks do not
     // affect neighbours' joining.
+    // U+0674 HIGH HAMZA is not here (closure60-c): it is a
+    // non-joining letter (Lo, Joining_Type U), so treating
+    // it as a transparent mark joined its neighbours
+    // through it and gave it zero advance. Extended-B
+    // marks U+0898..U+089F are transparent like the rest.
     if (cp >= 1611 && cp <= 1631) || cp == 1648
-        || cp == 1652
+        || (cp >= 2200 && cp <= 2207)
         || (cp >= 1552 && cp <= 1562)
         || (cp >= 1750 && cp <= 1764)
         || (cp >= 1767 && cp <= 1768)
@@ -1644,17 +1649,38 @@ fn gfx_arabic_joining(cp: Int) -> Int {
     // initial/final. Right-joining are the dal/reh/alef/
     // waw/zain/yeh-barree based letters; the rest dual.
     if cp >= 1872 && cp <= 1919 {
-        if cp == 1881 || cp == 1883 || cp == 1899
+        // Right-joining per ArabicShaping.txt (closure60-c
+        // corrections: U+075A dal group was dual here and
+        // U+077A/U+077B yeh-barree-with-digit duals were
+        // right, so neighbours took the wrong forms).
+        if (cp >= 1881 && cp <= 1883) || cp == 1899
             || cp == 1900 || cp == 1905 || cp == 1907
-            || cp == 1908 || cp == 1912 || cp == 1913
-            || cp == 1914 || cp == 1915 {
+            || cp == 1908 || cp == 1912 || cp == 1913 {
             return GFX_AR_JOIN_RIGHT;
         }
         return GFX_AR_JOIN_DUAL;
     }
     if cp >= 2208 && cp <= 2249 {
-        if (cp >= 2218 && cp <= 2222) || cp == 2225
-            || cp == 2226 || cp == 2233 || cp == 2249 {
+        // U+08AD low alef and U+08C9 small farsi yeh are
+        // non-joining (closure60-c); the rest follow
+        // ArabicShaping.txt.
+        if cp == 2221 || cp == 2249 {
+            return GFX_AR_JOIN_NONE;
+        }
+        if (cp >= 2218 && cp <= 2220) || cp == 2222
+            || cp == 2225 || cp == 2226 || cp == 2233 {
+            return GFX_AR_JOIN_RIGHT;
+        }
+        return GFX_AR_JOIN_DUAL;
+    }
+    // Arabic Extended-B letters (closure60-c): the block
+    // was absent entirely, so every letter there broke
+    // joining (beh either side shaped isolated) and read
+    // as a bidi neutral. Alef group and the vertical tail
+    // are right-joining, the tatweel variants join-causing,
+    // the rest dual.
+    if cp >= 2160 && cp <= 2190 {
+        if cp <= 2178 || cp == 2190 {
             return GFX_AR_JOIN_RIGHT;
         }
         return GFX_AR_JOIN_DUAL;
@@ -1671,6 +1697,31 @@ fn gfx_arabic_joining(cp: Int) -> Int {
         if ext >= 0 {
             return gfx_arabic_ext_table()[ext + 2];
         }
+    }
+    // Main-block letters outside the presentation-form
+    // table (closure60-c): the ext table only lists
+    // letters the embedded font has forms for, and every
+    // other Arabic letter (U+0620, U+066E..U+06FF groups:
+    // wavy-hamza alefs, high-hamza forms, dal/reh/seen/
+    // kaf/heh variants, U+06D5, U+06EE..) returned NONE,
+    // so a beh either side shaped isolated instead of
+    // initial/final. Joining follows ArabicShaping.txt;
+    // the ext table above still wins where it lists a
+    // letter (its form glyphs bound the usable forms).
+    if cp == 1568 || (cp >= 1646 && cp <= 1647)
+        || (cp >= 1656 && cp <= 1671)
+        || (cp >= 1690 && cp <= 1727)
+        || cp == 1730 || cp == 1742 || cp == 1745
+        || (cp >= 1786 && cp <= 1788) || cp == 1791 {
+        return GFX_AR_JOIN_DUAL;
+    }
+    if (cp >= 1650 && cp <= 1651)
+        || (cp >= 1653 && cp <= 1654)
+        || (cp >= 1672 && cp <= 1689)
+        || (cp >= 1731 && cp <= 1739)
+        || cp == 1741 || cp == 1743 || cp == 1749
+        || (cp >= 1774 && cp <= 1775) {
+        return GFX_AR_JOIN_RIGHT;
     }
     if cp < 1569 || cp > 1610 {
         return GFX_AR_JOIN_NONE;
@@ -2304,9 +2355,10 @@ fn gfx_clamp_int(v: Int, lo: Int, hi: Int) -> Int {
     return v;
 }
 // Integer sine/cosine in per-mille for milli-degrees, via a
-// quadrant-reduced Taylor series in fixed point (error < 1 per-mille
-// over the full circle; checked against Python math in the closure
-// script). No Float, so results are identical on every backend.
+// quadrant-reduced Taylor series in fixed point (correctly
+// rounded over the full circle; checked against Python math
+// in the closure script). No Float, so results are identical
+// on every backend.
 fn gfx_sin_milli(milli_deg: Int) -> Int {
     var deg = milli_deg % 360000;
     if deg < 0 {
@@ -2320,18 +2372,28 @@ fn gfx_sin_milli(milli_deg: Int) -> Int {
     if deg > 90000 {
         deg = 180000 - deg;
     }
-    // x = radians * 100000 (pi = 314159/100000 approx).
-    let x = deg * 314159 / 180000;
-    let x2 = x * x / 100000;
+    // x = radians * 1000000 (pi = 3141593/1000000 approx),
+    // every division rounded (closure61-c): at the old
+    // 100000 scale with truncating divisions the result was
+    // off by a full per-mille at 1780 of 360000 milli-degree
+    // steps and not even monotonic in the first quadrant
+    // (sin read 992 at 82.518 degrees, then 991 at 82.519),
+    // so a rotating shape's radius jittered by a per-mille
+    // as it crossed those angles. term * x2 peaks near
+    // 1.57e6 * 2.47e12, inside Int range.
+    let x = gfx_div_round(deg * 3141593, 180000);
+    let x2 = gfx_div_round(x * x, 1000000);
     var term = x;
     var sum = x;
     var n = 1;
-    while n <= 4 {
-        term = 0 - term * x2 / 100000 / ((2 * n) * (2 * n + 1));
+    while n <= 5 {
+        term = 0 - gfx_div_round(
+            gfx_div_round(term * x2, 1000000),
+            (2 * n) * (2 * n + 1));
         sum = sum + term;
         n = n + 1;
     }
-    return sign * gfx_div_round(sum, 100);
+    return sign * gfx_div_round(sum, 1000);
 }
 fn gfx_cos_milli(milli_deg: Int) -> Int {
     return gfx_sin_milli(milli_deg + 90000);
@@ -3462,11 +3524,17 @@ fn gfx_draw_line_aa(canvas: &mut GfxCanvas, x0: Int, y0: Int,
         canvas.set_pixel(x0, y0, color);
         return;
     }
-    // gradient in per-mille of a pixel per step.
-    let grad = (by - ay) * 1000 / dx;
-    var intery = ay * 1000;
+    // Exact milli-pixel intercept per step (closure60-c):
+    // accumulating a truncated per-mille gradient drifted
+    // by the division remainder -- a 10000x3333 line ended
+    // 3px short of its endpoint (full ink at y=3330, none
+    // at the true y=3333) and sat 1.5px low at its
+    // midpoint. Floor-divide the exact rational instead,
+    // so both endpoints and every step are exact.
     var x = ax;
     while x <= bx {
+        let intery = ay * 1000
+            + gfx_floor_div((x - ax) * (by - ay) * 1000, dx);
         // Floor, not truncation (closure49-c): a line entering
         // from negative coordinates had y_base one pixel too
         // high with the fraction flipped.
@@ -3481,7 +3549,6 @@ fn gfx_draw_line_aa(canvas: &mut GfxCanvas, x0: Int, y0: Int,
             canvas.blend_pixel(x, y_base, color, cover_lo);
             canvas.blend_pixel(x, y_base + 1, color, cover_hi);
         }
-        intery = intery + grad;
         x = x + 1;
     }
 }
@@ -3574,20 +3641,26 @@ fn gfx_segment_dist_mille(px: Int, py: Int, x0: Int, y0: Int,
         let ey = py - y0;
         return gfx_isqrt(ex * ex + ey * ey);
     }
-    // Projection parameter in per-mille of the segment.
-    let t = ((px - x0) * dx + (py - y0) * dy) * 1000 / len2;
-    let len = gfx_isqrt(len2);
-    if t >= 0 && t <= 1000 {
+    // Axial position along the segment in milli-pixels
+    // (closure62-c): the projection used to be a per-mille
+    // parameter t, whose resolution is len/1000 -- on a
+    // 3000px segment a point 2px past the endpoint still
+    // read t == 1000 (inside), so thick-line caps and pie
+    // boundary rays extended up to len/1000 px too far.
+    let len = gfx_max_int(gfx_isqrt(len2), 1);
+    let axial = gfx_div_round((px - x0) * dx + (py - y0) * dy,
+                              len);
+    if axial >= 0 && axial <= len {
         // Perpendicular distance |cross| / len.
         var cross = (px - x0) * dy - (py - y0) * dx;
         if cross < 0 {
             cross = 0 - cross;
         }
-        return cross / gfx_max_int(len, 1);
+        return gfx_div_round(cross, len);
     }
     if round_caps {
-        let ex = if t < 0 { px - x0 } else { px - x1 };
-        let ey = if t < 0 { py - y0 } else { py - y1 };
+        let ex = if axial < 0 { px - x0 } else { px - x1 };
+        let ey = if axial < 0 { py - y0 } else { py - y1 };
         return gfx_isqrt(ex * ex + ey * ey);
     }
     // Butt: axial excess beyond the end plane, combined with
@@ -3601,8 +3674,8 @@ fn gfx_segment_dist_mille(px: Int, py: Int, x0: Int, y0: Int,
     // round caps is made by the caller subtracting half the
     // width only from the perpendicular component; see
     // gfx_line_cov_mille.
-    let ex = if t < 0 { px - x0 } else { px - x1 };
-    let ey = if t < 0 { py - y0 } else { py - y1 };
+    let ex = if axial < 0 { px - x0 } else { px - x1 };
+    let ey = if axial < 0 { py - y0 } else { py - y1 };
     return gfx_isqrt(ex * ex + ey * ey);
 }
 // Coverage (per-mille) of pixel (x, y) by a thick segment with
@@ -3627,22 +3700,28 @@ fn gfx_line_cov_mille(x: Int, y: Int, x0: Int, y0: Int,
         let dist = gfx_isqrt(ex * ex + ey * ey);
         return gfx_clamp_int(500 - (dist - half), 0, 1000);
     }
-    let t = ((px - x0) * dx + (py - y0) * dy) * 1000 / len2;
+    // Axial position in milli-pixels, not a per-mille
+    // parameter (closure62-c, see gfx_segment_dist_mille):
+    // a width-3 line 3000px long painted full ink 2px past
+    // its endpoint (round and butt caps alike) because
+    // t truncated to 1000 there.
     let len = gfx_max_int(gfx_isqrt(len2), 1);
+    let axial_pos = gfx_div_round(
+        (px - x0) * dx + (py - y0) * dy, len);
     var cross = (px - x0) * dy - (py - y0) * dx;
     if cross < 0 {
         cross = 0 - cross;
     }
-    let perp = cross / len;
-    if t >= 0 && t <= 1000 {
+    let perp = gfx_div_round(cross, len);
+    if axial_pos >= 0 && axial_pos <= len {
         return gfx_clamp_int(500 - (perp - half), 0, 1000);
     }
     // Axial distance beyond the nearer end plane (milli-px).
     var axial = 0;
-    if t < 0 {
-        axial = (0 - t) * len / 1000;
+    if axial_pos < 0 {
+        axial = 0 - axial_pos;
     } else {
-        axial = (t - 1000) * len / 1000;
+        axial = axial_pos - len;
     }
     if round_caps {
         let dist = gfx_isqrt(perp * perp + axial * axial);
@@ -3999,7 +4078,49 @@ fn gfx_fill_pie_aa(canvas: &mut GfxCanvas, cx: Int, cy: Int,
                 // past the slice edge near the rim.
                 sd = 0 - d_ray;
             }
-            let cov = gfx_clamp_int(500 + sd, 0, 1000);
+            var cov = gfx_clamp_int(500 + sd, 0, 1000);
+            if dist < 1500 {
+                // Apex pixels (closure61-c): the signed
+                // distance at the apex is 0 (both boundary
+                // rays pass through it), so the centre pixel
+                // read half coverage whatever the sweep --
+                // 128 for a quarter pie whose exact centre
+                // coverage is a quarter (64), and for an
+                // eighth slice 128 against an exact 32. A
+                // small pie's ink ran 11% over its area
+                // (r=3 quarter: 7.86px against 7.07px).
+                // Supersample the 3x3 apex neighbourhood
+                // 10x10 and count point-in-wedge samples.
+                var hits = 0;
+                var sy = 0;
+                while sy < 10 {
+                    var sx = 0;
+                    while sx < 10 {
+                        let sub_x = dx * 1000
+                            + (2 * sx + 1) * 50 - 500;
+                        let sub_y = dy * 1000
+                            + (2 * sy + 1) * 50 - 500;
+                        if sub_x * sub_x + sub_y * sub_y
+                            <= r * r * 1000000 {
+                            let sub_ang = gfx_atan2_milli_deg(
+                                sub_y, sub_x);
+                            let sub_rel = gfx_norm_milli_deg(
+                                sub_ang - start_milli_deg);
+                            let sub_in = if sweep > 0 {
+                                sub_rel <= sweep
+                            } else {
+                                sub_rel >= 360000 + sweep
+                            };
+                            if sub_in {
+                                hits = hits + 1;
+                            }
+                        }
+                        sx = sx + 1;
+                    }
+                    sy = sy + 1;
+                }
+                cov = hits * 10;
+            }
             if cov > 0 {
                 canvas.blend_pixel(
                     x, y, color, gfx_cov_alpha(cov, alpha));
@@ -4546,12 +4667,19 @@ fn gfx_fill_triangle_aa(canvas: &mut GfxCanvas, x0: Int, y0: Int,
     }
     var sign = 1;
     if area < 0 { sign = 0 - 1; }
-    let len0 = gfx_isqrt((x1 - x0) * (x1 - x0)
-        + (y1 - y0) * (y1 - y0));
-    let len1 = gfx_isqrt((x2 - x1) * (x2 - x1)
-        + (y2 - y1) * (y2 - y1));
-    let len2 = gfx_isqrt((x0 - x2) * (x0 - x2)
-        + (y0 - y2) * (y0 - y2));
+    // Edge lengths in milli-pixels (closure62-c): the
+    // whole-pixel floor inflated every signed distance by
+    // len/floor(len) -- 12% on a sqrt(20) edge, so the
+    // pixel at sd 0.224px read coverage 750 instead of
+    // 724 (alpha 191 instead of 185) and small triangles
+    // (dropdown arrows, chart wedges) grew a harder rim
+    // than the geometry has.
+    let len0 = gfx_isqrt(((x1 - x0) * (x1 - x0)
+        + (y1 - y0) * (y1 - y0)) * 1000000);
+    let len1 = gfx_isqrt(((x2 - x1) * (x2 - x1)
+        + (y2 - y1) * (y2 - y1)) * 1000000);
+    let len2 = gfx_isqrt(((x0 - x2) * (x0 - x2)
+        + (y0 - y2) * (y0 - y2)) * 1000000);
     var min_x = gfx_min_int(x0, gfx_min_int(x1, x2)) - 1;
     var max_x = gfx_max_int(x0, gfx_max_int(x1, x2)) + 1;
     var min_y = gfx_min_int(y0, gfx_min_int(y1, y2)) - 1;
@@ -4574,15 +4702,21 @@ fn gfx_fill_triangle_aa(canvas: &mut GfxCanvas, x0: Int, y0: Int,
             // dropdown arrow / chart wedge sat half a pixel
             // off the geometry its neighbours use (the pie
             // and rounded-rect fills sample centres).
-            let d0 = sign * ((x1 - x0) * (2 * y + 1 - 2 * y0)
-                - (y1 - y0) * (2 * x + 1 - 2 * x0)) * 500
-                / gfx_max_int(len0, 1);
-            let d1 = sign * ((x2 - x1) * (2 * y + 1 - 2 * y1)
-                - (y2 - y1) * (2 * x + 1 - 2 * x1)) * 500
-                / gfx_max_int(len1, 1);
-            let d2 = sign * ((x0 - x2) * (2 * y + 1 - 2 * y2)
-                - (y0 - y2) * (2 * x + 1 - 2 * x2)) * 500
-                / gfx_max_int(len2, 1);
+            let d0 = gfx_div_round(sign * ((x1 - x0)
+                    * (2 * y + 1 - 2 * y0)
+                    - (y1 - y0) * (2 * x + 1 - 2 * x0))
+                    * 500000,
+                gfx_max_int(len0, 1));
+            let d1 = gfx_div_round(sign * ((x2 - x1)
+                    * (2 * y + 1 - 2 * y1)
+                    - (y2 - y1) * (2 * x + 1 - 2 * x1))
+                    * 500000,
+                gfx_max_int(len1, 1));
+            let d2 = gfx_div_round(sign * ((x0 - x2)
+                    * (2 * y + 1 - 2 * y2)
+                    - (y0 - y2) * (2 * x + 1 - 2 * x2))
+                    * 500000,
+                gfx_max_int(len2, 1));
             let sd = gfx_min_int(d0, gfx_min_int(d1, d2));
             let eff = gfx_cov_alpha(500 + sd, alpha);
             if eff >= 255 {
@@ -5742,8 +5876,19 @@ fn gfx_draw_bitmap_transformed(canvas: &mut GfxCanvas,
             // source extent coordinates, then convert to the
             // texel-centre UV convention gfx_bitmap_sample
             // uses (u=0 first centre, u=1000 last centre).
-            let src = gfx_transform_apply_milli(
-                &inv, x * 1000 + 500, y * 1000 + 500);
+            // Relative to the exact transformed origin
+            // (closure62-c): the inverse transform's
+            // whole-pixel translation rounds by up to half
+            // a pixel, shifting a 45-degree-rotated bitmap
+            // by 0.43 source pixels -- a one-texel black
+            // column painted two destination pixels wide,
+            // one of them where the exact mapping is white.
+            let ddx = x * 1000 + 500 - c0.0;
+            let ddy = y * 1000 + 500 - c0.1;
+            let src = (gfx_div_round(
+                           inv.a * ddx + inv.c * ddy, 1000),
+                       gfx_div_round(
+                           inv.b * ddx + inv.d * ddy, 1000));
             if src.0 >= 0 && src.0 < bw * 1000
                 && src.1 >= 0 && src.1 < bh * 1000 {
                 let u = if bw > 1 {
@@ -6455,11 +6600,106 @@ fn drawCircle(ctx: &mut GfxContext, cx: Int, cy: Int,
             bound_pad = t0 / 2 - rmin0 + 1;
         }
     }
-    let bounds = gfx_rect_new(centre.0 - rx - bound_pad,
-                              centre.1 - ry - bound_pad,
-                              2 * rx + 1 + 2 * bound_pad,
-                              2 * ry + 1 + 2 * bound_pad);
+    // A rotated non-uniform scale (or shear) turns the
+    // circle into a tilted ellipse (closure62-c): rx/ry
+    // are only the column lengths, so the axis-aligned
+    // ellipse below painted the wrong shape entirely --
+    // scale(2,1) then rotate(45) at r=10 left the pixel
+    // 14,14 from the centre (on the true major axis,
+    // radius 20) empty and inked 19,0, which is outside
+    // the true ellipse. Pure rotation with uniform scale
+    // (a == d, b == -c) and axis-aligned scales keep the
+    // exact paths below; the general case inverse-maps
+    // each pixel centre, so inside/outside is exact and
+    // coverage uses the area scale sqrt(|det|) to turn
+    // the source signed distance into destination pixels.
+    let general = (ctx.transform.b != 0
+            || ctx.transform.c != 0)
+        && !(ctx.transform.a == ctx.transform.d
+            && ctx.transform.b == 0 - ctx.transform.c);
+    let bound_r = if general {
+        gfx_isqrt(rx * rx + ry * ry) + 2
+    } else {
+        gfx_max_int(rx, ry)
+    };
+    let bounds = if general {
+        gfx_rect_new(centre.0 - bound_r - bound_pad,
+                     centre.1 - bound_r - bound_pad,
+                     2 * bound_r + 1 + 2 * bound_pad,
+                     2 * bound_r + 1 + 2 * bound_pad)
+    } else {
+        gfx_rect_new(centre.0 - rx - bound_pad,
+                     centre.1 - ry - bound_pad,
+                     2 * rx + 1 + 2 * bound_pad,
+                     2 * ry + 1 + 2 * bound_pad)
+    };
     gfx_context_note_draw(ctx, &bounds);
+    if general {
+        let inv = match gfx_transform_invert(&ctx.transform) {
+            Some(t) => t,
+            None => {
+                return;
+            },
+        };
+        let t = gfx_max_int(ctx.paint.stroke_width, 1);
+        var det_mille = gfx_transform_determinant_mille(
+            &ctx.transform);
+        if det_mille < 0 {
+            det_mille = 0 - det_mille;
+        }
+        let scale_milli = gfx_isqrt(det_mille * 1000);
+        let centre_milli = gfx_transform_apply_milli(
+            &ctx.transform, cx * 1000, cy * 1000);
+        var gy = centre.1 - bound_r - bound_pad - 1;
+        while gy <= centre.1 + bound_r + bound_pad + 1 {
+            var gx = centre.0 - bound_r - bound_pad - 1;
+            while gx <= centre.0 + bound_r + bound_pad + 1 {
+                if gfx_rect_contains(&ctx.clip, gx, gy) {
+                    // Map relative to the exact transformed
+                    // centre: the inverse transform's whole-
+                    // pixel translation rounds by up to half
+                    // a pixel, which shifted this sample by
+                    // 253 milli-px and read alpha 200 at a
+                    // pixel 0.64px inside the rim.
+                    let ddx = gx * 1000 + 500 - centre_milli.0;
+                    let ddy = gy * 1000 + 500 - centre_milli.1;
+                    let sdx = gfx_div_round(
+                        inv.a * ddx + inv.c * ddy, 1000);
+                    let sdy = gfx_div_round(
+                        inv.b * ddx + inv.d * ddy, 1000);
+                    let sd_src = gfx_isqrt(sdx * sdx + sdy * sdy)
+                        - r * 1000;
+                    let sd = gfx_div_round(
+                        sd_src * gfx_max_int(scale_milli, 1),
+                        1000);
+                    var cov = 0;
+                    if ctx.paint.style == GFX_PAINT_FILL
+                        || ctx.paint.style
+                            == GFX_PAINT_FILL_STROKE {
+                        cov = gfx_max_int(cov, gfx_clamp_int(
+                            500 - sd, 0, 1000));
+                    }
+                    if ctx.paint.style == GFX_PAINT_STROKE
+                        || ctx.paint.style
+                            == GFX_PAINT_FILL_STROKE {
+                        let depth = gfx_min_int(
+                            0 - sd, sd + t * 1000);
+                        cov = gfx_max_int(cov, gfx_clamp_int(
+                            500 + depth, 0, 1000));
+                    }
+                    if cov > 0 {
+                        ctx.canvas.blend_pixel(
+                            gx, gy, ctx.paint.color,
+                            gfx_cov_alpha(cov,
+                                          ctx.paint.alpha));
+                    }
+                }
+                gx = gx + 1;
+            }
+            gy = gy + 1;
+        }
+        return;
+    }
     // Fill+stroke blends its union coverage once
     // (closure58-c): the two passes below double-blended
     // the rim (alpha 128 read 63 there against 127 at the
@@ -10760,6 +11000,7 @@ fn gfx_font_meta(cp: Int) -> List<Int> {
 //     centred rather than anchor-based, no colour emoji).
 fn gfx_text_is_arabic(cp: Int) -> Bool {
     return (cp >= 1536 && cp <= 1791) || (cp >= 1872 && cp <= 1919)
+        || (cp >= 2160 && cp <= 2207)
         || (cp >= 2208 && cp <= 2303)
         || (cp >= 64336 && cp <= 65023) || (cp >= 65136 && cp <= 65279);
 }
@@ -10845,8 +11086,15 @@ fn gfx_is_combining_mark(cp: Int) -> Bool {
         || cp == 1476 || cp == 1477 || cp == 1479
         || (cp >= 1552 && cp <= 1562)
         || (cp >= 1611 && cp <= 1631) || cp == 1648
-        || (cp >= 1750 && cp <= 1764)
+        // U+06DD end-of-ayah (AN) and U+06DE rub-el-hizb
+        // (ON) are not marks (closure60-c): this range made
+        // them NSM, so the AN/ON cases in gfx_bidi_class
+        // below were unreachable. U+06E5/U+06E6 small
+        // waw/yeh are NSM and were missing (they read AL).
+        || (cp >= 1750 && cp <= 1766 && cp != 1757
+            && cp != 1758)
         || cp == 1767 || cp == 1768
+        || (cp >= 2200 && cp <= 2207)
         || (cp >= 1770 && cp <= 1773)
         || (cp >= 1840 && cp <= 1866)
         || (cp >= 1958 && cp <= 1968)
@@ -10863,7 +11111,6 @@ fn gfx_is_combining_mark(cp: Int) -> Bool {
         || (cp >= 3953 && cp <= 3966)
         || (cp >= 4141 && cp <= 4151)
         || (cp >= 6068 && cp <= 6099)
-        || cp == 1652
         || (cp >= 2250 && cp <= 2303 && cp != 2274)
         || (cp >= 8400 && cp <= 8447)
         || (cp >= 65024 && cp <= 65039)
@@ -10947,8 +11194,25 @@ fn gfx_bidi_class(cp: Int) -> Int {
         // fell through to neutral and reordered in RTL text.
         return GFX_BD_EN;
     }
-    if (cp >= 1632 && cp <= 1641) || (cp >= 1776 && cp <= 1785) {
+    // Extended Arabic-Indic digits (Persian/Urdu) are EN
+    // in UAX #9, not AN (closure60-c): classing them AN
+    // put "a ۱۲ b" at embedding level 2 in an LTR
+    // paragraph instead of level 0 (W7 never applied).
+    // Arabic-Indic digits stay AN.
+    if cp >= 1776 && cp <= 1785 {
+        return GFX_BD_EN;
+    }
+    if cp >= 1632 && cp <= 1641 {
         return GFX_BD_AN;
+    }
+    // U+06DD/U+06DE are joining-transparent (Cf) but AN/ON
+    // in bidi (closure60-c): the NSM test below read them
+    // as marks and the AN/ON cases further down never ran.
+    if cp == 1757 {
+        return GFX_BD_AN;
+    }
+    if cp == 1758 {
+        return GFX_BD_ON;
     }
     if gfx_is_combining_mark(cp) || gfx_is_spacing_mark(cp)
         || gfx_arabic_joining(cp) == GFX_AR_JOIN_TRANSPARENT {
@@ -10972,7 +11236,8 @@ fn gfx_bidi_class(cp: Int) -> Int {
             return GFX_BD_ET;
         }
         if cp == 1643 || cp == 1644 || cp == 2274
-            || (cp >= 1538 && cp <= 1541) || cp == 1757 {
+            || (cp >= 1536 && cp <= 1541) || cp == 1757
+            || cp == 2192 || cp == 2193 {
             return GFX_BD_AN;
         }
         return GFX_BD_AL;
@@ -11102,33 +11367,6 @@ fn gfx_bidi_levels_flat(cps: &List<Int>,
         }
         i = i + 1;
     }
-    // W7 (closure50-c): a European number whose preceding
-    // strong type is L becomes L, so "مرحبا abc 123 عالم"
-    // keeps the embedded LTR phrase in order (abc then 123)
-    // instead of the number jumping to the other side of the
-    // Latin word. The paragraph direction is the initial
-    // strong type for numbers before any strong character.
-    i = 0;
-    while i < n {
-        if types[i] == GFX_BD_EN {
-            var strong = if base_rtl { GFX_BD_R } else { GFX_BD_L };
-            var j = i - 1;
-            var found = false;
-            while j >= 0 && !found {
-                let t = types[j];
-                if t == GFX_BD_L || t == GFX_BD_R
-                    || t == GFX_BD_AL {
-                    strong = t;
-                    found = true;
-                }
-                j = j - 1;
-            }
-            if strong == GFX_BD_L {
-                types[i] = GFX_BD_L;
-            }
-        }
-        i = i + 1;
-    }
     // W4/W5: separators/terminators inside or beside numbers.
     i = 0;
     while i < n {
@@ -11179,6 +11417,39 @@ fn gfx_bidi_levels_flat(cps: &List<Int>,
         if types[i] == GFX_BD_ES || types[i] == GFX_BD_ET
             || types[i] == GFX_BD_CS {
             types[i] = GFX_BD_ON;
+        }
+        i = i + 1;
+    }
+    // W7 (closure50-c; after W4-W6 since closure61-c): a European number whose preceding
+    // strong type is L becomes L, so "مرحبا abc 123 عالم"
+    // keeps the embedded LTR phrase in order (abc then 123)
+    // instead of the number jumping to the other side of the
+    // Latin word. The paragraph direction is the initial
+    // strong type for numbers before any strong character.
+    // W7 runs after W4-W6 (UAX #9 order, closure61-c): it
+    // used to run before W5, turning the number in
+    // "abc 50%" inside RTL text into L first, so the
+    // percent sign no longer saw an adjacent EN, stayed a
+    // neutral at the paragraph level, and detached to the
+    // front of the phrase ("%abc 50" instead of "abc 50%").
+    i = 0;
+    while i < n {
+        if types[i] == GFX_BD_EN {
+            var strong = if base_rtl { GFX_BD_R } else { GFX_BD_L };
+            var j = i - 1;
+            var found = false;
+            while j >= 0 && !found {
+                let t = types[j];
+                if t == GFX_BD_L || t == GFX_BD_R
+                    || t == GFX_BD_AL {
+                    strong = t;
+                    found = true;
+                }
+                j = j - 1;
+            }
+            if strong == GFX_BD_L {
+                types[i] = GFX_BD_L;
+            }
         }
         i = i + 1;
     }
@@ -11475,6 +11746,44 @@ fn gfx_bidi_mirror(cp: Int) -> Int {
     if cp >= 65113 && cp <= 65118 {
         return if cp % 2 == 1 { cp + 1 } else { cp - 1 };
     }
+    // Relations and remaining brackets (closure62-c):
+    // <=/>=, << / >>, set relations, ceil/floor, CJK
+    // white lenticular brackets, small and fullwidth
+    // less/greater and halfwidth corner brackets kept
+    // their LTR glyph inside RTL text, so an Arabic
+    // inequality read backwards ("م ≤ ن" mirrored the
+    // words but not the sign). Pairs are the Unicode
+    // Bidi_Mirroring_Glyph values.
+    if cp == 8804 { return 8805; }
+    if cp == 8805 { return 8804; }
+    if cp == 8806 { return 8807; }
+    if cp == 8807 { return 8806; }
+    if cp == 8810 { return 8811; }
+    if cp == 8811 { return 8810; }
+    if cp == 8712 { return 8715; }
+    if cp == 8715 { return 8712; }
+    if cp == 8713 { return 8716; }
+    if cp == 8716 { return 8713; }
+    if cp == 8834 { return 8835; }
+    if cp == 8835 { return 8834; }
+    if cp == 8838 { return 8839; }
+    if cp == 8839 { return 8838; }
+    if cp == 8866 { return 8867; }
+    if cp == 8867 { return 8866; }
+    if cp == 8968 { return 8969; }
+    if cp == 8969 { return 8968; }
+    if cp == 8970 { return 8971; }
+    if cp == 8971 { return 8970; }
+    if cp == 9001 { return 9002; }
+    if cp == 9002 { return 9001; }
+    if cp == 12314 { return 12315; }
+    if cp == 12315 { return 12314; }
+    if cp == 65124 { return 65125; }
+    if cp == 65125 { return 65124; }
+    if cp == 65308 { return 65310; }
+    if cp == 65310 { return 65308; }
+    if cp == 65378 { return 65379; }
+    if cp == 65379 { return 65378; }
     return cp;
 }
 // One line of text in visual order (brackets mirrored), for
@@ -11681,8 +11990,15 @@ fn gfx_kern_base(cp: Int) -> Int {
     if cp >= 296 && cp <= 305 { upper = 73; }
     if cp >= 308 && cp <= 309 { upper = 74; }
     if cp >= 310 && cp <= 311 { upper = 75; }
-    if cp >= 313 && cp <= 322 { upper = 76; }
-    if cp >= 323 && cp <= 328 { upper = 78; }
+    // These three ranges start on an odd codepoint, so the
+    // capital is the odd one (closure61-c): Ĺ is U+0139,
+    // Ń U+0143, Ź U+0179. The even-capital rule below
+    // mapped Ĺ to lowercase l and ĺ to L, so "ĹY" missed
+    // the L-Y kern (measured 23px where "LY" is 22px at
+    // scale 2000) and "ĺY" kerned like a capital.
+    var odd_capital = false;
+    if cp >= 313 && cp <= 322 { upper = 76; odd_capital = true; }
+    if cp >= 323 && cp <= 328 { upper = 78; odd_capital = true; }
     if cp >= 332 && cp <= 337 { upper = 79; }
     if cp >= 340 && cp <= 345 { upper = 82; }
     if cp >= 346 && cp <= 353 { upper = 83; }
@@ -11690,9 +12006,14 @@ fn gfx_kern_base(cp: Int) -> Int {
     if cp >= 360 && cp <= 371 { upper = 85; }
     if cp >= 372 && cp <= 373 { upper = 87; }
     if cp >= 374 && cp <= 375 { upper = 89; }
-    if cp >= 377 && cp <= 382 { upper = 90; }
+    if cp >= 377 && cp <= 382 { upper = 90; odd_capital = true; }
     if upper > 0 {
-        return if cp % 2 == 0 { upper } else { upper + 32 };
+        let is_upper = if odd_capital {
+            cp % 2 == 1
+        } else {
+            cp % 2 == 0
+        };
+        return if is_upper { upper } else { upper + 32 };
     }
     return cp;
 }
@@ -12193,6 +12514,28 @@ fn gfx_font_draw_glyph(canvas: &mut GfxCanvas,
         py = py + 1;
     }
 }
+// A letter that belongs to a shaped Arabic segment even
+// when the embedded font has no presentation forms for it
+// (closure62-c): the segment test used to require a form
+// base, so U+0620 / U+0750 / Extended-B letters between two
+// behs broke the segment in two -- each beh drew isolated
+// while measurement shaped initial/final, and the drawn ink
+// ran 5px past the measured width at scale 2000
+// ("بؠب" measured 32px, ink to x=47 from x=10). Such a
+// letter advances and draws through the same fallback
+// measurement uses, inside the segment, so neighbours keep
+// their joined forms. Digits/punctuation (joining NONE)
+// stay outside, as before.
+fn gfx_arabic_is_segment_letter(cp: Int) -> Bool {
+    if gfx_arabic_form_base(cp) >= 0 || cp == 1600 {
+        return true;
+    }
+    if !gfx_text_is_arabic(cp) {
+        return false;
+    }
+    let join = gfx_arabic_joining(cp);
+    return join == GFX_AR_JOIN_DUAL || join == GFX_AR_JOIN_RIGHT;
+}
 // Direct renderer at an explicit scale (the public entry point
 // supersamples through this). Lines split on '\n'; each line is
 // bidi-ordered, Arabic segments shaped and drawn connected.
@@ -12251,15 +12594,15 @@ fn gfx_draw_text_direct(canvas: &mut GfxCanvas, x: Int, y: Int,
             while oi < order.len() {
                 let at = order[oi];
                 let cp = line[at];
-                if gfx_arabic_form_base(cp) >= 0 || cp == 1600 {
+                if gfx_arabic_is_segment_letter(cp) {
                     // Contiguous logical Arabic segment: in
                     // visual order its indices decrease by one.
                     var seg_end = oi;
                     var expect = at;
                     while seg_end < order.len()
                         && order[seg_end] == expect
-                        && (gfx_arabic_form_base(line[expect]) >= 0
-                            || line[expect] == 1600
+                        && (gfx_arabic_is_segment_letter(
+                                line[expect])
                             || line[expect] == 8205
                             || line[expect] == 8204
                             || gfx_arabic_joining(line[expect])
@@ -12303,6 +12646,14 @@ fn gfx_draw_text_direct(canvas: &mut GfxCanvas, x: Int, y: Int,
                             || (pcp >= 65269 && pcp <= 65276) {
                             total = total
                                 + gfx_font_advance_milli(
+                                    pcp, scale_milli);
+                        } else if gfx_arabic_is_segment_letter(
+                                pcp) {
+                            // No presentation forms: the
+                            // fallback advance measurement
+                            // charges (closure62-c).
+                            total = total
+                                + gfx_text_cp_advance_milli(
                                     pcp, scale_milli);
                         }
                         pi = pi + 2;
@@ -12366,6 +12717,22 @@ fn gfx_draw_text_direct(canvas: &mut GfxCanvas, x: Int, y: Int,
                             mark_stack_above = 0;
                             mark_stack_below = 0;
                             let adv = gfx_font_advance_milli(
+                                pcp, scale_milli);
+                            cur = cur - adv;
+                            gfx_font_draw_glyph(canvas, cur,
+                                                baseline, pcp,
+                                                color, scale_milli);
+                            last_origin = cur;
+                            last_adv = adv;
+                        } else if gfx_arabic_is_segment_letter(
+                                pcp) {
+                            // Formless letter: fallback glyph
+                            // at the measured advance, between
+                            // its joined neighbours
+                            // (closure62-c).
+                            mark_stack_above = 0;
+                            mark_stack_below = 0;
+                            let adv = gfx_text_cp_advance_milli(
                                 pcp, scale_milli);
                             cur = cur - adv;
                             gfx_font_draw_glyph(canvas, cur,

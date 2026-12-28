@@ -203,7 +203,10 @@ fn g3_vec_normalize(a: &Vec3) -> Vec3 {
     if len == 0.0 {
         return g3_vec_zero();
     }
-    return g3_vec_scale(a, 1.0 / len);
+    // Divide per component (closure60-c): scaling by
+    // 1/len overflows to inf for subnormal lengths, and
+    // component * inf is NaN, not the unit vector.
+    return g3_vec(a.x / len, a.y / len, a.z / len);
 }
 fn g3_vec_distance(a: &Vec3, b: &Vec3) -> Float {
     return g3_vec_length(&g3_vec_sub(a, b));
@@ -1146,21 +1149,29 @@ fn g3_asin(x: Float) -> Float {
 // ---- more vector algebra ----
 // Angle between vectors in degrees, 0..180; 0 if either is zero.
 fn g3_vec_angle_deg(a: &Vec3, b: &Vec3) -> Float {
-    let la = g3_vec_length(a);
-    let lb = g3_vec_length(b);
-    if la == 0.0 || lb == 0.0 {
+    if g3_vec_length(a) == 0.0
+        || g3_vec_length(b) == 0.0 {
         return 0.0;
     }
+    // Dot the unit vectors (closure60-c): dot(a, b) and
+    // la * lb both overflow/underflow at extreme scales,
+    // so parallel (1e200,0,0) and (1e-200,0,0) pairs both
+    // read 90 degrees (inf/inf and 0/0 through the NaN
+    // clamp) instead of 0.
+    let ua = g3_vec_normalize(a);
+    let ub = g3_vec_normalize(b);
     return g3_rad_to_deg(
-        g3_acos(g3_vec_dot(a, b) / (la * lb)));
+        g3_acos(g3_vec_dot(&ua, &ub)));
 }
 // Component of a along b (projection); zero when b is zero.
 fn g3_vec_project(a: &Vec3, b: &Vec3) -> Vec3 {
-    let bb = g3_vec_length_squared(b);
-    if bb == 0.0 {
-        return g3_vec_zero();
-    }
-    return g3_vec_scale(b, g3_vec_dot(a, b) / bb);
+    // Through the unit vector (closure60-c): b.b and a.b
+    // overflow for 1e200 components (projection read NaN)
+    // and underflow to 0/0 for 1e-200 ones (projection
+    // read zero). Zero b normalises to zero, so the
+    // documented zero result is preserved.
+    let ub = g3_vec_normalize(b);
+    return g3_vec_scale(&ub, g3_vec_dot(a, &ub));
 }
 // Component of a perpendicular to b (rejection).
 fn g3_vec_reject(a: &Vec3, b: &Vec3) -> Vec3 {
@@ -1174,7 +1185,7 @@ fn g3_vec_clamp_length(a: &Vec3, max_len: Float) -> Vec3 {
         }
         return g3_vec(a.x, a.y, a.z);
     }
-    return g3_vec_scale(a, max_len / len);
+    return g3_vec_scale(&g3_vec_normalize(a), max_len);
 }
 // Move from a toward b by at most max_delta (never overshoots).
 fn g3_vec_move_towards(a: &Vec3, b: &Vec3,
@@ -1187,7 +1198,8 @@ fn g3_vec_move_towards(a: &Vec3, b: &Vec3,
     if dist <= max_delta {
         return g3_vec(b.x, b.y, b.z);
     }
-    return g3_vec_add(a, &g3_vec_scale(&delta, max_delta / dist));
+    return g3_vec_add(a, &g3_vec_scale(
+        &g3_vec_normalize(&delta), max_delta));
 }
 // Spherical interpolation between directions (magnitudes are
 // interpolated too); falls back to lerp for (anti-)parallel input.
@@ -1197,8 +1209,8 @@ fn g3_vec_slerp(a: &Vec3, b: &Vec3, t: Float) -> Vec3 {
     if la == 0.0 || lb == 0.0 {
         return g3_vec_lerp(a, b, t);
     }
-    let ua = g3_vec_scale(a, 1.0 / la);
-    let ub = g3_vec_scale(b, 1.0 / lb);
+    let ua = g3_vec_normalize(a);
+    let ub = g3_vec_normalize(b);
     let dot = g3_clamp_unit(g3_vec_dot(&ua, &ub));
     if dot > 0.999999 || dot < 0.0 - 0.999999 {
         return g3_vec_lerp(a, b, t);
@@ -1264,8 +1276,32 @@ fn g3_quat_axis_angle(axis: &Vec3, deg: Float) -> G3Quat {
     };
 }
 fn g3_quat_length(q: &G3Quat) -> Float {
-    return g3_sqrt(q.x * q.x + q.y * q.y + q.z * q.z
-                   + q.w * q.w);
+    // Component-scaled like g3_vec_length (closure60-c):
+    // the plain sum of squares overflowed to inf past
+    // ~1e154 and underflowed to 0 below ~1e-162, so
+    // normalising (1e200,0,0,1e200) gave the zero
+    // quaternion (rotation collapsed to identity) and
+    // (1e-200,0,0,1e-200) gave identity outright.
+    var m = g3_abs_float(q.x);
+    if g3_abs_float(q.y) > m {
+        m = g3_abs_float(q.y);
+    }
+    if g3_abs_float(q.z) > m {
+        m = g3_abs_float(q.z);
+    }
+    if g3_abs_float(q.w) > m {
+        m = g3_abs_float(q.w);
+    }
+    if m == 0.0 || m != m
+        || m > 1.7976931348623157e308 {
+        return m;
+    }
+    let sx = q.x / m;
+    let sy = q.y / m;
+    let sz = q.z / m;
+    let sw = q.w / m;
+    return m * g3_sqrt(sx * sx + sy * sy + sz * sz
+                       + sw * sw);
 }
 fn g3_quat_normalize(q: &G3Quat) -> G3Quat {
     let len = g3_quat_length(q);
@@ -1282,13 +1318,17 @@ fn g3_quat_conjugate(q: &G3Quat) -> G3Quat {
     };
 }
 fn g3_quat_inverse(q: &G3Quat) -> G3Quat {
-    let n2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
-    if n2 == 0.0 {
+    // conj(unit) / |q| (closure60-c): |q|^2 overflows or
+    // underflows at the same extremes as the length did,
+    // giving a zero or identity inverse instead of the
+    // true reciprocal scale.
+    let len = g3_quat_length(q);
+    if len == 0.0 {
         return g3_quat_identity();
     }
-    let c = g3_quat_conjugate(q);
+    let c = g3_quat_conjugate(&g3_quat_normalize(q));
     return G3Quat {
-        x: c.x / n2, y: c.y / n2, z: c.z / n2, w: c.w / n2
+        x: c.x / len, y: c.y / len, z: c.z / len, w: c.w / len
     };
 }
 // a * b applies b first, then a (same convention as matrices).
