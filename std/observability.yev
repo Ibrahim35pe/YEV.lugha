@@ -2887,6 +2887,10 @@ fn obs_hex_value2(s: &String) -> Int {
 // "00-<32 hex trace>-<16 hex span>-<2 hex flags>".
 // Version "ff" and all-zero ids are invalid per the spec;
 // uppercase hex is accepted and normalised to lowercase.
+// Forward compatibility (W3C Trace Context versioning): a
+// version above "00" may append extra dash-separated fields,
+// which a version-00 parser must ignore rather than reject;
+// version "00" itself must have exactly the four fields.
 fn obs_traceparent_parse(header: &String) -> ObsTraceParent {
     var out = ObsTraceParent {
         valid: false, version: "", trace_id: "", span_id: "",
@@ -2902,7 +2906,12 @@ fn obs_traceparent_parse(header: &String) -> ObsTraceParent {
         }
         i = i + 1;
     }
-    var ok = parts.len() == 4;
+    var ok = parts.len() >= 4;
+    if ok && parts.len() > 4 {
+        // Extra fields are only legal on a future version.
+        ok = parts[0].len() == 2 && obs_is_hex(&parts[0])
+            && obs_lower_hex(&parts[0]) != "00";
+    }
     if ok {
         ok = parts[0].len() == 2 && obs_is_hex(&parts[0])
             && obs_lower_hex(&parts[0]) != "ff"
