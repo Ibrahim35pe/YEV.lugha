@@ -603,6 +603,37 @@ fn audio_wav_encode(buf: &AudioBuffer) -> String {
 // (24/32-bit scaled down, float clamped to [-1, 1] then scaled).
 // Anything else (compressed formats, truncated data) returns
 // None rather than partial audio.
+// G.711 mu-law byte -> 16-bit linear sample (ITU-T G.711;
+// the encoding of telephony WAV files, format tag 7).
+fn audio_mulaw_decode(byte: Int) -> Int {
+    let u = (~byte) & 255;
+    let sign = u & 128;
+    let exponent = (u >> 4) & 7;
+    let mantissa = u & 15;
+    var sample = ((mantissa << 3) + 132) << exponent;
+    sample = sample - 132;
+    if sign != 0 {
+        return 0 - sample;
+    }
+    return sample;
+}
+// G.711 A-law byte -> 16-bit linear sample (format tag 6).
+fn audio_alaw_decode(byte: Int) -> Int {
+    let a = byte ^ 85;
+    let sign = a & 128;
+    let exponent = (a >> 4) & 7;
+    let mantissa = a & 15;
+    var sample = 0;
+    if exponent == 0 {
+        sample = (mantissa << 4) + 8;
+    } else {
+        sample = ((mantissa << 4) + 264) << (exponent - 1);
+    }
+    if sign != 0 {
+        return sample;
+    }
+    return 0 - sample;
+}
 fn audio_wav_decode(data: &String) -> Option<AudioBuffer> {
     if data.len() < 44 {
         return Option::None;
@@ -618,8 +649,7 @@ fn audio_wav_decode(data: &String) -> Option<AudioBuffer> {
     var data_at = 0 - 1;
     var data_len = 0;
     var pos = 12;
-    var scanning = true;
-    while scanning && pos + 8 <= data.len() {
+    while pos + 8 <= data.len() {
         let chunk_len = audio_read_u32le(data, pos + 4);
         if chunk_len < 0 || pos + 8 + chunk_len > data.len() {
             return Option::None;
@@ -638,26 +668,31 @@ fn audio_wav_decode(data: &String) -> Option<AudioBuffer> {
                 }
                 format = audio_read_u16le(data, pos + 8 + 24);
             }
-            if format != 1 && format != 3 {
+            if format != 1 && format != 3
+                && format != 6 && format != 7 {
                 return Option::None;
             }
             channels = audio_read_u16le(data, pos + 10);
             sample_rate = audio_read_u32le(data, pos + 12);
             bits = audio_read_u16le(data, pos + 22);
-        } else if audio_tag_equals(data, pos, &"data") {
+        } else if audio_tag_equals(data, pos, &"data")
+            && data_at < 0 {
+            // Keep scanning: a fmt chunk may follow the data
+            // chunk, and stopping here rejected such files.
             data_at = pos + 8;
             data_len = chunk_len;
-            scanning = false;
         }
-        if scanning {
-            pos = pos + 8 + chunk_len + (chunk_len % 2);
-        }
+        pos = pos + 8 + chunk_len + (chunk_len % 2);
     }
     if data_at < 0 || sample_rate <= 0 || channels < 1 || channels > 64 {
         return Option::None;
     }
     if format == 3 {
-        if bits != 32 {
+        if bits != 32 && bits != 64 {
+            return Option::None;
+        }
+    } else if format == 6 || format == 7 {
+        if bits != 8 {
             return Option::None;
         }
     } else if bits != 8 && bits != 16 && bits != 24 && bits != 32 {
@@ -672,7 +707,56 @@ fn audio_wav_decode(data: &String) -> Option<AudioBuffer> {
     var at = data_at;
     let end = data_at + data_len;
     while at < end {
-        if format == 3 {
+        if format == 7 {
+            buf.samples.push(audio_mulaw_decode(
+                data.byte_at(at)));
+            at = at + 1;
+        } else if format == 6 {
+            buf.samples.push(audio_alaw_decode(
+                data.byte_at(at)));
+            at = at + 1;
+        } else if format == 3 && bits == 64 {
+            // IEEE 754 binary64, decoded manually like the
+            // binary32 path below. NaN -> 0, inf -> full scale.
+            let lo = audio_read_u32le(data, at);
+            let hi = audio_read_u32le(data, at + 4);
+            let sign = (hi >> 31) & 1;
+            let exp = (hi >> 20) & 2047;
+            let mantissa_hi = hi & 1048575;
+            var value: Float = 0.0;
+            if exp == 2047 {
+                if mantissa_hi == 0 && lo == 0 {
+                    value = 1.0;
+                }
+            } else if exp == 0 {
+                value = (toFloat(mantissa_hi) * 4294967296.0
+                    + toFloat(lo)) / 4503599627370496.0
+                    * 2.2250738585072014e-308;
+            } else {
+                var scale: Float = 1.0;
+                var e = exp - 1023;
+                while e > 0 {
+                    scale = scale * 2.0;
+                    e = e - 1;
+                }
+                while e < 0 {
+                    scale = scale / 2.0;
+                    e = e + 1;
+                }
+                value = (1.0
+                    + (toFloat(mantissa_hi) * 4294967296.0
+                        + toFloat(lo))
+                        / 4503599627370496.0) * scale;
+            }
+            if sign == 1 {
+                value = 0.0 - value;
+            }
+            if value > 1.0 { value = 1.0; }
+            if value < 0.0 - 1.0 { value = 0.0 - 1.0; }
+            buf.samples.push(audio_clamp_sample(
+                toInt(value * 32767.0)));
+            at = at + 8;
+        } else if format == 3 {
             // IEEE 754 binary32, decoded manually: sign,
             // exponent, mantissa. NaN/inf become 0/full-scale.
             let raw = audio_read_u32le(data, at);
