@@ -4027,20 +4027,25 @@ fn mqtt5_session_new(host: &String, port: Int,
 // Exponential backoff delay for attempt n (0-based), capped.
 fn mqtt5_backoff_ms(base_delay_ms: Int, max_delay_ms: Int,
                     attempt: Int) -> Int {
+    // closure55-b: saturate instead of doubling past the
+    // cap (base 2^62, cap INT_MAX trapped), and stop once
+    // capped/zero instead of looping `attempt` times (a
+    // huge attempt with a zero base hung).
+    if base_delay_ms <= 0 || max_delay_ms <= 0 {
+        return 0;
+    }
     var delay = base_delay_ms;
     var i = 0;
-    while i < attempt {
-        delay = delay * 2;
-        if delay > max_delay_ms {
+    while i < attempt && delay < max_delay_ms {
+        if delay > max_delay_ms / 2 {
             delay = max_delay_ms;
+        } else {
+            delay = delay * 2;
         }
         i = i + 1;
     }
     if delay > max_delay_ms {
         delay = max_delay_ms;
-    }
-    if delay < 0 {
-        delay = 0;
     }
     return delay;
 }

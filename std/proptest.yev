@@ -186,8 +186,36 @@ fn prop_gen_float(rng: &mut TestkitRng, lo: Float, hi: Float, case_index: Int) -
     return lo + testkit_rng_float01(rng) * (hi - lo);
 }
 
-// Random string over `alphabet`, length 0..=max_len with
-// edge lengths first (0, 1, max_len).
+
+// closure52-b: split into whole UTF-8 characters. Picking a
+// random byte of a non-ASCII alphabet (e.g. Arabic) produced
+// invalid UTF-8 strings; ASCII alphabets are unchanged
+// (one character = one byte, same draws, same sequence).
+fn prop_alphabet_chars(s: &String) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        var width = 1;
+        if b >= 240 {
+            width = 4;
+        } else if b >= 224 {
+            width = 3;
+        } else if b >= 192 {
+            width = 2;
+        }
+        if i + width > s.len() {
+            width = s.len() - i;
+        }
+        out.push(s.slice(i, i + width));
+        i = i + width;
+    }
+    return out;
+}
+
+// Random string over `alphabet` (whole characters, so a
+// non-ASCII alphabet yields valid UTF-8), length
+// 0..=max_len with edge lengths first (0, 1, max_len).
 fn prop_gen_string(rng: &mut TestkitRng, alphabet: &String, max_len: Int, case_index: Int) -> String {
     var len = 0;
     if case_index == 0 {
@@ -202,11 +230,12 @@ fn prop_gen_string(rng: &mut TestkitRng, alphabet: &String, max_len: Int, case_i
     if len > max_len {
         len = max_len;
     }
+    let chars = prop_alphabet_chars(alphabet);
     var out = "";
     var i = 0;
     while i < len {
-        let at = testkit_rng_range(rng, 0, alphabet.len());
-        out += alphabet.slice(at, at + 1);
+        let at = testkit_rng_range(rng, 0, chars.len());
+        out += chars[at];
         i = i + 1;
     }
     return out;
@@ -479,6 +508,21 @@ fn prop_shrink_string(s: &String, alphabet: &String, predicate: fn(&String) -> B
     return prop_shrink_string_with(s, alphabet, &pred, max_steps);
 }
 
+fn prop_join_chars(chars: &List<String>, from: Int,
+                   to: Int) -> String {
+    var out = "";
+    var i = from;
+    while i < to {
+        out += chars[i];
+        i = i + 1;
+    }
+    return out;
+}
+// closure52-b: shrink in whole characters, not bytes --
+// byte chunk removal / replacement split UTF-8 sequences,
+// so the predicate (and the reported counterexample) saw
+// invalid UTF-8 for non-ASCII strings. ASCII behaviour,
+// including step counts, is unchanged.
 fn prop_shrink_string_with(s: &String, alphabet: &String, pred: &PropPredString, max_steps: Int) -> (String, Int) {
     var current = prop_copy(s);
     if pred.p(&current) {
@@ -488,21 +532,24 @@ fn prop_shrink_string_with(s: &String, alphabet: &String, pred: &PropPredString,
     var improved = true;
     while improved && steps < max_steps {
         improved = false;
-        var chunk = current.len() / 2;
+        var chars = prop_alphabet_chars(&current);
+        var chunk = chars.len() / 2;
         if chunk < 1 {
             chunk = 1;
         }
         while chunk >= 1 && steps < max_steps {
             var start = 0;
-            while start < current.len() && steps < max_steps {
+            while start < chars.len() && steps < max_steps {
                 var end = start + chunk;
-                if end > current.len() {
-                    end = current.len();
+                if end > chars.len() {
+                    end = chars.len();
                 }
-                let candidate = current.slice(0, start) + current.slice(end, current.len());
+                let candidate = prop_join_chars(&chars, 0, start)
+                    + prop_join_chars(&chars, end, chars.len());
                 steps = steps + 1;
                 if candidate.len() < current.len() && !pred.p(&candidate) {
                     current = candidate;
+                    chars = prop_alphabet_chars(&current);
                     improved = true;
                 } else {
                     start = start + chunk;
@@ -514,14 +561,19 @@ fn prop_shrink_string_with(s: &String, alphabet: &String, pred: &PropPredString,
             chunk = chunk / 2;
         }
         if alphabet.len() > 0 {
-            let simple = alphabet.slice(0, 1);
+            let simple = prop_alphabet_chars(alphabet)[0];
+            chars = prop_alphabet_chars(&current);
             var idx = 0;
-            while idx < current.len() && steps < max_steps {
-                if current.slice(idx, idx + 1) != simple {
-                    let candidate = current.slice(0, idx) + simple + current.slice(idx + 1, current.len());
+            while idx < chars.len() && steps < max_steps {
+                if chars[idx] != simple {
+                    let candidate = prop_join_chars(&chars, 0, idx)
+                        + simple
+                        + prop_join_chars(&chars, idx + 1,
+                                          chars.len());
                     steps = steps + 1;
                     if !pred.p(&candidate) {
                         current = candidate;
+                        chars = prop_alphabet_chars(&current);
                         improved = true;
                     }
                 }

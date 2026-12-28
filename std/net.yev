@@ -207,12 +207,18 @@ fn net_join_host_port(host: &String, port: Int) -> String {
 // caller's to add; net_dial_retry adds a small time-based
 // jitter so fleets do not retry in lockstep.
 fn net_backoff_ms(attempt: Int, base_ms: Int, cap_ms: Int) -> Int {
-    if base_ms <= 0 {
+    if base_ms <= 0 || cap_ms <= 0 {
         return 0;
     }
     var value = base_ms;
     var i = 0;
     while i < attempt && value < cap_ms {
+        // closure55-b: saturate at the cap instead of
+        // doubling past it -- base 2^62 with cap INT_MAX
+        // trapped on overflow.
+        if value > cap_ms / 2 {
+            return cap_ms;
+        }
         value = value * 2;
         i = i + 1;
     }
