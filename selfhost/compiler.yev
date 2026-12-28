@@ -418,6 +418,7 @@ struct Ctx {
     alias_pos: List<Int>,
     alias_ty: List<Int>,
     alias_busy: List<Int>,
+    alias_tparams: List<String>,
     fn_pname: List<String>,
     fn_pdefault: List<Int>,
     fn_pdefault_text: List<String>,
@@ -1267,6 +1268,11 @@ fn expect_ident(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
 // byte and let the next lex see the second `>`.
 fn expect_gt(ctx: &mut Ctx, src: &String, pos: Int) -> Int {
     if at_text(ctx, src, pos, &">>") {
+        return skip_space(src, pos) + 1;
+    }
+    // Closure64-a: `type Box<T>=List<T>;` lexes `>=` as
+    // one token; eating `>` consumes half of it.
+    if at_text(ctx, src, pos, &">=") {
         return skip_space(src, pos) + 1;
     }
     return expect(ctx, src, pos, &">");
@@ -4160,6 +4166,85 @@ fn parse_type(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
     var ai: Int = 0;
     while ai < ctx.alias_names.len() {
         if str_eq(&ctx.alias_names[ai], &name) {
+            // Closure64-a: generic alias application
+            // substitutes the arguments into the RHS.
+            let alias_tp_names: List<String> =
+                tp_csv_names(&ctx.alias_tparams[ai]);
+            if alias_tp_names.len() > 0 {
+                if !at_text(ctx, src, p, &"<") {
+                    var gmsg: String = "generic type `";
+                    gmsg = gmsg + &name;
+                    gmsg = gmsg
+                        + "` needs type arguments";
+                    return die_res(src, pos, &gmsg);
+                }
+                p = expect(ctx, src, p, &"<");
+                var alias_args: List<Int> = [];
+                var more_arg: Bool = true;
+                while more_arg {
+                    var arg_r: Res =
+                        parse_type(ctx, src, p);
+                    p = arg_r.pos;
+                    alias_args.push(arg_r.ty);
+                    let comma_end: Int =
+                        eat(ctx, src, p, &",");
+                    if comma_end == p {
+                        more_arg = false;
+                    } else {
+                        p = comma_end;
+                    }
+                }
+                p = expect_gt(ctx, src, p);
+                if alias_args.len()
+                    != alias_tp_names.len() {
+                    var amsg: String = "`";
+                    amsg = amsg + &name;
+                    amsg = amsg + "` takes ";
+                    amsg = amsg + int_to_string(
+                        alias_tp_names.len());
+                    amsg = amsg
+                        + " type argument(s), found ";
+                    amsg = amsg + int_to_string(
+                        alias_args.len());
+                    return die_res(src, pos, &amsg);
+                }
+                if ctx.alias_busy[ai] == 1 {
+                    var rmsg2: String = "type alias `";
+                    rmsg2 = rmsg2 + &name;
+                    rmsg2 = rmsg2 + "` is recursive";
+                    return die_res(src, pos, &rmsg2);
+                }
+                var saved_names: List<String> = [];
+                var sni: Int = 0;
+                while sni < ctx.subst_names.len() {
+                    saved_names.push(
+                        dup(&ctx.subst_names[sni]));
+                    sni = sni + 1;
+                }
+                var saved_tys: List<Int> = [];
+                var si: Int = 0;
+                while si < ctx.subst_tys.len() {
+                    saved_tys.push(ctx.subst_tys[si]);
+                    si = si + 1;
+                }
+                ctx.subst_names = [];
+                ctx.subst_tys = [];
+                si = 0;
+                while si < alias_tp_names.len() {
+                    ctx.subst_names.push(
+                        dup(&alias_tp_names[si]));
+                    ctx.subst_tys.push(alias_args[si]);
+                    si = si + 1;
+                }
+                ctx.alias_busy[ai] = 1;
+                var rhs_r2: Res = parse_type(
+                    ctx, src, ctx.alias_pos[ai]);
+                ctx.alias_busy[ai] = 0;
+                ctx.subst_names = saved_names;
+                ctx.subst_tys = saved_tys;
+                return Res { text: "", pos: p,
+                             ty: rhs_r2.ty };
+            }
             if at_text(ctx, src, p, &"<") {
                 var gmsg: String = "unknown generic type `";
                 gmsg = gmsg + &name;
@@ -5399,7 +5484,17 @@ fn skip_balanced(ctx: &mut Ctx, src: &String, pos: Int, open: &String,
 fn skip_to_semi(ctx: &mut Ctx, src: &String, pos: Int) -> Int {
     var p: Int = pos;
     let n: Int = src.len();
-    while p < n && src.byte_at(p) != 59 {
+    // Closure64-a: a const initializer may be a block or
+    // match containing `;` (`const X: Int = { let a = 3;
+    // a * 2 };`); only a top-level `;` ends it.
+    var depth: Int = 0;
+    while p < n && !(depth == 0 && src.byte_at(p) == 59) {
+        let byte: Int = src.byte_at(p);
+        if byte == 123 || byte == 40 || byte == 91 {
+            depth = depth + 1;
+        } else if byte == 125 || byte == 41 || byte == 93 {
+            depth = depth - 1;
+        }
         if src.byte_at(p) == 34 {
             p = p + 1;
             var in_string: Bool = true;
@@ -5797,6 +5892,85 @@ fn skip_type_tokens(ctx: &mut Ctx, src: &String, pos: Int) -> Int {
 // mode 0 registers struct/enum names only (so later declarations
 // may reference them); mode 1 fills fields/variants and registers
 // functions and consts.
+// Closure64-a: alias type parameters with optional
+// bounds (`<T: Speak + Named, U>`); Res.text is the
+// comma-separated parameter names. Bounds are checked
+// by Stage 0 / the self-hosted checker; codegen only
+// needs the names for substitution.
+fn parse_alias_tparams(ctx: &mut Ctx, src: &String,
+                       pos: Int) -> Res {
+    var p: Int = expect(ctx, src, pos, &"<");
+    var names: List<String> = [];
+    var more_tp: Bool = true;
+    while more_tp {
+        var tp_r: Res = expect_ident(ctx, src, p);
+        p = tp_r.pos;
+        names.push(dup(&tp_r.text));
+        let colon_end: Int = eat(ctx, src, p, &":");
+        if colon_end != p {
+            p = colon_end;
+            var bound_r: Res = expect_ident(ctx, src, p);
+            p = bound_r.pos;
+            var plus_end: Int = eat(ctx, src, p, &"+");
+            while plus_end != p {
+                var more_r: Res =
+                    expect_ident(ctx, src, plus_end);
+                p = more_r.pos;
+                plus_end = eat(ctx, src, p, &"+");
+            }
+        }
+        let comma_end: Int = eat(ctx, src, p, &",");
+        if comma_end == p {
+            more_tp = false;
+        } else {
+            p = comma_end;
+        }
+    }
+    p = expect_gt(ctx, src, p);
+    var csv: String = "";
+    var i: Int = 0;
+    while i < names.len() {
+        if i > 0 {
+            csv = csv + ",";
+        }
+        csv = csv + &names[i];
+        i = i + 1;
+    }
+    return Res { text: csv, pos: p, ty: names.len() };
+}
+
+// Closure64-a: skip an alias `where T: Bound, U: Bound`
+// clause when present.
+fn skip_alias_where(ctx: &mut Ctx, src: &String,
+                    pos: Int) -> Int {
+    if !at_word(ctx, src, pos, &"where") {
+        return pos;
+    }
+    var p: Int = expect(ctx, src, pos, &"where");
+    var more: Bool = true;
+    while more {
+        var name_r: Res = expect_ident(ctx, src, p);
+        p = name_r.pos;
+        p = expect(ctx, src, p, &":");
+        var bound_r: Res = expect_ident(ctx, src, p);
+        p = bound_r.pos;
+        var plus_end: Int = eat(ctx, src, p, &"+");
+        while plus_end != p {
+            var more_r: Res = expect_ident(ctx, src,
+                                           plus_end);
+            p = more_r.pos;
+            plus_end = eat(ctx, src, p, &"+");
+        }
+        let comma_end: Int = eat(ctx, src, p, &",");
+        if comma_end == p {
+            more = false;
+        } else {
+            p = comma_end;
+        }
+    }
+    return p;
+}
+
 fn prescan(ctx: &mut Ctx, src: &String, mode: Int) -> Unit {
     var p: Int = 0;
     while !at_kind(ctx, src, p, K_EOF) {
@@ -5836,12 +6010,25 @@ fn prescan(ctx: &mut Ctx, src: &String, mode: Int) -> Unit {
         } else if at_text(ctx, src, p, &"type") {
             p = expect(ctx, src, p, &"type");
             var alias_r: Res = expect_ident(ctx, src, p);
-            p = expect(ctx, src, alias_r.pos, &"=");
+            p = alias_r.pos;
+            // Closure64-a: generic type aliases
+            // (`type Box<T: Speak> = List<T>;`, where
+            // clause on either side of `=`).
+            var alias_csv: String = "";
+            if at_text(ctx, src, p, &"<") {
+                var tp_r: Res = parse_alias_tparams(
+                    ctx, src, p);
+                p = tp_r.pos;
+                alias_csv = dup(&tp_r.text);
+            }
+            p = skip_alias_where(ctx, src, p);
+            p = expect(ctx, src, p, &"=");
             if mode == 0 {
                 ctx.alias_names.push(dup(&alias_r.text));
                 ctx.alias_pos.push(p);
                 ctx.alias_ty.push(0 - 1);
                 ctx.alias_busy.push(0);
+                ctx.alias_tparams.push(alias_csv);
             }
             // Skip the aliased type and the semicolon; the
             // type itself resolves lazily at first use so
@@ -8656,6 +8843,876 @@ fn const_refs(ctx: &mut Ctx, text: &String) -> List<Int> {
     return refs;
 }
 
+// ---------- closure64-a const trap evaluation ----------
+// Integer/Bool constant evaluation over an initializer's
+// text. Anything unmodelled is "unknown" and never
+// diagnosed; only certain traps are reported. Values are
+// signed 128-bit pairs (hi/lo) so overflow checks at any
+// operand width are exact.
+
+struct CEval {
+    kind: Int,
+    hi: Int,
+    lo: Int,
+    width: Int,
+    signed: Int,
+    trap: Int,
+    pos: Int
+}
+
+fn ce_unknown(pos: Int) -> CEval {
+    return CEval { kind: 0, hi: 0, lo: 0, width: 64,
+                   signed: 1, trap: 0, pos: pos };
+}
+
+fn ce_int(hi: Int, lo: Int, width: Int, signed: Int,
+          pos: Int) -> CEval {
+    return CEval { kind: 1, hi: hi, lo: lo, width: width,
+                   signed: signed, trap: 0, pos: pos };
+}
+
+fn ce_small(v: Int, width: Int, signed: Int,
+            pos: Int) -> CEval {
+    return ce_int(if v < 0 { -1 } else { 0 }, v, width,
+                  signed, pos);
+}
+
+fn ce_bool(truth: Bool, pos: Int) -> CEval {
+    var r: CEval = ce_small(if truth { 1 } else { 0 },
+                            64, 1, pos);
+    r.kind = 2;
+    return r;
+}
+
+// Unsigned comparison of lo words.
+fn ce_ult(a: Int, b: Int) -> Bool {
+    let flip: Int = 0 - 9223372036854775807 - 1;
+    return (a ^ flip) < (b ^ flip);
+}
+
+fn ce_cmp(a: &CEval, b: &CEval) -> Int {
+    if a.hi != b.hi {
+        return if a.hi < b.hi { -1 } else { 1 };
+    }
+    if a.lo == b.lo {
+        return 0;
+    }
+    return if ce_ult(a.lo, b.lo) { -1 } else { 1 };
+}
+
+fn ce_is_zero(a: &CEval) -> Bool {
+    return a.hi == 0 && a.lo == 0;
+}
+
+fn ce_neg(a: &CEval) -> CEval {
+    let lo: Int = a.lo.wrapping_neg();
+    var hi: Int = a.hi.wrapping_neg();
+    if a.lo != 0 {
+        hi = hi.wrapping_sub(1);
+    }
+    return ce_int(hi, lo, a.width, a.signed, a.pos);
+}
+
+fn ce_add(a: &CEval, b: &CEval) -> CEval {
+    let lo: Int = a.lo.wrapping_add(b.lo);
+    let carry: Int = if ce_ult(lo, a.lo) { 1 } else { 0 };
+    let hi: Int = a.hi.wrapping_add(b.hi)
+        .wrapping_add(carry);
+    return ce_int(hi, lo, a.width, a.signed, a.pos);
+}
+
+fn ce_sub(a: &CEval, b: &CEval) -> CEval {
+    let nb: CEval = ce_neg(b);
+    return ce_add(a, &nb);
+}
+
+// Low 128 bits of a*b, via 16-bit limbs.
+fn ce_mul(a: &CEval, b: &CEval) -> CEval {
+    var al: List<Int> = [];
+    var bl: List<Int> = [];
+    var i: Int = 0;
+    while i < 8 {
+        al.push(ce_limb(a, i));
+        bl.push(ce_limb(b, i));
+        i = i + 1;
+    }
+    var out: List<Int> = [0, 0, 0, 0, 0, 0, 0, 0];
+    i = 0;
+    while i < 8 {
+        var carry: Int = 0;
+        var j: Int = 0;
+        while j + i < 8 {
+            let idx: Int = i + j;
+            let cur: Int = out[idx] + al[i] * bl[j]
+                + carry;
+            out[idx] = cur & 65535;
+            carry = cur >> 16;
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    var lo: Int = 0;
+    var hi: Int = 0;
+    i = 3;
+    while i >= 0 {
+        lo = (lo << 16) | out[i];
+        hi = (hi << 16) | out[i + 4];
+        i = i - 1;
+    }
+    return ce_int(hi, lo, a.width, a.signed, a.pos);
+}
+
+fn ce_limb(a: &CEval, i: Int) -> Int {
+    if i < 4 {
+        return (a.lo >> (i * 16)) & 65535;
+    }
+    return (a.hi >> ((i - 4) * 16)) & 65535;
+}
+
+// Magnitude division: returns quotient; remainder via
+// the second element of a two-element list.
+fn ce_divmod_mag(a: &CEval, b: &CEval) -> List<CEval> {
+    var quot: CEval = ce_small(0, a.width, a.signed,
+                               a.pos);
+    var rem: CEval = ce_small(0, a.width, a.signed,
+                              a.pos);
+    var i: Int = 127;
+    while i >= 0 {
+        // rem = (rem << 1) | bit i of a
+        let bit: Int = ce_bit(a, i);
+        rem = ce_shl1(&rem);
+        rem.lo = rem.lo | bit;
+        if ce_cmp(&rem, b) >= 0 {
+            rem = ce_sub(&rem, b);
+            quot = ce_set_bit(&quot, i);
+        }
+        i = i - 1;
+    }
+    var out: List<CEval> = [quot, rem];
+    return out;
+}
+
+fn ce_bit(a: &CEval, i: Int) -> Int {
+    if i < 64 {
+        return (a.lo >> i) & 1;
+    }
+    return (a.hi >> (i - 64)) & 1;
+}
+
+fn ce_set_bit(a: &CEval, i: Int) -> CEval {
+    var r: CEval = ce_int(a.hi, a.lo, a.width, a.signed,
+                          a.pos);
+    if i < 64 {
+        r.lo = r.lo | (1 << i);
+    } else {
+        r.hi = r.hi | (1 << (i - 64));
+    }
+    return r;
+}
+
+fn ce_shl1(a: &CEval) -> CEval {
+    let carry: Int = (a.lo >> 63) & 1;
+    return ce_int((a.hi << 1) | carry, a.lo << 1,
+                  a.width, a.signed, a.pos);
+}
+
+fn ce_shl(a: &CEval, amount: Int) -> CEval {
+    var r: CEval = ce_int(a.hi, a.lo, a.width, a.signed,
+                          a.pos);
+    var i: Int = 0;
+    while i < amount {
+        r = ce_shl1(&r);
+        i = i + 1;
+    }
+    return r;
+}
+
+fn ce_shr(a: &CEval, amount: Int,
+          arithmetic: Bool) -> CEval {
+    var hi: Int = a.hi;
+    var lo: Int = a.lo;
+    var i: Int = 0;
+    while i < amount {
+        let carry: Int = (hi & 1) << 63;
+        lo = ((lo >> 1) & 9223372036854775807) | carry;
+        if arithmetic {
+            hi = hi >> 1;
+        } else {
+            hi = (hi >> 1) & 9223372036854775807;
+        }
+        i = i + 1;
+    }
+    return ce_int(hi, lo, a.width, a.signed, a.pos);
+}
+
+fn ce_pow2(exp: Int, width: Int, signed: Int,
+           pos: Int) -> CEval {
+    let one: CEval = ce_small(1, width, signed, pos);
+    return ce_shl(&one, exp);
+}
+
+fn ce_range_ok(a: &CEval) -> Bool {
+    if a.width >= 128 {
+        return true;
+    }
+    if a.signed == 1 {
+        let limit: CEval = ce_pow2(a.width - 1, a.width,
+                                   a.signed, a.pos);
+        let neg_limit: CEval = ce_neg(&limit);
+        return ce_cmp(a, &neg_limit) >= 0
+            && ce_cmp(a, &limit) < 0;
+    }
+    if a.hi < 0 {
+        return false;
+    }
+    let limit: CEval = ce_pow2(a.width, a.width,
+                               a.signed, a.pos);
+    return ce_cmp(a, &limit) < 0;
+}
+
+fn ce_wrap(a: &CEval) -> CEval {
+    if a.width >= 128 {
+        return ce_int(a.hi, a.lo, a.width, a.signed,
+                      a.pos);
+    }
+    var hi: Int = a.hi;
+    var lo: Int = a.lo;
+    if a.width < 64 {
+        lo = lo & ((1 << a.width) - 1);
+        hi = 0;
+        if a.signed == 1
+            && (lo & (1 << (a.width - 1))) != 0 {
+            lo = lo - (1 << a.width);
+            hi = -1;
+        }
+    } else if a.width == 64 {
+        hi = if a.signed == 1 && lo < 0 { -1 } else { 0 };
+    } else {
+        let excess: Int = a.width - 64;
+        hi = hi & ((1 << excess) - 1);
+        if a.signed == 1
+            && (hi & (1 << (excess - 1))) != 0 {
+            hi = hi - (1 << excess);
+        }
+    }
+    return ce_int(hi, lo, a.width, a.signed, a.pos);
+}
+
+fn ce_checked(a: &CEval, pos: Int) -> CEval {
+    if !ce_range_ok(a) {
+        var r: CEval = ce_unknown(pos);
+        r.trap = 1;
+        return r;
+    }
+    var out: CEval = ce_int(a.hi, a.lo, a.width,
+                            a.signed, pos);
+    out.kind = a.kind;
+    return out;
+}
+
+fn const_trap_check(ctx: &mut Ctx, text: &String,
+                    depth: Int) -> String {
+    if depth > 32 {
+        return "";
+    }
+    var r: CEval = ce_parse_or(ctx, text, 0, depth);
+    if r.trap == 1 {
+        return "integer overflow";
+    }
+    if r.trap == 2 {
+        return "division by zero";
+    }
+    if r.trap == 3 {
+        return "shift amount out of range";
+    }
+    if r.trap == 4 {
+        return "list index out of bounds";
+    }
+    return "";
+}
+
+fn ce_parse_or(ctx: &mut Ctx, text: &String, pos: Int,
+               depth: Int) -> CEval {
+    var lhs: CEval = ce_parse_and(ctx, text, pos, depth);
+    var p: Int = lhs.pos;
+    while at_text(ctx, text, p, &"||") {
+        p = expect(ctx, text, p, &"||");
+        if lhs.kind == 2 && lhs.lo != 0 {
+            var skip: CEval = ce_skip_expr(ctx, text, p);
+            p = skip.pos;
+            lhs.pos = p;
+        } else {
+            var rhs: CEval = ce_parse_and(ctx, text, p, depth);
+            p = rhs.pos;
+            if rhs.trap != 0 {
+                rhs.pos = p;
+                return rhs;
+            }
+            if lhs.kind == 2 && rhs.kind == 2 {
+                lhs = ce_bool(lhs.lo != 0 || rhs.lo != 0, p);
+            } else {
+                lhs = ce_unknown(p);
+            }
+        }
+    }
+    lhs.pos = p;
+    return lhs;
+}
+
+fn ce_parse_and(ctx: &mut Ctx, text: &String, pos: Int,
+                depth: Int) -> CEval {
+    var lhs: CEval = ce_parse_cmp(ctx, text, pos, depth);
+    var p: Int = lhs.pos;
+    while at_text(ctx, text, p, &"&&") {
+        p = expect(ctx, text, p, &"&&");
+        if lhs.kind == 2 && lhs.lo == 0 {
+            var skip: CEval = ce_skip_expr(ctx, text, p);
+            p = skip.pos;
+            lhs.pos = p;
+        } else {
+            var rhs: CEval = ce_parse_cmp(ctx, text, p, depth);
+            p = rhs.pos;
+            if rhs.trap != 0 {
+                rhs.pos = p;
+                return rhs;
+            }
+            if lhs.kind == 2 && rhs.kind == 2 {
+                lhs = ce_bool(lhs.lo != 0 && rhs.lo != 0, p);
+            } else {
+                lhs = ce_unknown(p);
+            }
+        }
+    }
+    lhs.pos = p;
+    return lhs;
+}
+
+fn ce_parse_cmp(ctx: &mut Ctx, text: &String, pos: Int,
+                depth: Int) -> CEval {
+    var lhs: CEval = ce_parse_add(ctx, text, pos, depth, 4);
+    var p: Int = lhs.pos;
+    var op: String = "";
+    if at_text(ctx, text, p, &"==") {
+        op = "==";
+    } else if at_text(ctx, text, p, &"!=") {
+        op = "!=";
+    } else if at_text(ctx, text, p, &"<=") {
+        op = "<=";
+    } else if at_text(ctx, text, p, &">=") {
+        op = ">=";
+    } else if at_text(ctx, text, p, &"<") {
+        op = "<";
+    } else if at_text(ctx, text, p, &">") {
+        op = ">";
+    }
+    if op.len() == 0 {
+        lhs.pos = p;
+        return lhs;
+    }
+    p = expect(ctx, text, p, &op);
+    var rhs: CEval = ce_parse_add(ctx, text, p, depth, 4);
+    p = rhs.pos;
+    if rhs.trap != 0 {
+        rhs.pos = p;
+        return rhs;
+    }
+    if lhs.kind == 1 && rhs.kind == 1 {
+        let cmp: Int = ce_cmp(&lhs, &rhs);
+        var truth: Bool = false;
+        if str_eq(&op, &"==") {
+            truth = cmp == 0;
+        } else if str_eq(&op, &"!=") {
+            truth = cmp != 0;
+        } else if str_eq(&op, &"<=") {
+            truth = cmp <= 0;
+        } else if str_eq(&op, &">=") {
+            truth = cmp >= 0;
+        } else if str_eq(&op, &"<") {
+            truth = cmp < 0;
+        } else {
+            truth = cmp > 0;
+        }
+        return ce_bool(truth, p);
+    }
+    return ce_unknown(p);
+}
+
+// Levels: 4 |, 3 ^, 2 &, 1 shift, 0 add, -1 mul.
+fn ce_parse_add(ctx: &mut Ctx, text: &String, pos: Int,
+                depth: Int, level: Int) -> CEval {
+    var lhs: CEval = if level == -1 {
+        ce_parse_unary(ctx, text, pos, depth)
+    } else {
+        ce_parse_add(ctx, text, pos, depth, level - 1)
+    };
+    var p: Int = lhs.pos;
+    var scanning: Bool = true;
+    while scanning {
+        var op: String = "";
+        if level == 4 && at_text(ctx, text, p, &"|")
+            && !at_text(ctx, text, p, &"||") {
+            op = "|";
+        } else if level == 3 && at_text(ctx, text, p, &"^") {
+            op = "^";
+        } else if level == 2 && at_text(ctx, text, p, &"&")
+            && !at_text(ctx, text, p, &"&&") {
+            op = "&";
+        } else if level == 1 && at_text(ctx, text, p, &"<<") {
+            op = "<<";
+        } else if level == 1 && at_text(ctx, text, p, &">>") {
+            op = ">>";
+        } else if level == 0 && at_text(ctx, text, p, &"+") {
+            op = "+";
+        } else if level == 0 && at_text(ctx, text, p, &"-") {
+            op = "-";
+        } else if level == -1 && at_text(ctx, text, p, &"*") {
+            op = "*";
+        } else if level == -1 && at_text(ctx, text, p, &"/") {
+            op = "/";
+        } else if level == -1 && at_text(ctx, text, p, &"%") {
+            op = "%";
+        }
+        if op.len() == 0 {
+            scanning = false;
+        } else {
+            p = expect(ctx, text, p, &op);
+            var rhs: CEval = if level == -1 {
+                ce_parse_unary(ctx, text, p, depth)
+            } else {
+                ce_parse_add(ctx, text, p, depth, level - 1)
+            };
+            p = rhs.pos;
+            if rhs.trap != 0 {
+                rhs.pos = p;
+                return rhs;
+            }
+            lhs = ce_apply(&lhs, &rhs, &op, p);
+            if lhs.trap != 0 {
+                return lhs;
+            }
+        }
+    }
+    lhs.pos = p;
+    return lhs;
+}
+
+fn ce_apply(lhs: &CEval, rhs: &CEval, op: &String,
+            pos: Int) -> CEval {
+    if lhs.kind != 1 || rhs.kind != 1 {
+        return ce_unknown(pos);
+    }
+    if str_eq(op, &"+") {
+        let r: CEval = ce_add(lhs, rhs);
+        return ce_checked(&r, pos);
+    }
+    if str_eq(op, &"-") {
+        let r: CEval = ce_sub(lhs, rhs);
+        return ce_checked(&r, pos);
+    }
+    if str_eq(op, &"*") {
+        let r: CEval = ce_mul(lhs, rhs);
+        return ce_checked(&r, pos);
+    }
+    if str_eq(op, &"/") || str_eq(op, &"%") {
+        if ce_is_zero(rhs) {
+            var r: CEval = ce_unknown(pos);
+            r.trap = 2;
+            return r;
+        }
+        let a_neg: Bool = lhs.hi < 0;
+        let b_neg: Bool = rhs.hi < 0;
+        let a_mag: CEval = if a_neg {
+            ce_neg(lhs)
+        } else {
+            ce_int(lhs.hi, lhs.lo, lhs.width, lhs.signed,
+                   lhs.pos)
+        };
+        let b_mag: CEval = if b_neg {
+            ce_neg(rhs)
+        } else {
+            ce_int(rhs.hi, rhs.lo, rhs.width, rhs.signed,
+                   rhs.pos)
+        };
+        let qr: List<CEval> = ce_divmod_mag(&a_mag, &b_mag);
+        var result: CEval = if str_eq(op, &"/") {
+            qr[0]
+        } else {
+            qr[1]
+        };
+        result.width = lhs.width;
+        result.signed = lhs.signed;
+        if str_eq(op, &"/") && a_neg != b_neg {
+            result = ce_neg(&result);
+        }
+        if str_eq(op, &"%") && a_neg {
+            result = ce_neg(&result);
+        }
+        return ce_checked(&result, pos);
+    }
+    if str_eq(op, &"<<") || str_eq(op, &">>") {
+        if rhs.hi < 0 || rhs.hi > 0 || rhs.lo < 0
+            || rhs.lo >= lhs.width {
+            var r2: CEval = ce_unknown(pos);
+            r2.trap = 3;
+            return r2;
+        }
+        let amount: Int = rhs.lo;
+        let shifted: CEval = if str_eq(op, &"<<") {
+            ce_shl(lhs, amount)
+        } else {
+            ce_shr(lhs, amount, lhs.signed == 1)
+        };
+        var wrapped: CEval = ce_wrap(&shifted);
+        wrapped.pos = pos;
+        return wrapped;
+    }
+    if str_eq(op, &"&") {
+        let r: CEval = ce_int(lhs.hi & rhs.hi,
+                              lhs.lo & rhs.lo, lhs.width,
+                              lhs.signed, pos);
+        return ce_wrap(&r);
+    }
+    if str_eq(op, &"|") {
+        let r: CEval = ce_int(lhs.hi | rhs.hi,
+                              lhs.lo | rhs.lo, lhs.width,
+                              lhs.signed, pos);
+        return ce_wrap(&r);
+    }
+    if str_eq(op, &"^") {
+        let r: CEval = ce_int(lhs.hi ^ rhs.hi,
+                              lhs.lo ^ rhs.lo, lhs.width,
+                              lhs.signed, pos);
+        return ce_wrap(&r);
+    }
+    return ce_unknown(pos);
+}
+
+fn ce_parse_unary(ctx: &mut Ctx, text: &String, pos: Int,
+                  depth: Int) -> CEval {
+    if at_text(ctx, text, pos, &"-") {
+        let p: Int = expect(ctx, text, pos, &"-");
+        var inner: CEval = ce_parse_unary(ctx, text, p, depth);
+        if inner.trap != 0 || inner.kind != 1 {
+            return inner;
+        }
+        let negated: CEval = ce_neg(&inner);
+        return ce_checked(&negated, inner.pos);
+    }
+    if at_text(ctx, text, pos, &"!") {
+        let p2: Int = expect(ctx, text, pos, &"!");
+        var inner2: CEval = ce_parse_unary(ctx, text, p2,
+                                           depth);
+        if inner2.trap != 0 {
+            return inner2;
+        }
+        if inner2.kind == 2 {
+            return ce_bool(inner2.lo == 0, inner2.pos);
+        }
+        if inner2.kind == 1 {
+            let r: CEval = ce_int(
+                inner2.hi ^ -1, inner2.lo ^ -1,
+                inner2.width, inner2.signed, inner2.pos);
+            return ce_wrap(&r);
+        }
+        return inner2;
+    }
+    if at_text(ctx, text, pos, &"~") {
+        let p3: Int = expect(ctx, text, pos, &"~");
+        var inner3: CEval = ce_parse_unary(ctx, text, p3,
+                                           depth);
+        if inner3.trap != 0 || inner3.kind != 1 {
+            return inner3;
+        }
+        let r3: CEval = ce_int(
+            inner3.hi ^ -1, inner3.lo ^ -1, inner3.width,
+            inner3.signed, inner3.pos);
+        return ce_wrap(&r3);
+    }
+    return ce_parse_primary(ctx, text, pos, depth);
+}
+
+fn ce_skip_expr(ctx: &mut Ctx, text: &String, pos: Int) -> CEval {
+    var p: Int = pos;
+    var depth: Int = 0;
+    var scanning: Bool = true;
+    while scanning {
+        let tok: Tok = peek(ctx, text, p);
+        if tok.kind == K_EOF {
+            scanning = false;
+        } else if depth == 0
+            && (str_eq(&tok.text, &",")
+                || str_eq(&tok.text, &";")
+                || str_eq(&tok.text, &")")
+                || str_eq(&tok.text, &"]")
+                || str_eq(&tok.text, &"}")
+                || str_eq(&tok.text, &"=>")
+                || str_eq(&tok.text, &"&&")
+                || str_eq(&tok.text, &"||")) {
+            scanning = false;
+        } else {
+            if str_eq(&tok.text, &"(")
+                || str_eq(&tok.text, &"[")
+                || str_eq(&tok.text, &"{") {
+                depth = depth + 1;
+            } else if str_eq(&tok.text, &")")
+                || str_eq(&tok.text, &"]")
+                || str_eq(&tok.text, &"}") {
+                depth = depth - 1;
+            }
+            p = tok.end;
+        }
+    }
+    return ce_unknown(p);
+}
+
+fn ce_parse_primary(ctx: &mut Ctx, text: &String, pos: Int,
+                    depth: Int) -> CEval {
+    let tok: Tok = peek(ctx, text, pos);
+    var result: CEval = ce_unknown(tok.end);
+    var p: Int = tok.end;
+    if tok.kind == K_INT {
+        result = ce_decode_literal(&tok.text, tok.end);
+        p = tok.end;
+    } else if at_text(ctx, text, pos, &"(") {
+        p = expect(ctx, text, pos, &"(");
+        result = ce_parse_or(ctx, text, p, depth);
+        p = result.pos;
+        if at_text(ctx, text, p, &",") {
+            var skip: CEval = ce_skip_expr(ctx, text, p);
+            p = skip.pos;
+            result = ce_unknown(p);
+        }
+        p = expect(ctx, text, p, &")");
+        result.pos = p;
+    } else if at_text(ctx, text, pos, &"[") {
+        p = expect(ctx, text, pos, &"[");
+        var list_len: Int = 0;
+        var elems: List<CEval> = [];
+        if !at_text(ctx, text, p, &"]") {
+            var more: Bool = true;
+            while more {
+                var elem: CEval =
+                    ce_parse_or(ctx, text, p, depth);
+                p = elem.pos;
+                if elem.trap != 0 {
+                    elem.pos = p;
+                    return elem;
+                }
+                elems.push(elem);
+                list_len = list_len + 1;
+                let comma_end: Int = eat(ctx, text, p, &",");
+                if comma_end == p {
+                    more = false;
+                } else {
+                    p = comma_end;
+                    if at_text(ctx, text, p, &"]") {
+                        more = false;
+                    }
+                }
+            }
+        }
+        p = expect(ctx, text, p, &"]");
+        result = ce_unknown(p);
+        if at_text(ctx, text, p, &"[") {
+            p = expect(ctx, text, p, &"[");
+            var idx: CEval = ce_parse_or(ctx, text, p, depth);
+            p = idx.pos;
+            p = expect(ctx, text, p, &"]");
+            if idx.trap != 0 {
+                idx.pos = p;
+                return idx;
+            }
+            if idx.kind == 1
+                && (idx.hi < 0 || idx.hi > 0
+                    || idx.lo < 0 || idx.lo >= list_len) {
+                var r: CEval = ce_unknown(p);
+                r.trap = 4;
+                return r;
+            }
+            if idx.kind == 1 {
+                result = elems[idx.lo];
+                result.pos = p;
+                return result;
+            }
+            return ce_unknown(p);
+        }
+        return result;
+    } else if tok.kind == K_IDENT {
+        if str_eq(&tok.text, &"true")
+            || str_eq(&tok.text, &"false") {
+            result = ce_bool(str_eq(&tok.text, &"true"),
+                             tok.end);
+            p = tok.end;
+        } else if at_text(ctx, text, tok.end, &"::") {
+            let part_pos: Int = expect(ctx, text, tok.end,
+                                       &"::");
+            var part_r: Res = expect_ident(ctx, text, part_pos);
+            p = part_r.pos;
+            var owner: String = dup(&tok.text);
+            let oidx: Int = alias_index(ctx, &owner);
+            if oidx >= 0 {
+                owner = alias_owner_name(ctx, text, pos,
+                                         oidx);
+            }
+            let assoc: NumLit =
+                num_assoc_const(&owner, &part_r.text);
+            if assoc.ty.len() > 0
+                && num_is_integer_type(&assoc.ty) {
+                result = ce_small(
+                    assoc.value, num_width(&assoc.ty),
+                    if num_is_signed_type(&assoc.ty) {
+                        1
+                    } else {
+                        0
+                    }, p);
+                if str_eq(&part_r.text, &"MAX")
+                    && !num_is_signed_type(&assoc.ty)
+                    && num_width(&assoc.ty) == 64 {
+                    result.hi = 0;
+                    result.lo = -1;
+                }
+                if str_eq(&part_r.text, &"MIN")
+                    && num_is_signed_type(&assoc.ty)
+                    && num_width(&assoc.ty) == 64 {
+                    result.hi = -1;
+                    result.lo = 0 - 9223372036854775807 - 1;
+                }
+            } else if at_text(ctx, text, p, &"(") {
+                var skip2: CEval = ce_skip_expr(ctx, text, p);
+                p = skip2.pos;
+                result = ce_unknown(p);
+            } else {
+                result = ce_unknown(p);
+            }
+        } else {
+            let cidx: Int = find_const(ctx, &tok.text);
+            if cidx >= 0 && depth < 32 {
+                let inner_text: String =
+                    dup(&ctx.const_vals[cidx]);
+                // The token cache is keyed by position
+                // only; switching texts must reset it.
+                ctx.cache_pos = 0 - 1;
+    ctx.cache2_pos = 0 - 1;
+                var inner: CEval = ce_parse_or(
+                    ctx, &inner_text, 0, depth + 1);
+                ctx.cache_pos = 0 - 1;
+    ctx.cache2_pos = 0 - 1;
+                if inner.trap != 0 {
+                    inner.pos = tok.end;
+                    return inner;
+                }
+                result = inner;
+                result.pos = tok.end;
+                let decl_ty: String =
+                    type_name(ctx, ctx.const_tys[cidx]);
+                if result.kind == 1
+                    && num_is_integer_type(&decl_ty) {
+                    result.width = num_width(&decl_ty);
+                    result.signed =
+                        if num_is_signed_type(&decl_ty) {
+                            1
+                        } else {
+                            0
+                        };
+                }
+                p = tok.end;
+            } else {
+                result = ce_unknown(tok.end);
+                p = tok.end;
+            }
+        }
+    } else {
+        result = ce_unknown(tok.end);
+        p = tok.end;
+    }
+    var scanning: Bool = true;
+    while scanning {
+        if at_text(ctx, text, p, &"[") {
+            p = expect(ctx, text, p, &"[");
+            var idx2: CEval = ce_parse_or(ctx, text, p, depth);
+            p = idx2.pos;
+            p = expect(ctx, text, p, &"]");
+            if idx2.trap != 0 {
+                idx2.pos = p;
+                return idx2;
+            }
+            result = ce_unknown(p);
+        } else if at_text(ctx, text, p, &".") {
+            p = expect(ctx, text, p, &".");
+            var field_r: Res = expect_ident(ctx, text, p);
+            p = field_r.pos;
+            result = ce_unknown(p);
+        } else {
+            scanning = false;
+        }
+    }
+    result.pos = p;
+    return result;
+}
+
+fn ce_decode_literal(text_in: &String, pos: Int) -> CEval {
+    var text: String = dup(text_in);
+    var width: Int = 64;
+    var signed: Int = 1;
+    let suffixes: List<String> = [
+        "i128", "u128", "i64", "u64", "i32", "u32",
+        "i16", "u16", "i8", "u8"];
+    var i: Int = 0;
+    var stripped: Bool = false;
+    while i < suffixes.len() && !stripped {
+        if ends_with(&text, &suffixes[i])
+            && text.len() > suffixes[i].len() {
+            let suf: String = dup(&suffixes[i]);
+            text = text.slice(0, text.len() - suf.len());
+            signed = if suf.byte_at(0) == 105 { 1 } else { 0 };
+            width = pat_parse_int_text(
+                &suf.slice(1, suf.len()));
+            stripped = true;
+        }
+        i = i + 1;
+    }
+    var radix: Int = 10;
+    var start: Int = 0;
+    if starts_with(&text, &"0x") {
+        radix = 16;
+        start = 2;
+    } else if starts_with(&text, &"0b") {
+        radix = 2;
+        start = 2;
+    } else if starts_with(&text, &"0o") {
+        radix = 8;
+        start = 2;
+    }
+    var value: CEval = ce_small(0, width, signed, pos);
+    let radix_val: CEval = ce_small(radix, width, signed,
+                                    pos);
+    var j: Int = start;
+    while j < text.len() {
+        let b: Int = text.byte_at(j);
+        if b != 95 {
+            var digit: Int = -1;
+            if b >= 48 && b <= 57 {
+                digit = b - 48;
+            } else if b >= 97 && b <= 102 {
+                digit = b - 87;
+            } else if b >= 65 && b <= 70 {
+                digit = b - 55;
+            }
+            if digit < 0 {
+                return ce_unknown(pos);
+            }
+            value = ce_mul(&value, &radix_val);
+            let digit_val: CEval =
+                ce_small(digit, width, signed, pos);
+            value = ce_add(&value, &digit_val);
+        }
+        j = j + 1;
+    }
+    value.pos = pos;
+    return value;
+}
+
+
 fn validate_consts(ctx: &mut Ctx, src: &String) -> Unit {
     // Cycle detection by DFS colouring.
     var state: List<Int> = [];
@@ -8715,6 +9772,127 @@ fn validate_consts(ctx: &mut Ctx, src: &String) -> Unit {
         let text: String = dup(&ctx.const_vals[i]);
         ctx.cache_pos = 0 - 1;
     ctx.cache2_pos = 0 - 1;
+        // Closure64-a: names bound inside the
+        // initializer (`{ let a = 3; a * 2 }`,
+        // `match Some(3) { Some(v) => v }`) are consts.
+        var bound_names: List<String> = [];
+        var bp: Int = 0;
+        var bscanning: Bool = true;
+        while bscanning {
+            let btok: Tok = peek(ctx, &text, bp);
+            if btok.kind == K_EOF {
+                bscanning = false;
+            } else {
+                let bnext: Tok = peek2(ctx, &text, bp);
+                if str_eq(&btok.text, &"let")
+                    || str_eq(&btok.text, &"var") {
+                    var qp: Int = btok.end;
+                    var qdepth: Int = 0;
+                    var qscanning: Bool = true;
+                    while qscanning {
+                        let qtok: Tok =
+                            peek(ctx, &text, qp);
+                        if qtok.kind == K_EOF
+                            || (qdepth == 0
+                                && str_eq(&qtok.text,
+                                          &"=")) {
+                            qscanning = false;
+                        } else {
+                            if str_eq(&qtok.text, &"(")
+                                || str_eq(&qtok.text, &"[")
+                                || str_eq(&qtok.text,
+                                          &"{") {
+                                qdepth = qdepth + 1;
+                            } else if str_eq(&qtok.text,
+                                              &")")
+                                || str_eq(&qtok.text,
+                                          &"]")
+                                || str_eq(&qtok.text,
+                                          &"}") {
+                                qdepth = qdepth - 1;
+                            } else if qtok.kind == K_IDENT
+                                && qtok.text.len() > 0
+                                && !(qtok.text.byte_at(0)
+                                     >= 65
+                                     && qtok.text.byte_at(0)
+                                         <= 90)
+                                && !str_eq(&qtok.text,
+                                           &"true")
+                                && !str_eq(&qtok.text,
+                                           &"false") {
+                                let qnext: Tok =
+                                    peek2(ctx, &text, qp);
+                                if !str_eq(&qnext.text,
+                                           &":")
+                                    || qdepth > 0 {
+                                    if !lt_in_list(
+                                            &bound_names,
+                                            &qtok.text) {
+                                        bound_names.push(
+                                            dup(&qtok.text));
+                                    }
+                                }
+                            }
+                            qp = qtok.end;
+                        }
+                    }
+                }
+                if btok.kind == K_IDENT
+                    && str_eq(&bnext.text, &"@")
+                    && btok.text.len() > 0
+                    && !(btok.text.byte_at(0) >= 65
+                         && btok.text.byte_at(0) <= 90) {
+                    if !lt_in_list(&bound_names,
+                                   &btok.text) {
+                        bound_names.push(dup(&btok.text));
+                    }
+                }
+                if btok.kind == K_IDENT
+                    && btok.text.len() > 0
+                    && btok.text.byte_at(0) >= 65
+                    && btok.text.byte_at(0) <= 90
+                    && str_eq(&bnext.text, &"(") {
+                    var qp2: Int = bnext.end;
+                    var qdepth2: Int = 1;
+                    while qdepth2 > 0 {
+                        let qtok2: Tok =
+                            peek(ctx, &text, qp2);
+                        if qtok2.kind == K_EOF {
+                            qdepth2 = 0;
+                        } else {
+                            if str_eq(&qtok2.text, &"(") {
+                                qdepth2 = qdepth2 + 1;
+                            } else if str_eq(&qtok2.text,
+                                              &")") {
+                                qdepth2 = qdepth2 - 1;
+                            } else if qtok2.kind
+                                    == K_IDENT
+                                && qtok2.text.len() > 0
+                                && !(qtok2.text.byte_at(0)
+                                     >= 65
+                                     && qtok2.text
+                                         .byte_at(0)
+                                         <= 90)
+                                && !str_eq(&qtok2.text,
+                                           &"true")
+                                && !str_eq(&qtok2.text,
+                                           &"false") {
+                                if !lt_in_list(
+                                        &bound_names,
+                                        &qtok2.text) {
+                                    bound_names.push(
+                                        dup(&qtok2.text));
+                                }
+                            }
+                            qp2 = qtok2.end;
+                        }
+                    }
+                }
+                bp = btok.end;
+            }
+        }
+        ctx.cache_pos = 0 - 1;
+    ctx.cache2_pos = 0 - 1;
         var p: Int = 0;
         var prev: String = "";
         var scanning: Bool = true;
@@ -8762,7 +9940,15 @@ fn validate_consts(ctx: &mut Ctx, src: &String) -> Unit {
                         && !str_eq(&tok.text, &"_")
                         && find_const(ctx, &tok.text) < 0
                         && find_named_type(ctx, &tok.text) < 0
-                        && find_template(ctx, &tok.text) < 0 {
+                        && find_template(ctx, &tok.text) < 0
+                        && alias_index(ctx, &tok.text) < 0
+                        && !lt_in_list(&bound_names,
+                                       &tok.text)
+                        && !str_eq(&tok.text, &"let")
+                        && !str_eq(&tok.text, &"var")
+                        && !str_eq(&tok.text, &"match")
+                        && !str_eq(&tok.text, &"if")
+                        && !str_eq(&tok.text, &"else") {
                         var msg: String = "`";
                         msg = msg + &tok.text;
                         msg = msg
@@ -8778,6 +9964,20 @@ fn validate_consts(ctx: &mut Ctx, src: &String) -> Unit {
         }
         ctx.cache_pos = 0 - 1;
     ctx.cache2_pos = 0 - 1;
+        // Closure64-a: diagnose a certainly-trapping
+        // const initializer instead of panicking at
+        // first use, as in Stage 0.
+        let trap: String = const_trap_check(ctx, &text, 0);
+        ctx.cache_pos = 0 - 1;
+    ctx.cache2_pos = 0 - 1;
+        if trap.len() > 0 {
+            var tmsg: String = "const `";
+            tmsg = tmsg + &ctx.const_names[i];
+            tmsg = tmsg
+                + "` initializer traps at compile time: ";
+            tmsg = tmsg + &trap;
+            die_int(src, 0, &tmsg);
+        }
         // Type-check the initializer by compiling it and
         // discarding the code.
         let saved_count: Int = ctx.count;
@@ -11705,8 +12905,25 @@ fn compile_if_stmt(ctx: &mut Ctx, src: &String, pos: Int,
 fn compile_for(ctx: &mut Ctx, src: &String, pos: Int,
                ret_label: Int, label: &String) -> Res {
     var p: Int = expect(ctx, src, pos, &"for");
-    var name_r: Res = expect_ident(ctx, src, p);
-    p = expect(ctx, src, name_r.pos, &"in");
+    // Closure64-a: destructuring `for` head. The pattern
+    // is summarized first to find `in`; it is compiled
+    // against each element once the element type is
+    // known.
+    let plain_head: Bool = peek(ctx, src, p).kind == K_IDENT
+        && at_text(ctx, src, peek(ctx, src, p).end, &"in");
+    var pat_start: Int = 0 - 1;
+    var pat_summary_text: String = "";
+    var name_r: Res = Res { text: "", pos: p, ty: 0 };
+    if plain_head {
+        name_r = expect_ident(ctx, src, p);
+        p = name_r.pos;
+    } else {
+        pat_start = skip_space(src, p);
+        var sum_r: Res = pat_summary(ctx, src, p, 0 - 1);
+        pat_summary_text = dup(&sum_r.text);
+        p = sum_r.pos;
+    }
+    p = expect(ctx, src, p, &"in");
     let saved_count: Int = ctx.count;
     let saved_next: Int = ctx.next_slot;
     ctx.want = 0 - 1;
@@ -11714,6 +12931,10 @@ fn compile_for(ctx: &mut Ctx, src: &String, pos: Int,
     p = from_r.pos;
     let from_ty: Int = from_r.ty;
     if at_text(ctx, src, p, &"..") || at_text(ctx, src, p, &"..=") {
+        if pat_start >= 0 {
+            return die_res(src, pat_start,
+                &"a `for` pattern destructures collection elements; a range yields plain `Int` values, so bind a name instead: `for i in 0..n`");
+        }
         let inclusive: Bool = at_text(ctx, src, p, &"..=");
         if !is_integer_ty(from_ty) && from_ty != TY_CHAR {
             var rmsg: String = "range start must be an integer type or Char, found ";
@@ -11794,6 +13015,13 @@ fn compile_for(ctx: &mut Ctx, src: &String, pos: Int,
         // exhaustion and (via cleanup entries) return close
         // and join the producer before continuing.
         let elem_ty: Int = ctx.tys_aux1[from_ty];
+        if pat_start >= 0
+            && !pat_summary_catchall(&pat_summary_text) {
+            var emsg: String = "`for` pattern can fail to match an element of type ";
+            emsg = emsg + type_name(ctx, elem_ty);
+            emsg = emsg + "; destructure with an exhaustive pattern, or bind a name and use `match`/`if let` in the body";
+            return die_res(src, pat_start, &emsg);
+        }
         let coll_slot: Int = add_var(ctx, &"", 0, from_ty);
         let var_slot: Int = add_var(ctx, &name_r.text, 0,
                                     elem_ty);
@@ -11814,6 +13042,20 @@ fn compile_for(ctx: &mut Ctx, src: &String, pos: Int,
         out = out + "\n    mov rax, [rax + 8]\n    mov ";
         out = out + slot_ref(var_slot);
         out = out + ", rax\n";
+        var pat_code: String = "";
+        if pat_start >= 0 {
+            var bind_names: List<String> = [];
+            var bind_tys: List<Int> = [];
+            var bind_paths: List<String> = [];
+            var pat_r: Res = compile_pattern_or(
+                ctx, src, pat_start, var_slot, elem_ty,
+                cond_label, &mut bind_names, &mut bind_tys,
+                &mut bind_paths);
+            pat_code = pat_code + pat_r.text;
+            pat_code = pat_code + add_pattern_bindings(
+                ctx, var_slot, &bind_names, &bind_tys,
+                &bind_paths, 0);
+        }
         let saved_clean: Int = ctx.clean_kind.len();
         clean_push(ctx, 2, coll_slot, 0 - 1, &"");
         push_loop_label(ctx, src, pos, label, cleanup_label,
@@ -11824,6 +13066,7 @@ fn compile_for(ctx: &mut Ctx, src: &String, pos: Int,
         pop_loop_label(ctx);
         clean_truncate(ctx, saved_clean);
         p = body_r.pos;
+        out = out + pat_code;
         out = out + body_r.text;
         out = out + "    jmp ";
         out = out + label_text(cond_label);
@@ -11848,6 +13091,13 @@ fn compile_for(ctx: &mut Ctx, src: &String, pos: Int,
         return die_res(src, pos, &msg);
     }
     let elem_ty: Int = if is_list { ctx.tys_aux1[from_ty] } else { TY_INT };
+    if pat_start >= 0
+        && !pat_summary_catchall(&pat_summary_text) {
+        var emsg2: String = "`for` pattern can fail to match an element of type ";
+        emsg2 = emsg2 + type_name(ctx, elem_ty);
+        emsg2 = emsg2 + "; destructure with an exhaustive pattern, or bind a name and use `match`/`if let` in the body";
+        return die_res(src, pat_start, &emsg2);
+    }
     let coll_slot: Int = add_var(ctx, &"", 0, from_ty);
     let idx_slot: Int = add_var(ctx, &"", 0, TY_INT);
     let var_slot: Int = add_var(ctx, &name_r.text, 0, elem_ty);
@@ -11880,6 +13130,19 @@ fn compile_for(ctx: &mut Ctx, src: &String, pos: Int,
     out = out + "    mov ";
     out = out + slot_ref(var_slot);
     out = out + ", rax\n";
+    if pat_start >= 0 {
+        var bind_names2: List<String> = [];
+        var bind_tys2: List<Int> = [];
+        var bind_paths2: List<String> = [];
+        var pat_r2: Res = compile_pattern_or(
+            ctx, src, pat_start, var_slot, elem_ty,
+            inc_label, &mut bind_names2, &mut bind_tys2,
+            &mut bind_paths2);
+        out = out + pat_r2.text;
+        out = out + add_pattern_bindings(
+            ctx, var_slot, &bind_names2, &bind_tys2,
+            &bind_paths2, 0);
+    }
     push_loop_label(ctx, src, pos, label, end_label, inc_label);
     var body_r: Res = compile_block(ctx, src, p, end_label,
                                     inc_label, ret_label, 0);
@@ -15475,8 +16738,106 @@ fn compile_actor_spawn(ctx: &mut Ctx, src: &String, pos: Int,
                  ty: tuple_ty(ctx, &elems) };
 }
 
+// Closure64-a: type-alias resolution for construction
+// and patterns through an alias (`P2 { x: 3 }`,
+// `E2::A(3)`, `Maybe::None`, `MyInt::MAX`, generic
+// `Box { v: 3 }` / `Box::A(3)`).
+fn alias_index(ctx: &mut Ctx, name: &String) -> Int {
+    var ai: Int = 0;
+    while ai < ctx.alias_names.len() {
+        if str_eq(&ctx.alias_names[ai], name) {
+            return ai;
+        }
+        ai = ai + 1;
+    }
+    return 0 - 1;
+}
+
+// The alias's target type. A generic alias resolves
+// with its parameters as placeholders, so the owner
+// (template) is known and construction infers the
+// arguments as usual.
+fn alias_target_ty(ctx: &mut Ctx, src: &String, pos: Int,
+                   ai: Int) -> Int {
+    let tp_names: List<String> =
+        tp_csv_names(&ctx.alias_tparams[ai]);
+    if tp_names.len() == 0 && ctx.alias_ty[ai] >= 0 {
+        return ctx.alias_ty[ai];
+    }
+    if ctx.alias_busy[ai] == 1 {
+        var rmsg: String = "type alias `";
+        rmsg = rmsg + &ctx.alias_names[ai];
+        rmsg = rmsg + "` is recursive";
+        return die_int(src, pos, &rmsg);
+    }
+    var saved_names: List<String> = [];
+    var sni: Int = 0;
+    while sni < ctx.subst_names.len() {
+        saved_names.push(dup(&ctx.subst_names[sni]));
+        sni = sni + 1;
+    }
+    var saved_tys: List<Int> = [];
+    sni = 0;
+    while sni < ctx.subst_tys.len() {
+        saved_tys.push(ctx.subst_tys[sni]);
+        sni = sni + 1;
+    }
+    ctx.subst_names = [];
+    ctx.subst_tys = [];
+    sni = 0;
+    while sni < tp_names.len() {
+        ctx.subst_names.push(dup(&tp_names[sni]));
+        ctx.subst_tys.push(tparam_ty(ctx, &tp_names[sni]));
+        sni = sni + 1;
+    }
+    ctx.alias_busy[ai] = 1;
+    var rhs_r: Res = parse_type(ctx, src,
+                                ctx.alias_pos[ai]);
+    ctx.alias_busy[ai] = 0;
+    ctx.subst_names = saved_names;
+    ctx.subst_tys = saved_tys;
+    if tp_names.len() == 0 {
+        ctx.alias_ty[ai] = rhs_r.ty;
+    }
+    return rhs_r.ty;
+}
+
+fn alias_owner_name(ctx: &mut Ctx, src: &String, pos: Int,
+                    ai: Int) -> String {
+    let target: Int = alias_target_ty(ctx, src, pos, ai);
+    if ctx.tys_kind[target] == 2 {
+        return "Option";
+    }
+    if ctx.tys_kind[target] == 3 {
+        return "Result";
+    }
+    return base_type_name(ctx, target);
+}
+
 fn compile_qualified(ctx: &mut Ctx, src: &String, pos: Int,
                      type_name_text: &String, after_colons: Int) -> Res {
+    // Closure64-a: qualified construction through an
+    // alias resolves to the underlying owner; a plain
+    // alias pins the expected type (`Maybe::None`
+    // needs no annotation).
+    let qual_ai: Int = alias_index(ctx, type_name_text);
+    if qual_ai >= 0 {
+        meta_check_deprecated(ctx, src, pos, &"type", &"",
+                              type_name_text, &"type");
+        let pin: Int = alias_target_ty(ctx, src, pos,
+                                       qual_ai);
+        let canon: String = alias_owner_name(
+            ctx, src, pos, qual_ai);
+        let saved_want: Int = ctx.want;
+        if tp_csv_names(&ctx.alias_tparams[qual_ai]).len()
+            == 0 {
+            ctx.want = pin;
+        }
+        var canon_r: Res = compile_qualified(
+            ctx, src, pos, &canon, after_colons);
+        ctx.want = saved_want;
+        return canon_r;
+    }
     var var_r: Res = expect_ident(ctx, src, after_colons);
     let p: Int = var_r.pos;
     let has_paren: Bool = at_text(ctx, src, p, &"(");
@@ -17475,6 +18836,35 @@ fn compile_primary(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
             ctx.expr_diverges = 0;
             return struct_r;
         }
+        // Closure64-a: struct literal through a type
+        // alias (`P2 { x: 3 }`, `IP { v: 3 }`, generic
+        // `Box { v: 3 }`).
+        let lit_ai: Int = alias_index(ctx, &name);
+        if lit_ai >= 0 && at_text(ctx, src, p, &"{") {
+            meta_check_deprecated(ctx, src, pos, &"type",
+                                  &"", &name, &"type");
+            let target: Int = alias_target_ty(
+                ctx, src, pos, lit_ai);
+            if ctx.tys_kind[target] != 4 {
+                var amsg: String = "`";
+                amsg = amsg + &name;
+                amsg = amsg + "` is an alias for ";
+                amsg = amsg + type_name(ctx, target);
+                amsg = amsg + ", not a struct";
+                return die_res(src, pos, &amsg);
+            }
+            let saved_want2: Int = ctx.want;
+            if tp_csv_names(
+                    &ctx.alias_tparams[lit_ai]).len() == 0 {
+                ctx.want = target;
+            }
+            var alias_struct_r: Res =
+                compile_struct_literal(ctx, src, pos,
+                                       target, p);
+            ctx.want = saved_want2;
+            ctx.expr_diverges = 0;
+            return alias_struct_r;
+        }
         if str_eq(&name, &"None") && find_var(ctx, &name) < 0 {
             let want: Int = ctx.want;
             if want < 0 || ctx.tys_kind[want] != 2 {
@@ -18077,15 +19467,52 @@ fn compile_pattern(ctx: &mut Ctx, src: &String, pos: Int,
         return Res { text: out, pos: p, ty: scrut_ty };
     }
     if tok.kind == K_IDENT {
-        let name: String = dup(&tok.text);
+        var name: String = dup(&tok.text);
         let upper: Bool = name.len() > 0
             && name.byte_at(0) >= 65 && name.byte_at(0) <= 90;
         var p: Int = tok.end;
-        // Stage 0 rejects qualified variant patterns; match it
-        // instead of silently accepting a wider language.
-        if at_text(ctx, src, p, &"::") {
-            return die_res(src, pos,
-                &"qualified variant pattern; write the bare variant name");
+        // Closure64-a: qualified variant patterns
+        // (`E2::A(v)`, `Option::Some(v)`) and patterns
+        // through a type alias (`P2 { x, .. }`,
+        // `D2(d)`) canonicalize to the underlying
+        // owner/variant, as in Stage 0.
+        if upper && at_text(ctx, src, p, &"::") {
+            var qual_owner: String = dup(&name);
+            while at_text(ctx, src, p, &"::") {
+                p = expect(ctx, src, p, &"::");
+                var part_r: Res =
+                    expect_ident(ctx, src, p);
+                p = part_r.pos;
+                name = dup(&part_r.text);
+            }
+            let qual_ai: Int =
+                alias_index(ctx, &qual_owner);
+            if qual_ai >= 0 {
+                qual_owner = alias_owner_name(
+                    ctx, src, pos, qual_ai);
+            }
+            let scrut_owner: String = if ctx.tys_kind[scrut_ty] == 2 {
+                "Option"
+            } else if ctx.tys_kind[scrut_ty] == 3 {
+                "Result"
+            } else {
+                base_type_name(ctx, scrut_ty)
+            };
+            if !str_eq(&qual_owner, &scrut_owner) {
+                var qmsg: String = "pattern `";
+                qmsg = qmsg + &qual_owner;
+                qmsg = qmsg + "::";
+                qmsg = qmsg + &name;
+                qmsg = qmsg + "` does not match scrutinee ";
+                qmsg = qmsg + type_name(ctx, scrut_ty);
+                return die_res(src, pos, &qmsg);
+            }
+        } else if upper {
+            let pat_ai: Int = alias_index(ctx, &name);
+            if pat_ai >= 0 {
+                name = alias_owner_name(ctx, src, pos,
+                                        pat_ai);
+            }
         }
         if !upper {
             let at_end: Int = eat(ctx, src, p, &"@");
@@ -18505,16 +19932,49 @@ fn compile_variant_pattern(ctx: &mut Ctx, src: &String, pos: Int,
                 return die_res(src, pos,
                                &"too many pattern bindings");
             }
-            if at_text(ctx, src, p, &"_") {
-                p = expect(ctx, src, p, &"_");
-            } else {
-                var bind_r: Res = expect_ident(ctx, src, p);
-                p = bind_r.pos;
-                check_dup_binding(ctx, src, pos, bind_names,
-                                  &bind_r.text);
-                bind_names.push(dup(&bind_r.text));
-                bind_tys.push(payload_tys[i]);
-                bind_paths.push(int_to_string((1 + i) * 8));
+            // Closure64-a: payload sub-patterns nest
+            // (`Some(Some(v))`, `Ok(Point { x, .. })`),
+            // tested against a temp slot holding the
+            // payload value.
+            let payload_off: Int = (1 + i) * 8;
+            let temp_slot: Int = add_var(
+                ctx, &"", 0, payload_tys[i]);
+            out = out + "    mov rax, ";
+            out = out + slot_ref(scrut_slot);
+            out = out + "\n    mov rax, [rax + ";
+            out = out + int_to_string(payload_off);
+            out = out + "]\n    mov ";
+            out = out + slot_ref(temp_slot);
+            out = out + ", rax\n";
+            var sub_names: List<String> = [];
+            var sub_tys: List<Int> = [];
+            var sub_paths: List<String> = [];
+            var sub_r: Res = compile_pattern_or(
+                ctx, src, p, temp_slot, payload_tys[i],
+                fail_label, &mut sub_names, &mut sub_tys,
+                &mut sub_paths);
+            p = sub_r.pos;
+            out = out + sub_r.text;
+            var j: Int = 0;
+            while j < sub_names.len() {
+                check_dup_binding(ctx, src, pos,
+                                  bind_names,
+                                  &sub_names[j]);
+                bind_names.push(dup(&sub_names[j]));
+                bind_tys.push(sub_tys[j]);
+                if starts_with(&sub_paths[j], &"slot:") {
+                    bind_paths.push(dup(&sub_paths[j]));
+                } else if sub_paths[j].len() == 0 {
+                    bind_paths.push(
+                        int_to_string(payload_off));
+                } else {
+                    var path: String =
+                        int_to_string(payload_off);
+                    path = path + ",";
+                    path = path + &sub_paths[j];
+                    bind_paths.push(path);
+                }
+                j = j + 1;
             }
             i = i + 1;
             let comma_end: Int = eat(ctx, src, p, &",");
@@ -18824,8 +20284,25 @@ fn pat_summary_atom(ctx: &mut Ctx, src: &String,
         return Res { text: summary, pos: tok.end, ty: 0 };
     }
     if tok.kind == K_IDENT || tok.kind == K_KEYWORD {
-        let name: String = dup(&tok.text);
+        var name: String = dup(&tok.text);
         p = tok.end;
+        // Closure64-a: qualified variant patterns and
+        // patterns through an alias summarize under the
+        // underlying variant/class name.
+        if at_text(ctx, src, p, &"::") {
+            while at_text(ctx, src, p, &"::") {
+                p = peek(ctx, src, p).end;
+                let part_tok: Tok = peek(ctx, src, p);
+                name = dup(&part_tok.text);
+                p = part_tok.end;
+            }
+        } else {
+            let sum_ai: Int = alias_index(ctx, &name);
+            if sum_ai >= 0 {
+                name = alias_owner_name(ctx, src, pos,
+                                        sum_ai);
+            }
+        }
         if at_text(ctx, src, p, &"@") {
             p = peek(ctx, src, p).end;
             var inner_r: Res = pat_summary_atom(
@@ -18878,34 +20355,34 @@ fn pat_summary_atom(ctx: &mut Ctx, src: &String,
             };
         }
         if at_text(ctx, src, p, &"(") {
-            // Variant pattern; payloads are bindings or `_`
-            // only in this grammar, so the variant covers.
-            var depth: Int = 0;
-            var scanning: Bool = true;
-            while scanning {
-                let t: Tok = peek(ctx, src, p);
-                if t.kind == K_EOF {
-                    scanning = false;
-                } else {
-                    if str_eq(&t.text, &"(") {
-                        depth = depth + 1;
-                    } else if str_eq(&t.text, &")") {
-                        depth = depth - 1;
-                        if depth == 0 {
-                            scanning = false;
-                        }
-                    }
-                    p = t.end;
+            // Variant pattern. Closure64-a: payload
+            // sub-patterns may nest; the variant covers
+            // only when every payload pattern is a
+            // catchall.
+            p = peek(ctx, src, p).end;
+            var payload_catch: Bool = true;
+            while !at_text(ctx, src, p, &")") {
+                var sub_r: Res = pat_summary(
+                    ctx, src, p, 0 - 1);
+                p = sub_r.pos;
+                if !pat_summary_catchall(&sub_r.text) {
+                    payload_catch = false;
                 }
+                p = eat(ctx, src, p, &",");
             }
+            p = eat(ctx, src, p, &")");
             let class_sum: String = pat_class_summary(
                 ctx, scrut_ty, &name);
             if class_sum.len() > 0 {
                 return Res { text: class_sum, pos: p,
                              ty: 0 };
             }
-            return Res { text: "variant:" + name, pos: p,
-                         ty: 0 };
+            if payload_catch {
+                return Res { text: "variant:" + name,
+                             pos: p, ty: 0 };
+            }
+            return Res { text: "variantpart:" + name,
+                         pos: p, ty: 0 };
         }
         // A bare uppercase name is a payload-less variant; a
         // bare lowercase name binds (catchall). Some/None/Ok/
@@ -49163,13 +50640,304 @@ fn lt_wide_limbs(digits: &String) -> List<Int> {
     return limbs;
 }
 
+// Closure64-a: exact decimal -> Float16 literal
+// rounding (round-to-nearest-even on the written
+// decimal, not via Float), mirroring Stage 0.
+// Returns the exact decimal expansion of the rounded
+// value, or "" when the literal is out of range.
+fn lt_big_from_digits(digits: &String) -> List<Int> {
+    var limbs: List<Int> = [0];
+    var i: Int = 0;
+    while i < digits.len() {
+        let d: Int = digits.byte_at(i) - 48;
+        var carry: Int = d;
+        var j: Int = 0;
+        while j < limbs.len() {
+            let v: Int = limbs[j] * 10 + carry;
+            limbs[j] = v % 1000000000;
+            carry = v / 1000000000;
+            j = j + 1;
+        }
+        while carry > 0 {
+            limbs.push(carry % 1000000000);
+            carry = carry / 1000000000;
+        }
+        i = i + 1;
+    }
+    return limbs;
+}
+
+fn lt_big_mul_small(limbs: &List<Int>, m: Int) -> List<Int> {
+    var out: List<Int> = [];
+    var carry: Int = 0;
+    var i: Int = 0;
+    while i < limbs.len() {
+        let v: Int = limbs[i] * m + carry;
+        out.push(v % 1000000000);
+        carry = v / 1000000000;
+        i = i + 1;
+    }
+    while carry > 0 {
+        out.push(carry % 1000000000);
+        carry = carry / 1000000000;
+    }
+    return out;
+}
+
+fn lt_big_cmp(a: &List<Int>, b: &List<Int>) -> Int {
+    var alen: Int = a.len();
+    while alen > 1 && a[alen - 1] == 0 {
+        alen = alen - 1;
+    }
+    var blen: Int = b.len();
+    while blen > 1 && b[blen - 1] == 0 {
+        blen = blen - 1;
+    }
+    if alen != blen {
+        return if alen < blen { -1 } else { 1 };
+    }
+    var i: Int = alen - 1;
+    while i >= 0 {
+        if a[i] != b[i] {
+            return if a[i] < b[i] { -1 } else { 1 };
+        }
+        i = i - 1;
+    }
+    return 0;
+}
+
+// Compare D * 10^exp10 (sticky: a nonzero tail beyond
+// the kept digits) against m * 2^e2. Returns -1/0/1.
+fn lt_f16_cmp(digits: &String, exp10: Int, sticky: Bool,
+              m: Int, e2: Int) -> Int {
+    var lhs: List<Int> = lt_big_from_digits(digits);
+    var rhs: List<Int> = [m];
+    var i: Int = 0;
+    if exp10 > 0 {
+        while i < exp10 {
+            lhs = lt_big_mul_small(&lhs, 10);
+            i = i + 1;
+        }
+    } else {
+        while i < 0 - exp10 {
+            rhs = lt_big_mul_small(&rhs, 10);
+            i = i + 1;
+        }
+    }
+    i = 0;
+    if e2 > 0 {
+        while i < e2 {
+            rhs = lt_big_mul_small(&rhs, 2);
+            i = i + 1;
+        }
+    } else {
+        while i < 0 - e2 {
+            lhs = lt_big_mul_small(&lhs, 2);
+            i = i + 1;
+        }
+    }
+    let cmp: Int = lt_big_cmp(&lhs, &rhs);
+    if cmp == 0 && sticky {
+        return 1;
+    }
+    return cmp;
+}
+
+// Mantissa/exponent of a finite f16 bit pattern:
+// value = m * 2^e2.
+fn lt_f16_me(bits: Int) -> List<Int> {
+    let exp_field: Int = (bits >> 10) & 31;
+    let frac: Int = bits & 1023;
+    if exp_field == 0 {
+        var out: List<Int> = [frac, -24];
+        return out;
+    }
+    var out2: List<Int> = [1024 + frac, exp_field - 25];
+    return out2;
+}
+
+fn lt_f16_exact(body: &String) -> String {
+    // Parse digits / fraction / exponent.
+    var digits: String = "";
+    var exp10: Int = 0;
+    var i: Int = 0;
+    var seen_dot: Bool = false;
+    var frac_digits: Int = 0;
+    while i < body.len() {
+        let b: Int = body.byte_at(i);
+        if b == 95 {
+            i = i + 1;
+        } else if b == 46 {
+            seen_dot = true;
+            i = i + 1;
+        } else if b == 101 || b == 69 {
+            i = i + 1;
+            var neg: Bool = false;
+            if i < body.len()
+                && (body.byte_at(i) == 43
+                    || body.byte_at(i) == 45) {
+                neg = body.byte_at(i) == 45;
+                i = i + 1;
+            }
+            var e: Int = 0;
+            while i < body.len() {
+                let eb: Int = body.byte_at(i);
+                if eb >= 48 && eb <= 57 {
+                    e = e * 10 + (eb - 48);
+                    if e > 100000 {
+                        e = 100001;
+                    }
+                }
+                i = i + 1;
+            }
+            exp10 = if neg { 0 - e } else { e };
+        } else if b >= 48 && b <= 57 {
+            digits = digits + byte_string(body.byte_at(i));
+            if seen_dot {
+                frac_digits = frac_digits + 1;
+            }
+            i = i + 1;
+        } else {
+            return "";
+        }
+    }
+    exp10 = exp10 - frac_digits;
+    // Strip leading zeros.
+    var start: Int = 0;
+    while start < digits.len()
+        && digits.byte_at(start) == 48 {
+        start = start + 1;
+    }
+    if start >= digits.len() {
+        return "0.0";
+    }
+    digits = digits.slice(start, digits.len());
+    // Strip trailing zeros.
+    var end: Int = digits.len();
+    while end > 1 && digits.byte_at(end - 1) == 48 {
+        end = end - 1;
+        exp10 = exp10 + 1;
+    }
+    digits = digits.slice(0, end);
+    // Magnitude: value in [10^(mag-1), 10^mag).
+    let mag: Int = digits.len() + exp10;
+    if mag >= 6 {
+        return "";
+    }
+    if mag <= -8 {
+        return "0.0";
+    }
+    // Keep 50 significant digits plus a sticky bit.
+    var sticky: Bool = false;
+    if digits.len() > 50 {
+        var k: Int = 50;
+        while k < digits.len() {
+            if digits.byte_at(k) != 48 {
+                sticky = true;
+            }
+            k = k + 1;
+        }
+        exp10 = exp10 + (digits.len() - 50);
+        digits = digits.slice(0, 50);
+    }
+    // Binary search the largest f16 <= value, then
+    // round at the midpoint (ties to even).
+    var lo: Int = 0;
+    var hi: Int = 31743;
+    while lo < hi {
+        let mid: Int = (lo + hi + 1) / 2;
+        let me: List<Int> = lt_f16_me(mid);
+        if lt_f16_cmp(&digits, exp10, sticky, me[0],
+                      me[1]) >= 0 {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    var bits: Int = lo;
+    if bits < 31743 {
+        let me_lo: List<Int> = lt_f16_me(bits);
+        let me_hi: List<Int> = lt_f16_me(bits + 1);
+        // Midpoint = (m_lo * 2^(e_lo) + m_hi * 2^(e_hi))
+        // / 2; both share e2 after scaling by 2.
+        let e2: Int = if me_lo[1] < me_hi[1] {
+            me_lo[1]
+        } else {
+            me_hi[1]
+        };
+        let m_mid: Int = me_lo[0] * (1 << (me_lo[1] - e2))
+            + me_hi[0] * (1 << (me_hi[1] - e2));
+        let cmp: Int = lt_f16_cmp(&digits, exp10, sticky,
+                                   m_mid, e2 - 1);
+        if cmp > 0 || (cmp == 0 && bits % 2 == 1) {
+            bits = bits + 1;
+        }
+    } else {
+        // Above the largest finite: midpoint is 65520.
+        let cmp2: Int = lt_f16_cmp(&digits, exp10,
+                                    sticky, 65520, 0);
+        if cmp2 >= 0 {
+            return "";
+        }
+    }
+    if bits == 0 {
+        return "0.0";
+    }
+    // Exact decimal expansion of m * 2^e2.
+    let me: List<Int> = lt_f16_me(bits);
+    var m: Int = me[0];
+    let e2: Int = me[1];
+    if e2 >= 0 {
+        m = m << e2;
+        return int_to_string(m) + ".0";
+    }
+    // m * 5^(-e2) * 10^e2
+    var limbs: List<Int> = [m];
+    var k: Int = 0;
+    while k < 0 - e2 {
+        limbs = lt_big_mul_small(&limbs, 5);
+        k = k + 1;
+    }
+    var digit_text: String = int_to_string(
+        limbs[limbs.len() - 1]);
+    var li: Int = limbs.len() - 2;
+    while li >= 0 {
+        var part: String = int_to_string(limbs[li]);
+        while part.len() < 9 {
+            part = "0" + &part;
+        }
+        digit_text = digit_text + &part;
+        li = li - 1;
+    }
+    let point: Int = digit_text.len() + e2;
+    if point > 0 {
+        return digit_text.slice(0, point) + "."
+            + digit_text.slice(point, digit_text.len());
+    }
+    var out: String = "0.";
+    var z: Int = 0;
+    while z < 0 - point {
+        out = out + "0";
+        z = z + 1;
+    }
+    out = out + &digit_text;
+    return out;
+}
+
 fn lt_wide_literal(text: &String, suffix: &String)
         -> String {
     let body: String = text.slice(
         0, text.len() - suffix.len());
     if str_eq(suffix, &"f16") {
-        return "YevWideF16 { v: __yev_f16_round("
-            + body + ") }";
+        // Closure64-a: round the written decimal
+        // exactly; out-of-range literals become a call
+        // to an undefined name so every tool rejects
+        // them instead of producing infinity.
+        let exact: String = lt_f16_exact(&body);
+        if exact.len() == 0 {
+            return "YevWideF16 { v: __yev_f16_literal_out_of_range() }";
+        }
+        return "YevWideF16 { v: " + exact + " }";
     }
     let limbs: List<Int> = lt_wide_limbs(&body);
     var out: String = if str_eq(suffix, &"i128") {
@@ -61092,7 +62860,7 @@ fn main() -> Int {
         clean_code: [], loop_body_depth: [], in_defer: 0,
         last_moved_clean: 0 - 1,
         alias_names: [], alias_pos: [], alias_ty: [],
-        alias_busy: [],
+        alias_busy: [], alias_tparams: [],
         fn_pname: [], fn_pdefault: [], fn_pdefault_text: [],
         map_texts: [],
         scan_names: [], scan_pos: [],
