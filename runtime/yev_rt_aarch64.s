@@ -2118,6 +2118,16 @@ yev_gc_alloc_core:
     str x21, [sp, 32]
     str x22, [sp, 40]
     str x23, [sp, 48]
+    // closure49-d: reject absurd sizes before the round-up
+    // wraps. A negative/huge size (corrupt length, overflowed
+    // cap*8) used to wrap to a tiny block the caller then
+    // wrote through: heap corruption instead of a clean OOM.
+    // 2^42 is far above any single YEV object (frame lists
+    // are ~12 MiB) and below every wrap point below.
+    mov x9, 1
+    lsl x9, x9, 42
+    cmp x0, x9
+    b.hi .Laz_oom
     add x19, x0, 15
     and x19, x19, -16
     cmp x19, 16
@@ -2632,6 +2642,10 @@ yev_rt_string_from:
     str x21, [sp, 32]
     mov x19, x0
     mov x20, x1
+    // closure49-d: negative length would alloc(0) then
+    // memcpy a huge size_t. Die cleanly instead.
+    cmp x20, 0
+    b.lt .Loom
     mov x0, 24
     bl yev_rt_alloc_zero
     mov x21, x0
@@ -4632,6 +4646,39 @@ yev_rt_spawn_float:
     ldr x9, [sp, 24]
     str x9, [x0, 32]
     str x0, [sp, 24]
+    // closure49-d: 8 MiB stack, like the bridge threads.
+    // pthread_create with a NULL attr inherits bionic's
+    // 1 MiB default on Android, far below the host stack
+    // YEV call chains are exercised on: a spawned task
+    // doing deep layout/text recursion overflowed into
+    // SIGSEGV long before the depth guard. pthread_attr_t
+    // is 56 bytes on bionic and glibc; reserve 128.
+    sub sp, sp, 128
+    mov x0, sp
+    bl pthread_attr_init
+    cmp x0, 0
+    b.ne .La64_spawn_noattr
+    mov x0, sp
+    mov x1, 8
+    lsl x1, x1, 20
+    bl pthread_attr_setstacksize
+    ldr x0, [sp, 128 + 24]
+    add x0, x0, 24
+    mov x1, sp
+    adrp x2, .La64_thread_main
+    add x2, x2, :lo12:.La64_thread_main
+    ldr x3, [sp, 128 + 24]
+    bl pthread_create
+    mov x19, x0
+    mov x0, sp
+    bl pthread_attr_destroy
+    add sp, sp, 128
+    cmp x19, 0
+    b.ne .La64_spawn_fail
+    b .La64_spawn_created
+.La64_spawn_noattr:
+    add sp, sp, 128
+    ldr x0, [sp, 24]
     add x0, x0, 24
     mov x1, 0
     adrp x2, .La64_thread_main
@@ -4640,6 +4687,7 @@ yev_rt_spawn_float:
     bl pthread_create
     cmp x0, 0
     b.ne .La64_spawn_fail
+.La64_spawn_created:
     ldr x0, [sp, 24]
     b .La64_spawn_ret
 .La64_spawn_fail:
