@@ -698,6 +698,11 @@ struct Lower<'a> {
     insts: Vec<Inst>,
     locals: Vec<Type>,
     temp_types: HashMap<Temp, Type>,
+    /// Closure57-a: temps holding a shared handle (class/fn/dyn
+    /// or other non-Copy value `clone_owned` cannot deep-copy,
+    /// e.g. an index/field/for-each read). A local bound to one
+    /// must not drop it: the collection/owner still holds it.
+    shared_temps: std::collections::HashSet<Temp>,
     next_temp: Temp,
     next_label: usize,
     scopes: Vec<HashMap<String, LocalInfo>>,
@@ -1181,6 +1186,7 @@ fn lower_fn(
         insts: Vec::new(),
         locals: Vec::new(),
         temp_types: HashMap::new(),
+        shared_temps: std::collections::HashSet::new(),
         next_temp: 1,
         next_label: 0,
         scopes: vec![HashMap::new()],
@@ -1652,7 +1658,25 @@ impl<'a> Lower<'a> {
                 self.generator_close_box(box_t, &elem);
             }
         }
-        self.emit(Inst::DropLocal(id, ty.clone()));
+        // Closure57-a: class/fn/dyn boxes are shared handles: a
+        // copy read out of a collection (or passed onward from
+        // one) aliases the owner's box, so freeing it here left
+        // the owner dangling (segfault on reuse). The box leaks
+        // instead; destructors above still run for owned locals.
+        let shared_handle = match ty {
+            Type::Fn(_, _, _) | Type::Dyn(_, _) => true,
+            Type::Named(name) => {
+                self.checker.classes.contains_key(name)
+                    || self
+                        .checker
+                        .classes
+                        .contains_key(&crate::checker::Checker::base_owner_name(name))
+            }
+            _ => false,
+        };
+        if !shared_handle {
+            self.emit(Inst::DropLocal(id, ty.clone()));
+        }
     }
 
     /// `Generator::close` on a box temp: idempotent. The first
@@ -2127,12 +2151,16 @@ impl<'a> Lower<'a> {
                 let final_ty = declared.unwrap_or(got);
                 let id = self.new_local(final_ty.clone());
                 self.emit(Inst::StoreLocal(id, temp));
+                // Closure57-a: a shared handle (class/fn/dyn read
+                // out of a list/field) is not owned by this
+                // binding; dropping it freed the owner's box.
+                let shared = self.shared_temps.contains(&temp);
                 self.scopes.last_mut().unwrap().insert(
                     name.clone(),
                     LocalInfo {
                         id,
                         moved: false,
-                        drop_owned: !matches!(final_ty, Type::Ref(_, _)),
+                        drop_owned: !shared && !matches!(final_ty, Type::Ref(_, _)),
                         ty: final_ty,
                     },
                 );
@@ -2547,6 +2575,18 @@ impl<'a> Lower<'a> {
                         vec![iter_t, idx_t2],
                         elem_ty.clone(),
                     ));
+                    // Closure57-a: non-Copy elements are deep-cloned
+                    // like an index read, so the body owns its copy
+                    // (mutating/moving it cannot disturb the
+                    // collection, which stays reusable). Shared
+                    // handles (class/fn/dyn) keep identity and are
+                    // not dropped. String bytes are Copy Ints.
+                    let elem_t = if is_string {
+                        elem_t
+                    } else {
+                        self.clone_owned(elem_t, &elem_ty, crate::diag::Span::default())
+                    };
+                    let shared = self.shared_temps.contains(&elem_t);
                     let elem_id = self.new_local(elem_ty.clone());
                     self.emit(Inst::StoreLocal(elem_id, elem_t));
                     self.scopes.push(HashMap::new());
@@ -2556,7 +2596,7 @@ impl<'a> Lower<'a> {
                             id: elem_id,
                             ty: elem_ty,
                             moved: false,
-                            drop_owned: false,
+                            drop_owned: !shared,
                         },
                     );
                     self.loops.push((
@@ -6683,9 +6723,21 @@ impl<'a> Lower<'a> {
                     ));
                     out
                 }
-                None => t,
+                // Closure57-a: class/actor/channel handles keep
+                // identity; the reader shares the owner's box
+                // and must not drop it.
+                None => {
+                    self.shared_temps.insert(t);
+                    t
+                }
             },
-            _ => t,
+            // Closure57-a: fn/dyn/param handles likewise share.
+            _ => {
+                if !self.checker.is_copy(ty) {
+                    self.shared_temps.insert(t);
+                }
+                t
+            }
         }
     }
 

@@ -12757,13 +12757,35 @@ fn derive_unsupported(span: Span, derive: &str, what: &str, ty: &TypeExpr) -> Di
     )
 }
 
-fn is_primitive(ty: &TypeExpr) -> bool {
-    matches!(ty, TypeExpr::Named(n, _) if ["Int", "Int8", "Int16", "Int32", "Int64", "Byte", "UInt8", "UInt16", "UInt32", "UInt64", "Int128", "UInt128", "Float", "Float16", "Float32", "Float64", "Bool", "Char"].contains(&n.as_str()))
+/// Closure57-a: `Array<T, N>` rides as Generic("Array", [T,
+/// $constN]); derive treats it like a fixed-length list.
+fn array_parts(ty: &TypeExpr) -> Option<(&TypeExpr, usize)> {
+    match ty {
+        TypeExpr::Generic(name, args, _) if name == "Array" && args.len() == 2 => match &args[1] {
+            TypeExpr::Named(n, _) => n
+                .strip_prefix("$const")
+                .and_then(|d| d.parse::<usize>().ok())
+                .map(|count| (&args[0], count)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn is_dyn(ty: &TypeExpr) -> bool {
+    matches!(ty, TypeExpr::Generic(name, _, _) if name == "$dyn")
 }
 
 /// Expression rendering `value` (of type `ty`) for `@derive(Debug)`.
 /// `value` must be a pure place expression: it may be duplicated.
 fn debug_value(value: Expr, ty: &TypeExpr, span: Span, what: &str, depth: usize) -> PResult<Expr> {
+    if is_dyn(ty) {
+        return Err(derive_unsupported(span, "Debug", what, ty));
+    }
+    if let Some((inner, _)) = array_parts(ty) {
+        let list_ty = TypeExpr::List(Box::new(inner.clone()), span);
+        return debug_value(value, &list_ty, span, what, depth);
+    }
     let i_name = format!("$i{depth}");
     let out_name = format!("$out{depth}");
     let v_name = format!("$v{depth}");
@@ -12779,17 +12801,10 @@ fn debug_value(value: Expr, ty: &TypeExpr, span: Span, what: &str, depth: usize)
             Ok(call_ex(name_ex("to_string", span), vec![value], span))
         }
         TypeExpr::Named(_, _) => Ok(method_ex(value, "debug", Vec::new(), span)),
-        TypeExpr::Option(inner, _) if is_primitive(inner) => {
+        TypeExpr::Option(inner, _) => {
+            let inner_debug = debug_value(name_ex(&v_name, span), inner, span, what, depth + 1)?;
             let some = concat_ex(
-                vec![
-                    str_ex("Some(", span),
-                    call_ex(
-                        name_ex("to_string", span),
-                        vec![name_ex(&v_name, span)],
-                        span,
-                    ),
-                    str_ex(")", span),
-                ],
+                vec![str_ex("Some(", span), inner_debug, str_ex(")", span)],
                 span,
             );
             Ok(ex(
@@ -12927,18 +12942,16 @@ fn debug_value(value: Expr, ty: &TypeExpr, span: Span, what: &str, depth: usize)
             parts.push(str_ex(")", span));
             Ok(concat_ex(parts, span))
         }
-        TypeExpr::Result(ok, err, _) if is_primitive(ok) && is_primitive(err) => {
-            let arm = |variant: &str, label: &str| Arm {
+        TypeExpr::Result(ok, err, _) => {
+            let ok_debug = debug_value(name_ex(&v_name, span), ok, span, what, depth + 1)?;
+            let err_debug = debug_value(name_ex(&v_name, span), err, span, what, depth + 1)?;
+            let arm = |variant: &str, rendered: Expr| Arm {
                 pattern: Pattern::Variant(variant.to_string(), vec![v_name.clone()]),
                 guard: None,
                 body: ArmBody::Expr(concat_ex(
                     vec![
-                        str_ex(&format!("{label}("), span),
-                        call_ex(
-                            name_ex("to_string", span),
-                            vec![name_ex(&v_name, span)],
-                            span,
-                        ),
+                        str_ex(&format!("{variant}("), span),
+                        rendered,
                         str_ex(")", span),
                     ],
                     span,
@@ -12946,7 +12959,10 @@ fn debug_value(value: Expr, ty: &TypeExpr, span: Span, what: &str, depth: usize)
                 span,
             };
             Ok(ex(
-                ExprKind::Match(Box::new(value), vec![arm("Ok", "Ok"), arm("Err", "Err")]),
+                ExprKind::Match(
+                    Box::new(value),
+                    vec![arm("Ok", ok_debug), arm("Err", err_debug)],
+                ),
                 span,
             ))
         }
@@ -12964,6 +12980,13 @@ fn eq_value(
     what: &str,
     depth: usize,
 ) -> PResult<Expr> {
+    if is_dyn(ty) {
+        return Err(derive_unsupported(span, "Eq", what, ty));
+    }
+    if let Some((inner, _)) = array_parts(ty) {
+        let list_ty = TypeExpr::List(Box::new(inner.clone()), span);
+        return eq_value(a, b, &list_ty, span, what, depth);
+    }
     let i_name = format!("$i{depth}");
     let ok_name = format!("$ok{depth}");
     let a_name = format!("$a{depth}");
@@ -12988,7 +13011,15 @@ fn eq_value(
             vec![ex(ExprKind::Unary(UnOp::Ref, Box::new(b)), span)],
             span,
         )),
-        TypeExpr::Option(inner, _) if is_primitive(inner) => {
+        TypeExpr::Option(inner, _) => {
+            let inner_eq = eq_value(
+                name_ex(&a_name, span),
+                name_ex(&b_name, span),
+                inner,
+                span,
+                what,
+                depth + 1,
+            )?;
             // match a { Some(x) => match b { Some(y) => x == y, _ => false },
             //           None => match b { None => true, _ => false } }
             // `b` is a pure place expression, so evaluating it in
@@ -13001,14 +13032,7 @@ fn eq_value(
                         Arm {
                             pattern: Pattern::Variant("Some".to_string(), vec![b_name.clone()]),
                             guard: None,
-                            body: ArmBody::Expr(ex(
-                                ExprKind::Binary(
-                                    BinOp::Eq,
-                                    Box::new(name_ex(&a_name, span)),
-                                    Box::new(name_ex(&b_name, span)),
-                                ),
-                                span,
-                            )),
+                            body: ArmBody::Expr(inner_eq),
                             span,
                         },
                         Arm {
@@ -13173,9 +13197,25 @@ fn eq_value(
             }
             Ok(body)
         }
-        TypeExpr::Result(ok, err, _) if is_primitive(ok) && is_primitive(err) => {
+        TypeExpr::Result(ok, err, _) => {
+            let ok_eq = eq_value(
+                name_ex(&a_name, span),
+                name_ex(&b_name, span),
+                ok,
+                span,
+                what,
+                depth + 1,
+            )?;
+            let err_eq = eq_value(
+                name_ex(&a_name, span),
+                name_ex(&b_name, span),
+                err,
+                span,
+                what,
+                depth + 1,
+            )?;
             let b_again = b.clone();
-            let arm = |variant: &str, other: Expr| Arm {
+            let arm = |variant: &str, other: Expr, rendered: Expr| Arm {
                 pattern: Pattern::Variant(variant.to_string(), vec![a_name.clone()]),
                 guard: None,
                 body: ArmBody::Expr(ex(
@@ -13188,14 +13228,7 @@ fn eq_value(
                                     vec![b_name.clone()],
                                 ),
                                 guard: None,
-                                body: ArmBody::Expr(ex(
-                                    ExprKind::Binary(
-                                        BinOp::Eq,
-                                        Box::new(name_ex(&a_name, span)),
-                                        Box::new(name_ex(&b_name, span)),
-                                    ),
-                                    span,
-                                )),
+                                body: ArmBody::Expr(rendered),
                                 span,
                             },
                             Arm {
@@ -13211,7 +13244,10 @@ fn eq_value(
                 span,
             };
             Ok(ex(
-                ExprKind::Match(Box::new(a), vec![arm("Ok", b), arm("Err", b_again)]),
+                ExprKind::Match(
+                    Box::new(a),
+                    vec![arm("Ok", b, ok_eq), arm("Err", b_again, err_eq)],
+                ),
                 span,
             ))
         }
@@ -13223,6 +13259,28 @@ fn eq_value(
 /// `ty`) for `@derive(Clone)`. `value` must be a pure place
 /// expression: it may be duplicated.
 fn clone_value(value: Expr, ty: &TypeExpr, span: Span, what: &str, depth: usize) -> PResult<Expr> {
+    if is_dyn(ty) {
+        return Err(derive_unsupported(span, "Clone", what, ty));
+    }
+    if let Some((inner, count)) = array_parts(ty) {
+        let mut items = Vec::new();
+        for i in 0..count {
+            items.push(clone_value(
+                ex(
+                    ExprKind::Index(
+                        Box::new(value.clone()),
+                        Box::new(ex(ExprKind::Int(i as i64), span)),
+                    ),
+                    span,
+                ),
+                inner,
+                span,
+                what,
+                depth + 1,
+            )?);
+        }
+        return Ok(ex(ExprKind::ListLit(items), span));
+    }
     let i_name = format!("$i{depth}");
     let out_name = format!("$out{depth}");
     let v_name = format!("$v{depth}");
@@ -13335,7 +13393,7 @@ fn clone_value(value: Expr, ty: &TypeExpr, span: Span, what: &str, depth: usize)
             };
             Ok(ex(ExprKind::Block(body), span))
         }
-        TypeExpr::Option(inner, _) if is_primitive(inner) => {
+        TypeExpr::Option(inner, _) => {
             // Closure50-a: the binding is `&Int128` for a
             // non-Copy wide payload (match ergonomics through
             // `&Self`); clone the inner value instead of
@@ -13390,7 +13448,7 @@ fn clone_value(value: Expr, ty: &TypeExpr, span: Span, what: &str, depth: usize)
             }
             Ok(ex(ExprKind::TupleLit(items), span))
         }
-        TypeExpr::Result(ok, err, _) if is_primitive(ok) && is_primitive(err) => {
+        TypeExpr::Result(ok, err, _) => {
             // Closure50-a: clone the payload (see Option above).
             let ok_clone = clone_value(name_ex(&v_name, span), ok, span, what, depth + 1)?;
             let err_clone = clone_value(name_ex(&v_name, span), err, span, what, depth + 1)?;
@@ -13421,6 +13479,16 @@ fn clone_value(value: Expr, ty: &TypeExpr, span: Span, what: &str, depth: usize)
 
 /// Zero value of `ty` for `@derive(Default)`.
 fn default_value(ty: &TypeExpr, span: Span, what: &str) -> PResult<Expr> {
+    if is_dyn(ty) {
+        return Err(derive_unsupported(span, "Default", what, ty));
+    }
+    if let Some((inner, count)) = array_parts(ty) {
+        let mut items = Vec::new();
+        for _ in 0..count {
+            items.push(default_value(inner, span, what)?);
+        }
+        return Ok(ex(ExprKind::ListLit(items), span));
+    }
     match ty {
         TypeExpr::Named(n, _) => match n.as_str() {
             "Int" | "Int64" => Ok(ex(ExprKind::Int(0), span)),
@@ -15179,29 +15247,12 @@ fn derive_items_enum(decl: &EnumDecl, anns: &[Annotation]) -> PResult<Vec<Item>>
         ));
     }
     let span = decl.span;
-    // Payload bindings come out of a borrowed scrutinee, so only
-    // Copy payloads (Int/Float/Bool) can be derived; anything else
-    // is rejected here instead of failing inside generated code.
-    for derive in &names {
-        if derive == "Default" || derive == "Serialize" || derive == "Deserialize" {
-            continue;
-        }
-        for (vname, payload, _) in &decl.variants {
-            for ty in payload {
-                if !is_primitive(ty) {
-                    return Err(Diagnostic::new(
-                        span,
-                        "E205",
-                        format!(
-                            "`@derive({derive})` on enum `{}` does not support variant `{vname}` with a {} payload (only Int/Float/Bool payloads); write the method manually",
-                            decl.name,
-                            ty_display(ty)
-                        ),
-                    ));
-                }
-            }
-        }
-    }
+    // Closure57-a: payload bindings come out of a borrowed
+    // scrutinee as `&T`; Debug/Eq/Clone recurse through
+    // debug_value/eq_value/clone_value, so heap payloads
+    // (String, List, Option, struct, Array, ...) derive like
+    // struct fields. Unsupported payloads (fn/dyn/ref) still
+    // draw the clean E205 from those helpers.
     let bindings = |payload: &[TypeExpr], prefix: &str| -> Vec<String> {
         (0..payload.len())
             .map(|i| format!("${prefix}{i}"))
@@ -15226,11 +15277,13 @@ fn derive_items_enum(decl: &EnumDecl, anns: &[Annotation]) -> PResult<Vec<Item>>
                             if i > 0 {
                                 parts.push(str_ex(", ", span));
                             }
-                            parts.push(call_ex(
-                                name_ex("to_string", span),
-                                vec![name_ex(bind, span)],
+                            parts.push(debug_value(
+                                name_ex(bind, span),
+                                &payload[i],
                                 span,
-                            ));
+                                &format!("variant `{vname}` payload"),
+                                0,
+                            )?);
                         }
                         parts.push(str_ex(")", span));
                         concat_ex(parts, span)
@@ -15255,20 +15308,17 @@ fn derive_items_enum(decl: &EnumDecl, anns: &[Annotation]) -> PResult<Vec<Item>>
                 for (vname, payload, _) in &decl.variants {
                     let binds = bindings(payload, "a");
                     let mut cmp = ex(ExprKind::Bool(true), span);
-                    for (i, _) in payload.iter().enumerate() {
+                    for (i, pty) in payload.iter().enumerate() {
+                        let one = eq_value(
+                            name_ex(&format!("$a{i}"), span),
+                            name_ex(&format!("$b{i}"), span),
+                            pty,
+                            span,
+                            &format!("variant `{vname}` payload"),
+                            0,
+                        )?;
                         cmp = ex(
-                            ExprKind::Binary(
-                                BinOp::And,
-                                Box::new(cmp),
-                                Box::new(ex(
-                                    ExprKind::Binary(
-                                        BinOp::Eq,
-                                        Box::new(name_ex(&format!("$a{i}"), span)),
-                                        Box::new(name_ex(&format!("$b{i}"), span)),
-                                    ),
-                                    span,
-                                )),
-                            ),
+                            ExprKind::Binary(BinOp::And, Box::new(cmp), Box::new(one)),
                             span,
                         );
                     }
