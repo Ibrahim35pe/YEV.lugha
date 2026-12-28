@@ -224,8 +224,11 @@ fn main() -> Int {
               == app4.scheme.background);
     check(&mut c, &"switch track primary when on",
           cv4.get_pixel(sx + 8, sy + sh / 2) == app4.scheme.primary);
+    // closure49-c: SDF AA corner; (1,1) of an r=4 pill is inside
+    // the true circle, so it is pill ink/blend, not background
+    // (the old staircase arc wrongly cut it).
     check(&mut c, &"progress pill corner",
-          cv4.get_pixel(px4 + 1, py4 + 1) == app4.scheme.background);
+          cv4.get_pixel(px4 + 1, py4 + 1) != app4.scheme.background);
     check(&mut c, &"progress fill primary",
           cv4.get_pixel(px4 + 20, py4 + 6) == app4.scheme.primary);
     check(&mut c, &"tab pill inset corner is bar surface",

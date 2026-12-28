@@ -1483,6 +1483,13 @@ yev_gc_alloc_core:
     push r9
     push r10
     push r11
+    # closure49-d: reject absurd sizes before the round-up
+    # wraps (negative/huge size -> tiny block -> heap
+    # corruption). 2^42 is far above any single YEV object.
+    mov rax, 1
+    shl rax, 42
+    cmp rdi, rax
+    ja .Laz_oom
     mov rbx, rdi
     add rbx, 15
     and rbx, -16
@@ -1974,6 +1981,10 @@ yev_rt_string_from:
     push r13
     mov rbx, rdi
     mov r12, rsi
+    # closure49-d: negative length -> clean OOM, not a
+    # huge-size_t memcpy into a tiny block.
+    test r12, r12
+    js .Laz_oom
     mov edi, 24
     call yev_rt_alloc_zero
     mov r13, rax
@@ -4068,10 +4079,12 @@ yev_rt_spawn_float:
     mov r12, rax
     mov [r12 + 16], rbx
     mov [r12 + 24], r14
-    # mmap 1 MiB thread stack
+    # mmap 8 MiB thread stack (closure49 merge: spawned
+    # tasks recursed into SIGSEGV at ~1 MiB while the main
+    # thread had 8 MiB; virtual only, pages fault in on use)
     mov rax, 9
     xor edi, edi
-    mov rsi, 1048576
+    mov rsi, 8388608
     mov rdx, 3
     mov r10, 34
     mov r8, -1
@@ -4079,7 +4092,7 @@ yev_rt_spawn_float:
     syscall
     cmp rax, -4095
     jae .Lw6_spawn_fail
-    lea r13, [rax + 1048576]
+    lea r13, [rax + 8388608]
     mov [r13 - 8], rbx
     mov [r13 - 16], r12
     # clone(CLONE_VM|FS|FILES|SIGHAND|THREAD|SYSVSEM, stack_top, 0, 0, 0)
