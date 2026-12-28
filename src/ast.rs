@@ -210,6 +210,72 @@ pub fn map_bound_assoc_types(part: &str, f: &mut dyn FnMut(&mut TypeExpr)) -> St
     format!("{trait_use}#{}", rendered.join(";"))
 }
 
+/// Display form of an encoded trait use (`Conv$Int` ->
+/// `Conv<Int>`, `Conv$List$Int` -> `Conv<List<Int>>`).
+/// The encoding is lossy for nested user generics (their
+/// arity is not recorded), so those decode flat, as the
+/// associated-binding display already did; a plain or
+/// scope-renamed name displays as written/base name.
+/// Closure54-a: bound/dyn/implements diagnostics printed
+/// the raw encoding (`unknown trait \`List$Int\``).
+pub fn display_trait_use(name: &str) -> String {
+    fn decode(segs: &[&str], pos: &mut usize) -> String {
+        let Some(head) = segs.get(*pos) else {
+            return "?".to_string();
+        };
+        *pos += 1;
+        let arity = match *head {
+            "List" | "Option" | "Ref" => 1,
+            "Result" => 2,
+            _ => 0,
+        };
+        if arity == 0 || *pos >= segs.len() {
+            return head.to_string();
+        }
+        let mut args = Vec::new();
+        for _ in 0..arity {
+            if *pos < segs.len() {
+                args.push(decode(segs, pos));
+            }
+        }
+        format!("{head}<{}>", args.join(", "))
+    }
+    // A scope-renamed declaration (`$scope$<hash>$Clone`,
+    // optionally with encoded arguments after the base
+    // name) displays under its written name.
+    let name = match name.strip_prefix("$scope$") {
+        Some(rest) => match rest.split_once('$') {
+            Some((hash, base))
+                if hash.len() == 16 && hash.chars().all(|c| c.is_ascii_hexdigit()) =>
+            {
+                base
+            }
+            _ => name,
+        },
+        None => name,
+    };
+    if !name.contains('$') || name.starts_with('$') {
+        return name.to_string();
+    }
+    let segs: Vec<&str> = name.split('$').collect();
+    let mut pos = 0;
+    let head = decode(&segs, &mut pos);
+    if pos >= segs.len() {
+        return head;
+    }
+    // Remaining segments are the trait's own type
+    // arguments (`Conv$Int$String` -> `Conv<Int, String>`),
+    // each decoded with the builtin arities above. When
+    // the head already consumed arguments it was a
+    // builtin generic used as a trait (`List$Int`), and
+    // there are no remaining segments.
+    let mut args = Vec::new();
+    while pos < segs.len() {
+        args.push(decode(&segs, &mut pos));
+    }
+    format!("{head}<{}>", args.join(", "))
+}
+
 /// Display form of a bound (`Iter<Item = Int> +
 /// Named`) for signatures in tools/LSP; a preserving
 /// parse already stores the display form.
@@ -272,21 +338,19 @@ pub fn display_bound(bound: &str) -> String {
             let trait_use = bound_part_trait(part);
             let binds = bound_assoc_bindings(part);
             if binds.is_empty() {
-                trait_use.to_string()
+                display_trait_use(trait_use)
             } else {
                 // `Conv$Int` + bindings displays as
-                // `Conv<Int, Out = String>`; the encoded
-                // argument split is the pre-existing
-                // display approximation for trait uses.
-                let mut segs = trait_use.split('$');
-                let base = segs.next().unwrap_or(trait_use);
-                let mut inside: Vec<String> = segs.map(str::to_string).collect();
-                inside.extend(
-                    binds
-                        .iter()
-                        .map(|(aname, aty)| format!("{aname} = {}", ty(aty))),
-                );
-                format!("{base}<{}>", inside.join(", "))
+                // `Conv<Int, Out = String>`.
+                let shown = display_trait_use(trait_use);
+                let binds: Vec<String> = binds
+                    .iter()
+                    .map(|(aname, aty)| format!("{aname} = {}", ty(aty)))
+                    .collect();
+                match shown.strip_suffix('>') {
+                    Some(head) => format!("{head}, {}>", binds.join(", ")),
+                    None => format!("{shown}<{}>", binds.join(", ")),
+                }
             }
         })
         .collect::<Vec<_>>()
@@ -645,6 +709,27 @@ pub struct ImplDecl {
     /// Associated type assignments (`type Item = Int;`)
     /// in a trait implementation.
     pub assoc_types: Vec<(String, TypeExpr, Span)>,
+    /// Type arguments written after the owner type
+    /// (`impl Box<T>`, `impl Tr for List<T>`,
+    /// `extension Box<T: Clone>`), as written. The parser
+    /// used to discard them, so a specialization-looking
+    /// header (`impl Tr for List<String>`) silently
+    /// applied to every `List`, and unknown/concrete/
+    /// nested arguments were never diagnosed; the checker
+    /// now requires them to repeat the owner's parameters
+    /// (closure54-a). Empty when none were written.
+    pub type_args: Vec<TypeExpr>,
+    /// Bounds written on those arguments
+    /// (`extension Box<T: Clone>`), parallel to
+    /// `type_args`; empty for a plain `impl`.
+    pub type_arg_bounds: Vec<Option<String>>,
+    /// Type arguments written after the trait name
+    /// (`impl Conv<Int> for S`), as written; empty for a
+    /// non-generic trait or an inherent impl. The
+    /// `$`-encoded `trait_name` is lossy for some types,
+    /// so trait default-method synthesis (closure55-a)
+    /// substitutes from these instead.
+    pub trait_args: Vec<TypeExpr>,
 }
 
 #[derive(Clone, Debug)]
@@ -708,10 +793,21 @@ pub struct TraitMethod {
     pub span: Span,
     pub params: Vec<(String, TypeExpr, Span)>,
     pub ret: TypeExpr,
-    /// Contract clauses as written; formatter only (a normal
-    /// parse registers them for inheritance instead).
+    /// Contract clauses as written. A normal parse also
+    /// registers them for inheritance; they stay recorded
+    /// here so a default method's synthesized copy can be
+    /// contract-wrapped per impl (closure55-a).
     pub requires: Vec<Expr>,
     pub ensures: Vec<Expr>,
+    /// Default method body (`fn greet(...) -> String {
+    /// ... }` in a trait; closure55-a). `None` for a
+    /// required method ending in `;`. In a normal parse
+    /// the body is synthesized into every `impl` of the
+    /// trait that does not provide the method itself, so
+    /// checking, dyn dispatch and codegen see an ordinary
+    /// impl method; a source-preserving parse keeps it
+    /// here for the formatter.
+    pub body: Option<Block>,
 }
 
 #[derive(Clone, Debug)]
