@@ -226,10 +226,12 @@ fn main() -> Int {
         # initial, final, isolated (reh is right-joining)
         "exta_reh_forms": "2,1,0,",
         "mark_forms": "2,0,1,",
-        "hamza_forms": "2,0,1,",
+        # closure60-c correction: U+0674 is a non-joining
+        # letter (Lo/U), not a transparent mark.
+        "hamza_forms": "0,0,0,",
         "bidi_08ca": "5",
         "bidi_08e2": "4",
-        "bidi_0674": "5",
+        "bidi_0674": "2",  # AL, closure60-c correction
         "step_start_0": "1000",
         "steps1_start_0": "1000",
         "step_end_0": "0",

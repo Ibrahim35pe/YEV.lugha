@@ -328,14 +328,17 @@ DIAGNOSTICS = [
     ("constructor value needs expected fn type",
      "fn main() -> Int { let f = Option::Some; return 0; }",
      "constructor `Option::Some` used as a value needs an expected fn type", 1),
-    ("builtin method value",
-     "fn main() -> Int { var s = \"hi\"; let f = s.len; return 0; }",
-     "builtin method `len` cannot be used as a value yet", 1),
-    ("owning-self method value",
-     "struct P { x: Int } impl P { fn consume(self: Self) -> Int "
-     "{ return self.x; } } "
-     "fn main() -> Int { var p = P { x: 1 }; let f = p.consume; return 0; }",
-     "takes `self` by value, so it cannot be bound as a value", 1),
+    # Closure60-a: builtin and owning-self method values
+    # bind now; a consuming builtin (`join`) still cannot.
+    ("consuming builtin method value",
+     "async fn work() -> Int { return 1; } "
+     "fn main() -> Int { let t = work(); let f = t.join; return 0; }",
+     "`join` consumes the task, so it cannot be bound as a value", 1),
+    ("variadic associated function value",
+     "struct P { x: Int } impl P { fn of(xs: ...Int) -> P "
+     "{ return P { x: 1 }; } } "
+     "fn main() -> Int { let f = P::of; return 0; }",
+     "variadic associated function `P::of` cannot be used as a value yet", 1),
     ("generic method value needs expected fn type",
      "struct P { x: Int } impl P { fn wrap<T>(self: &Self, v: T) -> T "
      "{ return v; } } "
@@ -347,11 +350,13 @@ DIAGNOSTICS = [
      "fn show(self: &Self, s: String) -> String { return \"s\"; } } "
      "fn main() -> Int { var p = P { x: 1 }; let f = p.show; return 0; }",
      "overloaded method `show` used as a value needs an expected fn type", 1),
-    ("async method value",
-     "struct P { x: Int } impl P { async fn get(self: Self) -> Int "
+    # Closure60-a: async/owning-self method values bind now;
+    # a variadic method still cannot (no variadic fn type).
+    ("variadic method value",
+     "struct P { x: Int } impl P { fn sum(self: &Self, xs: ...Int) -> Int "
      "{ return self.x; } } "
-     "fn main() -> Int { var p = P { x: 1 }; let f = p.get; return 0; }",
-     "async method `get` cannot be used as a value yet", 1),
+     "fn main() -> Int { var p = P { x: 1 }; let f = p.sum; return 0; }",
+     "variadic method `sum` cannot be used as a value yet", 1),
     ("method through qualified name",
      "struct P { x: Int } impl P { fn get(self: &Self) -> Int "
      "{ return self.x; } } "

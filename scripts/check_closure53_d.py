@@ -127,7 +127,9 @@ check("a11y tree dup/cycle/clamp/index/locale",
       # below and in check_closure55_d.py.
       and "java.util.Set<Integer> proven" in tree
       and "clamp(node.x, -100000, 100000)" in tree
-      and "Locale.ROOT" in tree
+      # closure60-d: locale-independent regionMatches
+      # replaced Locale.ROOT lowercasing (allocations)
+      and "regionMatches(true" in tree
       and "tree.nodes.size() >= 8192" in tree)
 check("providers honour projection",
       # closure54-d sanitises empty/null projections
@@ -180,6 +182,7 @@ def transform(src, app_id, scheme, display):
         ("yevtasks://app", f"{scheme}://app"),
         ("yev_tasks_backup", f"{scheme}_backup"),
         ("yev_tasks_state.txt", "yev_state.txt"),
+        ("yev-tasks.txt", f"{scheme}.txt"),
         ("yev_tasks.yev", "main.yev"),
         ('"/tasks/open"', '"/open"'),
         ('"/tasks/done"', '"/done"'),

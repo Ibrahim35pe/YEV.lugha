@@ -220,19 +220,19 @@ kept b
 3
 4
 5
-Bag { o: Some(hi), r: Err([1, 2]), a: [4, 5, 6], inner: Some(Inner { x: 7, s: in }), nested: [Some(n), None] }
+Bag { o: Some("hi"), r: Err([1, 2]), a: [4, 5, 6], inner: Some(Inner { x: 7, s: "in" }), nested: [Some("n"), None] }
 true
 false
 4
-Inner { x: 0, s:  }
-Wrap(Some(Inner { x: 3, s: e }))
+Inner { x: 0, s: "" }
+Wrap(Some(Inner { x: 3, s: "e" }))
 true
-Note(hello)
+Note("hello")
 Scores([8, 9])
-Pair(p, 5)
+Pair("p", 5)
 true
 false
-Note()
+Note("")
 """
 
 DIAGNOSTICS = [

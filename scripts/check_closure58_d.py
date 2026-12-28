@@ -91,8 +91,10 @@ check("a11y change destroyed checks",
       "if (destroyed || a11yChangePending" in activity
       and "if (destroyed || a11yHost == null)" in activity)
 check("import/export OOM named outcome",
-      "catch (OutOfMemoryError e)" in activity
-      and "| OutOfMemoryError e)" in activity)
+      # closure61-d: export OOM got its own catch
+      # (TOO_BIG, matching import) instead of the
+      # combined IOException|Runtime|OOM catch.
+      activity.count("catch (OutOfMemoryError e)") >= 2)
 
 # 4. Launcher forwarding.
 check("launcher forwards action/data/type/categories/grants",
@@ -136,6 +138,7 @@ def transform(src, app_id, scheme, display):
         ("yevtasks://app", f"{scheme}://app"),
         ("yev_tasks_backup", f"{scheme}_backup"),
         ("yev_tasks_state.txt", "yev_state.txt"),
+        ("yev-tasks.txt", f"{scheme}.txt"),
         ("yev_tasks.yev", "main.yev"),
         ('"/tasks/open"', '"/open"'),
         ('"/tasks/done"', '"/done"'),

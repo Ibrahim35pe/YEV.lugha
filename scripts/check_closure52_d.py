@@ -134,7 +134,8 @@ check("bluetooth/nfc/vibrate/video guards",
       and "OUT_PERMISSION_DENIED" in hw
       and "Activity not resumed: enableReaderMode" in hw
       and "amplitude > 255" in hw
-      and "bitRate <= 0 || frameRate <= 0" in hw)
+      # closure60-d widened the video guard with caps
+      and "bitRate <= 0 || bitRate > 100000000" in hw)
 
 
 # App copies stay in template sync with the sources.
@@ -148,6 +149,7 @@ def transform(src, app_id, scheme, display):
         ("yevtasks://app", f"{scheme}://app"),
         ("yev_tasks_backup", f"{scheme}_backup"),
         ("yev_tasks_state.txt", "yev_state.txt"),
+        ("yev-tasks.txt", f"{scheme}.txt"),
         ("yev_tasks.yev", "main.yev"),
         ('"/tasks/open"', '"/open"'),
         ('"/tasks/done"', '"/done"'),

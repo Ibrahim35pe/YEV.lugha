@@ -282,7 +282,7 @@ DIAGNOSTICS = [
     ("generic fn as value",
      "fn id<T>(x: T) -> T { return x; } "
      "fn main() -> Int { let g = id; return 0; }",
-     "generic function `id` cannot be used as a value", 1),
+     "generic function `id` used as a value needs an expected fn type", 1),
     ("both sides need inference, no internal leak",
      "fn main() -> Int { println(to_string(Option::None == Option::None)); "
      "return 0; }",

@@ -135,7 +135,8 @@ check("already-granted records known state",
 # 4. A11y parse bounds.
 check("a11y parse line/line-length bounds",
       "++lines > 32768" in a11y
-      and "line.length() > 16384" in a11y)
+      and ("line.length() > 16384" in a11y
+           or "lineEnd - pos > 16384" in a11y))
 check("a11y host test bounds cases",
       "malformed flood bounded"
       in read("android/tests/YevA11yTreeTest.java")
@@ -165,6 +166,7 @@ def transform(src, app_id, scheme, display):
         ("yevtasks://app", f"{scheme}://app"),
         ("yev_tasks_backup", f"{scheme}_backup"),
         ("yev_tasks_state.txt", "yev_state.txt"),
+        ("yev-tasks.txt", f"{scheme}.txt"),
         ("yev_tasks.yev", "main.yev"),
         ('"/tasks/open"', '"/open"'),
         ('"/tasks/done"', '"/done"'),

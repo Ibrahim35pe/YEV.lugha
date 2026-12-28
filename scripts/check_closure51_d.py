@@ -149,6 +149,7 @@ def transform(src, app_id, scheme, display):
         ("yevtasks://app", f"{scheme}://app"),
         ("yev_tasks_backup", f"{scheme}_backup"),
         ("yev_tasks_state.txt", "yev_state.txt"),
+        ("yev-tasks.txt", f"{scheme}.txt"),
         ("yev_tasks.yev", "main.yev"),
         ('"/tasks/open"', '"/open"'),
         ('"/tasks/done"', '"/done"'),
