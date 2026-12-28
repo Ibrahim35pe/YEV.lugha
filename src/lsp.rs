@@ -690,6 +690,9 @@ const BUILTINS: &[&str] = &[
     "toUInt32",
     "toUInt64",
     "toFloat32",
+    "toInt128",
+    "toUInt128",
+    "toFloat16",
     "toChar",
     "to_string",
     "debug_render",
@@ -5972,8 +5975,8 @@ fn builtin_methods(type_name: &str) -> &'static [&'static str] {
         ],
         "Generator" => &["next", "take", "collect", "close", "is_closed"],
         "CancelToken" => &["cancel", "is_cancelled"],
-        "Int" | "Int8" | "Int16" | "Int32" | "Byte" | "UInt16" | "UInt32" | "UInt64" | "Float"
-        | "Float32" | "Char" => &[
+        "Int" | "Int8" | "Int16" | "Int32" | "Byte" | "UInt16" | "UInt32" | "UInt64" | "Int128"
+        | "UInt128" | "Float" | "Float16" | "Float32" | "Char" => &[
             "abs",
             "min",
             "max",
@@ -6010,9 +6013,12 @@ const BUILTIN_TYPES: &[&str] = &[
     "UInt16",
     "UInt32",
     "UInt64",
+    "Int128",
+    "UInt128",
     "Float",
     "Float64",
     "Float32",
+    "Float16",
     "Char",
     "Bool",
     "String",

@@ -430,20 +430,55 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                     let expr_span = Span::new(line, col);
                     let mut depth = 1usize;
                     let mut expr_src = String::new();
+                    // Closure50-a: braces inside a string, a
+                    // character/byte literal (`'}'`, `'"'`,
+                    // `'\u{7d}'`) or a comment (`/* } */`) in
+                    // the hole are not hole delimiters. The old
+                    // scanner tracked only strings, so those
+                    // valid holes died as "unterminated
+                    // interpolated string". YEV has no lifetime
+                    // syntax, so `'` in code always opens a
+                    // character literal.
                     let mut in_str = false;
+                    let mut in_char = false;
+                    let mut in_block_comment = false;
+                    let mut in_line_comment = false;
                     while i < chars.len() && depth > 0 {
                         let e = chars[i];
-                        if in_str {
+                        if in_str || in_char {
                             expr_src.push(adv!());
                             if e == '\\' && i < chars.len() {
                                 expr_src.push(adv!());
-                            } else if e == '"' {
+                            } else if in_str && e == '"' {
                                 in_str = false;
+                            } else if in_char && e == '\'' {
+                                in_char = false;
                             }
+                            continue;
+                        }
+                        if in_block_comment {
+                            expr_src.push(adv!());
+                            if e == '*' && i < chars.len() && chars[i] == '/' {
+                                expr_src.push(adv!());
+                                in_block_comment = false;
+                            }
+                            continue;
+                        }
+                        if in_line_comment {
+                            if e == '\n' {
+                                in_line_comment = false;
+                            }
+                            expr_src.push(adv!());
                             continue;
                         }
                         if e == '"' {
                             in_str = true;
+                        } else if e == '\'' {
+                            in_char = true;
+                        } else if e == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+                            in_block_comment = true;
+                        } else if e == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                            in_line_comment = true;
                         }
                         if e == '{' {
                             depth += 1;
