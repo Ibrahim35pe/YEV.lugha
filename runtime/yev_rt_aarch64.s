@@ -7,9 +7,22 @@ yev_rt_die:
     bl yev_rt_recover_panic_cstr
     ldr x0, [sp], 16
 yev_rt_die_fatal:
-    stp x29, x30, [sp, -16]!
+    stp x29, x30, [sp, -32]!
     mov x29, sp
-    mov x2, x0
+    str x19, [sp, 16]
+    mov x19, x0
+    // closure39-c: optional Android logcat sink. The bridge
+    // defines yev_rt_android_log_die; host builds leave the
+    // weak symbol NULL and only fprintf(stderr) runs, as
+    // before. On Android stderr is invisible, so without
+    // this a die/panic left no trace in logcat.
+    adrp x9, :got:yev_rt_android_log_die
+    ldr x9, [x9, :got_lo12:yev_rt_android_log_die]
+    cbz x9, .Ldie_no_android_log
+    mov x0, x19
+    blr x9
+.Ldie_no_android_log:
+    mov x2, x19
     adrp x1, .Lfmt_die
     add x1, x1, :lo12:.Lfmt_die
     adrp x0, :got:yev_rt_stderr_var
@@ -18,6 +31,8 @@ yev_rt_die_fatal:
     bl fprintf
     mov x0, 101
     bl exit
+    .weak yev_rt_android_log_die
+    .weak yev_rt_android_log_panic
 
 // ---- call-depth guard (closure17-e parity with x86-64) ----
 // Deep recursion dies cleanly with exit 101, no segfault.
@@ -25,7 +40,9 @@ yev_rt_die_fatal:
 // runtimes (threads share the counter, as there). Clobbers
 // only x9-x12, so argument registers x0-x7/d0-d7 and the
 // return registers x0/d0 survive; the die path branches
-// (never returns), so x30 needs no saving here.
+// (never returns). The safepoint call does return, so
+// x30 is saved/restored around that bl (closure39-b:
+// without it, ret jumped back into the restore sequence).
     .globl yev_rt_depth_enter
 yev_rt_depth_enter:
     adrp x9, yev_call_depth
@@ -42,15 +59,17 @@ yev_rt_depth_enter:
     add x9, x9, :lo12:yev_recover_pending
     ldr x10, [x9]
     cbz x10, .Ldepth_ret
-    stp x0, x1, [sp, -64]!
+    stp x0, x1, [sp, -80]!
     stp x2, x3, [sp, 16]
     stp x4, x5, [sp, 32]
     stp x6, x7, [sp, 48]
+    str x30, [sp, 64]
     bl yev_rt_recover_safepoint
+    ldr x30, [sp, 64]
     ldp x6, x7, [sp, 48]
     ldp x4, x5, [sp, 32]
     ldp x2, x3, [sp, 16]
-    ldp x0, x1, [sp], 64
+    ldp x0, x1, [sp], 80
 .Ldepth_ret:
     ret
 .Ldepth_die:
@@ -1001,6 +1020,9 @@ yev_gc_stw_handler:
 .Lgc_h_ret:
     ret
 
+yev_gc_stw_restorer:
+    mov x8, 139
+    svc 0
 yev_gc_install_handler:
     adrp x9, yev_gc_handler_ok
     ldr x9, [x9, :lo12:yev_gc_handler_ok]
@@ -1010,10 +1032,17 @@ yev_gc_install_handler:
     adrp x9, yev_gc_stw_handler
     add x9, x9, :lo12:yev_gc_stw_handler
     str x9, [sp, 16]
+    // SA_SIGINFO|SA_RESTORER|SA_RESTART (closure41): the
+    // old flags 0x10000004 lacked SA_RESTORER and the
+    // restorer field was NULL, so a parked thread had no
+    // rt_sigreturn trampoline to return through on device
+    // (x86-64 twin and yev_recover_install both set it).
     movz x9, 4
-    movk x9, 0x1000, lsl 16
+    movk x9, 0x1400, lsl 16
     str x9, [sp, 24]
-    str xzr, [sp, 32]
+    adrp x9, yev_gc_stw_restorer
+    add x9, x9, :lo12:yev_gc_stw_restorer
+    str x9, [sp, 32]
     str xzr, [sp, 40]
     mov x0, 12
     add x1, sp, 16
@@ -1042,15 +1071,49 @@ yev_gc_install_handler:
 // x0 = stack_top, x1 = root, x2 = completes a spawn.
 // Caller holds the allocator lock.
 yev_gc_register_locked:
-    stp x29, x30, [sp, -48]!
+    stp x29, x30, [sp, -64]!
     mov x29, sp
     str x19, [sp, 16]
     str x20, [sp, 24]
     str x21, [sp, 32]
+    str x22, [sp, 40]
     mov x19, x0
     mov x20, x1
     mov x21, x2
     bl yev_gc_install_handler
+    mov x8, 178
+    svc 0
+    mov x22, x0
+    // Idempotent per thread (closure38-e): an embedded host
+    // (Android bridge) re-registers its main thread on
+    // activity recreation. A duplicate slot for one tid
+    // would never park (the handler parks the first match),
+    // so the collector would time out and disable GC.
+    adrp x9, yev_gc_threads
+    add x9, x9, :lo12:yev_gc_threads
+    mov x10, 0
+.Lgc_reg_existing:
+    cmp x10, 128
+    b.hs .Lgc_reg_scan
+    ldr x11, [x9, 8]
+    cmp x11, x22
+    b.ne .Lgc_reg_existing_next
+    ldr x11, [x9]
+    cmp x11, 2
+    b.eq .Lgc_reg_update
+    cmp x11, 3
+    b.eq .Lgc_reg_update
+    cmp x11, 5
+    b.eq .Lgc_reg_use
+.Lgc_reg_existing_next:
+    add x9, x9, 320
+    add x10, x10, 1
+    b .Lgc_reg_existing
+.Lgc_reg_update:
+    str x19, [x9, 16]
+    str x20, [x9, 32]
+    b .Lgc_reg_done
+.Lgc_reg_scan:
     adrp x9, yev_gc_threads
     add x9, x9, :lo12:yev_gc_threads
     mov x10, 0
@@ -1068,10 +1131,8 @@ yev_gc_register_locked:
     str x19, [x9, 16]
     str x20, [x9, 32]
     str xzr, [x9, 24]
+    str x22, [x9, 8]
     mov x19, x9
-    mov x8, 178
-    svc 0
-    str x0, [x19, 8]
     mov x10, 2
 .Lgc_reg_state:
     ldaxr x11, [x19]
@@ -1095,7 +1156,8 @@ yev_gc_register_locked:
     ldr x19, [sp, 16]
     ldr x20, [sp, 24]
     ldr x21, [sp, 32]
-    ldp x29, x30, [sp], 48
+    ldr x22, [sp, 40]
+    ldp x29, x30, [sp], 64
     ret
 
     .globl yev_gc_init_main
@@ -1195,6 +1257,7 @@ yev_gc_thread_clear:
     mov x29, sp
     str x19, [sp, 16]
     str x20, [sp, 24]
+    str x21, [sp, 32]
     mov x19, x0
     bl yev_gc_lock
     adrp x20, yev_gc_threads
@@ -1221,6 +1284,7 @@ yev_gc_thread_clear:
     bl yev_gc_unlock
     ldr x19, [sp, 16]
     ldr x20, [sp, 24]
+    ldr x21, [sp, 32]
     ldp x29, x30, [sp], 48
     ret
 
@@ -1470,7 +1534,8 @@ yev_gc_flush_free:
     ret
 
 // Conservative mark-sweep. Caller holds the lock.
-// Preserves x19-x28.
+// Preserves x19-x28 and never touches x18 (the Android
+// platform/shadow-call-stack register; closure39-b).
 yev_gc_collect:
     adrp x9, yev_gc_disabled
     ldr x9, [x9, :lo12:yev_gc_disabled]
@@ -1536,6 +1601,53 @@ yev_gc_collect:
 .Lgc_have_stack:
     bl yev_gc_stop_world
     cbz x0, .Lgc_skip
+    // closure42: validate every stack-scan bound before
+    // trusting it. A parked thread interrupted on an
+    // alternate signal stack (ART fault/suspend handlers)
+    // has saved_sp in a small separate mapping far from
+    // its registered stack_top; scanning saved_sp..top
+    // blindly walks unmapped memory and SIGSEGVs the
+    // collector with the world stopped. Same for a bogus
+    // own top. Any implausible bound (zero, sp >= top, or
+    // span over 32 MiB: real stacks here are 8 MiB) aborts
+    // this collection cycle instead: resume the world and
+    // skip the sweep, since roots might be missed.
+    add x20, sp, 176
+    ldr x21, [sp, 152]
+    cmp x20, x21
+    b.hs .Lgc_bad_bounds
+    sub x9, x21, x20
+    mov x10, 1
+    lsl x10, x10, 25
+    cmp x9, x10
+    b.hi .Lgc_bad_bounds
+    adrp x19, yev_gc_threads
+    add x19, x19, :lo12:yev_gc_threads
+    mov x22, 0
+.Lgc_val_loop:
+    cmp x22, 128
+    b.hs .Lgc_val_ok
+    ldr x9, [x19]
+    cmp x9, 3
+    b.ne .Lgc_val_next
+    ldr x20, [x19, 24]
+    ldr x21, [x19, 16]
+    cbz x20, .Lgc_bad_bounds
+    cmp x20, x21
+    b.hs .Lgc_bad_bounds
+    sub x9, x21, x20
+    mov x10, 1
+    lsl x10, x10, 25
+    cmp x9, x10
+    b.hi .Lgc_bad_bounds
+.Lgc_val_next:
+    add x19, x19, 320
+    add x22, x22, 1
+    b .Lgc_val_loop
+.Lgc_bad_bounds:
+    bl yev_gc_resume_world
+    b .Lgc_skip
+.Lgc_val_ok:
     adrp x9, yev_gc_mark_len
     str xzr, [x9, :lo12:yev_gc_mark_len]
     adrp x9, yev_gc_overflow
@@ -1574,6 +1686,7 @@ yev_gc_collect:
     b .Lgc_st_regs
 .Lgc_st_stack_init:
     ldr x20, [x19, 24]
+    and x20, x20, -8
     ldr x21, [x19, 16]
 .Lgc_st_stack:
     cmp x20, x21
@@ -1946,10 +2059,10 @@ yev_gc_collect:
 .Lgc_granule_set:
     cmp x15, x17
     b.hi .Lgc_granule_next
-    ldr x18, [x14, x15, lsl 3]
-    cbnz x18, .Lgc_granule_set_next
-    ldr x18, [sp, 96]
-    str x18, [x14, x15, lsl 3]
+    ldr x9, [x14, x15, lsl 3]
+    cbnz x9, .Lgc_granule_set_next
+    ldr x9, [sp, 96]
+    str x9, [x14, x15, lsl 3]
 .Lgc_granule_set_next:
     add x15, x15, 1
     b .Lgc_granule_set
@@ -2329,7 +2442,14 @@ yev_gc_free_core:
 // root scan sees pointers held only in registers.
     .globl yev_rt_alloc_zero
 yev_rt_alloc_zero:
-    sub sp, sp, 192
+    // closure40: spill x20-x28 too. The old frame stopped
+    // at x19, so a heap object held only in a callee-saved
+    // register across this call (string_from/concat seq in
+    // x21, read_file buffer in x20) was invisible to the
+    // collector's stack scan and could be swept in the
+    // second alloc, then written through dangling. The
+    // x86-64 twin spills every callee-saved register.
+    sub sp, sp, 272
     stp x0, x1, [sp]
     stp x2, x3, [sp, 16]
     stp x4, x5, [sp, 32]
@@ -2342,6 +2462,11 @@ yev_rt_alloc_zero:
     stp x18, x29, [sp, 144]
     str x30, [sp, 160]
     str x19, [sp, 168]
+    stp x20, x21, [sp, 176]
+    stp x22, x23, [sp, 192]
+    stp x24, x25, [sp, 208]
+    stp x26, x27, [sp, 224]
+    str x28, [sp, 240]
     mov x19, x0
     bl yev_gc_lock
     mov x0, x19
@@ -2360,12 +2485,17 @@ yev_rt_alloc_zero:
     ldp x18, x29, [sp, 144]
     ldr x30, [sp, 160]
     ldr x19, [sp, 168]
-    add sp, sp, 192
+    ldp x20, x21, [sp, 176]
+    ldp x22, x23, [sp, 192]
+    ldp x24, x25, [sp, 208]
+    ldp x26, x27, [sp, 224]
+    ldr x28, [sp, 240]
+    add sp, sp, 272
     ret
 
     .globl yev_rt_free
 yev_rt_free:
-    sub sp, sp, 192
+    sub sp, sp, 272
     stp x0, x1, [sp]
     stp x2, x3, [sp, 16]
     stp x4, x5, [sp, 32]
@@ -2378,6 +2508,11 @@ yev_rt_free:
     stp x18, x29, [sp, 144]
     str x30, [sp, 160]
     str x19, [sp, 168]
+    stp x20, x21, [sp, 176]
+    stp x22, x23, [sp, 192]
+    stp x24, x25, [sp, 208]
+    stp x26, x27, [sp, 224]
+    str x28, [sp, 240]
     mov x19, x0
     bl yev_gc_lock
     mov x0, x19
@@ -2395,7 +2530,12 @@ yev_rt_free:
     ldp x18, x29, [sp, 144]
     ldr x30, [sp, 160]
     ldr x19, [sp, 168]
-    add sp, sp, 192
+    ldp x20, x21, [sp, 176]
+    ldp x22, x23, [sp, 192]
+    ldp x24, x25, [sp, 208]
+    ldp x26, x27, [sp, 224]
+    ldr x28, [sp, 240]
+    add sp, sp, 272
     ret
 
     .globl yev_rt_realloc
@@ -2813,10 +2953,21 @@ yev_rt_panic:
     str x0, [sp, -16]!
     bl yev_rt_recover_panic_string
     ldr x0, [sp], 16
-    stp x29, x30, [sp, -16]!
+    stp x29, x30, [sp, -32]!
     mov x29, sp
-    ldr x2, [x0, 8]
-    ldr x3, [x0]
+    str x19, [sp, 16]
+    mov x19, x0
+    // closure39-c: optional Android logcat sink (see
+    // yev_rt_die_fatal); NULL on host, fprintf only.
+    adrp x9, :got:yev_rt_android_log_panic
+    ldr x9, [x9, :got_lo12:yev_rt_android_log_panic]
+    cbz x9, .Lpanic_no_android_log
+    ldr x0, [x19]
+    ldr x1, [x19, 8]
+    blr x9
+.Lpanic_no_android_log:
+    ldr x2, [x19, 8]
+    ldr x3, [x19]
     adrp x1, .Lfmt_panic
     add x1, x1, :lo12:.Lfmt_panic
     adrp x0, :got:yev_rt_stderr_var
@@ -4090,6 +4241,50 @@ yev_rt_list_insert:
 yev_rt_list_clear:
     str xzr, [x0, 8]
     mov x0, 0
+    ret
+
+// list_resize: x0=list, x1=n, x2=value bits. Sets len to
+// max(n, 0), growing capacity in one realloc (pre-sizing:
+// closure46-perf). New elements are filled with value.
+    .globl yev_rt_list_resize
+yev_rt_list_resize:
+    stp x29, x30, [sp, -48]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    str x21, [sp, 32]
+    mov x19, x0
+    mov x20, x1
+    mov x21, x2
+    cmp x20, 0
+    b.ge .La64_resize_cap
+    mov x20, 0
+.La64_resize_cap:
+    ldr x3, [x19, 16]
+    cmp x20, x3
+    b.le .La64_resize_fill
+    ldr x0, [x19]
+    lsl x1, x20, 3
+    bl yev_rt_realloc
+    cbz x0, .Loom
+    str x0, [x19]
+    str x20, [x19, 16]
+.La64_resize_fill:
+    ldr x3, [x19, 8]
+    ldr x4, [x19]
+.La64_resize_loop:
+    cmp x3, x20
+    b.ge .La64_resize_done
+    str x21, [x4, x3, lsl 3]
+    add x3, x3, 1
+    b .La64_resize_loop
+.La64_resize_done:
+    str x20, [x19, 8]
+    mov x0, 0
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldr x21, [sp, 32]
+    ldp x29, x30, [sp], 48
     ret
 
     .globl yev_rt_list_contains_int
@@ -10242,6 +10437,7 @@ yev_rt_net_search_domains:
     str x23, [sp, 48]
     str x24, [sp, 56]
     str x25, [sp, 64]
+    str x26, [sp, 96]
     add x19, sp, 128
     add x22, sp, 4096
     add x22, x22, 4096
@@ -10498,6 +10694,7 @@ yev_rt_net_search_domains:
     ldr x23, [sp, 48]
     ldr x24, [sp, 56]
     ldr x25, [sp, 64]
+    ldr x26, [sp, 96]
     ldp x29, x30, [sp]
     add sp, sp, 4096
     add sp, sp, 4096
@@ -11493,8 +11690,11 @@ yev_rt_io_list_dir:
 
 # io_stat: x0=&String path, x1=follow Bool -> List<Int>
 # [errno, kind, size, modified_ms, permissions, device, inode].
-# struct stat (aarch64 glibc): dev 0, ino 8, mode 16, size 56,
-# mtime 96, mtimensec 104.
+# struct stat (aarch64 bionic/glibc LP64, NDK sys/stat.h
+# __STAT64_BODY; offsetof-verified): dev 0, ino 8, mode 16,
+# rdev 32, __pad1 40, size 48, blksize 56, blocks 64,
+# atim 72, mtim 88, mtimensec 96, sizeof 128.
+# Buffer below is at sp+32.
     .globl yev_rt_io_stat
 yev_rt_io_stat:
     stp x29, x30, [sp, -192]!
@@ -11540,12 +11740,12 @@ yev_rt_io_stat:
     mov x1, x20
     bl yev_rt_list_push
     ldr x0, [sp, 160]
-    ldr x1, [sp, 88]
+    ldr x1, [sp, 80]
     bl yev_rt_list_push
-    ldr x9, [sp, 128]
+    ldr x9, [sp, 120]
     mov x10, 1000
     mul x9, x9, x10
-    ldr x10, [sp, 136]
+    ldr x10, [sp, 128]
     movz x11, 0x4240
     movk x11, 0xf, lsl 16
     udiv x10, x10, x11
@@ -11651,7 +11851,7 @@ yev_rt_io_thread_id:
 # (inotify, same mask as x86-64).
     .globl yev_rt_io_watch_open
 yev_rt_io_watch_open:
-    stp x29, x30, [sp, -32]!
+    stp x29, x30, [sp, -48]!
     mov x29, sp
     str x19, [sp, 16]
     str x20, [sp, 24]
@@ -11668,10 +11868,10 @@ yev_rt_io_watch_open:
     cmp x0, 0
     b.ge .La64_io_wo_ok
     bl yev_io_errno
-    str x0, [sp, 16]
+    str x0, [sp, 32]
     mov x0, x20
     bl close
-    ldr x0, [sp, 16]
+    ldr x0, [sp, 32]
     neg x0, x0
     b .La64_io_wo_ret
 .La64_io_wo_ok:
@@ -11683,7 +11883,7 @@ yev_rt_io_watch_open:
 .La64_io_wo_ret:
     ldr x19, [sp, 16]
     ldr x20, [sp, 24]
-    ldp x29, x30, [sp], 32
+    ldp x29, x30, [sp], 48
     ret
 
 # io_watch_close: x0=handle -> Bool.
