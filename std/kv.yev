@@ -257,7 +257,17 @@ fn kv_is_ttl_key(key: &String) -> Bool {
     if key.len() < prefix.len() {
         return false;
     }
-    return &key.slice(0, prefix.len()) == &prefix;
+    // Byte compare, not slice: prefix.len() can land inside
+    // a multi-byte character of an Arabic key, and slicing
+    // there traps (closure61-a).
+    var i = 0;
+    while i < prefix.len() {
+        if key.byte_at(i) != prefix.byte_at(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
 }
 
 // ---- wave 11: locking + crash-atomic replace helpers ----
@@ -1858,11 +1868,20 @@ fn kv_utf8_valid(s: &String) -> Bool {
     }
     return true;
 }
+// UTF-8 width of the character starting with lead byte b
+// (1 for ASCII/invalid leads; callers validate separately).
+fn kv_utf8_width(b: Int) -> Int {
+    if b >= 240 { return 4; }
+    if b >= 224 { return 3; }
+    if b >= 192 { return 2; }
+    return 1;
+}
 fn kv_json_escape(s: &String) -> String {
     var pieces: List<String> = ["\""];
     var i = 0;
     while i < s.len() {
         let b = s.byte_at(i);
+        var adv = 1;
         if b == 34 {
             pieces.push("\\\"");
         } else if b == 92 {
@@ -1883,9 +1902,14 @@ fn kv_json_escape(s: &String) -> String {
                 + hex.slice(b / 16, b / 16 + 1)
                 + hex.slice(b % 16, b % 16 + 1));
         } else {
-            pieces.push(s.slice(i, i + 1));
+            // Whole character: slicing one byte of a
+            // multi-byte character is not a UTF-8 boundary
+            // (closure61-a trap; Arabic keys broke export).
+            adv = kv_utf8_width(b);
+            if i + adv > s.len() { adv = s.len() - i; }
+            pieces.push(s.slice(i, i + adv));
         }
-        i = i + 1;
+        i = i + adv;
     }
     pieces.push("\"");
     return kv_join_pieces(pieces);
@@ -1894,7 +1918,26 @@ fn kv_json_escape(s: &String) -> String {
 // or value is not valid UTF-8 (JSON text cannot carry it;
 // nothing is lossy-escaped).
 fn kv_export_json(path: &String) -> Option<String> {
-    let entries = kv_entries_range(path, &"", &"");
+    // closure61-b: expired entries were exported too, despite
+    // the "live entries" contract above -- a TTL'd session
+    // token reappeared in every export after it expired.
+    // Filter against the wall clock (the export surface has
+    // no now_ms parameter), keeping sorted-key order.
+    let sorted = kv_entries_range(path, &"", &"");
+    var entries: List<KvPair> = [];
+    var ei = 0;
+    let now_ms = time_ms();
+    while ei < sorted.len() {
+        if !kv_is_expired(path, &sorted[ei].key, now_ms) {
+            entries.push(KvPair {
+                key: sorted[ei].key.slice(
+                    0, sorted[ei].key.len()),
+                value: sorted[ei].value.slice(
+                    0, sorted[ei].value.len())
+            });
+        }
+        ei = ei + 1;
+    }
     var pieces: List<String> = ["{"];
     var i = 0;
     while i < entries.len() {
@@ -2032,8 +2075,14 @@ fn kv_json_string(p: &mut KvJsonParser) -> String {
                 return "";
             }
         } else {
-            pieces.push(p.text.slice(p.at, p.at + 1));
-            p.at = p.at + 1;
+            // Whole character (see kv_json_escape).
+            var adv = kv_utf8_width(b);
+            if p.at + adv > p.text.len() {
+                p.ok = false;
+                return "";
+            }
+            pieces.push(p.text.slice(p.at, p.at + adv));
+            p.at = p.at + adv;
         }
     }
     p.ok = false;

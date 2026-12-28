@@ -2121,13 +2121,16 @@ fn hash_algorithm_info(name: &String) -> Option<HashAlgorithmInfo> {
             weak: false
         });
     }
-    if n == "blake2b" {
+    // closure60-b: OpenSSL/hashlib spellings "blake2b512" /
+    // "blake2s256" (from "BLAKE2b-512") name the same
+    // algorithms; sha512256-style names already resolved.
+    if n == "blake2b" || n == "blake2b512" {
         return Option::Some(HashAlgorithmInfo {
             name: "blake2b", digest_len: 64, block_len: 128,
             weak: false
         });
     }
-    if n == "blake2s" {
+    if n == "blake2s" || n == "blake2s256" {
         return Option::Some(HashAlgorithmInfo {
             name: "blake2s", digest_len: 32, block_len: 64,
             weak: false
@@ -2175,7 +2178,10 @@ fn hash_digest_by_name(name: &String, data: &String,
     if n == "sha3384" { return Option::Some(sha3_384_digest(data)); }
     if n == "sha3512" { return Option::Some(sha3_512_digest(data)); }
     let empty: List<Int> = [];
-    if n == "blake2b" {
+    // closure60-b: OpenSSL/hashlib spellings "blake2b512" /
+    // "blake2s256" (from "BLAKE2b-512") name the same
+    // algorithms; sha512256-style names already resolved.
+    if n == "blake2b" || n == "blake2b512" {
         return blake2b_digest_bytes(
             &hash_bytes_of_string(data), &empty, 64);
     }
@@ -2305,14 +2311,17 @@ struct HashKeyedInfo {
 }
 fn hash_keyed_info(name: &String) -> Option<HashKeyedInfo> {
     let n = hash_normalize_name(name);
-    if n == "blake2b" {
+    // closure60-b: OpenSSL/hashlib spellings "blake2b512" /
+    // "blake2s256" (from "BLAKE2b-512") name the same
+    // algorithms; sha512256-style names already resolved.
+    if n == "blake2b" || n == "blake2b512" {
         return Option::Some(HashKeyedInfo {
             name: "blake2b", max_key_len: 64,
             max_digest_len: 64, default_digest_len: 64,
             block_len: 128, weak: false
         });
     }
-    if n == "blake2s" {
+    if n == "blake2s" || n == "blake2s256" {
         return Option::Some(HashKeyedInfo {
             name: "blake2s", max_key_len: 32,
             max_digest_len: 32, default_digest_len: 32,
