@@ -1157,6 +1157,11 @@ struct VarInfo {
     /// from a `pure fn` and passing it where a pure
     /// closure is required are both allowed.
     pure_closure: bool,
+    /// Closure60-a: this variable holds a bound
+    /// `@must_use` callable (key, display), so discarding
+    /// a call through it is E205 exactly like discarding
+    /// the direct call.
+    must_use: Option<(String, String)>,
 }
 
 pub struct Checker {
@@ -13061,6 +13066,7 @@ impl Checker {
                     borrow_of: Vec::new(),
                     captured: false,
                     pure_closure: Self::is_pure_fn_type(pwritten),
+                    must_use: None,
                 },
             );
         }
@@ -13730,6 +13736,16 @@ impl Checker {
     }
 
     fn type_hint(&self, name: &str) -> String {
+        // Closure61-a: `@derive(Serialize)`/`Deserialize`
+        // generate impls over `Json`/`DataSchema` from
+        // std/data.yev; without that import the generated
+        // names surfaced as bare "unknown type" errors with
+        // no hint where they come from.
+        if matches!(name, "Json" | "DataSchema") {
+            return "; it comes from `std/data.yev`, which `@derive(Serialize)` and \
+                    `@derive(Deserialize)` need imported"
+                .to_string();
+        }
         const BUILTINS: &[&str] = &[
             "Int", "Int8", "Int16", "Int32", "Int64", "Int128", "Byte", "UInt16", "UInt32",
             "UInt64", "UInt128", "Float", "Float16", "Float32", "Float64", "Bool", "Char",
@@ -14093,6 +14109,7 @@ impl Checker {
                         borrow_of: Vec::new(),
                         captured: false,
                         pure_closure: false,
+                        must_use: None,
                     },
                     arm.span,
                 );
@@ -14168,6 +14185,10 @@ impl Checker {
                 }
                 let final_ty = declared.unwrap_or(got);
                 self.check_type_refs(*span, &final_ty, true, "a variable type");
+                // Closure60-a: remember a bound `@must_use`
+                // callable so discarding a call through
+                // this variable is E205.
+                let must_use = self.must_use_of_value(value);
                 let borrow_of = self.borrow_roots_of_value(value);
                 for (root, is_mut) in &borrow_of {
                     self.check_borrow_conflict(*span, root, *is_mut, None);
@@ -14181,6 +14202,7 @@ impl Checker {
                         borrow_of,
                         captured: false,
                         pure_closure: pure_let,
+                        must_use,
                     },
                     *span,
                 );
@@ -14335,9 +14357,11 @@ impl Checker {
                         for (root, is_mut) in &roots {
                             self.check_borrow_conflict(*span, root, *is_mut, Some(name));
                         }
+                        let must_use = self.must_use_of_value(value);
                         if let Some(v) = self.lookup_mut(name) {
                             v.moved = false;
                             v.borrow_of = roots;
+                            v.must_use = must_use;
                         }
                     } else if let Some(v) = self.lookup_mut(name) {
                         v.moved = false;
@@ -14499,6 +14523,7 @@ impl Checker {
                             borrow_of: Vec::new(),
                             captured: false,
                             pure_closure: false,
+                            must_use: None,
                         },
                         *span,
                     );
@@ -14627,6 +14652,7 @@ impl Checker {
                             borrow_of: Vec::new(),
                             captured: false,
                             pure_closure: false,
+                            must_use: None,
                         },
                         *span,
                     );
@@ -14683,6 +14709,7 @@ impl Checker {
                                         borrow_of: Vec::new(),
                                         captured: false,
                                         pure_closure: false,
+                                        must_use: None,
                                     },
                                     *span,
                                 );
@@ -15183,40 +15210,26 @@ impl Checker {
                 return Some(Type::Error);
             }
         }
-        if sig.is_async {
-            self.err(
-                span,
-                "E102",
-                format!(
-                    "async method `{field}` cannot be used as a value yet; wrap it in an async closure"
-                ),
-            );
-            return Some(Type::Error);
-        }
+        // Closure60-a: async and owning-`self` methods are
+        // values too (the closure59-a remainder). The
+        // wrapper is exactly the closure the old diagnostic
+        // suggested — it captures the receiver (heap
+        // receivers share their box, scalars copy) and its
+        // body is the ordinary call — so the semantics are
+        // the sanctioned workaround's, no more, no less.
+        // An async method's value type is `async fn(...)`,
+        // so calling it spawns and returns `Task<ret>`.
         let Some(self_ty) = sig.params.first().cloned() else {
             return Some(Type::Error);
         };
-        match &self_ty {
-            Type::Ref(true, _) => {
-                self.check_mutable_base(
-                    span,
-                    base,
-                    base_ty,
-                    &format!("bind `&mut self` method `{field}`"),
-                    false,
-                );
-            }
-            Type::Ref(false, _) => {}
-            _ => {
-                self.err(
-                    span,
-                    "E102",
-                    format!(
-                        "method `{field}` takes `self` by value, so it cannot be bound as a value (each call would consume the receiver); wrap it in a closure"
-                    ),
-                );
-                return Some(Type::Error);
-            }
+        if matches!(&self_ty, Type::Ref(true, _)) {
+            self.check_mutable_base(
+                span,
+                base,
+                base_ty,
+                &format!("bind `&mut self` method `{field}`"),
+                false,
+            );
         }
         if field == "clone"
             && self
@@ -15289,7 +15302,401 @@ impl Checker {
             Some(Type::Fn(_, _, r)) if type_contains_param(&sig.ret) => (**r).clone(),
             _ => sig.ret.clone(),
         };
+        Some(Type::Fn(sig.is_async, params, Box::new(ret)))
+    }
+
+    /// Closure60-a: signature of a builtin method used as a
+    /// value (`let f = xs.push;`), the remainder named in
+    /// closure59-a. Mirrors the builtin arms of
+    /// `check_method_ex` exactly: `Ok((params, ret,
+    /// mutates_receiver))`, `Err(message)` for a builtin
+    /// method that exists but consumes its receiver (each
+    /// call through a bound value would consume it again),
+    /// `None` when `field` is not a builtin method of the
+    /// receiver type.
+    pub(crate) fn builtin_method_value_sig(
+        &self,
+        base_ty: &Type,
+        field: &str,
+    ) -> Option<Result<(Vec<Type>, Type, bool), String>> {
+        let bt = base_ty.deref();
+        let sref = || Type::Ref(false, Box::new(Type::Str));
+        let ok = |params: Vec<Type>, ret: Type, mutates: bool| Some(Ok((params, ret, mutates)));
+        match (&bt, field) {
+            (Type::Named(name), "join") if name.starts_with("Task$") => Some(Err(
+                "`join` consumes the task, so it cannot be bound as a value (each call would consume it again); wrap it in a closure"
+                    .to_string(),
+            )),
+            (Type::Named(name), "is_done") if name.starts_with("Task$") => {
+                ok(vec![], Type::Bool, false)
+            }
+            (Type::Named(name), "send") | (Type::Named(name), "try_send")
+                if name.starts_with("Channel$") =>
+            {
+                let elem = Self::channel_elem(name).unwrap_or(Type::Error);
+                ok(
+                    vec![elem.clone()],
+                    Type::Result(Box::new(Type::Unit), Box::new(elem)),
+                    false,
+                )
+            }
+            (Type::Named(name), "recv") | (Type::Named(name), "try_recv")
+                if name.starts_with("Channel$") =>
+            {
+                let elem = Self::channel_elem(name).unwrap_or(Type::Error);
+                ok(vec![], Type::Option(Box::new(elem)), false)
+            }
+            (Type::Named(name), "close") | (Type::Named(name), "is_closed")
+                if name.starts_with("Channel$") =>
+            {
+                ok(vec![], Type::Bool, false)
+            }
+            (Type::Named(name), "len") | (Type::Named(name), "capacity")
+                if name.starts_with("Channel$") =>
+            {
+                ok(vec![], Type::Int, false)
+            }
+            (Type::Named(name), "send_cancellable") if name.starts_with("Channel$") => {
+                let elem = Self::channel_elem(name).unwrap_or(Type::Error);
+                ok(
+                    vec![Type::Named("CancelToken".to_string()), elem.clone()],
+                    Type::Result(Box::new(Type::Unit), Box::new(elem)),
+                    false,
+                )
+            }
+            (Type::Named(name), "recv_cancellable") if name.starts_with("Channel$") => {
+                let elem = Self::channel_elem(name).unwrap_or(Type::Error);
+                ok(
+                    vec![Type::Named("CancelToken".to_string())],
+                    Type::Option(Box::new(elem)),
+                    false,
+                )
+            }
+            (Type::Named(name), "next") if name.starts_with("Generator$") => {
+                let elem = Self::generator_elem(name).unwrap_or(Type::Error);
+                ok(vec![], Type::Option(Box::new(elem)), true)
+            }
+            (Type::Named(name), "take") | (Type::Named(name), "collect")
+                if name.starts_with("Generator$") =>
+            {
+                Some(Err(format!(
+                    "`{field}` consumes the generator, so it cannot be bound as a value (each call would consume it again); wrap it in a closure"
+                )))
+            }
+            (Type::Named(name), "close") if name.starts_with("Generator$") => {
+                ok(vec![], Type::Bool, true)
+            }
+            (Type::Named(name), "is_closed") if name.starts_with("Generator$") => {
+                ok(vec![], Type::Bool, false)
+            }
+            (Type::Named(name), "cancel") | (Type::Named(name), "is_cancelled")
+                if name == "CancelToken" =>
+            {
+                ok(vec![], Type::Bool, false)
+            }
+            (Type::List(elem), "push") => ok(vec![(**elem).clone()], Type::Unit, true),
+            (Type::List(elem), "pop") => {
+                ok(vec![], Type::Option(elem.clone()), true)
+            }
+            (Type::List(elem), "remove") => {
+                ok(vec![Type::Int], Type::Option(elem.clone()), true)
+            }
+            (Type::List(elem), "get") | (Type::Array(elem, _), "get") => {
+                ok(vec![Type::Int], Type::Option(elem.clone()), false)
+            }
+            (Type::List(elem), "insert") | (Type::List(elem), "resize") => {
+                ok(vec![Type::Int, (**elem).clone()], Type::Unit, true)
+            }
+            (Type::List(_), "clear") => ok(vec![], Type::Unit, true),
+            (Type::List(elem), "contains") | (Type::Array(elem, _), "contains") => {
+                ok(vec![(**elem).clone()], Type::Bool, false)
+            }
+            (Type::List(_), "is_empty")
+            | (Type::Array(_, _), "is_empty")
+            | (Type::Str, "is_empty") => ok(vec![], Type::Bool, false),
+            (Type::List(_), "len") | (Type::Array(_, _), "len") | (Type::Str, "len") => {
+                ok(vec![], Type::Int, false)
+            }
+            (Type::Str, "byte_at") => ok(vec![Type::Int], Type::Int, false),
+            (Type::Str, "slice") => ok(vec![Type::Int, Type::Int], Type::Str, false),
+            (Type::Str, "contains") | (Type::Str, "starts_with") | (Type::Str, "ends_with") => {
+                ok(vec![sref()], Type::Bool, false)
+            }
+            (Type::Str, "trim") | (Type::Str, "upper") | (Type::Str, "lower") => {
+                ok(vec![], Type::Str, false)
+            }
+            (Type::Str, "repeat") => ok(vec![Type::Int], Type::Str, false),
+            (Type::Char, m)
+                if matches!(
+                    m,
+                    "is_alphabetic"
+                        | "is_digit"
+                        | "is_numeric"
+                        | "is_alphanumeric"
+                        | "is_whitespace"
+                        | "is_uppercase"
+                        | "is_lowercase"
+                        | "to_uppercase"
+                        | "to_lowercase"
+                        | "code_point"
+                ) =>
+            {
+                let ret = match m {
+                    "to_uppercase" | "to_lowercase" => Type::Char,
+                    "code_point" => Type::Int,
+                    _ => Type::Bool,
+                };
+                ok(vec![], ret, false)
+            }
+            (other, _) => {
+                let m = num_method(field)?;
+                let ret = num_method_ret(other, m)?;
+                let params = if num_method_takes_arg(m) {
+                    vec![other.clone()]
+                } else {
+                    vec![]
+                };
+                ok(params, ret, false)
+            }
+        }
+    }
+
+    /// Type of a bound builtin method value, with the
+    /// receiver-mutability diagnostic a direct call would
+    /// produce. `None` when `field` is not a builtin
+    /// method of the receiver type.
+    fn check_builtin_method_value(
+        &mut self,
+        span: Span,
+        base: &Expr,
+        base_ty: &Type,
+        field: &str,
+    ) -> Option<Type> {
+        let resolved = self.builtin_method_value_sig(base_ty, field)?;
+        let (params, ret, mutates) = match resolved {
+            Ok(v) => v,
+            Err(message) => {
+                self.err(span, "E102", message);
+                return Some(Type::Error);
+            }
+        };
+        if mutates {
+            self.check_mutable_base(
+                span,
+                base,
+                base_ty,
+                &format!("bind mutating builtin method `{field}`"),
+                false,
+            );
+        }
         Some(Type::Fn(false, params, Box::new(ret)))
+    }
+
+    /// Closure60-a: signature of a builtin function used
+    /// as a value (`let f = println;`), the other
+    /// closure59-a remainder. Fixed-signature builtins
+    /// need no annotation; the polymorphic ones
+    /// (`print` family, `to_string`, `debug_render`,
+    /// numeric conversions) take the expected fn type,
+    /// exactly like a generic method value. `None` when
+    /// `name` is not a builtin function at all.
+    pub(crate) fn builtin_fn_value_sig(
+        &self,
+        name: &str,
+        expected: Option<&Type>,
+    ) -> Option<Result<(Vec<Type>, Type), String>> {
+        let sref = || Type::Ref(false, Box::new(Type::Str));
+        let ok = |params: Vec<Type>, ret: Type| Some(Ok((params, ret)));
+        let result_ss = || Type::Result(Box::new(Type::Str), Box::new(Type::Str));
+        match name {
+            "print" | "println" | "eprint" | "eprintln" | "to_string" | "debug_render" => {
+                let ret_want = if name == "to_string" || name == "debug_render" {
+                    Type::Str
+                } else {
+                    Type::Unit
+                };
+                match expected {
+                    Some(Type::Fn(false, params, ret)) if params.len() == 1 => {
+                        let p = &params[0];
+                        let printable = p.is_numeric()
+                            || matches!(p, Type::Str | Type::Bool | Type::Char);
+                        if name != "debug_render" && !printable {
+                            return Some(Err(format!(
+                                "`{name}` cannot {} {}",
+                                if name == "to_string" {
+                                    "convert"
+                                } else {
+                                    "print"
+                                },
+                                p.display()
+                            )));
+                        }
+                        if **ret != ret_want {
+                            return Some(Err(format!(
+                                "`{name}` returns {}, not {}",
+                                ret_want.display(),
+                                ret.display()
+                            )));
+                        }
+                        ok(params.clone(), ret_want)
+                    }
+                    _ => Some(Err(format!(
+                        "builtin function `{name}` used as a value needs an expected fn type; annotate the binding, as in `let f: fn(Int) -> {} = {name};`",
+                        ret_want.display()
+                    ))),
+                }
+            }
+            "panic" => ok(vec![sref()], Type::Never),
+            "exit" => ok(vec![Type::Int], Type::Never),
+            "read_file" => ok(vec![sref()], result_ss()),
+            "write_file" | "append_file" | "rename_file" => ok(vec![sref(), sref()], Type::Bool),
+            "file_exists" | "remove_file" | "fsync_file" | "fsync_dir" | "is_dir"
+            | "is_symlink" | "make_dir" | "remove_dir" => ok(vec![sref()], Type::Bool),
+            "file_try_lock" => ok(vec![sref()], Type::Int),
+            "list_dir" => ok(
+                vec![sref()],
+                Type::Result(
+                    Box::new(Type::List(Box::new(Type::Str))),
+                    Box::new(Type::Str),
+                ),
+            ),
+            "env" => ok(vec![sref()], Type::Option(Box::new(Type::Str))),
+            "arg_count" => ok(vec![], Type::Int),
+            "arg" => ok(vec![Type::Int], Type::Str),
+            "input" => ok(vec![], Type::Str),
+            "time_ms" | "monotonic_ms" => ok(vec![], Type::Int),
+            "sleep_ms" => ok(vec![Type::Int], Type::Unit),
+            "char_string" | "os_random" => ok(vec![Type::Int], Type::Str),
+            "byte_string" => ok(vec![Type::Int], Type::Str),
+            "float_bits" => ok(vec![Type::Float], Type::Int),
+            "float_from_bits" => ok(vec![Type::Int], Type::Float),
+            "tcp_connect" => ok(vec![sref(), Type::Int], Type::Int),
+            "tcp_send" => ok(vec![Type::Int, sref()], Type::Bool),
+            "tcp_recv" => ok(vec![Type::Int], Type::Str),
+            "tcp_close" | "udp_close" | "file_unlock" => ok(vec![Type::Int], Type::Bool),
+            "tcp_listen" | "tcp_accept" => ok(vec![Type::Int], Type::Int),
+            "udp_bind" => ok(vec![Type::Int], Type::Int),
+            "udp_recv" | "udp_peer_host" => ok(vec![Type::Int], Type::Str),
+            "udp_recv_from" => ok(vec![Type::Int], Type::Str),
+            "udp_peer_port" | "udp_local_port" => ok(vec![Type::Int], Type::Int),
+            "udp_connect" => ok(vec![Type::Int, sref(), Type::Int], Type::Bool),
+            "udp_send" => ok(vec![Type::Int, sref()], Type::Bool),
+            "udp_send_to" => ok(vec![Type::Int, sref(), Type::Int, sref()], Type::Bool),
+            "tcp_set_timeout" | "udp_set_timeout" => ok(vec![Type::Int, Type::Int], Type::Bool),
+            _ => {
+                if let Some(target) = conversion_target(name) {
+                    return match expected {
+                        Some(Type::Fn(false, params, ret)) if params.len() == 1 => {
+                            if !conversion_allowed(&params[0], &target) {
+                                return Some(Err(format!(
+                                    "cannot convert {} to {} with `{name}`",
+                                    params[0].display(),
+                                    target.display()
+                                )));
+                            }
+                            if **ret != target {
+                                return Some(Err(format!(
+                                    "`{name}` returns {}, not {}",
+                                    target.display(),
+                                    ret.display()
+                                )));
+                            }
+                            ok(params.clone(), target)
+                        }
+                        _ => Some(Err(format!(
+                            "builtin conversion `{name}` used as a value needs an expected fn type; annotate the binding, as in `let f: fn(Int) -> {} = {name};`",
+                            target.display()
+                        ))),
+                    };
+                }
+                if let Some((kinds, ret, _)) = net12_builtin(name).or_else(|| io_builtin(name)) {
+                    let params = kinds
+                        .chars()
+                        .map(|kind| match kind {
+                            'S' => sref(),
+                            'B' => Type::Bool,
+                            'L' => Type::List(Box::new(Type::Str)),
+                            _ => Type::Int,
+                        })
+                        .collect();
+                    return ok(params, net12_ret_type(ret));
+                }
+                None
+            }
+        }
+    }
+
+    /// Closure60-a: the `@must_use` (key, display) a
+    /// callable value expression carries, if any, so a
+    /// binding can remember it and a discarded call
+    /// through the binding is E205 like the direct call
+    /// (the closure59-a remainder). Called after the
+    /// initializer was checked, so overload selection is
+    /// recorded. Covers a function name, a bound method,
+    /// an associated function / variant constructor, and
+    /// copying another bound variable.
+    fn must_use_of_value(&mut self, value: &Expr) -> Option<(String, String)> {
+        let (key, display) = match &value.kind {
+            ExprKind::Name(name) => {
+                if let Some(v) = self.lookup(name) {
+                    return v.must_use.clone();
+                }
+                let key = self
+                    .overload_call_keys
+                    .get(&(value.span.line, value.span.col))
+                    .cloned()
+                    .unwrap_or_else(|| name.clone());
+                (key.clone(), format!("`{}`", fn_display_name(&key)))
+            }
+            ExprKind::Field(base, field) => {
+                let bt = self.guess_type(base)?;
+                let (decl_owner, key, _) = self
+                    .method_value_sig(&bt, field, None)
+                    .and_then(|r| r.ok())?;
+                if self.must_use.contains(&key) {
+                    (key, format!("`{decl_owner}::{field}`"))
+                } else {
+                    // Trait-annotation rule, as in
+                    // `check_method_value`.
+                    let owner = match bt.deref() {
+                        Type::Named(n) => n,
+                        other => Self::type_owner_name(&other).unwrap_or_default(),
+                    };
+                    let mut trait_keys: Vec<String> = self
+                        .trait_impls
+                        .iter()
+                        .filter(|(_, ty)| ty == &decl_owner || ty == &owner)
+                        .filter_map(|(tr, _)| {
+                            self.trait_method_owner(tr, field)
+                                .map(|(o, _, _)| format!("{o}${field}"))
+                        })
+                        .filter(|tk| self.must_use.contains(tk))
+                        .collect();
+                    trait_keys.sort();
+                    trait_keys.dedup();
+                    let tk = trait_keys.into_iter().next()?;
+                    let display = format!("`{}`", tk.replace('$', "::"));
+                    (tk, display)
+                }
+            }
+            ExprKind::Qualified(parts) if parts.len() >= 2 => {
+                let owner = &parts[parts.len() - 2];
+                let variant = &parts[parts.len() - 1];
+                let key = self
+                    .overload_call_keys
+                    .get(&(value.span.line, value.span.col))
+                    .cloned()
+                    .unwrap_or_else(|| format!("{owner}${variant}"));
+                if self.must_use.contains(&key) {
+                    (key, format!("`{owner}::{variant}`"))
+                } else {
+                    let vkey = format!("{owner}$variant${variant}");
+                    (vkey, format!("`{owner}::{variant}`"))
+                }
+            }
+            _ => return None,
+        };
+        self.must_use.contains(&key).then_some((key, display))
     }
 
     /// Read type of `base.field`: a real field, or a computed
@@ -15810,16 +16217,69 @@ impl Checker {
                             return Type::Error;
                         }
                         if let Some(sig) = self.fns.get(name).cloned() {
-                            if self.generic_fns.contains_key(name) {
+                            // Closure60-a: a variadic function
+                            // has no fn type to bind (the fn
+                            // type cannot express `...T`);
+                            // it used to bind silently as
+                            // `fn(List<T>)`, unlike a variadic
+                            // method/associated function.
+                            if self.fn_decl_by_key.get(name).is_some_and(|d| d.variadic) {
                                 self.err(
                                     e.span,
                                     "E102",
                                     format!(
-                                        "generic function `{}` cannot be used as a value",
+                                        "variadic function `{}` cannot be used as a value yet; wrap it in a closure",
                                         fn_display_name(name)
                                     ),
                                 );
                                 return Type::Error;
+                            }
+                            // Closure60-a: a generic function
+                            // under an expected fn type is a
+                            // value, like a generic method or
+                            // constructor (closure59-a); the
+                            // expected type fixes the
+                            // instantiation, recorded at this
+                            // span for the YIR wrapper call.
+                            if let Some(decl) = self.generic_fns.get(name).cloned() {
+                                let want = Type::Fn(*exp_async, params.clone(), ret.clone());
+                                let mut subst: HashMap<String, Type> = HashMap::new();
+                                for (pattern, actual) in sig.params.iter().zip(params.iter()) {
+                                    Self::unify(pattern, actual, &mut subst);
+                                }
+                                Self::unify(&sig.ret, ret, &mut subst);
+                                let solved = sig.is_async == *exp_async
+                                    && sig.params.len() == params.len()
+                                    && decl.type_params.iter().all(|(n, _)| subst.contains_key(n))
+                                    && sig
+                                        .params
+                                        .iter()
+                                        .map(|t| subst_type(t, &subst))
+                                        .collect::<Vec<_>>()
+                                        == *params
+                                    && subst_type(&sig.ret, &subst) == **ret;
+                                if !solved {
+                                    self.err(
+                                        e.span,
+                                        "E102",
+                                        format!(
+                                            "generic function `{}` does not match the expected function type {}; annotate with a matching fn type",
+                                            fn_display_name(name),
+                                            want.display()
+                                        ),
+                                    );
+                                    return Type::Error;
+                                }
+                                let arg_tys: Vec<Type> = decl
+                                    .type_params
+                                    .iter()
+                                    .map(|(n, _)| subst[n].clone())
+                                    .collect();
+                                self.call_instantiations.insert(
+                                    (e.span.line, e.span.col, name.clone()),
+                                    (name.clone(), arg_tys),
+                                );
+                                return want;
                             }
                             let want = Type::Fn(*exp_async, params.clone(), ret.clone());
                             let got = Type::Fn(
@@ -15858,12 +16318,23 @@ impl Checker {
                         );
                         return Type::Error;
                     }
+                    if self.fn_decl_by_key.get(name).is_some_and(|d| d.variadic) {
+                        self.err(
+                            e.span,
+                            "E102",
+                            format!(
+                                "variadic function `{}` cannot be used as a value yet; wrap it in a closure",
+                                fn_display_name(name)
+                            ),
+                        );
+                        return Type::Error;
+                    }
                     if self.generic_fns.contains_key(name) {
                         self.err(
                             e.span,
                             "E102",
                             format!(
-                                "generic function `{}` cannot be used as a value",
+                                "generic function `{}` used as a value needs an expected fn type; annotate the binding",
                                 fn_display_name(name)
                             ),
                         );
@@ -15875,6 +16346,23 @@ impl Checker {
                             sig.params.clone(),
                             Box::new(sig.ret.clone()),
                         );
+                    }
+                }
+                // Closure60-a: a builtin function is a
+                // value too (`let f = println;` used to
+                // draw "unknown name `println`").
+                if self.lookup(name).is_none()
+                    && !self.fns.contains_key(name)
+                    && !self.overloads.contains_key(name)
+                {
+                    if let Some(resolved) = self.builtin_fn_value_sig(name, expected) {
+                        return match resolved {
+                            Ok((params, ret)) => Type::Fn(false, params, Box::new(ret)),
+                            Err(message) => {
+                                self.err(e.span, "E102", message);
+                                Type::Error
+                            }
+                        };
                     }
                 }
                 self.check_name(e.span, name, true)
@@ -16035,15 +16523,10 @@ impl Checker {
                     if let Some(ty) = self.check_method_value(e.span, base, &bt, field, expected) {
                         return ty;
                     }
-                    if self.guess_method_type(&bt.deref(), field, &[]).is_some() {
-                        self.err(
-                            e.span,
-                            "E102",
-                            format!(
-                                "builtin method `{field}` cannot be used as a value yet; wrap it in a closure"
-                            ),
-                        );
-                        return Type::Error;
+                    // Closure60-a: a builtin method binds
+                    // the same way (`let f = xs.push;`).
+                    if let Some(ty) = self.check_builtin_method_value(e.span, base, &bt, field) {
+                        return ty;
                     }
                 }
                 let ft = self.field_type(e.span, &bt, field);
@@ -18321,6 +18804,7 @@ impl Checker {
                     borrow_of: Vec::new(),
                     captured: !allow_move,
                     pure_closure: false,
+                    must_use: None,
                 },
             );
         }
@@ -18334,6 +18818,7 @@ impl Checker {
                     borrow_of: Vec::new(),
                     captured: false,
                     pure_closure: false,
+                    must_use: None,
                 },
             );
         }
@@ -19299,6 +19784,11 @@ impl Checker {
                     }
                     for arg in args.iter().skip(params.len()) {
                         self.check_expr(arg, None);
+                    }
+                    // Closure60-a: `@must_use` follows the
+                    // bound value, not only the direct call.
+                    if let Some((key, display)) = v.must_use.clone() {
+                        self.check_must_use(span, &key, &display, discarded);
                     }
                     return self.fn_call_result(is_async, &ret);
                 }
@@ -22635,6 +23125,7 @@ impl Checker {
                         borrow_of: Vec::new(),
                         captured: false,
                         pure_closure: false,
+                        must_use: None,
                     },
                     arm.span,
                 );

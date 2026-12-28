@@ -183,15 +183,18 @@ fn helper_source(p: &str) -> String {
     format!(
         r#"
 fn {p}esc(s: &String) -> String {{
+    // closure62-a: byte_at/byte_string, not slice(i, i + 1):
+    // a snapshot of an Arabic (or binary) String local
+    // trapped on the UTF-8 slice boundary check.
     var out = "";
     var i = 0;
     while i < s.len() {{
-        let ch = s.slice(i, i + 1);
-        if ch == "\n" {{ out += "\\n"; }}
-        else if ch == "\t" {{ out += "\\t"; }}
-        else if ch == "\r" {{ out += "\\r"; }}
-        else if ch == "\\" {{ out += "\\\\"; }}
-        else {{ out += ch; }}
+        let b = s.byte_at(i);
+        if b == 10 {{ out += "\\n"; }}
+        else if b == 9 {{ out += "\\t"; }}
+        else if b == 13 {{ out += "\\r"; }}
+        else if b == 92 {{ out += "\\\\"; }}
+        else {{ out += byte_string(b); }}
         i = i + 1;
     }}
     return out;
@@ -270,15 +273,11 @@ fn {p}parse_int(s: &String) -> Int {{
     var v = 0;
     var neg = false;
     var i = 0;
-    if s.len() > 0 && s.slice(0, 1) == "-" {{ neg = true; i = 1; }}
+    if s.len() > 0 && s.byte_at(0) == 45 {{ neg = true; i = 1; }}
     while i < s.len() {{
-        let d = s.slice(i, i + 1);
+        let d = s.byte_at(i);
         var digit = 0 - 1;
-        if d == "0" {{ digit = 0; }} else if d == "1" {{ digit = 1; }}
-        else if d == "2" {{ digit = 2; }} else if d == "3" {{ digit = 3; }}
-        else if d == "4" {{ digit = 4; }} else if d == "5" {{ digit = 5; }}
-        else if d == "6" {{ digit = 6; }} else if d == "7" {{ digit = 7; }}
-        else if d == "8" {{ digit = 8; }} else if d == "9" {{ digit = 9; }}
+        if d >= 48 && d <= 57 {{ digit = d - 48; }}
         if digit < 0 {{ i = s.len(); }}
         else {{ v = v * 10 + digit; i = i + 1; }}
     }}
@@ -289,28 +288,24 @@ fn {p}parse_float(s: &String) -> Float {{
     var v = 0.0;
     var neg = false;
     var i = 0;
-    if s.len() > 0 && s.slice(0, 1) == "-" {{ neg = true; i = 1; }}
-    else if s.len() > 0 && s.slice(0, 1) == "+" {{ i = 1; }}
+    if s.len() > 0 && s.byte_at(0) == 45 {{ neg = true; i = 1; }}
+    else if s.len() > 0 && s.byte_at(0) == 43 {{ i = 1; }}
     var seen_dot = false;
     var scale = 1.0;
     var exp = 0;
     var exp_neg = false;
     var in_exp = false;
     while i < s.len() {{
-        let d = s.slice(i, i + 1);
-        if d == "." && !seen_dot && !in_exp {{ seen_dot = true; i = i + 1; }}
-        else if (d == "e" || d == "E") && !in_exp {{
+        let d = s.byte_at(i);
+        if d == 46 && !seen_dot && !in_exp {{ seen_dot = true; i = i + 1; }}
+        else if (d == 101 || d == 69) && !in_exp {{
             in_exp = true;
             i = i + 1;
-            if i < s.len() && s.slice(i, i + 1) == "-" {{ exp_neg = true; i = i + 1; }}
-            else if i < s.len() && s.slice(i, i + 1) == "+" {{ i = i + 1; }}
+            if i < s.len() && s.byte_at(i) == 45 {{ exp_neg = true; i = i + 1; }}
+            else if i < s.len() && s.byte_at(i) == 43 {{ i = i + 1; }}
         }} else {{
             var digit = 0 - 1;
-            if d == "0" {{ digit = 0; }} else if d == "1" {{ digit = 1; }}
-            else if d == "2" {{ digit = 2; }} else if d == "3" {{ digit = 3; }}
-            else if d == "4" {{ digit = 4; }} else if d == "5" {{ digit = 5; }}
-            else if d == "6" {{ digit = 6; }} else if d == "7" {{ digit = 7; }}
-            else if d == "8" {{ digit = 8; }} else if d == "9" {{ digit = 9; }}
+            if d >= 48 && d <= 57 {{ digit = d - 48; }}
             if digit < 0 {{ i = s.len(); }}
             else if in_exp {{ exp = exp * 10 + digit; i = i + 1; }}
             else if seen_dot {{
@@ -334,10 +329,12 @@ fn {p}is_set(reply: &String, name: &String) -> Bool {{
     var want = "set\t";
     want += name;
     want += "\t";
-    if reply.len() < want.len() {{ return false; }}
-    return reply.slice(0, want.len()) == want;
+    return reply.starts_with(&want);
 }}
 fn {p}set_rest(reply: &String, name: &String) -> String {{
+    // Only evaluated inside the {p}is_set branch, so the
+    // bound sits just past "set\t" + name + "\t": a real
+    // character boundary even for an Arabic name.
     return reply.slice(name.len() + 5, reply.len());
 }}
 struct {p}Gate {{ x: Int }}
