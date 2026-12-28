@@ -278,6 +278,11 @@ fn sfa_persistable_grant_plan(want_read: Bool, want_write: Bool, offered_flags: 
 // ---- FileProvider binary sharing ----
 fn sfa_authority_ok(authority: &String) -> Bool {
     // Reverse-DNS style, at least one dot, LDH labels.
+    // closure60-b: hyphens are part of LDH but were refused
+    // ("com.my-app.fileprovider"), while labels could start
+    // with a digit/underscore or exceed 63 bytes. A label
+    // now starts with a letter and is 1..63 LDH/underscore
+    // bytes not ending in a hyphen.
     if authority.len() == 0 || authority.len() > 255 {
         return false;
     }
@@ -287,19 +292,30 @@ fn sfa_authority_ok(authority: &String) -> Bool {
     while i < authority.len() {
         let b = authority.byte_at(i);
         if b == 46 {
-            if label_len == 0 {
+            if label_len == 0
+                || authority.byte_at(i - 1) == 45 {
                 return false;
             }
             dots = dots + 1;
             label_len = 0;
-        } else if b >= 97 && b <= 122 || b >= 48 && b <= 57 || b == 95 {
+        } else if b >= 97 && b <= 122 || b >= 65 && b <= 90
+            || b >= 48 && b <= 57 || b == 95 || b == 45 {
+            if label_len == 0
+                && !(b >= 97 && b <= 122
+                    || b >= 65 && b <= 90) {
+                return false;
+            }
             label_len = label_len + 1;
+            if label_len > 63 {
+                return false;
+            }
         } else {
             return false;
         }
         i = i + 1;
     }
-    return dots >= 1 && label_len > 0;
+    return dots >= 1 && label_len > 0
+        && authority.byte_at(authority.len() - 1) != 45;
 }
 
 // A share-relative path must stay inside the share root:
@@ -382,6 +398,12 @@ fn sfa_share_plan(authority: &String, share_path: &String, editable: Bool, attac
     var plan = SfaSharePlan { ok: false, error: "", content_uri: "", grant_flags: 0, needs_clipdata: false };
     if !sfa_authority_ok(authority) {
         plan.error = "bad FileProvider authority";
+        return sfa_share_plan_value(&plan);
+    }
+    // closure60-b: the payload count must be at least the
+    // one file being shared; 0/negative was accepted.
+    if attachment_count < 1 {
+        plan.error = "bad attachment count";
         return sfa_share_plan_value(&plan);
     }
     let path_error = sfa_share_path_error(share_path);

@@ -11306,6 +11306,13 @@ fn regex_bytes_parse_class(p: &mut RegexBytesParser)
             regex_bytes_set_bit(&mut bits, lo);
         }
     }
+    // closure62-b: fold the positive set before
+    // negating, as the Unicode and mixed engines do;
+    // folding after negation re-added the opposite
+    // case, so (?i)[^a] matched "A" in byte mode.
+    if p.ci {
+        regex_byte_bits_fold(&mut bits);
+    }
     if negate {
         var i = 0;
         while i < 32 {
