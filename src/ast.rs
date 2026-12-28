@@ -1263,10 +1263,12 @@ pub fn f64_to_f16_bits(v: f64) -> u16 {
         return sign;
     }
     // Scale into mantissa integer with rounding.
+    // Closure64-a: values in (2^-25, 2^-24) round to
+    // the smallest subnormal, not to zero; the
+    // subnormal branch below handles every exp < -14
+    // (its scaled value rounds to 0 or 1 there), so
+    // there is no early zero return for exp < -24.
     let exp = a.log2().floor() as i32;
-    if exp < -24 {
-        return sign;
-    }
     if exp < -14 {
         // Subnormal: value = m * 2^-24, m in 1..1024.
         let m = (a * f64::powi(2.0, 24)).round_ties_even() as u16;
@@ -1282,6 +1284,287 @@ pub fn f64_to_f16_bits(v: f64) -> u16 {
         }
     }
     sign | (((e + 15) as u16) << 10) | (m as u16)
+}
+
+/// Decimal literal text to IEEE-754 binary16 bits,
+/// correctly rounded (round-to-nearest-even) directly
+/// from the decimal value (closure64-a). Going through
+/// f64 first double-rounds: `1.00048828125000000001f16`
+/// is just above the midpoint between 1.0 and the next
+/// binary16, so it must round up, but the f64 parse
+/// lands exactly on the midpoint and ties-to-even
+/// rounds it down to 1.0. The f64 value only seeds a
+/// candidate; exact big-integer comparison against the
+/// neighbouring midpoints then adjusts it. Returns
+/// `None` for text that is not a decimal float literal;
+/// overflow returns the infinity bits (the lexer turns
+/// that into its out-of-range diagnostic).
+pub fn decimal_to_f16_bits(text: &str) -> Option<u16> {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut sign: u16 = 0;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        if bytes[i] == b'-' {
+            sign = 0x8000;
+        }
+        i += 1;
+    }
+    let mut digits: Vec<u8> = Vec::new();
+    let mut frac_digits: i64 = 0;
+    let mut seen_digit = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        digits.push(bytes[i] - b'0');
+        seen_digit = true;
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            digits.push(bytes[i] - b'0');
+            frac_digits += 1;
+            seen_digit = true;
+            i += 1;
+        }
+    }
+    if !seen_digit {
+        return None;
+    }
+    let mut exp10: i64 = -frac_digits;
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        i += 1;
+        let mut neg = false;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+            neg = bytes[i] == b'-';
+            i += 1;
+        }
+        if i >= bytes.len() || !bytes[i].is_ascii_digit() {
+            return None;
+        }
+        let mut e: i64 = 0;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            e = e
+                .saturating_mul(10)
+                .saturating_add((bytes[i] - b'0') as i64);
+            i += 1;
+        }
+        exp10 = if neg {
+            exp10.saturating_sub(e)
+        } else {
+            exp10.saturating_add(e)
+        };
+    }
+    if i != bytes.len() {
+        return None;
+    }
+    // Strip leading zeros; an all-zero literal is zero.
+    let first = digits.iter().position(|&d| d != 0);
+    let Some(first) = first else {
+        return Some(sign);
+    };
+    let mut digits = digits[first..].to_vec();
+    // Strip trailing zeros into the exponent.
+    while digits.last() == Some(&0) {
+        digits.pop();
+        exp10 += 1;
+    }
+    // Decimal magnitude: value is in
+    // [10^mag, 10^(mag+1)). Above 65520 (the overflow
+    // midpoint) is infinity; below 1e-8 is under half
+    // the smallest subnormal (2^-25 ~= 2.98e-8).
+    let mag = exp10 + digits.len() as i64 - 1;
+    if mag > 4 {
+        return Some(sign | 0x7c00);
+    }
+    if mag < -8 {
+        return Some(sign);
+    }
+    // Keep 50 significant digits; dropped nonzero digits
+    // become a sticky bit for exact midpoint compares.
+    let mut sticky = false;
+    if digits.len() > 50 {
+        sticky = digits[50..].iter().any(|&d| d != 0);
+        exp10 += (digits.len() - 50) as i64;
+        digits.truncate(50);
+    }
+    let mut d = BigUint::zero();
+    for &digit in &digits {
+        d.mul_small(10);
+        d.add_small(digit as u32);
+    }
+    // Candidate from the f64 parse (within one binary16
+    // step of the true result), then exact adjustment.
+    let approx: f64 = text.parse().ok()?;
+    let mut cand = f64_to_f16_bits(approx) & 0x7fff;
+    // Midpoint between magnitude bits `b` and `b + 1`
+    // as `m * 2^k`, for b in 0..=0x7bff (0x7c00 is inf,
+    // whose midpoint with 65504 is 65520).
+    let midpoint = |b: u16| -> (u64, i32) {
+        let sig = |bits: u16| -> (u64, i32) {
+            let exp = ((bits >> 10) & 0x1f) as i32;
+            let frac = (bits & 0x3ff) as u64;
+            if exp == 0 {
+                (frac, -24)
+            } else if exp == 31 {
+                // Infinity as the next value above 65504:
+                // 65536 = 2048 * 2^5, one step up.
+                (2048, 5)
+            } else {
+                (1024 + frac, exp - 25)
+            }
+        };
+        let (s1, t1) = sig(b);
+        let (s2, t2) = sig(b + 1);
+        let t = t1.min(t2);
+        let m = (s1 << (t1 - t)) + (s2 << (t2 - t));
+        (m, t - 1)
+    };
+    // Compare the decimal value with `m * 2^k` exactly.
+    let cmp_binary = |m: u64, k: i32| -> std::cmp::Ordering {
+        let mut lhs = d.clone();
+        let mut rhs = BigUint::from_u64(m);
+        if exp10 >= 0 {
+            for _ in 0..exp10 {
+                lhs.mul_small(10);
+            }
+        } else {
+            for _ in 0..(-exp10) {
+                rhs.mul_small(10);
+            }
+        }
+        if k >= 0 {
+            rhs.shl(k as usize);
+        } else {
+            lhs.shl((-k) as usize);
+        }
+        match lhs.cmp(&rhs) {
+            std::cmp::Ordering::Equal if sticky => std::cmp::Ordering::Greater,
+            other => other,
+        }
+    };
+    loop {
+        if cand < 0x7c00 {
+            let (m, k) = midpoint(cand);
+            match cmp_binary(m, k) {
+                std::cmp::Ordering::Greater => {
+                    cand += 1;
+                    continue;
+                }
+                std::cmp::Ordering::Equal if cand % 2 == 1 => {
+                    cand += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if cand > 0 {
+            let (m, k) = midpoint(cand - 1);
+            match cmp_binary(m, k) {
+                std::cmp::Ordering::Less => {
+                    cand -= 1;
+                    continue;
+                }
+                std::cmp::Ordering::Equal if cand % 2 == 1 => {
+                    cand -= 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        break;
+    }
+    Some(sign | cand)
+}
+
+/// Minimal big unsigned integer for exact decimal to
+/// binary16 rounding (closure64-a): little-endian
+/// base-2^32 limbs, multiply/add by a small value,
+/// shift left, compare.
+#[derive(Clone)]
+struct BigUint {
+    limbs: Vec<u32>,
+}
+
+impl BigUint {
+    fn zero() -> Self {
+        BigUint { limbs: Vec::new() }
+    }
+
+    fn from_u64(v: u64) -> Self {
+        let mut out = BigUint {
+            limbs: vec![v as u32, (v >> 32) as u32],
+        };
+        out.normalize();
+        out
+    }
+
+    fn normalize(&mut self) {
+        while self.limbs.last() == Some(&0) {
+            self.limbs.pop();
+        }
+    }
+
+    fn mul_small(&mut self, m: u32) {
+        let mut carry: u64 = 0;
+        for limb in &mut self.limbs {
+            let cur = *limb as u64 * m as u64 + carry;
+            *limb = cur as u32;
+            carry = cur >> 32;
+        }
+        while carry != 0 {
+            self.limbs.push(carry as u32);
+            carry >>= 32;
+        }
+    }
+
+    fn add_small(&mut self, a: u32) {
+        let mut carry = a as u64;
+        let mut i = 0;
+        while carry != 0 {
+            if i == self.limbs.len() {
+                self.limbs.push(0);
+            }
+            let cur = self.limbs[i] as u64 + carry;
+            self.limbs[i] = cur as u32;
+            carry = cur >> 32;
+            i += 1;
+        }
+    }
+
+    fn shl(&mut self, bits: usize) {
+        if self.limbs.is_empty() || bits == 0 {
+            return;
+        }
+        let words = bits / 32;
+        let rem = bits % 32;
+        if rem != 0 {
+            let mut carry: u32 = 0;
+            for limb in &mut self.limbs {
+                let next = *limb >> (32 - rem);
+                *limb = (*limb << rem) | carry;
+                carry = next;
+            }
+            if carry != 0 {
+                self.limbs.push(carry);
+            }
+        }
+        if words != 0 {
+            let mut out = vec![0u32; words];
+            out.append(&mut self.limbs);
+            self.limbs = out;
+        }
+    }
+
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        if self.limbs.len() != other.limbs.len() {
+            return self.limbs.len().cmp(&other.limbs.len());
+        }
+        for i in (0..self.limbs.len()).rev() {
+            if self.limbs[i] != other.limbs[i] {
+                return self.limbs[i].cmp(&other.limbs[i]);
+            }
+        }
+        std::cmp::Ordering::Equal
+    }
 }
 
 /// Source rendering of a character literal, escaping as needed.
