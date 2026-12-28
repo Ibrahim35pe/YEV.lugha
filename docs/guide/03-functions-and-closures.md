@@ -49,8 +49,14 @@ fn main() -> Int {
 scaled=18
 ```
 
-Local named functions are hoisted and can recurse (they do not
-capture; closures are the capturing mechanism). Modifiers include
+Local named functions are hoisted within their block: they can
+be called before their declaration, call each other (mutual
+recursion), call locals of enclosing blocks, overload by
+parameter types, and shadow a top-level function of the same
+name throughout the block. A `let`, pattern, or loop binding of
+the same name shadows the local function in its own scope.
+They do not capture; closures are the capturing mechanism.
+Modifiers include
 `pure` (no mutation, no impure calls — enforced), `inline` /
 `noinline`, `tailrec` (tail position enforced, self tail calls
 become a loop) and `static` associated methods.

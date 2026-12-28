@@ -1,0 +1,50 @@
+// Closure batch 56 track A: local functions are really
+// hoisted — mutual recursion, sibling calls, overloads,
+// modifiers, and shadowing a top-level function.
+fn helper(x: Int) -> Int {
+    return x + 1000;
+}
+
+fn main() -> Int {
+    // Forward reference: used before its declaration.
+    println(to_string(helper(1)));
+    pure fn helper(x: Int) -> Int {
+        return x + 1;
+    }
+    // Mutual recursion between sibling locals.
+    fn even(n: Int) -> Bool {
+        if n == 0 {
+            return true;
+        }
+        return odd(n - 1);
+    }
+    fn odd(n: Int) -> Bool {
+        if n == 0 {
+            return false;
+        }
+        return even(n - 1);
+    }
+    println(to_string(even(10)));
+    // Overloads resolve by parameter types.
+    fn describe(x: Int) -> String {
+        return "int " + to_string(x);
+    }
+    fn describe(x: String) -> String {
+        return "text " + x;
+    }
+    println(describe(7));
+    println(describe("yev"));
+    // Modifiers work on locals too.
+    pure fn doubled(x: Int) -> Int {
+        return helper(x) + helper(x) - 2;
+    }
+    println(to_string(doubled(20)));
+    // A binding shadows the local function in its scope.
+    let o: Option<Int> = Option::Some(10);
+    match o {
+        Some(helper) => println(to_string(helper)),
+        None => println("none")
+    };
+    println(to_string(helper(41)));
+    return 0;
+}
