@@ -3178,26 +3178,198 @@ yev_rt_stdio_init:
     .globl yev_rt_string_byte_at
 yev_rt_string_byte_at:
     cmp x1, 0
-    b.lt .Loob
+    b.lt .Lstr_oob61
     ldr x2, [x0, 8]
     cmp x1, x2
-    b.ge .Loob
+    b.ge .Lstr_oob61
     ldr x0, [x0]
     ldrb w0, [x0, x1]
     ret
+.Lstr_oob61:
+    adrp x0, .Lmsg_str_oob
+    add x0, x0, :lo12:.Lmsg_str_oob
+    b yev_rt_die
     .globl yev_rt_string_slice
 yev_rt_string_slice:
     cmp x1, 0
-    b.lt .Loob
+    b.lt .Lstr_oob61
     cmp x2, x1
-    b.lt .Loob
+    b.lt .Lstr_oob61
     ldr x3, [x0, 8]
     cmp x2, x3
-    b.gt .Loob
-    ldr x0, [x0]
-    add x0, x0, x1
+    b.gt .Lstr_oob61
+    // closure61-a: strings are UTF-8, so a slice bound
+    // inside a multi-byte character would manufacture an
+    // invalid string. Trap like an out-of-range bound
+    // instead; byte bounds on character boundaries keep
+    // their exact meaning.
+    ldr x4, [x0]
+    // closure62-a: bound 0 is always a boundary, even when
+    // the first byte is a UTF-8 continuation byte in a
+    // binary string (pixel rows copied with slice(0, len)
+    // trapped in mui_save_ppm when the first red byte was
+    // 128..191); likewise an end bound of 0 (empty slice).
+    cmp x1, 0
+    b.eq .Lslice61_end
+    cmp x1, x3
+    b.eq .Lslice61_end
+    ldrb w5, [x4, x1]
+    and w5, w5, 192
+    cmp w5, 128
+    b.eq .Lslice61_boundary
+.Lslice61_end:
+    cmp x2, 0
+    b.eq .Lslice61_make
+    cmp x2, x3
+    b.eq .Lslice61_make
+    ldrb w5, [x4, x2]
+    and w5, w5, 192
+    cmp w5, 128
+    b.eq .Lslice61_boundary
+.Lslice61_make:
+    add x0, x4, x1
     sub x1, x2, x1
     b yev_rt_string_from
+.Lslice61_boundary:
+    adrp x0, .Lmsg_str_boundary
+    add x0, x0, :lo12:.Lmsg_str_boundary
+    b yev_rt_die
+    // string_escape_debug: x0=String*, x1=quote byte
+    // (34 or 39) -> x0=String* holding the escaped
+    // content (no surrounding quotes), for debug
+    // rendering (closure61-a). The quote byte and
+    // backslash are backslash-escaped, newline/CR/tab/
+    // NUL use their short escapes, other control bytes
+    // use \u{XX}, and every other byte -- including
+    // UTF-8 continuation bytes -- passes through.
+    .globl yev_rt_string_escape_debug
+yev_rt_string_escape_debug:
+    stp x29, x30, [sp, -64]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    str x21, [sp, 32]
+    str x22, [sp, 40]
+    str x23, [sp, 48]
+    mov x19, x0
+    mov x20, x1
+    ldr x0, [x19, 8]
+    lsr x9, x0, 61
+    cbnz x9, .Lesc61_oom
+    add x0, x0, x0, lsl 1
+    add x0, x0, x0
+    add x0, x0, 1
+    bl yev_rt_alloc_zero
+    cbz x0, .Lesc61_oom
+    mov x21, x0
+    mov x22, 0
+    mov x23, 0
+.Lesc61_loop:
+    ldr x9, [x19, 8]
+    cmp x22, x9
+    b.hs .Lesc61_done
+    ldr x9, [x19]
+    ldrb w10, [x9, x22]
+    add x22, x22, 1
+    cmp x10, x20
+    b.eq .Lesc61_two
+    cmp w10, 92
+    b.eq .Lesc61_two
+    cmp w10, 10
+    b.eq .Lesc61_n
+    cmp w10, 13
+    b.eq .Lesc61_r
+    cmp w10, 9
+    b.eq .Lesc61_t
+    cbz w10, .Lesc61_zero
+    cmp w10, 32
+    b.lo .Lesc61_uni
+    cmp w10, 127
+    b.eq .Lesc61_uni
+    strb w10, [x21, x23]
+    add x23, x23, 1
+    b .Lesc61_loop
+.Lesc61_two:
+    mov w11, 92
+    strb w11, [x21, x23]
+    add x9, x23, 1
+    strb w10, [x21, x9]
+    add x23, x23, 2
+    b .Lesc61_loop
+.Lesc61_n:
+    mov w11, 110
+    b .Lesc61_short
+.Lesc61_r:
+    mov w11, 114
+    b .Lesc61_short
+.Lesc61_t:
+    mov w11, 116
+    b .Lesc61_short
+.Lesc61_zero:
+    mov w11, 48
+.Lesc61_short:
+    mov w12, 92
+    strb w12, [x21, x23]
+    add x9, x23, 1
+    strb w11, [x21, x9]
+    add x23, x23, 2
+    b .Lesc61_loop
+.Lesc61_uni:
+    mov w11, 92
+    strb w11, [x21, x23]
+    mov w11, 117
+    add x9, x23, 1
+    strb w11, [x21, x9]
+    mov w11, 123
+    add x9, x23, 2
+    strb w11, [x21, x9]
+    add x23, x23, 3
+    cmp w10, 16
+    b.lo .Lesc61_uni_lo
+    lsr w11, w10, 4
+    cmp w11, 10
+    b.lo .Lesc61_hex_hi_digit
+    add w11, w11, 87
+    b .Lesc61_hex_hi_done
+.Lesc61_hex_hi_digit:
+    add w11, w11, 48
+.Lesc61_hex_hi_done:
+    strb w11, [x21, x23]
+    add x23, x23, 1
+.Lesc61_uni_lo:
+    and w11, w10, 15
+    cmp w11, 10
+    b.lo .Lesc61_hex_lo_digit
+    add w11, w11, 87
+    b .Lesc61_hex_lo_done
+.Lesc61_hex_lo_digit:
+    add w11, w11, 48
+.Lesc61_hex_lo_done:
+    strb w11, [x21, x23]
+    add x23, x23, 1
+    mov w11, 125
+    strb w11, [x21, x23]
+    add x23, x23, 1
+    b .Lesc61_loop
+.Lesc61_done:
+    mov x0, x21
+    mov x1, x23
+    bl yev_rt_string_from
+    mov x19, x0
+    mov x0, x21
+    bl yev_rt_free
+    mov x0, x19
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldr x21, [sp, 32]
+    ldr x22, [sp, 40]
+    ldr x23, [sp, 48]
+    ldp x29, x30, [sp], 64
+    ret
+.Lesc61_oom:
+    adrp x0, .Lmsg_oom
+    add x0, x0, :lo12:.Lmsg_oom
+    b yev_rt_die_fatal
     .globl yev_rt_eprint_string
 yev_rt_eprint_string:
     stp x29, x30, [sp, -32]!
@@ -3430,6 +3602,8 @@ yev_rt_write_file:
 .Lmode_wb:      .asciz "wb"
 .Lmsg_oom:      .asciz "out of memory"
 .Lmsg_oob:      .asciz "list index out of bounds"
+.Lmsg_str_oob:      .asciz "string index out of bounds"
+.Lmsg_str_boundary: .asciz "string slice is not on a UTF-8 character boundary"
 .Lmsg_overflow: .asciz "integer overflow"
 .Lmsg_div_zero: .asciz "division by zero"
 .Lmsg_cannot_read: .asciz "cannot read file"
