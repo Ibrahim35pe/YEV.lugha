@@ -462,17 +462,55 @@ fn rng_weighted_choice_int(rng: &mut Rng, xs: &List<Int>,
     if xs.len() == 0 || xs.len() != weights.len() {
         return Option::None;
     }
-    var total = 0;
+    // closure61-b: the total used to saturate at Int::MAX, so
+    // with equal huge weights ([MAX, MAX]) the draw always
+    // fell inside the first weight and the second item could
+    // never be chosen. When the total would overflow, scale
+    // every weight down by a common power of two first (the
+    // proportions are preserved to within one scaled unit;
+    // a weight that scales to 0 had probability below
+    // 2^-62). The ordinary path is unchanged, draw for draw.
+    var shift = 0;
+    var probe_total = 0;
     var i = 0;
     while i < weights.len() {
         if weights[i] < 0 {
             return Option::None;
         }
-        if total > 9223372036854775807 - weights[i] {
-            total = 9223372036854775807;
+        if probe_total > 9223372036854775807 - weights[i] {
+            shift = 1;
+            probe_total = 9223372036854775807;
         } else {
-            total = total + weights[i];
+            probe_total = probe_total + weights[i];
         }
+        i = i + 1;
+    }
+    if probe_total == 0 {
+        return Option::None;
+    }
+    while shift > 0 {
+        var scaled_total = 0;
+        var fits = true;
+        i = 0;
+        while i < weights.len() {
+            let w = weights[i] >> shift;
+            if scaled_total > 9223372036854775807 - w {
+                fits = false;
+                i = weights.len();
+            } else {
+                scaled_total = scaled_total + w;
+                i = i + 1;
+            }
+        }
+        if fits {
+            break;
+        }
+        shift = shift + 1;
+    }
+    var total = 0;
+    i = 0;
+    while i < weights.len() {
+        total = total + (weights[i] >> shift);
         i = i + 1;
     }
     if total == 0 {
@@ -481,10 +519,11 @@ fn rng_weighted_choice_int(rng: &mut Rng, xs: &List<Int>,
     var draw = rng_range(rng, 0, total);
     i = 0;
     while i < xs.len() {
-        if draw < weights[i] {
+        let w = weights[i] >> shift;
+        if draw < w {
             return Option::Some(xs[i]);
         }
-        draw = draw - weights[i];
+        draw = draw - w;
         i = i + 1;
     }
     return Option::Some(xs[xs.len() - 1]);
@@ -830,16 +869,41 @@ fn rng_weighted_choice_float(rng: &mut Rng, xs: &List<Int>,
         total = total + weights[i];
         i = i + 1;
     }
-    if total <= 0.0 || total * 2.0 == total {
+    if total <= 0.0 {
         return Option::None;
+    }
+    // closure61-b: finite weights whose sum overflows to
+    // Infinity ([1e308, 1e308]) used to be refused outright;
+    // scale by the largest weight so the proportions survive.
+    var scale = 1.0;
+    if total * 2.0 == total {
+        var max_w = 0.0;
+        i = 0;
+        while i < weights.len() {
+            if weights[i] > max_w {
+                max_w = weights[i];
+            }
+            i = i + 1;
+        }
+        if max_w <= 0.0 || max_w * 2.0 == max_w {
+            return Option::None;
+        }
+        scale = max_w;
+        total = 0.0;
+        i = 0;
+        while i < weights.len() {
+            total = total + weights[i] / scale;
+            i = i + 1;
+        }
     }
     var draw = rng_float01(rng) * total;
     i = 0;
     while i < xs.len() {
-        if draw < weights[i] {
+        let w = weights[i] / scale;
+        if draw < w {
             return Option::Some(xs[i]);
         }
-        draw = draw - weights[i];
+        draw = draw - w;
         i = i + 1;
     }
     return Option::Some(xs[xs.len() - 1]);

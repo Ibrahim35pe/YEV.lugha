@@ -1209,6 +1209,13 @@ fn plugin_is_wildcard(s: &String) -> Bool {
 // numeric components were given (0 = any).
 fn plugin_parse_partial(text: &String) -> PluginPartial {
     var rest = plugin_copy(text);
+    // closure60-b: npm allows a leading "v" on a partial
+    // ("v1.2.3", "=v1.2.3", hyphen bounds); it was refused.
+    if rest.len() >= 2
+        && (rest.byte_at(0) == 118 || rest.byte_at(0) == 86)
+        && plugin_is_digit(rest.byte_at(1)) {
+        rest = rest.slice(1, rest.len());
+    }
     let plus = plugin_index_of_byte(&rest, 43);
     if plus >= 0 {
         let build = rest.slice(plus + 1, rest.len());
@@ -1445,7 +1452,25 @@ fn plugin_expand_set(set_text: &String) -> PluginExpansion {
         }
         i = i + 1;
     }
-    let words = plugin_words(&trimmed);
+    // closure60-b: npm allows whitespace between an
+    // operator and its version (">= 1.2.3", "~ 1.2");
+    // merge a bare-operator word with the next word.
+    let raw_words = plugin_words(&trimmed);
+    var words: List<String> = [];
+    var w = 0;
+    while w < raw_words.len() {
+        let word = &raw_words[w];
+        if (word == &">=" || word == &"<=" || word == &">"
+                || word == &"<" || word == &"=" || word == &"~"
+                || word == &"^")
+            && w + 1 < raw_words.len() {
+            words.push(plugin_copy(word) + &raw_words[w + 1]);
+            w = w + 2;
+        } else {
+            words.push(plugin_copy(word));
+            w = w + 1;
+        }
+    }
     var prims: List<String> = [];
     i = 0;
     while i < words.len() {
@@ -1543,6 +1568,16 @@ fn plugin_range_satisfies(version: &String,
         return false;
     }
     let sets = plugin_expand_range(range);
+    // closure60-b: an invalid range satisfies nothing --
+    // "1.2.3 ||" reported range_valid=false yet satisfied
+    // 1.2.3 through its one good set.
+    var v = 0;
+    while v < sets.len() {
+        if !sets[v].ok {
+            return false;
+        }
+        v = v + 1;
+    }
     var s = 0;
     while s < sets.len() {
         if sets[s].ok {

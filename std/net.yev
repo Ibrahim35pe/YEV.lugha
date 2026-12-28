@@ -1323,7 +1323,17 @@ fn net_ipv4_octets(ip: &String) -> List<Int> {
             if b < 48 || b > 57 {
                 return [];
             }
+            // closure62-b: an octet is 0..255 with no
+            // leading zero (RFC 3986 dec-octet); before,
+            // "999.1.1.1" parsed, "01.2.3.4" parsed, and
+            // a long digit run trapped on Int overflow.
+            if digits >= 3 || (digits > 0 && value == 0) {
+                return [];
+            }
             value = value * 10 + b - 48;
+            if value > 255 {
+                return [];
+            }
             digits = digits + 1;
         }
         i = i + 1;
@@ -1365,6 +1375,12 @@ fn net_ip_class(ip: &String) -> String {
         if o[0] == 100 && o[1] >= 64 && o[1] <= 127 {
             return "shared";
         }
+        if o[0] == 0 || (o[0] == 198 && (o[1] == 18
+            || o[1] == 19)) {
+            // 0.0.0.0/8 "this host" and 198.18.0.0/15
+            // benchmarking are not public destinations.
+            return "reserved";
+        }
         if o[0] >= 240 {
             return "reserved";
         }
@@ -1376,17 +1392,36 @@ fn net_ip_class(ip: &String) -> String {
     if canonical == "::" {
         return "unspecified";
     }
+    // closure62-b: an IPv4-mapped address classifies as
+    // its embedded IPv4 address -- ::ffff:127.0.0.1 was
+    // "public", so a no-private policy allowed it. The
+    // link-local test was the literal prefix "fe80"
+    // instead of fe80::/10, and the documentation test
+    // sliced 9 bytes unguarded, trapping on any short
+    // IPv6 literal that reached it (2001::1, fe90::1).
+    if canonical.len() > 7
+        && canonical.slice(0, 7) == "::ffff:" {
+        let embedded = canonical.slice(7, canonical.len());
+        if net_is_ipv4(&embedded) {
+            return net_ip_class(&embedded);
+        }
+    }
     if canonical.slice(0, 2) == "ff" {
         return "multicast";
     }
-    if canonical.slice(0, 4) == "fe80" {
+    if canonical.len() >= 3
+        && (canonical.slice(0, 3) == "fe8"
+            || canonical.slice(0, 3) == "fe9"
+            || canonical.slice(0, 3) == "fea"
+            || canonical.slice(0, 3) == "feb") {
         return "link_local";
     }
     if canonical.slice(0, 2) == "fc"
         || canonical.slice(0, 2) == "fd" {
         return "private";
     }
-    if canonical.slice(0, 9) == "2001:db8:" {
+    if canonical.len() >= 9
+        && canonical.slice(0, 9) == "2001:db8:" {
         return "documentation";
     }
     return "public";
