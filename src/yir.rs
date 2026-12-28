@@ -189,6 +189,7 @@ impl YirModule {
             "yev_rt_exit",
             "yev_rt_string_byte_at",
             "yev_rt_string_slice",
+            "yev_rt_string_escape_debug",
             "yev_rt_eprint_int",
             "yev_rt_eprint_float",
             "yev_rt_eprint_bool",
@@ -4320,6 +4321,7 @@ impl<'a> Lower<'a> {
                     self.const_depth -= 1;
                     result
                 } else if matches!(expected, Some(Type::Fn(_, _, _)))
+                    && !self.checker.generic_fns.contains_key(name)
                     && (self.checker.fns.contains_key(name)
                         || self
                             .checker
@@ -4348,6 +4350,103 @@ impl<'a> Lower<'a> {
                     let sig = self.checker.fns.get(name).cloned().unwrap();
                     let ty = Type::Fn(sig.is_async, sig.params.clone(), Box::new(sig.ret));
                     self.fn_value(name, ty)
+                } else if let Some(Type::Fn(is_async, params, ret)) = expected {
+                    // Closure60-a: a generic function under
+                    // an expected fn type; the wrapper body
+                    // call carries the binding span, where
+                    // the checker recorded the
+                    // instantiation.
+                    if self.checker.generic_fns.contains_key(name) {
+                        let fn_ty = expected.unwrap().clone();
+                        let fname = name.clone();
+                        let span = e.span;
+                        let _ = is_async;
+                        return self.wrapper_closure(
+                            Vec::new(),
+                            params.clone(),
+                            (**ret).clone(),
+                            fn_ty,
+                            move |_caps, arg_names| Expr {
+                                kind: ExprKind::Call(
+                                    Box::new(Expr {
+                                        kind: ExprKind::Name(fname),
+                                        span,
+                                    }),
+                                    arg_names
+                                        .iter()
+                                        .map(|n| Expr {
+                                            kind: ExprKind::Name(n.clone()),
+                                            span,
+                                        })
+                                        .collect(),
+                                ),
+                                span,
+                            },
+                        );
+                    }
+                    if let Some(Ok((param_tys, ret))) =
+                        self.checker.builtin_fn_value_sig(name, expected)
+                    {
+                        let fn_ty = Type::Fn(false, param_tys.clone(), Box::new(ret.clone()));
+                        let fname = name.clone();
+                        let span = e.span;
+                        return self.wrapper_closure(
+                            Vec::new(),
+                            param_tys,
+                            ret,
+                            fn_ty,
+                            move |_caps, arg_names| Expr {
+                                kind: ExprKind::Call(
+                                    Box::new(Expr {
+                                        kind: ExprKind::Name(fname),
+                                        span,
+                                    }),
+                                    arg_names
+                                        .iter()
+                                        .map(|n| Expr {
+                                            kind: ExprKind::Name(n.clone()),
+                                            span,
+                                        })
+                                        .collect(),
+                                ),
+                                span,
+                            },
+                        );
+                    }
+                    let t = self.temp(Type::Error);
+                    self.emit(Inst::ConstInt(t, 0));
+                    (t, Type::Error)
+                } else if let Some(Ok((param_tys, ret))) =
+                    self.checker.builtin_fn_value_sig(name, expected)
+                {
+                    // Closure60-a: a builtin function value;
+                    // the wrapper body is the ordinary
+                    // builtin call.
+                    let fn_ty = Type::Fn(false, param_tys.clone(), Box::new(ret.clone()));
+                    let fname = name.clone();
+                    let span = e.span;
+                    self.wrapper_closure(
+                        Vec::new(),
+                        param_tys,
+                        ret,
+                        fn_ty,
+                        move |_caps, arg_names| Expr {
+                            kind: ExprKind::Call(
+                                Box::new(Expr {
+                                    kind: ExprKind::Name(fname),
+                                    span,
+                                }),
+                                arg_names
+                                    .iter()
+                                    .map(|n| Expr {
+                                        kind: ExprKind::Name(n.clone()),
+                                        span,
+                                    })
+                                    .collect(),
+                            ),
+                            span,
+                        },
+                    )
                 } else {
                     let t = self.temp(Type::Error);
                     self.emit(Inst::ConstInt(t, 0));
@@ -4704,7 +4803,13 @@ impl<'a> Lower<'a> {
                     if let Some(Ok((_, _, sig))) =
                         self.checker.method_value_sig(&base_ty, field, expected)
                     {
-                        if !sig.is_async && matches!(sig.params.first(), Some(Type::Ref(_, _))) {
+                        // Closure60-a: async and owning-`self`
+                        // methods bind too; the wrapper body
+                        // is the ordinary call (awaited for
+                        // async, so the spawned wrapper
+                        // returns `ret`, not `Task<ret>`).
+                        {
+                            let is_async = sig.is_async;
                             let (param_tys, ret) = match expected {
                                 Some(Type::Fn(_, ps, r))
                                     if sig
@@ -4720,7 +4825,8 @@ impl<'a> Lower<'a> {
                                     sig.ret.clone(),
                                 ),
                             };
-                            let fn_ty = Type::Fn(false, param_tys.clone(), Box::new(ret.clone()));
+                            let fn_ty =
+                                Type::Fn(is_async, param_tys.clone(), Box::new(ret.clone()));
                             let field_name = field.clone();
                             let span = e.span;
                             return self.wrapper_closure(
@@ -4728,30 +4834,82 @@ impl<'a> Lower<'a> {
                                 param_tys,
                                 ret,
                                 fn_ty,
-                                move |caps, arg_names| Expr {
-                                    kind: ExprKind::Call(
-                                        Box::new(Expr {
-                                            kind: ExprKind::Field(
-                                                Box::new(Expr {
-                                                    kind: ExprKind::Name(caps[0].clone()),
-                                                    span,
-                                                }),
-                                                field_name,
-                                            ),
-                                            span,
-                                        }),
-                                        arg_names
-                                            .iter()
-                                            .map(|n| Expr {
-                                                kind: ExprKind::Name(n.clone()),
+                                move |caps, arg_names| {
+                                    let call = Expr {
+                                        kind: ExprKind::Call(
+                                            Box::new(Expr {
+                                                kind: ExprKind::Field(
+                                                    Box::new(Expr {
+                                                        kind: ExprKind::Name(caps[0].clone()),
+                                                        span,
+                                                    }),
+                                                    field_name,
+                                                ),
                                                 span,
-                                            })
-                                            .collect(),
-                                    ),
-                                    span,
+                                            }),
+                                            arg_names
+                                                .iter()
+                                                .map(|n| Expr {
+                                                    kind: ExprKind::Name(n.clone()),
+                                                    span,
+                                                })
+                                                .collect(),
+                                        ),
+                                        span,
+                                    };
+                                    if is_async {
+                                        Expr {
+                                            kind: ExprKind::Await(Box::new(call)),
+                                            span,
+                                        }
+                                    } else {
+                                        call
+                                    }
                                 },
                             );
                         }
+                    }
+                    // Closure60-a: bound builtin method
+                    // value; the wrapper body is the
+                    // ordinary builtin call on the captured
+                    // receiver, so mutation through a heap
+                    // receiver (list push/pop/...) is
+                    // visible in the original exactly as
+                    // with a hand-written closure.
+                    if let Some(Ok((param_tys, ret, _))) =
+                        self.checker.builtin_method_value_sig(&base_ty, field)
+                    {
+                        let fn_ty = Type::Fn(false, param_tys.clone(), Box::new(ret.clone()));
+                        let field_name = field.clone();
+                        let span = e.span;
+                        return self.wrapper_closure(
+                            vec![(base_t, derefed.clone())],
+                            param_tys,
+                            ret,
+                            fn_ty,
+                            move |caps, arg_names| Expr {
+                                kind: ExprKind::Call(
+                                    Box::new(Expr {
+                                        kind: ExprKind::Field(
+                                            Box::new(Expr {
+                                                kind: ExprKind::Name(caps[0].clone()),
+                                                span,
+                                            }),
+                                            field_name,
+                                        ),
+                                        span,
+                                    }),
+                                    arg_names
+                                        .iter()
+                                        .map(|n| Expr {
+                                            kind: ExprKind::Name(n.clone()),
+                                            span,
+                                        })
+                                        .collect(),
+                                ),
+                                span,
+                            },
+                        );
                     }
                 }
                 let t = self.temp(Type::Error);
@@ -7435,7 +7593,11 @@ impl<'a> Lower<'a> {
         );
         self.lifted.push(lifted_fn);
         self.lifted.extend(nested);
-        self.closure_box(&wrapper, &cap_names, fn_ty, false)
+        // Closure60-a: an async fn value's captures cross
+        // to the spawned thread, copied like an async
+        // lambda's.
+        let copy_captures = matches!(fn_ty, Type::Fn(true, _, _));
+        self.closure_box(&wrapper, &cap_names, fn_ty, copy_captures)
     }
 
     fn lambda_expr(
@@ -9514,6 +9676,20 @@ impl<'a> Lower<'a> {
         }
         acc
     }
+    /// Escape a string's content for debug rendering
+    /// (closure61-a): `quote` is the surrounding quote byte
+    /// (34 for String, 39 for Char).
+    fn render_escape_debug(&mut self, v: Temp, quote: i64) -> Temp {
+        let q = self.const_int(quote);
+        let t = self.temp(Type::Str);
+        self.emit(Inst::RtCall(
+            t,
+            "yev_rt_string_escape_debug",
+            vec![v, q],
+            Type::Str,
+        ));
+        t
+    }
     fn render_scalar(&mut self, v: Temp, ty: &Type) -> Temp {
         if *ty == Type::Int128 || *ty == Type::UInt128 {
             return self.i128_to_string(v, *ty == Type::Int128);
@@ -9559,15 +9735,28 @@ impl<'a> Lower<'a> {
                 self.render_value(v, &inner, depth)
             }
             Type::Str => {
+                // Closure61-a: the quoted form escapes its
+                // content, so a quote, backslash or newline
+                // inside the value cannot break the debug
+                // rendering (it used to print raw).
                 let quote = self.render_const_str("\"");
-                let cloned = self.render_scalar(v, &ty);
+                let raw = self.render_scalar(v, &ty);
+                let escaped = self.render_escape_debug(raw, 34);
                 let quote2 = self.render_const_str("\"");
-                self.render_join(vec![quote, cloned, quote2])
+                self.render_join(vec![quote, escaped, quote2])
+            }
+            Type::Char => {
+                // Closure61-a: a Char renders as a quoted,
+                // escaped literal ('a', '\n', '\''), not as
+                // the bare character.
+                let quote = self.render_const_str("'");
+                let raw = self.render_scalar(v, &ty);
+                let escaped = self.render_escape_debug(raw, 39);
+                let quote2 = self.render_const_str("'");
+                self.render_join(vec![quote, escaped, quote2])
             }
             Type::Unit => self.render_const_str("()"),
-            t if t.is_numeric() || matches!(t, Type::Bool | Type::Char) => {
-                self.render_scalar(v, &ty)
-            }
+            t if t.is_numeric() || matches!(t, Type::Bool) => self.render_scalar(v, &ty),
             Type::List(elem) | Type::Array(elem, _) => {
                 let elem = (**elem).clone();
                 let acc = self.new_local(Type::Str);

@@ -8932,8 +8932,8 @@ impl Parser {
                 span,
                 "E001",
                 format!(
-                    "integer literal `{n}{}` is out of range for {}",
-                    sfx.text(),
+                    "integer literal `{}` is out of range for {}",
+                    int_mag_text(n, sfx),
                     sfx.type_name()
                 ),
             )),
@@ -9765,8 +9765,8 @@ impl Parser {
                         span,
                         "E001",
                         format!(
-                            "integer pattern `{n}{}` is out of range for {}",
-                            sfx.text(),
+                            "integer pattern `{}` is out of range for {}",
+                            int_mag_text(n, sfx),
                             sfx.type_name()
                         ),
                     ));
@@ -12858,6 +12858,18 @@ fn ty_display(ty: &TypeExpr) -> String {
     }
 }
 
+/// Source text of an out-of-range integer magnitude for a
+/// diagnostic (closure61-a): the default `Int` suffix is
+/// internal, so a literal the user wrote without a suffix
+/// must not gain an `i64` in the message.
+fn int_mag_text(n: i128, sfx: NumSuffix) -> String {
+    if sfx == NumSuffix::I64 {
+        format!("{n}")
+    } else {
+        format!("{n}{}", sfx.text())
+    }
+}
+
 fn derive_unsupported(span: Span, derive: &str, what: &str, ty: &TypeExpr) -> Diagnostic {
     Diagnostic::new(
         span,
@@ -12902,11 +12914,19 @@ fn debug_value(value: Expr, ty: &TypeExpr, span: Span, what: &str, depth: usize)
     let out_name = format!("$out{depth}");
     let v_name = format!("$v{depth}");
     match ty {
+        // Closure61-a: String/Char render quoted and escaped
+        // in a debug form (as `debug_render` renders them),
+        // not raw -- a value containing a quote, comma or
+        // newline used to break the derived rendering, and
+        // an empty string was indistinguishable from a
+        // missing field.
+        TypeExpr::Named(n, _) if ["Char", "String"].contains(&n.as_str()) => {
+            Ok(call_ex(name_ex("debug_render", span), vec![value], span))
+        }
         TypeExpr::Named(n, _)
             if [
                 "Int", "Int8", "Int16", "Int32", "Int64", "Byte", "UInt8", "UInt16", "UInt32",
                 "UInt64", "Int128", "UInt128", "Float", "Float16", "Float32", "Float64", "Bool",
-                "Char", "String",
             ]
             .contains(&n.as_str()) =>
         {
