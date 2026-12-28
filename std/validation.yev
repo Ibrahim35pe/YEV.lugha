@@ -76,16 +76,84 @@ fn valid_lower(s: &String) -> String {
     }
     return out;
 }
+// closure61-b: blank means Unicode White_Space, not just
+// ASCII space/tab/CR/LF -- a name made of NBSP / U+2003 /
+// U+3000 was accepted as non-blank text. ZWSP (U+200B) is
+// not White_Space and still counts as content.
 fn valid_is_blank(s: &String) -> Bool {
     var i = 0;
     while i < s.len() {
         let b = s.byte_at(i);
-        if b != 32 && b != 9 && b != 10 && b != 13 {
-            return false;
+        if b == 32 || (b >= 9 && b <= 13) {
+            i = i + 1;
+            continue;
         }
-        i = i + 1;
+        if b == 194 && i + 1 < s.len()
+            && s.byte_at(i + 1) == 160 {
+            i = i + 2;
+            continue;
+        }
+        if b == 225 && i + 2 < s.len()
+            && s.byte_at(i + 1) == 154
+            && s.byte_at(i + 2) == 128 {
+            i = i + 3;
+            continue;
+        }
+        if b == 226 && i + 2 < s.len()
+            && s.byte_at(i + 1) == 128
+            && ((s.byte_at(i + 2) >= 128
+                && s.byte_at(i + 2) <= 138)
+                || s.byte_at(i + 2) == 168
+                || s.byte_at(i + 2) == 169
+                || s.byte_at(i + 2) == 175) {
+            i = i + 3;
+            continue;
+        }
+        if b == 227 && i + 2 < s.len()
+            && s.byte_at(i + 1) == 128
+            && s.byte_at(i + 2) == 128 {
+            i = i + 3;
+            continue;
+        }
+        return false;
     }
     return true;
+}
+// closure61-b: length in codepoints (invalid bytes count one
+// each), so a 5-letter Arabic name measures 5, not 10 bytes.
+fn valid_codepoint_len(s: &String) -> Int {
+    var count = 0;
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        var width = 1;
+        if b >= 240 && b <= 244 {
+            width = 4;
+        } else if b >= 224 && b <= 239 {
+            width = 3;
+        } else if b >= 192 && b <= 223 {
+            width = 2;
+        }
+        if width > 1 {
+            if i + width > s.len() {
+                width = 1;
+            } else {
+                var j = 1;
+                while j < width {
+                    let cb = s.byte_at(i + j);
+                    if cb < 128 || cb > 191 {
+                        width = 1;
+                        j = 4;
+                    } else {
+                        j = j + 1;
+                    }
+                }
+            }
+        }
+        count = count + 1;
+        i = i + width;
+    }
+    return count;
 }
 // Host label: 1..63 of [a-z0-9-], no leading/trailing hyphen.
 // Input must already be lowercased.
@@ -177,8 +245,15 @@ fn valid_email_error(s: &String) -> Int {
     i = 0;
     while i < local.len() {
         let b = local.byte_at(i);
+        // closure61-b: the full RFC 5322 atext set -- the
+        // specials ! # $ & ' * / = ? ^ ` { | } ~ are legal in
+        // a local part and were rejected as bad characters.
         let allowed = valid_is_alnum(b) || b == 46 || b == 95
-            || b == 37 || b == 43 || b == 45;
+            || b == 37 || b == 43 || b == 45 || b == 33
+            || b == 35 || b == 36 || b == 38 || b == 39
+            || b == 42 || b == 47 || b == 61 || b == 63
+            || b == 94 || b == 96 || b == 123 || b == 124
+            || b == 125 || b == 126;
         if !allowed {
             return VALID_ERR_BAD_CHAR;
         }
@@ -735,7 +810,7 @@ fn valid_text_new(s: &String, max_len: Int) -> ValidText {
             error: VALID_ERR_EMPTY
         };
     }
-    if s.len() > max_len {
+    if valid_codepoint_len(s) > max_len {
         return ValidText {
             value: "", max_len: max_len, valid: false,
             error: VALID_ERR_TOO_LONG
@@ -748,7 +823,7 @@ fn valid_text_new(s: &String, max_len: Int) -> ValidText {
 }
 fn valid_text_is_valid(t: &ValidText) -> Bool {
     return t.valid && t.max_len > 0 && !valid_is_blank(&t.value)
-        && t.value.len() <= t.max_len;
+        && valid_codepoint_len(&t.value) <= t.max_len;
 }
 fn valid_text_value(t: &ValidText) -> String {
     if !valid_text_is_valid(t) {
@@ -1070,8 +1145,10 @@ fn valid_slug_is_valid(s: &String) -> Bool {
 // giving "caf-ber"). Returns "" for a separator, or the
 // one-byte marker "\u{1}" for a combining mark, which is
 // dropped without becoming a separator ("cafe\u{301}x" ->
-// "cafex"). Scripts without an ASCII folding (Arabic, CJK,
-// ...) stay separators, stated plainly.
+// "cafex"). closure61-b adds Arabic, Greek and Cyrillic
+// transliteration (an Arabic title slugified to "" before);
+// CJK and other scripts without an ASCII folding stay
+// separators, stated plainly.
 fn valid_slugify_fold(cp: Int) -> String {
     if cp >= 768 && cp <= 879 {
         return "\u{1}";
@@ -1171,6 +1248,267 @@ fn valid_slugify_fold(cp: Int) -> String {
     }
     if cp == 458 || cp == 459 || cp == 460 {
         return "nj";
+    }
+    // closure61-b: Arabic transliteration (simplified common
+    // mapping; diacritics, tatweel and hamza drop without
+    // becoming separators, Arabic-Indic digits fold to ASCII).
+    if cp >= 1611 && cp <= 1618 || cp == 1648 || cp == 1600
+        || cp == 1569 {
+        return "\u{1}";
+    }
+    if cp >= 1632 && cp <= 1641 {
+        return to_string(cp - 1632);
+    }
+    if cp >= 1776 && cp <= 1785 {
+        return to_string(cp - 1776);
+    }
+    if cp == 1575 || cp == 1571 || cp == 1570 || cp == 1649
+        || cp == 1577 {
+        return "a";
+    }
+    if cp == 1573 {
+        return "i";
+    }
+    if cp == 1576 {
+        return "b";
+    }
+    if cp == 1578 || cp == 1591 {
+        return "t";
+    }
+    if cp == 1579 {
+        return "th";
+    }
+    if cp == 1580 {
+        return "j";
+    }
+    if cp == 1581 || cp == 1607 {
+        return "h";
+    }
+    if cp == 1582 {
+        return "kh";
+    }
+    if cp == 1583 || cp == 1590 {
+        return "d";
+    }
+    if cp == 1584 {
+        return "dh";
+    }
+    if cp == 1585 {
+        return "r";
+    }
+    if cp == 1586 || cp == 1592 {
+        return "z";
+    }
+    if cp == 1587 || cp == 1589 {
+        return "s";
+    }
+    if cp == 1588 {
+        return "sh";
+    }
+    if cp == 1593 {
+        return "a";
+    }
+    if cp == 1594 {
+        return "gh";
+    }
+    if cp == 1601 {
+        return "f";
+    }
+    if cp == 1602 {
+        return "q";
+    }
+    if cp == 1603 {
+        return "k";
+    }
+    if cp == 1604 {
+        return "l";
+    }
+    if cp == 1605 {
+        return "m";
+    }
+    if cp == 1606 {
+        return "n";
+    }
+    if cp == 1608 || cp == 1572 {
+        return "w";
+    }
+    if cp == 1610 || cp == 1574 {
+        return "y";
+    }
+    // Greek (with tonos forms folded to the base letter).
+    if cp == 945 || cp == 913 || cp == 940 || cp == 902 {
+        return "a";
+    }
+    if cp == 946 || cp == 914 {
+        return "b";
+    }
+    if cp == 947 || cp == 915 {
+        return "g";
+    }
+    if cp == 948 || cp == 916 {
+        return "d";
+    }
+    if cp == 949 || cp == 917 || cp == 941 || cp == 904 {
+        return "e";
+    }
+    if cp == 950 || cp == 918 {
+        return "z";
+    }
+    if cp == 951 || cp == 919 || cp == 942 || cp == 905 {
+        return "i";
+    }
+    if cp == 952 || cp == 920 {
+        return "th";
+    }
+    if cp == 953 || cp == 921 || cp == 943 || cp == 906
+        || cp == 970 || cp == 938 {
+        return "i";
+    }
+    if cp == 954 || cp == 922 {
+        return "k";
+    }
+    if cp == 955 || cp == 923 {
+        return "l";
+    }
+    if cp == 956 || cp == 924 {
+        return "m";
+    }
+    if cp == 957 || cp == 925 {
+        return "n";
+    }
+    if cp == 958 || cp == 926 {
+        return "x";
+    }
+    if cp == 959 || cp == 927 || cp == 972 || cp == 908 {
+        return "o";
+    }
+    if cp == 960 || cp == 928 {
+        return "p";
+    }
+    if cp == 961 || cp == 929 {
+        return "r";
+    }
+    if cp == 963 || cp == 962 || cp == 931 {
+        return "s";
+    }
+    if cp == 964 || cp == 932 {
+        return "t";
+    }
+    if cp == 965 || cp == 933 || cp == 973 || cp == 910
+        || cp == 971 || cp == 939 {
+        return "y";
+    }
+    if cp == 966 || cp == 934 {
+        return "ph";
+    }
+    if cp == 967 || cp == 935 {
+        return "ch";
+    }
+    if cp == 968 || cp == 936 {
+        return "ps";
+    }
+    if cp == 969 || cp == 937 || cp == 974 || cp == 911 {
+        return "o";
+    }
+    // Cyrillic (Russian + Ukrainian).
+    if cp == 1072 || cp == 1040 {
+        return "a";
+    }
+    if cp == 1073 || cp == 1041 {
+        return "b";
+    }
+    if cp == 1074 || cp == 1042 {
+        return "v";
+    }
+    if cp == 1075 || cp == 1043 || cp == 1169 || cp == 1168 {
+        return "g";
+    }
+    if cp == 1076 || cp == 1044 {
+        return "d";
+    }
+    if cp == 1077 || cp == 1045 || cp == 1101 || cp == 1069 {
+        return "e";
+    }
+    if cp == 1105 || cp == 1025 {
+        return "yo";
+    }
+    if cp == 1078 || cp == 1046 {
+        return "zh";
+    }
+    if cp == 1079 || cp == 1047 {
+        return "z";
+    }
+    if cp == 1080 || cp == 1048 || cp == 1110 || cp == 1030 {
+        return "i";
+    }
+    if cp == 1081 || cp == 1049 {
+        return "y";
+    }
+    if cp == 1108 || cp == 1028 {
+        return "ye";
+    }
+    if cp == 1111 || cp == 1031 {
+        return "yi";
+    }
+    if cp == 1082 || cp == 1050 {
+        return "k";
+    }
+    if cp == 1083 || cp == 1051 {
+        return "l";
+    }
+    if cp == 1084 || cp == 1052 {
+        return "m";
+    }
+    if cp == 1085 || cp == 1053 {
+        return "n";
+    }
+    if cp == 1086 || cp == 1054 {
+        return "o";
+    }
+    if cp == 1087 || cp == 1055 {
+        return "p";
+    }
+    if cp == 1088 || cp == 1056 {
+        return "r";
+    }
+    if cp == 1089 || cp == 1057 {
+        return "s";
+    }
+    if cp == 1090 || cp == 1058 {
+        return "t";
+    }
+    if cp == 1091 || cp == 1059 {
+        return "u";
+    }
+    if cp == 1092 || cp == 1060 {
+        return "f";
+    }
+    if cp == 1093 || cp == 1061 {
+        return "kh";
+    }
+    if cp == 1094 || cp == 1062 {
+        return "ts";
+    }
+    if cp == 1095 || cp == 1063 {
+        return "ch";
+    }
+    if cp == 1096 || cp == 1064 {
+        return "sh";
+    }
+    if cp == 1097 || cp == 1065 {
+        return "shch";
+    }
+    if cp == 1098 || cp == 1066 || cp == 1100 || cp == 1068 {
+        return "\u{1}";
+    }
+    if cp == 1099 || cp == 1067 {
+        return "y";
+    }
+    if cp == 1102 || cp == 1070 {
+        return "yu";
+    }
+    if cp == 1103 || cp == 1071 {
+        return "ya";
     }
     return "";
 }
@@ -1377,6 +1715,25 @@ fn valid_semver_to_string(v: &ValidSemver) -> String {
 // alphanumeric, and a shorter list precedes a longer one when it
 // is a prefix. Invalid inputs compare as equal (0) -- check
 // valid_semver_is_valid first when that matters.
+// closure61-b: numeric prerelease identifiers wider than an
+// Int (19+ digits) compared lexically, so
+// 1.0.0-10000000000000000000 sorted before
+// 1.0.0-9999999999999999999. With no leading zeros (the
+// parser enforces that), numeric order is length, then
+// lexical.
+fn valid_semver_is_numeric(part: &String) -> Bool {
+    if part.len() == 0 {
+        return false;
+    }
+    var i = 0;
+    while i < part.len() {
+        if !valid_is_digit(part.byte_at(i)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
 fn valid_semver_compare(a: &ValidSemver, b: &ValidSemver) -> Int {
     if !valid_semver_is_valid(a) || !valid_semver_is_valid(b) {
         return 0;
@@ -1412,18 +1769,16 @@ fn valid_semver_compare(a: &ValidSemver, b: &ValidSemver) -> Int {
     let right = valid_split_byte(&b.prerelease, 46);
     var i = 0;
     while i < left.len() && i < right.len() {
-        let ln = valid_semver_number(&left[i]);
-        let rn = valid_semver_number(&right[i]);
-        if ln >= 0 && rn >= 0 {
-            if ln != rn {
-                if ln < rn {
-                    return 0 - 1;
-                }
-                return 1;
+        let lnum = valid_semver_is_numeric(&left[i]);
+        let rnum = valid_semver_is_numeric(&right[i]);
+        if lnum && rnum && left[i].len() != right[i].len() {
+            if left[i].len() < right[i].len() {
+                return 0 - 1;
             }
-        } else if ln >= 0 {
+            return 1;
+        } else if lnum && !rnum {
             return 0 - 1;
-        } else if rn >= 0 {
+        } else if rnum && !lnum {
             return 1;
         } else if left[i] != right[i] {
             // ASCII lexical order.
@@ -1467,7 +1822,9 @@ struct ValidColor {
     valid: Bool,
     error: Int
 }
-// "#RGB", "#RRGGBB" or "#RRGGBBAA" (alpha defaults to 255).
+// "#RGB", "#RGBA" (closure61-b: the CSS Color 4 shorthand
+// was rejected), "#RRGGBB" or "#RRGGBBAA" (alpha defaults
+// to 255).
 fn valid_color_parse(s: &String) -> ValidColor {
     var invalid = ValidColor {
         r: 0, g: 0, b: 0, a: 0, valid: false,
@@ -1476,10 +1833,10 @@ fn valid_color_parse(s: &String) -> ValidColor {
     if s.len() == 0 || s.byte_at(0) != 35 {
         return invalid;
     }
-    if s.len() == 4 {
+    if s.len() == 4 || s.len() == 5 {
         var values: List<Int> = [];
         var i = 1;
-        while i < 4 {
+        while i < s.len() {
             let v = valid_hex_value(s.byte_at(i));
             if v < 0 {
                 return invalid;
@@ -1487,8 +1844,12 @@ fn valid_color_parse(s: &String) -> ValidColor {
             values.push(v * 17);
             i = i + 1;
         }
+        var alpha = 255;
+        if values.len() == 4 {
+            alpha = values[3];
+        }
         return ValidColor {
-            r: values[0], g: values[1], b: values[2], a: 255,
+            r: values[0], g: values[1], b: values[2], a: alpha,
             valid: true, error: VALID_ERR_NONE
         };
     }

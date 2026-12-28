@@ -563,7 +563,16 @@ fn url_origin(u: &Url) -> String {
     if !u.has_authority || u.scheme.len() == 0 {
         return "";
     }
-    var out = url_lower(&u.scheme) + "://" + url_lower(&u.host);
+    // closure61-b: an origin serialises the host canonically,
+    // so a bracketed IPv6 literal is compressed/lower-cased
+    // ("[0:0:0:0:0:0:0:1]" -> "[::1]") instead of echoing the
+    // spelling the URL was parsed from; two spellings of one
+    // origin must compare equal as strings.
+    var host_out = url_lower(&u.host);
+    if u.host.len() > 0 && u.host.byte_at(0) == 91 {
+        host_out = url_ipv6_canonical(&u.host);
+    }
+    var out = url_lower(&u.scheme) + "://" + host_out;
     if u.port >= 0 && u.port != url_default_port(&u.scheme) {
         out = out + ":" + to_string(u.port);
     }
@@ -1354,20 +1363,102 @@ fn url_puny_value(b: Int) -> Int {
     }
     return 0 - 1;
 }
+// closure61-b: IDNA case folding for one codepoint, appended
+// to `out` (U+0130 expands to "i" + combining dot above, its
+// IDNA2003/nameprep mapping). url_lower folds ASCII only, so
+// an uppercase non-ASCII label encoded the uppercase
+// codepoints: "M\u{dc}NCHEN" became xn--mnchen-psa instead of
+// xn--mnchen-3ya, and Greek/Cyrillic/Armenian uppercase hosts
+// likewise produced labels no resolver would match. Covers
+// ASCII, Latin-1, Greek, Cyrillic, Armenian and fullwidth
+// forms; other scripts have no case or are out of scope with
+// the rest of nameprep (see below).
+fn url_idna_fold_into(out: &mut List<Int>, cp: Int) -> Unit {
+    if cp >= 65 && cp <= 90 {
+        out.push(cp + 32);
+        return;
+    }
+    if cp >= 192 && cp <= 222 && cp != 215 {
+        out.push(cp + 32);
+        return;
+    }
+    if cp == 376 {
+        out.push(255);
+        return;
+    }
+    if cp == 304 {
+        out.push(105);
+        out.push(775);
+        return;
+    }
+    if cp == 8490 {
+        out.push(107);
+        return;
+    }
+    if cp == 8491 {
+        out.push(229);
+        return;
+    }
+    if (cp >= 913 && cp <= 929) || (cp >= 931 && cp <= 939) {
+        out.push(cp + 32);
+        return;
+    }
+    if cp == 902 || cp == 904 || cp == 905 || cp == 906 {
+        out.push(cp + 38);
+        return;
+    }
+    if cp == 908 || cp == 910 || cp == 911 {
+        out.push(cp + 64);
+        return;
+    }
+    if cp >= 1024 && cp <= 1039 {
+        out.push(cp + 80);
+        return;
+    }
+    if cp >= 1040 && cp <= 1071 {
+        out.push(cp + 32);
+        return;
+    }
+    if cp >= 1329 && cp <= 1366 {
+        out.push(cp + 48);
+        return;
+    }
+    if cp >= 65313 && cp <= 65338 {
+        out.push(cp - 65313 + 97);
+        return;
+    }
+    if cp >= 65345 && cp <= 65370 {
+        out.push(cp - 65345 + 97);
+        return;
+    }
+    if cp >= 65296 && cp <= 65305 {
+        out.push(cp - 65296 + 48);
+        return;
+    }
+    out.push(cp);
+}
 // Encode one host label: ASCII labels pass through unchanged,
-// others become "xn--" + punycode (the label is lower-cased
-// ASCII first, as IDNA requires; full UTS46 nameprep / bidi /
-// validity rules are out of scope and stated). None for invalid
-// UTF-8, an empty label, or a label over 63 bytes once encoded.
+// others become "xn--" + punycode (the label is case-folded
+// first, as IDNA requires -- closure61-b extends the fold
+// beyond ASCII, see url_idna_fold_into; full UTS46 nameprep /
+// bidi / validity rules are out of scope and stated). None
+// for invalid UTF-8, an empty label, or a label over 63
+// bytes once encoded.
 fn url_punycode_encode(label: &String) -> Option<String> {
     if label.len() == 0 {
         return Option::None;
     }
-    var cps: List<Int> = [];
-    match url_utf8_codepoints(&url_lower(label)) {
-        Some(v) => { cps = v; },
+    var raw: List<Int> = [];
+    match url_utf8_codepoints(label) {
+        Some(v) => { raw = v; },
         None => { return Option::None; }
     };
+    var cps: List<Int> = [];
+    var fi = 0;
+    while fi < raw.len() {
+        url_idna_fold_into(&mut cps, raw[fi]);
+        fi = fi + 1;
+    }
     var basic = "";
     var i = 0;
     var non_basic = 0;
@@ -1449,7 +1540,11 @@ fn url_punycode_encode(label: &String) -> Option<String> {
 // Decode an "xn--" label back to Unicode; a label without the
 // prefix passes through. None on malformed punycode.
 fn url_punycode_decode(label: &String) -> Option<String> {
-    if label.len() < 4 || label.slice(0, 4) != "xn--" {
+    // closure61-b: the "xn--" prefix is case-insensitive (DNS
+    // labels are), so "XN--MNCHEN-3YA" decodes like the
+    // lower-case spelling instead of passing through raw.
+    if label.len() < 4
+        || url_lower(&label.slice(0, 4)) != "xn--" {
         return Option::Some(label.slice(0, label.len()));
     }
     let body = label.slice(4, label.len());
@@ -1535,6 +1630,11 @@ fn url_punycode_decode(label: &String) -> Option<String> {
 // (IDNA ToASCII without UTS46 processing). None when any label
 // fails or the result exceeds 253 bytes.
 fn url_host_to_ascii(host: &String) -> Option<String> {
+    // closure61-b: the empty host used to come back as "."
+    // (the root label) instead of None.
+    if host.len() == 0 {
+        return Option::None;
+    }
     var out = "";
     var start = 0;
     var i = 0;

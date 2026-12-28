@@ -403,6 +403,24 @@ fn x509_parse_time(tag: Int, content: &List<Int>) -> Option<Int> {
     if month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60 {
         return Option::None;
     }
+    // closure60-b: the day must exist in its month/year
+    // (Feb 29 in a common year, Feb 31 and Apr 31 used to
+    // roll silently into the next month, shifting a
+    // validity window), and a numeric zone offset must be
+    // a real offset (+99:00 / +00:60 were accepted).
+    var month_days = 31;
+    if month == 4 || month == 6 || month == 9 || month == 11 {
+        month_days = 30;
+    } else if month == 2 {
+        month_days = 28;
+        if (year % 4 == 0 && year % 100 != 0)
+            || year % 400 == 0 {
+            month_days = 29;
+        }
+    }
+    if day > month_days {
+        return Option::None;
+    }
     var offset_seconds = 0;
     if pos < content.len() && content[pos] == 90 {
         pos = pos + 1;
@@ -424,6 +442,9 @@ fn x509_parse_time(tag: Int, content: &List<Int>) -> Option<Int> {
                 return Option::None;
             },
         };
+        if off_hour > 23 || off_minute > 59 {
+            return Option::None;
+        }
         offset_seconds = sign * (off_hour * 3600 + off_minute * 60);
         pos = pos + 5;
     } else {
@@ -832,6 +853,11 @@ fn x509_hex2(b: Int) -> String {
 // the parsed bytes, this is display + hostname comparison
 // after the caller normalises through x509_ipv6_canonical).
 fn x509_ipv6_text(addr: &List<Int>) -> String {
+    // closure60-b: a non-16-byte address (e.g. the [] an
+    // unparseable literal yields) trapped on indexing.
+    if addr.len() != 16 {
+        return "";
+    }
     var pieces: List<String> = [];
     var i = 0;
     while i < 8 {
@@ -877,6 +903,13 @@ fn x509_ip_bytes(text: &String) -> List<Int> {
         if parts[i].len() == 0 || parts[i].len() > 3 {
             return [];
         }
+        // closure60-b: leading-zero octets ("01.2.3.4") are
+        // octal in some parsers and decimal in others; the
+        // strict parsers (Python ipaddress, Go) refuse them,
+        // and a SAN matcher must not disagree with them.
+        if parts[i].len() > 1 && parts[i].byte_at(0) == 48 {
+            return [];
+        }
         var value = 0;
         var j = 0;
         while j < parts[i].len() {
@@ -897,6 +930,31 @@ fn x509_ip_bytes(text: &String) -> List<Int> {
 }
 
 fn x509_ipv6_bytes(text: &String) -> List<Int> {
+    // closure60-b: an embedded IPv4 tail ("::ffff:1.2.3.4",
+    // RFC 4291 2.2) is a valid literal a SAN can carry;
+    // rewrite it as its two hex groups and reparse.
+    if x509_find(text, &".") >= 0 {
+        var last_colon = 0 - 1;
+        var scan = 0;
+        while scan < text.len() {
+            if text.byte_at(scan) == 58 {
+                last_colon = scan;
+            }
+            scan = scan + 1;
+        }
+        if last_colon < 0 {
+            return [];
+        }
+        let v4 = x509_ip_bytes(
+            &text.slice(last_colon + 1, text.len()));
+        if v4.len() != 4 {
+            return [];
+        }
+        let rewritten = text.slice(0, last_colon + 1)
+            + x509_hex2(v4[0]) + x509_hex2(v4[1]) + ":"
+            + x509_hex2(v4[2]) + x509_hex2(v4[3]);
+        return x509_ipv6_bytes(&rewritten);
+    }
     // Split on "::" at most once.
     let dc = x509_find(text, &"::");
     var head = text.slice(0, text.len());
@@ -3082,6 +3140,15 @@ fn x509_der_encode_tlv(tag: Int, content: &List<Int>) -> List<Int> {
     return out;
 }
 
+fn x509_oid_pow10(n: Int) -> Int {
+    var out = 1;
+    var i = 0;
+    while i < n {
+        out = out * 10;
+        i = i + 1;
+    }
+    return out;
+}
 // Dotted OID -> DER content bytes; [] when malformed
 // (fewer than two arcs, an empty/oversized arc, or a first
 // arc above 2 / second arc above 39 under arcs 0 and 1).
@@ -3093,6 +3160,11 @@ fn x509_der_encode_oid(dotted: &String) -> List<Int> {
     while i <= dotted.len() {
         if i == dotted.len() || dotted.byte_at(i) == 46 {
             if digits == 0 || value > 2147483647 {
+                return [];
+            }
+            // closure60-b: a multi-digit arc with a leading
+            // zero ("01.2") is not canonical dotted form.
+            if digits > 1 && value < x509_oid_pow10(digits - 1) {
                 return [];
             }
             arcs.push(value);
@@ -3116,7 +3188,28 @@ fn x509_der_encode_oid(dotted: &String) -> List<Int> {
         return [];
     }
     var out: List<Int> = [];
-    out.push(arcs[0] * 40 + arcs[1]);
+    // closure60-b: the first subidentifier is base-128 like
+    // every other arc; pushing arcs[0]*40+arcs[1] as one
+    // byte emitted values above 255 for "2.999" and a
+    // continuation-bit byte for "2.48".."2.175".
+    var first = arcs[0] * 40 + arcs[1];
+    var first_groups: List<Int> = [];
+    if first == 0 {
+        first_groups.push(0);
+    }
+    while first > 0 {
+        first_groups.push(first % 128);
+        first = first / 128;
+    }
+    var fg = first_groups.len() - 1;
+    while fg >= 0 {
+        var fbyte = first_groups[fg];
+        if fg > 0 {
+            fbyte = fbyte + 128;
+        }
+        out.push(fbyte);
+        fg = fg - 1;
+    }
     var a = 2;
     while a < arcs.len() {
         var arc = arcs[a];
