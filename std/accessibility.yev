@@ -899,21 +899,37 @@ fn a11y_contrast_milli(fg: Int, bg: Int) -> Int {
     let ratio = (l1 + 0.05) / (l2 + 0.05);
     return toInt(ratio * 1000.0 + 0.5);
 }
+// Exact threshold test (closure64-c): comparing the
+// rounded per-mille ratio passed colours just under the
+// floor -- 0x008580 on white is 4.49995:1, rounds to
+// 4500 and read as AA, and the suggest-fg search left it
+// unchanged. Thresholds compare the unrounded ratio;
+// a11y_contrast_milli stays the rounded reporting value.
+fn a11y_contrast_at_least(fg: Int, bg: Int,
+                          target_milli: Int) -> Bool {
+    var l1 = a11y_luminance(fg);
+    var l2 = a11y_luminance(bg);
+    if l1 < l2 {
+        let tmp = l1;
+        l1 = l2;
+        l2 = tmp;
+    }
+    return (l1 + 0.05) * 1000.0
+        >= toFloat(target_milli) * (l2 + 0.05);
+}
 // WCAG AA: 4.5:1 normal text, 3:1 large text (>= 18pt / 14pt bold).
 fn a11y_meets_aa(fg: Int, bg: Int, large_text: Bool) -> Bool {
-    let ratio = a11y_contrast_milli(fg, bg);
     if large_text {
-        return ratio >= 3000;
+        return a11y_contrast_at_least(fg, bg, 3000);
     }
-    return ratio >= 4500;
+    return a11y_contrast_at_least(fg, bg, 4500);
 }
 // WCAG AAA: 7:1 normal text, 4.5:1 large text.
 fn a11y_meets_aaa(fg: Int, bg: Int, large_text: Bool) -> Bool {
-    let ratio = a11y_contrast_milli(fg, bg);
     if large_text {
-        return ratio >= 4500;
+        return a11y_contrast_at_least(fg, bg, 4500);
     }
-    return ratio >= 7000;
+    return a11y_contrast_at_least(fg, bg, 7000);
 }
 
 // ---- audit ----
@@ -1660,7 +1676,7 @@ fn a11y_is_large_text(size_pt_milli: Int, bold: Bool) -> Bool {
 // WCAG 1.4.11 non-text contrast: UI components and graphical
 // objects need 3:1 against adjacent colours.
 fn a11y_meets_non_text(fg: Int, bg: Int) -> Bool {
-    return a11y_contrast_milli(fg, bg) >= 3000;
+    return a11y_contrast_at_least(fg, bg, 3000);
 }
 // Composite a foreground with alpha (0..1000 per-mille) over an
 // opaque background, per channel in sRGB space as browsers do.
@@ -1705,7 +1721,7 @@ fn a11y_blend_toward(color: Int, toward: Int, step: Int) -> Int {
 fn a11y_contrast_suggest_fg(fg: Int, bg: Int,
                             target_milli: Int) -> Int {
     let color = fg & 16777215;
-    if a11y_contrast_milli(color, bg) >= target_milli {
+    if a11y_contrast_at_least(color, bg, target_milli) {
         return color;
     }
     var best_step = 257;
@@ -1716,7 +1732,7 @@ fn a11y_contrast_suggest_fg(fg: Int, bg: Int,
         if direction == 1 {
             toward = 16777215;
         }
-        if a11y_contrast_milli(toward, bg) >= target_milli {
+        if a11y_contrast_at_least(toward, bg, target_milli) {
             // Contrast is monotonic along the blend once past
             // the background luminance; binary-search the first
             // step that meets the target, verifying by scan of
@@ -1725,9 +1741,9 @@ fn a11y_contrast_suggest_fg(fg: Int, bg: Int,
             var hi = 256;
             while lo < hi {
                 let mid = (lo + hi) / 2;
-                if a11y_contrast_milli(
+                if a11y_contrast_at_least(
                         a11y_blend_toward(color, toward, mid),
-                        bg) >= target_milli {
+                        bg, target_milli) {
                     hi = mid;
                 } else {
                     lo = mid + 1;
@@ -1739,9 +1755,9 @@ fn a11y_contrast_suggest_fg(fg: Int, bg: Int,
             // actually meet the target, scan upward.
             var step = lo;
             while step <= 256
-                && a11y_contrast_milli(
+                && !a11y_contrast_at_least(
                     a11y_blend_toward(color, toward, step),
-                    bg) < target_milli {
+                    bg, target_milli) {
                 step = step + 1;
             }
             if step < best_step {

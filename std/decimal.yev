@@ -701,7 +701,21 @@ fn decimal_quantize(d: &Decimal, target_exp: Int, mode: Int) -> Option<Decimal> 
     if !decimal_mode_valid(mode) {
         return Option::None;
     }
-    let shift = d.exp - target_exp;
+    // closure64-b: saturating shift -- target_exp at
+    // INT_MIN/INT_MAX trapped on d.exp - target_exp
+    // instead of returning None past the digit cap.
+    var shift = 0;
+    if d.exp >= target_exp {
+        if target_exp < 0 && d.exp > 1000000 + target_exp {
+            return Option::None;
+        }
+        shift = d.exp - target_exp;
+    } else {
+        if d.exp < 0 && target_exp > 1000000 + d.exp {
+            return Option::None;
+        }
+        shift = d.exp - target_exp;
+    }
     if shift > 1000000 || shift < 0 - 1000000 {
         return Option::None;
     }
@@ -756,6 +770,11 @@ fn decimal_quantize(d: &Decimal, target_exp: Int, mode: Int) -> Option<Decimal> 
 // Round to `places` digits after the decimal point (places may be
 // negative to round to tens/hundreds, like Python round(x, -2)).
 fn decimal_round_places(d: &Decimal, places: Int, mode: Int) -> Option<Decimal> {
+    // closure64-b: 0 - INT_MIN traps; it is past the
+    // quantize digit cap, so None.
+    if places == 0 - 9223372036854775807 - 1 {
+        return Option::None;
+    }
     return decimal_quantize(d, 0 - places, mode);
 }
 
