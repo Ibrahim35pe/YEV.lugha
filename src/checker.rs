@@ -4746,9 +4746,10 @@ impl Checker {
             (Type::List(elem), "pop")
             | (Type::List(elem), "get")
             | (Type::List(elem), "remove") => Some(Type::Option(elem.clone())),
-            (Type::List(_), "push") | (Type::List(_), "insert") | (Type::List(_), "clear") => {
-                Some(Type::Unit)
-            }
+            (Type::List(_), "push")
+            | (Type::List(_), "insert")
+            | (Type::List(_), "clear")
+            | (Type::List(_), "resize") => Some(Type::Unit),
             (Type::List(_), "contains")
             | (Type::List(_), "is_empty")
             | (Type::Str, "contains")
@@ -10860,6 +10861,7 @@ impl Checker {
                         | "remove"
                         | "insert"
                         | "clear"
+                        | "resize"
                         | "contains"
                         | "is_empty"
                         | "len"
@@ -19747,6 +19749,24 @@ impl Checker {
                 self.check_args_vs_receiver(span, base, true, args);
                 if args.len() != 2 {
                     self.err(span, "E102", "`insert` takes index and value");
+                }
+                if let Some(a) = args.first() {
+                    self.check_arg(a, &Type::Int);
+                }
+                if let Some(a) = args.get(1) {
+                    let elem = (**elem).clone();
+                    self.check_arg(a, &elem);
+                }
+                for a in args.iter().skip(2) {
+                    self.check_expr(a, None);
+                }
+                Type::Unit
+            }
+            (Type::List(elem), "resize") => {
+                self.check_mutable_base(span, base, &bt, "resize");
+                self.check_args_vs_receiver(span, base, true, args);
+                if args.len() != 2 {
+                    self.err(span, "E102", "`resize` takes length and value");
                 }
                 if let Some(a) = args.first() {
                     self.check_arg(a, &Type::Int);

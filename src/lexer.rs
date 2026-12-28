@@ -364,6 +364,12 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
     while i < chars.len() {
         let c = chars[i];
         let span = Span::new(line, col);
+        // A UTF-8 BOM (U+FEFF) at the start of the file, as
+        // written by some editors, is not part of the program.
+        if i == 0 && c == '\u{feff}' {
+            i += 1;
+            continue;
+        }
         if c.is_whitespace() {
             adv!();
             continue;
@@ -1150,6 +1156,15 @@ mod tests {
     fn lexes_at_for_annotations() {
         let toks = lex("@deprecated fn f() -> Int { return 1; }").unwrap();
         assert_eq!(toks[0].tok, Tok::At);
+    }
+
+    #[test]
+    fn utf8_bom_at_file_start_is_skipped() {
+        // closure38-d: editors that write a BOM must not
+        // make the first token an E001 invalid character.
+        let toks = lex("\u{feff}fn main() -> Int { return 0; }").unwrap();
+        assert_eq!(toks[0].tok, Tok::Fn);
+        assert_eq!(toks[0].span.col, 1);
     }
 
     #[test]
