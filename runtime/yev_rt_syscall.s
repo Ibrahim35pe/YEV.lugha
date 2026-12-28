@@ -531,10 +531,41 @@ yev_gc_register_locked:
     push rbx
     push r12
     push r13
+    push r14
     mov rbx, rdi
     mov r12, rsi
     mov r13, rdx
     call yev_gc_install_handler
+    mov rax, 186
+    syscall
+    mov r14, rax
+    # Idempotent per thread (closure38-e): an embedded host
+    # (Android bridge) re-registers its main thread on
+    # activity recreation. A duplicate slot for one tid
+    # would never park (the handler parks the first match),
+    # so the collector would time out and disable GC.
+    lea rdx, [rip + yev_gc_threads]
+    xor ecx, ecx
+.Lgc_reg_existing:
+    cmp rcx, 128
+    jae .Lgc_reg_scan
+    cmp [rdx + 8], r14
+    jne .Lgc_reg_existing_next
+    cmp qword ptr [rdx], 2
+    je .Lgc_reg_update
+    cmp qword ptr [rdx], 3
+    je .Lgc_reg_update
+    cmp qword ptr [rdx], 5
+    je .Lgc_reg_use
+.Lgc_reg_existing_next:
+    add rdx, 320
+    inc rcx
+    jmp .Lgc_reg_existing
+.Lgc_reg_update:
+    mov [rdx + 16], rbx
+    mov [rdx + 32], r12
+    jmp .Lgc_reg_done
+.Lgc_reg_scan:
     lea rdx, [rip + yev_gc_threads]
     xor ecx, ecx
 .Lgc_reg_find:
@@ -551,9 +582,7 @@ yev_gc_register_locked:
     mov [rdx + 16], rbx
     mov [rdx + 32], r12
     mov qword ptr [rdx + 24], 0
-    mov rax, 186
-    syscall
-    mov [rdx + 8], rax
+    mov [rdx + 8], r14
     mov rax, 2
     xchg [rdx], rax
     jmp .Lgc_reg_done
@@ -564,6 +593,7 @@ yev_gc_register_locked:
     jz .Lgc_reg_ret
     lock dec qword ptr [rip + yev_gc_starting]
 .Lgc_reg_ret:
+    pop r14
     pop r13
     pop r12
     pop rbx
@@ -946,6 +976,43 @@ yev_gc_collect:
     call yev_gc_stop_world
     test rax, rax
     jz .Lgc_skip
+    # closure42: validate stack-scan bounds before
+    # trusting them (alt-signal-stack saved_sp far from
+    # the registered top would walk unmapped memory).
+    # Implausible bound aborts this cycle: resume + skip.
+    lea r12, [rsp + 104]
+    mov r13, [rsp + 88]
+    cmp r12, r13
+    jae .Lgc_bad_bounds
+    mov rax, r13
+    sub rax, r12
+    cmp rax, 33554432
+    ja .Lgc_bad_bounds
+    lea rbx, [rip + yev_gc_threads]
+    xor r14d, r14d
+.Lgc_val_loop:
+    cmp r14, 128
+    jae .Lgc_val_ok
+    cmp qword ptr [rbx], 3
+    jne .Lgc_val_next
+    mov r12, [rbx + 24]
+    mov r13, [rbx + 16]
+    test r12, r12
+    jz .Lgc_bad_bounds
+    cmp r12, r13
+    jae .Lgc_bad_bounds
+    mov rax, r13
+    sub rax, r12
+    cmp rax, 33554432
+    ja .Lgc_bad_bounds
+.Lgc_val_next:
+    add rbx, 320
+    inc r14
+    jmp .Lgc_val_loop
+.Lgc_bad_bounds:
+    call yev_gc_resume_world
+    jmp .Lgc_skip
+.Lgc_val_ok:
     mov qword ptr [rip + yev_gc_mark_len], 0
     mov qword ptr [rip + yev_gc_overflow], 0
     # roots: own machine stack
@@ -983,6 +1050,7 @@ yev_gc_collect:
     jmp .Lgc_st_regs
 .Lgc_st_stack_init:
     mov r12, [rbx + 24]
+    and r12, -8
     mov r13, [rbx + 16]
 .Lgc_st_stack:
     cmp r12, r13
@@ -3617,6 +3685,53 @@ yev_rt_list_insert:
 yev_rt_list_clear:
     mov qword ptr [rdi + 8], 0
     xor eax, eax
+    ret
+
+# ---- list_resize: rdi=list, rsi=n, rdx=value bits ----
+# Sets len to max(n, 0), growing capacity in one realloc
+# (pre-sizing: a 810x1800 frame buffer in one allocation
+# instead of 1.46M pushes with doubling copies --
+# closure46-perf). Elements past the old len are filled
+# with value; existing elements are kept.
+    .globl yev_rt_list_resize
+yev_rt_list_resize:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    test r12, r12
+    jns .Lresize_cap
+    xor r12d, r12d
+.Lresize_cap:
+    cmp r12, [rbx + 16]
+    jbe .Lresize_fill
+    mov rdi, [rbx]
+    lea rsi, [r12 * 8]
+    call yev_rt_realloc
+    test rax, rax
+    jz .Laz_oom
+    mov [rbx], rax
+    mov [rbx + 16], r12
+.Lresize_fill:
+    mov rcx, [rbx + 8]
+    mov rax, [rbx]
+.Lresize_loop:
+    cmp rcx, r12
+    jae .Lresize_done
+    mov [rax + rcx * 8], r13
+    inc rcx
+    jmp .Lresize_loop
+.Lresize_done:
+    mov [rbx + 8], r12
+    xor eax, eax
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
     ret
 
     .globl yev_rt_list_contains_int

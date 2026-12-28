@@ -29,6 +29,16 @@ Signing reuses android/debug.keystore (stable debug key,
 password "android"); pass --keystore / $YEV_KEYSTORE with your
 own key for release. Requires Android SDK/NDK under ~/Android
 (override with ANDROID_HOME) and a built yevc (cargo build).
+
+Stale-yevc gate (closure39-a): yevc embeds runtime/*.s via
+include_str!, so an APK built with a yevc older than the
+runtime/codegen sources silently ships the pre-fix runtime
+(the Dec 27 APK carried the string_from LR overwrite that
+closure36-f had already fixed in source). This script
+refuses to build when any runtime/*.s or src/codegen*.rs is
+not older than the yevc binary, and asserts the emitted
+arm64 asm contains the fixed string_from (seq in x21, no
+`str x0, [sp, #8]` LR-slot collision).
 """
 import argparse
 import glob
@@ -87,6 +97,96 @@ def sha256(path):
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def runtime_source_paths(root=ROOT):
+    """Sources yevc embeds / is generated from: a yevc older
+    than any of these may embed a stale runtime."""
+    paths = sorted(glob.glob(os.path.join(root, "runtime", "*.s")))
+    paths += sorted(glob.glob(os.path.join(root, "src",
+                                           "codegen*.rs")))
+    return paths
+
+
+def assert_yevc_fresh(yevc=YEVC, root=ROOT):
+    """Refuse a stale yevc (closure39-a): the binary must be
+    strictly newer than every runtime/*.s and
+    src/codegen*.rs, else the APK embeds whatever runtime
+    that binary was built with, fixed or not."""
+    if not os.path.isfile(yevc):
+        raise SystemExit(
+            f"error: yevc not found: {yevc} (run: cargo build)")
+    yevc_mtime = os.path.getmtime(yevc)
+    sources = runtime_source_paths(root)
+    if not sources:
+        raise SystemExit(
+            f"error: no runtime/*.s or src/codegen*.rs under "
+            f"{root}; cannot verify yevc freshness, refusing "
+            f"to build an APK from an unverified binary")
+    stale = [p for p in sources
+             if os.path.getmtime(p) >= yevc_mtime]
+    if stale:
+        rel = [os.path.relpath(p, root) for p in stale]
+        raise SystemExit(
+            "error: stale yevc: "
+            f"{yevc} is not newer than {rel}; it embeds the "
+            "runtime from when it was built, so this APK "
+            "could ship a pre-fix runtime (closure39-a). "
+            "Rebuild first: cargo build")
+    print(f"yevc freshness ok: {yevc} newer than "
+          f"{len(sources)} runtime/codegen sources")
+
+
+# The pre-fix string_from stored the seq pointer at [sp, 8],
+# the saved-x30 (LR) slot; `ret` jumped into the heap object.
+_LR_COLLISION = re.compile(r"\bstr\s+x0,\s*\[sp,\s*#?8\]")
+
+
+def string_from_body(asm_text):
+    """The yev_rt_string_from body of emitted asm, or None."""
+    start = asm_text.find("\nyev_rt_string_from:")
+    if start < 0:
+        if asm_text.startswith("yev_rt_string_from:"):
+            start = -1
+        else:
+            return None
+    body = asm_text[start + 1:]
+    end = body.find("\n    .globl ")
+    if end >= 0:
+        body = body[:end]
+    return body
+
+
+def assert_fixed_string_from(asm_text, abi):
+    """Assert emitted arm64 asm carries the closure36-f
+    string_from fix, whatever binary produced it: frame
+    `stp x29, x30, [sp, -48]!`, seq kept in callee-saved
+    x21, and no `str x0, [sp, #8]` LR overwrite."""
+    if abi != "arm64-v8a":
+        return
+    body = string_from_body(asm_text)
+    problems = []
+    if body is None:
+        problems.append("yev_rt_string_from missing")
+    else:
+        if "stp x29, x30, [sp, -48]!" not in body:
+            problems.append(
+                "missing `stp x29, x30, [sp, -48]!` frame")
+        if "mov x21, x0" not in body:
+            problems.append("seq pointer not kept in x21 "
+                            "(missing `mov x21, x0`)")
+        if _LR_COLLISION.search(body):
+            problems.append(
+                "`str x0, [sp, #8]` overwrites saved LR (x30)")
+    if problems:
+        raise SystemExit(
+            f"error: emitted {abi} asm has the pre-fix "
+            f"yev_rt_string_from ({'; '.join(problems)}); "
+            "the yevc that emitted it embeds a stale "
+            "runtime (closure39-a). Rebuild first: "
+            "cargo build")
+    print(f"string_from audit {abi}: fixed pattern present "
+          "(stp -48 frame, seq in x21, no LR collision)")
 
 
 def bundletool_cmd():
@@ -211,9 +311,18 @@ def build_native_libs(td):
         asm = os.path.join(td, f"yev-{abi}.s")
         with open(asm, "w") as f:
             subprocess.run([YEVC, emit, src], stdout=f, check=True)
+        with open(asm) as f:
+            assert_fixed_string_from(f.read(), abi)
         lib = os.path.join(td, abi, "libyev.so")
         os.makedirs(os.path.dirname(lib), exist_ok=True)
+        # closure41: no outline atomics — the compiler-rt
+        # cpu-features constructor probes ID registers /
+        # ro.arch at dlopen on device; plain LL/SC atomics
+        # need no load-time probing on Cortex-A55.
+        extra = (["-mno-outline-atomics"]
+                 if abi == "arm64-v8a" else [])
         run([os.path.join(NDK_BIN, clang), "-shared", "-O2",
+             *extra,
              "-Wall", "-Wextra", "-Werror",
              "-fno-ident", "-Wdate-time",
              # The YEV runtime references its own writable
@@ -483,6 +592,9 @@ def main():
             print(f"error: required tool not found: {tool}",
                   file=sys.stderr)
             return 2
+    # closure39-a: never package an APK from a yevc older
+    # than the runtime/codegen sources it embeds.
+    assert_yevc_fresh()
     os.makedirs(args.out_dir, exist_ok=True)
     ensure_keystore(args.keystore)
     with tempfile.TemporaryDirectory() as td:
