@@ -271,6 +271,46 @@ fn data_schema_check(schema: &DataSchema) -> Result<(), String> {
         && schema.extra != DATA_EXTRA_ALLOW {
         return Result::Err("schema has unknown extra-field policy");
     }
+    // closure57-b: NaN/infinite bounds and misplaced
+    // constraints were silently ignored -- a NaN
+    // minimum let every value pass the range check,
+    // and a range on a bool schema (or a length bound
+    // on an int schema) constrained nothing. The
+    // header above promises these are Err.
+    if schema.has_min
+        && (json_is_nan(schema.min_value)
+            || schema.min_value != 0.0
+                && schema.min_value * 2.0
+                    == schema.min_value) {
+        return Result::Err(
+            "schema minimum must be finite");
+    }
+    if schema.has_max
+        && (json_is_nan(schema.max_value)
+            || schema.max_value != 0.0
+                && schema.max_value * 2.0
+                    == schema.max_value) {
+        return Result::Err(
+            "schema maximum must be finite");
+    }
+    if (schema.has_min || schema.has_max)
+        && schema.kind != DATA_INT
+        && schema.kind != DATA_FLOAT {
+        return Result::Err("range bounds only apply "
+            + "to int/float schemas");
+    }
+    if (schema.min_len >= 0 || schema.max_len >= 0)
+        && schema.kind != DATA_STRING
+        && schema.kind != DATA_ARRAY {
+        return Result::Err("length bounds only apply "
+            + "to string/array schemas");
+    }
+    if schema.items.len() > 0
+        && schema.kind != DATA_ARRAY
+        && schema.kind != DATA_OPTION {
+        return Result::Err(data_kind_name(schema.kind)
+            + " schema must not declare items");
+    }
     if schema.has_min && schema.has_max
         && schema.min_value > schema.max_value {
         return Result::Err("schema range is inverted");

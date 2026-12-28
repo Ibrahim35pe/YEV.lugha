@@ -927,6 +927,15 @@ fn cloud_content_type_for(name: &String) -> String {
 fn cloud_presign_valid(expires_at_s: Int, now_s: Int,
                        margin_s: Int) -> Bool {
     if margin_s < 0 { return false; }
+    // closure57-b: expires - now trapped at clock
+    // extremes (INT_MAX expiry, INT_MIN now). A
+    // difference past INT_MAX beats every margin.
+    if expires_at_s <= now_s { return false; }
+    if now_s < 0 && expires_at_s > 0
+        && expires_at_s
+            > 9223372036854775807 + now_s {
+        return true;
+    }
     return expires_at_s - now_s > margin_s;
 }
 
@@ -1833,9 +1842,20 @@ fn cloud_signature_fresh_valid(secret: &String,
                                signature: &String, now_ms: Int,
                                window_ms: Int) -> Bool {
     if window_ms < 0 { return false; }
-    var skew = now_ms - timestamp;
-    if skew < 0 { skew = 0 - skew; }
-    if skew > window_ms { return false; }
+    // closure57-b: |now - timestamp| trapped at clock
+    // extremes (and negating INT_MIN skew trapped).
+    // A skew past INT_MAX beats every window.
+    var hi = now_ms;
+    var lo = timestamp;
+    if timestamp > now_ms {
+        hi = timestamp;
+        lo = now_ms;
+    }
+    if lo < 0 && hi > 0
+        && hi > 9223372036854775807 + lo {
+        return false;
+    }
+    if hi - lo > window_ms { return false; }
     return cloud_signature_valid(secret, method, path, timestamp,
                                  body, signature);
 }
