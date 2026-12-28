@@ -389,7 +389,10 @@ fn glob_escape(s: &String) -> String {
         if b == 42 || b == 63 || b == 91 || b == 93 {
             out = out + "[" + byte_string(b) + "]";
         } else {
-            out = out + s.slice(i, i + 1);
+            // closure64-b: copy the byte, not a 1-byte slice --
+            // slice(i, i + 1) traps inside a multi-byte
+            // character (glob_escape of Arabic text).
+            out = out + byte_string(b);
         }
         i = i + 1;
     }

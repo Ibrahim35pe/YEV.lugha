@@ -1763,6 +1763,24 @@ fn gfx_arabic_form_base(cp: Int) -> Int {
     ];
     return bases[cp - 1569];
 }
+// Presentation-form codepoint for (cp, form), or cp itself
+// when Unicode has no such form (closure64-c): U+0677
+// ARABIC LETTER U WITH HAMZA ABOVE is right-joining but
+// has only the isolated form U+FBDD, so base+final read
+// U+FBDE -- ARABIC LETTER VE, a different letter -- in
+// shaped text, measurement and drawing alike. The letter
+// now keeps its own codepoint (and its embedded glyph,
+// same advance) in final position.
+fn gfx_arabic_form_cp(cp: Int, form: Int) -> Int {
+    if cp == 1655 && form != GFX_AR_ISO {
+        return cp;
+    }
+    let base = gfx_arabic_form_base(cp);
+    if base >= 0 {
+        return base + form;
+    }
+    return cp;
+}
 fn gfx_arabic_is_alef(cp: Int) -> Bool {
     return cp == 1570 || cp == 1571 || cp == 1573 || cp == 1575;
 }
@@ -1876,12 +1894,7 @@ fn gfx_arabic_shape_cps(cps: &List<Int>) -> List<Int> {
     while i < pairs.len() {
         let cp = pairs[i];
         let form = pairs[i + 1];
-        let base = gfx_arabic_form_base(cp);
-        if base >= 0 {
-            out.push(base + form);
-        } else {
-            out.push(cp);
-        }
+        out.push(gfx_arabic_form_cp(cp, form));
         i = i + 2;
     }
     return out;
@@ -2507,46 +2520,39 @@ fn gfx_color_hsl(h_milli_deg: Int, s_mille: Int,
     }
     let s = gfx_clamp_int(s_mille, 0, 1000);
     let l = gfx_clamp_int(l_mille, 0, 1000);
-    // chroma and secondary component, per-mille of full scale.
-    // Rounded, not truncated (closure49-c): truncation biased
-    // every channel low; measured against exact HSL->RGB over
-    // a 283k-point grid the mean error fell 0.29 -> 0.12 LSB.
-    var chroma = gfx_div_round(
-        (1000 - gfx_abs_mille(2 * l - 1000)) * s, 1000);
+    // Exact rational channels (closure64-c): chroma was
+    // rounded to whole per-mille before the channels were
+    // derived, so hsl(0, 111, 777) read r=205 against the
+    // exact 204 (chroma 49.5 per-mille rounded to 50, then
+    // amplified into the byte) -- 12% of a sampled grid was
+    // a full LSB off. a_chroma is chroma x 1000; the hi/lo
+    // channels are l +/- chroma/2 and the mid channel is
+    // l - chroma/2 + chroma * g/60000, each rounded once
+    // from the exact fraction.
+    let a_chroma = (1000 - gfx_abs_mille(2 * l - 1000)) * s;
     let sector = h / 60000;
     let frac = h % 60000;
-    var x = gfx_div_round(chroma * frac, 60000);
-    if sector % 2 == 1 {
-        x = chroma - x;
-    }
-    var r1 = 0;
-    var g1 = 0;
-    var b1 = 0;
+    let g = if sector % 2 == 0 { frac } else { 60000 - frac };
+    let hi = gfx_div_round((2000 * l + a_chroma) * 255,
+                           2000000);
+    let lo = gfx_div_round((2000 * l - a_chroma) * 255,
+                           2000000);
+    let mid = gfx_div_round(
+        (l * 120000000 - a_chroma * 60000
+            + 2 * a_chroma * g) * 255,
+        120000000000);
     if sector == 0 {
-        r1 = chroma;
-        g1 = x;
+        return gfx_color_rgb(hi, mid, lo);
     } else if sector == 1 {
-        r1 = x;
-        g1 = chroma;
+        return gfx_color_rgb(mid, hi, lo);
     } else if sector == 2 {
-        g1 = chroma;
-        b1 = x;
+        return gfx_color_rgb(lo, hi, mid);
     } else if sector == 3 {
-        g1 = x;
-        b1 = chroma;
+        return gfx_color_rgb(lo, mid, hi);
     } else if sector == 4 {
-        r1 = x;
-        b1 = chroma;
-    } else {
-        r1 = chroma;
-        b1 = x;
+        return gfx_color_rgb(mid, lo, hi);
     }
-    // m = l - chroma/2 kept in half-mille so an odd chroma
-    // does not truncate half a per-mille off every channel.
-    return gfx_color_rgb(
-        gfx_div_round((2 * (r1 + l) - chroma) * 255, 2000),
-        gfx_div_round((2 * (g1 + l) - chroma) * 255, 2000),
-        gfx_div_round((2 * (b1 + l) - chroma) * 255, 2000));
+    return gfx_color_rgb(hi, lo, mid);
 }
 fn gfx_abs_mille(v: Int) -> Int {
     if v < 0 {
@@ -2607,40 +2613,34 @@ fn gfx_color_hsv(h_milli_deg: Int, s_mille: Int,
     }
     let s = gfx_clamp_int(s_mille, 0, 1000);
     let v = gfx_clamp_int(v_mille, 0, 1000);
-    let chroma = gfx_div_round(v * s, 1000);
+    // Exact rational channels, as in gfx_color_hsl
+    // (closure64-c): the per-mille chroma rounding read
+    // hsv(0, 37, 259) as g=63 against the exact 64.
+    // a_chroma is chroma x 1000; hi is v, lo is v - chroma
+    // and mid is v - chroma + chroma * g/60000.
+    let a_chroma = v * s;
     let sector = h / 60000;
     let frac = h % 60000;
-    var x = gfx_div_round(chroma * frac, 60000);
-    if sector % 2 == 1 {
-        x = chroma - x;
-    }
-    var r1 = 0;
-    var g1 = 0;
-    var b1 = 0;
+    let g = if sector % 2 == 0 { frac } else { 60000 - frac };
+    let hi = gfx_div_round(v * 255, 1000);
+    let lo = gfx_div_round((1000 * v - a_chroma) * 255,
+                           1000000);
+    let mid = gfx_div_round(
+        (v * 60000000 - a_chroma * 60000 + a_chroma * g)
+            * 255,
+        60000000000);
     if sector == 0 {
-        r1 = chroma;
-        g1 = x;
+        return gfx_color_rgb(hi, mid, lo);
     } else if sector == 1 {
-        r1 = x;
-        g1 = chroma;
+        return gfx_color_rgb(mid, hi, lo);
     } else if sector == 2 {
-        g1 = chroma;
-        b1 = x;
+        return gfx_color_rgb(lo, hi, mid);
     } else if sector == 3 {
-        g1 = x;
-        b1 = chroma;
+        return gfx_color_rgb(lo, mid, hi);
     } else if sector == 4 {
-        r1 = x;
-        b1 = chroma;
-    } else {
-        r1 = chroma;
-        b1 = x;
+        return gfx_color_rgb(mid, lo, hi);
     }
-    let m = v - chroma;
-    return gfx_color_rgb(
-        gfx_div_round((r1 + m) * 255, 1000),
-        gfx_div_round((g1 + m) * 255, 1000),
-        gfx_div_round((b1 + m) * 255, 1000));
+    return gfx_color_rgb(hi, lo, mid);
 }
 // RGB -> (h milli-degrees, s per-mille, v per-mille).
 fn gfx_color_to_hsv(c: &GfxColor) -> (Int, Int, Int) {
@@ -2845,7 +2845,11 @@ fn gfx_path_rect(p: &mut GfxPath, x: Int, y: Int, w: Int,
 // Circle as four cubic arcs (kappa = 0.5522847498), the standard
 // approximation every vector toolkit uses; max radial error ~0.03%.
 fn gfx_path_circle(p: &mut GfxPath, cx: Int, cy: Int, r: Int) -> Unit {
-    let k = gfx_div_round(r * 552, 1000);
+    // kappa to six digits (closure64-c): 552/1000 put the
+    // 45-degree point of an r=10000 circle at radius
+    // 9998.5, 1.5px inside the rim it approximates; the
+    // exact 0.5522847498 keeps it within 0.1px.
+    let k = gfx_div_round(r * 552285, 1000000);
     gfx_path_move_to(p, cx + r, cy);
     gfx_path_cubic_to(p, cx + r, cy + k, cx + k, cy + r, cx, cy + r);
     gfx_path_cubic_to(p, cx - k, cy + r, cx - r, cy + k, cx - r, cy);
@@ -11112,7 +11116,32 @@ fn gfx_is_spacing_mark(cp: Int) -> Bool {
         || cp == 4139 || cp == 4140 || cp == 4145
         || (cp >= 4155 && cp <= 4158)
         || cp == 6070 || (cp >= 6078 && cp <= 6085)
-        || cp == 6087 || cp == 6088;
+        || cp == 6087 || cp == 6088
+        // Remaining Mc spacing marks of the Indic, Tibetan
+        // and Myanmar blocks (closure64-c): e.g. Bengali
+        // U+0982, Telugu U+0C41..U+0C44, Tibetan U+0F7F and
+        // Myanmar U+1038 split from their base cluster and
+        // charged a '?' advance. Range-gated so Latin and
+        // Arabic text never scans the table.
+        || (cp >= 2304 && cp <= 4253 && (cp == 2307
+            || (cp >= 2434 && cp <= 2435) || cp == 2563
+            || cp == 2691 || (cp >= 2763 && cp <= 2764)
+            || (cp >= 2818 && cp <= 2819)
+            || (cp >= 3009 && cp <= 3010)
+            || (cp >= 3073 && cp <= 3075)
+            || (cp >= 3137 && cp <= 3140)
+            || (cp >= 3202 && cp <= 3203) || cp == 3315
+            || (cp >= 3330 && cp <= 3331)
+            || (cp >= 3458 && cp <= 3459) || cp == 3537
+            || (cp >= 3544 && cp <= 3551)
+            || (cp >= 3570 && cp <= 3571)
+            || (cp >= 3902 && cp <= 3903) || cp == 3967
+            || cp == 4152 || (cp >= 4182 && cp <= 4183)
+            || (cp >= 4194 && cp <= 4196)
+            || (cp >= 4199 && cp <= 4205)
+            || (cp >= 4227 && cp <= 4228)
+            || (cp >= 4231 && cp <= 4236) || cp == 4239
+            || (cp >= 4250 && cp <= 4252)));
 }
 // Virama/coeng signs: the following consonant joins the
 // same cluster (closure54-c: a conjunct split after the
@@ -11167,7 +11196,59 @@ fn gfx_is_combining_mark(cp: Int) -> Bool {
         || (cp >= 2250 && cp <= 2303 && cp != 2274)
         || (cp >= 8400 && cp <= 8447)
         || (cp >= 65024 && cp <= 65039)
-        || (cp >= 127995 && cp <= 127999);
+        || (cp >= 127995 && cp <= 127999)
+        || cp == 6980
+        // Remaining Mn/Me marks of the Indic, Tibetan and
+        // Myanmar blocks (closure64-c), including every
+        // virama except Devanagari's: Bengali U+09CD,
+        // Tamil U+0BCD and Myanmar U+1039 were not marks
+        // here at all, so a conjunct cluster ended before
+        // its virama (backspace/wrap split the ligature),
+        // the virama read as a strong-L bidi letter and
+        // charged a full '?' advance. Tibetan subjoined
+        // consonants U+0F8D..U+0FBC split the same way.
+        // Range-gated so Latin/Arabic never scans it.
+        || (cp >= 2304 && cp <= 4253
+            && ((cp >= 2304 && cp <= 2306)
+                || (cp >= 2402 && cp <= 2403) || cp == 2433
+                || cp == 2492 || (cp >= 2497 && cp <= 2500)
+                || cp == 2509 || (cp >= 2530 && cp <= 2531)
+                || cp == 2558 || (cp >= 2561 && cp <= 2562)
+                || cp == 2620 || (cp >= 2625 && cp <= 2626)
+                || cp == 2637 || cp == 2641
+                || (cp >= 2672 && cp <= 2673) || cp == 2677
+                || (cp >= 2689 && cp <= 2690) || cp == 2748
+                || (cp >= 2753 && cp <= 2757)
+                || (cp >= 2759 && cp <= 2760) || cp == 2765
+                || (cp >= 2786 && cp <= 2787)
+                || (cp >= 2810 && cp <= 2815) || cp == 2817
+                || cp == 2876 || (cp >= 2881 && cp <= 2884)
+                || cp == 2893 || (cp >= 2901 && cp <= 2902)
+                || (cp >= 2914 && cp <= 2915) || cp == 2946
+                || cp == 3021 || cp == 3072 || cp == 3076
+                || cp == 3132 || (cp >= 3142 && cp <= 3144)
+                || cp == 3149 || (cp >= 3157 && cp <= 3158)
+                || (cp >= 3170 && cp <= 3171) || cp == 3201
+                || cp == 3260 || cp == 3277
+                || (cp >= 3298 && cp <= 3299)
+                || (cp >= 3328 && cp <= 3329)
+                || (cp >= 3387 && cp <= 3388)
+                || (cp >= 3393 && cp <= 3396) || cp == 3405
+                || (cp >= 3426 && cp <= 3427) || cp == 3457
+                || cp == 3530 || (cp >= 3538 && cp <= 3539)
+                || (cp >= 3784 && cp <= 3790)
+                || (cp >= 3864 && cp <= 3865) || cp == 3893
+                || cp == 3895 || cp == 3897
+                || (cp >= 3968 && cp <= 3972)
+                || (cp >= 3974 && cp <= 3975)
+                || (cp >= 3981 && cp <= 3991)
+                || (cp >= 3993 && cp <= 4028) || cp == 4038
+                || (cp >= 4153 && cp <= 4154)
+                || (cp >= 4184 && cp <= 4185)
+                || (cp >= 4190 && cp <= 4192)
+                || (cp >= 4209 && cp <= 4212) || cp == 4226
+                || (cp >= 4229 && cp <= 4230) || cp == 4237
+                || cp == 4253));
 }
 fn gfx_bidi_class(cp: Int) -> Int {
     // Controls and soft hyphen are BN (closure54-c): bell,
@@ -12153,7 +12234,18 @@ fn gfx_kern_milli(prev: Int, cur: Int,
 // files produce) used to draw the bare letter and silently
 // drop the accent. Only pairs whose precomposed glyph is
 // actually embedded compose; anything else is left as-is.
-fn gfx_compose_pair(base: Int, mark: Int) -> Int {
+fn gfx_compose_pair(base: Int, mark_in: Int) -> Int {
+    // U+0340/U+0341 are the canonical equivalents of
+    // grave/acute (closure64-c): decomposed text using
+    // the tone marks drew the bare letter and dropped
+    // the accent where U+0300/U+0301 composed.
+    var mark = mark_in;
+    if mark == 832 {
+        mark = 768;
+    }
+    if mark == 833 {
+        mark = 769;
+    }
     var out = 0 - 1;
     // Latin-1 letters: grave/acute/circumflex/tilde/diaeresis
     // and ring/cedilla, in block order.
@@ -12295,6 +12387,45 @@ fn gfx_compose_pair(base: Int, mark: Int) -> Int {
     if base == 1045 && mark == 776 { out = 1025; }
     if base == 1110 && mark == 776 { out = 1111; }
     if base == 1030 && mark == 776 { out = 1031; }
+    // Remaining embedded-glyph compositions (closure64-c):
+    // Cyrillic breve/diaeresis/macron letters (the font
+    // carries U+04D0..U+04F9 but only short-i and io
+    // composed, so decomposed Cyrillic dropped its mark),
+    // Greek upsilon-hook and dialytika-tonos, and the
+    // combining long solidus overlay that makes != and
+    // not-identical. Flat [base, mark, composed] triples;
+    // the font gate below still applies.
+    if out < 0 {
+        let table: List<Int> = [
+            61, 824, 8800, 8801, 824, 8802, 168, 769, 901,
+            953, 836, 912, 965, 836, 944, 978, 769, 979,
+            978, 776, 980, 1040, 774, 1232, 1040, 776, 1234,
+            1043, 769, 1027, 1045, 768, 1024, 1045, 774, 1238,
+            1046, 774, 1217, 1046, 776, 1244, 1047, 776, 1246,
+            1048, 768, 1037, 1048, 772, 1250, 1048, 776, 1252,
+            1050, 769, 1036, 1054, 776, 1254, 1059, 772, 1262,
+            1059, 774, 1038, 1059, 776, 1264, 1059, 779, 1266,
+            1063, 776, 1268, 1067, 776, 1272, 1069, 776, 1260,
+            1072, 774, 1233, 1072, 776, 1235, 1075, 769, 1107,
+            1077, 768, 1104, 1077, 774, 1239, 1078, 774, 1218,
+            1078, 776, 1245, 1079, 776, 1247, 1080, 768, 1117,
+            1080, 772, 1251, 1080, 776, 1253, 1082, 769, 1116,
+            1086, 776, 1255, 1091, 772, 1263, 1091, 774, 1118,
+            1091, 776, 1265, 1091, 779, 1267, 1095, 776, 1269,
+            1099, 776, 1273, 1101, 776, 1261, 1140, 783, 1142,
+            1141, 783, 1143, 1240, 776, 1242, 1241, 776, 1243,
+            1256, 776, 1258, 1257, 776, 1259
+        ];
+        var ti = 0;
+        while ti < table.len() {
+            if table[ti] == base && table[ti + 1] == mark {
+                out = table[ti + 2];
+                ti = table.len();
+            } else {
+                ti = ti + 3;
+            }
+        }
+    }
     if out >= 0 && gfx_font_meta(out).len() == 0 {
         return 0 - 1;
     }
@@ -12359,7 +12490,8 @@ fn gfx_text_line_width_milli(cps: &List<Int>,
         if cp == 9 {
             w = w + gfx_tab_advance_milli(w, scale_milli);
         } else if base >= 0 {
-            w = w + gfx_font_advance_milli(base + form, scale_milli);
+            w = w + gfx_font_advance_milli(
+                gfx_arabic_form_cp(cp, form), scale_milli);
         } else {
             w = w + gfx_text_cp_advance_milli(cp, scale_milli);
         }
@@ -12712,7 +12844,8 @@ fn gfx_draw_text_direct(canvas: &mut GfxCanvas, x: Int, y: Int,
                         if pbase >= 0 {
                             total = total
                                 + gfx_font_advance_milli(
-                                    pbase + pform, scale_milli);
+                                    gfx_arabic_form_cp(pcp, pform),
+                                    scale_milli);
                         } else if pcp == 1600
                             || (pcp >= 65269 && pcp <= 65276) {
                             total = total
@@ -12774,12 +12907,14 @@ fn gfx_draw_text_direct(canvas: &mut GfxCanvas, x: Int, y: Int,
                         } else if pbase >= 0 {
                             mark_stack_above = 0;
                             mark_stack_below = 0;
+                            let form_cp = gfx_arabic_form_cp(
+                                pcp, pform);
                             let adv = gfx_font_advance_milli(
-                                pbase + pform, scale_milli);
+                                form_cp, scale_milli);
                             cur = cur - adv;
                             gfx_font_draw_glyph(canvas, cur,
                                                 baseline,
-                                                pbase + pform,
+                                                form_cp,
                                                 color, scale_milli);
                             last_origin = cur;
                             last_adv = adv;
@@ -13307,9 +13442,13 @@ fn gfx_is_break_space(cp: Int) -> Bool {
         || cp == 12288;
 }
 fn gfx_is_prepend(cp: Int) -> Bool {
+    // Brahmi number sign/joiner U+110BD/U+110CD are
+    // Prepend too (closure64-c); they split from the
+    // number they prefix.
     return (cp >= 1536 && cp <= 1541) || cp == 1757
         || cp == 1807 || cp == 2192 || cp == 2193
-        || cp == 2274 || cp == 3406
+        || cp == 2274 || cp == 3406 || cp == 69757
+        || cp == 69837
         || (cp >= 70082 && cp <= 70085);
 }
 fn gfx_text_cluster_end(cps: &List<Int>, start: Int) -> Int {
