@@ -1,0 +1,56 @@
+// Closure60-a: builtin method/function values, async and
+// owning-self method values, generic function values under
+// an expected fn type, and `@must_use` following a bound
+// value.
+
+struct Counter {
+    n: Int,
+}
+
+impl Counter {
+    fn doubled(self: Self) -> Int {
+        return self.n * 2;
+    }
+    async fn fetched(self: Self) -> Int {
+        return self.n + 1;
+    }
+}
+
+fn identity<T>(x: T) -> T {
+    return x;
+}
+
+fn main() -> Int {
+    // A builtin method binds like a user method; mutation
+    // through the bound value is visible in the original.
+    var xs = [1, 2];
+    let push = xs.push;
+    push(3);
+    let len = xs.len;
+    println(to_string(len()));
+    let s = "hello";
+    let upper = s.upper;
+    println(upper());
+
+    // A builtin function is a value; the polymorphic ones
+    // take the expected fn type.
+    let show: fn(String) -> Unit = println;
+    show("bound println");
+    let render: fn(Int) -> String = to_string;
+    println(render(42));
+
+    // Owning-self and async methods bind; calling the
+    // async value spawns and returns a task.
+    let c = Counter { n: 20 };
+    let doubled = c.doubled;
+    println(to_string(doubled()));
+    let fetched = c.fetched;
+    println(to_string(fetched().join()));
+
+    // A generic function under an expected fn type.
+    let id_int: fn(Int) -> Int = identity;
+    println(to_string(id_int(7)));
+    let id_str: fn(String) -> String = identity;
+    println(id_str("seven"));
+    return 0;
+}

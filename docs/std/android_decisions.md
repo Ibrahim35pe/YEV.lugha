@@ -105,12 +105,13 @@ go=Go
 
 ## Functions
 
-43 top-level functions. Methods on the types above are documented by their declarations in `std/android_decisions.yev` and by `yevc doc std/android_decisions.yev`.
+45 top-level functions. Methods on the types above are documented by their declarations in `std/android_decisions.yev` and by `yevc doc std/android_decisions.yev`.
 
 ```text
 fn and11_copy(s: &String) -> String
 fn and11_ime_action_label(action: Int) -> String
 fn and11_ime_plan(input_type: Int, ime_options: Int) -> And11ImePlan
+fn and11_xml_escape_attr(s: &String) -> String
 fn and11_ime_manifest_service(service_class: &String, label: &String) -> String
 fn and11_ime_state_new(text: &String) -> And11ImeState
 fn and11_codepoint_count(text: &String) -> Int
@@ -134,6 +135,7 @@ fn and11_split_name(kind: &String, value: &String) -> String
 fn and11_choose_abi(device_abis: &List<String>, bundle_abis: &List<String>) -> String
 fn and11_abi_is_64bit(abi: &String) -> Bool
 fn and11_bundle_64bit_ok(bundle_abis: &List<String>, has_native_code: Bool) -> Bool
+fn and11_locale_lower(s: &String) -> String
 fn and11_choose_language(device_locale: &String, bundle_languages: &List<String>) -> String
 fn and11_split_plan(device_abis: &List<String>, device_dpi: Int, device_locale: &String, bundle_abis: &List<String>, bundle_densities: &List<Int>, bundle_languages: &List<String>, has_native_code: Bool) -> And11SplitPlan
 fn and11_delivery_mode(module_bytes: Int, usage_percent: Int, needs_device_feature: Bool, feature_present: Bool) -> Int

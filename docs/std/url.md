@@ -71,7 +71,7 @@ url=https://example.com:8443/items?page=2
 
 ## Functions
 
-84 top-level functions. Methods on the types above are documented by their declarations in `std/url.yev` and by `yevc doc std/url.yev`.
+85 top-level functions. Methods on the types above are documented by their declarations in `std/url.yev` and by `yevc doc std/url.yev`.
 
 ```text
 fn url_empty() -> Url
@@ -128,6 +128,7 @@ fn url_codepoints_to_string(cps: &List<Int>) -> Option<String>
 fn url_puny_adapt(delta_in: Int, num_points: Int, first: Bool) -> Int
 fn url_puny_digit(d: Int) -> Int
 fn url_puny_value(b: Int) -> Int
+fn url_idna_fold_into(out: &mut List<Int>, cp: Int) -> Unit
 fn url_punycode_encode(label: &String) -> Option<String>
 fn url_punycode_decode(label: &String) -> Option<String>
 fn url_host_to_ascii(host: &String) -> Option<String>

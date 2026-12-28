@@ -1108,3 +1108,36 @@ animation/3D extremes, touch floor; system dark/RTL while
 running, light/night theme, permission/a11y/hardware honesty.
 Checks 59a-d 0 failures, fmt/clippy clean, cargo test 161/161.
 Detail: docs/closure59.md. No push, no app sent.
+
+## Batch 60
+Builtin/async/owning callable values, generic fn values, bound
+@must_use; hash/x509/contracts/files_share/plugin/
+android_decisions/secure_files_adapter validity and Arabic;
+Wu line exact, Arabic joining whole block, bidi Extended-B/EN
+digits, 3D extremes, fling tail; a11y caps/roots, launcher/
+hardware honesty, sensor/announcement/file-result gates, SAF
+export name per-app. Checks 60a-d 0 failures, fmt/clippy clean,
+cargo test 161/161. Detail: docs/closure60.md. No push, no app sent.
+
+## Batch 61
+UTF-8 slice-boundary trap, escaped debug rendering, diagnostics,
+formatter idempotence; url/validation/random/observability/kv/
+localization Unicode and Arabic correctness; bidi W5/W7, kern
+parity, pie/spring/sine accuracy, chart seams; hardware keyboard,
+a11y scope/state, LocationListener API 21-29, sensor permissions,
+manifest dedup/configChanges. Merge-found kv Arabic slice trap
+fixed. Checks 61a-d 0 failures, 118 examples build+run, fmt/clippy
+clean, cargo test 162/162. Detail: docs/closure61.md. No push,
+no app sent.
+
+## Batch 62
+Slice bound-0 boundary (mobile_ui_test render/ppm restored),
+debugger/self-host Arabic byte-slices, fixed point identical;
+http/net/regex validity (IP classes, qvalue/ETag/headers,
+(?i) negated class); Arabic formless joining, cap/triangle/
+circle/bitmap exactness, bidi mirroring, chart seams; DPAD/
+Shift+Tab, Kashmiri RTL, ClipData, BLUETOOTH_ADVERTISE,
+configChanges, iOS dedup, TOML escapes. Checks 62a-d
+0 failures, mobile_ui_test 323/323, fmt/clippy clean,
+cargo test 163/163. Detail: docs/closure62.md. No push,
+no app sent.

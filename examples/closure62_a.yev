@@ -1,0 +1,13 @@
+// Closure62-a: slice bound 0 is always a boundary, so a
+// binary string (pixel bytes) can be copied whole with
+// slice(0, len) even when its first byte is a UTF-8
+// continuation byte; interior bounds still trap.
+fn main() -> Int {
+    let row = byte_string(150) + byte_string(10) + byte_string(200);
+    let copy = row.slice(0, row.len());
+    println(to_string(copy.len()) + " " + to_string(copy.byte_at(0)));
+    println(to_string(row.slice(0, 0).len()));
+    println("héllo".slice(1, 3));
+    println("سلام".slice(0, 4));
+    return 0;
+}

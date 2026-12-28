@@ -76,7 +76,7 @@ lower=yev
 
 ## Functions
 
-85 top-level functions. Methods on the types above are documented by their declarations in `std/validation.yev` and by `yevc doc std/validation.yev`.
+87 top-level functions. Methods on the types above are documented by their declarations in `std/validation.yev` and by `yevc doc std/validation.yev`.
 
 ```text
 fn valid_error_name(code: Int) -> String
@@ -87,6 +87,7 @@ fn valid_is_alnum(b: Int) -> Bool
 fn valid_lower_byte(b: Int) -> Int
 fn valid_lower(s: &String) -> String
 fn valid_is_blank(s: &String) -> Bool
+fn valid_codepoint_len(s: &String) -> Int
 fn valid_host_label_ok(label: &String) -> Bool
 fn valid_split_byte(s: &String, sep: Int) -> List<String>
 fn valid_index_of_byte(s: &String, byte: Int) -> Int
@@ -154,6 +155,7 @@ fn valid_semver_identifiers_ok(text: &String, numeric_no_leading_zero: Bool) -> 
 fn valid_semver_parse(s: &String) -> ValidSemver
 fn valid_semver_is_valid(v: &ValidSemver) -> Bool
 fn valid_semver_to_string(v: &ValidSemver) -> String
+fn valid_semver_is_numeric(part: &String) -> Bool
 fn valid_semver_compare(a: &ValidSemver, b: &ValidSemver) -> Int
 fn valid_color_parse(s: &String) -> ValidColor
 fn valid_color_is_valid(c: &ValidColor) -> Bool

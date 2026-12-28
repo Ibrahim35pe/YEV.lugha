@@ -98,7 +98,7 @@ safe=my file_.txt
 
 ## Functions
 
-103 top-level functions. Methods on the types above are documented by their declarations in `std/files_share.yev` and by `yevc doc std/files_share.yev`.
+104 top-level functions. Methods on the types above are documented by their declarations in `std/files_share.yev` and by `yevc doc std/files_share.yev`.
 
 ```text
 fn fsh_copy(s: &String) -> String
@@ -137,6 +137,7 @@ fn fsh_target_accepts(target: &FshTarget, mime: &String, size: Int) -> Int
 fn fsh_eligible_targets(sheet: &FshShareSheet, mime: &String, size: Int) -> List<String>
 fn fsh_check_share_file(store: &FshStore, sheet: &FshShareSheet, area: Int, path: &String, target_id: &String) -> Int
 fn fsh_check_share_text(sheet: &FshShareSheet, text: &String, target_id: &String) -> Int
+fn fsh_expiry(now: Int, ttl_seconds: Int) -> Int
 fn fsh_grants_new() -> FshGrants
 fn fsh_grant(grants: &mut FshGrants, store: &FshStore, target_id: &String, area: Int, path: &String, can_read: Bool, can_write: Bool, now: Int, ttl_seconds: Int) -> Int
 fn fsh_grant_index(grants: &FshGrants, id: Int) -> Int

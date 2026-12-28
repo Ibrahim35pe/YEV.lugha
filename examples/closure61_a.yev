@@ -1,0 +1,23 @@
+// Closure61-a: UTF-8 slice bounds, quoted/escaped debug
+// rendering for String/Char, and formatter stability
+// after a multi-line trailing block comment.
+@derive(Debug, Clone, Eq)
+struct Note {
+    title: String,
+    mark: Char
+}
+
+fn main() -> Int {
+    let text = "héllo";
+    // Byte bounds on character boundaries keep their meaning.
+    println(text.slice(0, 1));
+    println(text.slice(1, 3));
+    println(text.slice(3, 6));
+    let note = Note { title: "a\"b\nc", mark: '\n' };
+    println(note.debug());
+    println(debug_render("x\\y\tz"));
+    println(debug_render(['a', '\'', '\n']));
+    println("done"); /* a trailing
+       multi-line comment */
+    return 0;
+}

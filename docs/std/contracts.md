@@ -83,11 +83,12 @@ blank=true
 
 ## Functions
 
-104 top-level functions. Methods on the types above are documented by their declarations in `std/contracts.yev` and by `yevc doc std/contracts.yev`.
+105 top-level functions. Methods on the types above are documented by their declarations in `std/contracts.yev` and by `yevc doc std/contracts.yev`.
 
 ```text
 fn contract_kind_name(kind: Int) -> String
 fn contract_copy(s: &String) -> String
+fn contract_codepoint_len(s: &String) -> Int
 fn contract_is_blank(s: &String) -> Bool
 fn contract_new(name: &String) -> Contract
 fn contract_clause_index(c: &Contract, name: &String) -> Int
