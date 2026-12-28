@@ -4145,6 +4145,16 @@ fn gfx_fill_rounded_rect(canvas: &mut GfxCanvas, x: Int, y: Int,
                 while rx < band.1 {
                     let xx = if side == 0 { x + rx }
                              else { x + w - 1 - rx };
+                    // Narrow rect: the two corner bands
+                    // overlap and the centre column blended
+                    // twice (closure57-c: a 3px-wide alpha-128
+                    // rounded rect read 63 at the top centre
+                    // against 127 everywhere else). The right
+                    // band skips pixels the left band drew.
+                    if side == 1 && xx < x + band.1 {
+                        rx = rx + 1;
+                        continue;
+                    }
                     let sd = gfx_rounded_rect_sd_mille(
                         xx, yy, x, y, w, h, r_mille);
                     let eff = gfx_cov_alpha(500 - sd, a);
@@ -6357,10 +6367,16 @@ fn drawCircle(ctx: &mut GfxContext, cx: Int, cy: Int,
     gfx_context_note_draw(ctx, &bounds);
     // Draw into a scratch when the clip cuts the shape, so
     // AA coverage is composited once and clipped exactly.
-    let clipped = centre.0 - rx - 1 < ctx.clip.x
-        || centre.1 - ry - 1 < ctx.clip.y
-        || centre.0 + rx + 1 >= ctx.clip.x + ctx.clip.w
-        || centre.1 + ry + 1 >= ctx.clip.y + ctx.clip.h;
+    // The thick-stroke pad counts for clipping too
+    // (closure57-c): a stroke wider than the diameter
+    // painted outside a clip that contained the nominal
+    // circle, because only rx/ry were tested.
+    let clipped = centre.0 - rx - bound_pad - 1 < ctx.clip.x
+        || centre.1 - ry - bound_pad - 1 < ctx.clip.y
+        || centre.0 + rx + bound_pad + 1
+            >= ctx.clip.x + ctx.clip.w
+        || centre.1 + ry + bound_pad + 1
+            >= ctx.clip.y + ctx.clip.h;
     if !clipped {
         if ctx.paint.style == GFX_PAINT_FILL
             || ctx.paint.style == GFX_PAINT_FILL_STROKE {
@@ -6391,23 +6407,50 @@ fn drawCircle(ctx: &mut GfxContext, cx: Int, cy: Int,
                                 0, 360000, ctx.paint.color,
                                 ctx.paint.alpha, t);
             } else {
-                var k = 0;
-                while k < t {
-                    gfx_draw_ellipse_aa(
-                        &mut ctx.canvas, centre.0, centre.1,
-                        gfx_max_int(rx - k, 0),
-                        gfx_max_int(ry - k, 0),
-                        ctx.paint.color, ctx.paint.alpha);
-                    k = k + 1;
+                // One annulus pass (closure57-c): stamping t
+                // 1px rings blended alpha at every overlap,
+                // so an alpha-128 ellipse stroke measured
+                // 69/255 at its darkest instead of ~127.
+                // Coverage is the distance to the stroke
+                // region (signed distance in [-t, 0] from
+                // the rim), blended once per pixel.
+                let rmin = gfx_max_int(gfx_min_int(rx, ry), 1);
+                var yy = centre.1 - ry - 1;
+                while yy <= centre.1 + ry + 1 {
+                    var xx = centre.0 - rx - 1;
+                    while xx <= centre.0 + rx + 1 {
+                        let qx = if rx > 0 {
+                            gfx_div_round((xx - centre.0) * 1000, rx)
+                        } else { 0 };
+                        let qy = if ry > 0 {
+                            gfx_div_round((yy - centre.1) * 1000, ry)
+                        } else { 0 };
+                        let q = gfx_isqrt(qx * qx + qy * qy);
+                        let sd = (q - 1000) * rmin;
+                        // Depth inside the stroke region
+                        // (negative outside): coverage is
+                        // 500 + depth, full once half a pixel
+                        // inside either boundary.
+                        let depth = gfx_min_int(
+                            0 - sd, sd + t * 1000);
+                        let cov = gfx_clamp_int(500 + depth, 0, 1000);
+                        if cov > 0 {
+                            ctx.canvas.blend_pixel(
+                                xx, yy, ctx.paint.color,
+                                gfx_cov_alpha(cov, ctx.paint.alpha));
+                        }
+                        xx = xx + 1;
+                    }
+                    yy = yy + 1;
                 }
             }
         }
         return;
     }
-    var yy = centre.1 - ry - 1;
-    while yy <= centre.1 + ry + 1 {
-        var xx = centre.0 - rx - 1;
-        while xx <= centre.0 + rx + 1 {
+    var yy = centre.1 - ry - bound_pad - 1;
+    while yy <= centre.1 + ry + bound_pad + 1 {
+        var xx = centre.0 - rx - bound_pad - 1;
+        while xx <= centre.0 + rx + bound_pad + 1 {
             if gfx_rect_contains(&ctx.clip, xx, yy) {
                 // Rounded, not truncated toward zero
                 // (closure54-c): truncation made the left
@@ -10504,8 +10547,9 @@ fn gfx_font_meta(cp: Int) -> List<Int> {
 //     UI text (L, R, AL, EN, AN, ES/ET/CS, NSM, WS, ON) with
 //     first-strong paragraph direction, L2 visual reordering and
 //     bracket mirroring. Numbers keep their digit order and sit
-//     on the correct side of Arabic runs. Explicit embeddings /
-//     isolates (LRE..PDI) are treated as zero-width controls here;
+//     on the correct side of Arabic runs. Isolates (LRI/RLI/FSI/
+//     PDI) resolve as nested sequences (closure57-c); explicit
+//     embeddings (LRE..PDF) are zero-width controls here;
 //     std/localization loc_bidi_* remains the full algorithm.
 //   * Rasterization: real outline glyphs (embedded subset of
 //     Noto Naskh Arabic + Liberation Sans, OFL 1.1; generated
@@ -10792,15 +10836,29 @@ fn gfx_bidi_class(cp: Int) -> Int {
     return GFX_BD_ON;
 }
 // Paragraph base direction: first strong character (UAX #9 P2/P3).
+// Strong characters inside an isolate do not count (closure57-c):
+// a paragraph starting with an RLI Arabic quotation followed by
+// Latin text is an LTR paragraph, but the old scan read the
+// quoted Arabic first and flipped the whole line.
 fn gfx_text_base_rtl_cps(cps: &List<Int>) -> Bool {
     var i = 0;
+    var depth = 0;
     while i < cps.len() {
-        let cls = gfx_bidi_class(cps[i]);
-        if cls == GFX_BD_L {
-            return false;
-        }
-        if cls == GFX_BD_R || cls == GFX_BD_AL {
-            return true;
+        let cp = cps[i];
+        if cp >= 8294 && cp <= 8296 {
+            depth = depth + 1;
+        } else if cp == 8297 {
+            if depth > 0 {
+                depth = depth - 1;
+            }
+        } else if depth == 0 {
+            let cls = gfx_bidi_class(cp);
+            if cls == GFX_BD_L {
+                return false;
+            }
+            if cls == GFX_BD_R || cls == GFX_BD_AL {
+                return true;
+            }
         }
         i = i + 1;
     }
@@ -10809,8 +10867,11 @@ fn gfx_text_base_rtl_cps(cps: &List<Int>) -> Bool {
 fn gfx_text_base_rtl(text: &String) -> Bool {
     return gfx_text_base_rtl_cps(&gfx_utf8_decode(text));
 }
-// Resolved embedding level per codepoint (one paragraph/line).
-fn gfx_bidi_levels(cps: &List<Int>, base_rtl: Bool) -> List<Int> {
+// Resolved embedding level per codepoint for one isolating run
+// sequence (no isolate initiators inside; gfx_bidi_levels below
+// splits those out and recurses).
+fn gfx_bidi_levels_flat(cps: &List<Int>,
+                        base_rtl: Bool) -> List<Int> {
     let n = cps.len();
     let base = if base_rtl { 1 } else { 0 };
     var classes: List<Int> = [];
@@ -11002,6 +11063,126 @@ fn gfx_bidi_levels(cps: &List<Int>, base_rtl: Bool) -> List<Int> {
         }
         i = i + 1;
     }
+    return levels;
+}
+// First strong direction inside [start, end), skipping nested
+// isolates (the FSI rule, UAX #9 X5c): true when it is R/AL.
+fn gfx_bidi_first_strong_rtl(cps: &List<Int>, start: Int,
+                             end: Int) -> Bool {
+    var i = start;
+    var depth = 0;
+    while i < end {
+        let cp = cps[i];
+        if cp >= 8294 && cp <= 8296 {
+            depth = depth + 1;
+        } else if cp == 8297 {
+            if depth > 0 {
+                depth = depth - 1;
+            }
+        } else if depth == 0 {
+            let cls = gfx_bidi_class(cp);
+            if cls == GFX_BD_L {
+                return false;
+            }
+            if cls == GFX_BD_R || cls == GFX_BD_AL {
+                return true;
+            }
+        }
+        i = i + 1;
+    }
+    return false;
+}
+// Levels for [start, end) at embedding level `base_level` whose
+// direction is base_rtl, written into `levels`. Isolate
+// initiators (LRI/RLI/FSI, closure57-c) open a nested sequence:
+// the initiator and its PDI act as one neutral object in the
+// outer sequence (so neighbouring neutrals and numbers cannot
+// leak across the boundary), and the content resolves at the
+// least level above the outer one with the isolate's parity
+// (UAX #9 X5a-X6a). Before this, isolates were plain BN:
+// "abc <RLI>م!<PDI>def" drew the exclamation on the wrong side
+// of the Arabic (level 0, logical order) and an LRI Latin phrase
+// with trailing punctuation inside Arabic text reversed around
+// the punctuation. Explicit embeddings (LRE..PDF) stay BN.
+fn gfx_bidi_levels_range(cps: &List<Int>, start: Int, end: Int,
+                         base_rtl: Bool, base_level: Int,
+                         levels: &mut List<Int>) -> Unit {
+    var outer_cps: List<Int> = [];
+    var outer_at: List<Int> = [];
+    var i = start;
+    while i < end {
+        let cp = cps[i];
+        if cp >= 8294 && cp <= 8296 {
+            // Find the matching PDI (nesting counted); an
+            // unclosed isolate runs to the end of the range.
+            var depth = 1;
+            var j = i + 1;
+            while j < end && depth > 0 {
+                if cps[j] >= 8294 && cps[j] <= 8296 {
+                    depth = depth + 1;
+                } else if cps[j] == 8297 {
+                    depth = depth - 1;
+                }
+                j = j + 1;
+            }
+            let pdi = if depth == 0 { j - 1 } else { end };
+            let content_rtl = if cp == 8294 {
+                false
+            } else if cp == 8295 {
+                true
+            } else {
+                gfx_bidi_first_strong_rtl(cps, i + 1, pdi)
+            };
+            var content_level = base_level + 1;
+            if (content_level % 2 == 1) != content_rtl {
+                content_level = content_level + 1;
+            }
+            // Initiator (and PDI below) enter the outer
+            // sequence as neutrals; their own level is the
+            // outer embedding level.
+            outer_cps.push(33);
+            outer_at.push(i);
+            gfx_bidi_levels_range(cps, i + 1, pdi, content_rtl,
+                                  content_level, levels);
+            if pdi < end {
+                outer_cps.push(33);
+                outer_at.push(pdi);
+                i = pdi + 1;
+            } else {
+                i = end;
+            }
+        } else {
+            outer_cps.push(cp);
+            outer_at.push(i);
+            i = i + 1;
+        }
+    }
+    let flat = gfx_bidi_levels_flat(&outer_cps, base_rtl);
+    let offset = base_level - (if base_rtl { 1 } else { 0 });
+    var k = 0;
+    while k < outer_at.len() {
+        levels[outer_at[k]] = flat[k] + offset;
+        k = k + 1;
+    }
+}
+// Resolved embedding level per codepoint (one paragraph/line),
+// isolates included (see gfx_bidi_levels_range).
+fn gfx_bidi_levels(cps: &List<Int>, base_rtl: Bool) -> List<Int> {
+    var levels: List<Int> = [];
+    var i = 0;
+    var has_isolate = false;
+    while i < cps.len() {
+        levels.push(0);
+        if cps[i] >= 8294 && cps[i] <= 8296 {
+            has_isolate = true;
+        }
+        i = i + 1;
+    }
+    if !has_isolate {
+        return gfx_bidi_levels_flat(cps, base_rtl);
+    }
+    gfx_bidi_levels_range(cps, 0, cps.len(), base_rtl,
+                          if base_rtl { 1 } else { 0 }, &mut levels);
     return levels;
 }
 // Visual (drawing) order of codepoint indices for one line: L2
@@ -11264,7 +11445,62 @@ fn gfx_tab_advance_milli(pos_milli: Int, scale_milli: Int) -> Int {
 // sums are unchanged. Measurement and drawing both add this
 // exact adjustment between the same adjacent glyphs, so
 // measure = draw still holds.
-fn gfx_kern_em(prev: Int, cur: Int) -> Int {
+// Accented Latin letters kern as their base letter
+// (closure57-c): "ÁV" measured 26px where "AV" measured 24px
+// at scale 2000 -- the accent does not change the slanted
+// right edge the kern exists for, so Á/À/Â... map to A, etc.
+fn gfx_kern_base(cp: Int) -> Int {
+    if cp >= 192 && cp <= 197 { return 65; }
+    if cp == 199 { return 67; }
+    if cp >= 200 && cp <= 203 { return 69; }
+    if cp >= 204 && cp <= 207 { return 73; }
+    if cp == 208 { return 68; }
+    if cp == 209 { return 78; }
+    if (cp >= 210 && cp <= 214) || cp == 216 { return 79; }
+    if cp >= 217 && cp <= 220 { return 85; }
+    if cp == 221 || cp == 376 { return 89; }
+    if cp >= 224 && cp <= 229 { return 97; }
+    if cp == 231 { return 99; }
+    if cp >= 232 && cp <= 235 { return 101; }
+    if cp >= 236 && cp <= 239 { return 105; }
+    if cp == 240 { return 100; }
+    if cp == 241 { return 110; }
+    if (cp >= 242 && cp <= 246) || cp == 248 { return 111; }
+    if cp >= 249 && cp <= 252 { return 117; }
+    if cp == 253 || cp == 255 { return 121; }
+    // Latin Extended-A pairs (even = capital, odd = small in
+    // these ranges): ĀāĂăĄą, ĆćĈĉĊċČč, ĎďĐđ, ĒēĔĕĖėĘęĚě,
+    // ĜĝĞğĠġĢģ, ĤĥĦħ, ĨĩĪīĬĭĮįİı, Ĵĵ, Ķķ, ĹĺĻļĽľĿŀŁł,
+    // ŃńŅņŇň, ŌōŎŏŐő, ŔŕŖŗŘř, ŚśŜŝŞşŠš, ŢţŤť,
+    // ŨũŪūŬŭŮůŰűŲų, Ŵŵ, Ŷŷ, ŹźŻżŽž.
+    var upper = 0;
+    if cp >= 256 && cp <= 261 { upper = 65; }
+    if cp >= 262 && cp <= 269 { upper = 67; }
+    if cp >= 270 && cp <= 273 { upper = 68; }
+    if cp >= 274 && cp <= 283 { upper = 69; }
+    if cp >= 284 && cp <= 291 { upper = 71; }
+    if cp >= 292 && cp <= 295 { upper = 72; }
+    if cp >= 296 && cp <= 305 { upper = 73; }
+    if cp >= 308 && cp <= 309 { upper = 74; }
+    if cp >= 310 && cp <= 311 { upper = 75; }
+    if cp >= 313 && cp <= 322 { upper = 76; }
+    if cp >= 323 && cp <= 328 { upper = 78; }
+    if cp >= 332 && cp <= 337 { upper = 79; }
+    if cp >= 340 && cp <= 345 { upper = 82; }
+    if cp >= 346 && cp <= 353 { upper = 83; }
+    if cp >= 354 && cp <= 357 { upper = 84; }
+    if cp >= 360 && cp <= 371 { upper = 85; }
+    if cp >= 372 && cp <= 373 { upper = 87; }
+    if cp >= 374 && cp <= 375 { upper = 89; }
+    if cp >= 377 && cp <= 382 { upper = 90; }
+    if upper > 0 {
+        return if cp % 2 == 0 { upper } else { upper + 32 };
+    }
+    return cp;
+}
+fn gfx_kern_em(prev_in: Int, cur_in: Int) -> Int {
+    let prev = gfx_kern_base(prev_in);
+    let cur = gfx_kern_base(cur_in);
     // A against slanted/round followers, and the mirror.
     if prev == 65 {
         if cur == 86 || cur == 87 { return 0 - 80; }
@@ -12429,18 +12665,28 @@ fn gfx_is_prepend(cp: Int) -> Bool {
 }
 fn gfx_text_cluster_end(cps: &List<Int>, start: Int) -> Int {
     var i = start + 1;
-    // Prepend chain + base is one cluster (closure55-c):
-    // U+0600 ARABIC NUMBER SIGN split from its number,
-    // so wrap/backspace could strand it.
-    while start < cps.len() && i <= cps.len()
-        && gfx_is_prepend(cps[i - 1]) && i < cps.len() {
-        i = i + 1;
-    }
     // CRLF is one cluster (closure51-c): splitting it left a
     // stray CR at a wrap/ellipsis/editor boundary.
     if start < cps.len() && cps[start] == 13
         && i < cps.len() && cps[i] == 10 {
         return i + 1;
+    }
+    // Break after a control (UAX #29 GB4/GB5, closure57-c):
+    // "\n" + combining mark, BEL + mark and "\n" + ZWJ + letter
+    // were single clusters, so backspace at a line start ate
+    // the newline with the mark and wrap could strand them.
+    if start < cps.len() && (cps[start] < 32
+        || (cps[start] >= 127 && cps[start] <= 159)) {
+        return i;
+    }
+    // Prepend chain + base is one cluster (closure55-c):
+    // U+0600 ARABIC NUMBER SIGN split from its number,
+    // so wrap/backspace could strand it. A control after a
+    // prepend still breaks before it (GB5 wins over GB9b).
+    while start < cps.len() && i <= cps.len()
+        && gfx_is_prepend(cps[i - 1]) && i < cps.len()
+        && cps[i] >= 32 && !(cps[i] >= 127 && cps[i] <= 159) {
+        i = i + 1;
     }
     // Hangul GB6-GB8 (closure56-c): L x (L|V|LV|LVT),
     // (LV|V) x (V|T), (LVT|T) x T. Only L+V(+T) and
@@ -12592,6 +12838,16 @@ fn gfx_ellipsize_milli(text: &String, max_w: Int,
     }
     var end = 0;
     var best = 0;
+    // Candidate width is not monotonic (closure57-c): adding
+    // the alef after a lam forms the ligature, which is
+    // narrower than the lam alone, so "ل…" can overflow a
+    // budget that "لا…" fits (8px vs 7px at scale 500) --
+    // stopping at the first overflow returned a bare "…".
+    // Keep scanning while the overflow is within one lam
+    // advance (the largest local shrink); beyond that no
+    // later candidate can come back under the budget, so
+    // long labels still stop early.
+    let slack = gfx_measure_text_milli(&"ل", scale_milli) + 1;
     while end < cps.len() {
         let next = gfx_text_cluster_end(&cps, end);
         var cand_end = next;
@@ -12600,10 +12856,13 @@ fn gfx_ellipsize_milli(text: &String, max_w: Int,
             cand_end = cand_end - 1;
         }
         let cand = gfx_cps_to_string(&cps, 0, cand_end) + "…";
-        if gfx_measure_text_milli(&cand, scale_milli) > max_w {
-            end = cps.len();
-        } else {
+        let cand_w = gfx_measure_text_milli(&cand, scale_milli);
+        if cand_w <= max_w {
             best = cand_end;
+        } else if cand_w > max_w + slack {
+            end = cps.len();
+        }
+        if end < cps.len() {
             end = next;
         }
     }
@@ -12713,6 +12972,14 @@ fn gfx_wrap_text_milli(text: &String, max_w: Int,
                     > max_w {
                     var cut = wstart;
                     var best = wstart;
+                    // Same non-monotonic width as ellipsize
+                    // (closure57-c): a lam alone can overflow
+                    // a budget its lam-alef ligature fits, so
+                    // the first overflowing cluster is not
+                    // the end of the scan -- keep going while
+                    // within one lam advance of the budget.
+                    let slack = gfx_measure_text_milli(
+                        &"ل", scale_milli) + 1;
                     while cut < word_end {
                         let next = gfx_text_cluster_end(
                             &cps, cut);
@@ -12723,19 +12990,21 @@ fn gfx_wrap_text_milli(text: &String, max_w: Int,
                                 || cps[next] == 173) {
                             part = part + "-";
                         }
-                        if gfx_measure_text_milli(
-                                &part, scale_milli) <= max_w
-                            || best == wstart {
+                        let part_w = gfx_measure_text_milli(
+                            &part, scale_milli);
+                        if part_w <= max_w {
                             best = next;
                             cut = next;
-                            if gfx_measure_text_milli(
-                                    &part, scale_milli)
-                                > max_w {
-                                cut = word_end;
-                            }
-                        } else {
+                        } else if part_w > max_w + slack {
                             cut = word_end;
+                        } else {
+                            cut = next;
                         }
+                    }
+                    if best == wstart {
+                        // No cluster fits: emit one whole
+                        // cluster rather than split it.
+                        best = gfx_text_cluster_end(&cps, wstart);
                     }
                     var emit_end = best;
                     var next_start = best;

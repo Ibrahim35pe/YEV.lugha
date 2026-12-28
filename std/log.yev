@@ -179,7 +179,15 @@ impl Logger {
         obs_logger_set_tag_level(&mut self.inner, tag, level);
     }
     fn set_sink(self: &mut Self, sink: Int) -> Unit {
-        self.sink = sink;
+        // closure57-b: an unknown sink used to be stored
+        // and then silently swallow every entry (no
+        // output, no sink error). Keep the old sink.
+        if sink == LOG_SINK_BUFFER
+            || sink == LOG_SINK_STDERR
+            || sink == LOG_SINK_STDOUT
+            || sink == LOG_SINK_FILE {
+            self.sink = sink;
+        }
     }
     // Append every recorded entry to `path` (created if
     // needed). Returns false for an empty path.
@@ -199,17 +207,27 @@ impl Logger {
     // (service, request id, ...). Sensitive-named values are
     // stored redacted, as everywhere.
     fn add_context(self: &mut Self, key: &String, value: &String) -> Unit {
+        // closure57-b: keys are scrubbed too -- a
+        // registered secret used as a context key rode
+        // into every JSON line unredacted.
+        let clean_key = self.scrub(key);
         let clean = self.scrub(value);
-        obs_logger_add_context(&mut self.inner, key, &clean);
+        obs_logger_add_context(&mut self.inner, &clean_key, &clean);
     }
     fn set_context(self: &mut Self, names: &List<String>, values: &List<String>) -> Unit {
+        var clean_names: List<String> = [];
         var clean_values: List<String> = [];
         var i = 0;
+        while i < names.len() {
+            clean_names.push(self.scrub(&names[i]));
+            i = i + 1;
+        }
+        i = 0;
         while i < values.len() {
             clean_values.push(self.scrub(&values[i]));
             i = i + 1;
         }
-        obs_logger_set_context(&mut self.inner, names, &clean_values);
+        obs_logger_set_context(&mut self.inner, &clean_names, &clean_values);
     }
     // Always redact this field name, whatever it looks like.
     fn redact_key(self: &mut Self, key: &String) -> Unit {
@@ -247,10 +265,23 @@ impl Logger {
         }
         return out;
     }
+    // Exact-secret replacement only (closure57-b), for
+    // text that was already scrubbed when stored: a
+    // secret registered after entries were buffered
+    // must not ride out through line()/dump()/json().
+    fn scrub_secrets(self: &Self, text: &String) -> String {
+        var out = text.slice(0, text.len());
+        var i = 0;
+        while i < self.secrets.len() {
+            out = log_replace_all(&out, &self.secrets[i], &"[redacted]");
+            i = i + 1;
+        }
+        return out;
+    }
     // Child logger: same level/sink/secrets/context, new tag,
     // fresh buffer. Context is copied through the scrubber.
     fn child(self: &Self, tag: &String) -> Logger {
-        var out = Logger { inner: obs_logger_new(self.inner.min_level, self.inner.capacity), tag: obs_redact_text(tag), sink: self.sink, file_path: self.file_path.slice(0, self.file_path.len()), secrets: [], sink_error_count: 0, strict: self.strict };
+        var out = Logger { inner: obs_logger_new(self.inner.min_level, self.inner.capacity), tag: self.scrub(tag), sink: self.sink, file_path: self.file_path.slice(0, self.file_path.len()), secrets: [], sink_error_count: 0, strict: self.strict };
         var i = 0;
         while i < self.secrets.len() {
             out.secrets.push(self.secrets[i].slice(0, self.secrets[i].len()));
@@ -269,17 +300,29 @@ impl Logger {
     // is buffered) and bumps sink_errors().
     fn log_fields_at(self: &mut Self, ts_ms: Int, level: Int, message: &String, field_names: &List<String>, field_values: &List<String>) -> Bool {
         let clean_message = self.scrub(message);
+        // closure57-b: field names and the tag go
+        // through the same scrubber as values. The tag
+        // is scrubbed here, at record time, so a secret
+        // registered after construction (redact_value)
+        // still cannot appear in the stored line.
+        var clean_names: List<String> = [];
         var clean_values: List<String> = [];
         var i = 0;
+        while i < field_names.len() {
+            clean_names.push(self.scrub(&field_names[i]));
+            i = i + 1;
+        }
+        i = 0;
         while i < field_values.len() {
             clean_values.push(self.scrub(&field_values[i]));
             i = i + 1;
         }
-        let tag = self.tag.slice(0, self.tag.len());
-        let recorded = obs_log_fields_at(&mut self.inner, ts_ms, level, &tag, &clean_message, field_names, &clean_values);
+        let tag = self.scrub(&self.tag);
+        let recorded = obs_log_fields_at(&mut self.inner, ts_ms, level, &tag, &clean_message, &clean_names, &clean_values);
         if recorded && self.sink != LOG_SINK_BUFFER {
             let at = obs_log_count(&self.inner) - 1;
-            let line = obs_log_line(&self.inner, at);
+            let line = self.scrub_secrets(
+                &obs_log_line(&self.inner, at));
             if self.sink == LOG_SINK_STDERR {
                 eprintln(line);
             } else if self.sink == LOG_SINK_STDOUT {
@@ -288,6 +331,10 @@ impl Logger {
                 if !append_file(&self.file_path, &(line + "\n")) {
                     self.sink_error_count = self.sink_error_count + 1;
                 }
+            } else {
+                // closure57-b: a forged sink value is a
+                // counted sink failure, never silent.
+                self.sink_error_count = self.sink_error_count + 1;
             }
         }
         return recorded;
@@ -357,22 +404,22 @@ impl Logger {
         return self.sink_error_count;
     }
     fn line(self: &Self, index: Int) -> String {
-        return obs_log_line(&self.inner, index);
+        return self.scrub_secrets(&obs_log_line(&self.inner, index));
     }
     fn json(self: &Self, index: Int) -> String {
-        return obs_log_json(&self.inner, index);
+        return self.scrub_secrets(&obs_log_json(&self.inner, index));
     }
     fn logfmt(self: &Self, index: Int) -> String {
-        return obs_log_logfmt(&self.inner, index);
+        return self.scrub_secrets(&obs_log_logfmt(&self.inner, index));
     }
     // All kept entries, one "[ts] LEVEL tag: message" line
     // each, newline-terminated. Already scrubbed.
     fn dump(self: &Self) -> String {
-        return obs_log_dump(&self.inner);
+        return self.scrub_secrets(&obs_log_dump(&self.inner));
     }
     // All kept entries as JSON lines (structured export).
     fn dump_json(self: &Self) -> String {
-        return obs_log_dump_json(&self.inner);
+        return self.scrub_secrets(&obs_log_dump_json(&self.inner));
     }
     fn clear(self: &mut Self) -> Unit {
         obs_log_clear(&mut self.inner);
