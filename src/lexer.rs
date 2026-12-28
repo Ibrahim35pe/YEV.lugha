@@ -382,19 +382,28 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
             continue;
         }
         if c == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            // Closure53-a: block comments nest, so commenting
+            // out a region that itself contains a block
+            // comment works (`/* outer /* inner */ code */`
+            // used to end at the inner `*/` and then fail on
+            // the trailing `*/`).
             adv!();
             adv!();
-            let mut closed = false;
-            while i < chars.len() {
-                if chars[i] == '*' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            let mut depth = 1usize;
+            while i < chars.len() && depth > 0 {
+                if chars[i] == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+                    depth += 1;
                     adv!();
                     adv!();
-                    closed = true;
-                    break;
+                } else if chars[i] == '*' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                    depth -= 1;
+                    adv!();
+                    adv!();
+                } else {
+                    adv!();
                 }
-                adv!();
             }
-            if !closed {
+            if depth > 0 {
                 errors.push(Diagnostic::new(span, "E001", "unterminated block comment"));
             }
             continue;
@@ -441,7 +450,8 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                     // character literal.
                     let mut in_str = false;
                     let mut in_char = false;
-                    let mut in_block_comment = false;
+                    // Closure53-a: nested, like the main lexer.
+                    let mut in_block_comment_depth = 0usize;
                     let mut in_line_comment = false;
                     while i < chars.len() && depth > 0 {
                         let e = chars[i];
@@ -456,11 +466,17 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                             }
                             continue;
                         }
-                        if in_block_comment {
-                            expr_src.push(adv!());
-                            if e == '*' && i < chars.len() && chars[i] == '/' {
+                        if in_block_comment_depth > 0 {
+                            if e == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+                                in_block_comment_depth += 1;
                                 expr_src.push(adv!());
-                                in_block_comment = false;
+                                expr_src.push(adv!());
+                            } else if e == '*' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                                in_block_comment_depth -= 1;
+                                expr_src.push(adv!());
+                                expr_src.push(adv!());
+                            } else {
+                                expr_src.push(adv!());
                             }
                             continue;
                         }
@@ -476,7 +492,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                         } else if e == '\'' {
                             in_char = true;
                         } else if e == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
-                            in_block_comment = true;
+                            in_block_comment_depth = 1;
                         } else if e == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
                             in_line_comment = true;
                         }

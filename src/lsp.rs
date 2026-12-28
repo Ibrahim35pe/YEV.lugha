@@ -3392,13 +3392,24 @@ fn semantic_tokens(source: &str, range: Option<(usize, usize)>) -> Vec<u32> {
                 let mut seg_start = i;
                 let mut seg_line = line0;
                 let mut seg_line_start = line_start;
+                // Closure53-a: block comments nest.
+                let mut comment_depth = 1usize;
                 i += 2;
                 loop {
                     if i >= chars.len() {
                         break;
                     }
-                    if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                    if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                        comment_depth += 1;
                         i += 2;
+                        continue;
+                    }
+                    if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                        comment_depth -= 1;
+                        i += 2;
+                        if comment_depth > 0 {
+                            continue;
+                        }
                         if range.is_none_or(|(lo, hi)| seg_line >= lo && seg_line <= hi) {
                             found.push((
                                 seg_line,
@@ -6856,15 +6867,24 @@ fn cursor_in_string_or_comment(source: &str, offset: usize) -> bool {
             }
             i = j;
         } else if c == '/' && chars.get(i + 1) == Some(&'*') {
-            let mut j = i + 2;
+            // Closure53-a: block comments nest.
+            let mut j = i;
+            let mut comment_depth = 0usize;
             let mut closed = false;
             while j + 1 < chars.len() {
-                if chars[j] == '*' && chars[j + 1] == '/' {
-                    closed = true;
+                if chars[j] == '/' && chars[j + 1] == '*' {
+                    comment_depth += 1;
                     j += 2;
-                    break;
+                } else if chars[j] == '*' && chars[j + 1] == '/' {
+                    comment_depth -= 1;
+                    j += 2;
+                    if comment_depth == 0 {
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    j += 1;
                 }
-                j += 1;
             }
             if !closed {
                 return true;
