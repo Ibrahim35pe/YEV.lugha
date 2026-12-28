@@ -801,6 +801,15 @@ fn ui_slider_set_from_x(app: &mut UiApp, id: Int, x: Int) -> Unit {
     if r > app.widgets[at].h / 2 {
         r = app.widgets[at].h / 2;
     }
+    // Cap by width too (closure56-c): a 10px-wide slider
+    // kept r=7, travel went negative and every tap set
+    // value 0. Render uses the same cap.
+    if r > (app.widgets[at].w - 1) / 2 {
+        r = (app.widgets[at].w - 1) / 2;
+    }
+    if r < 0 {
+        r = 0;
+    }
     let travel = app.widgets[at].w - 2 * r - 1;
     var v = if travel > 0 {
         gfx_div_round((x - app.widgets[at].x - r) * 100, travel)
@@ -1178,6 +1187,33 @@ fn ui_draw_centered_text(canvas: &mut GfxCanvas, x: Int, y: Int,
     ui_draw_text(canvas, x + (w - tw) / 2, y + (h - th) / 2,
                  text, color, scale);
 }
+// Single-line label fitted to its box (closure56-c): button,
+// checkbox, panel and label text painted past the widget
+// over neighbours (a long button label left 136 ink pixels
+// outside its 80px box; a checkbox label reached x=163 in
+// a box ending at 90). Switch/radio/dropdown already
+// ellipsized (closure55-c); these now do the same.
+fn ui_draw_fitted_text(canvas: &mut GfxCanvas, x: Int, y: Int,
+                       max_w: Int, text: &String, color: Int,
+                       scale: Int) -> Unit {
+    if max_w <= 0 {
+        return;
+    }
+    let shown = gfx_ellipsize_milli(text, max_w, scale * 1000);
+    ui_draw_text(canvas, x, y, &shown, color, scale);
+}
+fn ui_draw_centered_fitted_text(canvas: &mut GfxCanvas, x: Int,
+                                y: Int, w: Int, h: Int,
+                                text: &String, color: Int,
+                                scale: Int) -> Unit {
+    if w <= 0 {
+        return;
+    }
+    let shown = gfx_ellipsize_milli(
+        text, if w > 8 { w - 8 } else { w }, scale * 1000);
+    ui_draw_centered_text(canvas, x, y, w, h, &shown, color,
+                          scale);
+}
 
 fn ui_render_widget(app: &UiApp, at: Int,
                     canvas: &mut GfxCanvas) -> Unit {
@@ -1217,14 +1253,30 @@ fn ui_render_widget(app: &UiApp, at: Int,
         canvas.fill_rect(w.x, w.y, w.w, w.h, bg);
         canvas.draw_rect(w.x, w.y, w.w, w.h, border, 1);
         if w.text.len() > 0 {
-            ui_draw_text(canvas, w.x + 6, w.y + 4, &w.text, fg,
-                             scale);
+            ui_draw_fitted_text(canvas, w.x + 6, w.y + 4,
+                                w.w - 12, &w.text, fg, scale);
         }
     } else if w.kind == UI_LABEL {
         if w.bg >= 0 {
             canvas.fill_rect(w.x, w.y, w.w, w.h, bg);
         }
-        ui_draw_text(canvas, w.x, w.y, &w.text, fg, scale);
+        var multiline = false;
+        var bi = 0;
+        while bi < w.text.len() {
+            if w.text.byte_at(bi) == 10
+                || w.text.byte_at(bi) == 13 {
+                multiline = true;
+            }
+            bi = bi + 1;
+        }
+        if multiline {
+            let _ = gfx_draw_text_milli_clipped(
+                canvas, w.x, w.y, &w.text, fg, scale * 1000,
+                w.x, w.y, w.w, w.h);
+        } else {
+            ui_draw_fitted_text(canvas, w.x, w.y, w.w,
+                                &w.text, fg, scale);
+        }
     } else if w.kind == UI_BUTTON {
         if w.enabled && app.pressed_id == w.id {
             bg = gfx_shade(bg, 0 - 120);
@@ -1237,27 +1289,33 @@ fn ui_render_widget(app: &UiApp, at: Int,
         if w.enabled && app.pressed_id == w.id {
             ty = ty + 1;
         }
-        ui_draw_centered_text(canvas, w.x, ty, w.w, w.h, &w.text,
-                              fg, scale);
+        ui_draw_centered_fitted_text(canvas, w.x, ty, w.w, w.h,
+                                     &w.text, fg, scale);
     } else if w.kind == UI_CHECKBOX {
-        let box = 13 * scale;
+        // Box contained in the widget (closure56-c): a
+        // 13*scale box in a shorter/narrower widget painted
+        // outside it and pushed the label further out.
+        var box = 13 * scale;
+        if box > w.w { box = w.w; }
+        if box > w.h { box = w.h; }
         let box_y = w.y + (w.h - box) / 2;
         canvas.fill_rect(w.x, box_y, box, box, app.theme_field);
         canvas.draw_rect(w.x, box_y, box, box, border, 1);
-        if w.checked {
-            // Check mark: two strokes inside the box.
+        if w.checked && box > 2 {
+            // Check mark: two strokes inside the box,
+            // scaled with the (possibly clamped) box.
             gfx_draw_line_thick_aa(
-                canvas, w.x + 2 * scale, box_y + 7 * scale,
-                w.x + 5 * scale, box_y + 10 * scale,
+                canvas, w.x + box * 2 / 13, box_y + box * 7 / 13,
+                w.x + box * 5 / 13, box_y + box * 10 / 13,
                 accent, 255, scale);
             gfx_draw_line_thick_aa(
-                canvas, w.x + 5 * scale, box_y + 10 * scale,
-                w.x + 11 * scale, box_y + 3 * scale,
+                canvas, w.x + box * 5 / 13, box_y + box * 10 / 13,
+                w.x + box * 11 / 13, box_y + box * 3 / 13,
                 accent, 255, scale);
         }
-        ui_draw_text(canvas, w.x + box + 6,
-                     w.y + (w.h - 7 * scale) / 2, &w.text, fg,
-                     scale);
+        ui_draw_fitted_text(canvas, w.x + box + 6,
+                            w.y + (w.h - 7 * scale) / 2,
+                            w.w - box - 6, &w.text, fg, scale);
     } else if w.kind == UI_SLIDER {
         let cy = w.y + w.h / 2;
         canvas.fill_rect(w.x, cy - 2, w.w, 4, border);
@@ -1267,6 +1325,12 @@ fn ui_render_widget(app: &UiApp, at: Int,
         if r > w.h / 2 {
             r = w.h / 2;
         }
+        if r > (w.w - 1) / 2 {
+            r = (w.w - 1) / 2;
+        }
+        if r < 0 {
+            r = 0;
+        }
         // Knob centre inset by its radius (closure54-c),
         // matching ui_slider_set_from_x.
         let knob_x = w.x + r
@@ -1275,7 +1339,11 @@ fn ui_render_widget(app: &UiApp, at: Int,
                          4, accent);
         gfx_fill_circle_aa(canvas, knob_x, cy, r, bg, 255);
         gfx_draw_circle_aa(canvas, knob_x, cy, r, border, 255);
-        gfx_fill_circle_aa(canvas, knob_x, cy, 2 * scale,
+        var inner_r = 2 * scale;
+        if inner_r > r {
+            inner_r = r;
+        }
+        gfx_fill_circle_aa(canvas, knob_x, cy, inner_r,
                            accent, 255);
     } else if w.kind == UI_PROGRESS {
         canvas.fill_rect(w.x, w.y, w.w, w.h, app.theme_field);
@@ -1288,33 +1356,36 @@ fn ui_render_widget(app: &UiApp, at: Int,
         canvas.draw_rect(w.x, w.y, w.w, w.h, border, 1);
         var label = gfx_int_to_string(w.value);
         label += "%";
-        ui_draw_centered_text(canvas, w.x, w.y, w.w, w.h, &label,
-                              fg, scale);
+        ui_draw_centered_fitted_text(canvas, w.x, w.y, w.w, w.h,
+                                     &label, fg, scale);
     } else if w.kind == UI_TEXTFIELD {
         canvas.fill_rect(w.x, w.y, w.w, w.h, bg);
         let edge = if app.focus_id == w.id { accent } else { border };
         canvas.draw_rect(w.x, w.y, w.w, w.h, edge, 1);
         // Show the tail of the text when it overflows the field.
-        // Trimming is by codepoint and measured width, never by
-        // bytes (a byte cut splits UTF-8 and Arabic letters).
+        // Trimming is by cluster and measured width
+        // (closure56-c): codepoint trimming could start the
+        // shown tail on a vowel mark, the alef half of a
+        // lam-alef, or half a flag.
         var shown = w.text.slice(0, w.text.len());
         while shown.len() > 0
             && gfx_measure_text_unicode(&shown, scale)
                 > w.w - 10 {
             let cps = gfx_utf8_decode(&shown);
-            var parts: List<String> = [];
-            var ci = 1;
-            while ci < cps.len() {
-                parts.push(gfx_utf8_encode_one(cps[ci]));
-                ci = ci + 1;
-            }
-            shown = gfx_join_pieces(parts);
+            let cut = gfx_text_cluster_end(&cps, 0);
+            shown = gfx_cps_to_string(&cps, cut, cps.len());
         }
         let ty = w.y + (w.h - 7 * scale) / 2;
         ui_draw_text(canvas, w.x + 5, ty, &shown, fg, scale);
         if app.focus_id == w.id {
-            let caret_x = w.x + 5
+            var caret_x = w.x + 5
                 + gfx_measure_text_unicode(&shown, scale) + 1;
+            if caret_x > w.x + w.w - 2 {
+                caret_x = w.x + w.w - 2;
+            }
+            if caret_x < w.x + 1 {
+                caret_x = w.x + 1;
+            }
             canvas.draw_vline(caret_x, ty, 7 * scale, accent);
         }
     }
@@ -1529,7 +1600,7 @@ fn ui_wrap_text(text: &String, max_chars: Int) -> List<String> {
     while i <= cps.len() {
         var word_end = i;
         while word_end < cps.len() && cps[word_end] != 32
-            && cps[word_end] != 10 {
+            && cps[word_end] != 10 && cps[word_end] != 13 {
             word_end = word_end + 1;
         }
         var word: List<Int> = [];
@@ -1591,18 +1662,26 @@ fn ui_wrap_text(text: &String, max_chars: Int) -> List<String> {
                 line = word;
             }
         }
-        if word_end < cps.len() && cps[word_end] == 10 {
+        if word_end < cps.len()
+            && (cps[word_end] == 10 || cps[word_end] == 13) {
             lines.push(ui_cps_to_string(&line));
             line = [];
         }
         i = word_end + 1;
+        // CRLF is one break; a lone CR breaks too
+        // (closure56-c, matching gfx/mui wrap).
+        if word_end < cps.len() && cps[word_end] == 13
+            && i < cps.len() && cps[i] == 10 {
+            i = i + 1;
+        }
     }
     // A trailing newline ends a final empty line (closure52-c):
     // "a\n" wrapped to one line and "\n" to one empty line,
     // losing a paragraph break the renderer reserved no
     // height for.
     let ended_newline = cps.len() > 0
-        && cps[cps.len() - 1] == 10;
+        && (cps[cps.len() - 1] == 10
+            || cps[cps.len() - 1] == 13);
     if line.len() > 0 || lines.len() == 0 || ended_newline {
         lines.push(ui_cps_to_string(&line));
     }
@@ -1685,6 +1764,9 @@ fn ui_render_extra(app: &UiApp, canvas: &mut GfxCanvas) -> Unit {
                         y + (h - 7 * scale) / 2,
                         &label, fg, scale);
                 }
+                if app.focus_id == id {
+                    canvas.draw_rect(x, y, w, h, accent, 1);
+                }
             } else if kind == UI_RADIO {
                 gfx_draw_circle_aa(canvas, x + h / 2, y + h / 2,
                                    h / 3, border, 255);
@@ -1701,6 +1783,9 @@ fn ui_render_extra(app: &UiApp, canvas: &mut GfxCanvas) -> Unit {
                         canvas, x + h + 4,
                         y + (h - 7 * scale) / 2,
                         &label, fg, scale);
+                }
+                if app.focus_id == id {
+                    canvas.draw_rect(x, y, w, h, accent, 1);
                 }
             } else {
                 // Disabled dropdown washes like every other
@@ -2096,9 +2181,17 @@ fn ui_vlist_render(vl: &UiVirtualList, canvas: &mut GfxCanvas,
         if clip_h > 0 {
             let band = if index % 2 == 0 { band_a } else { band_b };
             canvas.fill_rect(x, clip_y, w, clip_h, band);
-            if index < labels.len() && row_y >= y - 8 {
-                ui_draw_text(canvas, x + 4, row_y + 2,
-                             &labels[index], fg, 1);
+            if index < labels.len() {
+                // Label fitted and clipped to the viewport
+                // (closure56-c): a long label painted to
+                // x=123 in a 50px-wide list, and partial
+                // rows could ink above/below the viewport
+                // while their band was clipped.
+                let label = gfx_ellipsize_milli(
+                    &labels[index], w - 8, 1000);
+                let _ = gfx_draw_text_milli_clipped(
+                    canvas, x + 4, row_y + 2, &label, fg, 1000,
+                    x, y, w, vl.viewport_h);
             }
             drawn = drawn + 1;
         }
