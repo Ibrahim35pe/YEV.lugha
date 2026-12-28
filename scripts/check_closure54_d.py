@@ -87,8 +87,11 @@ check("permission state code mapping",
       "yev_permission_state_from_result" in logic
       and bridge.count(
           "yev_permission_state_from_result") == 3)
+# closure57-d: unknown is -2 now (denied -1 must sync,
+# or a Settings revocation never reaches the broker);
+# the JNI-failure-is-not-a-denial contract is unchanged.
 check("permission JNI failure is not a denial",
-      "if (check < 0) return;" in bridge)
+      "if (check < -1) return;" in bridge)
 check("granted follow flags delivered, request masked",
       bridge.count(
           "handle_flags(flags & ~YEV_FLAG_REQUEST_PERMISSION);")

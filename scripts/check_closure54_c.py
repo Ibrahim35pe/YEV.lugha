@@ -613,8 +613,9 @@ EXPECT = {
     "ui_grid_g2_x": 65, "ui_grid_g2_y": 10,
     "ui_dropdown_disabled_field_px": 11776947,
     "ui_dropdown_theme_field": 16777215,
-    "ui_dropdown_disabled_border_px": 8948882,
-    "ui_dropdown_theme_border": 9739948,
+    # closure57-c darkened the light border for 3:1 contrast.
+    "ui_dropdown_disabled_border_px": 7699332,
+    "ui_dropdown_theme_border": 6583435,
     "ui_slider_min_left_px": 15659252,
     "ui_slider_bg_px": 15659252,
     "ui_slider_max_right_px": 15659252,
