@@ -267,27 +267,58 @@ def main():
     out.append("// Packed outline stream (base-44 varints, delta")
     out.append("// points; decoder is gfx_font_outline below).")
     chunks = [packed[i:i + 96] for i in range(0, len(packed), 96)]
-    per_fn = 200
-    fn_count = (len(chunks) + per_fn - 1) // per_fn
-    for f in range(fn_count):
-        out.append(f"fn gfx_font_data_{f}() -> String {{")
-        part = chunks[f * per_fn:(f + 1) * per_fn]
-        for i, chunk in enumerate(part):
-            esc = chunk.replace("\\", "\\\\").replace('"', '\\"')
-            prefix = "    return " if i == 0 else "        + "
-            suffix = ";" if i == len(part) - 1 else ""
-            out.append(f'{prefix}"{esc}"{suffix}')
-        out.append("}")
+    # One function, literal chunks only: the compiler folds a
+    # literal `+` chain into static data (closure37).
+    # Splitting this into per-chunk functions and concatenating
+    # their results at runtime copied the whole table on every
+    # glyph drawn and made the first frame take seconds.
+    out.append("// One function, literal chunks only: the compiler folds a")
+    out.append("// literal `+` chain into static data (closure37). Splitting")
+    out.append("// this into per-chunk functions and concatenating their")
+    out.append("// results at runtime copied the whole 79 KB table on every")
+    out.append("// glyph drawn and made the first frame take seconds.")
     out.append("fn gfx_font_data() -> String {")
-    joined = " + ".join(f"gfx_font_data_{f}()"
-                         for f in range(fn_count))
-    out.append(f"    return {joined};")
+    # Parenthesised groups of 100: the parser caps one operator
+    # chain at 512, and the fold recurses through parentheses.
+    groups = [chunks[i:i + 100]
+              for i in range(0, len(chunks), 100)]
+    for gi, group in enumerate(groups):
+        for i, chunk in enumerate(group):
+            esc = chunk.replace("\\", "\\\\").replace('"', '\\"')
+            if gi == 0 and i == 0:
+                prefix = "    return ("
+            elif i == 0:
+                prefix = "        + ("
+            else:
+                prefix = "        + "
+            suffix = ")" if i == len(group) - 1 else ""
+            if gi == len(groups) - 1 and i == len(group) - 1:
+                suffix = ");"
+            out.append(f'{prefix}"{esc}"{suffix}')
     out.append("}")
     out.append("// [advance_em1000, data_offset, data_length] or []")
     out.append("fn gfx_font_meta(cp: Int) -> List<Int> {")
-    for cp in cps:
-        adv, off, ln = metas[cp]
-        out.append(f"    if cp == {cp} {{ return [{adv}, {off}, {ln}]; }}")
+    out.append("    // Binary dispatch over the same table (closure46-perf):")
+    out.append("    // the linear if-chain scanned ~600 branches for Arabic")
+    out.append("    // presentation-form glyphs on every measure/draw.")
+
+    def emit_meta(items, depth):
+        ind = "    " * depth
+        if len(items) <= 8:
+            for cp in items:
+                adv, off, ln = metas[cp]
+                out.append(
+                    f"{ind}if cp == {cp} "
+                    f"{{ return [{adv}, {off}, {ln}]; }}")
+            return
+        mid = len(items) // 2
+        out.append(f"{ind}if cp < {items[mid]} {{")
+        emit_meta(items[:mid], depth + 1)
+        out.append(f"{ind}}} else {{")
+        emit_meta(items[mid:], depth + 1)
+        out.append(f"{ind}}}")
+
+    emit_meta(cps, 1)
     out.append("    return [];")
     out.append("}")
     out.append(END)

@@ -195,7 +195,10 @@ fn main() -> Int {
         &"مرحبا بالعالم", fg, 5);
     println(w > 150);
     println(ink(&cv, bg) > 800);
-    println(aa_levels(&cv, bg, fg) > 10);
+    // closure38-d: batch 37 cut text supersampling to 2x
+    // for frame time, so coverage has at most 3 intermediate
+    // blend levels (1/4, 2/4, 3/4); > 1 still proves AA.
+    println(aa_levels(&cv, bg, fg) > 1);
     var q = gfx_canvas_new(500, 120, bg);
     let _ = gfx_draw_text_unicode(&mut q, 20, 20,
         &"???????????", fg, 5);
@@ -320,7 +323,9 @@ fn main() -> Int {
             if px[0] < 100 and px[1] < 100 and px[2] < 120:
                 ink += 1
         check("proof ink", ink > 8000, f"ink={ink}")
-        check("proof anti-aliased colours", len(colors) > 60,
+        # 2x supersampling (batch 37): 27 colours measured
+        # at closure38-d, down from >60 at the old rate.
+        check("proof anti-aliased colours", len(colors) > 20,
               f"colours={len(colors)}")
         proof_out.parent.mkdir(parents=True, exist_ok=True)
         write_png(proof_out, w, h, rgb)
