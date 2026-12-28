@@ -460,10 +460,17 @@ impl GfxCanvas {
         if w <= 0 || h <= 0 || thickness <= 0 {
             return;
         }
-        self.fill_rect(x, y, w, thickness, color);
-        self.fill_rect(x, y + h - thickness, w, thickness, color);
-        self.fill_rect(x, y, thickness, h, color);
-        self.fill_rect(x + w - thickness, y, thickness, h, color);
+        // Thickness larger than the rect degenerates to a
+        // filled rect (closure56-c): the four inward edges
+        // used the raw thickness, so draw_rect(10,10,20,10,
+        // t=15) painted 15px tall, 5px past the rect.
+        var t = thickness;
+        if t > w { t = w; }
+        if t > h { t = h; }
+        self.fill_rect(x, y, w, t, color);
+        self.fill_rect(x, y + h - t, w, t, color);
+        self.fill_rect(x, y, t, h, color);
+        self.fill_rect(x + w - t, y, t, h, color);
     }
     fn draw_hline(self: &mut Self, x: Int, y: Int, len: Int,
                   color: Int) -> Unit {
@@ -5521,11 +5528,13 @@ fn drawImage(canvas: &mut GfxCanvas, bitmap: &GfxBitmap, dx: Int,
                 var g_num = 0;
                 var b_num = 0;
                 var a_num = 0;
+                var w_sum = 0;
                 var j = 0;
                 while j < yw.1.len() {
                     var i2 = 0;
                     while i2 < xw.1.len() {
                         let wgt = xw.1[i2] * yw.1[j];
+                        w_sum = w_sum + wgt;
                         if wgt > 0 {
                             let at = (yw.0 + j) * sw + xw.0 + i2;
                             let a = bitmap.alphas[at];
@@ -5543,9 +5552,17 @@ fn drawImage(canvas: &mut GfxCanvas, bitmap: &GfxBitmap, dx: Int,
                     }
                     j = j + 1;
                 }
-                // Weights are per-mille per axis, so a_num is
-                // alpha x 1e6 (approximately; renormalised).
-                let alpha = gfx_round_div(a_num, 1000000);
+                // Weights are per-mille per axis but rounding
+                // can make an axis sum to 999 or 1001
+                // (closure56-c): dividing by a fixed 1e6 made
+                // an opaque 3x3 drawn at 1x1 blend at alpha
+                // 254, leaving 0x010101 over white. Divide by
+                // the actual weight sum instead.
+                let alpha = if w_sum > 0 {
+                    gfx_round_div(a_num, w_sum)
+                } else {
+                    0
+                };
                 if alpha > 0 && den > 0 {
                     let colour = gfx_rgb(
                         gfx_round_div(r_num, den),
@@ -10641,7 +10658,14 @@ fn gfx_bidi_class(cp: Int) -> Int {
         || (cp >= 917760 && cp <= 917999) {
         return GFX_BD_BN;
     }
-    if cp == 32 || cp == 9 || cp == 160 {
+    // Unicode WS set (closure56-c): NBSP is CS, not WS --
+    // classing it WS let "1\u00a0000" in RTL text resolve
+    // the space to the paragraph level and reverse the
+    // digit groups around it. The other Unicode spaces
+    // were neutrals.
+    if cp == 32 || cp == 9 || cp == 5760
+        || (cp >= 8192 && cp <= 8202) || cp == 8232
+        || cp == 8287 || cp == 12288 {
         return GFX_BD_WS;
     }
     if (cp >= 48 && cp <= 57)
@@ -10689,16 +10713,25 @@ fn gfx_bidi_class(cp: Int) -> Int {
         return GFX_BD_NSM;
     }
     if gfx_text_is_arabic(cp) {
-        // Arabic punctuation/digits handled above; letters are AL,
-        // the rest (، ؛ ؟ ٪) behave as neutrals/terminators.
-        if cp == 1548 || cp == 1563 || cp == 1567 {
+        // Arabic classes per UAX #9 (closure56-c): comma is
+        // CS, semicolon/question are AL, per-mille and
+        // per-ten-thousand are ET, decimal/thousands
+        // separators are AN, and the root/verse/sajdah
+        // signs are ON. The old table made them all AL/ON
+        // by range, so they anchored neutrals as letters.
+        if cp == 1548 {
+            return GFX_BD_CS;
+        }
+        if cp == 1542 || cp == 1543 || cp == 1550
+            || cp == 1551 || cp == 1758 || cp == 1769 {
             return GFX_BD_ON;
         }
-        if cp == 1642 {
+        if cp == 1545 || cp == 1546 || cp == 1642 {
             return GFX_BD_ET;
         }
-        if cp == 1643 || cp == 1644 {
-            return GFX_BD_CS;
+        if cp == 1643 || cp == 1644
+            || (cp >= 1538 && cp <= 1541) || cp == 1757 {
+            return GFX_BD_AN;
         }
         return GFX_BD_AL;
     }
@@ -10728,6 +10761,7 @@ fn gfx_bidi_class(cp: Int) -> Int {
         return GFX_BD_ES;
     }
     if cp == 44 || cp == 46 || cp == 47 || cp == 58 || cp == 59
+        || cp == 160 || cp == 8239
         || cp == 65292 || cp == 65294 || cp == 65306
         || cp == 65307 {
         return GFX_BD_CS;
@@ -10844,8 +10878,17 @@ fn gfx_bidi_levels(cps: &List<Int>, base_rtl: Bool) -> List<Int> {
             && i + 1 < n {
             let before = types[i - 1];
             let after = types[i + 1];
+            // W4 (closure56-c): CS joins same-type numbers,
+            // ES joins European numbers only. The old rule
+            // turned the hyphen in Arabic-Indic "١-١" into
+            // AN, so the range stayed in logical order in
+            // RTL text instead of reversing around it.
             if before == after
-                && (before == GFX_BD_EN || before == GFX_BD_AN) {
+                && ((t == GFX_BD_CS
+                     && (before == GFX_BD_EN
+                         || before == GFX_BD_AN))
+                    || (t == GFX_BD_ES
+                        && before == GFX_BD_EN)) {
                 types[i] = before;
             }
         }
@@ -11047,6 +11090,12 @@ fn gfx_bidi_mirror(cp: Int) -> Int {
     if cp == 8318 { return 8317; }
     if cp == 8333 { return 8334; }
     if cp == 8334 { return 8333; }
+    // Fullwidth white and small brackets (closure56-c).
+    if cp == 65375 { return 65376; }
+    if cp == 65376 { return 65375; }
+    if cp >= 65113 && cp <= 65118 {
+        return if cp % 2 == 1 { cp + 1 } else { cp - 1 };
+    }
     return cp;
 }
 // One line of text in visual order (brackets mirrored), for
@@ -11525,13 +11574,21 @@ fn gfx_measure_text_milli(text: &String,
     var line: List<Int> = [];
     var i = 0;
     while i <= cps.len() {
-        if i == cps.len() || cps[i] == 10 {
+        // CR, LF and CRLF are all one paragraph break
+        // (closure56-c): a lone CR was measured as part of
+        // the line ("a\rb" one line, wider than either
+        // half) while CRLF worked only via its LF.
+        if i == cps.len() || cps[i] == 10 || cps[i] == 13 {
             let composed = gfx_text_compose_cps(&line);
             let w = gfx_text_line_width_milli(&composed, iscale);
             if w > widest {
                 widest = w;
             }
             line = [];
+            if i < cps.len() && cps[i] == 13
+                && i + 1 < cps.len() && cps[i + 1] == 10 {
+                i = i + 1;
+            }
         } else {
             line.push(cps[i]);
         }
@@ -11562,7 +11619,13 @@ fn gfx_text_height_milli(text: &String,
     var lines = 1;
     var i = 0;
     while i < text.len() {
-        if text.byte_at(i) == 10 {
+        // CR/LF/CRLF each break once (closure56-c).
+        if text.byte_at(i) == 13 {
+            lines = lines + 1;
+            if i + 1 < text.len() && text.byte_at(i + 1) == 10 {
+                i = i + 1;
+            }
+        } else if text.byte_at(i) == 10 {
             lines = lines + 1;
         }
         i = i + 1;
@@ -11715,7 +11778,8 @@ fn gfx_draw_text_direct(canvas: &mut GfxCanvas, x: Int, y: Int,
     var start = 0;
     var idx = 0;
     while idx <= cps.len() {
-        if idx == cps.len() || cps[idx] == 10 {
+        if idx == cps.len() || cps[idx] == 10
+            || cps[idx] == 13 {
             var raw_line: List<Int> = [];
             var k = start;
             while k < idx {
@@ -11936,6 +12000,12 @@ fn gfx_draw_text_direct(canvas: &mut GfxCanvas, x: Int, y: Int,
             }
             cy_milli = cy_milli + 13 * scale_milli;
             start = idx + 1;
+            // CRLF is one break (closure56-c).
+            if idx < cps.len() && cps[idx] == 13
+                && idx + 1 < cps.len() && cps[idx + 1] == 10 {
+                start = idx + 2;
+                idx = idx + 1;
+            }
         }
         idx = idx + 1;
     }
@@ -12372,24 +12442,35 @@ fn gfx_text_cluster_end(cps: &List<Int>, start: Int) -> Int {
         && i < cps.len() && cps[i] == 10 {
         return i + 1;
     }
-    // Hangul jamo: initial + medial (+ trailing) is one syllable
-    // cluster, never split between jamo.
-    if start < cps.len() && cps[start] >= 4352
-        && cps[start] <= 4447 && i < cps.len()
-        && cps[i] >= 4448 && cps[i] <= 4519 {
-        i = i + 1;
-        if i < cps.len() && cps[i] >= 4520 && cps[i] <= 4607 {
+    // Hangul GB6-GB8 (closure56-c): L x (L|V|LV|LVT),
+    // (LV|V) x (V|T), (LVT|T) x T. Only L+V(+T) and
+    // LV+T were kept together, so L+L, V+T and LVT+T
+    // split one syllable across a wrap/backspace.
+    var hangul_join = true;
+    while hangul_join && i < cps.len() && i > start {
+        let prev = cps[i - 1];
+        let next = cps[i];
+        let prev_l = prev >= 4352 && prev <= 4447;
+        let prev_v = prev >= 4448 && prev <= 4519;
+        let prev_t = prev >= 4520 && prev <= 4607;
+        let prev_lv = prev >= 44032 && prev <= 55203
+            && (prev - 44032) % 28 == 0;
+        let prev_lvt = prev >= 44032 && prev <= 55203
+            && (prev - 44032) % 28 != 0;
+        let next_l = next >= 4352 && next <= 4447;
+        let next_v = next >= 4448 && next <= 4519;
+        let next_t = next >= 4520 && next <= 4607;
+        let next_lv = next >= 44032 && next <= 55203
+            && (next - 44032) % 28 == 0;
+        let next_lvt = next >= 44032 && next <= 55203
+            && (next - 44032) % 28 != 0;
+        hangul_join = (prev_l
+                && (next_l || next_v || next_lv || next_lvt))
+            || ((prev_lv || prev_v) && (next_v || next_t))
+            || ((prev_lvt || prev_t) && next_t);
+        if hangul_join {
             i = i + 1;
         }
-    }
-    // Precomposed Hangul LV syllable + trailing jamo is one
-    // cluster (closure54-c); only the decomposed L+V(+T)
-    // sequence was kept together before.
-    if start < cps.len() && cps[start] >= 44032
-        && cps[start] <= 55203
-        && (cps[start] - 44032) % 28 == 0 && i < cps.len()
-        && cps[i] >= 4520 && cps[i] <= 4607 {
-        i = i + 1;
     }
     // Regional indicators pair up into one flag cluster
     // (closure50-c): splitting a pair across a wrap/ellipsis
@@ -12432,7 +12513,11 @@ fn gfx_text_cluster_end(cps: &List<Int>, start: Int) -> Int {
         // virama+ZWJ+consonant spelling (closure55-c:
         // the ZWJ was pulled in as if it were the
         // consonant and the real consonant split off).
-        if i > start && i < cps.len()
+        // ...but never pull whitespace/control into the
+        // conjunct (closure56-c): consonant+virama+space
+        // was one cluster, so backspace ate the space
+        // with the letter.
+        if i > start && i < cps.len() && cps[i] > 32
             && (gfx_is_virama(cps[i - 1])
                 || (cps[i - 1] == 8205 && i - 2 >= start
                     && gfx_is_virama(cps[i - 2]))) {
@@ -12446,12 +12531,19 @@ fn gfx_text_cluster_end(cps: &List<Int>, start: Int) -> Int {
         // with whatever was typed next.
         if i < cps.len() && cps[i] == 8204 {
             i = i + 1;
+            // Marks after a ZWNJ belong to the cluster
+            // (closure56-c): "a+ZWNJ+acute" split the
+            // accent off because the loop did not repeat.
+            again = true;
         }
         if i < cps.len() && cps[i] == 8205 {
-            if i + 1 < cps.len() {
+            if i + 1 < cps.len() && cps[i + 1] > 32 {
                 i = i + 2;
                 again = true;
             } else {
+                // Trailing ZWJ, or ZWJ before whitespace
+                // (closure56-c): stay with this cluster,
+                // do not pull the space/newline in.
                 i = i + 1;
             }
         }
@@ -12534,9 +12626,14 @@ fn gfx_wrap_text_milli(text: &String, max_w: Int,
         var start = 0;
         var i = 0;
         while i <= cps.len() {
-            if i == cps.len() || cps[i] == 10 {
+            if i == cps.len() || cps[i] == 10 || cps[i] == 13 {
                 plain.push(gfx_cps_to_string(&cps, start, i));
                 start = i + 1;
+                if i < cps.len() && cps[i] == 13
+                    && i + 1 < cps.len() && cps[i + 1] == 10 {
+                    start = i + 2;
+                    i = i + 1;
+                }
             }
             i = i + 1;
         }
@@ -12576,7 +12673,8 @@ fn gfx_wrap_text_milli(text: &String, max_w: Int,
                     || ((brk == 45 || brk == 47 || brk == 1548
                          || brk == 1563 || brk == 173)
                         && !(digit_before && digit_after)
-                        && next_cp != 32 && next_cp != 10) {
+                        && next_cp != 32 && next_cp != 10
+                        && next_cp != 13) {
                     token_done = true;
                 }
             }
@@ -12661,7 +12759,8 @@ fn gfx_wrap_text_milli(text: &String, max_w: Int,
                 }
             }
         }
-        if word_end < cps.len() && cps[word_end] == 10 {
+        if word_end < cps.len()
+            && (cps[word_end] == 10 || cps[word_end] == 13) {
             if line_start >= 0 {
                 lines.push(gfx_cps_to_string(
                     &cps, line_start, line_end));
@@ -12671,6 +12770,12 @@ fn gfx_wrap_text_milli(text: &String, max_w: Int,
             }
         }
         i = word_end + 1;
+        // CRLF is one break (closure56-c): a lone CR used
+        // to join the two halves into one wrapped line.
+        if word_end < cps.len() && cps[word_end] == 13
+            && i < cps.len() && cps[i] == 10 {
+            i = i + 1;
+        }
     }
     if line_start >= 0 {
         lines.push(gfx_cps_to_string(&cps, line_start, line_end));
@@ -12680,7 +12785,9 @@ fn gfx_wrap_text_milli(text: &String, max_w: Int,
     // fix): "a\n" wrapped to one line here while the
     // max_w <= 0 path above returned two, so the measured
     // height depended on which path a caller took.
-    if cps.len() > 0 && cps[cps.len() - 1] == 10 {
+    if cps.len() > 0
+        && (cps[cps.len() - 1] == 10
+            || cps[cps.len() - 1] == 13) {
         lines.push("");
     }
     if lines.len() == 0 {
