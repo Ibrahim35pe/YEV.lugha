@@ -132,9 +132,12 @@ check("panic log precision capped",
       and '"yev panic: %.*s", (int)len' not in bridge)
 
 # 6. Provider projection dedupe.
+# Superseded by closure56-d: the O(n^2) kept.contains
+# dedupe became a HashSet (seen.add) with a 128-column
+# cap; same dedupe semantics, order preserved.
 check("providers dedupe projection columns",
-      "!kept.contains(column)" in fp
-      and "!kept.contains(column)" in sp)
+      "seen.add(column)" in fp
+      and "seen.add(column)" in sp)
 
 # 7. A11yTree O(n) cycle pass + surrogate-safe cap.
 check("a11y cycle check is one marking pass",

@@ -1919,14 +1919,12 @@ yev_rt_realloc:
     jbe .Lre_copy_init
     mov rax, r12
 .Lre_copy_init:
-    xor ecx, ecx
-.Lre_copy:
-    cmp rcx, rax
-    jae .Lre_free
-    mov dl, [rbx + rcx]
-    mov [r13 + rcx], dl
-    inc rcx
-    jmp .Lre_copy
+    # closure56-d: byte-at-a-time copy made every list
+    # growth a multi-millisecond stall; use memcpy.
+    mov rdi, r13
+    mov rsi, rbx
+    mov rdx, rax
+    call yev_rt_memcpy
 .Lre_free:
     mov rdi, rbx
     call yev_rt_free
@@ -2125,6 +2123,13 @@ yev_rt_list_push:
     mov r13, 4
     jmp .Lpush_grow
 .Lpush_double:
+    # closure56-d: cap doubling / cap*8 wrap guard
+    # (see list_resize); 2^38 elements is past the
+    # allocator cap already.
+    mov rax, 1
+    shl rax, 38
+    cmp r13, rax
+    ja .Laz_oom
     shl r13, 1
 .Lpush_grow:
     lea rdi, [r13 * 8]
@@ -3718,6 +3723,15 @@ yev_rt_list_resize:
     jns .Lresize_cap
     xor r12d, r12d
 .Lresize_cap:
+    # closure56-d: n*8 wrapped for n >= 2^61, so
+    # realloc(0) succeeded, cap became n, and the fill
+    # loop wrote through the heap (verified hang).
+    # Above 2^39 elements the byte size is past the
+    # allocator's 2^42 cap: die cleanly as OOM.
+    mov rax, 1
+    shl rax, 39
+    cmp r12, rax
+    ja .Laz_oom
     cmp r12, [rbx + 16]
     jbe .Lresize_fill
     mov rdi, [rbx]
