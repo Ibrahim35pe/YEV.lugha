@@ -892,6 +892,16 @@ int main(void) {
           && yev_key_control(61, YEV_META_CTRL) == 0
           && yev_key_control(61, YEV_META_ALT
                                    | YEV_META_SHIFT) == 0);
+    /* closure63-d: gamepad buttons + volume keys. */
+    CHECK("key gamepad a b activate and back",
+          yev_key_control(96, 0) == 13
+          && yev_key_control(97, 0) == 27);
+    CHECK("key volume adjust mapping",
+          yev_key_volume_adjust(24) == 1
+          && yev_key_volume_adjust(25) == -1
+          && yev_key_volume_adjust(164) == 2
+          && yev_key_volume_adjust(29) == 0
+          && yev_key_volume_adjust(0) == 0);
     CHECK("rtl languages incl kashmiri",
           yev_language_rtl("ar") == 1
           && yev_language_rtl("ks") == 1

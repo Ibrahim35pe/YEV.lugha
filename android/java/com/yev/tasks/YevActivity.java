@@ -303,8 +303,14 @@ public class YevActivity extends NativeActivity {
             && grantResults.length > 0;
         boolean granted = present && grantResults[0]
             == PackageManager.PERMISSION_GRANTED;
+        // closure63-d: shouldShowRequestPermission-
+        // Rationale is API 23+ (minSdk 21; lint NewApi).
+        // The only requester is the API 33+ notification
+        // prompt, but the callback must not name a
+        // method that does not exist on API 21-22.
         boolean rationale = permissions != null
             && permissions.length > 0
+            && Build.VERSION.SDK_INT >= 23
             && shouldShowRequestPermissionRationale(
                 permissions[0]);
         int code = YevSessionPolicy.permissionResultCode(
@@ -616,6 +622,57 @@ public class YevActivity extends NativeActivity {
                 } catch (RuntimeException e) {
                     nativeFileResult(3,
                         OUTCOME_UNAVAILABLE, "");
+                }
+            }
+        });
+    }
+
+    /** closure63-d: hardware volume keys, routed by
+     * the bridge (NativeActivity input bypasses
+     * Activity.onKeyDown's default volume handling,
+     * and the bridge consumes every event, so the
+     * keys did nothing in-app). direction: +1 raise,
+     * -1 lower, 2 toggle mute (ADJUST_TOGGLE_MUTE is
+     * API 23+; below that mute is left to the system
+     * UI the raise/lower path already shows). */
+    public void yevAdjustVolume(final int direction) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (destroyed) {
+                    return;
+                }
+                try {
+                    android.media.AudioManager audio =
+                        (android.media.AudioManager)
+                            getSystemService(
+                                Context.AUDIO_SERVICE);
+                    if (audio == null) {
+                        return;
+                    }
+                    int adjust;
+                    if (direction > 0 && direction != 2) {
+                        adjust = android.media.AudioManager
+                            .ADJUST_RAISE;
+                    } else if (direction < 0) {
+                        adjust = android.media.AudioManager
+                            .ADJUST_LOWER;
+                    } else if (direction == 2
+                            && Build.VERSION.SDK_INT >= 23) {
+                        adjust = android.media.AudioManager
+                            .ADJUST_TOGGLE_MUTE;
+                    } else {
+                        return;
+                    }
+                    audio.adjustSuggestedStreamVolume(
+                        adjust,
+                        android.media.AudioManager
+                            .USE_DEFAULT_STREAM_TYPE,
+                        android.media.AudioManager
+                            .FLAG_SHOW_UI);
+                } catch (RuntimeException e) {
+                    // Volume is best-effort; never crash
+                    // the app for a hardware key.
                 }
             }
         });
@@ -1233,8 +1290,14 @@ public class YevActivity extends NativeActivity {
     }
 
     private AccessibilityNodeInfo hostNodeInfo() {
+        // closure63-d: the AccessibilityNodeInfo
+        // constructors are public only from API 30
+        // (api-versions.xml; lint NewApi): on API
+        // 21-29 every TalkBack query threw
+        // NoSuchMethodError. obtain() is the public
+        // factory on every supported API.
         AccessibilityNodeInfo info =
-            new AccessibilityNodeInfo(a11yHost);
+            AccessibilityNodeInfo.obtain(a11yHost);
         info.setPackageName(getPackageName());
         info.setClassName("android.view.View");
         info.setContentDescription("مهامي");
@@ -1258,7 +1321,8 @@ public class YevActivity extends NativeActivity {
     private AccessibilityNodeInfo nodeInfo(YevA11yTree tree,
                                            YevA11yTree.Node node) {
         AccessibilityNodeInfo info =
-            new AccessibilityNodeInfo(a11yHost, node.index);
+            AccessibilityNodeInfo.obtain(a11yHost,
+                                         node.index);
         info.setPackageName(getPackageName());
         info.setClassName(
             YevA11yTree.classNameForRole(node.role));
