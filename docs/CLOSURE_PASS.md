@@ -968,3 +968,16 @@ accessibilityEnabled() isEnabled guard + IllegalState catch
 on every unchecked send and announcement, template + app
 copy. حساباتي v1.0.2 vc3, check_closure45 0 failures,
 cargo test 153/153. See docs/closure45.md. No push.
+
+## Batch 47
+New app «عاداتي» (com.yev.adati v1.0.0 vc1) at apps/adati/:
+Arabic RTL habit tracker (seeded examples, add via Arabic
+keyboard, tap-to-toggle today, streak/total/last-7-days,
+الكل/اليوم/منجزة tabs, delete, dark mode), YEVADATI1
+checksummed persistence, VIBRATE only, no INTERNET. Today =
+time_ms()/86400000 epoch day (UTC rollover; no tz from
+bridge). Bridge identical to حساباتي modulo name (batch45/46
+fixes in). Host self-test 73/73, mobile check 0 errors,
+check_closure47 0 failures, APK sha256 fb17b0e8…,
+screenshot host-rendered. Phone verdict pending.
+Detail: docs/closure47.md. No push.
