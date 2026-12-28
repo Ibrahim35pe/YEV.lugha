@@ -461,6 +461,10 @@ fn sup_jitter(state: &SupState) -> Int {
     if x < 0 {
         x = 0 - x;
     }
+    // closure55-b: bound = INT_MAX trapped on bound + 1.
+    if bound == 9223372036854775807 {
+        return x;
+    }
     return x % (bound + 1);
 }
 
@@ -469,18 +473,31 @@ fn sup_backoff_delay(state: &SupState, i: Int) -> Int {
     if delay <= 0 {
         return sup_jitter(state);
     }
+    // closure55-b: doubling trapped when backoff_ms was
+    // large (2^62, capped or not) and delay + jitter could
+    // overflow at INT_MAX; saturate at the cap / INT_MAX
+    // instead of killing the supervisor thread.
+    var cap: Int = state.config.backoff_max_ms;
+    if cap <= 0 {
+        cap = 9223372036854775807;
+    }
     var doublings: Int = state.children[i].consecutive_failures - 1;
-    while doublings > 0 {
-        delay = delay * 2;
-        if state.config.backoff_max_ms > 0 && delay >= state.config.backoff_max_ms {
-            return state.config.backoff_max_ms + sup_jitter(state);
+    while doublings > 0 && delay < cap {
+        if delay > cap / 2 {
+            delay = cap;
+        } else {
+            delay = delay * 2;
         }
         doublings -= 1;
     }
-    if state.config.backoff_max_ms > 0 && delay > state.config.backoff_max_ms {
-        return state.config.backoff_max_ms + sup_jitter(state);
+    if delay > cap {
+        delay = cap;
     }
-    return delay + sup_jitter(state);
+    let jitter = sup_jitter(state);
+    if delay > 9223372036854775807 - jitter {
+        return 9223372036854775807;
+    }
+    return delay + jitter;
 }
 
 // Schedule (or immediately start) restarts for children in
@@ -494,6 +511,10 @@ fn sup_schedule_restarts(state: &mut SupState, from: Int, to: Int) -> Unit {
         let delay = sup_backoff_delay(state, i);
         if delay <= 0 {
             sup_start_child(state, i);
+        } else if now > 9223372036854775807 - delay {
+            // closure55-b: saturate the due time.
+            state.children[i].restart_due_ms
+                = 9223372036854775807;
         } else {
             state.children[i].restart_due_ms = now + delay;
         }

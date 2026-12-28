@@ -116,18 +116,47 @@ fn testkit_rng_pick_int(rng: &mut TestkitRng,
     }
     return Option::Some(xs[testkit_rng_range(rng, 0, xs.len())]);
 }
-// Random string over `alphabet`; empty alphabet or len <= 0
-// gives "".
+
+// closure52-b: split into whole UTF-8 characters. Picking a
+// random byte of a non-ASCII alphabet (e.g. Arabic) produced
+// invalid UTF-8 strings; ASCII alphabets are unchanged
+// (one character = one byte, same draws, same sequence).
+fn testkit_alphabet_chars(s: &String) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        var width = 1;
+        if b >= 240 {
+            width = 4;
+        } else if b >= 224 {
+            width = 3;
+        } else if b >= 192 {
+            width = 2;
+        }
+        if i + width > s.len() {
+            width = s.len() - i;
+        }
+        out.push(s.slice(i, i + width));
+        i = i + width;
+    }
+    return out;
+}
+
+// Random string over `alphabet` (whole characters, so a
+// non-ASCII alphabet yields valid UTF-8); empty alphabet
+// or len <= 0 gives "".
 fn testkit_rng_string(rng: &mut TestkitRng, len: Int,
                       alphabet: &String) -> String {
     if len <= 0 || alphabet.len() == 0 {
         return "";
     }
+    let chars = testkit_alphabet_chars(alphabet);
     var out = "";
     var i = 0;
     while i < len {
-        let at = testkit_rng_range(rng, 0, alphabet.len());
-        out += alphabet.slice(at, at + 1);
+        let at = testkit_rng_range(rng, 0, chars.len());
+        out += chars[at];
         i = i + 1;
     }
     return out;

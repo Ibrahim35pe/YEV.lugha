@@ -19,8 +19,9 @@
 //
 // Honest limits: no TLS, so STARTTLS is detected and reported
 // but cannot be completed here -- smtp_starttls refuses rather
-// than pretending; no BDAT/CHUNKING sending, no quoted-string
-// local parts in addresses, no IDN/SMTPUTF8 addresses.
+// than pretending; no BDAT/CHUNKING sending, no IDN/SMTPUTF8
+// addresses. Quoted-string local parts and IPv4/IPv6 address
+// literals are accepted (closure51-b).
 // tcp_connect only reaches "localhost" or a dotted IPv4
 // literal (see std/dns.yev).
 
@@ -443,50 +444,222 @@ fn smtp_atext(b: Int) -> Bool {
         || b == 61 || b == 63 || b == 94 || b == 95 || b == 96
         || b == 123 || b == 124 || b == 125 || b == 126;
 }
-// Dot-atom local part, dotted domain labels. No quoted local
-// parts, no address literals, no non-ASCII (no SMTPUTF8).
+// IPv4 address literal body s[start..end]: four decimal
+// octets, no leading zeros (the "010" octal ambiguity).
+fn smtp_ipv4_literal_ok(s: &String, start: Int, end: Int)
+        -> Bool {
+    var parts = 0;
+    var i = start;
+    while i < end {
+        let part_start = i;
+        var value = 0;
+        while i < end && smtp_is_digit(s.byte_at(i)) {
+            value = value * 10 + (s.byte_at(i) - 48);
+            i = i + 1;
+        }
+        let digits = i - part_start;
+        if digits < 1 || digits > 3 || value > 255 {
+            return false;
+        }
+        if digits > 1 && s.byte_at(part_start) == 48 {
+            return false;
+        }
+        parts = parts + 1;
+        if i < end {
+            if s.byte_at(i) != 46 {
+                return false;
+            }
+            i = i + 1;
+            if i >= end {
+                return false;
+            }
+        }
+    }
+    return parts == 4;
+}
+// IPv6 address literal body s[start..end] (the part after
+// "IPv6:"): RFC 4291 groups, one "::" compression, an
+// embedded IPv4 tail counting as two groups. No zone id
+// (that is a URI form, not an SMTP literal).
+fn smtp_ipv6_literal_ok(s: &String, start: Int, end: Int)
+        -> Bool {
+    if start >= end {
+        return false;
+    }
+    var groups = 0;
+    var compressed = false;
+    var i = start;
+    if s.byte_at(i) == 58 {
+        if i + 1 >= end || s.byte_at(i + 1) != 58 {
+            return false;
+        }
+        compressed = true;
+        i = i + 2;
+        if i >= end {
+            return true;
+        }
+    }
+    while i < end {
+        let seg_start = i;
+        var has_dot = false;
+        while i < end && s.byte_at(i) != 58 {
+            if s.byte_at(i) == 46 {
+                has_dot = true;
+            }
+            i = i + 1;
+        }
+        if has_dot {
+            if i != end
+                || !smtp_ipv4_literal_ok(s, seg_start, end) {
+                return false;
+            }
+            groups = groups + 2;
+            break;
+        }
+        let seg_len = i - seg_start;
+        if seg_len < 1 || seg_len > 4 {
+            return false;
+        }
+        var k = seg_start;
+        while k < i {
+            let b = s.byte_at(k);
+            let hex = smtp_is_digit(b)
+                || (b >= 65 && b <= 70)
+                || (b >= 97 && b <= 102);
+            if !hex {
+                return false;
+            }
+            k = k + 1;
+        }
+        groups = groups + 1;
+        if i >= end {
+            break;
+        }
+        // At a colon: "::" compression or one separator.
+        if i + 1 < end && s.byte_at(i + 1) == 58 {
+            if compressed {
+                return false;
+            }
+            compressed = true;
+            i = i + 2;
+            if i >= end {
+                break;
+            }
+        } else {
+            i = i + 1;
+            if i >= end {
+                return false;
+            }
+        }
+    }
+    if compressed {
+        return groups < 8;
+    }
+    return groups == 8;
+}
+// A mailbox (RFC 5321 section 4.1.2, closure51-b): dot-atom
+// or quoted-string local part (<= 64 octets), then a dotted
+// domain or an address literal "[127.0.0.1]" /
+// "[IPv6:2001:db8::1]". No non-ASCII (no SMTPUTF8), no
+// obsolete forms (mixed atom/quoted local parts, comments).
 fn smtp_validate_address(address: &String) -> Bool {
     if address.len() < 3 || address.len() > 254 {
         return false;
     }
     var at = 0 - 1;
-    var i = 0;
-    while i < address.len() {
-        let b = address.byte_at(i);
-        if b <= 32 || b >= 127 {
-            return false;
-        }
-        if b == 64 {
-            if at >= 0 {
+    if address.byte_at(0) == 34 {
+        // Quoted-string local part: qtext (printable except
+        // '"' and '\', space included) and quoted-pairs.
+        var i = 1;
+        var closed = false;
+        while i < address.len() {
+            let b = address.byte_at(i);
+            if b == 92 {
+                i = i + 1;
+                if i >= address.len()
+                    || address.byte_at(i) < 32
+                    || address.byte_at(i) > 126 {
+                    return false;
+                }
+            } else if b == 34 {
+                closed = true;
+                break;
+            } else if b < 32 || b > 126 {
                 return false;
             }
-            at = i;
+            i = i + 1;
         }
-        i = i + 1;
-    }
-    if at < 1 || at > 64 || at == address.len() - 1 {
-        return false;
-    }
-    // Local part: atext and dots, no leading/trailing/double dot.
-    if address.byte_at(0) == 46
-        || address.byte_at(at - 1) == 46 {
-        return false;
-    }
-    i = 0;
-    while i < at {
-        let b = address.byte_at(i);
-        if b == 46 {
-            if i + 1 < at && address.byte_at(i + 1) == 46 {
-                return false;
-            }
-        } else if !smtp_atext(b) {
+        if !closed || i + 1 > 64 || i + 1 >= address.len()
+            || address.byte_at(i + 1) != 64 {
             return false;
         }
-        i = i + 1;
+        at = i + 1;
+    } else {
+        var i = 0;
+        while i < address.len() {
+            let b = address.byte_at(i);
+            if b <= 32 || b >= 127 {
+                return false;
+            }
+            if b == 64 {
+                if at >= 0 {
+                    return false;
+                }
+                at = i;
+            }
+            i = i + 1;
+        }
+        if at < 1 || at > 64 || at == address.len() - 1 {
+            return false;
+        }
+        // Local part: atext and dots, no leading/trailing/
+        // double dot.
+        if address.byte_at(0) == 46
+            || address.byte_at(at - 1) == 46 {
+            return false;
+        }
+        i = 0;
+        while i < at {
+            let b = address.byte_at(i);
+            if b == 46 {
+                if i + 1 < at
+                    && address.byte_at(i + 1) == 46 {
+                    return false;
+                }
+            } else if !smtp_atext(b) {
+                return false;
+            }
+            i = i + 1;
+        }
+    }
+    let domain_start = at + 1;
+    if domain_start >= address.len() {
+        return false;
+    }
+    if address.byte_at(domain_start) == 91 {
+        // Address literal.
+        if address.byte_at(address.len() - 1) != 93 {
+            return false;
+        }
+        let inner_end = address.len() - 1;
+        if smtp_ipv4_literal_ok(
+            address, domain_start + 1, inner_end) {
+            return true;
+        }
+        // "IPv6:" tag, case-insensitive.
+        if inner_end - domain_start > 6 {
+            let tag = smtp_upper(&address.slice(
+                domain_start + 1, domain_start + 6));
+            if tag == "IPV6:" {
+                return smtp_ipv6_literal_ok(
+                    address, domain_start + 6, inner_end);
+            }
+        }
+        return false;
     }
     // Domain: labels of letters/digits/hyphens.
-    var label_start = at + 1;
-    i = at + 1;
+    var label_start = domain_start;
+    var i = domain_start;
     while i <= address.len() {
         if i == address.len() || address.byte_at(i) == 46 {
             let label_len = i - label_start;
@@ -518,11 +691,17 @@ fn smtp_extract_address(text: &String) -> String {
     var open = 0 - 1;
     var close = 0 - 1;
     var i = 0;
+    var in_quote = false;
     while i < trimmed.len() {
-        if trimmed.byte_at(i) == 60 {
+        let b = trimmed.byte_at(i);
+        if in_quote && b == 92 {
+            // Quoted-pair: the next byte is literal.
+            i = i + 1;
+        } else if b == 34 {
+            in_quote = !in_quote;
+        } else if !in_quote && b == 60 {
             open = i;
-        }
-        if trimmed.byte_at(i) == 62 {
+        } else if !in_quote && b == 62 {
             close = i;
         }
         i = i + 1;
