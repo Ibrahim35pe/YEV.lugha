@@ -155,7 +155,10 @@ fn ui_theme_light(app: &mut UiApp) -> Unit {
     app.theme_panel = gfx_rgb(255, 255, 255);
     app.theme_fg = gfx_rgb(24, 28, 36);
     app.theme_accent = gfx_rgb(37, 99, 235);
-    app.theme_border = gfx_rgb(148, 158, 172);
+    // Slate-500 (closure57-c): the old border measured
+    // 2.71:1 on the panel, under the 3:1 WCAG non-text
+    // floor for control borders; this is 4.76:1.
+    app.theme_border = gfx_rgb(100, 116, 139);
     app.theme_button = gfx_rgb(226, 232, 240);
     app.theme_field = gfx_rgb(255, 255, 255);
 }
@@ -164,7 +167,9 @@ fn ui_theme_dark(app: &mut UiApp) -> Unit {
     app.theme_panel = gfx_rgb(32, 36, 46);
     app.theme_fg = gfx_rgb(232, 236, 244);
     app.theme_accent = gfx_rgb(96, 165, 250);
-    app.theme_border = gfx_rgb(90, 100, 118);
+    // Slate-400 (closure57-c): 2.60:1 on the dark panel
+    // before, 6.05:1 now (see the light theme note).
+    app.theme_border = gfx_rgb(148, 163, 184);
     app.theme_button = gfx_rgb(48, 55, 70);
     app.theme_field = gfx_rgb(24, 27, 34);
 }
@@ -1033,7 +1038,23 @@ fn ui_key(app: &mut UiApp, key: Int) -> Unit {
         return;
     }
     if key == UI_KEY_ESCAPE {
-        ui_set_focus(app, 0 - 1);
+        // Escape closes an open dropdown first, keeping
+        // focus on it (closure57-c): it used to clear
+        // focus and leave the option list drawn open with
+        // nothing focused to close it.
+        var closed = false;
+        var i = 0;
+        while i < app.widgets.len() {
+            if app.widgets[i].kind == UI_DROPDOWN
+                && app.widgets[i].checked {
+                app.widgets[i].checked = false;
+                closed = true;
+            }
+            i = i + 1;
+        }
+        if !closed {
+            ui_set_focus(app, 0 - 1);
+        }
         return;
     }
     let at = ui_index(app, app.focus_id);
@@ -1051,6 +1072,42 @@ fn ui_key(app: &mut UiApp, key: Int) -> Unit {
     if kind == UI_SWITCH || kind == UI_RADIO {
         if key == UI_KEY_SPACE || key == UI_KEY_ENTER {
             ui_activate(app, app.focus_id);
+        } else if kind == UI_RADIO
+            && (key == UI_KEY_DOWN || key == UI_KEY_RIGHT
+                || key == UI_KEY_UP || key == UI_KEY_LEFT) {
+            // Arrow keys move within the radio group and
+            // select (closure57-c, the WAI pattern; the
+            // mui twin gained the same in this batch).
+            let delta = if key == UI_KEY_DOWN
+                || key == UI_KEY_RIGHT { 1 } else { 0 - 1 };
+            var group: List<Int> = [];
+            var gi = 0;
+            while gi < app.widgets.len() {
+                if app.widgets[gi].kind == UI_RADIO
+                    && app.widgets[gi].parent
+                        == app.widgets[at].parent
+                    && ui_effectively_visible(app, gi)
+                    && ui_effectively_enabled(app, gi) {
+                    group.push(app.widgets[gi].id);
+                }
+                gi = gi + 1;
+            }
+            if group.len() > 0 {
+                var pos = 0;
+                gi = 0;
+                while gi < group.len() {
+                    if group[gi] == app.focus_id {
+                        pos = gi;
+                    }
+                    gi = gi + 1;
+                }
+                var next_pos = (pos + delta) % group.len();
+                if next_pos < 0 {
+                    next_pos = next_pos + group.len();
+                }
+                ui_set_focus(app, group[next_pos]);
+                ui_activate(app, group[next_pos]);
+            }
         }
         return;
     }
