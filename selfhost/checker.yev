@@ -162,11 +162,30 @@ fn str_eq(a: &String, b: &String) -> Bool {
     return a == b;
 }
 
+// closure62-a: byte-wise compare at an offset. The old
+// prefix/suffix/fixed-width slices trapped on the UTF-8
+// slice boundary check whenever the text held a
+// multi-byte character near the bound (e.g. the
+// self-host parser died on println("سلام")).
+fn bytes_at_eq(s: &String, at: Int, lit: &String) -> Bool {
+    if at < 0 || at + lit.len() > s.len() {
+        return false;
+    }
+    var i: Int = 0;
+    while i < lit.len() {
+        if s.byte_at(at + i) != lit.byte_at(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
 fn ends_with(s: &String, suffix: &String) -> Bool {
     if suffix.len() > s.len() {
         return false;
     }
-    return str_eq(&s.slice(s.len() - suffix.len(), s.len()), suffix);
+    return bytes_at_eq(s, s.len() - suffix.len(), suffix);
 }
 
 fn is_space(b: Int) -> Bool {
@@ -232,7 +251,7 @@ fn int_to_string(n: Int) -> String {
     var out: String = "";
     while value > 0 {
         let d: Int = value % 10;
-        out = digits.slice(d, d + 1) + out;
+        out = byte_string(digits.byte_at(d)) + out;
         value = value / 10;
     }
     if negative {
@@ -433,7 +452,7 @@ fn lex_string(src: &String, start: Int) -> Tok {
                 i = j - 1;
             } else {
                 var msg: String = "invalid escape sequence `\\";
-                msg = msg + src.slice(i + 1, i + 2);
+                msg = msg + byte_string(src.byte_at(i + 1));
                 msg = msg + "`";
                 return Tok { kind: K_EOF, text: "", start: start,
                              end: die_lex_int(src, i, &msg) };
@@ -490,7 +509,7 @@ fn scan_fstring_end(src: &String, start: Int) -> Int {
             } else if e != 34 && e != 92 && e != 110
                 && e != 116 && e != 114 && e != 48 {
                 var msg: String = "invalid escape sequence `\\";
-                msg = msg + src.slice(i + 1, i + 2);
+                msg = msg + byte_string(src.byte_at(i + 1));
                 msg = msg + "`";
                 return die_lex_int(src, i, &msg);
             }
@@ -657,25 +676,23 @@ fn lex_at(src: &String, pos: Int) -> Tok {
         return lex_string(src, start);
     }
     if start + 2 < n {
-        let three: String = src.slice(start, start + 3);
-        if str_eq(&three, &"..=") || str_eq(&three, &"<<=")
-            || str_eq(&three, &">>=") {
-            return Tok { kind: K_SYMBOL, text: three, start: start, end: start + 3 };
+        if bytes_at_eq(src, start, &"..=") || bytes_at_eq(src, start, &"<<=")
+            || bytes_at_eq(src, start, &">>=") {
+            return Tok { kind: K_SYMBOL, text: src.slice(start, start + 3), start: start, end: start + 3 };
         }
     }
     if start + 1 < n {
-        let two: String = src.slice(start, start + 2);
-        if str_eq(&two, &"->") || str_eq(&two, &"=>") || str_eq(&two, &"==") || str_eq(&two, &"!=")
-            || str_eq(&two, &"<=") || str_eq(&two, &">=") || str_eq(&two, &"&&") || str_eq(&two, &"||")
-            || str_eq(&two, &"::") || str_eq(&two, &"..") || str_eq(&two, &"+=")
-            || str_eq(&two, &"|>")
-            || str_eq(&two, &"-=") || str_eq(&two, &"*=") || str_eq(&two, &"/=")
-            || str_eq(&two, &"%=") || str_eq(&two, &"&=") || str_eq(&two, &"|=")
-            || str_eq(&two, &"^=") || str_eq(&two, &"<<") || str_eq(&two, &">>") {
-            return Tok { kind: K_SYMBOL, text: two, start: start, end: start + 2 };
+        if bytes_at_eq(src, start, &"->") || bytes_at_eq(src, start, &"=>") || bytes_at_eq(src, start, &"==") || bytes_at_eq(src, start, &"!=")
+            || bytes_at_eq(src, start, &"<=") || bytes_at_eq(src, start, &">=") || bytes_at_eq(src, start, &"&&") || bytes_at_eq(src, start, &"||")
+            || bytes_at_eq(src, start, &"::") || bytes_at_eq(src, start, &"..") || bytes_at_eq(src, start, &"+=")
+            || bytes_at_eq(src, start, &"|>")
+            || bytes_at_eq(src, start, &"-=") || bytes_at_eq(src, start, &"*=") || bytes_at_eq(src, start, &"/=")
+            || bytes_at_eq(src, start, &"%=") || bytes_at_eq(src, start, &"&=") || bytes_at_eq(src, start, &"|=")
+            || bytes_at_eq(src, start, &"^=") || bytes_at_eq(src, start, &"<<") || bytes_at_eq(src, start, &">>") {
+            return Tok { kind: K_SYMBOL, text: src.slice(start, start + 2), start: start, end: start + 2 };
         }
     }
-    let one: String = src.slice(start, start + 1);
+    let one: String = byte_string(src.byte_at(start));
     if str_eq(&one, &"(") || str_eq(&one, &")") || str_eq(&one, &"{") || str_eq(&one, &"}")
         || str_eq(&one, &"[") || str_eq(&one, &"]") || str_eq(&one, &",") || str_eq(&one, &";")
         || str_eq(&one, &":") || str_eq(&one, &".") || str_eq(&one, &"=") || str_eq(&one, &"<")
@@ -966,7 +983,7 @@ fn float_text(tok: &Tok) -> String {
     var i: Int = 0;
     while i < tok.text.len() {
         if tok.text.byte_at(i) != 95 {
-            out = out + tok.text.slice(i, i + 1);
+            out = out + byte_string(tok.text.byte_at(i));
         }
         i = i + 1;
     }
@@ -1642,7 +1659,7 @@ fn num_decode_number(src: &String, pos: Int, text: &String,
             // `0xFF_u8` is an invalid digit, as in Stage 0.
             if last_digit != i - 1 {
                 var msg: String = "invalid digit `";
-                msg = msg + text.slice(i, i + 1);
+                msg = msg + byte_string(text.byte_at(i));
                 msg = msg + "` in ";
                 msg = msg + &radix_name;
                 msg = msg + " literal `";
@@ -1653,7 +1670,7 @@ fn num_decode_number(src: &String, pos: Int, text: &String,
             suffix = text.slice(i, n);
             if !num_is_int_suffix(&suffix) {
                 var msg: String = "invalid digit `";
-                msg = msg + text.slice(i, i + 1);
+                msg = msg + byte_string(text.byte_at(i));
                 msg = msg + "` in ";
                 msg = msg + &radix_name;
                 msg = msg + " literal `";
@@ -1676,7 +1693,7 @@ fn num_decode_number(src: &String, pos: Int, text: &String,
     while i < n && (is_digit(text.byte_at(i))
                     || text.byte_at(i) == 95) {
         if is_digit(text.byte_at(i)) {
-            int_digits = int_digits + text.slice(i, i + 1);
+            int_digits = int_digits + byte_string(text.byte_at(i));
         }
         i = i + 1;
     }
@@ -1689,7 +1706,7 @@ fn num_decode_number(src: &String, pos: Int, text: &String,
                         || text.byte_at(i) == 95) {
             if is_digit(text.byte_at(i)) {
                 frac_digits = frac_digits
-                    + text.slice(i, i + 1);
+                    + byte_string(text.byte_at(i));
             }
             i = i + 1;
         }
@@ -1977,7 +1994,7 @@ fn num_decode_char(src: &String, pos: Int,
             i = j + 1;
         } else {
             var msg: String = "invalid escape sequence `\\";
-            msg = msg + text.slice(i + 1, i + 2);
+            msg = msg + byte_string(text.byte_at(i + 1));
             msg = msg + "` in ";
             msg = msg + &kind_name;
             msg = msg + " literal";
@@ -2725,7 +2742,7 @@ fn subst_type(t: &String, names: &List<String>,
                 pieces.push(word);
             }
         } else {
-            pieces.push(t.slice(i, i + 1));
+            pieces.push(byte_string(t.byte_at(i)));
             i = i + 1;
         }
     }
@@ -3981,7 +3998,7 @@ fn parse_fn_header(src: &String, pos: Int) -> Res {
             out = out + if b == 10 || b == 13 {
                 " "
             } else {
-                param_defaults[di].slice(dj, dj + 1)
+                byte_string(param_defaults[di].byte_at(dj))
             };
             dj = dj + 1;
         }
@@ -14749,36 +14766,34 @@ fn meta_tokenize(src: &String) -> List<MTok> {
             } else {
                 var adv: Int = 1;
                 if i + 2 < n {
-                    let three: String = src.slice(i, i + 3);
-                    if str_eq(&three, &"..=")
-                        || str_eq(&three, &"<<=")
-                        || str_eq(&three, &">>=") {
+                    if bytes_at_eq(src, i, &"..=")
+                        || bytes_at_eq(src, i, &"<<=")
+                        || bytes_at_eq(src, i, &">>=") {
                         adv = 3;
                     }
                 }
                 if adv == 1 && i + 1 < n {
-                    let two: String = src.slice(i, i + 2);
-                    if str_eq(&two, &"->")
-                        || str_eq(&two, &"=>")
-                        || str_eq(&two, &"==")
-                        || str_eq(&two, &"!=")
-                        || str_eq(&two, &"<=")
-                        || str_eq(&two, &">=")
-                        || str_eq(&two, &"&&")
-                        || str_eq(&two, &"||")
-                        || str_eq(&two, &"::")
-                        || str_eq(&two, &"..")
-                        || str_eq(&two, &"|>")
-                        || str_eq(&two, &"+=")
-                        || str_eq(&two, &"-=")
-                        || str_eq(&two, &"*=")
-                        || str_eq(&two, &"/=")
-                        || str_eq(&two, &"%=")
-                        || str_eq(&two, &"&=")
-                        || str_eq(&two, &"|=")
-                        || str_eq(&two, &"^=")
-                        || str_eq(&two, &"<<")
-                        || str_eq(&two, &">>") {
+                    if bytes_at_eq(src, i, &"->")
+                        || bytes_at_eq(src, i, &"=>")
+                        || bytes_at_eq(src, i, &"==")
+                        || bytes_at_eq(src, i, &"!=")
+                        || bytes_at_eq(src, i, &"<=")
+                        || bytes_at_eq(src, i, &">=")
+                        || bytes_at_eq(src, i, &"&&")
+                        || bytes_at_eq(src, i, &"||")
+                        || bytes_at_eq(src, i, &"::")
+                        || bytes_at_eq(src, i, &"..")
+                        || bytes_at_eq(src, i, &"|>")
+                        || bytes_at_eq(src, i, &"+=")
+                        || bytes_at_eq(src, i, &"-=")
+                        || bytes_at_eq(src, i, &"*=")
+                        || bytes_at_eq(src, i, &"/=")
+                        || bytes_at_eq(src, i, &"%=")
+                        || bytes_at_eq(src, i, &"&=")
+                        || bytes_at_eq(src, i, &"|=")
+                        || bytes_at_eq(src, i, &"^=")
+                        || bytes_at_eq(src, i, &"<<")
+                        || bytes_at_eq(src, i, &">>") {
                         adv = 2;
                     }
                 }
@@ -14985,11 +15000,11 @@ fn meta_unescape_string(raw: &String) -> String {
                 out = out + char_string(cp);
                 i = j + 1;
             } else {
-                out = out + s.slice(i + 1, i + 2);
+                out = out + byte_string(s.byte_at(i + 1));
                 i = i + 2;
             }
         } else {
-            out = out + s.slice(i, i + 1);
+            out = out + byte_string(s.byte_at(i));
             i = i + 1;
         }
     }
@@ -15014,7 +15029,7 @@ fn meta_escape_string(s: &String) -> String {
         } else if b == 0 {
             out = out + "\\0";
         } else {
-            out = out + s.slice(i, i + 1);
+            out = out + byte_string(s.byte_at(i));
         }
         i = i + 1;
     }
@@ -16638,7 +16653,8 @@ fn mt_fstring(m: &mut Meta, tok: MTok,
     while i < n {
         let b: Int = raw.byte_at(i);
         if b == 92 && i + 1 < n {
-            result = result + raw.slice(i, i + 2);
+            result = result + byte_string(raw.byte_at(i))
+                + byte_string(raw.byte_at(i + 1));
             i = i + 2;
         } else if b == 123 && i + 1 < n
             && raw.byte_at(i + 1) == 123 {
@@ -16697,7 +16713,7 @@ fn mt_fstring(m: &mut Meta, tok: MTok,
             result = result + "}";
             i = j + 1;
         } else {
-            result = result + raw.slice(i, i + 1);
+            result = result + byte_string(raw.byte_at(i));
             i = i + 1;
         }
     }
@@ -20628,7 +20644,7 @@ fn lt_index_of(s: &String, needle: &String) -> Int {
     }
     var i: Int = 0;
     while i + needle.len() <= s.len() {
-        if str_eq(&s.slice(i, i + needle.len()), needle) {
+        if bytes_at_eq(&s, i, needle) {
             return i;
         }
         i = i + 1;
@@ -20642,11 +20658,11 @@ fn lt_replace_all(s: &String, from: &String,
     var i: Int = 0;
     while i < s.len() {
         if i + from.len() <= s.len()
-            && str_eq(&s.slice(i, i + from.len()), from) {
+            && bytes_at_eq(&s, i, from) {
             out = out + to;
             i = i + from.len();
         } else {
-            out = out + &s.slice(i, i + 1);
+            out = out + &byte_string(s.byte_at(i));
             i = i + 1;
         }
     }
@@ -20914,7 +20930,7 @@ fn lt_encode_type(t: &String) -> String {
         } else if b == 32 {
             // skip spaces
         } else {
-            out = out + &t.slice(i, i + 1);
+            out = out + &byte_string(t.byte_at(i));
         }
         i = i + 1;
     }
@@ -20932,8 +20948,7 @@ fn lt_generated_name(type_text: &String) -> String {
     var i: Int = 0;
     while i < type_text.len() {
         if i + 5 <= type_text.len()
-            && str_eq(&type_text.slice(i, i + 5),
-                      &"YevLt") {
+            && bytes_at_eq(&type_text, i, &"YevLt") {
             var j: Int = i;
             while j < type_text.len()
                 && (is_alnum(type_text.byte_at(j))
@@ -20944,7 +20959,7 @@ fn lt_generated_name(type_text: &String) -> String {
                 &type_text.slice(i, j));
             i = j;
         } else {
-            text = text + &type_text.slice(i, i + 1);
+            text = text + &byte_string(type_text.byte_at(i));
             i = i + 1;
         }
     }
@@ -21937,7 +21952,7 @@ fn lt_subst_type(text: &String, params: &List<String>,
             }
             i = j;
         } else {
-            out = out + &text.slice(i, i + 1);
+            out = out + &byte_string(text.byte_at(i));
             i = i + 1;
         }
     }
@@ -26087,8 +26102,7 @@ fn lt_pass_calls(toks: &List<MTok>) -> LtOut {
                         while ni < best_text.len() {
                             if best_text.byte_at(ni) != 32 {
                                 norm_best = norm_best
-                                    + &best_text.slice(
-                                        ni, ni + 1);
+                                    + &byte_string(best_text.byte_at(ni));
                             }
                             ni = ni + 1;
                         }
@@ -26096,8 +26110,7 @@ fn lt_pass_calls(toks: &List<MTok>) -> LtOut {
                         while ni < orig_text.len() {
                             if orig_text.byte_at(ni) != 32 {
                                 norm_orig = norm_orig
-                                    + &orig_text.slice(
-                                        ni, ni + 1);
+                                    + &byte_string(orig_text.byte_at(ni));
                             }
                             ni = ni + 1;
                         }
@@ -33969,8 +33982,7 @@ fn lt_dyn_ends(s: &String, suffix: &String) -> Bool {
     if s.len() < suffix.len() {
         return false;
     }
-    return str_eq(
-        &s.slice(s.len() - suffix.len(), s.len()), suffix);
+    return bytes_at_eq(s, s.len() - suffix.len(), suffix);
 }
 
 fn lt_dyn_match_back(toks: &List<MTok>,
@@ -34049,7 +34061,7 @@ fn lt_dyn_encode(args: &String) -> String {
     while i < args.len() {
         let b: Int = args.byte_at(i);
         if is_alnum(b) {
-            out = out + &args.slice(i, i + 1);
+            out = out + &byte_string(args.byte_at(i));
         } else {
             out = out + "_" + &int_to_string(b) + "_";
         }
@@ -34201,7 +34213,7 @@ fn lt_dyn_subst_sig(toks: &List<MTok>, d: &LtDecls,
             let word: String = ty.slice(i, j);
             if str_eq(&word, &"Self")
                 && j + 2 < ty.len()
-                && str_eq(&ty.slice(j, j + 2), &"::") {
+                && bytes_at_eq(&ty, j, &"::") {
                 var k: Int = j + 2;
                 while k < ty.len()
                     && is_alnum(ty.byte_at(k)) {
@@ -34241,7 +34253,7 @@ fn lt_dyn_subst_sig(toks: &List<MTok>, d: &LtDecls,
                 i = j;
             }
         } else {
-            out = out + &ty.slice(i, i + 1);
+            out = out + &byte_string(ty.byte_at(i));
             i = i + 1;
         }
     }
@@ -34279,7 +34291,7 @@ fn lt_dyn_excluded(toks: &List<MTok>, d: &LtDecls,
             var item: String = "";
             while j < ty.len()
                 && is_alnum(ty.byte_at(j)) {
-                item = item + &ty.slice(j, j + 1);
+                item = item + &byte_string(ty.byte_at(j));
                 j = j + 1;
             }
             if lt_dyn_assoc_ty(toks, trait_name, args,
@@ -34293,7 +34305,7 @@ fn lt_dyn_excluded(toks: &List<MTok>, d: &LtDecls,
             var item: String = "";
             while j < ty.len()
                 && is_alnum(ty.byte_at(j)) {
-                item = item + &ty.slice(j, j + 1);
+                item = item + &byte_string(ty.byte_at(j));
                 j = j + 1;
             }
             if lt_dyn_assoc_ty(toks, trait_name, args,
@@ -34544,7 +34556,7 @@ fn lt_dyn_rewrite_ty(ty: &String) -> String {
         var is_dyn: Bool = false;
         var dyn_at: Int = i;
         if i + 3 < ty.len()
-            && str_eq(&ty.slice(i, i + 3), &"dyn") {
+            && bytes_at_eq(&ty, i, &"dyn") {
             let nb: Int = ty.byte_at(i + 3);
             if nb >= 65 && nb <= 90 {
                 if i == 0 {
@@ -34560,7 +34572,7 @@ fn lt_dyn_rewrite_ty(ty: &String) -> String {
         if !is_dyn && i > 0
             && ty.byte_at(i - 1) == 38
             && i + 6 < ty.len()
-            && str_eq(&ty.slice(i, i + 6), &"mutdyn") {
+            && bytes_at_eq(&ty, i, &"mutdyn") {
             // Joined type text: `&mut dyn Trait`
             // arrives as `&mutdynTrait`.
             let nb: Int = ty.byte_at(i + 6);
@@ -34608,7 +34620,7 @@ fn lt_dyn_rewrite_ty(ty: &String) -> String {
                 + &lt_dyn_wrapper_name(&name, &targs);
             i = end;
         } else {
-            out = out + &ty.slice(i, i + 1);
+            out = out + &byte_string(ty.byte_at(i));
             i = i + 1;
         }
     }
@@ -37917,7 +37929,7 @@ fn lt_pass_array_dyn(toks: &List<MTok>) -> LtOut {
                     while fj < ftext.len()
                         && ftext.byte_at(fj) != 125 {
                         name_f = name_f
-                            + &ftext.slice(fj, fj + 1);
+                            + &byte_string(ftext.byte_at(fj));
                         fj = fj + 1;
                     }
                     let vty: String = lt_var_type(
@@ -42510,8 +42522,7 @@ fn lt_pass_stage5(toks: &List<MTok>) -> LtOut {
                                                        k)
                                                     <= 122)) {
                                         item = item
-                                            + &sig.slice(
-                                                  k, k + 1);
+                                            + &byte_string(sig.byte_at(k));
                                         k = k + 1;
                                     }
                                 }
@@ -47788,11 +47799,11 @@ fn pkg_toml_string(raw: &String) -> String {
                 } else if e == 114 {
                     out = out + "\r";
                 } else {
-                    out = out + &v.slice(i + 1, i + 2);
+                    out = out + &byte_string(v.byte_at(i + 1));
                 }
                 i = i + 2;
             } else {
-                out = out + &v.slice(i, i + 1);
+                out = out + &byte_string(v.byte_at(i));
                 i = i + 1;
             }
         }
@@ -48963,11 +48974,11 @@ fn pkg_json_string_at(text: &String, i: Int) -> PkgStr {
                     out = out + &pkg_utf8_encode(cp);
                 }
             } else {
-                out = out + &text.slice(j + 1, j + 2);
+                out = out + &byte_string(text.byte_at(j + 1));
                 j = j + 2;
             }
         } else {
-            out = out + &text.slice(j, j + 1);
+            out = out + &byte_string(text.byte_at(j));
             j = j + 1;
         }
     }
@@ -49036,7 +49047,7 @@ fn pkg_json_string_array(text: &String,
 
 fn pkg_hex_digit(v: Int) -> String {
     let digits: String = "0123456789abcdef";
-    return digits.slice(v, v + 1);
+    return byte_string(digits.byte_at(v));
 }
 
 fn pkg_fnv_hash(text: &String) -> String {
@@ -49313,7 +49324,7 @@ fn pkg_signature_policy(m: &Meta, signer: &String,
             token = "";
         } else {
             token = token
-                + &trusted_raw.slice(i, i + 1);
+                + &byte_string(trusted_raw.byte_at(i));
         }
         i = i + 1;
     }
@@ -49380,7 +49391,7 @@ fn pkg_lower(s: &String) -> String {
         if b >= 65 && b <= 90 {
             out = out + &pkg_utf8_encode(b + 32);
         } else {
-            out = out + &s.slice(i, i + 1);
+            out = out + &byte_string(s.byte_at(i));
         }
         i = i + 1;
     }
@@ -49697,7 +49708,7 @@ fn pkg_ed_reverse_bytes(data: &String) -> String {
     var pieces: List<String> = [];
     var i: Int = data.len() - 1;
     while i >= 0 {
-        pieces.push(data.slice(i, i + 1));
+        pieces.push(byte_string(data.byte_at(i)));
         i = i - 1;
     }
     return meta_join(&pieces);
@@ -50617,7 +50628,7 @@ fn pkg_url_encode(s: &String, keep_slash: Int) -> String {
             || b == 46 || b == 95 || b == 126
             || (keep_slash == 1 && b == 47);
         if unreserved {
-            out = out + &s.slice(i, i + 1);
+            out = out + &byte_string(s.byte_at(i));
         } else {
             out = out + "%";
             out = out + &pkg_hex_digit(b / 16);
@@ -50769,7 +50780,7 @@ fn pkg_dial_host(m: &Meta, host: &String) -> String {
                     token = "";
                 }
             } else {
-                token = token + &line.slice(j, j + 1);
+                token = token + &byte_string(line.byte_at(j));
             }
             j = j + 1;
         }
