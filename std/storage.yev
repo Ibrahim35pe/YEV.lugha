@@ -1662,20 +1662,80 @@ fn storage_parse_where(p: &mut SqlParser) -> Result<List<Condition>, StorageErro
     return Result::Ok(storage_copy_conditions(&conds));
 }
 
+// closure58-b: decode UTF-8 codepoints for LIKE, so
+// "_" matches one character as SQLite does -- the old
+// byte-wise match needed "__" for one Arabic letter
+// and "_" matched half of it. An invalid byte (bad
+// lead, missing continuation, overlong, surrogate,
+// past U+10FFFF) is one unit by itself, preserving
+// the old byte behaviour on non-UTF-8 text.
+fn storage_like_cps(s: &String) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        let b0 = s.byte_at(i);
+        var cp = b0;
+        var width = 1;
+        if b0 >= 194 && b0 <= 223 && i + 1 < s.len()
+            && s.byte_at(i + 1) >= 128
+            && s.byte_at(i + 1) <= 191 {
+            cp = (b0 & 31) * 64 + (s.byte_at(i + 1) & 63);
+            width = 2;
+        } else if b0 >= 224 && b0 <= 239 && i + 2 < s.len()
+            && s.byte_at(i + 1) >= 128
+            && s.byte_at(i + 1) <= 191
+            && s.byte_at(i + 2) >= 128
+            && s.byte_at(i + 2) <= 191 {
+            let v = (b0 & 15) * 4096
+                + (s.byte_at(i + 1) & 63) * 64
+                + (s.byte_at(i + 2) & 63);
+            if v >= 2048 && (v < 55296 || v > 57343) {
+                cp = v;
+                width = 3;
+            }
+        } else if b0 >= 240 && b0 <= 244 && i + 3 < s.len()
+            && s.byte_at(i + 1) >= 128
+            && s.byte_at(i + 1) <= 191
+            && s.byte_at(i + 2) >= 128
+            && s.byte_at(i + 2) <= 191
+            && s.byte_at(i + 3) >= 128
+            && s.byte_at(i + 3) <= 191 {
+            let v = (b0 & 7) * 262144
+                + (s.byte_at(i + 1) & 63) * 4096
+                + (s.byte_at(i + 2) & 63) * 64
+                + (s.byte_at(i + 3) & 63);
+            if v >= 65536 && v <= 1114111 {
+                cp = v;
+                width = 4;
+            }
+        }
+        // Tag invalid bytes so they cannot alias the
+        // codepoint with the same numeric value.
+        if width == 1 && b0 >= 128 {
+            cp = 1114112 + b0;
+        }
+        out.push(cp);
+        i = i + width;
+    }
+    return out;
+}
 fn storage_like_match(pattern: &String, text: &String) -> Bool {
-    // SQLite LIKE: % any run, _ one character (byte here;
-    // ASCII case-insensitive). Recursive with memo-free
-    // backtracking on the last %.
+    // SQLite LIKE: % any run, _ one character (codepoint
+    // here, closure58-b; ASCII case-insensitive).
+    // Recursive with memo-free backtracking on the
+    // last %.
+    let pat = storage_like_cps(pattern);
+    let txt = storage_like_cps(text);
     var px = 0;
     var tx = 0;
     var star_p = 0 - 1;
     var star_t = 0;
-    while tx < text.len() {
-        if px < pattern.len() && pattern.byte_at(px) == 37 {
+    while tx < txt.len() {
+        if px < pat.len() && pat[px] == 37 {
             star_p = px;
             star_t = tx;
             px = px + 1;
-        } else if px < pattern.len() && (pattern.byte_at(px) == 95 || storage_ascii_lower(pattern.byte_at(px)) == storage_ascii_lower(text.byte_at(tx))) {
+        } else if px < pat.len() && (pat[px] == 95 || storage_ascii_lower(pat[px]) == storage_ascii_lower(txt[tx])) {
             px = px + 1;
             tx = tx + 1;
         } else if star_p >= 0 {
@@ -1686,10 +1746,10 @@ fn storage_like_match(pattern: &String, text: &String) -> Bool {
             return false;
         }
     }
-    while px < pattern.len() && pattern.byte_at(px) == 37 {
+    while px < pat.len() && pat[px] == 37 {
         px = px + 1;
     }
-    return px == pattern.len();
+    return px == pat.len();
 }
 
 fn storage_ascii_lower(b: Int) -> Int {
@@ -2446,9 +2506,23 @@ fn storage_aggregate(item: &SelectItem, rows: &List<JoinedRow>) -> Result<Storag
                         // errors, we widen to float only
                         // when a float input appears.
                         if add > 0 && int_sum > 9223372036854775807 - add || add < 0 && int_sum < 0 - 9223372036854775807 - 1 - add {
-                            return Result::Err(storage_err_sql(&"integer overflow in SUM"));
+                            // closure58-b: AVG is the
+                            // exception -- SQLite's avg of
+                            // two INT_MAX values is the
+                            // float 9.223372036854776e18,
+                            // not an overflow error (only
+                            // SUM errors). Widen and keep
+                            // accumulating as float.
+                            if &item.kind == &"avg" {
+                                saw_float = true;
+                                float_sum = toFloat(int_sum)
+                                    + toFloat(add);
+                            } else {
+                                return Result::Err(storage_err_sql(&"integer overflow in SUM"));
+                            }
+                        } else {
+                            int_sum = int_sum + add;
                         }
-                        int_sum = int_sum + add;
                     } else {
                         float_sum = float_sum + toFloat(add);
                     }

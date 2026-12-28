@@ -1601,8 +1601,15 @@ fn sort_argsort_ints_fast(xs: &List<Int>) -> List<Int> {
 fn sort_argsort_strings_fast(xs: &List<String>) -> List<Int> {
     return sort_argsort_by(xs, sort_cmp_strings_asc);
 }
+fn sort_cmp_floats_total(a: &Float, b: &Float) -> Int {
+    return sort_float_total_compare(a, b);
+}
 fn sort_argsort_floats_fast(xs: &List<Float>) -> List<Int> {
-    return sort_argsort_by(xs, sort_cmp_floats_asc);
+    // closure59-b: total order, matching sort_argsort_floats;
+    // the NaN-last comparator put a -NaN (what 0.0/0.0
+    // produces) last here but first in the original, so the
+    // "fast" form was not the same argsort.
+    return sort_argsort_by(xs, sort_cmp_floats_total);
 }
 // Codepoint count of a UTF-8 string (invalid bytes count one
 // each, matching the regex unit's pseudo-codepoint rule).
@@ -1621,7 +1628,20 @@ fn sort_codepoint_len(s: &String) -> Int {
             && s.byte_at(i + 1) >= 128
             && s.byte_at(i + 1) <= 191
             && s.byte_at(i + 2) >= 128
-            && s.byte_at(i + 2) <= 191 {
+            && s.byte_at(i + 2) <= 191
+            // closure59-b: reject overlong forms and UTF-16
+            // surrogates; they counted as one codepoint
+            // instead of one per invalid byte, as documented
+            // above (and as std/glob and std/diff decode).
+            && ((b - 224) * 4096
+                + (s.byte_at(i + 1) - 128) * 64
+                + (s.byte_at(i + 2) - 128)) >= 2048
+            && (((b - 224) * 4096
+                + (s.byte_at(i + 1) - 128) * 64
+                + (s.byte_at(i + 2) - 128)) < 55296
+                || ((b - 224) * 4096
+                + (s.byte_at(i + 1) - 128) * 64
+                + (s.byte_at(i + 2) - 128)) > 57343) {
             i = i + 3;
         } else if b >= 240 && b <= 244 && i + 3 < s.len()
             && s.byte_at(i + 1) >= 128
@@ -1629,7 +1649,15 @@ fn sort_codepoint_len(s: &String) -> Int {
             && s.byte_at(i + 2) >= 128
             && s.byte_at(i + 2) <= 191
             && s.byte_at(i + 3) >= 128
-            && s.byte_at(i + 3) <= 191 {
+            && s.byte_at(i + 3) <= 191
+            && ((b - 240) * 262144
+                + (s.byte_at(i + 1) - 128) * 4096
+                + (s.byte_at(i + 2) - 128) * 64
+                + (s.byte_at(i + 3) - 128)) >= 65536
+            && ((b - 240) * 262144
+                + (s.byte_at(i + 1) - 128) * 4096
+                + (s.byte_at(i + 2) - 128) * 64
+                + (s.byte_at(i + 3) - 128)) <= 1114111 {
             i = i + 4;
         } else {
             i = i + 1;

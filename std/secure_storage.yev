@@ -343,12 +343,40 @@ fn sec_tag(vault: &SecVault, key: &String,
 
 // ---- lock state ----
 
+// closure58-b: clock arithmetic at Int extremes
+// trapped (last_activity INT_MIN vs now INT_MAX in the
+// idle check, lockout_until = now + delay at INT_MAX,
+// lockout_remaining across the full range). Compare
+// and add without ever forming an unrepresentable
+// difference or sum.
+fn sec_elapsed_gt(now: Int, since: Int, limit: Int) -> Bool {
+    // Is now - since > limit, for limit >= 0?
+    if now < since {
+        return false;
+    }
+    if since < 0 && now > 9223372036854775807 + since {
+        // The difference itself is past INT_MAX, hence
+        // past every limit that fits in an Int.
+        return true;
+    }
+    return now - since > limit;
+}
+fn sec_add_saturating(a: Int, b: Int) -> Int {
+    if b > 0 && a > 9223372036854775807 - b {
+        return 9223372036854775807;
+    }
+    if b < 0 && a < 0 - 9223372036854775807 - 1 - b {
+        return 0 - 9223372036854775807 - 1;
+    }
+    return a + b;
+}
 fn sec_is_unlocked(vault: &SecVault, now: Int) -> Bool {
     // A regressed clock (now before last activity) used to
     // satisfy the idle check with a negative difference and
     // report the vault unlocked in the past.
     return vault.unlocked && now >= vault.last_activity
-        && now - vault.last_activity <= SEC_UNLOCK_IDLE_SECONDS;
+        && !sec_elapsed_gt(now, vault.last_activity,
+            SEC_UNLOCK_IDLE_SECONDS);
 }
 // Adapter reports the OS unlock verdict. `verified` true opens
 // the vault; false counts toward escalating lockout. During
@@ -363,9 +391,13 @@ fn sec_unlock(vault: &mut SecVault, verified: Bool,
         // A failed (re-)authentication locks the vault now;
         // it used to stay unlocked through four failures.
         vault.unlocked = false;
-        vault.unlock_failures = vault.unlock_failures + 1;
+        if vault.unlock_failures < 9223372036854775807 {
+            vault.unlock_failures = vault.unlock_failures + 1;
+        }
         if vault.unlock_failures >= SEC_MAX_UNLOCK_FAILURES {
-            vault.lockout_count = vault.lockout_count + 1;
+            if vault.lockout_count < 9223372036854775807 {
+                vault.lockout_count = vault.lockout_count + 1;
+            }
             var delay = 60;
             var i = 1;
             // Capped loop: the count grows for the vault's
@@ -377,7 +409,7 @@ fn sec_unlock(vault: &mut SecVault, verified: Bool,
             if delay > 1800 {
                 delay = 1800;
             }
-            vault.lockout_until = now + delay;
+            vault.lockout_until = sec_add_saturating(now, delay);
             vault.unlock_failures = 0;
             vault.unlocked = false;
             return SEC_ERR_LOCKOUT;
@@ -399,6 +431,10 @@ fn sec_lockout_remaining(vault: &SecVault, now: Int) -> Int {
     if now >= vault.lockout_until {
         return 0;
     }
+    if now < 0
+        && vault.lockout_until > 9223372036854775807 + now {
+        return 9223372036854775807;
+    }
     return vault.lockout_until - now;
 }
 // Gate for secret operations: enforces idle auto-lock.
@@ -413,7 +449,8 @@ fn sec_require_unlocked(vault: &mut SecVault,
         vault.unlocked = false;
         return SEC_ERR_LOCKED;
     }
-    if now - vault.last_activity > SEC_UNLOCK_IDLE_SECONDS {
+    if sec_elapsed_gt(now, vault.last_activity,
+        SEC_UNLOCK_IDLE_SECONDS) {
         vault.unlocked = false;
         return SEC_ERR_LOCKED;
     }
@@ -1243,7 +1280,12 @@ fn sec_expiring_within(vault: &SecVault, now: Int,
     var i = 0;
     while i < vault.secrets.len() {
         let exp = vault.secrets[i].expires_at;
-        if exp != 0 && exp - now <= window_s { n = n + 1; }
+        // closure58-b: exp - now trapped at clock
+        // extremes (INT_MAX expiry vs INT_MIN now).
+        if exp != 0 && (exp <= now
+            || !sec_elapsed_gt(exp, now, window_s)) {
+            n = n + 1;
+        }
         i = i + 1;
     }
     return n;
@@ -1565,51 +1607,170 @@ fn sec_redacted_value(compartment: Int, key: &String,
     }
     return sec_copy(value);
 }
-// Redact "name=value" pairs inside a log line when the name
-// looks sensitive. Other text passes through unchanged; this
-// is a safety net for adapter logs, not a parser.
+// Redact sensitive assignments inside a log line.
+// closure58-b: only the bare "name=value" form was
+// covered, so the colon form ("password: hunter2"),
+// the spaced form ("password = hunter2"), the JSON
+// form ("\"password\":\"hunter2\"") and an
+// Authorization bearer/basic credential all rode
+// through unredacted (the leak docs/closure-logtest.md
+// named for this component's closure pass). All of
+// those forms redact now, preserving the line's own
+// punctuation; non-sensitive text passes through
+// unchanged. This is a safety net for adapter logs,
+// not a parser.
+fn sec_redact_word_byte(b: Int) -> Bool {
+    return (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+        || (b >= 48 && b <= 57) || b == 95 || b == 45;
+}
 fn sec_redact_log_line(line: &String) -> String {
     var out = "";
     var i = 0;
     while i < line.len() {
-        var word_end = i;
-        var scanning = true;
-        while scanning && word_end < line.len() {
-            let b = line.byte_at(word_end);
-            let word_byte = (b >= 97 && b <= 122)
-                || (b >= 65 && b <= 90)
-                || (b >= 48 && b <= 57) || b == 95 || b == 45;
-            if word_byte {
-                word_end = word_end + 1;
-            } else {
-                scanning = false;
-            }
+        // Optional opening quote (JSON keys), then a word.
+        var name_start = i;
+        var quoted = false;
+        if line.byte_at(i) == 34 || line.byte_at(i) == 39 {
+            quoted = true;
+            name_start = i + 1;
         }
-        if word_end > i && word_end < line.len()
-            && line.byte_at(word_end) == 61 {
-            let name = line.slice(i, word_end);
-            if sec_key_looks_sensitive(&name) {
-                out += name + "=[redacted]";
-                i = word_end + 1;
-                while i < line.len()
-                    && line.byte_at(i) > 32
-                    && line.byte_at(i) != 44
-                    && line.byte_at(i) != 59 {
-                    i = i + 1;
-                }
-            } else {
-                out += line.slice(i, word_end + 1);
-                i = word_end + 1;
-            }
-        } else if word_end > i {
-            out += line.slice(i, word_end);
-            i = word_end;
-        } else {
+        var word_end = name_start;
+        while word_end < line.len()
+            && sec_redact_word_byte(line.byte_at(word_end)) {
+            word_end = word_end + 1;
+        }
+        if word_end == name_start {
             out += line.slice(i, i + 1);
             i = i + 1;
+        } else {
+            let name = line.slice(name_start, word_end);
+            var j = word_end;
+            if quoted && j < line.len()
+                && line.byte_at(j) == line.byte_at(i) {
+                j = j + 1;
+            } else if quoted {
+                // A quote that does not close around the
+                // word is not a JSON key; emit it and
+                // rescan from the word.
+                out += line.slice(i, i + 1);
+                i = i + 1;
+                j = 0 - 1;
+            }
+            if j >= 0 {
+                // Skip spaces/tabs, then a separator.
+                var k = j;
+                while k < line.len()
+                    && (line.byte_at(k) == 32
+                        || line.byte_at(k) == 9) {
+                    k = k + 1;
+                }
+                let has_sep = k < line.len()
+                    && (line.byte_at(k) == 61
+                        || line.byte_at(k) == 58);
+                // A scheme word (Bearer/Basic) carries
+                // its credential as the next token, with
+                // no separator of its own.
+                let lowered = sec_lower(&name);
+                let is_scheme = lowered == "bearer"
+                    || lowered == "basic";
+                if has_sep && sec_key_looks_sensitive(&name) {
+                    var v = k + 1;
+                    while v < line.len()
+                        && (line.byte_at(v) == 32
+                            || line.byte_at(v) == 9) {
+                        v = v + 1;
+                    }
+                    if v < line.len()
+                        && (line.byte_at(v) == 34
+                            || line.byte_at(v) == 39) {
+                        // Keep the value's quotes:
+                        // "password":"[redacted]".
+                        out += line.slice(i, v + 1)
+                            + "[redacted]";
+                    } else {
+                        out += line.slice(i, v) + "[redacted]";
+                    }
+                    i = sec_redact_skip_value(line, v);
+                } else if is_scheme && !has_sep {
+                    var v = word_end;
+                    while v < line.len()
+                        && (line.byte_at(v) == 32
+                            || line.byte_at(v) == 9) {
+                        v = v + 1;
+                    }
+                    // Only a credential-length token is
+                    // redacted, so "bearer of news" and a
+                    // trailing scheme word stay readable.
+                    var token_end = v;
+                    while token_end < line.len()
+                        && line.byte_at(token_end) > 32
+                        && line.byte_at(token_end) != 44
+                        && line.byte_at(token_end) != 59 {
+                        token_end = token_end + 1;
+                    }
+                    if token_end - v >= 4 {
+                        out += line.slice(i, v) + "[redacted]";
+                        i = token_end;
+                    } else {
+                        out += line.slice(i, word_end);
+                        i = word_end;
+                    }
+                } else {
+                    out += line.slice(i, word_end);
+                    i = word_end;
+                }
+            }
         }
     }
     return out;
+}
+// Skip one assignment value starting at v; returns the
+// index just past it. A quoted value keeps its closing
+// quote for the caller to emit as ordinary text. An
+// unquoted Bearer/Basic value also consumes the
+// credential token after it ("Authorization: Bearer
+// <token>" must not stop at the scheme word).
+fn sec_redact_skip_value(line: &String, v: Int) -> Int {
+    if v >= line.len() {
+        return v;
+    }
+    let first = line.byte_at(v);
+    if first == 34 || first == 39 {
+        var i = v + 1;
+        while i < line.len() && line.byte_at(i) != first {
+            if line.byte_at(i) == 92 && i + 1 < line.len() {
+                i = i + 1;
+            }
+            i = i + 1;
+        }
+        return i;
+    }
+    var i = v;
+    while i < line.len() && line.byte_at(i) > 32
+        && line.byte_at(i) != 44 && line.byte_at(i) != 59
+        && line.byte_at(i) != 125 && line.byte_at(i) != 93 {
+        i = i + 1;
+    }
+    let word = sec_lower(&line.slice(v, i));
+    if word == "bearer" || word == "basic" {
+        var j = i;
+        while j < line.len()
+            && (line.byte_at(j) == 32
+                || line.byte_at(j) == 9) {
+            j = j + 1;
+        }
+        var token_end = j;
+        while token_end < line.len()
+            && line.byte_at(token_end) > 32
+            && line.byte_at(token_end) != 44
+            && line.byte_at(token_end) != 59 {
+            token_end = token_end + 1;
+        }
+        if token_end - j >= 4 {
+            return token_end;
+        }
+    }
+    return i;
 }
 
 // ---- typed settings (SharedPreferences/DataStore parity) ----
@@ -1816,11 +1977,14 @@ fn sec_secret_needs_rotation(vault: &mut SecVault,
         return true;
     }
     if max_age_seconds > 0
-        && now - meta.created_at > max_age_seconds {
+        && sec_elapsed_gt(now, meta.created_at,
+            max_age_seconds) {
         return true;
     }
     if warn_window_seconds >= 0 && meta.expires_at != 0
-        && meta.expires_at - now <= warn_window_seconds {
+        && (meta.expires_at <= now
+            || !sec_elapsed_gt(meta.expires_at, now,
+                warn_window_seconds)) {
         return true;
     }
     return false;

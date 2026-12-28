@@ -26,6 +26,51 @@
 
 import "gfx.yev";
 
+// closure58-b: geometry arithmetic saturates instead
+// of trapping on absurd coordinates/sizes (a slider
+// tapped at x=INT_MAX, a virtual list whose item
+// heights sum past INT_MAX, layout after an
+// INT_MAX-wide widget). Ordinary geometry is exact.
+fn ui_sat_add(a: Int, b: Int) -> Int {
+    if b > 0 && a > 9223372036854775807 - b {
+        return 9223372036854775807;
+    }
+    if b < 0 && a < 0 - 9223372036854775807 - 1 - b {
+        return 0 - 9223372036854775807 - 1;
+    }
+    return a + b;
+}
+fn ui_sat_sub(a: Int, b: Int) -> Int {
+    if b < 0 && a > 9223372036854775807 + b {
+        return 9223372036854775807;
+    }
+    if b > 0 && a < 0 - 9223372036854775807 - 1 + b {
+        return 0 - 9223372036854775807 - 1;
+    }
+    return a - b;
+}
+fn ui_sat_mul(a: Int, b: Int) -> Int {
+    if a == 0 || b == 0 {
+        return 0;
+    }
+    if a > 0 && b > 0 && a > 9223372036854775807 / b {
+        return 9223372036854775807;
+    }
+    if a < 0 && b < 0
+        && a < 9223372036854775807 / b {
+        return 9223372036854775807;
+    }
+    if a > 0 && b < 0
+        && b < (0 - 9223372036854775807 - 1) / a {
+        return 0 - 9223372036854775807 - 1;
+    }
+    if a < 0 && b > 0
+        && a < (0 - 9223372036854775807 - 1) / b {
+        return 0 - 9223372036854775807 - 1;
+    }
+    return a * b;
+}
+
 // Widget kinds.
 const UI_PANEL: Int = 1;
 const UI_LABEL: Int = 2;
@@ -622,7 +667,7 @@ fn ui_layout_hbox(app: &mut UiApp, ids: &List<Int>, x: Int, y: Int,
         if at >= 0 && app.widgets[at].visible {
             app.widgets[at].x = cx;
             app.widgets[at].y = y;
-            cx = cx + app.widgets[at].w + gap;
+            cx = ui_sat_add(ui_sat_add(cx, app.widgets[at].w), gap);
         }
         i = i + 1;
     }
@@ -636,7 +681,7 @@ fn ui_layout_vbox(app: &mut UiApp, ids: &List<Int>, x: Int, y: Int,
         if at >= 0 && app.widgets[at].visible {
             app.widgets[at].x = x;
             app.widgets[at].y = cy;
-            cy = cy + app.widgets[at].h + gap;
+            cy = ui_sat_add(ui_sat_add(cy, app.widgets[at].h), gap);
         }
         i = i + 1;
     }
@@ -655,8 +700,12 @@ fn ui_layout_grid(app: &mut UiApp, ids: &List<Int>, x: Int, y: Int,
     while i < ids.len() {
         let at = ui_index(app, ids[i]);
         if at >= 0 && app.widgets[at].visible {
-            app.widgets[at].x = x + (slot % cols) * (cell_w + gap);
-            app.widgets[at].y = y + (slot / cols) * (cell_h + gap);
+            app.widgets[at].x = ui_sat_add(x,
+                ui_sat_mul(slot % cols,
+                    ui_sat_add(cell_w, gap)));
+            app.widgets[at].y = ui_sat_add(y,
+                ui_sat_mul(slot / cols,
+                    ui_sat_add(cell_h, gap)));
             slot = slot + 1;
         }
         i = i + 1;
@@ -667,10 +716,12 @@ fn ui_center_widget(app: &mut UiApp, id: Int, rx: Int, ry: Int,
                     rw: Int, rh: Int) -> Unit {
     let at = ui_index(app, id);
     if at >= 0 {
-        app.widgets[at].x = rx
-            + gfx_div_round(rw - app.widgets[at].w, 2);
-        app.widgets[at].y = ry
-            + gfx_div_round(rh - app.widgets[at].h, 2);
+        app.widgets[at].x = ui_sat_add(rx,
+            gfx_div_round(
+                ui_sat_sub(rw, app.widgets[at].w), 2));
+        app.widgets[at].y = ui_sat_add(ry,
+            gfx_div_round(
+                ui_sat_sub(rh, app.widgets[at].h), 2));
     }
 }
 
@@ -816,11 +867,29 @@ fn ui_slider_set_from_x(app: &mut UiApp, id: Int, x: Int) -> Unit {
         r = 0;
     }
     let travel = app.widgets[at].w - 2 * r - 1;
-    var v = if travel > 0 {
-        gfx_div_round((x - app.widgets[at].x - r) * 100, travel)
-    } else {
-        0
-    };
+    // closure58-b: (x - widget.x - r) * 100 trapped for
+    // a tap far past the track; clamp the offset to
+    // the track first (the value clamps to 0..100
+    // either way).
+    var dx = ui_sat_sub(ui_sat_sub(x, app.widgets[at].x), r);
+    if dx < 0 {
+        dx = 0;
+    }
+    if travel > 0 && dx > travel {
+        dx = travel;
+    }
+    var v = 0;
+    if travel > 0 {
+        if dx > 92233720368547758 {
+            // dx/travel as a percentage without dx*100.
+            v = dx / (travel / 100 + 1);
+            if v > 100 {
+                v = 100;
+            }
+        } else {
+            v = gfx_div_round(dx * 100, travel);
+        }
+    }
     if v < 0 {
         v = 0;
     }
@@ -869,10 +938,12 @@ fn ui_activate(app: &mut UiApp, id: Int) -> Unit {
 fn ui_dropdown_list_y(app: &UiApp, at: Int, count: Int) -> Int {
     let y = app.widgets[at].y;
     let h = app.widgets[at].h;
-    if y + h + count * h > app.h && y - count * h >= 0 {
-        return y - count * h;
+    let list_h = ui_sat_mul(count, h);
+    if ui_sat_add(ui_sat_add(y, h), list_h) > app.h
+        && ui_sat_sub(y, list_h) >= 0 {
+        return ui_sat_sub(y, list_h);
     }
-    return y + h;
+    return ui_sat_add(y, h);
 }
 // (dropdown id, option index) at a point, or (-1, -1).
 // Open options are hit-testable (closure54-c): they were
@@ -886,12 +957,14 @@ fn ui_dropdown_option_at(app: &UiApp, x: Int, y: Int) -> (Int, Int) {
             && ui_effectively_visible(app, i)
             && ui_effectively_enabled(app, i)
             && x >= app.widgets[i].x
-            && x < app.widgets[i].x + app.widgets[i].w {
+            && x < ui_sat_add(app.widgets[i].x,
+                app.widgets[i].w) {
             let count = ui_dropdown_options(
                 app, app.widgets[i].id).len();
             let list_y = ui_dropdown_list_y(app, i, count);
             if y >= list_y
-                && y < list_y + count * app.widgets[i].h
+                && y < ui_sat_add(list_y,
+                    ui_sat_mul(count, app.widgets[i].h))
                 && app.widgets[i].h > 0 {
                 return (app.widgets[i].id,
                         (y - list_y) / app.widgets[i].h);
@@ -1656,7 +1729,12 @@ fn ui_wrap_text(text: &String, max_chars: Int) -> List<String> {
     var i = 0;
     while i <= cps.len() {
         var word_end = i;
-        while word_end < cps.len() && cps[word_end] != 32
+        // Tab and Unicode break spaces separate words too
+        // (closure58-c): only ASCII space did, so a tab or
+        // em space glued words and the wrap hard-split
+        // mid-word ("hello\two" / "rld").
+        while word_end < cps.len()
+            && !gfx_is_break_space(cps[word_end])
             && cps[word_end] != 10 && cps[word_end] != 13 {
             word_end = word_end + 1;
         }
@@ -1759,8 +1837,9 @@ fn ui_cps_to_string(cps: &List<Int>) -> String {
 fn ui_mirror_rtl(app: &mut UiApp) -> Unit {
     var i = 0;
     while i < app.widgets.len() {
-        app.widgets[i].x = app.w - app.widgets[i].x
-            - app.widgets[i].w;
+        app.widgets[i].x = ui_sat_sub(
+            ui_sat_sub(app.w, app.widgets[i].x),
+            app.widgets[i].w);
         i = i + 1;
     }
 }
@@ -1924,7 +2003,7 @@ fn ui_vlist_rebuild(vl: &mut UiVirtualList) -> Unit {
         if vl.heights[i] < 1 {
             vl.heights[i] = 1;
         }
-        offsets.push(offsets[i] + vl.heights[i]);
+        offsets.push(ui_sat_add(offsets[i], vl.heights[i]));
         i = i + 1;
     }
     vl.offsets = offsets;
@@ -1975,7 +2054,7 @@ fn ui_vlist_max_scroll(vl: &UiVirtualList) -> Int {
     if total <= vl.viewport_h {
         return 0;
     }
-    return total - vl.viewport_h;
+    return ui_sat_sub(total, vl.viewport_h);
 }
 fn ui_vlist_set_viewport(vl: &mut UiVirtualList,
                          viewport_h: Int) -> Unit {
@@ -1998,13 +2077,14 @@ fn ui_vlist_set_scroll(vl: &mut UiVirtualList,
 }
 fn ui_vlist_scroll_by(vl: &mut UiVirtualList,
                       delta: Int) -> Int {
-    return ui_vlist_set_scroll(vl, vl.scroll + delta);
+    return ui_vlist_set_scroll(
+        vl, ui_sat_add(vl.scroll, delta));
 }
 fn ui_vlist_page_down(vl: &mut UiVirtualList) -> Int {
     return ui_vlist_scroll_by(vl, vl.viewport_h);
 }
 fn ui_vlist_page_up(vl: &mut UiVirtualList) -> Int {
-    return ui_vlist_scroll_by(vl, 0 - vl.viewport_h);
+    return ui_vlist_scroll_by(vl, ui_sat_sub(0, vl.viewport_h));
 }
 fn ui_vlist_item_top(vl: &UiVirtualList, index: Int) -> Int {
     if index < 0 || index >= vl.heights.len() {
@@ -2053,7 +2133,7 @@ fn ui_vlist_last_visible(vl: &UiVirtualList) -> Int {
     if vl.heights.len() == 0 || vl.viewport_h <= 0 {
         return 0 - 1;
     }
-    let bottom = vl.scroll + vl.viewport_h - 1;
+    let bottom = ui_sat_sub(ui_sat_add(vl.scroll, vl.viewport_h), 1);
     let at = ui_vlist_index_at(vl, bottom);
     if at >= 0 {
         return at;
@@ -2067,11 +2147,12 @@ fn ui_vlist_window(vl: &UiVirtualList) -> (Int, Int) {
     if first < 0 {
         return (0 - 1, 0 - 1);
     }
-    var start = first - vl.overscan;
+    var start = ui_sat_sub(first, vl.overscan);
     if start < 0 {
         start = 0;
     }
-    var end = ui_vlist_last_visible(vl) + vl.overscan;
+    var end = ui_sat_add(ui_vlist_last_visible(vl),
+        vl.overscan);
     if end >= vl.heights.len() {
         end = vl.heights.len() - 1;
     }
@@ -2093,19 +2174,19 @@ fn ui_vlist_ensure_visible(vl: &mut UiVirtualList, index: Int,
         return 0 - 1;
     }
     let top = vl.offsets[index];
-    let bottom = top + vl.heights[index];
+    let bottom = ui_sat_add(top, vl.heights[index]);
     var target = vl.scroll;
     if align == UI_ALIGN_START {
         target = top;
     } else if align == UI_ALIGN_END {
-        target = bottom - vl.viewport_h;
+        target = ui_sat_sub(bottom, vl.viewport_h);
     } else if align == UI_ALIGN_CENTER {
-        target = top + vl.heights[index] / 2 - vl.viewport_h / 2;
+        target = ui_sat_sub(ui_sat_add(top, vl.heights[index] / 2), vl.viewport_h / 2);
     } else {
         if top < vl.scroll {
             target = top;
-        } else if bottom > vl.scroll + vl.viewport_h {
-            target = bottom - vl.viewport_h;
+        } else if bottom > ui_sat_add(vl.scroll, vl.viewport_h) {
+            target = ui_sat_sub(bottom, vl.viewport_h);
             if vl.heights[index] > vl.viewport_h {
                 target = top;
             }
@@ -2120,7 +2201,26 @@ fn ui_vlist_scroll_fraction(vl: &UiVirtualList) -> Int {
     if max_scroll <= 0 {
         return 0;
     }
-    return vl.scroll * 1000 / max_scroll;
+    // closure58-b: scroll * 1000 trapped once the
+    // scrollable range passed INT_MAX/1000; scale both
+    // sides down (per-mille precision is kept for any
+    // range a scrollbar can meaningfully show).
+    var numer = vl.scroll;
+    var denom = max_scroll;
+    if numer < 0 {
+        numer = 0;
+    }
+    if numer > denom {
+        numer = denom;
+    }
+    while numer > 9000000000000000 {
+        numer = numer / 1000;
+        denom = denom / 1000;
+    }
+    if denom <= 0 {
+        return 1000;
+    }
+    return numer * 1000 / denom;
 }
 fn ui_vlist_set_fraction(vl: &mut UiVirtualList,
                          per_mille: Int) -> Int {
@@ -2131,8 +2231,13 @@ fn ui_vlist_set_fraction(vl: &mut UiVirtualList,
     if clamped > 1000 {
         clamped = 1000;
     }
+    // closure58-b: max_scroll * per_mille trapped for
+    // a huge scrollable range; split the product.
+    let max_scroll = ui_vlist_max_scroll(vl);
+    let whole = max_scroll / 1000 * clamped;
+    let rest = max_scroll % 1000 * clamped / 1000;
     return ui_vlist_set_scroll(
-        vl, ui_vlist_max_scroll(vl) * clamped / 1000);
+        vl, ui_sat_add(whole, rest));
 }
 // Change one item's height. When the item is entirely above the
 // viewport the scroll shifts by the same delta, so the visible
@@ -2146,13 +2251,13 @@ fn ui_vlist_set_height(vl: &mut UiVirtualList, index: Int,
     if new_height < 1 {
         new_height = 1;
     }
-    let delta = new_height - vl.heights[index];
-    let above = vl.offsets[index] + vl.heights[index]
-        <= vl.scroll;
+    let delta = ui_sat_sub(new_height, vl.heights[index]);
+    let above = ui_sat_add(vl.offsets[index],
+        vl.heights[index]) <= vl.scroll;
     vl.heights[index] = new_height;
     ui_vlist_rebuild(vl);
     if above && delta != 0 {
-        ui_vlist_set_scroll(vl, vl.scroll + delta);
+        ui_vlist_scroll_by(vl, delta);
     }
     return true;
 }
@@ -2183,7 +2288,7 @@ fn ui_vlist_insert(vl: &mut UiVirtualList, index: Int,
     vl.heights = next;
     ui_vlist_rebuild(vl);
     if above {
-        ui_vlist_set_scroll(vl, vl.scroll + new_height);
+        ui_vlist_scroll_by(vl, new_height);
     }
     return true;
 }
@@ -2193,7 +2298,7 @@ fn ui_vlist_remove(vl: &mut UiVirtualList, index: Int) -> Bool {
         return false;
     }
     let removed_h = vl.heights[index];
-    let above = vl.offsets[index] + removed_h <= vl.scroll;
+    let above = ui_sat_add(vl.offsets[index], removed_h) <= vl.scroll;
     var next: List<Int> = [];
     var i = 0;
     while i < vl.heights.len() {
@@ -2205,7 +2310,7 @@ fn ui_vlist_remove(vl: &mut UiVirtualList, index: Int) -> Bool {
     vl.heights = next;
     ui_vlist_rebuild(vl);
     if above {
-        ui_vlist_set_scroll(vl, vl.scroll - removed_h);
+        ui_vlist_scroll_by(vl, ui_sat_sub(0, removed_h));
     }
     return true;
 }

@@ -216,6 +216,20 @@ fn sec_text(list: &List<Int>) -> String {
     return hash_bytes_to_string(list);
 }
 
+// closure58-b: a hand-forged Bytes with out-of-range
+// elements was truncated by byte_string, so hash([256])
+// equalled hash([0]) and hash([-1]) equalled hash([255])
+// -- std/io.yev promises a hand-mutated out-of-range
+// element is a typed error, not a truncated byte.
+// Entry points that funnel through sec_hash_list /
+// sec_hmac_list (hash, hmac, hkdf, pbkdf2, scrypt and
+// the password hashes built on them) are covered by
+// the checks there; shake and argon2id read their
+// inputs directly and check here too.
+fn sec_bytes_valid(list: &List<Int>) -> Bool {
+    return crypto_bytes_valid(list);
+}
+
 fn sec_algo_name(algorithm: &String) -> String {
     // Case-insensitive, separators ignored: "SHA-256",
     // "sha256" and "Sha_256" are the same algorithm name.
@@ -236,6 +250,9 @@ fn sec_algo_name(algorithm: &String) -> String {
 
 // ---------- hash / hmac ----------
 fn sec_hash_list(data: &List<Int>, algorithm: &String) -> Result<List<Int>, SecurityError> {
+    if !sec_bytes_valid(data) {
+        return Result::Err(SecurityError::InvalidInput("byte out of range"));
+    }
     let name = sec_algo_name(algorithm);
     let text = sec_text(data);
     if name == "sha224" {
@@ -316,6 +333,9 @@ fn sec_block_size(name: &String) -> Int {
 }
 
 fn sec_hmac_list(data: &List<Int>, key: &List<Int>, algorithm: &String) -> Result<List<Int>, SecurityError> {
+    if !sec_bytes_valid(data) || !sec_bytes_valid(key) {
+        return Result::Err(SecurityError::InvalidInput("byte out of range"));
+    }
     let name = sec_algo_name(algorithm);
     let block = sec_block_size(&name);
     if block == 0 {
@@ -367,6 +387,9 @@ fn hmac(data: &Bytes, key: &Bytes, algorithm: &String) -> Result<Bytes, Security
 // SHAKE128 / SHAKE256 XOFs with explicit output length
 // 1..1048576.
 fn shake128(data: &Bytes, out_len: Int) -> Result<Bytes, SecurityError> {
+    if !sec_bytes_valid(&sec_list(data)) {
+        return Result::Err(SecurityError::InvalidInput("byte out of range"));
+    }
     match shake128_digest(&sec_text(&sec_list(data)), out_len) {
         Some(digest) => {
             return Result::Ok(sec_bytes(&digest));
@@ -379,6 +402,9 @@ fn shake128(data: &Bytes, out_len: Int) -> Result<Bytes, SecurityError> {
 }
 
 fn shake256(data: &Bytes, out_len: Int) -> Result<Bytes, SecurityError> {
+    if !sec_bytes_valid(&sec_list(data)) {
+        return Result::Err(SecurityError::InvalidInput("byte out of range"));
+    }
     match shake256_digest(&sec_text(&sec_list(data)), out_len) {
         Some(digest) => {
             return Result::Ok(sec_bytes(&digest));
@@ -641,6 +667,10 @@ fn verify(data: &Bytes, signature: &Bytes, public_key: &Bytes) -> Result<Bool, S
 // signatures are non-malleable; verification accepts both
 // s and n - s, as standard verifiers do.
 fn sign_ecdsa_p256(data: &Bytes, private_key: &Bytes) -> Result<Bytes, SecurityError> {
+    if !sec_bytes_valid(&sec_list(data))
+        || !sec_bytes_valid(&sec_list(private_key)) {
+        return Result::Err(SecurityError::InvalidInput("byte out of range"));
+    }
     let scalar = match p256_private_from_bytes(&sec_list(private_key)) {
         Some(value) => value,
         None => {
@@ -677,6 +707,11 @@ fn sign_ecdsa_p256(data: &Bytes, private_key: &Bytes) -> Result<Bytes, SecurityE
 }
 
 fn verify_ecdsa_p256(data: &Bytes, signature: &Bytes, public_key: &Bytes) -> Result<Bool, SecurityError> {
+    if !sec_bytes_valid(&sec_list(data))
+        || !sec_bytes_valid(&sec_list(signature))
+        || !sec_bytes_valid(&sec_list(public_key)) {
+        return Result::Err(SecurityError::InvalidInput("byte out of range"));
+    }
     if public_key.data.len() != 65 || public_key.data[0] != 4 {
         return Result::Err(SecurityError::InvalidKey("p256 public key must be 65-byte uncompressed point"));
     }
@@ -1514,6 +1549,9 @@ fn secureStore_put(store: &mut SecureStore, key: &String, value: &Bytes) -> Resu
     if value.data.len() > 1048576 {
         return Result::Err(SecurityError::InvalidInput("store value too large"));
     }
+    if !sec_bytes_valid(&sec_list(value)) {
+        return Result::Err(SecurityError::InvalidInput("byte out of range"));
+    }
     let index = sec_store_index(store, key);
     if index < 0 && store.keys.len() >= 10000 {
         return Result::Err(SecurityError::InvalidInput("store entry limit reached"));
@@ -1841,6 +1879,10 @@ fn sec_words_to_bytes(words: &List<Int>) -> List<Int> {
 }
 
 fn argon2id(password: &Bytes, salt: &Bytes, memory_kib: Int, passes: Int, lanes: Int, length: Int) -> Result<Bytes, SecurityError> {
+    if !sec_bytes_valid(&sec_list(password))
+        || !sec_bytes_valid(&sec_list(salt)) {
+        return Result::Err(SecurityError::InvalidInput("byte out of range"));
+    }
     if lanes < 1 || lanes > 16 || passes < 1 || passes > 10 || memory_kib < 8 * lanes || memory_kib > 262144 || salt.data.len() < 8 || salt.data.len() > 64 || length < 16 || length > 64 {
         return Result::Err(SecurityError::InvalidInput("argon2id parameters out of range"));
     }
