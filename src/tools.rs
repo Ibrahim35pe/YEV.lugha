@@ -511,9 +511,9 @@ fn block_is_pure(b: &Block) -> bool {
 }
 
 /// A pattern that matches every value of its type, as far
-/// as syntax alone can tell (variant payloads are bindings
-/// only, so `Some(v)` covers every `Some` but is not a
-/// catch-all for the whole `Option`).
+/// as syntax alone can tell (`Some(v)` covers every `Some`
+/// but is not a catch-all for the whole `Option`, and
+/// `Some(3)` covers neither).
 fn pattern_is_catch_all(p: &Pattern) -> bool {
     match p {
         Pattern::Wildcard | Pattern::Binding(_) => true,
@@ -620,7 +620,17 @@ fn pattern_dup_key(p: &Pattern) -> Option<String> {
         Pattern::Literal(LitPat::Bool(b)) => Some(format!("bool:{b}")),
         Pattern::Literal(LitPat::Num(v)) => Some(format!("num:{}", v.render())),
         Pattern::Literal(LitPat::Int(n)) => Some(format!("int:{n}")),
-        Pattern::Variant(name, _) => Some(format!("variant:{name}")),
+        Pattern::Variant(name, subs) => {
+            // Closure59-a: `Some(3)` and `Some(4)` are not
+            // duplicates; only an all-binding payload
+            // covers the whole variant.
+            if subs.iter().all(pattern_is_catch_all) {
+                Some(format!("variant:{name}"))
+            } else {
+                let keys: Option<Vec<String>> = subs.iter().map(pattern_dup_key).collect();
+                keys.map(|keys| format!("variant:{name}({})", keys.join(",")))
+            }
+        }
         Pattern::Tuple(parts) => {
             let keys: Option<Vec<String>> = parts.iter().map(pattern_dup_key).collect();
             keys.map(|keys| format!("tuple:({})", keys.join(",")))
@@ -660,6 +670,11 @@ fn pattern_covered(
         _ => {
             if let Some(iv) = pattern_int_interval(p) {
                 if interval_covered_by_union(intervals, iv) {
+                    return true;
+                }
+            }
+            if let Pattern::Variant(name, _) = p {
+                if dup_keys.contains(&format!("variant:{name}")) {
                     return true;
                 }
             }

@@ -1459,6 +1459,55 @@ impl Parser {
             && matches!(self.peek_at(2), Tok::LBrace | Tok::Lt)
     }
 
+    /// Closure58-a: one or more annotations followed by a
+    /// local function declaration (`@must_use fn f() ...`,
+    /// `@deprecated("x") pure fn f() ...`). Annotations on a
+    /// local function used to be a parse error ("expected
+    /// expression, found `@`"), although the same
+    /// annotations work on a top-level function and on a
+    /// method. Scans past `@name` / `@name(args)` groups
+    /// (arguments are identifiers or string literals, so a
+    /// parenthesis-depth scan is exact) and then applies
+    /// the same declaration-start test as the unannotated
+    /// local-function forms.
+    fn at_annotated_local_fn(&self) -> bool {
+        let mut i = 0usize;
+        while *self.peek_at(i) == Tok::At {
+            i += 1;
+            if !matches!(self.peek_at(i), Tok::Ident(_)) {
+                return false;
+            }
+            i += 1;
+            if *self.peek_at(i) == Tok::LParen {
+                let mut depth = 0usize;
+                loop {
+                    match self.peek_at(i) {
+                        Tok::LParen => depth += 1,
+                        Tok::RParen => {
+                            depth -= 1;
+                            if depth == 0 {
+                                i += 1;
+                                break;
+                            }
+                        }
+                        Tok::Eof => return false,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            }
+        }
+        if i == 0 {
+            return false;
+        }
+        while matches!(self.peek_at(i), Tok::Ident(n)
+            if matches!(n.as_str(), "pure" | "inline" | "noinline" | "tailrec" | "static" | "generator" | "lazy"))
+        {
+            i += 1;
+        }
+        matches!(self.peek_at(i), Tok::Fn | Tok::Async)
+    }
+
     /// `abstract class` / `final class` / `sealed class` at item
     /// position (the modifiers are contextual identifiers).
     fn at_class_decl(&self) -> bool {
@@ -2867,7 +2916,7 @@ impl Parser {
                                 Arm {
                                     pattern: Pattern::Variant(
                                         "Ok".to_string(),
-                                        vec!["$sent".to_string()],
+                                        Pattern::bindings(vec!["$sent".to_string()]),
                                     ),
                                     guard: None,
                                     body: ArmBody::Expr(ex(ExprKind::Bool(true), mspan)),
@@ -2876,7 +2925,7 @@ impl Parser {
                                 Arm {
                                     pattern: Pattern::Variant(
                                         "Err".to_string(),
-                                        vec!["$rejected".to_string()],
+                                        Pattern::bindings(vec!["$rejected".to_string()]),
                                     ),
                                     guard: None,
                                     body: ArmBody::Expr(ex(ExprKind::Bool(false), mspan)),
@@ -2955,7 +3004,7 @@ impl Parser {
                                     Arm {
                                         pattern: Pattern::Variant(
                                             "Ok".to_string(),
-                                            vec!["$sent".to_string()],
+                                            Pattern::bindings(vec!["$sent".to_string()]),
                                         ),
                                         guard: None,
                                         body: ArmBody::Block(Block {
@@ -2971,7 +3020,9 @@ impl Parser {
                                                         Arm {
                                                             pattern: Pattern::Variant(
                                                                 "Some".to_string(),
-                                                                vec!["$value".to_string()],
+                                                                Pattern::bindings(vec![
+                                                                    "$value".to_string()
+                                                                ]),
                                                             ),
                                                             guard: None,
                                                             body: ArmBody::Block(Block {
@@ -3009,7 +3060,7 @@ impl Parser {
                                     Arm {
                                         pattern: Pattern::Variant(
                                             "Err".to_string(),
-                                            vec!["$rejected".to_string()],
+                                            Pattern::bindings(vec!["$rejected".to_string()]),
                                         ),
                                         guard: None,
                                         body: ArmBody::Block(Block {
@@ -3126,7 +3177,7 @@ impl Parser {
                             Arm {
                                 pattern: Pattern::Variant(
                                     "Ok".to_string(),
-                                    vec!["$sent".to_string()],
+                                    Pattern::bindings(vec!["$sent".to_string()]),
                                 ),
                                 guard: None,
                                 body: ArmBody::Expr(ex(ExprKind::Bool(true), mspan)),
@@ -3135,7 +3186,7 @@ impl Parser {
                             Arm {
                                 pattern: Pattern::Variant(
                                     "Err".to_string(),
-                                    vec!["$rejected".to_string()],
+                                    Pattern::bindings(vec!["$rejected".to_string()]),
                                 ),
                                 guard: None,
                                 body: ArmBody::Expr(ex(ExprKind::Bool(false), mspan)),
@@ -3219,7 +3270,7 @@ impl Parser {
                                     Arm {
                                         pattern: Pattern::Variant(
                                             "Ok".to_string(),
-                                            vec!["$sent".to_string()],
+                                            Pattern::bindings(vec!["$sent".to_string()]),
                                         ),
                                         guard: None,
                                         body: ArmBody::Block(Block {
@@ -3240,7 +3291,7 @@ impl Parser {
                                     Arm {
                                         pattern: Pattern::Variant(
                                             "Err".to_string(),
-                                            vec!["$rejected".to_string()],
+                                            Pattern::bindings(vec!["$rejected".to_string()]),
                                         ),
                                         guard: None,
                                         body: ArmBody::Block(Block {
@@ -3285,7 +3336,7 @@ impl Parser {
                                     Arm {
                                         pattern: Pattern::Variant(
                                             "Ok".to_string(),
-                                            vec!["$sent".to_string()],
+                                            Pattern::bindings(vec!["$sent".to_string()]),
                                         ),
                                         guard: None,
                                         body: ArmBody::Block(Block {
@@ -3306,7 +3357,7 @@ impl Parser {
                                     Arm {
                                         pattern: Pattern::Variant(
                                             "Err".to_string(),
-                                            vec!["$rejected".to_string()],
+                                            Pattern::bindings(vec!["$rejected".to_string()]),
                                         ),
                                         guard: None,
                                         body: ArmBody::Block(Block {
@@ -3371,7 +3422,7 @@ impl Parser {
                                             Arm {
                                                 pattern: Pattern::Variant(
                                                     "Ok".to_string(),
-                                                    vec!["$ok".to_string()],
+                                                    Pattern::bindings(vec!["$ok".to_string()]),
                                                 ),
                                                 guard: None,
                                                 body: ArmBody::Block(Block {
@@ -3384,7 +3435,9 @@ impl Parser {
                                             Arm {
                                                 pattern: Pattern::Variant(
                                                     "Err".to_string(),
-                                                    vec!["$rejected".to_string()],
+                                                    Pattern::bindings(
+                                                        vec!["$rejected".to_string()],
+                                                    ),
                                                 ),
                                                 guard: None,
                                                 body: ArmBody::Block(Block {
@@ -3782,7 +3835,10 @@ impl Parser {
                 ]
             };
             arms.push(Arm {
-                pattern: Pattern::Variant(format!("$msg${}", method.name), bindings),
+                pattern: Pattern::Variant(
+                    format!("$msg${}", method.name),
+                    Pattern::bindings(bindings),
+                ),
                 guard: None,
                 body: ArmBody::Block(Block {
                     stmts: arm_stmts,
@@ -3822,7 +3878,10 @@ impl Parser {
                 ))]
             };
             close_arms.push(Arm {
-                pattern: Pattern::Variant(format!("$msg${}", method.name), bindings),
+                pattern: Pattern::Variant(
+                    format!("$msg${}", method.name),
+                    Pattern::bindings(bindings),
+                ),
                 guard: None,
                 body: ArmBody::Block(Block {
                     stmts: arm_stmts,
@@ -3948,7 +4007,7 @@ impl Parser {
                                             Arm {
                                                 pattern: Pattern::Variant(
                                                     "Some".to_string(),
-                                                    vec!["$msg".to_string()],
+                                                    Pattern::bindings(vec!["$msg".to_string()]),
                                                 ),
                                                 guard: None,
                                                 body: ArmBody::Block(Block {
@@ -4059,7 +4118,9 @@ impl Parser {
                                                     Arm {
                                                         pattern: Pattern::Variant(
                                                             "Some".to_string(),
-                                                            vec!["$queued".to_string()],
+                                                            Pattern::bindings(vec![
+                                                                "$queued".to_string()
+                                                            ]),
                                                         ),
                                                         guard: None,
                                                         body: ArmBody::Block(Block {
@@ -6724,11 +6785,29 @@ impl Parser {
             // `lazy generator fn`); only plain `fn`/`async
             // fn` used to be recognised in a block, so the
             // modifier forms were parse errors.
+            // Closure58-a: annotations on a local function
+            // (`@must_use fn`, `@deprecated("x") fn`,
+            // `@allow(deprecated) fn`) parse and enforce
+            // exactly as on a top-level function; they used
+            // to be "expected expression, found `@`". An
+            // annotation before anything else in a block
+            // gets that diagnostic by name instead.
+            if *self.peek() == Tok::At {
+                if self.at_annotated_local_fn() {
+                    let anns = self.parse_annotations()?;
+                    return self.finish_local_fn(stmts, anns);
+                }
+                return Err(Diagnostic::new(
+                    self.span(),
+                    "E205",
+                    "annotations inside a block can only annotate a local function declaration",
+                ));
+            }
             if self.at_fn_modifier_decl()
                 || self.at_generator_decl()
                 || self.at_lazy_generator_decl()
             {
-                return self.finish_local_fn(stmts);
+                return self.finish_local_fn(stmts, Vec::new());
             }
             match self.peek() {
                 Tok::Let | Tok::Var => {
@@ -6812,7 +6891,7 @@ impl Parser {
                     stmts.push(self.parse_guard()?);
                 }
                 Tok::Fn | Tok::Async => {
-                    return self.finish_local_fn(stmts);
+                    return self.finish_local_fn(stmts, Vec::new());
                 }
                 _ => {
                     // `label: while/for/loop ...` names a loop for
@@ -7140,8 +7219,20 @@ impl Parser {
         let span = self.bump().span; // `guard`
         self.bump(); // `let`
         self.meta_expanded = true;
-        let (name, _) = self.ident()?;
-        self.expect(&Tok::Eq, "`=` after `guard let` name")?;
+        // Closure59-a: `guard let` takes a full pattern
+        // (`guard let Option::Some(Option::Some(v)) = o
+        // else { … }`), not only a plain name. A plain
+        // name keeps the historical Option-unwrap meaning
+        // and the source-preserving node; a compound
+        // pattern desugars to the same continuation match
+        // as pattern `let … else` (the formatter prints
+        // that match, which is idempotent).
+        let pattern = self.parse_pattern()?;
+        let plain_name = match &pattern {
+            Pattern::Binding(name) => Some(name.clone()),
+            _ => None,
+        };
+        self.expect(&Tok::Eq, "`=` after `guard let` pattern")?;
         let scrutinee = self.parse_expr()?;
         self.expect(&Tok::Else, "`else` after `guard let` value")?;
         let els = self.parse_block()?;
@@ -7154,19 +7245,21 @@ impl Parser {
             ));
         }
         if self.preserve_source {
-            stmts.push(Stmt::GuardLet {
-                name,
-                // Record the end so a trailing comment
-                // after the else block stays trailing
-                // (closure23 round 2: it moved to a
-                // leading line on the second format).
-                span: span.with_end(self.prev_span()),
-                value: scrutinee,
-                els,
-            });
-            let (rest_stmts, rest_tail) = self.parse_block_contents()?;
-            stmts.extend(rest_stmts);
-            return Ok((stmts, rest_tail));
+            if let Some(name) = plain_name.clone() {
+                stmts.push(Stmt::GuardLet {
+                    name,
+                    // Record the end so a trailing comment
+                    // after the else block stays trailing
+                    // (closure23 round 2: it moved to a
+                    // leading line on the second format).
+                    span: span.with_end(self.prev_span()),
+                    value: scrutinee,
+                    els,
+                });
+                let (rest_stmts, rest_tail) = self.parse_block_contents()?;
+                stmts.extend(rest_stmts);
+                return Ok((stmts, rest_tail));
+            }
         }
         if self.let_pattern_depth >= 64 {
             return Err(Diagnostic::new(
@@ -7184,7 +7277,12 @@ impl Parser {
                 Box::new(scrutinee),
                 vec![
                     Arm {
-                        pattern: Pattern::Variant("Some".to_string(), vec![name]),
+                        pattern: match plain_name {
+                            Some(name) => {
+                                Pattern::Variant("Some".to_string(), Pattern::bindings(vec![name]))
+                            }
+                            None => pattern,
+                        },
                         guard: None,
                         body: ArmBody::Block(Block {
                             stmts: rest_stmts,
@@ -7225,9 +7323,13 @@ impl Parser {
     /// they resolve by parameter types and a duplicate
     /// signature is diagnosed, instead of the last
     /// declaration silently winning every call.
-    fn finish_local_fn(&mut self, mut stmts: Vec<Stmt>) -> PResult<(Vec<Stmt>, Option<Box<Expr>>)> {
+    fn finish_local_fn(
+        &mut self,
+        mut stmts: Vec<Stmt>,
+        anns: Vec<Annotation>,
+    ) -> PResult<(Vec<Stmt>, Option<Box<Expr>>)> {
         self.meta_expanded = true;
-        let (mut decl, meta, mut extra) = self.parse_fn(None, Vec::new(), false)?;
+        let (mut decl, meta, mut extra) = self.parse_fn(None, anns, false)?;
         if self.preserve_source {
             stmts.push(Stmt::LocalFn(Box::new(decl)));
             let (rest_stmts, rest_tail) = self.parse_block_contents()?;
@@ -9817,20 +9919,27 @@ impl Parser {
                 let head_is_type =
                     qualified || name.chars().next().is_some_and(|c| c.is_uppercase());
                 if self.eat(&Tok::LParen) {
-                    let mut bindings = Vec::new();
-                    loop {
-                        if self.eat(&Tok::Underscore) {
-                            bindings.push("_".to_string());
-                        } else {
-                            let (b, _) = self.ident()?;
-                            bindings.push(b);
-                        }
-                        if !self.eat(&Tok::Comma) {
-                            break;
+                    // Closure59-a: a payload is a full
+                    // sub-pattern, like tuple/struct fields:
+                    // `Some(Some(v))`, `Some(3)`,
+                    // `Ok(Point { x, .. })`, `Some(1..=9)`.
+                    // It used to accept only a binding name
+                    // or `_`, so nesting a variant pattern
+                    // was a parse error.
+                    let mut subs = Vec::new();
+                    if *self.peek() != Tok::RParen {
+                        loop {
+                            subs.push(self.parse_pattern()?);
+                            if !self.eat(&Tok::Comma) {
+                                break;
+                            }
+                            if *self.peek() == Tok::RParen {
+                                break;
+                            }
                         }
                     }
                     self.expect(&Tok::RParen, "`)`")?;
-                    Ok(Pattern::Variant(name, bindings))
+                    Ok(Pattern::Variant(name, subs))
                 } else if head_is_type && *self.peek() == Tok::LBrace {
                     // Struct pattern: `Point { x, y: py, .. }`.
                     self.bump(); // `{`
@@ -12043,7 +12152,7 @@ fn gen_transform_stmt(
                             Arm {
                                 pattern: Pattern::Variant(
                                     "Ok".to_string(),
-                                    vec!["$sent".to_string()],
+                                    Pattern::bindings(vec!["$sent".to_string()]),
                                 ),
                                 guard: None,
                                 body: ArmBody::Block(Block {
@@ -12056,7 +12165,7 @@ fn gen_transform_stmt(
                             Arm {
                                 pattern: Pattern::Variant(
                                     "Err".to_string(),
-                                    vec!["$rejected".to_string()],
+                                    Pattern::bindings(vec!["$rejected".to_string()]),
                                 ),
                                 guard: None,
                                 body: ArmBody::Block(Block {
@@ -12627,7 +12736,10 @@ fn option_match_expr(scrut: Expr, some: Expr, none: Expr, span: Span) -> Expr {
             Box::new(scrut),
             vec![
                 Arm {
-                    pattern: Pattern::Variant("Some".to_string(), vec![bind.to_string()]),
+                    pattern: Pattern::Variant(
+                        "Some".to_string(),
+                        Pattern::bindings(vec![bind.to_string()]),
+                    ),
                     guard: None,
                     body: ArmBody::Expr(some),
                     span,
@@ -12812,7 +12924,10 @@ fn debug_value(value: Expr, ty: &TypeExpr, span: Span, what: &str, depth: usize)
                     Box::new(value),
                     vec![
                         Arm {
-                            pattern: Pattern::Variant("Some".to_string(), vec![v_name.clone()]),
+                            pattern: Pattern::Variant(
+                                "Some".to_string(),
+                                Pattern::bindings(vec![v_name.clone()]),
+                            ),
                             guard: None,
                             body: ArmBody::Expr(some),
                             span,
@@ -12946,7 +13061,10 @@ fn debug_value(value: Expr, ty: &TypeExpr, span: Span, what: &str, depth: usize)
             let ok_debug = debug_value(name_ex(&v_name, span), ok, span, what, depth + 1)?;
             let err_debug = debug_value(name_ex(&v_name, span), err, span, what, depth + 1)?;
             let arm = |variant: &str, rendered: Expr| Arm {
-                pattern: Pattern::Variant(variant.to_string(), vec![v_name.clone()]),
+                pattern: Pattern::Variant(
+                    variant.to_string(),
+                    Pattern::bindings(vec![v_name.clone()]),
+                ),
                 guard: None,
                 body: ArmBody::Expr(concat_ex(
                     vec![
@@ -13030,7 +13148,10 @@ fn eq_value(
                     Box::new(b),
                     vec![
                         Arm {
-                            pattern: Pattern::Variant("Some".to_string(), vec![b_name.clone()]),
+                            pattern: Pattern::Variant(
+                                "Some".to_string(),
+                                Pattern::bindings(vec![b_name.clone()]),
+                            ),
                             guard: None,
                             body: ArmBody::Expr(inner_eq),
                             span,
@@ -13070,7 +13191,10 @@ fn eq_value(
                     Box::new(a),
                     vec![
                         Arm {
-                            pattern: Pattern::Variant("Some".to_string(), vec![a_name.clone()]),
+                            pattern: Pattern::Variant(
+                                "Some".to_string(),
+                                Pattern::bindings(vec![a_name.clone()]),
+                            ),
                             guard: None,
                             body: ArmBody::Expr(some_arm),
                             span,
@@ -13216,7 +13340,10 @@ fn eq_value(
             )?;
             let b_again = b.clone();
             let arm = |variant: &str, other: Expr, rendered: Expr| Arm {
-                pattern: Pattern::Variant(variant.to_string(), vec![a_name.clone()]),
+                pattern: Pattern::Variant(
+                    variant.to_string(),
+                    Pattern::bindings(vec![a_name.clone()]),
+                ),
                 guard: None,
                 body: ArmBody::Expr(ex(
                     ExprKind::Match(
@@ -13225,7 +13352,7 @@ fn eq_value(
                             Arm {
                                 pattern: Pattern::Variant(
                                     variant.to_string(),
-                                    vec![b_name.clone()],
+                                    Pattern::bindings(vec![b_name.clone()]),
                                 ),
                                 guard: None,
                                 body: ArmBody::Expr(rendered),
@@ -13405,7 +13532,10 @@ fn clone_value(value: Expr, ty: &TypeExpr, span: Span, what: &str, depth: usize)
                     Box::new(value),
                     vec![
                         Arm {
-                            pattern: Pattern::Variant("Some".to_string(), vec![v_name.clone()]),
+                            pattern: Pattern::Variant(
+                                "Some".to_string(),
+                                Pattern::bindings(vec![v_name.clone()]),
+                            ),
                             guard: None,
                             body: ArmBody::Expr(call_ex(
                                 ex(
@@ -13453,7 +13583,10 @@ fn clone_value(value: Expr, ty: &TypeExpr, span: Span, what: &str, depth: usize)
             let ok_clone = clone_value(name_ex(&v_name, span), ok, span, what, depth + 1)?;
             let err_clone = clone_value(name_ex(&v_name, span), err, span, what, depth + 1)?;
             let arm = |variant: &str, payload: Expr| Arm {
-                pattern: Pattern::Variant(variant.to_string(), vec![v_name.clone()]),
+                pattern: Pattern::Variant(
+                    variant.to_string(),
+                    Pattern::bindings(vec![v_name.clone()]),
+                ),
                 guard: None,
                 body: ArmBody::Expr(call_ex(
                     ex(
@@ -13846,7 +13979,7 @@ fn data_encode_expr(
                                         Arm {
                                             pattern: Pattern::Variant(
                                                 "Some".to_string(),
-                                                vec![bind.clone()],
+                                                Pattern::bindings(vec![bind.clone()]),
                                             ),
                                             guard: None,
                                             body: ArmBody::Expr(call_ex(
@@ -13907,7 +14040,10 @@ fn data_encode_expr(
                     Box::new(value),
                     vec![
                         Arm {
-                            pattern: Pattern::Variant("Some".to_string(), vec![bind]),
+                            pattern: Pattern::Variant(
+                                "Some".to_string(),
+                                Pattern::bindings(vec![bind]),
+                            ),
                             guard: None,
                             body: ArmBody::Expr(some),
                             span,
@@ -14555,7 +14691,10 @@ fn data_derive_struct(decl: &StructDecl, derive: &str, span: Span) -> PResult<It
                             Box::new(name_ex(&raw, span)),
                             vec![
                                 Arm {
-                                    pattern: Pattern::Variant("Some".to_string(), vec![bind]),
+                                    pattern: Pattern::Variant(
+                                        "Some".to_string(),
+                                        Pattern::bindings(vec![bind]),
+                                    ),
                                     guard: None,
                                     body: ArmBody::Expr(data_ok_ty_ex(
                                         call_ex(
@@ -14632,7 +14771,7 @@ fn data_derive_struct(decl: &StructDecl, derive: &str, span: Span) -> PResult<It
                         Arm {
                             pattern: Pattern::Variant(
                                 "Ok".to_string(),
-                                vec![format!("$ok{}", counter)],
+                                Pattern::bindings(vec![format!("$ok{}", counter)]),
                             ),
                             guard: None,
                             body: ArmBody::Expr(name_ex(&format!("$ok{}", counter), span)),
@@ -14641,7 +14780,7 @@ fn data_derive_struct(decl: &StructDecl, derive: &str, span: Span) -> PResult<It
                         Arm {
                             pattern: Pattern::Variant(
                                 "Err".to_string(),
-                                vec![format!("$err{}", counter)],
+                                Pattern::bindings(vec![format!("$err{}", counter)]),
                             ),
                             guard: None,
                             body: ArmBody::Block(Block {
@@ -14833,7 +14972,7 @@ fn data_derive_enum(decl: &EnumDecl, derive: &str, span: Span) -> PResult<Item> 
                 )
             };
             arms.push(Arm {
-                pattern: Pattern::Variant(vname.clone(), binds),
+                pattern: Pattern::Variant(vname.clone(), Pattern::bindings(binds)),
                 guard: None,
                 body: ArmBody::Expr(body),
                 span,
@@ -15289,7 +15428,7 @@ fn derive_items_enum(decl: &EnumDecl, anns: &[Annotation]) -> PResult<Vec<Item>>
                         concat_ex(parts, span)
                     };
                     arms.push(Arm {
-                        pattern: Pattern::Variant(vname.clone(), binds),
+                        pattern: Pattern::Variant(vname.clone(), Pattern::bindings(binds)),
                         guard: None,
                         body: ArmBody::Expr(body),
                         span,
@@ -15329,7 +15468,7 @@ fn derive_items_enum(decl: &EnumDecl, anns: &[Annotation]) -> PResult<Vec<Item>>
                                 Arm {
                                     pattern: Pattern::Variant(
                                         vname.clone(),
-                                        bindings(payload, "b"),
+                                        Pattern::bindings(bindings(payload, "b")),
                                     ),
                                     guard: None,
                                     body: ArmBody::Expr(cmp),
@@ -15346,7 +15485,7 @@ fn derive_items_enum(decl: &EnumDecl, anns: &[Annotation]) -> PResult<Vec<Item>>
                         span,
                     );
                     arms.push(Arm {
-                        pattern: Pattern::Variant(vname.clone(), binds),
+                        pattern: Pattern::Variant(vname.clone(), Pattern::bindings(binds)),
                         guard: None,
                         body: ArmBody::Expr(inner),
                         span,
@@ -15396,7 +15535,7 @@ fn derive_items_enum(decl: &EnumDecl, anns: &[Annotation]) -> PResult<Vec<Item>>
                         span,
                     );
                     arms.push(Arm {
-                        pattern: Pattern::Variant(vname.clone(), binds),
+                        pattern: Pattern::Variant(vname.clone(), Pattern::bindings(binds)),
                         guard: None,
                         body: ArmBody::Expr(body),
                         span,
@@ -16156,11 +16295,9 @@ fn collect_pattern_bindings(pattern: &Pattern, out: &mut Vec<String>) {
                 out.push(name.clone());
             }
         }
-        Pattern::Variant(_, binds) => {
-            for bind in binds {
-                if bind != "_" && !out.contains(bind) {
-                    out.push(bind.clone());
-                }
+        Pattern::Variant(_, subs) => {
+            for sub in subs {
+                collect_pattern_bindings(sub, out);
             }
         }
         Pattern::Tuple(pats) | Pattern::Or(pats) => {
@@ -16190,11 +16327,9 @@ fn rename_pattern(pattern: &mut Pattern, subst: &mut Subst) {
                 *name = fresh;
             }
         }
-        Pattern::Variant(_, binds) => {
-            for bind in binds {
-                if let Some(fresh) = subst.renamed(bind) {
-                    *bind = fresh;
-                }
+        Pattern::Variant(_, subs) => {
+            for sub in subs {
+                rename_pattern(sub, subst);
             }
         }
         Pattern::Tuple(pats) | Pattern::Or(pats) => {
