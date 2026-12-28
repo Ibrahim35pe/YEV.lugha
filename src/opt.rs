@@ -855,6 +855,35 @@ fn const_int_value(c: &Const) -> Option<i128> {
     }
 }
 
+/// Closure50-a: a constant's value *as* `ty`. Internal
+/// lowering reuses plain `Int` constants as words of wider
+/// or unsigned values (e.g. the low word of an Int128
+/// literal is a `ConstInt(-5)` feeding a `UInt64` borrow
+/// comparison); reading that as the signed value -5 folded
+/// `0u64 < 2^64 - 5` to false and miscompiled
+/// `0i128 - 18446744073709551611i128` under `--opt` (it
+/// printed 5). Reinterpret the bit pattern at `ty`'s width
+/// and signedness. Typed constants already carry their
+/// value and pass through unchanged.
+fn const_value_for(c: &Const, ty: &Type) -> Option<i128> {
+    let v = const_int_value(c)?;
+    if *ty == Type::Char {
+        return Some(v);
+    }
+    let bits = ty.int_bits()?;
+    if bits >= 128 {
+        return Some(v);
+    }
+    let mask: i128 = (1i128 << bits) - 1;
+    let u = v & mask;
+    let (_, max) = ty.int_range()?;
+    if ty.is_signed_int() && u > max {
+        Some(u - (mask + 1))
+    } else {
+        Some(u)
+    }
+}
+
 /// Checked integer arithmetic in i128, range-checked against
 /// `ty`. Returns the result value, or None when the operation
 /// would trap (overflow, division by zero, shift out of range)
@@ -950,7 +979,10 @@ fn fold_bin(op: BinOp, a: &Const, b: &Const, operand_ty: &Type) -> Option<Inst> 
     // Integer and Char operands: fold with the operand type's
     // own width/signedness (Char only compares).
     if operand_ty.is_integer() || *operand_ty == Type::Char {
-        let (x, y) = (const_int_value(a)?, const_int_value(b)?);
+        let (x, y) = (
+            const_value_for(a, operand_ty)?,
+            const_value_for(b, operand_ty)?,
+        );
         if let Some(v) = fold_cmp(op, x.cmp(&y)) {
             return Some(Inst::ConstBool(0, v));
         }
@@ -1044,7 +1076,7 @@ fn fold_convert(c: &Const, from: &Type, to: &Type) -> Option<Inst> {
         };
     }
     // Integer/Char source.
-    if let Some(v) = const_int_value(c) {
+    if let Some(v) = const_value_for(c, from) {
         if to.is_integer() {
             let (min, max) = to.int_range()?;
             if v < min || v > max {
@@ -1114,7 +1146,7 @@ fn fold_constants(f: &mut YirFn) -> usize {
             },
             Inst::BinWrap(t, op, a, b, ty) => match (consts.get(a), consts.get(b)) {
                 (Some(x), Some(y)) => {
-                    let (x, y) = (const_int_value(x), const_int_value(y));
+                    let (x, y) = (const_value_for(x, ty), const_value_for(y, ty));
                     match (x, y) {
                         (Some(x), Some(y)) => {
                             let raw = match op {
@@ -1146,7 +1178,7 @@ fn fold_constants(f: &mut YirFn) -> usize {
                 _ => None,
             },
             Inst::BinOverflow(t, op, a, b, ty) => match (consts.get(a), consts.get(b)) {
-                (Some(x), Some(y)) => match (const_int_value(x), const_int_value(y)) {
+                (Some(x), Some(y)) => match (const_value_for(x, ty), const_value_for(y, ty)) {
                     (Some(x), Some(y)) => fold_int_bin(*op, x, y, ty)
                         .map_or(Some(Inst::ConstBool(*t, true)), |_| {
                             Some(Inst::ConstBool(*t, false))

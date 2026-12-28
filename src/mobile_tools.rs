@@ -1833,7 +1833,27 @@ fn sensitive_notification(line: &str) -> bool {
     SENSITIVE.iter().any(|word| lower.contains(word))
 }
 
+// closure50-d: both collectors below recursed through
+// path.is_dir(), which follows symlinks, with no depth
+// bound: a symlinked directory cycle in a project (or a
+// generated tree) hung the build forever / overflowed
+// the stack. Symlinked directories are not descended
+// into (their targets are scanned where they really
+// live), and depth is capped like find_files already was.
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_dir())
+        .unwrap_or(false)
+}
+
 fn collect_source_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    collect_source_files_depth(dir, 32, out);
+}
+
+fn collect_source_files_depth(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth == 0 {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -1844,9 +1864,9 @@ fn collect_source_files(dir: &Path, out: &mut Vec<PathBuf>) {
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
-        if path.is_dir() {
+        if is_real_dir(&path) {
             if !matches!(name.as_str(), ".git" | "build" | "target" | "mobile") {
-                collect_source_files(&path, out);
+                collect_source_files_depth(&path, depth - 1, out);
             }
         } else if name.ends_with(".yev") || name == "yev.toml" {
             out.push(path);
@@ -3960,14 +3980,21 @@ fn run_tool(
 }
 
 fn collect_files(dir: &Path, extensions: &[&str], out: &mut Vec<PathBuf>) {
+    collect_files_depth(dir, extensions, 32, out);
+}
+
+fn collect_files_depth(dir: &Path, extensions: &[&str], depth: usize, out: &mut Vec<PathBuf>) {
+    if depth == 0 {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
     paths.sort();
     for path in paths {
-        if path.is_dir() {
-            collect_files(&path, extensions, out);
+        if is_real_dir(&path) {
+            collect_files_depth(&path, extensions, depth - 1, out);
         } else if extensions.iter().any(|ext| {
             path.extension()
                 .map(|e| e.to_string_lossy().eq_ignore_ascii_case(ext))
@@ -5787,6 +5814,26 @@ mod tests {
                 "missing {want} in {names:?}"
             );
         }
+    }
+
+    #[test]
+    fn collectors_do_not_follow_symlink_cycles() {
+        // closure50-d: a symlinked dir pointing at its own
+        // parent used to recurse forever in both collectors.
+        let base = std::env::temp_dir().join(format!("yev-collect-cycle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        std::fs::write(base.join("sub/main.yev"), "fn main() {}").unwrap();
+        std::fs::write(base.join("sub/A.java"), "class A {}").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&base, base.join("sub/loop")).unwrap();
+        let mut sources = Vec::new();
+        collect_source_files(&base, &mut sources);
+        assert_eq!(sources.len(), 1, "{sources:?}");
+        let mut java = Vec::new();
+        collect_files(&base, &["java"], &mut java);
+        assert_eq!(java.len(), 1, "{java:?}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
