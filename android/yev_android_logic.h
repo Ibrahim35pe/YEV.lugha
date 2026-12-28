@@ -1661,6 +1661,22 @@ static inline int64_t yev_sensor_milli(float value) {
     return (int64_t)(v * 1000.0 + (v >= 0 ? 0.5 : -0.5));
 }
 
+/* Sensor rate-limit gate (closure56-d). ASensorEvent
+ * timestamps are monotonic-since-boot nanoseconds, but
+ * a sensor hub reset / clock epoch change can move
+ * them backwards; the bridge's old inline check
+ * (now - last < 150 ms) then dropped every event until
+ * the new epoch caught up with the old timestamp --
+ * sensors silently dead for up to the device uptime.
+ * A backwards timestamp is a new epoch: accept it and
+ * rebase. last == 0 means no accepted event yet. */
+static inline int yev_sensor_rate_ok(int64_t last_ns,
+                                     int64_t now_ns) {
+    if (last_ns == 0) return 1;
+    if (now_ns < last_ns) return 1;
+    return now_ns - last_ns >= 150000000LL;
+}
+
 /* Bridge-thread poll timeout (closure49-d, backlog
  * closure50-d). Dirty with a window renders on the next
  * loop pass, so polling first only added up to 250 ms to a
@@ -1773,8 +1789,13 @@ static inline int yev_px_to_dp(int px, int density_milli) {
         return (int)(((int64_t)px * 1000 + density_milli / 2) /
                      density_milli);
     }
-    return -(int)(((int64_t)-px * 1000 + density_milli / 2) /
-                  density_milli);
+    /* closure56-d: -px was computed in int first, so
+     * px == INT_MIN overflowed (UB) before the cast;
+     * the negation of the quotient also stays in
+     * int64 (INT_MIN at density 1000 is -2147483648,
+     * whose positive form does not fit int). */
+    return (int)(-(((-(int64_t)px) * 1000 +
+                     density_milli / 2) / density_milli));
 }
 
 /* Effective render density (milli) for a capped frame:

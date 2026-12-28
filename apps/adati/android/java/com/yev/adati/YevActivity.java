@@ -67,6 +67,9 @@ public class YevActivity extends NativeActivity {
         System.loadLibrary("yev");
     }
 
+    // Must match the request code the C bridge passes to
+    // requestPermissions (yev_android_bridge.c).
+    private static final int REQUEST_NOTIFICATION = 1001;
     private static final int REQUEST_IMPORT = 2001;
     private static final int REQUEST_EXPORT = 2002;
     // SAF import cap: mirrors YEV_FILE_MAX_BYTES in
@@ -261,6 +264,15 @@ public class YevActivity extends NativeActivity {
         super.onRequestPermissionsResult(requestCode,
                                          permissions,
                                          grantResults);
+        // closure56-d: the request code was not checked,
+        // so any other permission request's result was
+        // forwarded as the notification-permission
+        // outcome, consuming the pending request and
+        // fabricating a grant/denial the user never gave
+        // for notifications.
+        if (requestCode != REQUEST_NOTIFICATION) {
+            return;
+        }
         // Classification is the hardware-session policy
         // mirror (YevSessionPolicy, host-tested): granted /
         // denied-with-rationale / denied-forever; an empty
