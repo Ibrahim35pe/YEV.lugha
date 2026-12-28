@@ -174,6 +174,23 @@ static inline int yev_sens_period_us(int period_ms,
     return us;
 }
 
+/* closure60-d: sanitise the app's wanted-sensor mask to
+ * the std types that exist (1..13). refresh_sensors
+ * trusted the raw mask: a mask with only unknown bits
+ * (or a negative value) started the sensor thread,
+ * enabled nothing, reported no status, and the
+ * same-mask early return then treated that dead thread
+ * as live forever. */
+static inline int yev_sens_wanted_mask(int wanted) {
+    int mask = 0;
+    for (int std_type = 1; std_type <= 13; std_type++) {
+        if (wanted & (1 << std_type)) {
+            mask |= 1 << std_type;
+        }
+    }
+    return mask;
+}
+
 /* ASENSOR_STATUS_* -> std SENS_ACCURACY_*. */
 static inline int yev_sens_accuracy(int asensor_status) {
     /* -1 unreliable, 0 low, 1 medium, 2 high (sensor.h). */
@@ -330,6 +347,134 @@ static inline int yev_notif_route_valid(const char* route) {
            strcmp(route, YEV_NOTIF_ROUTE_ALL) == 0;
 }
 
+/* ---- hardware-keyboard text mapping (closure61-d) ----
+ * The bridge mapped only A-Z/0-9/space/period/comma/minus
+ * and only honoured Shift for letters: Caps Lock typed
+ * lowercase, Shift+1 typed "1" not "!", the numpad and
+ * every other punctuation key were dead, and Ctrl/Alt/
+ * Meta+letter INSERTED the letter into the focused field
+ * (Ctrl+C typed "c"). Pure mapping, host-tested; keycode
+ * and meta values are the NDK AKEYCODE/AMETA constants
+ * (android/keycodes.h, android/input.h), US layout like
+ * the previous letter/digit mapping. Returns the Unicode
+ * code point to commit, or 0 for no text. */
+enum {
+    YEV_META_SHIFT = 0x01,
+    YEV_META_ALT = 0x02,
+    YEV_META_CTRL = 0x1000,
+    YEV_META_META = 0x10000,
+    YEV_META_CAPS_LOCK = 0x100000,
+    YEV_META_NUM_LOCK = 0x200000
+};
+static inline int yev_key_unicode(int keycode, int meta) {
+    /* Shortcut chords are not text input. */
+    if (meta & (YEV_META_CTRL | YEV_META_ALT | YEV_META_META)) {
+        return 0;
+    }
+    int shift = (meta & YEV_META_SHIFT) != 0;
+    if (keycode >= 29 && keycode <= 54) { /* AKEYCODE_A..Z */
+        int upper = shift != ((meta & YEV_META_CAPS_LOCK) != 0);
+        return (upper ? 'A' : 'a') + (keycode - 29);
+    }
+    if (keycode >= 7 && keycode <= 16) { /* AKEYCODE_0..9 */
+        static const char shifted[] = ")!@#$%^&*(";
+        return shift ? shifted[keycode - 7]
+                     : '0' + (keycode - 7);
+    }
+    if (keycode >= 144 && keycode <= 153) { /* NUMPAD_0..9 */
+        /* Like KeyEvent.getUnicodeChar: numpad digits are
+         * navigation keys while Num Lock is off. */
+        return (meta & YEV_META_NUM_LOCK)
+            ? '0' + (keycode - 144) : 0;
+    }
+    switch (keycode) {
+    case 62: return ' ';                    /* SPACE */
+    case 17: return '*';                    /* STAR */
+    case 18: return '#';                    /* POUND */
+    case 55: return shift ? '<' : ',';      /* COMMA */
+    case 56: return shift ? '>' : '.';      /* PERIOD */
+    case 68: return shift ? '~' : '`';      /* GRAVE */
+    case 69: return shift ? '_' : '-';      /* MINUS */
+    case 70: return shift ? '+' : '=';      /* EQUALS */
+    case 71: return shift ? '{' : '[';      /* LEFT_BRACKET */
+    case 72: return shift ? '}' : ']';      /* RIGHT_BRACKET */
+    case 73: return shift ? '|' : '\\';   /* BACKSLASH */
+    case 74: return shift ? ':' : ';';      /* SEMICOLON */
+    case 75: return shift ? '"' : '\'';    /* APOSTROPHE */
+    case 76: return shift ? '?' : '/';      /* SLASH */
+    case 77: return '@';                    /* AT */
+    case 81: return '+';                    /* PLUS */
+    case 154: return '/';                   /* NUMPAD_DIVIDE */
+    case 155: return '*';                   /* NUMPAD_MULTIPLY */
+    case 156: return '-';                   /* NUMPAD_SUBTRACT */
+    case 157: return '+';                   /* NUMPAD_ADD */
+    case 158:                               /* NUMPAD_DOT */
+        return (meta & YEV_META_NUM_LOCK) ? '.' : 0;
+    case 159:                               /* NUMPAD_COMMA */
+        return (meta & YEV_META_NUM_LOCK) ? ',' : 0;
+    default: return 0;
+    }
+}
+
+/* closure62-d: control/navigation keys. The bridge mapped
+ * only DEL/ENTER/TAB/BACK/ESCAPE inline, so the DPAD
+ * arrows (hardware keyboard, TV remote, gamepad) were
+ * dead even though the UI defines MUI_KEY_LEFT/RIGHT/UP/
+ * DOWN (1001-1004, std/mobile_ui.yev) for exactly them,
+ * DPAD_CENTER never activated the focused control, and
+ * Shift+Tab moved focus FORWARD (plain TAB) instead of
+ * sending MUI_KEY_SHIFT_TAB (1008). Pure mapping,
+ * host-tested; keycodes are the NDK AKEYCODE constants.
+ * Returns the yev_android_key code, or 0 for none.
+ * Ctrl/Alt/Meta+Tab is a shortcut chord, not focus
+ * navigation, and commits nothing. */
+static inline int yev_key_control(int keycode, int meta) {
+    switch (keycode) {
+    case 67: return 8;                     /* DEL */
+    case 66:                               /* ENTER */
+    case 160:                              /* NUMPAD_ENTER */
+    case 23: return 13;                    /* DPAD_CENTER */
+    case 61:                               /* TAB */
+        if (meta & (YEV_META_CTRL | YEV_META_ALT |
+                    YEV_META_META)) {
+            return 0;
+        }
+        return (meta & YEV_META_SHIFT) ? 1008 : 9;
+    case 4:                                /* BACK */
+    case 111: return 27;                   /* ESCAPE */
+    case 21: return 1001;                  /* DPAD_LEFT */
+    case 22: return 1002;                  /* DPAD_RIGHT */
+    case 19: return 1003;                  /* DPAD_UP */
+    case 20: return 1004;                  /* DPAD_DOWN */
+    default: return 0;
+    }
+}
+
+/* closure62-d: RTL primary languages (ISO 639-1, the
+ * 2-letter code AConfiguration_getLanguage returns).
+ * The bridge's inline list missed Kashmiri (ks, Arabic
+ * script), which laid out LTR; the list now lives here
+ * so it is host-tested. Script-ambiguous languages
+ * (e.g. Hausa, Latin by default) stay LTR. */
+static inline int yev_language_rtl(const char* language) {
+    if (!language || !language[0] || !language[1]) {
+        return 0;
+    }
+    char a = language[0];
+    char b = language[1];
+    return (a == 'a' && b == 'r') || /* Arabic */
+           (a == 'f' && b == 'a') || /* Persian */
+           (a == 'u' && b == 'r') || /* Urdu */
+           (a == 'h' && b == 'e') || /* Hebrew */
+           (a == 'i' && b == 'w') || /* Hebrew, legacy */
+           (a == 'p' && b == 's') || /* Pashto */
+           (a == 's' && b == 'd') || /* Sindhi */
+           (a == 'u' && b == 'g') || /* Uyghur */
+           (a == 'd' && b == 'v') || /* Divehi */
+           (a == 'y' && b == 'i') || /* Yiddish */
+           (a == 'k' && b == 's');   /* Kashmiri */
+}
+
 /* ---- accessibility action translation ---- */
 /* android.view.accessibility.AccessibilityNodeInfo action
  * ids -> YEV_A11Y_* codes (yev_tasks.yev). 0 = unsupported;
@@ -417,6 +562,29 @@ enum {
     YEV_SECURE_MAX_BYTES = 262144, /* 256 KiB, secrets */
     YEV_SHARE_MAX_BYTES = 100000
 };
+
+/* closure60-d: a file-result delivery is only meaningful
+ * for the three shim ops (1 import, 2 export, 3 share)
+ * with a known outcome code. nativeFileResult passed
+ * both through unvalidated, and the apps treat any
+ * unknown op with OUTCOME_OK as an import -- a stale or
+ * forged delivery could import text nobody picked. */
+static inline int yev_file_result_valid(int op, int outcome) {
+    if (op < 1 || op > 3) return 0;
+    switch (outcome) {
+    case YEV_OUTCOME_OK:
+    case YEV_OUTCOME_BAD_PATH:
+    case YEV_OUTCOME_NOT_FOUND:
+    case YEV_OUTCOME_INTEGRITY:
+    case YEV_OUTCOME_TOO_BIG:
+    case YEV_OUTCOME_GRANT_DENIED:
+    case YEV_OUTCOME_UNAVAILABLE:
+    case YEV_OUTCOME_CANCELLED:
+        return 1;
+    default:
+        return 0;
+    }
+}
 
 static inline int yev_file_size_outcome(int64_t bytes) {
     if (bytes < 0) return YEV_OUTCOME_BAD_PATH;

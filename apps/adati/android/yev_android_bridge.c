@@ -998,9 +998,17 @@ static void drain_announcements(void) {
         int64_t len = 0;
         char* copy = yev_string_dup_len(message, &len);
         pthread_mutex_unlock(&g.mutex);
-        if (!copy || len == 0) {
+        if (!copy) return;
+        if (len == 0) {
+            /* closure60-d: an empty announcement queued
+             * ahead of real ones stopped the drain, so
+             * later announcements sat unsaid until the
+             * next flag word. Poll also returns "" for
+             * none, which cannot be told apart here;
+             * continuing is safe because the batch is
+             * bounded at 8 cheap polls. */
             free(copy);
-            return;
+            continue;
         }
         call_activity_string_len("yevAnnounce", copy, len);
         free(copy);
@@ -2310,6 +2318,10 @@ static void refresh_sensors(void) {
     int wanted = g.app
         ? (int)_YEVyev__android__sensors__wanted(g.app) : 0;
     pthread_mutex_unlock(&g.mutex);
+    /* closure60-d: unknown bits / a negative mask
+     * started a sensor thread that enabled nothing and
+     * reported no status (see yev_sens_wanted_mask). */
+    wanted = yev_sens_wanted_mask(wanted);
     if (!g.foreground) {
         /* closure49-d: a deferred refresh landing after
          * pause must not restart sensors in the background;
@@ -3188,7 +3200,13 @@ Java_com_yev_adati_YevActivity_nativeWarmIntent(
         pthread_mutex_unlock(&g.mutex);
         LOGI("warm deep link -> %lld", (long long)result);
         if (result > 0) handle_flags(result);
-    } else if (route_copy && yev_notif_route_valid(route_copy)) {
+    }
+    /* closure60-d: route was else-if behind the URI, so
+     * an intent carrying both (the launcher forwards
+     * data + extras together) silently dropped the
+     * notification route. Both are allow-listed inputs;
+     * deliver both, like shared text below. */
+    if (route_copy && yev_notif_route_valid(route_copy)) {
         char link_text[128];
         snprintf(link_text, sizeof(link_text),
                  "adati://app%s", route_copy);
@@ -3252,6 +3270,11 @@ Java_com_yev_adati_YevActivity_nativeFileResult(
     jstring text) {
     if (!jni_from_live_activity(env, thiz)) return;
     if (!g.app) return;
+    /* closure60-d: op/outcome were passed through
+     * unvalidated; the apps treat an unknown op with
+     * OUTCOME_OK as an import (see
+     * yev_file_result_valid). */
+    if (!yev_file_result_valid(op, outcome)) return;
     int too_big = 0;
     int64_t len = 0;
     char* copy = jstring_dup_capped_len(env, text,
@@ -3917,6 +3940,7 @@ static int64_t handle_input_event(AInputEvent* event) {
              keycode == AKEYCODE_ESCAPE ||
              keycode == AKEYCODE_ENTER ||
              keycode == AKEYCODE_NUMPAD_ENTER ||
+             keycode == AKEYCODE_DPAD_CENTER ||
              keycode == AKEYCODE_TAB)) {
             crash_set_stage(YEV_STAGE_RUNNING);
             return 0;
@@ -3927,36 +3951,25 @@ static int64_t handle_input_event(AInputEvent* event) {
          * code. Hardware/soft keycodes are mapped to ASCII
          * here; Arabic entry uses the in-YEV on-screen
          * keyboard (main.yev). Documented, not hidden. */
-        int32_t unicode = 0;
-        int shift = (AKeyEvent_getMetaState(event) &
-                     AMETA_SHIFT_ON) != 0;
-        if (keycode >= AKEYCODE_A && keycode <= AKEYCODE_Z) {
-            unicode = (shift ? 'A' : 'a') + (keycode - AKEYCODE_A);
-        } else if (keycode >= AKEYCODE_0 && keycode <= AKEYCODE_9) {
-            unicode = '0' + (keycode - AKEYCODE_0);
-        } else if (keycode == AKEYCODE_SPACE) {
-            unicode = ' ';
-        } else if (keycode == AKEYCODE_PERIOD) {
-            unicode = '.';
-        } else if (keycode == AKEYCODE_COMMA) {
-            unicode = ',';
-        } else if (keycode == AKEYCODE_MINUS) {
-            unicode = '-';
-        }
+        /* closure61-d: full US-layout mapping in the
+         * logic header (Caps Lock, Shift+digit/punct,
+         * numpad, punctuation); Ctrl/Alt/Meta chords
+         * commit no text instead of inserting the
+         * letter (Ctrl+C typed "c"). */
+        int32_t meta = AKeyEvent_getMetaState(event);
+        int32_t unicode = yev_key_unicode(keycode, meta);
+        /* closure62-d: DPAD arrows/center and Shift+Tab
+         * were dead / moved focus the wrong way; the
+         * control mapping (incl. DEL/ENTER/TAB/BACK) is
+         * host-tested in the logic header. Arrow repeats
+         * are intended (hold to move), like DEL. */
+        int control = yev_key_control(keycode, meta);
         flags |= flush_pending_move();
         pthread_mutex_lock(&g.mutex);
         if (!g.app) {
             /* Destroy raced input: drop the key. */
-        } else if (keycode == AKEYCODE_DEL) {
-            flags |= _YEVyev__android__key(g.app, 8);
-        } else if (keycode == AKEYCODE_ENTER ||
-                   keycode == AKEYCODE_NUMPAD_ENTER) {
-            flags |= _YEVyev__android__key(g.app, 13);
-        } else if (keycode == AKEYCODE_TAB) {
-            flags |= _YEVyev__android__key(g.app, 9);
-        } else if (keycode == AKEYCODE_BACK ||
-                   keycode == AKEYCODE_ESCAPE) {
-            flags |= _YEVyev__android__key(g.app, 27);
+        } else if (control != 0) {
+            flags |= _YEVyev__android__key(g.app, control);
         } else if (unicode >= 32) {
             /* Encode the committed character as UTF-8 and hand
              * it to YEV as IME text (Arabic included). */
@@ -4168,17 +4181,10 @@ static void read_configuration(int* density_milli, int* rtl,
     char language[3] = {0, 0, 0};
     AConfiguration_getLanguage(config, language);
     /* closure54-d: Pashto, Sindhi, Uyghur, Divehi and
-     * Yiddish are RTL too; they laid out LTR. */
-    if ((language[0] == 'a' && language[1] == 'r') ||
-        (language[0] == 'f' && language[1] == 'a') ||
-        (language[0] == 'u' && language[1] == 'r') ||
-        (language[0] == 'h' && language[1] == 'e') ||
-        (language[0] == 'i' && language[1] == 'w') ||
-        (language[0] == 'p' && language[1] == 's') ||
-        (language[0] == 's' && language[1] == 'd') ||
-        (language[0] == 'u' && language[1] == 'g') ||
-        (language[0] == 'd' && language[1] == 'v') ||
-        (language[0] == 'y' && language[1] == 'i')) {
+     * Yiddish are RTL too; they laid out LTR.
+     * closure62-d: Kashmiri was still missing; the list
+     * is host-tested in the logic header now. */
+    if (yev_language_rtl(language)) {
         *rtl = 1;
     }
     if (AConfiguration_getUiModeNight(config) ==
