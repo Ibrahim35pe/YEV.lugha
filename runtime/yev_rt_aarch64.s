@@ -33,6 +33,7 @@ yev_rt_die_fatal:
     bl exit
     .weak yev_rt_android_log_die
     .weak yev_rt_android_log_panic
+    .weak yev_rt_android_thread_start
 
 // ---- call-depth guard (closure17-e parity with x86-64) ----
 // Deep recursion dies cleanly with exit 101, no segfault.
@@ -4607,6 +4608,20 @@ yev_rt_string_repeat:
     mov x29, sp
     str x19, [sp, 16]
     mov x19, x0
+    // closure55-d: optional Android thread-start hook
+    // (same weak-symbol pattern as the log sinks). The
+    // bridge installs a per-thread signal alt stack so a
+    // stack-overflow SIGSEGV in a spawned task still runs
+    // the crash handler and writes its record; without
+    // one, SA_ONSTACK has no stack to switch to on this
+    // thread and the process dies unrecorded (main,
+    // bridge and sensor threads already install theirs).
+    // Host builds leave the weak symbol NULL.
+    adrp x9, :got:yev_rt_android_thread_start
+    ldr x9, [x9, :got_lo12:yev_rt_android_thread_start]
+    cbz x9, .La64_tm_no_hook
+    blr x9
+.La64_tm_no_hook:
     add x0, sp, 32
     mov x1, x19
     bl yev_gc_thread_register
@@ -4657,11 +4672,21 @@ yev_rt_spawn_float:
     mov x0, sp
     bl pthread_attr_init
     cmp x0, 0
-    b.ne .La64_spawn_noattr
+    // closure54-d: attr_init failure used to fall through
+    // to a NULL-attr pthread_create -- bionic's 1 MiB
+    // default stack, the exact overflow closure49-d/53-d
+    // fixed for the setstacksize path. Fail the spawn.
+    b.ne .La64_spawn_fail
     mov x0, sp
     mov x1, 8
     lsl x1, x1, 20
     bl pthread_attr_setstacksize
+    // closure53-d: unchecked, a failed setstacksize
+    // silently spawned on bionic's 1 MiB default -- the
+    // exact overflow closure49-d fixed. Fail the spawn
+    // (join of the null handle returns 0) instead.
+    cmp x0, 0
+    b.ne .La64_spawn_attr_fail
     ldr x0, [sp, 128 + 24]
     add x0, x0, 24
     mov x1, sp
@@ -4676,17 +4701,11 @@ yev_rt_spawn_float:
     cmp x19, 0
     b.ne .La64_spawn_fail
     b .La64_spawn_created
-.La64_spawn_noattr:
+.La64_spawn_attr_fail:
+    mov x0, sp
+    bl pthread_attr_destroy
     add sp, sp, 128
-    ldr x0, [sp, 24]
-    add x0, x0, 24
-    mov x1, 0
-    adrp x2, .La64_thread_main
-    add x2, x2, :lo12:.La64_thread_main
-    ldr x3, [sp, 24]
-    bl pthread_create
-    cmp x0, 0
-    b.ne .La64_spawn_fail
+    b .La64_spawn_fail
 .La64_spawn_created:
     ldr x0, [sp, 24]
     b .La64_spawn_ret
@@ -7240,6 +7259,21 @@ yev_a64_remaining:
 .La64_rem_ok:
     ldr x19, [sp, 16]
     ldp x29, x30, [sp], 32
+    ret
+
+// closure55-d: net_dnssec_last_status() is a language
+// builtin on every target (checker.rs), but this runtime
+// never defined the symbol: an AArch64/Android program
+// using it emitted a call to an undefined symbol and the
+// build failed the symbol audit (or dlopen). The AArch64
+// resolver is the platform getaddrinfo, which performs
+// no DNSSEC validation, so the honest status is 4
+// ("off": validation not performed), never 1/2 (secure /
+// proven insecure), which only the x86-64 validating
+// resolver may report.
+    .globl yev_rt_net_dnssec_last_status
+yev_rt_net_dnssec_last_status:
+    mov x0, 4
     ret
 
     .globl yev_rt_net_clear_error

@@ -4024,12 +4024,24 @@ yev_rt_spawn_float:
     mov r12, rax
     mov [r12 + 16], rbx
     mov [r12 + 24], r14
-    # mmap 8 MiB thread stack (closure49 merge: spawned
-    # tasks recursed into SIGSEGV at ~1 MiB while the main
-    # thread had 8 MiB; virtual only, pages fault in on use)
+    # mmap 8 MiB thread stack + one guard page below it
+    # (closure49 merge: spawned tasks recursed into SIGSEGV
+    # at ~1 MiB while the main thread had 8 MiB; virtual
+    # only, pages fault in on use). closure52-d: the stack
+    # mapping was never released -- every spawn/join leaked
+    # 8 MiB of address space (measured: 3000 spawn/joins ->
+    # VmSize 5.5 GiB), so a long-running program spawning
+    # tasks eventually failed mmap/clone. The child now
+    # munmaps its own stack after publishing done (below),
+    # and a clone failure munmaps in the parent. The guard
+    # page turns a stack overflow past the depth guard
+    # (large frames exhaust 8 MiB before 60000 depth) into
+    # a clean SIGSEGV instead of silently writing into the
+    # neighbouring mapping -- often another task's stack.
+    # pthread stacks already have such a guard.
     mov rax, 9
     xor edi, edi
-    mov rsi, 8388608
+    mov rsi, 8392704
     mov rdx, 3
     mov r10, 34
     mov r8, -1
@@ -4037,9 +4049,17 @@ yev_rt_spawn_float:
     syscall
     cmp rax, -4095
     jae .Lw6_spawn_fail
-    lea r13, [rax + 8388608]
+    lea r13, [rax + 8392704]
     mov [r13 - 8], rbx
     mov [r13 - 16], r12
+    mov [r13 - 24], rax
+    mov rdi, rax
+    mov rsi, 4096
+    xor edx, edx
+    mov rax, 10
+    syscall
+    test rax, rax
+    js .Lw6_spawn_stack_fail
     # clone(CLONE_VM|FS|FILES|SIGHAND|THREAD|SYSVSEM, stack_top, 0, 0, 0)
     mov rax, 56
     mov rdi, 0x50F00
@@ -4050,13 +4070,22 @@ yev_rt_spawn_float:
     syscall
     test rax, rax
     jz .Lw6_child
-    js .Lw6_spawn_fail
+    js .Lw6_spawn_stack_fail
     mov rax, r12
     pop r14
     pop r13
     pop r12
     pop rbx
     ret
+.Lw6_spawn_stack_fail:
+    # clone/mprotect failed after the stack mmap: release
+    # it in the parent (r13 = stack top, base 8392704
+    # below) instead of leaking it like the success path
+    # used to.
+    lea rdi, [r13 - 8392704]
+    mov rsi, 8392704
+    mov rax, 11
+    syscall
 .Lw6_spawn_fail:
     call yev_gc_spawn_abort
     xor eax, eax
@@ -4068,6 +4097,13 @@ yev_rt_spawn_float:
 .Lw6_child:
     mov rbx, [rsp - 8]
     mov r12, [rsp - 16]
+    # closure52-d: stack mapping base, held in callee-saved
+    # r13 for the whole task (generated code, runtime and
+    # recover longjmp all preserve/restore it) so the exit
+    # path can munmap the stack without touching the heap
+    # handle, which the joiner may already have released
+    # to the GC once done is published.
+    mov r13, [rsp - 24]
     mov rdi, rsp
     mov rsi, r12
     call yev_gc_thread_register
@@ -4085,6 +4121,20 @@ yev_rt_spawn_float:
     mov rdi, r12
     mov rsi, 1
     mov rdx, 2147483647
+    syscall
+    # closure52-d: release our own stack, then exit. From
+    # the munmap on, nothing may touch the stack (rsp
+    # points into the unmapped region): both syscalls are
+    # register-only and the syscall instruction pushes
+    # nothing. The joiner cannot do this instead -- done
+    # is published before exit, so it could munmap while
+    # this thread still executes on the stack. A signal
+    # delivered in the munmap->exit window would fault
+    # pushing its frame; GC no longer signals this thread
+    # (thread_exit above) and the window is two syscalls.
+    mov rdi, r13
+    mov rsi, 8392704
+    mov rax, 11
     syscall
     mov rax, 60
     xor edi, edi
