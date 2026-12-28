@@ -24,6 +24,25 @@ fn is_alnum(b: Int) -> Bool {
     return is_alpha(b) || is_digit(b);
 }
 
+// closure62-a: byte-wise compare at an offset. The old
+// prefix/suffix/fixed-width slices trapped on the UTF-8
+// slice boundary check whenever the text held a
+// multi-byte character near the bound (e.g. the
+// self-host parser died on println("سلام")).
+fn bytes_at_eq(s: &String, at: Int, lit: &String) -> Bool {
+    if at < 0 || at + lit.len() > s.len() {
+        return false;
+    }
+    var i: Int = 0;
+    while i < lit.len() {
+        if s.byte_at(at + i) != lit.byte_at(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
 // The full reserved set: MVP keywords, the deep-wave keywords
 // (class/interface/trait/impl/loop/type), and words reserved for
 // later versions. Contextual names (self, Self, spawn) are idents.
@@ -96,7 +115,7 @@ fn scan_string_body(source: &String, start: Int, quote_pos: Int) -> Int {
             if e != 34 && e != 92 && e != 110 && e != 116 && e != 114
                 && e != 48 {
                 var msg: String = "invalid escape sequence `\\";
-                msg = msg + source.slice(i + 1, i + 2);
+                msg = msg + byte_string(source.byte_at(i + 1));
                 msg = msg + "`";
                 print_error(source, i, &msg);
                 return 0 - 1;
@@ -136,7 +155,7 @@ fn scan_fstring_body(source: &String, start: Int, quote_pos: Int) -> Int {
             if e != 34 && e != 92 && e != 110 && e != 116 && e != 114
                 && e != 48 {
                 var msg: String = "invalid escape sequence `\\";
-                msg = msg + source.slice(i + 1, i + 2);
+                msg = msg + byte_string(source.byte_at(i + 1));
                 msg = msg + "`";
                 print_error(source, i, &msg);
                 return 0 - 1;
@@ -311,25 +330,25 @@ fn main() -> Int {
             // Longest symbol first: three, then two, then one byte.
             var length: Int = 0;
             if i + 2 < n {
-                let three: String = source.slice(i, i + 3);
-                if three == "..=" || three == "<<=" || three == ">>=" {
+                if bytes_at_eq(&source, i, &"..=")
+                    || bytes_at_eq(&source, i, &"<<=")
+                    || bytes_at_eq(&source, i, &">>=") {
                     length = 3;
                 }
             }
             if length == 0 && i + 1 < n {
-                let two: String = source.slice(i, i + 2);
-                if two == "->" || two == "=>" || two == "=="
-                    || two == "!=" || two == "<=" || two == ">="
-                    || two == "&&" || two == "||" || two == "::"
-                    || two == ".." || two == "+=" || two == "-="
-                    || two == "*=" || two == "/=" || two == "%="
-                    || two == "&=" || two == "|=" || two == "^="
-                    || two == "<<" || two == ">>" {
+                if bytes_at_eq(&source, i, &"->") || bytes_at_eq(&source, i, &"=>") || bytes_at_eq(&source, i, &"==")
+                    || bytes_at_eq(&source, i, &"!=") || bytes_at_eq(&source, i, &"<=") || bytes_at_eq(&source, i, &">=")
+                    || bytes_at_eq(&source, i, &"&&") || bytes_at_eq(&source, i, &"||") || bytes_at_eq(&source, i, &"::")
+                    || bytes_at_eq(&source, i, &"..") || bytes_at_eq(&source, i, &"+=") || bytes_at_eq(&source, i, &"-=")
+                    || bytes_at_eq(&source, i, &"*=") || bytes_at_eq(&source, i, &"/=") || bytes_at_eq(&source, i, &"%=")
+                    || bytes_at_eq(&source, i, &"&=") || bytes_at_eq(&source, i, &"|=") || bytes_at_eq(&source, i, &"^=")
+                    || bytes_at_eq(&source, i, &"<<") || bytes_at_eq(&source, i, &">>") {
                     length = 2;
                 }
             }
             if length == 0 {
-                let one: String = source.slice(i, i + 1);
+                let one: String = byte_string(source.byte_at(i));
                 if one == "(" || one == ")" || one == "{" || one == "}"
                     || one == "[" || one == "]" || one == ","
                     || one == ";" || one == ":" || one == "."
@@ -343,7 +362,7 @@ fn main() -> Int {
             }
             if length == 0 {
                 var msg: String = "invalid character `";
-                msg = msg + source.slice(i, i + 1);
+                msg = msg + byte_string(source.byte_at(i));
                 msg = msg + "`";
                 return fail(&source, i, &msg);
             }
