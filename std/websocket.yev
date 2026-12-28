@@ -307,6 +307,15 @@ fn ws_frame_error(message: &String) -> WsFrame {
         error: message.slice(0, message.len())
     };
 }
+// Close codes that may appear on the wire (RFC 6455 7.4):
+// 1004 is reserved, and 1005, 1006 and 1015 must never be
+// sent in a Close frame; 1016..2999 are reserved for future
+// use. (closure51-b: 1004 was previously accepted.)
+fn ws_close_code_wire_valid(code: Int) -> Bool {
+    return (code >= 1000 && code <= 1014 && code != 1004
+        && code != 1005 && code != 1006)
+        || (code >= 3000 && code <= 4999);
+}
 fn ws_decode_frame(data: &String) -> WsFrame {
     if data.len() < 2 {
         return ws_frame_incomplete();
@@ -396,6 +405,21 @@ fn ws_decode_frame(data: &String) -> WsFrame {
         }
         payload = http_join_chunks(&pieces);
     }
+    if opcode == WS_OP_CLOSE && length >= 2 {
+        // A reserved status code, or a reason that is not
+        // valid UTF-8, fails the connection (RFC 6455 7.4,
+        // 5.5.1); surface it as a frame error, not a close.
+        let code = (payload.byte_at(0) << 8)
+            + payload.byte_at(1);
+        if !ws_close_code_wire_valid(code) {
+            return ws_frame_error(&"reserved close code");
+        }
+        if !utf8_is_valid(
+            &payload.slice(2, payload.len())) {
+            return ws_frame_error(
+                &"close reason is not valid UTF-8");
+        }
+    }
     return WsFrame {
         ok: true, complete: true, fin: fin, opcode: opcode,
         masked: masked, payload: payload,
@@ -403,17 +427,26 @@ fn ws_decode_frame(data: &String) -> WsFrame {
     };
 }
 // Close frame payload: 2-byte code + UTF-8 reason (truncated to
-// fit the 125-byte control limit). "" for a code that must never
-// appear on the wire (1005/1006/1015, below 1000, 1016..2999).
+// fit the 125-byte control limit, on a character boundary).
+// "" for a code that must never appear on the wire
+// (1004/1005/1006/1015, below 1000, 1016..2999) or a reason
+// that is not valid UTF-8.
 fn ws_close_payload(code: Int, reason: &String) -> String {
-    let valid = (code >= 1000 && code <= 1014 && code != 1005
-        && code != 1006) || (code >= 3000 && code <= 4999);
-    if !valid {
+    if !ws_close_code_wire_valid(code)
+        || !utf8_is_valid(reason) {
         return "";
     }
     var text = reason.slice(0, reason.len());
     if text.len() > 123 {
-        text = text.slice(0, 123);
+        var cut = 123;
+        while cut > 0 {
+            let b = text.byte_at(cut);
+            if b < 128 || b > 191 {
+                break;
+            }
+            cut = cut - 1;
+        }
+        text = text.slice(0, cut);
     }
     return byte_string((code >> 8) & 255)
         + byte_string(code & 255) + text;
@@ -844,10 +877,10 @@ fn ws_serve_once(port: Int,
 import "media.yev";
 
 // Close codes that may appear on the wire (RFC 6455 7.4):
-// 1005, 1006 and 1015 are reserved and must never be sent.
+// 1004 is reserved, and 1005, 1006 and 1015 must never be
+// sent. Same rule as ws_close_code_wire_valid above.
 fn ws_close_code_valid(code: Int) -> Bool {
-    return (code >= 1000 && code <= 1014 && code != 1005
-        && code != 1006) || (code >= 3000 && code <= 4999);
+    return ws_close_code_wire_valid(code);
 }
 // A subprotocol name is an HTTP token (RFC 7230 tchar).
 fn ws_validate_subprotocol(name: &String) -> Bool {

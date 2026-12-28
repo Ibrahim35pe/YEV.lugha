@@ -1,6 +1,6 @@
 // YEV standard library: TOML parser and serializer (written in YEV).
 //
-// Implements TOML 1.0: key/value pairs, dotted keys, [tables],
+// Implements TOML 1.1 (a superset of 1.0): key/value pairs, dotted keys, [tables],
 // [[arrays of tables]], basic/literal strings (single- and
 // multi-line, with \u/\U escapes and line-ending backslash),
 // integers (decimal/hex/octal/binary, underscores), floats
@@ -20,8 +20,9 @@
 //     arbitrary size); closure21-c's toml_parse_with_bigints
 //     keeps overflow integers exactly as TOML_BIGINT.
 //   * Nesting depth is capped at 128.
-//   * Inline tables follow TOML 1.0: no newlines between braces
-//     (newlines inside a nested array value are still allowed).
+//   * Inline tables follow TOML 1.1: newlines, comments and a
+//     trailing comma between pairs, \e / \xHH escapes and
+//     optional seconds in times (tomllib, 1.0, rejects those).
 //   * The serializer emits a canonical layout (scalars/arrays first,
 //     then sub-tables, then arrays of tables); comments and original
 //     formatting are not preserved.
@@ -454,7 +455,13 @@ fn toml_parse_escape(p: &mut TomlParser) -> String {
             p.pos = p.pos + 1;
             i = i + 1;
         }
-        return byte_string(cp);
+        // closure54-b: \xHH is the code point U+00HH (TOML
+        // 1.1), not a raw byte: \xe9 must give the same
+        // UTF-8 as \u00e9, not the lone byte 0xE9.
+        if cp < 128 {
+            return byte_string(cp);
+        }
+        return char_string(cp);
     }
     if b == 92 { return "\\"; }
     if b == 117 || b == 85 {
@@ -1041,7 +1048,13 @@ fn toml_parse_inline_table(p: &mut TomlParser) -> TomlValue {
     p.depth = p.depth + 1;
     var out = toml_make(TOML_TABLE);
     out.defined = 4;
-    toml_skip_ws(p);
+    // closure54-b: TOML 1.1 inline tables may span lines,
+    // carry comments and end with a trailing comma (the
+    // \e / \xHH escapes and optional seconds this parser
+    // already accepted are the other 1.1 additions). A key
+    // and its value still sit on one line: only the gaps
+    // around pairs skip comments/newlines.
+    toml_skip_ws_comments_newlines(p);
     if toml_peek(p) == 125 {
         p.pos = p.pos + 1;
         p.depth = p.depth - 1;
@@ -1049,38 +1062,33 @@ fn toml_parse_inline_table(p: &mut TomlParser) -> TomlValue {
     }
     var done = false;
     while !done && !p.failed {
-        if toml_peek(p) == 10 || toml_peek(p) == 13 {
-            toml_fail(p, &"newline in inline table");
+        let keys = toml_parse_key(p);
+        toml_skip_ws(p);
+        if toml_peek(p) != 61 {
+            toml_fail(p, &"expected '=' in inline table");
             done = true;
         } else {
-            let keys = toml_parse_key(p);
-            toml_skip_ws(p);
-            if toml_peek(p) != 61 {
-                toml_fail(p, &"expected '=' in inline table");
+            p.pos = p.pos + 1;
+            let value = toml_parse_value(p);
+            let (next, ok) = toml_insert_dotted(out, &keys, 0, value);
+            out = next;
+            if !ok {
+                toml_fail(p, &"duplicate key in inline table");
+            }
+            toml_skip_ws_comments_newlines(p);
+            if toml_peek(p) == 44 {
+                p.pos = p.pos + 1;
+                toml_skip_ws_comments_newlines(p);
+                if toml_peek(p) == 125 {
+                    p.pos = p.pos + 1;
+                    done = true;
+                }
+            } else if toml_peek(p) == 125 {
+                p.pos = p.pos + 1;
                 done = true;
             } else {
-                p.pos = p.pos + 1;
-                let value = toml_parse_value(p);
-                let (next, ok) = toml_insert_dotted(out, &keys, 0, value);
-                out = next;
-                if !ok {
-                    toml_fail(p, &"duplicate key in inline table");
-                }
-                toml_skip_ws(p);
-                if toml_peek(p) == 44 {
-                    p.pos = p.pos + 1;
-                    toml_skip_ws(p);
-                    if toml_peek(p) == 125 {
-                        toml_fail(p,
-                            &"trailing comma in inline table");
-                    }
-                } else if toml_peek(p) == 125 {
-                    p.pos = p.pos + 1;
-                    done = true;
-                } else {
-                    toml_fail(p, &"expected ',' or '}' in inline table");
-                    done = true;
-                }
+                toml_fail(p, &"expected ',' or '}' in inline table");
+                done = true;
             }
         }
     }

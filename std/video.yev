@@ -1644,12 +1644,25 @@ fn vid_hls_attr(line: &String, key: &String) -> String {
     return "";
 }
 
+// closure53-b: a UTF-8 BOM before #EXTM3U (what Windows
+// editors and some packagers emit) is not part of the tag;
+// vid_vtt_parse already tolerated it, the HLS parsers
+// rejected the whole playlist.
+fn vid_hls_header_ok(line: &String) -> Bool {
+    var first = vid_trim(line);
+    if first.len() >= 3 && first.byte_at(0) == 239
+        && first.byte_at(1) == 187
+        && first.byte_at(2) == 191 {
+        first = first.slice(3, first.len());
+    }
+    return first == "#EXTM3U";
+}
 fn vid_hls_master_parse(text: &String) -> VidHlsMaster {
     var variants: List<VidHlsVariant> = [];
     var version = 0;
     var problem = "";
     let lines = vid_lines(text);
-    if lines.len() == 0 || vid_trim(&lines[0]) != "#EXTM3U" {
+    if lines.len() == 0 || !vid_hls_header_ok(&lines[0]) {
         problem = "missing #EXTM3U";
     }
     var i = 1;
@@ -1657,6 +1670,9 @@ fn vid_hls_master_parse(text: &String) -> VidHlsMaster {
         let line = vid_trim(&lines[i]);
         if line.starts_with(&"#EXT-X-VERSION:") {
             version = vid_parse_uint(&line.slice(15, line.len()));
+            if version <= 0 {
+                problem = "malformed VERSION";
+            }
         } else if line.starts_with(&"#EXT-X-STREAM-INF:") {
             let bandwidth = vid_parse_uint(
                 &vid_hls_attr(&line, &"BANDWIDTH"));
@@ -1756,7 +1772,7 @@ fn vid_hls_media_parse(text: &String) -> VidHlsMedia {
     var encrypted = false;
     var has_init_segment = false;
     let lines = vid_lines(text);
-    if lines.len() == 0 || vid_trim(&lines[0]) != "#EXTM3U" {
+    if lines.len() == 0 || !vid_hls_header_ok(&lines[0]) {
         problem = "missing #EXTM3U";
     }
     var pending_duration = 0 - 1;
@@ -1825,6 +1841,13 @@ fn vid_hls_media_parse(text: &String) -> VidHlsMedia {
     }
     if problem.len() == 0 && pending_duration >= 0 {
         problem = "EXTINF without segment";
+    }
+    // closure53-b: EXT-X-TARGETDURATION is REQUIRED in a
+    // media playlist (RFC 8216 4.3.3.1); a playlist without
+    // it parsed ok with target_duration_ms = 0, which
+    // downstream buffer math reads as a real value.
+    if problem.len() == 0 && target_duration_ms <= 0 {
+        problem = "missing TARGETDURATION";
     }
     if problem.len() == 0 && segments.len() == 0 {
         problem = "no segments";
@@ -1936,43 +1959,104 @@ fn vid_xml_attr(tag: &String, name: &String) -> String {
     }
     return "";
 }
-// ISO-8601 duration subset PT#H#M#S (fractions on seconds);
-// -1 when malformed.
+// ISO-8601 / xsd:duration subset P#W, P#DT#H#M#S and the
+// PT#H#M#S form (closure53-b: the old parser accepted only
+// PT..., so a DASH mediaPresentationDuration written the
+// common way -- "P0DT0H0M30.000S", "P1DT2H", "P2D" --
+// failed the whole manifest as "malformed duration").
+// Fractions may use "." or "," (ISO decimal separator).
+// Years/months have no fixed length in ms and stay
+// rejected rather than inventing 365/30-day values.
+// Components must be in order, without duplicates; -1
+// when malformed or the total would overflow.
 fn vid_parse_iso8601_duration_ms(s: &String) -> Int {
     let t = vid_trim(s);
-    if !t.starts_with(&"PT") || t.len() <= 2 {
+    if !t.starts_with(&"P") || t.len() <= 1 {
         return 0 - 1;
     }
     var total = 0;
-    var i = 2;
+    var i = 1;
     var saw_any = false;
+    var in_time = false;
+    var saw_time_any = false;
+    var last_rank = 0;
     while i < t.len() {
+        if t.byte_at(i) == 84 {
+            // 'T' separates date and time parts, once.
+            if in_time {
+                return 0 - 1;
+            }
+            in_time = true;
+            i = i + 1;
+            if i >= t.len() {
+                return 0 - 1;
+            }
+            continue;
+        }
         var j = i;
         while j < t.len() && ((t.byte_at(j) >= 48
-            && t.byte_at(j) <= 57) || t.byte_at(j) == 46) {
+            && t.byte_at(j) <= 57) || t.byte_at(j) == 46
+            || t.byte_at(j) == 44) {
             j = j + 1;
         }
         if j == i || j >= t.len() {
             return 0 - 1;
         }
-        let number = vid_parse_decimal_milli(&t.slice(i, j));
+        var num_text = "";
+        var q = i;
+        while q < j {
+            if t.byte_at(q) == 44 {
+                num_text += ".";
+            } else {
+                num_text += t.slice(q, q + 1);
+            }
+            q = q + 1;
+        }
+        let number = vid_parse_decimal_milli(&num_text);
         if !number.ok || number.milli < 0 {
             return 0 - 1;
         }
         let unit = t.byte_at(j);
-        if unit == 72 {
-            total = total + number.milli * 3600;
-        } else if unit == 77 {
-            total = total + number.milli * 60;
-        } else if unit == 83 {
-            total = total + number.milli;
+        var rank = 0;
+        var factor = 0;
+        if unit == 87 && !in_time {
+            rank = 1;
+            factor = 604800;
+        } else if unit == 68 && !in_time {
+            rank = 2;
+            factor = 86400;
+        } else if unit == 72 && in_time {
+            rank = 3;
+            factor = 3600;
+        } else if unit == 77 && in_time {
+            rank = 4;
+            factor = 60;
+        } else if unit == 83 && in_time {
+            rank = 5;
+            factor = 1;
         } else {
             return 0 - 1;
         }
+        // Weeks stand alone in ISO-8601 ("P1W", never
+        // "P1W2D"); every other component follows rank order.
+        if rank <= last_rank
+            || (last_rank == 1 && rank != 1) {
+            return 0 - 1;
+        }
+        if number.milli > 9000000000000000 / factor
+            || total > 9000000000000000
+                - number.milli * factor {
+            return 0 - 1;
+        }
+        total = total + number.milli * factor;
+        last_rank = rank;
         saw_any = true;
+        if in_time {
+            saw_time_any = true;
+        }
         i = j + 1;
     }
-    if !saw_any {
+    if !saw_any || (in_time && !saw_time_any) {
         return 0 - 1;
     }
     return total;
@@ -2396,7 +2480,18 @@ fn vid_cue_chars_per_second(cue: &VidCue) -> Int {
     if duration <= 0 {
         return 0 - 1;
     }
-    return cue.text.len() * 1000 / duration;
+    // closure53-b: count characters, not UTF-8 bytes -- an
+    // Arabic cue read at twice its real rate (10 letters in
+    // 1s reported 20 cps), flagging readable captions.
+    var chars = 0;
+    var i = 0;
+    while i < cue.text.len() {
+        if (cue.text.byte_at(i) & 192) != 128 {
+            chars = chars + 1;
+        }
+        i = i + 1;
+    }
+    return chars * 1000 / duration;
 }
 
 // ---- audio/subtitle track selection ----
@@ -3527,6 +3622,27 @@ fn vid_hls_program_date_time_ms(line: &String) -> Int {
         || text.byte_at(7) != 45 || text.byte_at(10) != 84
         || text.byte_at(13) != 58
         || text.byte_at(16) != 58 {
+        return 0 - 1;
+    }
+    // closure53-b: the day must exist in its month. The old
+    // day <= 31 check let 2024-02-30 / 2023-02-29 /
+    // 2024-04-31 through and the civil conversion silently
+    // rolled them into the next month, shifting every
+    // segment's wall-clock time.
+    var days_in_month = 31;
+    if month == 4 || month == 6 || month == 9
+        || month == 11 {
+        days_in_month = 30;
+    } else if month == 2 {
+        let leap = year % 4 == 0
+            && (year % 100 != 0 || year % 400 == 0);
+        if leap {
+            days_in_month = 29;
+        } else {
+            days_in_month = 28;
+        }
+    }
+    if day > days_in_month {
         return 0 - 1;
     }
     var pos = 19;

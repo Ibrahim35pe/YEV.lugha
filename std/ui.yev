@@ -110,6 +110,8 @@ struct UiApp {
     focus_id: Int,
     hover_id: Int,
     pressed_id: Int,
+    // Open-dropdown option pressed on pointer-down, -1 else.
+    pressed_option: Int,
     pointer_x: Int,
     pointer_y: Int,
     // Theme colours (24-bit RGB).
@@ -134,6 +136,7 @@ fn ui_app_new(w: Int, h: Int) -> UiApp {
         focus_id: 0 - 1,
         hover_id: 0 - 1,
         pressed_id: 0 - 1,
+        pressed_option: 0 - 1,
         pointer_x: 0 - 1,
         pointer_y: 0 - 1,
         theme_bg: 0,
@@ -271,14 +274,38 @@ fn ui_set_visible(app: &mut UiApp, id: Int, visible: Bool) -> Unit {
     let at = ui_index(app, id);
     if at >= 0 {
         app.widgets[at].visible = visible;
+        if !visible {
+            // Focus/hover/press cannot stay inside a
+            // hidden subtree (closure54-c: hiding the
+            // focused checkbox left Space toggling it).
+            if ui_is_descendant_or_self(app, app.focus_id, id) {
+                app.focus_id = 0 - 1;
+            }
+            if ui_is_descendant_or_self(app, app.hover_id, id) {
+                app.hover_id = 0 - 1;
+            }
+            if ui_is_descendant_or_self(app, app.pressed_id, id) {
+                app.pressed_id = 0 - 1;
+                app.pressed_option = 0 - 1;
+            }
+        }
     }
 }
 fn ui_set_enabled(app: &mut UiApp, id: Int, enabled: Bool) -> Unit {
     let at = ui_index(app, id);
     if at >= 0 {
         app.widgets[at].enabled = enabled;
-        if !enabled && app.focus_id == id {
-            app.focus_id = 0 - 1;
+        if !enabled {
+            if ui_is_descendant_or_self(app, app.focus_id, id) {
+                app.focus_id = 0 - 1;
+            }
+            if ui_is_descendant_or_self(app, app.hover_id, id) {
+                app.hover_id = 0 - 1;
+            }
+            if ui_is_descendant_or_self(app, app.pressed_id, id) {
+                app.pressed_id = 0 - 1;
+                app.pressed_option = 0 - 1;
+            }
         }
     }
 }
@@ -576,14 +603,18 @@ fn ui_fit_panel(app: &mut UiApp, id: Int) -> Bool {
     return true;
 }
 // Free-standing row/column/grid placement for explicit id lists
-// (missing ids are skipped). Sizes are left as they are.
+// (missing and hidden ids are skipped, closure55-c: a
+// hidden middle widget still consumed its slot, so the
+// visible third widget sat a full cell away with a hole
+// where the hidden one was -- ui_relayout_panel already
+// skipped hidden children). Sizes are left as they are.
 fn ui_layout_hbox(app: &mut UiApp, ids: &List<Int>, x: Int, y: Int,
                   gap: Int) -> Unit {
     var cx = x;
     var i = 0;
     while i < ids.len() {
         let at = ui_index(app, ids[i]);
-        if at >= 0 {
+        if at >= 0 && app.widgets[at].visible {
             app.widgets[at].x = cx;
             app.widgets[at].y = y;
             cx = cx + app.widgets[at].w + gap;
@@ -597,7 +628,7 @@ fn ui_layout_vbox(app: &mut UiApp, ids: &List<Int>, x: Int, y: Int,
     var i = 0;
     while i < ids.len() {
         let at = ui_index(app, ids[i]);
-        if at >= 0 {
+        if at >= 0 && app.widgets[at].visible {
             app.widgets[at].x = x;
             app.widgets[at].y = cy;
             cy = cy + app.widgets[at].h + gap;
@@ -611,12 +642,17 @@ fn ui_layout_grid(app: &mut UiApp, ids: &List<Int>, x: Int, y: Int,
     if cols <= 0 {
         return;
     }
+    // Missing ids are skipped without consuming a cell
+    // (closure54-c), like hbox/vbox: [a, missing, b] in
+    // two columns put b on the second row.
+    var slot = 0;
     var i = 0;
     while i < ids.len() {
         let at = ui_index(app, ids[i]);
-        if at >= 0 {
-            app.widgets[at].x = x + (i % cols) * (cell_w + gap);
-            app.widgets[at].y = y + (i / cols) * (cell_h + gap);
+        if at >= 0 && app.widgets[at].visible {
+            app.widgets[at].x = x + (slot % cols) * (cell_w + gap);
+            app.widgets[at].y = y + (slot / cols) * (cell_h + gap);
+            slot = slot + 1;
         }
         i = i + 1;
     }
@@ -626,8 +662,10 @@ fn ui_center_widget(app: &mut UiApp, id: Int, rx: Int, ry: Int,
                     rw: Int, rh: Int) -> Unit {
     let at = ui_index(app, id);
     if at >= 0 {
-        app.widgets[at].x = rx + (rw - app.widgets[at].w) / 2;
-        app.widgets[at].y = ry + (rh - app.widgets[at].h) / 2;
+        app.widgets[at].x = rx
+            + gfx_div_round(rw - app.widgets[at].w, 2);
+        app.widgets[at].y = ry
+            + gfx_div_round(rh - app.widgets[at].h, 2);
     }
 }
 
@@ -664,11 +702,56 @@ fn ui_is_interactive(kind: Int) -> Bool {
 }
 // Topmost visible, enabled, interactive widget containing the
 // point, or -1. Panels/labels/progress bars never block clicks.
+// Effective visibility/enabled through ancestors (closure51-c):
+// hiding or disabling a panel used to leave its children drawn,
+// hit-testable and focusable -- only the panel's own flag was
+// checked. Cycle-safe: a parent loop stops after one full pass.
+fn ui_is_descendant_or_self(app: &UiApp, id: Int,
+                            ancestor: Int) -> Bool {
+    var cur = id;
+    var hops = 0;
+    while cur >= 0 && hops <= app.widgets.len() {
+        if cur == ancestor {
+            return true;
+        }
+        let at = ui_index(app, cur);
+        cur = if at >= 0 { app.widgets[at].parent } else { 0 - 1 };
+        hops = hops + 1;
+    }
+    return false;
+}
+fn ui_effectively_visible(app: &UiApp, at: Int) -> Bool {
+    var cur = at;
+    var hops = 0;
+    while cur >= 0 && hops <= app.widgets.len() {
+        if !app.widgets[cur].visible {
+            return false;
+        }
+        let parent = app.widgets[cur].parent;
+        cur = if parent >= 0 { ui_index(app, parent) } else { 0 - 1 };
+        hops = hops + 1;
+    }
+    return true;
+}
+fn ui_effectively_enabled(app: &UiApp, at: Int) -> Bool {
+    var cur = at;
+    var hops = 0;
+    while cur >= 0 && hops <= app.widgets.len() {
+        if !app.widgets[cur].enabled {
+            return false;
+        }
+        let parent = app.widgets[cur].parent;
+        cur = if parent >= 0 { ui_index(app, parent) } else { 0 - 1 };
+        hops = hops + 1;
+    }
+    return true;
+}
 fn ui_hit_test(app: &UiApp, x: Int, y: Int) -> Int {
     var i = app.widgets.len() - 1;
     while i >= 0 {
-        if app.widgets[i].visible && app.widgets[i].enabled
-            && ui_is_interactive(app.widgets[i].kind)
+        if ui_effectively_visible(app, i)
+            && ui_effectively_enabled(app, i)
+            && ui_is_interactive2(app.widgets[i].kind)
             && x >= app.widgets[i].x && y >= app.widgets[i].y
             && x < app.widgets[i].x + app.widgets[i].w
             && y < app.widgets[i].y + app.widgets[i].h {
@@ -679,6 +762,18 @@ fn ui_hit_test(app: &UiApp, x: Int, y: Int) -> Int {
     return 0 - 1;
 }
 fn ui_set_focus(app: &mut UiApp, id: Int) -> Unit {
+    if id >= 0 {
+        // Only a visible, enabled, interactive widget can
+        // take focus (closure54-c: missing ids, labels and
+        // disabled widgets all accepted focus and emitted
+        // focus events for ghosts).
+        let at = ui_index(app, id);
+        if at < 0 || !ui_is_interactive2(app.widgets[at].kind)
+            || !ui_effectively_visible(app, at)
+            || !ui_effectively_enabled(app, at) {
+            return;
+        }
+    }
     if app.focus_id != id {
         app.focus_id = id;
         ui_emit(app, UI_EVENT_FOCUS, id, app.pointer_x,
@@ -693,10 +788,25 @@ fn ui_focused(app: &UiApp) -> Int {
 // change event only when the value actually changes.
 fn ui_slider_set_from_x(app: &mut UiApp, id: Int, x: Int) -> Unit {
     let at = ui_index(app, id);
-    if at < 0 || app.widgets[at].w <= 1 {
+    if at < 0 || app.widgets[at].w <= 1
+        || !ui_effectively_visible(app, at)
+        || !ui_effectively_enabled(app, at) {
         return;
     }
-    var v = (x - app.widgets[at].x) * 100 / (app.widgets[at].w - 1);
+    // Track inset by the knob radius (closure54-c): the
+    // knob centre sat on the widget edges, so half the
+    // knob painted outside the widget at min/max. Rounded
+    // (closure51-c) as before.
+    var r = 7 * app.widgets[at].text_scale;
+    if r > app.widgets[at].h / 2 {
+        r = app.widgets[at].h / 2;
+    }
+    let travel = app.widgets[at].w - 2 * r - 1;
+    var v = if travel > 0 {
+        gfx_div_round((x - app.widgets[at].x - r) * 100, travel)
+    } else {
+        0
+    };
     if v < 0 {
         v = 0;
     }
@@ -712,7 +822,15 @@ fn ui_slider_set_from_x(app: &mut UiApp, id: Int, x: Int) -> Unit {
 // checkbox toggles (change event), then a click event.
 fn ui_activate(app: &mut UiApp, id: Int) -> Unit {
     let at = ui_index(app, id);
-    if at < 0 {
+    if at < 0 || !ui_effectively_visible(app, at)
+        || !ui_effectively_enabled(app, at)
+        || !(app.widgets[at].kind == UI_BUTTON
+            || app.widgets[at].kind == UI_CHECKBOX
+            || app.widgets[at].kind == UI_SWITCH
+            || app.widgets[at].kind == UI_RADIO
+            || app.widgets[at].kind == UI_DROPDOWN) {
+        // Hidden/disabled/non-activatable widgets do not
+        // toggle or emit clicks (closure54-c).
         return;
     }
     if app.widgets[at].kind == UI_CHECKBOX {
@@ -720,11 +838,66 @@ fn ui_activate(app: &mut UiApp, id: Int) -> Unit {
         let v = if app.widgets[at].checked { 1 } else { 0 };
         ui_emit(app, UI_EVENT_CHANGE, id, app.pointer_x,
                 app.pointer_y, 0, v);
+    } else if app.widgets[at].kind == UI_SWITCH {
+        let _ = ui_switch_toggle(app, id);
+    } else if app.widgets[at].kind == UI_RADIO {
+        let _ = ui_radio_select(app, id);
+    } else if app.widgets[at].kind == UI_DROPDOWN {
+        let _ = ui_dropdown_toggle(app, id);
     }
     ui_emit(app, UI_EVENT_CLICK, id, app.pointer_x, app.pointer_y,
             0, 0);
 }
 
+// Y of an open dropdown's option list: below the field,
+// flipping above it when the list would run off the app
+// surface (closure54-c).
+fn ui_dropdown_list_y(app: &UiApp, at: Int, count: Int) -> Int {
+    let y = app.widgets[at].y;
+    let h = app.widgets[at].h;
+    if y + h + count * h > app.h && y - count * h >= 0 {
+        return y - count * h;
+    }
+    return y + h;
+}
+// (dropdown id, option index) at a point, or (-1, -1).
+// Open options are hit-testable (closure54-c): they were
+// drawn but clicking one cleared focus and selected
+// nothing, leaving the list open.
+fn ui_dropdown_option_at(app: &UiApp, x: Int, y: Int) -> (Int, Int) {
+    var i = app.widgets.len() - 1;
+    while i >= 0 {
+        if app.widgets[i].kind == UI_DROPDOWN
+            && app.widgets[i].checked
+            && ui_effectively_visible(app, i)
+            && ui_effectively_enabled(app, i)
+            && x >= app.widgets[i].x
+            && x < app.widgets[i].x + app.widgets[i].w {
+            let count = ui_dropdown_options(
+                app, app.widgets[i].id).len();
+            let list_y = ui_dropdown_list_y(app, i, count);
+            if y >= list_y
+                && y < list_y + count * app.widgets[i].h
+                && app.widgets[i].h > 0 {
+                return (app.widgets[i].id,
+                        (y - list_y) / app.widgets[i].h);
+            }
+        }
+        i = i - 1;
+    }
+    return (0 - 1, 0 - 1);
+}
+fn ui_close_open_dropdowns(app: &mut UiApp, except_id: Int) -> Unit {
+    var i = 0;
+    while i < app.widgets.len() {
+        if app.widgets[i].kind == UI_DROPDOWN
+            && app.widgets[i].checked
+            && app.widgets[i].id != except_id {
+            app.widgets[i].checked = false;
+        }
+        i = i + 1;
+    }
+}
 fn ui_pointer_move(app: &mut UiApp, x: Int, y: Int) -> Unit {
     app.pointer_x = x;
     app.pointer_y = y;
@@ -736,7 +909,11 @@ fn ui_pointer_move(app: &mut UiApp, x: Int, y: Int) -> Unit {
             ui_slider_set_from_x(app, app.pressed_id, x);
         }
     }
-    let hit = ui_hit_test(app, x, y);
+    var hit = ui_hit_test(app, x, y);
+    let option = ui_dropdown_option_at(app, x, y);
+    if option.0 >= 0 {
+        hit = option.0;
+    }
     if hit != app.hover_id {
         app.hover_id = hit;
         ui_emit(app, UI_EVENT_HOVER, hit, x, y, 0, 0);
@@ -745,7 +922,20 @@ fn ui_pointer_move(app: &mut UiApp, x: Int, y: Int) -> Unit {
 fn ui_pointer_down(app: &mut UiApp, x: Int, y: Int) -> Unit {
     app.pointer_x = x;
     app.pointer_y = y;
+    let option = ui_dropdown_option_at(app, x, y);
+    if option.0 >= 0 {
+        app.pressed_id = option.0;
+        app.pressed_option = option.1;
+        app.hover_id = option.0;
+        ui_set_focus(app, option.0);
+        ui_emit(app, UI_EVENT_PRESS, option.0, x, y, 0,
+                option.1);
+        return;
+    }
+    app.pressed_option = 0 - 1;
     let hit = ui_hit_test(app, x, y);
+    // Clicking elsewhere dismisses an open dropdown.
+    ui_close_open_dropdowns(app, hit);
     app.pressed_id = hit;
     app.hover_id = hit;
     if hit >= 0 {
@@ -766,6 +956,22 @@ fn ui_pointer_down(app: &mut UiApp, x: Int, y: Int) -> Unit {
 fn ui_pointer_up(app: &mut UiApp, x: Int, y: Int) -> Unit {
     app.pointer_x = x;
     app.pointer_y = y;
+    if app.pressed_option >= 0 && app.pressed_id >= 0 {
+        let pressed = app.pressed_id;
+        let pressed_option = app.pressed_option;
+        app.pressed_id = 0 - 1;
+        app.pressed_option = 0 - 1;
+        app.hover_id = pressed;
+        ui_emit(app, UI_EVENT_RELEASE, pressed, x, y, 0,
+                pressed_option);
+        let option = ui_dropdown_option_at(app, x, y);
+        if option.0 == pressed && option.1 == pressed_option {
+            let _ = ui_dropdown_select(app, pressed,
+                                       pressed_option);
+        }
+        return;
+    }
+    app.pressed_option = 0 - 1;
     let hit = ui_hit_test(app, x, y);
     let pressed = app.pressed_id;
     app.pressed_id = 0 - 1;
@@ -775,7 +981,10 @@ fn ui_pointer_up(app: &mut UiApp, x: Int, y: Int) -> Unit {
         if hit == pressed {
             let at = ui_index(app, pressed);
             if at >= 0 && (app.widgets[at].kind == UI_BUTTON
-                || app.widgets[at].kind == UI_CHECKBOX) {
+                || app.widgets[at].kind == UI_CHECKBOX
+                || app.widgets[at].kind == UI_SWITCH
+                || app.widgets[at].kind == UI_RADIO
+                || app.widgets[at].kind == UI_DROPDOWN) {
                 ui_activate(app, pressed);
             }
         }
@@ -802,8 +1011,9 @@ fn ui_key(app: &mut UiApp, key: Int) -> Unit {
         var step = 0;
         while step < app.widgets.len() && found < 0 {
             let wi = (start + step) % app.widgets.len();
-            if app.widgets[wi].visible && app.widgets[wi].enabled
-                && ui_is_interactive(app.widgets[wi].kind) {
+            if ui_effectively_visible(app, wi)
+                && ui_effectively_enabled(app, wi)
+                && ui_is_interactive2(app.widgets[wi].kind) {
                 found = app.widgets[wi].id;
             }
             step = step + 1;
@@ -818,13 +1028,32 @@ fn ui_key(app: &mut UiApp, key: Int) -> Unit {
         return;
     }
     let at = ui_index(app, app.focus_id);
-    if at < 0 {
+    if at < 0 || !ui_effectively_visible(app, at)
+        || !ui_effectively_enabled(app, at) {
         return;
     }
     let kind = app.widgets[at].kind;
     if kind == UI_BUTTON || kind == UI_CHECKBOX {
         if key == UI_KEY_SPACE || key == UI_KEY_ENTER {
             ui_activate(app, app.focus_id);
+        }
+        return;
+    }
+    if kind == UI_SWITCH || kind == UI_RADIO {
+        if key == UI_KEY_SPACE || key == UI_KEY_ENTER {
+            ui_activate(app, app.focus_id);
+        }
+        return;
+    }
+    if kind == UI_DROPDOWN {
+        if key == UI_KEY_SPACE || key == UI_KEY_ENTER {
+            ui_activate(app, app.focus_id);
+        } else if key == UI_KEY_DOWN || key == UI_KEY_RIGHT {
+            let _ = ui_dropdown_select(
+                app, app.focus_id, app.widgets[at].value + 1);
+        } else if key == UI_KEY_UP || key == UI_KEY_LEFT {
+            let _ = ui_dropdown_select(
+                app, app.focus_id, app.widgets[at].value - 1);
         }
         return;
     }
@@ -855,15 +1084,26 @@ fn ui_key(app: &mut UiApp, key: Int) -> Unit {
         return;
     }
     if kind == UI_TEXTFIELD {
-        if key == UI_KEY_BACKSPACE || key == UI_KEY_DELETE {
+        if key == UI_KEY_BACKSPACE {
             let text = app.widgets[at].text.slice(
                 0, app.widgets[at].text.len());
             if text.len() > 0 {
-                // Remove one codepoint, not one byte (Arabic).
+                // Remove one cluster, not one byte or one
+                // codepoint (closure53-c): backspace over a
+                // flag left a lone regional indicator and
+                // over an Arabic letter stripped one vowel
+                // mark at a time -- the mui editor fixed
+                // this in closure51-c, this field did not.
                 let cps = gfx_utf8_decode(&text);
+                var cut = 0;
+                var scan = 0;
+                while scan < cps.len() {
+                    cut = scan;
+                    scan = gfx_text_cluster_end(&cps, scan);
+                }
                 var kept = "";
                 var ci = 0;
-                while ci + 1 < cps.len() {
+                while ci < cut {
                     kept += gfx_utf8_encode_one(cps[ci]);
                     ci = ci + 1;
                 }
@@ -872,7 +1112,11 @@ fn ui_key(app: &mut UiApp, key: Int) -> Unit {
                         app.pointer_x, app.pointer_y, 0,
                         app.widgets[at].text.len());
             }
-        } else if key >= 32 && key != 127 {
+        } else if key >= 32 && key != 127 && key < 1114112
+            && !(key >= 55296 && key <= 57343)
+            && !(key >= UI_KEY_LEFT && key <= UI_KEY_DELETE) {
+            // Reserved navigation codes are not text
+            // (closure54-c: Left/Home inserted glyphs).
             // Printable codepoints, not just ASCII (Arabic).
             let max_len = app.widgets[at].value;
             if max_len <= 0
@@ -959,13 +1203,15 @@ fn ui_render_widget(app: &UiApp, at: Int,
         gap: app.widgets[at].gap,
         text_scale: app.widgets[at].text_scale
     };
-    if !w.visible || w.w <= 0 || w.h <= 0 {
+    if !w.visible || !ui_effectively_visible(app, at)
+        || w.w <= 0 || w.h <= 0 {
         return;
     }
-    let fg = ui_maybe_disabled(ui_widget_fg(app, at), w.enabled);
-    var bg = ui_maybe_disabled(ui_widget_bg(app, at), w.enabled);
-    let border = ui_maybe_disabled(app.theme_border, w.enabled);
-    let accent = ui_maybe_disabled(app.theme_accent, w.enabled);
+    let eff_enabled = ui_effectively_enabled(app, at);
+    let fg = ui_maybe_disabled(ui_widget_fg(app, at), eff_enabled);
+    var bg = ui_maybe_disabled(ui_widget_bg(app, at), eff_enabled);
+    let border = ui_maybe_disabled(app.theme_border, eff_enabled);
+    let accent = ui_maybe_disabled(app.theme_accent, eff_enabled);
     let scale = w.text_scale;
     if w.kind == UI_PANEL {
         canvas.fill_rect(w.x, w.y, w.w, w.h, bg);
@@ -1000,12 +1246,14 @@ fn ui_render_widget(app: &UiApp, at: Int,
         canvas.draw_rect(w.x, box_y, box, box, border, 1);
         if w.checked {
             // Check mark: two strokes inside the box.
-            canvas.draw_line(w.x + 2 * scale, box_y + 7 * scale,
-                             w.x + 5 * scale, box_y + 10 * scale,
-                             accent, scale);
-            canvas.draw_line(w.x + 5 * scale, box_y + 10 * scale,
-                             w.x + 11 * scale, box_y + 3 * scale,
-                             accent, scale);
+            gfx_draw_line_thick_aa(
+                canvas, w.x + 2 * scale, box_y + 7 * scale,
+                w.x + 5 * scale, box_y + 10 * scale,
+                accent, 255, scale);
+            gfx_draw_line_thick_aa(
+                canvas, w.x + 5 * scale, box_y + 10 * scale,
+                w.x + 11 * scale, box_y + 3 * scale,
+                accent, 255, scale);
         }
         ui_draw_text(canvas, w.x + box + 6,
                      w.y + (w.h - 7 * scale) / 2, &w.text, fg,
@@ -1013,18 +1261,27 @@ fn ui_render_widget(app: &UiApp, at: Int,
     } else if w.kind == UI_SLIDER {
         let cy = w.y + w.h / 2;
         canvas.fill_rect(w.x, cy - 2, w.w, 4, border);
-        let knob_x = w.x + w.value * (w.w - 1) / 100;
-        canvas.fill_rect(w.x, cy - 2, knob_x - w.x + 1, 4, accent);
+        // Rounded to match ui_slider_set_from_x, so the
+        // knob sits where a tap for that value lands.
         var r = 7 * scale;
         if r > w.h / 2 {
             r = w.h / 2;
         }
-        canvas.fill_circle(knob_x, cy, r, bg);
-        canvas.draw_circle(knob_x, cy, r, border);
-        canvas.fill_circle(knob_x, cy, 2 * scale, accent);
+        // Knob centre inset by its radius (closure54-c),
+        // matching ui_slider_set_from_x.
+        let knob_x = w.x + r
+            + gfx_div_round(w.value * (w.w - 2 * r - 1), 100);
+        canvas.fill_rect(w.x + r, cy - 2, knob_x - w.x - r + 1,
+                         4, accent);
+        gfx_fill_circle_aa(canvas, knob_x, cy, r, bg, 255);
+        gfx_draw_circle_aa(canvas, knob_x, cy, r, border, 255);
+        gfx_fill_circle_aa(canvas, knob_x, cy, 2 * scale,
+                           accent, 255);
     } else if w.kind == UI_PROGRESS {
         canvas.fill_rect(w.x, w.y, w.w, w.h, app.theme_field);
-        let filled = w.value * w.w / 100;
+        // Rounded (closure53-c): truncation read 1% of a
+        // 50px bar as empty and 99% a pixel short.
+        let filled = gfx_div_round(w.value * w.w, 100);
         if filled > 0 {
             canvas.fill_rect(w.x, w.y, filled, w.h, accent);
         }
@@ -1062,7 +1319,7 @@ fn ui_render_widget(app: &UiApp, at: Int,
         }
     }
     // Focus outline for interactive widgets.
-    if app.focus_id == w.id && ui_is_interactive(w.kind) {
+    if app.focus_id == w.id && ui_is_interactive2(w.kind) {
         canvas.draw_rect(w.x, w.y, w.w, w.h, accent, 1);
     }
 }
@@ -1091,8 +1348,11 @@ fn ui_render_to_ppm(app: &UiApp, path: &String) -> Bool {
 // New widget kinds reusing UiWidget fields: switch and radio use
 // `checked`; dropdown stores its options in `text` joined by '|',
 // the selected index in `value`, and open/closed in `checked`.
-// They participate in hit-testing/focus like other interactive
-// kinds via ui_is_interactive2; ui_render draws them through
+// They participate in hit-testing/focus/activation like
+// other interactive kinds via ui_is_interactive2
+// (closure53-c: the call sites still used ui_is_interactive,
+// so switch/radio/dropdown could not be clicked, tabbed to
+// or key-activated at all); ui_render draws them through
 // ui_render_extra (call it after ui_render) because the original
 // renderer predates these kinds.
 const UI_SWITCH: Int = 8;
@@ -1113,7 +1373,8 @@ fn ui_add_switch(app: &mut UiApp, x: Int, y: Int, w: Int, h: Int,
 fn ui_switch_toggle(app: &mut UiApp, id: Int) -> Bool {
     let at = ui_index(app, id);
     if at < 0 || app.widgets[at].kind != UI_SWITCH
-        || !app.widgets[at].enabled {
+        || !ui_effectively_visible(app, at)
+        || !ui_effectively_enabled(app, at) {
         return false;
     }
     app.widgets[at].checked = !app.widgets[at].checked;
@@ -1132,7 +1393,8 @@ fn ui_add_radio(app: &mut UiApp, x: Int, y: Int, w: Int, h: Int,
 fn ui_radio_select(app: &mut UiApp, id: Int) -> Bool {
     let at = ui_index(app, id);
     if at < 0 || app.widgets[at].kind != UI_RADIO
-        || !app.widgets[at].enabled {
+        || !ui_effectively_visible(app, at)
+        || !ui_effectively_enabled(app, at) {
         return false;
     }
     let parent = app.widgets[at].parent;
@@ -1163,7 +1425,11 @@ fn ui_radio_selected(app: &UiApp, parent: Int) -> Int {
 fn ui_dropdown_options(app: &UiApp, id: Int) -> List<String> {
     var out: List<String> = [];
     let at = ui_index(app, id);
-    if at >= 0 && app.widgets[at].kind == UI_DROPDOWN {
+    if at >= 0 && app.widgets[at].kind == UI_DROPDOWN
+        && app.widgets[at].text.len() > 0 {
+    // Empty text is zero options (closure53-c): an empty
+    // option list joined to "" and split back as one
+    // phantom empty option that could be selected.
     let text = &app.widgets[at].text;
     var start = 0;
     var i = 0;
@@ -1198,7 +1464,8 @@ fn ui_dropdown_is_open(app: &UiApp, id: Int) -> Bool {
 fn ui_dropdown_toggle(app: &mut UiApp, id: Int) -> Bool {
     let at = ui_index(app, id);
     if at < 0 || app.widgets[at].kind != UI_DROPDOWN
-        || !app.widgets[at].enabled {
+        || !ui_effectively_visible(app, at)
+        || !ui_effectively_enabled(app, at) {
         return false;
     }
     app.widgets[at].checked = !app.widgets[at].checked;
@@ -1208,7 +1475,12 @@ fn ui_dropdown_toggle(app: &mut UiApp, id: Int) -> Bool {
 // emits CHANGE with the index. Returns the chosen index or -1.
 fn ui_dropdown_select(app: &mut UiApp, id: Int, index: Int) -> Int {
     let at = ui_index(app, id);
-    if at < 0 || app.widgets[at].kind != UI_DROPDOWN {
+    if at < 0 || app.widgets[at].kind != UI_DROPDOWN
+        || !ui_effectively_visible(app, at)
+        || !ui_effectively_enabled(app, at) {
+        // A disabled dropdown cannot change value
+        // (closure53-c: toggle checked enabled, select
+        // did not, so a greyed field still changed).
         return 0 - 1;
     }
     let count = ui_dropdown_options(app, id).len();
@@ -1271,11 +1543,30 @@ fn ui_wrap_text(text: &String, max_chars: Int) -> List<String> {
                 lines.push(ui_cps_to_string(&line));
                 line = [];
             }
+            // Cluster-safe hard split (closure52-c): cutting
+            // at exactly max_chars codepoints stranded Arabic
+            // vowel marks at the start of the next line and
+            // could halve a flag or lam-alef. Take whole
+            // clusters up to the budget; a single cluster
+            // wider than the budget goes whole.
+            var take = 0;
+            var scanning = true;
+            while scanning && take < word.len() {
+                let next = gfx_text_cluster_end(&word, take);
+                if take > 0 && next > max_chars {
+                    scanning = false;
+                } else {
+                    take = next;
+                    if take > max_chars {
+                        scanning = false;
+                    }
+                }
+            }
             var head: List<Int> = [];
             var rest: List<Int> = [];
             k = 0;
             while k < word.len() {
-                if k < max_chars {
+                if k < take {
                     head.push(word[k]);
                 } else {
                     rest.push(word[k]);
@@ -1306,7 +1597,13 @@ fn ui_wrap_text(text: &String, max_chars: Int) -> List<String> {
         }
         i = word_end + 1;
     }
-    if line.len() > 0 || lines.len() == 0 {
+    // A trailing newline ends a final empty line (closure52-c):
+    // "a\n" wrapped to one line and "\n" to one empty line,
+    // losing a paragraph break the renderer reserved no
+    // height for.
+    let ended_newline = cps.len() > 0
+        && cps[cps.len() - 1] == 10;
+    if line.len() > 0 || lines.len() == 0 || ended_newline {
         lines.push(ui_cps_to_string(&line));
     }
     }
@@ -1337,7 +1634,7 @@ fn ui_render_extra(app: &UiApp, canvas: &mut GfxCanvas) -> Unit {
     var i = 0;
     while i < app.widgets.len() {
         let kind = app.widgets[i].kind;
-        if app.widgets[i].visible
+        if ui_effectively_visible(app, i)
             && (kind == UI_SWITCH || kind == UI_RADIO
                 || kind == UI_DROPDOWN) {
             let x = app.widgets[i].x;
@@ -1345,52 +1642,109 @@ fn ui_render_extra(app: &UiApp, canvas: &mut GfxCanvas) -> Unit {
             let w = app.widgets[i].w;
             let h = app.widgets[i].h;
             let id = app.widgets[i].id;
+            // Disabled state and labels (closure53-c): this
+            // renderer ignored enabled (a disabled switch
+            // drew at full accent) and never drew the
+            // switch/radio text at all. Shapes are AA now,
+            // like every other engine surface.
+            let eff_enabled = ui_effectively_enabled(app, i);
+            let fg = ui_maybe_disabled(
+                ui_widget_fg(app, i), eff_enabled);
+            let accent = ui_maybe_disabled(
+                app.theme_accent, eff_enabled);
+            let border = ui_maybe_disabled(
+                app.theme_border, eff_enabled);
+            let scale = app.widgets[i].text_scale;
             if kind == UI_SWITCH {
                 let track = if app.widgets[i].checked {
-                    app.theme_accent
+                    accent
                 } else {
-                    app.theme_border
+                    border
                 };
-                canvas.fill_rect(x, y + h / 4, w / 2, h / 2, track);
+                gfx_fill_rounded_rect(canvas, x, y + h / 4,
+                                      w / 2, h / 2, h / 4,
+                                      track, 255);
                 let knob_x = if app.widgets[i].checked {
                     x + w / 2 - h / 2
                 } else {
                     x
                 };
-                canvas.fill_circle(knob_x + h / 4, y + h / 2,
-                                   h / 4, app.theme_panel);
+                gfx_fill_circle_aa(canvas, knob_x + h / 4,
+                                   y + h / 2, h / 4,
+                                   app.theme_panel, 255);
+                if app.widgets[i].text.len() > 0 {
+                    // Label ellipsizes inside the widget
+                    // (closure55-c): a long switch label
+                    // painted 86px past its 80px box over
+                    // neighbouring widgets.
+                    let label = gfx_ellipsize_milli(
+                        &app.widgets[i].text,
+                        w - w / 2 - 6, scale * 1000);
+                    ui_draw_text(
+                        canvas, x + w / 2 + 6,
+                        y + (h - 7 * scale) / 2,
+                        &label, fg, scale);
+                }
             } else if kind == UI_RADIO {
-                canvas.draw_circle(x + h / 2, y + h / 2, h / 3,
-                                   app.theme_border);
+                gfx_draw_circle_aa(canvas, x + h / 2, y + h / 2,
+                                   h / 3, border, 255);
                 if app.widgets[i].checked {
-                    canvas.fill_circle(x + h / 2, y + h / 2,
-                                       h / 6, app.theme_accent);
+                    gfx_fill_circle_aa(canvas, x + h / 2,
+                                       y + h / 2, h / 6,
+                                       accent, 255);
+                }
+                if app.widgets[i].text.len() > 0 {
+                    let label = gfx_ellipsize_milli(
+                        &app.widgets[i].text, w - h - 4,
+                        scale * 1000);
+                    ui_draw_text(
+                        canvas, x + h + 4,
+                        y + (h - 7 * scale) / 2,
+                        &label, fg, scale);
                 }
             } else {
-                canvas.fill_rect(x, y, w, h, app.theme_field);
-                canvas.draw_rect(x, y, w, h, app.theme_border, 1);
-                let label = ui_dropdown_selected_text(app, id);
-                ui_draw_text(canvas, x + 4, y + 4, &label,
-                             app.theme_fg,
-                             app.widgets[i].text_scale);
-                canvas.fill_triangle(x + w - 14, y + h / 2 - 3,
-                                     x + w - 6, y + h / 2 - 3,
-                                     x + w - 10, y + h / 2 + 3,
-                                     app.theme_fg);
+                // Disabled dropdown washes like every other
+                // kind (closure54-c: raw theme colours).
+                let field = ui_maybe_disabled(
+                    app.theme_field, eff_enabled);
+                let panel = ui_maybe_disabled(
+                    app.theme_panel, eff_enabled);
+                canvas.fill_rect(x, y, w, h, field);
+                canvas.draw_rect(x, y, w, h, border, 1);
+                let label = gfx_ellipsize_milli(
+                    &ui_dropdown_selected_text(app, id),
+                    w - 24, scale * 1000);
+                ui_draw_text(canvas, x + 4,
+                             y + (h - 7 * scale) / 2, &label,
+                             fg, scale);
+                gfx_fill_triangle_aa(
+                    canvas, x + w - 14, y + h / 2 - 3,
+                    x + w - 6, y + h / 2 - 3,
+                    x + w - 10, y + h / 2 + 3, fg, 255);
                 if app.widgets[i].checked {
                     let options = ui_dropdown_options(app, id);
+                    let list_y = ui_dropdown_list_y(
+                        app, i, options.len());
                     var k = 0;
                     while k < options.len() {
-                        let oy = y + h + k * h;
-                        canvas.fill_rect(x, oy, w, h,
-                                         app.theme_panel);
-                        canvas.draw_rect(x, oy, w, h,
-                                         app.theme_border, 1);
-                        ui_draw_text(canvas, x + 4, oy + 4,
-                                     &options[k], app.theme_fg,
-                                     app.widgets[i].text_scale);
+                        let oy = list_y + k * h;
+                        let row_bg = if k == app.widgets[i].value {
+                            gfx_lerp_color(panel, accent, 180)
+                        } else {
+                            panel
+                        };
+                        canvas.fill_rect(x, oy, w, h, row_bg);
+                        canvas.draw_rect(x, oy, w, h, border, 1);
+                        let option = gfx_ellipsize_milli(
+                            &options[k], w - 8, scale * 1000);
+                        ui_draw_text(canvas, x + 4,
+                                     oy + (h - 7 * scale) / 2,
+                                     &option, fg, scale);
                         k = k + 1;
                     }
+                }
+                if app.focus_id == id {
+                    canvas.draw_rect(x, y, w, h, accent, 1);
                 }
             }
         }
@@ -1842,12 +2196,40 @@ fn ui_theme_high_contrast(app: &mut UiApp) -> Unit {
     app.theme_field = GFX_WHITE;
 }
 fn ui_appear(app: &mut UiApp, id: Int) -> Unit {
+    let at = ui_index(app, id);
+    if at < 0 || app.widgets[at].visible {
+        return;
+    }
     ui_set_visible(app, id, true);
     ui_emit(app, UI_EVENT_APPEAR, id, 0, 0, 0, 0);
 }
 fn ui_disappear(app: &mut UiApp, id: Int) -> Unit {
+    let at = ui_index(app, id);
+    if at < 0 || !app.widgets[at].visible {
+        return;
+    }
     ui_emit(app, UI_EVENT_DISAPPEAR, id, 0, 0, 0, 0);
     ui_set_visible(app, id, false);
+    // Focus cannot stay on a hidden widget (closure53-c:
+    // the focused button disappeared and kept focus, so
+    // Space activated an invisible control; mui_disappear
+    // already cleared it). Descendants count too.
+    var cur = app.focus_id;
+    var hops = 0;
+    while cur >= 0 && hops <= app.widgets.len() {
+        if cur == id {
+            app.focus_id = 0 - 1;
+            cur = 0 - 1;
+        } else {
+            let at = ui_index(app, cur);
+            cur = if at >= 0 {
+                app.widgets[at].parent
+            } else {
+                0 - 1
+            };
+        }
+        hops = hops + 1;
+    }
 }
 // Render and report the dirty rectangle versus the previous frame
 // canvas (what a window presenter would blit). Returns the rect as
