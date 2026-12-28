@@ -1410,7 +1410,12 @@ pub enum ArmBody {
 pub enum Pattern {
     Wildcard,
     Binding(String),
-    Variant(String, Vec<String>),
+    /// Variant pattern with a sub-pattern per payload value
+    /// (closure59-a): `Some(Some(v))`, `Some(3)`,
+    /// `Ok(Point { x, .. })`. A plain binding payload is
+    /// `Binding(name)` and `_` is `Wildcard`, exactly as in
+    /// tuple/struct sub-patterns.
+    Variant(String, Vec<Pattern>),
     Literal(LitPat),
     Tuple(Vec<Pattern>),
     Or(Vec<Pattern>),
@@ -1440,6 +1445,23 @@ pub enum Pattern {
         fields: Vec<(String, Pattern)>,
         rest: bool,
     },
+}
+
+impl Pattern {
+    /// Payload sub-patterns for generated variant patterns
+    /// that bind each payload to a name (`_` is a wildcard).
+    pub fn bindings(names: Vec<String>) -> Vec<Pattern> {
+        names
+            .into_iter()
+            .map(|n| {
+                if n == "_" {
+                    Pattern::Wildcard
+                } else {
+                    Pattern::Binding(n)
+                }
+            })
+            .collect()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
