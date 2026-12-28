@@ -15,8 +15,12 @@
 //
 // Extension over fnmatch: POSIX classes inside brackets, e.g.
 // '[[:alpha:]]', '[[:digit:]]', '[[:alnum:]]', '[[:space:]]',
-// '[[:upper:]]', '[[:lower:]]', '[[:punct:]]', '[[:xdigit:]]'
-// (ASCII definitions). Python's fnmatch treats those literally.
+// '[[:upper:]]', '[[:lower:]]', '[[:punct:]]', '[[:xdigit:]]',
+// '[[:cntrl:]]', '[[:print:]]', '[[:graph:]]', '[[:blank:]]'
+// and the GNU classes '[[:word:]]' / '[[:ascii:]]' (ASCII
+// definitions), plus the GNU negated form '[[:^digit:]]' for
+// the complement of a class. Python's fnmatch treats those
+// literally.
 //
 // Matching is a dynamic program over tokens x codepoints, so
 // adversarial patterns like "*a*a*a*b" stay polynomial instead of
@@ -130,6 +134,36 @@ fn glob_posix_ranges(name: &String) -> List<Int> {
         out.push(33); out.push(126);
     } else if name == "blank" {
         out.push(9); out.push(9); out.push(32); out.push(32);
+    } else if name == "word" {
+        // GNU extension: alnum plus underscore.
+        out.push(48); out.push(57); out.push(65); out.push(90);
+        out.push(95); out.push(95); out.push(97); out.push(122);
+    } else if name == "ascii" {
+        out.push(0); out.push(127);
+    }
+    return out;
+}
+// Complement of packed low/high ranges over the Unicode
+// codepoint space 0..0x10FFFF, for the GNU '[[:^name:]]' form.
+// Input ranges must be sorted and non-overlapping (every
+// glob_posix_ranges table is).
+fn glob_ranges_complement(ranges: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    var next_lo = 0;
+    var i = 0;
+    while i + 1 < ranges.len() {
+        if ranges[i] > next_lo {
+            out.push(next_lo);
+            out.push(ranges[i] - 1);
+        }
+        if ranges[i + 1] + 1 > next_lo {
+            next_lo = ranges[i + 1] + 1;
+        }
+        i = i + 2;
+    }
+    if next_lo <= 1114111 {
+        out.push(next_lo);
+        out.push(1114111);
     }
     return out;
 }
@@ -168,7 +202,16 @@ fn glob_parse_class(cps: &List<Int>, at: Int) -> (GlobToken, Int) {
             }
             var ranges: List<Int> = [];
             if j + 1 < cps.len() && cps[j] == 58 && cps[j + 1] == 93 {
-                ranges = glob_posix_ranges(&name);
+                if name.len() > 1 && name.byte_at(0) == 94 {
+                    // GNU negated class '[[:^digit:]]'.
+                    let base = glob_posix_ranges(
+                        &name.slice(1, name.len()));
+                    if base.len() > 0 {
+                        ranges = glob_ranges_complement(&base);
+                    }
+                } else {
+                    ranges = glob_posix_ranges(&name);
+                }
             }
             if ranges.len() > 0 {
                 var k = 0;

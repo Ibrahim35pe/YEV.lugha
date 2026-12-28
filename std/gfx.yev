@@ -938,8 +938,39 @@ fn gfx_isqrt(n: Int) -> Int {
     if n <= 0 {
         return 0;
     }
-    var x = n;
-    var y = (x + 1) / 2;
+    // Initial guess from the bit length (closure49-c): the
+    // old Newton start x = n needed ~25 divisions for the
+    // milli-pixel squares the AA coverage paths feed it,
+    // which made rounded-corner AA cost more than the rest
+    // of the card. The ladder lands within 2x of the root,
+    // so Newton converges in a handful of steps; the result
+    // is the exact floor root either way.
+    var x = 1;
+    var m = n;
+    if m >= 4294967296 {
+        x = x * 65536;
+        m = m / 4294967296;
+    }
+    if m >= 65536 {
+        x = x * 256;
+        m = m / 65536;
+    }
+    if m >= 256 {
+        x = x * 16;
+        m = m / 256;
+    }
+    if m >= 16 {
+        x = x * 4;
+        m = m / 16;
+    }
+    if m >= 4 {
+        x = x * 2;
+    }
+    // The ladder guess is at or below the root; Newton must
+    // start above it or the first step jumps over and the
+    // descent loop never runs. Doubling is still < 2x root.
+    x = x * 2;
+    var y = (x + n / x) / 2;
     while y < x {
         x = y;
         y = (x + n / x) / 2;
@@ -1565,9 +1596,15 @@ fn gfx_arabic_joining(cp: Int) -> Int {
     if cp == 1600 {
         return GFX_AR_JOIN_DUAL;
     }
-    let ext = gfx_arabic_ext_lookup(cp);
-    if ext >= 0 {
-        return gfx_arabic_ext_table()[ext + 2];
+    // Range gate (closure49-c): the ext table only covers
+    // U+0671..U+06D3, but building + scanning it ran for
+    // every codepoint (Latin included) on every measure --
+    // the dominant cost of gfx_measure_text_milli.
+    if cp >= 1649 && cp <= 1747 {
+        let ext = gfx_arabic_ext_lookup(cp);
+        if ext >= 0 {
+            return gfx_arabic_ext_table()[ext + 2];
+        }
     }
     if cp < 1569 || cp > 1610 {
         return GFX_AR_JOIN_NONE;
@@ -1587,9 +1624,12 @@ fn gfx_arabic_joining(cp: Int) -> Int {
 // Dual-joining letters occupy base..base+3 (iso/final/initial/
 // medial); right-joining letters base..base+1 (iso/final).
 fn gfx_arabic_form_base(cp: Int) -> Int {
-    let ext = gfx_arabic_ext_lookup(cp);
-    if ext >= 0 {
-        return gfx_arabic_ext_table()[ext + 1];
+    if cp >= 1649 && cp <= 1747 {
+        let ext = gfx_arabic_ext_lookup(cp);
+        if ext >= 0 {
+            return gfx_arabic_ext_table()[ext + 1];
+        }
+        return 0 - 1;
     }
     if cp < 1569 || cp > 1610 {
         return 0 - 1;
@@ -2332,10 +2372,14 @@ fn gfx_color_hsl(h_milli_deg: Int, s_mille: Int,
     let s = gfx_clamp_int(s_mille, 0, 1000);
     let l = gfx_clamp_int(l_mille, 0, 1000);
     // chroma and secondary component, per-mille of full scale.
-    var chroma = (1000 - gfx_abs_mille(2 * l - 1000)) * s / 1000;
+    // Rounded, not truncated (closure49-c): truncation biased
+    // every channel low; measured against exact HSL->RGB over
+    // a 283k-point grid the mean error fell 0.29 -> 0.12 LSB.
+    var chroma = gfx_div_round(
+        (1000 - gfx_abs_mille(2 * l - 1000)) * s, 1000);
     let sector = h / 60000;
     let frac = h % 60000;
-    var x = chroma * frac / 60000;
+    var x = gfx_div_round(chroma * frac, 60000);
     if sector % 2 == 1 {
         x = chroma - x;
     }
@@ -2361,10 +2405,12 @@ fn gfx_color_hsl(h_milli_deg: Int, s_mille: Int,
         r1 = chroma;
         b1 = x;
     }
-    let m = l - chroma / 2;
-    return gfx_color_rgb(gfx_div_round((r1 + m) * 255, 1000),
-                         gfx_div_round((g1 + m) * 255, 1000),
-                         gfx_div_round((b1 + m) * 255, 1000));
+    // m = l - chroma/2 kept in half-mille so an odd chroma
+    // does not truncate half a per-mille off every channel.
+    return gfx_color_rgb(
+        gfx_div_round((2 * (r1 + l) - chroma) * 255, 2000),
+        gfx_div_round((2 * (g1 + l) - chroma) * 255, 2000),
+        gfx_div_round((2 * (b1 + l) - chroma) * 255, 2000));
 }
 fn gfx_abs_mille(v: Int) -> Int {
     if v < 0 {
@@ -2947,6 +2993,12 @@ fn gfx_draw_line_alpha(canvas: &mut GfxCanvas, x0: Int, y0: Int,
 // Anti-aliased line (Xiaolin Wu): coverage-weighted pixels, exact
 // endpoints, works in all octants. Reference: Wu 1991; compared
 // pixel-for-pixel with a Python implementation in the closure check.
+fn gfx_floor_div_mille(v: Int) -> Int {
+    if v >= 0 {
+        return v / 1000;
+    }
+    return 0 - ((0 - v + 999) / 1000);
+}
 fn gfx_draw_line_aa(canvas: &mut GfxCanvas, x0: Int, y0: Int,
                     x1: Int, y1: Int, color: Int) -> Unit {
     let steep = gfx_abs_mille(y1 - y0) > gfx_abs_mille(x1 - x0);
@@ -2978,11 +3030,11 @@ fn gfx_draw_line_aa(canvas: &mut GfxCanvas, x0: Int, y0: Int,
     var intery = ay * 1000;
     var x = ax;
     while x <= bx {
-        let y_base = intery / 1000;
-        var frac = intery % 1000;
-        if frac < 0 {
-            frac = frac + 1000;
-        }
+        // Floor, not truncation (closure49-c): a line entering
+        // from negative coordinates had y_base one pixel too
+        // high with the fraction flipped.
+        let y_base = gfx_floor_div_mille(intery);
+        let frac = intery - y_base * 1000;
         let cover_hi = frac * 255 / 1000;
         let cover_lo = 255 - cover_hi;
         if steep {
@@ -3044,6 +3096,47 @@ fn gfx_rounded_rect_coverage_mille(px: Int, py: Int, x: Int,
     let sd = gfx_rounded_rect_sd_mille(px, py, x, y, w, h, r_mille);
     return gfx_clamp_int(500 - sd, 0, 1000);
 }
+// Corner-row coverage band (closure49-c): for a corner row
+// `y_from_edge` px from the top/bottom edge, returns the
+// xx range [lo, hi) within the corner square whose pixels
+// are partial-coverage and need the SDF; xx < lo is fully
+// outside, xx >= hi fully inside. Evaluating the SDF (with
+// its isqrt) for the whole r*r corner square made AA cards
+// cost more than the rest of the frame; the band is only
+// the arc's partial zone (a few px, wider on shallow rows).
+fn gfx_corner_band(r_mille: Int, y_from_edge: Int,
+                   r: Int) -> (Int, Int) {
+    let dy_c = y_from_edge * 1000 + 500 - r_mille;
+    let rem_cov = (r_mille + 500) * (r_mille + 500)
+        - dy_c * dy_c;
+    if rem_cov <= 0 {
+        return (r, r);
+    }
+    let dx_cov = gfx_isqrt(rem_cov);
+    var lo = gfx_floor_div_mille(r_mille - dx_cov - 500);
+    if lo < 0 {
+        lo = 0;
+    }
+    if lo > r {
+        lo = r;
+    }
+    var hi = r;
+    if r_mille > 500 {
+        let rem_full = (r_mille - 500) * (r_mille - 500)
+            - dy_c * dy_c;
+        if rem_full >= 0 {
+            let dx_full = gfx_isqrt(rem_full);
+            hi = gfx_floor_div_mille(r_mille - dx_full - 500) + 2;
+            if hi < lo {
+                hi = lo;
+            }
+            if hi > r {
+                hi = r;
+            }
+        }
+    }
+    return (lo, hi);
+}
 // Rounded rectangle fill (radius clamped to half the smaller
 // side), anti-aliased corners, alpha scaled by coverage.
 fn gfx_fill_rounded_rect(canvas: &mut GfxCanvas, x: Int, y: Int,
@@ -3055,40 +3148,66 @@ fn gfx_fill_rounded_rect(canvas: &mut GfxCanvas, x: Int, y: Int,
     let a = gfx_clamp_byte(alpha);
     let r_mille = gfx_rounded_rect_radius_mille(w, h, radius);
     let corner = (r_mille + 999) / 1000;
-    var yy = y;
-    if yy < 0 {
-        yy = 0;
+    var ry = 0;
+    if y < 0 {
+        ry = 0 - y;
     }
-    var y_end = y + h;
-    if y_end > canvas.h {
-        y_end = canvas.h;
+    var ry_end = h;
+    if y + h > canvas.h {
+        ry_end = canvas.h - y;
     }
-    var x_lo = x;
-    if x_lo < 0 {
-        x_lo = 0;
-    }
-    var x_end = x + w;
-    if x_end > canvas.w {
-        x_end = canvas.w;
-    }
-    while yy < y_end {
-        let in_corner_row = yy < y + corner || yy >= y + h - corner;
-        var xx = x_lo;
-        while xx < x_end {
-            var eff = a;
-            if in_corner_row
-                && (xx < x + corner || xx >= x + w - corner) {
-                let sd = gfx_rounded_rect_sd_mille(xx, yy, x, y, w, h,
-                                                   r_mille);
-                let cov = gfx_clamp_int(500 - sd, 0, 1000);
-                eff = (a * cov + 500) / 1000;
+    while ry < ry_end {
+        let yy = y + ry;
+        if corner > 0 && (ry < corner || ry >= h - corner) {
+            let yfe = if ry < corner { ry } else { h - 1 - ry };
+            let band = gfx_corner_band(r_mille, yfe, corner);
+            // Partial pixels in the two corner bands.
+            var side = 0;
+            while side < 2 {
+                var rx = band.0;
+                while rx < band.1 {
+                    let xx = if side == 0 { x + rx }
+                             else { x + w - 1 - rx };
+                    let sd = gfx_rounded_rect_sd_mille(
+                        xx, yy, x, y, w, h, r_mille);
+                    let eff = gfx_cov_alpha(500 - sd, a);
+                    if eff > 0 {
+                        canvas.blend_pixel(xx, yy, color, eff);
+                    }
+                    rx = rx + 1;
+                }
+                side = side + 1;
             }
-            if eff > 0 {
-                canvas.blend_pixel(xx, yy, color, eff);
+            // Fully covered span between the bands.
+            if w > 2 * band.1 {
+                if a >= 255 {
+                    canvas.fill_rect(x + band.1, yy,
+                                     w - 2 * band.1, 1, color);
+                } else {
+                    var xx = x + band.1;
+                    while xx < x + w - band.1 {
+                        canvas.blend_pixel(xx, yy, color, a);
+                        xx = xx + 1;
+                    }
+                }
             }
-            xx = xx + 1;
+        } else if a >= 255 {
+            canvas.fill_rect(x, yy, w, 1, color);
+        } else {
+            var xx = x;
+            if xx < 0 {
+                xx = 0;
+            }
+            var x_end = x + w;
+            if x_end > canvas.w {
+                x_end = canvas.w;
+            }
+            while xx < x_end {
+                canvas.blend_pixel(xx, yy, color, a);
+                xx = xx + 1;
+            }
         }
-        yy = yy + 1;
+        ry = ry + 1;
     }
 }
 // Rounded rectangle outline, thickness growing inward from the
@@ -3177,6 +3296,333 @@ fn gfx_stroke_rounded_rect(canvas: &mut GfxCanvas, x: Int, y: Int,
                            thickness: Int) -> Unit {
     gfx_stroke_rounded_rect_alpha(canvas, x, y, w, h, radius, color,
                                   thickness, 255);
+}
+// --- Anti-aliased shapes + smooth scaling (closure49-c) ---
+// fill_circle / fill_ellipse / fill_triangle / draw_circle
+// are hard-edged: measured ink area is close (circle r=20:
+// 1257 px vs pi*r^2 = 1256.6) but with zero partial-coverage
+// pixels the rim is a visible staircase, worst at icon size
+// where the UI draws them. The *_aa twins keep the exact
+// same geometry (pixel-centre coordinates, same radius /
+// vertices) and blend each rim pixel by its coverage,
+// clamp(0.5 - signed_distance, 0, 1) like the rounded rect.
+// Interiors are span-filled, so cost stays near the hard
+// versions. alpha scales coverage like gfx_fill_rounded_rect.
+fn gfx_cov_alpha(cov_mille: Int, alpha: Int) -> Int {
+    return (gfx_clamp_byte(alpha)
+        * gfx_clamp_int(cov_mille, 0, 1000) + 500) / 1000;
+}
+fn gfx_fill_circle_aa(canvas: &mut GfxCanvas, cx: Int, cy: Int,
+                      r: Int, color: Int, alpha: Int) -> Unit {
+    if r < 0 || alpha <= 0 {
+        return;
+    }
+    if r == 0 {
+        canvas.blend_pixel(cx, cy, color, gfx_clamp_byte(alpha));
+        return;
+    }
+    var y = cy - r - 1;
+    if y < 0 { y = 0; }
+    var y_end = cy + r + 1;
+    if y_end >= canvas.h { y_end = canvas.h - 1; }
+    while y <= y_end {
+        let dy = y - cy;
+        // Outermost x that can have coverage on this row:
+        // dx^2 < (r + 0.5)^2 - dy^2.
+        let rem = (2 * r + 1) * (2 * r + 1) - 4 * dy * dy;
+        if rem > 0 {
+            let dx_out = gfx_isqrt(rem) / 2 + 1;
+            // Fully covered span: dx^2 <= (r - 0.5)^2 - dy^2.
+            var dx_full = 0 - 1;
+            let rem_full = (2 * r - 1) * (2 * r - 1)
+                - 4 * dy * dy;
+            if rem_full >= 0 {
+                dx_full = gfx_isqrt(rem_full) / 2;
+            }
+            var x = cx - dx_out;
+            if x < 0 { x = 0; }
+            var x_end = cx + dx_out;
+            if x_end >= canvas.w { x_end = canvas.w - 1; }
+            while x <= x_end {
+                let dx = x - cx;
+                var adx = dx;
+                if adx < 0 { adx = 0 - adx; }
+                if adx <= dx_full && alpha >= 255 {
+                    // Span-fill the interior in one go.
+                    var span_end = cx + dx_full;
+                    if span_end > x_end { span_end = x_end; }
+                    canvas.fill_rect(x, y, span_end - x + 1, 1,
+                                     color);
+                    x = span_end + 1;
+                } else {
+                    let dist = gfx_isqrt(dx * dx * 1000000
+                        + dy * dy * 1000000);
+                    let eff = gfx_cov_alpha(
+                        500 - (dist - r * 1000), alpha);
+                    if eff > 0 {
+                        canvas.blend_pixel(x, y, color, eff);
+                    }
+                    x = x + 1;
+                }
+            }
+        }
+        y = y + 1;
+    }
+}
+// 1px ring outline: coverage is the annulus between radii
+// r-0.5 and r+0.5 (outer disc minus inner disc), so ink
+// sums to about the circumference instead of the midpoint
+// ring's thin, uneven staircase. (A triangular profile
+// peaking at 0.5 on the rim integrated to only a quarter
+// of the circumference -- measured, then fixed.)
+fn gfx_draw_circle_aa(canvas: &mut GfxCanvas, cx: Int, cy: Int,
+                      r: Int, color: Int, alpha: Int) -> Unit {
+    if r < 0 || alpha <= 0 {
+        return;
+    }
+    if r == 0 {
+        canvas.blend_pixel(cx, cy, color, gfx_clamp_byte(alpha));
+        return;
+    }
+    var y = cy - r - 1;
+    if y < 0 { y = 0; }
+    var y_end = cy + r + 1;
+    if y_end >= canvas.h { y_end = canvas.h - 1; }
+    while y <= y_end {
+        let dy = y - cy;
+        let rem = (2 * r + 2) * (2 * r + 2) - 4 * dy * dy;
+        if rem > 0 {
+            let dx_out = gfx_isqrt(rem) / 2 + 1;
+            var x = cx - dx_out;
+            if x < 0 { x = 0; }
+            var x_end = cx + dx_out;
+            if x_end >= canvas.w { x_end = canvas.w - 1; }
+            while x <= x_end {
+                let dx = x - cx;
+                let dist = gfx_isqrt(dx * dx * 1000000
+                    + dy * dy * 1000000);
+                var off = dist - r * 1000;
+                if off < 0 { off = 0 - off; }
+                let eff = gfx_cov_alpha(1000 - off, alpha);
+                if eff > 0 {
+                    canvas.blend_pixel(x, y, color, eff);
+                }
+                x = x + 1;
+            }
+        }
+        y = y + 1;
+    }
+}
+// Filled ellipse, coverage from the normalised radius
+// q = sqrt((dx/rx)^2 + (dy/ry)^2): signed distance is
+// approximated as (q - 1) * min(rx, ry), exact on both axes
+// and within a fraction of a pixel elsewhere.
+fn gfx_fill_ellipse_aa(canvas: &mut GfxCanvas, cx: Int, cy: Int,
+                       rx: Int, ry: Int, color: Int,
+                       alpha: Int) -> Unit {
+    if rx < 0 || ry < 0 || alpha <= 0 {
+        return;
+    }
+    if rx == 0 && ry == 0 {
+        canvas.blend_pixel(cx, cy, color, gfx_clamp_byte(alpha));
+        return;
+    }
+    if rx == 0 {
+        gfx_draw_line_aa(canvas, cx, cy - ry, cx, cy + ry, color);
+        return;
+    }
+    if ry == 0 {
+        gfx_draw_line_aa(canvas, cx - rx, cy, cx + rx, cy, color);
+        return;
+    }
+    var y = cy - ry - 1;
+    if y < 0 { y = 0; }
+    var y_end = cy + ry + 1;
+    if y_end >= canvas.h { y_end = canvas.h - 1; }
+    let rmin = gfx_min_int(rx, ry);
+    while y <= y_end {
+        let dy = y - cy;
+        var x = cx - rx - 1;
+        if x < 0 { x = 0; }
+        var x_end = cx + rx + 1;
+        if x_end >= canvas.w { x_end = canvas.w - 1; }
+        while x <= x_end {
+            let dx = x - cx;
+            // q in per-mille: sqrt((dx*1000/rx)^2 + ...).
+            let qx = dx * 1000 / rx;
+            let qy = dy * 1000 / ry;
+            let q = gfx_isqrt(qx * qx + qy * qy);
+            let eff = gfx_cov_alpha(
+                500 - (q - 1000) * rmin, alpha);
+            if eff >= 255 {
+                canvas.set_pixel(x, y, color);
+            } else if eff > 0 {
+                canvas.blend_pixel(x, y, color, eff);
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+}
+// Filled triangle, coverage from the signed distance to the
+// nearest edge (cross product over edge length), so slanted
+// edges anti-alias and adjacent triangles (chart pie slices)
+// meet without a background gap or a double-dark seam.
+// Degenerate triangles draw nothing, like fill_triangle.
+fn gfx_fill_triangle_aa(canvas: &mut GfxCanvas, x0: Int, y0: Int,
+                        x1: Int, y1: Int, x2: Int, y2: Int,
+                        color: Int, alpha: Int) -> Unit {
+    let area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+    if area == 0 || alpha <= 0 {
+        return;
+    }
+    var sign = 1;
+    if area < 0 { sign = 0 - 1; }
+    let len0 = gfx_isqrt((x1 - x0) * (x1 - x0)
+        + (y1 - y0) * (y1 - y0));
+    let len1 = gfx_isqrt((x2 - x1) * (x2 - x1)
+        + (y2 - y1) * (y2 - y1));
+    let len2 = gfx_isqrt((x0 - x2) * (x0 - x2)
+        + (y0 - y2) * (y0 - y2));
+    var min_x = gfx_min_int(x0, gfx_min_int(x1, x2)) - 1;
+    var max_x = gfx_max_int(x0, gfx_max_int(x1, x2)) + 1;
+    var min_y = gfx_min_int(y0, gfx_min_int(y1, y2)) - 1;
+    var max_y = gfx_max_int(y0, gfx_max_int(y1, y2)) + 1;
+    if min_x < 0 { min_x = 0; }
+    if min_y < 0 { min_y = 0; }
+    if max_x >= canvas.w { max_x = canvas.w - 1; }
+    if max_y >= canvas.h { max_y = canvas.h - 1; }
+    var y = min_y;
+    while y <= max_y {
+        var x = min_x;
+        while x <= max_x {
+            // Signed distance (milli-px, + inside) to each edge.
+            let d0 = sign * ((x1 - x0) * (y - y0)
+                - (y1 - y0) * (x - x0)) * 1000
+                / gfx_max_int(len0, 1);
+            let d1 = sign * ((x2 - x1) * (y - y1)
+                - (y2 - y1) * (x - x1)) * 1000
+                / gfx_max_int(len1, 1);
+            let d2 = sign * ((x0 - x2) * (y - y2)
+                - (y0 - y2) * (x - x2)) * 1000
+                / gfx_max_int(len2, 1);
+            let sd = gfx_min_int(d0, gfx_min_int(d1, d2));
+            let eff = gfx_cov_alpha(500 + sd, alpha);
+            if eff >= 255 {
+                canvas.set_pixel(x, y, color);
+            } else if eff > 0 {
+                canvas.blend_pixel(x, y, color, eff);
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+}
+// Smooth scaled blit (closure49-c). blit_scaled samples the
+// top-left source pixel (nearest): downscaling a checker
+// board gave solid white instead of the true 50% grey, a
+// 256->16 gradient read 0,16,...240 instead of the area
+// averages 8,24,...248 (half a step dark), and upscaling
+// shifted the image half a destination pixel. This version
+// is centre-aligned: downscale (both axes) is an exact
+// area-weighted box average; otherwise bilinear at pixel
+// centres. Pixels equal to `transparent` carry no weight
+// (renormalised), so keyed sprites do not fringe.
+fn gfx_blit_scaled_smooth(canvas: &mut GfxCanvas, src: &GfxCanvas,
+                          dx: Int, dy: Int, dw: Int, dh: Int,
+                          transparent: Int) -> Unit {
+    if dw <= 0 || dh <= 0 || src.w <= 0 || src.h <= 0 {
+        return;
+    }
+    var y = 0;
+    if dy < 0 { y = 0 - dy; }
+    var y_end = dh;
+    if dy + dh > canvas.h { y_end = canvas.h - dy; }
+    var x_lo = 0;
+    if dx < 0 { x_lo = 0 - dx; }
+    var x_hi = dw;
+    if dx + dw > canvas.w { x_hi = canvas.w - dx; }
+    let box = dw <= src.w && dh <= src.h;
+    while y < y_end {
+        var x = x_lo;
+        while x < x_hi {
+            var rsum = 0;
+            var gsum = 0;
+            var bsum = 0;
+            var wsum = 0;
+            if box {
+                // Source rect for this dst pixel, milli-px.
+                let sx0 = x * src.w * 1000 / dw;
+                let sx1 = (x + 1) * src.w * 1000 / dw;
+                let sy0 = y * src.h * 1000 / dh;
+                let sy1 = (y + 1) * src.h * 1000 / dh;
+                var sy = sy0 / 1000;
+                while sy * 1000 < sy1 && sy < src.h {
+                    var wy = gfx_min_int(sy1, (sy + 1) * 1000)
+                        - gfx_max_int(sy0, sy * 1000);
+                    if wy < 0 { wy = 0; }
+                    var sx = sx0 / 1000;
+                    while sx * 1000 < sx1 && sx < src.w {
+                        var wx = gfx_min_int(sx1, (sx + 1) * 1000)
+                            - gfx_max_int(sx0, sx * 1000);
+                        if wx < 0 { wx = 0; }
+                        let c = src.pixels[sy * src.w + sx];
+                        if c != transparent {
+                            let wgt = wx * wy / 1000;
+                            rsum = rsum + gfx_red_of(c) * wgt;
+                            gsum = gsum + gfx_green_of(c) * wgt;
+                            bsum = bsum + gfx_blue_of(c) * wgt;
+                            wsum = wsum + wgt;
+                        }
+                        sx = sx + 1;
+                    }
+                    sy = sy + 1;
+                }
+            } else {
+                // Bilinear at the dst pixel centre.
+                var fx = ((2 * x + 1) * src.w * 500) / dw - 500;
+                var fy = ((2 * y + 1) * src.h * 500) / dh - 500;
+                if fx < 0 { fx = 0; }
+                if fy < 0 { fy = 0; }
+                let max_fx = (src.w - 1) * 1000;
+                let max_fy = (src.h - 1) * 1000;
+                if fx > max_fx { fx = max_fx; }
+                if fy > max_fy { fy = max_fy; }
+                let ix = fx / 1000;
+                let iy = fy / 1000;
+                let tx = fx - ix * 1000;
+                let ty = fy - iy * 1000;
+                var j = 0;
+                while j < 2 {
+                    var i = 0;
+                    while i < 2 {
+                        let sx = gfx_min_int(ix + i, src.w - 1);
+                        let sy = gfx_min_int(iy + j, src.h - 1);
+                        let wx = if i == 0 { 1000 - tx } else { tx };
+                        let wy = if j == 0 { 1000 - ty } else { ty };
+                        let c = src.pixels[sy * src.w + sx];
+                        if c != transparent {
+                            let wgt = wx * wy / 1000;
+                            rsum = rsum + gfx_red_of(c) * wgt;
+                            gsum = gsum + gfx_green_of(c) * wgt;
+                            bsum = bsum + gfx_blue_of(c) * wgt;
+                            wsum = wsum + wgt;
+                        }
+                        i = i + 1;
+                    }
+                    j = j + 1;
+                }
+            }
+            if wsum > 0 {
+                canvas.set_pixel(dx + x, dy + y, gfx_rgb(
+                    (rsum + wsum / 2) / wsum,
+                    (gsum + wsum / 2) / wsum,
+                    (bsum + wsum / 2) / wsum));
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
 }
 // Smoothstep easing, per-mille in/out (0 and 1000 exact, slope 0
 // at both ends): the falloff profile for soft shadows and the

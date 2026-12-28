@@ -260,7 +260,9 @@ fn dt_read_fixed(s: &String, pos: Int, count: Int) -> (Int, Bool) {
     }
     return (value, true);
 }
-// Parse ISO 8601: "YYYY-MM-DD" optionally followed by
+// Parse ISO 8601: "YYYY-MM-DD", the ISO week date
+// "YYYY-Www-D" (Python fromisoformat, closure49-b), or the
+// ordinal date "YYYY-DDD", optionally followed by
 // ("T"/"t" or space) "HH:MM" [":SS" ["." fraction]] and an
 // optional zone: "Z"/"z" or "+HH:MM" / "-HH:MM" / "+HHMM" /
 // "+HH", each offset form optionally with ":SS" seconds
@@ -272,23 +274,79 @@ fn dt_read_fixed(s: &String, pos: Int, count: Int) -> (Int, Bool) {
 // trailing garbage -- gives None. Year 0000 is accepted (ISO
 // 8601 year zero = 1 BC; Python rejects it, chrono accepts it).
 fn dt_parse_iso(s: &String) -> Option<DateTime> {
-    let (year, ok_y) = dt_read_fixed(s, 0, 4);
-    if !ok_y || s.len() < 10 || s.byte_at(4) != 45 {
+    let (iso_year, ok_y) = dt_read_fixed(s, 0, 4);
+    if !ok_y || s.len() < 8 || s.byte_at(4) != 45 {
         return Option::None;
     }
-    let (month, ok_mo) = dt_read_fixed(s, 5, 2);
-    if !ok_mo || s.byte_at(7) != 45 {
-        return Option::None;
-    }
-    let (day, ok_d) = dt_read_fixed(s, 8, 2);
-    if !ok_d {
-        return Option::None;
+    // Mutable: a week date's civil year can differ from its
+    // ISO year (early January / late December).
+    var year = iso_year;
+    var month = 0;
+    var day = 0;
+    var pos = 10;
+    if s.len() >= 10 && s.byte_at(5) == 87 {
+        // ISO week date "YYYY-Www-D": week 1 is the week with
+        // the year's first Thursday (Jan 4 is always in it).
+        if s.byte_at(8) != 45 {
+            return Option::None;
+        }
+        let (week, ok_w) = dt_read_fixed(s, 6, 2);
+        let (weekday, ok_wd) = dt_read_fixed(s, 9, 1);
+        if !ok_w || !ok_wd || week < 1
+            || week > dt_iso_weeks_in_year(year)
+            || weekday < 1 || weekday > 7 {
+            return Option::None;
+        }
+        let jan4 = DateTime {
+            year: year, month: 1, day: 4, hour: 0, minute: 0,
+            second: 0, millisecond: 0
+        };
+        let jan4_iso = dt_floor_mod(dt_day_of_week(&jan4) + 6, 7)
+            + 1;
+        let days = dt_days_from_civil(year, 1, 4)
+            - (jan4_iso - 1) + (week - 1) * 7 + (weekday - 1);
+        let (cy, cm, cd) = dt_civil_from_days(days);
+        if cy < 0 {
+            // Week dates of year 0000 can fall in 1 BC; the
+            // calendar form cannot name those years either.
+            return Option::None;
+        }
+        year = cy;
+        month = cm;
+        day = cd;
+    } else if s.len() == 8 || (s.len() > 8
+        && (s.byte_at(8) == 84 || s.byte_at(8) == 116
+            || s.byte_at(8) == 32)) {
+        // Ordinal date "YYYY-DDD".
+        let (ordinal, ok_o) = dt_read_fixed(s, 5, 3);
+        if !ok_o || ordinal < 1
+            || ordinal > dt_days_in_year(year) {
+            return Option::None;
+        }
+        let (cy, cm, cd) = dt_civil_from_days(
+            dt_days_from_civil(year, 1, 1) + ordinal - 1);
+        month = cm;
+        day = cd;
+        pos = 8;
+    } else {
+        if s.len() < 10 {
+            return Option::None;
+        }
+        let (mo, ok_mo) = dt_read_fixed(s, 5, 2);
+        if !ok_mo || s.byte_at(7) != 45 {
+            return Option::None;
+        }
+        let (d, ok_d) = dt_read_fixed(s, 8, 2);
+        if !ok_d {
+            return Option::None;
+        }
+        month = mo;
+        day = d;
     }
     var hour = 0;
     var minute = 0;
     var second = 0;
     var millisecond = 0;
-    var pos = 10;
     var has_time = false;
     if pos < s.len() && (s.byte_at(pos) == 84 || s.byte_at(pos) == 116
         || s.byte_at(pos) == 32) {
