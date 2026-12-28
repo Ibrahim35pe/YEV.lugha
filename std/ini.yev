@@ -3,6 +3,8 @@
 // Semantics follow Python's configparser with its defaults
 // (strict=True, allow_no_value=False), verified against it in
 // tests/auto2_std:
+//   * A leading UTF-8 BOM is stripped (closure49-b; the files
+//     Windows editors produce, configparser's utf-8-sig case).
 //   * [section] headers; text after the closing ] is ignored, and
 //     the section name is taken verbatim between the brackets
 //     (so [ a] and [a ] are different sections). Section names are
@@ -283,7 +285,14 @@ fn ini_parse_impl(s: &String, strict: Bool) -> Result<Ini, String> {
     var last_entry = 0 - 1;
     var last_indent = 0;
     var pending_blanks = 0;
+    // A leading UTF-8 BOM (Windows editors write one) is not
+    // part of the first line; configparser needs utf-8-sig for
+    // the same files. closure49-b.
     var start = 0;
+    if s.len() >= 3 && s.byte_at(0) == 239 && s.byte_at(1) == 187
+        && s.byte_at(2) == 191 {
+        start = 3;
+    }
     var line_no = 0;
     var done = false;
     while !done {
@@ -1150,7 +1159,12 @@ fn ini_parse_with_options_full(src: &String, delimiter: Int,
     var last_indent = 0;
     var last_no_value = false;
     var pending_blanks = 0;
+    // Leading UTF-8 BOM skipped, as in ini_parse_impl.
     var start = 0;
+    if src.len() >= 3 && src.byte_at(0) == 239
+        && src.byte_at(1) == 187 && src.byte_at(2) == 191 {
+        start = 3;
+    }
     var done = false;
     while !done {
         var end = start;
