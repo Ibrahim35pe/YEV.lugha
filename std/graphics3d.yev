@@ -98,6 +98,13 @@ fn g3_sqrt(x: Float) -> Float {
     if x <= 0.0 {
         return 0.0;
     }
+    if x > 1.7976931348623157e308 {
+        // +inf: the scale-down loop below never terminates
+        // on it (inf / 4 is still inf), which hung
+        // normalising any vector whose squared length
+        // overflowed (closure59-c).
+        return x;
+    }
     var y = x;
     var scale: Float = 1.0;
     while y >= 4.0 {
@@ -168,7 +175,26 @@ fn g3_vec_length_squared(a: &Vec3) -> Float {
     return g3_vec_dot(a, a);
 }
 fn g3_vec_length(a: &Vec3) -> Float {
-    return g3_sqrt(g3_vec_length_squared(a));
+    // Scaled by the largest component (closure59-c): the
+    // plain squared length overflows to inf for components
+    // past ~1e154 (normalising (1e200, 1e200, 0) hung in
+    // g3_sqrt) and underflows to 0 below ~1e-162
+    // (normalising (1e-200, 0, 0) gave the zero vector).
+    var m = g3_abs_float(a.x);
+    if g3_abs_float(a.y) > m {
+        m = g3_abs_float(a.y);
+    }
+    if g3_abs_float(a.z) > m {
+        m = g3_abs_float(a.z);
+    }
+    if m == 0.0 || m != m
+        || m > 1.7976931348623157e308 {
+        return m;
+    }
+    let sx = a.x / m;
+    let sy = a.y / m;
+    let sz = a.z / m;
+    return m * g3_sqrt(sx * sx + sy * sy + sz * sz);
 }
 // Unit vector in the same direction; the zero vector stays zero
 // (documented, no NaN).

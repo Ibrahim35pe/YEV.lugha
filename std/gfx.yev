@@ -1623,12 +1623,41 @@ fn gfx_arabic_joining(cp: Int) -> Int {
     // Transparent marks: vowel signs and Quranic marks do not
     // affect neighbours' joining.
     if (cp >= 1611 && cp <= 1631) || cp == 1648
+        || cp == 1652
         || (cp >= 1552 && cp <= 1562)
         || (cp >= 1750 && cp <= 1764)
         || (cp >= 1767 && cp <= 1768)
         || (cp >= 1770 && cp <= 1773)
+        // Arabic Extended-A marks (closure59-c): only
+        // U+08E3.. were transparent, so U+08CA..U+08E1
+        // broke joining between dual letters; U+08E2 is
+        // the exception (non-joining, bidi AN, prepend).
+        || (cp >= 2250 && cp <= 2273)
         || (cp >= 2275 && cp <= 2303) {
         return GFX_AR_JOIN_TRANSPARENT;
+    }
+    // Arabic Supplement and Extended-A letters
+    // (closure59-c): gfx_text_is_arabic and the bidi table
+    // covered U+0750..U+077F / U+08A0..U+08FF, but joining
+    // returned NONE for every letter there, so a beh
+    // either side of one shaped isolated instead of
+    // initial/final. Right-joining are the dal/reh/alef/
+    // waw/zain/yeh-barree based letters; the rest dual.
+    if cp >= 1872 && cp <= 1919 {
+        if cp == 1881 || cp == 1883 || cp == 1899
+            || cp == 1900 || cp == 1905 || cp == 1907
+            || cp == 1908 || cp == 1912 || cp == 1913
+            || cp == 1914 || cp == 1915 {
+            return GFX_AR_JOIN_RIGHT;
+        }
+        return GFX_AR_JOIN_DUAL;
+    }
+    if cp >= 2208 && cp <= 2249 {
+        if (cp >= 2218 && cp <= 2222) || cp == 2225
+            || cp == 2226 || cp == 2233 || cp == 2249 {
+            return GFX_AR_JOIN_RIGHT;
+        }
+        return GFX_AR_JOIN_DUAL;
     }
     if cp == 1600 {
         return GFX_AR_JOIN_DUAL;
@@ -2979,6 +3008,23 @@ const GFX_FILL_EVEN_ODD: Int = 1;
 fn gfx_path_contains_flat(pts: &List<Int>, starts: &List<Int>,
                           x_mille: Int, y_mille: Int,
                           rule: Int) -> Bool {
+    return gfx_path_contains_flat_cov(pts, starts, x_mille,
+                                      y_mille, rule, true);
+}
+// Coverage variant (closure59-c): the fills sample pixel /
+// sub-pixel centres, where counting a sample exactly on an
+// edge as inside biases the ink by half a sample along the
+// whole edge -- a diamond of exact area 3200 inked 3220
+// (4x4 AA) and 3280 (hard fill), because its 45-degree
+// edges pass through sample centres. The winding rule
+// alone is the consistent half-open tie-break (the same
+// diamond then inks exactly 3200); hit-testing keeps the
+// on-edge-inside convention via gfx_path_contains_flat.
+fn gfx_path_contains_flat_cov(pts: &List<Int>,
+                              starts: &List<Int>,
+                              x_mille: Int, y_mille: Int,
+                              rule: Int,
+                              on_edge_inside: Bool) -> Bool {
     var winding = 0;
     var crossings = 0;
     var s = 0;
@@ -2999,7 +3045,7 @@ fn gfx_path_contains_flat(pts: &List<Int>, starts: &List<Int>,
             // On-segment check (collinear and within the span).
             let cross = (x_mille - x0) * (y1 - y0)
                 - (y_mille - y0) * (x1 - x0);
-            if cross == 0
+            if on_edge_inside && cross == 0
                 && x_mille >= gfx_min_int(x0, x1)
                 && x_mille <= gfx_max_int(x0, x1)
                 && y_mille >= gfx_min_int(y0, y1)
@@ -3079,8 +3125,9 @@ fn gfx_fill_path(canvas: &mut GfxCanvas, p: &GfxPath, color: Int,
     while y <= y1 {
         var x = x0;
         while x <= x1 {
-            if gfx_path_contains_flat(&pts, &starts, x * 1000 + 500,
-                                      y * 1000 + 500, rule) {
+            if gfx_path_contains_flat_cov(
+                    &pts, &starts, x * 1000 + 500,
+                    y * 1000 + 500, rule, false) {
                 canvas.blend_pixel(x, y, color, alpha);
             }
             x = x + 1;
@@ -3130,10 +3177,11 @@ fn gfx_fill_path_aa(canvas: &mut GfxCanvas, p: &GfxPath,
             while sy < 4 {
                 var sx = 0;
                 while sx < 4 {
-                    if gfx_path_contains_flat(
+                    if gfx_path_contains_flat_cov(
                         &pts, &starts,
                         x * 1000 + 125 + sx * 250,
-                        y * 1000 + 125 + sy * 250, rule) {
+                        y * 1000 + 125 + sy * 250, rule,
+                        false) {
                         hits = hits + 1;
                     }
                     sx = sx + 1;
@@ -3964,6 +4012,36 @@ fn gfx_fill_pie_aa(canvas: &mut GfxCanvas, cx: Int, cy: Int,
 // Anti-aliased ellipse outline (1px ring): annulus coverage
 // from the normalised radius, twin of gfx_draw_circle_aa for
 // non-square avatars/badges.
+// Signed distance (milli-px, + outside) from (dx, dy) to
+// the ellipse rim, via (q - 1) / |grad q| for the
+// normalised radius q (closure59-c). The old (q - 1) *
+// min(rx, ry) is the distance only on the minor axis: at
+// the end of the major axis of a 30x15 ellipse it halved
+// the distance, so the 1px outline inked 188.9px against
+// the 145.3px perimeter (the same ink as a radius-30
+// circle) and a pixel 1px outside the side read half
+// coverage where the top read none.
+fn gfx_ellipse_sd_mille(dx: Int, dy: Int, rx: Int,
+                        ry: Int) -> Int {
+    if rx <= 0 || ry <= 0 {
+        // Degenerate axis: distance to the segment/point.
+        var ex = gfx_abs_mille(dx) - gfx_max_int(rx, 0);
+        var ey = gfx_abs_mille(dy) - gfx_max_int(ry, 0);
+        if ex < 0 { ex = 0; }
+        if ey < 0 { ey = 0; }
+        return gfx_isqrt(ex * ex + ey * ey) * 1000;
+    }
+    let qx = gfx_div_round(dx * 1000000, rx);
+    let qy = gfx_div_round(dy * 1000000, ry);
+    let q = gfx_isqrt(qx * qx + qy * qy);
+    let gx = gfx_div_round(dx * 1000000, rx * rx);
+    let gy = gfx_div_round(dy * 1000000, ry * ry);
+    let g = gfx_isqrt(gx * gx + gy * gy);
+    if g == 0 {
+        return 0 - gfx_min_int(rx, ry) * 1000;
+    }
+    return gfx_div_round((q - 1000000) * q, g * 1000);
+}
 fn gfx_draw_ellipse_aa(canvas: &mut GfxCanvas, cx: Int,
                        cy: Int, rx: Int, ry: Int,
                        color: Int, alpha: Int) -> Unit {
@@ -3999,7 +4077,6 @@ fn gfx_draw_ellipse_aa(canvas: &mut GfxCanvas, cx: Int,
         }
         return;
     }
-    let rmin = gfx_min_int(rx, ry);
     var y = gfx_max_int(cy - ry - 1, 0);
     let y_end = gfx_min_int(cy + ry + 1, canvas.h - 1);
     let x_lo = gfx_max_int(cx - rx - 1, 0);
@@ -4007,10 +4084,8 @@ fn gfx_draw_ellipse_aa(canvas: &mut GfxCanvas, cx: Int,
     while y <= y_end {
         var x = x_lo;
         while x <= x_hi {
-            let qx = gfx_div_round((x - cx) * 1000, rx);
-            let qy = gfx_div_round((y - cy) * 1000, ry);
-            let q = gfx_isqrt(qx * qx + qy * qy);
-            var off = (q - 1000) * rmin;
+            var off = gfx_ellipse_sd_mille(x - cx, y - cy,
+                                           rx, ry);
             if off < 0 {
                 off = 0 - off;
             }
@@ -4400,10 +4475,8 @@ fn gfx_draw_circle_aa(canvas: &mut GfxCanvas, cx: Int, cy: Int,
         y = y + 1;
     }
 }
-// Filled ellipse, coverage from the normalised radius
-// q = sqrt((dx/rx)^2 + (dy/ry)^2): signed distance is
-// approximated as (q - 1) * min(rx, ry), exact on both axes
-// and within a fraction of a pixel elsewhere.
+// Filled ellipse, coverage from the true signed distance
+// to the rim (gfx_ellipse_sd_mille, closure59-c).
 fn gfx_fill_ellipse_aa(canvas: &mut GfxCanvas, cx: Int, cy: Int,
                        rx: Int, ry: Int, color: Int,
                        alpha: Int) -> Unit {
@@ -4438,7 +4511,6 @@ fn gfx_fill_ellipse_aa(canvas: &mut GfxCanvas, cx: Int, cy: Int,
     if y < 0 { y = 0; }
     var y_end = cy + ry + 1;
     if y_end >= canvas.h { y_end = canvas.h - 1; }
-    let rmin = gfx_min_int(rx, ry);
     while y <= y_end {
         let dy = y - cy;
         var x = cx - rx - 1;
@@ -4447,12 +4519,9 @@ fn gfx_fill_ellipse_aa(canvas: &mut GfxCanvas, cx: Int, cy: Int,
         if x_end >= canvas.w { x_end = canvas.w - 1; }
         while x <= x_end {
             let dx = x - cx;
-            // q in per-mille: sqrt((dx*1000/rx)^2 + ...).
-            let qx = gfx_div_round(dx * 1000, rx);
-            let qy = gfx_div_round(dy * 1000, ry);
-            let q = gfx_isqrt(qx * qx + qy * qy);
             let eff = gfx_cov_alpha(
-                500 - (q - 1000) * rmin, alpha);
+                500 - gfx_ellipse_sd_mille(dx, dy, rx, ry),
+                alpha);
             if eff >= 255 {
                 canvas.set_pixel(x, y, color);
             } else if eff > 0 {
@@ -4495,15 +4564,24 @@ fn gfx_fill_triangle_aa(canvas: &mut GfxCanvas, x0: Int, y0: Int,
     while y <= max_y {
         var x = min_x;
         while x <= max_x {
-            // Signed distance (milli-px, + inside) to each edge.
-            let d0 = sign * ((x1 - x0) * (y - y0)
-                - (y1 - y0) * (x - x0)) * 1000
+            // Signed distance (milli-px, + inside) to each
+            // edge, at the pixel centre (closure58-c): the
+            // distance was taken at the pixel's top-left
+            // corner, shifting the whole triangle half a
+            // pixel north-west -- the fully-inside corner
+            // pixel of a right triangle read 127 (half
+            // coverage) instead of opaque, and every
+            // dropdown arrow / chart wedge sat half a pixel
+            // off the geometry its neighbours use (the pie
+            // and rounded-rect fills sample centres).
+            let d0 = sign * ((x1 - x0) * (2 * y + 1 - 2 * y0)
+                - (y1 - y0) * (2 * x + 1 - 2 * x0)) * 500
                 / gfx_max_int(len0, 1);
-            let d1 = sign * ((x2 - x1) * (y - y1)
-                - (y2 - y1) * (x - x1)) * 1000
+            let d1 = sign * ((x2 - x1) * (2 * y + 1 - 2 * y1)
+                - (y2 - y1) * (2 * x + 1 - 2 * x1)) * 500
                 / gfx_max_int(len1, 1);
-            let d2 = sign * ((x0 - x2) * (y - y2)
-                - (y0 - y2) * (x - x2)) * 1000
+            let d2 = sign * ((x0 - x2) * (2 * y + 1 - 2 * y2)
+                - (y0 - y2) * (2 * x + 1 - 2 * x2)) * 500
                 / gfx_max_int(len2, 1);
             let sd = gfx_min_int(d0, gfx_min_int(d1, d2));
             let eff = gfx_cov_alpha(500 + sd, alpha);
@@ -6280,13 +6358,30 @@ fn drawRect(ctx: &mut GfxContext, x: Int, y: Int, w: Int,
             ctx, &gfx_rect_new(origin.0, origin.1, 0, 0));
         return;
     }
+    // Fill+stroke is one paint, so its coverage blends once
+    // (closure58-c): fill then stroke double-blended every
+    // edge pixel (alpha 128 read 63 at the edge against 127
+    // in the interior). Axis-aligned, the stroke lies inside
+    // the filled rect, so the fill alone is the union; under
+    // rotation/shear the path stroke extends past the fill,
+    // so the whole shape goes through drawPath's union.
+    if ctx.paint.style == GFX_PAINT_FILL_STROKE
+        && (ctx.transform.b != 0 || ctx.transform.c != 0) {
+        var upath = gfx_path_new();
+        gfx_path_move_to(&mut upath, x, y);
+        gfx_path_line_to(&mut upath, x + w, y);
+        gfx_path_line_to(&mut upath, x + w, y + h);
+        gfx_path_line_to(&mut upath, x, y + h);
+        gfx_path_close(&mut upath);
+        drawPath(ctx, &upath);
+        return;
+    }
     if ctx.paint.style == GFX_PAINT_FILL
         || ctx.paint.style == GFX_PAINT_FILL_STROKE {
         gfx_context_fill_rect(ctx, x, y, w, h, ctx.paint.color,
                               ctx.paint.alpha);
     }
-    if ctx.paint.style == GFX_PAINT_STROKE
-        || ctx.paint.style == GFX_PAINT_FILL_STROKE {
+    if ctx.paint.style == GFX_PAINT_STROKE {
         let t = gfx_max_int(ctx.paint.stroke_width, 1);
         if ctx.transform.b == 0 && ctx.transform.c == 0 {
             // Single-blend stroke (closure50-c): four edge
@@ -6365,6 +6460,63 @@ fn drawCircle(ctx: &mut GfxContext, cx: Int, cy: Int,
                               2 * rx + 1 + 2 * bound_pad,
                               2 * ry + 1 + 2 * bound_pad);
     gfx_context_note_draw(ctx, &bounds);
+    // Fill+stroke blends its union coverage once
+    // (closure58-c): the two passes below double-blended
+    // the rim (alpha 128 read 63 there against 127 at the
+    // centre), and a stroke thicker than the diameter
+    // double-blended the whole disc. One pass taking the
+    // max of the fill and stroke coverages -- the same
+    // formulas the separate passes use -- is the union.
+    if ctx.paint.style == GFX_PAINT_FILL_STROKE
+        && rx > 0 && ry > 0 {
+        let t = gfx_max_int(ctx.paint.stroke_width, 1);
+        var uyy = centre.1 - ry - bound_pad - 1;
+        while uyy <= centre.1 + ry + bound_pad + 1 {
+            var uxx = centre.0 - rx - bound_pad - 1;
+            while uxx <= centre.0 + rx + bound_pad + 1 {
+                if gfx_rect_contains(&ctx.clip, uxx, uyy) {
+                    var fill_cov = 0;
+                    var stroke_cov = 0;
+                    if rx == ry {
+                        let dx = uxx - centre.0;
+                        let dy = uyy - centre.1;
+                        let dist = gfx_isqrt(
+                            dx * dx * 1000000
+                                + dy * dy * 1000000);
+                        fill_cov = gfx_clamp_int(
+                            500 - (dist - rx * 1000), 0, 1000);
+                        var off = dist
+                            - gfx_max_int(rx - t / 2, 0) * 1000;
+                        if off < 0 {
+                            off = 0 - off;
+                        }
+                        stroke_cov = gfx_clamp_int(
+                            500 - (off - t * 500), 0, 1000);
+                    } else {
+                        let sd = gfx_ellipse_sd_mille(
+                            uxx - centre.0, uyy - centre.1,
+                            rx, ry);
+                        fill_cov = gfx_clamp_int(
+                            500 - sd, 0, 1000);
+                        let depth = gfx_min_int(
+                            0 - sd, sd + t * 1000);
+                        stroke_cov = gfx_clamp_int(
+                            500 + depth, 0, 1000);
+                    }
+                    let cov = gfx_max_int(fill_cov, stroke_cov);
+                    if cov > 0 {
+                        ctx.canvas.blend_pixel(
+                            uxx, uyy, ctx.paint.color,
+                            gfx_cov_alpha(cov,
+                                          ctx.paint.alpha));
+                    }
+                }
+                uxx = uxx + 1;
+            }
+            uyy = uyy + 1;
+        }
+        return;
+    }
     // Draw into a scratch when the clip cuts the shape, so
     // AA coverage is composited once and clipped exactly.
     // The thick-stroke pad counts for clipping too
@@ -6414,19 +6566,13 @@ fn drawCircle(ctx: &mut GfxContext, cx: Int, cy: Int,
                 // Coverage is the distance to the stroke
                 // region (signed distance in [-t, 0] from
                 // the rim), blended once per pixel.
-                let rmin = gfx_max_int(gfx_min_int(rx, ry), 1);
                 var yy = centre.1 - ry - 1;
                 while yy <= centre.1 + ry + 1 {
                     var xx = centre.0 - rx - 1;
                     while xx <= centre.0 + rx + 1 {
-                        let qx = if rx > 0 {
-                            gfx_div_round((xx - centre.0) * 1000, rx)
-                        } else { 0 };
-                        let qy = if ry > 0 {
-                            gfx_div_round((yy - centre.1) * 1000, ry)
-                        } else { 0 };
-                        let q = gfx_isqrt(qx * qx + qy * qy);
-                        let sd = (q - 1000) * rmin;
+                        let sd = gfx_ellipse_sd_mille(
+                            xx - centre.0, yy - centre.1,
+                            rx, ry);
                         // Depth inside the stroke region
                         // (negative outside): coverage is
                         // 500 + depth, full once half a pixel
@@ -6456,18 +6602,12 @@ fn drawCircle(ctx: &mut GfxContext, cx: Int, cy: Int,
                 // (closure54-c): truncation made the left
                 // half of a clipped circle systematically
                 // wider than the right.
-                let qx = if rx > 0 {
-                    gfx_div_round((xx - centre.0) * 1000, rx)
-                } else { 0 };
-                let qy = if ry > 0 {
-                    gfx_div_round((yy - centre.1) * 1000, ry)
-                } else { 0 };
-                let q = gfx_isqrt(qx * qx + qy * qy);
-                let rmin = gfx_max_int(gfx_min_int(rx, ry), 1);
+                let sd = gfx_ellipse_sd_mille(
+                    xx - centre.0, yy - centre.1, rx, ry);
                 if ctx.paint.style == GFX_PAINT_FILL
                     || ctx.paint.style == GFX_PAINT_FILL_STROKE {
                     let cov = gfx_clamp_int(
-                        500 - (q - 1000) * rmin, 0, 1000);
+                        500 - sd, 0, 1000);
                     if cov > 0 {
                         ctx.canvas.blend_pixel(
                             xx, yy, ctx.paint.color,
@@ -6482,8 +6622,7 @@ fn drawCircle(ctx: &mut GfxContext, cx: Int, cy: Int,
                     // stroke (closure54-c): ring centre at
                     // r - t/2, so clipping a circle no
                     // longer changes its outer radius.
-                    let ring = gfx_max_int(rmin * 1000 - t * 500, 0);
-                    var off = q * rmin - ring;
+                    var off = sd + t * 500;
                     if off < 0 {
                         off = 0 - off;
                     }
@@ -6537,6 +6676,63 @@ fn drawPath(ctx: &mut GfxContext, path: &GfxPath) -> Unit {
         ctx, &gfx_rect_new(bounds.0 - pad, bounds.1 - pad,
                            bounds.2 + 1 + 2 * pad,
                            bounds.3 + 1 + 2 * pad));
+    // Fill+stroke blends its union coverage once
+    // (closure58-c): the fill pass then the stroke pass
+    // double-blended the border band (alpha 128 read 63
+    // at the edge against 127 inside). Both coverages are
+    // rendered opaque into scratches and the per-pixel
+    // max -- the geometric union of one paint -- blends
+    // at the paint alpha exactly once.
+    if ctx.paint.style == GFX_PAINT_FILL_STROKE {
+        var fill_scratch = gfx_canvas_new(
+            ctx.canvas.w, ctx.canvas.h, GFX_WHITE);
+        gfx_fill_path_aa(&mut fill_scratch, &moved, GFX_BLACK,
+                         255, ctx.paint.fill_rule);
+        var stroke_scratch = gfx_canvas_new(
+            ctx.canvas.w, ctx.canvas.h, GFX_WHITE);
+        let union_paint = GfxPaint {
+            color: GFX_BLACK, alpha: 255,
+            stroke_width: ctx.paint.stroke_width,
+            cap: ctx.paint.cap, join: ctx.paint.join,
+            style: ctx.paint.style,
+            dash_on: ctx.paint.dash_on,
+            dash_off: ctx.paint.dash_off,
+            fill_rule: ctx.paint.fill_rule
+        };
+        gfx_stroke_path_aa_clipped(
+            &mut stroke_scratch, &moved, &union_paint,
+            ctx.clip.x, ctx.clip.y, ctx.clip.w, ctx.clip.h);
+        var uyy = gfx_max_int(bounds.1 - pad, ctx.clip.y);
+        let uy_end = gfx_min_int(
+            bounds.1 + bounds.3 + pad,
+            ctx.clip.y + ctx.clip.h - 1);
+        let ux_lo = gfx_max_int(bounds.0 - pad, ctx.clip.x);
+        let ux_hi = gfx_min_int(
+            bounds.0 + bounds.2 + pad,
+            ctx.clip.x + ctx.clip.w - 1);
+        while uyy <= uy_end && uyy < ctx.canvas.h {
+            var uxx = ux_lo;
+            while uxx <= ux_hi && uxx < ctx.canvas.w {
+                if uxx >= 0 && uyy >= 0 {
+                    let at = uyy * ctx.canvas.w + uxx;
+                    let fill_cov = 255 - gfx_red_of(
+                        fill_scratch.pixels[at]);
+                    let stroke_cov = 255 - gfx_red_of(
+                        stroke_scratch.pixels[at]);
+                    let cov = gfx_max_int(fill_cov, stroke_cov);
+                    if cov > 0 {
+                        ctx.canvas.blend_pixel(
+                            uxx, uyy, ctx.paint.color,
+                            gfx_cov_alpha(cov * 1000 / 255,
+                                          ctx.paint.alpha));
+                    }
+                }
+                uxx = uxx + 1;
+            }
+            uyy = uyy + 1;
+        }
+        return;
+    }
     if ctx.paint.style == GFX_PAINT_FILL
         || ctx.paint.style == GFX_PAINT_FILL_STROKE {
         // AA fill through the clip (closure50-c): the old
@@ -10657,7 +10853,7 @@ fn gfx_is_combining_mark(cp: Int) -> Bool {
         || (cp >= 2027 && cp <= 2035)
         || (cp >= 2070 && cp <= 2093)
         || (cp >= 2137 && cp <= 2139)
-        || (cp >= 2259 && cp <= 2303)
+        || (cp >= 2259 && cp <= 2303 && cp != 2274)
         || (cp >= 2362 && cp <= 2364)
         || (cp >= 2369 && cp <= 2376) || cp == 2381
         || (cp >= 2385 && cp <= 2391)
@@ -10667,6 +10863,8 @@ fn gfx_is_combining_mark(cp: Int) -> Bool {
         || (cp >= 3953 && cp <= 3966)
         || (cp >= 4141 && cp <= 4151)
         || (cp >= 6068 && cp <= 6099)
+        || cp == 1652
+        || (cp >= 2250 && cp <= 2303 && cp != 2274)
         || (cp >= 8400 && cp <= 8447)
         || (cp >= 65024 && cp <= 65039)
         || (cp >= 127995 && cp <= 127999);
@@ -10773,7 +10971,7 @@ fn gfx_bidi_class(cp: Int) -> Int {
         if cp == 1545 || cp == 1546 || cp == 1642 {
             return GFX_BD_ET;
         }
-        if cp == 1643 || cp == 1644
+        if cp == 1643 || cp == 1644 || cp == 2274
             || (cp >= 1538 && cp <= 1541) || cp == 1757 {
             return GFX_BD_AN;
         }
@@ -12657,6 +12855,19 @@ fn gfx_cps_to_string(cps: &List<Int>, start: Int,
 // End index (exclusive) of the cluster starting at `start`.
 // Prepend characters (UAX #29 GB9b): format signs that
 // bind to the following base, never split before it.
+// Spaces that are line-break opportunities (UAX #14 class
+// BA/SP): the Unicode space block, ogham and ideographic
+// space (closure58-c). Only ASCII space/tab counted, so
+// "hello<em-space>world" hard-split mid-word ("hello␣w" /
+// "orld") instead of breaking at the space, and the editor
+// word-jump treated the em space as a word character.
+// NBSP (160) and narrow NBSP (8239) are deliberately absent:
+// they are no-break spaces.
+fn gfx_is_break_space(cp: Int) -> Bool {
+    return cp == 32 || cp == 9 || cp == 5760
+        || (cp >= 8192 && cp <= 8202) || cp == 8287
+        || cp == 12288;
+}
 fn gfx_is_prepend(cp: Int) -> Bool {
     return (cp >= 1536 && cp <= 1541) || cp == 1757
         || cp == 1807 || cp == 2192 || cp == 2193
@@ -12851,7 +13062,7 @@ fn gfx_ellipsize_milli(text: &String, max_w: Int,
     while end < cps.len() {
         let next = gfx_text_cluster_end(&cps, end);
         var cand_end = next;
-        while cand_end > 0 && (cps[cand_end - 1] == 32
+        while cand_end > 0 && (gfx_is_break_space(cps[cand_end - 1])
             || cps[cand_end - 1] == 173) {
             cand_end = cand_end - 1;
         }
@@ -12906,7 +13117,7 @@ fn gfx_wrap_text_milli(text: &String, max_w: Int,
         var word_end = i;
         var token_done = false;
         while !token_done && word_end < cps.len()
-            && cps[word_end] != 32 && cps[word_end] != 9
+            && !gfx_is_break_space(cps[word_end])
             && cps[word_end] != 10 && cps[word_end] != 13 {
             word_end = word_end + 1;
             // Break opportunities (closure50-c): after a
@@ -12932,7 +13143,7 @@ fn gfx_wrap_text_milli(text: &String, max_w: Int,
                     || ((brk == 45 || brk == 47 || brk == 1548
                          || brk == 1563 || brk == 173)
                         && !(digit_before && digit_after)
-                        && next_cp != 32 && next_cp != 10
+                        && !gfx_is_break_space(next_cp) && next_cp != 10
                         && next_cp != 13) {
                     token_done = true;
                 }
