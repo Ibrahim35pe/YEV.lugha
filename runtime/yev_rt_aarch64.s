@@ -2568,14 +2568,14 @@ yev_rt_realloc:
     b.ls .Lre_copy_init
     mov x9, x20
 .Lre_copy_init:
-    mov x10, 0
-.Lre_copy:
-    cmp x10, x9
-    b.hs .Lre_free
-    ldrb w11, [x19, x10]
-    strb w11, [x21, x10]
-    add x10, x10, 1
-    b .Lre_copy
+    // closure56-d: byte-at-a-time copy made every list
+    // growth (frame pixel lists are megabytes) a
+    // multi-millisecond stall on the phone; memcpy is
+    // already linked for string_from/concat.
+    mov x0, x21
+    mov x1, x19
+    mov x2, x9
+    bl memcpy
 .Lre_free:
     mov x0, x19
     bl yev_rt_free
@@ -2784,6 +2784,14 @@ yev_rt_list_push:
     cmp x0, x1
     b.lo .Lpush_store
     cbz x1, .Lpush_init
+    // closure56-d: cap doubling / cap*8 wrapped for a
+    // corrupt or absurd cap, reallocating a tiny block
+    // the store below then wrote through. 2^38 elements
+    // is 2^41 bytes, already past the allocator cap.
+    mov x9, 1
+    lsl x9, x9, 38
+    cmp x1, x9
+    b.hi .Loom
     lsl x1, x1, 1
     b .Lpush_grow
 .Lpush_init:
@@ -3843,6 +3851,14 @@ yev_rt_sleep_ms:
     bl nanosleep
     cmp w0, 0
     b.eq .La64_sleep_out
+    // closure56-d: any nanosleep failure looped, copying
+    // the (only-on-EINTR-written) rem timespec back as
+    // the request -- garbage/hang on a non-EINTR error.
+    // The x86-64 twins retry only on -EINTR; match them.
+    bl yev_rt_errno_location
+    ldr w0, [x0]
+    cmp w0, 4
+    b.ne .La64_sleep_out
     bl yev_rt_recover_safepoint
     // EINTR: rem (at sp+32) becomes the new request.
     ldr x2, [sp, 32]
@@ -4275,6 +4291,16 @@ yev_rt_list_resize:
     b.ge .La64_resize_cap
     mov x20, 0
 .La64_resize_cap:
+    // closure56-d: n*8 wrapped for n >= 2^61, so
+    // realloc(0) succeeded, cap became n, and the fill
+    // loop wrote through the heap (verified hang /
+    // corruption on the x86-64 twin). Above 2^39
+    // elements the byte size is past the allocator's
+    // 2^42 cap: die cleanly as OOM, like alloc_zero.
+    mov x9, 1
+    lsl x9, x9, 39
+    cmp x20, x9
+    b.hi .Loom
     ldr x3, [x19, 16]
     cmp x20, x3
     b.le .La64_resize_fill
