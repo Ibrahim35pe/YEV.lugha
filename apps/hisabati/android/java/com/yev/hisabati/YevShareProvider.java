@@ -86,6 +86,9 @@ public class YevShareProvider extends ContentProvider {
 
     /** MIME by extension; unknown is octet-stream. Pure. */
     public static String mimeForPath(String path) {
+        if (path == null) {
+            return "application/octet-stream";
+        }
         String lower = path.toLowerCase(Locale.US);
         if (lower.endsWith(".pdf")) {
             return "application/pdf";
@@ -168,16 +171,48 @@ public class YevShareProvider extends ContentProvider {
                         String selection,
                         String[] selectionArgs,
                         String sortOrder) {
-        MatrixCursor cursor = new MatrixCursor(new String[] {
-            OpenableColumns.DISPLAY_NAME,
-            OpenableColumns.SIZE
-        });
+        // closure53-d: honour the projection (see
+        // YevFileProvider): index-based readers asking
+        // for one column read the wrong one.
+        // closure54-d: an empty projection or one with
+        // null columns built a MatrixCursor a reader
+        // could not index; fall back to the defaults.
+        String[] columns = projection;
+        if (columns != null) {
+            java.util.ArrayList<String> kept =
+                new java.util.ArrayList<String>();
+            for (String column : columns) {
+                // closure55-d: duplicate columns made
+                // MatrixCursor throw, crashing the
+                // provider query; keep each once.
+                if (column != null
+                        && !kept.contains(column)) {
+                    kept.add(column);
+                }
+            }
+            columns = kept.isEmpty() ? null
+                : kept.toArray(new String[kept.size()]);
+        }
+        if (columns == null) {
+            columns = new String[] {
+                OpenableColumns.DISPLAY_NAME,
+                OpenableColumns.SIZE};
+        }
+        MatrixCursor cursor = new MatrixCursor(columns);
         try {
             File file = resolve(uri);
             if (file.isFile()) {
-                cursor.addRow(new Object[] {
-                    file.getName(), Long.valueOf(file.length())
-                });
+                Object[] row = new Object[columns.length];
+                for (int i = 0; i < columns.length; i++) {
+                    if (OpenableColumns.DISPLAY_NAME
+                            .equals(columns[i])) {
+                        row[i] = file.getName();
+                    } else if (OpenableColumns.SIZE
+                            .equals(columns[i])) {
+                        row[i] = Long.valueOf(file.length());
+                    }
+                }
+                cursor.addRow(row);
             }
         } catch (FileNotFoundException e) {
             // Empty cursor: the name is not shared.

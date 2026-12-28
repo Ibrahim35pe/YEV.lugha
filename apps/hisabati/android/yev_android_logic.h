@@ -395,6 +395,21 @@ static inline int yev_permission_outcome(int granted,
     return rationale ? 0 : 2;
 }
 
+/* closure54-d: the silent permission-STATE sync uses a
+ * different code space than the permission RESULT:
+ * state 3 = denied with rationale, where result 0 means
+ * the same thing (and state 0 is not a state at all --
+ * the bridge initialises its known-code to -1 and the
+ * poll treats 0 as never-asked). Storing a raw result
+ * code as the known state made every denied-with-
+ * rationale result look like a state change on the next
+ * poll, re-syncing the broker. Map at the boundary. */
+static inline int yev_permission_state_from_result(
+        int result_code) {
+    if (result_code == 0) return 3;
+    return result_code;
+}
+
 /* ---- wave 12: camera/location/audio/biometric adapters ---- */
 /* Decision layer only: the bridge supplies platform facts
  * (hasSystemFeature, checkSelfPermission, SDK, provider and
