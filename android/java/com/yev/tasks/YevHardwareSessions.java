@@ -135,6 +135,19 @@ final class YevHardwareSessions {
     }
 
     private boolean granted(String permission) {
+        // closure57-d: Activity.checkSelfPermission is
+        // API 23+ and minSdk is 21 (closure56-d guarded
+        // the other newer APIs but missed this one, which
+        // every session entry point calls first):
+        // NoSuchMethodError instead of an outcome on
+        // API 21-22. PackageManager.checkPermission is
+        // the pre-23 path (install-time grants there).
+        if (Build.VERSION.SDK_INT < 23) {
+            return activity.getPackageManager()
+                    .checkPermission(permission,
+                            activity.getPackageName())
+                    == PackageManager.PERMISSION_GRANTED;
+        }
         return activity.checkSelfPermission(permission)
                 == PackageManager.PERMISSION_GRANTED;
     }
@@ -1341,7 +1354,16 @@ final class YevHardwareSessions {
         // closure53-d: another app's clip was copied
         // whole with no cap (multi-megabyte toString).
         if (text.length() > 512 * 1024) {
-            text = text.subSequence(0, 512 * 1024);
+            int end = 512 * 1024;
+            // closure57-d: the cap could split a
+            // surrogate pair (same defect closure55-d
+            // fixed in the a11y text cap), leaving a lone
+            // surrogate to be pasted/spoken as garbage.
+            if (Character.isHighSurrogate(
+                    text.charAt(end - 1))) {
+                end--;
+            }
+            text = text.subSequence(0, end);
         }
         return text.toString();
     }

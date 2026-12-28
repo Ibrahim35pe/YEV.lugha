@@ -1956,4 +1956,186 @@ static inline int yev_crash_format(char* buf, int cap,
     return n;
 }
 
+
+/* ---- JNI modified UTF-8 <-> standard UTF-8 (closure57-d) ----
+ * GetStringUTFChars/NewStringUTF speak JNI *modified* UTF-8,
+ * not the standard UTF-8 YEV strings hold: U+0000 is C0 80
+ * and a supplementary character (emoji) is two 3-byte CESU-8
+ * surrogate encodings (ED A0 BD ED B8 80 for U+1F600), where
+ * standard UTF-8 is F0 9F 98 80. The bridge passed both
+ * directions through untranscoded, so shared/imported/set-text
+ * emoji entered YEV as surrogate bytes its strict UTF-8
+ * decoders reject, and YEV emoji/NUL left through
+ * NewStringUTF truncated at the NUL or as bytes the modified
+ * decoder is not required to accept. BMP text (Arabic) is
+ * identical in both encodings, which is why this hid.
+ * Pure and host-tested; the bridge only mallocs. */
+
+/* Decode one code point from standard UTF-8 at in[0..len).
+ * Also accepts the two modified forms (C0 80 = U+0000, a
+ * CESU-8 surrogate pair) so legacy stored text still reads.
+ * Invalid input yields U+FFFD consuming one byte. Returns
+ * bytes consumed (>= 1 when len > 0). */
+static inline int yev_utf8_decode(const unsigned char* in,
+                                  int64_t len,
+                                  uint32_t* out_cp) {
+    unsigned char c;
+    if (len <= 0) { *out_cp = 0xFFFD; return 0; }
+    c = in[0];
+    if (c < 0x80) { *out_cp = c; return 1; }
+    if (c == 0xC0 && len >= 2 && in[1] == 0x80) {
+        *out_cp = 0; return 2;
+    }
+    if ((c & 0xE0) == 0xC0 && len >= 2
+            && (in[1] & 0xC0) == 0x80) {
+        uint32_t cp = ((uint32_t)(c & 0x1F) << 6)
+                    | (uint32_t)(in[1] & 0x3F);
+        if (cp >= 0x80) { *out_cp = cp; return 2; }
+    }
+    if ((c & 0xF0) == 0xE0 && len >= 3
+            && (in[1] & 0xC0) == 0x80
+            && (in[2] & 0xC0) == 0x80) {
+        uint32_t cp = ((uint32_t)(c & 0x0F) << 12)
+                    | ((uint32_t)(in[1] & 0x3F) << 6)
+                    | (uint32_t)(in[2] & 0x3F);
+        if (cp >= 0x800 && cp < 0xD800) {
+            *out_cp = cp; return 3;
+        }
+        if (cp >= 0xE000 && cp <= 0xFFFF) {
+            *out_cp = cp; return 3;
+        }
+        if (cp >= 0xD800 && cp <= 0xDBFF && len >= 6
+                && in[3] == 0xED
+                && (in[4] & 0xF0) == 0xB0
+                && (in[5] & 0xC0) == 0x80) {
+            uint32_t lo = ((uint32_t)(in[3] & 0x0F) << 12)
+                        | ((uint32_t)(in[4] & 0x3F) << 6)
+                        | (uint32_t)(in[5] & 0x3F);
+            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                *out_cp = 0x10000
+                    + ((cp - 0xD800) << 10)
+                    + (lo - 0xDC00);
+                return 6;
+            }
+        }
+        /* Lone surrogate: replacement, consume its 3 bytes. */
+        if (cp >= 0xD800 && cp <= 0xDFFF) {
+            *out_cp = 0xFFFD; return 3;
+        }
+    }
+    if ((c & 0xF8) == 0xF0 && len >= 4
+            && (in[1] & 0xC0) == 0x80
+            && (in[2] & 0xC0) == 0x80
+            && (in[3] & 0xC0) == 0x80) {
+        uint32_t cp = ((uint32_t)(c & 0x07) << 18)
+                    | ((uint32_t)(in[1] & 0x3F) << 12)
+                    | ((uint32_t)(in[2] & 0x3F) << 6)
+                    | (uint32_t)(in[3] & 0x3F);
+        if (cp >= 0x10000 && cp <= 0x10FFFF) {
+            *out_cp = cp; return 4;
+        }
+    }
+    *out_cp = 0xFFFD;
+    return 1;
+}
+
+/* Standard UTF-8 -> JNI modified UTF-8. With out == NULL
+ * returns the byte count needed; otherwise writes at most
+ * cap bytes and returns the count, or -1 if cap is short
+ * (nothing is promised about partial output then). The
+ * result contains no NUL byte, so the caller can
+ * NUL-terminate it for NewStringUTF. */
+static inline int64_t yev_utf8_to_modified_utf8(
+        const char* in, int64_t len, char* out, int64_t cap) {
+    int64_t i = 0, n = 0;
+    while (i < len) {
+        uint32_t cp;
+        int used = yev_utf8_decode(
+            (const unsigned char*)in + i, len - i, &cp);
+        unsigned char enc[6];
+        int enc_len;
+        if (cp == 0) {
+            enc[0] = 0xC0; enc[1] = 0x80; enc_len = 2;
+        } else if (cp < 0x80) {
+            enc[0] = (unsigned char)cp; enc_len = 1;
+        } else if (cp < 0x800) {
+            enc[0] = (unsigned char)(0xC0 | (cp >> 6));
+            enc[1] = (unsigned char)(0x80 | (cp & 0x3F));
+            enc_len = 2;
+        } else if (cp < 0x10000) {
+            enc[0] = (unsigned char)(0xE0 | (cp >> 12));
+            enc[1] = (unsigned char)(
+                0x80 | ((cp >> 6) & 0x3F));
+            enc[2] = (unsigned char)(0x80 | (cp & 0x3F));
+            enc_len = 3;
+        } else {
+            uint32_t hi = 0xD800 + ((cp - 0x10000) >> 10);
+            uint32_t lo = 0xDC00 + ((cp - 0x10000) & 0x3FF);
+            enc[0] = (unsigned char)(0xE0 | (hi >> 12));
+            enc[1] = (unsigned char)(
+                0x80 | ((hi >> 6) & 0x3F));
+            enc[2] = (unsigned char)(0x80 | (hi & 0x3F));
+            enc[3] = (unsigned char)(0xE0 | (lo >> 12));
+            enc[4] = (unsigned char)(
+                0x80 | ((lo >> 6) & 0x3F));
+            enc[5] = (unsigned char)(0x80 | (lo & 0x3F));
+            enc_len = 6;
+        }
+        if (out) {
+            if (n + enc_len > cap) return -1;
+            memcpy(out + n, enc, (size_t)enc_len);
+        }
+        n += enc_len;
+        i += used;
+    }
+    return n;
+}
+
+/* JNI modified UTF-8 -> standard UTF-8, in place (output
+ * never grows: a surrogate pair shrinks 6 -> 4, C0 80
+ * shrinks 2 -> 1, a lone surrogate becomes U+FFFD at the
+ * same 3 bytes; a truly invalid byte, which ART never
+ * produces, becomes '?' at the same 1 byte). Returns the
+ * new length; the result may contain NUL bytes, so callers
+ * must use the length, not strlen. */
+static inline int64_t yev_modified_utf8_to_utf8_inplace(
+        char* buf, int64_t len) {
+    int64_t i = 0, n = 0;
+    while (i < len) {
+        uint32_t cp;
+        int used = yev_utf8_decode(
+            (const unsigned char*)buf + i, len - i, &cp);
+        unsigned char enc[4];
+        int enc_len;
+        if (cp == 0xFFFD && used == 1
+                && (unsigned char)buf[i] >= 0x80) {
+            enc[0] = '?'; enc_len = 1;
+        } else if (cp < 0x80) {
+            enc[0] = (unsigned char)cp; enc_len = 1;
+        } else if (cp < 0x800) {
+            enc[0] = (unsigned char)(0xC0 | (cp >> 6));
+            enc[1] = (unsigned char)(0x80 | (cp & 0x3F));
+            enc_len = 2;
+        } else if (cp < 0x10000) {
+            enc[0] = (unsigned char)(0xE0 | (cp >> 12));
+            enc[1] = (unsigned char)(
+                0x80 | ((cp >> 6) & 0x3F));
+            enc[2] = (unsigned char)(0x80 | (cp & 0x3F));
+            enc_len = 3;
+        } else {
+            enc[0] = (unsigned char)(0xF0 | (cp >> 18));
+            enc[1] = (unsigned char)(
+                0x80 | ((cp >> 12) & 0x3F));
+            enc[2] = (unsigned char)(
+                0x80 | ((cp >> 6) & 0x3F));
+            enc[3] = (unsigned char)(0x80 | (cp & 0x3F));
+            enc_len = 4;
+        }
+        memcpy(buf + n, enc, (size_t)enc_len);
+        n += enc_len;
+        i += used;
+    }
+    return n;
+}
+
 #endif /* YEV_ANDROID_LOGIC_H */

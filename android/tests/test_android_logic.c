@@ -729,6 +729,54 @@ int main(void) {
               && yev_sensor_lifecycle_decide(0, 0)
                   == YEV_SENSOR_ACT_NONE);
 
+    /* closure57-d: JNI modified UTF-8 transcoding.
+     * U+1F600 is F0 9F 98 80 in standard UTF-8 and
+     * ED A0 BD ED B8 80 in modified; U+0000 is 00 vs
+     * C0 80. Arabic (BMP) is identical in both. */
+    {
+        const char std_text[] = "a\xF0\x9F\x98\x80\x00"
+                                "\xD8\xB3\xD9\x84\xD8\xA7\xD9\x85";
+        const char mod_text[] = "a\xED\xA0\xBD\xED\xB8\x80"
+                                "\xC0\x80"
+                                "\xD8\xB3\xD9\x84\xD8\xA7\xD9\x85";
+        char buf[64];
+        int64_t need = yev_utf8_to_modified_utf8(
+            std_text, (int64_t)sizeof(std_text) - 1,
+            NULL, 0);
+        CHECK("utf8->modified size",
+              need == (int64_t)sizeof(mod_text) - 1);
+        CHECK("utf8->modified bytes",
+              yev_utf8_to_modified_utf8(
+                  std_text, (int64_t)sizeof(std_text) - 1,
+                  buf, (int64_t)sizeof(buf)) == need
+              && memcmp(buf, mod_text, (size_t)need) == 0);
+        CHECK("utf8->modified short cap refused",
+              yev_utf8_to_modified_utf8(
+                  std_text, (int64_t)sizeof(std_text) - 1,
+                  buf, need - 1) == -1);
+        memcpy(buf, mod_text, sizeof(mod_text));
+        int64_t back = yev_modified_utf8_to_utf8_inplace(
+            buf, (int64_t)sizeof(mod_text) - 1);
+        CHECK("modified->utf8 round-trips incl NUL/emoji",
+              back == (int64_t)sizeof(std_text) - 1
+              && memcmp(buf, std_text, (size_t)back) == 0);
+        /* Lone surrogate -> U+FFFD; invalid byte -> '?'. */
+        char lone[] = "\xED\xA0\xBD\xFF";
+        int64_t ln = yev_modified_utf8_to_utf8_inplace(
+            lone, 4);
+        CHECK("modified lone surrogate/invalid replaced",
+              ln == 4
+              && memcmp(lone, "\xEF\xBF\xBD?", 4) == 0);
+        /* Invalid standard bytes -> U+FFFD modified. */
+        char out2[16];
+        int64_t n2 = yev_utf8_to_modified_utf8(
+            "\xFF\xFE", 2, out2, (int64_t)sizeof(out2));
+        CHECK("utf8 invalid bytes become U+FFFD",
+              n2 == 6
+              && memcmp(out2, "\xEF\xBF\xBD\xEF\xBF\xBD",
+                        6) == 0);
+    }
+
     printf("CHECKS passed=%d failed=%d\n", passed, failed);
     if (failed == 0) {
         printf("ANDROID LOGIC HOST TEST PASSED\n");

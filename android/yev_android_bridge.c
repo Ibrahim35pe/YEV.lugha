@@ -537,6 +537,10 @@ typedef struct {
     int pending_os[6];
     char* pending_route;
     char* pending_shared;
+    /* closure57-d: transcoded shared/URI text may hold
+     * NUL bytes; lengths travel with the slots. */
+    int64_t pending_shared_len;
+    int64_t pending_uri_len;
     /* closure54-d: a warm-intent URI arriving before the
      * app exists was freed and dropped, while route and
      * shared text were queued. Queue it the same way. */
@@ -853,7 +857,14 @@ static char* yev_string_dup_len(YevSeq* seq, int64_t* out_len) {
     return copy;
 }
 
-static char* jstring_dup(JNIEnv* env, jstring value) {
+/* closure57-d: GetStringUTFChars returns JNI *modified*
+ * UTF-8 (emoji as CESU-8 surrogate bytes, NUL as C0 80);
+ * YEV strings are standard UTF-8. Transcode on the way in
+ * and report the exact length (the result may contain NUL
+ * bytes, so strlen would truncate it). */
+static char* jstring_dup_len(JNIEnv* env, jstring value,
+                             int64_t* out_len) {
+    *out_len = 0;
     if (!value) return NULL;
     const char* utf = (*env)->GetStringUTFChars(env, value, NULL);
     if (!utf) {
@@ -862,7 +873,33 @@ static char* jstring_dup(JNIEnv* env, jstring value) {
     }
     char* copy = strdup(utf);
     (*env)->ReleaseStringUTFChars(env, value, utf);
+    if (!copy) return NULL;
+    *out_len = yev_modified_utf8_to_utf8_inplace(
+        copy, (int64_t)strlen(copy));
+    copy[*out_len] = '\0';
     return copy;
+}
+
+/* closure57-d: standard UTF-8 (YEV) -> jstring through
+ * modified UTF-8, exact length in (embedded NUL and
+ * supplementary characters survive; invalid bytes become
+ * U+FFFD instead of reaching NewStringUTF raw). */
+static jstring jstring_from_utf8(JNIEnv* env, const char* text,
+                                 int64_t len) {
+    if (!text) {
+        text = "";
+        len = 0;
+    }
+    int64_t need = yev_utf8_to_modified_utf8(text, len,
+                                             NULL, 0);
+    char* modified = (char*)malloc((size_t)need + 1);
+    if (!modified) return NULL;
+    yev_utf8_to_modified_utf8(text, len, modified, need);
+    modified[need] = '\0';
+    jstring result = (*env)->NewStringUTF(env, modified);
+    free(modified);
+    jni_clear_exception(env);
+    return result;
 }
 
 /* closure51-d: capped variant for externally supplied
@@ -873,9 +910,11 @@ static char* jstring_dup(JNIEnv* env, jstring value) {
  * rejection -- an OOM lever any sender app could pull.
  * Returns NULL with *too_big set when over the cap,
  * without copying. */
-static char* jstring_dup_capped(JNIEnv* env, jstring value,
-                                int64_t cap, int* too_big) {
+static char* jstring_dup_capped_len(JNIEnv* env, jstring value,
+                                    int64_t cap, int* too_big,
+                                    int64_t* out_len) {
     *too_big = 0;
+    *out_len = 0;
     if (!value) return NULL;
     jsize len = (*env)->GetStringUTFLength(env, value);
     if (jni_clear_exception(env) || len < 0) return NULL;
@@ -883,7 +922,14 @@ static char* jstring_dup_capped(JNIEnv* env, jstring value,
         *too_big = 1;
         return NULL;
     }
-    return jstring_dup(env, value);
+    return jstring_dup_len(env, value, out_len);
+}
+
+static char* jstring_dup_capped(JNIEnv* env, jstring value,
+                                int64_t cap, int* too_big) {
+    int64_t len;
+    return jstring_dup_capped_len(env, value, cap, too_big,
+                                  &len);
 }
 
 /* closure51-d: a shim callback from a destroyed activity
@@ -921,8 +967,9 @@ static void call_activity_void(const char* method) {
     jni_clear_exception(env);
 }
 
-static void call_activity_string(const char* method,
-                                 const char* value) {
+static void call_activity_string_len(const char* method,
+                                     const char* value,
+                                     int64_t len) {
     JNIEnv* env = jni_env();
     if (!env || !g.activity || !g.activity->clazz) return;
     jclass cls = (*env)->GetObjectClass(env, g.activity->clazz);
@@ -930,7 +977,7 @@ static void call_activity_string(const char* method,
         env, cls, method, "(Ljava/lang/String;)V") : NULL;
     (*env)->DeleteLocalRef(env, cls);
     if (!mid || jni_clear_exception(env)) return;
-    jstring text = (*env)->NewStringUTF(env, value ? value : "");
+    jstring text = jstring_from_utf8(env, value, len);
     if (text) {
         (*env)->CallVoidMethod(env, g.activity->clazz, mid, text);
     }
@@ -948,36 +995,89 @@ static void drain_announcements(void) {
         YevSeq* message = g.app
             ? _YEVyev__android__poll__announcement(g.app)
             : NULL;
-        char* copy = yev_string_dup(message);
+        int64_t len = 0;
+        char* copy = yev_string_dup_len(message, &len);
         pthread_mutex_unlock(&g.mutex);
-        if (!copy || copy[0] == '\0') {
+        if (!copy || len == 0) {
             free(copy);
             return;
         }
-        call_activity_string("yevAnnounce", copy);
+        call_activity_string_len("yevAnnounce", copy, len);
         free(copy);
     }
 }
 
-/* Activity.checkSelfPermission(String) -> int (0 = granted). */
+/* Permission check -> 0 granted, -1 denied
+ * (PackageManager.PERMISSION_DENIED), -2 unknown (JNI
+ * failure). closure57-d: denied and JNI failure both
+ * returned -1, so poll_permission_result treated every
+ * denial as "unknown" and a grant revoked in Settings
+ * never synced back to the broker. Also,
+ * Activity.checkSelfPermission is API 23+ and minSdk is
+ * 21: on API 21-22 GetMethodID failed, every check read
+ * unknown, and install-time grants (the only kind there)
+ * never reached the adapter facts. PackageManager
+ * .checkPermission(perm, package) exists since API 1 and
+ * is the pre-23 path. */
 static int check_permission(JNIEnv* env, const char* permission) {
     if (!env || !g.activity || !g.activity->clazz || !permission) {
-        return -1;
+        return -2;
     }
-    jclass cls = (*env)->GetObjectClass(env, g.activity->clazz);
-    jmethodID mid = cls ? (*env)->GetMethodID(
-        env, cls, "checkSelfPermission",
-        "(Ljava/lang/String;)I") : NULL;
-    (*env)->DeleteLocalRef(env, cls);
-    if (!mid || jni_clear_exception(env)) return -1;
     jstring name = (*env)->NewStringUTF(env, permission);
     if (!name) {
         jni_clear_exception(env);
-        return -1;
+        return -2;
     }
-    jint result = (*env)->CallIntMethod(env, g.activity->clazz, mid, name);
+    jclass cls = (*env)->GetObjectClass(env, g.activity->clazz);
+    jint result;
+    if (g.activity->sdkVersion >= 23) {
+        jmethodID mid = cls ? (*env)->GetMethodID(
+            env, cls, "checkSelfPermission",
+            "(Ljava/lang/String;)I") : NULL;
+        if (!mid || jni_clear_exception(env)) {
+            (*env)->DeleteLocalRef(env, cls);
+            (*env)->DeleteLocalRef(env, name);
+            return -2;
+        }
+        result = (*env)->CallIntMethod(env, g.activity->clazz,
+                                       mid, name);
+    } else {
+        jmethodID get_pm = cls ? (*env)->GetMethodID(
+            env, cls, "getPackageManager",
+            "()Landroid/content/pm/PackageManager;") : NULL;
+        jmethodID get_pkg = cls ? (*env)->GetMethodID(
+            env, cls, "getPackageName",
+            "()Ljava/lang/String;") : NULL;
+        jobject pm = (get_pm && !jni_clear_exception(env))
+            ? (*env)->CallObjectMethod(env, g.activity->clazz,
+                                       get_pm)
+            : NULL;
+        jstring pkg = (get_pkg && !jni_clear_exception(env))
+            ? (jstring)(*env)->CallObjectMethod(
+                  env, g.activity->clazz, get_pkg)
+            : NULL;
+        jclass pm_cls = pm ? (*env)->GetObjectClass(env, pm)
+                           : NULL;
+        jmethodID check = pm_cls ? (*env)->GetMethodID(
+            env, pm_cls, "checkPermission",
+            "(Ljava/lang/String;Ljava/lang/String;)I") : NULL;
+        (*env)->DeleteLocalRef(env, pm_cls);
+        if (!pm || !pkg || !check
+                || jni_clear_exception(env)) {
+            (*env)->DeleteLocalRef(env, pm);
+            (*env)->DeleteLocalRef(env, pkg);
+            (*env)->DeleteLocalRef(env, cls);
+            (*env)->DeleteLocalRef(env, name);
+            return -2;
+        }
+        result = (*env)->CallIntMethod(env, pm, check, name,
+                                       pkg);
+        (*env)->DeleteLocalRef(env, pm);
+        (*env)->DeleteLocalRef(env, pkg);
+    }
+    (*env)->DeleteLocalRef(env, cls);
     (*env)->DeleteLocalRef(env, name);
-    if (jni_clear_exception(env)) return -1;
+    if (jni_clear_exception(env)) return -2;
     return (int)result;
 }
 
@@ -1075,11 +1175,13 @@ static void poll_permission_result(void) {
     if (!env || !g.app) return;
     int check = check_permission(
         env, "android.permission.POST_NOTIFICATIONS");
-    /* closure54-d: check_permission returns -1 on a JNI
-     * failure (activity going away); treating that as
-     * "denied, no rationale" fabricated a denied-forever
-     * result. Unknown is not a denial: sync nothing. */
-    if (check < 0) return;
+    /* closure54-d: a JNI failure (activity going away)
+     * must not read as "denied, no rationale" and
+     * fabricate a denied-forever result. Unknown (-2,
+     * closure57-d) is not a denial: sync nothing. A real
+     * denial (-1) does sync, so revoking the grant in
+     * Settings reaches the broker. */
+    if (check < -1) return;
     int granted = check == 0;
     int rationale = should_show_rationale(
         env, "android.permission.POST_NOTIFICATIONS");
@@ -1591,7 +1693,8 @@ static void haptic_tick(void) {
 /* Intent data URI at cold start (deep link). Warm-start
  * onNewIntent is not delivered to NativeActivity; that limit is
  * documented, not hidden. Caller frees the returned string. */
-static char* intent_data_uri(void) {
+static char* intent_data_uri(int64_t* out_len) {
+    *out_len = 0;
     JNIEnv* env = jni_env();
     if (!env || !g.activity || !g.activity->clazz) return NULL;
     jclass cls = (*env)->GetObjectClass(env, g.activity->clazz);
@@ -1625,9 +1728,9 @@ static char* intent_data_uri(void) {
      * unbounded, the one inbound string closure51-d's
      * cap missed. Same cap as warm-intent strings. */
     int too_big = 0;
-    char* copy = jstring_dup_capped(env, data,
-                                    YEV_SHARE_MAX_BYTES,
-                                    &too_big);
+    char* copy = jstring_dup_capped_len(env, data,
+                                        YEV_SHARE_MAX_BYTES,
+                                        &too_big, out_len);
     if (too_big) LOGI("rejected oversized cold-start URI");
     jni_clear_exception(env);
     (*env)->DeleteLocalRef(env, data);
@@ -2807,10 +2910,11 @@ static void handle_flags(int64_t flags) {
         pthread_mutex_lock(&g.mutex);
         YevSeq* text = g.app
             ? _YEVyev__android__share__text(g.app) : NULL;
-        char* copy = yev_string_dup(text);
+        int64_t len = 0;
+        char* copy = yev_string_dup_len(text, &len);
         pthread_mutex_unlock(&g.mutex);
         if (copy) {
-            call_activity_string("yevShareText", copy);
+            call_activity_string_len("yevShareText", copy, len);
             free(copy);
         } else {
             /* closure54-d: a failed/oversized share text
@@ -2882,12 +2986,14 @@ Java_com_yev_tasks_YevActivity_nativeWarmIntent(
     jstring shared_text) {
     if (!jni_from_live_activity(env, thiz)) return;
     int too_big = 0;
-    char* uri_copy = jstring_dup_capped(
-        env, uri, YEV_SHARE_MAX_BYTES, &too_big);
+    int64_t uri_len = 0, shared_len = 0;
+    char* uri_copy = jstring_dup_capped_len(
+        env, uri, YEV_SHARE_MAX_BYTES, &too_big, &uri_len);
     char* route_copy =
         jstring_dup_capped(env, route, 256, &too_big);
-    char* shared_copy = jstring_dup_capped(
-        env, shared_text, YEV_SHARE_MAX_BYTES, &too_big);
+    char* shared_copy = jstring_dup_capped_len(
+        env, shared_text, YEV_SHARE_MAX_BYTES, &too_big,
+        &shared_len);
     if (too_big) {
         LOGI("rejected oversized warm intent string");
     }
@@ -2907,6 +3013,8 @@ Java_com_yev_tasks_YevActivity_nativeWarmIntent(
         free(g.pending_uri);
         g.pending_route = route_copy;
         g.pending_shared = shared_copy;
+        g.pending_shared_len = shared_len;
+        g.pending_uri_len = uri_len;
         /* closure54-d: queue the URI too; it was freed
          * and the deep link silently lost. */
         g.pending_uri = uri_copy;
@@ -2914,10 +3022,9 @@ Java_com_yev_tasks_YevActivity_nativeWarmIntent(
         return;
     }
     pthread_mutex_unlock(&g.mutex);
-    if (uri_copy && uri_copy[0]) {
+    if (uri_copy && uri_len > 0) {
         pthread_mutex_lock(&g.mutex);
-        YevSeq* link = yev_rt_string_from(
-            uri_copy, (int64_t)strlen(uri_copy));
+        YevSeq* link = yev_rt_string_from(uri_copy, uri_len);
         gc_set_transient_root(link);
         int64_t result = g.app
             ? _YEVyev__android__deep__link(g.app, link) : -1;
@@ -2943,11 +3050,11 @@ Java_com_yev_tasks_YevActivity_nativeWarmIntent(
     } else if (route_copy && route_copy[0]) {
         LOGI("rejected unknown notification route");
     }
-    if (shared_copy && shared_copy[0]) {
-        if (strlen(shared_copy) <= YEV_SHARE_MAX_BYTES) {
+    if (shared_copy && shared_len > 0) {
+        if (shared_len <= YEV_SHARE_MAX_BYTES) {
             pthread_mutex_lock(&g.mutex);
             YevSeq* text = yev_rt_string_from(
-                shared_copy, (int64_t)strlen(shared_copy));
+                shared_copy, shared_len);
             gc_set_transient_root(text);
             int64_t flags = g.app
                 ? _YEVyev__android__shared__text(g.app, text) : 0;
@@ -2990,16 +3097,18 @@ Java_com_yev_tasks_YevActivity_nativeFileResult(
     if (!jni_from_live_activity(env, thiz)) return;
     if (!g.app) return;
     int too_big = 0;
-    char* copy = jstring_dup_capped(env, text,
-                                    YEV_FILE_MAX_BYTES,
-                                    &too_big);
+    int64_t len = 0;
+    char* copy = jstring_dup_capped_len(env, text,
+                                        YEV_FILE_MAX_BYTES,
+                                        &too_big, &len);
     const char* safe = copy ? copy : "";
     if (too_big) {
         outcome = YEV_OUTCOME_TOO_BIG;
         safe = "";
+        len = 0;
     }
     pthread_mutex_lock(&g.mutex);
-    YevSeq* seq = yev_rt_string_from(safe, (int64_t)strlen(safe));
+    YevSeq* seq = yev_rt_string_from(safe, len);
     gc_set_transient_root(seq);
     int64_t flags = g.app
         ? _YEVyev__android__file__result(g.app, op, outcome, seq)
@@ -3052,9 +3161,10 @@ Java_com_yev_tasks_YevActivity_nativeA11yTree(JNIEnv* env,
     pthread_mutex_lock(&g.mutex);
     YevSeq* tree = g.app ? _YEVyev__android__a11y__tree(g.app)
                          : NULL;
-    char* copy = yev_string_dup(tree);
+    int64_t len = 0;
+    char* copy = yev_string_dup_len(tree, &len);
     pthread_mutex_unlock(&g.mutex);
-    jstring result = (*env)->NewStringUTF(env, copy ? copy : "");
+    jstring result = jstring_from_utf8(env, copy, len);
     free(copy);
     return result;
 }
@@ -3070,8 +3180,9 @@ Java_com_yev_tasks_YevActivity_nativeA11yAction(
     int64_t flags;
     if (action == YEV_A11Y_SET_TEXT) {
         int too_big = 0;
-        char* copy = jstring_dup_capped(
-            env, arg, YEV_FILE_MAX_BYTES, &too_big);
+        int64_t len = 0;
+        char* copy = jstring_dup_capped_len(
+            env, arg, YEV_FILE_MAX_BYTES, &too_big, &len);
         /* closure55-d: an oversized set-text fell through
          * as "" and CLEARED the field, reporting success
          * to the accessibility service. Refuse it; the
@@ -3080,8 +3191,7 @@ Java_com_yev_tasks_YevActivity_nativeA11yAction(
         if (too_big) return JNI_FALSE;
         const char* safe = copy ? copy : "";
         pthread_mutex_lock(&g.mutex);
-        YevSeq* seq =
-            yev_rt_string_from(safe, (int64_t)strlen(safe));
+        YevSeq* seq = yev_rt_string_from(safe, len);
         gc_set_transient_root(seq);
         flags = g.app ? _YEVyev__android__a11y__set__text(
                             g.app, index, seq)
@@ -3117,10 +3227,11 @@ Java_com_yev_tasks_YevActivity_nativeExportText(JNIEnv* env,
     pthread_mutex_lock(&g.mutex);
     YevSeq* text = g.app ? _YEVyev__android__share__text(g.app)
                          : NULL;
-    char* copy = yev_string_dup(text);
+    int64_t len = 0;
+    char* copy = yev_string_dup_len(text, &len);
     pthread_mutex_unlock(&g.mutex);
     if (!copy) return NULL;
-    jstring result = (*env)->NewStringUTF(env, copy);
+    jstring result = jstring_from_utf8(env, copy, len);
     free(copy);
     return result;
 }
@@ -4069,6 +4180,8 @@ static void on_destroy(ANativeActivity* activity) {
     g.pending_route = NULL;
     g.pending_shared = NULL;
     g.pending_uri = NULL;
+    g.pending_shared_len = 0;
+    g.pending_uri_len = 0;
     g.has_pending_os = 0;
     pthread_mutex_unlock(&g.mutex);
     /* closure53-d: destroy without a window-destroyed
@@ -4305,9 +4418,10 @@ void ANativeActivity_onCreate(ANativeActivity* activity, void* saved_state,
          state_path);
     (void)saved_state;
 
-    char* uri = intent_data_uri();
+    int64_t uri_len = 0;
+    char* uri = intent_data_uri(&uri_len);
     if (uri) {
-        YevSeq* link = yev_rt_string_from(uri, (int64_t)strlen(uri));
+        YevSeq* link = yev_rt_string_from(uri, uri_len);
         pthread_mutex_lock(&g.mutex);
         int64_t result = _YEVyev__android__deep__link(g.app, link);
         pthread_mutex_unlock(&g.mutex);
@@ -4329,6 +4443,8 @@ void ANativeActivity_onCreate(ANativeActivity* activity, void* saved_state,
     char* pending_route;
     char* pending_shared;
     char* pending_uri;
+    int64_t pending_shared_len;
+    int64_t pending_uri_len;
     pthread_mutex_lock(&g.mutex);
     has_pending_os = g.has_pending_os;
     g.has_pending_os = 0;
@@ -4336,13 +4452,17 @@ void ANativeActivity_onCreate(ANativeActivity* activity, void* saved_state,
     pending_route = g.pending_route;
     pending_shared = g.pending_shared;
     pending_uri = g.pending_uri;
+    pending_shared_len = g.pending_shared_len;
+    pending_uri_len = g.pending_uri_len;
     g.pending_route = NULL;
     g.pending_shared = NULL;
     g.pending_uri = NULL;
+    g.pending_shared_len = 0;
+    g.pending_uri_len = 0;
     pthread_mutex_unlock(&g.mutex);
-    if (pending_uri && pending_uri[0]) {
+    if (pending_uri && pending_uri_len > 0) {
         YevSeq* link = yev_rt_string_from(
-            pending_uri, (int64_t)strlen(pending_uri));
+            pending_uri, pending_uri_len);
         pthread_mutex_lock(&g.mutex);
         _YEVyev__android__deep__link(g.app, link);
         pthread_mutex_unlock(&g.mutex);
@@ -4369,10 +4489,10 @@ void ANativeActivity_onCreate(ANativeActivity* activity, void* saved_state,
             _YEVyev__android__deep__link(g.app, link);
             pthread_mutex_unlock(&g.mutex);
         }
-        if (shared && shared[0] &&
-            strlen(shared) <= YEV_SHARE_MAX_BYTES) {
+        if (shared && pending_shared_len > 0 &&
+            pending_shared_len <= YEV_SHARE_MAX_BYTES) {
             YevSeq* text = yev_rt_string_from(
-                shared, (int64_t)strlen(shared));
+                shared, pending_shared_len);
             pthread_mutex_lock(&g.mutex);
             _YEVyev__android__shared__text(g.app, text);
             pthread_mutex_unlock(&g.mutex);
