@@ -1163,3 +1163,25 @@ min-wins; locale honesty, session permission truth,
 background_location grantability. Checks 64a-d 0 failures,
 fmt/clippy clean, cargo test 165/165. Detail: docs/closure64.md.
 No push, no app sent.
+
+## Batch 65
+Self-host parity priority (full compiler in YEV): bound method
+values, joint exhaustiveness pattern-matrix, alias bounds in
+compiler, const traps blocks/matches/structs, sibling inference +
+composite equality, local-fn annotations, slice traps, derive
+hints — 10 dual-compiler probes; math/ini/csv/time/datetime Unicode
+digits + Arabic slice traps; gfx exact rounding, bidi AL/astral,
+touch floors; empty-slice runtimes, A64 IDNA stack cap, location
+fallback, a11y O(n). Checks 65a-d 0 failures, fmt/clippy clean,
+cargo test 165/165. Self-host fixed-point re-run interrupted, not
+claimed. Detail: docs/closure65.md. No push, no app sent.
+
+## Batch 66
+Self-host parity + fixed point byte-identical (22,293,052 B asm,
+SHA-256 1dc9b28b…): overloaded/actor bound values, must_use via
+callables, variadic callable rejection; math Payne–Hanek sin/cos,
+ini Unicode trim, zip/maps/location Arabic traps; gfx exact
+coverage/gradient/blit, bidi mirrors, mark clusters, 48dp icon
+floor; a11y KMP search, session restart truth, D2D extraction
+rules, JNI exception refusal, A64 IDNA labels. Checks 66a-d +
+65b 0 failures. Detail: docs/closure66.md. No push, no app sent.
