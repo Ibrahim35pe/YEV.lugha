@@ -3204,6 +3204,14 @@ yev_rt_string_slice:
     // instead; byte bounds on character boundaries keep
     // their exact meaning.
     ldr x4, [x0]
+    // closure65-d: an empty slice manufactures no
+    // string content, so no bound can split a
+    // character: slice(k, k) inside a multi-byte
+    // character (or binary data) is the empty string,
+    // not a boundary trap. Non-empty bounds keep the
+    // closure61-a trap below.
+    cmp x1, x2
+    b.eq .Lslice61_make
     // closure62-a: bound 0 is always a boundary, even when
     // the first byte is a UTF-8 continuation byte in a
     // binary string (pixel rows copied with slice(0, len)
@@ -10640,7 +10648,14 @@ yev_rt_net_idna_to_ascii:
     ldr x19, [x0]
     ldr x20, [x0, 8]
     cbz x20, .La64_ia_fail
-    mov x0, 1024
+    // closure65-d: the cap was 1024 but the output
+    // buffer below is sp+48 in a 640-byte frame
+    // (592 bytes): a name of 593..1024 bytes (ten
+    // 63-byte labels is 639) wrote past the frame
+    // over the caller's stack. x86-64 rejects a
+    // result over 254 bytes (253 + trailing dot);
+    // ASCII input maps 1:1, so cap the input there.
+    mov x0, 254
     cmp x20, x0
     b.hi .La64_ia_fail
     mov x1, 0
@@ -10672,12 +10687,30 @@ yev_rt_net_idna_to_ascii:
     b .La64_ia_fail
 .La64_ia_punct:
     cmp w3, 45
-    b.eq .La64_ia_store
+    b.ne .La64_ia_under
+    // closure65-d: a label may not start with a
+    // hyphen (x86-64 UTS #46 rejects "-bad.com";
+    // this path accepted it). x2 is the label
+    // length so far.
+    cbz x2, .La64_ia_fail
+    b .La64_ia_store
+.La64_ia_under:
     cmp w3, 95
     b.eq .La64_ia_store
     b .La64_ia_fail
 .La64_ia_dot:
     cbz x2, .La64_ia_fail
+    // closure65-d: nor end with one ("bad-.com").
+    sub x4, x1, 1
+    ldrb w4, [x19, x4]
+    cmp w4, 45
+    b.eq .La64_ia_fail
+    // closure66-d: reserved "--" / malformed "xn--"
+    // label check (see .La64_ia_label_check).
+    sub x5, x1, x2
+    mov x6, x2
+    bl .La64_ia_label_check
+    cbnz w0, .La64_ia_fail
     mov x2, 0
     b .La64_ia_store2
 .La64_ia_store:
@@ -10690,6 +10723,21 @@ yev_rt_net_idna_to_ascii:
     add x1, x1, 1
     b .La64_ia_loop
 .La64_ia_done:
+    // closure65-d: final label ending in a hyphen
+    // ("bad-"); a trailing dot was checked above.
+    sub x4, x20, 1
+    ldrb w4, [x19, x4]
+    cmp w4, 45
+    b.eq .La64_ia_fail
+    // closure66-d: same label check for a final
+    // label with no trailing dot (x2 == 0 after a
+    // trailing dot, already checked at the dot).
+    cbz x2, .La64_ia_build
+    sub x5, x20, x2
+    mov x6, x2
+    bl .La64_ia_label_check
+    cbnz w0, .La64_ia_fail
+.La64_ia_build:
     add x0, sp, 48
     mov x1, x20
     bl yev_rt_string_from
@@ -10705,6 +10753,81 @@ yev_rt_net_idna_to_ascii:
     ldr x20, [sp, 24]
     ldp x29, x30, [sp]
     add sp, sp, 640
+    ret
+// closure66-d: label-shape parity with x86-64 UTS
+// #46 for the ASCII path. x86-64 rejects a label
+// with "--" in the third/fourth position unless it
+// is an "xn--" A-label ("ab--cd.com" -> []), and
+// rejects malformed A-labels ("xn--", "xn--a",
+// "xn--invalid_puny"); this path accepted all of
+// them, so an already-encoded name was handed to
+// the resolver unvalidated. Full punycode decode
+// (and non-ASCII labels) remain the declared
+// AArch64 gap; this checks the shape that needs no
+// decode: reserved "--" refused, an "xn--" label
+// needs at least 3 encoding chars (the shortest
+// valid IDNA encoding, e.g. "xn--9ca"), an
+// alphanumeric first encoding char, and no
+// underscore (outside the punycode alphabet).
+// In: x5 = label offset, x6 = label length,
+// x19 = input. Out: w0 = 0 ok, 1 bad. Preserves
+// x1, x2, x3, x19, x20.
+.La64_ia_label_check:
+    cmp x6, 4
+    b.lo .La64_ia_lc_ok
+    add x7, x5, 2
+    ldrb w8, [x19, x7]
+    cmp w8, 45
+    b.ne .La64_ia_lc_ok
+    add x7, x5, 3
+    ldrb w8, [x19, x7]
+    cmp w8, 45
+    b.ne .La64_ia_lc_ok
+    // "--" at positions 3-4: only "xn--" may pass.
+    ldrb w8, [x19, x5]
+    cmp w8, 65
+    b.lo .La64_ia_lc_c0
+    cmp w8, 90
+    b.hi .La64_ia_lc_c0
+    add w8, w8, 32
+.La64_ia_lc_c0:
+    cmp w8, 120
+    b.ne .La64_ia_lc_bad
+    add x7, x5, 1
+    ldrb w8, [x19, x7]
+    cmp w8, 65
+    b.lo .La64_ia_lc_c1
+    cmp w8, 90
+    b.hi .La64_ia_lc_c1
+    add w8, w8, 32
+.La64_ia_lc_c1:
+    cmp w8, 110
+    b.ne .La64_ia_lc_bad
+    cmp x6, 7
+    b.lo .La64_ia_lc_bad
+    // First encoding char must be alphanumeric.
+    add x7, x5, 4
+    ldrb w8, [x19, x7]
+    cmp w8, 45
+    b.eq .La64_ia_lc_bad
+    cmp w8, 95
+    b.eq .La64_ia_lc_bad
+    // No underscore anywhere in the encoding.
+    mov x7, 4
+.La64_ia_lc_scan:
+    cmp x7, x6
+    b.hs .La64_ia_lc_ok
+    add x9, x5, x7
+    ldrb w8, [x19, x9]
+    cmp w8, 95
+    b.eq .La64_ia_lc_bad
+    add x7, x7, 1
+    b .La64_ia_lc_scan
+.La64_ia_lc_ok:
+    mov w0, 0
+    ret
+.La64_ia_lc_bad:
+    mov w0, 1
     ret
 
 # net_search_domains (AArch64): parse /etc/resolv.conf
