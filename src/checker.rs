@@ -17419,6 +17419,29 @@ impl Checker {
                         return ty;
                     }
                 }
+                // Closure67-a: `super.method` as a value used
+                // to fall through to the field diagnostic
+                // ("has no field or property"), which hid the
+                // real rule: a super method is only callable
+                // directly, it does not bind as a value.
+                if self.is_super_base(base)
+                    && self.readable_field_type(&bt, field).is_none()
+                    && self.property_sig(&bt, field, false).is_none()
+                    && self.property_sig(&bt, field, true).is_none()
+                {
+                    if let Type::Named(owner) = bt.deref() {
+                        if self.lookup_method(&owner, field).is_some() {
+                            self.err(
+                                e.span,
+                                "E102",
+                                format!(
+                                    "`super.{field}` cannot be used as a value; call it directly as `super.{field}(...)` or wrap it in a closure"
+                                ),
+                            );
+                            return Type::Error;
+                        }
+                    }
+                }
                 let ft = self.field_type(e.span, &bt, field);
                 // A computed property read is a getter call returning
                 // a fresh owned value: it neither moves the root nor
