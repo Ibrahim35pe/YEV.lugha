@@ -3896,6 +3896,90 @@ fn parse_select_recv_arm(src: &String, pos: Int,
     return Res { text: out, pos: body_r.pos };
 }
 
+fn skip_balanced_toks(src: &String, pos: Int) -> Int {
+    var p: Int = pos;
+    var depth: Int = 0;
+    var scanning: Bool = true;
+    while scanning {
+        let tok: Tok = peek(src, p);
+        if tok.kind == K_EOF {
+            scanning = false;
+        } else {
+            if str_eq(&tok.text, &"(")
+                || str_eq(&tok.text, &"[")
+                || str_eq(&tok.text, &"{") {
+                depth = depth + 1;
+            } else if str_eq(&tok.text, &")")
+                || str_eq(&tok.text, &"]")
+                || str_eq(&tok.text, &"}") {
+                depth = depth - 1;
+            }
+            p = tok.end;
+            if depth == 0 {
+                scanning = false;
+            }
+        }
+    }
+    return p;
+}
+
+// Closure65-a: end position of an `if` construct and
+// whether it has an `else` (Res.text "else" or "").
+// The condition scan skips braces that belong to the
+// condition itself (match/block/closure/pattern), by
+// what follows their closing brace.
+fn if_construct_end(src: &String, pos: Int) -> Res {
+    var p: Int = expect(src, pos, &"if");
+    var depth: Int = 0;
+    var scanning: Bool = true;
+    while scanning {
+        let tok: Tok = peek(src, p);
+        if tok.kind == K_EOF {
+            return Res { text: "", pos: p };
+        }
+        if depth == 0 && str_eq(&tok.text, &"{") {
+            let brace_end: Int = skip_balanced_toks(src, p);
+            let next: Tok = peek(src, brace_end);
+            if str_eq(&next.text, &"{")
+                || str_eq(&next.text, &"=")
+                || str_eq(&next.text, &"==")
+                || str_eq(&next.text, &"!=")
+                || str_eq(&next.text, &"&&")
+                || str_eq(&next.text, &"||")
+                || str_eq(&next.text, &".")
+                || str_eq(&next.text, &"(")
+                || str_eq(&next.text, &"<")
+                || str_eq(&next.text, &">")
+                || str_eq(&next.text, &"<=")
+                || str_eq(&next.text, &">=") {
+                p = brace_end;
+            } else {
+                p = brace_end;
+                scanning = false;
+            }
+        } else {
+            if str_eq(&tok.text, &"(")
+                || str_eq(&tok.text, &"[") {
+                depth = depth + 1;
+            } else if str_eq(&tok.text, &")")
+                || str_eq(&tok.text, &"]") {
+                depth = depth - 1;
+            }
+            p = tok.end;
+        }
+    }
+    let else_end: Int = eat(src, p, &"else");
+    if else_end == p {
+        return Res { text: "", pos: p };
+    }
+    if at_text(src, else_end, &"if") {
+        var rest: Res = if_construct_end(src, else_end);
+        return Res { text: dup(&rest.text), pos: rest.pos };
+    }
+    return Res { text: "else",
+                 pos: skip_balanced_toks(src, else_end) };
+}
+
 fn parse_block(src: &String, pos: Int, depth: Int) -> Res {
     check_depth(src, pos, depth);
     var p: Int = expect(src, pos, &"{");
@@ -3907,6 +3991,9 @@ fn parse_block(src: &String, pos: Int, depth: Int) -> Res {
             done = true;
         } else if at_kind(src, p, K_EOF) {
             return Res { text: "", pos: expected_die(src, p, &"`}`") };
+        } else if at_text(src, p, &"@") {
+            return Res { text: "", pos: die_int(src, p,
+                &"annotations inside a block can only annotate a local function declaration") };
         } else if at_text(src, p, &"let") || at_text(src, p, &"var") {
             if let_starts_pattern(src, p) {
                 pat_lets = pat_lets + 1;
@@ -3984,10 +4071,25 @@ fn parse_block(src: &String, pos: Int, depth: Int) -> Res {
             }
             p = expect(src, p, &";");
         } else if at_text(src, p, &"if") {
-            var stmt_r: Res = parse_if_stmt(src, p, depth);
-            p = stmt_r.pos;
-            pieces.push(" ");
-            pieces.push(stmt_r.text);
+            // Closure65-a: `if`/`else` as the last item
+            // of a block is its tail expression.
+            let if_end_r: Res = if_construct_end(src, p);
+            if str_eq(&if_end_r.text, &"else")
+                && at_text(src, if_end_r.pos, &"}") {
+                var tail_r: Res = parse_expr(src, p, false,
+                                             depth + 1);
+                p = tail_r.pos;
+                pieces.push(" (tail ");
+                pieces.push(tail_r.text);
+                pieces.push(")");
+                done = true;
+            } else {
+                var stmt_r: Res = parse_if_stmt(src, p,
+                                                depth);
+                p = stmt_r.pos;
+                pieces.push(" ");
+                pieces.push(stmt_r.text);
+            }
         } else if at_text(src, p, &"loop") {
             p = expect(src, p, &"loop");
             var body_r: Res = parse_block(src, p, depth + 1);
@@ -5178,7 +5280,13 @@ fn parse_primary(src: &String, pos: Int, ns: Bool, depth: Int) -> Res {
         var then_r: Res = parse_block(src, p, depth + 1);
         p = then_r.pos;
         p = expect(src, p, &"else");
-        var else_r: Res = parse_block(src, p, depth + 1);
+        // Closure65-a: else-if chains in expression
+        // position (block-tail if/else-if/else).
+        var else_r: Res = if at_text(src, p, &"if") {
+            parse_primary(src, p, ns, depth + 1)
+        } else {
+            parse_block(src, p, depth + 1)
+        };
         p = else_r.pos;
         var out: String = "(if-expr ";
         out = out + cond_r.text;
@@ -16657,21 +16765,46 @@ fn lt_pass_expr(toks: &List<MTok>) -> LtOut {
     }
     // Local functions: hoist to top level with a mangled
     // name and rename references in the enclosing function.
+    // Closure65-a: annotations (@must_use/@deprecated/
+    // @allow(deprecated), and unknown/@derive so the meta
+    // pass diagnoses them) and `async` may precede the
+    // local `fn`; the whole declaration, annotations
+    // included, is hoisted so meta enforcement applies
+    // exactly as for a top-level function.
     i = 0;
     while i < toks.len() {
-        if lt_is(toks, i, &"fn")
-            && mt_kind(toks, i + 1) == 0
-            && (lt_is(toks, i - 1, &"{")
-                || lt_is(toks, i - 1, &"}")
-                || lt_is(toks, i - 1, &";")) {
+        var decl_a: Int = i;
+        var fn_i: Int = i;
+        var is_local_fn: Bool = false;
+        if lt_is(toks, i - 1, &"{")
+            || lt_is(toks, i - 1, &"}")
+            || lt_is(toks, i - 1, &";") {
+            var scan_i: Int = i;
+            while lt_is(toks, scan_i, &"@")
+                && mt_kind(toks, scan_i + 1) == 0 {
+                scan_i = scan_i + 2;
+                if lt_is(toks, scan_i, &"(") {
+                    scan_i = lt_match(toks, scan_i);
+                }
+            }
+            if lt_is(toks, scan_i, &"async") {
+                scan_i = scan_i + 1;
+            }
+            if lt_is(toks, scan_i, &"fn")
+                && mt_kind(toks, scan_i + 1) == 0 {
+                fn_i = scan_i;
+                is_local_fn = true;
+            }
+        }
+        if is_local_fn {
             // Enclosing function body (smallest range).
             var enc: Int = 0 - 1;
             var enc_size: Int = toks.len() + 1;
             var fi: Int = 0;
             while fi < d.fn_name.len() {
                 if d.fn_body_a[fi] >= 0
-                    && i >= d.fn_body_a[fi]
-                    && i < d.fn_body_b[fi]
+                    && fn_i >= d.fn_body_a[fi]
+                    && fn_i < d.fn_body_b[fi]
                     && d.fn_body_b[fi] - d.fn_body_a[fi]
                         < enc_size {
                     enc = fi;
@@ -16682,7 +16815,7 @@ fn lt_pass_expr(toks: &List<MTok>) -> LtOut {
             }
             if enc >= 0 {
                 // Parse the local declaration extent.
-                var j: Int = i + 2;
+                var j: Int = fn_i + 2;
                 if lt_is(toks, j, &"<") {
                     let close: Int = lt_angle_close(toks, j);
                     if close >= 0 {
@@ -16714,31 +16847,94 @@ fn lt_pass_expr(toks: &List<MTok>) -> LtOut {
                     }
                 }
                 if body_a >= 0 {
-                    let lname: String = lt_txt(toks, i + 1);
+                    let lname: String = lt_txt(toks, fn_i + 1);
                     var mangled: String = "__yev_lt_local_";
-                    mangled = mangled + &d.fn_name[enc];
+                    mangled = mangled
+                        + &int_to_string(lname.len());
                     mangled = mangled + "_";
                     mangled = mangled + &lname;
                     mangled = mangled + "_";
+                    mangled = mangled + &d.fn_name[enc];
+                    mangled = mangled + "_";
                     mangled = mangled
-                        + &int_to_string(lt_line(toks, i));
+                        + &int_to_string(lt_line(toks, fn_i));
                     mangled = mangled + "_";
                     mangled = mangled + &lt_hash_suffix(toks);
+                    // Sibling local functions in the same
+                    // enclosing body (Closure65-a): a
+                    // hoisted body may call a sibling
+                    // declared later, so collect their
+                    // mangled names for renaming here;
+                    // the reference-renaming pass below
+                    // cannot reach into an already
+                    // hoisted declaration.
+                    var sib_names: List<String> = [];
+                    var sib_mangled: List<String> = [];
+                    var si: Int = d.fn_body_a[enc];
+                    while si < d.fn_body_b[enc] {
+                        if lt_is(toks, si, &"fn")
+                            && mt_kind(toks, si + 1) == 0
+                            && (lt_is(toks, si - 1, &"{")
+                                || lt_is(toks, si - 1,
+                                         &"}")
+                                || lt_is(toks, si - 1,
+                                         &";")
+                                || lt_is(toks, si - 1,
+                                         &"async")
+                                || lt_is(toks, si - 1,
+                                         &")")) {
+                            let sname: String =
+                                lt_txt(toks, si + 1);
+                            var sm: String =
+                                "__yev_lt_local_";
+                            sm = sm + &int_to_string(
+                                sname.len());
+                            sm = sm + "_";
+                            sm = sm + &sname;
+                            sm = sm + "_";
+                            sm = sm + &d.fn_name[enc];
+                            sm = sm + "_";
+                            sm = sm + &int_to_string(
+                                lt_line(toks, si));
+                            sm = sm + "_";
+                            sm = sm
+                                + &lt_hash_suffix(toks);
+                            sib_names.push(sname);
+                            sib_mangled.push(sm);
+                        }
+                        si = si + 1;
+                    }
                     // Appended declaration with the name and
-                    // self-references renamed.
+                    // self/sibling references renamed.
                     var decl_text: String = "";
-                    var k: Int = i;
+                    var k: Int = decl_a;
                     while k < end {
-                        if k == i + 1 {
-                            decl_text = decl_text + &mangled;
-                        } else if mt_kind(toks, k) == 0
-                            && str_eq(&lt_txt(toks, k),
-                                      &lname)
+                        var renamed: String = "";
+                        if mt_kind(toks, k) == 0
                             && !lt_is(toks, k - 1, &".")
                             && !lt_is(toks, k - 1, &"::")
                             && !lt_is(toks, k - 1, &"fn")
+                            && !lt_is(toks, k - 1, &"let")
+                            && !lt_is(toks, k - 1, &"var")
                             && !lt_is(toks, k + 1, &":") {
+                            var sidx: Int = 0;
+                            while sidx
+                                < sib_names.len() {
+                                if str_eq(
+                                    &lt_txt(toks, k),
+                                    &sib_names[sidx]) {
+                                    renamed = dup(
+                                        &sib_mangled[
+                                            sidx]);
+                                }
+                                sidx = sidx + 1;
+                            }
+                        }
+                        if k == fn_i + 1 {
                             decl_text = decl_text + &mangled;
+                        } else if renamed.len() > 0 {
+                            decl_text = decl_text
+                                + &renamed;
                         } else {
                             decl_text = decl_text
                                 + &lt_txt(toks, k);
@@ -16748,12 +16944,20 @@ fn lt_pass_expr(toks: &List<MTok>) -> LtOut {
                     }
                     append = append + &decl_text;
                     append = append + "\n";
-                    lt_edit(&mut e, i, end, &"",
-                            lt_line(toks, i));
-                    // Rename references after the
-                    // declaration in the enclosing body.
-                    var r: Int = end;
+                    lt_edit(&mut e, decl_a, end, &"",
+                            lt_line(toks, decl_a));
+                    // Rename references throughout the
+                    // enclosing body (Closure65-a: a
+                    // local function is in scope for the
+                    // whole block, including before its
+                    // declaration and inside sibling
+                    // local functions), except the
+                    // declaration itself.
+                    var r: Int = d.fn_body_a[enc];
                     while r < d.fn_body_b[enc] {
+                        if r >= decl_a && r < end {
+                            r = end;
+                        }
                         if mt_kind(toks, r) == 0
                             && str_eq(&lt_txt(toks, r),
                                       &lname)
@@ -18016,6 +18220,709 @@ fn lt_ov_mangled(d: &LtDecls, fi: Int) -> String {
     return out;
 }
 
+// Closure66-a: overloaded function/method values. An
+// overloaded name used as a value resolves against the
+// expected fn type at the use site (Stage 0): the
+// annotation, assignment target, call argument, return
+// type, list/tuple element, or struct field type. The
+// matching declaration's mangled name replaces the
+// written name, so the core bound/associated/free
+// function-value paths handle it unchanged. Without an
+// expected fn type, or with one no overload matches,
+// the Stage 0 diagnostic is reported here.
+struct LtFnSig {
+    params: List<String>,
+    ret: String,
+    is_async: Int,
+    found: Int
+}
+
+fn lt_alias_resolve(d: &LtDecls, ty: &String) -> String {
+    var cur: String = dup(ty);
+    var steps: Int = 0;
+    while steps < 8 {
+        var next: String = "";
+        var i: Int = 0;
+        while i < d.al_name.len() {
+            if str_eq(&d.al_name[i], &cur) {
+                next = dup(&d.al_ty[i]);
+            }
+            i = i + 1;
+        }
+        if next.len() == 0 || str_eq(&next, &cur) {
+            return cur;
+        }
+        cur = next;
+        steps = steps + 1;
+    }
+    return cur;
+}
+
+// Parse a joined fn type text (`fn(Int,String)->Int`,
+// `asyncfn(Int)->Int`, or an alias for one).
+fn lt_parse_fn_type(d: &LtDecls, ty: &String) -> LtFnSig {
+    var text: String = lt_alias_resolve(d, ty);
+    var is_async: Int = 0;
+    if lt_starts(&text, &"asyncfn(") {
+        is_async = 1;
+        text = text.slice(5, text.len());
+    }
+    if !lt_starts(&text, &"fn(") {
+        return LtFnSig { params: [], ret: "",
+                         is_async: 0, found: 0 };
+    }
+    var depth: Int = 0;
+    var close: Int = 0 - 1;
+    var i: Int = 2;
+    while i < text.len() && close < 0 {
+        let b: Int = text.byte_at(i);
+        if b == 40 || b == 60 || b == 91 {
+            depth = depth + 1;
+        } else if b == 41 || b == 62 || b == 93 {
+            depth = depth - 1;
+            if depth == 0 {
+                close = i;
+            }
+        }
+        i = i + 1;
+    }
+    if close < 0 {
+        return LtFnSig { params: [], ret: "",
+                         is_async: 0, found: 0 };
+    }
+    let inner: String = text.slice(3, close);
+    let rest: String = text.slice(close + 1, text.len());
+    if !lt_starts(&rest, &"->") {
+        return LtFnSig { params: [], ret: "",
+                         is_async: 0, found: 0 };
+    }
+    var params: List<String> = lt_split_type_list(&inner);
+    var k: Int = 0;
+    while k < params.len() {
+        params[k] = lt_alias_resolve(d, &params[k]);
+        k = k + 1;
+    }
+    let ret: String = lt_alias_resolve(
+        d, &rest.slice(2, rest.len()));
+    return LtFnSig { params: params, ret: ret,
+                     is_async: is_async, found: 1 };
+}
+
+fn lt_format_fn_type(sig: &LtFnSig) -> String {
+    var out: String = if sig.is_async == 1 {
+        "async fn("
+    } else {
+        "fn("
+    };
+    var i: Int = 0;
+    while i < sig.params.len() {
+        if i > 0 {
+            out = out + ", ";
+        }
+        out = out + &sig.params[i];
+        i = i + 1;
+    }
+    out = out + ") -> ";
+    out = out + &sig.ret;
+    return out;
+}
+
+// Does declaration fi (self excluded) exactly match the
+// expected fn type? Self and the owner's type
+// parameters substitute from the receiver type text
+// (empty for free/associated values). Generic
+// declarations do not match a concrete fn type, as in
+// Stage 0, and neither do variadic ones.
+fn lt_cand_matches(d: &LtDecls, expected: &String,
+                   fi: Int, recv_ty: &String) -> Bool {
+    let sig: LtFnSig = lt_parse_fn_type(d, expected);
+    if sig.found == 0 {
+        return false;
+    }
+    if d.fn_params[fi].len() > 0
+        && recv_ty.len() == 0 {
+        // A generic free/associated declaration does
+        // not match a concrete fn type (Stage 0). A
+        // method on a generic owner carries the
+        // owner's parameters here; those substitute
+        // from the receiver below.
+        return false;
+    }
+    let cand_async: Int = if lt_flags_has(
+        &d.fn_flags[fi], &"async") {
+        1
+    } else {
+        0
+    };
+    if cand_async != sig.is_async {
+        return false;
+    }
+    var subst_names: List<String> = ["Self"];
+    var subst_args: List<String> = [];
+    if recv_ty.len() > 0 {
+        subst_args.push(lt_type_head(recv_ty));
+    } else if d.fn_owner[fi].len() > 0 {
+        subst_args.push(dup(&d.fn_owner[fi]));
+    } else {
+        subst_args.push("Self");
+    }
+    let owner: String = dup(&d.fn_owner[fi]);
+    if owner.len() > 0 && recv_ty.len() > 0 {
+        let oti: Int = lt_find_type(d, &owner);
+        if oti >= 0 && d.ty_params[oti].len() > 0 {
+            let tps: List<String> = lt_split(
+                &d.ty_params[oti], 44);
+            let targs: List<String> = lt_type_args(
+                recv_ty);
+            var ti: Int = 0;
+            while ti < tps.len() && ti < targs.len() {
+                subst_names.push(dup(&tps[ti]));
+                subst_args.push(dup(&targs[ti]));
+                ti = ti + 1;
+            }
+        }
+    }
+    let params_all: List<Int> = lt_fn_params(d, fi);
+    var params: List<String> = [];
+    var k: Int = 0;
+    while k < params_all.len() {
+        if d.par_self[params_all[k]] == 0 {
+            if d.par_variadic[params_all[k]] == 1 {
+                return false;
+            }
+            var pty: String = lt_subst_type(
+                &d.par_ty[params_all[k]], &subst_names,
+                &subst_args);
+            pty = lt_alias_resolve(d, &pty);
+            params.push(pty);
+        }
+        k = k + 1;
+    }
+    if params.len() != sig.params.len() {
+        return false;
+    }
+    k = 0;
+    while k < params.len() {
+        if !str_eq(&params[k], &sig.params[k]) {
+            return false;
+        }
+        k = k + 1;
+    }
+    var ret: String = dup(&d.fn_ret[fi]);
+    if ret.len() == 0 {
+        ret = "Unit";
+    }
+    ret = lt_subst_type(&ret, &subst_names, &subst_args);
+    ret = lt_alias_resolve(d, &ret);
+    return str_eq(&ret, &sig.ret);
+}
+
+fn lt_is_local_var(vars: &LtVars, name: &String,
+                   pos: Int) -> Bool {
+    var i: Int = 0;
+    while i < vars.names.len() {
+        if str_eq(&vars.names[i], name)
+            && vars.decl_i[i] >= 0
+            && vars.decl_i[i] <= pos
+            && pos >= vars.scope_a[i]
+            && pos < vars.scope_b[i] {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Nearest enclosing `(` or `[` for an expression
+// starting at start, ignoring braces so a value inside
+// an if/match/block nested in a call argument or list
+// still finds its context. Stops at a statement
+// boundary. Returns -1 when there is none.
+fn lt_enclosing_open(toks: &List<MTok>, start: Int) -> Int {
+    var depth: Int = 0;
+    var j: Int = start - 1;
+    while j >= 0 {
+        let t: String = lt_txt(toks, j);
+        if str_eq(&t, &")") || str_eq(&t, &"]") {
+            depth = depth + 1;
+        } else if str_eq(&t, &"(") || str_eq(&t, &"[") {
+            if depth == 0 {
+                return j;
+            }
+            depth = depth - 1;
+        } else if depth == 0 && str_eq(&t, &";") {
+            return 0 - 1;
+        }
+        j = j - 1;
+    }
+    return 0 - 1;
+}
+
+// Nearest enclosing delimiter of any kind, for telling
+// a struct-literal field from a named argument.
+fn lt_enclosing_delim(toks: &List<MTok>,
+                      start: Int) -> Int {
+    var depth: Int = 0;
+    var j: Int = start - 1;
+    while j >= 0 {
+        let t: String = lt_txt(toks, j);
+        if str_eq(&t, &")") || str_eq(&t, &"]")
+            || str_eq(&t, &"}") {
+            depth = depth + 1;
+        } else if str_eq(&t, &"(") || str_eq(&t, &"[")
+            || str_eq(&t, &"{") {
+            if depth == 0 {
+                return j;
+            }
+            depth = depth - 1;
+        } else if depth == 0 && str_eq(&t, &";") {
+            return 0 - 1;
+        }
+        j = j - 1;
+    }
+    return 0 - 1;
+}
+
+fn lt_arg_index(toks: &List<MTok>, open_i: Int,
+                start: Int) -> Int {
+    let close_i: Int = lt_match(toks, open_i);
+    let pieces: LtRanges = lt_split_top(
+        toks, open_i + 1, close_i - 1, &",");
+    var k: Int = 0;
+    while k < pieces.starts.len() {
+        if start >= pieces.starts[k]
+            && start < pieces.ends[k] {
+            return k;
+        }
+        k = k + 1;
+    }
+    return 0 - 1;
+}
+
+// Parameter type of the callee whose argument list
+// opens at open_i, by position or name. Only a callee
+// with one distinct signature gives an expected type;
+// an overloaded callee's argument is left unresolved.
+fn lt_callee_param_type(toks: &List<MTok>, d: &LtDecls,
+                        vars: &LtVars, open_i: Int,
+                        arg_idx: Int,
+                        arg_name: &String) -> String {
+    let name_i: Int = open_i - 1;
+    if name_i < 0 || mt_kind(toks, name_i) != 0 {
+        return "";
+    }
+    let cname: String = lt_txt(toks, name_i);
+    var cand: List<Int> = [];
+    var fi: Int = 0;
+    if lt_is(toks, name_i - 1, &".") {
+        if lt_is(toks, name_i - 2, &"super") {
+            return "";
+        }
+        let recv_a: Int = lt_primary_start(
+            toks, name_i - 1);
+        let recv_ty: String = lt_infer_type(
+            toks, d, vars, recv_a, name_i - 1);
+        let recv_head: String = lt_type_head(&recv_ty);
+        if recv_head.len() == 0 {
+            return "";
+        }
+        while fi < d.fn_name.len() {
+            if str_eq(&d.fn_name[fi], &cname)
+                && lt_method_has_self(d, fi)
+                && lt_owner_distance(
+                       d, &d.fn_owner[fi],
+                       &recv_head) >= 0 {
+                cand.push(fi);
+            }
+            fi = fi + 1;
+        }
+    } else if lt_is(toks, name_i - 1, &"::") {
+        let owner: String = lt_txt(toks, name_i - 2);
+        while fi < d.fn_name.len() {
+            if str_eq(&d.fn_name[fi], &cname)
+                && !lt_method_has_self(d, fi)
+                && lt_owner_distance(
+                       d, &d.fn_owner[fi], &owner) >= 0 {
+                cand.push(fi);
+            }
+            fi = fi + 1;
+        }
+    } else {
+        while fi < d.fn_name.len() {
+            if str_eq(&d.fn_name[fi], &cname)
+                && d.fn_owner[fi].len() == 0 {
+                cand.push(fi);
+            }
+            fi = fi + 1;
+        }
+    }
+    let reps: List<Int> = lt_dedup_candidates(d, &cand);
+    if reps.len() != 1 {
+        return "";
+    }
+    let params_all: List<Int> = lt_fn_params(d, reps[0]);
+    var params: List<Int> = [];
+    var k: Int = 0;
+    while k < params_all.len() {
+        if d.par_self[params_all[k]] == 0 {
+            params.push(params_all[k]);
+        }
+        k = k + 1;
+    }
+    if arg_name.len() > 0 {
+        k = 0;
+        while k < params.len() {
+            if str_eq(&d.par_name[params[k]], arg_name) {
+                return dup(&d.par_ty[params[k]]);
+            }
+            k = k + 1;
+        }
+        return "";
+    }
+    if arg_idx >= 0 && arg_idx < params.len()
+        && d.par_variadic[params[arg_idx]] == 0 {
+        return dup(&d.par_ty[params[arg_idx]]);
+    }
+    return "";
+}
+
+fn lt_list_elem_type(d: &LtDecls, ty: &String) -> String {
+    let resolved: String = lt_alias_resolve(d, ty);
+    if lt_starts(&resolved, &"List<")
+        && resolved.byte_at(resolved.len() - 1) == 62 {
+        return resolved.slice(5, resolved.len() - 1);
+    }
+    return "";
+}
+
+fn lt_tuple_elem_type(ty: &String, idx: Int) -> String {
+    if !lt_starts(ty, &"(")
+        || ty.byte_at(ty.len() - 1) != 41 {
+        return "";
+    }
+    let inner: String = ty.slice(1, ty.len() - 1);
+    let parts: List<String> = lt_split_type_list(&inner);
+    if idx >= 0 && idx < parts.len() {
+        return dup(&parts[idx]);
+    }
+    return "";
+}
+
+// Expected type text for an expression starting at
+// token start, from its syntactic context, or "".
+fn lt_expected_type_at(toks: &List<MTok>, d: &LtDecls,
+                       vars: &LtVars, start: Int,
+                       depth: Int) -> String {
+    if depth > 4 || start <= 0 {
+        return "";
+    }
+    let prev: Int = start - 1;
+    let pt: String = lt_txt(toks, prev);
+    if str_eq(&pt, &"=") {
+        // `let/var name: Type = value`
+        var j: Int = prev - 1;
+        var nest: Int = 0;
+        while j >= 0 {
+            let t: String = lt_txt(toks, j);
+            if str_eq(&t, &">") || str_eq(&t, &")")
+                || str_eq(&t, &"]") {
+                nest = nest + 1;
+            } else if str_eq(&t, &"<")
+                || str_eq(&t, &"(")
+                || str_eq(&t, &"[") {
+                if nest == 0 {
+                    j = 0 - 1;
+                } else {
+                    nest = nest - 1;
+                }
+            } else if nest == 0 && str_eq(&t, &":") {
+                if mt_kind(toks, j - 1) == 0
+                    && (lt_is(toks, j - 2, &"let")
+                        || lt_is(toks, j - 2, &"var")) {
+                    return lt_join(toks, j + 1, prev);
+                }
+                j = 0 - 1;
+            } else if nest == 0
+                && (str_eq(&t, &";") || str_eq(&t, &"{")
+                    || str_eq(&t, &"}")) {
+                j = 0 - 1;
+            }
+            if j >= 0 {
+                j = j - 1;
+            }
+        }
+        // `name = value` assignment to a typed local.
+        if mt_kind(toks, prev - 1) == 0
+            && !lt_is(toks, prev - 2, &".")
+            && !lt_is(toks, prev - 2, &"::")
+            && !lt_is(toks, prev - 2, &"let")
+            && !lt_is(toks, prev - 2, &"var")
+            && !lt_is(toks, prev - 2, &"const") {
+            return lt_var_type(
+                vars, &lt_txt(toks, prev - 1), start);
+        }
+        return "";
+    }
+    if str_eq(&pt, &"return") {
+        let enc: Int = lt_enclosing_fn(d, start);
+        if enc >= 0 {
+            return dup(&d.fn_ret[enc]);
+        }
+        return "";
+    }
+    if str_eq(&pt, &":") && mt_kind(toks, prev - 1) == 0 {
+        // Struct-literal field or named argument.
+        let field: String = lt_txt(toks, prev - 1);
+        let delim: Int = lt_enclosing_delim(toks, start);
+        if delim >= 0 && lt_is(toks, delim, &"(") {
+            return lt_callee_param_type(
+                toks, d, vars, delim, 0 - 1, &field);
+        }
+        if delim >= 0 && lt_is(toks, delim, &"{") {
+            let owner: String = if mt_kind(
+                toks, delim - 1) == 0 {
+                lt_txt(toks, delim - 1)
+            } else {
+                ""
+            };
+            var found: String = "";
+            var ambiguous: Bool = false;
+            var fi: Int = 0;
+            while fi < d.fld_name.len() {
+                if str_eq(&d.fld_name[fi], &field)
+                    && (owner.len() == 0
+                        || str_eq(&d.fld_owner[fi],
+                                  &owner)) {
+                    if found.len() == 0 {
+                        found = dup(&d.fld_ty[fi]);
+                    } else if !str_eq(&found,
+                                       &d.fld_ty[fi]) {
+                        ambiguous = true;
+                    }
+                }
+                fi = fi + 1;
+            }
+            if !ambiguous {
+                return found;
+            }
+        }
+        return "";
+    }
+    // Call argument, list element, or tuple element,
+    // possibly nested inside if/match/block.
+    let open_i: Int = lt_enclosing_open(toks, start);
+    if open_i >= 0 {
+        if lt_is(toks, open_i, &"[") {
+            let parent: String = lt_expected_type_at(
+                toks, d, vars, open_i, depth + 1);
+            return lt_list_elem_type(d, &parent);
+        }
+        let before: Int = open_i - 1;
+        let arg_idx: Int = lt_arg_index(
+            toks, open_i, start);
+        if before >= 0 && mt_kind(toks, before) == 0
+            && !lt_is(toks, before, &"if")
+            && !lt_is(toks, before, &"while")
+            && !lt_is(toks, before, &"match")
+            && !lt_is(toks, before, &"for")
+            && !lt_is(toks, before, &"return") {
+            return lt_callee_param_type(
+                toks, d, vars, open_i, arg_idx, &"");
+        }
+        let parent: String = lt_expected_type_at(
+            toks, d, vars, open_i, depth + 1);
+        if parent.len() > 0 {
+            let elem: String = lt_tuple_elem_type(
+                &parent, arg_idx);
+            if elem.len() > 0 {
+                return elem;
+            }
+            if arg_idx == 0 {
+                return parent;
+            }
+        }
+    }
+    // Statement fallback: an if/match/block tail under
+    // an annotated binding or a return.
+    var j: Int = start - 1;
+    var nest: Int = 0;
+    while j >= 0 {
+        let t: String = lt_txt(toks, j);
+        if str_eq(&t, &")") || str_eq(&t, &"]") {
+            nest = nest + 1;
+        } else if str_eq(&t, &"(") || str_eq(&t, &"[") {
+            if nest == 0 {
+                return "";
+            }
+            nest = nest - 1;
+        } else if nest == 0 && str_eq(&t, &";") {
+            return "";
+        } else if nest == 0 && str_eq(&t, &"fn")
+            && mt_kind(toks, j + 1) == 0
+            && (lt_is(toks, j + 2, &"(")
+                || lt_is(toks, j + 2, &"<")) {
+            // A nested function declaration, not an
+            // `fn(...) -> ...` type in the annotation
+            // being scanned for.
+            return "";
+        } else if nest == 0 && str_eq(&t, &"|")
+            && (lt_is(toks, j - 1, &"=")
+                || lt_is(toks, j - 1, &"(")
+                || lt_is(toks, j - 1, &",")
+                || lt_is(toks, j - 1, &"return")
+                || lt_is(toks, j - 1, &"=>")) {
+            // A closure literal boundary, not an
+            // or-pattern bar.
+            return "";
+        } else if nest == 0 && str_eq(&t, &"return") {
+            let enc: Int = lt_enclosing_fn(d, start);
+            if enc >= 0 {
+                return dup(&d.fn_ret[enc]);
+            }
+            return "";
+        } else if nest == 0
+            && (str_eq(&t, &"let") || str_eq(&t, &"var"))
+            && mt_kind(toks, j + 1) == 0
+            && lt_is(toks, j + 2, &":") {
+            let te: Int = lt_type_end(toks, j + 3);
+            if lt_is(toks, te, &"=") {
+                return lt_join(toks, j + 3, te);
+            }
+            return "";
+        }
+        j = j - 1;
+    }
+    return "";
+}
+
+// Closure66-a: a variadic callable cannot be used as
+// a value in Stage 0 (`let f = sum;` / `let f =
+// c.pick;` / `let f = C::of;` are E102; wrap it in a
+// closure). The core bound/free value paths would
+// happily build a fn(List<T>) value, so the lt passes
+// reject plain variadic value sites here, where the
+// declarations (and their variadic marks) are known.
+fn lt_fn_is_variadic(d: &LtDecls, fi: Int) -> Bool {
+    let params: List<Int> = lt_fn_params(d, fi);
+    var k: Int = 0;
+    while k < params.len() {
+        if d.par_variadic[params[k]] == 1 {
+            return true;
+        }
+        k = k + 1;
+    }
+    return false;
+}
+
+// Closure66-a: plain variadic free functions used as
+// values are rejected, as in Stage 0. This runs from
+// lt_pass_method_overload, before lt_pass_calls
+// rewrites variadic parameters to List<T> (which
+// would erase the variadic mark before the
+// whole-program lt_pass_overload sees the program).
+// Names in an overload set are left to the
+// expected-type resolution there (a variadic
+// candidate never matches an fn type). The candidate
+// scan is cheap; variable types are only computed
+// when a candidate site exists, to honour local
+// shadowing.
+fn lt_check_variadic_free_values(
+    toks: &List<MTok>, d: &LtDecls) -> Unit {
+    var var_free_names: List<String> = [];
+    var fi: Int = 0;
+    while fi < d.fn_name.len() {
+        if d.fn_owner[fi].len() == 0
+            && !meta_starts(&d.fn_name[fi],
+                            &"__yev_lt_")
+            && lt_fn_is_variadic(d, fi)
+            && !lt_in_list(&var_free_names,
+                           &d.fn_name[fi]) {
+            var sigs: List<String> = [];
+            var fj: Int = 0;
+            while fj < d.fn_name.len() {
+                if d.fn_owner[fj].len() == 0
+                    && str_eq(&d.fn_name[fj],
+                              &d.fn_name[fi]) {
+                    let sig: String =
+                        lt_method_sig_key(d, fj);
+                    if !lt_in_list(&sigs, &sig) {
+                        sigs.push(sig);
+                    }
+                }
+                fj = fj + 1;
+            }
+            if sigs.len() <= 1 {
+                var_free_names.push(
+                    dup(&d.fn_name[fi]));
+            }
+        }
+        fi = fi + 1;
+    }
+    if var_free_names.len() == 0 {
+        return;
+    }
+    var cand_sites: List<Int> = [];
+    var vi: Int = 0;
+    while vi < toks.len() {
+        if mt_kind(toks, vi) == 0
+            && lt_in_list(&var_free_names,
+                          &lt_txt(toks, vi))
+            && !lt_is(toks, vi - 1, &".")
+            && !lt_is(toks, vi - 1, &"::")
+            && !lt_is(toks, vi - 1, &"fn")
+            && !lt_is(toks, vi - 1, &"let")
+            && !lt_is(toks, vi - 1, &"var")
+            && !lt_is(toks, vi - 1, &"@")
+            && !lt_is(toks, vi - 1, &"|")
+            && !lt_is(toks, vi + 1, &"(")
+            && !lt_is(toks, vi + 1, &":")
+            && !lt_is(toks, vi + 1, &"=>") {
+            // A turbofish call `sum::<Int>(...)` is a
+            // call, not a value.
+            var turbo_call: Bool = false;
+            if lt_is(toks, vi + 1, &"::")
+                && lt_is(toks, vi + 2, &"<") {
+                var depth: Int = 0;
+                var tj: Int = vi + 2;
+                while tj < toks.len() && tj < vi + 64 {
+                    if lt_is(toks, tj, &"<") {
+                        depth = depth + 1;
+                    } else if lt_is(toks, tj, &">") {
+                        depth = depth - 1;
+                        if depth == 0 {
+                            turbo_call = lt_is(
+                                toks, tj + 1, &"(");
+                            tj = toks.len();
+                        }
+                    }
+                    tj = tj + 1;
+                }
+            }
+            if !turbo_call {
+                cand_sites.push(vi);
+            }
+        }
+        vi = vi + 1;
+    }
+    if cand_sites.len() == 0 {
+        return;
+    }
+    let vvars: LtVars = lt_var_types(toks, d);
+    var ci3: Int = 0;
+    while ci3 < cand_sites.len() {
+        let site: Int = cand_sites[ci3];
+        if !lt_is_local_var(
+            &vvars, &lt_txt(toks, site), site) {
+            var msg: String = "variadic function `";
+            msg = msg + &lt_txt(toks, site);
+            msg = msg
+                + "` cannot be used as a value yet; wrap it in a closure";
+            lt_die(toks, site, &"E102", &msg);
+        }
+        ci3 = ci3 + 1;
+    }
+}
+
 fn lt_pass_overload(toks: &List<MTok>) -> LtOut {
     let d: LtDecls = lt_scan_decls(toks);
     var e: LtEdits = lt_edits_new();
@@ -18200,15 +19107,75 @@ fn lt_pass_overload(toks: &List<MTok>) -> LtOut {
             && lt_in_list(&over_names, &toks[i].text)
             && !lt_is(toks, i - 1, &".")
             && !lt_is(toks, i - 1, &"::")
-            && !lt_is(toks, i - 1, &"fn") {
+            && !lt_is(toks, i - 1, &"fn")
+            && !lt_is_local_var(&vars, &toks[i].text, i) {
             let cname: String = lt_txt(toks, i);
             if !lt_is(toks, i + 1, &"(") {
-                var msg: String =
-                    "overloaded function `";
-                msg = msg + &cname;
-                msg = msg
-                    + "` cannot be used as a value in the self-host subset; call it directly";
-                lt_die(toks, i, &"E102", &msg);
+                // Closure66-a: overloaded function
+                // value, resolved by the expected fn
+                // type at the use site.
+                let expected: String =
+                    lt_expected_type_at(
+                        toks, &d, &vars, i, 0);
+                let sig: LtFnSig = lt_parse_fn_type(
+                    &d, &expected);
+                if sig.found == 0 {
+                    var msg: String =
+                        "overloaded function `";
+                    msg = msg + &cname;
+                    msg = msg
+                        + "` used as a value needs an expected fn type; annotate the binding, as in `let f: fn(Int) -> Int = ";
+                    msg = msg + &cname;
+                    msg = msg + ";`";
+                    lt_die(toks, i, &"E102", &msg);
+                }
+                var cand_all: List<Int> = [];
+                var cfi: Int = 0;
+                while cfi < d.fn_name.len() {
+                    if d.fn_owner[cfi].len() == 0
+                        && str_eq(&d.fn_name[cfi],
+                                  &cname) {
+                        cand_all.push(cfi);
+                    }
+                    cfi = cfi + 1;
+                }
+                let reps: List<Int> =
+                    lt_dedup_candidates(&d, &cand_all);
+                var best: Int = 0 - 1;
+                var matches: Int = 0;
+                var ri: Int = 0;
+                while ri < reps.len() {
+                    if lt_cand_matches(&d, &expected,
+                                       reps[ri], &"") {
+                        best = reps[ri];
+                        matches = matches + 1;
+                    }
+                    ri = ri + 1;
+                }
+                if matches == 0 {
+                    var msg: String = "no overload of `";
+                    msg = msg + &cname;
+                    msg = msg
+                        + "` matches the expected function type ";
+                    msg = msg + &lt_format_fn_type(&sig);
+                    msg = msg
+                        + "; annotate with a matching fn type";
+                    lt_die(toks, i, &"E102", &msg);
+                }
+                if matches > 1 {
+                    var msg: String =
+                        "ambiguous overload of `";
+                    msg = msg + &cname;
+                    msg = msg
+                        + "` for the expected function type ";
+                    msg = msg + &lt_format_fn_type(&sig);
+                    lt_die(toks, i, &"E102", &msg);
+                }
+                lt_edit(&mut e, i, i + 1,
+                        &lt_ov_mangled(&d, best),
+                        lt_line(toks, i));
+                i = i + 1;
+                continue;
             }
             let args_end: Int = lt_match(toks, i + 1);
             let pieces: LtRanges = lt_split_top(
@@ -18654,6 +19621,7 @@ fn lt_owner_distance(d: &LtDecls, owner: &String,
 
 fn lt_pass_method_overload(toks: &List<MTok>) -> LtOut {
     let d: LtDecls = lt_scan_decls(toks);
+    lt_check_variadic_free_values(toks, &d);
     // Decide which declarations mangle.
     var mangled: List<Int> = [];
     var any_set: Bool = false;
@@ -18726,7 +19694,22 @@ fn lt_pass_method_overload(toks: &List<MTok>) -> LtOut {
         }
         fi = fi + 1;
     }
-    if !any_set {
+    // Closure66-a: plain variadic method/associated
+    // names, whose bound values Stage 0 rejects; the
+    // pass must still run for them even with no
+    // overload set.
+    var var_meth_names: List<String> = [];
+    fi = 0;
+    while fi < d.fn_name.len() {
+        if lt_method_candidate(&d, fi)
+            && lt_fn_is_variadic(&d, fi)
+            && !lt_in_list(&var_meth_names,
+                           &d.fn_name[fi]) {
+            var_meth_names.push(dup(&d.fn_name[fi]));
+        }
+        fi = fi + 1;
+    }
+    if !any_set && var_meth_names.len() == 0 {
         return LtOut { toks: [], changed: 0 };
     }
     let vars: LtVars = lt_var_types(toks, &d);
@@ -18949,11 +19932,32 @@ fn lt_pass_method_overload(toks: &List<MTok>) -> LtOut {
         }
         fi = fi + 1;
     }
-    // Call sites.
+    // Closure66-a: names with an overloaded
+    // method/associated set, for value sites below.
+    var ov_meth_names: List<String> = [];
+    fi = 0;
+    while fi < d.fn_name.len() {
+        if mangled[fi] == 1
+            && !lt_in_list(&ov_meth_names,
+                           &d.fn_name[fi]) {
+            ov_meth_names.push(dup(&d.fn_name[fi]));
+        }
+        fi = fi + 1;
+    }
+    // Call sites, plus overloaded bound/associated
+    // value sites (Closure66-a).
     var i: Int = 0;
     while i < toks.len() {
         if mt_kind(toks, i) == 0
-            && lt_is(toks, i + 1, &"(")
+            && (lt_is(toks, i + 1, &"(")
+                || ((lt_is(toks, i - 1, &".")
+                     || lt_is(toks, i - 1, &"::"))
+                    && (lt_in_list(&ov_meth_names,
+                                   &lt_txt(toks, i))
+                        || lt_in_list(
+                               &var_meth_names,
+                               &lt_txt(toks, i)))
+                    && !lt_is(toks, i - 2, &"super")))
             && !lt_is(toks, i - 1, &"fn")
             && !meta_starts(&lt_txt(toks, i), &"$")
             && !meta_starts(&lt_txt(toks, i),
@@ -19086,7 +20090,217 @@ fn lt_pass_method_overload(toks: &List<MTok>) -> LtOut {
                     }
                     ci = ci + 1;
                 }
-                if set_overloaded && cand.len() > 0 {
+                if set_overloaded && cand.len() > 0
+                    && !lt_is(toks, i + 1, &"(") {
+                    // Closure66-a: overloaded bound
+                    // method / associated-function
+                    // value, resolved by the expected
+                    // fn type at the use site. A
+                    // same-named field wins, as in the
+                    // core bound-value path.
+                    var field_shadow: Bool = false;
+                    if call_has_self {
+                        var fli: Int = 0;
+                        while fli < d.fld_name.len() {
+                            if str_eq(&d.fld_name[fli],
+                                      &cname)
+                                && lt_owner_distance(
+                                       &d,
+                                       &d.fld_owner[fli],
+                                       &recv_head) >= 0 {
+                                field_shadow = true;
+                            }
+                            fli = fli + 1;
+                        }
+                    }
+                    if !field_shadow {
+                        var recv_ty: String =
+                            dup(&recv_head);
+                        var value_start: Int = i - 2;
+                        if call_has_self {
+                            let recv_a: Int =
+                                lt_primary_start(
+                                    toks, i - 1);
+                            recv_ty = lt_infer_type(
+                                toks, &d, &vars, recv_a,
+                                i - 1);
+                            // A bare receiver's declared
+                            // type carries the generic
+                            // arguments inference drops
+                            // (`Box<Int>`, not `Box`), so
+                            // owner parameters substitute.
+                            if recv_a + 1 == i - 1
+                                && mt_kind(toks, recv_a)
+                                    == 0 {
+                                let declared: String =
+                                    lt_var_type(
+                                        &vars,
+                                        &lt_txt(toks,
+                                                recv_a),
+                                        i);
+                                if declared.len() > 0
+                                    && str_eq(
+                                        &lt_type_head(
+                                            &declared),
+                                        &recv_head) {
+                                    recv_ty = declared;
+                                }
+                            }
+                            value_start = recv_a;
+                        }
+                        let expected: String =
+                            lt_expected_type_at(
+                                toks, &d, &vars,
+                                value_start, 0);
+                        let sig: LtFnSig =
+                            lt_parse_fn_type(
+                                &d, &expected);
+                        if sig.found == 0 {
+                            var msg: String = if
+                                call_has_self {
+                                "overloaded method `"
+                            } else {
+                                "overloaded associated function `"
+                            };
+                            if !call_has_self {
+                                msg = msg + &recv_head;
+                                msg = msg + "::";
+                            }
+                            msg = msg + &cname;
+                            msg = msg
+                                + "` used as a value needs an expected fn type; annotate the binding";
+                            lt_die(toks, i, &"E102",
+                                   &msg);
+                        }
+                        var edit_names: List<String> =
+                            [];
+                        var ci2: Int = 0;
+                        while ci2 < cand.len() {
+                            let cfi: Int = cand[ci2];
+                            if lt_cand_matches(
+                                &d, &expected, cfi,
+                                &recv_ty) {
+                                var ename: String =
+                                    dup(&cname);
+                                if mangled[cfi] == 1
+                                    || !str_eq(
+                                        &d.fn_owner[cfi],
+                                        &recv_head) {
+                                    ename =
+                                        lt_method_mangled(
+                                            &d, cfi);
+                                }
+                                if !lt_in_list(
+                                    &edit_names, &ename) {
+                                    edit_names.push(
+                                        ename);
+                                }
+                            }
+                            ci2 = ci2 + 1;
+                        }
+                        if edit_names.len() == 0 {
+                            var msg: String =
+                                "no overload of `";
+                            msg = msg + &recv_head;
+                            msg = msg + "::";
+                            msg = msg + &cname;
+                            msg = msg
+                                + "` matches the expected function type ";
+                            msg = msg
+                                + &lt_format_fn_type(
+                                    &sig);
+                            msg = msg
+                                + "; annotate with a matching fn type";
+                            lt_die(toks, i, &"E102",
+                                   &msg);
+                        }
+                        if edit_names.len() > 1 {
+                            var msg: String =
+                                "ambiguous overload of `";
+                            msg = msg + &recv_head;
+                            msg = msg + "::";
+                            msg = msg + &cname;
+                            msg = msg
+                                + "` for the expected function type ";
+                            msg = msg
+                                + &lt_format_fn_type(
+                                    &sig);
+                            lt_die(toks, i, &"E102",
+                                   &msg);
+                        }
+                        if !str_eq(&edit_names[0],
+                                   &cname) {
+                            lt_edit(
+                                &mut e, i, i + 1,
+                                &edit_names[0],
+                                lt_line(toks, i));
+                        }
+                    }
+                } else if !lt_is(toks, i + 1, &"(")
+                    && cand.len() > 0 {
+                    // Closure66-a: plain variadic bound
+                    // method / associated-function
+                    // value, rejected as in Stage 0. A
+                    // same-named field wins, and a
+                    // nearer non-variadic override
+                    // shadows a variadic ancestor.
+                    var field_shadow2: Bool = false;
+                    if call_has_self {
+                        var fli2: Int = 0;
+                        while fli2 < d.fld_name.len() {
+                            if str_eq(
+                                &d.fld_name[fli2],
+                                &cname)
+                                && lt_owner_distance(
+                                       &d,
+                                       &d.fld_owner[fli2],
+                                       &recv_head) >= 0 {
+                                field_shadow2 = true;
+                            }
+                            fli2 = fli2 + 1;
+                        }
+                    }
+                    if !field_shadow2 {
+                        var nearest: Int = 1000000;
+                        var ci4: Int = 0;
+                        while ci4 < cand.len() {
+                            if cand_dist[ci4]
+                                < nearest {
+                                nearest =
+                                    cand_dist[ci4];
+                            }
+                            ci4 = ci4 + 1;
+                        }
+                        var variadic_hit: Bool = false;
+                        ci4 = 0;
+                        while ci4 < cand.len() {
+                            if cand_dist[ci4] == nearest
+                                && lt_fn_is_variadic(
+                                       &d, cand[ci4]) {
+                                variadic_hit = true;
+                            }
+                            ci4 = ci4 + 1;
+                        }
+                        if variadic_hit {
+                            var msg: String = if
+                                call_has_self {
+                                "variadic method `"
+                            } else {
+                                "variadic associated function `"
+                            };
+                            if !call_has_self {
+                                msg = msg + &recv_head;
+                                msg = msg + "::";
+                            }
+                            msg = msg + &cname;
+                            msg = msg
+                                + "` cannot be used as a value yet; wrap it in a closure";
+                            lt_die(toks, i, &"E102",
+                                   &msg);
+                        }
+                    }
+                } else if set_overloaded
+                    && cand.len() > 0 {
                     let args_end: Int = lt_match(
                         toks, i + 1);
                     let pieces: LtRanges = lt_split_top(
@@ -36967,8 +38181,14 @@ fn lt_needs_desugar(toks: &List<MTok>) -> Bool {
                 && lt_is(toks, i + 2, &"(")
                 && (lt_is(toks, i - 1, &"{")
                     || lt_is(toks, i - 1, &";")
-                    || lt_is(toks, i - 1, &"}")) {
-                // Local function.
+                    || lt_is(toks, i - 1, &"}")
+                    || (lt_is(toks, i - 1, &"async")
+                        && (lt_is(toks, i - 2, &"{")
+                            || lt_is(toks, i - 2, &";")
+                            || lt_is(toks, i - 2,
+                                     &"}")))) {
+                // Local function (Closure65-a: also
+                // `async fn` in a block).
                 return true;
             }
             if lt_is(toks, i - 1, &".")

@@ -1152,8 +1152,16 @@ fn android_manifest_version(cfg: &MobileConfig, version_code: u32, version_name:
             "    <uses-feature android:name=\"{feature}\"\n        android:required=\"false\" />\n"
         ));
     }
+    // closure66-d: allowBackup="false" alone does not
+    // stop device-to-device transfer on Android 12+
+    // (targetSdk 31+) on some manufacturers' devices,
+    // so app data could move to a new phone despite
+    // the no-backup promise. dataExtractionRules
+    // excludes every domain from cloud backup and
+    // device transfer (res/xml/data_extraction_rules.xml,
+    // generated below from the template copy).
     out.push_str(
-        "    <application\n        android:label=\"@string/app_name\"\n        android:icon=\"@mipmap/ic_launcher\"\n        android:roundIcon=\"@mipmap/ic_launcher\"\n        android:hasCode=\"true\"\n        android:extractNativeLibs=\"true\"\n        android:allowBackup=\"false\"\n        android:supportsRtl=\"true\"\n        android:usesCleartextTraffic=\"false\"\n        android:theme=\"@style/YevTheme\">\n",
+        "    <application\n        android:label=\"@string/app_name\"\n        android:icon=\"@mipmap/ic_launcher\"\n        android:roundIcon=\"@mipmap/ic_launcher\"\n        android:hasCode=\"true\"\n        android:extractNativeLibs=\"true\"\n        android:allowBackup=\"false\"\n        android:dataExtractionRules=\"@xml/data_extraction_rules\"\n        android:supportsRtl=\"true\"\n        android:usesCleartextTraffic=\"false\"\n        android:theme=\"@style/YevTheme\">\n",
     );
     // closure44: pure-Java launcher first (no native load):
     // it shows the previous crash reason before YevActivity
@@ -1404,6 +1412,14 @@ pub fn android_template_files(
     push(
         "android/res/values-night/themes.xml".to_string(),
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n    <style name=\"YevTheme\" parent=\"@android:style/Theme.Material.NoActionBar\" />\n</resources>\n"
+            .to_string()
+            .into_bytes(),
+    );
+    // closure66-d: see the manifest note above; the
+    // rules file is the template copy, byte for byte.
+    push(
+        "android/res/xml/data_extraction_rules.xml".to_string(),
+        include_str!("../android/app/res/xml/data_extraction_rules.xml")
             .to_string()
             .into_bytes(),
     );
@@ -2604,6 +2620,17 @@ pub fn check_project(dir: &Path, cfg: &MobileConfig) -> Vec<Finding> {
                     push("error", 
                         "cleartext-traffic-enabled",
                         "android/AndroidManifest.xml sets usesCleartextTraffic=\"true\"; cleartext traffic must stay off".to_string(),
+                    );
+                }
+                // closure66-d: a stale generated manifest
+                // with allowBackup="false" but no
+                // dataExtractionRules still allows
+                // device-to-device transfer on Android
+                // 12+ (some manufacturers).
+                if text.contains("allowBackup=\"false\"") && !text.contains("dataExtractionRules") {
+                    push("warning",
+                        "backup-rules-missing",
+                        "android/AndroidManifest.xml sets allowBackup=\"false\" without dataExtractionRules; device-to-device transfer can still copy app data on Android 12+ -- run `yevc mobile android <dir>`".to_string(),
                     );
                 }
                 let declared: BTreeSet<&str> = dedup_permissions(cfg)
@@ -6384,6 +6411,55 @@ mod tests {
         assert!(contract.contains("system_dark: Int"), "{contract}");
         assert!(contract.contains("os_bits & 64"), "{contract}");
         assert!(contract.contains("os_bits & 128"), "{contract}");
+    }
+
+    #[test]
+    fn closure66d_data_extraction_rules() {
+        // allowBackup="false" alone does not stop
+        // device-to-device transfer on Android 12+;
+        // the generated manifest must reference rules
+        // excluding every domain from both sections.
+        let cfg = parse_mobile_config(
+            "[package]\nname = \"app\"\nversion = \"1.0.0\"\nentry = \"src/main.yev\"\n\n[mobile]\nname = \"Notes\"\nid = \"com.example.notes\"\nplatforms = [\"android\"]\nmin_android = 21\n",
+        )
+        .unwrap();
+        let files = android_template_files(&cfg, 1, "1.0.0", None);
+        let get = |rel: &str| {
+            files
+                .iter()
+                .find(|f| f.rel == rel)
+                .map(|f| String::from_utf8_lossy(&f.content).to_string())
+                .unwrap_or_default()
+        };
+        let manifest = get("android/AndroidManifest.xml");
+        assert!(manifest.contains("android:allowBackup=\"false\""));
+        assert!(
+            manifest.contains("android:dataExtractionRules=\"@xml/data_extraction_rules\""),
+            "{manifest}"
+        );
+        let rules = get("android/res/xml/data_extraction_rules.xml");
+        for section in ["<cloud-backup>", "<device-transfer>"] {
+            assert!(rules.contains(section), "{rules}");
+        }
+        for domain in [
+            "root",
+            "file",
+            "database",
+            "sharedpref",
+            "external",
+            "device_root",
+            "device_file",
+            "device_database",
+            "device_sharedpref",
+        ] {
+            assert_eq!(
+                rules
+                    .matches(&format!("<exclude domain=\"{domain}\""))
+                    .count(),
+                2,
+                "{domain} must be excluded in both sections"
+            );
+        }
     }
 
     #[test]
