@@ -227,15 +227,170 @@ fn loc_sqrt(x: Float) -> Float {
     }
     return guess * scale;
 }
+// closure67-b: Payne-Hanek reduction for large finite
+// |x| (as std/math closure66-b, duplicated because each
+// unit is self-contained). The old reduction returned
+// NaN past 1e15 and was already wrong by ~4e-5 at 1e12
+// (turns * 2pi rounds at ulp(|x|)); this pins the
+// quadrant and residue to 2^-75 for every finite Float,
+// 1.7976931348623157e308 included. 26-bit limbs keep
+// every product inside Int.
+fn loc_ph_two_over_pi() -> List<Int> {
+    return [
+        42722829, 48555073, 21659401, 56087029, 13858563,
+        28715353, 38736100, 4324945, 26128250, 62674459,
+        29957006, 37899730, 58726692, 49193117, 6588223,
+        35515164, 46442140, 65964067, 24988590, 54822121,
+        41009306, 54917092, 5137525, 37323603, 15192690,
+        4585659, 58608142, 52426903, 67074070, 25231090,
+        63202006, 34237727, 28629499, 15891632, 40752081,
+        37709470, 25143477, 55737260, 33225084, 24853767,
+        15195689, 19476134, 50255852, 18845021, 2185228,
+        50622407
+    ];
+}
+fn loc_reduce_pi2_huge(x: Float) -> (Float, Int) {
+    let bits = float_bits(x);
+    let exponent = ((bits >> 52) & 2047) - 1023;
+    let mantissa = (bits & 4503599627370495)
+        + 4503599627370496;
+    let s = exponent - 52;
+    let nbits = s + 128;
+    let mask = 67108863;
+    let table = loc_ph_two_over_pi();
+    var a: List<Int> = [];
+    let a_limbs = (nbits + 25) / 26;
+    var i = 0;
+    while i < a_limbs {
+        a.push(0);
+        i = i + 1;
+    }
+    var p = 0;
+    while p < nbits {
+        let digit = nbits - p;
+        let chunk = table[(digit - 1) / 26];
+        let bit = (chunk >> (25 - (digit - 1) % 26)) & 1;
+        if bit == 1 {
+            a[p / 26] = a[p / 26] | (1 << (p % 26));
+        }
+        p = p + 1;
+    }
+    var y: List<Int> = [];
+    i = 0;
+    while i < a_limbs + 3 {
+        y.push(0);
+        i = i + 1;
+    }
+    var mi = 0;
+    while mi < 3 {
+        let m_limb = (mantissa >> (26 * mi)) & mask;
+        var carry = 0;
+        var j = 0;
+        while j < a_limbs {
+            let t = y[mi + j] + m_limb * a[j] + carry;
+            y[mi + j] = t & mask;
+            carry = t >> 26;
+            j = j + 1;
+        }
+        var at = mi + a_limbs;
+        while carry > 0 {
+            let t = y[at] + carry;
+            y[at] = t & mask;
+            carry = t >> 26;
+            at = at + 1;
+        }
+        mi = mi + 1;
+    }
+    var k = ((y[128 / 26] >> (128 % 26)) & 1)
+        + 2 * ((y[129 / 26] >> (129 % 26)) & 1);
+    var f_hi = 0;
+    var t = 0;
+    while t < 54 {
+        let pos = 128 - 54 + t;
+        f_hi = f_hi
+            + (((y[pos / 26] >> (pos % 26)) & 1) << t);
+        t = t + 1;
+    }
+    var f_lo = 0;
+    t = 0;
+    while t < 53 {
+        let pos = 128 - 54 - 53 + t;
+        f_lo = f_lo
+            + (((y[pos / 26] >> (pos % 26)) & 1) << t);
+        t = t + 1;
+    }
+    var signed_frac: Float = 0.0;
+    if f_hi >= 9007199254740992 {
+        signed_frac = toFloat(f_hi - 18014398509481984)
+            / 18014398509481984.0;
+        k = (k + 1) % 4;
+    } else {
+        signed_frac = toFloat(f_hi) / 18014398509481984.0;
+    }
+    signed_frac = signed_frac
+        + toFloat(f_lo) / 9007199254740992.0
+            / 18014398509481984.0;
+    let r = signed_frac * 1.5707963267948966
+        + signed_frac * 6.123233995736766e-17;
+    return (r, k);
+}
+fn loc_sin_kernel67(x: Float) -> Float {
+    let x2 = x * x;
+    var term = x;
+    var sum = x;
+    var n = 1;
+    while n <= 8 {
+        term = 0.0 - term * x2 / toFloat((2 * n) * (2 * n + 1));
+        sum = sum + term;
+        n = n + 1;
+    }
+    return sum;
+}
+fn loc_cos_kernel67(x: Float) -> Float {
+    let x2 = x * x;
+    var term = 1.0;
+    var sum = 1.0;
+    var n = 1;
+    while n <= 8 {
+        term = 0.0 - term * x2 / toFloat((2 * n - 1) * (2 * n));
+        sum = sum + term;
+        n = n + 1;
+    }
+    return sum;
+}
+// (sin, cos) for finite |x| > 1e6 via Payne-Hanek;
+// cos cannot be sin(x + pi/2) there (the shift is lost
+// in rounding, so cos(1e30) would equal sin(1e30)).
+fn loc_sin_cos_huge(x: Float) -> (Float, Float) {
+    var ax = x;
+    var sign: Float = 1.0;
+    if ax < 0.0 {
+        ax = 0.0 - ax;
+        sign = 0.0 - 1.0;
+    }
+    let (r, k) = loc_reduce_pi2_huge(ax);
+    let s = loc_sin_kernel67(r);
+    let c = loc_cos_kernel67(r);
+    if k == 0 {
+        return (sign * s, c);
+    }
+    if k == 1 {
+        return (sign * c, 0.0 - s);
+    }
+    if k == 2 {
+        return (0.0 - sign * s, 0.0 - c);
+    }
+    return (0.0 - sign * c, s);
+}
 fn loc_sin(x: Float) -> Float {
     if loc_is_nan(x) {
         return x;
     }
-    // Range reduction converts turns to Int, which panicked
-    // (conversion overflow) for |x| beyond i64, and f64 has no
-    // meaningful phase left there anyway: honest NaN.
-    if !loc_is_finite(x) || loc_abs(x) > 1000000000000000.0 {
+    if !loc_is_finite(x) {
         return 0.0 / 0.0;
+    }
+    if loc_abs(x) > 1000000.0 {
+        return loc_sin_cos_huge(x).0;
     }
     let two_pi = 2.0 * LOC_PI;
     var r = x;
@@ -253,8 +408,9 @@ fn loc_sin(x: Float) -> Float {
     if r > LOC_PI / 2.0 {
         r = LOC_PI - r;
     } else if r < 0.0 - LOC_PI / 2.0 {
+        // closure67-b: sin(r) == sin(-pi - r), no sign flip
+        // (loc_sin(-3) was positive; see geo_sin wave 4).
         r = 0.0 - LOC_PI - r;
-        sign = 0.0 - 1.0;
     }
     let r2 = r * r;
     var term = r;
@@ -268,6 +424,12 @@ fn loc_sin(x: Float) -> Float {
     return sign * sum;
 }
 fn loc_cos(x: Float) -> Float {
+    if !loc_is_finite(x) {
+        return 0.0 / 0.0;
+    }
+    if loc_abs(x) > 1000000.0 {
+        return loc_sin_cos_huge(x).1;
+    }
     return loc_sin(x + LOC_PI / 2.0);
 }
 fn loc_atan(x: Float) -> Float {
@@ -357,22 +519,46 @@ fn loc_atan2(y: Float, x: Float) -> Float {
     return 0.0;
 }
 fn loc_deg_to_rad(deg: Float) -> Float {
-    return deg * LOC_PI / 180.0;
+    // closure67-b: precomputed factor (deg * pi overflowed
+    // to inf at 1e308; radians(1e308) is finite).
+    return deg * 0.017453292519943295;
 }
 fn loc_rad_to_deg(rad: Float) -> Float {
-    return rad * 180.0 / LOC_PI;
+    return rad * 57.29577951308232;
+}
+// Exact remainder modulo 360 for finite x (closure67-b,
+// as maps_fmod_360 closure66-b): loc_normalize_lon used
+// to return NaN past 1e15 instead of the exact residue
+// (16 for 1e30, matching math.fmod).
+fn loc_fmod_360(x: Float) -> Float {
+    var v = x;
+    if loc_abs(v) < 360.0 {
+        return v;
+    }
+    if loc_abs(v) < 4503599627370496.0 {
+        return v - toFloat(toInt(v / 360.0)) * 360.0;
+    }
+    while loc_abs(v) >= 360.0 {
+        var m = 360.0;
+        while m * 2.0 <= loc_abs(v) {
+            m = m * 2.0;
+        }
+        if v > 0.0 {
+            v = v - m;
+        } else {
+            v = v + m;
+        }
+    }
+    return v;
 }
 fn loc_normalize_lon(lon: Float) -> Float {
     if loc_is_nan(lon) {
         return lon;
     }
-    if !loc_is_finite(lon) || loc_abs(lon) > 1000000000000000.0 {
+    if !loc_is_finite(lon) {
         return 0.0 / 0.0;
     }
-    var v = lon;
-    if loc_abs(v) >= 360.0 {
-        v = v - toFloat(toInt(v / 360.0)) * 360.0;
-    }
+    var v = loc_fmod_360(lon);
     while v >= 180.0 {
         v = v - 360.0;
     }

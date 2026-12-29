@@ -1690,7 +1690,13 @@ fn gfx_arabic_joining(cp: Int) -> Int {
         // broke joining between dual letters; U+08E2 is
         // the exception (non-joining, bidi AN, prepend).
         || (cp >= 2250 && cp <= 2273)
-        || (cp >= 2275 && cp <= 2303) {
+        || (cp >= 2275 && cp <= 2303)
+        // Arabic Extended-C marks U+10EFD..U+10EFF
+        // (closure67-c): the block was absent, so the
+        // mark broke joining (beh either side shaped
+        // isolated), classed strong R, split from its
+        // cluster and charged a '?' advance.
+        || (cp >= 69373 && cp <= 69375) {
         return GFX_AR_JOIN_TRANSPARENT;
     }
     // Arabic Supplement and Extended-A letters
@@ -5007,12 +5013,23 @@ fn gfx_draw_rounded_rect_shadow(canvas: &mut GfxCanvas, x: Int,
             let sd = gfx_rounded_rect_sd_mille(xx, yy, sx, sy, w, h,
                                                r_mille);
             if sd < half {
-                var fall = 1000;
+                // Exact falloff (closure67-c): the
+                // per-mille smoothstep was rounded first
+                // and the alpha derived from it, a double
+                // rounding -- a blur-4 shadow corner pixel
+                // read red 233 against the exact 232.
+                // With t = n/d the smoothstep is
+                // n*n*(3d-2n)/d^3; alpha rounds once.
+                // blur is clamped to 256, so d <= 257000
+                // and a*n*n*(3d-2n) stays inside Int64.
+                var eff = a;
                 if sd > 0 - half {
-                    fall = gfx_smoothstep_mille(
-                        (half - sd) * 1000 / (2 * half));
+                    let n = half - sd;
+                    let d = 2 * half;
+                    eff = gfx_round_div(
+                        a * n * n * (3 * d - 2 * n),
+                        d * d * d);
                 }
-                let eff = (a * fall + 500) / 1000;
                 if eff > 0 {
                     canvas.blend_pixel(xx, yy, color, eff);
                 }
@@ -5174,11 +5191,21 @@ fn gfx_gradient_sample_eased(g: &GfxGradient, t_mille: Int,
             var w1 = t - p0;
             var wsum = p1 - p0;
             if smooth {
-                let local = gfx_smoothstep_mille(
-                    gfx_round_div(w1 * 1000, wsum));
-                w0 = 1000 - local;
-                w1 = local;
-                wsum = 1000;
+                // Exact smoothstep weights (closure67-c):
+                // rounding the local fraction to per-mille,
+                // then the smoothstep to per-mille, then
+                // the channel was a triple rounding -- a
+                // 16-per-mille black-to-white segment
+                // sampled at 13 read 232 against the exact
+                // smoothstep(13/16) channel 231. With
+                // f = n/d the eased weight is
+                // n*n*(3d-2n)/d^3, carried whole; the
+                // divisions below renormalise by wsum.
+                let n = w1;
+                let d = wsum;
+                w1 = n * n * (3 * d - 2 * n);
+                wsum = d * d * d;
+                w0 = wsum - w1;
             }
             let a0 = g.stops[i + 2];
             let a1 = g.stops[i + 5];
@@ -5796,12 +5823,22 @@ fn gfx_resample_weights(i: Int, dw: Int, sw: Int) -> (Int, List<Int>) {
         return (first, weights);
     }
     // Upscale/same size: bilinear tent, radius one texel.
-    // Centre in milli-texels (texel-centre coordinates).
-    let centre = gfx_floor_div((2 * i + 1) * sw * 500, dw)
-        - 500;
-    let radius = 1000;
-    var first = gfx_floor_div(centre - radius, 1000);
-    var last = gfx_floor_div(centre + radius, 1000);
+    // Exact centre weights (closure67-c): the centre was
+    // floored to milli-texels before the tent weights
+    // were derived, shifting every weight by up to a
+    // milli-texel -- a 2-texel strip drawn 37px wide
+    // read 8 at pixel 13 against the exact tent average
+    // 8.5 -> 9. The centre is the exact fraction
+    // ((2i+1)*sw - dw) / (2*dw) in texel-centre
+    // coordinates, so the tent weight of texel j is
+    // proportional to 2*dw - |2*dw*j - ((2i+1)*sw - dw)|,
+    // carried whole; callers renormalise by the sum.
+    let centre_num = (2 * i + 1) * sw - dw;
+    let centre_den = 2 * dw;
+    var first = gfx_floor_div(centre_num - centre_den,
+                              centre_den);
+    var last = gfx_floor_div(centre_num + centre_den,
+                             centre_den);
     if first < 0 {
         first = 0;
     }
@@ -5812,11 +5849,11 @@ fn gfx_resample_weights(i: Int, dw: Int, sw: Int) -> (Int, List<Int>) {
     var total = 0;
     var j = first;
     while j <= last {
-        var d = j * 1000 - centre;
+        var d = j * centre_den - centre_num;
         if d < 0 {
             d = 0 - d;
         }
-        var wgt = radius - d;
+        var wgt = centre_den - d;
         if wgt < 0 {
             wgt = 0;
         }
@@ -5826,7 +5863,7 @@ fn gfx_resample_weights(i: Int, dw: Int, sw: Int) -> (Int, List<Int>) {
     }
     if total <= 0 {
         let near = gfx_clamp_int(
-            gfx_div_round(centre, 1000), 0, sw - 1);
+            gfx_div_round(centre_num, centre_den), 0, sw - 1);
         return (near, [1000000]);
     }
     var k = 0;
@@ -11316,7 +11353,58 @@ fn gfx_is_spacing_mark(cp: Int) -> Bool {
                 || cp == 7082|| cp == 7143 || (cp >= 7146 && cp <= 7148)
                 || cp == 7150|| (cp >= 7154 && cp <= 7155)
                 || (cp >= 7204 && cp <= 7211)|| (cp >= 7220 && cp <= 7221)
-                || cp == 7393 || cp == 7415)));
+                || cp == 7393 || cp == 7415))
+        // Remaining Mc spacing marks (closure67-c):
+        // every Mc codepoint the tables above missed
+        // (Devanagari U+093B, Syloti/Saurashtra/Kayah/
+        // Rejang/Javanese/Cham/Tai Viet/Meetei leftovers
+        // and the astral Indic blocks) split from its
+        // base cluster and charged a '?' advance. The
+        // list is the exact Unicode Mc set minus the
+        // ranges above, gated so Latin/Arabic text
+        // never scans it.
+        || (cp >= 2363 && (cp == 2363 || (cp >= 12334 && cp <= 12335)
+            || (cp >= 43043 && cp <= 43044) || cp == 43047
+            || (cp >= 43136 && cp <= 43137) || (cp >= 43188 && cp <= 43203)
+            || (cp >= 43346 && cp <= 43347) || cp == 43395
+            || (cp >= 43444 && cp <= 43445) || (cp >= 43450 && cp <= 43451)
+            || (cp >= 43454 && cp <= 43456) || (cp >= 43567 && cp <= 43568)
+            || (cp >= 43571 && cp <= 43572) || cp == 43597 || cp == 43643
+            || cp == 43645 || cp == 43755 || (cp >= 43758 && cp <= 43759)
+            || cp == 43765 || (cp >= 44003 && cp <= 44004)
+            || (cp >= 44006 && cp <= 44007) || (cp >= 44009 && cp <= 44010)
+            || cp == 44012 || cp == 69632 || cp == 69634 || cp == 69762
+            || (cp >= 69808 && cp <= 69810) || (cp >= 69815 && cp <= 69816)
+            || cp == 69932 || (cp >= 69957 && cp <= 69958) || cp == 70018
+            || (cp >= 70067 && cp <= 70069) || (cp >= 70079 && cp <= 70080)
+            || cp == 70094 || (cp >= 70188 && cp <= 70190)
+            || (cp >= 70194 && cp <= 70195) || cp == 70197
+            || (cp >= 70368 && cp <= 70370) || (cp >= 70402 && cp <= 70403)
+            || (cp >= 70462 && cp <= 70463) || (cp >= 70465 && cp <= 70468)
+            || (cp >= 70471 && cp <= 70472) || (cp >= 70475 && cp <= 70477)
+            || cp == 70487 || (cp >= 70498 && cp <= 70499)
+            || (cp >= 70709 && cp <= 70711) || (cp >= 70720 && cp <= 70721)
+            || cp == 70725 || (cp >= 70832 && cp <= 70834) || cp == 70841
+            || (cp >= 70843 && cp <= 70846) || cp == 70849
+            || (cp >= 71087 && cp <= 71089) || (cp >= 71096 && cp <= 71099)
+            || cp == 71102 || (cp >= 71216 && cp <= 71218)
+            || (cp >= 71227 && cp <= 71228) || cp == 71230 || cp == 71340
+            || (cp >= 71342 && cp <= 71343) || cp == 71350
+            || (cp >= 71456 && cp <= 71457) || cp == 71462
+            || (cp >= 71724 && cp <= 71726) || cp == 71736
+            || (cp >= 71984 && cp <= 71989) || (cp >= 71991 && cp <= 71992)
+            || cp == 71997 || cp == 72000 || cp == 72002
+            || (cp >= 72145 && cp <= 72147) || (cp >= 72156 && cp <= 72159)
+            || cp == 72164 || cp == 72249 || (cp >= 72279 && cp <= 72280)
+            || cp == 72343 || cp == 72751 || cp == 72766 || cp == 72873
+            || cp == 72881 || cp == 72884 || (cp >= 73098 && cp <= 73102)
+            || (cp >= 73107 && cp <= 73108) || cp == 73110
+            || (cp >= 73461 && cp <= 73462) || cp == 73475
+            || (cp >= 73524 && cp <= 73525) || (cp >= 73534 && cp <= 73535)
+            || cp == 73537 || (cp >= 94033 && cp <= 94087)
+            || (cp >= 94192 && cp <= 94193)
+            || (cp >= 119141 && cp <= 119142)
+            || (cp >= 119149 && cp <= 119154))));
 }
 // Virama/coeng signs: the following consonant joins the
 // same cluster (closure54-c: a conjunct split after the
@@ -11326,12 +11414,30 @@ fn gfx_is_virama(cp: Int) -> Bool {
     // Javanese/Meetei viramas join the list (closure66-c):
     // a Khmer conjunct cluster ended after the coeng, so
     // wrap/backspace split the subscript consonant off.
+    // Remaining virama/halanta/killer signs
+    // (closure67-c): Malayalam, Lao, Tibetan halanta,
+    // Myanmar asat, Sundanese and the astral Indic
+    // viramas (Brahmi, Kaithi, Chakma, Sharada, Khojki,
+    // Grantha, Newa, Tirhuta, Siddham, Modi, Takri,
+    // Ahom, Dogra, Dives Akuru, Nandinagari, Zanabazar,
+    // Bhaiksuki, Gondi, Kawi, Kharoshthi) ended the
+    // cluster before the subscript consonant.
     return cp == 2381 || cp == 2509 || cp == 2637 || cp == 2765
         || cp == 2893 || cp == 3021 || cp == 3149 || cp == 3277
         || cp == 3405 || cp == 3530 || cp == 4153 || cp == 6090
         || cp == 6980 || cp == 5908 || cp == 6098
         || cp == 43204 || cp == 43347 || cp == 43456
-        || cp == 43766;
+        || cp == 43766 || cp == 3387 || cp == 3388
+        || cp == 3770 || cp == 3972 || cp == 4154
+        || cp == 6099 || cp == 7083 || cp == 68159
+        || cp == 69702 || cp == 69744 || cp == 69817
+        || cp == 69939 || cp == 70080 || cp == 70197
+        || cp == 70378 || cp == 70477 || cp == 70722
+        || cp == 70850 || cp == 71103 || cp == 71231
+        || cp == 71350 || cp == 71467 || cp == 71737
+        || cp == 71997 || cp == 71998 || cp == 72160
+        || cp == 72244 || cp == 72767 || cp == 73028
+        || cp == 73029 || cp == 73111 || cp == 73537;
 }
 // Combining marks (Unicode Mn/Me, the major blocks): they take
 // the direction/level of their base letter (UAX #9 class NSM),
@@ -11507,7 +11613,87 @@ fn gfx_is_combining_mark(cp: Int) -> Bool {
                 || (cp >= 122888 && cp <= 122904)
                 || (cp >= 122907 && cp <= 122913)
                 || (cp >= 122915 && cp <= 122916)
-                || (cp >= 122918 && cp <= 122922)|| cp == 123566));
+                || (cp >= 122918 && cp <= 122922)|| cp == 123566)
+        // Remaining Mn/Me combining marks (closure67-c):
+        // Syriac superscript alaph, NKo dantayalan,
+        // Hebrew varika, Coptic/Cyrillic combining
+        // letters, kana voiced marks, combining half
+        // marks, Ethiopic marks, Kharoshthi/Sogdian
+        // marks, Arabic Extended-C and the astral Indic
+        // blocks split from their base, read as strong
+        // or neutral bidi letters and charged a '?'
+        // advance. The list is the exact Unicode Mn/Me
+        // set minus the ranges above, gated so Latin,
+        // Hebrew and Arabic text never scans it.
+        || (cp >= 1809 && (cp == 1809 || cp == 2045 || (cp >= 2631 && cp <= 2632)
+            || (cp >= 2635 && cp <= 2636) || cp == 2879 || cp == 3008
+            || (cp >= 3134 && cp <= 3136) || (cp >= 3146 && cp <= 3148)
+            || cp == 3263 || cp == 3270 || cp == 3276 || cp == 3540
+            || cp == 3542 || (cp >= 4157 && cp <= 4158)
+            || (cp >= 4957 && cp <= 4959) || (cp >= 11503 && cp <= 11505)
+            || cp == 11647 || (cp >= 11744 && cp <= 11775)
+            || (cp >= 12330 && cp <= 12333) || (cp >= 12441 && cp <= 12442)
+            || cp == 64286 || (cp >= 65056 && cp <= 65071) || cp == 66045
+            || cp == 66272 || (cp >= 66422 && cp <= 66426)
+            || (cp >= 68152 && cp <= 68154) || cp == 68159
+            || (cp >= 69373 && cp <= 69375) || (cp >= 69506 && cp <= 69509)
+            || cp == 69633 || (cp >= 69688 && cp <= 69702) || cp == 69744
+            || (cp >= 69747 && cp <= 69748) || (cp >= 69759 && cp <= 69761)
+            || (cp >= 69811 && cp <= 69814) || (cp >= 69817 && cp <= 69818)
+            || cp == 69826 || (cp >= 69888 && cp <= 69890)
+            || (cp >= 69927 && cp <= 69931) || (cp >= 69933 && cp <= 69940)
+            || cp == 70003 || (cp >= 70016 && cp <= 70017)
+            || (cp >= 70070 && cp <= 70078) || (cp >= 70089 && cp <= 70092)
+            || cp == 70095 || (cp >= 70191 && cp <= 70193) || cp == 70196
+            || (cp >= 70198 && cp <= 70199) || cp == 70206 || cp == 70209
+            || cp == 70367 || (cp >= 70371 && cp <= 70378)
+            || (cp >= 70400 && cp <= 70401) || (cp >= 70459 && cp <= 70460)
+            || cp == 70464 || (cp >= 70502 && cp <= 70508)
+            || (cp >= 70512 && cp <= 70516) || (cp >= 70712 && cp <= 70719)
+            || (cp >= 70722 && cp <= 70724) || cp == 70726 || cp == 70750
+            || (cp >= 70835 && cp <= 70840) || cp == 70842
+            || (cp >= 70847 && cp <= 70848) || (cp >= 70850 && cp <= 70851)
+            || (cp >= 71090 && cp <= 71093) || (cp >= 71100 && cp <= 71101)
+            || (cp >= 71103 && cp <= 71104) || (cp >= 71132 && cp <= 71133)
+            || (cp >= 71219 && cp <= 71226) || cp == 71229
+            || (cp >= 71231 && cp <= 71232) || cp == 71339 || cp == 71341
+            || (cp >= 71344 && cp <= 71349) || cp == 71351
+            || (cp >= 71453 && cp <= 71455) || (cp >= 71458 && cp <= 71461)
+            || (cp >= 71463 && cp <= 71467) || (cp >= 71727 && cp <= 71735)
+            || (cp >= 71737 && cp <= 71738) || (cp >= 71995 && cp <= 71996)
+            || cp == 71998 || cp == 72003 || (cp >= 72148 && cp <= 72151)
+            || (cp >= 72154 && cp <= 72155) || cp == 72160
+            || (cp >= 72193 && cp <= 72202) || (cp >= 72243 && cp <= 72248)
+            || (cp >= 72251 && cp <= 72254) || cp == 72263
+            || (cp >= 72273 && cp <= 72278) || (cp >= 72281 && cp <= 72283)
+            || (cp >= 72330 && cp <= 72342) || (cp >= 72344 && cp <= 72345)
+            || (cp >= 72752 && cp <= 72758) || (cp >= 72760 && cp <= 72765)
+            || cp == 72767 || (cp >= 72850 && cp <= 72871)
+            || (cp >= 72874 && cp <= 72880) || (cp >= 72882 && cp <= 72883)
+            || (cp >= 72885 && cp <= 72886) || (cp >= 73009 && cp <= 73014)
+            || cp == 73018 || (cp >= 73020 && cp <= 73021)
+            || (cp >= 73023 && cp <= 73029) || cp == 73031
+            || (cp >= 73104 && cp <= 73105) || cp == 73109 || cp == 73111
+            || (cp >= 73459 && cp <= 73460) || (cp >= 73472 && cp <= 73473)
+            || (cp >= 73526 && cp <= 73530) || cp == 73536 || cp == 73538
+            || cp == 78912 || (cp >= 78919 && cp <= 78933)
+            || (cp >= 92976 && cp <= 92982) || cp == 94031
+            || (cp >= 94095 && cp <= 94098) || cp == 94180
+            || (cp >= 113821 && cp <= 113822)
+            || (cp >= 118528 && cp <= 118573)
+            || (cp >= 118576 && cp <= 118598)
+            || (cp >= 119143 && cp <= 119145)
+            || (cp >= 119163 && cp <= 119170)
+            || (cp >= 119173 && cp <= 119179)
+            || (cp >= 119210 && cp <= 119213)
+            || (cp >= 121344 && cp <= 121398)
+            || (cp >= 121403 && cp <= 121452) || cp == 121461
+            || cp == 121476 || (cp >= 121499 && cp <= 121503)
+            || (cp >= 121505 && cp <= 121519) || cp == 123023
+            || (cp >= 123184 && cp <= 123190)
+            || (cp >= 123628 && cp <= 123631)
+            || (cp >= 124140 && cp <= 124143)
+            || (cp >= 125136 && cp <= 125142))));
 }
 fn gfx_bidi_class(cp: Int) -> Int {
     // Controls and soft hyphen are BN (closure54-c): bell,
@@ -11534,7 +11720,17 @@ fn gfx_bidi_class(cp: Int) -> Int {
         return GFX_BD_AL;
     }
     if cp == 8203 || cp == 8204 || cp == 8205 || cp == 65279
-        || cp == 8288
+        || cp == 8288 || cp == 6158
+        // Invisible operators and deprecated format
+        // controls are BN (closure67-c): function
+        // application / invisible times read as neutrals
+        // with a '?' advance and could reorder away
+        // from the formula they join.
+        || (cp >= 8289 && cp <= 8292)
+        || (cp >= 8298 && cp <= 8303)
+        || (cp >= 113824 && cp <= 113827)
+        || (cp >= 119155 && cp <= 119162)
+        || cp == 917505
         || (cp >= 8234 && cp <= 8238)
         || (cp >= 8294 && cp <= 8297)
         // Tag characters U+E0020..U+E007F are BN
@@ -11590,7 +11786,13 @@ fn gfx_bidi_class(cp: Int) -> Int {
         || (cp >= 7232 && cp <= 7241)
         || (cp >= 7248 && cp <= 7257)
         || cp == 178 || cp == 179 || cp == 185
-        || (cp >= 188 && cp <= 190) {
+        // Superscript/subscript digits and digit-full-
+        // stop forms are EN (closure67-c); the vulgar
+        // fractions U+00BC..U+00BE are ON in UAX #9, not
+        // EN, so "1\u00bd" anchored as a number.
+        || cp == 8304 || (cp >= 8308 && cp <= 8313)
+        || (cp >= 8320 && cp <= 8329)
+        || (cp >= 9352 && cp <= 9371) {
         // Fullwidth digits are EN too (closure54-c); they
         // fell through to neutral and reordered in RTL text.
         return GFX_BD_EN;
@@ -11604,6 +11806,13 @@ fn gfx_bidi_class(cp: Int) -> Int {
         return GFX_BD_EN;
     }
     if cp >= 1632 && cp <= 1641 {
+        return GFX_BD_AN;
+    }
+    // Hanifi Rohingya and Rumi digits are AN
+    // (closure67-c); they classed AL/R by block, so a
+    // number in either anchored neutrals as a letter.
+    if (cp >= 68912 && cp <= 68921)
+        || (cp >= 69216 && cp <= 69246) {
         return GFX_BD_AN;
     }
     // U+06DD/U+06DE are joining-transparent (Cf) but AN/ON
@@ -11659,6 +11868,7 @@ fn gfx_bidi_class(cp: Int) -> Int {
     // logical order; Hanifi Rohingya, Sogdian and the
     // Siyaq/Arabic-mathematical blocks are AL like Arabic.
     if (cp >= 1792 && cp <= 1871) || (cp >= 1920 && cp <= 1983)
+        || (cp >= 2144 && cp <= 2154)
         || (cp >= 68864 && cp <= 69007)
         || (cp >= 69424 && cp <= 69487)
         || (cp >= 126064 && cp <= 126719) {
@@ -11681,17 +11891,43 @@ fn gfx_bidi_class(cp: Int) -> Int {
         || cp == 8240 || cp == 8241
         || (cp >= 8352 && cp <= 8383)
         || cp == 65284 || cp == 65504 || cp == 65505
-        || cp == 65509 || cp == 65510 {
+        || cp == 65509 || cp == 65510
+        // Remaining terminators (closure67-c): number
+        // sign, degree, plus-minus, primes, estimated
+        // sign and the script currency signs (Armenian
+        // dram, Bengali/Gujarati/Tamil rupee, baht, riel,
+        // som) detached from their number in RTL text.
+        || cp == 35 || cp == 176 || cp == 177
+        || cp == 1423 || cp == 2546 || cp == 2547
+        || cp == 2555 || cp == 2801 || cp == 3065
+        || cp == 3647 || cp == 6107
+        || (cp >= 8242 && cp <= 8244) || cp == 8384
+        || cp == 8446 || cp == 8723
+        || (cp >= 43064 && cp <= 43065)
+        || cp == 65119 || cp == 65129 || cp == 65130
+        || cp == 65283 || cp == 65285
+        || (cp >= 73693 && cp <= 73696) || cp == 125439 {
         return GFX_BD_ET;
     }
     if cp == 45 || cp == 8722 || cp == 43
-        || cp == 65291 || cp == 65293 {
+        || cp == 65291 || cp == 65293
+        // Superscript/subscript and small plus/minus
+        // are ES (closure67-c).
+        || cp == 8314 || cp == 8315 || cp == 8330
+        || cp == 8331 || cp == 64361 || cp == 65122
+        || cp == 65123 {
         return GFX_BD_ES;
     }
-    if cp == 44 || cp == 46 || cp == 47 || cp == 58 || cp == 59
-        || cp == 160 || cp == 8239
-        || cp == 65292 || cp == 65294 || cp == 65306
-        || cp == 65307 {
+    // Semicolon is ON in UAX #9, not CS (closure67-c):
+    // classing it CS made "1;2" inside Arabic text
+    // resolve as one number. Fraction slash and the
+    // small/fullwidth comma, full stop, colon and
+    // solidus are CS and were neutrals.
+    if cp == 44 || cp == 46 || cp == 47 || cp == 58
+        || cp == 160 || cp == 8239 || cp == 8260
+        || cp == 65072 || cp == 65074 || cp == 65077
+        || cp == 65292 || cp == 65294 || cp == 65295
+        || cp == 65306 {
         return GFX_BD_CS;
     }
     // Strong LTR scripts (closure51-c): the old table stopped at
@@ -11714,7 +11950,11 @@ fn gfx_bidi_class(cp: Int) -> Int {
         || (cp >= 44032 && cp <= 55215)
         || (cp >= 63744 && cp <= 64255)
         || (cp >= 65313 && cp <= 65370)
-        || (cp >= 131072 && cp <= 196607) {
+        || (cp >= 131072 && cp <= 196607)
+        // CJK extensions G..I (closure67-c) sat past
+        // the U+2FFFF cap and classed neutral, so an
+        // ideograph there reordered inside RTL text.
+        || (cp >= 196608 && cp <= 205743) {
         return GFX_BD_L;
     }
     return GFX_BD_ON;
@@ -12258,6 +12498,38 @@ fn gfx_bidi_mirror(cp: Int) -> Int {
         || (cp >= 12312 && cp <= 12313) {
         return if cp % 2 == 0 { cp + 1 } else { cp - 1 };
     }
+    // Supplemental mathematical relation pairs
+    // (closure67-c): semidirect products, outer join,
+    // long tacks, wiggly fences and the U+2A79..U+2AFA
+    // less/precedes/subset families kept their LTR
+    // glyph inside RTL text, so an Arabic formula in
+    // slanted-equal or subset relations read backwards.
+    // Adjacent Bidi_Mirroring_Glyph pairs swap by
+    // parity, as above.
+    if (cp >= 8905 && cp <= 8908)
+        || (cp >= 10197 && cp <= 10198)
+        || (cp >= 10205 && cp <= 10206)
+        || (cp >= 10705 && cp <= 10706)
+        || (cp >= 10797 && cp <= 10798)
+        || (cp >= 10873 && cp <= 10882)
+        || (cp >= 10885 && cp <= 10890)
+        || (cp >= 10893 && cp <= 10894)
+        || (cp >= 10901 && cp <= 10914)
+        || (cp >= 10927 && cp <= 10962)
+        || (cp >= 10965 && cp <= 10966)
+        || (cp >= 10999 && cp <= 11002) {
+        return if cp % 2 == 1 { cp + 1 } else { cp - 1 };
+    }
+    if (cp >= 10210 && cp <= 10213)
+        || (cp >= 10664 && cp <= 10671)
+        || (cp >= 10688 && cp <= 10689)
+        || (cp >= 10708 && cp <= 10709)
+        || (cp >= 10712 && cp <= 10715)
+        || (cp >= 10728 && cp <= 10729)
+        || (cp >= 10804 && cp <= 10805)
+        || (cp >= 10918 && cp <= 10921) {
+        return if cp % 2 == 0 { cp + 1 } else { cp - 1 };
+    }
     return cp;
 }
 // One line of text in visual order (brackets mirrored), for
@@ -12367,7 +12639,12 @@ fn gfx_font_advance_milli(cp: Int, scale_milli: Int) -> Int {
     if meta.len() == 0 {
         meta = gfx_font_meta(63);
     }
-    return meta[0] * scale_milli * 48 / 5000;
+    // Rounded to the nearest milli-pixel (closure67-c):
+    // truncation biased every advance down by up to a
+    // milli-pixel ('?' is 5337.6 milli-px at scale
+    // 1000 and read 5337), so measured widths and drawn
+    // origins drifted left a fraction per glyph.
+    return gfx_div_round(meta[0] * scale_milli * 48, 5000);
 }
 fn gfx_text_cp_advance_milli(cp: Int, scale_milli: Int) -> Int {
     if gfx_bidi_class(cp) == GFX_BD_BN
@@ -12547,7 +12824,8 @@ fn gfx_kern_em(prev_in: Int, cur_in: Int) -> Int {
 }
 fn gfx_kern_milli(prev: Int, cur: Int,
                    scale_milli: Int) -> Int {
-    return gfx_kern_em(prev, cur) * scale_milli * 48 / 5000;
+    return gfx_div_round(
+        gfx_kern_em(prev, cur) * scale_milli * 48, 5000);
 }
 // Latin composition (closure48-b): base + combining mark to
 // the precomposed codepoint, or -1 when there is none in the
@@ -13210,7 +13488,9 @@ fn gfx_draw_text_direct(canvas: &mut GfxCanvas, x: Int, y: Int,
                             var my = baseline;
                             if pcp == 1613 || pcp == 1616
                                 || pcp == 1621 || pcp == 1622
-                                || pcp == 1628 || pcp == 1631 {
+                                || pcp == 1628 || pcp == 1631
+                                || (pcp >= 69373
+                                    && pcp <= 69375) {
                                 my = baseline
                                     + mark_stack_below * 160
                                         * scale_milli * 48 / 5000;
