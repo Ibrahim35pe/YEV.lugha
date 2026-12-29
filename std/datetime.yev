@@ -997,7 +997,7 @@ fn dt_parse_rfc2822(s: &String) -> Option<DateTime> {
         } else if depth > 0 {
             i = i + 1;
         } else {
-            cleaned += s.slice(i, i + 1);
+            cleaned += byte_string(s.byte_at(i)); // closure65-b
             i = i + 1;
         }
     }
@@ -1098,7 +1098,7 @@ fn dt_strftime(dt: &DateTime, format: &String) -> String {
     var i = 0;
     while i < format.len() {
         if format.byte_at(i) != 37 || i + 1 >= format.len() {
-            out += format.slice(i, i + 1);
+            out += byte_string(format.byte_at(i)); // closure65-b
             i = i + 1;
         } else {
             let code = format.byte_at(i + 1);

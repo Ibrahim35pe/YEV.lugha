@@ -1712,7 +1712,13 @@ fn a11y_blend_toward(color: Int, toward: Int, step: Int) -> Int {
     return (r << 16) | (g << 8) | b;
 }
 // Nearest colour to fg (blending toward black or white,
-// whichever direction can reach it with the smaller change)
+// whichever direction reaches it with the smaller colour
+// change, measured as squared RGB distance -- closure65-c:
+// comparing blend steps instead picked the farther colour
+// whenever the endpoints were unequally distant, e.g.
+// 0xBBBBBB on 0x888888 at 3:1 darkened to 0x3E3E3E, a
+// 125-per-channel change in 171 steps, over lightening to
+// 0xECECEC, 49 per channel in 183 steps)
 // whose contrast against bg is at least target_milli. Returns
 // fg unchanged when it already meets the target. When neither
 // black nor white can reach the target (possible above ~4.58:1
@@ -1725,6 +1731,7 @@ fn a11y_contrast_suggest_fg(fg: Int, bg: Int,
         return color;
     }
     var best_step = 257;
+    var best_dist = 0 - 1;
     var best_color = color;
     var direction = 0;
     while direction < 2 {
@@ -1760,9 +1767,20 @@ fn a11y_contrast_suggest_fg(fg: Int, bg: Int,
                     bg, target_milli) {
                 step = step + 1;
             }
-            if step < best_step {
-                best_step = step;
-                best_color = a11y_blend_toward(color, toward, step);
+            if step <= 256 {
+                let cand = a11y_blend_toward(color, toward,
+                                              step);
+                let dr = ((cand >> 16) & 255)
+                    - ((color >> 16) & 255);
+                let dg = ((cand >> 8) & 255)
+                    - ((color >> 8) & 255);
+                let db = (cand & 255) - (color & 255);
+                let dist = dr * dr + dg * dg + db * db;
+                if best_dist < 0 || dist < best_dist {
+                    best_step = step;
+                    best_dist = dist;
+                    best_color = cand;
+                }
             }
         }
         direction = direction + 1;
@@ -2065,7 +2083,11 @@ fn a11y_scaled_font_size(settings: &A11ySettings,
     if scale > 3000 {
         scale = 3000;
     }
-    let scaled = base_pt_milli * scale / 1000;
+    // Rounded to nearest (closure65-c): truncation read
+    // 18517 for 12.345pt at 1.5x against the exact
+    // 18517.5, shaving half a milli-point off every
+    // scaled size whose product was not whole.
+    let scaled = (base_pt_milli * scale + 500) / 1000;
     if scaled < 8000 {
         return 8000;
     }
@@ -2116,7 +2138,8 @@ fn a11y_lower_text(s: &String) -> String {
             let bytes: List<Int> = [b + 32];
             pieces.push(a11y_byte_text(&bytes));
         } else {
-            pieces.push(s.slice(i, i + 1));
+            let bytes: List<Int> = [b];
+            pieces.push(a11y_byte_text(&bytes));
         }
         i = i + 1;
     }
@@ -3360,10 +3383,16 @@ fn a11y_text_spacing_ok(line_height_milli: Int,
 // 400% zoom (1280px viewport) without 2D scrolling.
 fn a11y_reflow_ok(content_width_px: Int,
         viewport_px: Int, zoom_milli: Int) -> Bool {
-    if zoom_milli <= 0 { return false; }
+    if zoom_milli <= 0 || viewport_px <= 0 { return false; }
+    // The content must fit the effective (zoomed) width
+    // (closure65-c): the old `|| effective >= 320` made
+    // every content width pass whenever the effective
+    // width reached 320 -- 1000px of content in a 1280px
+    // viewport at 400% zoom (320 effective) read as
+    // reflowing while needing 2D scrolling, the exact
+    // failure 1.4.10 exists to catch.
     let effective = viewport_px * 1000 / zoom_milli;
-    return content_width_px <= effective
-        || effective >= 320;
+    return content_width_px <= effective;
 }
 
 // ---- stage 5 audit additions ----
