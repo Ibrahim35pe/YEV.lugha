@@ -1101,10 +1101,21 @@ final class YevHardwareSessions {
         // -- its tags were dropped as stale while
         // activeKinds reported the new session live,
         // then the catch nulled the token and reported
-        // idle with reader mode still enabled. Assign
-        // the token only once the new reader mode is
-        // actually on; a failed restart leaves the old
-        // session exactly as it was.
+        // idle with reader mode still enabled.
+        // closure68-d: assigning only after
+        // enableReaderMode returned (closure66-d's
+        // order) dropped the opposite race: the
+        // ReaderCallback runs on a binder thread, so a
+        // tag already in the field could be delivered
+        // before the assignment and was gated off as
+        // stale -- the first read of every session
+        // could silently vanish. Assign before enabling
+        // (the closure67-d location order) and restore
+        // the previous token if enabling fails, so a
+        // failed restart still leaves the old session
+        // exactly as it was.
+        final Object previousSession = nfcSession;
+        nfcSession = session;
         try {
             adapter.enableReaderMode(activity,
                     (Tag tag) -> {
@@ -1126,9 +1137,12 @@ final class YevHardwareSessions {
             // throws instead of returning an outcome.
             // closure54-d: SecurityException when the NFC
             // permission is not declared, likewise.
+            // closure68-d: restore the previous session
+            // token (see above); the old reader callback
+            // is still the registered one.
+            nfcSession = previousSession;
             return OUT_ERROR;
         }
-        nfcSession = session;
         return OUT_OK;
     }
 
@@ -1690,7 +1704,22 @@ final class YevHardwareSessions {
             // closure54-d: coerceToText can load a URI
             // item and throw (grant gone, provider dead);
             // that crashed the caller instead of null.
-            text = clip.getItemAt(0).coerceToText(activity);
+            // closure68-d: worse, coerceToText on a URI
+            // item opens the provider and reads the whole
+            // stream into memory on the calling thread
+            // BEFORE the 512K cap below ever runs -- a
+            // clip pointing at a multi-megabyte (or
+            // slow/cloud) text file was an unbounded
+            // load and an ANR/OOM lever for any app that
+            // can set the clipboard. Read only the text
+            // the clip itself carries (plain or HTML);
+            // a URI/intent-only clip has no clipboard
+            // text to paste and reads as null.
+            ClipData.Item item = clip.getItemAt(0);
+            text = item.getText();
+            if (text == null) {
+                text = item.getHtmlText();
+            }
         } catch (RuntimeException e) {
             return null;
         }

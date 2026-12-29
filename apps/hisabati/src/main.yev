@@ -46,6 +46,7 @@ const YEV_OS_HIGH_CONTRAST: Int = 1;
 const YEV_OS_REDUCED_MOTION: Int = 2;
 const YEV_OS_SYSTEM_DARK: Int = 64;
 const YEV_OS_SYSTEM_RTL: Int = 128;
+const YEV_OS_BOLD_TEXT: Int = 32;
 
 const YEV_A11Y_CLICK: Int = 1;
 const YEV_A11Y_LONG_CLICK: Int = 2;
@@ -721,20 +722,15 @@ fn his_rebuild(app: &mut HisabatiApp) -> Unit {
     mui_set_rtl(&mut ui, app.rtl);
     mui_set_dark_mode(&mut ui, app.dark);
     if (app.os_bits & YEV_OS_HIGH_CONTRAST) != 0 {
-        ui.scheme.primary = 16776960;
-        ui.scheme.on_primary = 0;
-        ui.scheme.primary_container = 0;
-        ui.scheme.on_primary_container = 16776960;
-        ui.scheme.background = 0;
-        ui.scheme.on_background = 16777215;
-        ui.scheme.surface = 0;
-        ui.scheme.on_surface = 16777215;
-        ui.scheme.surface_variant = 0;
-        ui.scheme.on_surface_variant = 16777215;
-        ui.scheme.outline = 16777215;
-        ui.scheme.error = 16711680;
-        ui.scheme.on_error = 16777215;
+        // Engine copy (closure69-d): one scheme for
+        // phone and preview, no per-app drift.
+        mui_apply_high_contrast(&mut ui);
     }
+    // OS bold text (closure69-d): was reported by the
+    // shim (bit 32) but never applied, so the phone
+    // ignored a system setting the design must honour.
+    mui_set_bold_text(&mut ui,
+                      (app.os_bits & YEV_OS_BOLD_TEXT) != 0);
     let root = mui_root(&ui);
     // Same layout rules as the proven reference app: 16dp side
     // margins, list viewport flexes/shrinks before fixed
@@ -1032,7 +1028,12 @@ fn yev_android_create(state_path: &String, w_dp: Int,
     let _launch = mob_lifecycle_dispatch(
         &mut lifecycle, MOB_LC_EVENT_LAUNCH);
     var app = HisabatiApp {
-        ui: mui_app_new(360, 640),
+        // Placeholder only until the first rebuild, but
+        // sized from the create facts (closure69-d): the
+        // old 360x640/density-1000/LTR/light placeholder
+        // is exactly the design a preview must not show.
+        ui: mui_app_new(mui_max(w_dp, 1),
+                        mui_max(h_dp, 1)),
         model: model,
         lifecycle: lifecycle,
         kinds: [],

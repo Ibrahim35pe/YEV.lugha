@@ -1198,3 +1198,29 @@ classes, exact color rounding; session restart order, permission
 truth, app-id/version-code refusals, A64 IDNA decode validation.
 Checks 67a-d 0 failures, fmt/clippy clean, cargo test 166/166.
 Detail: docs/closure67.md. No push, no app sent.
+
+## Batch 68
+@derive(Ord/Hash) Stage 0 + self-host parity (identical cmp/hash
+values); debugger instrumentation type mismatch (نبض) reproduced
+and fixed in src/debugger.rs; self-hosted checker/compiler
+List.resize + pattern-binding parity (big apps now checkable by
+them, minutes-slow); preview constants Studio-side, untouched.
+generator/log/net_idna/testkit/mqtt/io differential fixes incl.
+io delete_recursive sandbox escape; grapheme tables exact, HSL
+lerp/spring/a11y/chart rounding; stale crash record, API21/22
+Keystore guard, SAF/clipboard/NFC races, capability mirrors,
+mobile_tools refusals. Checks 68a-d 0 failures, fmt/clippy clean,
+cargo test 167/167. Fixed point not re-run. Detail:
+docs/closure68.md. No push, no app sent.
+
+## Batch 69
+Language gaps (Ibrahim): raw strings r""/r#""# Stage0+self-host
+parity, formatter-preserving; process exec io_process_run +
+std/io process_run (no shell, capture/timeout/caps, sandbox
+refusal, A64 bionic assemble-verified); Arabic-safe char API
+(byte/char/cluster named units, lam-alef clusters, never traps).
+Design parity engine-side: density-independent layout, canonical
+MuiHostInputs phone defaults, unknown icon zero ink, bold-text,
+single density source; Studio input contract documented, Studio
+untouched. Checks 69a-d 0 failures, fmt/clippy clean, cargo test
+169/169. Detail: docs/closure69.md. No push, no app sent.
