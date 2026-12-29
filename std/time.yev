@@ -1009,7 +1009,7 @@ fn time_zone_local() -> TimeZone {
                 if b == 10 || b == 13 || b == 32 || b == 9 {
                     i = content.len();
                 } else {
-                    name += content.slice(i, i + 1);
+                    name += byte_string(content.byte_at(i)); // closure65-b
                     i = i + 1;
                 }
             }
@@ -2108,6 +2108,48 @@ fn time_nth_field(s: &String, index: Int) -> String {
     return parts[index].slice(0, parts[index].len());
 }
 
+// First `count` codepoints of s (closure65-b): the MMM/EEE
+// abbreviation was slice(0, 3) bytes, which traps inside the
+// second Arabic letter of e.g. يناير / الاثنين. Invalid bytes
+// count as one codepoint each, so this never traps.
+fn time_first_codepoints(s: &String, count: Int) -> String {
+    var i = 0;
+    var taken = 0;
+    while i < s.len() && taken < count {
+        let b = s.byte_at(i);
+        var width = 1;
+        if b >= 194 && b <= 223 {
+            width = 2;
+        } else if b >= 224 && b <= 239 {
+            width = 3;
+        } else if b >= 240 && b <= 244 {
+            width = 4;
+        }
+        if i + width > s.len() {
+            width = 1;
+        }
+        i = i + width;
+        taken = taken + 1;
+    }
+    return s.slice(0, i);
+}
+// Byte-wise prefix test (closure65-b): text.slice(ti, ti + 2)
+// trapped when the two bytes cut an Arabic character, instead
+// of simply not matching "AM"/"PM"/ص/م.
+fn time_bytes_eq_at(s: &String, at: Int, wanted: &String) -> Bool {
+    if at < 0 || at + wanted.len() > s.len() {
+        return false;
+    }
+    var i = 0;
+    while i < wanted.len() {
+        if s.byte_at(at + i) != wanted.byte_at(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
 fn time_locale_language(locale: &String) -> String {
     var out = "";
     var i = 0;
@@ -2119,7 +2161,7 @@ fn time_locale_language(locale: &String) -> String {
         if b >= 65 && b <= 90 {
             out += byte_string(b + 32);
         } else {
-            out += locale.slice(i, i + 1);
+            out += byte_string(locale.byte_at(i)); // closure65-b
         }
         i = i + 1;
     }
@@ -2136,7 +2178,7 @@ fn time_locale_is(locale: &String, wanted: &String) -> Bool {
         } else if b >= 65 && b <= 90 {
             lowered += byte_string(b + 32);
         } else {
-            lowered += locale.slice(i, i + 1);
+            lowered += byte_string(locale.byte_at(i)); // closure65-b
         }
         i = i + 1;
     }
@@ -2154,7 +2196,7 @@ fn time_arabic_digits(s: &String) -> String {
             // Each Arabic-Indic digit is 2 bytes in UTF-8.
             out += digits.slice((b - 48) * 2, (b - 48) * 2 + 2);
         } else {
-            out += s.slice(i, i + 1);
+            out += byte_string(s.byte_at(i)); // closure65-b
         }
         i = i + 1;
     }
@@ -2192,7 +2234,7 @@ fn time_format_pattern_zoned(local: &DateTime, pattern: &String, locale: &String
             } else {
                 i = i + 1;
                 while i < pattern.len() && pattern.byte_at(i) != 39 {
-                    out += pattern.slice(i, i + 1);
+                    out += byte_string(pattern.byte_at(i)); // closure65-b
                     i = i + 1;
                 }
                 i = i + 1;
@@ -2201,7 +2243,7 @@ fn time_format_pattern_zoned(local: &DateTime, pattern: &String, locale: &String
         }
         let is_letter = b >= 65 && b <= 90 || b >= 97 && b <= 122;
         if !is_letter {
-            out += pattern.slice(i, i + 1);
+            out += byte_string(pattern.byte_at(i)); // closure65-b
             i = i + 1;
             continue;
         }
@@ -2222,7 +2264,7 @@ fn time_format_pattern_zoned(local: &DateTime, pattern: &String, locale: &String
             if run >= 4 {
                 out += time_month_name(local.month, locale);
             } else if run == 3 {
-                out += time_month_name(local.month, locale).slice(0, 3);
+                out += time_first_codepoints(&time_month_name(local.month, locale), 3);
             } else if run == 2 {
                 out += dt_pad(local.month, 2);
             } else {
@@ -2241,7 +2283,7 @@ fn time_format_pattern_zoned(local: &DateTime, pattern: &String, locale: &String
             if run >= 4 {
                 out += name;
             } else {
-                out += name.slice(0, 3);
+                out += time_first_codepoints(&name, 3);
             }
         } else if b == 72 {
             // H
@@ -2427,16 +2469,16 @@ fn time_parse_datetime_pattern(text: &String, pattern: &String) -> Option<DateTi
         pi = pi + run;
         if b == 97 {
             // a: AM/PM or ص/م
-            if ti + 2 <= text.len() && (text.slice(ti, ti + 2) == "AM" || text.slice(ti, ti + 2) == "am") {
+            if time_bytes_eq_at(text, ti, &"AM") || time_bytes_eq_at(text, ti, &"am") {
                 pm = false;
                 ti = ti + 2;
-            } else if ti + 2 <= text.len() && (text.slice(ti, ti + 2) == "PM" || text.slice(ti, ti + 2) == "pm") {
+            } else if time_bytes_eq_at(text, ti, &"PM") || time_bytes_eq_at(text, ti, &"pm") {
                 pm = true;
                 ti = ti + 2;
-            } else if ti + 2 <= text.len() && text.slice(ti, ti + 2) == "ص" {
+            } else if time_bytes_eq_at(text, ti, &"ص") {
                 pm = false;
                 ti = ti + 2;
-            } else if ti + 2 <= text.len() && text.slice(ti, ti + 2) == "م" {
+            } else if time_bytes_eq_at(text, ti, &"م") {
                 pm = true;
                 ti = ti + 2;
             } else {
@@ -2456,12 +2498,12 @@ fn time_parse_datetime_pattern(text: &String, pattern: &String) -> Option<DateTi
                     let name = time_month_name(m, &locales[li]);
                     var forms: List<String> = [name.slice(0, name.len())];
                     if name.len() > 3 {
-                        forms.push(name.slice(0, 3));
+                        forms.push(time_first_codepoints(&name, 3));
                     }
                     var fi = 0;
                     while fi < forms.len() {
                         let form = forms[fi].slice(0, forms[fi].len());
-                        if form.len() > matched_len && ti + form.len() <= text.len() && text.slice(ti, ti + form.len()) == form {
+                        if form.len() > matched_len && ti + form.len() <= text.len() && time_bytes_eq_at(text, ti, &form) {
                             matched = m;
                             matched_len = form.len();
                         }
@@ -2490,12 +2532,12 @@ fn time_parse_datetime_pattern(text: &String, pattern: &String) -> Option<DateTi
                     let name = time_weekday_name(w, &locales[li]);
                     var forms: List<String> = [name.slice(0, name.len())];
                     if name.len() > 3 {
-                        forms.push(name.slice(0, 3));
+                        forms.push(time_first_codepoints(&name, 3));
                     }
                     var fi = 0;
                     while fi < forms.len() {
                         let form = forms[fi].slice(0, forms[fi].len());
-                        if form.len() > skipped && ti + form.len() <= text.len() && text.slice(ti, ti + form.len()) == form {
+                        if form.len() > skipped && ti + form.len() <= text.len() && time_bytes_eq_at(text, ti, &form) {
                             skipped = form.len();
                         }
                         fi = fi + 1;

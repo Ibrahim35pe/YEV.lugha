@@ -1959,6 +1959,18 @@ fn mui_measure(app: &MuiApp, id: Int, avail_w: Int,
         };
         w = size;
         h = size;
+        // Icon-button touch floor (closure66-c): a
+        // clickable icon -- the app-bar back button
+        // pattern -- measured 24x24dp, half the 48dp
+        // touch token every other interactive kind
+        // honours and under the 44dp floor the a11y
+        // audit flags. The glyph keeps its own size,
+        // centred (render below); an explicit pref
+        // size still overrides, as elsewhere.
+        if app.nodes[at].clickable {
+            w = mui_max(w, touch);
+            h = mui_max(h, touch);
+        }
     } else if kind == MUI_IMAGE {
         // Explicit size wins; otherwise fill the available
         // width at a 4:3 aspect (160x120 unconstrained).
@@ -1972,7 +1984,12 @@ fn mui_measure(app: &MuiApp, id: Int, avail_w: Int,
         if pref_h > 0 {
             h = pref_h;
         } else {
-            h = w * 3 / 4;
+            // Rounded aspect (closure66-c): truncation
+            // read 120dp for a 161dp-wide 4:3 image
+            // against the exact 120.75 -> 121, so the
+            // reserved box was a dp short of the ratio
+            // every neighbouring size honours.
+            h = gfx_div_round(w * 3, 4);
         }
     } else if kind == MUI_BUTTON {
         w = mui_max(mui_text_width(app, &app.nodes[at].text, style) + 32, 64);
@@ -1991,7 +2008,15 @@ fn mui_measure(app: &MuiApp, id: Int, avail_w: Int,
         w = if avail_w > 0 { avail_w } else { 240 };
         h = mui_max(96, mui_text_height(app, &app.nodes[at].text, style, w) + 24);
     } else if kind == MUI_CHECKBOX || kind == MUI_RADIO {
-        w = 28 + 8 + mui_text_width(app, &app.nodes[at].text, style);
+        // Touch-target width floor (closure65-c): with no
+        // label text the row measured 36dp wide -- under
+        // the 48dp touch token its own height already
+        // honoured and under the 44dp floor the a11y audit
+        // flags -- so an icon-only checkbox/radio was a
+        // 36x48 target.
+        w = mui_max(touch,
+                    28 + 8 + mui_text_width(
+                        app, &app.nodes[at].text, style));
         h = touch;
     } else if kind == MUI_SWITCH {
         w = 52 + 8 + mui_text_width(app, &app.nodes[at].text, style);
@@ -2031,7 +2056,11 @@ fn mui_measure(app: &MuiApp, id: Int, avail_w: Int,
         }
         h = mui_text_height(app, &app.nodes[at].text, style, avail_w) + 4;
     } else if kind == MUI_TAB {
-        w = mui_text_width(app, &app.nodes[at].text, style) + 24;
+        // Same touch floor (closure65-c): a one-letter tab
+        // measured 34dp wide, under the touch token.
+        w = mui_max(touch,
+                    mui_text_width(app, &app.nodes[at].text,
+                                   style) + 24);
         // Icon tab: 8 top + 24 icon + 4 gap + caption line
         // + 4 bottom (closure56-c). The fixed 64dp token
         // clipped the 36dp caption line at font scale 2.0
@@ -2182,7 +2211,11 @@ fn mui_measure(app: &MuiApp, id: Int, avail_w: Int,
         if pref_w > 0 {
             w = pref_w;
         }
-        h = if pref_h > 0 { pref_h } else { w * 9 / 16 };
+        // Rounded 16:9 aspect (closure66-c), as the
+        // image 4:3 above: 161dp wide read 90 against
+        // the exact 90.56 -> 91.
+        h = if pref_h > 0 { pref_h }
+            else { gfx_div_round(w * 9, 16) };
     } else if kind == MUI_STATUS_BAR {
         w = if avail_w > 0 { avail_w } else { app.screen_w };
         h = mui_max(24, mui_line_height(app, MUI_TEXT_CAPTION)
@@ -5314,6 +5347,13 @@ fn mui_role_of(app: &MuiApp, id: Int) -> Int {
         return A11Y_ROLE_TEXT;
     }
     if kind == MUI_ICON || kind == MUI_IMAGE || kind == MUI_AVATAR {
+        // A clickable icon/image/avatar is a button to a
+        // screen reader (closure66-c), not an image: the
+        // audit then checks its label and touch target
+        // as the interactive element it is.
+        if app.nodes[at].clickable {
+            return A11Y_ROLE_BUTTON;
+        }
         return A11Y_ROLE_IMAGE;
     }
     if kind == MUI_BUTTON || kind == MUI_MENU_ITEM {
@@ -7003,8 +7043,24 @@ fn mui_render_node_inner(app: &MuiApp, id: Int,
                                   2);
         }
     } else if kind == MUI_ICON {
-        mui_draw_icon(app, canvas, icon, x, y, mui_min(w, h),
-                      fg);
+        if app.nodes[at].clickable {
+            // Glyph at its own size, centred in the
+            // touch target (closure66-c): drawing it at
+            // min(w, h) would inflate a 24dp icon to
+            // fill the 48dp target it now measures.
+            let glyph = if app.nodes[at].value2 > 0 {
+                app.nodes[at].value2
+            } else {
+                24
+            };
+            let gs = mui_min(glyph, mui_min(w, h));
+            mui_draw_icon(app, canvas, icon,
+                          x + (w - gs) / 2, y + (h - gs) / 2,
+                          gs, fg);
+        } else {
+            mui_draw_icon(app, canvas, icon, x, y,
+                          mui_min(w, h), fg);
+        }
     } else if kind == MUI_IMAGE {
         canvas.fill_gradient_v(mui_dp_to_px(app, x),
                                mui_dp_to_px(app, y),

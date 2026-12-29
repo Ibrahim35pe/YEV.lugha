@@ -152,7 +152,7 @@ fn zip_validate_entry_name(name: &String) -> Bool {
                     base_end = base_end + 1;
                 }
                 let base_len = base_end - component_start;
-                if base_len == 3 || base_len == 4 {
+                if base_len >= 3 && base_len <= 7 {
                     var base = "";
                     var k = component_start;
                     while k < base_end {
@@ -163,14 +163,28 @@ fn zip_validate_entry_name(name: &String) -> Bool {
                         base += byte_string(ch);
                         k = k + 1;
                     }
+                    // closure66-b: the COM/LPT prefix test is
+                    // byte-wise -- base.slice(0, 3) trapped on
+                    // a two-letter Arabic stem ("مر.txt" is
+                    // 4 bytes, cut inside the second letter),
+                    // so building or reading such an archive
+                    // crashed instead of validating. COM0 /
+                    // LPT0 and CONIN$ / CONOUT$ are reserved
+                    // too, as std/files_share.yev already
+                    // records; they were accepted here.
                     if base == "CON" || base == "PRN"
                         || base == "AUX" || base == "NUL"
+                        || base == "CONIN$"
+                        || base == "CONOUT$"
                         || (base_len == 4
-                            && ((base.slice(0, 3) == "COM"
-                                    || base.slice(0, 3)
-                                        == "LPT")
-                                && base.byte_at(3) >= 49
-                                && base.byte_at(3) <= 57)) {
+                            && ((base.byte_at(0) == 67
+                                    && base.byte_at(1) == 79
+                                    && base.byte_at(2) == 77)
+                                || (base.byte_at(0) == 76
+                                    && base.byte_at(1) == 80
+                                    && base.byte_at(2) == 84))
+                            && base.byte_at(3) >= 48
+                            && base.byte_at(3) <= 57) {
                         return false;
                     }
                 }
