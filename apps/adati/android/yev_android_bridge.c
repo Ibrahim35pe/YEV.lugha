@@ -498,6 +498,34 @@ extern int64_t _YEVyev__android__adapter__facts(void* app,
 extern int64_t _YEVyev__android__sensor__event(
     void* app, int64_t type, int64_t x_milli, int64_t y_milli,
     int64_t z_milli, int64_t accuracy);
+/* Media channel (optional): an app that wants sound
+ * defines yev_android_tone_samples (List<Int> PCM16 mono)
+ * and yev_android_tone_rate and returns YEV_FLAG_PLAY_TONE.
+ * Weak symbols keep every older app linking and running
+ * unchanged -- without them the flag is a no-op. */
+extern YevSeq* _YEVyev__android__tone__samples(void* app)
+    __attribute__((weak));
+extern int64_t _YEVyev__android__tone__rate(void* app)
+    __attribute__((weak));
+/* Embedded media channel (optional, std/media_player.yev):
+ * command queue out, state events in. Weak symbols keep
+ * older apps linking unchanged. */
+extern YevSeq* _YEVyev__android__media__command(void* app)
+    __attribute__((weak));
+extern int64_t _YEVyev__android__media__event(
+    void* app, int64_t id, int64_t state,
+    int64_t position_ms, int64_t duration_ms)
+    __attribute__((weak));
+/* Live-data poll (optional, std/live_api.yev): called on
+ * every bridge loop pass (250 ms heartbeat, ~33 ms while
+ * the animation loop runs) so an app can apply results
+ * that arrive off the touch path -- a spawned HTTPS fetch
+ * completing, a timeout expiring -- and answer with the
+ * usual flag word (REDRAW / ANIMATE_START / ANIMATE_STOP).
+ * Weak symbol: apps without it poll nothing. It must stay
+ * cheap when idle; the YEV side is one try_recv. */
+extern int64_t _YEVyev__android__poll__flags(void* app)
+    __attribute__((weak));
 
 /* Flag bits returned by YEV: YEV_FLAG_* in
  * yev_android_logic.h (mirror main.yev). */
@@ -582,6 +610,11 @@ typedef struct {
      * a pending request lost. */
     _Atomic int pending_permission;
     _Atomic int pending_probe;
+    /* Media animation loop (YEV_FLAG_ANIMATE_START/STOP):
+     * while set, foregrounded and windowed, the bridge
+     * thread redraws at ~30 fps so the app can show real
+     * moving video frames from yev_android_frame. */
+    _Atomic int animate;
     _Atomic int perm_known_code;
     char internal_path[1024];
     ASensorManager* sensor_manager;
@@ -3217,6 +3250,150 @@ static int secure_restore_read(void) {
     return outcome;
 }
 
+/* ---------- media channel: tone playback ---------- */
+/* The samples are generated in YEV (std/sound.yev over
+ * std/audio.yev); the bridge only owns the AudioTrack.
+ * One track at a time: a new request stops and releases
+ * the previous one. media_mutex serialises handle_flags
+ * callers (bridge/main/JNI threads). */
+static pthread_mutex_t media_mutex =
+    PTHREAD_MUTEX_INITIALIZER;
+static jobject media_track; /* global ref, media_mutex */
+
+static void stop_tone_locked(JNIEnv* env) {
+    if (!media_track || !env) {
+        media_track = NULL;
+        return;
+    }
+    jclass cls = (*env)->GetObjectClass(env, media_track);
+    jmethodID stop = cls ? (*env)->GetMethodID(
+        env, cls, "stop", "()V") : NULL;
+    jmethodID release = cls ? (*env)->GetMethodID(
+        env, cls, "release", "()V") : NULL;
+    (*env)->DeleteLocalRef(env, cls);
+    if (stop && !jni_clear_exception(env)) {
+        (*env)->CallVoidMethod(env, media_track, stop);
+        jni_clear_exception(env);
+    }
+    if (release && !jni_clear_exception(env)) {
+        (*env)->CallVoidMethod(env, media_track, release);
+        jni_clear_exception(env);
+    }
+    (*env)->DeleteGlobalRef(env, media_track);
+    media_track = NULL;
+}
+static void stop_tone(void) {
+    JNIEnv* env = jni_env();
+    pthread_mutex_lock(&media_mutex);
+    stop_tone_locked(env);
+    pthread_mutex_unlock(&media_mutex);
+}
+static void play_tone(void) {
+    if (!_YEVyev__android__tone__samples
+        || !_YEVyev__android__tone__rate) {
+        LOGI("play_tone: app defines no tone samples");
+        return;
+    }
+    JNIEnv* env = jni_env();
+    if (!env) return;
+    /* Pull and copy the PCM under g.mutex: the YEV list
+     * is GC-owned and must not be read after unlocking. */
+    pthread_mutex_lock(&g.mutex);
+    int64_t rate = g.app
+        ? _YEVyev__android__tone__rate(g.app) : 0;
+    YevSeq* samples = g.app
+        ? _YEVyev__android__tone__samples(g.app) : NULL;
+    int64_t count = samples ? samples->len : 0;
+    int16_t* pcm = NULL;
+    if (samples && samples->ptr
+        && yev_tone_request_valid(rate, count)) {
+        pcm = malloc((size_t)count * sizeof(int16_t));
+        if (pcm) {
+            const int64_t* src =
+                (const int64_t*)samples->ptr;
+            for (int64_t i = 0; i < count; i++) {
+                int64_t v = src[i];
+                if (v > 32767) v = 32767;
+                if (v < -32768) v = -32768;
+                pcm[i] = (int16_t)v;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g.mutex);
+    if (!pcm) {
+        LOGE("play_tone: invalid request rate=%lld "
+             "count=%lld", (long long)rate,
+             (long long)count);
+        return;
+    }
+    pthread_mutex_lock(&media_mutex);
+    stop_tone_locked(env);
+    jclass cls = (*env)->FindClass(
+        env, "android/media/AudioTrack");
+    jmethodID ctor = cls ? (*env)->GetMethodID(
+        env, cls, "<init>", "(IIIIII)V") : NULL;
+    jobject track = NULL;
+    if (ctor && !jni_clear_exception(env)) {
+        /* STREAM_MUSIC=3, CHANNEL_OUT_MONO=4,
+         * ENCODING_PCM_16BIT=2, MODE_STATIC=0. The
+         * deprecated constructor is used deliberately:
+         * it exists on every API level the bridge
+         * supports (minSdk 23), unlike Builder (API 23+
+         * but with different failure modes). */
+        track = (*env)->NewObject(
+            env, cls, ctor, 3, (jint)rate, 4, 2,
+            (jint)(count * 2), 0);
+        if (jni_clear_exception(env)) track = NULL;
+    }
+    if (track) {
+        jmethodID get_state = (*env)->GetMethodID(
+            env, cls, "getState", "()I");
+        jint state = get_state
+            ? (*env)->CallIntMethod(env, track, get_state)
+            : 0;
+        jni_clear_exception(env);
+        jmethodID write = (*env)->GetMethodID(
+            env, cls, "write", "([SII)I");
+        jmethodID play = (*env)->GetMethodID(
+            env, cls, "play", "()V");
+        jshortArray buf = (*env)->NewShortArray(
+            env, (jsize)count);
+        if (state == 1 /* STATE_INITIALIZED */ && write
+            && play && buf
+            && !jni_clear_exception(env)) {
+            (*env)->SetShortArrayRegion(
+                env, buf, 0, (jsize)count, pcm);
+            jint written = (*env)->CallIntMethod(
+                env, track, write, buf, 0, (jint)count);
+            jni_clear_exception(env);
+            if (written > 0) {
+                (*env)->CallVoidMethod(env, track, play);
+                jni_clear_exception(env);
+                media_track = (*env)->NewGlobalRef(
+                    env, track);
+                LOGI("play_tone: %lld samples at %lld Hz",
+                     (long long)written,
+                     (long long)rate);
+            }
+        }
+        (*env)->DeleteLocalRef(env, buf);
+        if (!media_track) {
+            jmethodID release = (*env)->GetMethodID(
+                env, cls, "release", "()V");
+            if (release && !jni_clear_exception(env)) {
+                (*env)->CallVoidMethod(env, track, release);
+                jni_clear_exception(env);
+            }
+        }
+        (*env)->DeleteLocalRef(env, track);
+    } else {
+        LOGE("play_tone: AudioTrack creation failed");
+    }
+    (*env)->DeleteLocalRef(env, cls);
+    pthread_mutex_unlock(&media_mutex);
+    free(pcm);
+}
+
 /* ---------- flag handling ---------- */
 
 static void handle_flags(int64_t flags) {
@@ -3246,13 +3423,14 @@ static void handle_flags(int64_t flags) {
         /* The semantic tree changed with the frame. */
         call_activity_void("yevA11yChanged");
     }
-    if ((flags & YEV_FLAG_SHOW_KEYBOARD) && g.activity) {
-        ANativeActivity_showSoftInput(
-            g.activity, ANATIVEACTIVITY_SHOW_SOFT_INPUT_FORCED);
+    if (flags & YEV_FLAG_SHOW_KEYBOARD) {
+        /* The shim's real EditText editor owns the IME;
+         * ANativeActivity_showSoftInput had no editor to
+         * attach to, so the keyboard never appeared. */
+        call_activity_void("yevShowKeyboard");
     }
-    if ((flags & YEV_FLAG_HIDE_KEYBOARD) && g.activity) {
-        ANativeActivity_hideSoftInput(
-            g.activity, ANATIVEACTIVITY_HIDE_SOFT_INPUT_NOT_ALWAYS);
+    if (flags & YEV_FLAG_HIDE_KEYBOARD) {
+        call_activity_void("yevHideKeyboard");
     }
     if (flags & YEV_FLAG_REQUEST_PERMISSION) {
         request_notification_permission();
@@ -3327,6 +3505,35 @@ static void handle_flags(int64_t flags) {
     }
     if (flags & YEV_FLAG_SENSORS_CHANGED) {
         request_sensor_refresh();
+    }
+    if (flags & YEV_FLAG_PLAY_TONE) {
+        play_tone();
+    }
+    if (flags & YEV_FLAG_ANIMATE_START) {
+        g.animate = 1;
+        pthread_mutex_lock(&g.mutex);
+        g.dirty = 1;
+        pthread_mutex_unlock(&g.mutex);
+        if (g.looper) ALooper_wake(g.looper);
+    }
+    if (flags & YEV_FLAG_ANIMATE_STOP) {
+        g.animate = 0;
+    }
+    if (flags & YEV_FLAG_MEDIA) {
+        if (_YEVyev__android__media__command) {
+            pthread_mutex_lock(&g.mutex);
+            YevSeq* text = g.app
+                ? _YEVyev__android__media__command(g.app)
+                : NULL;
+            int64_t len = 0;
+            char* copy = yev_string_dup_len(text, &len);
+            pthread_mutex_unlock(&g.mutex);
+            if (copy && len > 0) {
+                call_activity_string_len(
+                    "yevMediaCommand", copy, len);
+            }
+            free(copy);
+        }
     }
     drain_announcements();
     depth--;
@@ -3484,6 +3691,74 @@ Java_com_yev_adati_YevActivity_nativeFileResult(
     gc_set_transient_root(NULL);
     pthread_mutex_unlock(&g.mutex);
     free(copy);
+    if (flags > 0) handle_flags(flags);
+}
+
+/* IME editor delta from the shim (YevImeDiff): delete N
+ * codepoints before the cursor, then insert text. This is
+ * how Arabic/English commit and composing text reaches
+ * YEV; the hardware-keycode path below only ever mapped
+ * ASCII. Applied through the existing key/text contract
+ * under one lock, so one keystroke is one redraw. */
+JNIEXPORT void JNICALL
+Java_com_yev_adati_YevActivity_nativeTextDelta(
+    JNIEnv* env, jobject thiz, jint delete_codepoints,
+    jstring insert) {
+    if (!jni_from_live_activity(env, thiz)) return;
+    if (!g.app) return;
+    if (delete_codepoints < 0) delete_codepoints = 0;
+    if (delete_codepoints > 10000) delete_codepoints = 10000;
+    int too_big = 0;
+    int64_t len = 0;
+    char* copy = jstring_dup_capped_len(env, insert,
+                                        65536, &too_big,
+                                        &len);
+    if (too_big) {
+        free(copy);
+        return;
+    }
+    pthread_mutex_lock(&g.mutex);
+    int64_t flags = 0;
+    if (g.app) {
+        for (int i = 0; i < delete_codepoints; i++) {
+            flags |= _YEVyev__android__key(g.app, 67);
+        }
+        if (copy && len > 0) {
+            YevSeq* seq = yev_rt_string_from(copy, len);
+            gc_set_transient_root(seq);
+            flags |= _YEVyev__android__text(g.app, seq);
+            gc_set_transient_root(NULL);
+        }
+    }
+    pthread_mutex_unlock(&g.mutex);
+    free(copy);
+    if (flags > 0) handle_flags(flags);
+}
+
+JNIEXPORT void JNICALL
+Java_com_yev_adati_YevActivity_nativeImeKey(
+    JNIEnv* env, jobject thiz, jint code) {
+    if (!jni_from_live_activity(env, thiz)) return;
+    if (!g.app) return;
+    pthread_mutex_lock(&g.mutex);
+    int64_t flags = g.app
+        ? _YEVyev__android__key(g.app, code) : 0;
+    pthread_mutex_unlock(&g.mutex);
+    if (flags > 0) handle_flags(flags);
+}
+
+JNIEXPORT void JNICALL
+Java_com_yev_adati_YevActivity_nativeMediaEvent(
+    JNIEnv* env, jobject thiz, jint id, jint state,
+    jint position_ms, jint duration_ms) {
+    if (!jni_from_live_activity(env, thiz)) return;
+    if (!_YEVyev__android__media__event) return;
+    pthread_mutex_lock(&g.mutex);
+    int64_t flags = g.app
+        ? _YEVyev__android__media__event(
+              g.app, id, state, position_ms, duration_ms)
+        : 0;
+    pthread_mutex_unlock(&g.mutex);
     if (flags > 0) handle_flags(flags);
 }
 
@@ -4141,12 +4416,11 @@ static int64_t handle_input_event(AInputEvent* event) {
             crash_set_stage(YEV_STAGE_RUNNING);
             return 0;
         }
-        /* The NDK exposes no unicode-char accessor and
-         * NativeActivity has no InputConnection, so IME commit
-         * text (e.g. Arabic from Gboard) cannot reach native
-         * code. Hardware/soft keycodes are mapped to ASCII
-         * here; Arabic entry uses the in-YEV on-screen
-         * keyboard (main.yev). Documented, not hidden. */
+        /* Hardware keycodes are mapped to ASCII here.
+         * Soft-keyboard commit/composing text (Arabic
+         * included) arrives through the shim's real
+         * EditText editor as nativeTextDelta deltas;
+         * NativeActivity alone has no InputConnection. */
         /* closure61-d: full US-layout mapping in the
          * logic header (Caps Lock, Shift+digit/punct,
          * numpad, punctuation); Ctrl/Alt/Meta chords
@@ -4251,6 +4525,31 @@ static void* bridge_thread(void* unused) {
             atomic_compare_exchange_strong(
                 &g.pending_size, &expected, pending);
         }
+        /* Live-data poll: let the app apply off-touch
+         * results (a spawned fetch landing) and return
+         * flags. REDRAW/ANIMATE bits take effect in this
+         * same pass; the full flag word is handled after
+         * the mutex is released below, because handle_flags
+         * locks it itself. */
+        int64_t poll_flags = 0;
+        if (g.app && _YEVyev__android__poll__flags) {
+            poll_flags =
+                _YEVyev__android__poll__flags(g.app);
+            if (poll_flags & YEV_FLAG_REDRAW) g.dirty = 1;
+            if (poll_flags & YEV_FLAG_ANIMATE_START) {
+                g.animate = 1;
+            }
+            if (poll_flags & YEV_FLAG_ANIMATE_STOP) {
+                g.animate = 0;
+            }
+        }
+        /* Media animation: while the app asked for it
+         * and is foregrounded with a window, every loop
+         * pass is a new video frame (~30 fps via the
+         * poll timeout below). */
+        int animate_ms = yev_animate_poll_ms(
+            g.animate, g.window != NULL, g.foreground);
+        if (animate_ms >= 0) g.dirty = 1;
         int should_render = g.dirty && g.window != NULL;
         int do_probe = 0;
         if (should_render) {
@@ -4272,6 +4571,9 @@ static void* bridge_thread(void* unused) {
         int poll_ms = yev_poll_timeout_ms(
             g.dirty, g.window != NULL, g.render_blocked,
             g.input_backlog);
+        if (animate_ms >= 0 && poll_ms > animate_ms) {
+            poll_ms = animate_ms;
+        }
         /* closure55-d: claim atomically; read-then-clear
          * lost a refresh/stop requested between the two
          * (main thread sets them without g.mutex). */
@@ -4279,6 +4581,9 @@ static void* bridge_thread(void* unused) {
             atomic_exchange(&g.pending_sensor_refresh, 0),
             atomic_exchange(&g.pending_sensor_stop, 0));
         pthread_mutex_unlock(&g.mutex);
+        if (poll_flags) {
+            handle_flags(poll_flags);
+        }
         if (sensor_act == YEV_SENSOR_ACT_REFRESH) {
             refresh_sensors();
         } else if (sensor_act == YEV_SENSOR_ACT_STOP) {
@@ -4434,6 +4739,15 @@ static void clear_starting_marker(void) {
 }
 
 static void send_lifecycle(int code) {
+    if (code == LC_PAUSE || code == LC_STOP
+        || code == LC_DESTROY) {
+        /* Media never runs in the background: stop the
+         * animation loop and any playing tone. The app
+         * re-requests ANIMATE_START on resume if its
+         * player is still playing. */
+        g.animate = 0;
+        stop_tone();
+    }
     if (code == LC_PAUSE || code == LC_STOP) {
         crash_set_stage(YEV_STAGE_PAUSE);
     } else if (code == LC_DESTROY) {

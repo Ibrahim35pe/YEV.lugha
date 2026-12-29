@@ -282,10 +282,21 @@ fn main() -> Int {
 
 
 def frame_size(w, h):
-    while w > 1920 or h > 1920 or w * h > 1080 * 1920:
-        w = w * 3 // 4
-        h = h * 3 // 4
-    return w, h
+    # Exact proportional scale to the pixel budget, then the
+    # 2560 dimension cap (full-resolution frame change).
+    import math
+    if w * h > 1080 * 1920:
+        nw = math.isqrt(w * (1080 * 1920) // h)
+        nh = math.isqrt(h * (1080 * 1920) // w)
+        w, h = max(nw, 1), max(nh, 1)
+    if w > 2560 or h > 2560:
+        if w >= h:
+            h = h * 2560 // w
+            w = 2560
+        else:
+            w = w * 2560 // h
+            h = 2560
+    return max(w, 1), max(h, 1)
 
 
 def main():
@@ -363,13 +374,13 @@ def main():
               "mui_app_new(360, 640)" not in text)
 
     # Frame cap / letterbox math (yev_android_logic.h).
-    check("1080x2400 frame capped 810x1800",
-          frame_size(1080, 2400) == (810, 1800))
+    check("1080x2400 frame scaled 965x2146",
+          frame_size(1080, 2400) == (965, 2146))
     check("720x1600 frame uncapped",
           frame_size(720, 1600) == (720, 1600))
     logic = (ROOT / "android/yev_android_logic.h").read_text()
     check("logic.h cap constants",
-          "YEV_FRAME_MAX_DIM = 1920" in logic
+          "YEV_FRAME_MAX_DIM = 2560" in logic
           and "1080 * 1920" in logic)
 
     print(f"{len(fails)} failures")

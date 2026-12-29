@@ -8,7 +8,7 @@ named; proptest/random/sort_parallel/tzdata absent from
 those tracks). Differential oracles: Python math,
 random/zoneinfo semantics, sorted(). Every defect was
 reproduced (trap, hang or wrong value) before fixing.
-Additions only, no new units (still 118):
+Additions only, no new units in this batch (118 then; 162 after later units):
 
 1. geo/maps/location: sin/cos returned NaN past 1e15
    (closure66-b remainder) and were wrong by ~4e-5 at
@@ -62,8 +62,8 @@ for unit in ("geo", "maps", "location", "proptest",
     check("closure67-b fix in " + unit,
           "closure67-b" in (ROOT / "std" / (unit + ".yev"))
           .read_text())
-check("118 std units",
-      len(list((ROOT / "std").glob("*.yev"))) == 118)
+check("162 std units",
+      len(list((ROOT / "std").glob("*.yev"))) == 162)
 
 # Oracles (scaled by 1e12, truncating, as the probes do).
 def scaled(x):

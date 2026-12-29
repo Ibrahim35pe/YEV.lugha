@@ -136,7 +136,7 @@ struct Ctx {
     prefix: String,
     mode: Mode,
     line_offset: usize,
-    fns: HashMap<String, (Vec<TypeExpr>, TypeExpr, bool)>, // params, ret, generic
+    fns: HashMap<String, (Vec<TypeExpr>, TypeExpr, bool, bool)>, // params, ret, generic, async
     structs: HashMap<String, Vec<(String, TypeExpr)>>,
     /// Generic structs and enums (closure16): type
     /// parameters plus fields/variants, so a match pattern
@@ -158,6 +158,10 @@ struct Ctx {
     /// type mentions one renders through `debug_render`,
     /// which monomorphization resolves concretely.
     generic_params: HashSet<String>,
+    /// Closure68-a: (owner, method) -> owned-self, so a
+    /// method call that consumes its receiver marks the
+    /// receiver binding moved for later snapshots.
+    methods: HashMap<(String, String), bool>,
 }
 
 #[derive(Clone)]
@@ -168,14 +172,15 @@ struct VarInfo {
     /// Assignment/render place when it differs from the
     /// display name (owned `self` shadow, closure27-e).
     place: Option<String>,
-    /// The original program has moved this binding at the
-    /// current instrumentation point (tracked conservatively
-    /// by `scan_moves_*` below). A moved binding must not be
-    /// rendered in a line snapshot or offered to `set`: the
-    /// snapshot's borrow/use would itself be a use of a moved
-    /// value, so the instrumented program would not check
-    /// even though the original does. Moved bindings are
-    /// simply absent from `locals` until reassigned.
+    /// The value was moved out of this binding by an
+    /// earlier statement (tracked conservatively by
+    /// `scan_moves_*` / `collect_moves_*` below, with
+    /// branch, loop and match states merged), so a
+    /// snapshot renders it as `<moved>` instead of
+    /// borrowing it: borrowing a moved value is E201
+    /// in the instrumented program even though the
+    /// original checks. Moved bindings are also absent
+    /// from the `set` list until reassigned.
     moved: bool,
 }
 
@@ -781,14 +786,17 @@ impl Ctx {
         // known at monomorphization), escaped like every
         // other rendered value so tabs/newlines inside a
         // String field cannot break the marker protocol.
+        let by_ref = |e: Expr| if base_is_ref { e } else { ref_expr(span, e) };
         if mentions_param(ty, &self.generic_params) {
             return call(
                 span,
                 &format!("{p}esc"),
-                vec![ref_expr(span, call(span, "debug_render", vec![base]))],
+                vec![ref_expr(
+                    span,
+                    call(span, "debug_render", vec![by_ref(base)]),
+                )],
             );
         }
-        let by_ref = |e: Expr| if base_is_ref { e } else { ref_expr(span, e) };
         match ty {
             TypeExpr::Ref(_, inner, _) => self.render(span, base, inner, true),
             TypeExpr::Named(n, _) if is_scalar(ty) => {
@@ -829,7 +837,10 @@ impl Ctx {
                 None => call(
                     span,
                     &format!("{p}esc"),
-                    vec![ref_expr(span, call(span, "debug_render", vec![base]))],
+                    vec![ref_expr(
+                        span,
+                        call(span, "debug_render", vec![by_ref(base)]),
+                    )],
                 ),
             },
             TypeExpr::List(elem, _) => {
@@ -845,7 +856,10 @@ impl Ctx {
                     None => call(
                         span,
                         &format!("{p}esc"),
-                        vec![ref_expr(span, call(span, "debug_render", vec![base]))],
+                        vec![ref_expr(
+                            span,
+                            call(span, "debug_render", vec![by_ref(base)]),
+                        )],
                     ),
                 }
             }
@@ -862,7 +876,10 @@ impl Ctx {
                     None => call(
                         span,
                         &format!("{p}esc"),
-                        vec![ref_expr(span, call(span, "debug_render", vec![base]))],
+                        vec![ref_expr(
+                            span,
+                            call(span, "debug_render", vec![by_ref(base)]),
+                        )],
                     ),
                 }
             }
@@ -885,7 +902,10 @@ impl Ctx {
             _ => call(
                 span,
                 &format!("{p}esc"),
-                vec![ref_expr(span, call(span, "debug_render", vec![base]))],
+                vec![ref_expr(
+                    span,
+                    call(span, "debug_render", vec![by_ref(base)]),
+                )],
             ),
         }
     }
@@ -899,6 +919,9 @@ impl Ctx {
     }
 
     fn render_var(&self, span: Span, var: &VarInfo) -> Expr {
+        if var.moved {
+            return str_expr(span, "<moved>".into());
+        }
         match &var.ty {
             Some(ty) => self.render(
                 span,
@@ -1160,9 +1183,22 @@ impl Ctx {
             },
             ExprKind::Call(callee, args) => match &callee.kind {
                 ExprKind::Name(n) => {
-                    if let Some((_, ret, generic)) = self.fns.get(n) {
+                    if let Some((_, ret, generic, is_async)) = self.fns.get(n) {
                         if *generic {
                             return None;
+                        }
+                        // Closure68-a: calling an async fn
+                        // yields Task<ret>, not ret; typing
+                        // the local as ret made the snapshot
+                        // render to_string(task) (E102 type
+                        // mismatch in the instrumented
+                        // program).
+                        if *is_async {
+                            return Some(TypeExpr::Generic(
+                                "Task".to_string(),
+                                vec![ret.clone()],
+                                span,
+                            ));
                         }
                         return Some(ret.clone());
                     }
@@ -1192,7 +1228,12 @@ impl Ctx {
                 _ => None,
             },
             ExprKind::GenericCall(n, _, _) => match self.fns.get(n) {
-                Some((_, ret, false)) => Some(ret.clone()),
+                Some((_, ret, false, false)) => Some(ret.clone()),
+                Some((_, ret, false, true)) => Some(TypeExpr::Generic(
+                    "Task".to_string(),
+                    vec![ret.clone()],
+                    span,
+                )),
                 _ => None,
             },
             ExprKind::Field(base, field) => {
@@ -1450,6 +1491,356 @@ impl Ctx {
 
 // ---------- statement instrumentation ----------
 
+// ---------- closure68-a: moved-binding tracking ----------
+// A line snapshot renders every visible binding, and
+// rendering borrows the binding. If an earlier statement
+// moved the value out (let/assignment/call argument/
+// return/match scrutinee/...), the instrumented program
+// fails E201 (borrow of moved value) although the
+// original checks -- the "debugger instrumentation type
+// mismatch on a big app" defect: any app that moves a
+// heap local and then executes another statement could
+// not be debugged. The instrumentation therefore tracks
+// moves conservatively and renders a moved binding as
+// `<moved>` instead of borrowing it. Over-marking only
+// hides a value in later snapshots; under-marking
+// reintroduces the E201, so unknown call arguments are
+// treated as moves and known borrow positions (field /
+// index base, reference operand, binary operand, method
+// receiver, `&param` argument) are not.
+
+fn is_copy_ty(ty: &Option<TypeExpr>) -> bool {
+    matches!(ty, Some(TypeExpr::Named(n, _)) if matches!(
+        n.as_str(),
+        "Int" | "Int8" | "Int16" | "Int32" | "Int64" | "Byte" | "UInt8"
+            | "UInt16" | "UInt32" | "UInt64" | "Int128" | "UInt128"
+            | "Float" | "Float16" | "Float32" | "Float64" | "Bool"
+            | "Char" | "Unit"
+    )) || matches!(ty, Some(TypeExpr::Ref(..)))
+}
+
+impl Ctx {
+    /// Names whose value `e` moves out of their binding
+    /// when evaluated in a move position (the whole
+    /// expression's value is consumed).
+    fn collect_moves_expr(&self, e: &Expr, scope: &[Vec<VarInfo>], out: &mut Vec<String>) {
+        match &e.kind {
+            ExprKind::Name(n) => out.push(n.clone()),
+            ExprKind::Call(callee, args) => {
+                match &callee.kind {
+                    ExprKind::Name(n) => {
+                        // Known free function: an argument
+                        // moves only into an owned parameter.
+                        // Builtins borrow. Anything else
+                        // (closure value, unknown) is
+                        // treated as owning.
+                        let params = self.fns.get(n).map(|(p, _, _, _)| p.clone());
+                        for (i, arg) in args.iter().enumerate() {
+                            let borrows = match &params {
+                                Some(params) => matches!(params.get(i), Some(TypeExpr::Ref(..))),
+                                None => matches!(
+                                    n.as_str(),
+                                    "println"
+                                        | "print"
+                                        | "eprintln"
+                                        | "eprint"
+                                        | "to_string"
+                                        | "debug_render"
+                                        | "panic"
+                                        | "exit"
+                                        | "sleep_ms"
+                                ),
+                            };
+                            if borrows {
+                                self.collect_moves_borrow(arg, scope, out);
+                            } else {
+                                self.collect_moves_expr(arg, scope, out);
+                            }
+                        }
+                    }
+                    ExprKind::Field(base, method) => {
+                        // Method receiver: borrowed unless
+                        // the method takes owned self (or
+                        // is Task::join, which consumes
+                        // the task handle).
+                        let receiver_ty = self.infer(base, scope);
+                        let owner = match &receiver_ty {
+                            Some(TypeExpr::Named(n, _)) => Some(owner_base(n)),
+                            Some(TypeExpr::Generic(n, _, _)) => Some(owner_base(n)),
+                            Some(TypeExpr::Ref(_, inner, _)) => match &**inner {
+                                TypeExpr::Named(n, _) => Some(owner_base(n)),
+                                TypeExpr::Generic(n, _, _) => Some(owner_base(n)),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        let consumes = method == "join" && owner.as_deref() == Some("Task")
+                            || owner.as_ref().is_some_and(|owner| {
+                                self.methods
+                                    .get(&(owner.clone(), method.clone()))
+                                    .copied()
+                                    .unwrap_or(false)
+                            });
+                        if consumes {
+                            self.collect_moves_expr(base, scope, out);
+                        } else {
+                            self.collect_moves_borrow(base, scope, out);
+                        }
+                        for arg in args {
+                            self.collect_moves_expr(arg, scope, out);
+                        }
+                    }
+                    _ => {
+                        self.collect_moves_borrow(callee, scope, out);
+                        for arg in args {
+                            self.collect_moves_expr(arg, scope, out);
+                        }
+                    }
+                }
+            }
+            ExprKind::GenericCall(n, _, args) => {
+                let params = self.fns.get(n).map(|(p, _, _, _)| p.clone());
+                for (i, arg) in args.iter().enumerate() {
+                    let borrows = match &params {
+                        Some(params) => {
+                            matches!(params.get(i), Some(TypeExpr::Ref(..)))
+                        }
+                        None => false,
+                    };
+                    if borrows {
+                        self.collect_moves_borrow(arg, scope, out);
+                    } else {
+                        self.collect_moves_expr(arg, scope, out);
+                    }
+                }
+            }
+            ExprKind::StructLit(_, fields) => {
+                for (_, value, _) in fields {
+                    self.collect_moves_expr(value, scope, out);
+                }
+            }
+            ExprKind::ListLit(items) | ExprKind::TupleLit(items) => {
+                for item in items {
+                    self.collect_moves_expr(item, scope, out);
+                }
+            }
+            ExprKind::Match(scrut, arms) => {
+                self.collect_moves_expr(scrut, scope, out);
+                for arm in arms {
+                    if let Some(guard) = &arm.guard {
+                        self.collect_moves_borrow(guard, scope, out);
+                    }
+                    match &arm.body {
+                        ArmBody::Expr(body) => self.collect_moves_expr(body, scope, out),
+                        ArmBody::Block(block) => self.collect_moves_block(block, scope, out),
+                    }
+                }
+            }
+            ExprKind::Block(block) => self.collect_moves_block(block, scope, out),
+            ExprKind::If(cond, then, els) => {
+                self.collect_moves_borrow(cond, scope, out);
+                self.collect_moves_block(then, scope, out);
+                self.collect_moves_block(els, scope, out);
+            }
+            ExprKind::Try(inner) | ExprKind::Await(inner) => {
+                self.collect_moves_expr(inner, scope, out)
+            }
+            ExprKind::Unary(UnOp::Ref | UnOp::RefMut, inner) => {
+                self.collect_moves_borrow(inner, scope, out)
+            }
+            ExprKind::Binary(_, a, b) => {
+                self.collect_moves_borrow(a, scope, out);
+                self.collect_moves_borrow(b, scope, out);
+            }
+            ExprKind::Field(base, _) => self.collect_moves_borrow(base, scope, out),
+            ExprKind::Index(base, index) => {
+                self.collect_moves_borrow(base, scope, out);
+                self.collect_moves_borrow(index, scope, out);
+            }
+            // Closures capture by reference for snapshot
+            // purposes; their bodies run later (or never),
+            // so moves inside them do not move the outer
+            // binding at creation.
+            _ => {}
+        }
+    }
+
+    /// Moves inside an expression evaluated in a borrow
+    /// position: the value itself is not consumed, but
+    /// nested calls/blocks can still move other bindings.
+    fn collect_moves_borrow(&self, e: &Expr, scope: &[Vec<VarInfo>], out: &mut Vec<String>) {
+        match &e.kind {
+            ExprKind::Name(_) => {}
+            ExprKind::Call(..)
+            | ExprKind::GenericCall(..)
+            | ExprKind::Match(..)
+            | ExprKind::Block(_)
+            | ExprKind::If(..)
+            | ExprKind::Try(_)
+            | ExprKind::Await(_) => self.collect_moves_expr(e, scope, out),
+            ExprKind::Binary(_, a, b) => {
+                self.collect_moves_borrow(a, scope, out);
+                self.collect_moves_borrow(b, scope, out);
+            }
+            ExprKind::Unary(_, inner) => self.collect_moves_borrow(inner, scope, out),
+            ExprKind::Field(base, _) => self.collect_moves_borrow(base, scope, out),
+            ExprKind::Index(base, index) => {
+                self.collect_moves_borrow(base, scope, out);
+                self.collect_moves_borrow(index, scope, out);
+            }
+            ExprKind::StructLit(_, fields) => {
+                for (_, value, _) in fields {
+                    self.collect_moves_expr(value, scope, out);
+                }
+            }
+            ExprKind::ListLit(items) | ExprKind::TupleLit(items) => {
+                for item in items {
+                    self.collect_moves_expr(item, scope, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_moves_block(&self, block: &Block, scope: &[Vec<VarInfo>], out: &mut Vec<String>) {
+        for stmt in &block.stmts {
+            self.collect_moves_stmt(stmt, scope, out);
+        }
+        if let Some(tail) = &block.tail {
+            self.collect_moves_expr(tail, scope, out);
+        }
+    }
+
+    fn collect_moves_stmt(&self, stmt: &Stmt, scope: &[Vec<VarInfo>], out: &mut Vec<String>) {
+        match stmt {
+            Stmt::Let { value, .. }
+            | Stmt::LetTuple { value, .. }
+            | Stmt::LetPattern { value, .. } => self.collect_moves_expr(value, scope, out),
+            Stmt::Assign { place, value, .. } => {
+                self.collect_moves_borrow(place, scope, out);
+                self.collect_moves_expr(value, scope, out);
+            }
+            Stmt::Return(Some(value), _) => {
+                self.collect_moves_expr(value, scope, out);
+            }
+            Stmt::Return(None, _) => {}
+            Stmt::Expr(e) => self.collect_moves_borrow(e, scope, out),
+            Stmt::If {
+                cond, then, els, ..
+            } => {
+                self.collect_moves_borrow(cond, scope, out);
+                self.collect_moves_block(then, scope, out);
+                if let Some(els) = els {
+                    match &**els {
+                        StmtOrBlock::Block(block) => self.collect_moves_block(block, scope, out),
+                        StmtOrBlock::If(inner) => self.collect_moves_stmt(inner, scope, out),
+                    }
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                self.collect_moves_borrow(cond, scope, out);
+                self.collect_moves_block(body, scope, out);
+            }
+            Stmt::For { from, to, body, .. } => {
+                self.collect_moves_borrow(from, scope, out);
+                self.collect_moves_borrow(to, scope, out);
+                self.collect_moves_block(body, scope, out);
+            }
+            Stmt::ForEach { iter, body, .. } => {
+                self.collect_moves_expr(iter, scope, out);
+                self.collect_moves_block(body, scope, out);
+            }
+            Stmt::GuardLet { value, els, .. } => {
+                self.collect_moves_expr(value, scope, out);
+                self.collect_moves_block(els, scope, out);
+            }
+            Stmt::IfLet {
+                segs, then, els, ..
+            } => {
+                for segment in segs {
+                    if let LetChainSeg::Pattern(_, value, _) = segment {
+                        self.collect_moves_expr(value, scope, out);
+                    }
+                }
+                self.collect_moves_block(then, scope, out);
+                if let Some(els) = els {
+                    match &**els {
+                        StmtOrBlock::Block(block) => self.collect_moves_block(block, scope, out),
+                        StmtOrBlock::If(inner) => self.collect_moves_stmt(inner, scope, out),
+                    }
+                }
+            }
+            Stmt::WhileLet { segs, body, .. } => {
+                for segment in segs {
+                    if let LetChainSeg::Pattern(_, value, _) = segment {
+                        self.collect_moves_expr(value, scope, out);
+                    }
+                }
+                self.collect_moves_block(body, scope, out);
+            }
+            _ => {}
+        }
+    }
+
+    /// Mark every binding `stmt` moves out of as moved
+    /// (innermost binding of each name, Copy types
+    /// exempt). An assignment to a plain name
+    /// re-initializes it, clearing the mark.
+    fn apply_stmt_moves(&self, stmt: &Stmt, scope: &mut [Vec<VarInfo>]) {
+        let mut moved = Vec::new();
+        self.collect_moves_stmt(stmt, scope, &mut moved);
+        for name in &moved {
+            for frame in scope.iter_mut().rev() {
+                if let Some(var) = frame.iter_mut().rev().find(|v| &v.name == name) {
+                    if !is_copy_ty(&var.ty) {
+                        var.moved = true;
+                    }
+                    break;
+                }
+            }
+        }
+        if let Stmt::Assign {
+            place,
+            compound: None,
+            ..
+        } = stmt
+        {
+            if let ExprKind::Name(name) = &place.kind {
+                for frame in scope.iter_mut().rev() {
+                    if let Some(var) = frame.iter_mut().rev().find(|v| &v.name == name) {
+                        var.moved = false;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Mark bindings moved by evaluating `e` (a match
+    /// scrutinee, loop iterable/condition) for the
+    /// duration of an arm/body instrumentation; returns
+    /// the saved flags for `restore_moved`.
+    fn mark_expr_moves(&self, e: &Expr, scope: &mut [Vec<VarInfo>]) -> Vec<Vec<bool>> {
+        let saved: Vec<Vec<bool>> = scope
+            .iter()
+            .map(|frame| frame.iter().map(|v| v.moved).collect())
+            .collect();
+        let mut moved = Vec::new();
+        self.collect_moves_expr(e, scope, &mut moved);
+        for name in &moved {
+            for frame in scope.iter_mut().rev() {
+                if let Some(var) = frame.iter_mut().rev().find(|v| &v.name == name) {
+                    if !is_copy_ty(&var.ty) {
+                        var.moved = true;
+                    }
+                    break;
+                }
+            }
+        }
+        saved
+    }
+}
+
 fn visible_vars(scope: &[Vec<VarInfo>]) -> Vec<VarInfo> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut out: Vec<VarInfo> = Vec::new();
@@ -1465,13 +1856,12 @@ fn visible_vars(scope: &[Vec<VarInfo>]) -> Vec<VarInfo> {
         for var in frame {
             if seen.insert(var.name.clone()) {
                 if let Some(w) = winners.get(&var.name) {
-                    // A moved binding is gone: rendering it
-                    // (or assigning through `set`) would be a
-                    // use of a moved value in the instrumented
-                    // program. It reappears if reassigned.
-                    if !w.moved {
-                        out.push(w.clone());
-                    }
+                    // A moved binding renders as `<moved>`
+                    // (closure68-a) and is excluded from the
+                    // `set` list by settable_vars; rendering
+                    // the value itself would be a use of a
+                    // moved value in the instrumented program.
+                    out.push(w.clone());
                 }
             }
         }
@@ -1963,7 +2353,7 @@ impl Ctx {
             return;
         }
         match self.fns.get(name) {
-            Some((params, _, _)) => {
+            Some((params, _, _, _)) => {
                 for (i, arg) in args.iter().enumerate() {
                     match params.get(i) {
                         // A reference parameter reborrows: the
@@ -2168,7 +2558,7 @@ impl Ctx {
         }
         let mut out: Vec<VarInfo> = Vec::new();
         for var in visible_vars(scope) {
-            if !var.mutable {
+            if !var.mutable || var.moved {
                 continue;
             }
             if is_settable_ty(&var.ty) {
@@ -2300,6 +2690,7 @@ impl Ctx {
             // initializer moving an outer binding marks that
             // outer binding, not the new one.
             self.scan_moves_stmt(stmt, scope);
+            self.apply_stmt_moves(stmt, scope);
             // The binding a `let` introduces is visible from the
             // next statement on.
             match stmt {
@@ -2533,6 +2924,13 @@ impl Ctx {
                         moved: false,
                     }],
                 };
+                // Closure68-a: the iterable moves into
+                // the loop; body snapshots must not
+                // borrow it.
+                // (State after the loop is merged from
+                // `before`/`end` above, so the saved flags
+                // are not restored separately.)
+                let _ = self.mark_expr_moves(&iter, scope);
                 scope.push(frame);
                 self.premark_loop_moves(None, body, scope);
                 let body = self.instrument_block(body, fn_name, file_idx, scope);
@@ -3844,7 +4242,7 @@ pub fn instrument(
         prefix = format!("__yev_dbg{n}_");
         n += 1;
     }
-    let mut fns: HashMap<String, (Vec<TypeExpr>, TypeExpr, bool)> = HashMap::new();
+    let mut fns: HashMap<String, (Vec<TypeExpr>, TypeExpr, bool, bool)> = HashMap::new();
     let mut structs: HashMap<String, Vec<(String, TypeExpr)>> = HashMap::new();
     let mut generic_structs: HashMap<String, (Vec<String>, Vec<(String, TypeExpr)>)> =
         HashMap::new();
@@ -3860,6 +4258,7 @@ pub fn instrument(
                         f.params.iter().map(|(_, t, _)| t.clone()).collect(),
                         f.ret.clone(),
                         !f.type_params.is_empty(),
+                        f.is_async,
                     ),
                 );
             }
@@ -3955,6 +4354,48 @@ pub fn instrument(
             _ => {}
         }
     }
+    let mut methods: HashMap<(String, String), bool> = HashMap::new();
+    for item in &prog.items {
+        let (owner, decls): (
+            Option<String>,
+            Vec<(&String, &Vec<(String, TypeExpr, Span)>)>,
+        ) = match item {
+            Item::Impl(impl_decl) => (
+                Some(impl_decl.type_name.clone()),
+                impl_decl
+                    .methods
+                    .iter()
+                    .map(|m| (&m.name, &m.params))
+                    .collect(),
+            ),
+            Item::Class(class_decl) => (
+                Some(class_decl.name.clone()),
+                class_decl
+                    .methods
+                    .iter()
+                    .map(|m| (&m.decl.name, &m.decl.params))
+                    .collect(),
+            ),
+            Item::Trait(trait_decl) => (
+                Some(trait_decl.name.clone()),
+                trait_decl
+                    .methods
+                    .iter()
+                    .map(|m| (&m.name, &m.params))
+                    .collect(),
+            ),
+            _ => (None, Vec::new()),
+        };
+        if let Some(owner) = owner {
+            let owner = owner_base(&owner);
+            for (name, params) in decls {
+                let owned_self = params.first().is_some_and(|(name, ty, _)| {
+                    name == "self" && !matches!(ty, TypeExpr::Ref(..))
+                });
+                methods.insert((owner.clone(), name.clone()), owned_self);
+            }
+        }
+    }
     let mut ctx = Ctx {
         prefix: prefix.clone(),
         mode,
@@ -3968,6 +4409,7 @@ pub fn instrument(
         lines: Vec::new(),
         settable: HashMap::new(),
         generic_params: HashSet::new(),
+        methods,
     };
     let mut items: Vec<Item> = Vec::new();
     let mut traced = Vec::new();

@@ -335,8 +335,8 @@ def main():
             ("selfhost/parser.yev", "Closure69-c")):
         text = (ROOT / rel).read_text()
         check(f"marker {rel}", marker in text)
-    check("still 118 std units",
-          len(list((ROOT / "std").glob("*.yev"))) == 118)
+    check("162 std units (44 added after closure69)",
+          len(list((ROOT / "std").glob("*.yev"))) == 162)
 
     with tempfile.TemporaryDirectory() as td:
         tmp = pathlib.Path(td)

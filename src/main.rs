@@ -10871,6 +10871,15 @@ fn build_script_permission_for(name: &str) -> &'static str {
     {
         return "!";
     }
+    // Closure69-b: process execution is never available
+    // to a build script, under any permission grant.
+    // The Landlock execute confinement is the second
+    // line of defence; this scan is the first, and it
+    // must run before the io_/storage-write rule below
+    // would classify io_process_run as a file write.
+    if name == "io_process_run" || name.starts_with("process_") {
+        return "!";
+    }
     // Closure23 round 2 audit: the std wrapper
     // families over the socket builtins gate the
     // same way, so importing bundled std/http (which
@@ -14687,10 +14696,20 @@ mod tests {
         // The builtin and the std/process.yev wrapper
         // family are always refused in build scripts and
         // isolated plugins; lookalike names are not.
-        for name in ["proc_run", "process_run", "process_run_with"] {
+        // Closure69-b widened the refusal to the whole
+        // process_* family (std/io.yev wrappers), so a
+        // lookalike like process_data is refused too:
+        // conservative, and the safe direction.
+        for name in [
+            "proc_run",
+            "io_process_run",
+            "process_run",
+            "process_run_with",
+            "process_data",
+        ] {
             assert_eq!(build_script_permission_for(name), "!", "{name}");
         }
-        for name in ["process_data", "process_apis", "proceed"] {
+        for name in ["proceed", "processing"] {
             assert_eq!(build_script_permission_for(name), "", "{name}");
         }
     }

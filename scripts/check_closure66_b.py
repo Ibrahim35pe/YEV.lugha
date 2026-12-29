@@ -5,7 +5,7 @@ maps_pluscode14, location.
 Differential oracles: Python math / configparser /
 zipfile naming rules. Every defect was reproduced (trap,
 hang or wrong value) before fixing. Additions only, no
-new units (still 118):
+new units (118 then; 162 after later units):
 
 1. math: sin/cos/tan past 1e17 returned NaN (closure65-b
    remainder) and were wrong in the second decimal at
@@ -60,8 +60,8 @@ for unit in ("math", "ini", "zip", "maps",
     check("closure66-b fix in " + unit,
           "closure66-b" in (ROOT / "std" / (unit + ".yev"))
           .read_text())
-check("118 std units",
-      len(list((ROOT / "std").glob("*.yev"))) == 118)
+check("162 std units",
+      len(list((ROOT / "std").glob("*.yev"))) == 162)
 
 # Oracles.
 check("oracle sin/cos huge",

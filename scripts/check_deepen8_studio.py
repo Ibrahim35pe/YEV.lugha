@@ -442,8 +442,17 @@ def lsp_tests(tmp):
     r = lsp.request("textDocument/rename", {
         "textDocument": {"uri": uri}, "position": pos_of(amb, "a.v", offset=2),
         "newName": "w"})
-    check("error" in r and "more than one type" in r["error"]["message"],
-          "rename ambiguous member refused with reason", str(r))
+    # Type-resolved rename: a is A, so only A.v (decl +
+    # literal + access) renames; B.v is untouched. (The
+    # older server refused this as ambiguous.)
+    amb_edits = r.get("result", {}).get("changes", {}).get(uri, [])
+    renamed_amb = apply_edits(amb, amb_edits) if amb_edits else ""
+    check("struct A { w: Int }" in renamed_amb
+          and "struct B { v: Int }" in renamed_amb
+          and "A { w: 1 }" in renamed_amb
+          and "return a.w;" in renamed_amb,
+          "rename member resolves receiver type (B untouched)",
+          str(r))
     lsp.open_doc(main_uri, MAIN)
     r = req("textDocument/rename", "triple(3)", extra={"newName": "treble"})
     changes = r.get("result", {}).get("changes", {})
@@ -619,8 +628,15 @@ def studio_server(extra_args):
         [str(STUDIO), "serve", "--port", "0", "--no-registry",
          "--yevc", str(YEVC)] + extra_args,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    line = proc.stdout.readline()
-    match = re.search(r"http://([\d.]+:\d+)/", line)
+    line = ""
+    match = None
+    for _ in range(20):
+        line = proc.stdout.readline()
+        if not line:
+            break
+        match = re.search(r"http://([\d.]+:\d+)/", line)
+        if match:
+            break
     if not match:
         proc.kill()
         raise RuntimeError(f"studio did not start: {line}")

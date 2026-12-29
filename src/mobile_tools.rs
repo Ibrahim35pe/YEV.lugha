@@ -116,6 +116,12 @@ pub struct MobileConfig {
     /// Empty = derived from the app identity/name.
     pub icon_style: String,
     pub permissions: Vec<Permission>,
+    /// closure68-d: normalized permission names declared
+    /// with a reason more than once (aliases included:
+    /// "mic" + "microphone"). Parsing merges them and
+    /// the later reason wins; check names the duplicate
+    /// instead of letting one reason silently vanish.
+    pub duplicate_permissions: Vec<String>,
     pub data: Vec<DataDecl>,
     pub has_mobile_section: bool,
     pub has_privacy_section: bool,
@@ -399,8 +405,76 @@ fn known_data_type(name: &str) -> bool {
 // Identifiers
 // ---------------------------------------------------------------------
 
+/// Java reserved words (JLS keywords + the literals
+/// true/false/null): none can be a package segment.
+/// closure67-d: valid_android_id accepted e.g.
+/// com.example.class, and generation then emitted
+/// `package com.example.class;` into every shim file
+/// -- javac rejects it ("<identifier> expected"), so
+/// a declared-valid id produced an unbuildable app
+/// with the failure surfacing far from its cause.
+/// Contextual keywords (var/record/yield/sealed/
+/// permits) are legal identifiers and stay allowed.
+const JAVA_RESERVED_SEGMENTS: &[&str] = &[
+    "abstract",
+    "assert",
+    "boolean",
+    "break",
+    "byte",
+    "case",
+    "catch",
+    "char",
+    "class",
+    "const",
+    "continue",
+    "default",
+    "do",
+    "double",
+    "else",
+    "enum",
+    "extends",
+    "final",
+    "finally",
+    "float",
+    "for",
+    "goto",
+    "if",
+    "implements",
+    "import",
+    "instanceof",
+    "int",
+    "interface",
+    "long",
+    "native",
+    "new",
+    "package",
+    "private",
+    "protected",
+    "public",
+    "return",
+    "short",
+    "static",
+    "strictfp",
+    "super",
+    "switch",
+    "synchronized",
+    "this",
+    "throw",
+    "throws",
+    "transient",
+    "try",
+    "void",
+    "volatile",
+    "while",
+    "true",
+    "false",
+    "null",
+];
+
 /// Android `applicationId`: at least two dot-separated segments,
-/// each starting with a letter, then letters/digits/underscores.
+/// each starting with a letter, then letters/digits/underscores,
+/// and no segment a Java reserved word (the id is also the
+/// generated shim's Java package).
 pub fn valid_android_id(id: &str) -> bool {
     let segments: Vec<&str> = id.split('.').collect();
     segments.len() >= 2
@@ -409,6 +483,7 @@ pub fn valid_android_id(id: &str) -> bool {
             !seg.is_empty()
                 && seg.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
                 && seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !JAVA_RESERVED_SEGMENTS.contains(seg)
         })
 }
 
@@ -586,6 +661,14 @@ fn upsert_permission(cfg: &mut MobileConfig, name: &str, reason: &str) {
     let name = normalize_permission(name);
     if let Some(existing) = cfg.permissions.iter_mut().find(|p| p.name == name) {
         if !reason.trim().is_empty() {
+            // closure68-d: a second reasoned declaration
+            // (alias or repeat) overwrote the first
+            // reason silently; record it for check. The
+            // array-form + table-form merge (empty reason
+            // first) is the intended path, not a dup.
+            if !existing.reason.trim().is_empty() && !cfg.duplicate_permissions.contains(&name) {
+                cfg.duplicate_permissions.push(name.clone());
+            }
             existing.reason = reason.to_string();
         }
     } else {
@@ -872,6 +955,66 @@ fn check_background_location<'a>(names: impl Iterator<Item = &'a str>) -> MResul
     Ok(())
 }
 
+/// closure68-d: `mobile init` validates the display
+/// name (non-empty, at most 64 chars, no controls),
+/// but a hand-edited yev.toml bypassed it entirely:
+/// name = "   " generated a blank launcher label,
+/// notification title and accessibility host name
+/// with no error anywhere, and an unbounded name was
+/// spliced whole into the manifest comment, strings
+/// and shim literals. Same rule at generation/check.
+fn display_name_error(cfg: &MobileConfig) -> Option<String> {
+    let name = &cfg.display_name;
+    if name.trim().is_empty() || name.chars().count() > 64 || name.chars().any(|c| c.is_control()) {
+        Some(format!(
+            "invalid display name `{name}` in [mobile] (need 1-64 characters, not blank, no control characters)"
+        ))
+    } else {
+        None
+    }
+}
+
+/// closure68-d: a declared icon_color that is not
+/// #RRGGBB was silently replaced by a derived palette
+/// colour -- the generated icon simply was not the
+/// colour the developer declared, with no warning in
+/// check or generation. Empty means "derive" and
+/// stays valid.
+fn icon_color_error(cfg: &MobileConfig) -> Option<String> {
+    let declared = cfg.icon_color.trim();
+    if declared.is_empty()
+        || (declared.len() == 7
+            && declared.starts_with('#')
+            && declared[1..].chars().all(|c| c.is_ascii_hexdigit()))
+    {
+        None
+    } else {
+        Some(format!(
+            "invalid icon_color `{declared}` in [mobile] (need #RRGGBB, or remove the key for a derived colour)"
+        ))
+    }
+}
+
+/// closure68-d: min_ios format, shared by check and
+/// generation. `mobile check` named min_ios =
+/// "banana" an error, but `mobile ios` generated an
+/// Info.plist with MinimumOSVersion "banana" anyway
+/// (the closure54-d SDK-validation class, still
+/// present on the iOS side).
+fn min_ios_error(cfg: &MobileConfig) -> Option<String> {
+    let raw = cfg.min_ios.as_ref()?;
+    let parts: Vec<&str> = raw.trim().split('.').collect();
+    let valid = (1..=2).contains(&parts.len())
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+    if valid {
+        None
+    } else {
+        Some(format!("min_ios `{raw}` is not a version like \"15.0\""))
+    }
+}
+
 /// Refuse to generate platform files from declarations that would
 /// produce a false or store-rejectable result.
 fn ensure_generatable(cfg: &MobileConfig, platform: &str) -> MResult<()> {
@@ -888,7 +1031,7 @@ fn ensure_generatable(cfg: &MobileConfig, platform: &str) -> MResult<()> {
     }
     if platform == "android" && !valid_android_id(cfg.app_id()) {
         return Err(MobileError::refused(format!(
-            "invalid applicationId `{}` (need at least two dot-separated segments, each starting with a letter, letters/digits/underscores only)",
+            "invalid applicationId `{}` (need at least two dot-separated segments, each starting with a letter, letters/digits/underscores only, no Java reserved word as a segment)",
             cfg.app_id()
         )));
     }
@@ -897,6 +1040,21 @@ fn ensure_generatable(cfg: &MobileConfig, platform: &str) -> MResult<()> {
             "invalid BundleIdentifier `{}` (need at least two dot-separated segments of letters/digits/hyphens, no underscores)",
             cfg.ios_id()
         )));
+    }
+    // closure68-d: see display_name_error /
+    // icon_color_error / min_ios_error above.
+    if let Some(error) = display_name_error(cfg) {
+        return Err(MobileError::refused(error));
+    }
+    if platform == "android" {
+        if let Some(error) = icon_color_error(cfg) {
+            return Err(MobileError::refused(error));
+        }
+    }
+    if platform == "ios" {
+        if let Some(error) = min_ios_error(cfg) {
+            return Err(MobileError::refused(error));
+        }
     }
     // closure54-d: generation did not validate SDK
     // levels at all (build_android did, `mobile android`
@@ -1548,8 +1706,16 @@ fn android_manifest_version(cfg: &MobileConfig, version_code: u32, version_name:
             "    <uses-feature android:name=\"{feature}\"\n        android:required=\"false\" />\n"
         ));
     }
+    // closure66-d: allowBackup="false" alone does not
+    // stop device-to-device transfer on Android 12+
+    // (targetSdk 31+) on some manufacturers' devices,
+    // so app data could move to a new phone despite
+    // the no-backup promise. dataExtractionRules
+    // excludes every domain from cloud backup and
+    // device transfer (res/xml/data_extraction_rules.xml,
+    // generated below from the template copy).
     out.push_str(
-        "    <application\n        android:label=\"@string/app_name\"\n        android:icon=\"@mipmap/ic_launcher\"\n        android:roundIcon=\"@mipmap/ic_launcher\"\n        android:hasCode=\"true\"\n        android:extractNativeLibs=\"true\"\n        android:allowBackup=\"false\"\n        android:supportsRtl=\"true\"\n        android:usesCleartextTraffic=\"false\"\n        android:theme=\"@style/YevTheme\">\n",
+        "    <application\n        android:label=\"@string/app_name\"\n        android:icon=\"@mipmap/ic_launcher\"\n        android:roundIcon=\"@mipmap/ic_launcher\"\n        android:hasCode=\"true\"\n        android:extractNativeLibs=\"true\"\n        android:allowBackup=\"false\"\n        android:dataExtractionRules=\"@xml/data_extraction_rules\"\n        android:supportsRtl=\"true\"\n        android:usesCleartextTraffic=\"false\"\n        android:theme=\"@style/YevTheme\">\n",
     );
     // closure44: pure-Java launcher first (no native load):
     // it shows the previous crash reason before YevActivity
@@ -1808,6 +1974,14 @@ pub fn android_template_files(
     push(
         "android/res/values-night/themes.xml".to_string(),
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n    <style name=\"YevTheme\" parent=\"@android:style/Theme.Material.NoActionBar\" />\n</resources>\n"
+            .to_string()
+            .into_bytes(),
+    );
+    // closure66-d: see the manifest note above; the
+    // rules file is the template copy, byte for byte.
+    push(
+        "android/res/xml/data_extraction_rules.xml".to_string(),
+        include_str!("../android/app/res/xml/data_extraction_rules.xml")
             .to_string()
             .into_bytes(),
     );
@@ -2799,7 +2973,7 @@ pub fn check_project(dir: &Path, cfg: &MobileConfig) -> Vec<Finding> {
         push("error", 
             "invalid-application-id",
             format!(
-                "invalid applicationId `{}` (at least two dot-separated segments, each starting with a letter, letters/digits/underscores only)",
+                "invalid applicationId `{}` (at least two dot-separated segments, each starting with a letter, letters/digits/underscores only, no Java reserved word as a segment)",
                 cfg.app_id()
             ),
         );
@@ -2877,26 +3051,46 @@ pub fn check_project(dir: &Path, cfg: &MobileConfig) -> Vec<Finding> {
                 );
             }
         }
-        Some(raw) => {
-            let parts: Vec<&str> = raw.trim().split('.').collect();
-            let valid = (1..=2).contains(&parts.len())
-                && parts
-                    .iter()
-                    .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
-            if !valid {
-                push(
-                    "error",
-                    "invalid-min-ios",
-                    format!("min_ios `{raw}` is not a version like \"15.0\""),
-                );
+        Some(_) => {
+            if let Some(error) = min_ios_error(cfg) {
+                push("error", "invalid-min-ios", error);
             }
+        }
+    }
+    // closure68-d: display name / icon colour were
+    // never checked here either (see the helpers
+    // above ensure_generatable).
+    if let Some(error) = display_name_error(cfg) {
+        push("error", "invalid-display-name", error);
+    }
+    if cfg.has_platform("android") {
+        if let Some(error) = icon_color_error(cfg) {
+            push("error", "invalid-icon-color", error);
         }
     }
 
     // Permissions: known, reasoned, not duplicated.
+    // closure68-d: reasoned duplicates merged at parse
+    // time (aliases included) are recorded on the
+    // config; warn here, where the developer looks.
+    for name in &cfg.duplicate_permissions {
+        push(
+            "warning",
+            "duplicate-permission",
+            format!(
+                "permission `{name}` is declared with a reason more than once; the later reason wins"
+            ),
+        );
+    }
     let mut seen = BTreeSet::new();
     for perm in &cfg.permissions {
-        if !seen.insert(perm.name.clone()) {
+        // closure68-d: keyed on the raw name, so two
+        // aliases of one permission ("mic" +
+        // "microphone") drew no duplicate warning even
+        // though generation dedupes them into one
+        // declaration (closure61-d) -- the second
+        // reason silently never reaches the manifest.
+        if !seen.insert(normalize_permission(&perm.name)) {
             push(
                 "warning",
                 "duplicate-permission",
@@ -3025,6 +3219,17 @@ pub fn check_project(dir: &Path, cfg: &MobileConfig) -> Vec<Finding> {
                     push("error", 
                         "cleartext-traffic-enabled",
                         "android/AndroidManifest.xml sets usesCleartextTraffic=\"true\"; cleartext traffic must stay off".to_string(),
+                    );
+                }
+                // closure66-d: a stale generated manifest
+                // with allowBackup="false" but no
+                // dataExtractionRules still allows
+                // device-to-device transfer on Android
+                // 12+ (some manufacturers).
+                if text.contains("allowBackup=\"false\"") && !text.contains("dataExtractionRules") {
+                    push("warning",
+                        "backup-rules-missing",
+                        "android/AndroidManifest.xml sets allowBackup=\"false\" without dataExtractionRules; device-to-device transfer can still copy app data on Android 12+ -- run `yevc mobile android <dir>`".to_string(),
                     );
                 }
                 let declared: BTreeSet<&str> = dedup_permissions(cfg)
@@ -3204,7 +3409,7 @@ pub fn init_mobile(dir: &Path, options: &InitOptions) -> MResult<InitReport> {
     }
     if !valid_common_id(&options.id) {
         return Err(MobileError::refused(format!(
-            "invalid id `{}`: use reverse-DNS like com.example.app (at least two segments, each starting with a letter, letters/digits/underscores only, so it is valid as both applicationId and BundleIdentifier)",
+            "invalid id `{}`: use reverse-DNS like com.example.app (at least two segments, each starting with a letter, letters/digits/underscores only, no Java reserved word as a segment, so it is valid as both applicationId and BundleIdentifier)",
             options.id
         )));
     }
@@ -3220,6 +3425,21 @@ pub fn init_mobile(dir: &Path, options: &InitOptions) -> MResult<InitReport> {
     }
     if !(21..=35).contains(&options.min_android) {
         return Err(MobileError::io("min_android must be an API level 21-35"));
+    }
+    // closure68-d: init scaffolded min_ios verbatim
+    // with no format check, so `--min-ios banana`
+    // wrote a project generation then refused (now)
+    // or an invalid plist (before). Refuse at init,
+    // like min_android above.
+    {
+        let parts: Vec<&str> = options.min_ios.trim().split('.').collect();
+        let valid = (1..=2).contains(&parts.len())
+            && parts
+                .iter()
+                .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+        if !valid {
+            return Err(MobileError::io("min_ios must be a version like \"15.0\""));
+        }
     }
     let package_name = package_name_for(display_name, &options.id);
 
@@ -3275,6 +3495,7 @@ pub fn init_mobile(dir: &Path, options: &InitOptions) -> MResult<InitReport> {
         icon_color2: String::new(),
         icon_style: String::new(),
         permissions: permissions.clone(),
+        duplicate_permissions: Vec::new(),
         data: vec![
             DataDecl {
                 name: "account_email".to_string(),
@@ -5250,8 +5471,15 @@ pub fn build_android(
             "target_android = {target_sdk} must be between min_android ({min_sdk}) and 35"
         )));
     }
-    if options.version_code < 1 {
-        return Err(MobileError::refused("--version-code must be >= 1"));
+    // closure67-d: only >= 1 was checked, so
+    // --version-code 3000000000 was accepted here and
+    // failed much later in aapt2 ("invalid
+    // android:versionCode") after the whole build.
+    // 2100000000 is the store maximum.
+    if !(1..=2_100_000_000).contains(&options.version_code) {
+        return Err(MobileError::refused(
+            "--version-code must be between 1 and 2100000000",
+        ));
     }
     let version_name = options
         .version_name
@@ -6482,8 +6710,10 @@ fn cmd_mobile_build(args: &[String]) -> ExitCode {
             },
             "--version-code" => match take_value(&mut i) {
                 Some(v) => match v.trim().parse::<u32>() {
-                    Ok(n) if n >= 1 => options.version_code = n,
-                    _ => return usage_error("`mobile build --version-code` needs an integer >= 1"),
+                    Ok(n) if (1..=2_100_000_000).contains(&n) => options.version_code = n,
+                    _ => return usage_error(
+                        "`mobile build --version-code` needs an integer between 1 and 2100000000",
+                    ),
                 },
                 None => return usage_error("`mobile build --version-code` needs a number"),
             },
@@ -6595,6 +6825,15 @@ mod tests {
         assert!(!valid_common_id("com.1example.app"));
         assert!(valid_android_id("com.example.my_app"));
         assert!(valid_ios_id("com.example.my-app"));
+        // closure67-d: a Java reserved segment makes
+        // the generated shim package uncompilable.
+        assert!(!valid_android_id("com.example.class"));
+        assert!(!valid_android_id("com.new.app"));
+        assert!(!valid_android_id("int.example.app"));
+        assert!(!valid_common_id("com.example.true"));
+        // Contextual keywords are legal package segments.
+        assert!(valid_android_id("com.example.record"));
+        assert!(valid_android_id("com.example.var"));
     }
 
     #[test]
@@ -6866,6 +7105,55 @@ mod tests {
         assert!(contract.contains("system_dark: Int"), "{contract}");
         assert!(contract.contains("os_bits & 64"), "{contract}");
         assert!(contract.contains("os_bits & 128"), "{contract}");
+    }
+
+    #[test]
+    fn closure66d_data_extraction_rules() {
+        // allowBackup="false" alone does not stop
+        // device-to-device transfer on Android 12+;
+        // the generated manifest must reference rules
+        // excluding every domain from both sections.
+        let cfg = parse_mobile_config(
+            "[package]\nname = \"app\"\nversion = \"1.0.0\"\nentry = \"src/main.yev\"\n\n[mobile]\nname = \"Notes\"\nid = \"com.example.notes\"\nplatforms = [\"android\"]\nmin_android = 21\n",
+        )
+        .unwrap();
+        let files = android_template_files(&cfg, 1, "1.0.0", None);
+        let get = |rel: &str| {
+            files
+                .iter()
+                .find(|f| f.rel == rel)
+                .map(|f| String::from_utf8_lossy(&f.content).to_string())
+                .unwrap_or_default()
+        };
+        let manifest = get("android/AndroidManifest.xml");
+        assert!(manifest.contains("android:allowBackup=\"false\""));
+        assert!(
+            manifest.contains("android:dataExtractionRules=\"@xml/data_extraction_rules\""),
+            "{manifest}"
+        );
+        let rules = get("android/res/xml/data_extraction_rules.xml");
+        for section in ["<cloud-backup>", "<device-transfer>"] {
+            assert!(rules.contains(section), "{rules}");
+        }
+        for domain in [
+            "root",
+            "file",
+            "database",
+            "sharedpref",
+            "external",
+            "device_root",
+            "device_file",
+            "device_database",
+            "device_sharedpref",
+        ] {
+            assert_eq!(
+                rules
+                    .matches(&format!("<exclude domain=\"{domain}\""))
+                    .count(),
+                2,
+                "{domain} must be excluded in both sections"
+            );
+        }
     }
 
     #[test]
@@ -7168,6 +7456,40 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn closure68d_display_icon_min_ios_validation() {
+        // Blank display name: refused at generation
+        // (was a blank launcher label, no error).
+        let cfg = parse_mobile_config(
+            "[package]\nname = \"x\"\n\n[mobile]\nname = \"   \"\nid = \"com.example.x\"\nplatforms = [\"android\", \"ios\"]\nmin_android = 24\ntarget_android = 34\nmin_ios = \"15.0\"\n",
+        )
+        .unwrap();
+        assert!(ensure_generatable(&cfg, "android").is_err());
+        assert!(ensure_generatable(&cfg, "ios").is_err());
+        // Declared-but-invalid icon colour: refused
+        // (was silently replaced by a derived colour);
+        // a valid one and an absent one pass.
+        let cfg = parse_mobile_config(
+            "[package]\nname = \"x\"\n\n[mobile]\nid = \"com.example.x\"\nplatforms = [\"android\"]\nmin_android = 24\ntarget_android = 34\nicon_color = \"red\"\n",
+        )
+        .unwrap();
+        let err = ensure_generatable(&cfg, "android").unwrap_err();
+        assert!(err.message.contains("icon_color"));
+        let cfg = parse_mobile_config(
+            "[package]\nname = \"x\"\n\n[mobile]\nid = \"com.example.x\"\nplatforms = [\"android\"]\nmin_android = 24\ntarget_android = 34\nicon_color = \"#1565C0\"\n",
+        )
+        .unwrap();
+        assert!(ensure_generatable(&cfg, "android").is_ok());
+        // min_ios garbage: iOS generation refused (was
+        // a plist with MinimumOSVersion "banana").
+        let cfg = parse_mobile_config(
+            "[package]\nname = \"x\"\n\n[mobile]\nid = \"com.example.x\"\nplatforms = [\"ios\"]\nmin_ios = \"banana\"\n\n[mobile.privacy]\nemail = \"account | linked=yes | shared=no | tracking=no\"\n",
+        )
+        .unwrap();
+        let err = ensure_generatable(&cfg, "ios").unwrap_err();
+        assert!(err.message.contains("min_ios"));
     }
 
     #[test]

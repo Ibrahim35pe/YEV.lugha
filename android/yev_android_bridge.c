@@ -54,6 +54,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -126,9 +127,26 @@ static int crash_claim(void) {
 static void crash_release(void) {
     atomic_store(&crash_claimed, 0);
 }
+/* closure68-d: non-spinning claim for normal-context
+ * record maintenance (see crash_clear_stale_record):
+ * if a handler owns the claim, skip rather than wait
+ * and then clear the record it is writing. */
+static int crash_try_claim(void) {
+    int expected = 0;
+    return atomic_compare_exchange_strong(&crash_claimed,
+                                          &expected, 1);
+}
 static volatile sig_atomic_t crash_installed = 0;
 static int crash_fd = -1;
 static char crash_path[1024];
+/* closure68-d: identity (size + mtime) of the crash
+ * record as found at first install in this process,
+ * so the first posted frame can tell a previous
+ * session's undismissed record from one written
+ * during this session (see crash_clear_stale_record). */
+static int crash_snapshot_valid = 0;
+static off_t crash_snapshot_size = -1;
+static struct timespec crash_snapshot_mtime;
 static char crash_altstack[65536];
 static struct sigaction crash_prev[32];
 
@@ -198,6 +216,38 @@ static void crash_clear_record(void) {
         int closed = close(fd);
         (void)closed;
     }
+}
+
+/* closure68-d: an undismissed record was cleared only
+ * by the launcher dialog's Continue button. Entries
+ * that bypass the launcher -- a deep link, a share, a
+ * notification tap, all addressed to YevActivity
+ * directly -- could run the app successfully for
+ * days, and the next icon launch still showed the
+ * old crash as "the app closed last time". Once a
+ * usable frame has posted, startup demonstrably
+ * survived, so a record byte-identical to the one
+ * found at install is stale and is cleared here.
+ * A record written during this session (size/mtime
+ * changed: the Java uncaught handler, which does not
+ * take the native claim) is kept, and the try-claim
+ * keeps a concurrent native handler's record safe:
+ * if it owns the claim, clearing is skipped and the
+ * status quo (launcher dialog) applies. */
+static void crash_clear_stale_record(void) {
+    if (!crash_snapshot_valid || crash_snapshot_size <= 0 ||
+        crash_path[0] == '\0') {
+        return;
+    }
+    if (!crash_try_claim()) return;
+    struct stat st;
+    if (stat(crash_path, &st) == 0 &&
+        st.st_size == crash_snapshot_size &&
+        st.st_mtim.tv_sec == crash_snapshot_mtime.tv_sec &&
+        st.st_mtim.tv_nsec == crash_snapshot_mtime.tv_nsec) {
+        crash_clear_record();
+    }
+    crash_release();
 }
 
 static void crash_signal_handler(int sig, siginfo_t* info,
@@ -275,6 +325,18 @@ static void crash_install(const char* internal) {
     }
     if (crash_fd < 0) {
         crash_fd = open(crash_path, O_WRONLY | O_CREAT, 0600);
+    }
+    if (!crash_installed) {
+        /* closure68-d: snapshot the record this process
+         * inherited (see crash_clear_stale_record).
+         * After the pre-open above, so a first-ever
+         * launch snapshots the empty file it created. */
+        struct stat st;
+        if (stat(crash_path, &st) == 0) {
+            crash_snapshot_size = st.st_size;
+            crash_snapshot_mtime = st.st_mtim;
+            crash_snapshot_valid = 1;
+        }
     }
     if (crash_installed) return;
     crash_installed = 1;
@@ -1484,25 +1546,35 @@ static jobject make_route_pending_intent(JNIEnv* env,
     jstring extra_name = (*env)->NewStringUTF(env, YEV_NOTIF_EXTRA_ROUTE);
     jstring extra_value = (*env)->NewStringUTF(env, route);
     /* Each fluent call returns `this` as a NEW local ref;
-     * discarding it leaks one ref per call. */
-    if (set_action) {
+     * discarding it leaks one ref per call.
+     * closure66-d: clear between fluent calls -- a
+     * throwing setter left the exception pending while
+     * the next JNI call ran, which is undefined (and
+     * aborts under CheckJNI). Track failure so a
+     * half-built intent is refused, not posted. */
+    int fluent_ok = action && extra_name && extra_value &&
+        !jni_clear_exception(env);
+    if (fluent_ok && set_action) {
         (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
             env, intent, set_action, action));
+        fluent_ok = !jni_clear_exception(env);
     }
-    if (put_extra) {
+    if (fluent_ok && put_extra) {
         (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
             env, intent, put_extra, extra_name, extra_value));
+        fluent_ok = !jni_clear_exception(env);
     }
     /* FLAG_ACTIVITY_NEW_TASK | CLEAR_TOP | SINGLE_TOP */
-    if (add_flags) {
+    if (fluent_ok && add_flags) {
         (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
             env, intent, add_flags,
             0x10000000 | 0x04000000 | 0x20000000));
+        fluent_ok = !jni_clear_exception(env);
     }
     (*env)->DeleteLocalRef(env, action);
     (*env)->DeleteLocalRef(env, extra_name);
     (*env)->DeleteLocalRef(env, extra_value);
-    if (jni_clear_exception(env)) {
+    if (!fluent_ok || jni_clear_exception(env)) {
         (*env)->DeleteLocalRef(env, intent);
         return NULL;
     }
@@ -1665,54 +1737,97 @@ static void post_notification(void) {
     jstring category =
         (*env)->NewStringUTF(env, YEV_NOTIF_CATEGORY_REMINDER);
     /* Fluent setters return `this` as a new local ref each;
-     * delete every return or each notification leaks ~10. */
-    if (set_title) (*env)->DeleteLocalRef(env,
-        (*env)->CallObjectMethod(env, builder, set_title, title));
-    if (set_text) (*env)->DeleteLocalRef(env,
-        (*env)->CallObjectMethod(env, builder, set_text, text));
-    if (set_category) (*env)->DeleteLocalRef(env,
-        (*env)->CallObjectMethod(env, builder, set_category, category));
+     * delete every return or each notification leaks ~10.
+     * closure66-d: clear between setters (see
+     * make_route_pending_intent): a throwing setter
+     * left the exception pending across the next JNI
+     * call, and the half-built notification was posted
+     * anyway. Track failure and refuse the post. */
+    int fluent_ok = title && text && category &&
+        !jni_clear_exception(env);
+    if (fluent_ok && set_title) {
+        (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
+            env, builder, set_title, title));
+        fluent_ok = !jni_clear_exception(env);
+    }
+    if (fluent_ok && set_text) {
+        (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
+            env, builder, set_text, text));
+        fluent_ok = !jni_clear_exception(env);
+    }
+    if (fluent_ok && set_category) {
+        (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
+            env, builder, set_category, category));
+        fluent_ok = !jni_clear_exception(env);
+    }
     /* android.R.drawable.ic_dialog_info */
-    if (set_icon) (*env)->DeleteLocalRef(env,
-        (*env)->CallObjectMethod(env, builder, set_icon, 17301659));
-    if (set_auto_cancel) (*env)->DeleteLocalRef(env,
-        (*env)->CallObjectMethod(env, builder, set_auto_cancel, JNI_TRUE));
+    if (fluent_ok && set_icon) {
+        (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
+            env, builder, set_icon, 17301659));
+        fluent_ok = !jni_clear_exception(env);
+    }
+    if (fluent_ok && set_auto_cancel) {
+        (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
+            env, builder, set_auto_cancel, JNI_TRUE));
+        fluent_ok = !jni_clear_exception(env);
+    }
     /* VISIBILITY_PRIVATE: generic on the lock screen. */
-    if (set_visibility) (*env)->DeleteLocalRef(env,
-        (*env)->CallObjectMethod(env, builder, set_visibility, 0));
+    if (fluent_ok && set_visibility) {
+        (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
+            env, builder, set_visibility, 0));
+        fluent_ok = !jni_clear_exception(env);
+    }
     /* PRIORITY_DEFAULT for pre-channel devices. */
-    if (set_priority) (*env)->DeleteLocalRef(env,
-        (*env)->CallObjectMethod(env, builder, set_priority, 0));
-    jobject tap = make_route_pending_intent(
-        env, YEV_NOTIF_ROUTE_OPEN, 3001);
+    if (fluent_ok && set_priority) {
+        (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
+            env, builder, set_priority, 0));
+        fluent_ok = !jni_clear_exception(env);
+    }
+    jobject tap = fluent_ok ? make_route_pending_intent(
+        env, YEV_NOTIF_ROUTE_OPEN, 3001) : NULL;
     if (tap) {
-        if (set_content_intent) (*env)->DeleteLocalRef(env,
-            (*env)->CallObjectMethod(env, builder, set_content_intent,
-                                     tap));
+        if (set_content_intent) {
+            (*env)->DeleteLocalRef(env,
+                (*env)->CallObjectMethod(
+                    env, builder, set_content_intent, tap));
+            fluent_ok = !jni_clear_exception(env);
+        }
         (*env)->DeleteLocalRef(env, tap);
     }
-    jobject open_action = make_route_pending_intent(
-        env, YEV_NOTIF_ROUTE_OPEN, 3002);
+    jobject open_action = fluent_ok
+        ? make_route_pending_intent(
+              env, YEV_NOTIF_ROUTE_OPEN, 3002)
+        : NULL;
     if (open_action) {
         jstring label = (*env)->NewStringUTF(env, "المتبقية");
-        if (add_action) (*env)->DeleteLocalRef(env,
-            (*env)->CallObjectMethod(env, builder, add_action,
-                                     17301659, label, open_action));
+        if (add_action) {
+            (*env)->DeleteLocalRef(env,
+                (*env)->CallObjectMethod(
+                    env, builder, add_action, 17301659,
+                    label, open_action));
+            fluent_ok = !jni_clear_exception(env);
+        }
         (*env)->DeleteLocalRef(env, label);
         (*env)->DeleteLocalRef(env, open_action);
     }
-    jobject done_action = make_route_pending_intent(
-        env, YEV_NOTIF_ROUTE_DONE, 3003);
+    jobject done_action = fluent_ok
+        ? make_route_pending_intent(
+              env, YEV_NOTIF_ROUTE_DONE, 3003)
+        : NULL;
     if (done_action) {
         jstring label = (*env)->NewStringUTF(env, "المنجزة");
-        if (add_action) (*env)->DeleteLocalRef(env,
-            (*env)->CallObjectMethod(env, builder, add_action,
-                                     17301659, label, done_action));
+        if (add_action) {
+            (*env)->DeleteLocalRef(env,
+                (*env)->CallObjectMethod(
+                    env, builder, add_action, 17301659,
+                    label, done_action));
+            fluent_ok = !jni_clear_exception(env);
+        }
         (*env)->DeleteLocalRef(env, label);
         (*env)->DeleteLocalRef(env, done_action);
     }
     jni_clear_exception(env);
-    jobject notification = build
+    jobject notification = (fluent_ok && build)
         ? (*env)->CallObjectMethod(env, builder, build) : NULL;
     (*env)->DeleteLocalRef(env, title);
     (*env)->DeleteLocalRef(env, text);
@@ -1772,6 +1887,13 @@ static void haptic_tick(void) {
     int has_hw = has_vibrator &&
         (*env)->CallBooleanMethod(env, vibrator, has_vibrator) ==
             JNI_TRUE;
+    /* closure66-d: a throwing hasVibrator left the
+     * exception pending while the JNI calls below ran
+     * -- calling most JNI functions with a pending
+     * exception is undefined and can abort the
+     * process. Every other call in this helper clears
+     * after itself; this one did not. */
+    if (jni_clear_exception(env)) has_hw = 0;
     int amplitude_control = 0;
     if (g.activity->sdkVersion >= 26) {
         jmethodID has_amplitude = (*env)->GetMethodID(
@@ -2140,6 +2262,19 @@ static void push_adapter_facts(void) {
             YEV_ADAPTER_BLUETOOTH, YEV_BT_CONNECT,
             g.activity->sdkVersion)) == 0)
         facts |= YEV_FACT_BT_CONNECT_PERM;
+    /* closure67-d: biometric/NFC install-time
+     * permission facts. Capability used to assume
+     * both grants, so an app declaring neither read
+     * READY for sessions the framework then refused.
+     * USE_BIOMETRIC does not exist before API 28,
+     * where the adapter is unsupported anyway and
+     * the check simply reads denied. */
+    if (check_permission(env, yev_adapter_permission(
+            YEV_ADAPTER_BIOMETRIC, 0)) == 0)
+        facts |= YEV_FACT_BIOMETRIC_PERM;
+    if (check_permission(env, yev_adapter_permission(
+            YEV_ADAPTER_NFC, 0)) == 0)
+        facts |= YEV_FACT_NFC_PERM;
     int gles = gles_version_milli(env);
     int tier = yev_gpu_tier_from_facts(gles,
                     (facts & YEV_FACT_VULKAN_HW) ? 11 : 0,
@@ -2469,10 +2604,21 @@ static int secure_exception_outcome(JNIEnv* env) {
     (*env)->ExceptionClear(env);
     int outcome = YEV_OUTCOME_UNAVAILABLE;
     if (thrown) {
-        jclass invalidated = (*env)->FindClass(
-            env,
-            "android/security/keystore/"
-            "KeyPermanentlyInvalidatedException");
+        /* closure68-d: KeyPermanentlyInvalidatedException
+         * is API 23+ (api-versions.xml) and minSdk is
+         * 21: on API 21-22 the FindClass threw
+         * NoClassDefFoundError, and the AEADBadTag
+         * FindClass below then ran with that exception
+         * pending. Secure storage is unavailable below
+         * 23 (see secure_key), so there is no
+         * invalidated-key outcome to name there. */
+        jclass invalidated =
+            (g.activity && g.activity->sdkVersion >= 23)
+                ? (*env)->FindClass(
+                      env,
+                      "android/security/keystore/"
+                      "KeyPermanentlyInvalidatedException")
+                : NULL;
         jclass bad_tag = (*env)->FindClass(
             env, "javax/crypto/AEADBadTagException");
         jni_clear_exception(env);
@@ -2497,6 +2643,15 @@ static int secure_exception_outcome(JNIEnv* env) {
 static jobject secure_key(JNIEnv* env, int* outcome) {
     *outcome = YEV_OUTCOME_UNAVAILABLE;
     if (!env || !g.activity) return NULL;
+    /* closure68-d: AndroidKeyStore AES keys and
+     * KeyGenParameterSpec are API 23+ (api-versions.xml)
+     * and minSdk is 21. Unguarded, a secure backup or
+     * restore on API 21-22 ran a chain of JNI calls
+     * with the FindClass NoClassDefFoundError pending
+     * (the closure66-d exception-discipline class)
+     * before finally reporting unavailable. Name the
+     * truth up front, like the other API-gated paths. */
+    if (g.activity->sdkVersion < 23) return NULL;
     jobject key = NULL;
     jobject keystore = NULL;
     jobject generator = NULL;
@@ -2612,13 +2767,33 @@ static jobject secure_key(JNIEnv* env, int* outcome) {
             (*env)->DeleteLocalRef(env, generator_cls);
             goto done;
         }
-        /* Fluent setters return `this` as new local refs. */
+        /* Fluent setters return `this` as new local refs.
+         * closure66-d: clear between setters (see
+         * make_route_pending_intent) and refuse a
+         * half-configured key spec instead of building
+         * it anyway. */
         (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
             env, builder, set_modes, modes));
-        (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
-            env, builder, set_paddings, paddings));
-        (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
-            env, builder, set_key_size, 256));
+        int fluent_ok = !jni_clear_exception(env);
+        if (fluent_ok) {
+            (*env)->DeleteLocalRef(env,
+                (*env)->CallObjectMethod(
+                    env, builder, set_paddings, paddings));
+            fluent_ok = !jni_clear_exception(env);
+        }
+        if (fluent_ok) {
+            (*env)->DeleteLocalRef(env,
+                (*env)->CallObjectMethod(
+                    env, builder, set_key_size, 256));
+            fluent_ok = !jni_clear_exception(env);
+        }
+        if (!fluent_ok) {
+            (*env)->DeleteLocalRef(env, gcm);
+            (*env)->DeleteLocalRef(env, no_padding);
+            (*env)->DeleteLocalRef(env, spec_builder_cls);
+            (*env)->DeleteLocalRef(env, generator_cls);
+            goto done;
+        }
         if (g.activity->sdkVersion >= 28) {
             jmethodID set_unlocked = (*env)->GetMethodID(
                 env, spec_builder_cls, "setUnlockedDeviceRequired",
@@ -4100,6 +4275,11 @@ static void render_locked(void) {
         snprintf(marker, sizeof(marker), "%s/yev_starting.txt",
                  g.internal_path);
         unlink(marker);
+        /* closure68-d: same proof of survival clears a
+         * previous session's undismissed crash record
+         * when this launch bypassed the launcher dialog
+         * (deep link / share / notification tap). */
+        crash_clear_stale_record();
     }
     crash_first_frame_done = 1;
     crash_set_stage(YEV_STAGE_RUNNING);
@@ -4945,7 +5125,12 @@ void ANativeActivity_onCreate(ANativeActivity* activity, void* saved_state,
         int64_t result = _YEVyev__android__deep__link(g.app, link);
         pthread_mutex_unlock(&g.mutex);
         if (result > 0) cold_flags |= result;
-        LOGI("deep link %s -> %lld", uri, (long long)result);
+        /* closure66-d: the URI itself was logged whole.
+         * A deep link is sender-controlled and can carry
+         * tokens in its query; logcat is readable by
+         * other tooling on the device. The warm path
+         * already logs only the result. */
+        LOGI("deep link -> %lld", (long long)result);
         free(uri);
     }
 

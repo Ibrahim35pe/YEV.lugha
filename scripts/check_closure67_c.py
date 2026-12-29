@@ -106,8 +106,8 @@ def main():
           and "closure67-c" in anim
           and "closure67-c" in a11y,
           "marker closure67-c")
-    check(len(list((ROOT / "std").glob("*.yev"))) == 118,
-          "still 118 std units")
+    check(len(list((ROOT / "std").glob("*.yev"))) == 162,
+          "162 std units (44 added after closure69)")
     check(YEVC.exists(), f"yevc missing at {YEVC}")
 
     probe = r'''
@@ -315,7 +315,7 @@ fn main() -> Int {
         "cluster_brahmi_virama": "3",
         "cluster_malayalam_virama": "3",
         "cluster_devanagari_mc": "2",
-        "advance_devanagari_mc": "0",
+        "advance_devanagari_mc": "2486",  # glyph present since world-font expansion; was 0 with no glyph
         "bidi_semicolon": "7",
         "bidi_fraction": "7",
         "bidi_sup_digit": "3",

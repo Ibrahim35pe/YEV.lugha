@@ -730,8 +730,17 @@ public class YevActivity extends NativeActivity {
                     : getWindow().getDecorView();
                 try {
                     host.announceForAccessibility(text);
-                } catch (IllegalStateException e) {
-                    // Accessibility off: announcement is moot.
+                } catch (RuntimeException e) {
+                    // Accessibility off (IllegalState), or
+                    // closure68-d: the capped text is
+                    // still 512K chars -- over 1 MiB
+                    // parcelled UTF-16, past the binder
+                    // transaction limit -- so the a11y IPC
+                    // itself throws
+                    // TransactionTooLargeException. Only
+                    // IllegalState was caught, so a huge
+                    // announcement crashed the app on the
+                    // main thread instead of going unsaid.
                 }
             }
         });
@@ -1133,6 +1142,25 @@ public class YevActivity extends NativeActivity {
             deliverFileResult(2, OUTCOME_NOT_FOUND, "");
             return;
         }
+        // closure68-d: encode BEFORE opening the
+        // destination. closure52-d moved the text fetch
+        // ahead of the truncating open, but getBytes
+        // still ran after it: an export large enough to
+        // OOM the encode left the user's chosen file
+        // emptied and then reported TOO_BIG -- the
+        // previous export was destroyed by a failure
+        // that touched nothing yet. Encoding first
+        // keeps the old file intact on that path.
+        byte[] bytes;
+        try {
+            bytes = text.getBytes("UTF-8");
+        } catch (OutOfMemoryError e) {
+            deliverFileResult(2, OUTCOME_TOO_BIG, "");
+            return;
+        } catch (java.io.UnsupportedEncodingException e) {
+            deliverFileResult(2, OUTCOME_NOT_FOUND, "");
+            return;
+        }
         OutputStream out = null;
         int outcome = OUTCOME_OK;
         try {
@@ -1142,7 +1170,7 @@ public class YevActivity extends NativeActivity {
                 deliverFileResult(2, OUTCOME_NOT_FOUND, "");
                 return;
             }
-            out.write(text.getBytes("UTF-8"));
+            out.write(bytes);
             out.flush();
         } catch (SecurityException e) {
             outcome = OUTCOME_GRANT_DENIED;
@@ -1152,10 +1180,10 @@ public class YevActivity extends NativeActivity {
             // TOO_BIG; same failure, same name.
             outcome = OUTCOME_TOO_BIG;
         } catch (IOException | RuntimeException e) {
-            // closure58-d: getBytes on a huge export can
-            // OOM; name it instead of killing the process
-            // mid-export (the destination may already be
-            // truncated, but the app survives to say so).
+            // closure58-d: a huge export can OOM; name it
+            // instead of killing the process mid-export.
+            // (closure68-d moved the encode itself ahead
+            // of the truncating open, above.)
             outcome = OUTCOME_NOT_FOUND;
         } finally {
             if (out != null) {
@@ -1298,13 +1326,27 @@ public class YevActivity extends NativeActivity {
                 });
     }
 
-    private int pxToDp(int px) {
+    // closure69-d: ONE density source. The bridge seeds
+    // layout dp from AConfiguration densityDpi; this shim
+    // converted insets/a11y bounds with DisplayMetrics
+    // .density, which can differ after a display-size
+    // change, so insets landed in a different dp space
+    // than the layout they inset. Configuration
+    // .densityDpi is the same fact the bridge reads.
+    private float density() {
+        int dpi = getResources().getConfiguration()
+            .densityDpi;
+        if (dpi > 0 && dpi != Configuration
+                .DENSITY_DPI_UNDEFINED) {
+            return dpi / 160.0f;
+        }
         float density = getResources().getDisplayMetrics()
             .density;
-        if (density <= 0) {
-            density = 1.0f;
-        }
-        return Math.round(px / density);
+        return density > 0 ? density : 1.0f;
+    }
+
+    private int pxToDp(int px) {
+        return Math.round(px / density());
     }
 
     private void pushOsSettings(boolean forceBits) {
@@ -1727,11 +1769,7 @@ public class YevActivity extends NativeActivity {
                     node.children.size(), 1, false));
         }
         // Bounds: YEV dp -> screen px via density + host offset.
-        float density = getResources().getDisplayMetrics()
-            .density;
-        if (density <= 0) {
-            density = 1.0f;
-        }
+        float density = density();
         int left = Math.round(node.x * density);
         int top = Math.round(node.y * density);
         int right = Math.round((node.x + node.w) * density);
