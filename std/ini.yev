@@ -81,13 +81,28 @@ fn ini_is_space(b: Int) -> Bool {
 }
 
 fn ini_trim(s: &String) -> String {
-    var start = 0;
-    while start < s.len() && ini_is_space(s.byte_at(start)) {
-        start = start + 1;
+    // closure66-b: configparser strips Unicode whitespace
+    // (its regexes are Unicode \s), not just ASCII: a
+    // NBSP-padded value, key or section line parsed with
+    // the NBSP kept, so "a =\u{a0}x\u{a0}" stored "\u{a0}x\u{a0}"
+    // and a NBSP-indented "[s]" was an option outside any
+    // section. ini_is_unicode_space is the Python
+    // str.strip() set, defined with the numeric parsers.
+    var start = s.len();
+    var end = 0;
+    var i = 0;
+    while i < s.len() {
+        let (cp, width) = ini_codepoint_at(s, i);
+        if !ini_is_unicode_space(cp) {
+            if start == s.len() {
+                start = i;
+            }
+            end = i + width;
+        }
+        i = i + width;
     }
-    var end = s.len();
-    while end > start && ini_is_space(s.byte_at(end - 1)) {
-        end = end - 1;
+    if start == s.len() {
+        return "";
     }
     return s.slice(start, end);
 }
@@ -264,20 +279,26 @@ fn ini_set(ini: &mut Ini, section: &String, key: &String, value: &String) -> Boo
 }
 
 fn ini_indent_of(line: &String) -> Int {
-    // Column of the first non-blank byte, tabs advancing to the
-    // next multiple of 8 (as Python's expandtabs does).
+    // Column of the first non-blank character, tabs advancing
+    // to the next multiple of 8 (as Python's expandtabs does).
+    // closure66-b: every Unicode whitespace character counts
+    // one column, as configparser's indent level (line length
+    // minus lstrip length, in characters) does -- a NBSP- or
+    // formfeed-indented line continues the previous value
+    // there, where this counted indent 0 and read it as a
+    // new option with the whitespace in its key.
     var col = 0;
     var i = 0;
     while i < line.len() {
-        let b = line.byte_at(i);
-        if b == 32 {
-            col = col + 1;
-        } else if b == 9 {
+        let (cp, width) = ini_codepoint_at(line, i);
+        if cp == 9 {
             col = col + (8 - col % 8);
+        } else if ini_is_unicode_space(cp) {
+            col = col + 1;
         } else {
             return col;
         }
-        i = i + 1;
+        i = i + width;
     }
     return col;
 }
@@ -563,28 +584,161 @@ fn ini_remove_section(ini: &mut Ini, section: &String) -> Bool {
     return true;
 }
 
-fn ini_strip_underscores(t: &String) -> Option<String> {
-    // Python numeric literal underscores: single, between digits.
-    var out = "";
+// Decode the codepoint at s[i] as (codepoint, width); an invalid
+// byte decodes as itself with width 1 (closure65-b helpers).
+fn ini_codepoint_at(s: &String, i: Int) -> (Int, Int) {
+    let b0 = s.byte_at(i);
+    if b0 < 128 {
+        return (b0, 1);
+    }
+    var width = 0;
+    var cp = 0;
+    if b0 >= 194 && b0 <= 223 {
+        width = 2;
+        cp = b0 - 192;
+    } else if b0 >= 224 && b0 <= 239 {
+        width = 3;
+        cp = b0 - 224;
+    } else if b0 >= 240 && b0 <= 244 {
+        width = 4;
+        cp = b0 - 240;
+    } else {
+        return (b0, 1);
+    }
+    if i + width > s.len() {
+        return (b0, 1);
+    }
+    var k = 1;
+    while k < width {
+        let cont = s.byte_at(i + k);
+        if cont < 128 || cont > 191 {
+            return (b0, 1);
+        }
+        cp = cp * 64 + (cont - 128);
+        k = k + 1;
+    }
+    return (cp, width);
+}
+// Decimal-digit value of a codepoint, or -1: every Unicode Nd
+// block (closure65-b), which Python int()/float() -- and so
+// configparser getint/getfloat -- accept, Arabic-Indic and
+// Devanagari included. Blocks are 10 consecutive codepoints.
+fn ini_nd_digit(cp: Int) -> Int {
+    let starts: List<Int> = [
+        48, 1632, 1776, 1984, 2406, 2534, 2662, 2790, 2918, 3046,
+        3174, 3302, 3430, 3558, 3664, 3792, 3872, 4160, 4240, 6112,
+        6160, 6470, 6608, 6784, 6800, 6992, 7088, 7232, 7248, 42528,
+        43216, 43264, 43472, 43504, 43600, 44016, 65296, 66720, 68912,
+        69734, 69872, 69942, 70096, 70384, 70736, 70864, 71248, 71360,
+        71472, 71904, 72016, 72784, 73040, 73120, 73552, 92768, 92864,
+        93008, 120782, 120792, 120802, 120812, 120822, 123200, 123632,
+        124144, 125264, 130032
+    ];
     var i = 0;
-    while i < t.len() {
-        if t.byte_at(i) == 95 {
-            if i == 0 || i + 1 >= t.len()
-                || t.byte_at(i - 1) < 48 || t.byte_at(i - 1) > 57
-                || t.byte_at(i + 1) < 48
-                || t.byte_at(i + 1) > 57 {
-                return Option::None;
-            }
-        } else {
-            out = out + t.slice(i, i + 1);
+    while i < starts.len() {
+        if cp >= starts[i] && cp <= starts[i] + 9 {
+            return cp - starts[i];
         }
         i = i + 1;
+    }
+    return 0 - 1;
+}
+fn ini_is_unicode_space(cp: Int) -> Bool {
+    // Python str.strip() whitespace (closure65-b;
+    // closure66-b adds the \x1c-\x1f separators Python also
+    // strips, which configparser's \s matches too).
+    return (cp >= 9 && cp <= 13) || (cp >= 28 && cp <= 31)
+        || cp == 32 || cp == 133
+        || cp == 160 || cp == 5760
+        || (cp >= 8192 && cp <= 8202) || cp == 8232
+        || cp == 8233 || cp == 8239 || cp == 8287
+        || cp == 12288;
+}
+fn ini_strip_underscores(t: &String) -> Option<String> {
+    // Python numeric literal underscores: single, between digits
+    // (any Nd digit, closure65-b). Bytes are copied with
+    // byte_string: slice(i, i + 1) trapped on Arabic text, so
+    // ini_get_int of a non-numeric Arabic value crashed the
+    // caller instead of returning None.
+    var out = "";
+    var i = 0;
+    var prev_digit = false;
+    while i < t.len() {
+        if t.byte_at(i) == 95 {
+            var next_digit = false;
+            if i + 1 < t.len() {
+                let (cp, width) = ini_codepoint_at(t, i + 1);
+                next_digit = ini_nd_digit(cp) >= 0;
+            }
+            if !prev_digit || !next_digit {
+                return Option::None;
+            }
+            prev_digit = false;
+            i = i + 1;
+        } else {
+            let (cp, width) = ini_codepoint_at(t, i);
+            prev_digit = ini_nd_digit(cp) >= 0;
+            var k = 0;
+            while k < width {
+                out = out + byte_string(t.byte_at(i + k));
+                k = k + 1;
+            }
+            i = i + width;
+        }
+    }
+    return Option::Some(out);
+}
+// Normalise numeric text the way Python int()/float() read it
+// (closure65-b): strip Unicode whitespace, drop underscores
+// between digits, and rewrite Nd digits as ASCII, so "١_٢٣"
+// and a NBSP-padded " 42 " parse like configparser's getint.
+// None only for a misplaced underscore; other junk is left for
+// the caller's grammar check to refuse.
+fn ini_normalize_number(s: &String) -> Option<String> {
+    var stripped = "";
+    match ini_strip_underscores(s) {
+        Some(v) => { stripped = v; },
+        None => { return Option::None; }
+    };
+    var out = "";
+    var i = 0;
+    var started = false;
+    var pending_space = "";
+    while i < stripped.len() {
+        let (cp, width) = ini_codepoint_at(&stripped, i);
+        if ini_is_unicode_space(cp) {
+            if started {
+                var k = 0;
+                while k < width {
+                    pending_space = pending_space
+                        + byte_string(stripped.byte_at(i + k));
+                    k = k + 1;
+                }
+            }
+        } else {
+            if pending_space.len() > 0 {
+                out = out + pending_space;
+                pending_space = "";
+            }
+            started = true;
+            let digit = ini_nd_digit(cp);
+            if digit >= 0 {
+                out = out + byte_string(48 + digit);
+            } else {
+                var k = 0;
+                while k < width {
+                    out = out + byte_string(stripped.byte_at(i + k));
+                    k = k + 1;
+                }
+            }
+        }
+        i = i + width;
     }
     return Option::Some(out);
 }
 fn ini_parse_int_text(s: &String) -> Option<Int> {
-    var t = ini_trim(s);
-    match ini_strip_underscores(&t) {
+    var t = "";
+    match ini_normalize_number(s) {
         Some(v) => { t = v; },
         None => { return Option::None; }
     };
@@ -639,14 +793,14 @@ fn ini_parse_float_text(s: &String) -> Option<Float> {
     // parser (place-value accumulation was off by an ulp on
     // 0.3): underscores between digits are allowed, overflow
     // gives Infinity like float("1e400"), underflow gives 0.
-    var t = ini_trim(s);
-    if t.len() == 0 {
-        return Option::None;
-    }
-    match ini_strip_underscores(&t) {
+    var t = "";
+    match ini_normalize_number(s) {
         Some(v) => { t = v; },
         None => { return Option::None; }
     };
+    if t.len() == 0 {
+        return Option::None;
+    }
     match parse_float(&t) {
         Some(v) => { return Option::Some(v); },
         None => {}
@@ -737,7 +891,9 @@ fn ini_get_bool(ini: &Ini, section: &String, key: &String) -> Option<Bool> {
 }
 
 fn ini_interpolate(ini: &Ini, section: &String, value: &String, depth: Int) -> Option<String> {
-    if depth > 10 {
+    if depth < 0 || depth > 10 {
+        // closure65-b: a negative starting depth never hit
+        // the cap and recursed until the stack gave out.
         return Option::None;
     }
     var pieces: List<String> = [];
@@ -930,7 +1086,9 @@ fn ini_merge(ini: &mut Ini, other: &Ini) -> Int {
 // missing/malformed reference.
 fn ini_interpolate_extended(ini: &Ini, section: &String,
         value: &String, depth: Int) -> Option<String> {
-    if depth > 10 {
+    if depth < 0 || depth > 10 {
+        // closure65-b: a negative starting depth never hit
+        // the cap and recursed until the stack gave out.
         return Option::None;
     }
     var pieces: List<String> = [];
