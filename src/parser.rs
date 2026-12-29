@@ -12796,13 +12796,13 @@ fn derive_names(anns: &[Annotation], target: &str) -> PResult<Vec<String>> {
                     return Err(Diagnostic::new(
                         ann.span,
                         "E205",
-                        "`@derive` needs at least one of Debug, Eq, Clone, Default, Serialize, Deserialize",
+                        "`@derive` needs at least one of Debug, Eq, Clone, Default, Ord, Hash, Serialize, Deserialize",
                     ));
                 }
                 for arg in &ann.args {
                     match arg {
                         AnnArg::Ident(what, aspan)
-                            if ["Debug", "Eq", "Clone", "Default", "Serialize", "Deserialize"].contains(&what.as_str()) =>
+                            if ["Debug", "Eq", "Clone", "Default", "Ord", "Hash", "Serialize", "Deserialize"].contains(&what.as_str()) =>
                         {
                             if names.contains(what) {
                                 return Err(Diagnostic::new(
@@ -12818,7 +12818,7 @@ fn derive_names(anns: &[Annotation], target: &str) -> PResult<Vec<String>> {
                                 *aspan,
                                 "E205",
                                 format!(
-                                    "unknown derive `{what}`; supported derives are Debug, Eq, Clone, Default, Serialize, Deserialize"
+                                    "unknown derive `{what}`; supported derives are Debug, Eq, Clone, Default, Ord, Hash, Serialize, Deserialize"
                                 ),
                             ))
                         }
@@ -13552,6 +13552,725 @@ fn eq_value(
             ))
         }
         _ => Err(derive_unsupported(span, "Eq", what, ty)),
+    }
+}
+
+// ---- derive(Ord) / derive(Hash) (closure68-a) ----
+// `@derive(Ord)` generates `cmp(self: &Self, other: &Self)
+// -> Int` (-1/0/1, lexicographic in declaration order;
+// enum variants order by declaration, Option None < Some,
+// Result Ok < Err, lists lexicographic then by length,
+// Float total order with NaN greatest and -0.0 == +0.0,
+// Bool false < true). `@derive(Hash)` generates
+// `hash(self: &Self) -> Int`, a bounded modular mix
+// (modulus 1000000007, seed 17, factor 31, the same mix
+// std/collections Hashable uses) folded over the fields /
+// variant index + payload, so equal values (by the Eq
+// derive) hash equally; the value is not stable across
+// versions and must not be persisted or used for security.
+// The method names are `cmp`/`hash`, not the
+// std/collections trait names `compare`/`hash_value`
+// (Comparable returns its Ordering enum, which core code
+// cannot name); a user who imports std/collections can
+// bridge in one line per trait. Lazy cache fields are
+// derived state, not data, and are skipped (as Serialize
+// skips them), so cmp/hash never depend on cache state.
+
+pub(crate) fn ord_int(v: i64, span: Span) -> Expr {
+    ex(ExprKind::Int(v), span)
+}
+fn ord_bin(op: BinOp, a: Expr, b: Expr, span: Span) -> Expr {
+    ex(ExprKind::Binary(op, Box::new(a), Box::new(b)), span)
+}
+fn ord_if(cond: Expr, then: Expr, els: Expr, span: Span) -> Expr {
+    let block = |e: Expr| Block {
+        stmts: Vec::new(),
+        tail: Some(Box::new(e)),
+        span,
+    };
+    ex(ExprKind::If(Box::new(cond), block(then), block(els)), span)
+}
+fn ord_block(stmts: Vec<Stmt>, tail: Expr, span: Span) -> Expr {
+    ex(
+        ExprKind::Block(Block {
+            stmts,
+            tail: Some(Box::new(tail)),
+            span,
+        }),
+        span,
+    )
+}
+fn ord_let(name: &str, mutable: bool, value: Expr, span: Span) -> Stmt {
+    Stmt::Let {
+        name: name.to_string(),
+        span,
+        mutable,
+        ty: None,
+        value,
+    }
+}
+fn ord_assign(name: &str, value: Expr, span: Span) -> Stmt {
+    Stmt::Assign {
+        place: name_ex(name, span),
+        value,
+        span,
+        compound: None,
+    }
+}
+
+/// Bounded hash mix: `(h * 31 + norm(x)) % 1000000007`
+/// where norm maps x into [0, modulus). Both operands are
+/// bound once, so neither is duplicated.
+fn hash_mix(h: Expr, x: Expr, span: Span, depth: usize) -> Expr {
+    let hh = format!("$hh{depth}");
+    let hx = format!("$hx{depth}");
+    let modulus = || ord_int(1000000007, span);
+    let norm = ord_bin(
+        BinOp::Mod,
+        ord_bin(
+            BinOp::Add,
+            ord_bin(BinOp::Mod, name_ex(&hx, span), modulus(), span),
+            modulus(),
+            span,
+        ),
+        modulus(),
+        span,
+    );
+    ord_block(
+        vec![ord_let(&hh, false, h, span), ord_let(&hx, false, x, span)],
+        ord_bin(
+            BinOp::Mod,
+            ord_bin(
+                BinOp::Add,
+                ord_bin(BinOp::Mul, name_ex(&hh, span), ord_int(31, span), span),
+                norm,
+                span,
+            ),
+            modulus(),
+            span,
+        ),
+        span,
+    )
+}
+
+/// Lexicographic chain of cmp expressions: the first
+/// non-zero decides; empty chain is 0.
+pub(crate) fn cmp_chain(cmps: Vec<Expr>, span: Span, depth: usize) -> Expr {
+    if cmps.is_empty() {
+        return ord_int(0, span);
+    }
+    let c = format!("$c{depth}");
+    let mut stmts = vec![ord_let(&c, true, ord_int(0, span), span)];
+    for cmp in cmps {
+        stmts.push(Stmt::If {
+            cond: ord_bin(BinOp::Eq, name_ex(&c, span), ord_int(0, span), span),
+            then: Block {
+                stmts: vec![ord_assign(&c, cmp, span)],
+                tail: None,
+                span,
+            },
+            els: None,
+            span,
+        });
+    }
+    ord_block(stmts, name_ex(&c, span), span)
+}
+
+/// Fold hash parts over the seed 17 with hash_mix.
+pub(crate) fn hash_fold(parts: Vec<Expr>, span: Span, depth: usize) -> Expr {
+    parts.into_iter().fold(ord_int(17, span), |acc, part| {
+        hash_mix(acc, part, span, depth)
+    })
+}
+
+/// Expression comparing `a` and `b` (both of type `ty`)
+/// for `@derive(Ord)`: -1, 0 or 1. Both must be pure
+/// place expressions.
+pub(crate) fn cmp_value(
+    a: Expr,
+    b: Expr,
+    ty: &TypeExpr,
+    span: Span,
+    what: &str,
+    depth: usize,
+) -> PResult<Expr> {
+    if is_dyn(ty) {
+        return Err(derive_unsupported(span, "Ord", what, ty));
+    }
+    if let Some((inner, _)) = array_parts(ty) {
+        let list_ty = TypeExpr::List(Box::new(inner.clone()), span);
+        return cmp_value(a, b, &list_ty, span, what, depth);
+    }
+    let a_name = format!("$a{depth}");
+    let b_name = format!("$b{depth}");
+    match ty {
+        TypeExpr::Named(n, _)
+            if [
+                "Int", "Int8", "Int16", "Int32", "Int64", "Byte", "UInt8", "UInt16", "UInt32",
+                "UInt64", "Int128", "UInt128", "Char", "String",
+            ]
+            .contains(&n.as_str()) =>
+        {
+            Ok(ord_if(
+                ord_bin(BinOp::Lt, a.clone(), b.clone(), span),
+                ord_int(-1, span),
+                ord_if(
+                    ord_bin(BinOp::Gt, a, b, span),
+                    ord_int(1, span),
+                    ord_int(0, span),
+                    span,
+                ),
+                span,
+            ))
+        }
+        TypeExpr::Named(n, _)
+            if ["Float", "Float16", "Float32", "Float64"].contains(&n.as_str()) =>
+        {
+            // Total order (the Comparable Float rule):
+            // NaN greatest, -0.0 == +0.0.
+            let a_nan = ord_bin(BinOp::NotEq, a.clone(), a.clone(), span);
+            let b_nan = ord_bin(BinOp::NotEq, b.clone(), b.clone(), span);
+            Ok(ord_if(
+                a_nan,
+                ord_if(b_nan.clone(), ord_int(0, span), ord_int(1, span), span),
+                ord_if(
+                    b_nan,
+                    ord_int(-1, span),
+                    ord_if(
+                        ord_bin(BinOp::Lt, a.clone(), b.clone(), span),
+                        ord_int(-1, span),
+                        ord_if(
+                            ord_bin(BinOp::Gt, a, b, span),
+                            ord_int(1, span),
+                            ord_int(0, span),
+                            span,
+                        ),
+                        span,
+                    ),
+                    span,
+                ),
+                span,
+            ))
+        }
+        TypeExpr::Named(n, _) if n == "Bool" => Ok(ord_if(
+            ord_bin(BinOp::Eq, a.clone(), b, span),
+            ord_int(0, span),
+            ord_if(a, ord_int(1, span), ord_int(-1, span), span),
+            span,
+        )),
+        TypeExpr::Named(n, _) if n == "Unit" => Ok(ord_int(0, span)),
+        TypeExpr::Named(_, _) | TypeExpr::Generic(_, _, _) => Ok(method_ex(
+            a,
+            "cmp",
+            vec![ex(ExprKind::Unary(UnOp::Ref, Box::new(b)), span)],
+            span,
+        )),
+        TypeExpr::Option(inner, _) => {
+            let inner_cmp = cmp_value(
+                name_ex(&a_name, span),
+                name_ex(&b_name, span),
+                inner,
+                span,
+                what,
+                depth + 1,
+            )?;
+            let arm = |variant: &str, binds: Vec<Pattern>, body: Expr| Arm {
+                pattern: Pattern::Variant(variant.to_string(), binds),
+                guard: None,
+                body: ArmBody::Expr(body),
+                span,
+            };
+            let some_arm = ex(
+                ExprKind::Match(
+                    Box::new(b.clone()),
+                    vec![
+                        arm("Some", Pattern::bindings(vec![b_name.clone()]), inner_cmp),
+                        arm("None", Vec::new(), ord_int(1, span)),
+                    ],
+                ),
+                span,
+            );
+            let none_arm = ex(
+                ExprKind::Match(
+                    Box::new(b),
+                    vec![
+                        arm("Some", vec![Pattern::Wildcard], ord_int(-1, span)),
+                        arm("None", Vec::new(), ord_int(0, span)),
+                    ],
+                ),
+                span,
+            );
+            Ok(ex(
+                ExprKind::Match(
+                    Box::new(a),
+                    vec![
+                        arm("Some", Pattern::bindings(vec![a_name]), some_arm),
+                        arm("None", Vec::new(), none_arm),
+                    ],
+                ),
+                span,
+            ))
+        }
+        TypeExpr::Result(ok, err, _) => {
+            let ok_cmp = cmp_value(
+                name_ex(&a_name, span),
+                name_ex(&b_name, span),
+                ok,
+                span,
+                what,
+                depth + 1,
+            )?;
+            let err_cmp = cmp_value(
+                name_ex(&a_name, span),
+                name_ex(&b_name, span),
+                err,
+                span,
+                what,
+                depth + 1,
+            )?;
+            let arm = |variant: &str, binds: Vec<Pattern>, body: Expr| Arm {
+                pattern: Pattern::Variant(variant.to_string(), binds),
+                guard: None,
+                body: ArmBody::Expr(body),
+                span,
+            };
+            // Ok orders before Err (declaration order).
+            let ok_arm = ex(
+                ExprKind::Match(
+                    Box::new(b.clone()),
+                    vec![
+                        arm("Ok", Pattern::bindings(vec![b_name.clone()]), ok_cmp),
+                        arm("Err", vec![Pattern::Wildcard], ord_int(-1, span)),
+                    ],
+                ),
+                span,
+            );
+            let err_arm = ex(
+                ExprKind::Match(
+                    Box::new(b),
+                    vec![
+                        arm("Ok", vec![Pattern::Wildcard], ord_int(1, span)),
+                        arm("Err", Pattern::bindings(vec![b_name]), err_cmp),
+                    ],
+                ),
+                span,
+            );
+            Ok(ex(
+                ExprKind::Match(
+                    Box::new(a),
+                    vec![
+                        arm("Ok", Pattern::bindings(vec![a_name.clone()]), ok_arm),
+                        arm("Err", Pattern::bindings(vec![a_name]), err_arm),
+                    ],
+                ),
+                span,
+            ))
+        }
+        TypeExpr::List(inner, _) => {
+            let c = format!("$c{depth}");
+            let i = format!("$i{depth}");
+            let elem = cmp_value(
+                ex(
+                    ExprKind::Index(Box::new(a.clone()), Box::new(name_ex(&i, span))),
+                    span,
+                ),
+                ex(
+                    ExprKind::Index(Box::new(b.clone()), Box::new(name_ex(&i, span))),
+                    span,
+                ),
+                inner,
+                span,
+                what,
+                depth + 1,
+            )?;
+            let cond = ord_bin(
+                BinOp::And,
+                ord_bin(
+                    BinOp::And,
+                    ord_bin(BinOp::Eq, name_ex(&c, span), ord_int(0, span), span),
+                    ord_bin(
+                        BinOp::Lt,
+                        name_ex(&i, span),
+                        method_ex(a.clone(), "len", Vec::new(), span),
+                        span,
+                    ),
+                    span,
+                ),
+                ord_bin(
+                    BinOp::Lt,
+                    name_ex(&i, span),
+                    method_ex(b.clone(), "len", Vec::new(), span),
+                    span,
+                ),
+                span,
+            );
+            let tail = ord_if(
+                ord_bin(BinOp::NotEq, name_ex(&c, span), ord_int(0, span), span),
+                name_ex(&c, span),
+                ord_if(
+                    ord_bin(
+                        BinOp::Lt,
+                        method_ex(a.clone(), "len", Vec::new(), span),
+                        method_ex(b.clone(), "len", Vec::new(), span),
+                        span,
+                    ),
+                    ord_int(-1, span),
+                    ord_if(
+                        ord_bin(
+                            BinOp::Gt,
+                            method_ex(a, "len", Vec::new(), span),
+                            method_ex(b, "len", Vec::new(), span),
+                            span,
+                        ),
+                        ord_int(1, span),
+                        ord_int(0, span),
+                        span,
+                    ),
+                    span,
+                ),
+                span,
+            );
+            Ok(ord_block(
+                vec![
+                    ord_let(&c, true, ord_int(0, span), span),
+                    ord_let(&i, true, ord_int(0, span), span),
+                    Stmt::While {
+                        is_loop: false,
+                        invariants: Vec::new(),
+                        variant: None,
+                        label: None,
+                        cond,
+                        body: Block {
+                            stmts: vec![
+                                ord_assign(&c, elem, span),
+                                Stmt::Assign {
+                                    place: name_ex(&i, span),
+                                    value: ord_int(1, span),
+                                    span,
+                                    compound: Some(BinOp::Add),
+                                },
+                            ],
+                            tail: None,
+                            span,
+                        },
+                        span,
+                    },
+                ],
+                tail,
+                span,
+            ))
+        }
+        TypeExpr::Tuple(elems, _) => {
+            let mut cmps = Vec::new();
+            for (i, elem_ty) in elems.iter().enumerate() {
+                cmps.push(cmp_value(
+                    field_ex(a.clone(), &i.to_string(), span),
+                    field_ex(b.clone(), &i.to_string(), span),
+                    elem_ty,
+                    span,
+                    what,
+                    depth + 1,
+                )?);
+            }
+            Ok(cmp_chain(cmps, span, depth))
+        }
+        _ => Err(derive_unsupported(span, "Ord", what, ty)),
+    }
+}
+
+/// Expression hashing `value` (of type `ty`) for
+/// `@derive(Hash)`. `value` must be a pure place
+/// expression.
+pub(crate) fn hash_value(
+    value: Expr,
+    ty: &TypeExpr,
+    span: Span,
+    what: &str,
+    depth: usize,
+) -> PResult<Expr> {
+    if is_dyn(ty) {
+        return Err(derive_unsupported(span, "Hash", what, ty));
+    }
+    if let Some((inner, _)) = array_parts(ty) {
+        let list_ty = TypeExpr::List(Box::new(inner.clone()), span);
+        return hash_value(value, &list_ty, span, what, depth);
+    }
+    let v_name = format!("$v{depth}");
+    match ty {
+        TypeExpr::Named(n, _)
+            if [
+                "Int8", "Int16", "Int32", "Byte", "UInt8", "UInt16", "UInt32", "Char",
+            ]
+            .contains(&n.as_str()) =>
+        {
+            // Fits Int, so toInt cannot overflow.
+            Ok(hash_mix(
+                ord_int(17, span),
+                call_ex(name_ex("toInt", span), vec![value], span),
+                span,
+                depth,
+            ))
+        }
+        TypeExpr::Named(n, _)
+            if ["Int", "Int64", "UInt64", "Int128", "UInt128"].contains(&n.as_str()) =>
+        {
+            // Reduce modulo the hash modulus in the
+            // value's own type first: toInt of a wide
+            // value would overflow-panic.
+            let modulus = match n.as_str() {
+                "UInt64" => ex(ExprKind::Num(NumValue::UInt64(1000000007)), span),
+                "Int128" => ex(ExprKind::Num(NumValue::Int128(1000000007)), span),
+                "UInt128" => ex(ExprKind::Num(NumValue::UInt128(1000000007)), span),
+                _ => ord_int(1000000007, span),
+            };
+            let reduced = ord_bin(BinOp::Mod, value, modulus, span);
+            let as_int = if n == "Int" || n == "Int64" {
+                reduced
+            } else {
+                call_ex(name_ex("toInt", span), vec![reduced], span)
+            };
+            Ok(hash_mix(ord_int(17, span), as_int, span, depth))
+        }
+        TypeExpr::Named(n, _)
+            if ["Float", "Float16", "Float32", "Float64"].contains(&n.as_str()) =>
+        {
+            // Equal floats hash equally: -0.0 and +0.0
+            // both hash as 0; NaN (never equal) gets a
+            // fixed value.
+            let fv = format!("$fv{depth}");
+            let as_float = if n == "Float" || n == "Float64" {
+                value
+            } else {
+                call_ex(name_ex("toFloat", span), vec![value], span)
+            };
+            let body = ord_if(
+                ord_bin(BinOp::NotEq, name_ex(&fv, span), name_ex(&fv, span), span),
+                hash_mix(ord_int(17, span), ord_int(987654321, span), span, depth),
+                ord_if(
+                    ord_bin(
+                        BinOp::Eq,
+                        name_ex(&fv, span),
+                        ex(ExprKind::Float(0.0), span),
+                        span,
+                    ),
+                    hash_mix(ord_int(17, span), ord_int(0, span), span, depth),
+                    hash_mix(
+                        ord_int(17, span),
+                        call_ex(name_ex("float_bits", span), vec![name_ex(&fv, span)], span),
+                        span,
+                        depth,
+                    ),
+                    span,
+                ),
+                span,
+            );
+            Ok(ord_block(
+                vec![ord_let(&fv, false, as_float, span)],
+                body,
+                span,
+            ))
+        }
+        TypeExpr::Named(n, _) if n == "Bool" => Ok(ord_if(
+            value,
+            ord_int(1231, span),
+            ord_int(1237, span),
+            span,
+        )),
+        TypeExpr::Named(n, _) if n == "Unit" => {
+            Ok(hash_mix(ord_int(17, span), ord_int(0, span), span, depth))
+        }
+        TypeExpr::Named(n, _) if n == "String" => {
+            let h = format!("$h{depth}");
+            let i = format!("$i{depth}");
+            let seed = ord_bin(
+                BinOp::Mod,
+                ord_int(2166136261, span),
+                ord_int(1000000007, span),
+                span,
+            );
+            let byte = method_ex(value.clone(), "byte_at", vec![name_ex(&i, span)], span);
+            Ok(ord_block(
+                vec![
+                    ord_let(&h, true, seed, span),
+                    ord_let(&i, true, ord_int(0, span), span),
+                    Stmt::While {
+                        is_loop: false,
+                        invariants: Vec::new(),
+                        variant: None,
+                        label: None,
+                        cond: ord_bin(
+                            BinOp::Lt,
+                            name_ex(&i, span),
+                            method_ex(value, "len", Vec::new(), span),
+                            span,
+                        ),
+                        body: Block {
+                            stmts: vec![
+                                ord_assign(
+                                    &h,
+                                    hash_mix(name_ex(&h, span), byte, span, depth + 1),
+                                    span,
+                                ),
+                                Stmt::Assign {
+                                    place: name_ex(&i, span),
+                                    value: ord_int(1, span),
+                                    span,
+                                    compound: Some(BinOp::Add),
+                                },
+                            ],
+                            tail: None,
+                            span,
+                        },
+                        span,
+                    },
+                ],
+                name_ex(&h, span),
+                span,
+            ))
+        }
+        TypeExpr::Named(_, _) | TypeExpr::Generic(_, _, _) => {
+            Ok(method_ex(value, "hash", Vec::new(), span))
+        }
+        TypeExpr::Option(inner, _) => {
+            let inner_hash = hash_value(name_ex(&v_name, span), inner, span, what, depth + 1)?;
+            Ok(ex(
+                ExprKind::Match(
+                    Box::new(value),
+                    vec![
+                        Arm {
+                            pattern: Pattern::Variant(
+                                "Some".to_string(),
+                                Pattern::bindings(vec![v_name]),
+                            ),
+                            guard: None,
+                            body: ArmBody::Expr(hash_fold(
+                                vec![ord_int(1, span), inner_hash],
+                                span,
+                                depth,
+                            )),
+                            span,
+                        },
+                        Arm {
+                            pattern: Pattern::Variant("None".to_string(), Vec::new()),
+                            guard: None,
+                            body: ArmBody::Expr(hash_fold(vec![ord_int(0, span)], span, depth)),
+                            span,
+                        },
+                    ],
+                ),
+                span,
+            ))
+        }
+        TypeExpr::Result(ok, err, _) => {
+            let ok_hash = hash_value(name_ex(&v_name, span), ok, span, what, depth + 1)?;
+            let err_hash = hash_value(name_ex(&v_name, span), err, span, what, depth + 1)?;
+            Ok(ex(
+                ExprKind::Match(
+                    Box::new(value),
+                    vec![
+                        Arm {
+                            pattern: Pattern::Variant(
+                                "Ok".to_string(),
+                                Pattern::bindings(vec![v_name.clone()]),
+                            ),
+                            guard: None,
+                            body: ArmBody::Expr(hash_fold(
+                                vec![ord_int(0, span), ok_hash],
+                                span,
+                                depth,
+                            )),
+                            span,
+                        },
+                        Arm {
+                            pattern: Pattern::Variant(
+                                "Err".to_string(),
+                                Pattern::bindings(vec![v_name]),
+                            ),
+                            guard: None,
+                            body: ArmBody::Expr(hash_fold(
+                                vec![ord_int(1, span), err_hash],
+                                span,
+                                depth,
+                            )),
+                            span,
+                        },
+                    ],
+                ),
+                span,
+            ))
+        }
+        TypeExpr::List(inner, _) => {
+            let h = format!("$h{depth}");
+            let i = format!("$i{depth}");
+            let elem = hash_value(
+                ex(
+                    ExprKind::Index(Box::new(value.clone()), Box::new(name_ex(&i, span))),
+                    span,
+                ),
+                inner,
+                span,
+                what,
+                depth + 1,
+            )?;
+            let seed = hash_mix(
+                ord_int(17, span),
+                method_ex(value.clone(), "len", Vec::new(), span),
+                span,
+                depth,
+            );
+            Ok(ord_block(
+                vec![
+                    ord_let(&h, true, seed, span),
+                    ord_let(&i, true, ord_int(0, span), span),
+                    Stmt::While {
+                        is_loop: false,
+                        invariants: Vec::new(),
+                        variant: None,
+                        label: None,
+                        cond: ord_bin(
+                            BinOp::Lt,
+                            name_ex(&i, span),
+                            method_ex(value, "len", Vec::new(), span),
+                            span,
+                        ),
+                        body: Block {
+                            stmts: vec![
+                                ord_assign(
+                                    &h,
+                                    hash_mix(name_ex(&h, span), elem, span, depth + 1),
+                                    span,
+                                ),
+                                Stmt::Assign {
+                                    place: name_ex(&i, span),
+                                    value: ord_int(1, span),
+                                    span,
+                                    compound: Some(BinOp::Add),
+                                },
+                            ],
+                            tail: None,
+                            span,
+                        },
+                        span,
+                    },
+                ],
+                name_ex(&h, span),
+                span,
+            ))
+        }
+        TypeExpr::Tuple(elems, _) => {
+            let mut parts = Vec::new();
+            for (i, elem_ty) in elems.iter().enumerate() {
+                parts.push(hash_value(
+                    field_ex(value.clone(), &i.to_string(), span),
+                    elem_ty,
+                    span,
+                    what,
+                    depth + 1,
+                )?);
+            }
+            Ok(hash_fold(parts, span, depth))
+        }
+        _ => Err(derive_unsupported(span, "Hash", what, ty)),
     }
 }
 
@@ -15520,6 +16239,54 @@ fn derive_items_struct(decl: &StructDecl, anns: &[Annotation]) -> PResult<Vec<It
                     span,
                 ));
             }
+            "Ord" => {
+                let mut cmps = Vec::new();
+                for (fname, fty, _) in &decl.fields {
+                    if fname.starts_with("$lazy$") {
+                        continue;
+                    }
+                    cmps.push(cmp_value(
+                        field_ex(name_ex("self", span), fname, span),
+                        field_ex(name_ex("other", span), fname, span),
+                        fty,
+                        span,
+                        &format!("field `{fname}`"),
+                        0,
+                    )?);
+                }
+                methods.push(derive_method(
+                    "cmp",
+                    vec![
+                        ("self".to_string(), self_ref_ty(span), span),
+                        ("other".to_string(), self_ref_ty(span), span),
+                    ],
+                    named_ty("Int", span),
+                    cmp_chain(cmps, span, 0),
+                    span,
+                ));
+            }
+            "Hash" => {
+                let mut parts = Vec::new();
+                for (fname, fty, _) in &decl.fields {
+                    if fname.starts_with("$lazy$") {
+                        continue;
+                    }
+                    parts.push(hash_value(
+                        field_ex(name_ex("self", span), fname, span),
+                        fty,
+                        span,
+                        &format!("field `{fname}`"),
+                        0,
+                    )?);
+                }
+                methods.push(derive_method(
+                    "hash",
+                    vec![("self".to_string(), self_ref_ty(span), span)],
+                    named_ty("Int", span),
+                    hash_fold(parts, span, 0),
+                    span,
+                ));
+            }
             "Default" => {
                 let mut fields = Vec::new();
                 for (fname, fty, _) in &decl.fields {
@@ -15718,6 +16485,94 @@ fn derive_items_enum(decl: &EnumDecl, anns: &[Annotation]) -> PResult<Vec<Item>>
                     "clone",
                     vec![("self".to_string(), self_ref_ty(span), span)],
                     named_ty("Self", span),
+                    ex(ExprKind::Match(Box::new(name_ex("self", span)), arms), span),
+                    span,
+                ));
+            }
+            "Ord" => {
+                // Variant declaration order first, then
+                // payload lexicographic: the full matrix
+                // of self/other variants.
+                let mut arms = Vec::new();
+                for (idx, (vname, payload, _)) in decl.variants.iter().enumerate() {
+                    let binds = bindings(payload, "a");
+                    let mut inner_arms = Vec::new();
+                    for (oidx, (oname, opayload, _)) in decl.variants.iter().enumerate() {
+                        let body = if oidx == idx {
+                            let mut cmps = Vec::new();
+                            for (i, pty) in payload.iter().enumerate() {
+                                cmps.push(cmp_value(
+                                    name_ex(&format!("$a{i}"), span),
+                                    name_ex(&format!("$b{i}"), span),
+                                    pty,
+                                    span,
+                                    &format!("variant `{vname}` payload"),
+                                    0,
+                                )?);
+                            }
+                            cmp_chain(cmps, span, 0)
+                        } else if idx < oidx {
+                            ord_int(-1, span)
+                        } else {
+                            ord_int(1, span)
+                        };
+                        inner_arms.push(Arm {
+                            pattern: Pattern::Variant(
+                                oname.clone(),
+                                Pattern::bindings(bindings(opayload, "b")),
+                            ),
+                            guard: None,
+                            body: ArmBody::Expr(body),
+                            span,
+                        });
+                    }
+                    let inner = ex(
+                        ExprKind::Match(Box::new(name_ex("other", span)), inner_arms),
+                        span,
+                    );
+                    arms.push(Arm {
+                        pattern: Pattern::Variant(vname.clone(), Pattern::bindings(binds)),
+                        guard: None,
+                        body: ArmBody::Expr(inner),
+                        span,
+                    });
+                }
+                methods.push(derive_method(
+                    "cmp",
+                    vec![
+                        ("self".to_string(), self_ref_ty(span), span),
+                        ("other".to_string(), self_ref_ty(span), span),
+                    ],
+                    named_ty("Int", span),
+                    ex(ExprKind::Match(Box::new(name_ex("self", span)), arms), span),
+                    span,
+                ));
+            }
+            "Hash" => {
+                let mut arms = Vec::new();
+                for (idx, (vname, payload, _)) in decl.variants.iter().enumerate() {
+                    let binds = bindings(payload, "v");
+                    let mut parts = vec![ord_int(idx as i64, span)];
+                    for (i, pty) in payload.iter().enumerate() {
+                        parts.push(hash_value(
+                            name_ex(&format!("$v{i}"), span),
+                            pty,
+                            span,
+                            &format!("variant `{vname}` payload"),
+                            0,
+                        )?);
+                    }
+                    arms.push(Arm {
+                        pattern: Pattern::Variant(vname.clone(), Pattern::bindings(binds)),
+                        guard: None,
+                        body: ArmBody::Expr(hash_fold(parts, span, 0)),
+                        span,
+                    });
+                }
+                methods.push(derive_method(
+                    "hash",
+                    vec![("self".to_string(), self_ref_ty(span), span)],
+                    named_ty("Int", span),
                     ex(ExprKind::Match(Box::new(name_ex("self", span)), arms), span),
                     span,
                 ));
@@ -18748,7 +19603,7 @@ mod tests {
             "fn main() -> Int { return nope!(1); }",
             "macro m(x) => m!(x); fn main() -> Int { return m!(1); }",
             "fn f(a: Int) -> Int { return a; } fn main() -> Int { return f(b: 1); }",
-            "@derive(Hash) struct P { x: Int } fn main() -> Int { return 0; }",
+            "@derive(Bogus) struct P { x: Int } fn main() -> Int { return 0; }", // closure68-a: Hash is a supported derive now
             "fn main() -> Int { return field_count!(Nope); }",
         ] {
             let err = Parser::new(lex(src).unwrap()).parse_program().unwrap_err();

@@ -109,6 +109,12 @@ pub struct MobileConfig {
     /// Empty = derived deterministically from the app name.
     pub icon_color: String,
     pub permissions: Vec<Permission>,
+    /// closure68-d: normalized permission names declared
+    /// with a reason more than once (aliases included:
+    /// "mic" + "microphone"). Parsing merges them and
+    /// the later reason wins; check names the duplicate
+    /// instead of letting one reason silently vanish.
+    pub duplicate_permissions: Vec<String>,
     pub data: Vec<DataDecl>,
     pub has_mobile_section: bool,
     pub has_privacy_section: bool,
@@ -648,6 +654,14 @@ fn upsert_permission(cfg: &mut MobileConfig, name: &str, reason: &str) {
     let name = normalize_permission(name);
     if let Some(existing) = cfg.permissions.iter_mut().find(|p| p.name == name) {
         if !reason.trim().is_empty() {
+            // closure68-d: a second reasoned declaration
+            // (alias or repeat) overwrote the first
+            // reason silently; record it for check. The
+            // array-form + table-form merge (empty reason
+            // first) is the intended path, not a dup.
+            if !existing.reason.trim().is_empty() && !cfg.duplicate_permissions.contains(&name) {
+                cfg.duplicate_permissions.push(name.clone());
+            }
             existing.reason = reason.to_string();
         }
     } else {
@@ -930,6 +944,66 @@ fn check_background_location<'a>(names: impl Iterator<Item = &'a str>) -> MResul
     Ok(())
 }
 
+/// closure68-d: `mobile init` validates the display
+/// name (non-empty, at most 64 chars, no controls),
+/// but a hand-edited yev.toml bypassed it entirely:
+/// name = "   " generated a blank launcher label,
+/// notification title and accessibility host name
+/// with no error anywhere, and an unbounded name was
+/// spliced whole into the manifest comment, strings
+/// and shim literals. Same rule at generation/check.
+fn display_name_error(cfg: &MobileConfig) -> Option<String> {
+    let name = &cfg.display_name;
+    if name.trim().is_empty() || name.chars().count() > 64 || name.chars().any(|c| c.is_control()) {
+        Some(format!(
+            "invalid display name `{name}` in [mobile] (need 1-64 characters, not blank, no control characters)"
+        ))
+    } else {
+        None
+    }
+}
+
+/// closure68-d: a declared icon_color that is not
+/// #RRGGBB was silently replaced by a derived palette
+/// colour -- the generated icon simply was not the
+/// colour the developer declared, with no warning in
+/// check or generation. Empty means "derive" and
+/// stays valid.
+fn icon_color_error(cfg: &MobileConfig) -> Option<String> {
+    let declared = cfg.icon_color.trim();
+    if declared.is_empty()
+        || (declared.len() == 7
+            && declared.starts_with('#')
+            && declared[1..].chars().all(|c| c.is_ascii_hexdigit()))
+    {
+        None
+    } else {
+        Some(format!(
+            "invalid icon_color `{declared}` in [mobile] (need #RRGGBB, or remove the key for a derived colour)"
+        ))
+    }
+}
+
+/// closure68-d: min_ios format, shared by check and
+/// generation. `mobile check` named min_ios =
+/// "banana" an error, but `mobile ios` generated an
+/// Info.plist with MinimumOSVersion "banana" anyway
+/// (the closure54-d SDK-validation class, still
+/// present on the iOS side).
+fn min_ios_error(cfg: &MobileConfig) -> Option<String> {
+    let raw = cfg.min_ios.as_ref()?;
+    let parts: Vec<&str> = raw.trim().split('.').collect();
+    let valid = (1..=2).contains(&parts.len())
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+    if valid {
+        None
+    } else {
+        Some(format!("min_ios `{raw}` is not a version like \"15.0\""))
+    }
+}
+
 /// Refuse to generate platform files from declarations that would
 /// produce a false or store-rejectable result.
 fn ensure_generatable(cfg: &MobileConfig, platform: &str) -> MResult<()> {
@@ -955,6 +1029,21 @@ fn ensure_generatable(cfg: &MobileConfig, platform: &str) -> MResult<()> {
             "invalid BundleIdentifier `{}` (need at least two dot-separated segments of letters/digits/hyphens, no underscores)",
             cfg.ios_id()
         )));
+    }
+    // closure68-d: see display_name_error /
+    // icon_color_error / min_ios_error above.
+    if let Some(error) = display_name_error(cfg) {
+        return Err(MobileError::refused(error));
+    }
+    if platform == "android" {
+        if let Some(error) = icon_color_error(cfg) {
+            return Err(MobileError::refused(error));
+        }
+    }
+    if platform == "ios" {
+        if let Some(error) = min_ios_error(cfg) {
+            return Err(MobileError::refused(error));
+        }
     }
     // closure54-d: generation did not validate SDK
     // levels at all (build_android did, `mobile android`
@@ -2541,26 +2630,46 @@ pub fn check_project(dir: &Path, cfg: &MobileConfig) -> Vec<Finding> {
                 );
             }
         }
-        Some(raw) => {
-            let parts: Vec<&str> = raw.trim().split('.').collect();
-            let valid = (1..=2).contains(&parts.len())
-                && parts
-                    .iter()
-                    .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
-            if !valid {
-                push(
-                    "error",
-                    "invalid-min-ios",
-                    format!("min_ios `{raw}` is not a version like \"15.0\""),
-                );
+        Some(_) => {
+            if let Some(error) = min_ios_error(cfg) {
+                push("error", "invalid-min-ios", error);
             }
+        }
+    }
+    // closure68-d: display name / icon colour were
+    // never checked here either (see the helpers
+    // above ensure_generatable).
+    if let Some(error) = display_name_error(cfg) {
+        push("error", "invalid-display-name", error);
+    }
+    if cfg.has_platform("android") {
+        if let Some(error) = icon_color_error(cfg) {
+            push("error", "invalid-icon-color", error);
         }
     }
 
     // Permissions: known, reasoned, not duplicated.
+    // closure68-d: reasoned duplicates merged at parse
+    // time (aliases included) are recorded on the
+    // config; warn here, where the developer looks.
+    for name in &cfg.duplicate_permissions {
+        push(
+            "warning",
+            "duplicate-permission",
+            format!(
+                "permission `{name}` is declared with a reason more than once; the later reason wins"
+            ),
+        );
+    }
     let mut seen = BTreeSet::new();
     for perm in &cfg.permissions {
-        if !seen.insert(perm.name.clone()) {
+        // closure68-d: keyed on the raw name, so two
+        // aliases of one permission ("mic" +
+        // "microphone") drew no duplicate warning even
+        // though generation dedupes them into one
+        // declaration (closure61-d) -- the second
+        // reason silently never reaches the manifest.
+        if !seen.insert(normalize_permission(&perm.name)) {
             push(
                 "warning",
                 "duplicate-permission",
@@ -2896,6 +3005,21 @@ pub fn init_mobile(dir: &Path, options: &InitOptions) -> MResult<InitReport> {
     if !(21..=35).contains(&options.min_android) {
         return Err(MobileError::io("min_android must be an API level 21-35"));
     }
+    // closure68-d: init scaffolded min_ios verbatim
+    // with no format check, so `--min-ios banana`
+    // wrote a project generation then refused (now)
+    // or an invalid plist (before). Refuse at init,
+    // like min_android above.
+    {
+        let parts: Vec<&str> = options.min_ios.trim().split('.').collect();
+        let valid = (1..=2).contains(&parts.len())
+            && parts
+                .iter()
+                .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+        if !valid {
+            return Err(MobileError::io("min_ios must be a version like \"15.0\""));
+        }
+    }
     let package_name = package_name_for(display_name, &options.id);
 
     let mut permissions: Vec<Permission> = vec![
@@ -2948,6 +3072,7 @@ pub fn init_mobile(dir: &Path, options: &InitOptions) -> MResult<InitReport> {
         icon: String::new(),
         icon_color: derived_icon_color(display_name, &options.id),
         permissions: permissions.clone(),
+        duplicate_permissions: Vec::new(),
         data: vec![
             DataDecl {
                 name: "account_email".to_string(),
@@ -6849,6 +6974,40 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn closure68d_display_icon_min_ios_validation() {
+        // Blank display name: refused at generation
+        // (was a blank launcher label, no error).
+        let cfg = parse_mobile_config(
+            "[package]\nname = \"x\"\n\n[mobile]\nname = \"   \"\nid = \"com.example.x\"\nplatforms = [\"android\", \"ios\"]\nmin_android = 24\ntarget_android = 34\nmin_ios = \"15.0\"\n",
+        )
+        .unwrap();
+        assert!(ensure_generatable(&cfg, "android").is_err());
+        assert!(ensure_generatable(&cfg, "ios").is_err());
+        // Declared-but-invalid icon colour: refused
+        // (was silently replaced by a derived colour);
+        // a valid one and an absent one pass.
+        let cfg = parse_mobile_config(
+            "[package]\nname = \"x\"\n\n[mobile]\nid = \"com.example.x\"\nplatforms = [\"android\"]\nmin_android = 24\ntarget_android = 34\nicon_color = \"red\"\n",
+        )
+        .unwrap();
+        let err = ensure_generatable(&cfg, "android").unwrap_err();
+        assert!(err.message.contains("icon_color"));
+        let cfg = parse_mobile_config(
+            "[package]\nname = \"x\"\n\n[mobile]\nid = \"com.example.x\"\nplatforms = [\"android\"]\nmin_android = 24\ntarget_android = 34\nicon_color = \"#1565C0\"\n",
+        )
+        .unwrap();
+        assert!(ensure_generatable(&cfg, "android").is_ok());
+        // min_ios garbage: iOS generation refused (was
+        // a plist with MinimumOSVersion "banana").
+        let cfg = parse_mobile_config(
+            "[package]\nname = \"x\"\n\n[mobile]\nid = \"com.example.x\"\nplatforms = [\"ios\"]\nmin_ios = \"banana\"\n\n[mobile.privacy]\nemail = \"account | linked=yes | shared=no | tracking=no\"\n",
+        )
+        .unwrap();
+        let err = ensure_generatable(&cfg, "ios").unwrap_err();
+        assert!(err.message.contains("min_ios"));
     }
 
     #[test]
