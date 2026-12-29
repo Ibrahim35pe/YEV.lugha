@@ -2386,6 +2386,7 @@ struct Checker {
     last_borrow: String,
     loop_depth: Int,
     return_count: Int,
+    closure_ret: String,
     unknown_import: Int,
     checking: Int,
     allow_self: Int,
@@ -2475,7 +2476,8 @@ fn new_checker() -> Checker {
         cur_ret: "?", cur_self: "", cur_fn: "", expr_name: "", expr_recv: "",
         expr_recv_bare: "",
         last_bare: "", last_borrow: "",
-        loop_depth: 0, return_count: 0, unknown_import: 0,
+        loop_depth: 0, return_count: 0, closure_ret: "",
+        unknown_import: 0,
         checking: 1, allow_self: 0, expr_kind: 0, expr_ctor: 0,
         expr_recv_place: 0,
         last_place: 0, last_borrow_mut: 0,
@@ -11553,6 +11555,21 @@ fn parse_postfix(c: &mut Checker, src: &String, pos: Int, ns: Bool,
                 c.super_next = 0;
                 if at_text(src, p, &"(") {
                     c.expr_super = 1;
+                } else if bound_ty.len() > 0
+                    && c.checking == 1 {
+                    // Closure67-a: `super.method` does
+                    // not bind as a value (Stage 0); the
+                    // checker used to accept it while the
+                    // compiler rejected it.
+                    var smsg: String = "`super.";
+                    smsg = smsg + &field;
+                    smsg = smsg
+                        + "` cannot be used as a value; call it directly as `super.";
+                    smsg = smsg + &field;
+                    smsg = smsg
+                        + "(...)` or wrap it in a closure";
+                    die_sem_int(src, dot_pos, &"E102",
+                                &smsg);
                 }
             }
             if !at_text(src, p, &"(") && c.checking == 1
@@ -12755,6 +12772,8 @@ fn parse_closure_check(c: &mut Checker, src: &String, pos: Int,
     let saved_pat_borrowed: Int = c.pat_borrowed;
     let saved_gen_kind: Int = c.gen_kind;
     let saved_in_closure: Int = c.in_closure;
+    let saved_closure_ret: String = dup(&c.closure_ret);
+    c.closure_ret = "";
     let saved_in_async: Int = c.in_async;
     c.in_closure = 1;
     c.closure_bounds.push(saved_locals);
@@ -12782,7 +12801,27 @@ fn parse_closure_check(c: &mut Checker, src: &String, pos: Int,
     };
     p = body_r.pos;
     if str_eq(&ret_text, &"?") {
-        ret_text = dup(&body_r.text);
+        // Closure67-a: a block-bodied closure without a
+        // written return type takes it from its `return`
+        // statements when the tail is Unit
+        // (`|| { return pick; }` under an annotated
+        // fn-type binding was typed fn() -> Unit).
+        if !str_eq(&body_r.text, &"Unit")
+            && !str_eq(&body_r.text, &"!") {
+            if c.closure_ret.len() > 0
+                && c.checking == 1 {
+                let inferred: String =
+                    dup(&c.closure_ret);
+                expect_compat(c, src, pos, &inferred,
+                              &body_r.text,
+                              &"closure result");
+            }
+            ret_text = dup(&body_r.text);
+        } else if c.closure_ret.len() > 0 {
+            ret_text = dup(&c.closure_ret);
+        } else {
+            ret_text = dup(&body_r.text);
+        }
     } else {
         // Block-bodied closures return via `return` or tail type.
         if !str_eq(&body_r.text, &"Unit")
@@ -12804,6 +12843,7 @@ fn parse_closure_check(c: &mut Checker, src: &String, pos: Int,
     c.pat_borrowed = saved_pat_borrowed;
     c.gen_kind = saved_gen_kind;
     c.in_closure = saved_in_closure;
+    c.closure_ret = saved_closure_ret;
     c.in_async = saved_in_async;
     reset_shape(c);
     var out: String = if is_async == 1 {
@@ -15697,6 +15737,19 @@ fn parse_block(c: &mut Checker, src: &String, pos: Int,
             if semi_end != p {
                 p = semi_end;
                 if c.checking == 1 && c.gen_kind == 0 {
+                    if c.in_closure == 1
+                        && str_eq(&c.cur_ret, &"?") {
+                        if c.closure_ret.len() == 0 {
+                            c.closure_ret = "Unit";
+                        } else {
+                            let inferred: String =
+                                dup(&c.closure_ret);
+                            expect_compat(
+                                c, src, return_pos,
+                                &inferred, &"Unit",
+                                &"return value");
+                        }
+                    }
                     let cur_ret: String = dup(&c.cur_ret);
                     expect_compat(c, src, return_pos, &cur_ret,
                                   &"Unit", &"return value");
@@ -15721,6 +15774,20 @@ fn parse_block(c: &mut Checker, src: &String, pos: Int,
                         && (bare.len() > 0 || borrow.len() > 0) {
                         die_sem_int(src, return_pos, &"E203",
                             &"cannot return a reference to a parameter or local (borrow escapes)");
+                    }
+                    if c.in_closure == 1
+                        && str_eq(&c.cur_ret, &"?") {
+                        if c.closure_ret.len() == 0 {
+                            c.closure_ret =
+                                dup(&value_r.text);
+                        } else {
+                            let inferred: String =
+                                dup(&c.closure_ret);
+                            expect_compat(
+                                c, src, return_pos,
+                                &inferred, &value_r.text,
+                                &"return value");
+                        }
                     }
                     let cur_ret: String = dup(&c.cur_ret);
                     expect_compat(c, src, return_pos, &cur_ret,
@@ -24504,11 +24571,24 @@ fn lt_push_src(out: &mut List<MTok>, text: &String,
 }
 
 // Join token texts in [a, b) with no spaces (type identity).
+// Closure67-a: a type written unspaced against its
+// assignment (`let b: Box<Int>=...`,
+// `List<List<fn(Int) -> Int>>=[...]`) lexes the closing
+// bracket(s) fused with `=` as `>=` / `>>=`. In a joined
+// type text that token is the bracket(s) alone; the `=`
+// belongs to the assignment outside the type.
 fn lt_join(toks: &List<MTok>, a: Int, b: Int) -> String {
     var parts: List<String> = [];
     var i: Int = a;
     while i < b && i < toks.len() {
-        parts.push(mt_text(toks, i));
+        let t: String = mt_text(toks, i);
+        if str_eq(&t, &">=") {
+            parts.push(">");
+        } else if str_eq(&t, &">>=") {
+            parts.push(">>");
+        } else {
+            parts.push(t);
+        }
         i = i + 1;
     }
     return meta_join(&parts);
@@ -24638,6 +24718,18 @@ fn lt_angle_close(toks: &List<MTok>, i: Int) -> Int {
             if depth <= 0 {
                 return j;
             }
+        } else if str_eq(&t, &">=") {
+            // Closure67-a: `Box<Int>=...` — the closing
+            // bracket fused with the assignment `=`.
+            depth = depth - 1;
+            if depth == 0 {
+                return j;
+            }
+        } else if str_eq(&t, &">>=") {
+            depth = depth - 2;
+            if depth <= 0 {
+                return j;
+            }
         } else if str_eq(&t, &";") || str_eq(&t, &"{")
             || str_eq(&t, &"}") {
             return 0 - 1;
@@ -24671,6 +24763,18 @@ fn lt_split_top(toks: &List<MTok>, a: Int, b: Int,
                 angle = angle - 1;
             }
         } else if depth == 0 && str_eq(&t, &">>") {
+            angle = angle - 2;
+            if angle < 0 {
+                angle = 0;
+            }
+        } else if depth == 0 && angle > 0
+            && str_eq(&t, &">=") {
+            // Closure67-a: fused closing bracket (see
+            // lt_join); only inside an open `<...>` is
+            // `>=` a bracket rather than a comparison.
+            angle = angle - 1;
+        } else if depth == 0 && angle > 0
+            && str_eq(&t, &">>=") {
             angle = angle - 2;
             if angle < 0 {
                 angle = 0;
@@ -24796,8 +24900,12 @@ fn lt_type_args(t: &String) -> List<String> {
         } else if inner.byte_at(i) == 60
             || inner.byte_at(i) == 40 {
             depth = depth + 1;
-        } else if inner.byte_at(i) == 62
-            || inner.byte_at(i) == 41 {
+        } else if inner.byte_at(i) == 41
+            || (inner.byte_at(i) == 62
+                && (i == 0
+                    || inner.byte_at(i - 1) != 45)) {
+            // Closure67-a: the `>` of a nested fn type's
+            // `->` is not an angle bracket.
             depth = depth - 1;
         }
         i = i + 1;
@@ -24807,6 +24915,14 @@ fn lt_type_args(t: &String) -> List<String> {
 
 // Identifier-safe encoding of a type text, reversible by
 // lt_display_name for generated class names.
+// Closure67-a: every non-identifier byte must encode. The
+// old table passed `-` (and `[`, `]`, `:`, `.`, `*`)
+// through, so an overloaded declaration with an fn-type
+// parameter mangled to a name containing `->`, which the
+// core parser then read as a declaration arrow
+// (`expected (`, found `-`); a slice/qualified parameter
+// broke the same way, as did `Box<fn(Int) -> Int>`
+// generated names.
 fn lt_encode_type(t: &String) -> String {
     var out: String = "";
     var i: Int = 0;
@@ -24826,10 +24942,26 @@ fn lt_encode_type(t: &String) -> String {
             out = out + "__rp_";
         } else if b == 63 {
             out = out + "__opt_";
+        } else if b == 45 {
+            out = out + "__ar_";
+        } else if b == 91 {
+            out = out + "__lb_";
+        } else if b == 93 {
+            out = out + "__rb_";
+        } else if b == 58 {
+            out = out + "__cl_";
+        } else if b == 46 {
+            out = out + "__dt_";
+        } else if b == 42 {
+            out = out + "__st_";
         } else if b == 32 {
             // skip spaces
+        } else if is_alnum(b) || b == 95 {
+            out = out + &byte_string(b);
         } else {
-            out = out + &byte_string(t.byte_at(i));
+            out = out + "__x";
+            out = out + &int_to_string(b);
+            out = out + "_";
         }
         i = i + 1;
     }
@@ -24883,7 +25015,40 @@ fn lt_display_name(name: &String) -> String {
     s = lt_replace_all(&s, &"__lp_", &"(");
     s = lt_replace_all(&s, &"__rp_", &")");
     s = lt_replace_all(&s, &"__opt_", &"?");
-    return s;
+    // Closure67-a: the rest of lt_encode_type's table.
+    s = lt_replace_all(&s, &"__ar_", &"-");
+    s = lt_replace_all(&s, &"__lb_", &"[");
+    s = lt_replace_all(&s, &"__rb_", &"]");
+    s = lt_replace_all(&s, &"__cl_", &":");
+    s = lt_replace_all(&s, &"__dt_", &".");
+    s = lt_replace_all(&s, &"__st_", &"*");
+    // Generic __xNN_ fallback bytes.
+    var out: String = "";
+    var i: Int = 0;
+    while i < s.len() {
+        if i + 4 < s.len()
+            && bytes_at_eq(&s, i, &"__x")
+            && is_digit(s.byte_at(i + 3)) {
+            var j: Int = i + 3;
+            var v: Int = 0;
+            while j < s.len() && is_digit(s.byte_at(j)) {
+                v = v * 10 + (s.byte_at(j) - 48);
+                j = j + 1;
+            }
+            if j < s.len() && s.byte_at(j) == 95
+                && v > 0 && v < 128 {
+                out = out + &byte_string(v);
+                i = j + 1;
+            } else {
+                out = out + &byte_string(s.byte_at(i));
+                i = i + 1;
+            }
+        } else {
+            out = out + &byte_string(s.byte_at(i));
+            i = i + 1;
+        }
+    }
+    return out;
 }
 
 // End of an expression starting at i: stops before a
@@ -30199,6 +30364,112 @@ fn lt_unify(pattern: &String, arg: &String,
         }
         return;
     }
+    // Closure67-a: fn-type patterns unify componentwise
+    // (`fn(T) -> T` against `fn(Int) -> Int` binds
+    // T = Int), as do tuples, borrows and slices; the
+    // old form only descended into `Head<args>`.
+    if lt_starts(pattern, &"fn(")
+        && lt_starts(arg, &"fn(") {
+        var pdepth: Int = 0;
+        var pclose: Int = 0 - 1;
+        var i: Int = 2;
+        while i < pattern.len() && pclose < 0 {
+            let b: Int = pattern.byte_at(i);
+            if b == 40 || b == 60 || b == 91 {
+                pdepth = pdepth + 1;
+            } else if b == 41 || b == 93
+                || (b == 62
+                    && pattern.byte_at(i - 1) != 45) {
+                pdepth = pdepth - 1;
+                if pdepth == 0 {
+                    pclose = i;
+                }
+            }
+            i = i + 1;
+        }
+        var adepth: Int = 0;
+        var aclose: Int = 0 - 1;
+        i = 2;
+        while i < arg.len() && aclose < 0 {
+            let b: Int = arg.byte_at(i);
+            if b == 40 || b == 60 || b == 91 {
+                adepth = adepth + 1;
+            } else if b == 41 || b == 93
+                || (b == 62 && arg.byte_at(i - 1) != 45) {
+                adepth = adepth - 1;
+                if adepth == 0 {
+                    aclose = i;
+                }
+            }
+            i = i + 1;
+        }
+        if pclose > 0 && aclose > 0 {
+            let pparams: List<String> =
+                lt_split_type_list(
+                    &pattern.slice(3, pclose));
+            let aparams: List<String> =
+                lt_split_type_list(
+                    &arg.slice(3, aclose));
+            if pparams.len() == aparams.len() {
+                i = 0;
+                while i < pparams.len() {
+                    lt_unify(&pparams[i], &aparams[i],
+                             gen_params, bindings);
+                    i = i + 1;
+                }
+                let pret: String = pattern.slice(
+                    pclose + 3, pattern.len());
+                let aret: String = arg.slice(
+                    aclose + 3, arg.len());
+                lt_unify(&pret, &aret, gen_params,
+                         bindings);
+            }
+        }
+        return;
+    }
+    if lt_starts(pattern, &"(")
+        && lt_starts(arg, &"(")
+        && pattern.byte_at(pattern.len() - 1) == 41
+        && arg.byte_at(arg.len() - 1) == 41 {
+        let pelems: List<String> = lt_split_type_list(
+            &pattern.slice(1, pattern.len() - 1));
+        let aelems: List<String> = lt_split_type_list(
+            &arg.slice(1, arg.len() - 1));
+        if pelems.len() == aelems.len() {
+            var i: Int = 0;
+            while i < pelems.len() {
+                lt_unify(&pelems[i], &aelems[i],
+                         gen_params, bindings);
+                i = i + 1;
+            }
+        }
+        return;
+    }
+    if lt_starts(pattern, &"&")
+        && lt_starts(arg, &"&") {
+        var pstart: Int = 1;
+        var astart: Int = 1;
+        if lt_starts(pattern, &"&mut") {
+            pstart = 4;
+        }
+        if lt_starts(arg, &"&mut") {
+            astart = 4;
+        }
+        lt_unify(&pattern.slice(pstart, pattern.len()),
+                 &arg.slice(astart, arg.len()),
+                 gen_params, bindings);
+        return;
+    }
+    if lt_starts(pattern, &"[")
+        && lt_starts(arg, &"[")
+        && pattern.byte_at(pattern.len() - 1) == 93
+        && arg.byte_at(arg.len() - 1) == 93 {
+        lt_unify(
+            &pattern.slice(1, pattern.len() - 1),
+            &arg.slice(1, arg.len() - 1),
+            gen_params, bindings);
+        return;
+    }
     let pa: List<String> = lt_type_args(pattern);
     let aa: List<String> = lt_type_args(arg);
     if pa.len() == aa.len()
@@ -30211,6 +30482,7 @@ fn lt_unify(pattern: &String, arg: &String,
         }
     }
 }
+
 
 // Deterministic overload mangling from the signature
 // alone (name + generic parameters + parameter types +
@@ -30307,7 +30579,11 @@ fn lt_parse_fn_type(d: &LtDecls, ty: &String) -> LtFnSig {
         let b: Int = text.byte_at(i);
         if b == 40 || b == 60 || b == 91 {
             depth = depth + 1;
-        } else if b == 41 || b == 62 || b == 93 {
+        } else if b == 41 || b == 93
+            || (b == 62 && text.byte_at(i - 1) != 45) {
+            // Closure67-a: a nested fn parameter's `->`
+            // does not close the parameter list
+            // (`fn(fn(Int) -> Int) -> Int`).
             depth = depth - 1;
             if depth == 0 {
                 close = i;
@@ -30528,29 +30804,356 @@ fn lt_arg_index(toks: &List<MTok>, open_i: Int,
     return 0 - 1;
 }
 
+// Closure67-a: strip a leading borrow / option marker
+// from a type text.
+fn lt_strip_ref_ty(ty: &String) -> String {
+    var s: String = dup(ty);
+    while lt_starts(&s, &"&") {
+        s = s.slice(1, s.len());
+        if lt_starts(&s, &"mut") {
+            s = s.slice(3, s.len());
+        }
+    }
+    if lt_starts(&s, &"?") {
+        s = s.slice(1, s.len());
+    }
+    return s;
+}
+
+// Closure67-a: declared type of `field` on a receiver of
+// type recv_ty, with the owner's type parameters and
+// Self substituted from the receiver, or "" when there
+// is no such field or it is ambiguous.
+fn lt_field_type_of(d: &LtDecls, recv_ty: &String,
+                    field: &String) -> String {
+    let resolved: String = lt_strip_ref_ty(
+        &lt_alias_resolve(d, recv_ty));
+    let head: String = lt_type_head(&resolved);
+    if head.len() == 0 {
+        return "";
+    }
+    var found: String = "";
+    var ambiguous: Bool = false;
+    var fi: Int = 0;
+    while fi < d.fld_name.len() {
+        if str_eq(&d.fld_name[fi], field)
+            && lt_owner_distance(
+                   d, &d.fld_owner[fi], &head) >= 0 {
+            var subst_names: List<String> = ["Self"];
+            var subst_args: List<String> = [dup(&head)];
+            let oti: Int = lt_find_type(
+                d, &d.fld_owner[fi]);
+            if oti >= 0 && d.ty_params[oti].len() > 0 {
+                let tps: List<String> = lt_split(
+                    &d.ty_params[oti], 44);
+                let targs: List<String> = lt_type_args(
+                    &resolved);
+                var ti: Int = 0;
+                while ti < tps.len() && ti < targs.len() {
+                    subst_names.push(dup(&tps[ti]));
+                    subst_args.push(dup(&targs[ti]));
+                    ti = ti + 1;
+                }
+            }
+            let ty: String = lt_subst_type(
+                &d.fld_ty[fi], &subst_names, &subst_args);
+            if found.len() == 0 {
+                found = ty;
+            } else if !str_eq(&found, &ty) {
+                ambiguous = true;
+            }
+        }
+        fi = fi + 1;
+    }
+    if ambiguous {
+        return "";
+    }
+    return found;
+}
+
+// Closure67-a: element type of a container type text
+// (List<T>, [T], Array<T, N>, Map<K, V> value), or "".
+fn lt_elem_type_of(d: &LtDecls, ty: &String) -> String {
+    let resolved: String = lt_strip_ref_ty(
+        &lt_alias_resolve(d, ty));
+    let list_elem: String = lt_list_elem_type(
+        d, &resolved);
+    if list_elem.len() > 0 {
+        return list_elem;
+    }
+    if lt_starts(&resolved, &"[")
+        && resolved.len() > 2
+        && resolved.byte_at(resolved.len() - 1) == 93 {
+        return resolved.slice(1, resolved.len() - 1);
+    }
+    let head: String = lt_type_head(&resolved);
+    let args: List<String> = lt_type_args(&resolved);
+    if str_eq(&head, &"Array") && args.len() >= 1 {
+        return dup(&args[0]);
+    }
+    if str_eq(&head, &"Map") && args.len() == 2 {
+        return dup(&args[1]);
+    }
+    return "";
+}
+
+// Closure67-a: is the block opening at brace a loop
+// body? A loop block is a statement, so a value inside
+// it has no expected type from outside the loop.
+fn lt_block_is_loop(toks: &List<MTok>, brace: Int)
+    -> Bool {
+    var nest: Int = 0;
+    var j: Int = brace - 1;
+    while j >= 0 {
+        let t: String = lt_txt(toks, j);
+        if str_eq(&t, &")") || str_eq(&t, &"]") {
+            nest = nest + 1;
+        } else if str_eq(&t, &"(") || str_eq(&t, &"[") {
+            if nest == 0 {
+                return false;
+            }
+            nest = nest - 1;
+        } else if nest == 0
+            && (str_eq(&t, &"while")
+                || str_eq(&t, &"for")) {
+            return true;
+        } else if nest == 0
+            && (str_eq(&t, &";") || str_eq(&t, &"{")
+                || str_eq(&t, &"}") || str_eq(&t, &"=")
+                || str_eq(&t, &"=>")
+                || str_eq(&t, &"return")) {
+            return false;
+        }
+        j = j - 1;
+    }
+    return false;
+}
+
+// Closure67-a: expected return type when the block
+// opening at brace is a closure body: the written
+// `-> R`, else the return of the fn type the closure
+// literal itself is expected to have, else "?" for a
+// closure with neither. "" when brace is not a closure
+// body. Stage 0 gives a closure `return` the closure's
+// return type, never the enclosing function's.
+fn lt_closure_body_ret(toks: &List<MTok>, d: &LtDecls,
+                       vars: &LtVars, brace: Int,
+                       depth: Int) -> String {
+    let prev: Int = brace - 1;
+    if lt_is(toks, prev, &"|")
+        || lt_is(toks, prev, &"||") {
+        var start: Int = prev;
+        if lt_is(toks, prev, &"|") {
+            var j: Int = prev - 1;
+            while j >= 0 && !lt_is(toks, j, &"|")
+                && !lt_is(toks, j, &";")
+                && !lt_is(toks, j, &"{")
+                && !lt_is(toks, j, &"}") {
+                j = j - 1;
+            }
+            if j < 0 || !lt_is(toks, j, &"|") {
+                return "?";
+            }
+            start = j;
+        }
+        if lt_is(toks, start - 1, &"async") {
+            start = start - 1;
+        }
+        let parent: String = lt_expected_type_at(
+            toks, d, vars, start, depth + 1);
+        let sig: LtFnSig = lt_parse_fn_type(d, &parent);
+        if sig.found == 1 {
+            return dup(&sig.ret);
+        }
+        return "?";
+    }
+    // `|params| -> R {` / `|| -> R {`
+    var nest: Int = 0;
+    var j: Int = prev;
+    var steps: Int = 0;
+    while j >= 0 && steps < 256 {
+        let t: String = lt_txt(toks, j);
+        if str_eq(&t, &">") || str_eq(&t, &")")
+            || str_eq(&t, &"]") {
+            nest = nest + 1;
+        } else if str_eq(&t, &"<") || str_eq(&t, &"(")
+            || str_eq(&t, &"[") {
+            if nest == 0 {
+                return "";
+            }
+            nest = nest - 1;
+        } else if nest == 0 && str_eq(&t, &"->") {
+            if lt_is(toks, j - 1, &"|")
+                || lt_is(toks, j - 1, &"||") {
+                return lt_join(toks, j + 1, brace);
+            }
+            // Closure67-a: inner arrow of a fn return
+            // type (`|| -> fn(Int) -> Int {`); keep
+            // scanning for the closure's own arrow.
+        } else if nest == 0
+            && (str_eq(&t, &";") || str_eq(&t, &"{")
+                || str_eq(&t, &"}") || str_eq(&t, &"=")
+                || str_eq(&t, &",")
+                || str_eq(&t, &"=>")) {
+            return "";
+        }
+        j = j - 1;
+        steps = steps + 1;
+    }
+    return "";
+}
+
+// Closure67-a: expected type of a block's tail value,
+// from the block opening at brace.
+fn lt_block_expected_at(toks: &List<MTok>, d: &LtDecls,
+                        vars: &LtVars, brace: Int,
+                        depth: Int) -> String {
+    let enc: Int = lt_enclosing_fn(d, brace + 1);
+    if enc >= 0 && d.fn_body_a[enc] == brace + 1 {
+        return dup(&d.fn_ret[enc]);
+    }
+    let closure_ret: String = lt_closure_body_ret(
+        toks, d, vars, brace, depth);
+    if closure_ret.len() > 0 {
+        return closure_ret;
+    }
+    if lt_block_is_loop(toks, brace) {
+        return "?";
+    }
+    return lt_expected_type_at(
+        toks, d, vars, brace, depth + 1);
+}
+
+// Closure67-a: does an inferred argument type fit a
+// parameter type well enough to select an overload
+// candidate? Unknown inference never eliminates.
+fn lt_arg_fits(d: &LtDecls, param_ty: &String,
+               arg_ty: &String,
+               gen_params: &List<String>) -> Bool {
+    if arg_ty.len() == 0
+        || lt_contains(arg_ty, &"Unknown")
+        || str_eq(arg_ty, &"?") {
+        return true;
+    }
+    let param: String = lt_alias_resolve(d, param_ty);
+    let arg: String = lt_alias_resolve(d, arg_ty);
+    if str_eq(&param, &arg) {
+        return true;
+    }
+    if lt_pattern_match(&param, &arg, gen_params) {
+        return true;
+    }
+    if lt_is_subtype(d, &arg, &param) {
+        return true;
+    }
+    // Borrowed argument against a borrowed parameter
+    // (and the reverse reborrow) is the same fit.
+    let param_bare: String = lt_strip_ref_ty(&param);
+    let arg_bare: String = lt_strip_ref_ty(&arg);
+    if str_eq(&param_bare, &arg_bare) {
+        return true;
+    }
+    if lt_pattern_match(&param_bare, &arg_bare,
+                        gen_params) {
+        return true;
+    }
+    return lt_is_subtype(d, &arg_bare, &param_bare);
+}
+
 // Parameter type of the callee whose argument list
-// opens at open_i, by position or name. Only a callee
-// with one distinct signature gives an expected type;
-// an overloaded callee's argument is left unresolved.
+// opens at open_i, by position or name.
+// Closure67-a: an overloaded callee is selected by the
+// other arguments (`apply(pick, 1)` vs
+// `apply(pick, "hi")`), a generic callee's parameters
+// substitute from the other arguments and from the
+// expected return type (`apply(pick, 1)` with
+// `fn apply<T>(f: fn(T) -> T, x: T)`,
+// `let f: fn(Int) -> Int = id(pick)`), and a callable
+// value callee (closure local, fn field, fn element)
+// gives its fn type's parameter. "" when no single
+// parameter type is determined.
 fn lt_callee_param_type(toks: &List<MTok>, d: &LtDecls,
                         vars: &LtVars, open_i: Int,
                         arg_idx: Int,
-                        arg_name: &String) -> String {
+                        arg_name: &String,
+                        depth: Int) -> String {
     let name_i: Int = open_i - 1;
-    if name_i < 0 || mt_kind(toks, name_i) != 0 {
+    if name_i < 0 {
+        return "";
+    }
+    // Callable-value callee through an index or parens:
+    // `fs[0](pick)`, `(h.f)(pick)`.
+    if lt_is(toks, name_i, &"]")
+        || lt_is(toks, name_i, &")") {
+        let open: String = if lt_is(toks, name_i, &"]") {
+            "["
+        } else {
+            "("
+        };
+        var nest: Int = 0;
+        var j: Int = name_i;
+        var found_open: Int = 0 - 1;
+        while j >= 0 && found_open < 0 {
+            if lt_is(toks, j, &lt_txt(toks, name_i)) {
+                nest = nest + 1;
+            } else if lt_is(toks, j, &open) {
+                nest = nest - 1;
+                if nest == 0 {
+                    found_open = j;
+                }
+            }
+            j = j - 1;
+        }
+        if found_open < 0 {
+            return "";
+        }
+        var callee_ty: String = "";
+        if lt_is(toks, name_i, &"]") {
+            let recv_a: Int = lt_primary_start(
+                toks, found_open);
+            let recv_ty: String = lt_infer_type(
+                toks, d, vars, recv_a, found_open);
+            callee_ty = lt_elem_type_of(d, &recv_ty);
+        } else {
+            callee_ty = lt_infer_type(
+                toks, d, vars, found_open + 1, name_i);
+        }
+        let sig: LtFnSig = lt_parse_fn_type(
+            d, &callee_ty);
+        if sig.found == 1 && arg_name.len() == 0
+            && arg_idx >= 0
+            && arg_idx < sig.params.len() {
+            return dup(&sig.params[arg_idx]);
+        }
+        return "";
+    }
+    if mt_kind(toks, name_i) != 0 {
         return "";
     }
     let cname: String = lt_txt(toks, name_i);
     var cand: List<Int> = [];
     var fi: Int = 0;
+    var recv_ty: String = "";
+    var callee_start: Int = name_i;
     if lt_is(toks, name_i - 1, &".") {
         if lt_is(toks, name_i - 2, &"super") {
             return "";
         }
         let recv_a: Int = lt_primary_start(
             toks, name_i - 1);
-        let recv_ty: String = lt_infer_type(
+        callee_start = recv_a;
+        recv_ty = lt_infer_type(
             toks, d, vars, recv_a, name_i - 1);
+        if recv_a + 1 == name_i - 1
+            && mt_kind(toks, recv_a) == 0 {
+            let declared: String = lt_var_type(
+                vars, &lt_txt(toks, recv_a), name_i);
+            if declared.len() > 0
+                && str_eq(&lt_type_head(&declared),
+                          &lt_type_head(&recv_ty)) {
+                recv_ty = declared;
+            }
+        }
         let recv_head: String = lt_type_head(&recv_ty);
         if recv_head.len() == 0 {
             return "";
@@ -30565,8 +31168,22 @@ fn lt_callee_param_type(toks: &List<MTok>, d: &LtDecls,
             }
             fi = fi + 1;
         }
+        if cand.len() == 0 {
+            // Fn-valued field callee: `h.f(pick)`.
+            let field_ty: String = lt_field_type_of(
+                d, &recv_ty, &cname);
+            let sig: LtFnSig = lt_parse_fn_type(
+                d, &field_ty);
+            if sig.found == 1 && arg_name.len() == 0
+                && arg_idx >= 0
+                && arg_idx < sig.params.len() {
+                return dup(&sig.params[arg_idx]);
+            }
+            return "";
+        }
     } else if lt_is(toks, name_i - 1, &"::") {
         let owner: String = lt_txt(toks, name_i - 2);
+        callee_start = name_i - 2;
         while fi < d.fn_name.len() {
             if str_eq(&d.fn_name[fi], &cname)
                 && !lt_method_has_self(d, fi)
@@ -30584,36 +31201,274 @@ fn lt_callee_param_type(toks: &List<MTok>, d: &LtDecls,
             }
             fi = fi + 1;
         }
-    }
-    let reps: List<Int> = lt_dedup_candidates(d, &cand);
-    if reps.len() != 1 {
-        return "";
-    }
-    let params_all: List<Int> = lt_fn_params(d, reps[0]);
-    var params: List<Int> = [];
-    var k: Int = 0;
-    while k < params_all.len() {
-        if d.par_self[params_all[k]] == 0 {
-            params.push(params_all[k]);
+        if cand.len() == 0
+            && lt_starts(&cname, &"__yev_lt_ov_") {
+            // Closure67-a: an earlier pass already
+            // renamed this overloaded callee; recover
+            // the declaration from its mangled name.
+            fi = 0;
+            while fi < d.fn_name.len() {
+                if d.fn_owner[fi].len() == 0
+                    && str_eq(&lt_ov_mangled(d, fi),
+                              &cname) {
+                    cand.push(fi);
+                }
+                fi = fi + 1;
+            }
         }
-        k = k + 1;
+        if cand.len() == 0 {
+            // Closure / fn-value local callee: `g(pick)`.
+            let local_ty: String = lt_var_type(
+                vars, &cname, name_i);
+            let sig: LtFnSig = lt_parse_fn_type(
+                d, &local_ty);
+            if sig.found == 1 && arg_name.len() == 0
+                && arg_idx >= 0
+                && arg_idx < sig.params.len() {
+                return dup(&sig.params[arg_idx]);
+            }
+            return "";
+        }
     }
-    if arg_name.len() > 0 {
-        k = 0;
-        while k < params.len() {
-            if str_eq(&d.par_name[params[k]], arg_name) {
-                return dup(&d.par_ty[params[k]]);
+    // Closure67-a: a rewritten generic/overloaded
+    // method call passes the receiver as an explicit
+    // first argument (`__yev_lt_gm_A_apply(&a, pick, 1)`),
+    // so its parameter list includes `self`; a source
+    // method call (`a.apply(pick, 1)`) does not.
+    let include_self: Bool = !lt_is(toks, name_i - 1, &".");
+    let reps: List<Int> = lt_dedup_candidates(d, &cand);
+    // Argument pieces, for selecting an overloaded
+    // callee and binding a generic callee's parameters.
+    let close_i: Int = lt_match(toks, open_i);
+    let pieces: LtRanges = lt_split_top(
+        toks, open_i + 1, close_i - 1, &",");
+    var arg_tys: List<String> = [];
+    var arg_names: List<String> = [];
+    var pk: Int = 0;
+    while pk < pieces.starts.len() {
+        let pa: Int = pieces.starts[pk];
+        let pb: Int = pieces.ends[pk];
+        if pa < pb && mt_kind(toks, pa) == 0
+            && lt_is(toks, pa + 1, &":") {
+            arg_names.push(lt_txt(toks, pa));
+            arg_tys.push(lt_infer_type(
+                toks, d, vars, pa + 2, pb));
+        } else if pa < pb {
+            arg_names.push("");
+            arg_tys.push(lt_infer_type(
+                toks, d, vars, pa, pb));
+        }
+        pk = pk + 1;
+    }
+    var best_ty: String = "";
+    var best_count: Int = 0;
+    var ri: Int = 0;
+    while ri < reps.len() {
+        let cand_fi: Int = reps[ri];
+        let params_all: List<Int> = lt_fn_params(
+            d, cand_fi);
+        var params: List<Int> = [];
+        var k: Int = 0;
+        while k < params_all.len() {
+            if d.par_self[params_all[k]] == 0
+                || include_self {
+                params.push(params_all[k]);
             }
             k = k + 1;
         }
-        return "";
+        var target: Int = 0 - 1;
+        if arg_name.len() > 0 {
+            k = 0;
+            while k < params.len() {
+                if str_eq(&d.par_name[params[k]],
+                          arg_name) {
+                    target = k;
+                }
+                k = k + 1;
+            }
+        } else if arg_idx >= 0
+            && arg_idx < params.len() {
+            target = arg_idx;
+        }
+        if target >= 0
+            && d.par_variadic[params[target]] == 0 {
+            // Generic parameters of the callee and of
+            // its owner, bound from the receiver, the
+            // other arguments, and the expected return.
+            var gen_params: List<String> = [];
+            if d.fn_params[cand_fi].len() > 0 {
+                gen_params = lt_split(
+                    &d.fn_params[cand_fi], 44);
+            }
+            var bindings: List<String> = [];
+            k = 0;
+            while k < gen_params.len() {
+                bindings.push("");
+                k = k + 1;
+            }
+            var subst_names: List<String> = ["Self"];
+            var subst_args: List<String> = [];
+            if recv_ty.len() > 0 {
+                subst_args.push(
+                    lt_type_head(&recv_ty));
+            } else if d.fn_owner[cand_fi].len() > 0 {
+                subst_args.push(
+                    dup(&d.fn_owner[cand_fi]));
+            } else {
+                subst_args.push("Self");
+            }
+            let owner: String = dup(
+                &d.fn_owner[cand_fi]);
+            if owner.len() > 0 && recv_ty.len() > 0 {
+                let oti: Int = lt_find_type(d, &owner);
+                if oti >= 0
+                    && d.ty_params[oti].len() > 0 {
+                    let tps: List<String> = lt_split(
+                        &d.ty_params[oti], 44);
+                    let targs: List<String> =
+                        lt_type_args(&recv_ty);
+                    var ti: Int = 0;
+                    while ti < tps.len()
+                        && ti < targs.len() {
+                        subst_names.push(dup(&tps[ti]));
+                        subst_args.push(dup(&targs[ti]));
+                        ti = ti + 1;
+                    }
+                }
+            }
+            var fits: Bool = true;
+            var ai: Int = 0;
+            while ai < arg_tys.len() {
+                var param_idx: Int = ai;
+                if arg_names[ai].len() > 0 {
+                    param_idx = 0 - 1;
+                    k = 0;
+                    while k < params.len() {
+                        if str_eq(
+                               &d.par_name[params[k]],
+                               &arg_names[ai]) {
+                            param_idx = k;
+                        }
+                        k = k + 1;
+                    }
+                }
+                if param_idx >= 0
+                    && param_idx < params.len()
+                    && param_idx != target
+                    && d.par_variadic[
+                           params[param_idx]] == 0 {
+                    var param_ty: String =
+                        lt_subst_type(
+                            &d.par_ty[params[param_idx]],
+                            &subst_names, &subst_args);
+                    if gen_params.len() > 0 {
+                        lt_unify(&param_ty, &arg_tys[ai],
+                                 &gen_params,
+                                 &mut bindings);
+                        var bound_names: List<String> =
+                            [];
+                        var bound_args: List<String> =
+                            [];
+                        var bi: Int = 0;
+                        while bi < gen_params.len() {
+                            if bindings[bi].len() > 0 {
+                                bound_names.push(
+                                    dup(&gen_params[bi]));
+                                bound_args.push(
+                                    dup(&bindings[bi]));
+                            }
+                            bi = bi + 1;
+                        }
+                        if bound_names.len() > 0 {
+                            param_ty = lt_subst_type(
+                                &param_ty, &bound_names,
+                                &bound_args);
+                        }
+                    }
+                    if !lt_arg_fits(d, &param_ty,
+                                    &arg_tys[ai],
+                                    &gen_params) {
+                        fits = false;
+                    }
+                }
+                ai = ai + 1;
+            }
+            if fits && gen_params.len() > 0 {
+                // Bind from the expected return type:
+                // `let f: fn(Int) -> Int = id(pick)`.
+                var unbound: Bool = false;
+                k = 0;
+                while k < bindings.len() {
+                    if bindings[k].len() == 0 {
+                        unbound = true;
+                    }
+                    k = k + 1;
+                }
+                if unbound {
+                    let parent: String =
+                        lt_expected_type_at(
+                            toks, d, vars, callee_start,
+                            depth + 1);
+                    if parent.len() > 0 {
+                        var ret_ty: String =
+                            lt_subst_type(
+                                &d.fn_ret[cand_fi],
+                                &subst_names,
+                                &subst_args);
+                        ret_ty = lt_alias_resolve(
+                            d, &ret_ty);
+                        lt_unify(
+                            &ret_ty,
+                            &lt_alias_resolve(
+                                d, &parent),
+                            &gen_params, &mut bindings);
+                    }
+                }
+            }
+            if fits {
+                var ty: String = lt_subst_type(
+                    &d.par_ty[params[target]],
+                    &subst_names, &subst_args);
+                if gen_params.len() > 0 {
+                    var bound_names: List<String> = [];
+                    var bound_args: List<String> = [];
+                    var bi: Int = 0;
+                    while bi < gen_params.len() {
+                        if bindings[bi].len() > 0 {
+                            bound_names.push(
+                                dup(&gen_params[bi]));
+                            bound_args.push(
+                                dup(&bindings[bi]));
+                        }
+                        bi = bi + 1;
+                    }
+                    if bound_names.len() > 0 {
+                        ty = lt_subst_type(
+                            &ty, &bound_names,
+                            &bound_args);
+                    }
+                    if lt_mentions(&ty, &gen_params) {
+                        ty = "";
+                    }
+                }
+                if ty.len() > 0 {
+                    if best_count == 0 {
+                        best_ty = ty;
+                        best_count = 1;
+                    } else if !str_eq(&best_ty, &ty) {
+                        best_count = best_count + 1;
+                    }
+                }
+            }
+        }
+        ri = ri + 1;
     }
-    if arg_idx >= 0 && arg_idx < params.len()
-        && d.par_variadic[params[arg_idx]] == 0 {
-        return dup(&d.par_ty[params[arg_idx]]);
+    if best_count == 1 {
+        return best_ty;
     }
     return "";
 }
+
 
 fn lt_list_elem_type(d: &LtDecls, ty: &String) -> String {
     let resolved: String = lt_alias_resolve(d, ty);
@@ -30639,22 +31494,43 @@ fn lt_tuple_elem_type(ty: &String, idx: Int) -> String {
 
 // Expected type text for an expression starting at
 // token start, from its syntactic context, or "".
+// Closure67-a contexts beyond closure66-a: field and
+// index assignment targets, unspaced generic
+// annotations (`Box<Int>=...`, `List<List<...>>=...`),
+// nested generic annotations (`List<List<fn...>> =`),
+// variant constructors (`Option::Some(pick)` under an
+// Option<fn...> expectation), generic struct-literal
+// fields, closure return/tail, and block tails after
+// statements (`{ let x = 1; pick }`).
 fn lt_expected_type_at(toks: &List<MTok>, d: &LtDecls,
                        vars: &LtVars, start: Int,
                        depth: Int) -> String {
-    if depth > 4 || start <= 0 {
+    if depth > 8 || start <= 0 {
         return "";
     }
     let prev: Int = start - 1;
     let pt: String = lt_txt(toks, prev);
-    if str_eq(&pt, &"=") {
-        // `let/var name: Type = value`
+    if str_eq(&pt, &"=") || str_eq(&pt, &">=")
+        || str_eq(&pt, &">>=") {
+        // `let/var name: Type = value`, where an
+        // unspaced generic annotation fuses its closing
+        // bracket(s) with the `=` (`Box<Int>=...`).
         var j: Int = prev - 1;
         var nest: Int = 0;
+        if str_eq(&pt, &">=") {
+            nest = 1;
+        } else if str_eq(&pt, &">>=") {
+            nest = 2;
+        }
         while j >= 0 {
             let t: String = lt_txt(toks, j);
             if str_eq(&t, &">") || str_eq(&t, &")")
                 || str_eq(&t, &"]") {
+                nest = nest + 1;
+            } else if str_eq(&t, &">>")
+                || str_eq(&t, &">>=") {
+                nest = nest + 2;
+            } else if str_eq(&t, &">=") {
                 nest = nest + 1;
             } else if str_eq(&t, &"<")
                 || str_eq(&t, &"(")
@@ -30667,8 +31543,24 @@ fn lt_expected_type_at(toks: &List<MTok>, d: &LtDecls,
             } else if nest == 0 && str_eq(&t, &":") {
                 if mt_kind(toks, j - 1) == 0
                     && (lt_is(toks, j - 2, &"let")
-                        || lt_is(toks, j - 2, &"var")) {
-                    return lt_join(toks, j + 1, prev);
+                        || lt_is(toks, j - 2, &"var")
+                        // Closure67-a: `const F: T = v`
+                        // and a default parameter
+                        // `fn g(f: T = v)` also carry
+                        // the expected type, so the core
+                        // const/default diagnostic (not a
+                        // needs-expected one) reports.
+                        || lt_is(toks, j - 2, &"const")
+                        || lt_is(toks, j - 2, &"(")
+                        || lt_is(toks, j - 2, &",")) {
+                    var ty: String = lt_join(
+                        toks, j + 1, prev);
+                    if str_eq(&pt, &">=") {
+                        ty = ty + ">";
+                    } else if str_eq(&pt, &">>=") {
+                        ty = ty + ">>";
+                    }
+                    return ty;
                 }
                 j = 0 - 1;
             } else if nest == 0
@@ -30679,6 +31571,67 @@ fn lt_expected_type_at(toks: &List<MTok>, d: &LtDecls,
             if j >= 0 {
                 j = j - 1;
             }
+        }
+        if !str_eq(&pt, &"=") {
+            return "";
+        }
+        // `recv.field = value` assignment to a field.
+        if mt_kind(toks, prev - 1) == 0
+            && lt_is(toks, prev - 2, &".") {
+            let recv_a: Int = lt_primary_start(
+                toks, prev - 2);
+            var recv_ty: String = lt_infer_type(
+                toks, d, vars, recv_a, prev - 2);
+            if recv_a + 1 == prev - 2
+                && mt_kind(toks, recv_a) == 0 {
+                let declared: String = lt_var_type(
+                    vars, &lt_txt(toks, recv_a), start);
+                if declared.len() > 0
+                    && str_eq(
+                           &lt_type_head(&declared),
+                           &lt_type_head(&recv_ty)) {
+                    recv_ty = declared;
+                }
+            }
+            return lt_field_type_of(
+                d, &recv_ty, &lt_txt(toks, prev - 1));
+        }
+        // `recv[index] = value` assignment to an element.
+        if lt_is(toks, prev - 1, &"]") {
+            var nest2: Int = 0;
+            var k: Int = prev - 1;
+            var open_i: Int = 0 - 1;
+            while k >= 0 && open_i < 0 {
+                if lt_is(toks, k, &"]") {
+                    nest2 = nest2 + 1;
+                } else if lt_is(toks, k, &"[") {
+                    nest2 = nest2 - 1;
+                    if nest2 == 0 {
+                        open_i = k;
+                    }
+                }
+                k = k - 1;
+            }
+            if open_i >= 0 {
+                let recv_a: Int = lt_primary_start(
+                    toks, open_i);
+                var recv_ty: String = lt_infer_type(
+                    toks, d, vars, recv_a, open_i);
+                if recv_a + 1 == open_i
+                    && mt_kind(toks, recv_a) == 0 {
+                    let declared: String = lt_var_type(
+                        vars, &lt_txt(toks, recv_a),
+                        start);
+                    if declared.len() > 0
+                        && str_eq(
+                               &lt_type_head(&declared),
+                               &lt_type_head(&recv_ty)) {
+                        recv_ty = declared;
+                    }
+                }
+                return lt_elem_type_of(d, &recv_ty);
+            }
+            return "";
         }
         // `name = value` assignment to a typed local.
         if mt_kind(toks, prev - 1) == 0
@@ -30693,6 +31646,14 @@ fn lt_expected_type_at(toks: &List<MTok>, d: &LtDecls,
         return "";
     }
     if str_eq(&pt, &"return") {
+        // A closure return takes the closure's return
+        // type, never the enclosing function's.
+        let block_ty: String =
+            lt_enclosing_block_expected(
+                toks, d, vars, start, depth);
+        if block_ty.len() > 0 {
+            return block_ty;
+        }
         let enc: Int = lt_enclosing_fn(d, start);
         if enc >= 0 {
             return dup(&d.fn_ret[enc]);
@@ -30705,7 +31666,8 @@ fn lt_expected_type_at(toks: &List<MTok>, d: &LtDecls,
         let delim: Int = lt_enclosing_delim(toks, start);
         if delim >= 0 && lt_is(toks, delim, &"(") {
             return lt_callee_param_type(
-                toks, d, vars, delim, 0 - 1, &field);
+                toks, d, vars, delim, 0 - 1, &field,
+                depth);
         }
         if delim >= 0 && lt_is(toks, delim, &"{") {
             let owner: String = if mt_kind(
@@ -30714,6 +31676,33 @@ fn lt_expected_type_at(toks: &List<MTok>, d: &LtDecls,
             } else {
                 ""
             };
+            // Generic owner: substitute from the type
+            // the literal itself is expected to have
+            // (`let b: Box<fn(Int) -> Int> =
+            // Box { value: pick }`).
+            if owner.len() > 0 {
+                let parent: String =
+                    lt_expected_type_at(
+                        toks, d, vars, delim - 1,
+                        depth + 1);
+                if parent.len() > 0
+                    && str_eq(
+                           &lt_type_head(
+                               &lt_alias_resolve(
+                                   d, &parent)),
+                           &owner) {
+                    let ty: String = lt_field_type_of(
+                        d, &parent, &field);
+                    if ty.len() > 0 {
+                        return ty;
+                    }
+                }
+                let ty: String = lt_field_type_of(
+                    d, &owner, &field);
+                if ty.len() > 0 {
+                    return ty;
+                }
+            }
             var found: String = "";
             var ambiguous: Bool = false;
             var fi: Int = 0;
@@ -30744,7 +31733,7 @@ fn lt_expected_type_at(toks: &List<MTok>, d: &LtDecls,
         if lt_is(toks, open_i, &"[") {
             let parent: String = lt_expected_type_at(
                 toks, d, vars, open_i, depth + 1);
-            return lt_list_elem_type(d, &parent);
+            return lt_elem_type_of(d, &parent);
         }
         let before: Int = open_i - 1;
         let arg_idx: Int = lt_arg_index(
@@ -30755,8 +31744,70 @@ fn lt_expected_type_at(toks: &List<MTok>, d: &LtDecls,
             && !lt_is(toks, before, &"match")
             && !lt_is(toks, before, &"for")
             && !lt_is(toks, before, &"return") {
-            return lt_callee_param_type(
-                toks, d, vars, open_i, arg_idx, &"");
+            // Variant constructor argument:
+            // `Option::Some(pick)` under an
+            // `Option<fn(Int) -> Int>` expectation.
+            if lt_is(toks, before - 1, &"::")
+                && mt_kind(toks, before - 2) == 0 {
+                let owner: String = lt_txt(
+                    toks, before - 2);
+                let variant: String = lt_txt(
+                    toks, before);
+                let parent: String =
+                    lt_expected_type_at(
+                        toks, d, vars, before - 2,
+                        depth + 1);
+                if parent.len() > 0
+                    && str_eq(
+                           &lt_type_head(
+                               &lt_alias_resolve(
+                                   d, &parent)),
+                           &owner) {
+                    var payload: String =
+                        lt_payload_type(
+                            d, &parent, &variant);
+                    if payload.len() > 0 {
+                        let oti: Int = lt_find_type(
+                            d, &owner);
+                        if oti >= 0
+                            && d.ty_params[oti].len()
+                                > 0 {
+                            let tps: List<String> =
+                                lt_split(
+                                    &d.ty_params[oti],
+                                    44);
+                            let targs: List<String> =
+                                lt_type_args(&parent);
+                            if tps.len()
+                                == targs.len() {
+                                payload =
+                                    lt_subst_type(
+                                        &payload, &tps,
+                                        &targs);
+                            }
+                        }
+                        return payload;
+                    }
+                }
+            }
+            let param_ty: String =
+                lt_callee_param_type(
+                    toks, d, vars, open_i, arg_idx,
+                    &"", depth);
+            if param_ty.len() > 0 {
+                return param_ty;
+            }
+        }
+        if before >= 0
+            && (lt_is(toks, before, &"]")
+                || lt_is(toks, before, &")")) {
+            let param_ty: String =
+                lt_callee_param_type(
+                    toks, d, vars, open_i, arg_idx,
+                    &"", depth);
+            if param_ty.len() > 0 {
+                return param_ty;
+            }
         }
         let parent: String = lt_expected_type_at(
             toks, d, vars, open_i, depth + 1);
@@ -30772,9 +31823,18 @@ fn lt_expected_type_at(toks: &List<MTok>, d: &LtDecls,
         }
     }
     // Statement fallback: an if/match/block tail under
-    // an annotated binding or a return.
+    // an annotated binding or a return. A discarded
+    // statement value has no expected type.
+    if !lt_is(toks, start, &"{") {
+        let value_end: Int = lt_primary_end(toks, start);
+        if lt_is(toks, value_end, &";") {
+            return "";
+        }
+    }
     var j: Int = start - 1;
     var nest: Int = 0;
+    var brace_nest: Int = 0;
+    var crossed_semi: Bool = false;
     while j >= 0 {
         let t: String = lt_txt(toks, j);
         if str_eq(&t, &")") || str_eq(&t, &"]") {
@@ -30784,9 +31844,19 @@ fn lt_expected_type_at(toks: &List<MTok>, d: &LtDecls,
                 return "";
             }
             nest = nest - 1;
-        } else if nest == 0 && str_eq(&t, &";") {
-            return "";
-        } else if nest == 0 && str_eq(&t, &"fn")
+        } else if nest == 0 && str_eq(&t, &"}") {
+            brace_nest = brace_nest + 1;
+        } else if nest == 0 && str_eq(&t, &"{") {
+            if brace_nest == 0 {
+                return lt_block_expected_at(
+                    toks, d, vars, j, depth);
+            }
+            brace_nest = brace_nest - 1;
+        } else if nest == 0 && brace_nest == 0
+            && str_eq(&t, &";") {
+            crossed_semi = true;
+        } else if nest == 0 && brace_nest == 0
+            && str_eq(&t, &"fn")
             && mt_kind(toks, j + 1) == 0
             && (lt_is(toks, j + 2, &"(")
                 || lt_is(toks, j + 2, &"<")) {
@@ -30794,7 +31864,8 @@ fn lt_expected_type_at(toks: &List<MTok>, d: &LtDecls,
             // `fn(...) -> ...` type in the annotation
             // being scanned for.
             return "";
-        } else if nest == 0 && str_eq(&t, &"|")
+        } else if nest == 0 && brace_nest == 0
+            && str_eq(&t, &"|")
             && (lt_is(toks, j - 1, &"=")
                 || lt_is(toks, j - 1, &"(")
                 || lt_is(toks, j - 1, &",")
@@ -30803,18 +31874,33 @@ fn lt_expected_type_at(toks: &List<MTok>, d: &LtDecls,
             // A closure literal boundary, not an
             // or-pattern bar.
             return "";
-        } else if nest == 0 && str_eq(&t, &"return") {
+        } else if nest == 0 && brace_nest == 0
+            && str_eq(&t, &"return") {
+            if crossed_semi {
+                return "";
+            }
+            let block_ty: String =
+                lt_enclosing_block_expected(
+                    toks, d, vars, start, depth);
+            if block_ty.len() > 0 {
+                return block_ty;
+            }
             let enc: Int = lt_enclosing_fn(d, start);
             if enc >= 0 {
                 return dup(&d.fn_ret[enc]);
             }
             return "";
-        } else if nest == 0
+        } else if nest == 0 && brace_nest == 0
             && (str_eq(&t, &"let") || str_eq(&t, &"var"))
             && mt_kind(toks, j + 1) == 0
             && lt_is(toks, j + 2, &":") {
+            if crossed_semi {
+                return "";
+            }
             let te: Int = lt_type_end(toks, j + 3);
-            if lt_is(toks, te, &"=") {
+            if lt_is(toks, te, &"=")
+                || lt_is(toks, te - 1, &">=")
+                || lt_is(toks, te - 1, &">>=") {
                 return lt_join(toks, j + 3, te);
             }
             return "";
@@ -30823,6 +31909,47 @@ fn lt_expected_type_at(toks: &List<MTok>, d: &LtDecls,
     }
     return "";
 }
+
+// Closure67-a: expected type from the nearest
+// enclosing function or closure body, for `return`
+// positions. If/match/loop blocks are transparent: a
+// `return` inside one still returns from the function
+// or closure around it.
+fn lt_enclosing_block_expected(toks: &List<MTok>,
+                               d: &LtDecls,
+                               vars: &LtVars,
+                               start: Int,
+                               depth: Int) -> String {
+    var brace_nest: Int = 0;
+    var j: Int = start - 1;
+    while j >= 0 {
+        let t: String = lt_txt(toks, j);
+        if str_eq(&t, &"}") {
+            brace_nest = brace_nest + 1;
+        } else if str_eq(&t, &"{") {
+            if brace_nest == 0 {
+                let enc: Int = lt_enclosing_fn(
+                    d, j + 1);
+                if enc >= 0
+                    && d.fn_body_a[enc] == j + 1 {
+                    return dup(&d.fn_ret[enc]);
+                }
+                let closure_ret: String =
+                    lt_closure_body_ret(
+                        toks, d, vars, j, depth);
+                if closure_ret.len() > 0 {
+                    return closure_ret;
+                }
+                // Transparent block: keep walking out.
+            } else {
+                brace_nest = brace_nest - 1;
+            }
+        }
+        j = j - 1;
+    }
+    return "";
+}
+
 
 // Closure66-a: a variadic callable cannot be used as
 // a value in Stage 0 (`let f = sum;` / `let f =
@@ -31460,7 +32587,12 @@ fn lt_pass_overload(toks: &List<MTok>) -> LtOut {
             }
             lt_edit(&mut e, i, i + 1, &mangled,
                     lt_line(toks, i));
-            i = args_end - 1;
+            // Closure67-a: do not skip the arguments:
+            // an overloaded value or call nested in
+            // them (`apply(pick, 1)` where both are
+            // overloaded) still needs resolving, and
+            // the renamed declarations leave the plain
+            // name unknown in later iterations.
         }
         i = i + 1;
     }
@@ -31648,8 +32780,48 @@ fn lt_owner_distance(d: &LtDecls, owner: &String,
     return 0 - 1;
 }
 
+// Closure67-a: a trait/interface method, a trait
+// implementation method, and an actor handler cannot
+// be variadic (Stage 0 E205): their signatures are
+// fixed by the trait / mailbox message type. The
+// self-hosted tools used to accept and run all three.
+fn lt_check_fixed_variadic(toks: &List<MTok>,
+                           d: &LtDecls) -> Unit {
+    var fi: Int = 0;
+    while fi < d.fn_name.len() {
+        if d.fn_owner[fi].len() > 0
+            && lt_fn_is_variadic(d, fi) {
+            let oti: Int = lt_find_type(
+                d, &d.fn_owner[fi]);
+            var kind: String = "";
+            if oti >= 0 {
+                kind = dup(&d.ty_kind[oti]);
+            }
+            if str_eq(&kind, &"trait")
+                || str_eq(&kind, &"interface") {
+                lt_die(toks, d.fn_name_i[fi], &"E205",
+                    &"a trait method cannot be variadic; the trait signature is fixed, so take a `List<T>` parameter instead");
+            }
+            if str_eq(&kind, &"actor") {
+                var msg: String = "actor handler `";
+                msg = msg + &d.fn_name[fi];
+                msg = msg
+                    + "` cannot be variadic; the mailbox message type is fixed, so take a `List<T>` parameter instead";
+                lt_die(toks, d.fn_name_i[fi], &"E205",
+                       &msg);
+            }
+            if lt_decl_in_trait(d, fi) {
+                lt_die(toks, d.fn_name_i[fi], &"E205",
+                    &"a trait implementation method cannot be variadic; the trait signature is fixed");
+            }
+        }
+        fi = fi + 1;
+    }
+}
+
 fn lt_pass_method_overload(toks: &List<MTok>) -> LtOut {
     let d: LtDecls = lt_scan_decls(toks);
+    lt_check_fixed_variadic(toks, &d);
     lt_check_variadic_free_values(toks, &d);
     // Decide which declarations mangle.
     var mangled: List<Int> = [];
@@ -32558,7 +33730,8 @@ fn lt_pass_method_overload(toks: &List<MTok>) -> LtOut {
                             &lt_method_mangled(&d, best),
                             lt_line(toks, i));
                     }
-                    i = args_end - 1;
+                    // Closure67-a: scan the arguments
+                    // too (nested overloaded values).
                 }
             }
         }
@@ -39095,7 +40268,9 @@ fn lt_dyn_split_args(text: &String) -> List<String> {
         let b: Int = text.byte_at(i);
         if b == 60 || b == 40 || b == 91 {
             depth = depth + 1;
-        } else if b == 62 || b == 41 || b == 93 {
+        } else if b == 41 || b == 93
+            || (b == 62
+                && (i == 0 || text.byte_at(i - 1) != 45)) {
             depth = depth - 1;
         } else if b == 44 && depth == 0 {
             out.push(text.slice(start, i));
@@ -44466,8 +45641,9 @@ fn lt_s5_split_text(s: &String, sep: Int) -> List<String> {
         } else if s.byte_at(i) == 60
             || s.byte_at(i) == 40 {
             depth = depth + 1;
-        } else if s.byte_at(i) == 62
-            || s.byte_at(i) == 41 {
+        } else if s.byte_at(i) == 41
+            || (s.byte_at(i) == 62
+                && (i == 0 || s.byte_at(i - 1) != 45)) {
             depth = depth - 1;
         }
         i = i + 1;
@@ -44492,7 +45668,10 @@ fn lt_s5_parse_use(text: &String, args: &mut List<String>,
             let b: Int = piece.byte_at(j);
             if b == 60 || b == 40 {
                 depth = depth + 1;
-            } else if b == 62 || b == 41 {
+            } else if b == 41
+                || (b == 62
+                    && (j == 0
+                        || piece.byte_at(j - 1) != 45)) {
                 depth = depth - 1;
             } else if b == 61 && depth == 0 && eq < 0 {
                 eq = j;
