@@ -26,7 +26,8 @@ Defects pinned here (before -> after):
     except Devanagari's: Bengali/Tamil/Myanmar conjunct
     clusters ended before the virama, which read as a
     strong-L bidi letter with a full '?' advance.
-    Brahmi prepend signs split from their number too.
+    Kaithi prepend signs split from their number too
+    (codepoint corrected in closure68-c).
   * MUI min size lost to max size: min 100x80 with max
     50x40 measured 50x40. Min wins, as in CSS, in both
     measure and flex arrange.
@@ -148,8 +149,8 @@ fn main() -> Int {
        gfx_text_cluster_end(&[2453, 2434, 97], 0));
     kv(&"bidi_virama", gfx_bidi_class(2509));
     kv(&"advance_virama", gfx_text_cp_advance_milli(2509, 2000));
-    kv(&"cluster_prepend_brahmi",
-       gfx_text_cluster_end(&[69757, 69734, 97], 0));
+    kv(&"cluster_prepend_kaithi",
+       gfx_text_cluster_end(&[69821, 49, 97], 0));
     kv(&"cluster_prepend_joiner",
        gfx_text_cluster_end(&[69837, 69734, 97], 0));
     // MUI min wins over max, measure and flex arrange.
@@ -253,7 +254,8 @@ fn main() -> Int {
         "cluster_bengali_mc": "2",
         "bidi_virama": "5",
         "advance_virama": "0",
-        "cluster_prepend_brahmi": "2",
+        # 69821, corrected in closure68-c (was 69757).
+        "cluster_prepend_kaithi": "2",
         "cluster_prepend_joiner": "2",
         # Min wins over max (was 50x40; flex was 60).
         "mui_minmax_w": "100",
