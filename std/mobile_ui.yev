@@ -450,6 +450,10 @@ struct MuiApp {
     theme_mode: Int,
     system_dark: Bool,
     dark: Bool,
+    // OS bold-text setting (closure69-d): when true every
+    // text weight is raised to at least 700 in measure
+    // AND draw, so layout and ink stay in agreement.
+    bold_text: Bool,
     scheme: MuiColorScheme,
     tokens: MuiTokens,
     typography: MuiTypography,
@@ -541,6 +545,7 @@ fn mui_app_new(w: Int, h: Int) -> MuiApp {
         theme_mode: MUI_THEME_LIGHT,
         system_dark: false,
         dark: false,
+        bold_text: false,
         scheme: mui_color_scheme_light(),
         tokens: mui_default_tokens(),
         typography: mui_default_typography(),
@@ -680,6 +685,127 @@ fn mui_set_system_dark(app: &mut MuiApp, dark: Bool) -> Unit {
 fn mui_is_dark(app: &MuiApp) -> Bool {
     return app.dark;
 }
+fn mui_set_bold_text(app: &mut MuiApp, bold: Bool) -> Unit {
+    app.bold_text = bold;
+}
+// Effective text weight (closure69-d): the OS bold-text
+// setting raises every weight to at least 700. Measure,
+// fit, wrap and draw all pass through here, so turning
+// bold on can never widen ink without widening layout.
+fn mui_effective_weight(app: &MuiApp, weight: Int) -> Int {
+    if app.bold_text && weight < 700 {
+        return 700;
+    }
+    return weight;
+}
+// High-contrast scheme (closure69-d): the exact override
+// the Android apps each carried a private copy of. One
+// engine copy now, so preview and phone cannot drift if
+// a colour is ever adjusted. Call after the theme is set
+// (a later mui_set_dark_mode/theme change resets it).
+fn mui_apply_high_contrast(app: &mut MuiApp) -> Unit {
+    app.scheme.primary = 16776960;
+    app.scheme.on_primary = 0;
+    app.scheme.primary_container = 0;
+    app.scheme.on_primary_container = 16776960;
+    app.scheme.background = 0;
+    app.scheme.on_background = 16777215;
+    app.scheme.surface = 0;
+    app.scheme.on_surface = 16777215;
+    app.scheme.surface_variant = 0;
+    app.scheme.on_surface_variant = 16777215;
+    app.scheme.outline = 16777215;
+    app.scheme.error = 16711680;
+    app.scheme.on_error = 16777215;
+}
+
+// --- Canonical host inputs (closure69-d) ---
+// Every fact a host (Android bridge, Studio preview, host
+// screenshot) must supply for the SAME design to render
+// the SAME way. mui_app_new's defaults (360x640-class
+// placeholder size is the caller's, density 1000, font
+// scale 1000, LTR, light theme, zero insets) are NOT
+// phone defaults: a preview that builds with mui_app_new
+// alone shows a different design from the phone whenever
+// the phone is RTL, dark, inset, font-scaled or another
+// size. Build/refresh through MuiHostInputs instead and
+// pass the phone's real tuple (docs/closure69-d.md is
+// the exact contract, incl. clamps and frame capping).
+struct MuiHostInputs {
+    screen_w_dp: Int,
+    screen_h_dp: Int,
+    density_milli: Int,
+    font_scale_milli: Int,
+    rtl: Bool,
+    // MUI_THEME_LIGHT / MUI_THEME_DARK / MUI_THEME_SYSTEM.
+    // A phone app with no manual choice uses SYSTEM with
+    // system_dark from the OS; a manual toggle is LIGHT
+    // or DARK and system_dark is then informational.
+    theme_mode: Int,
+    system_dark: Bool,
+    safe_l: Int,
+    safe_t: Int,
+    safe_r: Int,
+    safe_b: Int,
+    keyboard_h: Int,
+    keyboard_visible: Bool,
+    high_contrast: Bool,
+    bold_text: Bool
+}
+// Phone-seeded defaults: system theme, no insets/keyboard
+// yet (the first OS-settings push fills those), font
+// scale 1000 until the OS push. w/h/density/rtl/dark are
+// the create-time facts the bridge reads from the OS.
+fn mui_host_inputs_phone(w_dp: Int, h_dp: Int,
+                         density_milli: Int, rtl: Bool,
+                         system_dark: Bool) -> MuiHostInputs {
+    return MuiHostInputs {
+        screen_w_dp: mui_max(w_dp, 1),
+        screen_h_dp: mui_max(h_dp, 1),
+        density_milli: density_milli,
+        font_scale_milli: 1000,
+        rtl: rtl,
+        theme_mode: MUI_THEME_SYSTEM,
+        system_dark: system_dark,
+        safe_l: 0, safe_t: 0, safe_r: 0, safe_b: 0,
+        keyboard_h: 0,
+        keyboard_visible: false,
+        high_contrast: false,
+        bold_text: false
+    };
+}
+// Apply a full host tuple to an existing app (resize +
+// every rendering input, in an order where high contrast
+// lands after the theme it overrides).
+fn mui_apply_host_inputs(app: &mut MuiApp,
+                         inputs: &MuiHostInputs) -> Unit {
+    app.screen_w = mui_max(inputs.screen_w_dp, 1);
+    app.screen_h = mui_max(inputs.screen_h_dp, 1);
+    app.orientation = if app.screen_w > app.screen_h {
+        MUI_LANDSCAPE
+    } else {
+        MUI_PORTRAIT
+    };
+    mui_set_density_milli(app, inputs.density_milli);
+    mui_set_font_scale_milli(app, inputs.font_scale_milli);
+    mui_set_safe_insets(app, inputs.safe_l, inputs.safe_t,
+                        inputs.safe_r, inputs.safe_b);
+    mui_set_rtl(app, inputs.rtl);
+    app.system_dark = inputs.system_dark;
+    mui_set_theme_mode(app, inputs.theme_mode);
+    mui_set_bold_text(app, inputs.bold_text);
+    app.keyboard_h = mui_max(inputs.keyboard_h, 0);
+    app.keyboard_visible = inputs.keyboard_visible;
+    if inputs.high_contrast {
+        mui_apply_high_contrast(app);
+    }
+}
+fn mui_app_new_with_inputs(inputs: &MuiHostInputs) -> MuiApp {
+    var app = mui_app_new(inputs.screen_w_dp,
+                          inputs.screen_h_dp);
+    mui_apply_host_inputs(&mut app, inputs);
+    return app;
+}
 // WCAG AA for body text on the background, via the accessibility
 // engine's contrast math (per-mille ratio, 4500 = 4.5:1).
 fn mui_theme_contrast_ok(app: &MuiApp) -> Bool {
@@ -772,7 +898,8 @@ fn mui_text_width(app: &MuiApp, text: &String, style: Int) -> Int {
 fn mui_text_width_weighted(app: &MuiApp, text: &String,
                            style: Int, weight: Int) -> Int {
     let px = gfx_measure_text_milli_weighted(
-        text, mui_render_scale_milli(app, style), weight);
+        text, mui_render_scale_milli(app, style),
+        mui_effective_weight(app, weight));
     return mui_px_to_dp(app, px);
 }
 // Pixel-exact fit check (closure50-c): dp width rounding can
@@ -782,7 +909,8 @@ fn mui_text_width_weighted(app: &MuiApp, text: &String,
 fn mui_text_fits_px(app: &MuiApp, text: &String, style: Int,
                     weight: Int, max_w_dp: Int) -> Bool {
     let px = gfx_measure_text_milli_weighted(
-        text, mui_render_scale_milli(app, style), weight);
+        text, mui_render_scale_milli(app, style),
+        mui_effective_weight(app, weight));
     return px <= mui_dp_to_px(app, max_w_dp);
 }
 fn mui_line_height(app: &MuiApp, style: Int) -> Int {
@@ -1491,7 +1619,16 @@ fn mui_set_justify(app: &mut MuiApp, id: Int, justify: Int) -> Unit {
 fn mui_set_icon(app: &mut MuiApp, id: Int, icon: Int) -> Unit {
     let at = mui_index(app, id);
     if at >= 0 {
-        app.nodes[at].icon = icon;
+        // closure69-d: an unknown icon kind used to render
+        // as a filled dot on the phone while a preview
+        // could show its own glyph for the same value --
+        // a silent design difference. Valid kinds are
+        // MUI_ICON_NONE..MUI_ICON_CLOCK (0..13); anything
+        // else becomes NONE (an honestly empty box) on
+        // every host.
+        app.nodes[at].icon = if icon >= MUI_ICON_NONE
+            && icon <= MUI_ICON_CLOCK { icon }
+            else { MUI_ICON_NONE };
     }
 }
 fn mui_set_text_style(app: &mut MuiApp, id: Int, style: Int) -> Unit {
@@ -2560,18 +2697,27 @@ fn mui_align_place(align: Int, start: Int, extent: Int,
     // is clamped to the extent instead of spilling past the
     // parent; centring/end-aligning it used to place it partly
     // outside, clipping its edges.
+    // A negative extent is an empty extent (closure68-c):
+    // stretch returned it as a negative size and
+    // end-align placed the child before the start edge,
+    // so a node arranged into a collapsed parent got a
+    // negative width instead of 0.
+    let ext = mui_max(extent, 0);
     var clamped = size;
-    if size > extent {
-        clamped = mui_max(extent, 0);
+    if clamped > ext {
+        clamped = ext;
+    }
+    if clamped < 0 {
+        clamped = 0;
     }
     if align == MUI_ALIGN_STRETCH {
-        return (start, extent);
+        return (start, ext);
     }
     if align == MUI_ALIGN_CENTER {
-        return (start + (extent - clamped) / 2, clamped);
+        return (start + (ext - clamped) / 2, clamped);
     }
     if align == MUI_ALIGN_END {
-        return (start + extent - clamped, clamped);
+        return (start + ext - clamped, clamped);
     }
     return (start, clamped);
 }
@@ -5868,8 +6014,24 @@ fn mui_maybe_disabled(color: Int, enabled: Bool) -> Int {
 // Arabic ascenders/dots legible at body sizes without the old
 // integer-scale jumps (closure34-d).
 fn mui_render_scale_milli(app: &MuiApp, style: Int) -> Int {
-    let px = mui_dp_to_px(app, mui_font_size(app, style));
-    return mui_clamp(px * 115, 500, 12000);
+    // closure69-d: proportional to density and font scale
+    // with NO intermediate rounding. The old form rounded
+    // the font size to whole px first (and mui_font_size
+    // rounds sp to whole dp), so text size relative to
+    // the dp layout depended on density: body text
+    // measured 151dp wide at density 1000/2000 but 153dp
+    // at 1969 (the capped-frame effective density of a
+    // 1080x2400 phone) and 159dp at 750, moving button
+    // widths and wrap points between preview and phone
+    // for the identical design. Now scale =
+    // base_sp * font_scale * density * 115 / 1e6, so a
+    // dp of text is the same dp at every density (only
+    // final pixel rounding remains).
+    let base = mui_clamp(mui_base_font_size(app, style),
+                         1, 512);
+    let scale = (base * app.font_scale_milli
+                 * app.density_milli * 115 + 500000) / 1000000;
+    return mui_clamp(scale, 500, 12000);
 }
 fn mui_render_text_scale(app: &MuiApp, style: Int) -> Int {
     let px = mui_dp_to_px(app, mui_font_size(app, style));
@@ -5924,7 +6086,8 @@ fn mui_fit_text_weighted(app: &MuiApp, text: &String, style: Int,
     // reserves its offset inside the same budget.
     let scale = mui_render_scale_milli(app, style);
     let budget = mui_dp_to_px(app, max_w)
-        - gfx_weight_dx_milli(scale, weight);
+        - gfx_weight_dx_milli(scale,
+                              mui_effective_weight(app, weight));
     return gfx_ellipsize_milli(text, budget, scale);
 }
 // Keep the tail visible (text-entry values): leading "…" plus
@@ -6128,7 +6291,8 @@ fn mui_wrap_lines_weighted(app: &MuiApp, text: &String,
                            weight: Int) -> List<String> {
     let scale = mui_render_scale_milli(app, style);
     var budget = mui_dp_to_px(app, max_w)
-        - gfx_weight_dx_milli(scale, weight);
+        - gfx_weight_dx_milli(scale,
+                              mui_effective_weight(app, weight));
     if max_w <= 0 {
         budget = 1000000;
     }
@@ -6153,7 +6317,8 @@ fn mui_draw_text_dp_weighted(app: &MuiApp, canvas: &mut GfxCanvas,
     // (closure50-c).
     let _ = gfx_draw_text_milli_weighted(
         canvas, mui_dp_to_px(app, x), mui_dp_to_px(app, y),
-        text, color, mui_render_scale_milli(app, style), weight);
+        text, color, mui_render_scale_milli(app, style),
+        mui_effective_weight(app, weight));
 }
 fn mui_draw_centered(app: &MuiApp, canvas: &mut GfxCanvas, x: Int,
                      y: Int, w: Int, h: Int, text: &String,
@@ -6170,8 +6335,9 @@ fn mui_draw_centered_weighted(app: &MuiApp, canvas: &mut GfxCanvas,
     let shown = mui_fit_text_weighted(app, text, style,
                                       mui_max(w - 8, 0), weight);
     let scale_milli = mui_render_scale_milli(app, style);
-    let tw = gfx_measure_text_milli_weighted(&shown, scale_milli,
-                                             weight);
+    let tw = gfx_measure_text_milli_weighted(
+        &shown, scale_milli,
+        mui_effective_weight(app, weight));
     let th = gfx_text_height_milli(&shown, scale_milli);
     let _ = gfx_draw_text_milli_weighted(
         canvas,
@@ -6179,7 +6345,8 @@ fn mui_draw_centered_weighted(app: &MuiApp, canvas: &mut GfxCanvas,
             + (mui_dp_edge_px(app, x, w) - tw) / 2,
         mui_dp_to_px(app, y)
             + (mui_dp_edge_px(app, y, h) - th) / 2,
-        &shown, color, scale_milli, weight);
+        &shown, color, scale_milli,
+        mui_effective_weight(app, weight));
 }
 fn mui_fill_dp(app: &MuiApp, canvas: &mut GfxCanvas, x: Int,
                y: Int, w: Int, h: Int, color: Int) -> Unit {
@@ -6645,9 +6812,10 @@ fn mui_draw_icon(app: &MuiApp, canvas: &mut GfxCanvas, icon: Int,
                                color, 255, t);
         gfx_draw_line_thick_aa(canvas, cx, cy, px + ps * 3 / 4,
                                cy, color, 255, t);
-    } else {
-        gfx_fill_circle_aa(canvas, cx, cy, mui_max(ps / 4, 1), color, 255);
     }
+    // MUI_ICON_NONE and unknown kinds draw nothing
+    // (closure69-d): no placeholder dot that only one
+    // host would show.
 }
 fn mui_chart_color(app: &MuiApp, index: Int) -> Int {
     // Dark themes get lifted series colours (closure48-c):
@@ -6872,7 +7040,12 @@ fn mui_render_chart(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
         let slot_x0 = plot_x + i * plot_w / count;
         let slot_x1 = plot_x + (i + 1) * plot_w / count;
         let slot_w = mui_max(slot_x1 - slot_x0, 1);
-        let bar_w = mui_max(slot_w * 2 / 3, 1);
+        // Bar width rounds to nearest (closure68-c):
+        // truncation drew a 7dp slot's bar 4dp wide
+        // against the exact two-thirds 4.67 -> 5, so
+        // narrow charts' bars sat visibly thinner than
+        // the slot proportion every wider chart keeps.
+        let bar_w = mui_max((slot_w * 2 + 1) / 3, 1);
         let bx = slot_x0 + (slot_w - bar_w) / 2;
         let v = app.nodes[at].data[i];
         let vy = plot_y + plot_h

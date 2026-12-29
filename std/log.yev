@@ -116,29 +116,38 @@ fn log_replace_all(text: &String, secret: &String, replacement: &String) -> Stri
     if secret.len() == 0 || secret.len() > text.len() {
         return text.slice(0, text.len());
     }
+    // closure68-b: copy whole spans between matches.
+    // Slicing one byte at a time trapped on any
+    // non-ASCII text (Arabic included) with
+    // "slice is not on a UTF-8 character boundary",
+    // even when the secret never occurred.
     var pieces: List<String> = [];
+    var span_start = 0;
     var i = 0;
-    while i < text.len() {
-        var matched = false;
-        if i + secret.len() <= text.len() {
-            matched = true;
-            var j = 0;
-            while j < secret.len() {
-                if text.byte_at(i + j) != secret.byte_at(j) {
-                    matched = false;
-                    j = secret.len();
-                } else {
-                    j = j + 1;
-                }
+    while i + secret.len() <= text.len() {
+        var matched = true;
+        var j = 0;
+        while j < secret.len() {
+            if text.byte_at(i + j) != secret.byte_at(j) {
+                matched = false;
+                j = secret.len();
+            } else {
+                j = j + 1;
             }
         }
         if matched {
+            if i > span_start {
+                pieces.push(text.slice(span_start, i));
+            }
             pieces.push(replacement.slice(0, replacement.len()));
             i = i + secret.len();
+            span_start = i;
         } else {
-            pieces.push(text.slice(i, i + 1));
             i = i + 1;
         }
+    }
+    if span_start < text.len() {
+        pieces.push(text.slice(span_start, text.len()));
     }
     return obs_join_pieces(pieces);
 }
@@ -299,6 +308,12 @@ impl Logger {
     // by level; a sink failure still returns true (the entry
     // is buffered) and bumps sink_errors().
     fn log_fields_at(self: &mut Self, ts_ms: Int, level: Int, message: &String, field_names: &List<String>, field_values: &List<String>) -> Bool {
+        // closure68-b: only the six catalog levels are
+        // entries; level 999 used to be recorded (and
+        // enabled(999) was true).
+        if level < LOG_TRACE || level > LOG_FATAL {
+            return false;
+        }
         let clean_message = self.scrub(message);
         // closure57-b: field names and the tag go
         // through the same scrubber as values. The tag
@@ -386,6 +401,9 @@ impl Logger {
     }
     // Would an entry at this level be recorded?
     fn enabled(self: &Self, level: Int) -> Bool {
+        if level < LOG_TRACE || level > LOG_FATAL {
+            return false;
+        }
         return level >= obs_logger_effective_level(&self.inner, &self.tag);
     }
     fn count(self: &Self) -> Int {

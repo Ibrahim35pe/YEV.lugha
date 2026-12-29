@@ -20,6 +20,13 @@
 //   createDirectory(path, recursive)-> Result<(), IoError>
 //   watch(path)                     -> Result<Stream<FileEvent>, IoError>
 //
+// Process execution (closure69-b, end of this unit):
+//   process_run(program, args)      -> Result<ProcessResult, IoError>
+//   process_run_with(program, args, options)
+// No shell is ever involved; see the process section
+// for capture/inherit, stdin, env, cwd, timeout, output
+// caps and PATH resolution rules.
+//
 // Types: Path, Bytes, FileInfo, FileEvent, IoError (below).
 // Bytes is a validated wrapper over the core/data convention
 // `List<Int>` with every element in 0..255.
@@ -493,6 +500,10 @@ fn bytes_get(data: &Bytes, index: Int) -> Option<Int> {
     if index < 0 || index >= data.data.len() {
         return Option::None;
     }
+    // closure68-b: a hand-forged element is not a byte.
+    if data.data[index] < 0 || data.data[index] > 255 {
+        return Option::None;
+    }
     return Option::Some(data.data[index]);
 }
 
@@ -539,6 +550,12 @@ fn bytes_slice(data: &Bytes, start: Int, end: Int) -> Result<Bytes, IoError> {
     var out: List<Int> = [];
     var i = start;
     while i < end {
+        // closure68-b: re-validate, as the Bytes
+        // header promises; a forged 999 used to slice
+        // through as a "byte".
+        if data.data[i] < 0 || data.data[i] > 255 {
+            return Result::Err(IoError::InvalidInput("byte out of range at index " + to_string(i)));
+        }
         out.push(data.data[i]);
         i = i + 1;
     }
@@ -907,6 +924,41 @@ fn copy(source: &Path, target: &Path) -> Result<(), IoError> {
 // copied as their target's content, like shutil.copytree
 // with symlinks=False; a broken symlink is NotFound.
 fn copy_directory(source: &Path, target: &Path) -> Result<(), IoError> {
+    return io_copy_directory_depth(source, target, 0);
+}
+
+// closure68-b: copying a tree into itself (target
+// inside source, or a symlink cycle back to an
+// ancestor) recursed creating nested copies until
+// the path length ran out. Refuse a textually
+// inside/equal target up front and cap recursion
+// depth, which bounds symlink cycles the textual
+// check cannot see.
+fn io_copy_directory_depth(source: &Path, target: &Path, depth: Int) -> Result<(), IoError> {
+    if depth > 64 {
+        return Result::Err(IoError::InvalidInput(path_text(source)));
+    }
+    if depth == 0 {
+        var src = path_text(source);
+        while src.len() > 1
+            && src.byte_at(src.len() - 1) == 47 {
+            src = src.slice(0, src.len() - 1);
+        }
+        var dst = path_text(target);
+        while dst.len() > 1
+            && dst.byte_at(dst.len() - 1) == 47 {
+            dst = dst.slice(0, dst.len() - 1);
+        }
+        if dst == src
+            || dst.len() > src.len()
+                && dst.slice(0, src.len()) == src
+                && (src == "/"
+                    || dst.byte_at(src.len()) == 47)
+            || (src == "." || src == "./")
+                && !path_is_absolute(target) {
+            return Result::Err(IoError::InvalidInput(path_text(target)));
+        }
+    }
     match stat(source) {
         Ok(info) => {
             if !info.is_dir {
@@ -930,14 +982,14 @@ fn copy_directory(source: &Path, target: &Path) -> Result<(), IoError> {
                 let entry = &entries[i];
                 let dest = path_join(target, &path_new(&entry.name));
                 if entry.is_dir {
-                    match copy_directory(&entry.path, &dest) {
+                    match io_copy_directory_depth(&entry.path, &dest, depth + 1) {
                         Ok(u) => {},
                         Err(e) => {
                             return Result::Err(e);
                         },
                     };
                 } else if entry.is_symlink && is_directory(&entry.path) {
-                    match copy_directory(&entry.path, &dest) {
+                    match io_copy_directory_depth(&entry.path, &dest, depth + 1) {
                         Ok(u) => {},
                         Err(e) => {
                             return Result::Err(e);
@@ -1037,12 +1089,36 @@ fn delete(path: &Path) -> Result<(), IoError> {
     return Result::Err(IoError::InvalidData("unreachable"));
 }
 
+// closure68-b: the delete_recursive guard was a
+// four-string denylist and spellings like "//",
+// "./", "sub/.." and "/." walked straight past it
+// -- delete_recursive("sub/..") emptied the working
+// directory. Refuse any all-separator path and any
+// path whose final component is "." or "..".
+fn io_delete_recursive_refused(path: &Path) -> Bool {
+    var end = path.text.len();
+    while end > 0 && path.text.byte_at(end - 1) == 47 {
+        end = end - 1;
+    }
+    if end == 0 {
+        return true;
+    }
+    var start = end;
+    while start > 0 && path.text.byte_at(start - 1) != 47 {
+        start = start - 1;
+    }
+    let last = path.text.slice(start, end);
+    return last == "." || last == "..";
+}
+
 // Recursively delete a tree (shutil.rmtree semantics):
 // symlinks are removed, never followed. Refuses "", ".",
-// ".." and "/" as InvalidInput so a computed path cannot
-// wipe a working directory or the filesystem root.
+// ".." and "/" (and every spelling of them, see
+// io_delete_recursive_refused) as InvalidInput so a
+// computed path cannot wipe a working directory or
+// the filesystem root.
 fn delete_recursive(path: &Path) -> Result<(), IoError> {
-    if !path_is_valid(path) || path.text == "/" || path.text == "." || path.text == ".." {
+    if !path_is_valid(path) || io_delete_recursive_refused(path) {
         return Result::Err(IoError::InvalidInput(path_text(path)));
     }
     match symlink_metadata(path) {
@@ -1366,10 +1442,18 @@ fn io_watch_event(mask: Int, path: Path) -> Option<FileEvent> {
 // `raw`; returns (mask, name, next_pos), or (-1, "", len) at
 // the end / on a malformed record.
 fn io_watch_parse(raw: &String, pos: Int) -> (Int, String, Int) {
+    // closure68-b: negative/past-end pos trapped, and
+    // a long digit run overflowed mask/name_len.
+    if pos < 0 || pos > raw.len() {
+        return (0 - 1, "", raw.len());
+    }
     var i = pos;
     var mask = 0;
     var digits = 0;
     while i < raw.len() && raw.byte_at(i) >= 48 && raw.byte_at(i) <= 57 {
+        if mask > 922337203685477580 {
+            return (0 - 1, "", raw.len());
+        }
         mask = mask * 10 + (raw.byte_at(i) - 48);
         digits = digits + 1;
         i = i + 1;
@@ -1381,6 +1465,9 @@ fn io_watch_parse(raw: &String, pos: Int) -> (Int, String, Int) {
     var name_len = 0;
     digits = 0;
     while i < raw.len() && raw.byte_at(i) >= 48 && raw.byte_at(i) <= 57 {
+        if name_len > 922337203685477580 {
+            return (0 - 1, "", raw.len());
+        }
         name_len = name_len * 10 + (raw.byte_at(i) - 48);
         digits = digits + 1;
         i = i + 1;
@@ -1389,7 +1476,7 @@ fn io_watch_parse(raw: &String, pos: Int) -> (Int, String, Int) {
         return (0 - 1, "", raw.len());
     }
     i = i + 1;
-    if i + name_len > raw.len() {
+    if name_len > raw.len() - i {
         return (0 - 1, "", raw.len());
     }
     let name = raw.slice(i, i + name_len);
@@ -1560,4 +1647,388 @@ fn set_permissions(path: &Path, mode: Int) -> Result<(), IoError> {
         return Result::Err(io_err_from_errno(errno, &path.text));
     }
     return Result::Ok(());
+}
+
+// ---------- Process execution (closure69-b) ----------
+//
+// Run one external program and wait for it, the way
+// Python subprocess.run / Rust std::process::Command do,
+// with the safety rules pinned here:
+//
+//   * NO shell, ever. `program` is execve'd directly and
+//     `args` becomes the exact argv tail, so an argument
+//     like "; rm -rf /" or "$(reboot)" is inert data.
+//     Running a shell is possible only by naming it
+//     explicitly: process_run(&"/bin/sh", &["-c", "..."]).
+//   * A `program` containing '/' is used as-is (relative
+//     to options.cwd when set, else to this process's
+//     working directory). A bare name is resolved against
+//     PATH before spawning: the PATH from options.env when
+//     it sets one, else this process's PATH, else
+//     "/usr/local/bin:/usr/bin:/bin". Only absolute PATH
+//     entries are searched (an empty or relative entry
+//     would make the result depend on the working
+//     directory, so it is skipped, unlike execvp), and a
+//     candidate must be a regular file with an execute
+//     bit. No match is IoError::NotFound without spawning.
+//   * Capture or inherit per stream. Captured stdout and
+//     stderr are separate byte strings (not required to
+//     be UTF-8; use bytes_from_string for a Bytes view).
+//     Each captured stream is capped at options.max_output
+//     bytes: exceeding the cap truncates that stream to
+//     the cap, sets its *_truncated flag, and kills the
+//     child's process group, so a spewing child cannot
+//     exhaust memory or run unbounded.
+//   * stdin: inherit (default), feed options.stdin_text
+//     then close, or /dev/null (options.stdin_null).
+//     Feeding is multiplexed with capture, so a child
+//     that fills its stdout pipe while still consuming
+//     stdin cannot deadlock this process.
+//   * options.env entries are "NAME=value". By default
+//     they overlay the inherited environment (same-name
+//     inherited entries are replaced); with env_replace
+//     they are the child's whole environment.
+//   * options.timeout_ms (0 = none): on expiry the
+//     child's whole process group gets SIGTERM, then
+//     SIGKILL after a 200 ms grace, and timed_out is
+//     true. The child runs in its own session/process
+//     group and gets SIGTERM if this process dies first
+//     (PR_SET_PDEATHSIG), so helpers do not outlive it.
+//     Terminal job control (Ctrl-C reaching the child
+//     through the foreground group) is therefore not
+//     provided; inherit-mode children still read/write
+//     the same terminal.
+//   * A program that cannot be started at all (missing,
+//     not executable, bad cwd) is a typed Err carrying
+//     the OS errno, never a fake exit code. A program
+//     that ran reports exit_code Some(n), or signal
+//     Some(n) when a signal killed it (exactly one of
+//     the two is Some, except the documented lost-status
+//     case where the parent had SIGCHLD ignored).
+//   * Caps, validated before spawning (InvalidInput):
+//     program/cwd at most 4096 bytes, at most 1024 args
+//     and 1024 env entries, each at most 131072 bytes,
+//     argv+env at most 1 MiB total, stdin_text at most
+//     64 MiB, timeout_ms in 0..2^31-1, max_output in
+//     1..64 MiB (0 selects the 16 MiB default). A NUL
+//     byte in program, an arg, an env entry or cwd is
+//     InvalidInput, never silent truncation.
+//
+// Effect/permissions: this starts another program under
+// this process's own credentials; there is no permission
+// broker. Build scripts and the plugin sandbox refuse
+// process execution outright (the io_process_run builtin
+// and every process_* wrapper are always-refused there).
+// On Android the same code runs over bionic, but the
+// platform may refuse exec from an app sandbox; that
+// surfaces as the typed Err, and on-phone proof is
+// pending (docs/closure69-b.md).
+struct ProcessOptions {
+    stdin_text: Option<String>,
+    stdin_null: Bool,
+    capture_stdout: Bool,
+    capture_stderr: Bool,
+    env: List<String>,
+    env_replace: Bool,
+    cwd: Option<String>,
+    timeout_ms: Int,
+    max_output: Int,
+}
+
+struct ProcessResult {
+    exit_code: Option<Int>,
+    signal: Option<Int>,
+    timed_out: Bool,
+    stdout: String,
+    stderr: String,
+    stdout_truncated: Bool,
+    stderr_truncated: Bool,
+}
+
+// Defaults: capture stdout and stderr separately,
+// inherit stdin and environment, inherit cwd, no
+// timeout, 16 MiB cap per captured stream.
+fn process_options_new() -> ProcessOptions {
+    return ProcessOptions { stdin_text: Option::None, stdin_null: false, capture_stdout: true, capture_stderr: true, env: [], env_replace: false, cwd: Option::None, timeout_ms: 0, max_output: 16777216 };
+}
+
+fn process_success(result: &ProcessResult) -> Bool {
+    match result.exit_code {
+        Some(code) => {
+            return code == 0 && !result.timed_out;
+        },
+        None => {
+            return false;
+        },
+    };
+    return false;
+}
+
+fn io_process_has_nul(text: &String) -> Bool {
+    var i = 0;
+    while i < text.len() {
+        if text.byte_at(i) == 0 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn io_process_clone_list(items: &List<String>) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < items.len() {
+        out.push(items[i].slice(0, items[i].len()));
+        i = i + 1;
+    }
+    return out;
+}
+
+// The PATH value that resolution should use: an env
+// overlay/replacement PATH wins, then this process's
+// PATH, then the conventional default.
+fn io_process_path_value(options: &ProcessOptions) -> String {
+    var i = 0;
+    while i < options.env.len() {
+        let entry = &options.env[i];
+        if entry.len() >= 5 && entry.byte_at(0) == 80 && entry.byte_at(1) == 65 && entry.byte_at(2) == 84 && entry.byte_at(3) == 72 && entry.byte_at(4) == 61 {
+            return entry.slice(5, entry.len());
+        }
+        i = i + 1;
+    }
+    if options.env_replace {
+        return "/usr/local/bin:/usr/bin:/bin";
+    }
+    match env(&"PATH") {
+        Some(value) => {
+            return value.slice(0, value.len());
+        },
+        None => {
+            return "/usr/local/bin:/usr/bin:/bin";
+        },
+    };
+    return "/usr/local/bin:/usr/bin:/bin";
+}
+
+// Resolve a bare program name against PATH (absolute
+// entries only; candidate must be a regular file with
+// an execute bit). None when nothing matches.
+fn io_process_resolve(program: &String, options: &ProcessOptions) -> Option<String> {
+    let path_value = io_process_path_value(options);
+    var start = 0;
+    while start <= path_value.len() {
+        var end = start;
+        while end < path_value.len() && path_value.byte_at(end) != 58 {
+            end = end + 1;
+        }
+        if end > start && path_value.byte_at(start) == 47 {
+            var candidate = path_value.slice(start, end);
+            if candidate.byte_at(candidate.len() - 1) != 47 {
+                candidate += "/";
+            }
+            candidate += program;
+            let fields = io_stat(&candidate, true);
+            // any execute bit: owner 64, group 8, other 1
+            if fields[0] == 0 && fields[1] == FILE_KIND_FILE && ((fields[4] / 64) % 2 == 1 || (fields[4] / 8) % 2 == 1 || fields[4] % 2 == 1) {
+                return Option::Some(candidate.slice(0, candidate.len()));
+            }
+        }
+        if end >= path_value.len() {
+            return Option::None;
+        }
+        start = end + 1;
+    }
+    return Option::None;
+}
+
+// Parse one signed decimal at `pos` in the runtime
+// header; returns (value, next_pos) or (0, -1) when
+// malformed. Header values are small by construction;
+// the digit cap keeps a forged header from overflowing.
+fn io_process_parse_int(raw: &String, pos: Int) -> (Int, Int) {
+    var i = pos;
+    var negative = false;
+    if i < raw.len() && raw.byte_at(i) == 45 {
+        negative = true;
+        i = i + 1;
+    }
+    var value = 0;
+    var digits = 0;
+    while i < raw.len() && raw.byte_at(i) >= 48 && raw.byte_at(i) <= 57 {
+        if digits >= 10 {
+            return (0, 0 - 1);
+        }
+        value = value * 10 + (raw.byte_at(i) - 48);
+        digits = digits + 1;
+        i = i + 1;
+    }
+    if digits == 0 {
+        return (0, 0 - 1);
+    }
+    if negative {
+        value = 0 - value;
+    }
+    return (value, i);
+}
+
+// Run `program` with `args` under `options` and wait
+// for it. See the section comment for the full contract.
+fn process_run_with(program: &String, args: &List<String>, options: &ProcessOptions) -> Result<ProcessResult, IoError> {
+    if program.len() == 0 || program.len() > 4096 || io_process_has_nul(program) {
+        return Result::Err(IoError::InvalidInput(program.slice(0, program.len())));
+    }
+    if args.len() > 1024 || options.env.len() > 1024 {
+        return Result::Err(IoError::InvalidInput("too many arguments or environment entries"));
+    }
+    var total = program.len();
+    var i = 0;
+    while i < args.len() {
+        if args[i].len() > 131072 || io_process_has_nul(&args[i]) {
+            return Result::Err(IoError::InvalidInput("argument too long or contains NUL"));
+        }
+        total = total + args[i].len();
+        i = i + 1;
+    }
+    i = 0;
+    while i < options.env.len() {
+        let entry = &options.env[i];
+        if entry.len() > 131072 || io_process_has_nul(entry) {
+            return Result::Err(IoError::InvalidInput("environment entry too long or contains NUL"));
+        }
+        var eq = 0;
+        while eq < entry.len() && entry.byte_at(eq) != 61 {
+            eq = eq + 1;
+        }
+        if eq == 0 || eq >= entry.len() {
+            return Result::Err(IoError::InvalidInput("environment entry must be NAME=value"));
+        }
+        total = total + entry.len();
+        i = i + 1;
+    }
+    if total > 1048576 {
+        return Result::Err(IoError::InvalidInput("arguments and environment exceed 1 MiB"));
+    }
+    if options.timeout_ms < 0 || options.timeout_ms > 2147483647 {
+        return Result::Err(IoError::InvalidInput("timeout_ms out of range"));
+    }
+    if options.max_output < 0 || options.max_output > 67108864 {
+        return Result::Err(IoError::InvalidInput("max_output out of range"));
+    }
+    var stdin_text = "";
+    var has_stdin = false;
+    match options.stdin_text {
+        Some(text) => {
+            if text.len() > 67108864 {
+                return Result::Err(IoError::InvalidInput("stdin_text exceeds 64 MiB"));
+            }
+            if options.stdin_null {
+                return Result::Err(IoError::InvalidInput("stdin_text and stdin_null are exclusive"));
+            }
+            stdin_text = text.slice(0, text.len());
+            has_stdin = true;
+        },
+        None => {},
+    };
+    var cwd_text = "";
+    var has_cwd = false;
+    match options.cwd {
+        Some(dir) => {
+            if dir.len() == 0 || dir.len() > 4096 || io_process_has_nul(&dir) {
+                return Result::Err(IoError::InvalidInput(dir.slice(0, dir.len())));
+            }
+            cwd_text = dir.slice(0, dir.len());
+            has_cwd = true;
+        },
+        None => {},
+    };
+    // Bare names resolve against PATH; a name with '/'
+    // is handed to execve exactly as given.
+    var resolved = program.slice(0, program.len());
+    var has_slash = false;
+    i = 0;
+    while i < program.len() {
+        if program.byte_at(i) == 47 {
+            has_slash = true;
+        }
+        i = i + 1;
+    }
+    if !has_slash {
+        match io_process_resolve(program, options) {
+            Some(found) => {
+                resolved = found.slice(0, found.len());
+            },
+            None => {
+                return Result::Err(IoError::NotFound(program.slice(0, program.len())));
+            },
+        };
+    }
+    var flags = 0;
+    if options.capture_stdout {
+        flags = flags + 1;
+    }
+    if options.capture_stderr {
+        flags = flags + 2;
+    }
+    if has_stdin {
+        flags = flags + 4;
+    }
+    if options.stdin_null {
+        flags = flags + 8;
+    }
+    if options.env_replace {
+        flags = flags + 16;
+    }
+    if has_cwd {
+        flags = flags + 32;
+    }
+    let max_output = options.max_output;
+    match io_process_run(&resolved, io_process_clone_list(args), &stdin_text, io_process_clone_list(&options.env), &cwd_text, options.timeout_ms, max_output, flags) {
+        Ok(parts) => {
+            if parts.len() != 3 {
+                return Result::Err(IoError::InvalidData("process runtime returned a malformed result"));
+            }
+            let header = &parts[0];
+            let first = io_process_parse_int(header, 0);
+            if first.1 < 0 {
+                return Result::Err(IoError::InvalidData("process runtime returned a malformed header"));
+            }
+            var pos = first.1;
+            var values: List<Int> = [first.0];
+            var field = 1;
+            while field < 5 {
+                if pos >= header.len() || header.byte_at(pos) != 32 {
+                    return Result::Err(IoError::InvalidData("process runtime returned a malformed header"));
+                }
+                let parsed = io_process_parse_int(header, pos + 1);
+                if parsed.1 < 0 {
+                    return Result::Err(IoError::InvalidData("process runtime returned a malformed header"));
+                }
+                values.push(parsed.0);
+                pos = parsed.1;
+                field = field + 1;
+            }
+            var exit_code: Option<Int> = Option::None;
+            if values[0] >= 0 {
+                exit_code = Option::Some(values[0]);
+            }
+            var signal: Option<Int> = Option::None;
+            if values[1] > 0 {
+                signal = Option::Some(values[1]);
+            }
+            return Result::Ok(ProcessResult { exit_code: exit_code, signal: signal, timed_out: values[2] != 0, stdout: parts[1], stderr: parts[2], stdout_truncated: values[3] != 0, stderr_truncated: values[4] != 0 });
+        },
+        Err(errno) => {
+            return Result::Err(io_err_from_errno(errno, program));
+        },
+    };
+    return Result::Err(IoError::InvalidData("unreachable"));
+}
+
+// Run `program` with `args`, capturing stdout and
+// stderr separately, inheriting stdin/environment/cwd,
+// with no timeout and the 16 MiB per-stream cap.
+fn process_run(program: &String, args: &List<String>) -> Result<ProcessResult, IoError> {
+    let options = process_options_new();
+    return process_run_with(program, args, &options);
 }
