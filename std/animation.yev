@@ -1732,7 +1732,15 @@ fn anim_linear_to_srgb_byte(c_in: Float) -> Int {
 // OKLab coordinates of a packed 0xRRGGBB colour, per-mille
 // (L 0..1000 for black..white; a/b roughly -400..400). Exposed
 // so callers/tests can compare against published OKLab values.
-fn anim_oklab_milli(color: Int, component: Int) -> Int {
+// Exact OKLab component (closure67-c): the lerp below
+// interpolated the per-mille-rounded coordinates, a
+// double rounding that put ~38% of sampled midpoints a
+// full LSB off the exact OKLab midpoint (28,244,77 ->
+// 46,228,51 at t=0.0849 read red 29 against the exact
+// 30). anim_oklab_milli keeps its rounded reporting
+// value; interpolation carries the exact float.
+fn anim_oklab_component(color: Int, component: Int)
+    -> Float {
     let r = anim_srgb_to_linear((color >> 16) & 255);
     let g = anim_srgb_to_linear((color >> 8) & 255);
     let b = anim_srgb_to_linear(color & 255);
@@ -1742,17 +1750,18 @@ fn anim_oklab_milli(color: Int, component: Int) -> Int {
                       + 0.1073969566 * b);
     let s = anim_cbrt(0.0883024619 * r + 0.2817188376 * g
                       + 0.6299787005 * b);
-    var v: Float = 0.0;
     if component == 0 {
-        v = 0.2104542553 * l + 0.7936177850 * m
+        return 0.2104542553 * l + 0.7936177850 * m
             - 0.0040720468 * s;
     } else if component == 1 {
-        v = 1.9779984951 * l - 2.4285922050 * m
+        return 1.9779984951 * l - 2.4285922050 * m
             + 0.4505937099 * s;
-    } else {
-        v = 0.0259040371 * l + 0.7827717662 * m
-            - 0.8086757660 * s;
     }
+    return 0.0259040371 * l + 0.7827717662 * m
+        - 0.8086757660 * s;
+}
+fn anim_oklab_milli(color: Int, component: Int) -> Int {
+    let v = anim_oklab_component(color, component);
     if v >= 0.0 {
         return toInt(v * 1000.0 + 0.5);
     }
@@ -1766,12 +1775,12 @@ fn anim_lerp_color_oklab(c1: Int, c2: Int, t_in: Float) -> Int {
     if t >= 1.0 {
         return c2 & 16777215;
     }
-    let lab1_l = toFloat(anim_oklab_milli(c1, 0)) / 1000.0;
-    let lab1_a = toFloat(anim_oklab_milli(c1, 1)) / 1000.0;
-    let lab1_b = toFloat(anim_oklab_milli(c1, 2)) / 1000.0;
-    let lab2_l = toFloat(anim_oklab_milli(c2, 0)) / 1000.0;
-    let lab2_a = toFloat(anim_oklab_milli(c2, 1)) / 1000.0;
-    let lab2_b = toFloat(anim_oklab_milli(c2, 2)) / 1000.0;
+    let lab1_l = anim_oklab_component(c1, 0);
+    let lab1_a = anim_oklab_component(c1, 1);
+    let lab1_b = anim_oklab_component(c1, 2);
+    let lab2_l = anim_oklab_component(c2, 0);
+    let lab2_a = anim_oklab_component(c2, 1);
+    let lab2_b = anim_oklab_component(c2, 2);
     let big_l = lab1_l + (lab2_l - lab1_l) * t;
     let big_a = lab1_a + (lab2_a - lab1_a) * t;
     let big_b = lab1_b + (lab2_b - lab1_b) * t;
