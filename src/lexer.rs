@@ -339,6 +339,51 @@ fn parse_unicode_escape(chars: &[char], i: usize) -> Result<(char, usize), Strin
     }
 }
 
+/// Closure69-a: hash count if `chars[start..]` opens a raw
+/// string (`r`, then hashes, then `"`), else `None`. The
+/// `r` must touch the delimiter, so `r` alone and names
+/// like `read` stay identifiers.
+pub(crate) fn raw_string_hashes(chars: &[char], start: usize) -> Option<usize> {
+    if chars.get(start) != Some(&'r') {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut hashes = 0usize;
+    while chars.get(i) == Some(&'#') {
+        hashes += 1;
+        i += 1;
+    }
+    if chars.get(i) == Some(&'"') {
+        Some(hashes)
+    } else {
+        None
+    }
+}
+
+/// Offset just past the closing delimiter of the raw
+/// string opening at `chars[start]` (`r`), or `None` when
+/// it does not open one or is unterminated. The literal
+/// ends at the first `"` followed by at least the opening
+/// number of `#`s; exactly that many are consumed, so a
+/// further `#` is a separate (invalid) character.
+pub(crate) fn raw_string_end(chars: &[char], start: usize) -> Option<usize> {
+    let hashes = raw_string_hashes(chars, start)?;
+    let mut i = start + 1 + hashes + 1;
+    while i < chars.len() {
+        if chars[i] == '"' {
+            let mut k = 0usize;
+            while chars.get(i + 1 + k) == Some(&'#') {
+                k += 1;
+            }
+            if k >= hashes {
+                return Some(i + 1 + hashes);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
     let chars: Vec<char> = src.chars().collect();
     let mut i = 0usize;
@@ -405,6 +450,143 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
             }
             if depth > 0 {
                 errors.push(Diagnostic::new(span, "E001", "unterminated block comment"));
+            }
+            continue;
+        }
+        // Closure69-a: raw string literals r"..." /
+        // r#"..."# / r##"..."##. Every character is literal
+        // (no escape processing, no interpolation), quotes
+        // are allowed when the hash delimiters protect
+        // them, and newlines may appear as written (CRLF
+        // normalizes to one LF). The token is a plain
+        // Tok::Str, so a raw literal is a String everywhere
+        // a string literal is allowed (expression, pattern,
+        // annotation argument, import path, const,
+        // default argument) with no parser/checker/codegen
+        // change. Raw interpolated strings are not
+        // supported: rf"..." / fr"..." / f#"..."# get a
+        // targeted diagnostic instead of a parse error.
+        if ((c == 'r' && chars.get(i + 1) == Some(&'f'))
+            || (c == 'f' && chars.get(i + 1) == Some(&'r')))
+            && matches!(chars.get(i + 2), Some('"') | Some('#'))
+        {
+            errors.push(Diagnostic::new(
+                    span,
+                    "E001",
+                    "raw interpolated strings (rf\"...\" / fr\"...\") are not supported; use f\"...\" with escapes, or r\"...\" concatenated with to_string(...)",
+                ));
+            // Consume the would-be literal so one bad
+            // literal produces one diagnostic.
+            adv!();
+            adv!();
+            let mut hashes = 0usize;
+            while chars.get(i) == Some(&'#') {
+                hashes += 1;
+                adv!();
+            }
+            if chars.get(i) == Some(&'"') {
+                adv!();
+                while i < chars.len() {
+                    if chars[i] == '"' {
+                        let mut k = 0usize;
+                        while chars.get(i + 1 + k) == Some(&'#') {
+                            k += 1;
+                        }
+                        if k >= hashes {
+                            adv!();
+                            for _ in 0..hashes {
+                                adv!();
+                            }
+                            break;
+                        }
+                    }
+                    adv!();
+                }
+            }
+            continue;
+        }
+        if c == 'f' && chars.get(i + 1) == Some(&'#') {
+            errors.push(Diagnostic::new(
+                span,
+                "E001",
+                "interpolated strings do not take `#` delimiters; write f\"...\" (raw interpolated strings are not supported)",
+            ));
+            adv!();
+            let mut hashes = 0usize;
+            while chars.get(i) == Some(&'#') {
+                hashes += 1;
+                adv!();
+            }
+            if chars.get(i) == Some(&'"') {
+                adv!();
+                while i < chars.len() {
+                    if chars[i] == '"' {
+                        let mut k = 0usize;
+                        while chars.get(i + 1 + k) == Some(&'#') {
+                            k += 1;
+                        }
+                        if k >= hashes {
+                            adv!();
+                            for _ in 0..hashes {
+                                adv!();
+                            }
+                            break;
+                        }
+                    }
+                    adv!();
+                }
+            }
+            continue;
+        }
+        if c == 'r' && matches!(chars.get(i + 1), Some('"') | Some('#')) {
+            match raw_string_hashes(&chars, i) {
+                None => {
+                    errors.push(Diagnostic::new(
+                        span,
+                        "E001",
+                        "a raw string delimiter is `r`, optional `#`s, then `\"` with no space (e.g. r#\"...\"#)",
+                    ));
+                    adv!();
+                    while chars.get(i) == Some(&'#') {
+                        adv!();
+                    }
+                }
+                Some(hashes) => match raw_string_end(&chars, i) {
+                    None => {
+                        errors.push(Diagnostic::new(
+                            span,
+                            "E001",
+                            format!(
+                                "unterminated raw string literal: expected closing `\"{}`",
+                                "#".repeat(hashes)
+                            ),
+                        ));
+                        while i < chars.len() {
+                            adv!();
+                        }
+                    }
+                    Some(end) => {
+                        let body = &chars[i + 1 + hashes + 1..end - 1 - hashes];
+                        let mut s = String::new();
+                        let mut j = 0usize;
+                        while j < body.len() {
+                            if body[j] == '\r' && body.get(j + 1) == Some(&'\n') {
+                                s.push('\n');
+                                j += 2;
+                            } else {
+                                s.push(body[j]);
+                                j += 1;
+                            }
+                        }
+                        while i < end {
+                            adv!();
+                        }
+                        out.push(Token {
+                            tok: Tok::Str(s),
+                            span,
+                        });
+                    }
+                },
             }
             continue;
         }
@@ -486,6 +668,18 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                             }
                             expr_src.push(adv!());
                             continue;
+                        }
+                        if e == 'r' {
+                            // Closure69-a: a raw literal in
+                            // the hole (`f"{r#"}"#}"`):
+                            // braces and quotes inside it
+                            // are text, not hole delimiters.
+                            if let Some(end) = raw_string_end(&chars, i) {
+                                while i < end {
+                                    expr_src.push(adv!());
+                                }
+                                continue;
+                            }
                         }
                         if e == '"' {
                             in_str = true;
@@ -1171,7 +1365,12 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                 errors.push(Diagnostic::new(
                     span,
                     "E001",
-                    format!("invalid character `{c}`"),
+                    if c == '#' {
+                        "invalid character `#`: `#` only appears in raw string delimiters such as r#\"...\"#"
+                            .to_string()
+                    } else {
+                        format!("invalid character `{c}`")
+                    },
                 ));
                 adv!();
             }
@@ -1222,6 +1421,47 @@ mod tests {
         let toks = lex("\u{feff}fn main() -> Int { return 0; }").unwrap();
         assert_eq!(toks[0].tok, Tok::Fn);
         assert_eq!(toks[0].span.col, 1);
+    }
+
+    #[test]
+    fn raw_string_literals() {
+        // Closure69-a: no escape processing, hash
+        // delimiters protect quotes, newlines as written.
+        let toks = lex(r####"r"a\nb" r#"say "hi""# r##"a "# b"##"####).unwrap();
+        assert_eq!(toks[0].tok, Tok::Str("a\\nb".into()));
+        assert_eq!(toks[1].tok, Tok::Str("say \"hi\"".into()));
+        assert_eq!(toks[2].tok, Tok::Str("a \"# b".into()));
+        let toks = lex("r\"one\ntwo\" r\"\" r#\"\"#").unwrap();
+        assert_eq!(toks[0].tok, Tok::Str("one\ntwo".into()));
+        assert_eq!(toks[1].tok, Tok::Str(String::new()));
+        assert_eq!(toks[2].tok, Tok::Str(String::new()));
+        // CRLF inside a raw literal normalizes to LF; a
+        // lone CR is kept.
+        let toks = lex("r\"one\r\ntwo\rthree\"").unwrap();
+        assert_eq!(toks[0].tok, Tok::Str("one\ntwo\rthree".into()));
+        // `r` alone and names starting with r/f stay
+        // identifiers; a raw literal in an f-string hole
+        // does not end the hole at its braces/quotes.
+        let toks = lex("r read f for").unwrap();
+        assert_eq!(toks[0].tok, Tok::Ident("r".into()));
+        assert_eq!(toks[1].tok, Tok::Ident("read".into()));
+        let toks = lex("f\"{r#\"}\"#}\"").unwrap();
+        assert!(matches!(toks[0].tok, Tok::Interp(_)));
+        for (src, needle) in [
+            ("r\"abc", "unterminated raw string"),
+            ("r#\"abc\"", "expected closing `\"#`"),
+            ("r##\"abc\"#", "expected closing `\"##`"),
+            ("r#x", "raw string delimiter"),
+            ("rf\"a\"", "raw interpolated strings"),
+            ("fr\"a\"", "raw interpolated strings"),
+            ("f#\"a\"#", "do not take `#` delimiters"),
+            ("r#\"a\"##", "invalid character `#`"),
+        ] {
+            let err = lex(src).unwrap_err();
+            assert_eq!(err[0].code, "E001", "{src}");
+            assert_eq!(err.len(), 1, "{src}: {err:?}");
+            assert!(err[0].message.contains(needle), "{src}: {err:?}");
+        }
     }
 
     #[test]
