@@ -1451,25 +1451,35 @@ static jobject make_route_pending_intent(JNIEnv* env,
     jstring extra_name = (*env)->NewStringUTF(env, YEV_NOTIF_EXTRA_ROUTE);
     jstring extra_value = (*env)->NewStringUTF(env, route);
     /* Each fluent call returns `this` as a NEW local ref;
-     * discarding it leaks one ref per call. */
-    if (set_action) {
+     * discarding it leaks one ref per call.
+     * closure66-d: clear between fluent calls -- a
+     * throwing setter left the exception pending while
+     * the next JNI call ran, which is undefined (and
+     * aborts under CheckJNI). Track failure so a
+     * half-built intent is refused, not posted. */
+    int fluent_ok = action && extra_name && extra_value &&
+        !jni_clear_exception(env);
+    if (fluent_ok && set_action) {
         (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
             env, intent, set_action, action));
+        fluent_ok = !jni_clear_exception(env);
     }
-    if (put_extra) {
+    if (fluent_ok && put_extra) {
         (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
             env, intent, put_extra, extra_name, extra_value));
+        fluent_ok = !jni_clear_exception(env);
     }
     /* FLAG_ACTIVITY_NEW_TASK | CLEAR_TOP | SINGLE_TOP */
-    if (add_flags) {
+    if (fluent_ok && add_flags) {
         (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
             env, intent, add_flags,
             0x10000000 | 0x04000000 | 0x20000000));
+        fluent_ok = !jni_clear_exception(env);
     }
     (*env)->DeleteLocalRef(env, action);
     (*env)->DeleteLocalRef(env, extra_name);
     (*env)->DeleteLocalRef(env, extra_value);
-    if (jni_clear_exception(env)) {
+    if (!fluent_ok || jni_clear_exception(env)) {
         (*env)->DeleteLocalRef(env, intent);
         return NULL;
     }
@@ -1632,54 +1642,97 @@ static void post_notification(void) {
     jstring category =
         (*env)->NewStringUTF(env, YEV_NOTIF_CATEGORY_REMINDER);
     /* Fluent setters return `this` as a new local ref each;
-     * delete every return or each notification leaks ~10. */
-    if (set_title) (*env)->DeleteLocalRef(env,
-        (*env)->CallObjectMethod(env, builder, set_title, title));
-    if (set_text) (*env)->DeleteLocalRef(env,
-        (*env)->CallObjectMethod(env, builder, set_text, text));
-    if (set_category) (*env)->DeleteLocalRef(env,
-        (*env)->CallObjectMethod(env, builder, set_category, category));
+     * delete every return or each notification leaks ~10.
+     * closure66-d: clear between setters (see
+     * make_route_pending_intent): a throwing setter
+     * left the exception pending across the next JNI
+     * call, and the half-built notification was posted
+     * anyway. Track failure and refuse the post. */
+    int fluent_ok = title && text && category &&
+        !jni_clear_exception(env);
+    if (fluent_ok && set_title) {
+        (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
+            env, builder, set_title, title));
+        fluent_ok = !jni_clear_exception(env);
+    }
+    if (fluent_ok && set_text) {
+        (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
+            env, builder, set_text, text));
+        fluent_ok = !jni_clear_exception(env);
+    }
+    if (fluent_ok && set_category) {
+        (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
+            env, builder, set_category, category));
+        fluent_ok = !jni_clear_exception(env);
+    }
     /* android.R.drawable.ic_dialog_info */
-    if (set_icon) (*env)->DeleteLocalRef(env,
-        (*env)->CallObjectMethod(env, builder, set_icon, 17301659));
-    if (set_auto_cancel) (*env)->DeleteLocalRef(env,
-        (*env)->CallObjectMethod(env, builder, set_auto_cancel, JNI_TRUE));
+    if (fluent_ok && set_icon) {
+        (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
+            env, builder, set_icon, 17301659));
+        fluent_ok = !jni_clear_exception(env);
+    }
+    if (fluent_ok && set_auto_cancel) {
+        (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
+            env, builder, set_auto_cancel, JNI_TRUE));
+        fluent_ok = !jni_clear_exception(env);
+    }
     /* VISIBILITY_PRIVATE: generic on the lock screen. */
-    if (set_visibility) (*env)->DeleteLocalRef(env,
-        (*env)->CallObjectMethod(env, builder, set_visibility, 0));
+    if (fluent_ok && set_visibility) {
+        (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
+            env, builder, set_visibility, 0));
+        fluent_ok = !jni_clear_exception(env);
+    }
     /* PRIORITY_DEFAULT for pre-channel devices. */
-    if (set_priority) (*env)->DeleteLocalRef(env,
-        (*env)->CallObjectMethod(env, builder, set_priority, 0));
-    jobject tap = make_route_pending_intent(
-        env, YEV_NOTIF_ROUTE_OPEN, 3001);
+    if (fluent_ok && set_priority) {
+        (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
+            env, builder, set_priority, 0));
+        fluent_ok = !jni_clear_exception(env);
+    }
+    jobject tap = fluent_ok ? make_route_pending_intent(
+        env, YEV_NOTIF_ROUTE_OPEN, 3001) : NULL;
     if (tap) {
-        if (set_content_intent) (*env)->DeleteLocalRef(env,
-            (*env)->CallObjectMethod(env, builder, set_content_intent,
-                                     tap));
+        if (set_content_intent) {
+            (*env)->DeleteLocalRef(env,
+                (*env)->CallObjectMethod(
+                    env, builder, set_content_intent, tap));
+            fluent_ok = !jni_clear_exception(env);
+        }
         (*env)->DeleteLocalRef(env, tap);
     }
-    jobject open_action = make_route_pending_intent(
-        env, YEV_NOTIF_ROUTE_OPEN, 3002);
+    jobject open_action = fluent_ok
+        ? make_route_pending_intent(
+              env, YEV_NOTIF_ROUTE_OPEN, 3002)
+        : NULL;
     if (open_action) {
         jstring label = (*env)->NewStringUTF(env, "Open");
-        if (add_action) (*env)->DeleteLocalRef(env,
-            (*env)->CallObjectMethod(env, builder, add_action,
-                                     17301659, label, open_action));
+        if (add_action) {
+            (*env)->DeleteLocalRef(env,
+                (*env)->CallObjectMethod(
+                    env, builder, add_action, 17301659,
+                    label, open_action));
+            fluent_ok = !jni_clear_exception(env);
+        }
         (*env)->DeleteLocalRef(env, label);
         (*env)->DeleteLocalRef(env, open_action);
     }
-    jobject done_action = make_route_pending_intent(
-        env, YEV_NOTIF_ROUTE_DONE, 3003);
+    jobject done_action = fluent_ok
+        ? make_route_pending_intent(
+              env, YEV_NOTIF_ROUTE_DONE, 3003)
+        : NULL;
     if (done_action) {
         jstring label = (*env)->NewStringUTF(env, "Done");
-        if (add_action) (*env)->DeleteLocalRef(env,
-            (*env)->CallObjectMethod(env, builder, add_action,
-                                     17301659, label, done_action));
+        if (add_action) {
+            (*env)->DeleteLocalRef(env,
+                (*env)->CallObjectMethod(
+                    env, builder, add_action, 17301659,
+                    label, done_action));
+            fluent_ok = !jni_clear_exception(env);
+        }
         (*env)->DeleteLocalRef(env, label);
         (*env)->DeleteLocalRef(env, done_action);
     }
     jni_clear_exception(env);
-    jobject notification = build
+    jobject notification = (fluent_ok && build)
         ? (*env)->CallObjectMethod(env, builder, build) : NULL;
     (*env)->DeleteLocalRef(env, title);
     (*env)->DeleteLocalRef(env, text);
@@ -1739,6 +1792,13 @@ static void haptic_tick(void) {
     int has_hw = has_vibrator &&
         (*env)->CallBooleanMethod(env, vibrator, has_vibrator) ==
             JNI_TRUE;
+    /* closure66-d: a throwing hasVibrator left the
+     * exception pending while the JNI calls below ran
+     * -- calling most JNI functions with a pending
+     * exception is undefined and can abort the
+     * process. Every other call in this helper clears
+     * after itself; this one did not. */
+    if (jni_clear_exception(env)) has_hw = 0;
     int amplitude_control = 0;
     if (g.activity->sdkVersion >= 26) {
         jmethodID has_amplitude = (*env)->GetMethodID(
@@ -2579,13 +2639,33 @@ static jobject secure_key(JNIEnv* env, int* outcome) {
             (*env)->DeleteLocalRef(env, generator_cls);
             goto done;
         }
-        /* Fluent setters return `this` as new local refs. */
+        /* Fluent setters return `this` as new local refs.
+         * closure66-d: clear between setters (see
+         * make_route_pending_intent) and refuse a
+         * half-configured key spec instead of building
+         * it anyway. */
         (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
             env, builder, set_modes, modes));
-        (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
-            env, builder, set_paddings, paddings));
-        (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
-            env, builder, set_key_size, 256));
+        int fluent_ok = !jni_clear_exception(env);
+        if (fluent_ok) {
+            (*env)->DeleteLocalRef(env,
+                (*env)->CallObjectMethod(
+                    env, builder, set_paddings, paddings));
+            fluent_ok = !jni_clear_exception(env);
+        }
+        if (fluent_ok) {
+            (*env)->DeleteLocalRef(env,
+                (*env)->CallObjectMethod(
+                    env, builder, set_key_size, 256));
+            fluent_ok = !jni_clear_exception(env);
+        }
+        if (!fluent_ok) {
+            (*env)->DeleteLocalRef(env, gcm);
+            (*env)->DeleteLocalRef(env, no_padding);
+            (*env)->DeleteLocalRef(env, spec_builder_cls);
+            (*env)->DeleteLocalRef(env, generator_cls);
+            goto done;
+        }
         if (g.activity->sdkVersion >= 28) {
             jmethodID set_unlocked = (*env)->GetMethodID(
                 env, spec_builder_cls, "setUnlockedDeviceRequired",
@@ -4631,7 +4711,12 @@ void ANativeActivity_onCreate(ANativeActivity* activity, void* saved_state,
         int64_t result = _YEVyev__android__deep__link(g.app, link);
         pthread_mutex_unlock(&g.mutex);
         if (result > 0) cold_flags |= result;
-        LOGI("deep link %s -> %lld", uri, (long long)result);
+        /* closure66-d: the URI itself was logged whole.
+         * A deep link is sender-controlled and can carry
+         * tokens in its query; logcat is readable by
+         * other tooling on the device. The warm path
+         * already logs only the result. */
+        LOGI("deep link -> %lld", (long long)result);
         free(uri);
     }
 

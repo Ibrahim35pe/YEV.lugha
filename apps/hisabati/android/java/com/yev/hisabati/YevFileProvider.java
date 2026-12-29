@@ -169,6 +169,42 @@ public final class YevFileProvider extends ContentProvider {
     }
 
     @Override
+    public String[] getStreamTypes(Uri uri,
+                                   String mimeTypeFilter) {
+        try {
+            resolve(uri);
+        } catch (FileNotFoundException e) {
+            return null;
+        }
+        return streamTypesFor(getType(uri), mimeTypeFilter);
+    }
+
+    // closure65-d: ContentProvider.getStreamTypes
+    // defaults to null, and openTypedAssetFile
+    // refuses when it returns null -- so a receiver
+    // opening the shared file by MIME type (typed
+    // open, e.g. image/document handlers) always
+    // failed even though openFile/getType work.
+    // Advertise the one type this file has when it
+    // matches the caller's filter.
+    private static String[] streamTypesFor(String mime,
+                                           String filter) {
+        if (filter == null || "*/*".equals(filter)
+                || mime.equalsIgnoreCase(filter)) {
+            return new String[] {mime};
+        }
+        if (filter.endsWith("/*")) {
+            String prefix = filter.substring(
+                    0, filter.length() - 1);
+            if (mime.regionMatches(true, 0, prefix, 0,
+                    prefix.length())) {
+                return new String[] {mime};
+            }
+        }
+        return null;
+    }
+
+    @Override
     public Uri insert(Uri uri, ContentValues values) {
         throw new UnsupportedOperationException("read-only");
     }
