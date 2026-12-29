@@ -54,6 +54,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -126,9 +127,26 @@ static int crash_claim(void) {
 static void crash_release(void) {
     atomic_store(&crash_claimed, 0);
 }
+/* closure68-d: non-spinning claim for normal-context
+ * record maintenance (see crash_clear_stale_record):
+ * if a handler owns the claim, skip rather than wait
+ * and then clear the record it is writing. */
+static int crash_try_claim(void) {
+    int expected = 0;
+    return atomic_compare_exchange_strong(&crash_claimed,
+                                          &expected, 1);
+}
 static volatile sig_atomic_t crash_installed = 0;
 static int crash_fd = -1;
 static char crash_path[1024];
+/* closure68-d: identity (size + mtime) of the crash
+ * record as found at first install in this process,
+ * so the first posted frame can tell a previous
+ * session's undismissed record from one written
+ * during this session (see crash_clear_stale_record). */
+static int crash_snapshot_valid = 0;
+static off_t crash_snapshot_size = -1;
+static struct timespec crash_snapshot_mtime;
 static char crash_altstack[65536];
 static struct sigaction crash_prev[32];
 
@@ -198,6 +216,38 @@ static void crash_clear_record(void) {
         int closed = close(fd);
         (void)closed;
     }
+}
+
+/* closure68-d: an undismissed record was cleared only
+ * by the launcher dialog's Continue button. Entries
+ * that bypass the launcher -- a deep link, a share, a
+ * notification tap, all addressed to YevActivity
+ * directly -- could run the app successfully for
+ * days, and the next icon launch still showed the
+ * old crash as "the app closed last time". Once a
+ * usable frame has posted, startup demonstrably
+ * survived, so a record byte-identical to the one
+ * found at install is stale and is cleared here.
+ * A record written during this session (size/mtime
+ * changed: the Java uncaught handler, which does not
+ * take the native claim) is kept, and the try-claim
+ * keeps a concurrent native handler's record safe:
+ * if it owns the claim, clearing is skipped and the
+ * status quo (launcher dialog) applies. */
+static void crash_clear_stale_record(void) {
+    if (!crash_snapshot_valid || crash_snapshot_size <= 0 ||
+        crash_path[0] == '\0') {
+        return;
+    }
+    if (!crash_try_claim()) return;
+    struct stat st;
+    if (stat(crash_path, &st) == 0 &&
+        st.st_size == crash_snapshot_size &&
+        st.st_mtim.tv_sec == crash_snapshot_mtime.tv_sec &&
+        st.st_mtim.tv_nsec == crash_snapshot_mtime.tv_nsec) {
+        crash_clear_record();
+    }
+    crash_release();
 }
 
 static void crash_signal_handler(int sig, siginfo_t* info,
@@ -275,6 +325,18 @@ static void crash_install(const char* internal) {
     }
     if (crash_fd < 0) {
         crash_fd = open(crash_path, O_WRONLY | O_CREAT, 0600);
+    }
+    if (!crash_installed) {
+        /* closure68-d: snapshot the record this process
+         * inherited (see crash_clear_stale_record).
+         * After the pre-open above, so a first-ever
+         * launch snapshots the empty file it created. */
+        struct stat st;
+        if (stat(crash_path, &st) == 0) {
+            crash_snapshot_size = st.st_size;
+            crash_snapshot_mtime = st.st_mtim;
+            crash_snapshot_valid = 1;
+        }
     }
     if (crash_installed) return;
     crash_installed = 1;
@@ -2509,10 +2571,21 @@ static int secure_exception_outcome(JNIEnv* env) {
     (*env)->ExceptionClear(env);
     int outcome = YEV_OUTCOME_UNAVAILABLE;
     if (thrown) {
-        jclass invalidated = (*env)->FindClass(
-            env,
-            "android/security/keystore/"
-            "KeyPermanentlyInvalidatedException");
+        /* closure68-d: KeyPermanentlyInvalidatedException
+         * is API 23+ (api-versions.xml) and minSdk is
+         * 21: on API 21-22 the FindClass threw
+         * NoClassDefFoundError, and the AEADBadTag
+         * FindClass below then ran with that exception
+         * pending. Secure storage is unavailable below
+         * 23 (see secure_key), so there is no
+         * invalidated-key outcome to name there. */
+        jclass invalidated =
+            (g.activity && g.activity->sdkVersion >= 23)
+                ? (*env)->FindClass(
+                      env,
+                      "android/security/keystore/"
+                      "KeyPermanentlyInvalidatedException")
+                : NULL;
         jclass bad_tag = (*env)->FindClass(
             env, "javax/crypto/AEADBadTagException");
         jni_clear_exception(env);
@@ -2537,6 +2610,15 @@ static int secure_exception_outcome(JNIEnv* env) {
 static jobject secure_key(JNIEnv* env, int* outcome) {
     *outcome = YEV_OUTCOME_UNAVAILABLE;
     if (!env || !g.activity) return NULL;
+    /* closure68-d: AndroidKeyStore AES keys and
+     * KeyGenParameterSpec are API 23+ (api-versions.xml)
+     * and minSdk is 21. Unguarded, a secure backup or
+     * restore on API 21-22 ran a chain of JNI calls
+     * with the FindClass NoClassDefFoundError pending
+     * (the closure66-d exception-discipline class)
+     * before finally reporting unavailable. Name the
+     * truth up front, like the other API-gated paths. */
+    if (g.activity->sdkVersion < 23) return NULL;
     jobject key = NULL;
     jobject keystore = NULL;
     jobject generator = NULL;
@@ -3918,6 +4000,11 @@ static void render_locked(void) {
         snprintf(marker, sizeof(marker), "%s/yev_starting.txt",
                  g.internal_path);
         unlink(marker);
+        /* closure68-d: same proof of survival clears a
+         * previous session's undismissed crash record
+         * when this launch bypassed the launcher dialog
+         * (deep link / share / notification tap). */
+        crash_clear_stale_record();
     }
     crash_first_frame_done = 1;
     crash_set_stage(YEV_STAGE_RUNNING);
