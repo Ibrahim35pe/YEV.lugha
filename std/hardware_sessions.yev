@@ -839,19 +839,39 @@ fn hs_capability_from_facts(kind: Int, sdk: Int, facts: Int,
     } else if kind == HS_BIOMETRIC {
         has_hw = (facts & (ADP_FACT_FINGERPRINT_HW
                           | ADP_FACT_FACE_HW)) != 0;
-        perm = ADP_PERM_GRANTED;
+        // closure68-d: was unconditionally GRANTED
+        // (mirror of yev_hs_capability_from_facts,
+        // closure67-d).
+        if (facts & ADP_FACT_BIOMETRIC_PERM) != 0 {
+            perm = ADP_PERM_GRANTED;
+        }
     } else if kind == HS_AUDIO_PLAYBACK {
         has_hw = true;
         perm = ADP_PERM_GRANTED;
     } else if kind == HS_BLUETOOTH {
         has_hw = (facts & ADP_FACT_BLUETOOTH_HW) != 0;
+        // closure68-d: either permission alone read as
+        // granted, so capability said READY with only
+        // SCAN (or only CONNECT) -- but the session
+        // reports device addresses and refuses without
+        // both; and pre-31 scan results are
+        // location-gated, so a location fact is also
+        // required below API 31. Capability must not
+        // promise a session the adapter will not start.
         if (facts & ADP_FACT_BT_SCAN_PERM) != 0
-            || (facts & ADP_FACT_BT_CONNECT_PERM) != 0 {
+            && (facts & ADP_FACT_BT_CONNECT_PERM) != 0
+            && (sdk >= 31
+                || (facts & (ADP_FACT_FINE_PERM
+                             | ADP_FACT_COARSE_PERM))
+                    != 0) {
             perm = ADP_PERM_GRANTED;
         }
     } else if kind == HS_NFC {
         has_hw = (facts & ADP_FACT_NFC_HW) != 0;
-        perm = ADP_PERM_GRANTED;
+        // closure68-d: was unconditionally GRANTED.
+        if (facts & ADP_FACT_NFC_PERM) != 0 {
+            perm = ADP_PERM_GRANTED;
+        }
     }
     return adp_capability(kind, sdk, has_hw, os_enabled, perm);
 }
