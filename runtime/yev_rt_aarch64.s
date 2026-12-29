@@ -13064,3 +13064,1238 @@ yev_rt_udp_recv_from_ecn:
     .align 3
 yev26_last_recv_ecn: .zero 8
     .text
+
+
+// ---- closure69-b: process execution (io_process_run) ----
+// AArch64 twin of the x86-64 block in yev_rt_syscall.s /
+// yev_rt.s: same frame layout, same flags, same header
+// encoding, same caps and kill semantics (see there for
+// the full contract). Implemented over libc calls that
+// exist in bionic since API 21 (fork, execve, pipe2,
+// poll, waitpid, kill, setsid, dup2, chdir, prctl,
+// sigaction, sigprocmask, fcntl) -- no glibc-only
+// symbols. Between fork and exec the child calls only
+// async-signal-safe libc wrappers and allocates nothing.
+
+yev_a64_proc_now_ms:
+    stp x29, x30, [sp, -32]!
+    mov x29, sp
+    mov x0, 1
+    add x1, sp, 16
+    bl clock_gettime
+    ldr x9, [sp, 16]
+    mov x10, 1000
+    mul x9, x9, x10
+    ldr x10, [sp, 24]
+    movz x11, 0x4240
+    movk x11, 0xf, lsl 16
+    udiv x10, x10, x11
+    add x0, x9, x10
+    ldp x29, x30, [sp], 32
+    ret
+
+// fmt_int: x0 = buf, x1 = signed value -> x0 = length
+yev_a64_proc_fmt_int:
+    mov x8, 0
+    cmp x1, 0
+    b.ge .La64_proc_fi_digits
+    mov w9, 45
+    strb w9, [x0]
+    mov x8, 1
+    neg x1, x1
+.La64_proc_fi_digits:
+    sub sp, sp, 32
+    mov x10, 0
+    mov x11, x1
+    mov x12, 10
+.La64_proc_fi_loop:
+    udiv x13, x11, x12
+    msub x14, x13, x12, x11
+    add x14, x14, 48
+    strb w14, [sp, x10]
+    add x10, x10, 1
+    mov x11, x13
+    cbnz x11, .La64_proc_fi_loop
+.La64_proc_fi_copy:
+    cbz x10, .La64_proc_fi_done
+    sub x10, x10, 1
+    ldrb w14, [sp, x10]
+    strb w14, [x0, x8]
+    add x8, x8, 1
+    b .La64_proc_fi_copy
+.La64_proc_fi_done:
+    add sp, sp, 32
+    mov x0, x8
+    ret
+
+// copy_cstr: x0 = &String, x1 = max -> x0 = copy or 0,
+// x1 = length. String layout {ptr, len, cap}.
+yev_a64_proc_copy_cstr:
+    stp x29, x30, [sp, -48]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    str x21, [sp, 32]
+    ldr x19, [x0]
+    ldr x20, [x0, 8]
+    cmp x20, x1
+    b.hi .La64_proc_cc_bad
+    add x0, x20, 1
+    bl yev_rt_alloc_zero
+    mov x21, x0
+    mov x9, 0
+.La64_proc_cc_loop:
+    cmp x9, x20
+    b.hs .La64_proc_cc_done
+    ldrb w10, [x19, x9]
+    cbz w10, .La64_proc_cc_bad_free
+    strb w10, [x21, x9]
+    add x9, x9, 1
+    b .La64_proc_cc_loop
+.La64_proc_cc_done:
+    mov x0, x21
+    mov x1, x20
+    b .La64_proc_cc_ret
+.La64_proc_cc_bad_free:
+    mov x0, x21
+    bl yev_rt_free
+.La64_proc_cc_bad:
+    mov x0, 0
+    mov x1, 0
+.La64_proc_cc_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldr x21, [sp, 32]
+    ldp x29, x30, [sp], 48
+    ret
+
+yev_a64_proc_close:
+    stp x29, x30, [sp, -16]!
+    mov x29, sp
+    cmp x0, 0
+    b.lt .La64_proc_cl_ret
+    bl close
+.La64_proc_cl_ret:
+    ldp x29, x30, [sp], 16
+    ret
+
+// ensure_gt2: x0 = fd -> x0 = fd above 2 or -errno
+yev_a64_proc_ensure_gt2:
+    stp x29, x30, [sp, -32]!
+    mov x29, sp
+    str x19, [sp, 16]
+    cmp x0, 2
+    b.hi .La64_proc_eg_ret
+    mov x19, x0
+    mov x1, 1030
+    mov x2, 3
+    bl fcntl
+    sxtw x0, w0
+    cmp x0, 0
+    b.ge .La64_proc_eg_duped
+    bl yev_io_errno
+    neg x0, x0
+    b .La64_proc_eg_ret
+.La64_proc_eg_duped:
+    str x0, [sp, 24]
+    mov x0, x19
+    bl close
+    ldr x0, [sp, 24]
+.La64_proc_eg_ret:
+    ldr x19, [sp, 16]
+    ldp x29, x30, [sp], 32
+    ret
+
+yev_a64_proc_set_nonblock:
+    stp x29, x30, [sp, -32]!
+    mov x29, sp
+    str x19, [sp, 16]
+    mov x19, x0
+    mov x1, 3
+    mov x2, 0
+    bl fcntl
+    cmp w0, 0
+    b.lt .La64_proc_sn_ret
+    orr x2, x0, 2048
+    mov x0, x19
+    mov x1, 4
+    bl fcntl
+.La64_proc_sn_ret:
+    ldr x19, [sp, 16]
+    ldp x29, x30, [sp], 32
+    ret
+
+// make_pipe: x0 = frame, x1 = read-slot offset ->
+// x0 = 0 or errno
+yev_a64_proc_make_pipe:
+    stp x29, x30, [sp, -48]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    mov x19, x0
+    mov x20, x1
+    add x0, x19, 544
+    mov x1, 524288
+    bl pipe2
+    cmp w0, 0
+    b.lt .La64_proc_mp_errno
+    ldr w9, [x19, 544]
+    str x9, [x19, x20]
+    ldr w9, [x19, 548]
+    add x10, x20, 8
+    str x9, [x19, x10]
+    ldr x0, [x19, x20]
+    bl yev_a64_proc_ensure_gt2
+    cmp x0, 0
+    b.lt .La64_proc_mp_neg
+    str x0, [x19, x20]
+    add x10, x20, 8
+    ldr x0, [x19, x10]
+    bl yev_a64_proc_ensure_gt2
+    cmp x0, 0
+    b.lt .La64_proc_mp_neg
+    add x10, x20, 8
+    str x0, [x19, x10]
+    mov x0, 0
+    b .La64_proc_mp_ret
+.La64_proc_mp_errno:
+    bl yev_io_errno
+    b .La64_proc_mp_ret
+.La64_proc_mp_neg:
+    neg x0, x0
+.La64_proc_mp_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldp x29, x30, [sp], 48
+    ret
+
+// env_name_eq: x0/x1 = "NAME=..." -> x0 = 1 on match
+yev_a64_proc_env_name_eq:
+    mov x9, 0
+.La64_proc_en_loop:
+    ldrb w10, [x0, x9]
+    ldrb w11, [x1, x9]
+    cmp w10, 61
+    b.eq .La64_proc_en_a_end
+    cmp w11, 61
+    b.eq .La64_proc_en_no
+    cmp w10, w11
+    b.ne .La64_proc_en_no
+    cbz w10, .La64_proc_en_no
+    add x9, x9, 1
+    b .La64_proc_en_loop
+.La64_proc_en_a_end:
+    cmp w11, 61
+    b.ne .La64_proc_en_no
+    mov x0, 1
+    ret
+.La64_proc_en_no:
+    mov x0, 0
+    ret
+
+// kill_group: x0 = frame, x1 = signal (see x86 notes)
+yev_a64_proc_kill_group:
+    stp x29, x30, [sp, -32]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    mov x19, x0
+    mov x20, x1
+    ldr x0, [x19, 184]
+    neg x0, x0
+    mov x1, x20
+    bl kill
+    ldr x9, [x19, 328]
+    cbnz x9, .La64_proc_kg_ret
+    ldr x0, [x19, 184]
+    mov x1, x20
+    bl kill
+.La64_proc_kg_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldp x29, x30, [sp], 32
+    ret
+
+yev_a64_proc_enum:
+    stp x29, x30, [sp, -32]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    mov x19, x0
+    mov x20, x1
+    mov x0, 16
+    bl yev_rt_alloc_zero
+    str x19, [x0]
+    str x20, [x0, 8]
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldp x29, x30, [sp], 32
+    ret
+
+    .globl yev_rt_io_process_run
+yev_rt_io_process_run:
+    sub sp, sp, 704
+    str x29, [sp, 640]
+    str x30, [sp, 648]
+    add x29, sp, 640
+    str x19, [sp, 656]
+    str x20, [sp, 664]
+    str x21, [sp, 672]
+    str x22, [sp, 680]
+    str x23, [sp, 688]
+    mov x19, sp
+    // zero frame, store inputs (x0..x7)
+    mov x9, 0
+.La64_proc_zero:
+    str xzr, [x19, x9]
+    add x9, x9, 8
+    cmp x9, 640
+    b.lt .La64_proc_zero
+    str x0, [x19]
+    str x1, [x19, 8]
+    str x2, [x19, 16]
+    str x3, [x19, 24]
+    str x4, [x19, 32]
+    str x5, [x19, 40]
+    str x6, [x19, 48]
+    str x7, [x19, 56]
+    mov x9, -1
+    str x9, [x19, 200]
+    add x9, x19, 112
+    mov x10, 9
+.La64_proc_init_fds:
+    mov x11, -1
+    str x11, [x9]
+    add x9, x9, 8
+    sub x10, x10, 1
+    cbnz x10, .La64_proc_init_fds
+    // validate scalars
+    ldr x9, [x19, 56]
+    tst x9, -64
+    b.ne .La64_proc_einval
+    and x9, x9, 12
+    cmp x9, 12
+    b.eq .La64_proc_einval
+    ldr x9, [x19, 40]
+    cmp x9, 0
+    b.lt .La64_proc_einval
+    mov x10, 2147483647
+    cmp x9, x10
+    b.hi .La64_proc_einval
+    ldr x9, [x19, 48]
+    cmp x9, 0
+    b.lt .La64_proc_einval
+    mov x10, 67108864
+    cmp x9, x10
+    b.hi .La64_proc_einval
+    cbnz x9, .La64_proc_max_ok
+    mov x9, 16777216
+    str x9, [x19, 48]
+.La64_proc_max_ok:
+    // program
+    ldr x0, [x19]
+    mov x1, 4096
+    bl yev_a64_proc_copy_cstr
+    cbz x0, .La64_proc_einval
+    cbz x1, .La64_proc_einval
+    str x0, [x19, 64]
+    str x1, [x19, 360]
+    // argv
+    ldr x9, [x19, 8]
+    ldr x9, [x9, 8]
+    cmp x9, 1024
+    b.hi .La64_proc_e2big
+    str x9, [x19, 616]
+    lsl x0, x9, 3
+    add x0, x0, 16
+    bl yev_rt_alloc_zero
+    str x0, [x19, 72]
+    ldr x9, [x19, 64]
+    str x9, [x0]
+    str xzr, [x19, 368]
+.La64_proc_argv_loop:
+    ldr x9, [x19, 368]
+    ldr x10, [x19, 616]
+    cmp x9, x10
+    b.hs .La64_proc_argv_done
+    ldr x11, [x19, 8]
+    ldr x11, [x11]
+    ldr x0, [x11, x9, lsl 3]
+    mov x1, 131072
+    bl yev_a64_proc_copy_cstr
+    cbz x0, .La64_proc_einval
+    ldr x9, [x19, 360]
+    add x9, x9, x1
+    str x9, [x19, 360]
+    mov x10, 1048576
+    cmp x9, x10
+    b.hi .La64_proc_e2big
+    ldr x9, [x19, 368]
+    ldr x10, [x19, 72]
+    add x11, x9, 1
+    str x0, [x10, x11, lsl 3]
+    add x9, x9, 1
+    str x9, [x19, 368]
+    b .La64_proc_argv_loop
+.La64_proc_argv_done:
+    // env overlay
+    ldr x9, [x19, 24]
+    ldr x9, [x9, 8]
+    cmp x9, 1024
+    b.hi .La64_proc_e2big
+    str x9, [x19, 608]
+    lsl x0, x9, 3
+    add x0, x0, 8
+    bl yev_rt_alloc_zero
+    str x0, [x19, 600]
+    str xzr, [x19, 368]
+.La64_proc_env_loop:
+    ldr x9, [x19, 368]
+    ldr x10, [x19, 608]
+    cmp x9, x10
+    b.hs .La64_proc_env_done
+    ldr x11, [x19, 24]
+    ldr x11, [x11]
+    ldr x0, [x11, x9, lsl 3]
+    mov x1, 131072
+    bl yev_a64_proc_copy_cstr
+    cbz x0, .La64_proc_einval
+    mov x9, 0
+.La64_proc_env_scan:
+    cmp x9, x1
+    b.hs .La64_proc_einval
+    ldrb w10, [x0, x9]
+    cmp w10, 61
+    b.eq .La64_proc_env_name_ok
+    add x9, x9, 1
+    b .La64_proc_env_scan
+.La64_proc_env_name_ok:
+    cbz x9, .La64_proc_einval
+    ldr x9, [x19, 360]
+    add x9, x9, x1
+    str x9, [x19, 360]
+    mov x10, 1048576
+    cmp x9, x10
+    b.hi .La64_proc_e2big
+    ldr x9, [x19, 368]
+    ldr x10, [x19, 600]
+    str x0, [x10, x9, lsl 3]
+    add x9, x9, 1
+    str x9, [x19, 368]
+    b .La64_proc_env_loop
+.La64_proc_env_done:
+    ldr x9, [x19, 56]
+    tst x9, 16
+    b.ne .La64_proc_env_replace
+    adrp x9, yev_argv
+    add x9, x9, :lo12:yev_argv
+    ldr x20, [x9]
+    cbz x20, .La64_proc_env_replace
+    adrp x9, yev_argc
+    add x9, x9, :lo12:yev_argc
+    ldr x10, [x9]
+    add x10, x10, 1
+    add x20, x20, x10, lsl 3
+    mov x21, 0
+.La64_proc_env_count:
+    cmp x21, 8192
+    b.hs .La64_proc_env_counted
+    ldr x9, [x20, x21, lsl 3]
+    cbz x9, .La64_proc_env_counted
+    add x21, x21, 1
+    b .La64_proc_env_count
+.La64_proc_env_counted:
+    ldr x9, [x19, 608]
+    add x0, x21, x9
+    lsl x0, x0, 3
+    add x0, x0, 8
+    bl yev_rt_alloc_zero
+    str x0, [x19, 80]
+    str xzr, [x19, 368]
+    str xzr, [x19, 376]
+.La64_proc_env_inh_loop:
+    ldr x9, [x19, 368]
+    cmp x9, x21
+    b.hs .La64_proc_env_append
+    ldr x22, [x20, x9, lsl 3]
+    mov x23, 0
+.La64_proc_env_skip_scan:
+    ldr x9, [x19, 608]
+    cmp x23, x9
+    b.hs .La64_proc_env_keep
+    ldr x10, [x19, 600]
+    ldr x1, [x10, x23, lsl 3]
+    mov x0, x22
+    bl yev_a64_proc_env_name_eq
+    cbnz x0, .La64_proc_env_skip
+    add x23, x23, 1
+    b .La64_proc_env_skip_scan
+.La64_proc_env_keep:
+    ldr x9, [x19, 376]
+    ldr x10, [x19, 80]
+    str x22, [x10, x9, lsl 3]
+    add x9, x9, 1
+    str x9, [x19, 376]
+.La64_proc_env_skip:
+    ldr x9, [x19, 368]
+    add x9, x9, 1
+    str x9, [x19, 368]
+    b .La64_proc_env_inh_loop
+.La64_proc_env_append:
+    str xzr, [x19, 368]
+.La64_proc_env_app_loop:
+    ldr x9, [x19, 368]
+    ldr x10, [x19, 608]
+    cmp x9, x10
+    b.hs .La64_proc_env_built
+    ldr x11, [x19, 600]
+    ldr x11, [x11, x9, lsl 3]
+    ldr x9, [x19, 376]
+    ldr x10, [x19, 80]
+    str x11, [x10, x9, lsl 3]
+    add x9, x9, 1
+    str x9, [x19, 376]
+    ldr x9, [x19, 368]
+    add x9, x9, 1
+    str x9, [x19, 368]
+    b .La64_proc_env_app_loop
+.La64_proc_env_replace:
+    ldr x9, [x19, 600]
+    str x9, [x19, 80]
+.La64_proc_env_built:
+    // cwd
+    ldr x9, [x19, 56]
+    tst x9, 32
+    b.eq .La64_proc_cwd_done
+    ldr x0, [x19, 32]
+    mov x1, 4096
+    bl yev_a64_proc_copy_cstr
+    cbz x0, .La64_proc_einval
+    cbz x1, .La64_proc_einval
+    str x0, [x19, 104]
+.La64_proc_cwd_done:
+    // stdin payload
+    ldr x9, [x19, 56]
+    tst x9, 4
+    b.eq .La64_proc_stdin_done
+    ldr x9, [x19, 16]
+    ldr x10, [x9]
+    ldr x11, [x9, 8]
+    mov x12, 67108864
+    cmp x11, x12
+    b.hi .La64_proc_e2big
+    str x10, [x19, 88]
+    str x11, [x19, 96]
+.La64_proc_stdin_done:
+    // pipes
+    mov x0, x19
+    mov x1, 160
+    bl yev_a64_proc_make_pipe
+    cbnz x0, .La64_proc_fail_errno
+    ldr x9, [x19, 56]
+    tst x9, 4
+    b.eq .La64_proc_pipe_out
+    mov x0, x19
+    mov x1, 112
+    bl yev_a64_proc_make_pipe
+    cbnz x0, .La64_proc_fail_errno
+.La64_proc_pipe_out:
+    ldr x9, [x19, 56]
+    tst x9, 1
+    b.eq .La64_proc_pipe_err
+    mov x0, x19
+    mov x1, 128
+    bl yev_a64_proc_make_pipe
+    cbnz x0, .La64_proc_fail_errno
+.La64_proc_pipe_err:
+    ldr x9, [x19, 56]
+    tst x9, 2
+    b.eq .La64_proc_pipe_done
+    mov x0, x19
+    mov x1, 144
+    bl yev_a64_proc_make_pipe
+    cbnz x0, .La64_proc_fail_errno
+.La64_proc_pipe_done:
+    ldr x9, [x19, 56]
+    tst x9, 8
+    b.eq .La64_proc_null_done
+    adrp x0, .La64_proc_devnull
+    add x0, x0, :lo12:.La64_proc_devnull
+    mov x1, 524288
+    mov x2, 0
+    bl open
+    sxtw x0, w0
+    cmp x0, 0
+    b.lt .La64_proc_fail_libc
+    bl yev_a64_proc_ensure_gt2
+    cmp x0, 0
+    b.lt .La64_proc_fail_neg
+    str x0, [x19, 176]
+.La64_proc_null_done:
+    ldr x0, [x19, 160]
+    bl yev_a64_proc_set_nonblock
+    ldr x0, [x19, 120]
+    cmp x0, 0
+    b.lt .La64_proc_nb_out
+    bl yev_a64_proc_set_nonblock
+.La64_proc_nb_out:
+    ldr x0, [x19, 128]
+    cmp x0, 0
+    b.lt .La64_proc_nb_err
+    bl yev_a64_proc_set_nonblock
+.La64_proc_nb_err:
+    ldr x0, [x19, 144]
+    cmp x0, 0
+    b.lt .La64_proc_nb_done
+    bl yev_a64_proc_set_nonblock
+.La64_proc_nb_done:
+    bl getpid
+    sxtw x0, w0
+    str x0, [x19, 192]
+    ldr x9, [x19, 40]
+    cbz x9, .La64_proc_fork
+    bl yev_a64_proc_now_ms
+    ldr x9, [x19, 40]
+    add x0, x0, x9
+    str x0, [x19, 304]
+.La64_proc_fork:
+    // flush buffered stdio so an inheriting child
+    // cannot overtake parent output (as x86 libc)
+    mov x0, 0
+    bl fflush
+    bl fork
+    sxtw x0, w0
+    cmp x0, 0
+    b.lt .La64_proc_fail_libc
+    cbz x0, .La64_proc_child
+    str x0, [x19, 184]
+    // parent: close child ends
+    mov x20, 112
+    bl .La64_proc_close_slot
+    mov x20, 136
+    bl .La64_proc_close_slot
+    mov x20, 152
+    bl .La64_proc_close_slot
+    mov x20, 168
+    bl .La64_proc_close_slot
+    mov x20, 176
+    bl .La64_proc_close_slot
+    ldr x9, [x19, 96]
+    cbnz x9, .La64_proc_loop
+    mov x20, 120
+    bl .La64_proc_close_slot
+.La64_proc_loop:
+    ldr x9, [x19, 328]
+    cbz x9, .La64_proc_poll
+    ldr x9, [x19, 240]
+    cbnz x9, .La64_proc_finish
+    ldr x9, [x19, 160]
+    cmp x9, 0
+    b.ge .La64_proc_poll
+    ldr x9, [x19, 128]
+    cmp x9, 0
+    b.ge .La64_proc_poll
+    ldr x9, [x19, 144]
+    cmp x9, 0
+    b.ge .La64_proc_poll
+    ldr x9, [x19, 120]
+    cmp x9, 0
+    b.ge .La64_proc_poll
+    b .La64_proc_finish
+.La64_proc_poll:
+    bl yev_a64_proc_now_ms
+    str x0, [x19, 592]
+    mov x9, 100
+    str x9, [x19, 584]
+    ldr x9, [x19, 320]
+    cbnz x9, .La64_proc_poll_grace
+    ldr x9, [x19, 304]
+    cbz x9, .La64_proc_poll_build
+    ldr x10, [x19, 592]
+    sub x9, x9, x10
+    b .La64_proc_poll_clamp
+.La64_proc_poll_grace:
+    ldr x9, [x19, 312]
+    ldr x10, [x19, 592]
+    sub x9, x9, x10
+.La64_proc_poll_clamp:
+    cmp x9, 0
+    b.ge .La64_proc_poll_clamp2
+    mov x9, 0
+.La64_proc_poll_clamp2:
+    cmp x9, 100
+    b.hs .La64_proc_poll_build
+    str x9, [x19, 584]
+.La64_proc_poll_build:
+    ldr x9, [x19, 160]
+    str w9, [x19, 384]
+    mov w9, 1
+    strh w9, [x19, 388]
+    strh wzr, [x19, 390]
+    ldr x9, [x19, 128]
+    str w9, [x19, 392]
+    mov w9, 1
+    strh w9, [x19, 396]
+    strh wzr, [x19, 398]
+    ldr x9, [x19, 144]
+    str w9, [x19, 400]
+    mov w9, 1
+    strh w9, [x19, 404]
+    strh wzr, [x19, 406]
+    ldr x9, [x19, 120]
+    str w9, [x19, 408]
+    mov w9, 4
+    strh w9, [x19, 412]
+    strh wzr, [x19, 414]
+    add x0, x19, 384
+    mov x1, 4
+    ldr x2, [x19, 584]
+    bl poll
+    // exec-error pipe
+    ldr x9, [x19, 160]
+    cmp x9, 0
+    b.lt .La64_proc_read_out
+    ldrh w9, [x19, 390]
+    cbz w9, .La64_proc_read_out
+.La64_proc_exec_read:
+    ldr x0, [x19, 160]
+    add x1, x19, 352
+    ldr x9, [x19, 344]
+    add x1, x1, x9
+    mov x2, 4
+    sub x2, x2, x9
+    bl read
+    cmp x0, 0
+    b.gt .La64_proc_exec_got
+    b.eq .La64_proc_exec_eof
+    bl yev_io_errno
+    cmp x0, 4
+    b.eq .La64_proc_exec_read
+    cmp x0, 11
+    b.eq .La64_proc_read_out
+.La64_proc_exec_eof:
+    mov x20, 160
+    bl .La64_proc_close_slot
+    mov x9, 1
+    str x9, [x19, 336]
+    ldr x9, [x19, 344]
+    cbz x9, .La64_proc_read_out
+    cmp x9, 4
+    b.hs .La64_proc_read_out
+    mov x9, 5
+    str x9, [x19, 240]
+    b .La64_proc_read_out
+.La64_proc_exec_got:
+    ldr x9, [x19, 344]
+    add x9, x9, x0
+    str x9, [x19, 344]
+    cmp x9, 4
+    b.lt .La64_proc_exec_read
+    ldr w9, [x19, 352]
+    str x9, [x19, 240]
+    mov x20, 160
+    bl .La64_proc_close_slot
+    mov x9, 1
+    str x9, [x19, 336]
+.La64_proc_read_out:
+    ldr x9, [x19, 128]
+    cmp x9, 0
+    b.lt .La64_proc_read_err
+    ldrh w9, [x19, 398]
+    cbz w9, .La64_proc_read_err
+    mov x0, x19
+    mov x1, 0
+    bl yev_a64_proc_read_stream
+.La64_proc_read_err:
+    ldr x9, [x19, 144]
+    cmp x9, 0
+    b.lt .La64_proc_write_in
+    ldrh w9, [x19, 406]
+    cbz w9, .La64_proc_write_in
+    mov x0, x19
+    mov x1, 1
+    bl yev_a64_proc_read_stream
+.La64_proc_write_in:
+    ldr x9, [x19, 120]
+    cmp x9, 0
+    b.lt .La64_proc_reap
+    ldrh w9, [x19, 414]
+    cbz w9, .La64_proc_reap
+.La64_proc_write_loop:
+    ldr x9, [x19, 96]
+    ldr x10, [x19, 296]
+    sub x9, x9, x10
+    cbz x9, .La64_proc_write_close
+    mov x10, 65536
+    cmp x9, x10
+    b.ls .La64_proc_write_size
+    mov x9, 65536
+.La64_proc_write_size:
+    mov x2, x9
+    ldr x0, [x19, 120]
+    ldr x1, [x19, 88]
+    ldr x9, [x19, 296]
+    add x1, x1, x9
+    bl write
+    cmp x0, 0
+    b.gt .La64_proc_write_advance
+    b.eq .La64_proc_write_close
+    bl yev_io_errno
+    cmp x0, 4
+    b.eq .La64_proc_write_loop
+    cmp x0, 11
+    b.eq .La64_proc_reap
+    b .La64_proc_write_close
+.La64_proc_write_advance:
+    ldr x9, [x19, 296]
+    add x9, x9, x0
+    str x9, [x19, 296]
+    b .La64_proc_write_loop
+.La64_proc_write_close:
+    mov x20, 120
+    bl .La64_proc_close_slot
+.La64_proc_reap:
+    ldr x9, [x19, 328]
+    cbnz x9, .La64_proc_deadline
+    ldr x0, [x19, 184]
+    add x1, x19, 576
+    mov x2, 1
+    bl waitpid
+    sxtw x0, w0
+    cmp x0, 0
+    b.lt .La64_proc_reap_err
+    ldr x9, [x19, 184]
+    cmp x0, x9
+    b.ne .La64_proc_deadline
+    mov x9, 1
+    str x9, [x19, 328]
+    ldr w9, [x19, 576]
+    and x10, x9, 127
+    cbnz x10, .La64_proc_reap_signal
+    lsr x9, x9, 8
+    and x9, x9, 255
+    str x9, [x19, 200]
+    str xzr, [x19, 208]
+    b .La64_proc_reap_close_in
+.La64_proc_reap_signal:
+    str x10, [x19, 208]
+    mov x9, -1
+    str x9, [x19, 200]
+    b .La64_proc_reap_close_in
+.La64_proc_reap_err:
+    bl yev_io_errno
+    cmp x0, 10
+    b.ne .La64_proc_deadline
+    mov x9, 1
+    str x9, [x19, 328]
+.La64_proc_reap_close_in:
+    mov x20, 120
+    bl .La64_proc_close_slot
+.La64_proc_deadline:
+    bl yev_a64_proc_now_ms
+    str x0, [x19, 592]
+    ldr x9, [x19, 320]
+    cbnz x9, .La64_proc_grace_check
+    ldr x9, [x19, 304]
+    cbz x9, .La64_proc_loop
+    cmp x0, x9
+    b.lt .La64_proc_loop
+    mov x9, 1
+    str x9, [x19, 216]
+    str x9, [x19, 320]
+    ldr x9, [x19, 592]
+    add x9, x9, 200
+    str x9, [x19, 312]
+    mov x0, x19
+    mov x1, 15
+    bl yev_a64_proc_kill_group
+    b .La64_proc_loop
+.La64_proc_grace_check:
+    ldr x9, [x19, 312]
+    cmp x0, x9
+    b.lt .La64_proc_loop
+    mov x9, 2
+    str x9, [x19, 320]
+    ldr x9, [x19, 592]
+    add x9, x9, 1000
+    str x9, [x19, 312]
+    mov x0, x19
+    mov x1, 9
+    bl yev_a64_proc_kill_group
+    b .La64_proc_loop
+.La64_proc_finish:
+    mov x20, 160
+    bl .La64_proc_close_slot
+    mov x20, 128
+    bl .La64_proc_close_slot
+    mov x20, 144
+    bl .La64_proc_close_slot
+    mov x20, 120
+    bl .La64_proc_close_slot
+    ldr x9, [x19, 240]
+    cbnz x9, .La64_proc_spawn_err
+    add x20, x19, 416
+    mov x0, x20
+    ldr x1, [x19, 200]
+    bl yev_a64_proc_fmt_int
+    add x20, x20, x0
+    mov w9, 32
+    strb w9, [x20]
+    add x20, x20, 1
+    mov x0, x20
+    ldr x1, [x19, 208]
+    bl yev_a64_proc_fmt_int
+    add x20, x20, x0
+    mov w9, 32
+    strb w9, [x20]
+    add x20, x20, 1
+    mov x0, x20
+    ldr x1, [x19, 216]
+    bl yev_a64_proc_fmt_int
+    add x20, x20, x0
+    mov w9, 32
+    strb w9, [x20]
+    add x20, x20, 1
+    mov x0, x20
+    ldr x1, [x19, 224]
+    bl yev_a64_proc_fmt_int
+    add x20, x20, x0
+    mov w9, 32
+    strb w9, [x20]
+    add x20, x20, 1
+    mov x0, x20
+    ldr x1, [x19, 232]
+    bl yev_a64_proc_fmt_int
+    add x20, x20, x0
+    add x9, x19, 416
+    sub x20, x20, x9
+    str x20, [x19, 632]
+    bl yev_rt_list_new
+    str x0, [x19, 624]
+    add x0, x19, 416
+    ldr x1, [x19, 632]
+    bl yev_rt_string_from
+    mov x1, x0
+    ldr x0, [x19, 624]
+    bl yev_rt_list_push
+    ldr x0, [x19, 248]
+    ldr x1, [x19, 256]
+    bl yev_rt_string_from
+    mov x1, x0
+    ldr x0, [x19, 624]
+    bl yev_rt_list_push
+    ldr x0, [x19, 272]
+    ldr x1, [x19, 280]
+    bl yev_rt_string_from
+    mov x1, x0
+    ldr x0, [x19, 624]
+    bl yev_rt_list_push
+    ldr x0, [x19, 248]
+    bl yev_rt_free
+    ldr x0, [x19, 272]
+    bl yev_rt_free
+    mov x0, 0
+    ldr x1, [x19, 624]
+    bl yev_a64_proc_enum
+    b .La64_proc_ret
+.La64_proc_spawn_err:
+    mov x0, 1
+    ldr x1, [x19, 240]
+    bl yev_a64_proc_enum
+    b .La64_proc_ret
+.La64_proc_einval:
+    mov x0, 1
+    mov x1, 22
+    bl yev_a64_proc_enum
+    b .La64_proc_ret
+.La64_proc_e2big:
+    mov x0, 1
+    mov x1, 7
+    bl yev_a64_proc_enum
+    b .La64_proc_ret
+.La64_proc_fail_libc:
+    bl yev_io_errno
+    b .La64_proc_fail_errno
+.La64_proc_fail_neg:
+    neg x0, x0
+.La64_proc_fail_errno:
+    str x0, [x19, 600]
+    add x20, x19, 112
+    mov x21, 9
+.La64_proc_fail_close:
+    ldr x0, [x20]
+    bl yev_a64_proc_close
+    add x20, x20, 8
+    sub x21, x21, 1
+    cbnz x21, .La64_proc_fail_close
+    mov x0, 1
+    ldr x1, [x19, 600]
+    bl yev_a64_proc_enum
+.La64_proc_ret:
+    ldr x19, [sp, 656]
+    ldr x20, [sp, 664]
+    ldr x21, [sp, 672]
+    ldr x22, [sp, 680]
+    ldr x23, [sp, 688]
+    ldr x29, [sp, 640]
+    ldr x30, [sp, 648]
+    add sp, sp, 704
+    ret
+// close_slot: x19 = frame, x20 = slot offset; closes
+// and stores -1. Local subroutine (bl/ret).
+.La64_proc_close_slot:
+    stp x29, x30, [sp, -16]!
+    mov x29, sp
+    ldr x0, [x19, x20]
+    bl yev_a64_proc_close
+    mov x9, -1
+    str x9, [x19, x20]
+    ldp x29, x30, [sp], 16
+    ret
+
+// read_stream: x0 = frame, x1 = 0 stdout / 1 stderr
+yev_a64_proc_read_stream:
+    stp x29, x30, [sp, -48]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    str x21, [sp, 32]
+    str x22, [sp, 40]
+    mov x19, x0
+    cbz x1, .La64_proc_rs_out
+    mov x20, 144
+    mov x21, 272
+    mov x22, 232
+    b .La64_proc_rs_loop
+.La64_proc_rs_out:
+    mov x20, 128
+    mov x21, 248
+    mov x22, 224
+.La64_proc_rs_loop:
+    add x9, x21, 8
+    ldr x9, [x19, x9]
+    ldr x10, [x19, 48]
+    cmp x9, x10
+    b.hs .La64_proc_rs_probe
+    add x11, x21, 16
+    ldr x11, [x19, x11]
+    add x12, x9, 8192
+    cmp x11, x12
+    b.hs .La64_proc_rs_read
+    cbnz x11, .La64_proc_rs_grow
+    mov x11, 8192
+    b .La64_proc_rs_cap
+.La64_proc_rs_grow:
+    add x11, x11, x11
+.La64_proc_rs_cap:
+    cmp x11, x12
+    b.hs .La64_proc_rs_cap2
+    mov x11, x12
+.La64_proc_rs_cap2:
+    ldr x13, [x19, 48]
+    add x13, x13, 1
+    cmp x11, x13
+    b.ls .La64_proc_rs_alloc
+    mov x11, x13
+.La64_proc_rs_alloc:
+    str x11, [x19, 608]
+    mov x0, x11
+    bl yev_rt_alloc_zero
+    str x0, [x19, 600]
+    ldr x1, [x19, x21]
+    add x9, x21, 8
+    ldr x2, [x19, x9]
+    cbz x2, .La64_proc_rs_copied
+    bl memcpy
+.La64_proc_rs_copied:
+    ldr x0, [x19, x21]
+    bl yev_rt_free
+    ldr x9, [x19, 600]
+    str x9, [x19, x21]
+    ldr x9, [x19, 608]
+    add x11, x21, 16
+    str x9, [x19, x11]
+.La64_proc_rs_read:
+    ldr x2, [x19, 48]
+    add x9, x21, 8
+    ldr x10, [x19, x9]
+    sub x2, x2, x10
+    add x2, x2, 1
+    cmp x2, 8192
+    b.ls .La64_proc_rs_size
+    mov x2, 8192
+.La64_proc_rs_size:
+    ldr x0, [x19, x20]
+    ldr x1, [x19, x21]
+    add x1, x1, x10
+    bl read
+    cmp x0, 0
+    b.gt .La64_proc_rs_got
+    b.eq .La64_proc_rs_close
+    bl yev_io_errno
+    cmp x0, 4
+    b.eq .La64_proc_rs_loop
+    cmp x0, 11
+    b.eq .La64_proc_rs_ret
+    b .La64_proc_rs_close
+.La64_proc_rs_got:
+    add x9, x21, 8
+    ldr x10, [x19, x9]
+    add x10, x10, x0
+    str x10, [x19, x9]
+    ldr x11, [x19, 48]
+    cmp x10, x11
+    b.hi .La64_proc_rs_trunc
+    b .La64_proc_rs_loop
+.La64_proc_rs_probe:
+    ldr x0, [x19, x20]
+    add x1, x19, 544
+    mov x2, 1
+    bl read
+    cmp x0, 0
+    b.gt .La64_proc_rs_trunc
+    b.eq .La64_proc_rs_close
+    bl yev_io_errno
+    cmp x0, 4
+    b.eq .La64_proc_rs_probe
+    cmp x0, 11
+    b.eq .La64_proc_rs_ret
+    b .La64_proc_rs_close
+.La64_proc_rs_trunc:
+    ldr x9, [x19, 48]
+    add x10, x21, 8
+    str x9, [x19, x10]
+    mov x9, 1
+    str x9, [x19, x22]
+    mov x9, 2
+    str x9, [x19, 320]
+    bl yev_a64_proc_now_ms
+    add x0, x0, 1000
+    str x0, [x19, 312]
+    mov x0, x19
+    mov x1, 9
+    bl yev_a64_proc_kill_group
+.La64_proc_rs_close:
+    ldr x0, [x19, x20]
+    bl yev_a64_proc_close
+    mov x9, -1
+    str x9, [x19, x20]
+.La64_proc_rs_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldr x21, [sp, 32]
+    ldr x22, [sp, 40]
+    ldp x29, x30, [sp], 48
+    ret
+
+// ---- child path: async-signal-safe calls only ----
+.La64_proc_child:
+    bl setsid
+    mov x0, 1
+    mov x1, 15
+    mov x2, 0
+    mov x3, 0
+    mov x4, 0
+    bl prctl
+    bl getppid
+    sxtw x0, w0
+    ldr x9, [x19, 192]
+    cmp x0, x9
+    b.ne .La64_proc_child_exit
+    mov x0, 2
+    adrp x1, .La64_proc_zero_set
+    add x1, x1, :lo12:.La64_proc_zero_set
+    mov x2, 0
+    bl sigprocmask
+    mov x0, 13
+    adrp x1, .La64_proc_zero_set
+    add x1, x1, :lo12:.La64_proc_zero_set
+    mov x2, 0
+    bl sigaction
+    ldr x9, [x19, 56]
+    tst x9, 4
+    b.ne .La64_proc_child_stdin_pipe
+    tst x9, 8
+    b.eq .La64_proc_child_stdout
+    ldr x0, [x19, 176]
+    mov x1, 0
+    bl dup2
+    cmp w0, 0
+    b.lt .La64_proc_child_fail
+    b .La64_proc_child_stdout
+.La64_proc_child_stdin_pipe:
+    ldr x0, [x19, 112]
+    mov x1, 0
+    bl dup2
+    cmp w0, 0
+    b.lt .La64_proc_child_fail
+.La64_proc_child_stdout:
+    ldr x9, [x19, 56]
+    tst x9, 1
+    b.eq .La64_proc_child_stderr
+    ldr x0, [x19, 136]
+    mov x1, 1
+    bl dup2
+    cmp w0, 0
+    b.lt .La64_proc_child_fail
+.La64_proc_child_stderr:
+    ldr x9, [x19, 56]
+    tst x9, 2
+    b.eq .La64_proc_child_close
+    ldr x0, [x19, 152]
+    mov x1, 2
+    bl dup2
+    cmp w0, 0
+    b.lt .La64_proc_child_fail
+.La64_proc_child_close:
+    add x20, x19, 112
+    mov x21, 7
+.La64_proc_child_close_loop:
+    ldr x0, [x20]
+    cmp x0, 0
+    b.lt .La64_proc_child_close_next
+    bl close
+.La64_proc_child_close_next:
+    add x20, x20, 8
+    sub x21, x21, 1
+    cbnz x21, .La64_proc_child_close_loop
+    ldr x0, [x19, 176]
+    cmp x0, 0
+    b.lt .La64_proc_child_cwd
+    bl close
+.La64_proc_child_cwd:
+    ldr x0, [x19, 104]
+    cbz x0, .La64_proc_child_exec
+    bl chdir
+    cmp w0, 0
+    b.lt .La64_proc_child_fail
+.La64_proc_child_exec:
+    ldr x0, [x19, 64]
+    ldr x1, [x19, 72]
+    ldr x2, [x19, 80]
+    bl execve
+.La64_proc_child_fail:
+    bl yev_io_errno
+    str w0, [x19, 352]
+    mov x20, 0
+.La64_proc_child_report:
+    cmp x20, 4
+    b.hs .La64_proc_child_exit
+    ldr x0, [x19, 168]
+    add x1, x19, 352
+    add x1, x1, x20
+    mov x2, 4
+    sub x2, x2, x20
+    bl write
+    cmp x0, 0
+    b.le .La64_proc_child_exit
+    add x20, x20, x0
+    b .La64_proc_child_report
+.La64_proc_child_exit:
+    mov x0, 127
+    bl _exit
+    .section .rodata
+.La64_proc_devnull: .asciz "/dev/null"
+    .align 3
+.La64_proc_zero_set: .zero 256
+    .text
