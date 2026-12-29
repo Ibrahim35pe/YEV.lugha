@@ -217,8 +217,20 @@ int main(void) {
           yev_adapter_capability(YEV_ADAPTER_LOCATION, 34, 1, 1,
                                  YEV_PERM_LIMITED)
               == YEV_CAP_LIMITED_READY &&
+          /* closure67-d: biometric/NFC READY assumed
+           * the install-time grant; an undeclared
+           * USE_BIOMETRIC/NFC must read NEEDS. */
           yev_adapter_capability(YEV_ADAPTER_BIOMETRIC, 34, 1, 1,
                                  YEV_PERM_UNKNOWN)
+              == YEV_CAP_NEEDS_PERMISSION &&
+          yev_adapter_capability(YEV_ADAPTER_BIOMETRIC, 34, 1, 1,
+                                 YEV_PERM_GRANTED)
+              == YEV_CAP_READY &&
+          yev_adapter_capability(YEV_ADAPTER_NFC, 34, 1, 1,
+                                 YEV_PERM_UNKNOWN)
+              == YEV_CAP_NEEDS_PERMISSION &&
+          yev_adapter_capability(YEV_ADAPTER_AUDIO_PLAYBACK,
+                                 34, 1, 1, YEV_PERM_UNKNOWN)
               == YEV_CAP_READY);
     CHECK("camera2 error mapping",
           yev_camera2_error_to_outcome(1) == YEV_AD_BUSY &&
@@ -453,8 +465,37 @@ int main(void) {
                                 YEV_PERM_GRANTED, 0) ==
               YEV_HS_ACT_USER_ACTION);
     CHECK("hs capability from facts incl bluetooth/nfc",
+          /* closure67-d: hardware alone is not READY
+           * for NFC/biometric without the declared
+           * install-time permission fact. */
           yev_hs_capability_from_facts(
               YEV_ADAPTER_NFC, 34, YEV_FACT_NFC_HW, 1) ==
+              YEV_CAP_NEEDS_PERMISSION &&
+          yev_hs_capability_from_facts(
+              YEV_ADAPTER_NFC, 34,
+              YEV_FACT_NFC_HW | YEV_FACT_NFC_PERM, 1) ==
+              YEV_CAP_READY &&
+          yev_hs_capability_from_facts(
+              YEV_ADAPTER_BIOMETRIC, 34,
+              YEV_FACT_FINGERPRINT_HW, 1) ==
+              YEV_CAP_NEEDS_PERMISSION &&
+          yev_hs_capability_from_facts(
+              YEV_ADAPTER_BIOMETRIC, 34,
+              YEV_FACT_FINGERPRINT_HW |
+                  YEV_FACT_BIOMETRIC_PERM, 1) ==
+              YEV_CAP_READY &&
+          /* closure67-d: pre-31 BLE results are
+           * location-gated; no location fact, no READY. */
+          yev_hs_capability_from_facts(
+              YEV_ADAPTER_BLUETOOTH, 30,
+              YEV_FACT_BLUETOOTH_HW | YEV_FACT_BT_SCAN_PERM |
+                  YEV_FACT_BT_CONNECT_PERM, 1) ==
+              YEV_CAP_NEEDS_PERMISSION &&
+          yev_hs_capability_from_facts(
+              YEV_ADAPTER_BLUETOOTH, 30,
+              YEV_FACT_BLUETOOTH_HW | YEV_FACT_BT_SCAN_PERM |
+                  YEV_FACT_BT_CONNECT_PERM |
+                  YEV_FACT_FINE_PERM, 1) ==
               YEV_CAP_READY &&
           yev_hs_capability_from_facts(
               YEV_ADAPTER_BLUETOOTH, 34, YEV_FACT_BLUETOOTH_HW,
@@ -601,7 +642,11 @@ int main(void) {
           yev_px_to_dp(720, 2000) == 360 &&
           yev_px_to_dp(3, 2000) == 2 &&
           yev_px_to_dp(-3, 2000) == -2 &&
-          yev_px_to_dp(100, 0) == 100);
+          yev_px_to_dp(100, 0) == 100 &&
+          /* closure67-d: quotient clamps, never wraps */
+          yev_px_to_dp(2147483647, 1) == 2147483647 &&
+          yev_px_to_dp(-2147483647 - 1, 1) ==
+              -2147483647 - 1);
     /* Effective density: layout fits both axes. For
      * 1080x2400@2.625 (411x914dp, frame 810x1800) the
      * height density (1969) is the min, so the 914dp
@@ -948,6 +993,9 @@ int main(void) {
     CHECK("rtl languages incl kashmiri",
           yev_language_rtl("ar") == 1
           && yev_language_rtl("ks") == 1
+          /* closure67-d: legacy Yiddish code */
+          && yev_language_rtl("ji") == 1
+          && yev_language_rtl("yi") == 1
           && yev_language_rtl("he") == 1
           && yev_language_rtl("en") == 0
           && yev_language_rtl("ha") == 0

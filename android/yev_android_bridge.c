@@ -2167,6 +2167,19 @@ static void push_adapter_facts(void) {
             YEV_ADAPTER_BLUETOOTH, YEV_BT_CONNECT,
             g.activity->sdkVersion)) == 0)
         facts |= YEV_FACT_BT_CONNECT_PERM;
+    /* closure67-d: biometric/NFC install-time
+     * permission facts. Capability used to assume
+     * both grants, so an app declaring neither read
+     * READY for sessions the framework then refused.
+     * USE_BIOMETRIC does not exist before API 28,
+     * where the adapter is unsupported anyway and
+     * the check simply reads denied. */
+    if (check_permission(env, yev_adapter_permission(
+            YEV_ADAPTER_BIOMETRIC, 0)) == 0)
+        facts |= YEV_FACT_BIOMETRIC_PERM;
+    if (check_permission(env, yev_adapter_permission(
+            YEV_ADAPTER_NFC, 0)) == 0)
+        facts |= YEV_FACT_NFC_PERM;
     int gles = gles_version_milli(env);
     int tier = yev_gpu_tier_from_facts(gles,
                     (facts & YEV_FACT_VULKAN_HW) ? 11 : 0,
