@@ -1,0 +1,29 @@
+// Runnable example for std/jose.yev (see docs/std/jose.md).
+// Build and run: yevc run examples/std/jose.yev
+// Signs an ES256 token with the P-256 generator-point key
+// (private scalar 1, demo only) and verifies it via JWKS.
+// Expected stdout:
+// keys=1
+// valid=true
+// sub=yev
+import "../../std/jose.yev";
+
+fn main() -> Int {
+    let jwks = r#"{"keys":[{"kty":"EC","kid":"demo","crv":"P-256","#
+        + r#""x":"axfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpY","#
+        + r#""y":"T-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU"}]}"#;
+    let set = jose_parse_jwks(&jwks);
+    println("keys=" + to_string(set.keys.len()));
+    var private_key: List<Int> = [];
+    var i = 0;
+    while i < 31 {
+        private_key.push(0);
+        i = i + 1;
+    }
+    private_key.push(1);
+    let token = jose_jwt_sign_es256(&r#"{"iss":"https://issuer.example","sub":"yev","exp":2000000000}"#, &"demo", &private_key);
+    let result = jose_jwt_verify(&token, &set.keys, 1800000000, &"https://issuer.example", &"", 0);
+    println("valid=" + to_string(result.valid));
+    println("sub=" + result.sub);
+    return 0;
+}

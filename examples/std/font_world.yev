@@ -1,0 +1,25 @@
+// Runnable example for std/font_world.yev (see docs/std/font_world.md).
+// Build and run: yevc run examples/std/font_world.yev
+// Expected stdout:
+// devanagari coverage=1000 missing=0
+// thai coverage=1000 missing=0
+// han coverage=1000 missing=0
+// kana coverage=1000 missing=0
+// hangul coverage=1000 missing=0
+import "../../std/font_world.yev";
+
+fn report(script: Int) -> Int {
+    let sample = world_sample(script);
+    println(world_script_name(script) + " coverage=" + to_string(world_coverage_milli(&sample))
+        + " missing=" + to_string(world_missing_cps(&sample).len()));
+    return 0;
+}
+
+fn main() -> Int {
+    report(WORLD_SCRIPT_DEVANAGARI);
+    report(WORLD_SCRIPT_THAI);
+    report(WORLD_SCRIPT_HAN);
+    report(WORLD_SCRIPT_KANA);
+    report(WORLD_SCRIPT_HANGUL);
+    return 0;
+}

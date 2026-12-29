@@ -1,0 +1,46 @@
+// Runnable example for std/cloud_sync.yev (see docs/std/cloud_sync.md).
+// Build and run: yevc run examples/std/cloud_sync.yev
+// Expected stdout:
+// phone_clock=phone:2 pending=2
+// tablet_note=hello from phone
+// conflict=kept-local-manual local=phone edit remote=tablet edit
+// converged=true
+import "../../std/cloud_sync.yev";
+
+fn get_or(store: &CloudSyncStore, key: &String) -> String {
+    match csync_get(store, key) {
+        Some(value) => {
+            return value;
+        },
+        None => {
+            return "<none>";
+        },
+    };
+    return "<none>";
+}
+
+fn main() -> Int {
+    var phone = csync_store_new(&"phone");
+    csync_put(&mut phone, &"note/1", &"hello from phone", 1000);
+    csync_put(&mut phone, &"note/2", &"second note", 1001);
+    println("phone_clock=" + csync_clock_to_string(&phone.clock) + " pending="
+        + to_string(csync_pending_count(&phone)));
+    // A second replica receives the records (over HTTP
+    // in a real app: csync_sync against a sync server).
+    var tablet = csync_store_new(&"tablet");
+    csync_apply_remote(&mut tablet, &phone.records, CSYNC_MANUAL);
+    println("tablet_note=" + get_or(&tablet, &"note/1"));
+    // Both edit the same record without seeing each
+    // other: a real conflict, reported, never silently
+    // overwritten.
+    csync_put(&mut phone, &"note/1", &"phone edit", 2000);
+    csync_put(&mut tablet, &"note/1", &"tablet edit", 2000);
+    let merge = csync_apply_remote(&mut phone, &tablet.records, CSYNC_MANUAL);
+    println("conflict=" + merge.conflicts[0].resolution + " local=" + merge.conflicts[0].local_value
+        + " remote=" + merge.conflicts[0].remote_value);
+    // The merged clock now dominates both sides, so the
+    // resolution propagates and replicas converge.
+    csync_apply_remote(&mut tablet, &phone.records, CSYNC_MANUAL);
+    println("converged=" + to_string(get_or(&tablet, &"note/1") == get_or(&phone, &"note/1")));
+    return 0;
+}

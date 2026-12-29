@@ -1,0 +1,33 @@
+// Runnable example for std/payments.yev (see docs/std/payments.md).
+// Build and run: yevc run examples/std/payments.yev
+// Expected stdout:
+// amount=12.99 USD / 500 JPY / 1.234 KWD
+// parsed_minor=1299
+// webhook_ok=true state=succeeded
+// transition=true
+import "../../std/payments.yev";
+
+fn main() -> Int {
+    println("amount=" + pay_format_amount(
+        1299,
+        &"USD"
+    ) + " USD / " + pay_format_amount(
+        500,
+        &"JPY"
+    ) + " JPY / " + pay_format_amount(1234, &"KWD") + " KWD");
+    let parsed = match pay_parse_amount(&"12.99", &"USD") {
+        Some(value) => value,
+        None => 0 - 1,
+    };
+    println("parsed_minor=" + to_string(parsed));
+    // Verify a signed webhook over its raw body.
+    let payload = r#"{"id":"evt_123","type":"charge.succeeded"}"#;
+    let header = pay_webhook_sign(&"whsec_example", 1700000000, &payload);
+    let event = pay_webhook_verify(&"whsec_example", &header, &payload, 1700000100, 300);
+    println("webhook_ok=" + to_string(event.ok) + " state=" + pay_state_name(event.state));
+    println("transition=" + to_string(pay_state_can_transition(
+        PAY_STATE_REQUIRES_ACTION,
+        PAY_STATE_SUCCEEDED
+    )));
+    return 0;
+}

@@ -13,7 +13,10 @@ if r.status == 200 { let doc = json_parse(&r.body); }
 Honest behaviour, no silent fallbacks:
 - TLS certificate verification is mandatory (the
 https layer has no skip-verify mode). Trust anchors
-come from $SSL_CERT_FILE or the system CA bundle.
+come from $SSL_CERT_FILE, the system CA bundle, or --
+on Android, which has no bundle file -- the system
+trust store directory (/system/etc/security/cacerts,
+or the Conscrypt APEX store), read one PEM per file.
 Anchors our X.509 parser cannot parse are dropped
 one by one (counted in api_ca_dropped) instead of
 failing the whole bundle: 3 of 121 anchors in a
@@ -87,13 +90,14 @@ bad_url_status=0
 
 ## Functions
 
-18 top-level functions. Methods on the types above are documented by their declarations in `std/api_client.yev` and by `yevc doc std/api_client.yev`.
+19 top-level functions. Methods on the types above are documented by their declarations in `std/api_client.yev` and by `yevc doc std/api_client.yev`.
 
 ```text
 fn api_fail(error: &String) -> ApiResponse
 fn api_find_from(s: &String, needle: &String, start: Int) -> Int
 fn api_env(name: &String) -> String
 fn api_filter_ca(pem: &String) -> (String, Int)
+fn api_ca_from_dir(dir: &String) -> (String, Int)
 fn api_ca_bundle() -> (String, Int)
 fn api_parse_int(text: &String) -> Int
 fn api_proxy_from_env() -> ApiProxy

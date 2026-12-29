@@ -1,0 +1,1395 @@
+// YEV standard library: unified payment-gateway
+// client (written in YEV), over std/http.yev +
+// std/https.yev (through std/api_client.yev's CA-bundle
+// and proxy handling) + std/json.yev + std/hash.yev +
+// std/cat4_auth.yev.
+//
+// The payments capability every large ecosystem ships
+// (Stripe/PayPal SDKs, Hyperswitch-style unified APIs)
+// and YEV lacked. This unit is a gateway-agnostic
+// client with the pieces that are the same everywhere:
+//
+//   var config = pay_config_new(
+//       &"https://pay.example.com", &api_key,
+//       &webhook_secret);
+//   let charge = pay_create_charge(&config, 1299,
+//       &"USD", &"Order 42", &idempotency_key, &[]);
+//   // send the payer to charge.checkout_url, then
+//   // confirm from the signed webhook, not the
+//   // browser redirect:
+//   let event = pay_webhook_verify(&config.webhook_secret,
+//       &signature_header, &raw_body, now, 300);
+//
+// Covered: charge creation with idempotency keys
+// (safe retries: the same key + same parameters must
+// return the same charge, the same key + different
+// parameters is an error -- a client-side ledger
+// enforces that locally too), capture, cancel,
+// refunds (full and partial), charge lookup, an
+// explicit charge state machine so webhook events can
+// be applied without illegal transitions, money in
+// minor units with ISO 4217 exponents (JPY has no
+// minor unit, KWD has three decimals), and webhook
+// signature signing/verification in the two shapes
+// gateways actually use: timestamped
+// "t=<unix>,v1=<hex HMAC-SHA256 of t.payload>" with a
+// replay tolerance window, and simple
+// "sha256=<hex HMAC-SHA256 of payload>".
+//
+// Wire protocol (what the configured base_url must
+// implement -- a gateway adapter service, or a test
+// double): JSON over HTTP(S), Authorization: Bearer
+// <api_key>, Idempotency-Key header on writes.
+//   POST {base}/charges            -> charge object
+//   GET  {base}/charges/{id}       -> charge object
+//   POST {base}/charges/{id}/capture
+//   POST {base}/charges/{id}/cancel
+//   POST {base}/charges/{id}/refunds -> refund object
+// Charge object: {"id","status","amount_minor"
+// (or "amount"),"currency","checkout_url"}; errors:
+// {"error":{"code","message"}} or {"error":"code"}.
+//
+// Honest limits, stated plainly: NO real gateway
+// contract exists here. Taking real money needs a
+// merchant account with a licensed gateway, its API
+// keys, and usually its own adapter to this protocol;
+// the loopback tests prove this client, the
+// idempotency and state rules, and the webhook
+// cryptography -- not a live charge. Card numbers are
+// never accepted by this unit (no PAN parameters
+// anywhere): the payer enters payment details on the
+// gateway's hosted checkout (checkout_url), which
+// keeps the app out of PCI scope. Plain http:// is
+// refused except on loopback; real gateways are https
+// with mandatory TLS verification. Amounts are
+// integers in minor units -- floats never touch money.
+
+import "http.yev";
+
+import "json.yev";
+
+import "hash.yev";
+
+import "encoding.yev";
+
+import "cat4_auth.yev";
+
+import "api_client.yev";
+
+const PAY_STATE_UNKNOWN: Int = 0;
+
+const PAY_STATE_CREATED: Int = 1;
+
+const PAY_STATE_PENDING: Int = 2;
+
+const PAY_STATE_REQUIRES_ACTION: Int = 3;
+
+const PAY_STATE_SUCCEEDED: Int = 4;
+
+const PAY_STATE_FAILED: Int = 5;
+
+const PAY_STATE_CANCELED: Int = 6;
+
+const PAY_STATE_REFUNDED: Int = 7;
+
+const PAY_STATE_PARTIALLY_REFUNDED: Int = 8;
+
+fn pay_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+
+fn pay_has_control(s: &String) -> Bool {
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b < 32 || b == 127 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn pay_find(s: &String, needle: &String, start: Int) -> Int {
+    var i = start;
+    while i + needle.len() <= s.len() {
+        if s.slice(i, i + needle.len()) == needle {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// ---- money: minor units + ISO 4217 exponents ----
+
+fn pay_currency_valid(currency: &String) -> Bool {
+    if currency.len() != 3 {
+        return false;
+    }
+    var i = 0;
+    while i < 3 {
+        let b = currency.byte_at(i);
+        if b < 65 || b > 90 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn pay_in_list(list: &String, code: &String) -> Bool {
+    var start = 0;
+    var i = 0;
+    while i <= list.len() {
+        if i == list.len() || list.byte_at(i) == 32 {
+            if list.slice(start, i) == code {
+                return true;
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Decimal digits in one major unit, or -1 for a code
+// this unit does not know (never guessed for money).
+fn pay_currency_exponent(currency: &String) -> Int {
+    if !pay_currency_valid(currency) {
+        return 0 - 1;
+    }
+    if pay_in_list(&"BIF CLP DJF GNF ISK JPY KMF KRW PYG RWF UGX VND VUV XAF XOF XPF", currency) {
+        return 0;
+    }
+    if pay_in_list(&"BHD IQD JOD KWD LYD OMR TND", currency) {
+        return 3;
+    }
+    if pay_in_list(
+        &"AED AFN ALL AMD ANG AOA ARS AUD AWG AZN BAM BBD BDT BGN BRL BSD BTN BWP BYN BZD CAD CDF CHF CNY COP CRC CUP CVE CZK DKK DOP DZD EGP ERN ETB EUR FJD FKP GBP GEL GHS GIP GMD GTQ GYD HKD HNL HRK HTG HUF IDR ILS INR IRR JMD KES KGS KHR KPW KZT LAK LBP LKR LRD LSL MAD MDL MGA MKD MMK MNT MOP MRU MUR MVR MWK MXN MYR MZN NAD NGN NIO NOK NPR NZD PAB PEN PGK PHP PKR PLN QAR RON RSD RUB SAR SBD SCR SDG SEK SGD SHP SLL SOS SRD SSP STN SYP SZL THB TJS TMT TOP TRY TTD TWD TZS UAH USD UYU UZS VES WST XCD YER ZAR ZMW",
+        currency
+    ) {
+        return 2;
+    }
+    return 0 - 1;
+}
+
+fn pay_pow10(n: Int) -> Int {
+    var out = 1;
+    var i = 0;
+    while i < n {
+        out = out * 10;
+        i = i + 1;
+    }
+    return out;
+}
+
+// 1299 USD -> "12.99", 500 JPY -> "500",
+// 1234 KWD -> "1.234". "" for an unknown currency.
+fn pay_format_amount(amount_minor: Int, currency: &String) -> String {
+    let exponent = pay_currency_exponent(currency);
+    if exponent < 0 {
+        return "";
+    }
+    var amount = amount_minor;
+    var sign = "";
+    if amount < 0 {
+        sign = "-";
+        amount = 0 - amount;
+    }
+    if exponent == 0 {
+        return sign + to_string(amount);
+    }
+    let scale = pay_pow10(exponent);
+    var frac = to_string(amount % scale);
+    while frac.len() < exponent {
+        frac = "0" + frac;
+    }
+    return sign + to_string(amount / scale) + "." + frac;
+}
+
+// "12.99" USD -> 1299. Strict: optional '-', digits,
+// optional fraction with at most exponent digits.
+// None for anything else (no silent rounding of money).
+fn pay_parse_amount(text: &String, currency: &String) -> Option<Int> {
+    let exponent = pay_currency_exponent(currency);
+    if exponent < 0 || text.len() == 0 {
+        return Option::None;
+    }
+    var i = 0;
+    var sign = 1;
+    if text.byte_at(0) == 45 {
+        sign = 0 - 1;
+        i = 1;
+    }
+    var whole = 0;
+    var whole_digits = 0;
+    while i < text.len() && text.byte_at(i) >= 48 && text.byte_at(i) <= 57 {
+        whole = whole * 10 + (text.byte_at(i) - 48);
+        whole_digits = whole_digits + 1;
+        i = i + 1;
+    }
+    if whole_digits == 0 {
+        return Option::None;
+    }
+    var frac = 0;
+    var frac_digits = 0;
+    if i < text.len() && text.byte_at(i) == 46 {
+        i = i + 1;
+        while i < text.len() && text.byte_at(i) >= 48 && text.byte_at(i) <= 57 {
+            frac = frac * 10 + (text.byte_at(i) - 48);
+            frac_digits = frac_digits + 1;
+            i = i + 1;
+        }
+        if frac_digits == 0 || frac_digits > exponent {
+            return Option::None;
+        }
+    }
+    if i != text.len() {
+        return Option::None;
+    }
+    let scaled_frac = frac * pay_pow10(exponent - frac_digits);
+    return Option::Some(sign * (whole * pay_pow10(exponent) + scaled_frac));
+}
+
+// ---- charge states ----
+
+fn pay_state_name(state: Int) -> String {
+    if state == PAY_STATE_CREATED {
+        return "created";
+    }
+    if state == PAY_STATE_PENDING {
+        return "pending";
+    }
+    if state == PAY_STATE_REQUIRES_ACTION {
+        return "requires_action";
+    }
+    if state == PAY_STATE_SUCCEEDED {
+        return "succeeded";
+    }
+    if state == PAY_STATE_FAILED {
+        return "failed";
+    }
+    if state == PAY_STATE_CANCELED {
+        return "canceled";
+    }
+    if state == PAY_STATE_REFUNDED {
+        return "refunded";
+    }
+    if state == PAY_STATE_PARTIALLY_REFUNDED {
+        return "partially_refunded";
+    }
+    return "unknown";
+}
+
+fn pay_state_from_string(name: &String) -> Int {
+    if name == "created" || name == "requires_payment_method" || name == "requires_confirmation" {
+        return PAY_STATE_CREATED;
+    }
+    if name == "pending" || name == "processing" {
+        return PAY_STATE_PENDING;
+    }
+    if name == "requires_action" {
+        return PAY_STATE_REQUIRES_ACTION;
+    }
+    if name == "succeeded" || name == "paid" || name == "captured" || name == "complete" || name
+        == "completed" {
+        return PAY_STATE_SUCCEEDED;
+    }
+    if name == "failed" || name == "declined" {
+        return PAY_STATE_FAILED;
+    }
+    if name == "canceled" || name == "cancelled" || name == "voided" {
+        return PAY_STATE_CANCELED;
+    }
+    if name == "refunded" {
+        return PAY_STATE_REFUNDED;
+    }
+    if name == "partially_refunded" {
+        return PAY_STATE_PARTIALLY_REFUNDED;
+    }
+    return PAY_STATE_UNKNOWN;
+}
+
+fn pay_state_is_terminal(state: Int) -> Bool {
+    return state == PAY_STATE_FAILED || state == PAY_STATE_CANCELED || state == PAY_STATE_REFUNDED;
+}
+
+// Legal transitions. Same -> same is allowed so a
+// replayed webhook is a no-op, not an error.
+fn pay_state_can_transition(from_state: Int, to_state: Int) -> Bool {
+    if from_state == to_state {
+        return from_state != PAY_STATE_UNKNOWN;
+    }
+    if from_state == PAY_STATE_CREATED {
+        return to_state == PAY_STATE_PENDING || to_state == PAY_STATE_REQUIRES_ACTION || to_state
+            == PAY_STATE_SUCCEEDED || to_state == PAY_STATE_FAILED || to_state
+            == PAY_STATE_CANCELED;
+    }
+    if from_state == PAY_STATE_PENDING || from_state == PAY_STATE_REQUIRES_ACTION {
+        return to_state == PAY_STATE_PENDING || to_state == PAY_STATE_REQUIRES_ACTION || to_state
+            == PAY_STATE_SUCCEEDED || to_state == PAY_STATE_FAILED || to_state
+            == PAY_STATE_CANCELED;
+    }
+    if from_state == PAY_STATE_SUCCEEDED {
+        return to_state == PAY_STATE_REFUNDED || to_state == PAY_STATE_PARTIALLY_REFUNDED;
+    }
+    if from_state == PAY_STATE_PARTIALLY_REFUNDED {
+        return to_state == PAY_STATE_REFUNDED;
+    }
+    return false;
+}
+
+// ---- config, charges, refunds ----
+
+struct PayConfig {
+    base_url: String,
+    api_key: String,
+    webhook_secret: String,
+}
+
+fn pay_config_new(base_url: &String, api_key: &String, webhook_secret: &String) -> PayConfig {
+    return PayConfig {
+        base_url: pay_copy(base_url),
+        api_key: pay_copy(api_key),
+        webhook_secret: pay_copy(webhook_secret)
+    };
+}
+
+struct PayCharge {
+    ok: Bool,
+    status: Int,
+    id: String,
+    state: Int,
+    amount_minor: Int,
+    currency: String,
+    checkout_url: String,
+    idempotency_key: String,
+    error_code: String,
+    error_message: String,
+}
+
+struct PayRefund {
+    ok: Bool,
+    status: Int,
+    id: String,
+    charge_id: String,
+    state: Int,
+    amount_minor: Int,
+    currency: String,
+    idempotency_key: String,
+    error_code: String,
+    error_message: String,
+}
+
+fn pay_charge_bad(
+    status: Int,
+    code: &String,
+    message: &String,
+    idempotency_key: &String
+) -> PayCharge {
+    return PayCharge {
+        ok: false,
+        status: status,
+        id: "",
+        state: PAY_STATE_UNKNOWN,
+        amount_minor: 0,
+        currency: "",
+        checkout_url: "",
+        idempotency_key: pay_copy(idempotency_key),
+        error_code: pay_copy(code),
+        error_message: pay_copy(message)
+    };
+}
+
+fn pay_refund_bad(
+    status: Int,
+    code: &String,
+    message: &String,
+    charge_id: &String,
+    idempotency_key: &String
+) -> PayRefund {
+    return PayRefund {
+        ok: false,
+        status: status,
+        id: "",
+        charge_id: pay_copy(charge_id),
+        state: PAY_STATE_UNKNOWN,
+        amount_minor: 0,
+        currency: "",
+        idempotency_key: pay_copy(idempotency_key),
+        error_code: pay_copy(code),
+        error_message: pay_copy(message)
+    };
+}
+
+fn pay_json_string(doc: &Json, key: &String) -> String {
+    match json_object_get_string(doc, key) {
+        Some(value) => {
+            return value;
+        },
+        None => {
+            return "";
+        },
+    };
+    return "";
+}
+
+fn pay_json_int(doc: &Json, key: &String) -> Int {
+    match json_object_get_number(doc, key) {
+        Some(value) => {
+            return toInt(value);
+        },
+        None => {
+            return 0;
+        },
+    };
+    return 0;
+}
+
+// Extract (code, message) from either error shape.
+fn pay_error_fields(doc: &Json, status: Int) -> (String, String) {
+    let nested = match json_object_get(doc, &"error") {
+        Some(value) => value,
+        None => json_null(),
+    };
+    if json_is_object(&nested) {
+        var code = pay_json_string(&nested, &"code");
+        if code.len() == 0 {
+            code = "gateway_error";
+        }
+        return (code, pay_json_string(&nested, &"message"));
+    }
+    let flat = pay_json_string(doc, &"error");
+    if flat.len() > 0 {
+        return (flat, pay_json_string(doc, &"message"));
+    }
+    return ("http_" + to_string(status), "gateway returned an error status");
+}
+
+// Parse a charge response. Pure: unit-testable against
+// recorded gateway shapes.
+fn pay_parse_charge_response(status: Int, body: &String, idempotency_key: &String) -> PayCharge {
+    if status == 0 {
+        return pay_charge_bad(0, &"no_response", body, idempotency_key);
+    }
+    let doc = match json_parse(body) {
+        Ok(parsed) => parsed,
+        Err(reason) => {
+            return pay_charge_bad(status, &"invalid_json", &reason, idempotency_key);
+        },
+    };
+    if !json_is_object(&doc) {
+        return pay_charge_bad(
+            status,
+            &"invalid_json",
+            &"charge response is not a JSON object",
+            idempotency_key
+        );
+    }
+    if status < 200 || status >= 300 {
+        let fields = pay_error_fields(&doc, status);
+        return pay_charge_bad(status, &fields.0, &fields.1, idempotency_key);
+    }
+    let id = pay_json_string(&doc, &"id");
+    if id.len() == 0 {
+        return pay_charge_bad(
+            status,
+            &"missing_charge_id",
+            &"success response carries no charge id",
+            idempotency_key
+        );
+    }
+    var state_text = pay_json_string(&doc, &"status");
+    if state_text.len() == 0 {
+        state_text = pay_json_string(&doc, &"state");
+    }
+    var amount = pay_json_int(&doc, &"amount_minor");
+    if amount == 0 {
+        amount = pay_json_int(&doc, &"amount");
+    }
+    var key = pay_json_string(&doc, &"idempotency_key");
+    if key.len() == 0 {
+        key = pay_copy(idempotency_key);
+    }
+    return PayCharge {
+        ok: true,
+        status: status,
+        id: id,
+        state: pay_state_from_string(&state_text),
+        amount_minor: amount,
+        currency: pay_json_string(&doc, &"currency"),
+        checkout_url: pay_json_string(&doc, &"checkout_url"),
+        idempotency_key: key,
+        error_code: "",
+        error_message: ""
+    };
+}
+
+fn pay_parse_refund_response(
+    status: Int,
+    body: &String,
+    charge_id: &String,
+    idempotency_key: &String
+) -> PayRefund {
+    if status == 0 {
+        return pay_refund_bad(0, &"no_response", body, charge_id, idempotency_key);
+    }
+    let doc = match json_parse(body) {
+        Ok(parsed) => parsed,
+        Err(reason) => {
+            return pay_refund_bad(status, &"invalid_json", &reason, charge_id, idempotency_key);
+        },
+    };
+    if !json_is_object(&doc) {
+        return pay_refund_bad(
+            status,
+            &"invalid_json",
+            &"refund response is not a JSON object",
+            charge_id,
+            idempotency_key
+        );
+    }
+    if status < 200 || status >= 300 {
+        let fields = pay_error_fields(&doc, status);
+        return pay_refund_bad(status, &fields.0, &fields.1, charge_id, idempotency_key);
+    }
+    let id = pay_json_string(&doc, &"id");
+    if id.len() == 0 {
+        return pay_refund_bad(
+            status,
+            &"missing_refund_id",
+            &"success response carries no refund id",
+            charge_id,
+            idempotency_key
+        );
+    }
+    var state_text = pay_json_string(&doc, &"status");
+    if state_text.len() == 0 {
+        state_text = pay_json_string(&doc, &"state");
+    }
+    var amount = pay_json_int(&doc, &"amount_minor");
+    if amount == 0 {
+        amount = pay_json_int(&doc, &"amount");
+    }
+    var refund_charge = pay_json_string(&doc, &"charge_id");
+    if refund_charge.len() == 0 {
+        refund_charge = pay_json_string(&doc, &"charge");
+    }
+    if refund_charge.len() == 0 {
+        refund_charge = pay_copy(charge_id);
+    }
+    return PayRefund {
+        ok: true,
+        status: status,
+        id: id,
+        charge_id: refund_charge,
+        state: pay_state_from_string(&state_text),
+        amount_minor: amount,
+        currency: pay_json_string(&doc, &"currency"),
+        idempotency_key: pay_copy(idempotency_key),
+        error_code: "",
+        error_message: ""
+    };
+}
+
+// ---- idempotency ----
+
+const PAY_IDEMPOTENCY_NEW: Int = 0;
+
+const PAY_IDEMPOTENCY_REPLAY: Int = 1;
+
+const PAY_IDEMPOTENCY_CONFLICT: Int = 2;
+
+// Fresh idempotency key from the OS CSPRNG.
+// None when entropy is unavailable.
+fn pay_idempotency_key_generate() -> Option<String> {
+    let raw = os_random(16);
+    if raw.len() != 16 {
+        return Option::None;
+    }
+    let hex = match hex_encode_bytes(&cat4_bytes_of(&raw)) {
+        Some(value) => value,
+        None => {
+            return Option::None;
+        },
+    };
+    return Option::Some("idem_" + hex);
+}
+
+// Canonical fingerprint of a charge request: the same
+// key with a different fingerprint is a client bug and
+// must be refused, never charged twice.
+fn pay_request_fingerprint(
+    amount_minor: Int,
+    currency: &String,
+    description: &String,
+    metadata: &List<(String, String)>
+) -> String {
+    var canonical = to_string(amount_minor) + "|" + currency + "|" + description;
+    var i = 0;
+    while i < metadata.len() {
+        canonical = canonical + "|" + metadata[i].0 + "=" + metadata[i].1;
+        i = i + 1;
+    }
+    return sha256_hex(&canonical);
+}
+
+struct PayLedgerEntry {
+    key: String,
+    fingerprint: String,
+    charge_id: String,
+}
+
+struct PayIdempotencyLedger {
+    entries: List<PayLedgerEntry>,
+}
+
+fn pay_ledger_new() -> PayIdempotencyLedger {
+    return PayIdempotencyLedger { entries: [] };
+}
+
+fn pay_ledger_check(ledger: &PayIdempotencyLedger, key: &String, fingerprint: &String) -> Int {
+    var i = 0;
+    while i < ledger.entries.len() {
+        if ledger.entries[i].key == key {
+            if ledger.entries[i].fingerprint == fingerprint {
+                return PAY_IDEMPOTENCY_REPLAY;
+            }
+            return PAY_IDEMPOTENCY_CONFLICT;
+        }
+        i = i + 1;
+    }
+    return PAY_IDEMPOTENCY_NEW;
+}
+
+fn pay_ledger_charge_id(ledger: &PayIdempotencyLedger, key: &String) -> String {
+    var i = 0;
+    while i < ledger.entries.len() {
+        if ledger.entries[i].key == key {
+            return pay_copy(&ledger.entries[i].charge_id);
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn pay_ledger_record(
+    ledger: & mut PayIdempotencyLedger,
+    key: &String,
+    fingerprint: &String,
+    charge_id: &String
+) -> Unit {
+    var i = 0;
+    while i < ledger.entries.len() {
+        if ledger.entries[i].key == key {
+            ledger.entries[i].fingerprint = pay_copy(fingerprint);
+            ledger.entries[i].charge_id = pay_copy(charge_id);
+            return;
+        }
+        i = i + 1;
+    }
+    ledger.entries.push(PayLedgerEntry {
+        key: pay_copy(key),
+        fingerprint: pay_copy(fingerprint),
+        charge_id: pay_copy(charge_id)
+    });
+}
+
+// ---- HTTP transport (http loopback / https verified) ----
+
+struct PayHttpResult {
+    status: Int,
+    body: String,
+    error: String,
+}
+
+fn pay_lower(s: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        var b = s.byte_at(i);
+        if b >= 65 && b <= 90 {
+            b = b + 32;
+        }
+        out += byte_string(b);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pay_is_loopback_host(host: &String) -> Bool {
+    let h = pay_lower(host);
+    return h == "127.0.0.1" || h == "localhost" || h == "::1" || pay_find(&h, &"127.", 0) == 0;
+}
+
+fn pay_parse_uint(s: &String) -> Int {
+    if s.len() == 0 || s.len() > 10 {
+        return 0 - 1;
+    }
+    var value = 0;
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b < 48 || b > 57 {
+            return 0 - 1;
+        }
+        value = value * 10 + (b - 48);
+        i = i + 1;
+    }
+    return value;
+}
+
+struct PayUrl {
+    ok: Bool,
+    tls: Bool,
+    host: String,
+    port: Int,
+    path: String,
+    error: String,
+}
+
+fn pay_parse_url(url: &String) -> PayUrl {
+    var tls = false;
+    var rest = "";
+    if pay_find(url, &"https://", 0) == 0 {
+        tls = true;
+        rest = url.slice(8, url.len());
+    } else if pay_find(url, &"http://", 0) == 0 {
+        rest = url.slice(7, url.len());
+    } else {
+        return PayUrl {
+            ok: false,
+            tls: false,
+            host: "",
+            port: 0,
+            path: "",
+            error: "URL must start with https:// (http:// on loopback only)"
+        };
+    }
+    if pay_has_control(url) || pay_find(url, &" ", 0) >= 0 {
+        return PayUrl {
+            ok: false,
+            tls: false,
+            host: "",
+            port: 0,
+            path: "",
+            error: "URL contains spaces or controls"
+        };
+    }
+    var authority = pay_copy(&rest);
+    var path = "/";
+    let slash = pay_find(&rest, &"/", 0);
+    if slash >= 0 {
+        authority = rest.slice(0, slash);
+        path = rest.slice(slash, rest.len());
+    }
+    if pay_find(&authority, &"@", 0) >= 0 {
+        return PayUrl {
+            ok: false,
+            tls: false,
+            host: "",
+            port: 0,
+            path: "",
+            error: "userinfo in URL is refused"
+        };
+    }
+    var host = pay_copy(&authority);
+    var port = if tls {
+        443
+    } else {
+        80
+    };
+    if authority.len() > 0 && authority.byte_at(0) == 91 {
+        let close = pay_find(&authority, &"]", 0);
+        if close < 0 {
+            return PayUrl {
+                ok: false,
+                tls: false,
+                host: "",
+                port: 0,
+                path: "",
+                error: "unterminated IPv6 host"
+            };
+        }
+        host = authority.slice(1, close);
+        if close + 1 < authority.len() {
+            if authority.byte_at(close + 1) != 58 {
+                return PayUrl {
+                    ok: false,
+                    tls: false,
+                    host: "",
+                    port: 0,
+                    path: "",
+                    error: "bad authority after IPv6 host"
+                };
+            }
+            port = pay_parse_uint(&authority.slice(close + 2, authority.len()));
+        }
+    } else {
+        let colon = pay_find(&authority, &":", 0);
+        if colon >= 0 {
+            host = authority.slice(0, colon);
+            port = pay_parse_uint(&authority.slice(colon + 1, authority.len()));
+        }
+    }
+    if host.len() == 0 || port <= 0 || port > 65535 {
+        return PayUrl {
+            ok: false,
+            tls: false,
+            host: "",
+            port: 0,
+            path: "",
+            error: "missing host or bad port in URL"
+        };
+    }
+    if !tls && !pay_is_loopback_host(&host) {
+        return PayUrl {
+            ok: false,
+            tls: false,
+            host: "",
+            port: 0,
+            path: "",
+            error: "plain http refused for payments except on loopback"
+        };
+    }
+    return PayUrl { ok: true, tls: tls, host: host, port: port, path: path, error: "" };
+}
+
+fn pay_http_send(
+    config: &PayConfig,
+    method: &String,
+    url: &String,
+    idempotency_key: &String,
+    body: &String
+) -> PayHttpResult {
+    let parsed = pay_parse_url(url);
+    if !parsed.ok {
+        return PayHttpResult { status: 0, body: "", error: pay_copy(&parsed.error) };
+    }
+    if config.api_key.len() == 0 || pay_has_control(&config.api_key) {
+        return PayHttpResult {
+            status: 0,
+            body: "",
+            error: "api_key is empty or contains controls"
+        };
+    }
+    if idempotency_key.len() > 0 && pay_has_control(idempotency_key) {
+        return PayHttpResult { status: 0, body: "", error: "idempotency key contains controls" };
+    }
+    var host_header = pay_copy(&parsed.host);
+    if pay_find(&parsed.host, &":", 0) >= 0 {
+        host_header = "[" + parsed.host + "]";
+    }
+    let default_port = if parsed.tls {
+        443
+    } else {
+        80
+    };
+    if parsed.port != default_port {
+        host_header = host_header + ":" + to_string(parsed.port);
+    }
+    var request = method + " " + parsed.path + " HTTP/1.1\r\n" + "Host: " + host_header + "\r\n"
+        + "User-Agent: yev-payments\r\n" + "Accept: application/json\r\n"
+        + "Accept-Encoding: identity\r\n" + "Authorization: Bearer " + config.api_key + "\r\n";
+    if idempotency_key.len() > 0 {
+        request = request + "Idempotency-Key: " + idempotency_key + "\r\n";
+    }
+    if body.len() > 0 || method == "POST" {
+        request = request + "Content-Type: application/json\r\n" + "Content-Length: "
+            + to_string(body.len()) + "\r\n";
+    }
+    request = request + "Connection: close\r\n\r\n" + body;
+    if !parsed.tls {
+        let parts = http_client_roundtrip_full(&parsed.host, parsed.port, &request);
+        if parts.status == 0 {
+            return PayHttpResult { status: 0, body: "", error: "connect failed: " + parts.error };
+        }
+        return PayHttpResult {
+            status: parts.status,
+            body: pay_copy(&parts.body),
+            error: pay_copy(&parts.error)
+        };
+    }
+    let bundle = api_ca_bundle();
+    if bundle.0.len() == 0 {
+        return PayHttpResult {
+            status: 0,
+            body: "",
+            error: "no CA bundle found (set SSL_CERT_FILE)"
+        };
+    }
+    var raw = "";
+    let proxy = api_proxy_from_env();
+    if proxy.host.len() > 0 {
+        let tunnel = api_connect_tunnel(&proxy, &parsed.host, parsed.port);
+        if tunnel.0 < 0 {
+            return PayHttpResult { status: 0, body: "", error: pay_copy(&tunnel.1) };
+        }
+        var tls_config = tls_client_config(&bundle.0, &"");
+        tls_config.alpn_list = ["h2", "http/1.1"];
+        var connected = tls_connect_config_on_fd(tunnel.0, &parsed.host, &tls_config);
+        var conn = match connected {
+            Ok(c) => c,
+            Err(reason) => {
+                return PayHttpResult { status: 0, body: "", error: reason };
+            },
+        };
+        let negotiated = tls_negotiated_alpn(&conn);
+        var result = if &negotiated == &"h2" {
+            https_request_via_h2(conn, &parsed.host, &request)
+        } else {
+            https_request_http1(conn, &request)
+        };
+        match result {
+            Ok(got) => {
+                raw = got;
+            },
+            Err(reason) => {
+                return PayHttpResult { status: 0, body: "", error: reason };
+            },
+        };
+    } else {
+        var result = https_request_raw(
+            &parsed.host,
+            parsed.port,
+            &parsed.host,
+            &bundle.0,
+            &request
+        );
+        match result {
+            Ok(got) => {
+                raw = got;
+            },
+            Err(reason) => {
+                return PayHttpResult { status: 0, body: "", error: reason };
+            },
+        };
+    }
+    let parts = http_parse_response(&raw);
+    if parts.status == 0 {
+        return PayHttpResult {
+            status: 0,
+            body: "",
+            error: "malformed HTTPS response: " + parts.error
+        };
+    }
+    return PayHttpResult {
+        status: parts.status,
+        body: pay_copy(&parts.body),
+        error: pay_copy(&parts.error)
+    };
+}
+
+fn pay_base_trim(base_url: &String) -> String {
+    var base = pay_copy(base_url);
+    while base.len() > 0 && base.byte_at(base.len() - 1) == 47 {
+        base = base.slice(0, base.len() - 1);
+    }
+    return base;
+}
+
+fn pay_charge_url(config: &PayConfig, charge_id: &String, suffix: &String) -> String {
+    return pay_base_trim(&config.base_url) + "/charges/" + http_form_component(charge_id) + suffix;
+}
+
+// ---- gateway operations ----
+
+// Create a charge. amount_minor is in the currency's
+// minor unit (1299 = 12.99 USD, 500 = 500 JPY). Pass
+// an empty idempotency_key to have one generated; the
+// key actually used is returned in the result so a
+// retry after a network failure can reuse it.
+fn pay_create_charge(
+    config: &PayConfig,
+    amount_minor: Int,
+    currency: &String,
+    description: &String,
+    idempotency_key: &String,
+    metadata: &List<(String, String)>
+) -> PayCharge {
+    var key = pay_copy(idempotency_key);
+    if key.len() == 0 {
+        key = match pay_idempotency_key_generate() {
+            Some(generated) => generated,
+            None => {
+                return pay_charge_bad(
+                    0,
+                    &"no_entropy",
+                    &"OS CSPRNG unavailable for idempotency key",
+                    &key
+                );
+            },
+        };
+    }
+    if amount_minor <= 0 {
+        return pay_charge_bad(0, &"invalid_amount", &"amount_minor must be positive", &key);
+    }
+    if pay_currency_exponent(currency) < 0 {
+        return pay_charge_bad(
+            0,
+            &"unknown_currency",
+            &"currency is not a known ISO 4217 code",
+            &key
+        );
+    }
+    if description.len() > 500 || pay_has_control(description) {
+        return pay_charge_bad(
+            0,
+            &"invalid_description",
+            &"description is over 500 chars or contains controls",
+            &key
+        );
+    }
+    var doc = json_object();
+    json_object_put(&mut doc, &"amount_minor", json_int(amount_minor));
+    json_object_put(&mut doc, &"currency", json_string(currency));
+    json_object_put(&mut doc, &"description", json_string(description));
+    if metadata.len() > 0 {
+        var meta = json_object();
+        var i = 0;
+        while i < metadata.len() {
+            if metadata[i].0.len() == 0 || pay_has_control(&metadata[i].0)
+                || pay_has_control(&metadata[i].1) {
+                return pay_charge_bad(
+                    0,
+                    &"invalid_metadata",
+                    &"metadata key/value empty or contains controls",
+                    &key
+                );
+            }
+            json_object_put(&mut meta, &metadata[i].0, json_string(&metadata[i].1));
+            i = i + 1;
+        }
+        json_object_put(&mut doc, &"metadata", meta);
+    }
+    let url = pay_base_trim(&config.base_url) + "/charges";
+    let response = pay_http_send(config, &"POST", &url, &key, &json_stringify(&doc));
+    if response.status == 0 {
+        return pay_charge_bad(0, &"transport_error", &response.error, &key);
+    }
+    return pay_parse_charge_response(response.status, &response.body, &key);
+}
+
+fn pay_get_charge(config: &PayConfig, charge_id: &String) -> PayCharge {
+    if charge_id.len() == 0 {
+        return pay_charge_bad(0, &"missing_charge_id", &"charge id is empty", &"");
+    }
+    let url = pay_charge_url(config, charge_id, &"");
+    let response = pay_http_send(config, &"GET", &url, &"", &"");
+    if response.status == 0 {
+        return pay_charge_bad(0, &"transport_error", &response.error, &"");
+    }
+    return pay_parse_charge_response(response.status, &response.body, &"");
+}
+
+fn pay_capture_charge(
+    config: &PayConfig,
+    charge_id: &String,
+    idempotency_key: &String
+) -> PayCharge {
+    if charge_id.len() == 0 {
+        return pay_charge_bad(0, &"missing_charge_id", &"charge id is empty", idempotency_key);
+    }
+    let url = pay_charge_url(config, charge_id, &"/capture");
+    let response = pay_http_send(config, &"POST", &url, idempotency_key, &"{}");
+    if response.status == 0 {
+        return pay_charge_bad(0, &"transport_error", &response.error, idempotency_key);
+    }
+    return pay_parse_charge_response(response.status, &response.body, idempotency_key);
+}
+
+fn pay_cancel_charge(
+    config: &PayConfig,
+    charge_id: &String,
+    idempotency_key: &String
+) -> PayCharge {
+    if charge_id.len() == 0 {
+        return pay_charge_bad(0, &"missing_charge_id", &"charge id is empty", idempotency_key);
+    }
+    let url = pay_charge_url(config, charge_id, &"/cancel");
+    let response = pay_http_send(config, &"POST", &url, idempotency_key, &"{}");
+    if response.status == 0 {
+        return pay_charge_bad(0, &"transport_error", &response.error, idempotency_key);
+    }
+    return pay_parse_charge_response(response.status, &response.body, idempotency_key);
+}
+
+// Refund a charge. amount_minor 0 means "full refund";
+// a smaller amount is a partial refund.
+fn pay_refund_charge(
+    config: &PayConfig,
+    charge_id: &String,
+    amount_minor: Int,
+    idempotency_key: &String
+) -> PayRefund {
+    var key = pay_copy(idempotency_key);
+    if key.len() == 0 {
+        key = match pay_idempotency_key_generate() {
+            Some(generated) => generated,
+            None => {
+                return pay_refund_bad(
+                    0,
+                    &"no_entropy",
+                    &"OS CSPRNG unavailable for idempotency key",
+                    charge_id,
+                    &key
+                );
+            },
+        };
+    }
+    if charge_id.len() == 0 {
+        return pay_refund_bad(0, &"missing_charge_id", &"charge id is empty", charge_id, &key);
+    }
+    if amount_minor < 0 {
+        return pay_refund_bad(
+            0,
+            &"invalid_amount",
+            &"refund amount_minor must be 0 (full) or positive",
+            charge_id,
+            &key
+        );
+    }
+    var doc = json_object();
+    if amount_minor > 0 {
+        json_object_put(&mut doc, &"amount_minor", json_int(amount_minor));
+    }
+    let url = pay_charge_url(config, charge_id, &"/refunds");
+    let response = pay_http_send(config, &"POST", &url, &key, &json_stringify(&doc));
+    if response.status == 0 {
+        return pay_refund_bad(0, &"transport_error", &response.error, charge_id, &key);
+    }
+    return pay_parse_refund_response(response.status, &response.body, charge_id, &key);
+}
+
+// ---- webhook signatures (HMAC-SHA256) ----
+
+// Expected v1 signature: hex HMAC-SHA256 of
+// "<timestamp>.<payload>" under the webhook secret.
+fn pay_webhook_signature(secret: &String, timestamp: Int, payload: &String) -> String {
+    return hmac_sha256_hex(secret, &(to_string(timestamp) + "." + payload));
+}
+
+// Build a "t=<unix>,v1=<hex>" signature header (the
+// shape Stripe-style gateways send), for gateways or
+// tests that produce webhooks.
+fn pay_webhook_sign(secret: &String, timestamp: Int, payload: &String) -> String {
+    return "t=" + to_string(timestamp) + ",v1=" + pay_webhook_signature(secret, timestamp, payload);
+}
+
+// Simple shape: "sha256=<hex HMAC-SHA256 of payload>".
+fn pay_webhook_sign_simple(secret: &String, payload: &String) -> String {
+    return "sha256=" + hmac_sha256_hex(secret, payload);
+}
+
+struct PayWebhookEvent {
+    ok: Bool,
+    reason: String,
+    timestamp: Int,
+    event_id: String,
+    event_type: String,
+    charge_id: String,
+    state: Int,
+    amount_minor: Int,
+    currency: String,
+}
+
+fn pay_webhook_bad(reason: &String) -> PayWebhookEvent {
+    return PayWebhookEvent {
+        ok: false,
+        reason: pay_copy(reason),
+        timestamp: 0,
+        event_id: "",
+        event_type: "",
+        charge_id: "",
+        state: PAY_STATE_UNKNOWN,
+        amount_minor: 0,
+        currency: ""
+    };
+}
+
+fn pay_parse_event_payload(payload: &String, timestamp: Int) -> PayWebhookEvent {
+    let doc = match json_parse(payload) {
+        Ok(parsed) => parsed,
+        Err(reason) => {
+            var bad = pay_webhook_bad(&"malformed_payload");
+            bad.timestamp = timestamp;
+            return bad;
+        },
+    };
+    if !json_is_object(&doc) {
+        var bad = pay_webhook_bad(&"malformed_payload");
+        bad.timestamp = timestamp;
+        return bad;
+    }
+    // Flat shape {id,type,charge_id,status,...} or
+    // nested {id,type,data:{id,status,...}}.
+    var charge_id = pay_json_string(&doc, &"charge_id");
+    var state_text = pay_json_string(&doc, &"status");
+    if state_text.len() == 0 {
+        state_text = pay_json_string(&doc, &"state");
+    }
+    var amount = pay_json_int(&doc, &"amount_minor");
+    if amount == 0 {
+        amount = pay_json_int(&doc, &"amount");
+    }
+    var currency = pay_json_string(&doc, &"currency");
+    let data = match json_object_get(&doc, &"data") {
+        Some(value) => value,
+        None => json_null(),
+    };
+    if json_is_object(&data) {
+        if charge_id.len() == 0 {
+            charge_id = pay_json_string(&data, &"id");
+        }
+        if state_text.len() == 0 {
+            state_text = pay_json_string(&data, &"status");
+        }
+        if amount == 0 {
+            amount = pay_json_int(&data, &"amount_minor");
+        }
+        if amount == 0 {
+            amount = pay_json_int(&data, &"amount");
+        }
+        if currency.len() == 0 {
+            currency = pay_json_string(&data, &"currency");
+        }
+    }
+    var state = pay_state_from_string(&state_text);
+    if state == PAY_STATE_UNKNOWN {
+        // Derive from common event type names.
+        let event_type = pay_json_string(&doc, &"type");
+        if pay_find(&event_type, &"succeeded", 0) >= 0 || pay_find(&event_type, &"paid", 0) >= 0 {
+            state = PAY_STATE_SUCCEEDED;
+        } else if pay_find(&event_type, &"failed", 0) >= 0 {
+            state = PAY_STATE_FAILED;
+        } else if pay_find(&event_type, &"refund", 0) >= 0 {
+            state = PAY_STATE_REFUNDED;
+        } else if pay_find(&event_type, &"cancel", 0) >= 0 {
+            state = PAY_STATE_CANCELED;
+        }
+    }
+    return PayWebhookEvent {
+        ok: true,
+        reason: "",
+        timestamp: timestamp,
+        event_id: pay_json_string(&doc, &"id"),
+        event_type: pay_json_string(&doc, &"type"),
+        charge_id: charge_id,
+        state: state,
+        amount_minor: amount,
+        currency: currency
+    };
+}
+
+fn pay_trim(s: &String) -> String {
+    var start = 0;
+    var end = s.len();
+    while start < end && (s.byte_at(start) == 32 || s.byte_at(start) == 9) {
+        start = start + 1;
+    }
+    while end > start && (s.byte_at(end - 1) == 32 || s.byte_at(end - 1) == 9) {
+        end = end - 1;
+    }
+    return s.slice(start, end);
+}
+
+// Verify a timestamped signature header against the
+// RAW request body (never a re-serialized form) and
+// parse the event. tolerance_seconds bounds replay:
+// |now - t| must be within it; pass 0 to skip the
+// time check (not recommended). Signature comparison
+// is constant-time (source-level; see cat4_auth).
+// Multiple v1 values are accepted if any matches
+// (secret rotation).
+fn pay_webhook_verify(
+    secret: &String,
+    signature_header: &String,
+    payload: &String,
+    now_seconds: Int,
+    tolerance_seconds: Int
+) -> PayWebhookEvent {
+    if secret.len() == 0 {
+        return pay_webhook_bad(&"missing_secret");
+    }
+    var timestamp = 0 - 1;
+    var signatures: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i <= signature_header.len() {
+        if i == signature_header.len() || signature_header.byte_at(i) == 44 {
+            let part = pay_trim(&signature_header.slice(start, i));
+            if pay_find(&part, &"t=", 0) == 0 {
+                timestamp = pay_parse_uint(&part.slice(2, part.len()));
+            } else if pay_find(&part, &"v1=", 0) == 0 {
+                signatures.push(part.slice(3, part.len()));
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if timestamp < 0 || signatures.len() == 0 {
+        return pay_webhook_bad(&"malformed_header");
+    }
+    let expected = pay_webhook_signature(secret, timestamp, payload);
+    var matched = false;
+    i = 0;
+    while i < signatures.len() {
+        if cat4_ct_equal(&cat4_bytes_of(&signatures[i]), &cat4_bytes_of(&expected)) {
+            matched = true;
+        }
+        i = i + 1;
+    }
+    if !matched {
+        var bad = pay_webhook_bad(&"bad_signature");
+        bad.timestamp = timestamp;
+        return bad;
+    }
+    if tolerance_seconds > 0 {
+        var drift = now_seconds - timestamp;
+        if drift < 0 {
+            drift = 0 - drift;
+        }
+        if drift > tolerance_seconds {
+            var bad = pay_webhook_bad(&"stale_timestamp");
+            bad.timestamp = timestamp;
+            return bad;
+        }
+    }
+    return pay_parse_event_payload(payload, timestamp);
+}
+
+// Verify the simple "sha256=<hex>" shape.
+fn pay_webhook_verify_simple(
+    secret: &String,
+    signature_header: &String,
+    payload: &String
+) -> PayWebhookEvent {
+    if secret.len() == 0 {
+        return pay_webhook_bad(&"missing_secret");
+    }
+    let header = pay_trim(signature_header);
+    if pay_find(&header, &"sha256=", 0) != 0 {
+        return pay_webhook_bad(&"malformed_header");
+    }
+    let presented = header.slice(7, header.len());
+    let expected = hmac_sha256_hex(secret, payload);
+    if !cat4_ct_equal(&cat4_bytes_of(&presented), &cat4_bytes_of(&expected)) {
+        return pay_webhook_bad(&"bad_signature");
+    }
+    return pay_parse_event_payload(payload, 0);
+}
+
+// Apply a verified event to a charge's current state.
+// Returns the new state, or PAY_STATE_UNKNOWN when the
+// transition is illegal (e.g. a late "failed" after
+// "succeeded" -- keep the old state and log it).
+fn pay_apply_event(current_state: Int, event: &PayWebhookEvent) -> Int {
+    if !event.ok || event.state == PAY_STATE_UNKNOWN {
+        return PAY_STATE_UNKNOWN;
+    }
+    if pay_state_can_transition(current_state, event.state) {
+        return event.state;
+    }
+    return PAY_STATE_UNKNOWN;
+}

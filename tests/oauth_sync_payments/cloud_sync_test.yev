@@ -1,0 +1,358 @@
+// Cloud sync tests for std/cloud_sync.yev.
+// Vector-clock/merge units, the in-process reference
+// server handler, and two-device sync against an
+// independent Python loopback server
+// (loopback_servers.py).
+import "../../std/cloud_sync.yev";
+
+struct Checks {
+    passed: Int,
+    failed: Int,
+}
+
+fn check(c: & mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond {
+        c.passed = c.passed + 1;
+        println("PASS " + name);
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL " + name);
+    }
+}
+
+fn port_from_env(name: &String, fallback: Int) -> Int {
+    match env(name) {
+        Some(value) => {
+            let parsed = csync_parse_uint(&value);
+            if parsed > 0 {
+                return parsed;
+            }
+            return fallback;
+        },
+        None => {
+            return fallback;
+        },
+    };
+    return fallback;
+}
+
+fn get_or(store: &CloudSyncStore, key: &String) -> String {
+    match csync_get(store, key) {
+        Some(value) => {
+            return value;
+        },
+        None => {
+            return "<none>";
+        },
+    };
+    return "<none>";
+}
+
+fn main() -> Int {
+    var c = Checks { passed: 0, failed: 0 };
+    let port = port_from_env(&"OSP_SYNC_PORT", 18772);
+    let base = "http://127.0.0.1:" + to_string(port);
+
+    // --- vector clocks ---
+    var clock_a = csync_clock_empty();
+    csync_clock_tick(&mut clock_a, &"phone");
+    csync_clock_tick(&mut clock_a, &"phone");
+    csync_clock_tick(&mut clock_a, &"tablet");
+    check(
+        &mut c,
+        &"clock canonical string form",
+        csync_clock_to_string(&clock_a) == "phone:2,tablet:1"
+    );
+    var clock_b = csync_clock_empty();
+    csync_clock_tick(&mut clock_b, &"phone");
+    check(
+        &mut c,
+        &"clock dominance",
+        csync_clock_compare(
+            &clock_a,
+            &clock_b
+        ) == CSYNC_CLOCK_DOMINATES && csync_clock_compare(
+            &clock_b,
+            &clock_a
+        ) == CSYNC_CLOCK_DOMINATED && csync_clock_compare(&clock_a, &clock_a) == CSYNC_CLOCK_EQUAL
+    );
+    var clock_c = csync_clock_empty();
+    csync_clock_tick(&mut clock_c, &"laptop");
+    check(
+        &mut c,
+        &"clock concurrency detected",
+        csync_clock_compare(&clock_a, &clock_c) == CSYNC_CLOCK_CONCURRENT
+    );
+    let merged = csync_clock_merge(&clock_a, &clock_c);
+    check(
+        &mut c,
+        &"clock merge takes per-node max",
+        csync_clock_to_string(&merged) == "laptop:1,phone:2,tablet:1" && csync_clock_compare(
+            &merged,
+            &clock_a
+        ) == CSYNC_CLOCK_DOMINATES
+    );
+    var roundtrip_ok = false;
+    match csync_clock_parse(&"phone:2,tablet:1") {
+        Some(parsed) => {
+            roundtrip_ok = csync_clock_compare(&parsed, &clock_a) == CSYNC_CLOCK_EQUAL;
+        },
+        None => {},
+    };
+    check(&mut c, &"clock parse round-trip", roundtrip_ok);
+    var malformed_rejected = true;
+    match csync_clock_parse(&"phone:0") {
+        Some(parsed) => {
+            malformed_rejected = false;
+        },
+        None => {},
+    };
+    match csync_clock_parse(&"phone") {
+        Some(parsed) => {
+            malformed_rejected = false;
+        },
+        None => {},
+    };
+    match csync_clock_parse(&"bad node!:3") {
+        Some(parsed) => {
+            malformed_rejected = false;
+        },
+        None => {},
+    };
+    check(&mut c, &"malformed clocks rejected fail-closed", malformed_rejected);
+
+    // --- store basics + persistence ---
+    var store = csync_store_new(&"phone");
+    check(
+        &mut c,
+        &"put/get/pending",
+        csync_put(
+            &mut store,
+            &"note/1",
+            &"hello",
+            100
+        ) && csync_put(
+            &mut store,
+            &"note/2",
+            &"world",
+            101
+        ) && get_or(
+            &store,
+            &"note/1"
+        ) == "hello" && csync_pending_count(&store) == 2 && csync_live_count(&store) == 2
+    );
+    check(&mut c, &"invalid key/node refused", !csync_put(&mut store, &"", &"x", 102));
+    let serialized = csync_store_serialize(&store);
+    let restored = csync_store_parse(&serialized);
+    check(
+        &mut c,
+        &"store serialize/parse round-trip keeps dirty flags",
+        restored.ok && get_or(
+            &restored.store,
+            &"note/2"
+        ) == "world" && csync_pending_count(&restored.store) == 2 && csync_clock_to_string(&restored
+            .store.clock) == "phone:2"
+    );
+    check(
+        &mut c,
+        &"delete leaves a tombstone",
+        csync_delete(
+            &mut store,
+            &"note/2",
+            103
+        ) && get_or(
+            &store,
+            &"note/2"
+        ) == "<none>" && csync_live_count(&store) == 1 && store.records.len() == 2
+    );
+
+    // --- merge strategies (in-process) ---
+    var left = csync_store_new(&"left");
+    csync_put(&mut left, &"doc", &"base", 100);
+    var right = csync_store_new(&"right");
+    let seed = csync_apply_remote(&mut right, &left.records, CSYNC_MANUAL);
+    check(&mut c, &"seed replica applies cleanly", seed.applied == 1 && seed.conflicts.len() == 0);
+    csync_put(&mut left, &"doc", &"left edit", 200);
+    csync_put(&mut right, &"doc", &"right edit", 300);
+    let manual = csync_apply_remote(&mut left, &right.records, CSYNC_MANUAL);
+    check(
+        &mut c,
+        &"concurrent edit is a reported conflict, local kept (manual)",
+        manual.conflicts.len() == 1 && manual.conflicts[0].local_value == "left edit"
+            && manual.conflicts[0].remote_value == "right edit" && manual.conflicts[0].resolution
+            == "kept-local-manual" && get_or(
+            &left,
+            &"doc"
+        ) == "left edit"
+    );
+    // After manual resolution the merged clock dominates
+    // both sides, so re-applying is a no-op.
+    let again = csync_apply_remote(&mut left, &right.records, CSYNC_MANUAL);
+    check(
+        &mut c,
+        &"merged clock prevents re-conflict",
+        again.conflicts.len() == 0 && again.ignored == 1
+    );
+    var lw_left = csync_store_new(&"left");
+    csync_put(&mut lw_left, &"doc", &"base", 100);
+    var lw_right = csync_store_new(&"right");
+    csync_apply_remote(&mut lw_right, &lw_left.records, CSYNC_MANUAL);
+    csync_put(&mut lw_left, &"doc", &"older", 200);
+    csync_put(&mut lw_right, &"doc", &"newer", 300);
+    let lw = csync_apply_remote(&mut lw_left, &lw_right.records, CSYNC_LAST_WRITER);
+    check(
+        &mut c,
+        &"last-writer takes the newer edit",
+        lw.conflicts.len() == 1 && lw.conflicts[0].resolution == "took-remote-newer" && get_or(
+            &lw_left,
+            &"doc"
+        ) == "newer"
+    );
+    var rw = csync_store_new(&"left");
+    csync_put(&mut rw, &"doc", &"base", 100);
+    var rw_other = csync_store_new(&"right");
+    csync_apply_remote(&mut rw_other, &rw.records, CSYNC_MANUAL);
+    csync_put(&mut rw, &"doc", &"mine", 500);
+    csync_put(&mut rw_other, &"doc", &"theirs", 400);
+    let rw_merge = csync_apply_remote(&mut rw, &rw_other.records, CSYNC_REMOTE_WINS);
+    check(
+        &mut c,
+        &"remote-wins overrides even a newer local edit",
+        rw_merge.conflicts.len() == 1 && get_or(&rw, &"doc") == "theirs"
+    );
+
+    // --- reference server handler (in-process) ---
+    var server = csync_server_new();
+    var device = csync_store_new(&"device-1");
+    csync_put(&mut device, &"a", &"1", 100);
+    csync_put(&mut device, &"b", &"2", 101);
+    let push_resp = csync_server_handle(
+        &mut server,
+        &"POST",
+        &"/push",
+        &csync_changes_json(&device, true)
+    );
+    check(
+        &mut c,
+        &"server handler accepts push",
+        push_resp.status == 200 && csync_find(&push_resp.body, &r#""accepted":["a","b"]"#, 0) >= 0
+    );
+    let pull_all = csync_server_handle(&mut server, &"GET", &"/pull?since=", &"");
+    check(
+        &mut c,
+        &"server handler pull returns all for empty clock",
+        pull_all.status == 200 && csync_find(
+            &pull_all.body,
+            &r#""key":"a""#,
+            0
+        ) >= 0 && csync_find(&pull_all.body, &r#""key":"b""#, 0) >= 0
+    );
+    let pull_none = csync_server_handle(&mut server, &"GET", &"/pull?since=device-1%3A2", &"");
+    check(
+        &mut c,
+        &"server handler pull returns nothing when clock covers all",
+        pull_none.status == 200 && csync_find(&pull_none.body, &r#""records":[]"#, 0) >= 0
+    );
+    let not_found = csync_server_handle(&mut server, &"GET", &"/nope", &"");
+    let bad_json = csync_server_handle(&mut server, &"POST", &"/push", &"not json");
+    check(
+        &mut c,
+        &"server handler 404/400 shapes",
+        not_found.status == 404 && bad_json.status == 400
+    );
+
+    // --- two devices over real loopback HTTP ---
+    var phone = csync_store_new(&"phone");
+    var tablet = csync_store_new(&"tablet");
+    csync_put(&mut phone, &"note/1", &"from phone", 1000);
+    csync_put(&mut phone, &"note/2", &"second", 1001);
+    let first = csync_sync(&base, &mut phone, &"sync-token", CSYNC_LAST_WRITER);
+    check(
+        &mut c,
+        &"phone initial sync pushes 2",
+        first.ok && first.pushed == 2 && csync_pending_count(&phone) == 0
+    );
+    let tablet_first = csync_sync(&base, &mut tablet, &"sync-token", CSYNC_LAST_WRITER);
+    check(
+        &mut c,
+        &"tablet initial sync pulls 2 with values",
+        tablet_first.ok && tablet_first.pulled == 2 && get_or(
+            &tablet,
+            &"note/1"
+        ) == "from phone" && get_or(&tablet, &"note/2") == "second"
+    );
+    // Concurrent edits: tablet syncs first, phone edits
+    // from the old base with a newer timestamp.
+    csync_put(&mut tablet, &"note/1", &"tablet edit", 2000);
+    let tablet_push = csync_sync(&base, &mut tablet, &"sync-token", CSYNC_LAST_WRITER);
+    csync_put(&mut phone, &"note/1", &"phone edit newer", 3000);
+    let phone_sync = csync_sync(&base, &mut phone, &"sync-token", CSYNC_LAST_WRITER);
+    check(
+        &mut c,
+        &"concurrent edit conflict reported with both values",
+        tablet_push.ok && phone_sync.ok && phone_sync.conflicts.len() == 1
+            && phone_sync.conflicts[0].local_value == "phone edit newer"
+            && phone_sync.conflicts[0].remote_value == "tablet edit" && get_or(
+            &phone,
+            &"note/1"
+        ) == "phone edit newer"
+    );
+    let tablet_again = csync_sync(&base, &mut tablet, &"sync-token", CSYNC_LAST_WRITER);
+    check(
+        &mut c,
+        &"replicas converge after resolution propagates",
+        tablet_again.ok && get_or(
+            &tablet,
+            &"note/1"
+        ) == "phone edit newer" && csync_clock_compare(
+            &phone.clock,
+            &tablet.clock
+        ) == CSYNC_CLOCK_EQUAL
+    );
+    // Tombstone propagation.
+    csync_delete(&mut tablet, &"note/2", 4000);
+    csync_sync(&base, &mut tablet, &"sync-token", CSYNC_LAST_WRITER);
+    let phone_after_delete = csync_sync(&base, &mut phone, &"sync-token", CSYNC_LAST_WRITER);
+    check(
+        &mut c,
+        &"delete tombstone propagates to the other device",
+        phone_after_delete.ok && get_or(
+            &phone,
+            &"note/2"
+        ) == "<none>" && csync_live_count(&phone) == 1
+    );
+    // Manual strategy over the wire.
+    csync_put(&mut tablet, &"note/1", &"tablet manual", 5000);
+    csync_sync(&base, &mut tablet, &"sync-token", CSYNC_MANUAL);
+    csync_put(&mut phone, &"note/1", &"phone manual", 6000);
+    let manual_sync = csync_sync(&base, &mut phone, &"sync-token", CSYNC_MANUAL);
+    check(
+        &mut c,
+        &"manual strategy keeps local and still converges",
+        manual_sync.ok && manual_sync.conflicts.len() == 1 && manual_sync.conflicts[0].resolution
+            == "kept-local-manual" && get_or(
+            &phone,
+            &"note/1"
+        ) == "phone manual" && csync_pending_count(&phone) == 0
+    );
+    let tablet_final = csync_sync(&base, &mut tablet, &"sync-token", CSYNC_MANUAL);
+    check(
+        &mut c,
+        &"manual resolution reaches the other device",
+        tablet_final.ok && get_or(&tablet, &"note/1") == "phone manual"
+    );
+    // Auth + transport honesty.
+    let wrong_token = csync_sync(&base, &mut phone, &"wrong-token", CSYNC_MANUAL);
+    check(&mut c, &"wrong bearer token refused by server", !wrong_token.ok);
+    var stray = csync_store_new(&"stray");
+    csync_put(&mut stray, &"x", &"y", 1);
+    let refused = csync_sync(&"http://sync.example.com", &mut stray, &"sync-token", CSYNC_MANUAL);
+    check(
+        &mut c,
+        &"plain http sync endpoint refused",
+        !refused.ok && csync_find(&refused.error, &"loopback", 0) >= 0
+    );
+
+    println("cloud_sync_test passed=" + to_string(c.passed) + " failed=" + to_string(c.failed));
+    return c.failed;
+}

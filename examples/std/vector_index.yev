@@ -1,0 +1,18 @@
+// Runnable example for std/vector_index.yev (see
+// docs/std/vector_index.md). Build and run:
+// yevc run examples/std/vector_index.yev
+// Expected stdout:
+// top=cats
+// scanned=3
+import "../../std/vector_index.yev";
+
+fn main() -> Int {
+    var index = vecidx_new(256);
+    vecidx_add_text(&mut index, &"cats", &"animals", &"القطط تحب النوم واللعب");
+    vecidx_add_text(&mut index, &"space", &"science", &"القمر والنجوم في الفضاء");
+    vecidx_add_text(&mut index, &"cooking", &"food", &"وصفة طبخ الأرز والدجاج");
+    let result = vecidx_search_text(&index, &"قطط تلعب وتنام", 1, 0, &"");
+    println("top=" + result.hits[0].id);
+    println("scanned=" + to_string(result.scanned));
+    return 0;
+}

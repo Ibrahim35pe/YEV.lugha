@@ -1,0 +1,845 @@
+// YEV standard library: JOSE / JWT with asymmetric keys
+// (RFC 7515 JWS, RFC 7517 JWK, RFC 7518 JWA, RFC 7519
+// JWT, RFC 7638 thumbprints), written in YEV.
+//
+// Why: std/cat4_auth.yev covers HS256 (shared secret).
+// The tokens real identity providers issue -- Google,
+// Microsoft, Apple, Auth0, Keycloak -- are RS256 (or
+// ES256/PS256) verified against a published JWKS. Every
+// large ecosystem ships this (PyJWT + cryptography,
+// jsonwebtoken, jose4j, lestrrat-go/jwx); YEV had the
+// RSA/ECDSA verification primitives in std/crypto.yev
+// but no JWK parsing, no kid selection and no JWT claim
+// enforcement around them, so an app could not verify a
+// real provider token at all.
+//
+// Security rules enforced here:
+//   * alg is an allow-list: RS256, PS256, ES256 only.
+//     none/HS256 confusion tokens are rejected before
+//     any signature work, and the key type must match
+//     the alg family (an EC key never verifies RS256).
+//   * A crit header is rejected (RFC 7515 section 4.3:
+//     extensions we do not understand must not pass).
+//   * kid selects the key; an unknown kid fails closed
+//     instead of trying every key. Without a kid, the
+//     key set must contain exactly one usable key of
+//     the right family.
+//   * RSA moduli below 2048 bits are rejected (the
+//     std/crypto verifiers enforce this too), EC keys
+//     must be P-256 points on the curve, and the ES256
+//     signature must be exactly 64 bytes r||s.
+//   * exp is REQUIRED and enforced, nbf/iat are checked
+//     when present, and iss/aud are enforced exactly
+//     when the caller supplies expected values (aud may
+//     be a string or an array, per RFC 7519).
+//   * A clock-skew allowance is explicit (seconds,
+//     caller-chosen), never silently applied.
+
+import "crypto.yev";
+
+import "json.yev";
+
+import "hash.yev";
+
+struct JoseKey {
+    ok: Bool,
+    error: String,
+    kty: String,
+    kid: String,
+    alg: String,
+    key_use: String,
+    curve: String,
+    n: List<Int>,
+    e: List<Int>,
+    x: List<Int>,
+    y: List<Int>,
+}
+
+struct JoseKeySet {
+    keys: List<JoseKey>,
+    skipped: Int,
+    error: String,
+}
+
+const JOSE_OK: Int = 0;
+
+const JOSE_MALFORMED: Int = 1;
+
+const JOSE_BAD_ALG: Int = 2;
+
+const JOSE_UNKNOWN_KID: Int = 3;
+
+const JOSE_BAD_SIGNATURE: Int = 4;
+
+const JOSE_EXPIRED: Int = 5;
+
+const JOSE_NOT_YET_VALID: Int = 6;
+
+const JOSE_BAD_ISSUER: Int = 7;
+
+const JOSE_BAD_AUDIENCE: Int = 8;
+
+const JOSE_MISSING_EXP: Int = 9;
+
+struct JoseResult {
+    valid: Bool,
+    reason: Int,
+    error: String,
+    alg: String,
+    kid: String,
+    header_json: String,
+    payload_json: String,
+    iss: String,
+    sub: String,
+    aud: String,
+    exp: Int,
+    iat: Int,
+}
+
+fn jose_key_blank() -> JoseKey {
+    return JoseKey {
+        ok: false,
+        error: "",
+        kty: "",
+        kid: "",
+        alg: "",
+        key_use: "",
+        curve: "",
+        n: [],
+        e: [],
+        x: [],
+        y: []
+    };
+}
+
+fn jose_clone_bytes(bytes: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < bytes.len() {
+        out.push(bytes[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn jose_clone_key(key: &JoseKey) -> JoseKey {
+    return JoseKey {
+        ok: key.ok,
+        error: key.error.slice(0, key.error.len()),
+        kty: key.kty.slice(0, key.kty.len()),
+        kid: key.kid.slice(0, key.kid.len()),
+        alg: key.alg.slice(0, key.alg.len()),
+        key_use: key.key_use.slice(0, key.key_use.len()),
+        curve: key.curve.slice(0, key.curve.len()),
+        n: jose_clone_bytes(&key.n),
+        e: jose_clone_bytes(&key.e),
+        x: jose_clone_bytes(&key.x),
+        y: jose_clone_bytes(&key.y)
+    };
+}
+
+fn jose_clone_keys(keys: &List<JoseKey>) -> List<JoseKey> {
+    var out: List<JoseKey> = [];
+    var i = 0;
+    while i < keys.len() {
+        out.push(jose_clone_key(&keys[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn jose_clone_result(result: &JoseResult) -> JoseResult {
+    return JoseResult {
+        valid: result.valid,
+        reason: result.reason,
+        error: result.error.slice(0, result.error.len()),
+        alg: result.alg.slice(0, result.alg.len()),
+        kid: result.kid.slice(0, result.kid.len()),
+        header_json: result.header_json.slice(0, result.header_json.len()),
+        payload_json: result.payload_json.slice(0, result.payload_json.len()),
+        iss: result.iss.slice(0, result.iss.len()),
+        sub: result.sub.slice(0, result.sub.len()),
+        aud: result.aud.slice(0, result.aud.len()),
+        exp: result.exp,
+        iat: result.iat
+    };
+}
+
+fn jose_bytes_of(s: &String) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        out.push(s.byte_at(i));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn jose_string_of(bytes: &List<Int>) -> String {
+    var out = "";
+    var i = 0;
+    while i < bytes.len() {
+        out += byte_string(bytes[i] & 255);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- base64url (RFC 4648 section 5, unpadded) ----
+fn jose_b64url_encode(bytes: &List<Int>) -> String {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    var out = "";
+    var i = 0;
+    while i + 3 <= bytes.len() {
+        let n = (bytes[i] & 255) << 16 | (bytes[i + 1] & 255) << 8 | bytes[i + 2] & 255;
+        out += alphabet.slice(n >> 18 & 63, (n >> 18 & 63) + 1);
+        out += alphabet.slice(n >> 12 & 63, (n >> 12 & 63) + 1);
+        out += alphabet.slice(n >> 6 & 63, (n >> 6 & 63) + 1);
+        out += alphabet.slice(n & 63, (n & 63) + 1);
+        i = i + 3;
+    }
+    let rest = bytes.len() - i;
+    if rest == 1 {
+        let n = (bytes[i] & 255) << 16;
+        out += alphabet.slice(n >> 18 & 63, (n >> 18 & 63) + 1);
+        out += alphabet.slice(n >> 12 & 63, (n >> 12 & 63) + 1);
+    } else if rest == 2 {
+        let n = (bytes[i] & 255) << 16 | (bytes[i + 1] & 255) << 8;
+        out += alphabet.slice(n >> 18 & 63, (n >> 18 & 63) + 1);
+        out += alphabet.slice(n >> 12 & 63, (n >> 12 & 63) + 1);
+        out += alphabet.slice(n >> 6 & 63, (n >> 6 & 63) + 1);
+    }
+    return out;
+}
+
+fn jose_b64url_value(b: Int) -> Int {
+    if b >= 65 && b <= 90 {
+        return b - 65;
+    }
+    if b >= 97 && b <= 122 {
+        return b - 97 + 26;
+    }
+    if b >= 48 && b <= 57 {
+        return b - 48 + 52;
+    }
+    if b == 45 {
+        return 62;
+    }
+    if b == 95 {
+        return 63;
+    }
+    return 0 - 1;
+}
+
+// Strict unpadded base64url: rejects padding, the
+// standard alphabet, impossible lengths and non-zero
+// trailing pad bits.
+fn jose_b64url_decode(text: &String) -> Option<List<Int>> {
+    if text.len() % 4 == 1 {
+        return Option::None;
+    }
+    var out: List<Int> = [];
+    var acc = 0;
+    var acc_bits = 0;
+    var i = 0;
+    while i < text.len() {
+        let v = jose_b64url_value(text.byte_at(i));
+        if v < 0 {
+            return Option::None;
+        }
+        acc = acc << 6 | v;
+        acc_bits = acc_bits + 6;
+        if acc_bits >= 8 {
+            acc_bits = acc_bits - 8;
+            out.push(acc >> acc_bits & 255);
+            acc = acc & (1 << acc_bits) - 1;
+        }
+        i = i + 1;
+    }
+    if acc != 0 {
+        return Option::None;
+    }
+    return Option::Some(out);
+}
+
+// ---- JWK parsing ----
+fn jose_json_string(doc: &Json, key: &String) -> String {
+    match json_object_get_string(doc, key) {
+        Some(value) => {
+            return value;
+        },
+        None => {
+            return "";
+        },
+    }
+}
+
+fn jose_key_from_json(doc: &Json) -> JoseKey {
+    var key = jose_key_blank();
+    key.kty = jose_json_string(doc, &"kty");
+    key.kid = jose_json_string(doc, &"kid");
+    key.alg = jose_json_string(doc, &"alg");
+    key.key_use = jose_json_string(doc, &"use");
+    if key.key_use.len() > 0 && key.key_use != "sig" {
+        key.error = "JWK use is not sig";
+        return jose_clone_key(&key);
+    }
+    if key.kty == "RSA" {
+        let n_text = jose_json_string(doc, &"n");
+        let e_text = jose_json_string(doc, &"e");
+        if n_text.len() == 0 || e_text.len() == 0 {
+            key.error = "RSA JWK missing n/e";
+            return jose_clone_key(&key);
+        }
+        let n = match jose_b64url_decode(&n_text) {
+            Some(bytes) => bytes,
+            None => {
+                key.error = "RSA JWK n is not base64url";
+                return jose_clone_key(&key);
+            },
+        };
+        let e = match jose_b64url_decode(&e_text) {
+            Some(bytes) => bytes,
+            None => {
+                key.error = "RSA JWK e is not base64url";
+                return jose_clone_key(&key);
+            },
+        };
+        // Strip a leading zero byte some providers emit;
+        // the modulus itself must be odd and >= 2048 bits,
+        // the exponent odd and >= 3.
+        var start = 0;
+        while start < n.len() && n[start] == 0 {
+            start = start + 1;
+        }
+        var trimmed: List<Int> = [];
+        var i = start;
+        while i < n.len() {
+            trimmed.push(n[i]);
+            i = i + 1;
+        }
+        if trimmed.len() < 256 || (trimmed[trimmed.len() - 1] & 1) == 0 {
+            key.error = "RSA modulus below 2048 bits or even";
+            return jose_clone_key(&key);
+        }
+        if e.len() == 0 || e.len() > 8 || (e[e.len() - 1] & 1) == 0 {
+            key.error = "RSA exponent invalid";
+            return jose_clone_key(&key);
+        }
+        var exp_value = 0;
+        i = 0;
+        while i < e.len() {
+            exp_value = exp_value * 256 + e[i];
+            i = i + 1;
+        }
+        if exp_value < 3 {
+            key.error = "RSA exponent below 3";
+            return jose_clone_key(&key);
+        }
+        key.n = trimmed;
+        key.e = e;
+        key.ok = true;
+        return jose_clone_key(&key);
+    }
+    if key.kty == "EC" {
+        key.curve = jose_json_string(doc, &"crv");
+        if key.curve != "P-256" {
+            key.error = "only P-256 EC keys are supported (ES256)";
+            return jose_clone_key(&key);
+        }
+        let x_text = jose_json_string(doc, &"x");
+        let y_text = jose_json_string(doc, &"y");
+        let x = match jose_b64url_decode(&x_text) {
+            Some(bytes) => bytes,
+            None => {
+                key.error = "EC JWK x is not base64url";
+                return jose_clone_key(&key);
+            },
+        };
+        let y = match jose_b64url_decode(&y_text) {
+            Some(bytes) => bytes,
+            None => {
+                key.error = "EC JWK y is not base64url";
+                return jose_clone_key(&key);
+            },
+        };
+        if x.len() != 32 || y.len() != 32 {
+            key.error = "P-256 coordinates must be 32 bytes";
+            return jose_clone_key(&key);
+        }
+        if !p256_point_on_curve(&crypto_bn_from_bytes_be(&x), &crypto_bn_from_bytes_be(&y)) {
+            key.error = "P-256 point is not on the curve";
+            return jose_clone_key(&key);
+        }
+        key.x = x;
+        key.y = y;
+        key.ok = true;
+        return jose_clone_key(&key);
+    }
+    key.error = "unsupported JWK kty: " + key.kty;
+    return jose_clone_key(&key);
+}
+
+// Parse one JWK (JSON text).
+fn jose_parse_jwk(text: &String) -> JoseKey {
+    match json_parse(text) {
+        Ok(doc) => {
+            return jose_key_from_json(&doc);
+        },
+        Err(message) => {
+            var key = jose_key_blank();
+            key.error = "JWK is not valid JSON: " + message;
+            return jose_clone_key(&key);
+        },
+    }
+}
+
+// Parse a JWKS document ({"keys":[...]}), as published
+// at a provider's jwks_uri. Unusable keys are counted in
+// `skipped`, never silently treated as usable.
+fn jose_parse_jwks(text: &String) -> JoseKeySet {
+    var set = JoseKeySet { keys: [], skipped: 0, error: "" };
+    let doc = match json_parse(text) {
+        Ok(value) => value,
+        Err(message) => {
+            set.error = "JWKS is not valid JSON: " + message;
+            return JoseKeySet {
+                keys: jose_clone_keys(&set.keys),
+                skipped: set.skipped,
+                error: set.error.slice(0, set.error.len())
+            };
+        },
+    };
+    let keys = match json_object_get(&doc, &"keys") {
+        Some(value) => value,
+        None => {
+            set.error = "JWKS has no keys array";
+            return JoseKeySet {
+                keys: jose_clone_keys(&set.keys),
+                skipped: set.skipped,
+                error: set.error.slice(0, set.error.len())
+            };
+        },
+    };
+    if !json_is_array(&keys) {
+        set.error = "JWKS keys is not an array";
+        return JoseKeySet {
+            keys: jose_clone_keys(&set.keys),
+            skipped: set.skipped,
+            error: set.error.slice(0, set.error.len())
+        };
+    }
+    var i = 0;
+    while i < json_array_len(&keys) {
+        match json_array_get(&keys, i) {
+            Some(entry) => {
+                let key = jose_key_from_json(&entry);
+                if key.ok {
+                    set.keys.push(key);
+                } else {
+                    set.skipped = set.skipped + 1;
+                }
+            },
+            None => {
+                set.skipped = set.skipped + 1;
+            },
+        };
+        i = i + 1;
+    }
+    return JoseKeySet {
+        keys: jose_clone_keys(&set.keys),
+        skipped: set.skipped,
+        error: set.error.slice(0, set.error.len())
+    };
+}
+
+// RFC 7638 JWK thumbprint (SHA-256, base64url): the
+// stable key identifier providers derive from the key
+// itself. Empty string for an unusable key.
+fn jose_thumbprint(key: &JoseKey) -> String {
+    if !key.ok {
+        return "";
+    }
+    var canonical = "";
+    if key.kty == "RSA" {
+        canonical = r#"{"e":""# + jose_b64url_encode(&key.e) + r#"","kty":"RSA","n":""# + jose_b64url_encode(&key.n) + r#""}"#;
+    } else if key.kty == "EC" {
+        canonical = r#"{"crv":"P-256","kty":"EC","x":""# + jose_b64url_encode(&key.x) + r#"","y":""# + jose_b64url_encode(&key.y) + r#""}"#;
+    } else {
+        return "";
+    }
+    return jose_b64url_encode(&sha256_digest(&canonical));
+}
+
+// ---- JWT verification ----
+fn jose_fail(reason: Int, message: &String) -> JoseResult {
+    return JoseResult {
+        valid: false,
+        reason: reason,
+        error: message.slice(0, message.len()),
+        alg: "",
+        kid: "",
+        header_json: "",
+        payload_json: "",
+        iss: "",
+        sub: "",
+        aud: "",
+        exp: 0,
+        iat: 0
+    };
+}
+
+fn jose_claim_int(doc: &Json, key: &String) -> Option<Int> {
+    match json_object_get_number(doc, key) {
+        Some(value) => {
+            // NumericDate must be integral and in range.
+            if value != value || value > 9007199254740991.0 || value < 0.0 - 9007199254740991.0 {
+                return Option::None;
+            }
+            let as_int = jose_float_to_int(value);
+            if jose_int_to_float(as_int) != value {
+                return Option::None;
+            }
+            return Option::Some(as_int);
+        },
+        None => {
+            return Option::None;
+        },
+    }
+}
+
+fn jose_float_to_int(value: Float) -> Int {
+    // Truncation via repeated scaling is avoided: YEV
+    // Float->Int conversion goes through to_string only
+    // for display, so use the exact-integer text the JSON
+    // parser kept when available. Here value is already
+    // known integral and within 2^53; binary splitting
+    // keeps every intermediate exact.
+    var sign = 1;
+    var rest = value;
+    if rest < 0.0 {
+        sign = 0 - 1;
+        rest = 0.0 - rest;
+    }
+    var out = 0;
+    var place = 4503599627370496.0;
+    var place_int = 4503599627370496;
+    while place >= 1.0 {
+        if rest >= place {
+            rest = rest - place;
+            out = out + place_int;
+        }
+        place = place / 2.0;
+        place_int = place_int / 2;
+    }
+    return sign * out;
+}
+
+fn jose_int_to_float(value: Int) -> Float {
+    return toFloat(value);
+}
+
+fn jose_audience_matches(doc: &Json, expected: &String) -> Bool {
+    match json_object_get(doc, &"aud") {
+        Some(aud) => {
+            if json_is_string(&aud) {
+                match json_as_string(&aud) {
+                    Some(text) => {
+                        return text == expected.slice(0, expected.len());
+                    },
+                    None => {
+                        return false;
+                    },
+                }
+            }
+            if json_is_array(&aud) {
+                var i = 0;
+                while i < json_array_len(&aud) {
+                    match json_array_get(&aud, i) {
+                        Some(entry) => {
+                            match json_as_string(&entry) {
+                                Some(text) => {
+                                    if text == expected.slice(0, expected.len()) {
+                                        return true;
+                                    }
+                                },
+                                None => {},
+                            };
+                        },
+                        None => {},
+                    };
+                    i = i + 1;
+                }
+            }
+            return false;
+        },
+        None => {
+            return false;
+        },
+    }
+}
+
+// Verify a JWT against a key set at `now_seconds`.
+// expected_iss / expected_aud empty means "not checked"
+// (the values are still returned); skew_seconds is the
+// explicit clock allowance applied to exp/nbf/iat.
+fn jose_jwt_verify(
+    token: &String,
+    keys: &List<JoseKey>,
+    now_seconds: Int,
+    expected_iss: &String,
+    expected_aud: &String,
+    skew_seconds: Int
+) -> JoseResult {
+    var dots: List<Int> = [];
+    var i = 0;
+    while i < token.len() {
+        if token.byte_at(i) == 46 {
+            dots.push(i);
+        }
+        i = i + 1;
+    }
+    if dots.len() != 2 || dots[0] == 0 || dots[1] == dots[0] + 1 || dots[1] + 1 >= token.len() {
+        return jose_fail(JOSE_MALFORMED, &"token is not three dot-separated parts");
+    }
+    let header_b64 = token.slice(0, dots[0]);
+    let payload_b64 = token.slice(dots[0] + 1, dots[1]);
+    let signature_b64 = token.slice(dots[1] + 1, token.len());
+    let header_bytes = match jose_b64url_decode(&header_b64) {
+        Some(bytes) => bytes,
+        None => {
+            return jose_fail(JOSE_MALFORMED, &"header is not base64url");
+        },
+    };
+    let header_json = jose_string_of(&header_bytes);
+    let header = match json_parse(&header_json) {
+        Ok(doc) => doc,
+        Err(message) => {
+            return jose_fail(JOSE_MALFORMED, &("header is not JSON: " + message));
+        },
+    };
+    if json_object_has(&header, &"crit") {
+        return jose_fail(JOSE_BAD_ALG, &"crit header extensions are not supported");
+    }
+    let alg = jose_json_string(&header, &"alg");
+    if alg != "RS256" && alg != "PS256" && alg != "ES256" {
+        return jose_fail(JOSE_BAD_ALG, &("alg not allowed: " + alg));
+    }
+    let typ = jose_json_string(&header, &"typ");
+    if typ.len() > 0 && typ != "JWT" && typ != "jwt" && typ != "at+jwt" {
+        return jose_fail(JOSE_MALFORMED, &("unexpected typ: " + typ));
+    }
+    let kid = jose_json_string(&header, &"kid");
+    // Select the key.
+    var chosen = 0 - 1;
+    var candidates = 0;
+    i = 0;
+    while i < keys.len() {
+        let key = keys[i];
+        var family_ok = false;
+        if alg == "ES256" && key.kty == "EC" {
+            family_ok = true;
+        }
+        if alg != "ES256" && key.kty == "RSA" {
+            family_ok = true;
+        }
+        // The JWK alg member is advisory (providers publish
+        // RS256 keys that also verify PS256); the security
+        // boundary is the token alg allow-list plus the
+        // key-family match above.
+        if key.ok && family_ok {
+            if kid.len() > 0 {
+                if key.kid == kid {
+                    chosen = i;
+                    candidates = candidates + 1;
+                }
+            } else {
+                chosen = i;
+                candidates = candidates + 1;
+            }
+        }
+        i = i + 1;
+    }
+    if candidates == 0 {
+        if kid.len() > 0 {
+            return jose_fail(JOSE_UNKNOWN_KID, &("no key with kid " + kid));
+        }
+        return jose_fail(JOSE_UNKNOWN_KID, &"no usable key for this alg");
+    }
+    if kid.len() == 0 && candidates > 1 {
+        return jose_fail(JOSE_UNKNOWN_KID, &"token has no kid and the key set is ambiguous");
+    }
+    let key = keys[chosen];
+    let signature = match jose_b64url_decode(&signature_b64) {
+        Some(bytes) => bytes,
+        None => {
+            return jose_fail(JOSE_MALFORMED, &"signature is not base64url");
+        },
+    };
+    let signing_input = jose_bytes_of(&token.slice(0, dots[1]));
+    var signature_ok = false;
+    if alg == "RS256" {
+        signature_ok = rsa_pkcs1_sha256_verify(
+            &crypto_bn_from_bytes_be(&key.n),
+            &crypto_bn_from_bytes_be(&key.e),
+            &signing_input,
+            &signature
+        );
+    } else if alg == "PS256" {
+        // JWA PS256: PSS with MGF1-SHA256, salt length 32.
+        signature_ok = rsa_pss_sha256_verify(
+            &crypto_bn_from_bytes_be(&key.n),
+            &crypto_bn_from_bytes_be(&key.e),
+            &signing_input,
+            &signature,
+            32
+        );
+    } else {
+        if signature.len() != 64 {
+            return jose_fail(JOSE_BAD_SIGNATURE, &"ES256 signature must be 64 bytes r||s");
+        }
+        var r_bytes: List<Int> = [];
+        var s_bytes: List<Int> = [];
+        i = 0;
+        while i < 32 {
+            r_bytes.push(signature[i]);
+            s_bytes.push(signature[32 + i]);
+            i = i + 1;
+        }
+        signature_ok = ecdsa_p256_sha256_verify(
+            &crypto_bn_from_bytes_be(&key.x),
+            &crypto_bn_from_bytes_be(&key.y),
+            &signing_input,
+            &crypto_bn_from_bytes_be(&r_bytes),
+            &crypto_bn_from_bytes_be(&s_bytes)
+        );
+    }
+    if !signature_ok {
+        var failed = jose_fail(JOSE_BAD_SIGNATURE, &"signature verification failed");
+        failed.alg = alg.slice(0, alg.len());
+        failed.kid = kid.slice(0, kid.len());
+        return failed;
+    }
+    let payload_bytes = match jose_b64url_decode(&payload_b64) {
+        Some(bytes) => bytes,
+        None => {
+            return jose_fail(JOSE_MALFORMED, &"payload is not base64url");
+        },
+    };
+    let payload_json = jose_string_of(&payload_bytes);
+    let payload = match json_parse(&payload_json) {
+        Ok(doc) => doc,
+        Err(message) => {
+            return jose_fail(JOSE_MALFORMED, &("payload is not JSON: " + message));
+        },
+    };
+    var result = JoseResult {
+        valid: false,
+        reason: JOSE_OK,
+        error: "",
+        alg: alg,
+        kid: kid,
+        header_json: header_json,
+        payload_json: payload_json,
+        iss: jose_json_string(&payload, &"iss"),
+        sub: jose_json_string(&payload, &"sub"),
+        aud: jose_json_string(&payload, &"aud"),
+        exp: 0,
+        iat: 0
+    };
+    let exp = match jose_claim_int(&payload, &"exp") {
+        Some(value) => value,
+        None => {
+            result.reason = JOSE_MISSING_EXP;
+            result.error = "exp claim is required and must be a NumericDate";
+            return jose_clone_result(&result);
+        },
+    };
+    result.exp = exp;
+    if now_seconds > exp + skew_seconds {
+        result.reason = JOSE_EXPIRED;
+        result.error = "token expired";
+        return jose_clone_result(&result);
+    }
+    match jose_claim_int(&payload, &"nbf") {
+        Some(nbf) => {
+            if now_seconds + skew_seconds < nbf {
+                result.reason = JOSE_NOT_YET_VALID;
+                result.error = "token not yet valid (nbf)";
+                return jose_clone_result(&result);
+            }
+        },
+        None => {},
+    };
+    match jose_claim_int(&payload, &"iat") {
+        Some(iat) => {
+            result.iat = iat;
+            if iat > now_seconds + skew_seconds {
+                result.reason = JOSE_NOT_YET_VALID;
+                result.error = "token issued in the future (iat)";
+                return jose_clone_result(&result);
+            }
+        },
+        None => {},
+    };
+    if expected_iss.len() > 0 && result.iss != expected_iss.slice(0, expected_iss.len()) {
+        result.reason = JOSE_BAD_ISSUER;
+        result.error = "unexpected iss: " + result.iss;
+        return jose_clone_result(&result);
+    }
+    if expected_aud.len() > 0 && !jose_audience_matches(&payload, expected_aud) {
+        result.reason = JOSE_BAD_AUDIENCE;
+        result.error = "audience does not include " + expected_aud;
+        return jose_clone_result(&result);
+    }
+    result.valid = true;
+    return jose_clone_result(&result);
+}
+
+// Sign a payload JSON as ES256 with a P-256 private key
+// (32 bytes). Returns "" for an invalid key. The header
+// is fixed apart from kid, so no caller can smuggle a
+// different alg. (RS256 signing needs RSA CRT material;
+// verification above is the provider-token path.)
+fn jose_jwt_sign_es256(payload_json: &String, kid: &String, private_key: &List<Int>) -> String {
+    var header = r#"{"alg":"ES256","typ":"JWT""#;
+    if kid.len() > 0 {
+        header += r#","kid":""# + kid + r#"""#;
+    }
+    header += "}";
+    let signing_input = jose_b64url_encode(&jose_bytes_of(&header)) + "."
+        + jose_b64url_encode(&jose_bytes_of(payload_json));
+    let signature = match ecdsa_p256_sha256_sign(
+        &crypto_bn_from_bytes_be(private_key),
+        &jose_bytes_of(&signing_input)
+    ) {
+        Some(sig) => sig,
+        None => {
+            return "";
+        },
+    };
+    let r_bytes = match crypto_bn_to_bytes_be(&signature.r, 32) {
+        Some(bytes) => bytes,
+        None => {
+            return "";
+        },
+    };
+    let s_bytes = match crypto_bn_to_bytes_be(&signature.s, 32) {
+        Some(bytes) => bytes,
+        None => {
+            return "";
+        },
+    };
+    var raw: List<Int> = [];
+    var i = 0;
+    while i < 32 {
+        raw.push(r_bytes[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 32 {
+        raw.push(s_bytes[i]);
+        i = i + 1;
+    }
+    return signing_input + "." + jose_b64url_encode(&raw);
+}

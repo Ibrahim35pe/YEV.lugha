@@ -9,7 +9,7 @@
 
 <p align="center">
   <code>AOT native</code> · <code>x86-64 + AArch64</code> · <code>ownership, no mandatory GC</code> ·
-  <code>no default null</code> · <code>131 std units written in YEV</code> · <code>105 locales</code> ·
+  <code>no default null</code> · <code>162 std units written in YEV</code> · <code>105 locales</code> ·
   <code>498 IANA time zones</code> · <code>self-hosting</code> · <code>Arabic RTL first-class</code>
 </p>
 
@@ -31,7 +31,7 @@ YEV is not a front-end over another language, and a developer is never forced to
 write another language inside a YEV project. It has its own grammar, its own
 compiler, its own intermediate representation (**YIR**), **x86-64** and
 **AArch64** code generators, its own assembler and **ELF** linker, its own
-**ABI**, a standard library of **131 units written in YEV itself**, application
+**ABI**, a standard library of **162 units written in YEV itself**, application
 engines, a signed package manager and registry, an Arabic RTL Studio, and a
 compiler written in YEV that compiles its own source to a byte-identical fixed
 point.
@@ -128,10 +128,11 @@ silently.
 
 ## Standard Library
 
-**131 units in `std/`, all written in YEV itself** — from TLS and QUIC to
+**162 units in `std/`, all written in YEV itself** — from TLS and QUIC to
 SQLite, JPEG, regex with full Unicode, and Arabic localization. Every unit
-has a generated reference page with a runnable example in
-[`docs/std/`](docs/std/README.md), and
+has a generated reference page in [`docs/std/`](docs/std/README.md)
+(164 pages including the index and status table), 143 of them with a
+runnable example in `examples/std/`, and
 [`docs/std/STATUS.md`](docs/std/STATUS.md) lists each unit's
 closure-audit status.
 
@@ -144,7 +145,8 @@ closure-audit status.
 `core` · `collections` · `text` · `math` · `time` · `datetime` · `tzdata` ·
 `decimal` · `random` · `sort` · `encoding` · `csv` · `ini` · `toml` · `xml` ·
 `yaml` · `json` · `data` · `diff` · `glob` · `zip` · `url` · `validation` ·
-`contracts` · `markdown` · `template`
+`contracts` · `markdown` · `template` · `cbor` · `qrcode` ·
+`vector_index`
 
 - Collections with lazy sequences, sorted structures and search results.
 - Time with the full embedded IANA database — 498 zones, wall-clock and
@@ -160,7 +162,8 @@ closure-audit status.
 
 `net` · `http` · `http2` · `https` · `tls` · `x509` · `crypto` · `hash` ·
 `security` · `dns` · `quic` · `websocket` · `mqtt` · `mqtt5` · `mqtt_broker` ·
-`smtp` · `server`
+`smtp` · `server` · `oauth` · `live_api` · `cloud_sync` ·
+`payments` · `jose` · `webauthn`
 
 - IPv6, hostname resolution, Happy Eyeballs, absolute deadlines, typed errors.
 - HTTP/1.1 and HTTP/2 client and server, HPACK, multiplexing, flow control.
@@ -198,7 +201,7 @@ closure-audit status.
 `gfx` · `graphics3d` · `ui` · `mobile_ui` · `animation` · `state` ·
 `navigation` · `accessibility` · `localization` · `locdata` · `photo` ·
 `video` · `audio` · `media` · `media_session` · `vision` · `ml` · `ai` ·
-`game` · `geo` · `maps`
+`game` · `geo` · `maps` · `h264` · `gpu_raster` · `font_world`
 
 - 2D graphics with paths, gradients, textures and Arabic text; 3D scene
   rendering; a declarative UI with layout solvers and keyed reconciliation.
@@ -302,8 +305,9 @@ publishing) never claimed from host tests alone.
 
 ## Examples
 
-The `examples/` directory holds runnable programs for every part of the
-language: ownership, inheritance, async and actors, contracts, macros, HTTP
+The `examples/` directory holds 295 runnable programs (152 at the root
+and 143 standard-library examples in `examples/std/`) for every part of
+the language: ownership, inheritance, async and actors, contracts, macros, HTTP
 servers, TLS, SQLite, graphics scenes, an Arabic store, and a mobile app.
 The documentation check (`scripts/check_closure_docs.py`) compiles the
 examples and runs the standard-library examples in `examples/std/`,
@@ -311,8 +315,9 @@ comparing their output.
 
 ## Documentation
 
-- `docs/std/` — generated reference page and runnable example for every
-  standard-library unit; `docs/std/STATUS.md` — per-unit closure status.
+- `docs/std/` — a generated reference page for every one of the 162
+  standard-library units (164 pages with index and status), 143 with a
+  runnable example; `docs/std/STATUS.md` — per-unit closure status.
 - `docs/SPEC_COVERAGE.md` — requirement-by-requirement coverage of both
   specification documents.
 - `docs/CLOSURE_PASS.md` — component closure status, stage by stage.

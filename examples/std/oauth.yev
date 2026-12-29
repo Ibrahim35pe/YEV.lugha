@@ -1,0 +1,37 @@
+// Runnable example for std/oauth.yev (see docs/std/oauth.md).
+// Build and run: yevc run examples/std/oauth.yev
+// Expected stdout:
+// challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM
+// authorize=https://provider.example.com/authorize?response_type=code&client_id=demo-app&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback&scope=openid+profile&state=state-123&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256
+// redirect_ok=true code=code-abc
+// token_ok=true access=at-1 expires_in=3600
+import "../../std/oauth.yev";
+
+fn main() -> Int {
+    // PKCE S256 challenge for a fixed verifier (RFC 7636).
+    let pkce = match oauth_pkce_from_verifier(&"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") {
+        Some(pair) => pair,
+        None => OauthPkce { verifier: "", challenge: "", method: "" },
+    };
+    println("challenge=" + pkce.challenge);
+    let config = oauth_config_new(
+        &"demo-app",
+        &"https://app.example.com/callback",
+        &"https://provider.example.com/authorize",
+        &"https://provider.example.com/token",
+        &"openid profile"
+    );
+    println("authorize=" + oauth_authorization_url(&config, &"state-123", &pkce.challenge, &[]));
+    let back = oauth_parse_redirect(
+        &"https://app.example.com/callback?code=code-abc&state=state-123",
+        &"state-123"
+    );
+    println("redirect_ok=" + to_string(back.ok) + " code=" + back.code);
+    let token = oauth_parse_token_response(
+        200,
+        &r#"{"access_token":"at-1","token_type":"Bearer","expires_in":3600}"#
+    );
+    println("token_ok=" + to_string(token.ok) + " access=" + token.access_token + " expires_in="
+        + to_string(token.expires_in));
+    return 0;
+}

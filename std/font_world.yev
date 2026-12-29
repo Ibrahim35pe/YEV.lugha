@@ -1,0 +1,168 @@
+// YEV standard library: world-script text coverage
+// (written in YEV), over the embedded outline font in
+// std/gfx.yev.
+//
+// The embedded font now carries, beside Arabic and Latin:
+//   * Hindi -- Devanagari block + Extended (Noto Sans
+//     Devanagari), with spacing vowel signs advancing and
+//     the i-matra reordered before its cluster. Conjuncts
+//     without a ligature glyph show the visible virama;
+//     there is no OpenType GSUB shaping.
+//   * Thai -- Thai block (Noto Sans Thai); above/below
+//     marks are zero-advance over their base, preposed
+//     vowels are spacing as typed. Line breaking can split
+//     between clusters (Thai has no word spaces), so wrap
+//     long Thai text with care.
+//   * Chinese -- the 1299 han Unihan rates kFrequency 1-3
+//     (the most common characters) + fullwidth forms, from
+//     Noto Sans CJK. Rarer han fall back to '?'.
+//   * Japanese -- hiragana, katakana (incl. phonetic
+//     extensions), CJK symbols, and the han subset above
+//     plus common kanji. Kanji outside the subset fall
+//     back to '?'.
+//   * Korean -- every hangul syllable, composed at draw
+//     time from the 67 embedded jamo outlines (initial,
+//     vowel, final boxes), plus compatibility jamo. The
+//     composition is a faithful layout approximation, not
+//     the font's own precomposed syllable glyphs.
+//
+// Embedding those subsets costs roughly 0.35 MB of packed
+// outline data in binaries that link the text engine --
+// far less than the megabytes a full CJK font would add
+// to every APK, and no font file is needed at runtime.
+// Use world_missing_cps / world_coverage_milli to check a
+// text honestly before shipping it: a missing codepoint
+// is reported, never silently substituted.
+
+import "gfx.yev";
+
+// Script ids returned by world_script_of.
+const WORLD_SCRIPT_OTHER: Int = 0;
+const WORLD_SCRIPT_ARABIC: Int = 1;
+const WORLD_SCRIPT_LATIN: Int = 2;
+const WORLD_SCRIPT_DEVANAGARI: Int = 3;
+const WORLD_SCRIPT_THAI: Int = 4;
+const WORLD_SCRIPT_HAN: Int = 5;
+const WORLD_SCRIPT_KANA: Int = 6;
+const WORLD_SCRIPT_HANGUL: Int = 7;
+
+fn world_script_of(cp: Int) -> Int {
+    if cp >= 2304 && cp <= 2431 {
+        return WORLD_SCRIPT_DEVANAGARI;
+    }
+    if cp >= 3584 && cp <= 3711 {
+        return WORLD_SCRIPT_THAI;
+    }
+    if cp >= 12352 && cp <= 12543 {
+        return WORLD_SCRIPT_KANA;
+    }
+    if cp >= 44032 && cp <= 55203 {
+        return WORLD_SCRIPT_HANGUL;
+    }
+    if cp >= 4352 && cp <= 4607 {
+        return WORLD_SCRIPT_HANGUL;
+    }
+    if cp >= 12592 && cp <= 12687 {
+        return WORLD_SCRIPT_HANGUL;
+    }
+    if cp >= 19968 && cp <= 40959 {
+        return WORLD_SCRIPT_HAN;
+    }
+    if cp >= 1536 && cp <= 1791 {
+        return WORLD_SCRIPT_ARABIC;
+    }
+    if cp >= 64256 && cp <= 65279 {
+        return WORLD_SCRIPT_ARABIC;
+    }
+    if cp < 592 {
+        return WORLD_SCRIPT_LATIN;
+    }
+    return WORLD_SCRIPT_OTHER;
+}
+
+fn world_script_name(script: Int) -> String {
+    if script == WORLD_SCRIPT_ARABIC { return "arabic"; }
+    if script == WORLD_SCRIPT_LATIN { return "latin"; }
+    if script == WORLD_SCRIPT_DEVANAGARI {
+        return "devanagari";
+    }
+    if script == WORLD_SCRIPT_THAI { return "thai"; }
+    if script == WORLD_SCRIPT_HAN { return "han"; }
+    if script == WORLD_SCRIPT_KANA { return "kana"; }
+    if script == WORLD_SCRIPT_HANGUL { return "hangul"; }
+    return "other";
+}
+
+// Codepoints in `text` the embedded font cannot draw
+// (each reported once, in first-seen order). Whitespace
+// and combining marks of a covered base are not reported
+// separately when their own glyph exists in the subset.
+fn world_missing_cps(text: &String) -> List<Int> {
+    var missing: List<Int> = [];
+    let cps = gfx_utf8_decode(text);
+    var i = 0;
+    while i < cps.len() {
+        let cp = cps[i];
+        if cp > 32 && !gfx_font_has_glyph(cp) {
+            var seen = false;
+            var k = 0;
+            while k < missing.len() {
+                if missing[k] == cp {
+                    seen = true;
+                }
+                k = k + 1;
+            }
+            if !seen {
+                missing.push(cp);
+            }
+        }
+        i = i + 1;
+    }
+    return missing;
+}
+
+// Share of non-space codepoints the font can draw, in
+// milli (1000 = everything covered).
+fn world_coverage_milli(text: &String) -> Int {
+    let cps = gfx_utf8_decode(text);
+    var total = 0;
+    var covered = 0;
+    var i = 0;
+    while i < cps.len() {
+        if cps[i] > 32 {
+            total = total + 1;
+            if gfx_font_has_glyph(cps[i]) {
+                covered = covered + 1;
+            }
+        }
+        i = i + 1;
+    }
+    if total == 0 {
+        return 1000;
+    }
+    return covered * 1000 / total;
+}
+
+// One real sample sentence per supported world script,
+// for smoke-rendering the font (see the example).
+fn world_sample(script: Int) -> String {
+    if script == WORLD_SCRIPT_DEVANAGARI {
+        return "नमस्ते दुनिया, आप कैसे हैं?";
+    }
+    if script == WORLD_SCRIPT_THAI {
+        return "สวัสดีชาวโลก ภาษาไทย";
+    }
+    if script == WORLD_SCRIPT_HAN {
+        return "你好世界，欢迎使用中文";
+    }
+    if script == WORLD_SCRIPT_KANA {
+        return "こんにちは世界、カタカナと漢字";
+    }
+    if script == WORLD_SCRIPT_HANGUL {
+        return "안녕하세요 세계, 한국어";
+    }
+    if script == WORLD_SCRIPT_ARABIC {
+        return "مرحبًا بالعالم";
+    }
+    return "Hello world";
+}

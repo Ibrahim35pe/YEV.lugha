@@ -105,7 +105,9 @@ pub fn format_program_with_source(prog: &Program, source: &str) -> String {
 /// Idempotent because the AST printer re-emits the
 /// single-line form and this pass re-wraps it identically.
 /// A line with nothing breakable (one long string literal,
-/// one long name) stays long, honestly.
+/// one long name) stays long, honestly. A line carrying
+/// any part of a raw string literal is never wrapped at
+/// all: breaking inside it would change its value.
 const FMT_MAX_WIDTH: usize = 100;
 
 /// Index just past the block comment starting at
@@ -136,14 +138,26 @@ fn skip_block_comment(chars: &[char], mut i: usize) -> usize {
 fn wrap_long_lines(text: &str) -> String {
     let mut out = String::new();
     let mut in_block_comment = 0usize;
+    let mut in_raw_string: Option<usize> = None;
     for line in text.lines() {
-        if in_block_comment > 0 {
+        let (block, raw, touched_raw) =
+            wrap_line_state(line, in_block_comment, in_raw_string);
+        if in_block_comment > 0 || touched_raw {
+            // A line inside a block comment, or one carrying
+            // any part of a raw string literal, is never
+            // wrapped: the wrapping scanners do not know raw
+            // strings, so brackets, commas, dots or comment
+            // markers inside one look like code to them and
+            // breaking there would insert a newline into the
+            // string's value (corrupting it). Such a line
+            // stays long, like one long string literal.
             out.push_str(line);
         } else {
             out.push_str(&wrap_one_line(line));
         }
         out.push('\n');
-        in_block_comment = block_comment_state(line, in_block_comment);
+        in_block_comment = block;
+        in_raw_string = raw;
     }
     if !text.ends_with('\n') && out.ends_with('\n') {
         out.pop();
@@ -151,15 +165,33 @@ fn wrap_long_lines(text: &str) -> String {
     out
 }
 
-/// Block-comment nesting depth at the end of `line`,
-/// given the depth it started at (closure53-a: comments
-/// nest). Strings, char literals and line comments are
-/// skipped so comment markers inside them do not flip
-/// the state.
-fn block_comment_state(line: &str, mut depth: usize) -> usize {
+/// State at the end of `line` for the wrapping pass: block
+/// comment nesting depth (closure53-a: comments nest), the
+/// '#' count of a raw string still open at end of line, and
+/// whether the line carries any part of a raw string.
+/// Normal strings, char literals and line comments are
+/// skipped so markers inside them do not flip the state,
+/// and comment markers inside a raw string are text.
+fn wrap_line_state(
+    line: &str,
+    mut depth: usize,
+    mut raw: Option<usize>,
+) -> (usize, Option<usize>, bool) {
     let chars: Vec<char> = line.chars().collect();
+    let mut touched_raw = raw.is_some();
     let mut i = 0;
     while i < chars.len() {
+        if let Some(hashes) = raw {
+            if chars[i] == '"'
+                && (0..hashes).all(|k| chars.get(i + 1 + k) == Some(&'#'))
+            {
+                i += hashes + 1;
+                raw = None;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
         if depth > 0 {
             if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
                 depth += 1;
@@ -188,16 +220,35 @@ fn block_comment_state(line: &str, mut depth: usize) -> usize {
                 }
             }
             '\'' if chars.get(i + 2) == Some(&'\'') => i += 3,
-            '\'' if chars.get(i + 1) == Some(&'\\') && chars.get(i + 3) == Some(&'\'') => i += 4,
+            '\'' if chars.get(i + 1) == Some(&'\\')
+                && chars.get(i + 3) == Some(&'\'') =>
+            {
+                i += 4
+            }
             '/' if chars.get(i + 1) == Some(&'/') => break,
             '/' if chars.get(i + 1) == Some(&'*') => {
                 depth = 1;
                 i += 2;
             }
+            'r' if i == 0
+                || !(chars[i - 1].is_alphanumeric() || chars[i - 1] == '_') =>
+            {
+                let mut hashes = 0usize;
+                while chars.get(i + 1 + hashes) == Some(&'#') {
+                    hashes += 1;
+                }
+                if chars.get(i + 1 + hashes) == Some(&'"') {
+                    touched_raw = true;
+                    raw = Some(hashes);
+                    i += hashes + 2;
+                } else {
+                    i += 1;
+                }
+            }
             _ => i += 1,
         }
     }
-    depth
+    (depth, raw, touched_raw)
 }
 
 /// Byte index of a trailing `//` comment outside strings,
@@ -7786,6 +7837,36 @@ mod tests {
         // characters keep escapes.
         let once = fmt("fn main() -> Int { println(\"x\\u{1}y\"); return 0; }\n");
         assert!(once.contains("\\u{1}"), "{once}");
+        assert_eq!(fmt(&once), once);
+    }
+
+    #[test]
+    fn long_raw_string_is_never_wrapped_inside() {
+        // A raw string longer than the wrap width whose
+        // content looks like a call argument list: wrapping
+        // at those commas would insert newlines into the
+        // value and corrupt it. The line stays long and
+        // formatting is byte-identical on a second pass.
+        let src = "fn main() -> Int { let h = r#\"<a title=\"hi>render(alpha, beta, gamma, delta, epsilon, zeta, eta, theta, iota, kappa, lambda)</a>\"#; println(h); return 0; }\n";
+        let once = fmt(src);
+        assert!(
+            once.contains(
+                "r#\"<a title=\"hi>render(alpha, beta, gamma, delta, epsilon, zeta, eta, theta, iota, kappa, lambda)</a>\"#;"
+            ),
+            "{once}"
+        );
+        assert_eq!(fmt(&once), once);
+        // Same for a multi-line raw string: its inner lines
+        // are string content, not code, however long and
+        // however call-shaped they look.
+        let src = "fn main() -> Int { let h = r#\"<a title=\"hi>\nrender(alpha, beta, gamma, delta, epsilon, zeta, eta, theta, iota, kappa, lambda, mu, nu)\n</a>\"#; println(h); return 0; }\n";
+        let once = fmt(src);
+        assert!(
+            once.contains(
+                "render(alpha, beta, gamma, delta, epsilon, zeta, eta, theta, iota, kappa, lambda, mu, nu)\n"
+            ),
+            "{once}"
+        );
         assert_eq!(fmt(&once), once);
     }
 

@@ -10,13 +10,13 @@
 # span more than one unit file, so unit counts differ from
 # component counts; both are recorded below and the generator
 # check fails if either drifts from this header.
-# audit_units=131
+# audit_units=162
 # audit_components_complete=8
 # audit_components_except_device=35
 # audit_nonunit_except_device=5
 # expected_units_status1=15
 # expected_units_status2=38
-# expected_units_status3=78
+# expected_units_status3=109
 # columns: unit<TAB>status<TAB>component<TAB>audit basis
 accessibility	2	accessibility	closure16-d (2) list #27
 ai	3	ai	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
@@ -29,7 +29,28 @@ audio	3	audio	not in (1)/(2) audit lists; named remainders remain (closure33-aud
 biometric	3	biometric	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
 bluetooth_nfc	3	bluetooth_nfc	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
 camera	2	camera	closure16-d (2) list #3
+cat1_booking	3	booking	category-sweep group 1; live provider/device proof remains
+cat1_life	3	life	category-sweep group 1; live provider/device proof remains
+cat1_money	3	money	category-sweep group 1; live provider/device proof remains
+cat2_chat	3	chat	category-sweep group 2; live provider/device proof remains
+cat2_device_probe	3	device	category-sweep group 2; live provider/device proof remains
+cat2_iot	3	iot	category-sweep group 2; live provider/device proof remains
+cat2_news	3	news	category-sweep group 2; live provider/device proof remains
+cat2_notify	3	notifications	category-sweep group 2; live provider/device proof remains
+cat2_travel	3	travel	category-sweep group 2; live provider/device proof remains
+cat2_weather	3	weather	category-sweep group 2; live provider/device proof remains
+cat3_avi_audio	3	media	category-sweep group 3; live provider/device proof remains
+cat3_game_progress	3	game	category-sweep group 3; live provider/device proof remains
+cat3_image_extra	3	image	category-sweep group 3; live provider/device proof remains
+cat3_mp4_probe	3	media	category-sweep group 3; live provider/device proof remains
+cat3_playlist	3	media	category-sweep group 3; live provider/device proof remains
+cat3_sync	3	cloud	category-sweep group 3 file-sync planner; hosted sync proof remains
+cat4_a11y	3	accessibility	category-sweep group 4; live provider/device proof remains
+cat4_ai_text	3	ai	category-sweep group 4; live provider/device proof remains
+cat4_auth	3	security/auth	category-sweep group 4 HOTP/TOTP/JWT HS256; OAuth/OIDC client was the named remainder
+cbor	3	data/json	new unit (2026-12-29); named remainders in its header remain
 cloud	3	cloud	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+cloud_sync	3	cloud	record sync engine with vector clocks, loopback-proven push/pull; hosted account and background sync remain
 collections	1	collections	closure16-d ch.20 (1); closure-collections.md
 compiler_runtime	3	compiler_runtime	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
 concurrent	2	concurrent	closure16-d (2) list #24
@@ -57,13 +78,16 @@ dns_update15	3	dns_update15	not in (1)/(2) audit lists; named remainders remain 
 emoji	1	emoji	vector emoji/icon drawing in YEV; host-tested example (studio fix)
 encoding	3	encoding	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
 files_share	2	files_share	closure16-d (2) list #7
+font_world	3	text	new unit (2026-12-29); named remainders in its header remain
 game	3	game	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
 generator	3	generator	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
 geo	3	geo	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
 gfx	2	graphics	closure16-d (2) list #16
 glob	3	glob	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
 gpu	3	gpu	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+gpu_raster	3	gpu	software rasterizer with GPU-shaped pipeline on CPU; hardware GLES/Vulkan tier and device fps proof remain (new unit 2026-12-29)
 graphics3d	2	graphics3d	closure31-audit: promoted (3)->(2)
+h264	3	media	new unit (2026-12-29); named remainders in its header remain
 haptics	2	haptics	closure16-d (2) list #5
 hardware_sessions	3	hardware_sessions	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
 hash	3	hash	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
@@ -74,8 +98,10 @@ https	3	https	not in (1)/(2) audit lists; named remainders remain (closure33-aud
 image	3	media	media expansion: host-verified codecs/filters; device display proof pending
 ini	3	ini	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
 io	2	io	closure16-d (2) list #12
+jose	3	security/auth	new unit (2026-12-29); named remainders in its header remain
 json	1	data/json	closure16-d ch.20 (1); closure-data.md
 kv	3	kv	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+live_api	3	network	new unit (2026-12-29); named remainders in its header remain
 localization	1	localization	closure16-d ch.20 (1); closure-localization.md
 location	2	location	closure16-d (2) list #4
 locdata	1	localization	closure16-d ch.20 (1); closure-localization.md
@@ -97,12 +123,15 @@ mqtt_broker	3	mqtt_broker	not in (1)/(2) audit lists; named remainders remain (c
 navigation	2	navigation	closure16-d (2) list #25
 net	3	net	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
 net_idna	3	net_idna	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+oauth	3	security/auth	OAuth 2.0 + PKCE client, loopback-provider and live-discovery proven; real provider account and ID-token JWKS verification remain
 observability	2	observability	closure16-d (2) list #28
+payments	3	payments	unified gateway client with idempotency and signed webhooks, loopback-proven; real merchant contract remains
 pdf	3	pdf	PDF 1.4 text writer in YEV; reader/embedded fonts/Arabic shaping remain
 photo	3	photo	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
 plugin	2	plugin	closure33-audit: promoted (3)->(2)
 process	2	process	external process capture (stdout/stderr/exit/stdin/timeout); aarch64 runtime assembled, device proof remains (language fix)
 proptest	3	proptest	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+qrcode	3	encoding	new unit (2026-12-29); named remainders in its header remain
 quic	3	quic	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
 quic_cc	3	quic_cc	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
 quic_closure12	3	quic_closure12	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
@@ -141,9 +170,11 @@ tzdata	1	time	closure16-d ch.20 (1); closure-time.md
 ui	2	ui	closure16-d (2) list #15
 url	3	url	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
 validation	3	validation	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+vector_index	3	ai	new unit (2026-12-29); named remainders in its header remain
 video	2	video	closure16-d (2) list #10
 video_frames	3	video	media expansion: host-verified AVI-MJPEG/GIF; device playback proof pending
 vision	3	vision	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
+webauthn	3	security/auth	new unit (2026-12-29); named remainders in its header remain
 websocket	3	websocket	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
 x509	3	x509	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)
 xml	3	xml	not in (1)/(2) audit lists; named remainders remain (closure33-audit counter)

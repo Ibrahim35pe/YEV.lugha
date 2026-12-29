@@ -1,0 +1,21 @@
+// Runnable example for std/qrcode.yev (see
+// docs/std/qrcode.md). Build and run:
+// yevc run examples/std/qrcode.yev
+// Expected stdout:
+// ok=true
+// version=4
+// size=33
+// svg_len=8429
+import "../../std/qrcode.yev";
+
+fn main() -> Int {
+    let qr = qr_encode_text(
+        &"otpauth://totp/YEV:ibrahim?secret=JBSWY3DPEHPK3PXP&issuer=YEV",
+        QR_EC_M
+    );
+    println("ok=" + to_string(qr.ok));
+    println("version=" + to_string(qr.version));
+    println("size=" + to_string(qr.size));
+    println("svg_len=" + to_string(qr_render_svg(&qr, 4, 4).len()));
+    return 0;
+}

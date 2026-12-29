@@ -1,0 +1,20 @@
+// Runnable example for std/cbor.yev (see docs/std/cbor.md).
+// Build and run: yevc run examples/std/cbor.yev
+// Expected stdout:
+// hex=a3010203262001
+// diag={1: 2, 3: -7, -1: 1}
+// ok=true
+import "../../std/cbor.yev";
+
+fn main() -> Int {
+    var cose = cbor_map();
+    cbor_map_put(&mut cose, cbor_int(1), cbor_int(2));
+    cbor_map_put(&mut cose, cbor_int(3), cbor_int(0 - 7));
+    cbor_map_put(&mut cose, cbor_int(0 - 1), cbor_int(1));
+    let encoded = cbor_encode(&cose);
+    println("hex=" + cbor_hex(&encoded));
+    let decoded = cbor_decode(&encoded);
+    println("diag=" + cbor_diagnostic(&decoded.value));
+    println("ok=" + to_string(decoded.ok));
+    return 0;
+}

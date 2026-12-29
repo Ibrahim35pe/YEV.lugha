@@ -1,0 +1,34 @@
+// Manual live-network probe (not part of the offline
+// check script): OIDC discovery against real providers
+// (no credentials needed) and TLS transport proof for
+// the sync/payments clients against example.com, where
+// a protocol-level 404 -- not a transport error -- is
+// the expected result.
+// Run: yevc run tests/oauth_sync_payments/live_probe.yev
+import "../../std/oauth.yev";
+
+import "../../std/cloud_sync.yev";
+
+import "../../std/payments.yev";
+
+fn main() -> Int {
+    let google = oauth_discover(&"https://accounts.google.com");
+    println("google_discovery_ok=" + to_string(google.ok));
+    println("google_authorization_endpoint=" + google.authorization_endpoint);
+    println("google_token_endpoint=" + google.token_endpoint);
+    println("google_userinfo_endpoint=" + google.userinfo_endpoint);
+    println("google_error=" + google.error);
+    let microsoft = oauth_discover(&"https://login.microsoftonline.com/common/v2.0");
+    println("microsoft_discovery_ok=" + to_string(microsoft.ok));
+    println("microsoft_token_endpoint=" + microsoft.token_endpoint);
+    println("microsoft_error=" + microsoft.error);
+    var store = csync_store_new(&"live-probe");
+    let pull = csync_pull(&"https://example.com", &mut store, &"", CSYNC_MANUAL);
+    println("sync_https_example_ok=" + to_string(pull.ok));
+    println("sync_https_example_error=" + pull.error);
+    let config = pay_config_new(&"https://example.com", &"probe-key", &"");
+    let charge = pay_get_charge(&config, &"ch_probe");
+    println("pay_https_example_status=" + to_string(charge.status));
+    println("pay_https_example_error_code=" + charge.error_code);
+    return 0;
+}

@@ -25,6 +25,17 @@ the window, touch, keyboard and Keystore; it calls the
 studio_android_* functions below through the generated
 yev_android_* contract wrappers.
 
+Live data: an app may bind a button to a real HTTPS JSON
+API with ui_live_source/ui_live_field (see
+std/live_api.yev). This file owns only the generic half
+-- binding declaration, {key} template substitution,
+loading/ok/error state and the refresh button -- so apps
+without live data do not link the TLS stack. The fetch
+itself runs on a spawned task in std/live_api.yev, which
+build_apk.py imports only for apps that declare a live
+source; results arrive on live_channel and are applied
+by live_poll, called from the bridge poll loop.
+
 ## Status
 
 **(2) complete except deferred device/platform proof** — component `studio_ui`; audit basis: preview-identical phone UI engine in YEV; device proof is the user phone test (studio fix). See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
@@ -76,11 +87,11 @@ studio-apk self-test ok
 
 ## Constants
 
-`STUDIO_FLAG_REDRAW`, `STUDIO_FLAG_SHOW_KEYBOARD`, `STUDIO_FLAG_HIDE_KEYBOARD`, `STUDIO_FLAG_HAPTIC`, `STUDIO_FLAG_SHARE`, `STUDIO_FLAG_IMPORT_FILE`, `STUDIO_FLAG_SECURE_BACKUP`, `STUDIO_FLAG_SECURE_RESTORE`, `STUDIO_TOUCH_DOWN`, `STUDIO_TOUCH_UP`, `STUDIO_TOUCH_MOVE`, `STUDIO_A11Y_CLICK`, `STUDIO_A11Y_LONG_CLICK`, `STUDIO_A11Y_FOCUS`, `STUDIO_A11Y_CLEAR_FOCUS`, `STUDIO_A11Y_INPUT_FOCUS`, `STUDIO_A11Y_CLEAR_INPUT_FOCUS`
+`STUDIO_FLAG_REDRAW`, `STUDIO_FLAG_SHOW_KEYBOARD`, `STUDIO_FLAG_HIDE_KEYBOARD`, `STUDIO_FLAG_HAPTIC`, `STUDIO_FLAG_SHARE`, `STUDIO_FLAG_IMPORT_FILE`, `STUDIO_FLAG_SECURE_BACKUP`, `STUDIO_FLAG_SECURE_RESTORE`, `STUDIO_FLAG_ANIMATE_START`, `STUDIO_FLAG_ANIMATE_STOP`, `STUDIO_LIVE_IDLE`, `STUDIO_LIVE_LOADING`, `STUDIO_LIVE_OK`, `STUDIO_LIVE_ERROR`, `STUDIO_TOUCH_DOWN`, `STUDIO_TOUCH_UP`, `STUDIO_TOUCH_MOVE`, `STUDIO_A11Y_CLICK`, `STUDIO_A11Y_LONG_CLICK`, `STUDIO_A11Y_FOCUS`, `STUDIO_A11Y_CLEAR_FOCUS`, `STUDIO_A11Y_INPUT_FOCUS`, `STUDIO_A11Y_CLEAR_INPUT_FOCUS`
 
 ## Functions
 
-95 top-level functions. Methods on the types above are documented by their declarations in `std/studio_ui.yev` and by `yevc doc std/studio_ui.yev`.
+105 top-level functions. Methods on the types above are documented by their declarations in `std/studio_ui.yev` and by `yevc doc std/studio_ui.yev`.
 
 ```text
 fn studio_ui_new() -> UiApp
@@ -94,6 +105,9 @@ fn ui_add_textfield(app: &mut UiApp, x: Int, y: Int, w: Int, h: Int, text: &Stri
 fn ui_add_checkbox(app: &mut UiApp, x: Int, y: Int, w: Int, h: Int, text: &String, checked: Int) -> Int
 fn ui_add_slider(app: &mut UiApp, x: Int, y: Int, w: Int, h: Int, text: &String, value: Int) -> Int
 fn ui_add_progress(app: &mut UiApp, x: Int, y: Int, w: Int, h: Int, text: &String, value: Int) -> Int
+fn ui_live_source(app: &mut UiApp, url: &String) -> Int
+fn ui_live_button(app: &mut UiApp, trigger: &String) -> Int
+fn ui_live_field(app: &mut UiApp, key: &String, path: &String, format: &String) -> Int
 fn studio_copy(s: &String) -> String
 fn studio_join(pieces: List<String>) -> String
 fn studio_contains(hay: &String, needle: &String) -> Bool
@@ -139,6 +153,13 @@ fn studio_goto(app: &mut StudioAndroidApp, screen: Int) -> Unit
 fn studio_payload(app: &StudioAndroidApp) -> String
 fn studio_parse_int(s: &String) -> Int
 fn studio_split(s: &String, sep: Int) -> List<String>
+fn studio_live_substitute(app: &StudioAndroidApp, template: &String) -> String
+fn studio_live_apply(app: &mut StudioAndroidApp) -> Unit
+fn studio_live_set_value(app: &mut StudioAndroidApp, key: &String, value: &String) -> Unit
+fn studio_live_seed(app: &mut StudioAndroidApp, key: &String, value: &String) -> Int
+fn studio_live_trigger(app: &StudioAndroidApp) -> String
+fn studio_live_begin(app: &mut StudioAndroidApp) -> Int
+fn studio_android_poll_flags(app: &mut StudioAndroidApp) -> Int
 fn studio_button_action(app: &mut StudioAndroidApp, idx: Int) -> Int
 fn studio_hit(app: &StudioAndroidApp, x_dp: Int, y_dp: Int) -> Int
 fn studio_slider_set(app: &mut StudioAndroidApp, idx: Int, x_dp: Int) -> Unit

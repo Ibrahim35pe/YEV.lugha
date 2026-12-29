@@ -1,0 +1,1414 @@
+// YEV standard library: cloud sync engine for app
+// records (written in YEV), over std/http.yev +
+// std/https.yev (through std/api_client.yev's CA-bundle
+// and proxy handling) + std/json.yev + std/hash.yev.
+//
+// std/cat3_sync.yev plans file reconciliation and
+// std/cloud.yev moves bytes, but nothing synced app
+// data between devices -- the capability every large
+// ecosystem's cloud stack has (iCloud / Drive app-data
+// sync, CouchDB/PouchDB replication, Realm/Firebase
+// offline sync). This unit is that engine for
+// key/value records (notes, tasks, settings, game
+// progress -- values are strings, JSON if you like):
+//
+//   var store = csync_store_new(&"phone-1");
+//   csync_put(&mut store, &"note/1", &"hello", now);
+//   let report = csync_sync(&"https://sync.example.com",
+//       &mut store, &token, CSYNC_LAST_WRITER, now);
+//
+// How it works: every record carries a vector clock
+// (per-node counters). Editing ticks this node's
+// counter, so causality is tracked exactly: a record
+// version that dominates another is newer, versions
+// that are concurrent were edited on two devices
+// without seeing each other and are a real conflict,
+// never silently overwritten. Deletes are tombstones
+// that sync like edits. Dirty records (changed since
+// the server acknowledged them) are pushed; pull asks
+// the server for everything the client's clock does
+// not already cover. Conflict policy is the caller's:
+// manual (keep local, report both sides), local-wins,
+// remote-wins, or last-writer-wins by caller-supplied
+// timestamp with a deterministic tie-break. After any
+// resolution the merged clock propagates on the next
+// push, so replicas converge instead of re-conflicting.
+//
+// The wire protocol is small JSON over HTTP(S):
+//   POST {base}/push   {"node":..,"records":[...]}
+//     -> {"accepted":[keys],"conflicts":[keys],
+//         "current":[server records],"clock":"n:1"}
+//   GET  {base}/pull?since=<clock>
+//     -> {"records":[...],"clock":"n:1"}
+// csync_server_handle implements the server side as a
+// pure function over a CloudSyncServer value, so a YEV
+// program can host the endpoint (std/http.yev server)
+// and tests can drive both sides. Any other server
+// implementing the same JSON works too.
+//
+// Security/honesty rules: plain http:// is refused
+// except on loopback (local development/tests); real
+// sync is https with mandatory TLS verification and
+// environment proxy support like std/api_client.yev.
+// An optional Bearer token is sent when supplied --
+// issuing and checking tokens is the server's job
+// (see std/oauth.yev for obtaining one). This unit
+// does not encrypt record values end-to-end and does
+// not run background sync; the app decides when to
+// call csync_sync and where to persist the store
+// (csync_store_serialize / csync_store_parse). A real
+// hosted account is still required for internet sync;
+// the loopback tests prove the protocol and merge
+// engine, not a hosted service.
+
+import "http.yev";
+
+import "json.yev";
+
+import "hash.yev";
+
+import "api_client.yev";
+
+const CSYNC_MANUAL: Int = 0;
+
+const CSYNC_LOCAL_WINS: Int = 1;
+
+const CSYNC_REMOTE_WINS: Int = 2;
+
+const CSYNC_LAST_WRITER: Int = 3;
+
+const CSYNC_CLOCK_EQUAL: Int = 0;
+
+const CSYNC_CLOCK_DOMINATES: Int = 1;
+
+const CSYNC_CLOCK_DOMINATED: Int = 2;
+
+const CSYNC_CLOCK_CONCURRENT: Int = 3;
+
+fn csync_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+
+fn csync_has_control(s: &String) -> Bool {
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b < 32 || b == 127 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn csync_node_valid(node: &String) -> Bool {
+    if node.len() == 0 || node.len() > 64 {
+        return false;
+    }
+    var i = 0;
+    while i < node.len() {
+        let b = node.byte_at(i);
+        let ok = b >= 65 && b <= 90 || b >= 97 && b <= 122 || b >= 48 && b <= 57 || b == 45 || b
+            == 95;
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn csync_key_valid(key: &String) -> Bool {
+    return key.len() > 0 && key.len() <= 512 && !csync_has_control(key);
+}
+
+// ---- vector clocks ----
+
+struct CloudSyncClockEntry {
+    node: String,
+    count: Int,
+}
+
+struct CloudSyncClock {
+    entries: List<CloudSyncClockEntry>,
+}
+
+fn csync_clock_empty() -> CloudSyncClock {
+    return CloudSyncClock { entries: [] };
+}
+
+fn csync_clock_get(clock: &CloudSyncClock, node: &String) -> Int {
+    var i = 0;
+    while i < clock.entries.len() {
+        if clock.entries[i].node == node {
+            return clock.entries[i].count;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn csync_clock_clone(clock: &CloudSyncClock) -> CloudSyncClock {
+    var out = csync_clock_empty();
+    var i = 0;
+    while i < clock.entries.len() {
+        out.entries.push(CloudSyncClockEntry {
+            node: csync_copy(&clock.entries[i].node),
+            count: clock.entries[i].count
+        });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn csync_clock_set(clock: & mut CloudSyncClock, node: &String, count: Int) -> Unit {
+    var i = 0;
+    while i < clock.entries.len() {
+        if clock.entries[i].node == node {
+            clock.entries[i].count = count;
+            return;
+        }
+        i = i + 1;
+    }
+    // Keep entries sorted by node so the string form is
+    // canonical on every replica.
+    var at = clock.entries.len();
+    i = 0;
+    while i < clock.entries.len() {
+        if node < clock.entries[i].node && at == clock.entries.len() {
+            at = i;
+        }
+        i = i + 1;
+    }
+    var next: List<CloudSyncClockEntry> = [];
+    i = 0;
+    while i < clock.entries.len() {
+        if i == at {
+            next.push(CloudSyncClockEntry { node: csync_copy(node), count: count });
+        }
+        next.push(CloudSyncClockEntry {
+            node: csync_copy(&clock.entries[i].node),
+            count: clock.entries[i].count
+        });
+        i = i + 1;
+    }
+    if at == clock.entries.len() {
+        next.push(CloudSyncClockEntry { node: csync_copy(node), count: count });
+    }
+    clock.entries = next;
+}
+
+fn csync_clock_tick(clock: & mut CloudSyncClock, node: &String) -> Unit {
+    let next = csync_clock_get(clock, node) + 1;
+    csync_clock_set(clock, node, next);
+}
+
+fn csync_clock_merge(a: &CloudSyncClock, b: &CloudSyncClock) -> CloudSyncClock {
+    var out = csync_clock_clone(a);
+    var i = 0;
+    while i < b.entries.len() {
+        let node = csync_copy(&b.entries[i].node);
+        if b.entries[i].count > csync_clock_get(&out, &node) {
+            csync_clock_set(&mut out, &node, b.entries[i].count);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// EQUAL / DOMINATES (a newer than b) / DOMINATED /
+// CONCURRENT (each saw edits the other did not).
+fn csync_clock_compare(a: &CloudSyncClock, b: &CloudSyncClock) -> Int {
+    var a_greater = false;
+    var b_greater = false;
+    var i = 0;
+    while i < a.entries.len() {
+        let node = csync_copy(&a.entries[i].node);
+        if a.entries[i].count > csync_clock_get(b, &node) {
+            a_greater = true;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < b.entries.len() {
+        let node = csync_copy(&b.entries[i].node);
+        if b.entries[i].count > csync_clock_get(a, &node) {
+            b_greater = true;
+        }
+        i = i + 1;
+    }
+    if a_greater && b_greater {
+        return CSYNC_CLOCK_CONCURRENT;
+    }
+    if a_greater {
+        return CSYNC_CLOCK_DOMINATES;
+    }
+    if b_greater {
+        return CSYNC_CLOCK_DOMINATED;
+    }
+    return CSYNC_CLOCK_EQUAL;
+}
+
+fn csync_clock_to_string(clock: &CloudSyncClock) -> String {
+    var out = "";
+    var i = 0;
+    while i < clock.entries.len() {
+        if i > 0 {
+            out = out + ",";
+        }
+        out = out + clock.entries[i].node + ":" + to_string(clock.entries[i].count);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn csync_parse_uint(s: &String) -> Int {
+    if s.len() == 0 || s.len() > 10 {
+        return 0 - 1;
+    }
+    var value = 0;
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b < 48 || b > 57 {
+            return 0 - 1;
+        }
+        value = value * 10 + (b - 48);
+        i = i + 1;
+    }
+    return value;
+}
+
+// Parse "node:count,node:count". None on any malformed
+// part (fail-closed: a bad clock is never guessed at).
+fn csync_clock_parse(text: &String) -> Option<CloudSyncClock> {
+    var clock = csync_clock_empty();
+    if text.len() == 0 {
+        return Option::Some(csync_clock_empty());
+    }
+    var start = 0;
+    var i = 0;
+    while i <= text.len() {
+        if i == text.len() || text.byte_at(i) == 44 {
+            let part = text.slice(start, i);
+            var colon = 0 - 1;
+            var k = 0;
+            while k < part.len() {
+                if part.byte_at(k) == 58 {
+                    colon = k;
+                }
+                k = k + 1;
+            }
+            if colon <= 0 {
+                return Option::None;
+            }
+            let node = part.slice(0, colon);
+            let count = csync_parse_uint(&part.slice(colon + 1, part.len()));
+            if !csync_node_valid(&node) || count <= 0 || csync_clock_get(&clock, &node) != 0 {
+                return Option::None;
+            }
+            csync_clock_set(&mut clock, &node, count);
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return Option::Some(clock);
+}
+
+// ---- records and store ----
+
+struct CloudSyncRecord {
+    key: String,
+    value: String,
+    deleted: Bool,
+    clock: CloudSyncClock,
+    updated_at: Int,
+    dirty: Bool,
+}
+
+struct CloudSyncStore {
+    node_id: String,
+    clock: CloudSyncClock,
+    records: List<CloudSyncRecord>,
+}
+
+fn csync_record_clone(record: &CloudSyncRecord) -> CloudSyncRecord {
+    return CloudSyncRecord {
+        key: csync_copy(&record.key),
+        value: csync_copy(&record.value),
+        deleted: record.deleted,
+        clock: csync_clock_clone(&record.clock),
+        updated_at: record.updated_at,
+        dirty: record.dirty
+    };
+}
+
+fn csync_store_new(node_id: &String) -> CloudSyncStore {
+    return CloudSyncStore { node_id: csync_copy(node_id), clock: csync_clock_empty(), records: [] };
+}
+
+fn csync_find(store: &CloudSyncStore, key: &String) -> Int {
+    var i = 0;
+    while i < store.records.len() {
+        if store.records[i].key == key {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// Create or update a record. now_seconds is the
+// caller's clock (only used by LAST_WRITER conflicts).
+// Returns false for an invalid node/key/oversize value.
+fn csync_put(store: & mut CloudSyncStore, key: &String, value: &String, now_seconds: Int) -> Bool {
+    if !csync_node_valid(&store.node_id) || !csync_key_valid(key) || value.len() > 1048576 {
+        return false;
+    }
+    let node = csync_copy(&store.node_id);
+    csync_clock_tick(&mut store.clock, &node);
+    let at = csync_find(store, key);
+    if at >= 0 {
+        store.records[at].value = csync_copy(value);
+        store.records[at].deleted = false;
+        store.records[at].clock = csync_clock_clone(&store.clock);
+        store.records[at].updated_at = now_seconds;
+        store.records[at].dirty = true;
+    } else {
+        store.records.push(CloudSyncRecord {
+            key: csync_copy(key),
+            value: csync_copy(value),
+            deleted: false,
+            clock: csync_clock_clone(&store.clock),
+            updated_at: now_seconds,
+            dirty: true
+        });
+    }
+    return true;
+}
+
+// Delete = tombstone record that syncs like an edit,
+// so other replicas learn of the deletion instead of
+// resurrecting the record on their next push.
+fn csync_delete(store: & mut CloudSyncStore, key: &String, now_seconds: Int) -> Bool {
+    if !csync_node_valid(&store.node_id) || !csync_key_valid(key) {
+        return false;
+    }
+    let node = csync_copy(&store.node_id);
+    csync_clock_tick(&mut store.clock, &node);
+    let at = csync_find(store, key);
+    if at >= 0 {
+        store.records[at].value = "";
+        store.records[at].deleted = true;
+        store.records[at].clock = csync_clock_clone(&store.clock);
+        store.records[at].updated_at = now_seconds;
+        store.records[at].dirty = true;
+    } else {
+        store.records.push(CloudSyncRecord {
+            key: csync_copy(key),
+            value: "",
+            deleted: true,
+            clock: csync_clock_clone(&store.clock),
+            updated_at: now_seconds,
+            dirty: true
+        });
+    }
+    return true;
+}
+
+fn csync_get(store: &CloudSyncStore, key: &String) -> Option<String> {
+    let at = csync_find(store, key);
+    if at < 0 || store.records[at].deleted {
+        return Option::None;
+    }
+    return Option::Some(csync_copy(&store.records[at].value));
+}
+
+fn csync_live_count(store: &CloudSyncStore) -> Int {
+    var count = 0;
+    var i = 0;
+    while i < store.records.len() {
+        if !store.records[i].deleted {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+
+fn csync_pending_count(store: &CloudSyncStore) -> Int {
+    var count = 0;
+    var i = 0;
+    while i < store.records.len() {
+        if store.records[i].dirty {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+
+fn csync_value_hash(value: &String) -> String {
+    return sha256_hex(value);
+}
+
+// ---- merge / conflict resolution ----
+
+struct CloudSyncConflict {
+    key: String,
+    local_value: String,
+    remote_value: String,
+    local_deleted: Bool,
+    remote_deleted: Bool,
+    resolution: String,
+}
+
+struct CloudSyncMerge {
+    applied: Int,
+    ignored: Int,
+    conflicts: List<CloudSyncConflict>,
+}
+
+fn csync_remote_wins_last_writer(local: &CloudSyncRecord, remote: &CloudSyncRecord) -> Bool {
+    if remote.updated_at != local.updated_at {
+        return remote.updated_at > local.updated_at;
+    }
+    if remote.deleted != local.deleted {
+        // Deterministic: a tombstone beats a live edit at
+        // the same timestamp on every replica.
+        return remote.deleted;
+    }
+    return csync_value_hash(&remote.value) > csync_value_hash(&local.value);
+}
+
+// Apply records received from another replica under
+// the chosen strategy. See the header for semantics;
+// conflicts are always reported with both values, even
+// when a strategy resolved them automatically.
+fn csync_apply_remote(
+    store: & mut CloudSyncStore,
+    incoming: &List<CloudSyncRecord>,
+    strategy: Int
+) -> CloudSyncMerge {
+    var merge = CloudSyncMerge { applied: 0, ignored: 0, conflicts: [] };
+    var i = 0;
+    while i < incoming.len() {
+        let remote = csync_record_clone(&incoming[i]);
+        store.clock = csync_clock_merge(&store.clock, &remote.clock);
+        let at = csync_find(store, &remote.key);
+        if at < 0 {
+            var fresh = csync_record_clone(&remote);
+            fresh.dirty = false;
+            store.records.push(fresh);
+            merge.applied = merge.applied + 1;
+        } else {
+            let local = csync_record_clone(&store.records[at]);
+            let order = csync_clock_compare(&remote.clock, &local.clock);
+            let same_content = remote.value == local.value && remote.deleted == local.deleted;
+            if order == CSYNC_CLOCK_DOMINATES {
+                var applied = csync_record_clone(&remote);
+                applied.dirty = false;
+                store.records[at] = applied;
+                merge.applied = merge.applied + 1;
+            } else if order == CSYNC_CLOCK_DOMINATED || order == CSYNC_CLOCK_EQUAL && same_content {
+                merge.ignored = merge.ignored + 1;
+            } else {
+                // Concurrent, or equal clocks with different
+                // content (a replica reused a node id).
+                var take_remote = false;
+                var resolution = "kept-local-manual";
+                if strategy == CSYNC_REMOTE_WINS {
+                    take_remote = true;
+                    resolution = "took-remote";
+                } else if strategy == CSYNC_LOCAL_WINS {
+                    resolution = "kept-local";
+                } else if strategy == CSYNC_LAST_WRITER {
+                    take_remote = csync_remote_wins_last_writer(&local, &remote);
+                    if take_remote {
+                        resolution = "took-remote-newer";
+                    } else {
+                        resolution = "kept-local-newer";
+                    }
+                }
+                var resolved = csync_record_clone(&local);
+                if take_remote {
+                    resolved = csync_record_clone(&remote);
+                }
+                resolved.clock = csync_clock_merge(&local.clock, &remote.clock);
+                // Dirty so the merged clock (and the winning
+                // value) propagates and replicas converge.
+                resolved.dirty = true;
+                store.records[at] = resolved;
+                merge.conflicts.push(CloudSyncConflict {
+                    key: csync_copy(&remote.key),
+                    local_value: csync_copy(&local.value),
+                    remote_value: csync_copy(&remote.value),
+                    local_deleted: local.deleted,
+                    remote_deleted: remote.deleted,
+                    resolution: resolution
+                });
+            }
+        }
+        i = i + 1;
+    }
+    return merge;
+}
+
+// ---- JSON wire form ----
+
+fn csync_record_to_json(record: &CloudSyncRecord) -> Json {
+    var doc = json_object();
+    json_object_put(&mut doc, &"key", json_string(&record.key));
+    json_object_put(&mut doc, &"value", json_string(&record.value));
+    json_object_put(&mut doc, &"deleted", json_bool(record.deleted));
+    json_object_put(&mut doc, &"clock", json_string(&csync_clock_to_string(&record.clock)));
+    json_object_put(&mut doc, &"updated_at", json_int(record.updated_at));
+    return doc;
+}
+
+fn csync_records_to_json(records: &List<CloudSyncRecord>) -> Json {
+    var array = json_array();
+    var i = 0;
+    while i < records.len() {
+        json_array_push(&mut array, csync_record_to_json(&records[i]));
+        i = i + 1;
+    }
+    return array;
+}
+
+fn csync_json_string(doc: &Json, key: &String) -> String {
+    match json_object_get_string(doc, key) {
+        Some(value) => {
+            return value;
+        },
+        None => {
+            return "";
+        },
+    };
+    return "";
+}
+
+struct CloudSyncParsed {
+    ok: Bool,
+    records: List<CloudSyncRecord>,
+    error: String,
+}
+
+fn csync_parse_records(doc: &Json) -> CloudSyncParsed {
+    var out: List<CloudSyncRecord> = [];
+    if !json_is_array(doc) {
+        return CloudSyncParsed { ok: false, records: [], error: "records is not an array" };
+    }
+    var i = 0;
+    while i < json_array_len(doc) {
+        let item = match json_array_get(doc, i) {
+            Some(value) => value,
+            None => json_null(),
+        };
+        if !json_is_object(&item) {
+            return CloudSyncParsed { ok: false, records: [], error: "record is not an object" };
+        }
+        let key = csync_json_string(&item, &"key");
+        let clock_text = csync_json_string(&item, &"clock");
+        let clock = match csync_clock_parse(&clock_text) {
+            Some(parsed) => parsed,
+            None => {
+                return CloudSyncParsed {
+                    ok: false,
+                    records: [],
+                    error: "record has a malformed clock: " + key
+                };
+            },
+        };
+        var deleted = false;
+        match json_object_get_bool(&item, &"deleted") {
+            Some(value) => {
+                deleted = value;
+            },
+            None => {},
+        };
+        var updated_at = 0;
+        match json_object_get_number(&item, &"updated_at") {
+            Some(value) => {
+                updated_at = toInt(value);
+            },
+            None => {},
+        };
+        if !csync_key_valid(&key) {
+            return CloudSyncParsed { ok: false, records: [], error: "record has an invalid key" };
+        }
+        out.push(CloudSyncRecord {
+            key: key,
+            value: csync_json_string(&item, &"value"),
+            deleted: deleted,
+            clock: clock,
+            updated_at: updated_at,
+            dirty: false
+        });
+        i = i + 1;
+    }
+    return CloudSyncParsed { ok: true, records: out, error: "" };
+}
+
+// Changes payload for POST /push (dirty records only
+// when only_dirty, else the whole store).
+fn csync_changes_json(store: &CloudSyncStore, only_dirty: Bool) -> String {
+    var records: List<CloudSyncRecord> = [];
+    var i = 0;
+    while i < store.records.len() {
+        if !only_dirty || store.records[i].dirty {
+            records.push(csync_record_clone(&store.records[i]));
+        }
+        i = i + 1;
+    }
+    var doc = json_object();
+    json_object_put(&mut doc, &"node", json_string(&store.node_id));
+    json_object_put(&mut doc, &"clock", json_string(&csync_clock_to_string(&store.clock)));
+    json_object_put(&mut doc, &"records", csync_records_to_json(&records));
+    return json_stringify(&doc);
+}
+
+// Whole-store persistence form (node, clock, records
+// with dirty flags) for the app to write to disk.
+fn csync_store_serialize(store: &CloudSyncStore) -> String {
+    var doc = json_object();
+    json_object_put(&mut doc, &"format", json_string(&"yev-cloud-sync-1"));
+    json_object_put(&mut doc, &"node", json_string(&store.node_id));
+    json_object_put(&mut doc, &"clock", json_string(&csync_clock_to_string(&store.clock)));
+    var array = json_array();
+    var i = 0;
+    while i < store.records.len() {
+        var item = csync_record_to_json(&store.records[i]);
+        json_object_put(&mut item, &"dirty", json_bool(store.records[i].dirty));
+        json_array_push(&mut array, item);
+        i = i + 1;
+    }
+    json_object_put(&mut doc, &"records", array);
+    return json_stringify(&doc);
+}
+
+struct CloudSyncStoreParsed {
+    ok: Bool,
+    store: CloudSyncStore,
+    error: String,
+}
+
+fn csync_store_parse(text: &String) -> CloudSyncStoreParsed {
+    let doc = match json_parse(text) {
+        Ok(parsed) => parsed,
+        Err(reason) => {
+            return CloudSyncStoreParsed { ok: false, store: csync_store_new(&""), error: reason };
+        },
+    };
+    if csync_json_string(&doc, &"format") != "yev-cloud-sync-1" {
+        return CloudSyncStoreParsed {
+            ok: false,
+            store: csync_store_new(&""),
+            error: "unknown store format"
+        };
+    }
+    let node = csync_json_string(&doc, &"node");
+    if !csync_node_valid(&node) {
+        return CloudSyncStoreParsed {
+            ok: false,
+            store: csync_store_new(&""),
+            error: "invalid node id"
+        };
+    }
+    let clock = match csync_clock_parse(&csync_json_string(&doc, &"clock")) {
+        Some(parsed) => parsed,
+        None => {
+            return CloudSyncStoreParsed {
+                ok: false,
+                store: csync_store_new(&""),
+                error: "malformed store clock"
+            };
+        },
+    };
+    let records_doc = match json_object_get(&doc, &"records") {
+        Some(value) => value,
+        None => json_null(),
+    };
+    let parsed_records = csync_parse_records(&records_doc);
+    if !parsed_records.ok {
+        return CloudSyncStoreParsed {
+            ok: false,
+            store: csync_store_new(&""),
+            error: csync_copy(&parsed_records.error)
+        };
+    }
+    var store = CloudSyncStore { node_id: node, clock: clock, records: [] };
+    var i = 0;
+    while i < parsed_records.records.len() {
+        var record = csync_record_clone(&parsed_records.records[i]);
+        let item = match json_array_get(&records_doc, i) {
+            Some(value) => value,
+            None => json_null(),
+        };
+        match json_object_get_bool(&item, &"dirty") {
+            Some(value) => {
+                record.dirty = value;
+            },
+            None => {},
+        };
+        store.records.push(record);
+        i = i + 1;
+    }
+    return CloudSyncStoreParsed { ok: true, store: store, error: "" };
+}
+
+// ---- reference server handler (pure) ----
+
+struct CloudSyncServer {
+    store: CloudSyncStore,
+}
+
+struct CloudSyncHttpResponse {
+    status: Int,
+    body: String,
+}
+
+fn csync_server_new() -> CloudSyncServer {
+    return CloudSyncServer { store: csync_store_new(&"server") };
+}
+
+fn csync_json_error(status: Int, error: &String) -> CloudSyncHttpResponse {
+    var doc = json_object();
+    json_object_put(&mut doc, &"error", json_string(error));
+    return CloudSyncHttpResponse { status: status, body: json_stringify(&doc) };
+}
+
+// Server side of the wire protocol. target is the
+// request target ("/push", "/pull?since=phone-1%3A3").
+// The server never resolves conflicts by overwriting:
+// a concurrent push is refused and the server's
+// current record is returned for the client to merge.
+fn csync_server_handle(
+    server: & mut CloudSyncServer,
+    method: &String,
+    target: &String,
+    body: &String
+) -> CloudSyncHttpResponse {
+    var path = csync_copy(target);
+    var query = "";
+    var i = 0;
+    while i < target.len() {
+        if target.byte_at(i) == 63 {
+            path = target.slice(0, i);
+            query = target.slice(i + 1, target.len());
+            i = target.len();
+        } else {
+            i = i + 1;
+        }
+    }
+    if method == "GET" && path == "/health" {
+        return CloudSyncHttpResponse { status: 200, body: r#"{"ok":true}"# };
+    }
+    if method == "GET" && path == "/pull" {
+        let since_text = http_query_param(&query, &"since");
+        let since = match csync_clock_parse(&since_text) {
+            Some(parsed) => parsed,
+            None => {
+                return csync_json_error(400, &"malformed since clock");
+            },
+        };
+        var records: List<CloudSyncRecord> = [];
+        var k = 0;
+        while k < server.store.records.len() {
+            let order = csync_clock_compare(&server.store.records[k].clock, &since);
+            if order == CSYNC_CLOCK_DOMINATES || order == CSYNC_CLOCK_CONCURRENT {
+                records.push(csync_record_clone(&server.store.records[k]));
+            }
+            k = k + 1;
+        }
+        var doc = json_object();
+        json_object_put(&mut doc, &"records", csync_records_to_json(&records));
+        json_object_put(
+            &mut doc,
+            &"clock",
+            json_string(&csync_clock_to_string(&server.store.clock))
+        );
+        return CloudSyncHttpResponse { status: 200, body: json_stringify(&doc) };
+    }
+    if method == "POST" && path == "/push" {
+        let doc = match json_parse(body) {
+            Ok(parsed) => parsed,
+            Err(reason) => {
+                return csync_json_error(400, &("invalid_json: " + reason));
+            },
+        };
+        let records_doc = match json_object_get(&doc, &"records") {
+            Some(value) => value,
+            None => json_null(),
+        };
+        let parsed_records = csync_parse_records(&records_doc);
+        if !parsed_records.ok {
+            return csync_json_error(400, &parsed_records.error);
+        }
+        var accepted = json_array();
+        var conflicts = json_array();
+        var current: List<CloudSyncRecord> = [];
+        var k = 0;
+        while k < parsed_records.records.len() {
+            let incoming = csync_record_clone(&parsed_records.records[k]);
+            server.store.clock = csync_clock_merge(&server.store.clock, &incoming.clock);
+            let at = csync_find(&server.store, &incoming.key);
+            if at < 0 {
+                var fresh = csync_record_clone(&incoming);
+                fresh.dirty = false;
+                server.store.records.push(fresh);
+                json_array_push(&mut accepted, json_string(&incoming.key));
+            } else {
+                let existing = csync_record_clone(&server.store.records[at]);
+                let order = csync_clock_compare(&incoming.clock, &existing.clock);
+                let same_content = incoming.value == existing.value && incoming.deleted
+                    == existing.deleted;
+                if order == CSYNC_CLOCK_DOMINATES || order == CSYNC_CLOCK_EQUAL && same_content {
+                    var stored = csync_record_clone(&incoming);
+                    stored.dirty = false;
+                    server.store.records[at] = stored;
+                    json_array_push(&mut accepted, json_string(&incoming.key));
+                } else if order == CSYNC_CLOCK_DOMINATED {
+                    current.push(existing);
+                } else {
+                    json_array_push(&mut conflicts, json_string(&incoming.key));
+                    current.push(existing);
+                }
+            }
+            k = k + 1;
+        }
+        var out = json_object();
+        json_object_put(&mut out, &"accepted", accepted);
+        json_object_put(&mut out, &"conflicts", conflicts);
+        json_object_put(&mut out, &"current", csync_records_to_json(&current));
+        json_object_put(
+            &mut out,
+            &"clock",
+            json_string(&csync_clock_to_string(&server.store.clock))
+        );
+        return CloudSyncHttpResponse { status: 200, body: json_stringify(&out) };
+    }
+    return csync_json_error(404, &"not_found");
+}
+
+// ---- HTTP transport (http loopback / https verified) ----
+
+struct CloudSyncHttpResult {
+    status: Int,
+    body: String,
+    error: String,
+}
+
+fn csync_find(s: &String, needle: &String, start: Int) -> Int {
+    var i = start;
+    while i + needle.len() <= s.len() {
+        if s.slice(i, i + needle.len()) == needle {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn csync_lower(s: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        var b = s.byte_at(i);
+        if b >= 65 && b <= 90 {
+            b = b + 32;
+        }
+        out += byte_string(b);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn csync_is_loopback_host(host: &String) -> Bool {
+    let h = csync_lower(host);
+    return h == "127.0.0.1" || h == "localhost" || h == "::1" || csync_find(&h, &"127.", 0) == 0;
+}
+
+struct CloudSyncUrl {
+    ok: Bool,
+    tls: Bool,
+    host: String,
+    port: Int,
+    path: String,
+    error: String,
+}
+
+fn csync_parse_url(url: &String) -> CloudSyncUrl {
+    var tls = false;
+    var rest = "";
+    if csync_find(url, &"https://", 0) == 0 {
+        tls = true;
+        rest = url.slice(8, url.len());
+    } else if csync_find(url, &"http://", 0) == 0 {
+        rest = url.slice(7, url.len());
+    } else {
+        return CloudSyncUrl {
+            ok: false,
+            tls: false,
+            host: "",
+            port: 0,
+            path: "",
+            error: "URL must start with https:// (http:// on loopback only)"
+        };
+    }
+    if csync_has_control(url) || csync_find(url, &" ", 0) >= 0 {
+        return CloudSyncUrl {
+            ok: false,
+            tls: false,
+            host: "",
+            port: 0,
+            path: "",
+            error: "URL contains spaces or controls"
+        };
+    }
+    var authority = csync_copy(&rest);
+    var path = "/";
+    let slash = csync_find(&rest, &"/", 0);
+    if slash >= 0 {
+        authority = rest.slice(0, slash);
+        path = rest.slice(slash, rest.len());
+    }
+    if csync_find(&authority, &"@", 0) >= 0 {
+        return CloudSyncUrl {
+            ok: false,
+            tls: false,
+            host: "",
+            port: 0,
+            path: "",
+            error: "userinfo in URL is refused"
+        };
+    }
+    var host = csync_copy(&authority);
+    var port = if tls {
+        443
+    } else {
+        80
+    };
+    if authority.len() > 0 && authority.byte_at(0) == 91 {
+        let close = csync_find(&authority, &"]", 0);
+        if close < 0 {
+            return CloudSyncUrl {
+                ok: false,
+                tls: false,
+                host: "",
+                port: 0,
+                path: "",
+                error: "unterminated IPv6 host"
+            };
+        }
+        host = authority.slice(1, close);
+        if close + 1 < authority.len() {
+            if authority.byte_at(close + 1) != 58 {
+                return CloudSyncUrl {
+                    ok: false,
+                    tls: false,
+                    host: "",
+                    port: 0,
+                    path: "",
+                    error: "bad authority after IPv6 host"
+                };
+            }
+            port = csync_parse_uint(&authority.slice(close + 2, authority.len()));
+        }
+    } else {
+        let colon = csync_find(&authority, &":", 0);
+        if colon >= 0 {
+            host = authority.slice(0, colon);
+            port = csync_parse_uint(&authority.slice(colon + 1, authority.len()));
+        }
+    }
+    if host.len() == 0 || port <= 0 || port > 65535 {
+        return CloudSyncUrl {
+            ok: false,
+            tls: false,
+            host: "",
+            port: 0,
+            path: "",
+            error: "missing host or bad port in URL"
+        };
+    }
+    if !tls && !csync_is_loopback_host(&host) {
+        return CloudSyncUrl {
+            ok: false,
+            tls: false,
+            host: "",
+            port: 0,
+            path: "",
+            error: "plain http refused except on loopback"
+        };
+    }
+    return CloudSyncUrl { ok: true, tls: tls, host: host, port: port, path: path, error: "" };
+}
+
+fn csync_http_send(
+    method: &String,
+    url: &String,
+    auth_token: &String,
+    body: &String
+) -> CloudSyncHttpResult {
+    let parsed = csync_parse_url(url);
+    if !parsed.ok {
+        return CloudSyncHttpResult { status: 0, body: "", error: csync_copy(&parsed.error) };
+    }
+    if auth_token.len() > 0 && csync_has_control(auth_token) {
+        return CloudSyncHttpResult { status: 0, body: "", error: "auth token contains controls" };
+    }
+    var host_header = csync_copy(&parsed.host);
+    if csync_find(&parsed.host, &":", 0) >= 0 {
+        host_header = "[" + parsed.host + "]";
+    }
+    let default_port = if parsed.tls {
+        443
+    } else {
+        80
+    };
+    if parsed.port != default_port {
+        host_header = host_header + ":" + to_string(parsed.port);
+    }
+    var request = method + " " + parsed.path + " HTTP/1.1\r\n" + "Host: " + host_header + "\r\n"
+        + "User-Agent: yev-cloud-sync\r\n" + "Accept: application/json\r\n"
+        + "Accept-Encoding: identity\r\n";
+    if auth_token.len() > 0 {
+        request = request + "Authorization: Bearer " + auth_token + "\r\n";
+    }
+    if body.len() > 0 {
+        request = request + "Content-Type: application/json\r\n" + "Content-Length: "
+            + to_string(body.len()) + "\r\n";
+    }
+    request = request + "Connection: close\r\n\r\n" + body;
+    if !parsed.tls {
+        let parts = http_client_roundtrip_full(&parsed.host, parsed.port, &request);
+        if parts.status == 0 {
+            return CloudSyncHttpResult {
+                status: 0,
+                body: "",
+                error: "connect failed: " + parts.error
+            };
+        }
+        return CloudSyncHttpResult {
+            status: parts.status,
+            body: csync_copy(&parts.body),
+            error: csync_copy(&parts.error)
+        };
+    }
+    let bundle = api_ca_bundle();
+    if bundle.0.len() == 0 {
+        return CloudSyncHttpResult {
+            status: 0,
+            body: "",
+            error: "no CA bundle found (set SSL_CERT_FILE)"
+        };
+    }
+    var raw = "";
+    let proxy = api_proxy_from_env();
+    if proxy.host.len() > 0 {
+        let tunnel = api_connect_tunnel(&proxy, &parsed.host, parsed.port);
+        if tunnel.0 < 0 {
+            return CloudSyncHttpResult { status: 0, body: "", error: csync_copy(&tunnel.1) };
+        }
+        var tls_config = tls_client_config(&bundle.0, &"");
+        tls_config.alpn_list = ["h2", "http/1.1"];
+        var connected = tls_connect_config_on_fd(tunnel.0, &parsed.host, &tls_config);
+        var conn = match connected {
+            Ok(c) => c,
+            Err(reason) => {
+                return CloudSyncHttpResult { status: 0, body: "", error: reason };
+            },
+        };
+        let negotiated = tls_negotiated_alpn(&conn);
+        var result = if &negotiated == &"h2" {
+            https_request_via_h2(conn, &parsed.host, &request)
+        } else {
+            https_request_http1(conn, &request)
+        };
+        match result {
+            Ok(got) => {
+                raw = got;
+            },
+            Err(reason) => {
+                return CloudSyncHttpResult { status: 0, body: "", error: reason };
+            },
+        };
+    } else {
+        var result = https_request_raw(
+            &parsed.host,
+            parsed.port,
+            &parsed.host,
+            &bundle.0,
+            &request
+        );
+        match result {
+            Ok(got) => {
+                raw = got;
+            },
+            Err(reason) => {
+                return CloudSyncHttpResult { status: 0, body: "", error: reason };
+            },
+        };
+    }
+    let parts = http_parse_response(&raw);
+    if parts.status == 0 {
+        return CloudSyncHttpResult {
+            status: 0,
+            body: "",
+            error: "malformed HTTPS response: " + parts.error
+        };
+    }
+    return CloudSyncHttpResult {
+        status: parts.status,
+        body: csync_copy(&parts.body),
+        error: csync_copy(&parts.error)
+    };
+}
+
+fn csync_base_trim(base_url: &String) -> String {
+    var base = csync_copy(base_url);
+    while base.len() > 0 && base.byte_at(base.len() - 1) == 47 {
+        base = base.slice(0, base.len() - 1);
+    }
+    return base;
+}
+
+// ---- client push / pull / sync ----
+
+struct CloudSyncReport {
+    ok: Bool,
+    error: String,
+    pushed: Int,
+    pulled: Int,
+    conflicts: List<CloudSyncConflict>,
+    current: List<CloudSyncRecord>,
+}
+
+fn csync_report_bad(error: &String) -> CloudSyncReport {
+    return CloudSyncReport {
+        ok: false,
+        error: csync_copy(error),
+        pushed: 0,
+        pulled: 0,
+        conflicts: [],
+        current: []
+    };
+}
+
+// Push dirty records. Accepted keys are marked clean;
+// refused records come back in report.current (the
+// server's versions) for merging. ok=false only for
+// transport/protocol failure, not for conflicts.
+fn csync_push(
+    base_url: &String,
+    store: & mut CloudSyncStore,
+    auth_token: &String
+) -> CloudSyncReport {
+    if csync_pending_count(store) == 0 {
+        return CloudSyncReport {
+            ok: true,
+            error: "",
+            pushed: 0,
+            pulled: 0,
+            conflicts: [],
+            current: []
+        };
+    }
+    let url = csync_base_trim(base_url) + "/push";
+    let response = csync_http_send(&"POST", &url, auth_token, &csync_changes_json(store, true));
+    if response.status == 0 {
+        return csync_report_bad(&response.error);
+    }
+    if response.status < 200 || response.status >= 300 {
+        return csync_report_bad(&("push http_" + to_string(response.status) + ": " + response.body));
+    }
+    let doc = match json_parse(&response.body) {
+        Ok(parsed) => parsed,
+        Err(reason) => {
+            return csync_report_bad(&("push invalid_json: " + reason));
+        },
+    };
+    var pushed = 0;
+    let accepted_doc = match json_object_get(&doc, &"accepted") {
+        Some(value) => value,
+        None => json_null(),
+    };
+    var i = 0;
+    while i < json_array_len(&accepted_doc) {
+        let item = match json_array_get(&accepted_doc, i) {
+            Some(value) => value,
+            None => json_null(),
+        };
+        match json_as_string(&item) {
+            Some(key) => {
+                let at = csync_find(store, &key);
+                if at >= 0 {
+                    store.records[at].dirty = false;
+                    pushed = pushed + 1;
+                }
+            },
+            None => {},
+        };
+        i = i + 1;
+    }
+    var current: List<CloudSyncRecord> = [];
+    let current_doc = match json_object_get(&doc, &"current") {
+        Some(value) => value,
+        None => json_null(),
+    };
+    if json_is_array(&current_doc) {
+        let parsed_current = csync_parse_records(&current_doc);
+        if parsed_current.ok {
+            var k = 0;
+            while k < parsed_current.records.len() {
+                current.push(csync_record_clone(&parsed_current.records[k]));
+                k = k + 1;
+            }
+        }
+    }
+    return CloudSyncReport {
+        ok: true,
+        error: "",
+        pushed: pushed,
+        pulled: 0,
+        conflicts: [],
+        current: current
+    };
+}
+
+// Pull everything the store clock does not cover and
+// merge it under the chosen strategy.
+fn csync_pull(
+    base_url: &String,
+    store: & mut CloudSyncStore,
+    auth_token: &String,
+    strategy: Int
+) -> CloudSyncReport {
+    let since = http_form_component(&csync_clock_to_string(&store.clock));
+    let url = csync_base_trim(base_url) + "/pull?since=" + since;
+    let response = csync_http_send(&"GET", &url, auth_token, &"");
+    if response.status == 0 {
+        return csync_report_bad(&response.error);
+    }
+    if response.status < 200 || response.status >= 300 {
+        return csync_report_bad(&("pull http_" + to_string(response.status) + ": " + response.body));
+    }
+    let doc = match json_parse(&response.body) {
+        Ok(parsed) => parsed,
+        Err(reason) => {
+            return csync_report_bad(&("pull invalid_json: " + reason));
+        },
+    };
+    let records_doc = match json_object_get(&doc, &"records") {
+        Some(value) => value,
+        None => json_null(),
+    };
+    let parsed_records = csync_parse_records(&records_doc);
+    if !parsed_records.ok {
+        return csync_report_bad(&parsed_records.error);
+    }
+    let merge = csync_apply_remote(store, &parsed_records.records, strategy);
+    return CloudSyncReport {
+        ok: true,
+        error: "",
+        pushed: 0,
+        pulled: merge.applied,
+        conflicts: merge.conflicts,
+        current: []
+    };
+}
+
+// Full sync: pull, push, and when the push is refused
+// for conflicts, merge the server's current records
+// under the strategy and push once more so the
+// resolution propagates in the same call.
+
+fn csync_clone_conflicts(conflicts: &List<CloudSyncConflict>) -> List<CloudSyncConflict> {
+    var out: List<CloudSyncConflict> = [];
+    var i = 0;
+    while i < conflicts.len() {
+        out.push(CloudSyncConflict {
+            key: csync_copy(&conflicts[i].key),
+            local_value: csync_copy(&conflicts[i].local_value),
+            remote_value: csync_copy(&conflicts[i].remote_value),
+            local_deleted: conflicts[i].local_deleted,
+            remote_deleted: conflicts[i].remote_deleted,
+            resolution: csync_copy(&conflicts[i].resolution)
+        });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn csync_sync(
+    base_url: &String,
+    store: & mut CloudSyncStore,
+    auth_token: &String,
+    strategy: Int
+) -> CloudSyncReport {
+    let pull = csync_pull(base_url, store, auth_token, strategy);
+    if !pull.ok {
+        return csync_report_bad(&pull.error);
+    }
+    var conflicts: List<CloudSyncConflict> = [];
+    var i = 0;
+    while i < pull.conflicts.len() {
+        conflicts.push(CloudSyncConflict {
+            key: csync_copy(&pull.conflicts[i].key),
+            local_value: csync_copy(&pull.conflicts[i].local_value),
+            remote_value: csync_copy(&pull.conflicts[i].remote_value),
+            local_deleted: pull.conflicts[i].local_deleted,
+            remote_deleted: pull.conflicts[i].remote_deleted,
+            resolution: csync_copy(&pull.conflicts[i].resolution)
+        });
+        i = i + 1;
+    }
+    let pulled = pull.pulled;
+    let push = csync_push(base_url, store, auth_token);
+    if !push.ok {
+        var failed = csync_report_bad(&push.error);
+        failed.pulled = pulled;
+        failed.conflicts = csync_clone_conflicts(&conflicts);
+        return failed;
+    }
+    var pushed = push.pushed;
+    var current: List<CloudSyncRecord> = [];
+    if push.current.len() > 0 {
+        let merge = csync_apply_remote(store, &push.current, strategy);
+        i = 0;
+        while i < merge.conflicts.len() {
+            conflicts.push(CloudSyncConflict {
+                key: csync_copy(&merge.conflicts[i].key),
+                local_value: csync_copy(&merge.conflicts[i].local_value),
+                remote_value: csync_copy(&merge.conflicts[i].remote_value),
+                local_deleted: merge.conflicts[i].local_deleted,
+                remote_deleted: merge.conflicts[i].remote_deleted,
+                resolution: csync_copy(&merge.conflicts[i].resolution)
+            });
+            i = i + 1;
+        }
+        let retry = csync_push(base_url, store, auth_token);
+        if !retry.ok {
+            var failed = csync_report_bad(&retry.error);
+            failed.pulled = pulled;
+            failed.pushed = pushed;
+            failed.conflicts = csync_clone_conflicts(&conflicts);
+            return failed;
+        }
+        pushed = pushed + retry.pushed;
+        var k = 0;
+        while k < retry.current.len() {
+            current.push(csync_record_clone(&retry.current[k]));
+            k = k + 1;
+        }
+    }
+    return CloudSyncReport {
+        ok: true,
+        error: "",
+        pushed: pushed,
+        pulled: pulled,
+        conflicts: conflicts,
+        current: current
+    };
+}

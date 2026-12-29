@@ -22,6 +22,17 @@
 // the window, touch, keyboard and Keystore; it calls the
 // studio_android_* functions below through the generated
 // yev_android_* contract wrappers.
+//
+// Live data: an app may bind a button to a real HTTPS JSON
+// API with ui_live_source/ui_live_field (see
+// std/live_api.yev). This file owns only the generic half
+// -- binding declaration, {key} template substitution,
+// loading/ok/error state and the refresh button -- so apps
+// without live data do not link the TLS stack. The fetch
+// itself runs on a spawned task in std/live_api.yev, which
+// build_apk.py imports only for apps that declare a live
+// source; results arrive on live_channel and are applied
+// by live_poll, called from the bridge poll loop.
 import "gfx.yev";
 import "emoji.yev";
 import "studio_theme.yev";
@@ -44,7 +55,12 @@ struct UiApp {
     values: List<Int>,
     texts: List<String>,
     drafts: List<String>,
-    screen_names: List<String>
+    screen_names: List<String>,
+    live_url: String,
+    live_button: String,
+    live_keys: List<String>,
+    live_paths: List<String>,
+    live_formats: List<String>
 }
 
 fn studio_ui_new() -> UiApp {
@@ -52,7 +68,9 @@ fn studio_ui_new() -> UiApp {
         widgets: 0, screens: 0, current: 0 - 1,
         kinds: [], screen_of: [], xs: [], ys: [],
         ws: [], hs: [], values: [], texts: [],
-        drafts: [], screen_names: []
+        drafts: [], screen_names: [],
+        live_url: "", live_button: "",
+        live_keys: [], live_paths: [], live_formats: []
     };
 }
 
@@ -113,6 +131,32 @@ fn ui_add_progress(app: &mut UiApp, x: Int, y: Int, w: Int,
     return studio_collect(app, 6, x, y, w, h, text, value);
 }
 
+// ---- live API binding (generic half; fetch in live_api) ----
+// Declare once in build_ui: the HTTPS JSON endpoint, then
+// one field per {key} placeholder used in label texts.
+// `path` walks the JSON document with dots (numeric
+// segments index arrays), e.g. "current.temperature_2m" or
+// "daily.temperature_2m_max.0". `format` is one of the
+// std/live_api.yev formats: raw, 1dp, 2dp, 4dp, int,
+// time_hm, max1dp, min1dp, wmo_ar, comfort_ar. A button
+// whose text contains the trigger (default "حدّث") starts
+// a fetch; {live_status} in any label shows the state.
+fn ui_live_source(app: &mut UiApp, url: &String) -> Int {
+    app.live_url = studio_collector_copy(url);
+    return 1;
+}
+fn ui_live_button(app: &mut UiApp, trigger: &String) -> Int {
+    app.live_button = studio_collector_copy(trigger);
+    return 1;
+}
+fn ui_live_field(app: &mut UiApp, key: &String,
+                 path: &String, format: &String) -> Int {
+    app.live_keys.push(studio_collector_copy(key));
+    app.live_paths.push(studio_collector_copy(path));
+    app.live_formats.push(studio_collector_copy(format));
+    return app.live_keys.len();
+}
+
 // ---- generated Android adapter (build_apk.py) ----
 // Implements the 28-function yev_android_* contract that
 // android/yev_android_bridge.c calls. The collected studio
@@ -137,6 +181,13 @@ const STUDIO_FLAG_SHARE: Int = 128;
 const STUDIO_FLAG_IMPORT_FILE: Int = 256;
 const STUDIO_FLAG_SECURE_BACKUP: Int = 1024;
 const STUDIO_FLAG_SECURE_RESTORE: Int = 2048;
+const STUDIO_FLAG_ANIMATE_START: Int = 16384;
+const STUDIO_FLAG_ANIMATE_STOP: Int = 32768;
+// Live fetch states (StudioAndroidApp.live_state).
+const STUDIO_LIVE_IDLE: Int = 0;
+const STUDIO_LIVE_LOADING: Int = 1;
+const STUDIO_LIVE_OK: Int = 2;
+const STUDIO_LIVE_ERROR: Int = 3;
 const STUDIO_TOUCH_DOWN: Int = 0;
 const STUDIO_TOUCH_UP: Int = 1;
 const STUDIO_TOUCH_MOVE: Int = 2;
@@ -180,7 +231,16 @@ struct StudioAndroidApp {
     a11y_widgets: List<Int>,
     a11y_focus: Int,
     taps: Int,
-    state_path: String
+    state_path: String,
+    live_state: Int,
+    live_gen: Int,
+    live_fetch_gen: Int,
+    live_started_ms: Int,
+    live_animate: Bool,
+    live_templates: List<String>,
+    live_value_keys: List<String>,
+    live_values: List<String>,
+    live_channel: Channel<String>
 }
 
 fn studio_copy(s: &String) -> String {
@@ -1536,11 +1596,135 @@ fn studio_split(s: &String, sep: Int) -> List<String> {
     return parts;
 }
 
+
+// ---- live data state (generic half; see live_api.yev) ----
+// Replace every known {key} in one template. Unknown
+// placeholders stay in the text; studio_clean strips them
+// at render, exactly as before live data existed.
+fn studio_live_substitute(app: &StudioAndroidApp,
+                          template: &String) -> String {
+    var out = studio_copy(template);
+    var k = 0;
+    while k < app.live_value_keys.len() {
+        let needle = "{" + app.live_value_keys[k] + "}";
+        var rebuilt = "";
+        var pos = 0;
+        var searching = true;
+        while searching {
+            let at = studio_index_of(
+                &out.slice(pos, out.len()), &needle);
+            if at < 0 {
+                rebuilt = rebuilt + out.slice(pos, out.len());
+                searching = false;
+            } else {
+                rebuilt = rebuilt
+                    + out.slice(pos, pos + at)
+                    + app.live_values[k];
+                pos = pos + at + needle.len();
+            }
+        }
+        out = rebuilt;
+        k = k + 1;
+    }
+    return out;
+}
+// Re-render every authored widget whose template carries a
+// placeholder. Runtime-added rows (past the template list)
+// and plain authored texts are never touched.
+fn studio_live_apply(app: &mut StudioAndroidApp) -> Unit {
+    var i = 0;
+    while i < app.live_templates.len()
+        && i < app.collected.texts.len() {
+        let template = studio_copy(&app.live_templates[i]);
+        if studio_contains(&template, &"{") {
+            app.collected.texts[i] = studio_live_substitute(
+                app, &template);
+        }
+        i = i + 1;
+    }
+    app.dirty = true;
+}
+fn studio_live_set_value(app: &mut StudioAndroidApp,
+                         key: &String,
+                         value: &String) -> Unit {
+    var k = 0;
+    var found = false;
+    while k < app.live_value_keys.len() && !found {
+        if app.live_value_keys[k] == key {
+            app.live_values[k] = studio_copy(value);
+            found = true;
+        }
+        k = k + 1;
+    }
+    if !found {
+        app.live_value_keys.push(studio_copy(key));
+        app.live_values.push(studio_copy(value));
+    }
+    studio_live_apply(app);
+}
+// Build-time preview values seed the first frame, so the
+// phone shows the numbers the developer saw in Studio
+// until the first live fetch replaces them.
+fn studio_live_seed(app: &mut StudioAndroidApp,
+                    key: &String, value: &String) -> Int {
+    studio_live_set_value(app, key, value);
+    return 1;
+}
+fn studio_live_trigger(app: &StudioAndroidApp) -> String {
+    if app.collected.live_button.len() > 0 {
+        return studio_copy(&app.collected.live_button);
+    }
+    return "حدّث";
+}
+// A refresh tap: enter the loading state honestly (old
+// values stay on screen, status says a fetch is running)
+// and ask the bridge for the animation loop, whose poll
+// passes let std/live_api.yev start the fetch task and
+// apply its result without blocking touch or rendering.
+// Returns bridge flags.
+fn studio_live_begin(app: &mut StudioAndroidApp) -> Int {
+    if app.live_state == STUDIO_LIVE_LOADING {
+        studio_toast(app, &"جارٍ الجلب الآن…");
+        return STUDIO_FLAG_REDRAW;
+    }
+    app.live_state = STUDIO_LIVE_LOADING;
+    app.live_gen = app.live_gen + 1;
+    app.live_started_ms = monotonic_ms();
+    app.live_animate = true;
+    studio_live_set_value(app, &"live_status",
+        &"جارٍ جلب البيانات الحية…");
+    studio_toast(app, &"جارٍ جلب البيانات الحية…");
+    return STUDIO_FLAG_REDRAW | STUDIO_FLAG_HAPTIC
+        | STUDIO_FLAG_ANIMATE_START;
+}
+// Generic poll for apps without std/live_api.yev linked:
+// nothing fetches, so only stop a stray animation loop.
+// Live apps get live_poll from live_api.yev instead (the
+// generated wrapper chooses). The bridge calls the
+// wrapper every loop pass (250 ms heartbeat, 33 ms while
+// animating) through a weak symbol.
+fn studio_android_poll_flags(app: &mut StudioAndroidApp)
+    -> Int {
+    if app.live_animate
+        && app.live_state != STUDIO_LIVE_LOADING {
+        app.live_animate = false;
+        return STUDIO_FLAG_ANIMATE_STOP;
+    }
+    return 0;
+}
+
 // Real button behaviour for the studio preview shape.
 fn studio_button_action(app: &mut StudioAndroidApp,
                         idx: Int) -> Int {
     let text = studio_clean(&app.collected.texts[idx]);
     var flags = STUDIO_FLAG_REDRAW | STUDIO_FLAG_HAPTIC;
+    if app.collected.live_url.len() > 0
+        && studio_contains(&text, &studio_live_trigger(app)) {
+        // Live refresh wins over the generic "+" add-form
+        // and chip rules below ("+ حدّث الطقس الآن").
+        return studio_strip_haptic(
+            app, studio_live_begin(app));
+    }
     if studio_contains(&text, &"تصدير") {
         app.announcement = studio_copy(&text);
         return flags | STUDIO_FLAG_SHARE;
@@ -2047,9 +2231,31 @@ fn studio_android_create(app_name: &String,
         a11y_widgets: [],
         a11y_focus: 0 - 1,
         taps: 0,
-        state_path: studio_copy(state_path)
+        state_path: studio_copy(state_path),
+        live_state: STUDIO_LIVE_IDLE,
+        live_gen: 0,
+        live_fetch_gen: 0,
+        live_started_ms: 0,
+        live_animate: false,
+        live_templates: [],
+        live_value_keys: [],
+        live_values: [],
+        live_channel: channel(4)
     };
     let _sys = system_dark;
+    // Snapshot authored texts as {key} templates before any
+    // substitution, so a live refresh can re-render them
+    // with fresh values instead of the build-time ones.
+    var ti = 0;
+    while ti < app.collected.texts.len() {
+        app.live_templates.push(
+            studio_copy(&app.collected.texts[ti]));
+        ti = ti + 1;
+    }
+    if app.collected.live_url.len() > 0 {
+        studio_live_set_value(&mut app, &"live_status",
+            &"بيانات حية: اضغط حدّث");
+    }
     return app;
 }
 

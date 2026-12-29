@@ -1,0 +1,1175 @@
+// YEV standard library: OAuth 2.0 client with PKCE
+// (written in YEV), over std/http.yev + std/https.yev
+// (through std/api_client.yev's CA-bundle and proxy
+// handling) + std/json.yev + std/cat4_auth.yev.
+//
+// The client every large ecosystem ships (AppAuth,
+// oauth2 / requests-oauthlib, golang.org/x/oauth2) and
+// YEV lacked: the category sweep found zero oauth code
+// in std/. This unit implements the parts a YEV app
+// needs to sign a user in with an existing provider
+// account, without another language:
+//
+//   let pkce = oauth_pkce_generate();        // S256
+//   let state = oauth_state_generate();
+//   let url = oauth_authorization_url(&config,
+//       &state, &pkce.challenge, &[]);
+//   // ... open url in the system browser, receive the
+//   // redirect on config.redirect_uri, then:
+//   let back = oauth_parse_redirect(&redirect_url,
+//       &state);
+//   let token = oauth_exchange_code(&config,
+//       &back.code, &pkce.verifier);
+//
+// Covered: authorization-code flow with PKCE
+// (RFC 6749 + RFC 7636, S256 only -- plain is never
+// emitted), state generation and constant-time state
+// checking on the redirect, code exchange, refresh,
+// client-credentials, token revocation (RFC 7009),
+// OpenID Connect discovery
+// (/.well-known/openid-configuration) and userinfo
+// fetch. Token-endpoint client authentication is
+// either HTTP Basic (RFC 6749 section 2.3.1, form-
+// encoded credentials) or client_secret in the body,
+// caller's choice; public clients send no secret and
+// rely on PKCE.
+//
+// Security rules enforced here:
+//   * Plain http:// endpoints are refused except on
+//     loopback (127.0.0.1 / localhost / [::1]), which
+//     exists for local development and tests. Real
+//     providers are https with mandatory TLS
+//     certificate verification (the https layer has no
+//     skip-verify mode) and proxy support from the
+//     environment, exactly like std/api_client.yev.
+//   * state is required to build an authorization URL
+//     and is compared in constant time (source-level;
+//     same caveat as std/cat4_auth.yev) when parsing
+//     the redirect. A mismatch is a hard failure, not
+//     a warning.
+//   * PKCE verifiers and state values come from the
+//     OS CSPRNG (os_random); when the OS cannot supply
+//     entropy the generators return None -- there is
+//     deliberately no weaker fallback.
+//   * Header values, endpoint URLs and redirect URIs
+//     are validated so caller data cannot inject extra
+//     headers or a second request.
+//   * Secrets (client_secret, code_verifier, tokens)
+//     are never put into error strings.
+//
+// Honest limits: opening the browser and receiving
+// the redirect (custom scheme / loopback listener /
+// Android intent) is the app's job -- this unit builds
+// and parses the URLs. The id_token, when returned,
+// is passed through UNVALIDATED: verifying an OIDC
+// ID token needs the provider's JWKS and RS256/ES256
+// JWT verification, which YEV does not wrap yet
+// (std/cat4_auth.yev verifies HS256 only), so do not
+// trust id_token claims until that exists. Device
+// flow (RFC 8628) and PAR/DPoP are not implemented.
+// A real provider account (client_id/secret issued by
+// the provider) is required to sign anyone in; the
+// loopback tests prove the wire protocol, not a
+// provider contract.
+
+import "http.yev";
+
+import "json.yev";
+
+import "encoding.yev";
+
+import "cat4_auth.yev";
+
+import "api_client.yev";
+
+struct OauthConfig {
+    client_id: String,
+    client_secret: String,
+    redirect_uri: String,
+    authorization_endpoint: String,
+    token_endpoint: String,
+    scope: String,
+    use_basic_auth: Bool,
+}
+
+fn oauth_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+
+fn oauth_config_new(
+    client_id: &String,
+    redirect_uri: &String,
+    authorization_endpoint: &String,
+    token_endpoint: &String,
+    scope: &String
+) -> OauthConfig {
+    return OauthConfig {
+        client_id: oauth_copy(client_id),
+        client_secret: "",
+        redirect_uri: oauth_copy(redirect_uri),
+        authorization_endpoint: oauth_copy(authorization_endpoint),
+        token_endpoint: oauth_copy(token_endpoint),
+        scope: oauth_copy(scope),
+        use_basic_auth: true
+    };
+}
+
+// ---- small string helpers ----
+
+fn oauth_find(s: &String, needle: &String, start: Int) -> Int {
+    var i = start;
+    while i + needle.len() <= s.len() {
+        if s.slice(i, i + needle.len()) == needle {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn oauth_has_control(s: &String) -> Bool {
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b < 32 || b == 127 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn oauth_lower(s: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        var b = s.byte_at(i);
+        if b >= 65 && b <= 90 {
+            b = b + 32;
+        }
+        out += byte_string(b);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn oauth_parse_uint(s: &String) -> Int {
+    if s.len() == 0 || s.len() > 10 {
+        return 0 - 1;
+    }
+    var value = 0;
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b < 48 || b > 57 {
+            return 0 - 1;
+        }
+        value = value * 10 + (b - 48);
+        i = i + 1;
+    }
+    return value;
+}
+
+// ---- URL handling ----
+
+struct OauthUrl {
+    ok: Bool,
+    tls: Bool,
+    host: String,
+    port: Int,
+    path: String,
+    error: String,
+}
+
+fn oauth_url_bad(error: &String) -> OauthUrl {
+    return OauthUrl {
+        ok: false,
+        tls: false,
+        host: "",
+        port: 0,
+        path: "",
+        error: oauth_copy(error)
+    };
+}
+
+fn oauth_is_loopback_host(host: &String) -> Bool {
+    let h = oauth_lower(host);
+    return h == "127.0.0.1" || h == "localhost" || h == "::1" || oauth_find(&h, &"127.", 0) == 0;
+}
+
+// Parse an absolute http(s) URL. Userinfo in the URL is
+// refused (credentials belong in headers, not URLs that
+// end up in logs). Plain http is loopback-only.
+fn oauth_parse_url(url: &String) -> OauthUrl {
+    if oauth_has_control(url) || oauth_find(url, &" ", 0) >= 0 {
+        return oauth_url_bad(&"URL contains spaces or controls");
+    }
+    var tls = false;
+    var rest = "";
+    if oauth_find(url, &"https://", 0) == 0 {
+        tls = true;
+        rest = url.slice(8, url.len());
+    } else if oauth_find(url, &"http://", 0) == 0 {
+        rest = url.slice(7, url.len());
+    } else {
+        return oauth_url_bad(&"URL must start with https:// (http:// on loopback only)");
+    }
+    var authority = oauth_copy(&rest);
+    var path = "/";
+    let slash = oauth_find(&rest, &"/", 0);
+    if slash >= 0 {
+        authority = rest.slice(0, slash);
+        path = rest.slice(slash, rest.len());
+    }
+    if oauth_find(&authority, &"@", 0) >= 0 {
+        return oauth_url_bad(&"userinfo in URL is refused");
+    }
+    var host = oauth_copy(&authority);
+    var port = 80;
+    if tls {
+        port = 443;
+    }
+    if authority.len() > 0 && authority.byte_at(0) == 91 {
+        // [ipv6] or [ipv6]:port
+        let close = oauth_find(&authority, &"]", 0);
+        if close < 0 {
+            return oauth_url_bad(&"unterminated IPv6 host");
+        }
+        host = authority.slice(1, close);
+        if close + 1 < authority.len() {
+            if authority.byte_at(close + 1) != 58 {
+                return oauth_url_bad(&"bad authority after IPv6 host");
+            }
+            port = oauth_parse_uint(&authority.slice(close + 2, authority.len()));
+            if port <= 0 || port > 65535 {
+                return oauth_url_bad(&"bad port in URL");
+            }
+        }
+    } else {
+        let colon = oauth_find(&authority, &":", 0);
+        if colon >= 0 {
+            host = authority.slice(0, colon);
+            port = oauth_parse_uint(&authority.slice(colon + 1, authority.len()));
+            if port <= 0 || port > 65535 {
+                return oauth_url_bad(&"bad port in URL");
+            }
+        }
+    }
+    if host.len() == 0 {
+        return oauth_url_bad(&"missing host in URL");
+    }
+    if !tls && !oauth_is_loopback_host(&host) {
+        return oauth_url_bad(&"plain http refused except on loopback");
+    }
+    return OauthUrl { ok: true, tls: tls, host: host, port: port, path: path, error: "" };
+}
+
+fn oauth_endpoint_error(url: &String, what: &String) -> String {
+    if url.len() == 0 {
+        return what + " is empty";
+    }
+    let parsed = oauth_parse_url(url);
+    if !parsed.ok {
+        return what + ": " + parsed.error;
+    }
+    if oauth_find(url, &"#", 0) >= 0 {
+        return what + " must not contain a fragment";
+    }
+    return "";
+}
+
+// Validate a config for the authorization-code flow.
+// Returns "" when usable, else a named problem. The
+// client_secret may be empty (public client + PKCE).
+fn oauth_config_error(config: &OauthConfig) -> String {
+    if config.client_id.len() == 0 || oauth_has_control(&config.client_id) {
+        return "client_id is empty or contains controls";
+    }
+    if oauth_has_control(&config.client_secret) {
+        return "client_secret contains controls";
+    }
+    let auth_err = oauth_endpoint_error(&config.authorization_endpoint, &"authorization_endpoint");
+    if auth_err.len() > 0 {
+        return auth_err;
+    }
+    let token_err = oauth_endpoint_error(&config.token_endpoint, &"token_endpoint");
+    if token_err.len() > 0 {
+        return token_err;
+    }
+    if config.redirect_uri.len() == 0 || oauth_has_control(&config.redirect_uri) || oauth_find(
+        &config.redirect_uri,
+        &" ",
+        0
+    ) >= 0 {
+        return "redirect_uri is empty or contains spaces/controls";
+    }
+    if oauth_find(&config.redirect_uri, &"#", 0) >= 0 {
+        return "redirect_uri must not contain a fragment";
+    }
+    if oauth_find(&config.redirect_uri, &"://", 0) < 0 {
+        return "redirect_uri must be an absolute URI";
+    }
+    return "";
+}
+
+// ---- PKCE (RFC 7636) and state ----
+
+struct OauthPkce {
+    verifier: String,
+    challenge: String,
+    method: String,
+}
+
+// A verifier is 43..128 chars of [A-Z a-z 0-9 - . _ ~].
+fn oauth_pkce_verifier_valid(verifier: &String) -> Bool {
+    if verifier.len() < 43 || verifier.len() > 128 {
+        return false;
+    }
+    var i = 0;
+    while i < verifier.len() {
+        let b = verifier.byte_at(i);
+        let ok = b >= 65 && b <= 90 || b >= 97 && b <= 122 || b >= 48 && b <= 57 || b == 45 || b
+            == 46 || b == 95 || b == 126;
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// S256 challenge: base64url(SHA-256(verifier)), no
+// padding. "" for an invalid verifier.
+fn oauth_pkce_challenge_s256(verifier: &String) -> String {
+    if !oauth_pkce_verifier_valid(verifier) {
+        return "";
+    }
+    return cat4_b64url_encode(&sha256_digest(verifier));
+}
+
+fn oauth_pkce_from_verifier(verifier: &String) -> Option<OauthPkce> {
+    let challenge = oauth_pkce_challenge_s256(verifier);
+    if challenge.len() == 0 {
+        return Option::None;
+    }
+    return Option::Some(OauthPkce {
+        verifier: oauth_copy(verifier),
+        challenge: challenge,
+        method: "S256"
+    });
+}
+
+// Fresh PKCE pair from 32 OS-CSPRNG bytes (43-char
+// verifier). None when entropy is unavailable.
+fn oauth_pkce_generate() -> Option<OauthPkce> {
+    let raw = os_random(32);
+    if raw.len() != 32 {
+        return Option::None;
+    }
+    let verifier = cat4_b64url_encode(&cat4_bytes_of(&raw));
+    return oauth_pkce_from_verifier(&verifier);
+}
+
+// Opaque random token for state / nonce (16 bytes,
+// base64url). None when entropy is unavailable.
+fn oauth_random_token() -> Option<String> {
+    let raw = os_random(16);
+    if raw.len() != 16 {
+        return Option::None;
+    }
+    return Option::Some(cat4_b64url_encode(&cat4_bytes_of(&raw)));
+}
+
+fn oauth_state_generate() -> Option<String> {
+    return oauth_random_token();
+}
+
+fn oauth_nonce_generate() -> Option<String> {
+    return oauth_random_token();
+}
+
+// ---- authorization URL ----
+
+fn oauth_is_reserved_param(name: &String) -> Bool {
+    return name == "response_type" || name == "client_id" || name == "redirect_uri" || name
+        == "scope" || name == "state" || name == "code_challenge" || name
+        == "code_challenge_method";
+}
+
+// Build the authorization URL to open in the system
+// browser. state is required (CSRF protection); pass
+// pkce_challenge "" only for a confidential client
+// that genuinely cannot do PKCE. extra carries
+// provider parameters (prompt, access_type, login_hint,
+// nonce, ...) and may not override the reserved names.
+// Returns "" when the config or inputs are invalid --
+// call oauth_config_error for the named reason.
+fn oauth_authorization_url(
+    config: &OauthConfig,
+    state: &String,
+    pkce_challenge: &String,
+    extra: &List<(String, String)>
+) -> String {
+    if oauth_config_error(config).len() > 0 {
+        return "";
+    }
+    if state.len() == 0 || oauth_has_control(state) {
+        return "";
+    }
+    if pkce_challenge.len() > 0 && !oauth_pkce_verifier_valid(pkce_challenge) {
+        // A challenge has the same alphabet/length shape
+        // as a verifier (43 chars for S256).
+        return "";
+    }
+    var pairs: List<(
+        String,
+        String
+    )> = [
+        ("response_type", "code"),
+        ("client_id", oauth_copy(&config.client_id)),
+        ("redirect_uri", oauth_copy(&config.redirect_uri))
+    ];
+    if config.scope.len() > 0 {
+        pairs.push(("scope", oauth_copy(&config.scope)));
+    }
+    pairs.push(("state", oauth_copy(state)));
+    if pkce_challenge.len() > 0 {
+        pairs.push(("code_challenge", oauth_copy(pkce_challenge)));
+        pairs.push(("code_challenge_method", "S256"));
+    }
+    var i = 0;
+    while i < extra.len() {
+        if oauth_is_reserved_param(&extra[i].0) || extra[i].0.len() == 0
+            || oauth_has_control(&extra[i].0) || oauth_has_control(&extra[i].1) {
+            return "";
+        }
+        pairs.push((oauth_copy(&extra[i].0), oauth_copy(&extra[i].1)));
+        i = i + 1;
+    }
+    var joiner = "?";
+    if oauth_find(&config.authorization_endpoint, &"?", 0) >= 0 {
+        joiner = "&";
+    }
+    return config.authorization_endpoint + joiner + http_form_encode(&pairs);
+}
+
+// ---- redirect parsing ----
+
+struct OauthRedirect {
+    ok: Bool,
+    code: String,
+    state: String,
+    error: String,
+    error_description: String,
+    session_state: String,
+}
+
+fn oauth_redirect_bad(error: &String, description: &String) -> OauthRedirect {
+    return OauthRedirect {
+        ok: false,
+        code: "",
+        state: "",
+        error: oauth_copy(error),
+        error_description: oauth_copy(description),
+        session_state: ""
+    };
+}
+
+fn oauth_query_of(url_or_query: &String) -> String {
+    var text = oauth_copy(url_or_query);
+    let hash = oauth_find(&text, &"#", 0);
+    if hash >= 0 {
+        text = text.slice(0, hash);
+    }
+    let q = oauth_find(&text, &"?", 0);
+    if q >= 0 {
+        return text.slice(q + 1, text.len());
+    }
+    if oauth_find(&text, &"=", 0) >= 0 {
+        return text;
+    }
+    return "";
+}
+
+// Parse the redirect the provider sent back to
+// redirect_uri (full URL or bare query string) and
+// verify state against the value sent out, in constant
+// time. Provider errors (error=access_denied etc.) are
+// reported, never mistaken for a code.
+fn oauth_parse_redirect(url_or_query: &String, expected_state: &String) -> OauthRedirect {
+    let query = oauth_query_of(url_or_query);
+    if query.len() == 0 {
+        return oauth_redirect_bad(&"missing_query", &"redirect carries no query parameters");
+    }
+    let error = http_query_param(&query, &"error");
+    let state = http_query_param(&query, &"state");
+    if expected_state.len() == 0 {
+        return oauth_redirect_bad(&"missing_expected_state", &"caller supplied no state to check");
+    }
+    if state.len() == 0 || !cat4_ct_equal(&cat4_bytes_of(&state), &cat4_bytes_of(expected_state)) {
+        return oauth_redirect_bad(
+            &"state_mismatch",
+            &"redirect state does not match the request state"
+        );
+    }
+    if error.len() > 0 {
+        var bad = oauth_redirect_bad(&error, &http_query_param(&query, &"error_description"));
+        bad.state = oauth_copy(&state);
+        return bad;
+    }
+    let code = http_query_param(&query, &"code");
+    if code.len() == 0 {
+        return oauth_redirect_bad(&"missing_code", &"redirect carries neither code nor error");
+    }
+    return OauthRedirect {
+        ok: true,
+        code: code,
+        state: state,
+        error: "",
+        error_description: "",
+        session_state: http_query_param(&query, &"session_state")
+    };
+}
+
+// ---- HTTP transport (http loopback / https verified) ----
+
+struct OauthHttpResult {
+    status: Int,
+    headers: String,
+    body: String,
+    error: String,
+}
+
+fn oauth_http_fail(error: &String) -> OauthHttpResult {
+    return OauthHttpResult { status: 0, headers: "", body: "", error: oauth_copy(error) };
+}
+
+fn oauth_header_name_ok(name: &String) -> Bool {
+    if name.len() == 0 {
+        return false;
+    }
+    var i = 0;
+    while i < name.len() {
+        let b = name.byte_at(i);
+        let ok = b >= 65 && b <= 90 || b >= 97 && b <= 122 || b >= 48 && b <= 57 || b == 45 || b
+            == 95;
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn oauth_build_request(
+    method: &String,
+    parsed: &OauthUrl,
+    headers: &List<(String, String)>,
+    body: &String
+) -> String {
+    var host_header = oauth_copy(&parsed.host);
+    if oauth_find(&parsed.host, &":", 0) >= 0 {
+        host_header = "[" + parsed.host + "]";
+    }
+    let default_port = if parsed.tls {
+        443
+    } else {
+        80
+    };
+    if parsed.port != default_port {
+        host_header = host_header + ":" + to_string(parsed.port);
+    }
+    var request = method + " " + parsed.path + " HTTP/1.1\r\n" + "Host: " + host_header + "\r\n"
+        + "User-Agent: yev-oauth\r\n" + "Accept: application/json\r\n"
+        + "Accept-Encoding: identity\r\n";
+    var i = 0;
+    while i < headers.len() {
+        request = request + headers[i].0 + ": " + headers[i].1 + "\r\n";
+        i = i + 1;
+    }
+    if body.len() > 0 || method == "POST" || method == "PUT" {
+        request = request + "Content-Length: " + to_string(body.len()) + "\r\n";
+    }
+    request = request + "Connection: close\r\n\r\n" + body;
+    return request;
+}
+
+// One request, no redirect following. status 0 means no
+// HTTP response arrived; error says why.
+fn oauth_http_send(
+    method: &String,
+    url: &String,
+    headers: &List<(String, String)>,
+    body: &String
+) -> OauthHttpResult {
+    let parsed = oauth_parse_url(url);
+    if !parsed.ok {
+        return oauth_http_fail(&parsed.error);
+    }
+    var i = 0;
+    while i < headers.len() {
+        if !oauth_header_name_ok(&headers[i].0) || oauth_has_control(&headers[i].1) {
+            return oauth_http_fail(&"invalid header name or value");
+        }
+        i = i + 1;
+    }
+    let request = oauth_build_request(method, &parsed, headers, body);
+    if !parsed.tls {
+        let parts = http_client_roundtrip_full(&parsed.host, parsed.port, &request);
+        if parts.status == 0 {
+            return oauth_http_fail(&("connect failed: " + parts.error));
+        }
+        return OauthHttpResult {
+            status: parts.status,
+            headers: oauth_copy(&parts.headers),
+            body: oauth_copy(&parts.body),
+            error: oauth_copy(&parts.error)
+        };
+    }
+    let bundle = api_ca_bundle();
+    if bundle.0.len() == 0 {
+        return oauth_http_fail(&"no CA bundle found (set SSL_CERT_FILE)");
+    }
+    var raw = "";
+    let proxy = api_proxy_from_env();
+    if proxy.host.len() > 0 {
+        let tunnel = api_connect_tunnel(&proxy, &parsed.host, parsed.port);
+        if tunnel.0 < 0 {
+            return oauth_http_fail(&tunnel.1);
+        }
+        var tls_config = tls_client_config(&bundle.0, &"");
+        tls_config.alpn_list = ["h2", "http/1.1"];
+        var connected = tls_connect_config_on_fd(tunnel.0, &parsed.host, &tls_config);
+        var conn = match connected {
+            Ok(c) => c,
+            Err(reason) => {
+                return oauth_http_fail(&reason);
+            },
+        };
+        let negotiated = tls_negotiated_alpn(&conn);
+        var result = if &negotiated == &"h2" {
+            https_request_via_h2(conn, &parsed.host, &request)
+        } else {
+            https_request_http1(conn, &request)
+        };
+        match result {
+            Ok(got) => {
+                raw = got;
+            },
+            Err(reason) => {
+                return oauth_http_fail(&reason);
+            },
+        };
+    } else {
+        var result = https_request_raw(
+            &parsed.host,
+            parsed.port,
+            &parsed.host,
+            &bundle.0,
+            &request
+        );
+        match result {
+            Ok(got) => {
+                raw = got;
+            },
+            Err(reason) => {
+                return oauth_http_fail(&reason);
+            },
+        };
+    }
+    let parts = http_parse_response(&raw);
+    if parts.status == 0 {
+        return oauth_http_fail(&("malformed HTTPS response: " + parts.error));
+    }
+    return OauthHttpResult {
+        status: parts.status,
+        headers: oauth_copy(&parts.headers),
+        body: oauth_copy(&parts.body),
+        error: oauth_copy(&parts.error)
+    };
+}
+
+// GET following up to 3 https redirects (discovery and
+// userinfo only; token POSTs never follow redirects).
+fn oauth_http_get_follow(url: &String, headers: &List<(String, String)>) -> OauthHttpResult {
+    var current = oauth_copy(url);
+    var hops = 0;
+    while true {
+        let response = oauth_http_send(&"GET", &current, headers, &"");
+        let is_redirect = response.status == 301 || response.status == 302 || response.status == 307
+            || response.status == 308;
+        let resp_headers = oauth_copy(&response.headers);
+        if !is_redirect {
+            return response;
+        }
+        if hops >= 3 {
+            return oauth_http_fail(&"too many redirects");
+        }
+        let location = http_header_value(&resp_headers, &"location");
+        if location.len() == 0 {
+            return oauth_http_fail(&"redirect without Location");
+        }
+        if oauth_find(&location, &"https://", 0) == 0 || oauth_find(&location, &"http://", 0) == 0 {
+            current = location;
+        } else if location.byte_at(0) == 47 {
+            let parsed = oauth_parse_url(&current);
+            if !parsed.ok {
+                return oauth_http_fail(&parsed.error);
+            }
+            var origin = if parsed.tls {
+                "https://"
+            } else {
+                "http://"
+            };
+            origin = origin + parsed.host;
+            let default_port = if parsed.tls {
+                443
+            } else {
+                80
+            };
+            if parsed.port != default_port {
+                origin = origin + ":" + to_string(parsed.port);
+            }
+            current = origin + location;
+        } else {
+            return oauth_http_fail(&"unsupported redirect target");
+        }
+        hops = hops + 1;
+    }
+    return oauth_http_fail(&"unreachable");
+}
+
+// ---- token responses ----
+
+struct OauthToken {
+    ok: Bool,
+    status: Int,
+    access_token: String,
+    refresh_token: String,
+    token_type: String,
+    scope: String,
+    expires_in: Int,
+    id_token: String,
+    error: String,
+    error_description: String,
+}
+
+fn oauth_token_bad(status: Int, error: &String, description: &String) -> OauthToken {
+    return OauthToken {
+        ok: false,
+        status: status,
+        access_token: "",
+        refresh_token: "",
+        token_type: "",
+        scope: "",
+        expires_in: 0,
+        id_token: "",
+        error: oauth_copy(error),
+        error_description: oauth_copy(description)
+    };
+}
+
+fn oauth_json_string(doc: &Json, key: &String) -> String {
+    match json_object_get_string(doc, key) {
+        Some(value) => {
+            return value;
+        },
+        None => {
+            return "";
+        },
+    };
+    return "";
+}
+
+fn oauth_json_int(doc: &Json, key: &String) -> Int {
+    match json_object_get_number(doc, key) {
+        Some(value) => {
+            if value < 0.0 {
+                return 0 - 1;
+            }
+            return toInt(value);
+        },
+        None => {
+            return oauth_parse_uint(&oauth_json_string(doc, key));
+        },
+    };
+    return 0 - 1;
+}
+
+// Parse a token-endpoint response (RFC 6749 section
+// 5.1 success / 5.2 error). Pure: no network, so it is
+// unit-testable against recorded provider shapes.
+fn oauth_parse_token_response(status: Int, body: &String) -> OauthToken {
+    if status == 0 {
+        return oauth_token_bad(0, &"no_response", body);
+    }
+    let doc = match json_parse(body) {
+        Ok(parsed) => parsed,
+        Err(reason) => {
+            return oauth_token_bad(status, &"invalid_json", &reason);
+        },
+    };
+    if !json_is_object(&doc) {
+        return oauth_token_bad(status, &"invalid_json", &"token response is not a JSON object");
+    }
+    let error = oauth_json_string(&doc, &"error");
+    if error.len() > 0 {
+        return oauth_token_bad(status, &error, &oauth_json_string(&doc, &"error_description"));
+    }
+    if status < 200 || status >= 300 {
+        return oauth_token_bad(
+            status,
+            &("http_" + to_string(status)),
+            &"token endpoint returned an error status without an OAuth error body"
+        );
+    }
+    let access_token = oauth_json_string(&doc, &"access_token");
+    if access_token.len() == 0 {
+        return oauth_token_bad(
+            status,
+            &"missing_access_token",
+            &"success response carries no access_token"
+        );
+    }
+    var expires_in = oauth_json_int(&doc, &"expires_in");
+    if expires_in < 0 {
+        expires_in = 0;
+    }
+    var token_type = oauth_json_string(&doc, &"token_type");
+    if token_type.len() == 0 {
+        token_type = "Bearer";
+    }
+    return OauthToken {
+        ok: true,
+        status: status,
+        access_token: access_token,
+        refresh_token: oauth_json_string(&doc, &"refresh_token"),
+        token_type: token_type,
+        scope: oauth_json_string(&doc, &"scope"),
+        expires_in: expires_in,
+        id_token: oauth_json_string(&doc, &"id_token"),
+        error: "",
+        error_description: ""
+    };
+}
+
+// Absolute expiry (Unix seconds) for a token received
+// at `now_seconds`; 0 when the provider gave no
+// expires_in (unknown lifetime, not "never expires").
+fn oauth_token_expiry(now_seconds: Int, token: &OauthToken) -> Int {
+    if token.expires_in <= 0 {
+        return 0;
+    }
+    return now_seconds + token.expires_in;
+}
+
+fn oauth_token_expired(expires_at: Int, now_seconds: Int, skew_seconds: Int) -> Bool {
+    if expires_at <= 0 {
+        return false;
+    }
+    return now_seconds + skew_seconds >= expires_at;
+}
+
+// HTTP Basic client authentication (RFC 6749 2.3.1):
+// client_id and client_secret are form-encoded first,
+// then joined with ':' and base64-encoded.
+fn oauth_basic_auth_header(client_id: &String, client_secret: &String) -> String {
+    let joined = http_form_component(client_id) + ":" + http_form_component(client_secret);
+    return "Basic " + base64_encode(&joined);
+}
+
+fn oauth_token_post(config: &OauthConfig, pairs: &List<(String, String)>) -> OauthToken {
+    let endpoint_err = oauth_endpoint_error(&config.token_endpoint, &"token_endpoint");
+    if endpoint_err.len() > 0 {
+        return oauth_token_bad(0, &"bad_config", &endpoint_err);
+    }
+    if config.client_id.len() == 0 {
+        return oauth_token_bad(0, &"bad_config", &"client_id is empty");
+    }
+    var form: List<(String, String)> = [];
+    var i = 0;
+    while i < pairs.len() {
+        form.push((oauth_copy(&pairs[i].0), oauth_copy(&pairs[i].1)));
+        i = i + 1;
+    }
+    var headers: List<(String, String)> = [("Content-Type", "application/x-www-form-urlencoded")];
+    if config.client_secret.len() > 0 && config.use_basic_auth {
+        headers.push((
+            "Authorization",
+            oauth_basic_auth_header(&config.client_id, &config.client_secret)
+        ));
+        form.push(("client_id", oauth_copy(&config.client_id)));
+    } else {
+        form.push(("client_id", oauth_copy(&config.client_id)));
+        if config.client_secret.len() > 0 {
+            form.push(("client_secret", oauth_copy(&config.client_secret)));
+        }
+    }
+    let response = oauth_http_send(
+        &"POST",
+        &config.token_endpoint,
+        &headers,
+        &http_form_encode(&form)
+    );
+    if response.status == 0 {
+        return oauth_token_bad(0, &"transport_error", &response.error);
+    }
+    return oauth_parse_token_response(response.status, &response.body);
+}
+
+// Exchange an authorization code (+ PKCE verifier when
+// the authorization request carried a challenge).
+fn oauth_exchange_code(config: &OauthConfig, code: &String, code_verifier: &String) -> OauthToken {
+    if code.len() == 0 {
+        return oauth_token_bad(0, &"missing_code", &"authorization code is empty");
+    }
+    if code_verifier.len() > 0 && !oauth_pkce_verifier_valid(code_verifier) {
+        return oauth_token_bad(
+            0,
+            &"invalid_verifier",
+            &"code_verifier is not 43..128 unreserved chars"
+        );
+    }
+    var pairs: List<(
+        String,
+        String
+    )> = [
+        ("grant_type", "authorization_code"),
+        ("code", oauth_copy(code)),
+        ("redirect_uri", oauth_copy(&config.redirect_uri))
+    ];
+    if code_verifier.len() > 0 {
+        pairs.push(("code_verifier", oauth_copy(code_verifier)));
+    }
+    return oauth_token_post(config, &pairs);
+}
+
+fn oauth_refresh_token(config: &OauthConfig, refresh_token: &String) -> OauthToken {
+    if refresh_token.len() == 0 {
+        return oauth_token_bad(0, &"missing_refresh_token", &"refresh token is empty");
+    }
+    let pairs: List<(
+        String,
+        String
+    )> = [("grant_type", "refresh_token"), ("refresh_token", oauth_copy(refresh_token))];
+    return oauth_token_post(config, &pairs);
+}
+
+// Machine-to-machine grant; needs a client_secret.
+// scope_override "" means "use config.scope".
+fn oauth_client_credentials(config: &OauthConfig, scope_override: &String) -> OauthToken {
+    if config.client_secret.len() == 0 {
+        return oauth_token_bad(
+            0,
+            &"missing_client_secret",
+            &"client_credentials needs a confidential client"
+        );
+    }
+    var pairs: List<(String, String)> = [("grant_type", "client_credentials")];
+    var scope = oauth_copy(scope_override);
+    if scope.len() == 0 {
+        scope = oauth_copy(&config.scope);
+    }
+    if scope.len() > 0 {
+        pairs.push(("scope", scope));
+    }
+    return oauth_token_post(config, &pairs);
+}
+
+// ---- revocation (RFC 7009) ----
+
+struct OauthResult {
+    ok: Bool,
+    status: Int,
+    error: String,
+    error_description: String,
+}
+
+fn oauth_revoke_token(
+    config: &OauthConfig,
+    revocation_endpoint: &String,
+    token: &String,
+    token_type_hint: &String
+) -> OauthResult {
+    let endpoint_err = oauth_endpoint_error(revocation_endpoint, &"revocation_endpoint");
+    if endpoint_err.len() > 0 {
+        return OauthResult {
+            ok: false,
+            status: 0,
+            error: "bad_config",
+            error_description: endpoint_err
+        };
+    }
+    if token.len() == 0 {
+        return OauthResult {
+            ok: false,
+            status: 0,
+            error: "missing_token",
+            error_description: "token is empty"
+        };
+    }
+    var form: List<(String, String)> = [("token", oauth_copy(token))];
+    if token_type_hint.len() > 0 {
+        form.push(("token_type_hint", oauth_copy(token_type_hint)));
+    }
+    var headers: List<(String, String)> = [("Content-Type", "application/x-www-form-urlencoded")];
+    if config.client_secret.len() > 0 && config.use_basic_auth {
+        headers.push((
+            "Authorization",
+            oauth_basic_auth_header(&config.client_id, &config.client_secret)
+        ));
+        form.push(("client_id", oauth_copy(&config.client_id)));
+    } else {
+        form.push(("client_id", oauth_copy(&config.client_id)));
+        if config.client_secret.len() > 0 {
+            form.push(("client_secret", oauth_copy(&config.client_secret)));
+        }
+    }
+    let response = oauth_http_send(
+        &"POST",
+        revocation_endpoint,
+        &headers,
+        &http_form_encode(&form)
+    );
+    if response.status == 0 {
+        return OauthResult {
+            ok: false,
+            status: 0,
+            error: "transport_error",
+            error_description: oauth_copy(&response.error)
+        };
+    }
+    if response.status >= 200 && response.status < 300 {
+        // RFC 7009: 200 even for an already-invalid token.
+        return OauthResult { ok: true, status: response.status, error: "", error_description: "" };
+    }
+    let parsed = oauth_parse_token_response(response.status, &response.body);
+    return OauthResult {
+        ok: false,
+        status: response.status,
+        error: oauth_copy(&parsed.error),
+        error_description: oauth_copy(&parsed.error_description)
+    };
+}
+
+// ---- OpenID Connect discovery + userinfo ----
+
+struct OauthDiscovery {
+    ok: Bool,
+    status: Int,
+    issuer: String,
+    authorization_endpoint: String,
+    token_endpoint: String,
+    userinfo_endpoint: String,
+    revocation_endpoint: String,
+    jwks_uri: String,
+    error: String,
+}
+
+fn oauth_discovery_bad(status: Int, error: &String) -> OauthDiscovery {
+    return OauthDiscovery {
+        ok: false,
+        status: status,
+        issuer: "",
+        authorization_endpoint: "",
+        token_endpoint: "",
+        userinfo_endpoint: "",
+        revocation_endpoint: "",
+        jwks_uri: "",
+        error: oauth_copy(error)
+    };
+}
+
+fn oauth_parse_discovery(status: Int, body: &String) -> OauthDiscovery {
+    if status < 200 || status >= 300 {
+        return oauth_discovery_bad(status, &("http_" + to_string(status)));
+    }
+    let doc = match json_parse(body) {
+        Ok(parsed) => parsed,
+        Err(reason) => {
+            return oauth_discovery_bad(status, &("invalid_json: " + reason));
+        },
+    };
+    if !json_is_object(&doc) {
+        return oauth_discovery_bad(status, &"discovery document is not a JSON object");
+    }
+    let result = OauthDiscovery {
+        ok: true,
+        status: status,
+        issuer: oauth_json_string(&doc, &"issuer"),
+        authorization_endpoint: oauth_json_string(&doc, &"authorization_endpoint"),
+        token_endpoint: oauth_json_string(&doc, &"token_endpoint"),
+        userinfo_endpoint: oauth_json_string(&doc, &"userinfo_endpoint"),
+        revocation_endpoint: oauth_json_string(&doc, &"revocation_endpoint"),
+        jwks_uri: oauth_json_string(&doc, &"jwks_uri"),
+        error: ""
+    };
+    if result.authorization_endpoint.len() == 0 || result.token_endpoint.len() == 0 {
+        return oauth_discovery_bad(
+            status,
+            &"discovery document lacks authorization/token endpoints"
+        );
+    }
+    return result;
+}
+
+// Fetch <issuer>/.well-known/openid-configuration.
+// No credentials needed; this is how an app learns a
+// provider's endpoints instead of hard-coding them.
+fn oauth_discover(issuer_url: &String) -> OauthDiscovery {
+    var base = oauth_copy(issuer_url);
+    while base.len() > 0 && base.byte_at(base.len() - 1) == 47 {
+        base = base.slice(0, base.len() - 1);
+    }
+    let parsed = oauth_parse_url(&base);
+    if !parsed.ok {
+        return oauth_discovery_bad(0, &parsed.error);
+    }
+    let url = base + "/.well-known/openid-configuration";
+    let headers: List<(String, String)> = [];
+    let response = oauth_http_get_follow(&url, &headers);
+    if response.status == 0 {
+        return oauth_discovery_bad(0, &response.error);
+    }
+    return oauth_parse_discovery(response.status, &response.body);
+}
+
+struct OauthUserinfo {
+    ok: Bool,
+    status: Int,
+    body: String,
+    error: String,
+}
+
+// GET the userinfo endpoint with a Bearer token. body
+// is the provider's JSON claims document, returned raw
+// for the caller to parse with std/json.yev.
+fn oauth_userinfo(userinfo_endpoint: &String, access_token: &String) -> OauthUserinfo {
+    if access_token.len() == 0 || oauth_has_control(access_token) {
+        return OauthUserinfo {
+            ok: false,
+            status: 0,
+            body: "",
+            error: "access token is empty or contains controls"
+        };
+    }
+    let headers: List<(String, String)> = [("Authorization", "Bearer " + oauth_copy(access_token))];
+    let response = oauth_http_get_follow(userinfo_endpoint, &headers);
+    if response.status == 0 {
+        return OauthUserinfo { ok: false, status: 0, body: "", error: oauth_copy(&response.error) };
+    }
+    if response.status < 200 || response.status >= 300 {
+        return OauthUserinfo {
+            ok: false,
+            status: response.status,
+            body: oauth_copy(&response.body),
+            error: "http_" + to_string(response.status)
+        };
+    }
+    return OauthUserinfo {
+        ok: true,
+        status: response.status,
+        body: oauth_copy(&response.body),
+        error: ""
+    };
+}

@@ -454,6 +454,16 @@ extern int64_t _YEVyev__android__media__event(
     void* app, int64_t id, int64_t state,
     int64_t position_ms, int64_t duration_ms)
     __attribute__((weak));
+/* Live-data poll (optional, std/live_api.yev): called on
+ * every bridge loop pass (250 ms heartbeat, ~33 ms while
+ * the animation loop runs) so an app can apply results
+ * that arrive off the touch path -- a spawned HTTPS fetch
+ * completing, a timeout expiring -- and answer with the
+ * usual flag word (REDRAW / ANIMATE_START / ANIMATE_STOP).
+ * Weak symbol: apps without it poll nothing. It must stay
+ * cheap when idle; the YEV side is one try_recv. */
+extern int64_t _YEVyev__android__poll__flags(void* app)
+    __attribute__((weak));
 
 /* Flag bits returned by YEV: YEV_FLAG_* in
  * yev_android_logic.h (mirror yev_tasks.yev). */
@@ -4335,6 +4345,24 @@ static void* bridge_thread(void* unused) {
             atomic_compare_exchange_strong(
                 &g.pending_size, &expected, pending);
         }
+        /* Live-data poll: let the app apply off-touch
+         * results (a spawned fetch landing) and return
+         * flags. REDRAW/ANIMATE bits take effect in this
+         * same pass; the full flag word is handled after
+         * the mutex is released below, because handle_flags
+         * locks it itself. */
+        int64_t poll_flags = 0;
+        if (g.app && _YEVyev__android__poll__flags) {
+            poll_flags =
+                _YEVyev__android__poll__flags(g.app);
+            if (poll_flags & YEV_FLAG_REDRAW) g.dirty = 1;
+            if (poll_flags & YEV_FLAG_ANIMATE_START) {
+                g.animate = 1;
+            }
+            if (poll_flags & YEV_FLAG_ANIMATE_STOP) {
+                g.animate = 0;
+            }
+        }
         /* Media animation: while the app asked for it
          * and is foregrounded with a window, every loop
          * pass is a new video frame (~30 fps via the
@@ -4373,6 +4401,9 @@ static void* bridge_thread(void* unused) {
             atomic_exchange(&g.pending_sensor_refresh, 0),
             atomic_exchange(&g.pending_sensor_stop, 0));
         pthread_mutex_unlock(&g.mutex);
+        if (poll_flags) {
+            handle_flags(poll_flags);
+        }
         if (sensor_act == YEV_SENSOR_ACT_REFRESH) {
             refresh_sensors();
         } else if (sensor_act == YEV_SENSOR_ACT_STOP) {

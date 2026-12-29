@@ -1,0 +1,1368 @@
+// YEV standard library: CBOR (RFC 8949) encode / decode,
+// written in YEV.
+//
+// Why: every large ecosystem ships CBOR (serde_cbor /
+// ciborium in Rust, cbor2 in Python, fxamacker/cbor in
+// Go, Jackson CBOR in Java) because WebAuthn/COSE,
+// CTAP2, COSE_Sign1 and many IoT protocols are built on
+// it. YEV had zero CBOR code in std/, which blocked
+// passkeys entirely (see std/webauthn.yev, built on
+// this file).
+//
+// Value model: a tagged struct (same pattern as
+// std/json.yev). Map keys are full Cbor values, so COSE
+// integer-labelled maps ({1: 2, 3: -7, -1: 1, -2: h'..'})
+// work exactly, not just JSON-style string keys.
+//
+// Encoding is always RFC 8949 section 4.2.1 core
+// deterministic: shortest-form integers/lengths, map
+// keys sorted (shorter encoded key first, then bytewise),
+// floats in the shortest of half/single/double that
+// round-trips exactly, no indefinite lengths. Two equal
+// values therefore encode to identical bytes, which is
+// what COSE/WebAuthn signature checks rely on when a
+// value must be re-encoded.
+//
+// Decoding accepts definite and indefinite lengths and
+// all float widths, and rejects: trailing bytes (in
+// cbor_decode), reserved additional information,
+// truncated input, invalid UTF-8 in text strings,
+// duplicate map keys, nesting deeper than 128, and
+// simple values in the reserved range. Integers that do
+// not fit Int (signed 64-bit) decode to CBOR_BIGINT with
+// the magnitude kept as big-endian bytes, so the full
+// RFC 8949 Appendix A range (up to 2^64-1 and
+// -2^64) round-trips instead of overflowing.
+
+const CBOR_INT: Int = 0;
+
+const CBOR_BYTES: Int = 1;
+
+const CBOR_TEXT: Int = 2;
+
+const CBOR_ARRAY: Int = 3;
+
+const CBOR_MAP: Int = 4;
+
+const CBOR_TAG: Int = 5;
+
+const CBOR_BOOL: Int = 6;
+
+const CBOR_NULL: Int = 7;
+
+const CBOR_FLOAT: Int = 8;
+
+const CBOR_SIMPLE: Int = 9;
+
+const CBOR_UNDEFINED: Int = 10;
+
+const CBOR_BIGINT: Int = 11;
+
+struct Cbor {
+    kind: Int,
+    i: Int,
+    f: Float,
+    s: String,
+    bytes: List<Int>,
+    items: List<Cbor>,
+    keys: List<Cbor>,
+    tag: Int,
+}
+
+struct CborResult {
+    ok: Bool,
+    value: Cbor,
+    consumed: Int,
+    error: String,
+}
+
+fn cbor_blank(kind: Int) -> Cbor {
+    return Cbor { kind: kind, i: 0, f: 0.0, s: "", bytes: [], items: [], keys: [], tag: 0 };
+}
+
+fn cbor_int(value: Int) -> Cbor {
+    var out = cbor_blank(CBOR_INT);
+    out.i = value;
+    return out;
+}
+
+fn cbor_bytes(value: &List<Int>) -> Cbor {
+    var out = cbor_blank(CBOR_BYTES);
+    var i = 0;
+    while i < value.len() {
+        out.bytes.push(value[i] & 255);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cbor_text(value: &String) -> Cbor {
+    var out = cbor_blank(CBOR_TEXT);
+    out.s = value.slice(0, value.len());
+    return out;
+}
+
+fn cbor_array() -> Cbor {
+    return cbor_blank(CBOR_ARRAY);
+}
+
+fn cbor_map() -> Cbor {
+    return cbor_blank(CBOR_MAP);
+}
+
+fn cbor_bool(value: Bool) -> Cbor {
+    var out = cbor_blank(CBOR_BOOL);
+    if value {
+        out.i = 1;
+    }
+    return out;
+}
+
+fn cbor_null() -> Cbor {
+    return cbor_blank(CBOR_NULL);
+}
+
+fn cbor_undefined() -> Cbor {
+    return cbor_blank(CBOR_UNDEFINED);
+}
+
+fn cbor_float(value: Float) -> Cbor {
+    var out = cbor_blank(CBOR_FLOAT);
+    out.f = value;
+    return out;
+}
+
+// Simple value other than false/true/null/undefined.
+// Values 0..19 and 32..255 are assignable; 20..31 are
+// the assigned/reserved range and are rejected at
+// encode time (use cbor_bool/cbor_null instead).
+fn cbor_simple(value: Int) -> Cbor {
+    var out = cbor_blank(CBOR_SIMPLE);
+    out.i = value;
+    return out;
+}
+
+fn cbor_tagged(tag: Int, content: Cbor) -> Cbor {
+    var out = cbor_blank(CBOR_TAG);
+    out.tag = tag;
+    out.items.push(content);
+    return out;
+}
+
+// Big integer: sign is 1 or -1, magnitude is big-endian
+// bytes with no leading zero (empty magnitude = zero).
+fn cbor_bigint(sign: Int, magnitude: &List<Int>) -> Cbor {
+    var out = cbor_blank(CBOR_BIGINT);
+    out.i = 1;
+    if sign < 0 {
+        out.i = 0 - 1;
+    }
+    var i = 0;
+    while i < magnitude.len() && magnitude[i] == 0 {
+        i = i + 1;
+    }
+    while i < magnitude.len() {
+        out.bytes.push(magnitude[i] & 255);
+        i = i + 1;
+    }
+    if out.bytes.len() == 0 {
+        out.i = 1;
+    }
+    return out;
+}
+
+fn cbor_array_push(array: & mut Cbor, value: Cbor) -> Unit {
+    array.items.push(value);
+}
+
+// Insert or replace a map entry. Key equality is by
+// deterministic encoding, so 1 and 1.0 are different
+// keys, exactly as on the wire.
+fn cbor_map_put(map: & mut Cbor, key: Cbor, value: Cbor) -> Unit {
+    let key_bytes = cbor_encode(&key);
+    var i = 0;
+    while i < map.keys.len() {
+        if cbor_bytes_equal(&cbor_encode(&map.keys[i]), &key_bytes) {
+            map.items[i] = cbor_clone(&value);
+            return;
+        }
+        i = i + 1;
+    }
+    map.keys.push(key);
+    map.items.push(value);
+}
+
+fn cbor_bytes_equal(a: &List<Int>, b: &List<Int>) -> Bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    var i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Look up a map value by an integer key (COSE labels).
+fn cbor_map_get_int(map: &Cbor, key: Int) -> Option<Cbor> {
+    if map.kind != CBOR_MAP {
+        return Option::None;
+    }
+    var i = 0;
+    while i < map.keys.len() {
+        if map.keys[i].kind == CBOR_INT && map.keys[i].i == key {
+            return Option::Some(cbor_clone(&map.items[i]));
+        }
+        i = i + 1;
+    }
+    return Option::None;
+}
+
+fn cbor_map_get_text(map: &Cbor, key: &String) -> Option<Cbor> {
+    if map.kind != CBOR_MAP {
+        return Option::None;
+    }
+    var i = 0;
+    while i < map.keys.len() {
+        if map.keys[i].kind == CBOR_TEXT && map.keys[i].s == key.slice(0, key.len()) {
+            return Option::Some(cbor_clone(&map.items[i]));
+        }
+        i = i + 1;
+    }
+    return Option::None;
+}
+
+fn cbor_clone(value: &Cbor) -> Cbor {
+    var out = cbor_blank(value.kind);
+    out.i = value.i;
+    out.f = value.f;
+    out.s = value.s.slice(0, value.s.len());
+    out.tag = value.tag;
+    var i = 0;
+    while i < value.bytes.len() {
+        out.bytes.push(value.bytes[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < value.keys.len() {
+        out.keys.push(cbor_clone(&value.keys[i]));
+        i = i + 1;
+    }
+    i = 0;
+    while i < value.items.len() {
+        out.items.push(cbor_clone(&value.items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+// Structural equality via deterministic encoding: this
+// is wire equality (1 != 1.0, map order irrelevant).
+fn cbor_equal(a: &Cbor, b: &Cbor) -> Bool {
+    return cbor_bytes_equal(&cbor_encode(a), &cbor_encode(b));
+}
+
+// ---- UTF-8 validation (text strings must be valid) ----
+fn cbor_valid_utf8(bytes: &List<Int>) -> Bool {
+    var i = 0;
+    while i < bytes.len() {
+        let b = bytes[i] & 255;
+        if b < 128 {
+            i = i + 1;
+        } else if b >= 194 && b <= 223 {
+            if i + 1 >= bytes.len() || (bytes[i + 1] & 192) != 128 {
+                return false;
+            }
+            i = i + 2;
+        } else if b >= 224 && b <= 239 {
+            if i + 2 >= bytes.len() || (bytes[i + 1] & 192) != 128 || (bytes[i + 2] & 192) != 128 {
+                return false;
+            }
+            // Overlong forms and UTF-16 surrogates.
+            if b == 224 && (bytes[i + 1] & 255) < 160 {
+                return false;
+            }
+            if b == 237 && (bytes[i + 1] & 255) > 159 {
+                return false;
+            }
+            i = i + 3;
+        } else if b >= 240 && b <= 244 {
+            if i + 3 >= bytes.len() || (bytes[i + 1] & 192) != 128 || (bytes[i + 2] & 192) != 128
+                || (bytes[i + 3] & 192) != 128 {
+                return false;
+            }
+            if b == 240 && (bytes[i + 1] & 255) < 144 {
+                return false;
+            }
+            if b == 244 && (bytes[i + 1] & 255) > 143 {
+                return false;
+            }
+            i = i + 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn cbor_string_bytes(s: &String) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        out.push(s.byte_at(i));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cbor_bytes_string(bytes: &List<Int>) -> String {
+    var out = "";
+    var i = 0;
+    while i < bytes.len() {
+        out += byte_string(bytes[i] & 255);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- encoding ----
+fn cbor_write_head(out: & mut List<Int>, major: Int, arg: Int) -> Unit {
+    // arg >= 0 and fits Int; callers handle the bigint
+    // path separately for arguments above Int range.
+    if arg < 24 {
+        out.push(major << 5 | arg);
+    } else if arg < 256 {
+        out.push(major << 5 | 24);
+        out.push(arg);
+    } else if arg < 65536 {
+        out.push(major << 5 | 25);
+        out.push(arg >> 8 & 255);
+        out.push(arg & 255);
+    } else if arg < 4294967296 {
+        out.push(major << 5 | 26);
+        var shift = 24;
+        while shift >= 0 {
+            out.push(arg >> shift & 255);
+            shift = shift - 8;
+        }
+    } else {
+        out.push(major << 5 | 27);
+        var shift = 56;
+        while shift >= 0 {
+            out.push(arg >> shift & 255);
+            shift = shift - 8;
+        }
+    }
+}
+
+// Head with an 8-byte argument given as bytes (for
+// magnitudes that do not fit a signed Int).
+fn cbor_write_head_bytes(out: & mut List<Int>, major: Int, arg_be: &List<Int>) -> Unit {
+    // Strip leading zeros, then choose the shortest form.
+    var start = 0;
+    while start < arg_be.len() && arg_be[start] == 0 {
+        start = start + 1;
+    }
+    let n = arg_be.len() - start;
+    if n == 0 {
+        out.push(major << 5);
+        return;
+    }
+    if n == 1 && arg_be[start] < 24 {
+        out.push(major << 5 | arg_be[start]);
+        return;
+    }
+    var marker = 24;
+    var width = 1;
+    if n > 4 {
+        marker = 27;
+        width = 8;
+    } else if n > 2 {
+        marker = 26;
+        width = 4;
+    } else if n > 1 {
+        marker = 25;
+        width = 2;
+    }
+    out.push(major << 5 | marker);
+    var pad = width - n;
+    while pad > 0 {
+        out.push(0);
+        pad = pad - 1;
+    }
+    var i = start;
+    while i < arg_be.len() {
+        out.push(arg_be[i] & 255);
+        i = i + 1;
+    }
+}
+
+// Magnitude bytes of |value| for the negative-int path:
+// CBOR major 1 encodes -1 - arg, so arg = -1 - value,
+// computed without overflowing at Int minimum.
+fn cbor_encode_int_into(out: & mut List<Int>, value: Int) -> Unit {
+    if value >= 0 {
+        cbor_write_head(out, 0, value);
+    } else {
+        cbor_write_head(out, 1, 0 - 1 - value);
+    }
+}
+
+fn cbor_bigint_fits_int(value: &Cbor) -> Bool {
+    // Positive: magnitude <= 2^63-1. Negative: the value
+    // -magnitude must be >= -2^63, i.e. magnitude <= 2^63.
+    if value.bytes.len() < 8 {
+        return true;
+    }
+    if value.bytes.len() > 8 {
+        return false;
+    }
+    if value.bytes[0] < 128 {
+        return true;
+    }
+    if value.i < 0 && value.bytes[0] == 128 {
+        var i = 1;
+        var rest_zero = true;
+        while i < 8 {
+            if value.bytes[i] != 0 {
+                rest_zero = false;
+            }
+            i = i + 1;
+        }
+        return rest_zero;
+    }
+    return false;
+}
+
+fn cbor_bigint_to_int(value: &Cbor) -> Int {
+    var acc = 0;
+    var i = 0;
+    while i < value.bytes.len() {
+        // Build negatively to stay in range at -2^63.
+        acc = acc * 256 - value.bytes[i];
+        i = i + 1;
+    }
+    if value.i < 0 {
+        return acc;
+    }
+    return 0 - acc;
+}
+
+// Half-precision (binary16) bits for a Float, or -1 when
+// the value is not exactly representable. NaN encodes to
+// the canonical quiet NaN 0x7e00 per RFC 8949 4.2.1.
+fn cbor_float_to_half(value: Float) -> Int {
+    let bits = float_bits(value);
+    let sign = bits >> 63 & 1;
+    let exp = bits >> 52 & 2047;
+    let frac = bits & 4503599627370495;
+    if exp == 2047 {
+        if frac != 0 {
+            return 32256;
+        }
+        return sign << 15 | 31744;
+    }
+    if exp == 0 {
+        // Zero or double subnormal: only exact zero fits.
+        if frac == 0 {
+            return sign << 15;
+        }
+        return 0 - 1;
+    }
+    let e = exp - 1023;
+    if e > 15 {
+        return 0 - 1;
+    }
+    if e >= 0 - 14 {
+        if (frac & 1099511627775) != 0 {
+            return 0 - 1;
+        }
+        return sign << 15 | e + 15 << 10 | frac >> 42 & 1023;
+    }
+    // Subnormal half: value = 2^-14 * (m / 1024) where the
+    // double significand must shift down exactly.
+    let shift = 0 - 14 - e;
+    if shift > 11 {
+        return 0 - 1;
+    }
+    let significand = 4503599627370496 | frac;
+    let total_shift = 42 + shift;
+    if (significand & (1 << total_shift) - 1) != 0 {
+        return 0 - 1;
+    }
+    let m = significand >> total_shift;
+    if m > 1023 {
+        return 0 - 1;
+    }
+    return sign << 15 | m;
+}
+
+fn cbor_half_to_float(half: Int) -> Float {
+    let sign = half >> 15 & 1;
+    let exp = half >> 10 & 31;
+    let frac = half & 1023;
+    if exp == 31 {
+        if frac != 0 {
+            return float_from_bits(9221120237041090560);
+        }
+        if sign == 1 {
+            return float_from_bits(0 - 4503599627370496);
+        }
+        return float_from_bits(9218868437227405312);
+    }
+    if exp == 0 {
+        if frac == 0 {
+            if sign == 1 {
+                return float_from_bits(0 - 9223372036854775807 - 1);
+            }
+            return 0.0;
+        }
+        // Subnormal: normalize.
+        var m = frac;
+        var e = 0 - 14;
+        while (m & 1024) == 0 {
+            m = m << 1;
+            e = e - 1;
+        }
+        m = m & 1023;
+        let bits = sign << 63 | e + 1023 << 52 | m << 42;
+        return float_from_bits(bits);
+    }
+    let bits = sign << 63 | exp - 15 + 1023 << 52 | frac << 42;
+    return float_from_bits(bits);
+}
+
+// Single-precision bits, or -1 when not exact. NaN maps
+// to canonical 0x7fc00000 (only reached if half failed,
+// which it never does for NaN; kept for completeness).
+fn cbor_float_to_single(value: Float) -> Int {
+    let bits = float_bits(value);
+    let sign = bits >> 63 & 1;
+    let exp = bits >> 52 & 2047;
+    let frac = bits & 4503599627370495;
+    if exp == 2047 {
+        if frac != 0 {
+            return 2143289344;
+        }
+        return sign << 31 | 2130706432;
+    }
+    if exp == 0 {
+        if frac == 0 {
+            return sign << 31;
+        }
+        return 0 - 1;
+    }
+    let e = exp - 1023;
+    if e > 127 || e < 0 - 126 {
+        // Subnormal singles are not produced: a value that
+        // small either fits half or needs double. (Exact
+        // subnormal-single values fall through to double,
+        // which is still deterministic and lossless.)
+        return 0 - 1;
+    }
+    if (frac & 536870911) != 0 {
+        return 0 - 1;
+    }
+    return sign << 31 | e + 127 << 23 | frac >> 29 & 8388607;
+}
+
+fn cbor_single_to_float(single: Int) -> Float {
+    let sign = single >> 31 & 1;
+    let exp = single >> 23 & 255;
+    let frac = single & 8388607;
+    if exp == 255 {
+        if frac != 0 {
+            return float_from_bits(9221120237041090560);
+        }
+        if sign == 1 {
+            return float_from_bits(0 - 4503599627370496);
+        }
+        return float_from_bits(9218868437227405312);
+    }
+    if exp == 0 {
+        if frac == 0 {
+            if sign == 1 {
+                return float_from_bits(0 - 9223372036854775807 - 1);
+            }
+            return 0.0;
+        }
+        var m = frac;
+        var e = 0 - 126;
+        while (m & 8388608) == 0 {
+            m = m << 1;
+            e = e - 1;
+        }
+        m = m & 8388607;
+        return float_from_bits(sign << 63 | e + 1023 << 52 | m << 29);
+    }
+    return float_from_bits(sign << 63 | exp - 127 + 1023 << 52 | frac << 29);
+}
+
+fn cbor_encode_float_into(out: & mut List<Int>, value: Float) -> Unit {
+    let half = cbor_float_to_half(value);
+    if half >= 0 {
+        out.push(249);
+        out.push(half >> 8 & 255);
+        out.push(half & 255);
+        return;
+    }
+    let single = cbor_float_to_single(value);
+    if single >= 0 {
+        out.push(250);
+        var shift = 24;
+        while shift >= 0 {
+            out.push(single >> shift & 255);
+            shift = shift - 8;
+        }
+        return;
+    }
+    out.push(251);
+    let bits = float_bits(value);
+    var shift = 56;
+    while shift >= 0 {
+        out.push(bits >> shift & 255);
+        shift = shift - 8;
+    }
+}
+
+fn cbor_key_order(a: &List<Int>, b: &List<Int>) -> Int {
+    // RFC 8949 4.2.1: shorter encoded key first, then
+    // bytewise lexicographic.
+    if a.len() != b.len() {
+        if a.len() < b.len() {
+            return 0 - 1;
+        }
+        return 1;
+    }
+    var i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            if a[i] < b[i] {
+                return 0 - 1;
+            }
+            return 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn cbor_encode_into(out: & mut List<Int>, value: &Cbor) -> Unit {
+    if value.kind == CBOR_INT {
+        cbor_encode_int_into(out, value.i);
+    } else if value.kind == CBOR_BIGINT {
+        if cbor_bigint_fits_int(value) {
+            cbor_encode_int_into(out, cbor_bigint_to_int(value));
+        } else if value.i >= 0 {
+            if value.bytes.len() <= 8 {
+                cbor_write_head_bytes(out, 0, &value.bytes);
+            } else {
+                cbor_write_head(out, 6, 2);
+                cbor_write_head(out, 2, value.bytes.len());
+                var i = 0;
+                while i < value.bytes.len() {
+                    out.push(value.bytes[i]);
+                    i = i + 1;
+                }
+            }
+        } else {
+            // Negative beyond -2^64: tag 3 with magnitude-1.
+            // Within 8 bytes, major 1 argument is magnitude-1.
+            var minus_one: List<Int> = [];
+            var i = 0;
+            while i < value.bytes.len() {
+                minus_one.push(value.bytes[i]);
+                i = i + 1;
+            }
+            var at = minus_one.len() - 1;
+            var borrow = true;
+            while at >= 0 && borrow {
+                if minus_one[at] == 0 {
+                    minus_one[at] = 255;
+                } else {
+                    minus_one[at] = minus_one[at] - 1;
+                    borrow = false;
+                }
+                at = at - 1;
+            }
+            var stripped = 0;
+            while stripped < minus_one.len() && minus_one[stripped] == 0 {
+                stripped = stripped + 1;
+            }
+            if minus_one.len() - stripped <= 8 {
+                cbor_write_head_bytes(out, 1, &minus_one);
+            } else {
+                cbor_write_head(out, 6, 3);
+                cbor_write_head(out, 2, minus_one.len());
+                i = 0;
+                while i < minus_one.len() {
+                    out.push(minus_one[i]);
+                    i = i + 1;
+                }
+            }
+        }
+    } else if value.kind == CBOR_BYTES {
+        cbor_write_head(out, 2, value.bytes.len());
+        var i = 0;
+        while i < value.bytes.len() {
+            out.push(value.bytes[i] & 255);
+            i = i + 1;
+        }
+    } else if value.kind == CBOR_TEXT {
+        let bytes = cbor_string_bytes(&value.s);
+        cbor_write_head(out, 3, bytes.len());
+        var i = 0;
+        while i < bytes.len() {
+            out.push(bytes[i]);
+            i = i + 1;
+        }
+    } else if value.kind == CBOR_ARRAY {
+        cbor_write_head(out, 4, value.items.len());
+        var i = 0;
+        while i < value.items.len() {
+            cbor_encode_into(out, &value.items[i]);
+            i = i + 1;
+        }
+    } else if value.kind == CBOR_MAP {
+        // Sort entries by encoded key (insertion sort;
+        // COSE maps are small and this stays stable).
+        var encoded_keys: List<List<Int>> = [];
+        var order: List<Int> = [];
+        var i = 0;
+        while i < value.keys.len() {
+            encoded_keys.push(cbor_encode(&value.keys[i]));
+            order.push(i);
+            i = i + 1;
+        }
+        i = 1;
+        while i < order.len() {
+            var j = i;
+            while j > 0 && cbor_key_order(
+                &encoded_keys[order[j]],
+                &encoded_keys[order[j - 1]]
+            ) < 0 {
+                let tmp = order[j];
+                order[j] = order[j - 1];
+                order[j - 1] = tmp;
+                j = j - 1;
+            }
+            i = i + 1;
+        }
+        cbor_write_head(out, 5, value.keys.len());
+        i = 0;
+        while i < order.len() {
+            var k = 0;
+            while k < encoded_keys[order[i]].len() {
+                out.push(encoded_keys[order[i]][k]);
+                k = k + 1;
+            }
+            cbor_encode_into(out, &value.items[order[i]]);
+            i = i + 1;
+        }
+    } else if value.kind == CBOR_TAG {
+        cbor_write_head(out, 6, value.tag);
+        if value.items.len() > 0 {
+            cbor_encode_into(out, &value.items[0]);
+        } else {
+            out.push(246);
+        }
+    } else if value.kind == CBOR_BOOL {
+        if value.i != 0 {
+            out.push(245);
+        } else {
+            out.push(244);
+        }
+    } else if value.kind == CBOR_NULL {
+        out.push(246);
+    } else if value.kind == CBOR_UNDEFINED {
+        out.push(247);
+    } else if value.kind == CBOR_SIMPLE {
+        if value.i < 24 {
+            out.push(224 | value.i);
+        } else {
+            out.push(248);
+            out.push(value.i & 255);
+        }
+    } else if value.kind == CBOR_FLOAT {
+        cbor_encode_float_into(out, value.f);
+    }
+}
+
+// Deterministic encoding. Returns an empty list for a
+// value that cannot be encoded (invalid UTF-8 text,
+// reserved simple value, negative tag, map key/value
+// count mismatch); use cbor_encode_checked to tell that
+// apart from a legitimately empty encoding (there is
+// none: every CBOR value encodes to at least one byte).
+fn cbor_encode(value: &Cbor) -> List<Int> {
+    match cbor_encode_checked(value) {
+        Some(bytes) => {
+            return bytes;
+        },
+        None => {
+            return [];
+        },
+    }
+}
+
+fn cbor_encode_checked(value: &Cbor) -> Option<List<Int>> {
+    if !cbor_encodable(value) {
+        return Option::None;
+    }
+    var out: List<Int> = [];
+    cbor_encode_into(&mut out, value);
+    return Option::Some(out);
+}
+
+fn cbor_encodable(value: &Cbor) -> Bool {
+    if value.kind == CBOR_TEXT {
+        return cbor_valid_utf8(&cbor_string_bytes(&value.s));
+    }
+    if value.kind == CBOR_SIMPLE {
+        return value.i >= 0 && value.i <= 19 || value.i >= 32 && value.i <= 255;
+    }
+    if value.kind == CBOR_TAG {
+        if value.tag < 0 || value.items.len() != 1 {
+            return false;
+        }
+        return cbor_encodable(&value.items[0]);
+    }
+    if value.kind == CBOR_ARRAY {
+        var i = 0;
+        while i < value.items.len() {
+            if !cbor_encodable(&value.items[i]) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+    if value.kind == CBOR_MAP {
+        if value.keys.len() != value.items.len() {
+            return false;
+        }
+        var i = 0;
+        while i < value.keys.len() {
+            if !cbor_encodable(&value.keys[i]) || !cbor_encodable(&value.items[i]) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+    return true;
+}
+
+// ---- decoding ----
+struct CborParser {
+    data: List<Int>,
+    at: Int,
+    error: String,
+}
+
+fn cbor_parser_fail(p: & mut CborParser, message: &String) -> Cbor {
+    if p.error.len() == 0 {
+        p.error = message.slice(0, message.len());
+    }
+    return cbor_null();
+}
+
+// Read the argument of a head byte. Sets p.error and
+// returns -1 on truncation/reserved info. Arguments
+// above Int range return -2 and leave the raw argument
+// bytes in `raw` (big-endian, leading zeros kept as
+// sent; callers normalize).
+fn cbor_read_argument(p: & mut CborParser, info: Int, raw: & mut List<Int>) -> Int {
+    if info < 24 {
+        raw.push(info);
+        return info;
+    }
+    var width = 0;
+    if info == 24 {
+        width = 1;
+    } else if info == 25 {
+        width = 2;
+    } else if info == 26 {
+        width = 4;
+    } else if info == 27 {
+        width = 8;
+    } else {
+        p.error = "reserved additional information";
+        return 0 - 1;
+    }
+    if p.at + width > p.data.len() {
+        p.error = "truncated CBOR";
+        return 0 - 1;
+    }
+    var value = 0;
+    var overflow = false;
+    var i = 0;
+    while i < width {
+        let b = p.data[p.at] & 255;
+        raw.push(b);
+        if value > 36028797018963967 {
+            overflow = true;
+        }
+        if !overflow {
+            value = value * 256 + b;
+            if value < 0 {
+                overflow = true;
+            }
+        }
+        p.at = p.at + 1;
+        i = i + 1;
+    }
+    if overflow {
+        return 0 - 2;
+    }
+    return value;
+}
+
+fn cbor_decode_value(p: & mut CborParser, depth: Int) -> Cbor {
+    if depth > 128 {
+        return cbor_parser_fail(p, &"CBOR nesting too deep");
+    }
+    if p.at >= p.data.len() {
+        return cbor_parser_fail(p, &"truncated CBOR");
+    }
+    let head = p.data[p.at] & 255;
+    p.at = p.at + 1;
+    let major = head >> 5;
+    let info = head & 31;
+    if major == 7 {
+        return cbor_decode_simple(p, info);
+    }
+    if info == 31 {
+        // Indefinite length: byte/text/array/map only.
+        if major == 2 || major == 3 {
+            return cbor_decode_indefinite_string(p, major);
+        }
+        if major == 4 {
+            var out = cbor_array();
+            var done = false;
+            while !done {
+                if p.at < p.data.len() && (p.data[p.at] & 255) == 255 {
+                    p.at = p.at + 1;
+                    done = true;
+                } else {
+                    let item = cbor_decode_value(p, depth + 1);
+                    if p.error.len() > 0 {
+                        return cbor_null();
+                    }
+                    out.items.push(item);
+                }
+            }
+            return out;
+        }
+        if major == 5 {
+            var out = cbor_map();
+            var done = false;
+            while !done {
+                if p.at < p.data.len() && (p.data[p.at] & 255) == 255 {
+                    p.at = p.at + 1;
+                    done = true;
+                } else {
+                    let key = cbor_decode_value(p, depth + 1);
+                    if p.error.len() > 0 {
+                        return cbor_null();
+                    }
+                    let item = cbor_decode_value(p, depth + 1);
+                    if p.error.len() > 0 {
+                        return cbor_null();
+                    }
+                    if !cbor_map_insert_checked(&mut out, key, item) {
+                        return cbor_parser_fail(p, &"duplicate map key");
+                    }
+                }
+            }
+            return out;
+        }
+        return cbor_parser_fail(p, &"indefinite length not allowed here");
+    }
+    var raw: List<Int> = [];
+    let arg = cbor_read_argument(p, info, &mut raw);
+    if p.error.len() > 0 {
+        return cbor_null();
+    }
+    if major == 0 {
+        if arg == 0 - 2 {
+            return cbor_bigint(1, &raw);
+        }
+        return cbor_int(arg);
+    }
+    if major == 1 {
+        if arg == 0 - 2 {
+            // value = -1 - arg; magnitude = arg + 1.
+            var magnitude = cbor_bytes_add_one(&raw);
+            return cbor_bigint(0 - 1, &magnitude);
+        }
+        return cbor_int(0 - 1 - arg);
+    }
+    if arg == 0 - 2 {
+        return cbor_parser_fail(p, &"CBOR length too large");
+    }
+    if major == 2 || major == 3 {
+        if p.at + arg > p.data.len() {
+            return cbor_parser_fail(p, &"truncated CBOR string");
+        }
+        var bytes: List<Int> = [];
+        var i = 0;
+        while i < arg {
+            bytes.push(p.data[p.at] & 255);
+            p.at = p.at + 1;
+            i = i + 1;
+        }
+        if major == 2 {
+            return cbor_bytes(&bytes);
+        }
+        if !cbor_valid_utf8(&bytes) {
+            return cbor_parser_fail(p, &"invalid UTF-8 in CBOR text string");
+        }
+        return cbor_text(&cbor_bytes_string(&bytes));
+    }
+    if major == 4 {
+        if arg > p.data.len() {
+            return cbor_parser_fail(p, &"CBOR array length exceeds input");
+        }
+        var out = cbor_array();
+        var i = 0;
+        while i < arg {
+            let item = cbor_decode_value(p, depth + 1);
+            if p.error.len() > 0 {
+                return cbor_null();
+            }
+            out.items.push(item);
+            i = i + 1;
+        }
+        return out;
+    }
+    if major == 5 {
+        if arg > p.data.len() {
+            return cbor_parser_fail(p, &"CBOR map length exceeds input");
+        }
+        var out = cbor_map();
+        var i = 0;
+        while i < arg {
+            let key = cbor_decode_value(p, depth + 1);
+            if p.error.len() > 0 {
+                return cbor_null();
+            }
+            let item = cbor_decode_value(p, depth + 1);
+            if p.error.len() > 0 {
+                return cbor_null();
+            }
+            if !cbor_map_insert_checked(&mut out, key, item) {
+                return cbor_parser_fail(p, &"duplicate map key");
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+    // Major 6: tag.
+    let content = cbor_decode_value(p, depth + 1);
+    if p.error.len() > 0 {
+        return cbor_null();
+    }
+    if arg == 2 || arg == 3 {
+        // Bignum tags normalize to CBOR_BIGINT.
+        if content.kind != CBOR_BYTES {
+            return cbor_parser_fail(p, &"bignum tag content is not a byte string");
+        }
+        if arg == 2 {
+            return cbor_bigint(1, &content.bytes);
+        }
+        let magnitude = cbor_bytes_add_one(&content.bytes);
+        return cbor_bigint(0 - 1, &magnitude);
+    }
+    return cbor_tagged(arg, content);
+}
+
+fn cbor_bytes_add_one(bytes: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < bytes.len() {
+        out.push(bytes[i] & 255);
+        i = i + 1;
+    }
+    var at = out.len() - 1;
+    var carry = true;
+    while at >= 0 && carry {
+        if out[at] == 255 {
+            out[at] = 0;
+        } else {
+            out[at] = out[at] + 1;
+            carry = false;
+        }
+        at = at - 1;
+    }
+    if carry {
+        var grown: List<Int> = [1];
+        i = 0;
+        while i < out.len() {
+            grown.push(out[i]);
+            i = i + 1;
+        }
+        return grown;
+    }
+    return out;
+}
+
+fn cbor_map_insert_checked(map: & mut Cbor, key: Cbor, value: Cbor) -> Bool {
+    let key_bytes = cbor_encode(&key);
+    var i = 0;
+    while i < map.keys.len() {
+        if cbor_bytes_equal(&cbor_encode(&map.keys[i]), &key_bytes) {
+            return false;
+        }
+        i = i + 1;
+    }
+    map.keys.push(key);
+    map.items.push(value);
+    return true;
+}
+
+fn cbor_decode_indefinite_string(p: & mut CborParser, major: Int) -> Cbor {
+    var bytes: List<Int> = [];
+    while true {
+        if p.at >= p.data.len() {
+            return cbor_parser_fail(p, &"truncated indefinite string");
+        }
+        if (p.data[p.at] & 255) == 255 {
+            p.at = p.at + 1;
+            if major == 2 {
+                return cbor_bytes(&bytes);
+            }
+            if !cbor_valid_utf8(&bytes) {
+                return cbor_parser_fail(p, &"invalid UTF-8 in CBOR text string");
+            }
+            return cbor_text(&cbor_bytes_string(&bytes));
+        }
+        // A chunk must be a definite-length string of the
+        // same major type: reject a nested indefinite head.
+        if (p.data[p.at] & 31) == 31 {
+            return cbor_parser_fail(p, &"nested indefinite string chunk");
+        }
+        let chunk = cbor_decode_value(p, 1);
+        if p.error.len() > 0 {
+            return cbor_null();
+        }
+        // Chunks must be definite strings of the same major
+        // type; a nested indefinite chunk decodes to the
+        // same kind but is not legal CBOR. The chunk head
+        // check below is approximated by kind + the fact
+        // that our decoder only returns these kinds here.
+        if major == 2 && chunk.kind != CBOR_BYTES {
+            return cbor_parser_fail(p, &"indefinite byte string chunk is not a byte string");
+        }
+        if major == 3 && chunk.kind != CBOR_TEXT {
+            return cbor_parser_fail(p, &"indefinite text string chunk is not a text string");
+        }
+        var chunk_bytes: List<Int> = [];
+        if major == 2 {
+            chunk_bytes = cbor_clone_bytes(&chunk.bytes);
+        } else {
+            chunk_bytes = cbor_string_bytes(&chunk.s);
+        }
+        var i = 0;
+        while i < chunk_bytes.len() {
+            bytes.push(chunk_bytes[i]);
+            i = i + 1;
+        }
+    }
+    return cbor_null();
+}
+
+fn cbor_decode_simple(p: & mut CborParser, info: Int) -> Cbor {
+    if info < 20 {
+        return cbor_simple(info);
+    }
+    if info == 20 {
+        return cbor_bool(false);
+    }
+    if info == 21 {
+        return cbor_bool(true);
+    }
+    if info == 22 {
+        return cbor_null();
+    }
+    if info == 23 {
+        return cbor_undefined();
+    }
+    if info == 24 {
+        if p.at >= p.data.len() {
+            return cbor_parser_fail(p, &"truncated simple value");
+        }
+        let value = p.data[p.at] & 255;
+        p.at = p.at + 1;
+        if value < 32 {
+            return cbor_parser_fail(p, &"reserved simple value");
+        }
+        return cbor_simple(value);
+    }
+    if info == 25 {
+        if p.at + 2 > p.data.len() {
+            return cbor_parser_fail(p, &"truncated half float");
+        }
+        let half = (p.data[p.at] & 255) << 8 | p.data[p.at + 1] & 255;
+        p.at = p.at + 2;
+        return cbor_float(cbor_half_to_float(half));
+    }
+    if info == 26 {
+        if p.at + 4 > p.data.len() {
+            return cbor_parser_fail(p, &"truncated single float");
+        }
+        var single = 0;
+        var i = 0;
+        while i < 4 {
+            single = single << 8 | p.data[p.at] & 255;
+            p.at = p.at + 1;
+            i = i + 1;
+        }
+        return cbor_float(cbor_single_to_float(single));
+    }
+    if info == 27 {
+        if p.at + 8 > p.data.len() {
+            return cbor_parser_fail(p, &"truncated double float");
+        }
+        var bits = 0;
+        var i = 0;
+        while i < 8 {
+            bits = bits << 8 | p.data[p.at] & 255;
+            p.at = p.at + 1;
+            i = i + 1;
+        }
+        return cbor_float(float_from_bits(bits));
+    }
+    if info == 31 {
+        return cbor_parser_fail(p, &"unexpected break");
+    }
+    return cbor_parser_fail(p, &"reserved additional information");
+}
+
+// Decode one value from the front of `data`; `consumed`
+// says how many bytes it used (for concatenated CBOR
+// sequences, RFC 8742).
+fn cbor_decode_prefix(data: &List<Int>) -> CborResult {
+    var p = CborParser { data: cbor_clone_bytes(data), at: 0, error: "" };
+    let value = cbor_decode_value(&mut p, 0);
+    if p.error.len() > 0 {
+        return CborResult {
+            ok: false,
+            value: cbor_null(),
+            consumed: 0,
+            error: p.error.slice(0, p.error.len())
+        };
+    }
+    return CborResult { ok: true, value: value, consumed: p.at, error: "" };
+}
+
+// Decode exactly one value; trailing bytes are an error.
+fn cbor_decode(data: &List<Int>) -> CborResult {
+    let result = cbor_decode_prefix(data);
+    if result.ok && result.consumed != data.len() {
+        return CborResult {
+            ok: false,
+            value: cbor_null(),
+            consumed: result.consumed,
+            error: "trailing bytes after CBOR value"
+        };
+    }
+    return result;
+}
+
+fn cbor_clone_bytes(data: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < data.len() {
+        out.push(data[i] & 255);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Diagnostic notation (RFC 8949 section 8), for logs and
+// tests: 1, -7, h'0102', "text", [1, 2], {1: 2},
+// 32("2026-01-01"), true, null, 1.5.
+fn cbor_diagnostic(value: &Cbor) -> String {
+    if value.kind == CBOR_INT {
+        return to_string(value.i);
+    }
+    if value.kind == CBOR_BIGINT {
+        if cbor_bigint_fits_int(value) {
+            return to_string(cbor_bigint_to_int(value));
+        }
+        var out = "";
+        if value.i < 0 {
+            out = "-";
+        }
+        return out + "bigint(h'" + cbor_hex(&value.bytes) + "')";
+    }
+    if value.kind == CBOR_BYTES {
+        return "h'" + cbor_hex(&value.bytes) + "'";
+    }
+    if value.kind == CBOR_TEXT {
+        return r#"""# + value.s + r#"""#;
+    }
+    if value.kind == CBOR_ARRAY {
+        var out = "[";
+        var i = 0;
+        while i < value.items.len() {
+            if i > 0 {
+                out += ", ";
+            }
+            out += cbor_diagnostic(&value.items[i]);
+            i = i + 1;
+        }
+        return out + "]";
+    }
+    if value.kind == CBOR_MAP {
+        var out = "{";
+        var i = 0;
+        while i < value.keys.len() {
+            if i > 0 {
+                out += ", ";
+            }
+            out += cbor_diagnostic(&value.keys[i]) + ": " + cbor_diagnostic(&value.items[i]);
+            i = i + 1;
+        }
+        return out + "}";
+    }
+    if value.kind == CBOR_TAG {
+        if value.items.len() > 0 {
+            return to_string(value.tag) + "(" + cbor_diagnostic(&value.items[0]) + ")";
+        }
+        return to_string(value.tag) + "(null)";
+    }
+    if value.kind == CBOR_BOOL {
+        if value.i != 0 {
+            return "true";
+        }
+        return "false";
+    }
+    if value.kind == CBOR_NULL {
+        return "null";
+    }
+    if value.kind == CBOR_UNDEFINED {
+        return "undefined";
+    }
+    if value.kind == CBOR_SIMPLE {
+        return "simple(" + to_string(value.i) + ")";
+    }
+    return to_string(value.f);
+}
+
+fn cbor_hex(bytes: &List<Int>) -> String {
+    let digits = "0123456789abcdef";
+    var out = "";
+    var i = 0;
+    while i < bytes.len() {
+        let b = bytes[i] & 255;
+        out += digits.slice(b / 16, b / 16 + 1);
+        out += digits.slice(b % 16, b % 16 + 1);
+        i = i + 1;
+    }
+    return out;
+}
