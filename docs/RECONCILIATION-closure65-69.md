@@ -68,7 +68,25 @@ and are unchanged here.
 - Android host logic test: 145 checks, 0 failures.
 - Both process APIs exercised from one program
   (`proc_run` and `io_process_run` both ran `/bin/echo`).
+- Self-hosted `proc_run` parity: the self-hosted checker and
+  compiler now know `proc_run:LSISL>D`, and the self-hosted
+  runtime implements `yev_rt_proc_run` over the closure69-b
+  `io_process_run` engine (same contract: execve directly, no
+  shell, separate stdout/stderr capture, stdin fed while
+  draining, timeout kills the process group, `extra_env`
+  overlays the inherited environment, empty cwd inherits,
+  `Err(errno)` for a program that cannot start; one documented
+  difference: each captured stream is capped at 64 MiB here
+  before `Err(27)`, where Stage 0 allows 128 MiB). The generic
+  builtin call emission also learned the fifth/sixth argument
+  registers (`r8`/`r9`) and stack arguments from the seventh
+  on, which `io_process_run` (8 arguments) needs as well.
+  Verified by compiling a `std/process.yev` program with the
+  self-hosted compiler and running it: echo output and exit 0,
+  stdin/env/cwd/stderr/exit 7 through `/bin/sh`, missing
+  program `Err(2)`, a program exiting 127 reported as Ok with
+  exit 127, and a 200 ms timeout on `/bin/sleep` reported
+  `timed_out=true`. `scripts/check_closure69_b.py` now covers
+  this in its self-host probe.
 
 Counts unchanged: 162 std units, 143 unit examples, 164 doc pages.
-Known remaining gap, unchanged by this reconciliation: the
-self-hosted compiler knows `io_process_run` but not yet `proc_run`.
