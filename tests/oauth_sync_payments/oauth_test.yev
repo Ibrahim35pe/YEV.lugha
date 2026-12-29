@@ -1,0 +1,329 @@
+// OAuth 2.0 + PKCE tests for std/oauth.yev.
+// Unit vectors (RFC 7636 / RFC 6749) plus a real
+// loopback provider (loopback_servers.py) that checks
+// the PKCE verifier and Basic client auth server-side.
+import "../../std/oauth.yev";
+
+struct Checks {
+    passed: Int,
+    failed: Int,
+}
+
+fn check(c: & mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond {
+        c.passed = c.passed + 1;
+        println("PASS " + name);
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL " + name);
+    }
+}
+
+fn port_from_env(name: &String, fallback: Int) -> Int {
+    match env(name) {
+        Some(value) => {
+            let parsed = oauth_parse_uint(&value);
+            if parsed > 0 {
+                return parsed;
+            }
+            return fallback;
+        },
+        None => {
+            return fallback;
+        },
+    };
+    return fallback;
+}
+
+fn main() -> Int {
+    var c = Checks { passed: 0, failed: 0 };
+    let port = port_from_env(&"OSP_OAUTH_PORT", 18771);
+    let base = "http://127.0.0.1:" + to_string(port);
+
+    // --- PKCE known vector (RFC 7636 Appendix B) ---
+    check(
+        &mut c,
+        &"RFC7636 S256 challenge vector",
+        oauth_pkce_challenge_s256(&"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+            == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    );
+    check(&mut c, &"short verifier rejected", !oauth_pkce_verifier_valid(&"too-short"));
+    check(
+        &mut c,
+        &"verifier with + rejected",
+        !oauth_pkce_verifier_valid(&"dBjftJeZ4CVP+mB92K27uhbUJU1p1r/wW1gFWFOEjXk")
+    );
+    var generated_ok = false;
+    var generated_differs = false;
+    match oauth_pkce_generate() {
+        Some(pkce) => {
+            generated_ok = pkce.verifier.len() == 43 && pkce.challenge.len() == 43 && pkce.method
+                == "S256" && oauth_pkce_challenge_s256(&pkce.verifier) == pkce.challenge;
+            match oauth_pkce_generate() {
+                Some(other) => {
+                    generated_differs = other.verifier != pkce.verifier;
+                },
+                None => {},
+            };
+        },
+        None => {},
+    };
+    check(&mut c, &"generated PKCE pair shape + self-consistent", generated_ok);
+    check(&mut c, &"generated PKCE verifiers differ", generated_differs);
+    var states_differ = false;
+    match oauth_state_generate() {
+        Some(one) => {
+            match oauth_state_generate() {
+                Some(two) => {
+                    states_differ = one.len() == 22 && one != two;
+                },
+                None => {},
+            };
+        },
+        None => {},
+    };
+    check(&mut c, &"generated states are 22 chars and differ", states_differ);
+
+    // --- Basic auth vector (RFC 6749 section 2.3.1) ---
+    check(
+        &mut c,
+        &"RFC6749 Basic auth header vector",
+        oauth_basic_auth_header(
+            &"s6BhdRkqt3",
+            &"7Fjfp0ZBr1KtDRbnfVdmIw"
+        ) == "Basic czZCaGRSa3F0Mzo3RmpmcDBaQnIxS3REUmJuZlZkbUl3"
+    );
+
+    // --- authorization URL ---
+    var config = oauth_config_new(
+        &"test-client",
+        &(base + "/callback"),
+        &(base + "/authorize"),
+        &(base + "/token"),
+        &"openid profile"
+    );
+    config.client_secret = "test-secret";
+    check(&mut c, &"loopback config valid", oauth_config_error(&config) == "");
+    let pkce = match oauth_pkce_from_verifier(&"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") {
+        Some(pair) => pair,
+        None => OauthPkce { verifier: "", challenge: "", method: "" },
+    };
+    let url = oauth_authorization_url(&config, &"state-123", &pkce.challenge, &[]);
+    println("authorize_url=" + url);
+    check(
+        &mut c,
+        &"authorization URL exact shape",
+        url == base + "/authorize?response_type=code&client_id=test-client&redirect_uri="
+            + http_form_component(&(base + "/callback")) + "&scope=openid+profile&state=state-123"
+            + "&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+            + "&code_challenge_method=S256"
+    );
+    check(
+        &mut c,
+        &"authorization URL requires state",
+        oauth_authorization_url(&config, &"", &pkce.challenge, &[]) == ""
+    );
+    let reserved: List<(String, String)> = [("state", "forged")];
+    check(
+        &mut c,
+        &"extra params cannot override state",
+        oauth_authorization_url(&config, &"state-123", &pkce.challenge, &reserved) == ""
+    );
+    let extra: List<(String, String)> = [("prompt", "consent")];
+    check(
+        &mut c,
+        &"extra provider param appended",
+        oauth_find(
+            &oauth_authorization_url(&config, &"state-123", &pkce.challenge, &extra),
+            &"prompt=consent",
+            0
+        ) > 0
+    );
+    var insecure = oauth_config_new(
+        &"test-client",
+        &"https://app.example.com/callback",
+        &"http://provider.example.com/authorize",
+        &"http://provider.example.com/token",
+        &"openid"
+    );
+    check(
+        &mut c,
+        &"plain http provider refused in config",
+        oauth_config_error(&insecure).len() > 0
+    );
+
+    // --- redirect parsing ---
+    let back = oauth_parse_redirect(
+        &(base + "/callback?code=code-abc&state=state-123&session_state=sess1"),
+        &"state-123"
+    );
+    check(
+        &mut c,
+        &"redirect parse ok",
+        back.ok && back.code == "code-abc" && back.session_state == "sess1"
+    );
+    let forged = oauth_parse_redirect(
+        &(base + "/callback?code=code-abc&state=attacker"),
+        &"state-123"
+    );
+    check(
+        &mut c,
+        &"redirect state mismatch refused",
+        !forged.ok && forged.error == "state_mismatch" && forged.code == ""
+    );
+    let denied = oauth_parse_redirect(
+        &"code=&error=access_denied&error_description=User+said+no&state=state-123",
+        &"state-123"
+    );
+    check(
+        &mut c,
+        &"redirect provider error reported",
+        !denied.ok && denied.error == "access_denied" && denied.error_description == "User said no"
+    );
+    let empty = oauth_parse_redirect(&"state=state-123", &"state-123");
+    check(&mut c, &"redirect without code refused", !empty.ok && empty.error == "missing_code");
+
+    // --- token response parsing (pure) ---
+    let token_json = r#"{"access_token":"at-1","refresh_token":"rt-1""#
+        + r#","token_type":"Bearer","expires_in":3600"#
+        + r#","scope":"openid","id_token":"header.payload.sig"}"#;
+    let parsed = oauth_parse_token_response(200, &token_json);
+    check(
+        &mut c,
+        &"token response parsed",
+        parsed.ok && parsed.access_token == "at-1" && parsed.refresh_token == "rt-1"
+            && parsed.expires_in == 3600 && parsed.id_token == "header.payload.sig"
+    );
+    let string_expiry = oauth_parse_token_response(
+        200,
+        &r#"{"access_token":"at-2","expires_in":"7200"}"#
+    );
+    check(
+        &mut c,
+        &"string expires_in parsed, token_type defaults Bearer",
+        string_expiry.ok && string_expiry.expires_in == 7200 && string_expiry.token_type == "Bearer"
+    );
+    let oauth_error = oauth_parse_token_response(
+        400,
+        &r#"{"error":"invalid_grant","error_description":"code expired"}"#
+    );
+    check(
+        &mut c,
+        &"OAuth error body parsed",
+        !oauth_error.ok && oauth_error.error == "invalid_grant" && oauth_error.error_description
+            == "code expired"
+    );
+    let http_error = oauth_parse_token_response(500, &r#"{"oops":true}"#);
+    check(&mut c, &"bare HTTP 500 named", !http_error.ok && http_error.error == "http_500");
+    let no_token = oauth_parse_token_response(200, &r#"{"token_type":"Bearer"}"#);
+    check(
+        &mut c,
+        &"success without access_token refused",
+        !no_token.ok && no_token.error == "missing_access_token"
+    );
+    check(
+        &mut c,
+        &"expiry helpers",
+        oauth_token_expiry(
+            1000,
+            &parsed
+        ) == 4600 && !oauth_token_expired(
+            4600,
+            4000,
+            60
+        ) && oauth_token_expired(4600, 4560, 60) && !oauth_token_expired(0, 999999, 0)
+    );
+
+    // --- loopback provider end to end ---
+    let discovery = oauth_discover(&base);
+    check(
+        &mut c,
+        &"discovery document fetched",
+        discovery.ok && discovery.authorization_endpoint == base + "/authorize"
+            && discovery.token_endpoint == base + "/token" && discovery.userinfo_endpoint == base
+            + "/userinfo"
+    );
+    // Hit the authorize endpoint for real: it validates
+    // the parameters (including the PKCE challenge it
+    // remembers) and redirects to redirect_uri.
+    let authorize_hit = oauth_userinfo(&url, &"unused");
+    check(
+        &mut c,
+        &"authorize endpoint redirects with code+state",
+        authorize_hit.ok && oauth_find(
+            &authorize_hit.body,
+            &"code-abc",
+            0
+        ) >= 0 && oauth_find(&authorize_hit.body, &"state-123", 0) >= 0
+    );
+    let exchanged = oauth_exchange_code(&config, &"code-abc", &pkce.verifier);
+    check(
+        &mut c,
+        &"code exchange over loopback (PKCE+Basic verified server-side)",
+        exchanged.ok && exchanged.access_token == "access-token-1" && exchanged.refresh_token
+            == "refresh-token-1" && exchanged.expires_in == 3600
+    );
+    let wrong_verifier = oauth_exchange_code(
+        &config,
+        &"code-abc",
+        &"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    );
+    check(
+        &mut c,
+        &"wrong PKCE verifier refused by provider",
+        !wrong_verifier.ok && wrong_verifier.error == "invalid_grant"
+    );
+    let refreshed = oauth_refresh_token(&config, &"refresh-token-1");
+    check(
+        &mut c,
+        &"refresh grant over loopback",
+        refreshed.ok && refreshed.access_token == "access-token-2"
+    );
+    let machine = oauth_client_credentials(&config, &"");
+    check(
+        &mut c,
+        &"client_credentials grant over loopback",
+        machine.ok && machine.access_token == "machine-token-1"
+    );
+    var public_config = oauth_config_new(
+        &"public-client",
+        &(base + "/callback"),
+        &(base + "/authorize"),
+        &(base + "/token"),
+        &"openid"
+    );
+    let public_machine = oauth_client_credentials(&public_config, &"");
+    check(
+        &mut c,
+        &"client_credentials without secret refused locally",
+        !public_machine.ok && public_machine.error == "missing_client_secret"
+    );
+    let info = oauth_userinfo(&discovery.userinfo_endpoint, &exchanged.access_token);
+    check(
+        &mut c,
+        &"userinfo with Bearer token",
+        info.ok && oauth_find(&info.body, &"user-42", 0) >= 0
+    );
+    let info_bad = oauth_userinfo(&discovery.userinfo_endpoint, &"wrong-token");
+    check(&mut c, &"userinfo with wrong token is 401", !info_bad.ok && info_bad.status == 401);
+    let revoked = oauth_revoke_token(
+        &config,
+        &(base + "/revoke"),
+        &"refresh-token-1",
+        &"refresh_token"
+    );
+    check(&mut c, &"token revocation over loopback", revoked.ok && revoked.status == 200);
+
+    // Plain http to a non-loopback token endpoint must
+    // be refused before any network traffic.
+    insecure.client_secret = "test-secret";
+    let refused = oauth_exchange_code(&insecure, &"code-abc", &pkce.verifier);
+    check(
+        &mut c,
+        &"plain http token endpoint refused",
+        !refused.ok && refused.error == "bad_config"
+    );
+
+    println("oauth_test passed=" + to_string(c.passed) + " failed=" + to_string(c.failed));
+    return c.failed;
+}

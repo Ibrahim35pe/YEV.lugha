@@ -1,0 +1,834 @@
+// YEV standard library: QR Code encoder (ISO/IEC 18004),
+// written in YEV.
+//
+// Why: every large ecosystem ships QR generation (qrcode
+// in Python/JS, ZXing in Java, go-qrcode, segno) because
+// login codes, payment codes, Wi-Fi sharing and otpauth://
+// enrolment (std/cat4_auth.yev already builds those URIs)
+// all need one. YEV had zero QR code in std/, so an app
+// could build a TOTP enrolment URI but not show it.
+//
+// Scope: byte mode (UTF-8 text, Arabic included),
+// versions 1-10 auto-selected, error-correction levels
+// L/M/Q/H, all 8 masks evaluated with the standard
+// penalty rules, Reed-Solomon over GF(256). Rendering to
+// terminal text, SVG and PBM. Decoding is out of scope
+// (that needs a camera/image pipeline; see std/vision).
+//
+// Capacity at version 10: 271 bytes (L), 213 (M),
+// 151 (Q), 119 (H). Longer input is an error, never a
+// silently truncated code.
+
+const QR_EC_L: Int = 0;
+
+const QR_EC_M: Int = 1;
+
+const QR_EC_Q: Int = 2;
+
+const QR_EC_H: Int = 3;
+
+struct QrCode {
+    ok: Bool,
+    error: String,
+    version: Int,
+    size: Int,
+    mask: Int,
+    ec_level: Int,
+    modules: List<Int>,
+}
+
+// Total codewords per version 1..10.
+fn qr_total_codewords(version: Int) -> Int {
+    let table: List<Int> = [26, 44, 70, 100, 134, 172, 196, 242, 292, 346];
+    return table[version - 1];
+}
+
+// EC codewords per block, [version][L,M,Q,H].
+fn qr_ec_per_block(version: Int, ec_level: Int) -> Int {
+    let table: List<List<Int>> = [
+        [7, 10, 13, 17],
+        [10, 16, 22, 28],
+        [15, 26, 18, 22],
+        [20, 18, 26, 16],
+        [26, 24, 18, 22],
+        [18, 16, 24, 28],
+        [20, 18, 18, 26],
+        [24, 22, 22, 26],
+        [30, 22, 20, 24],
+        [18, 26, 24, 28]
+    ];
+    return table[version - 1][ec_level];
+}
+
+// Number of EC blocks, [version][L,M,Q,H].
+fn qr_num_blocks(version: Int, ec_level: Int) -> Int {
+    let table: List<List<Int>> = [
+        [1, 1, 1, 1],
+        [1, 1, 1, 1],
+        [1, 1, 2, 2],
+        [1, 2, 2, 4],
+        [1, 2, 4, 4],
+        [2, 4, 4, 4],
+        [2, 4, 6, 5],
+        [2, 4, 6, 6],
+        [2, 5, 8, 8],
+        [4, 5, 8, 8]
+    ];
+    return table[version - 1][ec_level];
+}
+
+fn qr_data_codewords(version: Int, ec_level: Int) -> Int {
+    return qr_total_codewords(version) - qr_ec_per_block(
+        version,
+        ec_level
+    ) * qr_num_blocks(version, ec_level);
+}
+
+fn qr_remainder_bits(version: Int) -> Int {
+    let table: List<Int> = [0, 7, 7, 7, 7, 7, 0, 0, 0, 0];
+    return table[version - 1];
+}
+
+fn qr_alignment_centers(version: Int) -> List<Int> {
+    if version == 2 {
+        return [6, 18];
+    }
+    if version == 3 {
+        return [6, 22];
+    }
+    if version == 4 {
+        return [6, 26];
+    }
+    if version == 5 {
+        return [6, 30];
+    }
+    if version == 6 {
+        return [6, 34];
+    }
+    if version == 7 {
+        return [6, 22, 38];
+    }
+    if version == 8 {
+        return [6, 24, 42];
+    }
+    if version == 9 {
+        return [6, 26, 46];
+    }
+    if version == 10 {
+        return [6, 28, 50];
+    }
+    return [];
+}
+
+// Byte-mode capacity in bytes for a version/level.
+fn qr_capacity(version: Int, ec_level: Int) -> Int {
+    var count_bits = 8;
+    if version >= 10 {
+        count_bits = 16;
+    }
+    return (qr_data_codewords(version, ec_level) * 8 - 4 - count_bits) / 8;
+}
+
+// ---- GF(256) with primitive polynomial x^8+x^4+x^3+x^2+1 ----
+fn qr_gf_mul(a: Int, b: Int) -> Int {
+    var result = 0;
+    var x = a;
+    var y = b;
+    while y > 0 {
+        if (y & 1) != 0 {
+            result = result ^ x;
+        }
+        y = y >> 1;
+        x = x << 1;
+        if (x & 256) != 0 {
+            x = x ^ 285;
+        }
+    }
+    return result;
+}
+
+// Reed-Solomon generator polynomial coefficients for the
+// given degree (highest degree first, leading 1 omitted
+// in the returned list use below).
+fn qr_rs_generator(degree: Int) -> List<Int> {
+    var poly: List<Int> = [1];
+    var root = 1;
+    var i = 0;
+    while i < degree {
+        // Multiply by (x + root): coefficients stay in
+        // highest-degree-first order, leading 1 first.
+        var next: List<Int> = [];
+        var j = 0;
+        while j <= poly.len() {
+            next.push(0);
+            j = j + 1;
+        }
+        j = 0;
+        while j < poly.len() {
+            next[j] = next[j] ^ poly[j];
+            next[j + 1] = next[j + 1] ^ qr_gf_mul(poly[j], root);
+            j = j + 1;
+        }
+        poly = next;
+        root = qr_gf_mul(root, 2);
+        i = i + 1;
+    }
+    return poly;
+}
+
+fn qr_rs_remainder(data: &List<Int>, generator: &List<Int>) -> List<Int> {
+    let degree = generator.len() - 1;
+    var result: List<Int> = [];
+    var i = 0;
+    while i < degree {
+        result.push(0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < data.len() {
+        let factor = data[i] ^ result[0];
+        // Shift left by one.
+        var j = 0;
+        while j < degree - 1 {
+            result[j] = result[j + 1];
+            j = j + 1;
+        }
+        result[degree - 1] = 0;
+        j = 0;
+        while j < degree {
+            result[j] = result[j] ^ qr_gf_mul(generator[j + 1], factor);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return result;
+}
+
+// ---- bit stream ----
+struct QrBits {
+    bytes: List<Int>,
+    length: Int,
+}
+
+fn qr_bits_push(bits: & mut QrBits, value: Int, width: Int) -> Unit {
+    var shift = width - 1;
+    while shift >= 0 {
+        let bit = value >> shift & 1;
+        if bits.length % 8 == 0 {
+            bits.bytes.push(0);
+        }
+        if bit == 1 {
+            bits.bytes[bits.length / 8] = bits.bytes[bits.length / 8] | 128 >> bits.length % 8;
+        }
+        bits.length = bits.length + 1;
+        shift = shift - 1;
+    }
+}
+
+// Build the interleaved final codeword sequence.
+fn qr_build_codewords(data: &List<Int>, version: Int, ec_level: Int) -> List<Int> {
+    let data_capacity = qr_data_codewords(version, ec_level);
+    var bits = QrBits { bytes: [], length: 0 };
+    qr_bits_push(&mut bits, 4, 4);
+    if version >= 10 {
+        qr_bits_push(&mut bits, data.len(), 16);
+    } else {
+        qr_bits_push(&mut bits, data.len(), 8);
+    }
+    var i = 0;
+    while i < data.len() {
+        qr_bits_push(&mut bits, data[i] & 255, 8);
+        i = i + 1;
+    }
+    // Terminator and byte alignment.
+    var terminator = data_capacity * 8 - bits.length;
+    if terminator > 4 {
+        terminator = 4;
+    }
+    qr_bits_push(&mut bits, 0, terminator);
+    while bits.length % 8 != 0 {
+        qr_bits_push(&mut bits, 0, 1);
+    }
+    // Pad bytes 0xEC, 0x11 alternating.
+    var pad = 236;
+    while bits.bytes.len() < data_capacity {
+        qr_bits_push(&mut bits, pad, 8);
+        if pad == 236 {
+            pad = 17;
+        } else {
+            pad = 236;
+        }
+    }
+    // Split into blocks: short blocks first, then long.
+    let blocks = qr_num_blocks(version, ec_level);
+    let ec_len = qr_ec_per_block(version, ec_level);
+    let short_len = data_capacity / blocks;
+    let long_count = data_capacity % blocks;
+    let short_count = blocks - long_count;
+    var block_data: List<List<Int>> = [];
+    var block_ec: List<List<Int>> = [];
+    let generator = qr_rs_generator(ec_len);
+    var at = 0;
+    var b = 0;
+    while b < blocks {
+        var block_len = short_len;
+        if b >= short_count {
+            block_len = short_len + 1;
+        }
+        var block: List<Int> = [];
+        i = 0;
+        while i < block_len {
+            block.push(bits.bytes[at + i]);
+            i = i + 1;
+        }
+        at = at + block_len;
+        block_ec.push(qr_rs_remainder(&block, &generator));
+        block_data.push(block);
+        b = b + 1;
+    }
+    // Interleave data, then EC.
+    var out: List<Int> = [];
+    i = 0;
+    while i < short_len + 1 {
+        b = 0;
+        while b < blocks {
+            if i < block_data[b].len() {
+                out.push(block_data[b][i]);
+            }
+            b = b + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < ec_len {
+        b = 0;
+        while b < blocks {
+            out.push(block_ec[b][i]);
+            b = b + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- matrix construction ----
+struct QrMatrix {
+    size: Int,
+    modules: List<Int>,
+    function: List<Bool>,
+}
+
+fn qr_matrix_new(version: Int) -> QrMatrix {
+    let size = version * 4 + 17;
+    var modules: List<Int> = [];
+    var function: List<Bool> = [];
+    var i = 0;
+    while i < size * size {
+        modules.push(0);
+        function.push(false);
+        i = i + 1;
+    }
+    return QrMatrix { size: size, modules: modules, function: function };
+}
+
+fn qr_set(matrix: & mut QrMatrix, x: Int, y: Int, dark: Bool) -> Unit {
+    if x >= 0 && x < matrix.size && y >= 0 && y < matrix.size {
+        var value = 0;
+        if dark {
+            value = 1;
+        }
+        matrix.modules[y * matrix.size + x] = value;
+        matrix.function[y * matrix.size + x] = true;
+    }
+}
+
+fn qr_draw_function_patterns(matrix: & mut QrMatrix, version: Int) -> Unit {
+    let size = matrix.size;
+    // Timing patterns.
+    var i = 0;
+    while i < size {
+        qr_set(matrix, 6, i, i % 2 == 0);
+        qr_set(matrix, i, 6, i % 2 == 0);
+        i = i + 1;
+    }
+    // Finder patterns with separators.
+    qr_draw_finder(matrix, 3, 3);
+    qr_draw_finder(matrix, size - 4, 3);
+    qr_draw_finder(matrix, 3, size - 4);
+    // Alignment patterns.
+    let centers = qr_alignment_centers(version);
+    var a = 0;
+    while a < centers.len() {
+        var b = 0;
+        while b < centers.len() {
+            let skip = a == 0 && b == 0 || a == 0 && b == centers.len() - 1 || a == centers.len()
+                - 1 && b == 0;
+            if !skip {
+                qr_draw_alignment(matrix, centers[b], centers[a]);
+            }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    // Reserve format information areas (filled later) and
+    // set the dark module.
+    qr_draw_format(matrix, 0, 0);
+    if version >= 7 {
+        qr_draw_version(matrix, version);
+    }
+}
+
+fn qr_draw_finder(matrix: & mut QrMatrix, cx: Int, cy: Int) -> Unit {
+    var dy = 0 - 4;
+    while dy <= 4 {
+        var dx = 0 - 4;
+        while dx <= 4 {
+            var dist = dx;
+            if dist < 0 {
+                dist = 0 - dist;
+            }
+            var dist_y = dy;
+            if dist_y < 0 {
+                dist_y = 0 - dist_y;
+            }
+            if dist_y > dist {
+                dist = dist_y;
+            }
+            qr_set(matrix, cx + dx, cy + dy, dist != 2 && dist != 4);
+            dx = dx + 1;
+        }
+        dy = dy + 1;
+    }
+}
+
+fn qr_draw_alignment(matrix: & mut QrMatrix, cx: Int, cy: Int) -> Unit {
+    var dy = 0 - 2;
+    while dy <= 2 {
+        var dx = 0 - 2;
+        while dx <= 2 {
+            var dist = dx;
+            if dist < 0 {
+                dist = 0 - dist;
+            }
+            var dist_y = dy;
+            if dist_y < 0 {
+                dist_y = 0 - dist_y;
+            }
+            if dist_y > dist {
+                dist = dist_y;
+            }
+            qr_set(matrix, cx + dx, cy + dy, dist != 1);
+            dx = dx + 1;
+        }
+        dy = dy + 1;
+    }
+}
+
+fn qr_format_bits(ec_level: Int, mask: Int) -> Int {
+    var ec_bits = 1;
+    if ec_level == QR_EC_M {
+        ec_bits = 0;
+    } else if ec_level == QR_EC_Q {
+        ec_bits = 3;
+    } else if ec_level == QR_EC_H {
+        ec_bits = 2;
+    }
+    let data = ec_bits << 3 | mask;
+    var rem = data;
+    var i = 0;
+    while i < 10 {
+        rem = rem << 1 ^ (rem >> 9) * 1335;
+        i = i + 1;
+    }
+    return (data << 10 | rem) ^ 21522;
+}
+
+fn qr_draw_format(matrix: & mut QrMatrix, ec_level: Int, mask: Int) -> Unit {
+    let size = matrix.size;
+    let bits = qr_format_bits(ec_level, mask);
+    var i = 0;
+    while i <= 5 {
+        qr_set(matrix, 8, i, qr_get_bit(bits, i));
+        i = i + 1;
+    }
+    qr_set(matrix, 8, 7, qr_get_bit(bits, 6));
+    qr_set(matrix, 8, 8, qr_get_bit(bits, 7));
+    qr_set(matrix, 7, 8, qr_get_bit(bits, 8));
+    i = 9;
+    while i < 15 {
+        qr_set(matrix, 14 - i, 8, qr_get_bit(bits, i));
+        i = i + 1;
+    }
+    i = 0;
+    while i < 8 {
+        qr_set(matrix, size - 1 - i, 8, qr_get_bit(bits, i));
+        i = i + 1;
+    }
+    i = 8;
+    while i < 15 {
+        qr_set(matrix, 8, size - 15 + i, qr_get_bit(bits, i));
+        i = i + 1;
+    }
+    qr_set(matrix, 8, size - 8, true);
+}
+
+fn qr_get_bit(value: Int, index: Int) -> Bool {
+    return (value >> index & 1) != 0;
+}
+
+fn qr_draw_version(matrix: & mut QrMatrix, version: Int) -> Unit {
+    var rem = version;
+    var i = 0;
+    while i < 12 {
+        rem = rem << 1 ^ (rem >> 11) * 7973;
+        i = i + 1;
+    }
+    let bits = version << 12 | rem;
+    i = 0;
+    while i < 18 {
+        let dark = qr_get_bit(bits, i);
+        qr_set(matrix, i / 3, i % 3 + matrix.size - 11, dark);
+        qr_set(matrix, i % 3 + matrix.size - 11, i / 3, dark);
+        i = i + 1;
+    }
+}
+
+fn qr_mask_bit(mask: Int, x: Int, y: Int) -> Bool {
+    if mask == 0 {
+        return (x + y) % 2 == 0;
+    }
+    if mask == 1 {
+        return y % 2 == 0;
+    }
+    if mask == 2 {
+        return x % 3 == 0;
+    }
+    if mask == 3 {
+        return (x + y) % 3 == 0;
+    }
+    if mask == 4 {
+        return (x / 3 + y / 2) % 2 == 0;
+    }
+    if mask == 5 {
+        return x * y % 2 + x * y % 3 == 0;
+    }
+    if mask == 6 {
+        return (x * y % 2 + x * y % 3) % 2 == 0;
+    }
+    return ((x + y) % 2 + x * y % 3) % 2 == 0;
+}
+
+fn qr_place_data(matrix: & mut QrMatrix, codewords: &List<Int>, version: Int, mask: Int) -> Unit {
+    let size = matrix.size;
+    let total_bits = codewords.len() * 8 + qr_remainder_bits(version);
+    var bit_index = 0;
+    var right = size - 1;
+    var upward = true;
+    while right >= 1 {
+        if right == 6 {
+            right = 5;
+        }
+        var vert = 0;
+        while vert < size {
+            var y = vert;
+            if upward {
+                y = size - 1 - vert;
+            }
+            var j = 0;
+            while j < 2 {
+                let x = right - j;
+                if !matrix.function[y * size + x] {
+                    var dark = false;
+                    if bit_index < codewords.len() * 8 {
+                        dark = qr_get_bit(codewords[bit_index / 8], 7 - bit_index % 8);
+                    }
+                    if qr_mask_bit(mask, x, y) {
+                        dark = !dark;
+                    }
+                    var value = 0;
+                    if dark {
+                        value = 1;
+                    }
+                    matrix.modules[y * size + x] = value;
+                    bit_index = bit_index + 1;
+                }
+                j = j + 1;
+            }
+            vert = vert + 1;
+        }
+        right = right - 2;
+        upward = !upward;
+    }
+    // bit_index must equal total_bits by construction of
+    // the function patterns; remainder bits are light
+    // modules already masked above.
+    if bit_index != total_bits {
+        // Defensive: leave matrix as-is; the sample checks
+        // sizes per version against the specification.
+    }
+}
+
+// ---- penalty evaluation (ISO 18004 mask evaluation) ----
+fn qr_penalty(matrix: &QrMatrix) -> Int {
+    let size = matrix.size;
+    var score = 0;
+    // Rule 1: runs of >=5 same-colour modules in rows/cols.
+    var y = 0;
+    while y < size {
+        score = score + qr_run_penalty(matrix, y, true);
+        score = score + qr_run_penalty(matrix, y, false);
+        y = y + 1;
+    }
+    // Rule 2: 2x2 blocks of the same colour.
+    y = 0;
+    while y < size - 1 {
+        var x = 0;
+        while x < size - 1 {
+            let colour = matrix.modules[y * size + x];
+            if colour == matrix.modules[y * size + x + 1] && colour
+                == matrix.modules[(y + 1) * size + x] && colour
+                == matrix.modules[(y + 1) * size + x + 1] {
+                score = score + 3;
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    // Rule 3: finder-like patterns with four-module light
+    // run on either side.
+    y = 0;
+    while y < size {
+        score = score + qr_finder_like_penalty(matrix, y, true);
+        score = score + qr_finder_like_penalty(matrix, y, false);
+        y = y + 1;
+    }
+    // Rule 4: proportion of dark modules.
+    var dark = 0;
+    var i = 0;
+    while i < size * size {
+        dark = dark + matrix.modules[i];
+        i = i + 1;
+    }
+    let total = size * size;
+    // k = ceil(|dark*20 - total*10| / total) - 1, in
+    // integer arithmetic (Nayuki formulation).
+    var numerator = dark * 20 - total * 10;
+    if numerator < 0 {
+        numerator = 0 - numerator;
+    }
+    var k = (numerator + total - 1) / total - 1;
+    if k < 0 {
+        k = 0;
+    }
+    score = score + k * 10;
+    return score;
+}
+
+fn qr_module_at(matrix: &QrMatrix, line: Int, at: Int, is_row: Bool) -> Int {
+    if is_row {
+        return matrix.modules[line * matrix.size + at];
+    }
+    return matrix.modules[at * matrix.size + line];
+}
+
+fn qr_run_penalty(matrix: &QrMatrix, line: Int, is_row: Bool) -> Int {
+    var score = 0;
+    var run_colour = qr_module_at(matrix, line, 0, is_row);
+    var run_length = 1;
+    var i = 1;
+    while i < matrix.size {
+        let colour = qr_module_at(matrix, line, i, is_row);
+        if colour == run_colour {
+            run_length = run_length + 1;
+        } else {
+            if run_length >= 5 {
+                score = score + 3 + run_length - 5;
+            }
+            run_colour = colour;
+            run_length = 1;
+        }
+        i = i + 1;
+    }
+    if run_length >= 5 {
+        score = score + 3 + run_length - 5;
+    }
+    return score;
+}
+
+fn qr_finder_like_penalty(matrix: &QrMatrix, line: Int, is_row: Bool) -> Int {
+    // Patterns 10111010000 and 00001011101.
+    var score = 0;
+    var i = 0;
+    while i + 11 <= matrix.size {
+        var bits = 0;
+        var j = 0;
+        while j < 11 {
+            bits = bits << 1 | qr_module_at(matrix, line, i + j, is_row);
+            j = j + 1;
+        }
+        if bits == 1488 || bits == 93 {
+            score = score + 40;
+        }
+        i = i + 1;
+    }
+    return score;
+}
+
+// ---- public API ----
+fn qr_encode_bytes(data: &List<Int>, ec_level: Int) -> QrCode {
+    if ec_level < 0 || ec_level > 3 {
+        return QrCode {
+            ok: false,
+            error: "ec_level must be QR_EC_L/M/Q/H",
+            version: 0,
+            size: 0,
+            mask: 0,
+            ec_level: ec_level,
+            modules: []
+        };
+    }
+    var version = 0;
+    var v = 1;
+    while v <= 10 && version == 0 {
+        if data.len() <= qr_capacity(v, ec_level) {
+            version = v;
+        }
+        v = v + 1;
+    }
+    if version == 0 {
+        return QrCode {
+            ok: false,
+            error: "data exceeds version 10 capacity at this EC level",
+            version: 0,
+            size: 0,
+            mask: 0,
+            ec_level: ec_level,
+            modules: []
+        };
+    }
+    let codewords = qr_build_codewords(data, version, ec_level);
+    var best_mask = 0;
+    var best_score = 0 - 1;
+    var best_modules: List<Int> = [];
+    var mask = 0;
+    while mask < 8 {
+        var matrix = qr_matrix_new(version);
+        qr_draw_function_patterns(&mut matrix, version);
+        qr_place_data(&mut matrix, &codewords, version, mask);
+        qr_draw_format(&mut matrix, ec_level, mask);
+        let score = qr_penalty(&matrix);
+        if best_score < 0 || score < best_score {
+            best_score = score;
+            best_mask = mask;
+            best_modules = qr_clone_modules(&matrix.modules);
+        }
+        mask = mask + 1;
+    }
+    return QrCode {
+        ok: true,
+        error: "",
+        version: version,
+        size: version * 4 + 17,
+        mask: best_mask,
+        ec_level: ec_level,
+        modules: best_modules
+    };
+}
+
+fn qr_clone_modules(modules: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < modules.len() {
+        out.push(modules[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Encode UTF-8 text (Arabic included) as a QR code.
+fn qr_encode_text(text: &String, ec_level: Int) -> QrCode {
+    var bytes: List<Int> = [];
+    var i = 0;
+    while i < text.len() {
+        bytes.push(text.byte_at(i));
+        i = i + 1;
+    }
+    return qr_encode_bytes(&bytes, ec_level);
+}
+
+fn qr_module(qr: &QrCode, x: Int, y: Int) -> Bool {
+    if x < 0 || x >= qr.size || y < 0 || y >= qr.size {
+        return false;
+    }
+    return qr.modules[y * qr.size + x] == 1;
+}
+
+// Terminal rendering with a quiet zone (default scanners
+// want 4 modules). Each module is two characters wide.
+fn qr_render_terminal(qr: &QrCode, quiet: Int) -> String {
+    var out = "";
+    var y = 0 - quiet;
+    while y < qr.size + quiet {
+        var x = 0 - quiet;
+        while x < qr.size + quiet {
+            if qr_module(qr, x, y) {
+                out += "██";
+            } else {
+                out += "  ";
+            }
+            x = x + 1;
+        }
+        out += r#"
+"#;
+        y = y + 1;
+    }
+    return out;
+}
+
+// SVG rendering: one path of dark modules on white.
+fn qr_render_svg(qr: &QrCode, scale: Int, quiet: Int) -> String {
+    let total = (qr.size + quiet * 2) * scale;
+    var out = r#"<svg xmlns="http://www.w3.org/2000/svg" width=""# + to_string(total) + r#"" height=""# + to_string(total) + r#"" viewBox="0 0 "# + to_string(total) + " " + to_string(total) + r#"">"#;
+    out += r##"<rect width="100%" height="100%" fill="#ffffff"/>"##;
+    out += r##"<path fill="#000000" d=""##;
+    var y = 0;
+    while y < qr.size {
+        var x = 0;
+        while x < qr.size {
+            if qr_module(qr, x, y) {
+                let px = (x + quiet) * scale;
+                let py = (y + quiet) * scale;
+                out += "M" + to_string(px) + " " + to_string(py) + "h" + to_string(scale) + "v"
+                    + to_string(scale) + "h-" + to_string(scale) + "z";
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    out += r#""/></svg>"#;
+    return out;
+}
+
+// PBM (P1) rendering with quiet zone, for image tools.
+fn qr_render_pbm(qr: &QrCode, quiet: Int) -> String {
+    let total = qr.size + quiet * 2;
+    var out = r#"P1
+"# + to_string(total) + " " + to_string(total) + r#"
+"#;
+    var y = 0 - quiet;
+    while y < qr.size + quiet {
+        var x = 0 - quiet;
+        while x < qr.size + quiet {
+            if qr_module(qr, x, y) {
+                out += "1 ";
+            } else {
+                out += "0 ";
+            }
+            x = x + 1;
+        }
+        out += r#"
+"#;
+        y = y + 1;
+    }
+    return out;
+}

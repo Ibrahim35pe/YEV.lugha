@@ -1,0 +1,3716 @@
+// YEV H.264/AVC library (written in YEV): a real bitstream
+// reader, parameter-set and slice-header parser, MP4 sample
+// demuxer, and a CAVLC intra-picture decoder.
+//
+// What is real here, in layers:
+//   * Exp-Golomb / fixed-length bit reading over RBSP with
+//     emulation-prevention removal, Annex B and AVCC
+//     (length-prefixed) NAL splitting.
+//   * Full SPS and PPS parsing (including VUI timing, colour
+//     description, cropping, scaling-list skipping, FMO
+//     parameters) and full slice-header parsing for I/P/B/SP/SI
+//     slices: reference-list modification, prediction weight
+//     table, decoded-picture marking, CABAC init, deblocking
+//     offsets. Headers parse for CABAC streams too; only the
+//     macroblock layer below the header is entropy-specific.
+//   * ISO-BMFF (MP4/MOV) demux of the video track: avcC
+//     (SPS/PPS + NAL length size), stsz/stco/co64/stsc sample
+//     table -> exact sample offsets, keyframe table (stss).
+//   * CAVLC residual decoding (coeff_token, trailing ones,
+//     levels, total_zeros, run_before) and complete intra
+//     picture reconstruction for CAVLC streams: I_4x4 (all nine
+//     prediction modes), I_16x16 (all four), I_PCM, chroma
+//     prediction (all four; I_PCM implemented but no encoder
+//     sample was available to verify it), inverse quantisation,
+//     4x4 integer transform, DC Hadamard transforms, and the
+//     normative deblocking filter. Verified sample-for-sample
+//     identical to FFmpeg on generated Baseline/CAVLC streams
+//     (see docs/std/h264.md for the evidence and commands).
+//
+// Honest limit, stated plainly: this is NOT a complete
+// H.264 decoder. It refuses, with a named error, anything
+// outside the verified subset instead of guessing:
+//   * CABAC entropy coding (most High-profile files, including
+//     the real-video.mp4 in category-sweep: its SPS/PPS and all
+//     150 slice headers parse here, its macroblocks do not).
+//   * Inter prediction (P/B macroblocks, motion compensation,
+//     reference pictures) -- intra pictures only.
+//   * 8x8 transform, chroma formats other than 4:2:0,
+//     interlaced coding (frame_mbs_only_flag = 0), slice
+//     groups (FMO), multiple slices per picture, redundant
+//     pictures, SP/SI slices, bit depths other than 8.
+// On a phone, full playback remains the platform codec's job
+// through std/media_player.yev, exactly as other languages
+// delegate to ExoPlayer/AVFoundation. This unit is the part
+// YEV can now do itself, and it says so where it stops.
+
+// ----------------------------------------------------------------
+// Byte helpers (binary data lives in String; slice() refuses
+// non-UTF-8 boundaries, so binary slices are built byte-safe).
+// ----------------------------------------------------------------
+
+fn h264_join_pieces(parts: List<String>) -> String {
+    var cur: List<String> = parts;
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var i = 0;
+        while i < cur.len() {
+            if i + 1 < cur.len() {
+                next.push(&cur[i] + (&cur[i + 1]));
+            } else {
+                next.push(cur[i].slice(0, cur[i].len()));
+            }
+            i = i + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
+fn h264_slice_boundary(data: &String, at: Int) -> Bool {
+    if at <= 0 || at >= data.len() {
+        return true;
+    }
+    let byte = data.byte_at(at);
+    return byte < 128 || byte > 191;
+}
+// Byte-safe data[start..end) for arbitrary binary payloads.
+fn h264_byte_slice(data: &String, start: Int, end: Int)
+                   -> String {
+    var lo = start;
+    var hi = end;
+    if lo < 0 { lo = 0; }
+    if hi > data.len() { hi = data.len(); }
+    if lo >= hi { return ""; }
+    if h264_slice_boundary(data, lo)
+        && h264_slice_boundary(data, hi) {
+        return data.slice(lo, hi);
+    }
+    var pieces: List<String> = [];
+    var at = lo;
+    while at < hi {
+        if !h264_slice_boundary(data, at) {
+            pieces.push(byte_string(data.byte_at(at)));
+            at = at + 1;
+        } else {
+            var stop = hi;
+            while stop > at
+                && !h264_slice_boundary(data, stop) {
+                stop = stop - 1;
+            }
+            if stop == at {
+                pieces.push(byte_string(data.byte_at(at)));
+                at = at + 1;
+            } else {
+                pieces.push(data.slice(at, stop));
+                at = stop;
+            }
+        }
+    }
+    return h264_join_pieces(pieces);
+}
+fn h264_copy_ints(xs: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < xs.len() {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    return out;
+}
+fn h264_copy_strings(xs: &List<String>) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < xs.len() {
+        out.push(h264_byte_slice(&xs[i], 0, xs[i].len()));
+        i = i + 1;
+    }
+    return out;
+}
+fn h264_clip(v: Int, lo: Int, hi: Int) -> Int {
+    if v < lo { return lo; }
+    if v > hi { return hi; }
+    return v;
+}
+fn h264_abs(v: Int) -> Int {
+    if v < 0 { return 0 - v; }
+    return v;
+}
+
+// ----------------------------------------------------------------
+// Bit reader over an RBSP byte string.
+// ----------------------------------------------------------------
+
+struct H264Bits {
+    data: String,
+    pos: Int,
+    error: Bool
+}
+
+fn h264_bits_new(data: &String) -> H264Bits {
+    return H264Bits {
+        data: h264_byte_slice(data, 0, data.len()),
+        pos: 0, error: false
+    };
+}
+fn h264_bits_left(b: &H264Bits) -> Int {
+    return b.data.len() * 8 - b.pos;
+}
+fn h264_bit(b: &mut H264Bits) -> Int {
+    if b.pos >= b.data.len() * 8 {
+        b.error = true;
+        return 0;
+    }
+    let v = (b.data.byte_at(b.pos / 8) >> (7 - b.pos % 8)) & 1;
+    b.pos = b.pos + 1;
+    return v;
+}
+fn h264_bits_read(b: &mut H264Bits, n: Int) -> Int {
+    var v = 0;
+    var i = 0;
+    while i < n {
+        v = v * 2 + h264_bit(b);
+        i = i + 1;
+    }
+    return v;
+}
+// Peek n bits (n <= 16) without consuming; zero-padded at end.
+fn h264_bits_peek(b: &H264Bits, n: Int) -> Int {
+    var v = 0;
+    var i = 0;
+    while i < n {
+        let at = b.pos + i;
+        var bit = 0;
+        if at < b.data.len() * 8 {
+            bit = (b.data.byte_at(at / 8) >> (7 - at % 8)) & 1;
+        }
+        v = v * 2 + bit;
+        i = i + 1;
+    }
+    return v;
+}
+// ue(v): unsigned Exp-Golomb.
+fn h264_ue(b: &mut H264Bits) -> Int {
+    var zeros = 0;
+    while true {
+        if b.pos >= b.data.len() * 8 {
+            b.error = true;
+            return 0;
+        }
+        if h264_bit(b) == 1 {
+            break;
+        }
+        zeros = zeros + 1;
+        if zeros > 31 {
+            b.error = true;
+            return 0;
+        }
+    }
+    if zeros == 0 {
+        return 0;
+    }
+    return (1 << zeros) - 1 + h264_bits_read(b, zeros);
+}
+// se(v): signed Exp-Golomb.
+fn h264_se(b: &mut H264Bits) -> Int {
+    let v = h264_ue(b);
+    if v % 2 == 1 {
+        return (v + 1) / 2;
+    }
+    return 0 - v / 2;
+}
+// True when more RBSP syntax follows (a set bit exists beyond
+// the rbsp_stop_one_bit position).
+fn h264_more_rbsp(b: &H264Bits) -> Bool {
+    var last_one = 0 - 1;
+    var i = 0;
+    while i < b.data.len() * 8 {
+        if ((b.data.byte_at(i / 8) >> (7 - i % 8)) & 1) == 1 {
+            last_one = i;
+        }
+        i = i + 1;
+    }
+    return last_one > b.pos;
+}
+
+// ----------------------------------------------------------------
+// NAL units.
+// ----------------------------------------------------------------
+
+// RBSP of a NAL unit: header byte dropped, emulation
+// prevention bytes (00 00 03 -> 00 00) removed.
+fn h264_nal_rbsp(nal: &String) -> String {
+    if nal.len() < 1 {
+        return "";
+    }
+    var pieces: List<String> = [];
+    var i = 1;
+    var run_start = 1;
+    while i + 2 < nal.len() {
+        if nal.byte_at(i) == 0 && nal.byte_at(i + 1) == 0
+            && nal.byte_at(i + 2) == 3 {
+            pieces.push(h264_byte_slice(nal, run_start, i + 2));
+            i = i + 3;
+            run_start = i;
+        } else {
+            i = i + 1;
+        }
+    }
+    pieces.push(h264_byte_slice(nal, run_start, nal.len()));
+    return h264_join_pieces(pieces);
+}
+fn h264_nal_type(nal: &String) -> Int {
+    if nal.len() < 1 {
+        return 0 - 1;
+    }
+    return nal.byte_at(0) & 31;
+}
+fn h264_nal_ref_idc(nal: &String) -> Int {
+    if nal.len() < 1 {
+        return 0;
+    }
+    return (nal.byte_at(0) >> 5) & 3;
+}
+fn h264_nal_type_name(t: Int) -> String {
+    if t == 1 { return "slice"; }
+    if t == 2 { return "slice_dpa"; }
+    if t == 3 { return "slice_dpb"; }
+    if t == 4 { return "slice_dpc"; }
+    if t == 5 { return "idr_slice"; }
+    if t == 6 { return "sei"; }
+    if t == 7 { return "sps"; }
+    if t == 8 { return "pps"; }
+    if t == 9 { return "aud"; }
+    if t == 10 { return "end_of_seq"; }
+    if t == 11 { return "end_of_stream"; }
+    if t == 12 { return "filler"; }
+    if t == 13 { return "sps_ext"; }
+    if t == 19 { return "aux_slice"; }
+    return "unknown";
+}
+// Split an Annex B byte stream (00 00 01 / 00 00 00 01 start
+// codes) into NAL units, trailing zero bytes trimmed.
+fn h264_split_annex_b(data: &String) -> List<String> {
+    var starts: List<Int> = [];
+    var lens: List<Int> = [];
+    var i = 0;
+    while i + 3 <= data.len() {
+        if data.byte_at(i) == 0 && data.byte_at(i + 1) == 0
+            && data.byte_at(i + 2) == 1 {
+            starts.push(i);
+            lens.push(3);
+            i = i + 3;
+        } else if i + 4 <= data.len()
+            && data.byte_at(i) == 0 && data.byte_at(i + 1) == 0
+            && data.byte_at(i + 2) == 0
+            && data.byte_at(i + 3) == 1 {
+            starts.push(i);
+            lens.push(4);
+            i = i + 4;
+        } else {
+            i = i + 1;
+        }
+    }
+    var out: List<String> = [];
+    var k = 0;
+    while k < starts.len() {
+        let from = starts[k] + lens[k];
+        var to = data.len();
+        if k + 1 < starts.len() {
+            to = starts[k + 1];
+        }
+        while to > from && data.byte_at(to - 1) == 0 {
+            to = to - 1;
+        }
+        if to > from {
+            out.push(h264_byte_slice(data, from, to));
+        }
+        k = k + 1;
+    }
+    return out;
+}
+// Split one AVCC sample (length-prefixed NALs, as stored in
+// MP4) into NAL units. Returns an empty list on truncation.
+fn h264_split_avcc(sample: &String, length_size: Int)
+                   -> List<String> {
+    var out: List<String> = [];
+    var pos = 0;
+    var bad = length_size < 1 || length_size > 4;
+    while !bad && pos + length_size <= sample.len() {
+        var n = 0;
+        var i = 0;
+        while i < length_size {
+            n = n * 256 + sample.byte_at(pos + i);
+            i = i + 1;
+        }
+        pos = pos + length_size;
+        if n <= 0 || pos + n > sample.len() {
+            bad = true;
+        } else {
+            out.push(h264_byte_slice(sample, pos, pos + n));
+            pos = pos + n;
+        }
+    }
+    if bad || pos != sample.len() {
+        var empty: List<String> = [];
+        return empty;
+    }
+    return out;
+}
+
+// ----------------------------------------------------------------
+// Sequence parameter set.
+// ----------------------------------------------------------------
+
+struct H264Sps {
+    ok: Bool,
+    error: String,
+    profile_idc: Int,
+    constraint_flags: Int,
+    level_idc: Int,
+    id: Int,
+    chroma_format_idc: Int,
+    separate_colour_plane: Bool,
+    bit_depth_luma: Int,
+    bit_depth_chroma: Int,
+    log2_max_frame_num: Int,
+    pic_order_cnt_type: Int,
+    log2_max_pic_order_cnt_lsb: Int,
+    delta_pic_order_always_zero: Bool,
+    max_num_ref_frames: Int,
+    gaps_in_frame_num_allowed: Bool,
+    pic_width_in_mbs: Int,
+    pic_height_in_map_units: Int,
+    frame_mbs_only: Bool,
+    mb_adaptive_frame_field: Bool,
+    direct_8x8_inference: Bool,
+    crop_left: Int,
+    crop_right: Int,
+    crop_top: Int,
+    crop_bottom: Int,
+    width: Int,
+    height: Int,
+    vui_present: Bool,
+    sar_width: Int,
+    sar_height: Int,
+    video_full_range: Bool,
+    colour_primaries: Int,
+    transfer_characteristics: Int,
+    matrix_coefficients: Int,
+    num_units_in_tick: Int,
+    time_scale: Int,
+    fixed_frame_rate: Bool,
+    max_num_reorder_frames: Int,
+    max_dec_frame_buffering: Int
+}
+
+fn h264_sps_bad(error: &String) -> H264Sps {
+    return H264Sps {
+        ok: false, error: error.slice(0, error.len()),
+        profile_idc: 0, constraint_flags: 0, level_idc: 0,
+        id: 0, chroma_format_idc: 1,
+        separate_colour_plane: false, bit_depth_luma: 8,
+        bit_depth_chroma: 8, log2_max_frame_num: 4,
+        pic_order_cnt_type: 0, log2_max_pic_order_cnt_lsb: 4,
+        delta_pic_order_always_zero: false,
+        max_num_ref_frames: 0, gaps_in_frame_num_allowed: false,
+        pic_width_in_mbs: 0, pic_height_in_map_units: 0,
+        frame_mbs_only: true, mb_adaptive_frame_field: false,
+        direct_8x8_inference: false, crop_left: 0,
+        crop_right: 0, crop_top: 0, crop_bottom: 0,
+        width: 0, height: 0, vui_present: false,
+        sar_width: 0, sar_height: 0, video_full_range: false,
+        colour_primaries: 2, transfer_characteristics: 2,
+        matrix_coefficients: 2, num_units_in_tick: 0,
+        time_scale: 0, fixed_frame_rate: false,
+        max_num_reorder_frames: 0, max_dec_frame_buffering: 0
+    };
+}
+// Skip one scaling list of the given size (delta_scale se(v)
+// chain); values are not retained because the intra decoder
+// refuses streams with custom scaling matrices.
+fn h264_skip_scaling_list(b: &mut H264Bits, size: Int) -> Int {
+    var last_scale = 8;
+    var next_scale = 8;
+    var j = 0;
+    while j < size {
+        if next_scale != 0 {
+            let delta = h264_se(b);
+            next_scale = (last_scale + delta + 256) % 256;
+        }
+        if next_scale != 0 {
+            last_scale = next_scale;
+        }
+        j = j + 1;
+    }
+    return 0;
+}
+fn h264_skip_scaling_matrices(b: &mut H264Bits,
+                              chroma_format_idc: Int,
+                              transform_8x8: Bool) -> Int {
+    var count = 8;
+    if chroma_format_idc == 3 {
+        count = 12;
+    }
+    if !transform_8x8 {
+        count = 6;
+    }
+    var i = 0;
+    while i < count {
+        if h264_bit(b) == 1 {
+            if i < 6 {
+                h264_skip_scaling_list(b, 16);
+            } else {
+                h264_skip_scaling_list(b, 64);
+            }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+fn h264_skip_hrd(b: &mut H264Bits) -> Int {
+    let cpb_cnt = h264_ue(b) + 1;
+    h264_bits_read(b, 4);
+    h264_bits_read(b, 4);
+    var i = 0;
+    while i < cpb_cnt && i < 64 {
+        h264_ue(b);
+        h264_ue(b);
+        h264_bit(b);
+        i = i + 1;
+    }
+    h264_bits_read(b, 5);
+    h264_bits_read(b, 5);
+    h264_bits_read(b, 5);
+    h264_bits_read(b, 5);
+    return 0;
+}
+fn h264_parse_sps(nal: &String) -> H264Sps {
+    if h264_nal_type(nal) != 7 {
+        return h264_sps_bad(&"not an SPS NAL unit");
+    }
+    var s = h264_sps_bad(&"");
+    var b = h264_bits_new(&h264_nal_rbsp(nal));
+    s.profile_idc = h264_bits_read(&mut b, 8);
+    s.constraint_flags = h264_bits_read(&mut b, 8);
+    s.level_idc = h264_bits_read(&mut b, 8);
+    s.id = h264_ue(&mut b);
+    let p = s.profile_idc;
+    if p == 100 || p == 110 || p == 122 || p == 244
+        || p == 44 || p == 83 || p == 86 || p == 118
+        || p == 128 || p == 138 || p == 139 || p == 134
+        || p == 135 {
+        s.chroma_format_idc = h264_ue(&mut b);
+        if s.chroma_format_idc == 3 {
+            s.separate_colour_plane = h264_bit(&mut b) == 1;
+        }
+        s.bit_depth_luma = h264_ue(&mut b) + 8;
+        s.bit_depth_chroma = h264_ue(&mut b) + 8;
+        h264_bit(&mut b);
+        if h264_bit(&mut b) == 1 {
+            h264_skip_scaling_matrices(
+                &mut b, s.chroma_format_idc, true);
+        }
+    }
+    s.log2_max_frame_num = h264_ue(&mut b) + 4;
+    s.pic_order_cnt_type = h264_ue(&mut b);
+    if s.pic_order_cnt_type == 0 {
+        s.log2_max_pic_order_cnt_lsb = h264_ue(&mut b) + 4;
+    } else if s.pic_order_cnt_type == 1 {
+        s.delta_pic_order_always_zero = h264_bit(&mut b) == 1;
+        h264_se(&mut b);
+        h264_se(&mut b);
+        let cycle = h264_ue(&mut b);
+        var i = 0;
+        while i < cycle && i < 255 {
+            h264_se(&mut b);
+            i = i + 1;
+        }
+    }
+    s.max_num_ref_frames = h264_ue(&mut b);
+    s.gaps_in_frame_num_allowed = h264_bit(&mut b) == 1;
+    s.pic_width_in_mbs = h264_ue(&mut b) + 1;
+    s.pic_height_in_map_units = h264_ue(&mut b) + 1;
+    s.frame_mbs_only = h264_bit(&mut b) == 1;
+    if !s.frame_mbs_only {
+        s.mb_adaptive_frame_field = h264_bit(&mut b) == 1;
+    }
+    s.direct_8x8_inference = h264_bit(&mut b) == 1;
+    if h264_bit(&mut b) == 1 {
+        s.crop_left = h264_ue(&mut b);
+        s.crop_right = h264_ue(&mut b);
+        s.crop_top = h264_ue(&mut b);
+        s.crop_bottom = h264_ue(&mut b);
+    }
+    // Display size. Crop units for 4:2:0 are 2x2 luma samples
+    // (x2 vertically when interlaced); other chroma formats
+    // use their own units, approximated by the same factors
+    // the specification derives from SubWidthC/SubHeightC.
+    var sub_w = 1;
+    var sub_h = 1;
+    if s.chroma_format_idc == 1 {
+        sub_w = 2;
+        sub_h = 2;
+    } else if s.chroma_format_idc == 2 {
+        sub_w = 2;
+        sub_h = 1;
+    }
+    var crop_unit_x = sub_w;
+    var crop_unit_y = sub_h;
+    if s.chroma_format_idc == 0
+        || s.separate_colour_plane {
+        crop_unit_x = 1;
+        crop_unit_y = 1;
+    }
+    if !s.frame_mbs_only {
+        crop_unit_y = crop_unit_y * 2;
+    }
+    var frame_height_mbs = s.pic_height_in_map_units * 2;
+    if s.frame_mbs_only {
+        frame_height_mbs = s.pic_height_in_map_units;
+    }
+    s.width = s.pic_width_in_mbs * 16
+        - (s.crop_left + s.crop_right) * crop_unit_x;
+    s.height = frame_height_mbs * 16
+        - (s.crop_top + s.crop_bottom) * crop_unit_y;
+    s.vui_present = h264_bit(&mut b) == 1;
+    if s.vui_present {
+        if h264_bit(&mut b) == 1 {
+            let idc = h264_bits_read(&mut b, 8);
+            if idc == 255 {
+                s.sar_width = h264_bits_read(&mut b, 16);
+                s.sar_height = h264_bits_read(&mut b, 16);
+            } else {
+                // Table E-1 sample aspect ratios (common ids).
+                if idc == 1 { s.sar_width = 1; s.sar_height = 1; }
+                else if idc == 2 { s.sar_width = 12; s.sar_height = 11; }
+                else if idc == 3 { s.sar_width = 10; s.sar_height = 11; }
+                else if idc == 4 { s.sar_width = 16; s.sar_height = 11; }
+                else if idc == 5 { s.sar_width = 40; s.sar_height = 33; }
+                else if idc == 6 { s.sar_width = 24; s.sar_height = 11; }
+                else if idc == 7 { s.sar_width = 20; s.sar_height = 11; }
+                else if idc == 8 { s.sar_width = 32; s.sar_height = 11; }
+                else if idc == 9 { s.sar_width = 80; s.sar_height = 33; }
+                else if idc == 10 { s.sar_width = 18; s.sar_height = 11; }
+                else if idc == 11 { s.sar_width = 15; s.sar_height = 11; }
+                else if idc == 12 { s.sar_width = 64; s.sar_height = 33; }
+                else if idc == 13 { s.sar_width = 160; s.sar_height = 99; }
+                else if idc == 14 { s.sar_width = 4; s.sar_height = 3; }
+                else if idc == 15 { s.sar_width = 3; s.sar_height = 2; }
+                else if idc == 16 { s.sar_width = 2; s.sar_height = 1; }
+            }
+        }
+        if h264_bit(&mut b) == 1 {
+            h264_bit(&mut b);
+        }
+        if h264_bit(&mut b) == 1 {
+            h264_bits_read(&mut b, 3);
+            s.video_full_range = h264_bit(&mut b) == 1;
+            if h264_bit(&mut b) == 1 {
+                s.colour_primaries = h264_bits_read(&mut b, 8);
+                s.transfer_characteristics
+                    = h264_bits_read(&mut b, 8);
+                s.matrix_coefficients
+                    = h264_bits_read(&mut b, 8);
+            }
+        }
+        if h264_bit(&mut b) == 1 {
+            h264_ue(&mut b);
+            h264_ue(&mut b);
+        }
+        if h264_bit(&mut b) == 1 {
+            s.num_units_in_tick = h264_bits_read(&mut b, 32);
+            s.time_scale = h264_bits_read(&mut b, 32);
+            s.fixed_frame_rate = h264_bit(&mut b) == 1;
+        }
+        let nal_hrd = h264_bit(&mut b) == 1;
+        if nal_hrd {
+            h264_skip_hrd(&mut b);
+        }
+        let vcl_hrd = h264_bit(&mut b) == 1;
+        if vcl_hrd {
+            h264_skip_hrd(&mut b);
+        }
+        if nal_hrd || vcl_hrd {
+            h264_bit(&mut b);
+        }
+        h264_bit(&mut b);
+        if h264_bit(&mut b) == 1 {
+            h264_bit(&mut b);
+            h264_ue(&mut b);
+            h264_ue(&mut b);
+            h264_ue(&mut b);
+            h264_ue(&mut b);
+            s.max_num_reorder_frames = h264_ue(&mut b);
+            s.max_dec_frame_buffering = h264_ue(&mut b);
+        }
+    }
+    if b.error {
+        return h264_sps_bad(&"truncated SPS");
+    }
+    s.ok = true;
+    return s;
+}
+fn h264_profile_name(profile_idc: Int) -> String {
+    if profile_idc == 66 { return "Baseline"; }
+    if profile_idc == 77 { return "Main"; }
+    if profile_idc == 88 { return "Extended"; }
+    if profile_idc == 100 { return "High"; }
+    if profile_idc == 110 { return "High 10"; }
+    if profile_idc == 122 { return "High 4:2:2"; }
+    if profile_idc == 244 { return "High 4:4:4 Predictive"; }
+    if profile_idc == 44 { return "CAVLC 4:4:4 Intra"; }
+    return "unknown";
+}
+// Frames per second x1000 from VUI timing (0 when absent).
+// time_scale / (2 * num_units_in_tick) per the specification.
+fn h264_sps_fps_milli(s: &H264Sps) -> Int {
+    if s.num_units_in_tick <= 0 || s.time_scale <= 0 {
+        return 0;
+    }
+    return s.time_scale * 1000 / (2 * s.num_units_in_tick);
+}
+
+// ----------------------------------------------------------------
+// Picture parameter set.
+// ----------------------------------------------------------------
+
+struct H264Pps {
+    ok: Bool,
+    error: String,
+    id: Int,
+    sps_id: Int,
+    cabac: Bool,
+    bottom_field_pic_order_in_frame_present: Bool,
+    num_slice_groups: Int,
+    slice_group_map_type: Int,
+    slice_group_change_rate: Int,
+    num_ref_idx_l0_default_active: Int,
+    num_ref_idx_l1_default_active: Int,
+    weighted_pred: Bool,
+    weighted_bipred_idc: Int,
+    pic_init_qp: Int,
+    pic_init_qs: Int,
+    chroma_qp_index_offset: Int,
+    deblocking_filter_control_present: Bool,
+    constrained_intra_pred: Bool,
+    redundant_pic_cnt_present: Bool,
+    transform_8x8_mode: Bool,
+    pic_scaling_matrix_present: Bool,
+    second_chroma_qp_index_offset: Int
+}
+
+fn h264_pps_bad(error: &String) -> H264Pps {
+    return H264Pps {
+        ok: false, error: error.slice(0, error.len()),
+        id: 0, sps_id: 0, cabac: false,
+        bottom_field_pic_order_in_frame_present: false,
+        num_slice_groups: 1, slice_group_map_type: 0,
+        slice_group_change_rate: 0,
+        num_ref_idx_l0_default_active: 1,
+        num_ref_idx_l1_default_active: 1,
+        weighted_pred: false, weighted_bipred_idc: 0,
+        pic_init_qp: 26, pic_init_qs: 26,
+        chroma_qp_index_offset: 0,
+        deblocking_filter_control_present: false,
+        constrained_intra_pred: false,
+        redundant_pic_cnt_present: false,
+        transform_8x8_mode: false,
+        pic_scaling_matrix_present: false,
+        second_chroma_qp_index_offset: 0
+    };
+}
+fn h264_parse_pps(nal: &String, sps: &H264Sps) -> H264Pps {
+    if h264_nal_type(nal) != 8 {
+        return h264_pps_bad(&"not a PPS NAL unit");
+    }
+    var p = h264_pps_bad(&"");
+    var b = h264_bits_new(&h264_nal_rbsp(nal));
+    p.id = h264_ue(&mut b);
+    p.sps_id = h264_ue(&mut b);
+    p.cabac = h264_bit(&mut b) == 1;
+    p.bottom_field_pic_order_in_frame_present
+        = h264_bit(&mut b) == 1;
+    p.num_slice_groups = h264_ue(&mut b) + 1;
+    if p.num_slice_groups > 1 {
+        p.slice_group_map_type = h264_ue(&mut b);
+        if p.slice_group_map_type == 0 {
+            var i = 0;
+            while i < p.num_slice_groups && i < 64 {
+                h264_ue(&mut b);
+                i = i + 1;
+            }
+        } else if p.slice_group_map_type == 2 {
+            var i = 0;
+            while i + 1 < p.num_slice_groups && i < 64 {
+                h264_ue(&mut b);
+                h264_ue(&mut b);
+                i = i + 1;
+            }
+        } else if p.slice_group_map_type == 3
+            || p.slice_group_map_type == 4
+            || p.slice_group_map_type == 5 {
+            h264_bit(&mut b);
+            p.slice_group_change_rate = h264_ue(&mut b) + 1;
+        } else if p.slice_group_map_type == 6 {
+            let pic_size = h264_ue(&mut b) + 1;
+            var bits = 0;
+            var v = p.num_slice_groups - 1;
+            while v > 0 {
+                bits = bits + 1;
+                v = v / 2;
+            }
+            var i = 0;
+            while i < pic_size && i < 100000 {
+                h264_bits_read(&mut b, bits);
+                i = i + 1;
+            }
+        }
+    }
+    p.num_ref_idx_l0_default_active = h264_ue(&mut b) + 1;
+    p.num_ref_idx_l1_default_active = h264_ue(&mut b) + 1;
+    p.weighted_pred = h264_bit(&mut b) == 1;
+    p.weighted_bipred_idc = h264_bits_read(&mut b, 2);
+    p.pic_init_qp = h264_se(&mut b) + 26;
+    p.pic_init_qs = h264_se(&mut b) + 26;
+    p.chroma_qp_index_offset = h264_se(&mut b);
+    p.deblocking_filter_control_present
+        = h264_bit(&mut b) == 1;
+    p.constrained_intra_pred = h264_bit(&mut b) == 1;
+    p.redundant_pic_cnt_present = h264_bit(&mut b) == 1;
+    p.second_chroma_qp_index_offset
+        = p.chroma_qp_index_offset;
+    if h264_more_rbsp(&b) {
+        p.transform_8x8_mode = h264_bit(&mut b) == 1;
+        p.pic_scaling_matrix_present = h264_bit(&mut b) == 1;
+        if p.pic_scaling_matrix_present {
+            h264_skip_scaling_matrices(
+                &mut b, sps.chroma_format_idc,
+                p.transform_8x8_mode);
+        }
+        p.second_chroma_qp_index_offset = h264_se(&mut b);
+    }
+    if b.error {
+        return h264_pps_bad(&"truncated PPS");
+    }
+    p.ok = true;
+    return p;
+}
+
+// ----------------------------------------------------------------
+// Slice header (all slice types; macroblock layer is separate).
+// ----------------------------------------------------------------
+
+struct H264SliceHeader {
+    ok: Bool,
+    error: String,
+    nal_type: Int,
+    nal_ref_idc: Int,
+    first_mb_in_slice: Int,
+    slice_type: Int,
+    slice_type_mod5: Int,
+    pps_id: Int,
+    frame_num: Int,
+    field_pic: Bool,
+    bottom_field: Bool,
+    idr_pic_id: Int,
+    pic_order_cnt_lsb: Int,
+    delta_pic_order_cnt0: Int,
+    delta_pic_order_cnt1: Int,
+    redundant_pic_cnt: Int,
+    direct_spatial_mv_pred: Bool,
+    num_ref_idx_l0_active: Int,
+    num_ref_idx_l1_active: Int,
+    ref_list_modifications: Int,
+    cabac_init_idc: Int,
+    slice_qp: Int,
+    disable_deblocking_filter_idc: Int,
+    slice_alpha_c0_offset: Int,
+    slice_beta_offset: Int,
+    header_bits: Int,
+    mb_data_bit_offset: Int
+}
+
+fn h264_slice_bad(error: &String) -> H264SliceHeader {
+    return H264SliceHeader {
+        ok: false, error: error.slice(0, error.len()),
+        nal_type: 0, nal_ref_idc: 0, first_mb_in_slice: 0,
+        slice_type: 0, slice_type_mod5: 0, pps_id: 0,
+        frame_num: 0, field_pic: false, bottom_field: false,
+        idr_pic_id: 0 - 1, pic_order_cnt_lsb: 0,
+        delta_pic_order_cnt0: 0, delta_pic_order_cnt1: 0,
+        redundant_pic_cnt: 0, direct_spatial_mv_pred: false,
+        num_ref_idx_l0_active: 0, num_ref_idx_l1_active: 0,
+        ref_list_modifications: 0, cabac_init_idc: 0,
+        slice_qp: 26, disable_deblocking_filter_idc: 0,
+        slice_alpha_c0_offset: 0, slice_beta_offset: 0,
+        header_bits: 0, mb_data_bit_offset: 0
+    };
+}
+fn h264_slice_type_name(mod5: Int) -> String {
+    if mod5 == 0 { return "P"; }
+    if mod5 == 1 { return "B"; }
+    if mod5 == 2 { return "I"; }
+    if mod5 == 3 { return "SP"; }
+    return "SI";
+}
+// Parse a slice header and leave the bit reader positioned at
+// the macroblock layer (after CABAC alignment when CABAC).
+// The reader is over the RBSP of the slice NAL unit.
+fn h264_parse_slice_header_bits(b: &mut H264Bits,
+                                nal_type: Int,
+                                nal_ref_idc: Int,
+                                sps: &H264Sps,
+                                pps: &H264Pps)
+                                -> H264SliceHeader {
+    var h = h264_slice_bad(&"");
+    h.nal_type = nal_type;
+    h.nal_ref_idc = nal_ref_idc;
+    h.first_mb_in_slice = h264_ue(b);
+    h.slice_type = h264_ue(b);
+    h.slice_type_mod5 = h.slice_type % 5;
+    h.pps_id = h264_ue(b);
+    if sps.separate_colour_plane {
+        h264_bits_read(b, 2);
+    }
+    h.frame_num = h264_bits_read(b, sps.log2_max_frame_num);
+    if !sps.frame_mbs_only {
+        h.field_pic = h264_bit(b) == 1;
+        if h.field_pic {
+            h.bottom_field = h264_bit(b) == 1;
+        }
+    }
+    if nal_type == 5 {
+        h.idr_pic_id = h264_ue(b);
+    }
+    if sps.pic_order_cnt_type == 0 {
+        h.pic_order_cnt_lsb = h264_bits_read(
+            b, sps.log2_max_pic_order_cnt_lsb);
+        if pps.bottom_field_pic_order_in_frame_present
+            && !h.field_pic {
+            h.delta_pic_order_cnt0 = h264_se(b);
+        }
+    }
+    if sps.pic_order_cnt_type == 1
+        && !sps.delta_pic_order_always_zero {
+        h.delta_pic_order_cnt0 = h264_se(b);
+        if pps.bottom_field_pic_order_in_frame_present
+            && !h.field_pic {
+            h.delta_pic_order_cnt1 = h264_se(b);
+        }
+    }
+    if pps.redundant_pic_cnt_present {
+        h.redundant_pic_cnt = h264_ue(b);
+    }
+    if h.slice_type_mod5 == 1 {
+        h.direct_spatial_mv_pred = h264_bit(b) == 1;
+    }
+    h.num_ref_idx_l0_active
+        = pps.num_ref_idx_l0_default_active;
+    h.num_ref_idx_l1_active
+        = pps.num_ref_idx_l1_default_active;
+    if h.slice_type_mod5 == 0 || h.slice_type_mod5 == 3
+        || h.slice_type_mod5 == 1 {
+        if h264_bit(b) == 1 {
+            h.num_ref_idx_l0_active = h264_ue(b) + 1;
+            if h.slice_type_mod5 == 1 {
+                h.num_ref_idx_l1_active = h264_ue(b) + 1;
+            }
+        }
+    }
+    // ref_pic_list_modification
+    if h.slice_type_mod5 != 2 && h.slice_type_mod5 != 4 {
+        var lists = 1;
+        if h.slice_type_mod5 == 1 {
+            lists = 2;
+        }
+        var li = 0;
+        while li < lists {
+            if h264_bit(b) == 1 {
+                var steps = 0;
+                var done = false;
+                while !done && steps < 64 {
+                    let idc = h264_ue(b);
+                    if idc == 3 {
+                        done = true;
+                    } else {
+                        h.ref_list_modifications
+                            = h.ref_list_modifications + 1;
+                        if idc == 0 || idc == 1 {
+                            h264_ue(b);
+                        } else if idc == 2 {
+                            h264_ue(b);
+                        } else {
+                            b.error = true;
+                            done = true;
+                        }
+                    }
+                    steps = steps + 1;
+                }
+            }
+            li = li + 1;
+        }
+    }
+    // pred_weight_table
+    if (pps.weighted_pred
+            && (h.slice_type_mod5 == 0
+                || h.slice_type_mod5 == 3))
+        || (pps.weighted_bipred_idc == 1
+            && h.slice_type_mod5 == 1) {
+        h264_ue(b);
+        if sps.chroma_format_idc != 0 {
+            h264_ue(b);
+        }
+        var lists2 = 1;
+        if h.slice_type_mod5 == 1 {
+            lists2 = 2;
+        }
+        var li2 = 0;
+        while li2 < lists2 {
+            var count = h.num_ref_idx_l0_active;
+            if li2 == 1 {
+                count = h.num_ref_idx_l1_active;
+            }
+            var i = 0;
+            while i < count && i < 64 {
+                if h264_bit(b) == 1 {
+                    h264_se(b);
+                    h264_se(b);
+                }
+                if sps.chroma_format_idc != 0 {
+                    if h264_bit(b) == 1 {
+                        h264_se(b);
+                        h264_se(b);
+                        h264_se(b);
+                        h264_se(b);
+                    }
+                }
+                i = i + 1;
+            }
+            li2 = li2 + 1;
+        }
+    }
+    // dec_ref_pic_marking
+    if nal_ref_idc != 0 {
+        if nal_type == 5 {
+            h264_bit(b);
+            h264_bit(b);
+        } else {
+            if h264_bit(b) == 1 {
+                var steps2 = 0;
+                var done2 = false;
+                while !done2 && steps2 < 64 {
+                    let mmco = h264_ue(b);
+                    if mmco == 0 {
+                        done2 = true;
+                    } else if mmco == 1 || mmco == 3 {
+                        h264_ue(b);
+                        if mmco == 3 {
+                            h264_ue(b);
+                        }
+                    } else if mmco == 2 || mmco == 6 {
+                        h264_ue(b);
+                    } else if mmco == 4 {
+                        h264_ue(b);
+                    }
+                    steps2 = steps2 + 1;
+                }
+            }
+        }
+    }
+    if pps.cabac && h.slice_type_mod5 != 2
+        && h.slice_type_mod5 != 4 {
+        h.cabac_init_idc = h264_ue(b);
+    }
+    h.slice_qp = pps.pic_init_qp + h264_se(b);
+    if h.slice_type_mod5 == 3 || h.slice_type_mod5 == 4 {
+        if h.slice_type_mod5 == 3 {
+            h264_bit(b);
+        }
+        h264_se(b);
+    }
+    if pps.deblocking_filter_control_present {
+        h.disable_deblocking_filter_idc = h264_ue(b);
+        if h.disable_deblocking_filter_idc != 1 {
+            h.slice_alpha_c0_offset = h264_se(b) * 2;
+            h.slice_beta_offset = h264_se(b) * 2;
+        }
+    }
+    if pps.num_slice_groups > 1
+        && pps.slice_group_map_type >= 3
+        && pps.slice_group_map_type <= 5 {
+        // slice_group_change_cycle: u(v) with v derived from
+        // picture size and change rate.
+        let pic_size = sps.pic_width_in_mbs
+            * sps.pic_height_in_map_units;
+        var v = 0;
+        var covered = pps.slice_group_change_rate;
+        while covered < pic_size && v < 31 {
+            v = v + 1;
+            covered = covered * 2;
+        }
+        h264_bits_read(b, v);
+    }
+    h.header_bits = b.pos;
+    if pps.cabac {
+        // cabac_alignment_one_bit padding to byte boundary.
+        while b.pos % 8 != 0 {
+            h264_bit(b);
+        }
+    }
+    h.mb_data_bit_offset = b.pos;
+    if b.error {
+        h.ok = false;
+        h.error = "truncated slice header";
+    } else {
+        h.ok = true;
+    }
+    return h;
+}
+fn h264_parse_slice_header(nal: &String, sps: &H264Sps,
+                           pps: &H264Pps)
+                           -> H264SliceHeader {
+    let t = h264_nal_type(nal);
+    if t != 1 && t != 5 {
+        return h264_slice_bad(&"not a slice NAL unit");
+    }
+    var b = h264_bits_new(&h264_nal_rbsp(nal));
+    return h264_parse_slice_header_bits(
+        &mut b, t, h264_nal_ref_idc(nal), sps, pps);
+}
+
+// ----------------------------------------------------------------
+// ISO-BMFF (MP4/MOV) video-track demux: avcC + sample table.
+// ----------------------------------------------------------------
+
+struct H264Mp4Track {
+    ok: Bool,
+    error: String,
+    nal_length_size: Int,
+    sps_list: List<String>,
+    pps_list: List<String>,
+    sample_offsets: List<Int>,
+    sample_sizes: List<Int>,
+    keyframe_samples: List<Int>,
+    timescale: Int,
+    duration: Int,
+    width: Int,
+    height: Int
+}
+
+fn h264_mp4_bad(error: &String) -> H264Mp4Track {
+    var empty_s: List<String> = [];
+    var empty_s2: List<String> = [];
+    var empty_i: List<Int> = [];
+    var empty_i2: List<Int> = [];
+    var empty_i3: List<Int> = [];
+    return H264Mp4Track {
+        ok: false, error: error.slice(0, error.len()),
+        nal_length_size: 4, sps_list: empty_s,
+        pps_list: empty_s2, sample_offsets: empty_i,
+        sample_sizes: empty_i2, keyframe_samples: empty_i3,
+        timescale: 0, duration: 0, width: 0, height: 0
+    };
+}
+fn h264_u32be(data: &String, at: Int) -> Int {
+    if at < 0 || at + 4 > data.len() {
+        return 0;
+    }
+    return data.byte_at(at) * 16777216
+        + data.byte_at(at + 1) * 65536
+        + data.byte_at(at + 2) * 256
+        + data.byte_at(at + 3);
+}
+fn h264_u16be(data: &String, at: Int) -> Int {
+    if at < 0 || at + 2 > data.len() {
+        return 0;
+    }
+    return data.byte_at(at) * 256 + data.byte_at(at + 1);
+}
+fn h264_box_tag(data: &String, at: Int) -> String {
+    if at < 0 || at + 4 > data.len() {
+        return "";
+    }
+    return data.slice(at, at + 4);
+}
+// Mutable walker state for one trak.
+struct H264Mp4Walk {
+    in_video_trak: Bool,
+    track_kind: Int,
+    nal_length_size: Int,
+    sps_list: List<String>,
+    pps_list: List<String>,
+    sizes: List<Int>,
+    chunk_offsets: List<Int>,
+    stsc_first: List<Int>,
+    stsc_per_chunk: List<Int>,
+    keyframes: List<Int>,
+    timescale: Int,
+    duration: Int,
+    width: Int,
+    height: Int,
+    error: String
+}
+fn h264_mp4_walk_new() -> H264Mp4Walk {
+    var a: List<String> = [];
+    var b: List<String> = [];
+    var c: List<Int> = [];
+    var d: List<Int> = [];
+    var e: List<Int> = [];
+    var f: List<Int> = [];
+    var g: List<Int> = [];
+    return H264Mp4Walk {
+        in_video_trak: false, track_kind: 0,
+        nal_length_size: 4, sps_list: a, pps_list: b,
+        sizes: c, chunk_offsets: d, stsc_first: e,
+        stsc_per_chunk: f, keyframes: g,
+        timescale: 0, duration: 0, width: 0, height: 0,
+        error: ""
+    };
+}
+fn h264_mp4_is_container(tag: &String) -> Bool {
+    return tag == "moov" || tag == "trak" || tag == "mdia"
+        || tag == "minf" || tag == "stbl" || tag == "edts"
+        || tag == "dinf" || tag == "udta";
+}
+// Parse avcC body: SPS/PPS lists and NAL length size.
+fn h264_mp4_parse_avcc(data: &String, body: Int, end: Int,
+                       w: &mut H264Mp4Walk) -> Int {
+    if body + 7 > end {
+        w.error = "truncated avcC";
+        return 0;
+    }
+    w.nal_length_size = (data.byte_at(body + 4) & 3) + 1;
+    var pos = body + 5;
+    let num_sps = data.byte_at(pos) & 31;
+    pos = pos + 1;
+    var i = 0;
+    while i < num_sps {
+        if pos + 2 > end {
+            w.error = "truncated avcC SPS";
+            return 0;
+        }
+        let n = h264_u16be(data, pos);
+        pos = pos + 2;
+        if pos + n > end {
+            w.error = "truncated avcC SPS";
+            return 0;
+        }
+        w.sps_list.push(h264_byte_slice(data, pos, pos + n));
+        pos = pos + n;
+        i = i + 1;
+    }
+    if pos >= end {
+        w.error = "truncated avcC PPS count";
+        return 0;
+    }
+    let num_pps = data.byte_at(pos);
+    pos = pos + 1;
+    i = 0;
+    while i < num_pps {
+        if pos + 2 > end {
+            w.error = "truncated avcC PPS";
+            return 0;
+        }
+        let n = h264_u16be(data, pos);
+        pos = pos + 2;
+        if pos + n > end {
+            w.error = "truncated avcC PPS";
+            return 0;
+        }
+        w.pps_list.push(h264_byte_slice(data, pos, pos + n));
+        pos = pos + n;
+        i = i + 1;
+    }
+    return 1;
+}
+// Find avcC inside an avc1 sample entry (fixed 78-byte visual
+// sample entry header, then child boxes).
+fn h264_mp4_find_avcc(data: &String, body: Int, end: Int,
+                      w: &mut H264Mp4Walk) -> Int {
+    var pos = body + 78;
+    while pos + 8 <= end {
+        var size = h264_u32be(data, pos);
+        let tag = h264_box_tag(data, pos + 4);
+        var header = 8;
+        if size == 1 {
+            size = h264_u32be(data, pos + 12);
+            header = 16;
+        } else if size == 0 {
+            size = end - pos;
+        }
+        if size < header || pos + size > end {
+            return 0;
+        }
+        if tag == "avcC" {
+            return h264_mp4_parse_avcc(
+                data, pos + header, pos + size, w);
+        }
+        pos = pos + size;
+    }
+    return 0;
+}
+fn h264_mp4_walk(data: &String, w: &mut H264Mp4Walk,
+                 start: Int, end: Int, depth: Int) -> Int {
+    if depth > 8 {
+        w.error = "box nesting too deep";
+        return 0;
+    }
+    var pos = start;
+    while pos + 8 <= end && pos + 8 <= data.len() {
+        var size = h264_u32be(data, pos);
+        let tag = h264_box_tag(data, pos + 4);
+        var header = 8;
+        if size == 1 {
+            if pos + 16 > data.len() {
+                w.error = "truncated largesize box";
+                return 0;
+            }
+            let hi = h264_u32be(data, pos + 8);
+            let lo = h264_u32be(data, pos + 12);
+            if hi != 0 {
+                w.error = "box larger than 4 GiB unsupported";
+                return 0;
+            }
+            size = lo;
+            header = 16;
+        } else if size == 0 {
+            size = end - pos;
+        }
+        if size < header || pos + size > end
+            || pos + size > data.len() {
+            w.error = "box out of bounds: " + tag;
+            return 0;
+        }
+        let body = pos + header;
+        let body_end = pos + size;
+        if tag == "trak" {
+            // Fresh per-track state; keep the first video
+            // track that carries an avcC.
+            let keep = w.sps_list.len() > 0;
+            if !keep {
+                var e1: List<Int> = [];
+                var e2: List<Int> = [];
+                var e3: List<Int> = [];
+                var e4: List<Int> = [];
+                var e5: List<Int> = [];
+                w.track_kind = 0;
+                w.sizes = e1;
+                w.chunk_offsets = e2;
+                w.stsc_first = e3;
+                w.stsc_per_chunk = e4;
+                w.keyframes = e5;
+            }
+            let saved_timescale = w.timescale;
+            let saved_duration = w.duration;
+            let saved_width = w.width;
+            let saved_height = w.height;
+            let saved_kind = w.track_kind;
+            let sps_before = w.sps_list.len();
+            h264_mp4_walk(data, w, body, body_end, depth + 1);
+            if w.error.len() > 0 {
+                return 0;
+            }
+            if w.sps_list.len() == sps_before {
+                // Not the H.264 video track: its mdhd/tkhd
+                // must not overwrite the video track's.
+                w.timescale = saved_timescale;
+                w.duration = saved_duration;
+                w.width = saved_width;
+                w.height = saved_height;
+                w.track_kind = saved_kind;
+            }
+        } else if h264_mp4_is_container(&tag) {
+            h264_mp4_walk(data, w, body, body_end, depth + 1);
+            if w.error.len() > 0 {
+                return 0;
+            }
+        } else if tag == "hdlr" && body + 12 <= body_end {
+            let handler = h264_box_tag(data, body + 8);
+            if handler == "vide" {
+                w.track_kind = 1;
+            } else if handler == "soun" {
+                w.track_kind = 2;
+            }
+        } else if tag == "tkhd" && body_end - body >= 8 {
+            let tw = h264_u32be(data, body_end - 8) / 65536;
+            let th = h264_u32be(data, body_end - 4) / 65536;
+            if tw > w.width {
+                w.width = tw;
+            }
+            if th > w.height {
+                w.height = th;
+            }
+        } else if tag == "mdhd" && body + 4 <= body_end {
+            let version = data.byte_at(body);
+            if version == 1 && body + 32 <= body_end {
+                w.timescale = h264_u32be(data, body + 20);
+                w.duration = h264_u32be(data, body + 28);
+            } else if body + 20 <= body_end {
+                w.timescale = h264_u32be(data, body + 12);
+                w.duration = h264_u32be(data, body + 16);
+            }
+        } else if tag == "stsd" && body + 16 <= body_end {
+            let format = h264_box_tag(data, body + 12);
+            if format == "avc1" || format == "avc3" {
+                let entry_size = h264_u32be(data, body + 8);
+                var entry_end = body + 8 + entry_size;
+                if entry_end > body_end {
+                    entry_end = body_end;
+                }
+                h264_mp4_find_avcc(
+                    data, body + 16, entry_end, w);
+            }
+        } else if tag == "stsz" && body + 12 <= body_end
+            && w.track_kind == 1 {
+            let sample_size = h264_u32be(data, body + 4);
+            let count = h264_u32be(data, body + 8);
+            var i = 0;
+            while i < count && i < 1000000 {
+                if sample_size != 0 {
+                    w.sizes.push(sample_size);
+                } else {
+                    w.sizes.push(
+                        h264_u32be(data, body + 12 + i * 4));
+                }
+                i = i + 1;
+            }
+        } else if (tag == "stco" || tag == "co64")
+            && body + 8 <= body_end && w.track_kind == 1 {
+            let count = h264_u32be(data, body + 4);
+            var i = 0;
+            while i < count && i < 1000000 {
+                if tag == "stco" {
+                    w.chunk_offsets.push(
+                        h264_u32be(data, body + 8 + i * 4));
+                } else {
+                    let hi = h264_u32be(
+                        data, body + 8 + i * 8);
+                    let lo = h264_u32be(
+                        data, body + 12 + i * 8);
+                    if hi != 0 {
+                        w.error
+                            = "chunk offset over 4 GiB";
+                        return 0;
+                    }
+                    w.chunk_offsets.push(lo);
+                }
+                i = i + 1;
+            }
+        } else if tag == "stsc" && body + 8 <= body_end
+            && w.track_kind == 1 {
+            let count = h264_u32be(data, body + 4);
+            var i = 0;
+            while i < count && i < 100000 {
+                w.stsc_first.push(
+                    h264_u32be(data, body + 8 + i * 12));
+                w.stsc_per_chunk.push(
+                    h264_u32be(data, body + 12 + i * 12));
+                i = i + 1;
+            }
+        } else if tag == "stss" && body + 8 <= body_end
+            && w.track_kind == 1 {
+            let count = h264_u32be(data, body + 4);
+            var i = 0;
+            while i < count && i < 1000000 {
+                w.keyframes.push(
+                    h264_u32be(data, body + 8 + i * 4));
+                i = i + 1;
+            }
+        }
+        pos = pos + size;
+    }
+    return 1;
+}
+// Demux the (first) H.264 video track of an MP4/MOV file:
+// parameter sets from avcC and exact sample offsets/sizes
+// from the sample table. Sample bytes stay in the caller's
+// file string; use h264_mp4_sample() to extract one.
+fn h264_mp4_demux(data: &String) -> H264Mp4Track {
+    if data.len() < 8
+        || h264_box_tag(data, 4) != "ftyp" {
+        return h264_mp4_bad(&"missing ftyp box");
+    }
+    var w = h264_mp4_walk_new();
+    h264_mp4_walk(data, &mut w, 0, data.len(), 0);
+    if w.error.len() > 0 {
+        return h264_mp4_bad(&w.error);
+    }
+    if w.sps_list.len() == 0 {
+        return h264_mp4_bad(
+            &"no avcC (H.264 video track) found");
+    }
+    if w.sizes.len() == 0 || w.chunk_offsets.len() == 0
+        || w.stsc_first.len() == 0 {
+        return h264_mp4_bad(&"incomplete sample table");
+    }
+    // Expand chunk/sample mapping into per-sample offsets.
+    var offsets: List<Int> = [];
+    var sample = 0;
+    var chunk = 0;
+    while chunk < w.chunk_offsets.len()
+        && sample < w.sizes.len() {
+        var per_chunk = w.stsc_per_chunk[0];
+        var e = 0;
+        while e < w.stsc_first.len() {
+            if w.stsc_first[e] <= chunk + 1 {
+                per_chunk = w.stsc_per_chunk[e];
+            }
+            e = e + 1;
+        }
+        var at = w.chunk_offsets[chunk];
+        var s = 0;
+        while s < per_chunk && sample < w.sizes.len() {
+            offsets.push(at);
+            at = at + w.sizes[sample];
+            sample = sample + 1;
+            s = s + 1;
+        }
+        chunk = chunk + 1;
+    }
+    if offsets.len() != w.sizes.len() {
+        return h264_mp4_bad(
+            &"sample table does not cover all samples");
+    }
+    var i = 0;
+    while i < offsets.len() {
+        if offsets[i] < 0
+            || offsets[i] + w.sizes[i] > data.len() {
+            return h264_mp4_bad(
+                &"sample outside file bounds");
+        }
+        i = i + 1;
+    }
+    return H264Mp4Track {
+        ok: true, error: "",
+        nal_length_size: w.nal_length_size,
+        sps_list: h264_copy_strings(&w.sps_list),
+        pps_list: h264_copy_strings(&w.pps_list),
+        sample_offsets: offsets,
+        sample_sizes: h264_copy_ints(&w.sizes),
+        keyframe_samples: h264_copy_ints(&w.keyframes),
+        timescale: w.timescale,
+        duration: w.duration,
+        width: w.width,
+        height: w.height
+    };
+}
+fn h264_mp4_sample_count(t: &H264Mp4Track) -> Int {
+    return t.sample_sizes.len();
+}
+fn h264_mp4_sample(data: &String, t: &H264Mp4Track,
+                   index: Int) -> String {
+    if index < 0 || index >= t.sample_sizes.len() {
+        return "";
+    }
+    return h264_byte_slice(
+        data, t.sample_offsets[index],
+        t.sample_offsets[index] + t.sample_sizes[index]);
+}
+fn h264_mp4_sample_is_keyframe(t: &H264Mp4Track,
+                               index: Int) -> Bool {
+    if t.keyframe_samples.len() == 0 {
+        return true;
+    }
+    var i = 0;
+    while i < t.keyframe_samples.len() {
+        if t.keyframe_samples[i] == index + 1 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// ----------------------------------------------------------------
+// CAVLC residual decoding (ITU-T H.264 Tables 9-5, 9-7..9-10
+// and the me(v) coded-block-pattern Table 9-4). Table entries
+// are quads; coeff_token: code, length, TotalCoeff,
+// TrailingOnes. total_zeros / run_before: key, code, length,
+// value.
+// ----------------------------------------------------------------
+
+fn h264_tab_coeff_token_0() -> List<Int> {
+    return [
+        1, 1, 0, 0, 5, 6, 1, 0, 1, 2, 1, 1,
+        7, 8, 2, 0, 4, 6, 2, 1, 1, 3, 2, 2,
+        7, 9, 3, 0, 6, 8, 3, 1, 5, 7, 3, 2,
+        3, 5, 3, 3, 7, 10, 4, 0, 6, 9, 4, 1,
+        5, 8, 4, 2, 3, 6, 4, 3, 7, 11, 5, 0,
+        6, 10, 5, 1, 5, 9, 5, 2, 4, 7, 5, 3,
+        15, 13, 6, 0, 6, 11, 6, 1, 5, 10, 6, 2,
+        4, 8, 6, 3, 11, 13, 7, 0, 14, 13, 7, 1,
+        5, 11, 7, 2, 4, 9, 7, 3, 8, 13, 8, 0,
+        10, 13, 8, 1, 13, 13, 8, 2, 4, 10, 8, 3,
+        15, 14, 9, 0, 14, 14, 9, 1, 9, 13, 9, 2,
+        4, 11, 9, 3, 11, 14, 10, 0, 10, 14, 10, 1,
+        13, 14, 10, 2, 12, 13, 10, 3, 15, 15, 11, 0,
+        14, 15, 11, 1, 9, 14, 11, 2, 12, 14, 11, 3,
+        11, 15, 12, 0, 10, 15, 12, 1, 13, 15, 12, 2,
+        8, 14, 12, 3, 15, 16, 13, 0, 1, 15, 13, 1,
+        9, 15, 13, 2, 12, 15, 13, 3, 11, 16, 14, 0,
+        14, 16, 14, 1, 13, 16, 14, 2, 8, 15, 14, 3,
+        7, 16, 15, 0, 10, 16, 15, 1, 9, 16, 15, 2,
+        12, 16, 15, 3, 4, 16, 16, 0, 6, 16, 16, 1,
+        5, 16, 16, 2, 8, 16, 16, 3
+    ];
+}
+fn h264_tab_coeff_token_1() -> List<Int> {
+    return [
+        3, 2, 0, 0, 11, 6, 1, 0, 2, 2, 1, 1,
+        7, 6, 2, 0, 7, 5, 2, 1, 3, 3, 2, 2,
+        7, 7, 3, 0, 10, 6, 3, 1, 9, 6, 3, 2,
+        5, 4, 3, 3, 7, 8, 4, 0, 6, 6, 4, 1,
+        5, 6, 4, 2, 4, 4, 4, 3, 4, 8, 5, 0,
+        6, 7, 5, 1, 5, 7, 5, 2, 6, 5, 5, 3,
+        7, 9, 6, 0, 6, 8, 6, 1, 5, 8, 6, 2,
+        8, 6, 6, 3, 15, 11, 7, 0, 6, 9, 7, 1,
+        5, 9, 7, 2, 4, 6, 7, 3, 11, 11, 8, 0,
+        14, 11, 8, 1, 13, 11, 8, 2, 4, 7, 8, 3,
+        15, 12, 9, 0, 10, 11, 9, 1, 9, 11, 9, 2,
+        4, 9, 9, 3, 11, 12, 10, 0, 14, 12, 10, 1,
+        13, 12, 10, 2, 12, 11, 10, 3, 8, 12, 11, 0,
+        10, 12, 11, 1, 9, 12, 11, 2, 8, 11, 11, 3,
+        15, 13, 12, 0, 14, 13, 12, 1, 13, 13, 12, 2,
+        12, 12, 12, 3, 11, 13, 13, 0, 10, 13, 13, 1,
+        9, 13, 13, 2, 12, 13, 13, 3, 7, 13, 14, 0,
+        11, 14, 14, 1, 6, 13, 14, 2, 8, 13, 14, 3,
+        9, 14, 15, 0, 8, 14, 15, 1, 10, 14, 15, 2,
+        1, 13, 15, 3, 7, 14, 16, 0, 6, 14, 16, 1,
+        5, 14, 16, 2, 4, 14, 16, 3
+    ];
+}
+fn h264_tab_coeff_token_2() -> List<Int> {
+    return [
+        15, 4, 0, 0, 15, 6, 1, 0, 14, 4, 1, 1,
+        11, 6, 2, 0, 15, 5, 2, 1, 13, 4, 2, 2,
+        8, 6, 3, 0, 12, 5, 3, 1, 14, 5, 3, 2,
+        12, 4, 3, 3, 15, 7, 4, 0, 10, 5, 4, 1,
+        11, 5, 4, 2, 11, 4, 4, 3, 11, 7, 5, 0,
+        8, 5, 5, 1, 9, 5, 5, 2, 10, 4, 5, 3,
+        9, 7, 6, 0, 14, 6, 6, 1, 13, 6, 6, 2,
+        9, 4, 6, 3, 8, 7, 7, 0, 10, 6, 7, 1,
+        9, 6, 7, 2, 8, 4, 7, 3, 15, 8, 8, 0,
+        14, 7, 8, 1, 13, 7, 8, 2, 13, 5, 8, 3,
+        11, 8, 9, 0, 14, 8, 9, 1, 10, 7, 9, 2,
+        12, 6, 9, 3, 15, 9, 10, 0, 10, 8, 10, 1,
+        13, 8, 10, 2, 12, 7, 10, 3, 11, 9, 11, 0,
+        14, 9, 11, 1, 9, 8, 11, 2, 12, 8, 11, 3,
+        8, 9, 12, 0, 10, 9, 12, 1, 13, 9, 12, 2,
+        8, 8, 12, 3, 13, 10, 13, 0, 7, 9, 13, 1,
+        9, 9, 13, 2, 12, 9, 13, 3, 9, 10, 14, 0,
+        12, 10, 14, 1, 11, 10, 14, 2, 10, 10, 14, 3,
+        5, 10, 15, 0, 8, 10, 15, 1, 7, 10, 15, 2,
+        6, 10, 15, 3, 1, 10, 16, 0, 4, 10, 16, 1,
+        3, 10, 16, 2, 2, 10, 16, 3
+    ];
+}
+fn h264_tab_coeff_token_3() -> List<Int> {
+    return [
+        3, 6, 0, 0, 0, 6, 1, 0, 1, 6, 1, 1,
+        4, 6, 2, 0, 5, 6, 2, 1, 6, 6, 2, 2,
+        8, 6, 3, 0, 9, 6, 3, 1, 10, 6, 3, 2,
+        11, 6, 3, 3, 12, 6, 4, 0, 13, 6, 4, 1,
+        14, 6, 4, 2, 15, 6, 4, 3, 16, 6, 5, 0,
+        17, 6, 5, 1, 18, 6, 5, 2, 19, 6, 5, 3,
+        20, 6, 6, 0, 21, 6, 6, 1, 22, 6, 6, 2,
+        23, 6, 6, 3, 24, 6, 7, 0, 25, 6, 7, 1,
+        26, 6, 7, 2, 27, 6, 7, 3, 28, 6, 8, 0,
+        29, 6, 8, 1, 30, 6, 8, 2, 31, 6, 8, 3,
+        32, 6, 9, 0, 33, 6, 9, 1, 34, 6, 9, 2,
+        35, 6, 9, 3, 36, 6, 10, 0, 37, 6, 10, 1,
+        38, 6, 10, 2, 39, 6, 10, 3, 40, 6, 11, 0,
+        41, 6, 11, 1, 42, 6, 11, 2, 43, 6, 11, 3,
+        44, 6, 12, 0, 45, 6, 12, 1, 46, 6, 12, 2,
+        47, 6, 12, 3, 48, 6, 13, 0, 49, 6, 13, 1,
+        50, 6, 13, 2, 51, 6, 13, 3, 52, 6, 14, 0,
+        53, 6, 14, 1, 54, 6, 14, 2, 55, 6, 14, 3,
+        56, 6, 15, 0, 57, 6, 15, 1, 58, 6, 15, 2,
+        59, 6, 15, 3, 60, 6, 16, 0, 61, 6, 16, 1,
+        62, 6, 16, 2, 63, 6, 16, 3
+    ];
+}
+fn h264_tab_coeff_token_4() -> List<Int> {
+    return [
+        1, 2, 0, 0, 7, 6, 1, 0, 1, 1, 1, 1,
+        4, 6, 2, 0, 6, 6, 2, 1, 1, 3, 2, 2,
+        3, 6, 3, 0, 3, 7, 3, 1, 2, 7, 3, 2,
+        5, 6, 3, 3, 2, 6, 4, 0, 3, 8, 4, 1,
+        2, 8, 4, 2, 0, 7, 4, 3
+    ];
+}
+fn h264_tab_total_zeros() -> List<Int> {
+    return [
+        1, 1, 1, 0, 1, 3, 3, 1, 1, 2, 3, 2,
+        1, 3, 4, 3, 1, 2, 4, 4, 1, 3, 5, 5,
+        1, 2, 5, 6, 1, 3, 6, 7, 1, 2, 6, 8,
+        1, 3, 7, 9, 1, 2, 7, 10, 1, 3, 8, 11,
+        1, 2, 8, 12, 1, 3, 9, 13, 1, 2, 9, 14,
+        1, 1, 9, 15, 2, 7, 3, 0, 2, 6, 3, 1,
+        2, 5, 3, 2, 2, 4, 3, 3, 2, 3, 3, 4,
+        2, 5, 4, 5, 2, 4, 4, 6, 2, 3, 4, 7,
+        2, 2, 4, 8, 2, 3, 5, 9, 2, 2, 5, 10,
+        2, 3, 6, 11, 2, 2, 6, 12, 2, 1, 6, 13,
+        2, 0, 6, 14, 3, 5, 4, 0, 3, 7, 3, 1,
+        3, 6, 3, 2, 3, 5, 3, 3, 3, 4, 4, 4,
+        3, 3, 4, 5, 3, 4, 3, 6, 3, 3, 3, 7,
+        3, 2, 4, 8, 3, 3, 5, 9, 3, 2, 5, 10,
+        3, 1, 6, 11, 3, 1, 5, 12, 3, 0, 6, 13,
+        4, 3, 5, 0, 4, 7, 3, 1, 4, 5, 4, 2,
+        4, 4, 4, 3, 4, 6, 3, 4, 4, 5, 3, 5,
+        4, 4, 3, 6, 4, 3, 4, 7, 4, 3, 3, 8,
+        4, 2, 4, 9, 4, 2, 5, 10, 4, 1, 5, 11,
+        4, 0, 5, 12, 5, 5, 4, 0, 5, 4, 4, 1,
+        5, 3, 4, 2, 5, 7, 3, 3, 5, 6, 3, 4,
+        5, 5, 3, 5, 5, 4, 3, 6, 5, 3, 3, 7,
+        5, 2, 4, 8, 5, 1, 5, 9, 5, 1, 4, 10,
+        5, 0, 5, 11, 6, 1, 6, 0, 6, 1, 5, 1,
+        6, 7, 3, 2, 6, 6, 3, 3, 6, 5, 3, 4,
+        6, 4, 3, 5, 6, 3, 3, 6, 6, 2, 3, 7,
+        6, 1, 4, 8, 6, 1, 3, 9, 6, 0, 6, 10,
+        7, 1, 6, 0, 7, 1, 5, 1, 7, 5, 3, 2,
+        7, 4, 3, 3, 7, 3, 3, 4, 7, 3, 2, 5,
+        7, 2, 3, 6, 7, 1, 4, 7, 7, 1, 3, 8,
+        7, 0, 6, 9, 8, 1, 6, 0, 8, 1, 4, 1,
+        8, 1, 5, 2, 8, 3, 3, 3, 8, 3, 2, 4,
+        8, 2, 2, 5, 8, 2, 3, 6, 8, 1, 3, 7,
+        8, 0, 6, 8, 9, 1, 6, 0, 9, 0, 6, 1,
+        9, 1, 4, 2, 9, 3, 2, 3, 9, 2, 2, 4,
+        9, 1, 3, 5, 9, 1, 2, 6, 9, 1, 5, 7,
+        10, 1, 5, 0, 10, 0, 5, 1, 10, 1, 3, 2,
+        10, 3, 2, 3, 10, 2, 2, 4, 10, 1, 2, 5,
+        10, 1, 4, 6, 11, 0, 4, 0, 11, 1, 4, 1,
+        11, 1, 3, 2, 11, 2, 3, 3, 11, 1, 1, 4,
+        11, 3, 3, 5, 12, 0, 4, 0, 12, 1, 4, 1,
+        12, 1, 2, 2, 12, 1, 1, 3, 12, 1, 3, 4,
+        13, 0, 3, 0, 13, 1, 3, 1, 13, 1, 1, 2,
+        13, 1, 2, 3, 14, 0, 2, 0, 14, 1, 2, 1,
+        14, 1, 1, 2, 15, 0, 1, 0, 15, 1, 1, 1
+    ];
+}
+fn h264_tab_total_zeros_cdc() -> List<Int> {
+    return [
+        1, 1, 1, 0, 1, 1, 2, 1, 1, 1, 3, 2,
+        1, 0, 3, 3, 2, 1, 1, 0, 2, 1, 2, 1,
+        2, 0, 2, 2, 3, 1, 1, 0, 3, 0, 1, 1
+    ];
+}
+fn h264_tab_run_before() -> List<Int> {
+    return [
+        1, 1, 1, 0, 1, 0, 1, 1, 2, 1, 1, 0,
+        2, 1, 2, 1, 2, 0, 2, 2, 3, 3, 2, 0,
+        3, 2, 2, 1, 3, 1, 2, 2, 3, 0, 2, 3,
+        4, 3, 2, 0, 4, 2, 2, 1, 4, 1, 2, 2,
+        4, 1, 3, 3, 4, 0, 3, 4, 5, 3, 2, 0,
+        5, 2, 2, 1, 5, 3, 3, 2, 5, 2, 3, 3,
+        5, 1, 3, 4, 5, 0, 3, 5, 6, 3, 2, 0,
+        6, 0, 3, 1, 6, 1, 3, 2, 6, 3, 3, 3,
+        6, 2, 3, 4, 6, 5, 3, 5, 6, 4, 3, 6,
+        7, 7, 3, 0, 7, 6, 3, 1, 7, 5, 3, 2,
+        7, 4, 3, 3, 7, 3, 3, 4, 7, 2, 3, 5,
+        7, 1, 3, 6, 7, 1, 4, 7, 7, 1, 5, 8,
+        7, 1, 6, 9, 7, 1, 7, 10, 7, 1, 8, 11,
+        7, 1, 9, 12, 7, 1, 10, 13, 7, 1, 11, 14
+    ];
+}
+fn h264_tab_intra_cbp() -> List<Int> {
+    return [
+        47, 31, 15, 0, 23, 27, 29, 30, 7, 11, 13, 14,
+        39, 43, 45, 46, 16, 3, 5, 10, 12, 19, 21, 26,
+        28, 35, 37, 42, 44, 1, 2, 4, 8, 17, 18, 20,
+        24, 6, 9, 22, 25, 32, 33, 34, 36, 40, 38, 41
+    ];
+}
+
+struct H264CavlcTables {
+    ct0: List<Int>,
+    ct1: List<Int>,
+    ct2: List<Int>,
+    ct3: List<Int>,
+    ct4: List<Int>,
+    total_zeros: List<Int>,
+    total_zeros_cdc: List<Int>,
+    run_before: List<Int>,
+    intra_cbp: List<Int>
+}
+fn h264_cavlc_tables() -> H264CavlcTables {
+    return H264CavlcTables {
+        ct0: h264_tab_coeff_token_0(),
+        ct1: h264_tab_coeff_token_1(),
+        ct2: h264_tab_coeff_token_2(),
+        ct3: h264_tab_coeff_token_3(),
+        ct4: h264_tab_coeff_token_4(),
+        total_zeros: h264_tab_total_zeros(),
+        total_zeros_cdc: h264_tab_total_zeros_cdc(),
+        run_before: h264_tab_run_before(),
+        intra_cbp: h264_tab_intra_cbp()
+    };
+}
+// Match a VLC codeword in a quad table. When key >= 0 only
+// entries with table[i] == key match and code/length sit at
+// i+1/i+2; otherwise code/length sit at i/i+1. Returns the
+// entry index, or -1 (and sets the reader error).
+fn h264_vlc_match(b: &mut H264Bits, table: &List<Int>,
+                  key: Int) -> Int {
+    let peek = h264_bits_peek(b, 16);
+    var best = 0 - 1;
+    var best_len = 99;
+    var i = 0;
+    while i + 3 < table.len() {
+        var code = 0;
+        var length = 0;
+        var matches_key = true;
+        if key >= 0 {
+            if table[i] != key {
+                matches_key = false;
+            }
+            code = table[i + 1];
+            length = table[i + 2];
+        } else {
+            code = table[i];
+            length = table[i + 1];
+        }
+        if matches_key && length > 0 && length < best_len
+            && (peek >> (16 - length)) == code {
+            best = i;
+            best_len = length;
+        }
+        i = i + 4;
+    }
+    if best < 0 {
+        b.error = true;
+        return 0 - 1;
+    }
+    h264_bits_read(b, best_len);
+    return best;
+}
+struct H264Residual {
+    coeff: List<Int>,
+    total_coeff: Int
+}
+// Decode one CAVLC residual block. max_coeff is 16 (luma),
+// 15 (AC), or 4 (chroma DC); n_c is the context value, or -1
+// for chroma DC. Coefficients come back in zigzag scan order.
+fn h264_cavlc_block(b: &mut H264Bits,
+                    tables: &H264CavlcTables,
+                    max_coeff: Int, n_c: Int)
+                    -> H264Residual {
+    var coeff: List<Int> = [];
+    var z = 0;
+    while z < max_coeff {
+        coeff.push(0);
+        z = z + 1;
+    }
+    var entry = 0 - 1;
+    var total = 0;
+    var trailing = 0;
+    if n_c < 0 {
+        entry = h264_vlc_match(b, &tables.ct4, 0 - 1);
+        if entry >= 0 {
+            total = tables.ct4[entry + 2];
+            trailing = tables.ct4[entry + 3];
+        }
+    } else if n_c < 2 {
+        entry = h264_vlc_match(b, &tables.ct0, 0 - 1);
+        if entry >= 0 {
+            total = tables.ct0[entry + 2];
+            trailing = tables.ct0[entry + 3];
+        }
+    } else if n_c < 4 {
+        entry = h264_vlc_match(b, &tables.ct1, 0 - 1);
+        if entry >= 0 {
+            total = tables.ct1[entry + 2];
+            trailing = tables.ct1[entry + 3];
+        }
+    } else if n_c < 8 {
+        entry = h264_vlc_match(b, &tables.ct2, 0 - 1);
+        if entry >= 0 {
+            total = tables.ct2[entry + 2];
+            trailing = tables.ct2[entry + 3];
+        }
+    } else {
+        entry = h264_vlc_match(b, &tables.ct3, 0 - 1);
+        if entry >= 0 {
+            total = tables.ct3[entry + 2];
+            trailing = tables.ct3[entry + 3];
+        }
+    }
+    if entry < 0 || total == 0 {
+        return H264Residual { coeff: h264_copy_ints(&coeff), total_coeff: total };
+    }
+    if total > max_coeff {
+        b.error = true;
+        return H264Residual { coeff: h264_copy_ints(&coeff), total_coeff: total };
+    }
+
+    var levels: List<Int> = [];
+    var li = 0;
+    while li < total {
+        levels.push(0);
+        li = li + 1;
+    }
+    var t = 0;
+    while t < trailing {
+        if h264_bit(b) == 1 {
+            levels[total - 1 - t] = 0 - 1;
+        } else {
+            levels[total - 1 - t] = 1;
+        }
+        t = t + 1;
+    }
+    var suffix_length = 0;
+    if total > 10 && trailing < 3 {
+        suffix_length = 1;
+    }
+    var k = 0;
+    while k < total - trailing {
+        let index = total - 1 - trailing - k;
+        var prefix = 0;
+        while h264_bit(b) == 0 {
+            prefix = prefix + 1;
+            if prefix > 25 {
+                b.error = true;
+                return H264Residual { coeff: h264_copy_ints(&coeff), total_coeff: total };
+            }
+        }
+        var suffix_size = suffix_length;
+        if prefix == 14 && suffix_length == 0 {
+            suffix_size = 4;
+        } else if prefix >= 15 {
+            suffix_size = prefix - 3;
+        }
+        var suffix = 0;
+        if suffix_size > 0 {
+            suffix = h264_bits_read(b, suffix_size);
+        }
+        var min_prefix = prefix;
+        if min_prefix > 15 {
+            min_prefix = 15;
+        }
+        var code = (min_prefix << suffix_length) + suffix;
+        if prefix >= 15 && suffix_length == 0 {
+            code = code + 15;
+        }
+        if prefix >= 16 {
+            code = code + (1 << (prefix - 3)) - 4096;
+        }
+        if k == 0 && trailing < 3 {
+            code = code + 2;
+        }
+        var level = 0;
+        if code % 2 == 0 {
+            level = (code + 2) / 2;
+        } else {
+            level = 0 - (code + 1) / 2;
+        }
+        levels[index] = level;
+        if suffix_length == 0 {
+            suffix_length = 1;
+        }
+        if h264_abs(level) > (3 << (suffix_length - 1))
+            && suffix_length < 6 {
+            suffix_length = suffix_length + 1;
+        }
+        k = k + 1;
+    }
+    var total_zeros = 0;
+    if total < max_coeff {
+        if n_c < 0 {
+            let e2 = h264_vlc_match(
+                b, &tables.total_zeros_cdc, total);
+            if e2 >= 0 {
+                total_zeros = tables.total_zeros_cdc[e2 + 3];
+            }
+        } else {
+            let e2 = h264_vlc_match(
+                b, &tables.total_zeros, total);
+            if e2 >= 0 {
+                total_zeros = tables.total_zeros[e2 + 3];
+            }
+        }
+        if b.error {
+            return H264Residual { coeff: h264_copy_ints(&coeff), total_coeff: total };
+        }
+    }
+    var runs: List<Int> = [];
+    var ri = 0;
+    while ri < total {
+        runs.push(0);
+        ri = ri + 1;
+    }
+    var zeros_left = total_zeros;
+    var r = 0;
+    while r < total - 1 {
+        var run = 0;
+        if zeros_left > 0 {
+            var key = zeros_left;
+            if key > 7 {
+                key = 7;
+            }
+            let e3 = h264_vlc_match(
+                b, &tables.run_before, key);
+            if e3 < 0 {
+                return H264Residual { coeff: h264_copy_ints(&coeff), total_coeff: total };
+            }
+            run = tables.run_before[e3 + 3];
+            if run > zeros_left {
+                b.error = true;
+                return H264Residual { coeff: h264_copy_ints(&coeff), total_coeff: total };
+            }
+        }
+        runs[r] = run;
+        zeros_left = zeros_left - run;
+        r = r + 1;
+    }
+    runs[total - 1] = zeros_left;
+    var position = 0 - 1;
+    var c = 0;
+    while c < total {
+        position = position + runs[total - 1 - c] + 1;
+        if position < 0 || position >= max_coeff {
+            b.error = true;
+            return H264Residual { coeff: h264_copy_ints(&coeff), total_coeff: total };
+        }
+        coeff[position] = levels[c];
+        c = c + 1;
+    }
+    return H264Residual { coeff: h264_copy_ints(&coeff), total_coeff: total };
+}
+
+// ----------------------------------------------------------------
+// Intra picture decoding (CAVLC, 4:2:0, 4x4 transform).
+// ----------------------------------------------------------------
+
+struct H264Frame {
+    ok: Bool,
+    error: String,
+    width: Int,
+    height: Int,
+    coded_width: Int,
+    coded_height: Int,
+    y: List<Int>,
+    cb: List<Int>,
+    cr: List<Int>,
+    slice_qp: Int,
+    mb_count: Int,
+    intra4_count: Int,
+    intra16_count: Int,
+    ipcm_count: Int,
+    deblocked: Bool,
+    bits_used: Int,
+    bits_total: Int
+}
+
+fn h264_frame_bad(error: &String) -> H264Frame {
+    var a: List<Int> = [];
+    var b: List<Int> = [];
+    var c: List<Int> = [];
+    return H264Frame {
+        ok: false, error: error.slice(0, error.len()),
+        width: 0, height: 0, coded_width: 0, coded_height: 0,
+        y: a, cb: b, cr: c, slice_qp: 0, mb_count: 0,
+        intra4_count: 0, intra16_count: 0, ipcm_count: 0,
+        deblocked: false, bits_used: 0, bits_total: 0
+    };
+}
+fn h264_zig_x(i: Int) -> Int {
+    if i == 1 || i == 4 || i == 8 || i == 10 { return 1; }
+    if i == 5 || i == 7 || i == 11 || i == 14 { return 2; }
+    if i == 6 || i == 12 || i == 13 || i == 15 { return 3; }
+    return 0;
+}
+fn h264_zig_y(i: Int) -> Int {
+    if i == 2 || i == 4 || i == 7 || i == 12 { return 1; }
+    if i == 3 || i == 8 || i == 11 || i == 13 { return 2; }
+    if i == 9 || i == 10 || i == 14 || i == 15 { return 3; }
+    return 0;
+}
+fn h264_blk_x(blk: Int) -> Int {
+    return (blk / 4) % 2 * 2 + blk % 2;
+}
+fn h264_blk_y(blk: Int) -> Int {
+    return blk / 8 * 2 + (blk % 4) / 2;
+}
+fn h264_blk_index(bx: Int, by: Int) -> Int {
+    return ((by / 2) * 2 + bx / 2) * 4
+        + (by % 2) * 2 + bx % 2;
+}
+// LevelScale4x4[qp % 6] by position class (Table 8-15).
+fn h264_level_scale(qp: Int, x: Int, y: Int) -> Int {
+    var class_code = 2;
+    if x % 2 == 0 && y % 2 == 0 {
+        class_code = 0;
+    } else if x % 2 == 1 && y % 2 == 1 {
+        class_code = 1;
+    }
+    let r = qp % 6;
+    if r == 0 {
+        if class_code == 0 { return 10; }
+        if class_code == 1 { return 16; }
+        return 13;
+    }
+    if r == 1 {
+        if class_code == 0 { return 11; }
+        if class_code == 1 { return 18; }
+        return 14;
+    }
+    if r == 2 {
+        if class_code == 0 { return 13; }
+        if class_code == 1 { return 20; }
+        return 16;
+    }
+    if r == 3 {
+        if class_code == 0 { return 14; }
+        if class_code == 1 { return 23; }
+        return 18;
+    }
+    if r == 4 {
+        if class_code == 0 { return 16; }
+        if class_code == 1 { return 25; }
+        return 20;
+    }
+    if class_code == 0 { return 18; }
+    if class_code == 1 { return 29; }
+    return 23;
+}
+// Chroma QP from luma QP (Table 8-16 derivation, qP_C).
+fn h264_chroma_qp(qp: Int, offset: Int) -> Int {
+    let q = h264_clip(qp + offset, 0, 51);
+    if q <= 29 { return q; }
+    if q == 30 { return 29; }
+    if q == 31 { return 30; }
+    if q == 32 { return 31; }
+    if q == 33 || q == 34 { return 32; }
+    if q == 35 { return 33; }
+    if q == 36 || q == 37 { return 34; }
+    if q == 38 || q == 39 { return 35; }
+    if q == 40 || q == 41 { return 36; }
+    if q >= 42 && q <= 44 { return 37; }
+    if q >= 45 && q <= 47 { return 38; }
+    return 39;
+}
+// Inverse quantisation + inverse 4x4 integer transform.
+// coeff is zigzag order; when use_dc is set, dc_value replaces
+// the dequantised DC term (Intra_16x16 / chroma DC path).
+// Returns 16 residual samples in raster order.
+fn h264_itransform(coeff: &List<Int>, qp: Int,
+                   dc_value: Int, use_dc: Bool)
+                   -> List<Int> {
+    var d: List<Int> = [];
+    var i = 0;
+    while i < 16 {
+        d.push(0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 16 && i < coeff.len() {
+        let x = h264_zig_x(i);
+        let y = h264_zig_y(i);
+        d[y * 4 + x] = coeff[i]
+            * h264_level_scale(qp, x, y) << (qp / 6);
+        i = i + 1;
+    }
+    if use_dc {
+        d[0] = dc_value;
+    }
+    var e: List<Int> = [];
+    i = 0;
+    while i < 16 {
+        e.push(0);
+        i = i + 1;
+    }
+    var y = 0;
+    while y < 4 {
+        let d0 = d[y * 4];
+        let d1 = d[y * 4 + 1];
+        let d2 = d[y * 4 + 2];
+        let d3 = d[y * 4 + 3];
+        let z0 = d0 + d2;
+        let z1 = d0 - d2;
+        let z2 = (d1 >> 1) - d3;
+        let z3 = d1 + (d3 >> 1);
+        e[y * 4] = z0 + z3;
+        e[y * 4 + 1] = z1 + z2;
+        e[y * 4 + 2] = z1 - z2;
+        e[y * 4 + 3] = z0 - z3;
+        y = y + 1;
+    }
+    var out: List<Int> = [];
+    i = 0;
+    while i < 16 {
+        out.push(0);
+        i = i + 1;
+    }
+    var x = 0;
+    while x < 4 {
+        let d0 = e[x];
+        let d1 = e[4 + x];
+        let d2 = e[8 + x];
+        let d3 = e[12 + x];
+        let z0 = d0 + d2;
+        let z1 = d0 - d2;
+        let z2 = (d1 >> 1) - d3;
+        let z3 = d1 + (d3 >> 1);
+        out[x] = (z0 + z3 + 32) >> 6;
+        out[4 + x] = (z1 + z2 + 32) >> 6;
+        out[8 + x] = (z1 - z2 + 32) >> 6;
+        out[12 + x] = (z0 - z3 + 32) >> 6;
+        x = x + 1;
+    }
+    return out;
+}
+// Intra_16x16 luma DC: inverse Hadamard + scaling, returns
+// the 16 DC values in raster (by, bx) order.
+fn h264_luma_dc_values(coeff: &List<Int>, qp: Int)
+                       -> List<Int> {
+    var c: List<Int> = [];
+    var i = 0;
+    while i < 16 {
+        c.push(0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 16 && i < coeff.len() {
+        c[h264_zig_y(i) * 4 + h264_zig_x(i)] = coeff[i];
+        i = i + 1;
+    }
+    let h = [1, 1, 1, 1, 1, 1, 0 - 1, 0 - 1,
+             1, 0 - 1, 0 - 1, 1, 1, 0 - 1, 1, 0 - 1];
+    var tmp: List<Int> = [];
+    i = 0;
+    while i < 16 {
+        tmp.push(0);
+        i = i + 1;
+    }
+    var y = 0;
+    while y < 4 {
+        var x = 0;
+        while x < 4 {
+            var sum = 0;
+            var k = 0;
+            while k < 4 {
+                sum = sum + h[y * 4 + k] * c[k * 4 + x];
+                k = k + 1;
+            }
+            tmp[y * 4 + x] = sum;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    var out: List<Int> = [];
+    i = 0;
+    while i < 16 {
+        out.push(0);
+        i = i + 1;
+    }
+    y = 0;
+    while y < 4 {
+        var x = 0;
+        while x < 4 {
+            var sum = 0;
+            var k = 0;
+            while k < 4 {
+                sum = sum + tmp[y * 4 + k] * h[x * 4 + k];
+                k = k + 1;
+            }
+            let v = sum * h264_level_scale(qp, 0, 0);
+            if qp >= 12 {
+                out[y * 4 + x] = v << (qp / 6 - 2);
+            } else {
+                out[y * 4 + x]
+                    = (v + (1 << (1 - qp / 6)))
+                    >> (2 - qp / 6);
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return out;
+}
+// Chroma DC (2x2): returns 4 DC values in raster order.
+fn h264_chroma_dc_values(coeff: &List<Int>, qp_c: Int)
+                         -> List<Int> {
+    var c00 = 0;
+    var c10 = 0;
+    var c01 = 0;
+    var c11 = 0;
+    if coeff.len() > 0 { c00 = coeff[0]; }
+    if coeff.len() > 1 { c10 = coeff[1]; }
+    if coeff.len() > 2 { c01 = coeff[2]; }
+    if coeff.len() > 3 { c11 = coeff[3]; }
+    let f = [c00 + c10 + c01 + c11,
+             c00 - c10 + c01 - c11,
+             c00 + c10 - c01 - c11,
+             c00 - c10 - c01 + c11];
+    var out: List<Int> = [];
+    var i = 0;
+    while i < 4 {
+        let v = f[i] * h264_level_scale(qp_c, 0, 0);
+        if qp_c >= 6 {
+            out.push(v << (qp_c / 6 - 1));
+        } else {
+            out.push((v + 1) >> 1);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// Intra_4x4 prediction. top_avail/left_avail/topright_avail
+// describe neighbour sample availability; the encoder never
+// selects a mode whose samples are unavailable (except DC,
+// which has defined fallbacks). Returns 16 samples raster.
+fn h264_pred4(plane: &List<Int>, stride: Int,
+              x0: Int, y0: Int, mode: Int,
+              top_avail: Bool, left_avail: Bool,
+              topright_avail: Bool) -> List<Int> {
+    var top: List<Int> = [];
+    var left: List<Int> = [];
+    var tr: List<Int> = [];
+    var i = 0;
+    while i < 4 {
+        if top_avail {
+            top.push(plane[(y0 - 1) * stride + x0 + i]);
+        } else {
+            top.push(128);
+        }
+        if left_avail {
+            left.push(plane[(y0 + i) * stride + x0 - 1]);
+        } else {
+            left.push(128);
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < 4 {
+        if topright_avail {
+            tr.push(plane[(y0 - 1) * stride + x0 + 4 + i]);
+        } else {
+            tr.push(top[3]);
+        }
+        i = i + 1;
+    }
+    var corner = 128;
+    if top_avail && left_avail {
+        corner = plane[(y0 - 1) * stride + x0 - 1];
+    }
+    // T[0] = corner, T[1..4] = top, T[5..8] = top-right.
+    // L[0] = corner, L[1..4] = left.
+    var big_t: List<Int> = [corner];
+    i = 0;
+    while i < 4 {
+        big_t.push(top[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 4 {
+        big_t.push(tr[i]);
+        i = i + 1;
+    }
+    var big_l: List<Int> = [corner];
+    i = 0;
+    while i < 4 {
+        big_l.push(left[i]);
+        i = i + 1;
+    }
+    var out: List<Int> = [];
+    i = 0;
+    while i < 16 {
+        out.push(128);
+        i = i + 1;
+    }
+    if mode == 2 {
+        var v = 128;
+        if top_avail && left_avail {
+            v = (top[0] + top[1] + top[2] + top[3]
+                 + left[0] + left[1] + left[2] + left[3]
+                 + 4) >> 3;
+        } else if top_avail {
+            v = (top[0] + top[1] + top[2] + top[3] + 2) >> 2;
+        } else if left_avail {
+            v = (left[0] + left[1] + left[2] + left[3]
+                 + 2) >> 2;
+        }
+        i = 0;
+        while i < 16 {
+            out[i] = v;
+            i = i + 1;
+        }
+    }
+    var y = 0;
+    while mode != 2 && y < 4 {
+        var x = 0;
+        while x < 4 {
+            var v = 128;
+            if mode == 0 {
+                v = top[x];
+            } else if mode == 1 {
+                v = left[y];
+            } else if mode == 3 {
+                if x == 3 && y == 3 {
+                    v = (tr[2] + 3 * tr[3] + 2) >> 2;
+                } else {
+                    v = (big_t[x + y + 1]
+                         + 2 * big_t[x + y + 2]
+                         + big_t[x + y + 3] + 2) >> 2;
+                }
+            } else if mode == 4 {
+                if x > y {
+                    v = (big_t[x - y - 1]
+                         + 2 * big_t[x - y]
+                         + big_t[x - y + 1] + 2) >> 2;
+                } else if x < y {
+                    v = (big_l[y - x - 1]
+                         + 2 * big_l[y - x]
+                         + big_l[y - x + 1] + 2) >> 2;
+                } else {
+                    v = (left[0] + 2 * corner + top[0]
+                         + 2) >> 2;
+                }
+            } else if mode == 5 {
+                let z = 2 * x - y;
+                if z == 0 || z == 2 || z == 4 || z == 6 {
+                    v = (big_t[x - y / 2]
+                         + big_t[x - y / 2 + 1] + 1) >> 1;
+                } else if z == 1 || z == 3 || z == 5 {
+                    v = (big_t[x - y / 2 - 1]
+                         + 2 * big_t[x - y / 2]
+                         + big_t[x - y / 2 + 1] + 2) >> 2;
+                } else if z == 0 - 1 {
+                    v = (left[0] + 2 * corner + top[0]
+                         + 2) >> 2;
+                } else {
+                    v = (big_l[y - 2] + 2 * big_l[y - 1]
+                         + big_l[y] + 2) >> 2;
+                }
+            } else if mode == 6 {
+                let z = 2 * y - x;
+                if z == 0 || z == 2 || z == 4 || z == 6 {
+                    v = (big_l[y - x / 2]
+                         + big_l[y - x / 2 + 1] + 1) >> 1;
+                } else if z == 1 || z == 3 || z == 5 {
+                    v = (big_l[y - x / 2 - 1]
+                         + 2 * big_l[y - x / 2]
+                         + big_l[y - x / 2 + 1] + 2) >> 2;
+                } else if z == 0 - 1 {
+                    v = (top[0] + 2 * corner + left[0]
+                         + 2) >> 2;
+                } else {
+                    v = (big_t[x - 2] + 2 * big_t[x - 1]
+                         + big_t[x] + 2) >> 2;
+                }
+            } else if mode == 7 {
+                if y % 2 == 0 {
+                    v = (big_t[x + y / 2 + 1]
+                         + big_t[x + y / 2 + 2] + 1) >> 1;
+                } else {
+                    v = (big_t[x + y / 2 + 1]
+                         + 2 * big_t[x + y / 2 + 2]
+                         + big_t[x + y / 2 + 3] + 2) >> 2;
+                }
+            } else if mode == 8 {
+                let z = x + 2 * y;
+                if z == 0 || z == 2 || z == 4 {
+                    v = (left[y + x / 2]
+                         + left[y + x / 2 + 1] + 1) >> 1;
+                } else if z == 1 || z == 3 {
+                    v = (left[y + x / 2]
+                         + 2 * left[y + x / 2 + 1]
+                         + left[y + x / 2 + 2] + 2) >> 2;
+                } else if z == 5 {
+                    v = (left[2] + 3 * left[3] + 2) >> 2;
+                } else {
+                    v = left[3];
+                }
+            }
+            out[y * 4 + x] = v;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return out;
+}
+// Intra_16x16 prediction, 256 samples raster.
+fn h264_pred16(plane: &List<Int>, stride: Int,
+               x0: Int, y0: Int, mode: Int,
+               top_avail: Bool, left_avail: Bool)
+               -> List<Int> {
+    var top: List<Int> = [];
+    var left: List<Int> = [];
+    var i = 0;
+    while i < 16 {
+        if top_avail {
+            top.push(plane[(y0 - 1) * stride + x0 + i]);
+        } else {
+            top.push(128);
+        }
+        if left_avail {
+            left.push(plane[(y0 + i) * stride + x0 - 1]);
+        } else {
+            left.push(128);
+        }
+        i = i + 1;
+    }
+    var out: List<Int> = [];
+    i = 0;
+    while i < 256 {
+        out.push(128);
+        i = i + 1;
+    }
+    if mode == 0 {
+        var y = 0;
+        while y < 16 {
+            var x = 0;
+            while x < 16 {
+                out[y * 16 + x] = top[x];
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+    } else if mode == 1 {
+        var y = 0;
+        while y < 16 {
+            var x = 0;
+            while x < 16 {
+                out[y * 16 + x] = left[y];
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+    } else if mode == 2 {
+        var top_sum = 0;
+        var left_sum = 0;
+        i = 0;
+        while i < 16 {
+            top_sum = top_sum + top[i];
+            left_sum = left_sum + left[i];
+            i = i + 1;
+        }
+        var v = 128;
+        if top_avail && left_avail {
+            v = (top_sum + left_sum + 16) >> 5;
+        } else if top_avail {
+            v = (top_sum + 8) >> 4;
+        } else if left_avail {
+            v = (left_sum + 8) >> 4;
+        }
+        i = 0;
+        while i < 256 {
+            out[i] = v;
+            i = i + 1;
+        }
+    } else if mode == 3 {
+        let corner = plane[(y0 - 1) * stride + x0 - 1];
+        var h_sum = 0;
+        var v_sum = 0;
+        i = 0;
+        while i < 8 {
+            var top_back = corner;
+            if i < 7 {
+                top_back = top[6 - i];
+            }
+            var left_back = corner;
+            if i < 7 {
+                left_back = left[6 - i];
+            }
+            h_sum = h_sum + (i + 1) * (top[8 + i] - top_back);
+            v_sum = v_sum
+                + (i + 1) * (left[8 + i] - left_back);
+            i = i + 1;
+        }
+        let a = 16 * (left[15] + top[15]);
+        let bcoef = (5 * h_sum + 32) >> 6;
+        let ccoef = (5 * v_sum + 32) >> 6;
+        var y = 0;
+        while y < 16 {
+            var x = 0;
+            while x < 16 {
+                out[y * 16 + x] = h264_clip(
+                    (a + bcoef * (x - 7) + ccoef * (y - 7)
+                     + 16) >> 5, 0, 255);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+    }
+    return out;
+}
+// Chroma intra prediction (8x8), 64 samples raster.
+// Modes: 0 DC, 1 Horizontal, 2 Vertical, 3 Plane.
+fn h264_pred_chroma(plane: &List<Int>, stride: Int,
+                    x0: Int, y0: Int, mode: Int,
+                    top_avail: Bool, left_avail: Bool)
+                    -> List<Int> {
+    var top: List<Int> = [];
+    var left: List<Int> = [];
+    var i = 0;
+    while i < 8 {
+        if top_avail {
+            top.push(plane[(y0 - 1) * stride + x0 + i]);
+        } else {
+            top.push(128);
+        }
+        if left_avail {
+            left.push(plane[(y0 + i) * stride + x0 - 1]);
+        } else {
+            left.push(128);
+        }
+        i = i + 1;
+    }
+    var out: List<Int> = [];
+    i = 0;
+    while i < 64 {
+        out.push(128);
+        i = i + 1;
+    }
+    if mode == 1 {
+        var y = 0;
+        while y < 8 {
+            var x = 0;
+            while x < 8 {
+                out[y * 8 + x] = left[y];
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+    } else if mode == 2 {
+        var y = 0;
+        while y < 8 {
+            var x = 0;
+            while x < 8 {
+                out[y * 8 + x] = top[x];
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+    } else if mode == 3 {
+        let corner = plane[(y0 - 1) * stride + x0 - 1];
+        var h_sum = 0;
+        var v_sum = 0;
+        i = 0;
+        while i < 4 {
+            var top_back = corner;
+            if i < 3 {
+                top_back = top[2 - i];
+            }
+            var left_back = corner;
+            if i < 3 {
+                left_back = left[2 - i];
+            }
+            h_sum = h_sum + (i + 1) * (top[4 + i] - top_back);
+            v_sum = v_sum
+                + (i + 1) * (left[4 + i] - left_back);
+            i = i + 1;
+        }
+        let a = 16 * (left[7] + top[7]);
+        let bcoef = (17 * h_sum + 16) >> 5;
+        let ccoef = (17 * v_sum + 16) >> 5;
+        var y = 0;
+        while y < 8 {
+            var x = 0;
+            while x < 8 {
+                out[y * 8 + x] = h264_clip(
+                    (a + bcoef * (x - 3) + ccoef * (y - 3)
+                     + 16) >> 5, 0, 255);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+    } else {
+        // DC, per 4x4 quadrant with the specification's
+        // neighbour-availability rules.
+        var qy = 0;
+        while qy < 2 {
+            var qx = 0;
+            while qx < 2 {
+                let top_sum = top[qx * 4] + top[qx * 4 + 1]
+                    + top[qx * 4 + 2] + top[qx * 4 + 3];
+                let left_sum = left[qy * 4] + left[qy * 4 + 1]
+                    + left[qy * 4 + 2] + left[qy * 4 + 3];
+                var v = 128;
+                if qx == 0 && qy == 0 {
+                    if top_avail && left_avail {
+                        v = (top_sum + left_sum + 4) >> 3;
+                    } else if top_avail {
+                        v = (top_sum + 2) >> 2;
+                    } else if left_avail {
+                        v = (left_sum + 2) >> 2;
+                    }
+                } else if qx == 1 && qy == 0 {
+                    if top_avail {
+                        v = (top_sum + 2) >> 2;
+                    } else if left_avail {
+                        v = (left_sum + 2) >> 2;
+                    }
+                } else if qx == 0 && qy == 1 {
+                    if left_avail {
+                        v = (left_sum + 2) >> 2;
+                    } else if top_avail {
+                        v = (top_sum + 2) >> 2;
+                    }
+                } else {
+                    if top_avail && left_avail {
+                        v = (top_sum + left_sum + 4) >> 3;
+                    } else if top_avail {
+                        v = (top_sum + 2) >> 2;
+                    } else if left_avail {
+                        v = (left_sum + 2) >> 2;
+                    }
+                }
+                var y = 0;
+                while y < 4 {
+                    var x = 0;
+                    while x < 4 {
+                        out[(qy * 4 + y) * 8 + qx * 4 + x] = v;
+                        x = x + 1;
+                    }
+                    y = y + 1;
+                }
+                qx = qx + 1;
+            }
+            qy = qy + 1;
+        }
+    }
+    return out;
+}
+
+// ----------------------------------------------------------------
+// Deblocking filter (normative, intra boundary strengths:
+// 4 at macroblock edges, 3 inside a macroblock).
+// ----------------------------------------------------------------
+
+fn h264_deblock_alpha(index_a: Int) -> Int {
+    let i = h264_clip(index_a, 0, 51);
+    if i >= 16 && i <= 17 { return 4; }
+    if i == 18 { return 5; }
+    if i == 19 { return 6; }
+    if i == 20 { return 7; }
+    if i == 21 { return 8; }
+    if i == 22 { return 9; }
+    if i == 23 { return 10; }
+    if i == 24 { return 12; }
+    if i == 25 { return 13; }
+    if i == 26 { return 15; }
+    if i == 27 { return 17; }
+    if i == 28 { return 20; }
+    if i == 29 { return 22; }
+    if i == 30 { return 25; }
+    if i == 31 { return 28; }
+    if i == 32 { return 32; }
+    if i == 33 { return 36; }
+    if i == 34 { return 40; }
+    if i == 35 { return 45; }
+    if i == 36 { return 50; }
+    if i == 37 { return 56; }
+    if i == 38 { return 63; }
+    if i == 39 { return 71; }
+    if i == 40 { return 80; }
+    if i == 41 { return 90; }
+    if i == 42 { return 101; }
+    if i == 43 { return 113; }
+    if i == 44 { return 127; }
+    if i == 45 { return 144; }
+    if i == 46 { return 162; }
+    if i == 47 { return 182; }
+    if i == 48 { return 203; }
+    if i == 49 { return 226; }
+    if i >= 50 { return 255; }
+    return 0;
+}
+fn h264_deblock_beta(index_b: Int) -> Int {
+    let i = h264_clip(index_b, 0, 51);
+    if i >= 16 && i <= 18 { return 2; }
+    if i >= 19 && i <= 22 { return 3; }
+    if i >= 23 && i <= 25 { return 4; }
+    if i >= 26 && i <= 27 { return 6; }
+    if i >= 28 && i <= 29 { return 7; }
+    if i >= 30 && i <= 31 { return 8; }
+    if i >= 32 && i <= 33 { return 9; }
+    if i >= 34 && i <= 35 { return 10; }
+    if i >= 36 && i <= 37 { return 11; }
+    if i >= 38 && i <= 39 { return 12; }
+    if i >= 40 && i <= 41 { return 13; }
+    if i >= 42 && i <= 43 { return 14; }
+    if i >= 44 && i <= 45 { return 15; }
+    if i >= 46 && i <= 47 { return 16; }
+    if i >= 48 && i <= 49 { return 17; }
+    if i >= 50 { return 18; }
+    return 0;
+}
+fn h264_deblock_tc0(bs: Int, index_a: Int) -> Int {
+    if bs < 1 || bs > 3 {
+        return 0;
+    }
+    let i = h264_clip(index_a, 0, 51);
+    if bs == 1 {
+        if i >= 23 && i <= 32 { return 1; }
+        if i >= 33 && i <= 36 { return 2; }
+        if i >= 37 && i <= 39 { return 3; }
+        if i >= 40 && i <= 42 { return 4; }
+        if i == 43 { return 5; }
+        if i >= 44 && i <= 45 { return 6; }
+        if i == 46 { return 7; }
+        if i == 47 { return 8; }
+        if i == 48 { return 9; }
+        if i == 49 { return 10; }
+        if i == 50 { return 11; }
+        if i == 51 { return 13; }
+        return 0;
+    }
+    if bs == 2 {
+        if i >= 21 && i <= 30 { return 1; }
+        if i >= 31 && i <= 34 { return 2; }
+        if i >= 35 && i <= 37 { return 3; }
+        if i >= 38 && i <= 39 { return 4; }
+        if i >= 40 && i <= 41 { return 5; }
+        if i == 42 { return 6; }
+        if i == 43 { return 7; }
+        if i >= 44 && i <= 45 { return 8; }
+        if i == 46 { return 10; }
+        if i == 47 { return 11; }
+        if i == 48 { return 12; }
+        if i == 49 { return 13; }
+        if i == 50 { return 15; }
+        if i == 51 { return 17; }
+        return 0;
+    }
+    if bs == 3 {
+        if i >= 17 && i <= 26 { return 1; }
+        if i >= 27 && i <= 30 { return 2; }
+        if i >= 31 && i <= 33 { return 3; }
+        if i >= 34 && i <= 36 { return 4; }
+        if i == 37 { return 5; }
+        if i >= 38 && i <= 39 { return 6; }
+        if i == 40 { return 7; }
+        if i == 41 { return 8; }
+        if i == 42 { return 9; }
+        if i == 43 { return 10; }
+        if i == 44 { return 11; }
+        if i == 45 { return 13; }
+        if i == 46 { return 14; }
+        if i == 47 { return 16; }
+        if i == 48 { return 18; }
+        if i == 49 { return 20; }
+        if i == 50 { return 23; }
+        if i == 51 { return 25; }
+        return 0;
+    }
+    return 0;
+}
+// Filter one set of 8 samples s = [p0,p1,p2,p3,q0,q1,q2,q3]
+// across an edge; returns the filtered set.
+fn h264_deblock_set(s: &List<Int>, bs: Int,
+                    qp_p: Int, qp_q: Int,
+                    off_a: Int, off_b: Int,
+                    chroma_style: Bool) -> List<Int> {
+    var out = h264_copy_ints(s);
+    let p0 = s[0];
+    let p1 = s[1];
+    let p2 = s[2];
+    let p3 = s[3];
+    let q0 = s[4];
+    let q1 = s[5];
+    let q2 = s[6];
+    let q3 = s[7];
+    let qp_av = (qp_p + qp_q + 1) >> 1;
+    let index_a = h264_clip(qp_av + off_a, 0, 51);
+    let index_b = h264_clip(qp_av + off_b, 0, 51);
+    let alpha = h264_deblock_alpha(index_a);
+    let beta = h264_deblock_beta(index_b);
+    let ap = h264_abs(p2 - p0);
+    let aq = h264_abs(q2 - q0);
+    if bs == 0 || h264_abs(p0 - q0) >= alpha
+        || h264_abs(p1 - p0) >= beta
+        || h264_abs(q1 - q0) >= beta {
+        // Real edge: leave samples untouched.
+    } else if bs < 4 {
+        let tc0 = h264_deblock_tc0(bs, index_a);
+        var tc = tc0;
+        if chroma_style {
+            tc = tc0 + 1;
+        } else {
+            if ap < beta { tc = tc + 1; }
+            if aq < beta { tc = tc + 1; }
+        }
+        let delta = h264_clip(
+            (((q0 - p0) << 2) + (p1 - q1) + 4) >> 3,
+            0 - tc, tc);
+        out[0] = h264_clip(p0 + delta, 0, 255);
+        out[4] = h264_clip(q0 - delta, 0, 255);
+        if !chroma_style && ap < beta {
+            out[1] = h264_clip(p1 + h264_clip(
+                (p2 + ((p0 + q0 + 1) >> 1) - 2 * p1) >> 1,
+                0 - tc0, tc0), 0, 255);
+        }
+        if !chroma_style && aq < beta {
+            out[5] = h264_clip(q1 + h264_clip(
+                (q2 + ((p0 + q0 + 1) >> 1) - 2 * q1) >> 1,
+                0 - tc0, tc0), 0, 255);
+        }
+    } else {
+    let close = h264_abs(p0 - q0) < ((alpha >> 2) + 2);
+    if !chroma_style && ap < beta && close {
+        out[0] = (p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1
+                  + 4) >> 3;
+        out[1] = (p2 + p1 + p0 + q0 + 2) >> 2;
+        out[2] = (2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3;
+    } else {
+        out[0] = (2 * p1 + p0 + q1 + 2) >> 2;
+    }
+    if !chroma_style && aq < beta && close {
+        out[4] = (p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2
+                  + 4) >> 3;
+        out[5] = (p0 + q0 + q1 + q2 + 2) >> 2;
+        out[6] = (2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3;
+    } else {
+        out[4] = (2 * q1 + q0 + p1 + 2) >> 2;
+    }
+    var i = 0;
+    while i < 8 {
+        out[i] = h264_clip(out[i], 0, 255);
+        i = i + 1;
+    }
+    }
+    return out;
+}
+// Filter one plane edge. (x, y) is the first q-side sample;
+// vertical edges run down the picture, horizontal across.
+fn h264_deblock_edge(plane: &mut List<Int>, stride: Int,
+                     x: Int, y: Int, vertical: Bool,
+                     count: Int, bs: Int,
+                     qp_p: Int, qp_q: Int,
+                     off_a: Int, off_b: Int,
+                     chroma_style: Bool) -> Int {
+    var i = 0;
+    while i < count {
+        var ex = x;
+        var ey = y;
+        if vertical {
+            ey = y + i;
+        } else {
+            ex = x + i;
+        }
+        var s: List<Int> = [];
+        var k = 0;
+        while k < 4 {
+            if vertical {
+                s.push(plane[ey * stride + ex - k - 1]);
+            } else {
+                s.push(plane[(ey - k - 1) * stride + ex]);
+            }
+            k = k + 1;
+        }
+        k = 0;
+        while k < 4 {
+            if vertical {
+                s.push(plane[ey * stride + ex + k]);
+            } else {
+                s.push(plane[(ey + k) * stride + ex]);
+            }
+            k = k + 1;
+        }
+        let o = h264_deblock_set(
+            &s, bs, qp_p, qp_q, off_a, off_b, chroma_style);
+        k = 0;
+        while k < 3 {
+            if vertical {
+                plane[ey * stride + ex - k - 1] = o[k];
+                plane[ey * stride + ex + k] = o[4 + k];
+            } else {
+                plane[(ey - k - 1) * stride + ex] = o[k];
+                plane[(ey + k) * stride + ex] = o[4 + k];
+            }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// nC context for a luma 4x4 block from neighbour TotalCoeff
+// counts. nz holds 16 counts per macroblock.
+fn h264_nc_luma(nz: &List<Int>, mb_w: Int,
+                mbx: Int, mby: Int, bx: Int, by: Int)
+                -> Int {
+    let gx = mbx * 4 + bx;
+    let gy = mby * 4 + by;
+    var na = 0 - 1;
+    var nb = 0 - 1;
+    if gx > 0 {
+        let nmb = (gy / 4) * mb_w + (gx - 1) / 4;
+        na = nz[nmb * 16
+            + h264_blk_index((gx - 1) % 4, gy % 4)];
+    }
+    if gy > 0 {
+        let nmb = ((gy - 1) / 4) * mb_w + gx / 4;
+        nb = nz[nmb * 16
+            + h264_blk_index(gx % 4, (gy - 1) % 4)];
+    }
+    if na >= 0 && nb >= 0 {
+        return (na + nb + 1) >> 1;
+    }
+    if na >= 0 {
+        return na;
+    }
+    if nb >= 0 {
+        return nb;
+    }
+    return 0;
+}
+fn h264_nc_chroma(nzc: &List<Int>, mb_w: Int, plane: Int,
+                  mbx: Int, mby: Int, bx: Int, by: Int)
+                  -> Int {
+    let gx = mbx * 2 + bx;
+    let gy = mby * 2 + by;
+    var na = 0 - 1;
+    var nb = 0 - 1;
+    if gx > 0 {
+        let nmb = (gy / 2) * mb_w + (gx - 1) / 2;
+        na = nzc[nmb * 8 + plane * 4
+            + (gy % 2) * 2 + (gx - 1) % 2];
+    }
+    if gy > 0 {
+        let nmb = ((gy - 1) / 2) * mb_w + gx / 2;
+        nb = nzc[nmb * 8 + plane * 4
+            + ((gy - 1) % 2) * 2 + gx % 2];
+    }
+    if na >= 0 && nb >= 0 {
+        return (na + nb + 1) >> 1;
+    }
+    if na >= 0 {
+        return na;
+    }
+    if nb >= 0 {
+        return nb;
+    }
+    return 0;
+}
+// Decode one intra picture from a single slice NAL unit.
+// Refuses (ok=false, named error) anything outside the
+// verified subset listed in the unit header.
+fn h264_decode_intra(sps: &H264Sps, pps: &H264Pps,
+                     nal: &String) -> H264Frame {
+    if !sps.ok {
+        return h264_frame_bad(&"invalid SPS");
+    }
+    if !pps.ok {
+        return h264_frame_bad(&"invalid PPS");
+    }
+    if pps.cabac {
+        return h264_frame_bad(
+            &"CABAC entropy coding not decoded (headers parse; macroblocks need the platform codec)");
+    }
+    if sps.chroma_format_idc != 1
+        || sps.separate_colour_plane {
+        return h264_frame_bad(
+            &"only 4:2:0 chroma is decoded");
+    }
+    if sps.bit_depth_luma != 8 || sps.bit_depth_chroma != 8 {
+        return h264_frame_bad(
+            &"only 8-bit samples are decoded");
+    }
+    if !sps.frame_mbs_only {
+        return h264_frame_bad(
+            &"interlaced coding is not decoded");
+    }
+    if pps.num_slice_groups > 1 {
+        return h264_frame_bad(
+            &"slice groups (FMO) are not decoded");
+    }
+    if pps.transform_8x8_mode {
+        return h264_frame_bad(
+            &"8x8 transform is not decoded");
+    }
+    if pps.pic_scaling_matrix_present {
+        return h264_frame_bad(
+            &"custom scaling matrices are not decoded");
+    }
+    let nal_type = h264_nal_type(nal);
+    if nal_type != 1 && nal_type != 5 {
+        return h264_frame_bad(&"not a slice NAL unit");
+    }
+    let mb_w = sps.pic_width_in_mbs;
+    let mb_h = sps.pic_height_in_map_units;
+    if mb_w <= 0 || mb_h <= 0 || mb_w * mb_h > 100000 {
+        return h264_frame_bad(&"implausible picture size");
+    }
+    let coded_w = mb_w * 16;
+    let coded_h = mb_h * 16;
+    var b = h264_bits_new(&h264_nal_rbsp(nal));
+    let header = h264_parse_slice_header_bits(
+        &mut b, nal_type, h264_nal_ref_idc(nal), sps, pps);
+    if !header.ok {
+        return h264_frame_bad(&header.error);
+    }
+    if header.slice_type_mod5 != 2 {
+        return h264_frame_bad(
+            &"only I slices are decoded (inter prediction not implemented)");
+    }
+    if header.first_mb_in_slice != 0 {
+        return h264_frame_bad(
+            &"multiple slices per picture are not decoded");
+    }
+    if header.redundant_pic_cnt != 0 {
+        return h264_frame_bad(
+            &"redundant pictures are not decoded");
+    }
+    let tables = h264_cavlc_tables();
+    var frame_y: List<Int> = [];
+    var i = 0;
+    while i < coded_w * coded_h {
+        frame_y.push(0);
+        i = i + 1;
+    }
+    var frame_cb: List<Int> = [];
+    var frame_cr: List<Int> = [];
+    i = 0;
+    while i < (coded_w / 2) * (coded_h / 2) {
+        frame_cb.push(0);
+        frame_cr.push(0);
+        i = i + 1;
+    }
+    let mb_count = mb_w * mb_h;
+    var mb_types: List<Int> = [];
+    var mb_qps: List<Int> = [];
+    var modes: List<Int> = [];
+    var nz: List<Int> = [];
+    var nzc: List<Int> = [];
+    i = 0;
+    while i < mb_count {
+        mb_types.push(0 - 1);
+        mb_qps.push(header.slice_qp);
+        i = i + 1;
+    }
+    i = 0;
+    while i < mb_count * 16 {
+        modes.push(2);
+        nz.push(0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < mb_count * 8 {
+        nzc.push(0);
+        i = i + 1;
+    }
+    var qp = header.slice_qp;
+    var intra4_count = 0;
+    var intra16_count = 0;
+    var ipcm_count = 0;
+    var mb = 0;
+    while mb < mb_count && !b.error {
+        let mbx = mb % mb_w;
+        let mby = mb / mb_w;
+        let mb_type = h264_ue(&mut b);
+        mb_types[mb] = mb_type;
+        if mb_type == 25 {
+            // I_PCM: byte-align, then raw samples.
+            while b.pos % 8 != 0 {
+                h264_bit(&mut b);
+            }
+            var y = 0;
+            while y < 16 {
+                var x = 0;
+                while x < 16 {
+                    frame_y[(mby * 16 + y) * coded_w
+                        + mbx * 16 + x]
+                        = h264_bits_read(&mut b, 8);
+                    x = x + 1;
+                }
+                y = y + 1;
+            }
+            var plane = 0;
+            while plane < 2 {
+                var cy = 0;
+                while cy < 8 {
+                    var cx = 0;
+                    while cx < 8 {
+                        let v = h264_bits_read(&mut b, 8);
+                        if plane == 0 {
+                            frame_cb[(mby * 8 + cy)
+                                * (coded_w / 2)
+                                + mbx * 8 + cx] = v;
+                        } else {
+                            frame_cr[(mby * 8 + cy)
+                                * (coded_w / 2)
+                                + mbx * 8 + cx] = v;
+                        }
+                        cx = cx + 1;
+                    }
+                    cy = cy + 1;
+                }
+                plane = plane + 1;
+            }
+            var blk = 0;
+            while blk < 16 {
+                nz[mb * 16 + blk] = 16;
+                blk = blk + 1;
+            }
+            blk = 0;
+            while blk < 8 {
+                nzc[mb * 8 + blk] = 4;
+                blk = blk + 1;
+            }
+            mb_qps[mb] = qp;
+            ipcm_count = ipcm_count + 1;
+            mb = mb + 1;
+            continue;
+        }
+        if mb_type > 24 {
+            b.error = true;
+            break;
+        }
+        var chroma_mode = 0;
+        var cbp_luma = 0;
+        var cbp_chroma = 0;
+        var pred16_mode = 0;
+        if mb_type == 0 {
+            intra4_count = intra4_count + 1;
+            var blk = 0;
+            while blk < 16 {
+                let bx = h264_blk_x(blk);
+                let by = h264_blk_y(blk);
+                let gx = mbx * 4 + bx;
+                let gy = mby * 4 + by;
+                var mode_a = 0 - 1;
+                var mode_b = 0 - 1;
+                if gx > 0 {
+                    let nmb = (gy / 4) * mb_w + (gx - 1) / 4;
+                    if mb_types[nmb] == 0 {
+                        mode_a = modes[nmb * 16
+                            + h264_blk_index(
+                                (gx - 1) % 4, gy % 4)];
+                    } else {
+                        mode_a = 2;
+                    }
+                }
+                if gy > 0 {
+                    let nmb = ((gy - 1) / 4) * mb_w + gx / 4;
+                    if mb_types[nmb] == 0 {
+                        mode_b = modes[nmb * 16
+                            + h264_blk_index(
+                                gx % 4, (gy - 1) % 4)];
+                    } else {
+                        mode_b = 2;
+                    }
+                }
+                var pred_mode = 2;
+                if mode_a >= 0 && mode_b >= 0 {
+                    if mode_a < mode_b {
+                        pred_mode = mode_a;
+                    } else {
+                        pred_mode = mode_b;
+                    }
+                }
+                var mode = pred_mode;
+                if h264_bit(&mut b) == 0 {
+                    let rem = h264_bits_read(&mut b, 3);
+                    mode = rem;
+                    if rem >= pred_mode {
+                        mode = rem + 1;
+                    }
+                }
+                modes[mb * 16 + blk] = mode;
+                blk = blk + 1;
+            }
+            chroma_mode = h264_ue(&mut b);
+            let cbp_code = h264_ue(&mut b);
+            if cbp_code > 47 {
+                b.error = true;
+                break;
+            }
+            let cbp = tables.intra_cbp[cbp_code];
+            cbp_luma = cbp & 15;
+            cbp_chroma = cbp / 16;
+            if cbp_luma > 0 || cbp_chroma > 0 {
+                qp = qp + h264_se(&mut b);
+                qp = ((qp % 52) + 52) % 52;
+            }
+        } else {
+            intra16_count = intra16_count + 1;
+            pred16_mode = (mb_type - 1) % 4;
+            cbp_chroma = ((mb_type - 1) / 4) % 3;
+            cbp_luma = ((mb_type - 1) / 12) * 15;
+            chroma_mode = h264_ue(&mut b);
+            qp = qp + h264_se(&mut b);
+            qp = ((qp % 52) + 52) % 52;
+        }
+        if chroma_mode > 3 {
+            b.error = true;
+            break;
+        }
+        mb_qps[mb] = qp;
+        // ---- residual ----
+        // Luma coefficients per 4x4 block, zigzag order,
+        // flattened [blk * 16 + i].
+        var luma_coeff: List<Int> = [];
+        i = 0;
+        while i < 256 {
+            luma_coeff.push(0);
+            i = i + 1;
+        }
+        var dc_values: List<Int> = [];
+        i = 0;
+        while i < 16 {
+            dc_values.push(0);
+            i = i + 1;
+        }
+        if mb_type == 0 {
+            var blk = 0;
+            while blk < 16 && !b.error {
+                let bx = h264_blk_x(blk);
+                let by = h264_blk_y(blk);
+                let quadrant = (by / 2) * 2 + bx / 2;
+                if (cbp_luma & (1 << quadrant)) != 0 {
+                    let n_c = h264_nc_luma(
+                        &nz, mb_w, mbx, mby, bx, by);
+                    let res = h264_cavlc_block(
+                        &mut b, &tables, 16, n_c);
+                    nz[mb * 16 + blk] = res.total_coeff;
+                    var j = 0;
+                    while j < 16 {
+                        luma_coeff[blk * 16 + j]
+                            = res.coeff[j];
+                        j = j + 1;
+                    }
+                } else {
+                    nz[mb * 16 + blk] = 0;
+                }
+                blk = blk + 1;
+            }
+        } else {
+            let n_c_dc = h264_nc_luma(
+                &nz, mb_w, mbx, mby, 0, 0);
+            let dc_res = h264_cavlc_block(
+                &mut b, &tables, 16, n_c_dc);
+            dc_values = h264_luma_dc_values(
+                &dc_res.coeff, qp);
+            var blk = 0;
+            while blk < 16 && !b.error {
+                if cbp_luma != 0 {
+                    let bx = h264_blk_x(blk);
+                    let by = h264_blk_y(blk);
+                    let n_c = h264_nc_luma(
+                        &nz, mb_w, mbx, mby, bx, by);
+                    let res = h264_cavlc_block(
+                        &mut b, &tables, 15, n_c);
+                    nz[mb * 16 + blk] = res.total_coeff;
+                    var j = 0;
+                    while j < 15 {
+                        luma_coeff[blk * 16 + j + 1]
+                            = res.coeff[j];
+                        j = j + 1;
+                    }
+                } else {
+                    nz[mb * 16 + blk] = 0;
+                }
+                blk = blk + 1;
+            }
+        }
+        // Chroma residual: DC for both planes, then AC.
+        var chroma_dc: List<Int> = [];
+        i = 0;
+        while i < 8 {
+            chroma_dc.push(0);
+            i = i + 1;
+        }
+        var chroma_coeff: List<Int> = [];
+        i = 0;
+        while i < 128 {
+            chroma_coeff.push(0);
+            i = i + 1;
+        }
+        if cbp_chroma > 0 {
+            var plane = 0;
+            while plane < 2 && !b.error {
+                let res = h264_cavlc_block(
+                    &mut b, &tables, 4, 0 - 1);
+                var j = 0;
+                while j < 4 {
+                    chroma_dc[plane * 4 + j] = res.coeff[j];
+                    j = j + 1;
+                }
+                plane = plane + 1;
+            }
+        }
+        if cbp_chroma == 2 {
+            var plane = 0;
+            while plane < 2 && !b.error {
+                var blk = 0;
+                while blk < 4 && !b.error {
+                    let bx = blk % 2;
+                    let by = blk / 2;
+                    let n_c = h264_nc_chroma(
+                        &nzc, mb_w, plane, mbx, mby, bx, by);
+                    let res = h264_cavlc_block(
+                        &mut b, &tables, 15, n_c);
+                    nzc[mb * 8 + plane * 4 + blk]
+                        = res.total_coeff;
+                    var j = 0;
+                    while j < 15 {
+                        chroma_coeff[plane * 64 + blk * 16
+                            + j + 1] = res.coeff[j];
+                        j = j + 1;
+                    }
+                    blk = blk + 1;
+                }
+                plane = plane + 1;
+            }
+        } else {
+            var k = 0;
+            while k < 8 {
+                nzc[mb * 8 + k] = 0;
+                k = k + 1;
+            }
+        }
+        if b.error {
+            break;
+        }
+        // ---- reconstruction: luma ----
+        if mb_type == 0 {
+            var blk = 0;
+            while blk < 16 {
+                let bx = h264_blk_x(blk);
+                let by = h264_blk_y(blk);
+                let gx = mbx * 4 + bx;
+                let gy = mby * 4 + by;
+                var topright = false;
+                if gy > 0 {
+                    if bx == 3 {
+                        topright = by == 0 && mbx + 1 < mb_w;
+                    } else if by == 0 {
+                        topright = true;
+                    } else {
+                        topright = h264_blk_index(bx + 1, by - 1)
+                            < blk;
+                    }
+                }
+                let pred = h264_pred4(
+                    &frame_y, coded_w,
+                    mbx * 16 + bx * 4, mby * 16 + by * 4,
+                    modes[mb * 16 + blk],
+                    gy > 0, gx > 0, topright);
+                var coeff: List<Int> = [];
+                var j = 0;
+                while j < 16 {
+                    coeff.push(luma_coeff[blk * 16 + j]);
+                    j = j + 1;
+                }
+                let residual = h264_itransform(
+                    &coeff, qp, 0, false);
+                var y = 0;
+                while y < 4 {
+                    var x = 0;
+                    while x < 4 {
+                        frame_y[(mby * 16 + by * 4 + y)
+                            * coded_w
+                            + mbx * 16 + bx * 4 + x]
+                            = h264_clip(
+                                pred[y * 4 + x]
+                                + residual[y * 4 + x],
+                                0, 255);
+                        x = x + 1;
+                    }
+                    y = y + 1;
+                }
+                blk = blk + 1;
+            }
+        } else {
+            let pred = h264_pred16(
+                &frame_y, coded_w, mbx * 16, mby * 16,
+                pred16_mode, mby > 0, mbx > 0);
+            var blk = 0;
+            while blk < 16 {
+                let bx = h264_blk_x(blk);
+                let by = h264_blk_y(blk);
+                var coeff: List<Int> = [];
+                var j = 0;
+                while j < 16 {
+                    coeff.push(luma_coeff[blk * 16 + j]);
+                    j = j + 1;
+                }
+                let residual = h264_itransform(
+                    &coeff, qp, dc_values[by * 4 + bx], true);
+                var y = 0;
+                while y < 4 {
+                    var x = 0;
+                    while x < 4 {
+                        frame_y[(mby * 16 + by * 4 + y)
+                            * coded_w
+                            + mbx * 16 + bx * 4 + x]
+                            = h264_clip(
+                                pred[(by * 4 + y) * 16
+                                    + bx * 4 + x]
+                                + residual[y * 4 + x],
+                                0, 255);
+                        x = x + 1;
+                    }
+                    y = y + 1;
+                }
+                blk = blk + 1;
+            }
+        }
+        // ---- reconstruction: chroma ----
+        let qp_c = h264_chroma_qp(
+            qp, pps.chroma_qp_index_offset);
+        var plane = 0;
+        while plane < 2 {
+            var dc_coeff: List<Int> = [];
+            var j = 0;
+            while j < 4 {
+                dc_coeff.push(chroma_dc[plane * 4 + j]);
+                j = j + 1;
+            }
+            let dc_vals = h264_chroma_dc_values(
+                &dc_coeff, qp_c);
+            var pred: List<Int> = [];
+            if plane == 0 {
+                pred = h264_pred_chroma(
+                    &frame_cb, coded_w / 2,
+                    mbx * 8, mby * 8, chroma_mode,
+                    mby > 0, mbx > 0);
+            } else {
+                pred = h264_pred_chroma(
+                    &frame_cr, coded_w / 2,
+                    mbx * 8, mby * 8, chroma_mode,
+                    mby > 0, mbx > 0);
+            }
+            var blk = 0;
+            while blk < 4 {
+                let bx = blk % 2;
+                let by = blk / 2;
+                var coeff: List<Int> = [];
+                j = 0;
+                while j < 16 {
+                    coeff.push(chroma_coeff[
+                        plane * 64 + blk * 16 + j]);
+                    j = j + 1;
+                }
+                let residual = h264_itransform(
+                    &coeff, qp_c, dc_vals[by * 2 + bx], true);
+                var y = 0;
+                while y < 4 {
+                    var x = 0;
+                    while x < 4 {
+                        let v = h264_clip(
+                            pred[(by * 4 + y) * 8 + bx * 4 + x]
+                            + residual[y * 4 + x], 0, 255);
+                        if plane == 0 {
+                            frame_cb[(mby * 8 + by * 4 + y)
+                                * (coded_w / 2)
+                                + mbx * 8 + bx * 4 + x] = v;
+                        } else {
+                            frame_cr[(mby * 8 + by * 4 + y)
+                                * (coded_w / 2)
+                                + mbx * 8 + bx * 4 + x] = v;
+                        }
+                        x = x + 1;
+                    }
+                    y = y + 1;
+                }
+                blk = blk + 1;
+            }
+            plane = plane + 1;
+        }
+        mb = mb + 1;
+    }
+    if b.error || mb < mb_count {
+        return h264_frame_bad(
+            &"macroblock layer decode failed (truncated or invalid CAVLC data)");
+    }
+    // ---- deblocking ----
+    var deblocked = false;
+    if header.disable_deblocking_filter_idc != 1 {
+        deblocked = true;
+        var m = 0;
+        while m < mb_count {
+            let mbx = m % mb_w;
+            let mby = m / mb_w;
+            var vertical = 0;
+            while vertical < 2 {
+                var e = 0;
+                while e < 16 {
+                    if e == 0 || e == 4 || e == 8
+                        || e == 12 {
+                        let is_mb_edge = e == 0;
+                        var bs = 3;
+                        if is_mb_edge {
+                            bs = 4;
+                        }
+                        var other = m;
+                        if is_mb_edge && vertical == 0 {
+                            other = m - 1;
+                        }
+                        if is_mb_edge && vertical == 1 {
+                            other = m - mb_w;
+                        }
+                        let skip = is_mb_edge
+                            && ((vertical == 0 && mbx == 0)
+                                || (vertical == 1
+                                    && mby == 0));
+                        if !skip {
+                            if vertical == 0 {
+                                h264_deblock_edge(
+                                    &mut frame_y, coded_w,
+                                    mbx * 16 + e, mby * 16,
+                                    true, 16, bs,
+                                    mb_qps[other], mb_qps[m],
+                                    header.slice_alpha_c0_offset,
+                                    header.slice_beta_offset,
+                                    false);
+                            } else {
+                                h264_deblock_edge(
+                                    &mut frame_y, coded_w,
+                                    mbx * 16, mby * 16 + e,
+                                    false, 16, bs,
+                                    mb_qps[other], mb_qps[m],
+                                    header.slice_alpha_c0_offset,
+                                    header.slice_beta_offset,
+                                    false);
+                            }
+                            if e % 8 == 0 {
+                                let qp_p = h264_chroma_qp(
+                                    mb_qps[other],
+                                    pps.chroma_qp_index_offset);
+                                let qp_q = h264_chroma_qp(
+                                    mb_qps[m],
+                                    pps.chroma_qp_index_offset);
+                                if vertical == 0 {
+                                    h264_deblock_edge(
+                                        &mut frame_cb,
+                                        coded_w / 2,
+                                        mbx * 8 + e / 2,
+                                        mby * 8, true, 8, bs,
+                                        qp_p, qp_q,
+                                        header.slice_alpha_c0_offset,
+                                        header.slice_beta_offset,
+                                        true);
+                                    h264_deblock_edge(
+                                        &mut frame_cr,
+                                        coded_w / 2,
+                                        mbx * 8 + e / 2,
+                                        mby * 8, true, 8, bs,
+                                        qp_p, qp_q,
+                                        header.slice_alpha_c0_offset,
+                                        header.slice_beta_offset,
+                                        true);
+                                } else {
+                                    h264_deblock_edge(
+                                        &mut frame_cb,
+                                        coded_w / 2,
+                                        mbx * 8,
+                                        mby * 8 + e / 2,
+                                        false, 8, bs,
+                                        qp_p, qp_q,
+                                        header.slice_alpha_c0_offset,
+                                        header.slice_beta_offset,
+                                        true);
+                                    h264_deblock_edge(
+                                        &mut frame_cr,
+                                        coded_w / 2,
+                                        mbx * 8,
+                                        mby * 8 + e / 2,
+                                        false, 8, bs,
+                                        qp_p, qp_q,
+                                        header.slice_alpha_c0_offset,
+                                        header.slice_beta_offset,
+                                        true);
+                                }
+                            }
+                        }
+                    }
+                    e = e + 4;
+                }
+                vertical = vertical + 1;
+            }
+            m = m + 1;
+        }
+    }
+    return H264Frame {
+        ok: true, error: "",
+        width: sps.width, height: sps.height,
+        coded_width: coded_w, coded_height: coded_h,
+        y: frame_y, cb: frame_cb, cr: frame_cr,
+        slice_qp: header.slice_qp,
+        mb_count: mb_count,
+        intra4_count: intra4_count,
+        intra16_count: intra16_count,
+        ipcm_count: ipcm_count,
+        deblocked: deblocked,
+        bits_used: b.pos,
+        bits_total: b.data.len() * 8
+    };
+}
+// FNV-1a 32-bit checksum over the coded Y, Cb, Cr planes.
+fn h264_frame_checksum(f: &H264Frame) -> Int {
+    var hash = 2166136261;
+    var i = 0;
+    while i < f.y.len() {
+        hash = ((hash ^ f.y[i]) * 16777619) & 4294967295;
+        i = i + 1;
+    }
+    i = 0;
+    while i < f.cb.len() {
+        hash = ((hash ^ f.cb[i]) * 16777619) & 4294967295;
+        i = i + 1;
+    }
+    i = 0;
+    while i < f.cr.len() {
+        hash = ((hash ^ f.cr[i]) * 16777619) & 4294967295;
+        i = i + 1;
+    }
+    return hash;
+}
+// One RGB pixel (packed r<<16|g<<8|b) at display coordinates,
+// BT.601 conversion honouring the VUI full-range flag.
+fn h264_frame_rgb(f: &H264Frame, sps: &H264Sps,
+                  x: Int, y: Int) -> Int {
+    if x < 0 || y < 0 || x >= f.width || y >= f.height {
+        return 0;
+    }
+    let yy = f.y[y * f.coded_width + x];
+    let cb = f.cb[(y / 2) * (f.coded_width / 2) + x / 2];
+    let cr = f.cr[(y / 2) * (f.coded_width / 2) + x / 2];
+    var r = 0;
+    var g = 0;
+    var bch = 0;
+    if sps.video_full_range {
+        r = (256 * yy + 359 * (cr - 128) + 128) >> 8;
+        g = (256 * yy - 88 * (cb - 128)
+             - 183 * (cr - 128) + 128) >> 8;
+        bch = (256 * yy + 454 * (cb - 128) + 128) >> 8;
+    } else {
+        r = (298 * (yy - 16) + 409 * (cr - 128) + 128) >> 8;
+        g = (298 * (yy - 16) - 100 * (cb - 128)
+             - 208 * (cr - 128) + 128) >> 8;
+        bch = (298 * (yy - 16) + 516 * (cb - 128)
+               + 128) >> 8;
+    }
+    return h264_clip(r, 0, 255) * 65536
+        + h264_clip(g, 0, 255) * 256
+        + h264_clip(bch, 0, 255);
+}
+// Binary PPM (P6) of the display area.
+fn h264_frame_ppm(f: &H264Frame, sps: &H264Sps) -> String {
+    var pieces: List<String> = [];
+    pieces.push("P6\n" + to_string(f.width) + " "
+        + to_string(f.height) + "\n255\n");
+    var row: List<String> = [];
+    var y = 0;
+    while y < f.height {
+        var x = 0;
+        while x < f.width {
+            let rgb = h264_frame_rgb(f, sps, x, y);
+            row.push(byte_string(rgb / 65536)
+                + byte_string((rgb / 256) % 256)
+                + byte_string(rgb % 256));
+            x = x + 1;
+        }
+        pieces.push(h264_join_pieces(row));
+        var empty_row: List<String> = [];
+        row = empty_row;
+        y = y + 1;
+    }
+    return h264_join_pieces(pieces);
+}

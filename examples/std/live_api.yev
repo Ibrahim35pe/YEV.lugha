@@ -1,0 +1,38 @@
+// Runnable example for std/live_api.yev (see docs/std/live_api.md).
+// Build and run: yevc run examples/std/live_api.yev
+// Expected stdout:
+// live state before=0
+// canned temp label=21.3°
+// canned condition=غائم جزئيًا
+// missing field named=true
+import "../../std/live_api.yev";
+
+fn main() -> Int {
+    var collected = studio_ui_new();
+    ui_live_source(&mut collected, &"https://api.open-meteo.com/v1/forecast");
+    ui_live_field(&mut collected, &"temp", &"current.temperature_2m", &"1dp");
+    ui_live_field(&mut collected, &"condition", &"current.weather_code", &"wmo_ar");
+    ui_screen(&mut collected, &"الرئيسية");
+    ui_add_label(&mut collected, 32, 62, 180, 52, &"{temp}°");
+    ui_add_label(&mut collected, 216, 72, 112, 30, &"{condition}");
+    ui_add_button(&mut collected, 16, 518, 328, 48, &"+ حدّث الطقس الآن");
+    var app = studio_android_create(&"طقسي", collected, &"", 360, 640, 1000, 1, 1);
+    println("live state before=" + to_string(app.live_state));
+    // Offline: apply a canned response exactly as the
+    // spawned fetch would deliver it. The full live path
+    // (tap -> loading -> real HTTPS -> label) is exercised
+    // by studio/scripts/live_api_test.yev.
+    let problem = live_apply_json(
+        &mut app,
+        &(r#"{"current":{"temperature_2m":21.26,"# + r#""weather_code":2}}"#)
+    );
+    if problem.len() > 0 {
+        println("apply failed: " + problem);
+        return 1;
+    }
+    println("canned temp label=" + app.collected.texts[0]);
+    println("canned condition=" + app.collected.texts[1]);
+    let missing = live_apply_json(&mut app, &r#"{"current":{}}"#);
+    println("missing field named=" + to_string(missing.len() > 0));
+    return 0;
+}

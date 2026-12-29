@@ -1,0 +1,860 @@
+// YEV standard library: WebAuthn / passkeys relying-party
+// verification (W3C WebAuthn Level 3, FIDO2/CTAP2 data
+// formats), written in YEV on std/cbor.yev.
+//
+// Why: passkeys are how large ecosystems now do login
+// (SimpleWebAuthn in JS, py_webauthn in Python, go-webauthn,
+// webauthn-rs). YEV had no CBOR and no WebAuthn code at
+// all, so a YEV server could not verify a passkey
+// registration or login even though the signature
+// primitives (ECDSA P-256, RSA, Ed25519 in std/crypto.yev)
+// already existed.
+//
+// What is verified here, per WebAuthn section 7.1/7.2:
+//   * clientDataJSON: type (webauthn.create / .get),
+//     challenge (exact base64url match), origin (exact
+//     match against the caller's expected origin),
+//     crossOrigin must not be true.
+//   * authenticatorData: rpIdHash == SHA-256(rpId),
+//     user-present flag required, user-verified flag
+//     required when the caller asks for it, backup
+//     flags surfaced, signCount clone detection on
+//     assertion (a non-increasing counter when both are
+//     non-zero is rejected).
+//   * Registration: attestation formats "none" and
+//     "packed" (self-attestation and x5c leaf
+//     certificate; the leaf signature over
+//     authData || SHA-256(clientDataJSON) is verified).
+//     Certificate-chain trust to a FIDO MDS root is the
+//     caller's policy and is NOT claimed here: the leaf
+//     certificate bytes are returned for that check.
+//   * Assertion: signature over
+//     authData || SHA-256(clientDataJSON) with the stored
+//     credential public key.
+//   * Credential keys: COSE_Key ES256 (-7, EC2 P-256),
+//     RS256 (-257, RSA >= 2048) and EdDSA (-8, Ed25519).
+//
+// The stored credential record an app must keep is:
+// credential_id, public_key_cose (raw bytes), sign_count.
+// wa_verify_registration returns exactly those.
+
+import "cbor.yev";
+
+import "crypto.yev";
+
+import "hash.yev";
+
+import "jose.yev";
+
+import "json.yev";
+
+import "x509.yev";
+
+const WA_ALG_ES256: Int = 0 - 7;
+
+const WA_ALG_EDDSA: Int = 0 - 8;
+
+const WA_ALG_RS256: Int = 0 - 257;
+
+struct WaPublicKey {
+    ok: Bool,
+    error: String,
+    alg: Int,
+    kty: Int,
+    x: List<Int>,
+    y: List<Int>,
+    n: List<Int>,
+    e: List<Int>,
+}
+
+struct WaAuthData {
+    ok: Bool,
+    error: String,
+    rp_id_hash: List<Int>,
+    flags: Int,
+    user_present: Bool,
+    user_verified: Bool,
+    backup_eligible: Bool,
+    backup_state: Bool,
+    sign_count: Int,
+    has_attested: Bool,
+    aaguid: List<Int>,
+    credential_id: List<Int>,
+    cose_key_bytes: List<Int>,
+    key: WaPublicKey,
+}
+
+struct WaRegistration {
+    valid: Bool,
+    error: String,
+    fmt: String,
+    credential_id: List<Int>,
+    public_key_cose: List<Int>,
+    alg: Int,
+    sign_count: Int,
+    aaguid: List<Int>,
+    user_verified: Bool,
+    backup_eligible: Bool,
+    backup_state: Bool,
+    attestation_cert: List<Int>,
+}
+
+struct WaAssertion {
+    valid: Bool,
+    error: String,
+    new_sign_count: Int,
+    user_verified: Bool,
+    backup_state: Bool,
+}
+
+fn wa_key_blank() -> WaPublicKey {
+    return WaPublicKey { ok: false, error: "", alg: 0, kty: 0, x: [], y: [], n: [], e: [] };
+}
+
+fn wa_clone_bytes(bytes: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < bytes.len() {
+        out.push(bytes[i] & 255);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn wa_concat(a: &List<Int>, b: &List<Int>) -> List<Int> {
+    var out = wa_clone_bytes(a);
+    var i = 0;
+    while i < b.len() {
+        out.push(b[i] & 255);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn wa_bytes_equal(a: &List<Int>, b: &List<Int>) -> Bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    var diff = 0;
+    var i = 0;
+    while i < a.len() {
+        diff = diff | a[i] ^ b[i];
+        i = i + 1;
+    }
+    return diff == 0;
+}
+
+// Parse a COSE_Key map (RFC 9053) into a usable key.
+// Labels: 1 kty, 3 alg, -1 curve/modulus, -2 x/exponent,
+// -3 y. Only the three WebAuthn-common algorithms pass.
+fn wa_parse_cose_key(value: &Cbor) -> WaPublicKey {
+    var key = wa_key_blank();
+    if value.kind != CBOR_MAP {
+        key.error = "COSE_Key is not a map";
+        return wa_clone_key(&key);
+    }
+    let kty = wa_cose_int(value, 1);
+    let alg = wa_cose_int(value, 3);
+    if kty == 0 - 9999 || alg == 0 - 9999 {
+        key.error = "COSE_Key missing kty/alg";
+        return wa_clone_key(&key);
+    }
+    key.kty = kty;
+    key.alg = alg;
+    if alg == WA_ALG_ES256 {
+        if kty != 2 || wa_cose_int(value, 0 - 1) != 1 {
+            key.error = "ES256 key must be EC2 P-256";
+            return wa_clone_key(&key);
+        }
+        key.x = wa_cose_bytes(value, 0 - 2);
+        key.y = wa_cose_bytes(value, 0 - 3);
+        if key.x.len() != 32 || key.y.len() != 32 {
+            key.error = "P-256 coordinates must be 32 bytes";
+            return wa_clone_key(&key);
+        }
+        if !p256_point_on_curve(
+            &crypto_bn_from_bytes_be(&key.x),
+            &crypto_bn_from_bytes_be(&key.y)
+        ) {
+            key.error = "P-256 point is not on the curve";
+            return wa_clone_key(&key);
+        }
+        key.ok = true;
+        return wa_clone_key(&key);
+    }
+    if alg == WA_ALG_RS256 {
+        if kty != 3 {
+            key.error = "RS256 key must be RSA kty";
+            return wa_clone_key(&key);
+        }
+        key.n = wa_cose_bytes(value, 0 - 1);
+        key.e = wa_cose_bytes(value, 0 - 2);
+        if key.n.len() < 256 || key.e.len() == 0 {
+            key.error = "RSA modulus below 2048 bits";
+            return wa_clone_key(&key);
+        }
+        key.ok = true;
+        return wa_clone_key(&key);
+    }
+    if alg == WA_ALG_EDDSA {
+        if kty != 1 || wa_cose_int(value, 0 - 1) != 6 {
+            key.error = "EdDSA key must be OKP Ed25519";
+            return wa_clone_key(&key);
+        }
+        key.x = wa_cose_bytes(value, 0 - 2);
+        if key.x.len() != 32 {
+            key.error = "Ed25519 public key must be 32 bytes";
+            return wa_clone_key(&key);
+        }
+        key.ok = true;
+        return wa_clone_key(&key);
+    }
+    key.error = "unsupported COSE alg " + to_string(alg);
+    return wa_clone_key(&key);
+}
+
+fn wa_clone_key(key: &WaPublicKey) -> WaPublicKey {
+    return WaPublicKey {
+        ok: key.ok,
+        error: key.error.slice(0, key.error.len()),
+        alg: key.alg,
+        kty: key.kty,
+        x: wa_clone_bytes(&key.x),
+        y: wa_clone_bytes(&key.y),
+        n: wa_clone_bytes(&key.n),
+        e: wa_clone_bytes(&key.e)
+    };
+}
+
+fn wa_cose_int(map: &Cbor, label: Int) -> Int {
+    match cbor_map_get_int(map, label) {
+        Some(value) => {
+            if value.kind == CBOR_INT {
+                return value.i;
+            }
+            return 0 - 9999;
+        },
+        None => {
+            return 0 - 9999;
+        },
+    }
+}
+
+fn wa_cose_bytes(map: &Cbor, label: Int) -> List<Int> {
+    match cbor_map_get_int(map, label) {
+        Some(value) => {
+            if value.kind == CBOR_BYTES {
+                return wa_clone_bytes(&value.bytes);
+            }
+            return [];
+        },
+        None => {
+            return [];
+        },
+    }
+}
+
+// Parse authenticatorData (WebAuthn section 6.1):
+// rpIdHash(32) || flags(1) || signCount(4 BE) ||
+// [attestedCredentialData] || [extensions CBOR].
+fn wa_parse_auth_data(data: &List<Int>) -> WaAuthData {
+    var out = WaAuthData {
+        ok: false,
+        error: "",
+        rp_id_hash: [],
+        flags: 0,
+        user_present: false,
+        user_verified: false,
+        backup_eligible: false,
+        backup_state: false,
+        sign_count: 0,
+        has_attested: false,
+        aaguid: [],
+        credential_id: [],
+        cose_key_bytes: [],
+        key: wa_key_blank()
+    };
+    if data.len() < 37 {
+        out.error = "authenticatorData shorter than 37 bytes";
+        return wa_clone_auth(&out);
+    }
+    var i = 0;
+    while i < 32 {
+        out.rp_id_hash.push(data[i] & 255);
+        i = i + 1;
+    }
+    out.flags = data[32] & 255;
+    out.user_present = (out.flags & 1) != 0;
+    out.user_verified = (out.flags & 4) != 0;
+    out.backup_eligible = (out.flags & 8) != 0;
+    out.backup_state = (out.flags & 16) != 0;
+    out.sign_count = (data[33] & 255) << 24 | (data[34] & 255) << 16 | (data[35] & 255) << 8
+        | data[36] & 255;
+    var at = 37;
+    if (out.flags & 64) != 0 {
+        // Attested credential data present.
+        if data.len() < at + 18 {
+            out.error = "attested credential data truncated";
+            return wa_clone_auth(&out);
+        }
+        i = 0;
+        while i < 16 {
+            out.aaguid.push(data[at + i] & 255);
+            i = i + 1;
+        }
+        at = at + 16;
+        let cred_len = (data[at] & 255) << 8 | data[at + 1] & 255;
+        at = at + 2;
+        if cred_len == 0 || cred_len > 1023 || at + cred_len > data.len() {
+            out.error = "credential id length invalid";
+            return wa_clone_auth(&out);
+        }
+        i = 0;
+        while i < cred_len {
+            out.credential_id.push(data[at + i] & 255);
+            i = i + 1;
+        }
+        at = at + cred_len;
+        var rest: List<Int> = [];
+        i = at;
+        while i < data.len() {
+            rest.push(data[i] & 255);
+            i = i + 1;
+        }
+        let decoded = cbor_decode_prefix(&rest);
+        if !decoded.ok {
+            out.error = "credential public key is not CBOR: " + decoded.error;
+            return wa_clone_auth(&out);
+        }
+        i = 0;
+        while i < decoded.consumed {
+            out.cose_key_bytes.push(rest[i]);
+            i = i + 1;
+        }
+        at = at + decoded.consumed;
+        out.key = wa_parse_cose_key(&decoded.value);
+        if !out.key.ok {
+            out.error = out.key.error.slice(0, out.key.error.len());
+            return wa_clone_auth(&out);
+        }
+        out.has_attested = true;
+    }
+    if (out.flags & 128) != 0 {
+        // Extensions: one CBOR map must consume the rest.
+        var rest: List<Int> = [];
+        i = at;
+        while i < data.len() {
+            rest.push(data[i] & 255);
+            i = i + 1;
+        }
+        let decoded = cbor_decode(&rest);
+        if !decoded.ok || decoded.value.kind != CBOR_MAP {
+            out.error = "authenticator extensions are not a CBOR map";
+            return wa_clone_auth(&out);
+        }
+        at = data.len();
+    }
+    if at != data.len() {
+        out.error = "trailing bytes in authenticatorData";
+        return wa_clone_auth(&out);
+    }
+    out.ok = true;
+    return wa_clone_auth(&out);
+}
+
+fn wa_clone_auth(auth: &WaAuthData) -> WaAuthData {
+    return WaAuthData {
+        ok: auth.ok,
+        error: auth.error.slice(0, auth.error.len()),
+        rp_id_hash: wa_clone_bytes(&auth.rp_id_hash),
+        flags: auth.flags,
+        user_present: auth.user_present,
+        user_verified: auth.user_verified,
+        backup_eligible: auth.backup_eligible,
+        backup_state: auth.backup_state,
+        sign_count: auth.sign_count,
+        has_attested: auth.has_attested,
+        aaguid: wa_clone_bytes(&auth.aaguid),
+        credential_id: wa_clone_bytes(&auth.credential_id),
+        cose_key_bytes: wa_clone_bytes(&auth.cose_key_bytes),
+        key: wa_clone_key(&auth.key)
+    };
+}
+
+// Verify clientDataJSON against the ceremony the server
+// started. Returns "" when valid, else the failure.
+fn wa_check_client_data(
+    client_data_json: &String,
+    expected_type: &String,
+    expected_challenge_b64url: &String,
+    expected_origin: &String
+) -> String {
+    let doc = match json_parse(client_data_json) {
+        Ok(value) => value,
+        Err(message) => {
+            return "clientDataJSON is not JSON: " + message;
+        },
+    };
+    let kind = jose_json_string(&doc, &"type");
+    if kind != expected_type.slice(0, expected_type.len()) {
+        return "clientData type is " + kind;
+    }
+    let challenge = jose_json_string(&doc, &"challenge");
+    if challenge != expected_challenge_b64url.slice(0, expected_challenge_b64url.len()) {
+        return "challenge mismatch";
+    }
+    let origin = jose_json_string(&doc, &"origin");
+    if origin != expected_origin.slice(0, expected_origin.len()) {
+        return "origin mismatch: " + origin;
+    }
+    match json_object_get_bool(&doc, &"crossOrigin") {
+        Some(cross) => {
+            if cross {
+                return "crossOrigin ceremonies are not accepted";
+            }
+        },
+        None => {},
+    };
+    return "";
+}
+
+fn wa_check_auth_common(
+    auth: &WaAuthData,
+    expected_rp_id: &String,
+    require_user_verification: Bool
+) -> String {
+    if !auth.ok {
+        return auth.error.slice(0, auth.error.len());
+    }
+    let expected_hash = sha256_digest(expected_rp_id);
+    if !wa_bytes_equal(&auth.rp_id_hash, &expected_hash) {
+        return "rpIdHash does not match the relying party id";
+    }
+    if !auth.user_present {
+        return "user-present flag not set";
+    }
+    if require_user_verification && !auth.user_verified {
+        return "user-verification flag not set";
+    }
+    return "";
+}
+
+// DER ECDSA-Sig-Value -> (r, s) byte lists padded to 32.
+// WebAuthn ES256 signatures are DER; JOSE ones are raw.
+struct WaDerSignature {
+    ok: Bool,
+    r: List<Int>,
+    s: List<Int>,
+}
+
+fn wa_parse_der_ecdsa(signature: &List<Int>) -> WaDerSignature {
+    var out = WaDerSignature { ok: false, r: [], s: [] };
+    if signature.len() < 8 || (signature[0] & 255) != 48 {
+        return WaDerSignature { ok: false, r: [], s: [] };
+    }
+    var at = 1;
+    var total = signature[at] & 255;
+    at = at + 1;
+    if total >= 128 {
+        // Long-form length: only one length byte is sane
+        // for a P-256 signature (max ~72 bytes total).
+        if total != 129 || at >= signature.len() {
+            return WaDerSignature { ok: false, r: [], s: [] };
+        }
+        total = signature[at] & 255;
+        at = at + 1;
+    }
+    if at + total != signature.len() {
+        return WaDerSignature { ok: false, r: [], s: [] };
+    }
+    var part = 0;
+    while part < 2 {
+        if at + 2 > signature.len() || (signature[at] & 255) != 2 {
+            return WaDerSignature { ok: false, r: [], s: [] };
+        }
+        let len = signature[at + 1] & 255;
+        at = at + 2;
+        if len == 0 || len > 33 || at + len > signature.len() {
+            return WaDerSignature { ok: false, r: [], s: [] };
+        }
+        var start = at;
+        var width = len;
+        if width == 33 {
+            if (signature[start] & 255) != 0 {
+                return WaDerSignature { ok: false, r: [], s: [] };
+            }
+            start = start + 1;
+            width = 32;
+        }
+        // A leading zero byte (33-byte form) exists exactly
+        // because the top bit is set; only the short form
+        // must have a clear sign bit.
+        if len <= 32 && (signature[start] & 128) != 0 {
+            return WaDerSignature { ok: false, r: [], s: [] };
+        }
+        var padded: List<Int> = [];
+        var i = 0;
+        while i < 32 - width {
+            padded.push(0);
+            i = i + 1;
+        }
+        i = 0;
+        while i < width {
+            padded.push(signature[start + i] & 255);
+            i = i + 1;
+        }
+        if part == 0 {
+            out.r = padded;
+        } else {
+            out.s = padded;
+        }
+        at = at + len;
+        part = part + 1;
+    }
+    if at != signature.len() {
+        return WaDerSignature { ok: false, r: [], s: [] };
+    }
+    out.ok = true;
+    return WaDerSignature { ok: true, r: wa_clone_bytes(&out.r), s: wa_clone_bytes(&out.s) };
+}
+
+// Verify a signature with a credential key over `message`.
+// ES256 signatures arrive DER-encoded (WebAuthn), RS256
+// raw PKCS#1 v1.5, EdDSA raw.
+fn wa_verify_signature(key: &WaPublicKey, message: &List<Int>, signature: &List<Int>) -> Bool {
+    if key.alg == WA_ALG_ES256 {
+        let der = wa_parse_der_ecdsa(signature);
+        if !der.ok {
+            return false;
+        }
+        return ecdsa_p256_sha256_verify(
+            &crypto_bn_from_bytes_be(&key.x),
+            &crypto_bn_from_bytes_be(&key.y),
+            message,
+            &crypto_bn_from_bytes_be(&der.r),
+            &crypto_bn_from_bytes_be(&der.s)
+        );
+    }
+    if key.alg == WA_ALG_RS256 {
+        return rsa_pkcs1_sha256_verify(
+            &crypto_bn_from_bytes_be(&key.n),
+            &crypto_bn_from_bytes_be(&key.e),
+            message,
+            signature
+        );
+    }
+    if key.alg == WA_ALG_EDDSA {
+        return ed25519_verify(&key.x, message, signature);
+    }
+    return false;
+}
+
+fn wa_registration_fail(message: &String) -> WaRegistration {
+    return WaRegistration {
+        valid: false,
+        error: message.slice(0, message.len()),
+        fmt: "",
+        credential_id: [],
+        public_key_cose: [],
+        alg: 0,
+        sign_count: 0,
+        aaguid: [],
+        user_verified: false,
+        backup_eligible: false,
+        backup_state: false,
+        attestation_cert: []
+    };
+}
+
+// Verify a registration ceremony (navigator.credentials
+// .create response): attestationObject CBOR bytes plus
+// the clientDataJSON text, against the challenge/origin/
+// rpId the server issued.
+fn wa_verify_registration(
+    attestation_object: &List<Int>,
+    client_data_json: &String,
+    expected_challenge_b64url: &String,
+    expected_origin: &String,
+    expected_rp_id: &String,
+    require_user_verification: Bool
+) -> WaRegistration {
+    let client_error = wa_check_client_data(
+        client_data_json,
+        &"webauthn.create",
+        expected_challenge_b64url,
+        expected_origin
+    );
+    if client_error.len() > 0 {
+        return wa_registration_fail(&client_error);
+    }
+    let decoded = cbor_decode(attestation_object);
+    if !decoded.ok {
+        return wa_registration_fail(&("attestationObject is not CBOR: " + decoded.error));
+    }
+    let root = decoded.value;
+    let fmt_value = match cbor_map_get_text(&root, &"fmt") {
+        Some(value) => value,
+        None => {
+            return wa_registration_fail(&"attestationObject missing fmt");
+        },
+    };
+    if fmt_value.kind != CBOR_TEXT {
+        return wa_registration_fail(&"attestation fmt is not text");
+    }
+    let fmt = fmt_value.s.slice(0, fmt_value.s.len());
+    let auth_data_value = match cbor_map_get_text(&root, &"authData") {
+        Some(value) => value,
+        None => {
+            return wa_registration_fail(&"attestationObject missing authData");
+        },
+    };
+    if auth_data_value.kind != CBOR_BYTES {
+        return wa_registration_fail(&"authData is not a byte string");
+    }
+    let auth_data = wa_clone_bytes(&auth_data_value.bytes);
+    let auth = wa_parse_auth_data(&auth_data);
+    let auth_error = wa_check_auth_common(&auth, expected_rp_id, require_user_verification);
+    if auth_error.len() > 0 {
+        return wa_registration_fail(&auth_error);
+    }
+    if !auth.has_attested {
+        return wa_registration_fail(&"registration authData has no attested credential");
+    }
+    let att_stmt = match cbor_map_get_text(&root, &"attStmt") {
+        Some(value) => value,
+        None => {
+            return wa_registration_fail(&"attestationObject missing attStmt");
+        },
+    };
+    var attestation_cert: List<Int> = [];
+    if fmt == "none" {
+        if att_stmt.kind != CBOR_MAP || att_stmt.keys.len() != 0 {
+            return wa_registration_fail(&"fmt none requires an empty attStmt");
+        }
+    } else if fmt == "packed" {
+        let packed_error = wa_verify_packed(
+            &att_stmt,
+            &auth,
+            &auth_data,
+            client_data_json,
+            &mut attestation_cert
+        );
+        if packed_error.len() > 0 {
+            return wa_registration_fail(&packed_error);
+        }
+    } else {
+        return wa_registration_fail(&("unsupported attestation format: " + fmt));
+    }
+    return WaRegistration {
+        valid: true,
+        error: "",
+        fmt: fmt,
+        credential_id: wa_clone_bytes(&auth.credential_id),
+        public_key_cose: wa_clone_bytes(&auth.cose_key_bytes),
+        alg: auth.key.alg,
+        sign_count: auth.sign_count,
+        aaguid: wa_clone_bytes(&auth.aaguid),
+        user_verified: auth.user_verified,
+        backup_eligible: auth.backup_eligible,
+        backup_state: auth.backup_state,
+        attestation_cert: attestation_cert
+    };
+}
+
+// Packed attestation (WebAuthn section 8.2): verify sig
+// over authData || SHA-256(clientDataJSON), either with
+// the credential key itself (self-attestation, no x5c)
+// or with the x5c leaf certificate key. Chain trust is
+// returned to the caller via attestation_cert.
+fn wa_verify_packed(
+    att_stmt: &Cbor,
+    auth: &WaAuthData,
+    auth_data: &List<Int>,
+    client_data_json: &String,
+    attestation_cert: & mut List<Int>
+) -> String {
+    let alg = wa_packed_alg(att_stmt);
+    let sig_value = match cbor_map_get_text(att_stmt, &"sig") {
+        Some(value) => value,
+        None => {
+            return "packed attStmt missing sig";
+        },
+    };
+    if sig_value.kind != CBOR_BYTES {
+        return "packed sig is not a byte string";
+    }
+    let signature = wa_clone_bytes(&sig_value.bytes);
+    let message = wa_concat(auth_data, &sha256_digest(client_data_json));
+    let x5c = cbor_map_get_text(att_stmt, &"x5c");
+    match x5c {
+        Some(chain) => {
+            if chain.kind != CBOR_ARRAY || chain.items.len() == 0 || chain.items[0].kind
+                != CBOR_BYTES {
+                return "packed x5c is not a certificate array";
+            }
+            let leaf = wa_clone_bytes(&chain.items[0].bytes);
+            var i = 0;
+            while i < leaf.len() {
+                attestation_cert.push(leaf[i]);
+                i = i + 1;
+            }
+            let cert = match x509_parse_certificate(&leaf) {
+                Some(value) => value,
+                None => {
+                    return "packed x5c leaf certificate does not parse";
+                },
+            };
+            if alg == WA_ALG_ES256 {
+                if cert.key_kind != X509_KEY_EC_P256 {
+                    return "packed x5c leaf is not a P-256 key";
+                }
+                let der = wa_parse_der_ecdsa(&signature);
+                if !der.ok {
+                    return "packed ES256 signature is not DER";
+                }
+                if !ecdsa_p256_sha256_verify(
+                    &cert.ec_x,
+                    &cert.ec_y,
+                    &message,
+                    &crypto_bn_from_bytes_be(&der.r),
+                    &crypto_bn_from_bytes_be(&der.s)
+                ) {
+                    return "packed attestation signature invalid";
+                }
+                return "";
+            }
+            if alg == WA_ALG_RS256 {
+                if cert.key_kind != X509_KEY_RSA {
+                    return "packed x5c leaf is not an RSA key";
+                }
+                if !rsa_pkcs1_sha256_verify(
+                    &cert.rsa_modulus,
+                    &cert.rsa_exponent,
+                    &message,
+                    &signature
+                ) {
+                    return "packed attestation signature invalid";
+                }
+                return "";
+            }
+            return "unsupported packed attestation alg " + to_string(alg);
+        },
+        None => {
+            // Self-attestation: alg must match the credential
+            // key and the signature must verify under it.
+            if alg != auth.key.alg {
+                return "packed self-attestation alg does not match credential key";
+            }
+            if !wa_verify_signature(&auth.key, &message, &signature) {
+                return "packed attestation signature invalid";
+            }
+            return "";
+        },
+    }
+}
+
+fn wa_packed_alg(att_stmt: &Cbor) -> Int {
+    match cbor_map_get_text(att_stmt, &"alg") {
+        Some(value) => {
+            if value.kind == CBOR_INT {
+                return value.i;
+            }
+            return 0;
+        },
+        None => {
+            return 0;
+        },
+    }
+}
+
+// Verify a login ceremony (navigator.credentials.get):
+// authenticatorData + clientDataJSON + signature against
+// the stored credential (COSE public key bytes and the
+// last seen sign count).
+fn wa_verify_assertion(
+    auth_data: &List<Int>,
+    client_data_json: &String,
+    signature: &List<Int>,
+    stored_public_key_cose: &List<Int>,
+    stored_sign_count: Int,
+    expected_challenge_b64url: &String,
+    expected_origin: &String,
+    expected_rp_id: &String,
+    require_user_verification: Bool
+) -> WaAssertion {
+    let client_error = wa_check_client_data(
+        client_data_json,
+        &"webauthn.get",
+        expected_challenge_b64url,
+        expected_origin
+    );
+    if client_error.len() > 0 {
+        return WaAssertion {
+            valid: false,
+            error: client_error,
+            new_sign_count: 0,
+            user_verified: false,
+            backup_state: false
+        };
+    }
+    let auth = wa_parse_auth_data(auth_data);
+    let auth_error = wa_check_auth_common(&auth, expected_rp_id, require_user_verification);
+    if auth_error.len() > 0 {
+        return WaAssertion {
+            valid: false,
+            error: auth_error,
+            new_sign_count: 0,
+            user_verified: false,
+            backup_state: false
+        };
+    }
+    let key_decoded = cbor_decode(stored_public_key_cose);
+    if !key_decoded.ok {
+        return WaAssertion {
+            valid: false,
+            error: "stored credential key is not CBOR",
+            new_sign_count: 0,
+            user_verified: false,
+            backup_state: false
+        };
+    }
+    let key = wa_parse_cose_key(&key_decoded.value);
+    if !key.ok {
+        return WaAssertion {
+            valid: false,
+            error: key.error.slice(0, key.error.len()),
+            new_sign_count: 0,
+            user_verified: false,
+            backup_state: false
+        };
+    }
+    let message = wa_concat(auth_data, &sha256_digest(client_data_json));
+    if !wa_verify_signature(&key, &message, signature) {
+        return WaAssertion {
+            valid: false,
+            error: "assertion signature invalid",
+            new_sign_count: 0,
+            user_verified: auth.user_verified,
+            backup_state: auth.backup_state
+        };
+    }
+    // Clone detection: counters that never move (both 0)
+    // are legal for synced passkeys; a counter that goes
+    // backwards or repeats is a cloned authenticator.
+    if auth.sign_count != 0 && stored_sign_count != 0 && auth.sign_count <= stored_sign_count {
+        return WaAssertion {
+            valid: false,
+            error: "signCount did not increase (possible cloned authenticator)",
+            new_sign_count: auth.sign_count,
+            user_verified: auth.user_verified,
+            backup_state: auth.backup_state
+        };
+    }
+    return WaAssertion {
+        valid: true,
+        error: "",
+        new_sign_count: auth.sign_count,
+        user_verified: auth.user_verified,
+        backup_state: auth.backup_state
+    };
+}

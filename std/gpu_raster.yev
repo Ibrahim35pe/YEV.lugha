@@ -1,0 +1,585 @@
+// YEV software rasterizer with a GPU-shaped pipeline
+// (written in YEV): vertex/index buffers, a programmable-
+// style fragment stage, depth buffer, scissor, blending
+// and textures, rasterised on the CPU with deterministic
+// integer arithmetic.
+//
+// Honest scope: this is NOT a hardware GPU and does not
+// call GLES/Vulkan. std/gpu.yev is the decision layer that
+// picks a tier per device; this unit is the software tier
+// actually drawing -- the fallback that always works, and
+// the reference the accelerated tiers must match. Speed is
+// whatever the CPU gives (measured in the category-sweep
+// check, host numbers only, no device fps claim).
+//
+// Pipeline shape, mirroring a GPU:
+//   * Vertex buffer: interleaved Int attributes, stride 9:
+//     [x, y, z, r, g, b, a, u, v]
+//     x/y are fixed point, 256 units per pixel, origin at
+//     the top-left, y down. z is depth 0 (near) .. 65535
+//     (far). r/g/b/a are 0..255. u/v are fixed point,
+//     65536 = the full texture width/height.
+//   * Index buffer: triangle vertex indices; an empty
+//     index buffer means sequential vertices.
+//   * Fragment stage ("software shader"), selected by
+//     pipeline.shader:
+//       GPU_RASTER_FLAT     first vertex colour
+//       GPU_RASTER_GOURAUD  interpolated vertex colour
+//       GPU_RASTER_CHECKER  procedural checker from u/v
+//       GPU_RASTER_UV       u/v gradient (r=u, g=v, b=128)
+//       GPU_RASTER_TEXTURE  nearest-neighbour texture
+//       GPU_RASTER_BILINEAR bilinear-filtered texture
+//     Texture colour is modulated by the interpolated
+//     vertex colour (so alpha fades work with textures).
+//   * Depth test (less / less-equal / always) + depth
+//     write flag, scissor rectangle, and blending:
+//     replace, alpha-over, additive, multiply.
+//
+// Coverage rule: a pixel centre inside all three edges
+// (edge function >= 0) is shaded. Shared edges between
+// adjacent triangles can therefore be shaded twice; with
+// alpha blending that shows as a brighter seam, so use
+// replace blending or opaque colours for watertight
+// meshes. Winding order does not matter (back faces are
+// drawn; there is no culling switch yet).
+
+const GPU_RASTER_FLAT: Int = 0;
+const GPU_RASTER_GOURAUD: Int = 1;
+const GPU_RASTER_CHECKER: Int = 2;
+const GPU_RASTER_UV: Int = 3;
+const GPU_RASTER_TEXTURE: Int = 4;
+const GPU_RASTER_BILINEAR: Int = 5;
+
+const GPU_RASTER_BLEND_REPLACE: Int = 0;
+const GPU_RASTER_BLEND_ALPHA: Int = 1;
+const GPU_RASTER_BLEND_ADD: Int = 2;
+const GPU_RASTER_BLEND_MULTIPLY: Int = 3;
+
+const GPU_RASTER_DEPTH_ALWAYS: Int = 0;
+const GPU_RASTER_DEPTH_LESS: Int = 1;
+const GPU_RASTER_DEPTH_LESS_EQUAL: Int = 2;
+
+const GPU_RASTER_VERTEX_STRIDE: Int = 9;
+
+struct GpuRaster {
+    width: Int,
+    height: Int,
+    // Packed RGBA: r<<24 | g<<16 | b<<8 | a.
+    color: List<Int>,
+    // Depth 0 (near) .. 65535 (far).
+    depth: List<Int>,
+    scissor_x: Int,
+    scissor_y: Int,
+    scissor_w: Int,
+    scissor_h: Int,
+    triangles_submitted: Int,
+    triangles_drawn: Int,
+    pixels_shaded: Int,
+    pixels_written: Int
+}
+
+struct GpuRasterPipeline {
+    shader: Int,
+    blend: Int,
+    depth_test: Int,
+    depth_write: Bool,
+    texture_width: Int,
+    texture_height: Int,
+    // Packed RGBA texels, row-major.
+    texture: List<Int>
+}
+
+fn gpu_raster_pack(r: Int, g: Int, b: Int, a: Int) -> Int {
+    return gpu_raster_clip255(r) * 16777216
+        + gpu_raster_clip255(g) * 65536
+        + gpu_raster_clip255(b) * 256
+        + gpu_raster_clip255(a);
+}
+fn gpu_raster_clip255(v: Int) -> Int {
+    if v < 0 { return 0; }
+    if v > 255 { return 255; }
+    return v;
+}
+fn gpu_raster_red(packed: Int) -> Int {
+    return packed / 16777216;
+}
+fn gpu_raster_green(packed: Int) -> Int {
+    return (packed / 65536) % 256;
+}
+fn gpu_raster_blue(packed: Int) -> Int {
+    return (packed / 256) % 256;
+}
+fn gpu_raster_alpha(packed: Int) -> Int {
+    return packed % 256;
+}
+// Vertex builder: x/y in pixels (converted to fixed point),
+// z depth, colour 0..255, u/v 0..65536.
+fn gpu_raster_vertex(x_px: Int, y_px: Int, z: Int,
+                     r: Int, g: Int, b: Int, a: Int,
+                     u: Int, v: Int) -> List<Int> {
+    var out: List<Int> = [];
+    out.push(x_px * 256);
+    out.push(y_px * 256);
+    out.push(z);
+    out.push(r);
+    out.push(g);
+    out.push(b);
+    out.push(a);
+    out.push(u);
+    out.push(v);
+    return out;
+}
+fn gpu_raster_new(width: Int, height: Int) -> GpuRaster {
+    var w = width;
+    var h = height;
+    if w < 1 { w = 1; }
+    if h < 1 { h = 1; }
+    var color: List<Int> = [];
+    var depth: List<Int> = [];
+    var i = 0;
+    while i < w * h {
+        color.push(255);
+        depth.push(65535);
+        i = i + 1;
+    }
+    return GpuRaster {
+        width: w, height: h, color: color, depth: depth,
+        scissor_x: 0, scissor_y: 0,
+        scissor_w: w, scissor_h: h,
+        triangles_submitted: 0, triangles_drawn: 0,
+        pixels_shaded: 0, pixels_written: 0
+    };
+}
+fn gpu_raster_pipeline(shader: Int, blend: Int) -> GpuRasterPipeline {
+    var empty: List<Int> = [];
+    return GpuRasterPipeline {
+        shader: shader, blend: blend,
+        depth_test: GPU_RASTER_DEPTH_LESS,
+        depth_write: true,
+        texture_width: 0, texture_height: 0,
+        texture: empty
+    };
+}
+fn gpu_raster_clear(fb: &mut GpuRaster,
+                    packed_rgba: Int, depth_value: Int)
+                    -> Int {
+    var i = 0;
+    while i < fb.color.len() {
+        fb.color[i] = packed_rgba;
+        fb.depth[i] = depth_value;
+        i = i + 1;
+    }
+    return 0;
+}
+fn gpu_raster_set_scissor(fb: &mut GpuRaster,
+                          x: Int, y: Int,
+                          w: Int, h: Int) -> Int {
+    fb.scissor_x = x;
+    fb.scissor_y = y;
+    fb.scissor_w = w;
+    fb.scissor_h = h;
+    return 0;
+}
+fn gpu_raster_pixel(fb: &GpuRaster, x: Int, y: Int) -> Int {
+    if x < 0 || y < 0 || x >= fb.width || y >= fb.height {
+        return 0;
+    }
+    return fb.color[y * fb.width + x];
+}
+fn gpu_raster_blend(dst: Int, src: Int, mode: Int) -> Int {
+    var out = src;
+    if mode == GPU_RASTER_BLEND_ALPHA {
+        let a = gpu_raster_alpha(src);
+        let inv = 255 - a;
+        out = gpu_raster_pack(
+            (gpu_raster_red(src) * a
+             + gpu_raster_red(dst) * inv + 127) / 255,
+            (gpu_raster_green(src) * a
+             + gpu_raster_green(dst) * inv + 127) / 255,
+            (gpu_raster_blue(src) * a
+             + gpu_raster_blue(dst) * inv + 127) / 255,
+            a + (gpu_raster_alpha(dst) * inv + 127) / 255);
+    } else if mode == GPU_RASTER_BLEND_ADD {
+        out = gpu_raster_pack(
+            gpu_raster_red(dst) + gpu_raster_red(src),
+            gpu_raster_green(dst) + gpu_raster_green(src),
+            gpu_raster_blue(dst) + gpu_raster_blue(src),
+            gpu_raster_alpha(dst));
+    } else if mode == GPU_RASTER_BLEND_MULTIPLY {
+        out = gpu_raster_pack(
+            gpu_raster_red(dst) * gpu_raster_red(src) / 255,
+            gpu_raster_green(dst)
+                * gpu_raster_green(src) / 255,
+            gpu_raster_blue(dst) * gpu_raster_blue(src) / 255,
+            gpu_raster_alpha(dst));
+    }
+    return out;
+}
+fn gpu_raster_texel(pipe: &GpuRasterPipeline,
+                    tx: Int, ty: Int) -> Int {
+    var x = tx % pipe.texture_width;
+    var y = ty % pipe.texture_height;
+    if x < 0 { x = x + pipe.texture_width; }
+    if y < 0 { y = y + pipe.texture_height; }
+    return pipe.texture[y * pipe.texture_width + x];
+}
+// Fragment stage: interpolated attributes in, packed RGBA
+// out. u/v are 0..65536 across the texture.
+fn gpu_raster_shade(pipe: &GpuRasterPipeline,
+                    r: Int, g: Int, b: Int, a: Int,
+                    u: Int, v: Int,
+                    flat_rgba: Int) -> Int {
+    var out = gpu_raster_pack(r, g, b, a);
+    if pipe.shader == GPU_RASTER_FLAT {
+        out = flat_rgba;
+    } else if pipe.shader == GPU_RASTER_CHECKER {
+        let cell_x = u / 8192;
+        let cell_y = v / 8192;
+        var base = 32;
+        if (cell_x + cell_y) % 2 == 0 {
+            base = 224;
+        }
+        out = gpu_raster_pack(
+            base * gpu_raster_clip255(r) / 255,
+            base * gpu_raster_clip255(g) / 255,
+            base * gpu_raster_clip255(b) / 255, a);
+    } else if pipe.shader == GPU_RASTER_UV {
+        out = gpu_raster_pack(
+            u * 255 / 65536, v * 255 / 65536, 128, a);
+    } else if (pipe.shader == GPU_RASTER_TEXTURE
+               || pipe.shader == GPU_RASTER_BILINEAR)
+        && pipe.texture_width > 0
+        && pipe.texture_height > 0
+        && pipe.texture.len()
+            >= pipe.texture_width * pipe.texture_height {
+        var tex = 0;
+        if pipe.shader == GPU_RASTER_TEXTURE {
+            tex = gpu_raster_texel(
+                pipe,
+                u * pipe.texture_width / 65536,
+                v * pipe.texture_height / 65536);
+        } else {
+            // Bilinear around texel centres.
+            let fx = u * pipe.texture_width * 256 / 65536
+                - 128;
+            let fy = v * pipe.texture_height * 256 / 65536
+                - 128;
+            var x0 = fx / 256;
+            var y0 = fy / 256;
+            if fx < 0 && fx % 256 != 0 { x0 = x0 - 1; }
+            if fy < 0 && fy % 256 != 0 { y0 = y0 - 1; }
+            let tx = fx - x0 * 256;
+            let ty = fy - y0 * 256;
+            let c00 = gpu_raster_texel(pipe, x0, y0);
+            let c10 = gpu_raster_texel(pipe, x0 + 1, y0);
+            let c01 = gpu_raster_texel(pipe, x0, y0 + 1);
+            let c11 = gpu_raster_texel(
+                pipe, x0 + 1, y0 + 1);
+            tex = gpu_raster_pack(
+                ((gpu_raster_red(c00) * (256 - tx)
+                  + gpu_raster_red(c10) * tx) * (256 - ty)
+                 + (gpu_raster_red(c01) * (256 - tx)
+                    + gpu_raster_red(c11) * tx) * ty)
+                    / 65536,
+                ((gpu_raster_green(c00) * (256 - tx)
+                  + gpu_raster_green(c10) * tx) * (256 - ty)
+                 + (gpu_raster_green(c01) * (256 - tx)
+                    + gpu_raster_green(c11) * tx) * ty)
+                    / 65536,
+                ((gpu_raster_blue(c00) * (256 - tx)
+                  + gpu_raster_blue(c10) * tx) * (256 - ty)
+                 + (gpu_raster_blue(c01) * (256 - tx)
+                    + gpu_raster_blue(c11) * tx) * ty)
+                    / 65536,
+                ((gpu_raster_alpha(c00) * (256 - tx)
+                  + gpu_raster_alpha(c10) * tx) * (256 - ty)
+                 + (gpu_raster_alpha(c01) * (256 - tx)
+                    + gpu_raster_alpha(c11) * tx) * ty)
+                    / 65536);
+        }
+        out = gpu_raster_pack(
+            gpu_raster_red(tex) * gpu_raster_clip255(r) / 255,
+            gpu_raster_green(tex)
+                * gpu_raster_clip255(g) / 255,
+            gpu_raster_blue(tex)
+                * gpu_raster_clip255(b) / 255,
+            gpu_raster_alpha(tex)
+                * gpu_raster_clip255(a) / 255);
+    }
+    return out;
+}
+// One triangle, attributes already fetched (9 per vertex).
+fn gpu_raster_triangle(fb: &mut GpuRaster,
+                       pipe: &GpuRasterPipeline,
+                       v0: &List<Int>, v1_in: &List<Int>,
+                       v2_in: &List<Int>) -> Int {
+    fb.triangles_submitted = fb.triangles_submitted + 1;
+    var v1: List<Int> = [];
+    var v2: List<Int> = [];
+    var i = 0;
+    while i < 9 {
+        v1.push(v1_in[i]);
+        v2.push(v2_in[i]);
+        i = i + 1;
+    }
+    var area2 = (v1[0] - v0[0]) * (v2[1] - v0[1])
+        - (v1[1] - v0[1]) * (v2[0] - v0[0]);
+    if area2 == 0 {
+        return 0;
+    }
+    if area2 < 0 {
+        let tmp = v1;
+        v1 = v2;
+        v2 = tmp;
+        area2 = 0 - area2;
+    }
+    fb.triangles_drawn = fb.triangles_drawn + 1;
+    // Bounding box in pixels, clipped to frame + scissor.
+    var min_x = v0[0];
+    if v1[0] < min_x { min_x = v1[0]; }
+    if v2[0] < min_x { min_x = v2[0]; }
+    var max_x = v0[0];
+    if v1[0] > max_x { max_x = v1[0]; }
+    if v2[0] > max_x { max_x = v2[0]; }
+    var min_y = v0[1];
+    if v1[1] < min_y { min_y = v1[1]; }
+    if v2[1] < min_y { min_y = v2[1]; }
+    var max_y = v0[1];
+    if v1[1] > max_y { max_y = v1[1]; }
+    if v2[1] > max_y { max_y = v2[1]; }
+    var x_start = min_x / 256;
+    if min_x < 0 && min_x % 256 != 0 {
+        x_start = x_start - 1;
+    }
+    var y_start = min_y / 256;
+    if min_y < 0 && min_y % 256 != 0 {
+        y_start = y_start - 1;
+    }
+    var x_end = max_x / 256;
+    var y_end = max_y / 256;
+    if x_start < 0 { x_start = 0; }
+    if y_start < 0 { y_start = 0; }
+    if x_start < fb.scissor_x { x_start = fb.scissor_x; }
+    if y_start < fb.scissor_y { y_start = fb.scissor_y; }
+    if x_end >= fb.width { x_end = fb.width - 1; }
+    if y_end >= fb.height { y_end = fb.height - 1; }
+    if x_end >= fb.scissor_x + fb.scissor_w {
+        x_end = fb.scissor_x + fb.scissor_w - 1;
+    }
+    if y_end >= fb.scissor_y + fb.scissor_h {
+        y_end = fb.scissor_y + fb.scissor_h - 1;
+    }
+    let flat_rgba = gpu_raster_pack(
+        v0[3], v0[4], v0[5], v0[6]);
+    // Edge functions E_i(p) for edge v_i -> v_{i+1}; the
+    // barycentric weight of vertex i is E of the opposite
+    // edge. Stepped incrementally per pixel.
+    let dx0 = v1[0] - v0[0];
+    let dy0 = v1[1] - v0[1];
+    let dx1 = v2[0] - v1[0];
+    let dy1 = v2[1] - v1[1];
+    let dx2 = v0[0] - v2[0];
+    let dy2 = v0[1] - v2[1];
+    var y = y_start;
+    while y <= y_end {
+        let py = y * 256 + 128;
+        let px0 = x_start * 256 + 128;
+        var e0 = dx0 * (py - v0[1]) - dy0 * (px0 - v0[0]);
+        var e1 = dx1 * (py - v1[1]) - dy1 * (px0 - v1[0]);
+        var e2 = dx2 * (py - v2[1]) - dy2 * (px0 - v2[0]);
+        var x = x_start;
+        while x <= x_end {
+            if e0 >= 0 && e1 >= 0 && e2 >= 0 {
+                fb.pixels_shaded = fb.pixels_shaded + 1;
+                // weights: w0=e1, w1=e2, w2=e0 (sum=area2)
+                let z = (e1 * v0[2] + e2 * v1[2]
+                         + e0 * v2[2]) / area2;
+                let at = y * fb.width + x;
+                var depth_ok = true;
+                if pipe.depth_test
+                    == GPU_RASTER_DEPTH_LESS {
+                    depth_ok = z < fb.depth[at];
+                } else if pipe.depth_test
+                    == GPU_RASTER_DEPTH_LESS_EQUAL {
+                    depth_ok = z <= fb.depth[at];
+                }
+                if depth_ok {
+                    let r = (e1 * v0[3] + e2 * v1[3]
+                             + e0 * v2[3]) / area2;
+                    let g = (e1 * v0[4] + e2 * v1[4]
+                             + e0 * v2[4]) / area2;
+                    let b = (e1 * v0[5] + e2 * v1[5]
+                             + e0 * v2[5]) / area2;
+                    let a = (e1 * v0[6] + e2 * v1[6]
+                             + e0 * v2[6]) / area2;
+                    let u = (e1 * v0[7] + e2 * v1[7]
+                             + e0 * v2[7]) / area2;
+                    let vv = (e1 * v0[8] + e2 * v1[8]
+                              + e0 * v2[8]) / area2;
+                    let src = gpu_raster_shade(
+                        pipe, r, g, b, a, u, vv, flat_rgba);
+                    if pipe.blend
+                        == GPU_RASTER_BLEND_REPLACE {
+                        fb.color[at] = src;
+                    } else {
+                        fb.color[at] = gpu_raster_blend(
+                            fb.color[at], src, pipe.blend);
+                    }
+                    if pipe.depth_write {
+                        fb.depth[at] = z;
+                    }
+                    fb.pixels_written
+                        = fb.pixels_written + 1;
+                }
+            }
+            e0 = e0 - dy0 * 256;
+            e1 = e1 - dy1 * 256;
+            e2 = e2 - dy2 * 256;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return 0;
+}
+fn gpu_raster_fetch(vertices: &List<Int>, index: Int)
+                    -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < 9 {
+        var v = 0;
+        let at = index * GPU_RASTER_VERTEX_STRIDE + i;
+        if at >= 0 && at < vertices.len() {
+            v = vertices[at];
+        }
+        out.push(v);
+        i = i + 1;
+    }
+    return out;
+}
+// Draw call: vertex buffer + index buffer (empty indices =
+// sequential). Returns triangles submitted by this call.
+fn gpu_raster_draw(fb: &mut GpuRaster,
+                   pipe: &GpuRasterPipeline,
+                   vertices: &List<Int>,
+                   indices: &List<Int>) -> Int {
+    let before = fb.triangles_submitted;
+    var count = indices.len();
+    if count == 0 {
+        count = vertices.len() / GPU_RASTER_VERTEX_STRIDE;
+    }
+    var t = 0;
+    while t + 2 < count {
+        var i0 = t;
+        var i1 = t + 1;
+        var i2 = t + 2;
+        if indices.len() > 0 {
+            i0 = indices[t];
+            i1 = indices[t + 1];
+            i2 = indices[t + 2];
+        }
+        let v0 = gpu_raster_fetch(vertices, i0);
+        let v1 = gpu_raster_fetch(vertices, i1);
+        let v2 = gpu_raster_fetch(vertices, i2);
+        gpu_raster_triangle(fb, pipe, &v0, &v1, &v2);
+        t = t + 3;
+    }
+    return fb.triangles_submitted - before;
+}
+// Axis-aligned filled rectangle (fast path, same blend and
+// scissor rules, no depth test).
+fn gpu_raster_fill_rect(fb: &mut GpuRaster,
+                        x: Int, y: Int, w: Int, h: Int,
+                        packed_rgba: Int, blend: Int)
+                        -> Int {
+    var x0 = x;
+    var y0 = y;
+    var x1 = x + w - 1;
+    var y1 = y + h - 1;
+    if x0 < 0 { x0 = 0; }
+    if y0 < 0 { y0 = 0; }
+    if x0 < fb.scissor_x { x0 = fb.scissor_x; }
+    if y0 < fb.scissor_y { y0 = fb.scissor_y; }
+    if x1 >= fb.width { x1 = fb.width - 1; }
+    if y1 >= fb.height { y1 = fb.height - 1; }
+    if x1 >= fb.scissor_x + fb.scissor_w {
+        x1 = fb.scissor_x + fb.scissor_w - 1;
+    }
+    if y1 >= fb.scissor_y + fb.scissor_h {
+        y1 = fb.scissor_y + fb.scissor_h - 1;
+    }
+    var yy = y0;
+    while yy <= y1 {
+        var xx = x0;
+        while xx <= x1 {
+            let at = yy * fb.width + xx;
+            fb.color[at] = gpu_raster_blend(
+                fb.color[at], packed_rgba, blend);
+            fb.pixels_shaded = fb.pixels_shaded + 1;
+            fb.pixels_written = fb.pixels_written + 1;
+            xx = xx + 1;
+        }
+        yy = yy + 1;
+    }
+    return 0;
+}
+// FNV-1a 32-bit over packed RGBA pixels.
+fn gpu_raster_checksum(fb: &GpuRaster) -> Int {
+    var hash = 2166136261;
+    var i = 0;
+    while i < fb.color.len() {
+        let p = fb.color[i];
+        hash = ((hash ^ gpu_raster_red(p)) * 16777619)
+            & 4294967295;
+        hash = ((hash ^ gpu_raster_green(p)) * 16777619)
+            & 4294967295;
+        hash = ((hash ^ gpu_raster_blue(p)) * 16777619)
+            & 4294967295;
+        hash = ((hash ^ gpu_raster_alpha(p)) * 16777619)
+            & 4294967295;
+        i = i + 1;
+    }
+    return hash;
+}
+// Binary PPM (P6) export.
+fn gpu_raster_ppm(fb: &GpuRaster) -> String {
+    var pieces: List<String> = [];
+    pieces.push("P6\n" + to_string(fb.width) + " "
+        + to_string(fb.height) + "\n255\n");
+    var row: List<String> = [];
+    var y = 0;
+    while y < fb.height {
+        var x = 0;
+        while x < fb.width {
+            let p = fb.color[y * fb.width + x];
+            row.push(byte_string(gpu_raster_red(p))
+                + byte_string(gpu_raster_green(p))
+                + byte_string(gpu_raster_blue(p)));
+            x = x + 1;
+        }
+        pieces.push(gpu_raster_join(row));
+        var empty_row: List<String> = [];
+        row = empty_row;
+        y = y + 1;
+    }
+    return gpu_raster_join(pieces);
+}
+fn gpu_raster_join(parts: List<String>) -> String {
+    var cur: List<String> = parts;
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var i = 0;
+        while i < cur.len() {
+            if i + 1 < cur.len() {
+                next.push(&cur[i] + (&cur[i + 1]));
+            } else {
+                next.push(cur[i].slice(0, cur[i].len()));
+            }
+            i = i + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}

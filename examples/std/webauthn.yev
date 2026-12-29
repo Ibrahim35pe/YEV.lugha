@@ -1,0 +1,30 @@
+// Runnable example for std/webauthn.yev (see
+// docs/std/webauthn.md). Build and run:
+// yevc run examples/std/webauthn.yev
+// Parses an assertion authenticatorData blob and checks
+// a clientDataJSON document.
+// Expected stdout:
+// ok=true
+// user_verified=true
+// sign_count=7
+// client_error_len=0
+import "../../std/webauthn.yev";
+
+fn main() -> Int {
+    // rpIdHash = SHA-256("example.com"), flags UP|UV|BS,
+    // signCount = 7.
+    var auth_data = sha256_digest(&"example.com");
+    auth_data.push(21);
+    auth_data.push(0);
+    auth_data.push(0);
+    auth_data.push(0);
+    auth_data.push(7);
+    let auth = wa_parse_auth_data(&auth_data);
+    println("ok=" + to_string(auth.ok));
+    println("user_verified=" + to_string(auth.user_verified));
+    println("sign_count=" + to_string(auth.sign_count));
+    let client = r#"{"type":"webauthn.get","challenge":"AAAA","# + r#""origin":"https://example.com","crossOrigin":false}"#;
+    let error = wa_check_client_data(&client, &"webauthn.get", &"AAAA", &"https://example.com");
+    println("client_error_len=" + to_string(error.len()));
+    return 0;
+}

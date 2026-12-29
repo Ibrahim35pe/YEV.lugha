@@ -1,0 +1,60 @@
+// Runnable example for std/h264.yev (see docs/std/h264.md).
+// Build and run: yevc run examples/std/h264.yev
+// Expected stdout:
+// profile=Baseline 64x64
+// cabac=false slice_qp=27
+// decoded=true mb=16 intra4=0 intra16=16
+// checksum=3101285628
+// rgb_center=8160000
+import "../../std/h264.yev";
+
+fn main() -> Int {
+    // A real 64x64 Baseline/CAVLC Annex B stream (SPS, PPS,
+    // one IDR slice), generated with:
+    //   ffmpeg -f lavfi -i gradients=size=64x64:rate=1 \
+    //     -frames:v 1 -c:v libx264 -profile:v baseline \
+    //     -pix_fmt yuv420p -qp 30 \
+    //     -x264-params cabac=0:ref=1:bframes=0 -f h264
+    // (SEI NAL removed; checksum matches FFmpeg's raw
+    // yuv420p output for this stream.)
+    let bytes = [
+        0, 0, 0, 1, 103, 66, 192, 30, 218, 16, 155, 1, 16, 0, 0, 3,
+        0, 16, 0, 0, 3, 0, 32, 241, 98, 234, 0, 0, 0, 1, 104, 206,
+        4, 75, 32, 0, 0, 1, 101, 136, 132, 63, 25, 130, 192, 128, 0, 129,
+        44, 176, 192, 0, 16, 25, 66, 0, 4, 0, 4, 21, 23, 226, 150, 41,
+        98, 212, 121, 151, 24, 175, 76, 219, 139, 85, 136, 32, 127, 167, 139, 85,
+        255, 233, 98, 176, 56, 134, 6, 100, 36, 26, 12, 0, 10, 64, 0, 191,
+        20, 177, 75, 20, 177, 75, 18, 72, 184, 239, 156, 159, 68, 170, 242, 197,
+        96, 113, 12, 8, 200, 72, 52, 32, 0, 20, 0, 29, 120, 165, 138, 88,
+        165, 138, 88, 146, 87, 172, 152, 146, 85, 162, 176, 58, 24, 51, 33, 33,
+        161, 0, 0, 144, 0, 171, 197, 44, 82, 197, 44, 91, 18, 171, 198, 49,
+        107, 78, 191, 182, 37, 70, 154, 157, 13, 84
+    ];
+    var stream = "";
+    var i = 0;
+    while i < bytes.len() {
+        stream = &stream + (&byte_string(bytes[i]));
+        i = i + 1;
+    }
+    let nals = h264_split_annex_b(&stream);
+    let sps = h264_parse_sps(&nals[0]);
+    let pps = h264_parse_pps(&nals[1], &sps);
+    let header = h264_parse_slice_header(&nals[2], &sps, &pps);
+    let frame = h264_decode_intra(&sps, &pps, &nals[2]);
+    println("profile=" + h264_profile_name(sps.profile_idc)
+        + " " + to_string(sps.width) + "x"
+        + to_string(sps.height));
+    println("cabac=" + to_string(pps.cabac)
+        + " slice_qp=" + to_string(header.slice_qp));
+    println("decoded=" + to_string(frame.ok)
+        + " mb=" + to_string(frame.mb_count)
+        + " intra4=" + to_string(frame.intra4_count)
+        + " intra16=" + to_string(frame.intra16_count));
+    println("checksum=" + to_string(h264_frame_checksum(&frame)));
+    println("rgb_center="
+        + to_string(h264_frame_rgb(&frame, &sps, 32, 32)));
+    if frame.ok {
+        return 0;
+    }
+    return 1;
+}

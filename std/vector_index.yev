@@ -1,0 +1,931 @@
+// YEV standard library: local vector search / embeddings
+// index (written in YEV).
+//
+// Why: every large ecosystem now ships a local vector
+// store for semantic search and RAG (FAISS, hnswlib,
+// sqlite-vec, LanceDB, pgvector). YEV had cosine/top-k
+// helpers in std/ai.yev and TF-IDF/BM25 text retrieval in
+// std/cat4_ai_text.yev, but no index over dense vectors:
+// no approximate search, no quantization, no persistence,
+// and no way to turn text into a vector locally. An app
+// that received embeddings from any model had to scan
+// them by hand.
+//
+// What is here:
+//   * vecidx_embed_text: a deterministic local text
+//     embedding (signed feature hashing over normalized
+//     word + character-trigram features, Arabic-aware:
+//     diacritics/tatweel stripped, alef/ya/ta-marbuta
+//     folded). Honest scope: this is a hashing embedding,
+//     not a trained neural model -- it captures lexical
+//     overlap, like a compact TF-IDF. The index itself is
+//     model-agnostic: add vectors from any embedding
+//     model (local or API) and search them the same way.
+//   * Exact cosine search (the recall baseline) and IVF
+//     approximate search: k-means partitioning (trained
+//     in YEV, deterministic seed), probe the nprobe
+//     nearest cells only. Search reports how many vectors
+//     were actually scanned, so the speed/recall trade is
+//     measured, not claimed.
+//   * Metadata tag filtering during search.
+//   * Int8 scalar quantization (per-vector scale) with
+//     dequantization, for compact storage.
+//   * Binary serialization (exact float64 and quantized
+//     forms) with strict validation on load.
+//
+// Vectors are L2-normalized on insert; cosine similarity
+// is then a dot product. Scores are reported in
+// milli-units (1000 = identical direction).
+
+struct VecIndex {
+    dim: Int,
+    ids: List<String>,
+    tags: List<String>,
+    vectors: List<List<Float>>,
+    centroids: List<List<Float>>,
+    assignments: List<Int>,
+    trained: Bool,
+}
+
+struct VecHit {
+    id: String,
+    tag: String,
+    score_milli: Int,
+    index: Int,
+}
+
+struct VecSearchResult {
+    hits: List<VecHit>,
+    scanned: Int,
+}
+
+struct VecQuantized {
+    scale: Float,
+    codes: List<Int>,
+}
+
+fn vecidx_sqrt(x: Float) -> Float {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    var guess = x;
+    if guess < 1.0 {
+        guess = 1.0;
+    }
+    var i = 0;
+    while i < 60 {
+        guess = 0.5 * (guess + x / guess);
+        i = i + 1;
+    }
+    return guess;
+}
+
+fn vecidx_normalize(vector: &List<Float>) -> List<Float> {
+    var norm_sq: Float = 0.0;
+    var i = 0;
+    while i < vector.len() {
+        norm_sq = norm_sq + vector[i] * vector[i];
+        i = i + 1;
+    }
+    var out: List<Float> = [];
+    let norm = vecidx_sqrt(norm_sq);
+    i = 0;
+    while i < vector.len() {
+        if norm > 0.0 {
+            out.push(vector[i] / norm);
+        } else {
+            out.push(0.0);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn vecidx_dot(a: &List<Float>, b: &List<Float>) -> Float {
+    var sum: Float = 0.0;
+    var i = 0;
+    while i < a.len() && i < b.len() {
+        sum = sum + a[i] * b[i];
+        i = i + 1;
+    }
+    return sum;
+}
+
+fn vecidx_cosine_milli(a: &List<Float>, b: &List<Float>) -> Int {
+    let na = vecidx_normalize(a);
+    let nb = vecidx_normalize(b);
+    return vecidx_score_milli(vecidx_dot(&na, &nb));
+}
+
+fn vecidx_score_milli(score: Float) -> Int {
+    var clamped = score;
+    if clamped > 1.0 {
+        clamped = 1.0;
+    }
+    if clamped < 0.0 - 1.0 {
+        clamped = 0.0 - 1.0;
+    }
+    if clamped >= 0.0 {
+        return vecidx_float_to_int(clamped * 1e3 + 0.5);
+    }
+    return 0 - vecidx_float_to_int((0.0 - clamped) * 1e3 + 0.5);
+}
+
+fn vecidx_float_to_int(value: Float) -> Int {
+    // value >= 0 and small (scores, counts).
+    var out = 0;
+    var rest = value;
+    var place = 1073741824.0;
+    var place_int = 1073741824;
+    while place >= 1.0 {
+        if rest >= place {
+            rest = rest - place;
+            out = out + place_int;
+        }
+        place = place / 2.0;
+        place_int = place_int / 2;
+    }
+    return out;
+}
+
+// ---- deterministic local text embedding ----
+// Decode one UTF-8 codepoint at byte offset; returns
+// (codepoint, width). Invalid bytes decode as themselves
+// with width 1 so embedding never crashes on bad input.
+fn vecidx_codepoint(text: &String, at: Int) -> (Int, Int) {
+    let b = text.byte_at(at);
+    if b < 128 {
+        return (b, 1);
+    }
+    if b >= 194 && b <= 223 && at + 1 < text.len() {
+        return ((b & 31) << 6 | text.byte_at(at + 1) & 63, 2);
+    }
+    if b >= 224 && b <= 239 && at + 2 < text.len() {
+        return ((b & 15) << 12 | (text.byte_at(at + 1) & 63) << 6 | text.byte_at(at + 2) & 63, 3);
+    }
+    if b >= 240 && b <= 244 && at + 3 < text.len() {
+        return (
+            (b & 7) << 18 | (text.byte_at(at + 1) & 63) << 12 | (text.byte_at(at + 2) & 63) << 6
+                | text.byte_at(at + 3) & 63,
+            4
+        );
+    }
+    return (b, 1);
+}
+
+fn vecidx_normalize_codepoint(cp: Int) -> Int {
+    // Arabic: strip diacritics (U+064B..U+0652, U+0670)
+    // and tatweel (U+0640) by returning 0; fold alef
+    // variants to alef, alef maksura to ya, ta marbuta
+    // to ha -- the same folding std/cat4_ai_text.yev uses.
+    if cp >= 1611 && cp <= 1618 || cp == 1648 || cp == 1600 {
+        return 0;
+    }
+    if cp == 1570 || cp == 1571 || cp == 1573 || cp == 1649 {
+        return 1575;
+    }
+    if cp == 1609 {
+        return 1610;
+    }
+    if cp == 1577 {
+        return 1607;
+    }
+    if cp >= 65 && cp <= 90 {
+        return cp + 32;
+    }
+    return cp;
+}
+
+fn vecidx_is_word_codepoint(cp: Int) -> Bool {
+    if cp >= 48 && cp <= 57 || cp >= 97 && cp <= 122 {
+        return true;
+    }
+    // Arabic letters block (after normalization).
+    if cp >= 1569 && cp <= 1610 || cp >= 1646 && cp <= 1747 {
+        return true;
+    }
+    // Other scripts: treat non-ASCII letters as word chars.
+    return cp >= 192;
+}
+
+// FNV-1a over a codepoint sequence, kept in 31 bits so
+// YEV Int arithmetic never overflows.
+fn vecidx_hash_feature(cps: &List<Int>, salt: Int) -> Int {
+    var hash = 2166136261 % 2147483647;
+    hash = (hash ^ salt) % 2147483647;
+    var i = 0;
+    while i < cps.len() {
+        hash = hash ^ cps[i] & 255;
+        hash = hash * 16777619 % 2147483647;
+        hash = hash ^ cps[i] >> 8 & 255;
+        hash = hash * 16777619 % 2147483647;
+        i = i + 1;
+    }
+    if hash < 0 {
+        hash = 0 - hash;
+    }
+    return hash;
+}
+
+fn vecidx_add_feature(out: & mut List<Float>, cps: &List<Int>, salt: Int, weight: Float) -> Unit {
+    let dim = out.len();
+    let hash = vecidx_hash_feature(cps, salt);
+    let bucket = hash % dim;
+    var sign: Float = 1.0;
+    if hash / dim % 2 == 1 {
+        sign = 0.0 - 1.0;
+    }
+    out[bucket] = out[bucket] + sign * weight;
+}
+
+// Embed text into a normalized dim-dimensional vector.
+// Features: whole words (weight 1) and character
+// trigrams inside words (weight 0.5), so morphological
+// variants (Arabic plurals, English suffixes) still land
+// near each other. Deterministic: same text, same vector,
+// on every device, with no model file.
+fn vecidx_embed_text(text: &String, dim: Int) -> List<Float> {
+    var out: List<Float> = [];
+    var i = 0;
+    while i < dim {
+        out.push(0.0);
+        i = i + 1;
+    }
+    if dim <= 0 {
+        return [];
+    }
+    var word: List<Int> = [];
+    var at = 0;
+    while at <= text.len() {
+        var cp = 0;
+        var raw_cp = 0;
+        var width = 1;
+        if at < text.len() {
+            let decoded = vecidx_codepoint(text, at);
+            raw_cp = decoded.0;
+            cp = vecidx_normalize_codepoint(decoded.0);
+            width = decoded.1;
+        }
+        if raw_cp != 0 && cp == 0 {
+            // Diacritic/tatweel: skip without splitting the word.
+        } else if cp != 0 && vecidx_is_word_codepoint(cp) {
+            word.push(cp);
+        } else {
+            if word.len() > 0 {
+                vecidx_add_feature(&mut out, &word, 17, 1.0);
+                var t = 0;
+                while t + 3 <= word.len() {
+                    let trigram: List<Int> = [word[t], word[t + 1], word[t + 2]];
+                    vecidx_add_feature(&mut out, &trigram, 91, 0.5);
+                    t = t + 1;
+                }
+                word = [];
+            }
+        }
+        at = at + width;
+    }
+    return vecidx_normalize(&out);
+}
+
+// ---- index ----
+fn vecidx_new(dim: Int) -> VecIndex {
+    return VecIndex {
+        dim: dim,
+        ids: [],
+        tags: [],
+        vectors: [],
+        centroids: [],
+        assignments: [],
+        trained: false
+    };
+}
+
+// Add a vector (from vecidx_embed_text or any embedding
+// model). False when the dimension mismatches or the
+// vector is all zeros. Re-adding an id replaces it.
+fn vecidx_add(index: & mut VecIndex, id: &String, tag: &String, vector: &List<Float>) -> Bool {
+    if vector.len() != index.dim || index.dim <= 0 {
+        return false;
+    }
+    var norm_sq: Float = 0.0;
+    var i = 0;
+    while i < vector.len() {
+        norm_sq = norm_sq + vector[i] * vector[i];
+        i = i + 1;
+    }
+    if norm_sq == 0.0 {
+        return false;
+    }
+    let normalized = vecidx_normalize(vector);
+    i = 0;
+    while i < index.ids.len() {
+        if index.ids[i] == id.slice(0, id.len()) {
+            index.vectors[i] = vecidx_clone_vector(&normalized);
+            index.tags[i] = tag.slice(0, tag.len());
+            if index.trained {
+                index.assignments[i] = vecidx_nearest_centroid(index, &normalized);
+            }
+            return true;
+        }
+        i = i + 1;
+    }
+    var assignment = 0 - 1;
+    if index.trained {
+        assignment = vecidx_nearest_centroid(index, &normalized);
+    }
+    index.ids.push(id.slice(0, id.len()));
+    index.tags.push(tag.slice(0, tag.len()));
+    index.vectors.push(vecidx_clone_vector(&normalized));
+    index.assignments.push(assignment);
+    return true;
+}
+
+fn vecidx_nearest_centroid(index: &VecIndex, vector: &List<Float>) -> Int {
+    var best = 0;
+    var best_score: Float = 0.0 - 2.0;
+    var i = 0;
+    while i < index.centroids.len() {
+        let score = vecidx_dot(vector, &index.centroids[i]);
+        if score > best_score {
+            best_score = score;
+            best = i;
+        }
+        i = i + 1;
+    }
+    return best;
+}
+
+// Deterministic LCG for k-means seeding.
+fn vecidx_rand(state: & mut List<Int>) -> Int {
+    state[0] = (state[0] * 1103515245 + 12345) % 2147483647;
+    if state[0] < 0 {
+        state[0] = 0 - state[0];
+    }
+    return state[0];
+}
+
+// Train IVF partitions with k-means (cosine assignment,
+// renormalized centroids). Deterministic for a given
+// seed and insertion order. Returns the number of cells
+// actually created (capped by the vector count).
+fn vecidx_train(index: & mut VecIndex, nlist: Int, iterations: Int, seed: Int) -> Int {
+    let count = index.vectors.len();
+    if count == 0 || nlist <= 0 {
+        return 0;
+    }
+    var cells = nlist;
+    if cells > count {
+        cells = count;
+    }
+    var state: List<Int> = [seed % 2147483647];
+    if state[0] <= 0 {
+        state[0] = 1234567;
+    }
+    // k-means++ style seeding: first centroid random, each
+    // next sampled with probability ~ distance squared.
+    var centroids: List<List<Float>> = [];
+    centroids.push(vecidx_clone_vector(&index.vectors[vecidx_rand(&mut state) % count]));
+    while centroids.len() < cells {
+        var weights: List<Float> = [];
+        var total: Float = 0.0;
+        var i = 0;
+        while i < count {
+            var best: Float = 0.0 - 2.0;
+            var c = 0;
+            while c < centroids.len() {
+                let score = vecidx_dot(&index.vectors[i], &centroids[c]);
+                if score > best {
+                    best = score;
+                }
+                c = c + 1;
+            }
+            var distance = 1.0 - best;
+            if distance < 0.0 {
+                distance = 0.0;
+            }
+            weights.push(distance * distance);
+            total = total + distance * distance;
+            i = i + 1;
+        }
+        var pick = count - 1;
+        if total > 0.0 {
+            let target = toFloat(vecidx_rand(&mut state) % 1000000) / 1e6 * total;
+            var acc: Float = 0.0;
+            i = 0;
+            var found = false;
+            while i < count && !found {
+                acc = acc + weights[i];
+                if acc >= target {
+                    pick = i;
+                    found = true;
+                }
+                i = i + 1;
+            }
+        } else {
+            pick = vecidx_rand(&mut state) % count;
+        }
+        centroids.push(vecidx_clone_vector(&index.vectors[pick]));
+    }
+    var assignments: List<Int> = [];
+    var i = 0;
+    while i < count {
+        assignments.push(0);
+        i = i + 1;
+    }
+    var round = 0;
+    var rounds = iterations;
+    if rounds <= 0 {
+        rounds = 20;
+    }
+    while round < rounds {
+        var changed = 0;
+        i = 0;
+        while i < count {
+            var best = 0;
+            var best_score: Float = 0.0 - 2.0;
+            var c = 0;
+            while c < cells {
+                let score = vecidx_dot(&index.vectors[i], &centroids[c]);
+                if score > best_score {
+                    best_score = score;
+                    best = c;
+                }
+                c = c + 1;
+            }
+            if assignments[i] != best {
+                assignments[i] = best;
+                changed = changed + 1;
+            }
+            i = i + 1;
+        }
+        // Recompute centroids; empty cells keep theirs.
+        var c = 0;
+        while c < cells {
+            var sum: List<Float> = [];
+            var d = 0;
+            while d < index.dim {
+                sum.push(0.0);
+                d = d + 1;
+            }
+            var members = 0;
+            i = 0;
+            while i < count {
+                if assignments[i] == c {
+                    members = members + 1;
+                    d = 0;
+                    while d < index.dim {
+                        sum[d] = sum[d] + index.vectors[i][d];
+                        d = d + 1;
+                    }
+                }
+                i = i + 1;
+            }
+            if members > 0 {
+                centroids[c] = vecidx_normalize(&sum);
+            }
+            c = c + 1;
+        }
+        if changed == 0 && round > 0 {
+            round = rounds;
+        } else {
+            round = round + 1;
+        }
+    }
+    index.centroids = centroids;
+    index.assignments = assignments;
+    index.trained = true;
+    return cells;
+}
+
+fn vecidx_clone_vector(vector: &List<Float>) -> List<Float> {
+    var out: List<Float> = [];
+    var i = 0;
+    while i < vector.len() {
+        out.push(vector[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn vecidx_rank(
+    index: &VecIndex,
+    query: &List<Float>,
+    candidates: &List<Int>,
+    k: Int
+) -> VecSearchResult {
+    var hits: List<VecHit> = [];
+    var scanned = 0;
+    var i = 0;
+    while i < candidates.len() {
+        let at = candidates[i];
+        scanned = scanned + 1;
+        let score = vecidx_score_milli(vecidx_dot(query, &index.vectors[at]));
+        // Insertion into a small top-k list.
+        var pos = hits.len();
+        var j = 0;
+        var placed = false;
+        while j < hits.len() && !placed {
+            if score > hits[j].score_milli {
+                pos = j;
+                placed = true;
+            }
+            j = j + 1;
+        }
+        if pos < k {
+            var grown: List<VecHit> = [];
+            j = 0;
+            while j < pos {
+                grown.push(vecidx_clone_hit(&hits[j]));
+                j = j + 1;
+            }
+            grown.push(VecHit {
+                id: index.ids[at].slice(0, index.ids[at].len()),
+                tag: index.tags[at].slice(0, index.tags[at].len()),
+                score_milli: score,
+                index: at
+            });
+            j = pos;
+            while j < hits.len() && grown.len() < k {
+                grown.push(vecidx_clone_hit(&hits[j]));
+                j = j + 1;
+            }
+            hits = grown;
+        }
+        i = i + 1;
+    }
+    return VecSearchResult { hits: hits, scanned: scanned };
+}
+
+fn vecidx_clone_hit(hit: &VecHit) -> VecHit {
+    return VecHit {
+        id: hit.id.slice(0, hit.id.len()),
+        tag: hit.tag.slice(0, hit.tag.len()),
+        score_milli: hit.score_milli,
+        index: hit.index
+    };
+}
+
+// Exact search over every vector (optionally one tag).
+// This is the recall baseline IVF is measured against.
+fn vecidx_search_exact(
+    index: &VecIndex,
+    query: &List<Float>,
+    k: Int,
+    tag_filter: &String
+) -> VecSearchResult {
+    if query.len() != index.dim || k <= 0 {
+        return VecSearchResult { hits: [], scanned: 0 };
+    }
+    let normalized = vecidx_normalize(query);
+    var candidates: List<Int> = [];
+    var i = 0;
+    while i < index.ids.len() {
+        if tag_filter.len() == 0 || index.tags[i] == tag_filter.slice(0, tag_filter.len()) {
+            candidates.push(i);
+        }
+        i = i + 1;
+    }
+    return vecidx_rank(index, &normalized, &candidates, k);
+}
+
+// IVF search: probe the nprobe nearest cells. Falls back
+// to exact search when untrained or nprobe covers all
+// cells. `scanned` in the result proves the saving.
+fn vecidx_search(
+    index: &VecIndex,
+    query: &List<Float>,
+    k: Int,
+    nprobe: Int,
+    tag_filter: &String
+) -> VecSearchResult {
+    if !index.trained || nprobe >= index.centroids.len() {
+        return vecidx_search_exact(index, query, k, tag_filter);
+    }
+    if query.len() != index.dim || k <= 0 || nprobe <= 0 {
+        return VecSearchResult { hits: [], scanned: 0 };
+    }
+    let normalized = vecidx_normalize(query);
+    // Rank cells by centroid similarity.
+    var cell_order: List<Int> = [];
+    var cell_scores: List<Int> = [];
+    var c = 0;
+    while c < index.centroids.len() {
+        cell_order.push(c);
+        cell_scores.push(vecidx_score_milli(vecidx_dot(&normalized, &index.centroids[c])));
+        c = c + 1;
+    }
+    var i = 1;
+    while i < cell_order.len() {
+        var j = i;
+        while j > 0 && cell_scores[cell_order[j]] > cell_scores[cell_order[j - 1]] {
+            let tmp = cell_order[j];
+            cell_order[j] = cell_order[j - 1];
+            cell_order[j - 1] = tmp;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+    var probed: List<Bool> = [];
+    c = 0;
+    while c < index.centroids.len() {
+        probed.push(false);
+        c = c + 1;
+    }
+    i = 0;
+    while i < nprobe && i < cell_order.len() {
+        probed[cell_order[i]] = true;
+        i = i + 1;
+    }
+    var candidates: List<Int> = [];
+    i = 0;
+    while i < index.ids.len() {
+        if probed[index.assignments[i]]
+            && (tag_filter.len() == 0 || index.tags[i] == tag_filter.slice(
+            0,
+            tag_filter.len()
+        )) {
+            candidates.push(i);
+        }
+        i = i + 1;
+    }
+    return vecidx_rank(index, &normalized, &candidates, k);
+}
+
+// Convenience: embed text and search in one call.
+fn vecidx_search_text(
+    index: &VecIndex,
+    text: &String,
+    k: Int,
+    nprobe: Int,
+    tag_filter: &String
+) -> VecSearchResult {
+    let query = vecidx_embed_text(text, index.dim);
+    return vecidx_search(index, &query, k, nprobe, tag_filter);
+}
+
+fn vecidx_add_text(index: & mut VecIndex, id: &String, tag: &String, text: &String) -> Bool {
+    let vector = vecidx_embed_text(text, index.dim);
+    return vecidx_add(index, id, tag, &vector);
+}
+
+// ---- int8 quantization ----
+fn vecidx_quantize(vector: &List<Float>) -> VecQuantized {
+    var max_abs: Float = 0.0;
+    var i = 0;
+    while i < vector.len() {
+        var v = vector[i];
+        if v < 0.0 {
+            v = 0.0 - v;
+        }
+        if v > max_abs {
+            max_abs = v;
+        }
+        i = i + 1;
+    }
+    var scale: Float = 0.0;
+    if max_abs > 0.0 {
+        scale = max_abs / 127.0;
+    }
+    var codes: List<Int> = [];
+    i = 0;
+    while i < vector.len() {
+        var code = 0;
+        if scale > 0.0 {
+            let scaled = vector[i] / scale;
+            if scaled >= 0.0 {
+                code = vecidx_float_to_int(scaled + 0.5);
+            } else {
+                code = 0 - vecidx_float_to_int(0.0 - scaled + 0.5);
+            }
+            if code > 127 {
+                code = 127;
+            }
+            if code < 0 - 127 {
+                code = 0 - 127;
+            }
+        }
+        codes.push(code);
+        i = i + 1;
+    }
+    return VecQuantized { scale: scale, codes: codes };
+}
+
+fn vecidx_dequantize(quantized: &VecQuantized) -> List<Float> {
+    var out: List<Float> = [];
+    var i = 0;
+    while i < quantized.codes.len() {
+        out.push(toFloat(quantized.codes[i]) * quantized.scale);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- binary persistence ----
+// Layout: "YVEC" | version(1) | quantized flag(1) |
+// dim u32le | count u32le | per entry: id len u16le + id,
+// tag len u16le + tag, then dim float64le (exact) or
+// scale float64le + dim int8 codes (quantized).
+fn vecidx_write_u32le(out: & mut List<Int>, value: Int) -> Unit {
+    var shift = 0;
+    while shift < 32 {
+        out.push(value >> shift & 255);
+        shift = shift + 8;
+    }
+}
+
+fn vecidx_write_u16le(out: & mut List<Int>, value: Int) -> Unit {
+    out.push(value & 255);
+    out.push(value >> 8 & 255);
+}
+
+fn vecidx_write_f64le(out: & mut List<Int>, value: Float) -> Unit {
+    let bits = float_bits(value);
+    var shift = 0;
+    while shift < 64 {
+        out.push(bits >> shift & 255);
+        shift = shift + 8;
+    }
+}
+
+fn vecidx_serialize(index: &VecIndex, quantized: Bool) -> List<Int> {
+    var out: List<Int> = [89, 86, 69, 67, 1];
+    if quantized {
+        out.push(1);
+    } else {
+        out.push(0);
+    }
+    vecidx_write_u32le(&mut out, index.dim);
+    vecidx_write_u32le(&mut out, index.ids.len());
+    var i = 0;
+    while i < index.ids.len() {
+        vecidx_write_u16le(&mut out, index.ids[i].len());
+        var j = 0;
+        while j < index.ids[i].len() {
+            out.push(index.ids[i].byte_at(j));
+            j = j + 1;
+        }
+        vecidx_write_u16le(&mut out, index.tags[i].len());
+        j = 0;
+        while j < index.tags[i].len() {
+            out.push(index.tags[i].byte_at(j));
+            j = j + 1;
+        }
+        if quantized {
+            let q = vecidx_quantize(&index.vectors[i]);
+            vecidx_write_f64le(&mut out, q.scale);
+            j = 0;
+            while j < q.codes.len() {
+                out.push(q.codes[j] & 255);
+                j = j + 1;
+            }
+        } else {
+            j = 0;
+            while j < index.vectors[i].len() {
+                vecidx_write_f64le(&mut out, index.vectors[i][j]);
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+struct VecReader {
+    data: List<Int>,
+    at: Int,
+    ok: Bool,
+}
+
+fn vecidx_read_u32le(reader: & mut VecReader) -> Int {
+    if reader.at + 4 > reader.data.len() {
+        reader.ok = false;
+        return 0;
+    }
+    var value = 0;
+    var shift = 0;
+    while shift < 32 {
+        value = value | (reader.data[reader.at] & 255) << shift;
+        reader.at = reader.at + 1;
+        shift = shift + 8;
+    }
+    return value;
+}
+
+fn vecidx_read_u16le(reader: & mut VecReader) -> Int {
+    if reader.at + 2 > reader.data.len() {
+        reader.ok = false;
+        return 0;
+    }
+    let value = reader.data[reader.at] & 255 | (reader.data[reader.at + 1] & 255) << 8;
+    reader.at = reader.at + 2;
+    return value;
+}
+
+fn vecidx_read_f64le(reader: & mut VecReader) -> Float {
+    if reader.at + 8 > reader.data.len() {
+        reader.ok = false;
+        return 0.0;
+    }
+    var bits = 0;
+    var shift = 0;
+    while shift < 64 {
+        bits = bits | (reader.data[reader.at] & 255) << shift;
+        reader.at = reader.at + 1;
+        shift = shift + 8;
+    }
+    return float_from_bits(bits);
+}
+
+fn vecidx_read_text(reader: & mut VecReader, len: Int) -> String {
+    if reader.at + len > reader.data.len() {
+        reader.ok = false;
+        return "";
+    }
+    var out = "";
+    var i = 0;
+    while i < len {
+        out += byte_string(reader.data[reader.at] & 255);
+        reader.at = reader.at + 1;
+        i = i + 1;
+    }
+    return out;
+}
+
+struct VecLoadResult {
+    ok: Bool,
+    error: String,
+    index: VecIndex,
+}
+
+fn vecidx_deserialize(data: &List<Int>) -> VecLoadResult {
+    var reader = VecReader { data: vecidx_clone_bytes(data), at: 0, ok: true };
+    if data.len() < 14 || data[0] != 89 || data[1] != 86 || data[2] != 69 || data[3] != 67 {
+        return VecLoadResult { ok: false, error: "not a YVEC index", index: vecidx_new(0) };
+    }
+    if data[4] != 1 {
+        return VecLoadResult { ok: false, error: "unsupported YVEC version", index: vecidx_new(0) };
+    }
+    let quantized = data[5] == 1;
+    reader.at = 6;
+    let dim = vecidx_read_u32le(&mut reader);
+    let count = vecidx_read_u32le(&mut reader);
+    if !reader.ok || dim <= 0 || dim > 65536 || count < 0 || count > 10000000 {
+        return VecLoadResult { ok: false, error: "YVEC header out of range", index: vecidx_new(0) };
+    }
+    var index = vecidx_new(dim);
+    var i = 0;
+    while i < count && reader.ok {
+        let id_len = vecidx_read_u16le(&mut reader);
+        let id = vecidx_read_text(&mut reader, id_len);
+        let tag_len = vecidx_read_u16le(&mut reader);
+        let tag = vecidx_read_text(&mut reader, tag_len);
+        var vector: List<Float> = [];
+        if quantized {
+            let scale = vecidx_read_f64le(&mut reader);
+            var codes: List<Int> = [];
+            var j = 0;
+            while j < dim && reader.ok {
+                if reader.at >= reader.data.len() {
+                    reader.ok = false;
+                } else {
+                    var code = reader.data[reader.at] & 255;
+                    if code > 127 {
+                        code = code - 256;
+                    }
+                    codes.push(code);
+                    reader.at = reader.at + 1;
+                }
+                j = j + 1;
+            }
+            vector = vecidx_dequantize(&VecQuantized { scale: scale, codes: codes });
+        } else {
+            var j = 0;
+            while j < dim && reader.ok {
+                vector.push(vecidx_read_f64le(&mut reader));
+                j = j + 1;
+            }
+        }
+        if reader.ok && !vecidx_add(&mut index, &id, &tag, &vector) {
+            reader.ok = false;
+        }
+        i = i + 1;
+    }
+    if !reader.ok || reader.at != data.len() {
+        return VecLoadResult {
+            ok: false,
+            error: "YVEC data truncated or trailing bytes",
+            index: vecidx_new(0)
+        };
+    }
+    return VecLoadResult { ok: true, error: "", index: index };
+}
+
+fn vecidx_clone_bytes(data: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < data.len() {
+        out.push(data[i] & 255);
+        i = i + 1;
+    }
+    return out;
+}

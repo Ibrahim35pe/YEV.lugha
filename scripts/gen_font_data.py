@@ -1,31 +1,46 @@
 #!/usr/bin/env python3
 """Generate the embedded outline-font data in std/gfx.yev.
 
-Closure34-d: YEV's text engine renders real font outlines
-(shaping + bidi in YEV, scanline fill, 4x supersampled AA)
-instead of the old 5x7 bitmap / stroke glyphs. The outlines are
-a subset of two SIL Open Font License 1.1 fonts:
+YEV's text engine renders real font outlines (shaping + bidi
+in YEV, scanline fill, supersampled AA) instead of bitmap or
+stroke glyphs. The outlines are subsets of SIL Open Font
+License 1.1 fonts (http://scripts.sil.org/OFL):
 
   * Noto Naskh Arabic Regular (Copyright 2019-2020 Google LLC)
     for Arabic letters, presentation forms, marks and digits.
   * Liberation Sans Regular (Digitized data copyright (c) 2010
     Google Corporation; Copyright (c) 2012 Red Hat, Inc.)
     for Latin / Latin-1 / common punctuation.
+  * Noto Sans Devanagari Regular and Noto Sans Thai Regular
+    (Copyright Google LLC) for Hindi (Devanagari) and Thai.
+  * Noto Sans CJK Regular, SC face (Copyright Google LLC /
+    Adobe) for Chinese han (the 1299 Unihan kFrequency 1-3
+    characters plus common Japanese kanji), Japanese kana and
+    Korean jamo. Hangul syllables are composed from jamo
+    outlines at draw time in std/gfx.yev, so all 11172
+    syllables render without embedding each one; han beyond
+    the subset honestly fall back to '?' (see
+    std/font_world.yev for a coverage check). Embedding the
+    five extra scripts costs roughly 0.35 MB of packed outline
+    data in every binary that links the text engine -- far
+    less than the megabytes a full CJK font would add.
 
-Both are licensed under the SIL Open Font License, Version 1.1
-(http://scripts.sil.org/OFL). This script reads the system font
-files (paths overridable via YEV_FONT_ARABIC / YEV_FONT_LATIN),
-flattens quadratic outlines to polygons in a 1000-unit em, and
+This script reads the system font files (paths overridable
+via YEV_FONT_ARABIC / YEV_FONT_LATIN / YEV_FONT_DEVANAGARI /
+YEV_FONT_THAI / YEV_FONT_CJK), flattens quadratic (TrueType)
+and cubic (CFF) outlines to polygons in a 1000-unit em, and
 rewrites the marked section of std/gfx.yev. It is a build-time
-tool only; the generated data is committed so YEV itself has no
-font-file dependency.
+tool only; the generated data is committed so YEV itself has
+no font-file dependency.
 """
 import os
 import re
 import sys
 from pathlib import Path
 
-from fontTools.ttLib import TTFont
+from fontTools.ttLib import TTFont, TTCollection
+from fontTools.pens.recordingPen import (
+    DecomposingRecordingPen)
 
 ROOT = Path(__file__).resolve().parent.parent
 GFX = ROOT / "std" / "gfx.yev"
@@ -38,6 +53,73 @@ ARABIC_FONT = os.environ.get(
 LATIN_FONT = os.environ.get(
     "YEV_FONT_LATIN",
     "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf")
+DEVANAGARI_FONT = os.environ.get(
+    "YEV_FONT_DEVANAGARI",
+    "/usr/share/fonts/truetype/noto/"
+    "NotoSansDevanagari-Regular.ttf")
+THAI_FONT = os.environ.get(
+    "YEV_FONT_THAI",
+    "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf")
+# A .ttc collection; face 2 is the SC (Simplified Chinese)
+# face, whose cmap also carries kana and jamo.
+CJK_FONT = os.environ.get(
+    "YEV_FONT_CJK",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")
+CJK_FACE = int(os.environ.get("YEV_FONT_CJK_FACE", "2"))
+
+# Chinese han subset: the 1299 characters Unihan rates
+# kFrequency 1-3 (the most common characters in general
+# text), embedded as text so regeneration needs no Unihan
+# download. Common Japanese kanji not already in that set
+# are added in KANJI_EXTRA below.
+HAN_FREQ123 = (
+    "一七三上下不专且世业东两严並个中为主丽举久义之乎乐九也习书买乱亂了争事二五亚些亞"
+    "交亦享亮亲人什仁今介仍从仔他付代令以们件任份众会伟传伤似但位低住何佛作你佳使來例"
+    "供依便係俊保信修個們倒候值假偉做停備傳傷像價優元兄充先光克免兒入內全兩八公六兰共"
+    "关兴兵其具典养再写军冷凤凰出击刀分切列刘则刚创初判別利到制刻則前剑剛剧創劃劇劉劍"
+    "力办功加务动助努势動務勝勢包化北区医區十千升午半华协協单卖南博卡卫印即卻历压原去"
+    "参參又及友双反发取受变口古句另叫可台史右叶号司吃各合吉同名向吗君否吧含吳呀呆告员"
+    "呜呢周味呵呼命和品哇哈响員哥哦哪唉售唱商啊問啟啥啦善喔喜單嗎嗚嗯嘛嘻嘿器嚴囉四回"
+    "因团园国图國園圖團土在地场均坐块型垒城執基堂堆報場塊境增壓壘壞士声处备外多夜夠夢"
+    "大天太夫央失头奇奏套女她好如妈妳妹始姐委威媽子字存学孩學它守安完宗官定宜宝实客宣"
+    "室害家容宿寄密實寫寶对寻导封射将將專尋對導小少尔尚尤就尽局居展属屬山岁工左巧差己"
+    "已巴市布师希帝带師帮帶常幕幫平年幸幹幾广应底店府度座康廠廣建开弄式引弟张張強弹彈"
+    "归当形彩影往待很律後得從復微徵德心必忆志忘忙快念态怎怕思急性怪总恋恐息恶您悲情惜"
+    "惡想意愛感態慢慧慮憶懂應懷戀戏成我或战戰戲房所扁手才打执找承技把抓投护报抱担拉招"
+    "拜择拿持指按换授掉排接控推提換援搞播擇擊擔據支收改攻放政故效救敗教敢数整數文料断"
+    "斯新斷方於施旁族无既日旧早时明易星春昨是显時晚普景智暗暴曲更書曾最會月有朋服望期"
+    "木未本术杀杂权李条来杨東板林果架某查标树校样核根格案档梅條梦检棒楊楚業極楼概榮構"
+    "樂樓標模樣樹機檔檢權次欢欣欲歉歌歡止正此步武歲歷歸死段殺母每毒比毕毛民氣水永求汉"
+    "江決沒油治況法波注洋活派流测济浪海消深清測湖湾源準溫满滿演漢漫激濟灌灣火灯灵点為"
+    "烂烦热無然照煩熱燈營爛爭爱爲父爽爾片版牌牛物特状狀狂狗独獨率王玩环现班現球理琴環"
+    "甚生產産用田由甲电男画界留畢畫異當疑病痛登發白百的皆皮益盡目直相省看真眼眾睡督知"
+    "石码研破硬碟確碼磁示礼社神票福禮科称程種稱究空穿突立站竟章竹笑笔第筆等答策签简算"
+    "管節篇簡簽类精系紀約紅純紙級素細紹終組結絕絡給統經維網線緣編練總繼續红约级纪纯纸"
+    "练组细终绍经结给络统继续维编缘缺罗罢罪置罵罷羅美群義習翻老考者而耶聊职联聖聞聯聲"
+    "職聽肉育背能脑脸腦腳臉自至致臺與興舉舊舞般良色艺节花若苦英草荣莫華萤营萬落葉著蓝"
+    "薦藍藝蘭虎虑處號虽蛮螢蠻血衆行術衛补表被装補裝裡製西要見規視親覺觀见观规视觉角解"
+    "言計訊討訓記設許訴註評詞試話該詳認語誠誤說誰課調談請論諸謂講謝證識警議護讀變讓计"
+    "认讨让训议讯记讲许论设证评识诉词试诚话该详语误说请诸读课谁调谈谓谢象豬貓負責貴買"
+    "費貼資賞賣質賽负责败质贴贵费资赏赛走赵起超越趕趙趣足跑跟路跳身車軍軟較載輕輯輸轉"
+    "车转软轻载较辑输辦边达过迎运近还这进远连述迷追退送选這通速造逢連週進遇遊運過道達"
+    "遠適選還邊那部郭都配酒醫释釋里重野量金銘錄錢錯鍵鐘鐵钟钱铁铭错键長长門開間關门问"
+    "间闻队防阳阵阿附际陆陈限院陣除险陳陸陽隊随際隨險隻难雄集雖雙雜離難雨雲雷電需靈青"
+    "静靜非靠面音響項順須預領頭題願類顧顯项顺须顾预领题風风飛飞養餐館馆首香馬騎驗马验"
+    "骑體高鬼魔魚鱼鳥鳳鸟麗麻麼黃黑點黨龍龙"
+)
+
+KANJI_EXTRA = (
+    "日本語東京大学先生学校電車飛行機天気雨雪山川田中小大"
+    "月火水木金土曜日時間分秒円万億買売見聞読書話語言"
+    "行来帰食飲会社会人間男女子供父母友達先生医者病院"
+    "駅道橋海空森島港県市区町村都道府県新古高安低早遅"
+    "多多少長短明暗強弱重軽広狭近遠暑寒暖涼忙楽嬉悲"
+    "怒笑泣歌音楽映画写真絵本新聞雑誌手紙電話質問答問題"
+    "仕事会社銀行店屋部屋家家族旅行写真飛行船車自転車"
+    "春夏秋冬朝昼夜晩今明日昨日毎週今年去年来年午前午後"
+    "午前後半全部分全部一緒別々同違正誤真偽始終開閉入出"
+    "上下降乗降着脱置持取渡受送教習勉强試験宿題授業"
+)
 
 # Extended Arabic presentation-form bases used by
 # gfx_arabic_ext_table in std/gfx.yev (isolated form codepoints).
@@ -96,6 +178,103 @@ def latin_codepoints():
     cps.update(range(0x2190, 0x2300))
     cps.update(range(0x25A0, 0x2800))
     return sorted(cps)
+
+
+def devanagari_codepoints():
+    cps = set(range(0x0900, 0x0980))       # Devanagari block
+    cps.update(range(0xA8E0, 0xA900))      # Devanagari Extended
+    return sorted(cps)
+
+
+def thai_codepoints():
+    return list(range(0x0E00, 0x0E80))     # Thai block
+
+
+def cjk_codepoints():
+    cps = set()
+    cps.update(range(0x3000, 0x3100))      # CJK symbols, kana
+    cps.update(range(0x31F0, 0x3200))      # katakana phonetic ext
+    cps.update(range(0x1100, 0x1113))      # hangul choseong (19)
+    cps.update(range(0x1161, 0x1176))      # hangul jungseong (21)
+    cps.update(range(0x11A8, 0x11C3))      # hangul jongseong (27)
+    cps.update(range(0x3130, 0x3190))      # hangul compat jamo
+    cps.update(range(0xFF01, 0xFF66))      # fullwidth forms
+    cps.update(ord(ch) for ch in HAN_FREQ123)
+    cps.update(ord(ch) for ch in KANJI_EXTRA)
+    return sorted(cps)
+
+
+def flatten_cff_glyph(font, glyph_name):
+    """Like flatten_glyph but for CFF (cubic) outlines, as in
+    Noto Sans CJK. Same return shape: (advance, contours) in
+    a 1000-unit em."""
+    glyph_set = font.getGlyphSet()
+    pen = DecomposingRecordingPen(glyph_set)
+    glyph_set[glyph_name].draw(pen)
+    upem = font["head"].unitsPerEm
+    scale = 1000.0 / upem
+    advance = round(font["hmtx"][glyph_name][0] * scale)
+    contours = []
+    cur = None
+    for op, args in pen.value:
+        if op == "moveTo":
+            cur = [(args[0][0] * scale, args[0][1] * scale)]
+            contours.append(cur)
+        elif op == "lineTo":
+            cur.append((args[0][0] * scale,
+                        args[0][1] * scale))
+        elif op == "curveTo":
+            x0, y0 = cur[-1]
+            c1 = (args[0][0] * scale, args[0][1] * scale)
+            c2 = (args[1][0] * scale, args[1][1] * scale)
+            x1, y1 = args[2][0] * scale, args[2][1] * scale
+            steps = 6
+            for s in range(1, steps + 1):
+                tt = s / steps
+                mt = 1 - tt
+                cur.append((
+                    mt ** 3 * x0 + 3 * mt * mt * tt * c1[0]
+                    + 3 * mt * tt * tt * c2[0] + tt ** 3 * x1,
+                    mt ** 3 * y0 + 3 * mt * mt * tt * c1[1]
+                    + 3 * mt * tt * tt * c2[1] + tt ** 3 * y1))
+        elif op == "qCurveTo":
+            # Not produced by CFF charstrings; keep the end
+            # point so the contour stays closed and honest.
+            cur.append((args[-1][0] * scale,
+                        args[-1][1] * scale))
+        # closePath / endPath need nothing: contours are
+        # treated as closed polygons by the rasterizer.
+    out = []
+    for poly in contours:
+        qpoly = []
+        for x, y in poly:
+            q = (round(x), round(y))
+            if not qpoly or abs(q[0] - qpoly[-1][0]) + \
+                    abs(q[1] - qpoly[-1][1]) >= 6:
+                qpoly.append(q)
+        if len(qpoly) > 1 and qpoly[0] == qpoly[-1]:
+            qpoly.pop()
+        if len(qpoly) >= 3:
+            # CJK strokes tolerate a slightly larger
+            # simplification epsilon; it keeps the han subset
+            # near 0.25 MB instead of growing past it.
+            simplified = simplify_closed(qpoly, 10.0)
+            if len(simplified) >= 3:
+                out.append(simplified)
+    return advance, out
+
+
+def collect_cjk(font_path, face, codepoints):
+    collection = TTCollection(font_path)
+    font = collection.fonts[face]
+    cmap = font.getBestCmap()
+    out = {}
+    for cp in codepoints:
+        name = cmap.get(cp)
+        if name is None:
+            continue
+        out[cp] = flatten_cff_glyph(font, name)
+    return out
 
 
 def flatten_glyph(font, glyph_name):
@@ -266,6 +445,11 @@ def wrap_list(values, indent="            "):
 def main():
     glyphs = {}
     glyphs.update(collect(LATIN_FONT, latin_codepoints()))
+    glyphs.update(collect(DEVANAGARI_FONT,
+                          devanagari_codepoints()))
+    glyphs.update(collect(THAI_FONT, thai_codepoints()))
+    glyphs.update(collect_cjk(CJK_FONT, CJK_FACE,
+                              cjk_codepoints()))
     # Arabic wins on overlap (digits/punctuation shapes).
     glyphs.update(collect(ARABIC_FONT, arabic_codepoints()))
     cps = sorted(glyphs)
@@ -273,8 +457,11 @@ def main():
                        for c in cs)
     out = []
     out.append(BEGIN)
-    out.append("// Embedded outline subset: Noto Naskh Arabic +")
-    out.append("// Liberation Sans, SIL Open Font License 1.1")
+    out.append("// Embedded outline subset: Noto Naskh Arabic,")
+    out.append("// Liberation Sans, Noto Sans Devanagari,")
+    out.append("// Noto Sans Thai and Noto Sans CJK (SC face:")
+    out.append("// han kFrequency 1-3 + common kanji, kana,")
+    out.append("// hangul jamo), SIL Open Font License 1.1")
     out.append("// (see scripts/gen_font_data.py for notices).")
     out.append(f"// {len(cps)} glyphs, {total_points} outline points,")
     out.append("// 1000-unit em, y up. Do not edit by hand.")

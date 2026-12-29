@@ -66,7 +66,14 @@ Accepted source shapes:
      the list screen, chips filter rows, search filters,
      checkboxes/sliders/text fields edit state, export
      shares, import picks a file; state persists through
-     the bridge secure backup (Android Keystore).
+     the bridge secure backup (Android Keystore). An app
+     that declares ui_live_source/ui_live_field in build_ui
+     additionally links std/live_api.yev: its refresh
+     button fetches the HTTPS JSON endpoint on a spawned
+     task inside the phone UI and re-renders the {key}
+     labels from the real response (loading/error states
+     in {live_status}); build-time preview values seed the
+     first frame only.
   2. Full mobile apps that already define all 28
      `yev_android_*` contract functions: built as-is
      (relative imports are re-based to the generated copy).
@@ -119,6 +126,7 @@ UI_STUBS = [
     "ui_screen", "ui_add_panel", "ui_add_label",
     "ui_add_button", "ui_add_textfield", "ui_add_checkbox",
     "ui_add_slider", "ui_add_progress",
+    "ui_live_source", "ui_live_button", "ui_live_field",
 ]
 
 
@@ -228,7 +236,15 @@ fn yev_android_create(state_path: &String, w_dp: Int,
         density_milli, rtl, system_dark);
     studio_set_identity(&mut app, __ACCENT__, __ACCENT2__,
                         __ICON_STYLE__);
+    // __LIVE_SEEDS__
     return app;
+}
+fn yev_android_poll_flags(app: &mut StudioAndroidApp)
+    -> Int {
+    // Bridge loop poll (weak symbol in the bridge): live
+    // apps apply spawned-fetch results here; other apps
+    // only stop a stray animation loop.
+    return __LIVE_POLL__(app);
 }
 fn yev_android_resize(app: &mut StudioAndroidApp, w_dp: Int,
                       h_dp: Int, density_milli: Int) -> Int {
@@ -266,6 +282,7 @@ fn yev_android_deep_link(app: &mut StudioAndroidApp,
 }
 fn yev_android_frame(app: &mut StudioAndroidApp, w_px: Int,
                      h_px: Int) -> List<Int> {
+    __LIVE_FRAME_POLL__
     return studio_android_frame(app, w_px, h_px);
 }
 fn yev_android_state_info(app: &StudioAndroidApp) -> Int {
@@ -453,13 +470,39 @@ def generate_entry(src, app_name, original_dir, generated_dir,
     if os.path.normpath(gfx_lib) not in targets:
         rel = os.path.relpath(gfx_lib, generated_dir)
         header += f'import "{rel}";\n'
+    # Live-data apps (ui_live_source in build_ui) also link
+    # std/live_api.yev -- the spawned HTTPS fetch and result
+    # application. Apps without a live source do not link
+    # the TLS stack at all.
+    live = "ui_live_source" in src
+    if live:
+        live_lib = os.path.join(REPO, "std", "live_api.yev")
+        if os.path.normpath(live_lib) not in targets:
+            rel = os.path.relpath(live_lib, generated_dir)
+            header += f'import "{rel}";\n'
     adapter = WRAPPERS.replace("__APP_NAME__",
                               yev_escape(app_name))
     adapter = adapter.replace("__ACCENT__", str(identity[0]))
     adapter = adapter.replace("__ACCENT2__", str(identity[1]))
     adapter = adapter.replace("__ICON_STYLE__",
                               str(identity[2]))
+    adapter = adapter.replace(
+        "__LIVE_POLL__",
+        "live_poll" if live else "studio_android_poll_flags")
+    adapter = adapter.replace(
+        "__LIVE_FRAME_POLL__",
+        "let _live_flags = live_poll(app);" if live else "")
     return header + out + "\n" + adapter, "studio-ui"
+
+
+def live_keys_of(src):
+    """{key} placeholders bound to live fields, in
+    declaration order. Their templates must survive into
+    the APK (a live refresh re-renders them), so preview
+    substitution seeds them instead of baking them in."""
+    return re.findall(
+        r'ui_live_field\s*\([^)]*?&"([A-Za-z0-9_]+)"', src,
+        re.S)
 
 
 def find_yevc():
@@ -681,9 +724,31 @@ def main(argv=None):
                 values = dict(re.findall(
                     r"^preview:([A-Za-z0-9_]+)=(.*)$", out,
                     re.M))
+                live_keys = set(live_keys_of(src))
+                seeds = []
                 for key, value in values.items():
+                    if key in live_keys:
+                        # Keep the {key} template in the
+                        # APK; seed the build-time value so
+                        # the first frame matches the
+                        # preview until a live fetch lands.
+                        seeds.append(
+                            "    let _seed_" + key
+                            + " = studio_live_seed("
+                            + "&mut app, &\"" + key
+                            + "\", &\""
+                            + yev_escape(value.strip())
+                            + "\");")
+                    else:
+                        generated = generated.replace(
+                            "{" + key + "}", value.strip())
+                if seeds:
                     generated = generated.replace(
-                        "{" + key + "}", value.strip())
+                        "    // __LIVE_SEEDS__",
+                        "\n".join(seeds))
+                    print("live seed values: "
+                          + ", ".join(sorted(live_keys
+                                             & set(values))))
                 if values:
                     print("computed preview values: "
                           + ", ".join(sorted(values)))

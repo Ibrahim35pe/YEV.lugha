@@ -11,7 +11,10 @@
 // Honest behaviour, no silent fallbacks:
 // - TLS certificate verification is mandatory (the
 //   https layer has no skip-verify mode). Trust anchors
-//   come from $SSL_CERT_FILE or the system CA bundle.
+//   come from $SSL_CERT_FILE, the system CA bundle, or --
+//   on Android, which has no bundle file -- the system
+//   trust store directory (/system/etc/security/cacerts,
+//   or the Conscrypt APEX store), read one PEM per file.
 //   Anchors our X.509 parser cannot parse are dropped
 //   one by one (counted in api_ca_dropped) instead of
 //   failing the whole bundle: 3 of 121 anchors in a
@@ -117,6 +120,38 @@ fn api_filter_ca(pem: &String) -> (String, Int) {
     return (out, dropped);
 }
 
+// Android keeps its trust anchors as one PEM file per
+// anchor in a directory, not a bundle. Concatenate the
+// directory (bounded, so a hostile or broken store cannot
+// make the client read unbounded data) and let the same
+// filter drop anchors the X.509 parser cannot parse.
+fn api_ca_from_dir(dir: &String) -> (String, Int) {
+    let names = match io_list_dir(dir) {
+        Ok(list) => list,
+        Err(e) => {
+            var empty: List<String> = [];
+            empty
+        }
+    };
+    var pem = "";
+    var i = 0;
+    while i < names.len() && i < 512 {
+        let raw = match read_file(
+            &(dir.slice(0, dir.len()) + "/" + names[i])) {
+            Ok(content) => content,
+            Err(e) => ""
+        };
+        if raw.len() > 0 && raw.len() < 65536 {
+            pem = pem + raw + "\n";
+        }
+        i = i + 1;
+    }
+    if pem.len() == 0 {
+        return ("", 0);
+    }
+    return api_filter_ca(&pem);
+}
+
 fn api_ca_bundle() -> (String, Int) {
     var candidates: List<String> = [];
     let from_env = api_env(&"SSL_CERT_FILE");
@@ -136,7 +171,14 @@ fn api_ca_bundle() -> (String, Int) {
         }
         i = i + 1;
     }
-    return ("", 0);
+    // Android system trust stores (phone UI live fetch).
+    let android = api_ca_from_dir(
+        &"/system/etc/security/cacerts");
+    if android.0.len() > 0 {
+        return android;
+    }
+    return api_ca_from_dir(
+        &"/apex/com.android.conscrypt/cacerts");
 }
 
 struct ApiProxy {

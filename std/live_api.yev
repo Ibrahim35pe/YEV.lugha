@@ -1,0 +1,418 @@
+// YEV standard library: live API data inside the phone UI
+// (written in YEV), over std/api_client.yev +
+// std/studio_ui.yev.
+//
+// The developer declares the binding in build_ui, next to
+// the screens that show the data:
+//
+//   ui_live_source(&mut app,
+//       &"https://api.open-meteo.com/v1/forecast?...");
+//   ui_live_field(&mut app, &"temp",
+//       &"current.temperature_2m", &"1dp");
+//   ui_add_label(&mut app, 32, 62, 180, 52, &"{temp}°");
+//   ui_add_label(&mut app, 16, 500, 328, 24,
+//       &"{live_status}");
+//   ui_add_button(&mut app, 16, 518, 328, 48,
+//       &"+ حدّث الطقس الآن");
+//
+// On the phone, tapping the refresh button (any button
+// whose text contains the trigger, default "حدّث", or the
+// ui_live_button text) enters the loading state at once --
+// old values stay on screen, {live_status} says a fetch is
+// running -- and the bridge animation loop polls live_poll
+// below. The HTTPS request itself runs on a spawned task,
+// never on the touch/render path, so the UI does not freeze
+// behind the network; the result crosses back on a channel
+// and is applied to the {key} templates, then the
+// animation loop is stopped. A failed fetch (no network,
+// TLS error, non-200, bad JSON, missing field) lands in
+// the error state with the reason in {live_status} and a
+// toast; the previous values are kept, never blanked or
+// replaced with invented data. A fetch that produces no
+// answer within LIVE_TIMEOUT_MS is reported as timed out
+// and its late result is ignored by generation number.
+//
+// This unit is opt-in: build_apk.py imports it only for
+// apps that call ui_live_source, so apps without live data
+// do not link the TLS stack. On Android the trust anchors
+// come from the system store directory (see
+// std/api_client.yev) and name resolution is the platform
+// resolver under tcp_connect; both need the INTERNET
+// permission, which the generated manifest already
+// declares. What only a real phone can prove: that the
+// spawned task, DNS, TLS and the CA directory all behave
+// on the device -- the host test
+// (studio/scripts/live_api_test.yev) proves the same code
+// path against the live Open-Meteo API on the host.
+//
+// Field paths walk the JSON document with dots; a numeric
+// segment indexes an array ("daily.temperature_2m_max.0").
+// Formats: raw (string as-is, number with one decimal),
+// 1dp / 2dp / 4dp, int, time_hm ("2026-12-29T19:15" ->
+// "19:15"), max1dp / min1dp (over the first 24 entries of
+// an array), wmo_ar (WMO weather code -> Arabic text) and
+// comfort_ar (object with temperature_2m +
+// relative_humidity_2m -> Arabic comfort text).
+
+import "api_client.yev";
+import "studio_ui.yev";
+
+const LIVE_TIMEOUT_MS: Int = 25000;
+
+// Start the fetch task for the current generation, once.
+// Called from live_poll (bridge loop), not from touch.
+fn live_start(app: &mut StudioAndroidApp) -> Unit {
+    if app.live_state != STUDIO_LIVE_LOADING {
+        return;
+    }
+    if app.live_fetch_gen == app.live_gen {
+        return;
+    }
+    app.live_fetch_gen = app.live_gen;
+    let channel = app.live_channel;
+    let url = studio_copy(&app.collected.live_url);
+    let gen = app.live_gen;
+    let _task = spawn(|| -> Int {
+        let response = api_get_json(&url);
+        var payload = response.body.slice(
+            0, response.body.len());
+        if response.status == 0 {
+            payload = response.error.slice(
+                0, response.error.len());
+        }
+        let message = to_string(gen) + "\n"
+            + to_string(response.status) + "\n" + payload;
+        let _sent = channel.send(message);
+        return response.status;
+    });
+}
+
+// Walk a dotted path; returns json_null() when any step is
+// missing, so the caller can name the missing field.
+fn live_json_at(doc: &Json, path: &String) -> Json {
+    var current = json_clone(doc);
+    let segments = studio_split(path, 46);
+    var i = 0;
+    while i < segments.len() {
+        let segment = segments[i];
+        if segment.len() == 0 {
+            return json_null();
+        }
+        let first = segment.byte_at(0);
+        if first >= 48 && first <= 57
+            && json_is_array(&current) {
+            let index = studio_parse_int(&segment);
+            match json_array_get(&current, index) {
+                Some(value) => {
+                    current = value;
+                },
+                None => {
+                    return json_null();
+                }
+            };
+        } else {
+            match json_object_get(&current, &segment) {
+                Some(value) => {
+                    current = value;
+                },
+                None => {
+                    return json_null();
+                }
+            };
+        }
+        i = i + 1;
+    }
+    return current;
+}
+
+fn live_num(value: &Json) -> Float {
+    match json_as_number(value) {
+        Some(n) => {
+            return n;
+        },
+        None => {
+            return 0.0;
+        }
+    };
+    return 0.0;
+}
+
+fn live_wmo_ar(code: Int) -> String {
+    if code == 0 { return "صافٍ"; }
+    if code == 1 { return "صافٍ غالبًا"; }
+    if code == 2 { return "غائم جزئيًا"; }
+    if code == 3 { return "غائم"; }
+    if code == 45 || code == 48 { return "ضباب"; }
+    if code >= 51 && code <= 57 { return "رذاذ"; }
+    if code >= 61 && code <= 67 { return "مطر"; }
+    if code >= 71 && code <= 77 { return "ثلج"; }
+    if code >= 80 && code <= 82 { return "زخات مطر"; }
+    if code >= 95 { return "عاصفة رعدية"; }
+    return "طقس متقلب";
+}
+
+fn live_comfort_ar(doc: &Json) -> String {
+    let temp = live_num(
+        &live_json_at(doc, &"temperature_2m"));
+    let humidity = live_num(
+        &live_json_at(doc, &"relative_humidity_2m"));
+    if temp >= 35.0 {
+        return "حار جدًا — اشرب ماءً كثيرًا";
+    }
+    if temp >= 28.0 { return "دافئ ومشمس"; }
+    if temp >= 20.0 { return "معتدل ومريح"; }
+    if temp >= 12.0 { return "بارد قليلًا — خذ جاكيت"; }
+    if humidity >= 80.0 { return "بارد ورطب"; }
+    return "بارد — ملابس ثقيلة";
+}
+
+// Format one extracted value; "" means the value does not
+// fit the format (the caller reports the field as missing
+// rather than showing a fabricated number).
+fn live_format(value: &Json, format: &String) -> String {
+    if format == "raw" {
+        match json_as_string(value) {
+            Some(text) => {
+                return text;
+            },
+            None => {
+                if json_is_number(value) {
+                    return api_fmt1(live_num(value));
+                }
+                return "";
+            }
+        };
+    }
+    if format == "time_hm" {
+        match json_as_string(value) {
+            Some(text) => {
+                if text.len() >= 16 {
+                    return text.slice(11, 16);
+                }
+                return text;
+            },
+            None => {
+                return "";
+            }
+        };
+    }
+    if format == "comfort_ar" {
+        if json_is_object(value) {
+            return live_comfort_ar(value);
+        }
+        return "";
+    }
+    if format == "max1dp" || format == "min1dp" {
+        if !json_is_array(value) {
+            return "";
+        }
+        var best = 0.0;
+        var seen = false;
+        var i = 0;
+        while i < 24 && i < json_array_len(value) {
+            match json_array_get(value, i) {
+                Some(item) => {
+                    if json_is_number(&item) {
+                        let n = live_num(&item);
+                        if !seen
+                            || (format == "max1dp"
+                                && n > best)
+                            || (format == "min1dp"
+                                && n < best) {
+                            best = n;
+                            seen = true;
+                        }
+                    }
+                },
+                None => {
+                }
+            };
+            i = i + 1;
+        }
+        if seen {
+            return api_fmt1(best);
+        }
+        return "";
+    }
+    if !json_is_number(value) {
+        return "";
+    }
+    let n = live_num(value);
+    if format == "1dp" {
+        return api_fmt1(n);
+    }
+    if format == "2dp" {
+        return api_fmt2(n);
+    }
+    if format == "4dp" {
+        return api_fmt4(n);
+    }
+    if format == "int" {
+        var whole = 0;
+        var rest = n;
+        if rest < 0.0 {
+            rest = 0.0 - rest;
+        }
+        while rest >= 1.0 {
+            whole = whole + 1;
+            rest = rest - 1.0;
+        }
+        if n < 0.0 {
+            whole = 0 - whole;
+        }
+        return to_string(whole);
+    }
+    if format == "wmo_ar" {
+        var code = 0;
+        var rest = n;
+        while rest >= 1.0 {
+            code = code + 1;
+            rest = rest - 1.0;
+        }
+        return live_wmo_ar(code);
+    }
+    return "";
+}
+
+// Apply a fetched JSON body to every declared field.
+// Returns "" on success or the first problem found; on
+// failure no value is changed (all fields are extracted
+// first, then applied together).
+fn live_apply_json(app: &mut StudioAndroidApp,
+                   body: &String) -> String {
+    let doc = match json_parse(body) {
+        Ok(parsed) => parsed,
+        Err(reason) => json_null()
+    };
+    if json_is_null(&doc) {
+        return "الرد ليس JSON صالحًا";
+    }
+    var values: List<String> = [];
+    var i = 0;
+    while i < app.collected.live_keys.len() {
+        let value = live_json_at(
+            &doc, &app.collected.live_paths[i]);
+        if json_is_null(&value) {
+            return "الحقل مفقود في الرد: "
+                + app.collected.live_paths[i];
+        }
+        let text = live_format(
+            &value, &app.collected.live_formats[i]);
+        if text.len() == 0 {
+            return "قيمة غير صالحة للحقل: "
+                + app.collected.live_paths[i];
+        }
+        values.push(text);
+        i = i + 1;
+    }
+    i = 0;
+    while i < values.len() {
+        let key = studio_copy(&app.collected.live_keys[i]);
+        let value = studio_copy(&values[i]);
+        studio_live_set_value(app, &key, &value);
+        i = i + 1;
+    }
+    return "";
+}
+
+fn live_finish_error(app: &mut StudioAndroidApp,
+                     reason: &String) -> Int {
+    app.live_state = STUDIO_LIVE_ERROR;
+    studio_live_set_value(app, &"live_status",
+        &("تعذّر الجلب: " + reason));
+    studio_toast(app, &("تعذّر الجلب: " + reason));
+    var flags = STUDIO_FLAG_REDRAW;
+    if app.live_animate {
+        app.live_animate = false;
+        flags = flags | STUDIO_FLAG_ANIMATE_STOP;
+    }
+    return flags;
+}
+
+// Bridge poll: start the fetch task if a refresh is
+// pending, apply its result when it lands, enforce the
+// timeout, and stop the animation loop when done.
+// Returns bridge flags; called every bridge loop pass, so
+// it must stay cheap when idle (one try_recv).
+fn live_poll(app: &mut StudioAndroidApp) -> Int {
+    live_start(app);
+    var flags = 0;
+    var draining = true;
+    while draining {
+        match app.live_channel.try_recv() {
+            Some(message) => {
+                let first_nl = studio_index_of(
+                    &message, &"\n");
+                if first_nl > 0 {
+                    let gen = studio_parse_int(
+                        &message.slice(0, first_nl));
+                    let rest = message.slice(
+                        first_nl + 1, message.len());
+                    let second_nl = studio_index_of(
+                        &rest, &"\n");
+                    if second_nl >= 0
+                        && gen == app.live_gen
+                        && app.live_state
+                            == STUDIO_LIVE_LOADING {
+                        let status = studio_parse_int(
+                            &rest.slice(0, second_nl));
+                        let payload = rest.slice(
+                            second_nl + 1, rest.len());
+                        if status == 200 {
+                            let problem = live_apply_json(
+                                app, &payload);
+                            if problem.len() == 0 {
+                                app.live_state =
+                                    STUDIO_LIVE_OK;
+                                studio_live_set_value(app,
+                                    &"live_status",
+                                    &"تم التحديث الآن من المصدر الحي");
+                                studio_toast(app,
+                                    &"تم التحديث الآن");
+                                flags = flags
+                                    | STUDIO_FLAG_REDRAW;
+                                if app.live_animate {
+                                    app.live_animate =
+                                        false;
+                                    flags = flags
+                                        | STUDIO_FLAG_ANIMATE_STOP;
+                                }
+                            } else {
+                                flags = flags
+                                    | live_finish_error(
+                                        app, &problem);
+                            }
+                        } else if status == 0 {
+                            flags = flags
+                                | live_finish_error(
+                                    app, &payload);
+                        } else {
+                            flags = flags
+                                | live_finish_error(app,
+                                    &("الخادم رد بحالة "
+                                      + to_string(status)));
+                        }
+                    }
+                }
+            },
+            None => {
+                draining = false;
+            }
+        };
+    }
+    if app.live_state == STUDIO_LIVE_LOADING
+        && monotonic_ms() - app.live_started_ms
+            > LIVE_TIMEOUT_MS {
+        // Invalidate the in-flight generation so a late
+        // answer cannot overwrite the timeout state.
+        app.live_gen = app.live_gen + 1;
+        flags = flags | live_finish_error(app,
+            &"انتهت مهلة الجلب، تحقق من الاتصال");
+    }
+    if app.live_animate
+        && app.live_state != STUDIO_LIVE_LOADING {
+        app.live_animate = false;
+        flags = flags | STUDIO_FLAG_ANIMATE_STOP;
+    }
+    return flags;
+}

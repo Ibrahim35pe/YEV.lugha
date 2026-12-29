@@ -91,7 +91,7 @@ canvas=4x3
 
 ## Functions
 
-271 top-level functions. Methods on the types above are documented by their declarations in `std/gfx.yev` and by `yevc doc std/gfx.yev`.
+278 top-level functions. Methods on the types above are documented by their declarations in `std/gfx.yev` and by `yevc doc std/gfx.yev`.
 
 ```text
 fn gfx_clamp_byte(v: Int) -> Int
@@ -227,6 +227,7 @@ fn gfx_rounded_rect_radius_mille(w: Int, h: Int, radius: Int) -> Int
 fn gfx_rounded_rect_sd_mille(px: Int, py: Int, x: Int, y: Int, w: Int, h: Int, r_mille: Int) -> Int
 fn gfx_rounded_rect_coverage_mille(px: Int, py: Int, x: Int, y: Int, w: Int, h: Int, radius: Int) -> Int
 fn gfx_corner_band(r_mille: Int, y_from_edge: Int, r: Int) -> (Int, Int)
+fn gfx_blend_span(canvas: &mut GfxCanvas, yy: Int, x0: Int, x1: Int, color: Int, alpha: Int) -> Unit
 fn gfx_fill_rounded_rect(canvas: &mut GfxCanvas, x: Int, y: Int, w: Int, h: Int, radius: Int, color: Int, alpha: Int) -> Unit
 fn gfx_stroke_rounded_rect_alpha(canvas: &mut GfxCanvas, x: Int, y: Int, w: Int, h: Int, radius: Int, color: Int, thickness: Int, alpha: Int) -> Unit
 fn gfx_stroke_rounded_rect(canvas: &mut GfxCanvas, x: Int, y: Int, w: Int, h: Int, radius: Int, color: Int, thickness: Int) -> Unit
@@ -238,6 +239,8 @@ fn gfx_fill_triangle_aa(canvas: &mut GfxCanvas, x0: Int, y0: Int, x1: Int, y1: I
 fn gfx_blit_scaled_smooth(canvas: &mut GfxCanvas, src: &GfxCanvas, dx: Int, dy: Int, dw: Int, dh: Int, transparent: Int) -> Unit
 fn gfx_smoothstep_mille(t: Int) -> Int
 fn gfx_draw_rounded_rect_shadow(canvas: &mut GfxCanvas, x: Int, y: Int, w: Int, h: Int, radius: Int, dx: Int, dy: Int, blur: Int, color: Int, alpha: Int) -> Unit
+fn gfx_draw_rounded_rect_shadow_ring( canvas: &mut GfxCanvas, x: Int, y: Int, w: Int, h: Int, radius: Int, dx: Int, dy: Int, blur: Int, color: Int, alpha: Int) -> Unit
+fn gfx_shadow_impl(canvas: &mut GfxCanvas, x: Int, y: Int, w: Int, h: Int, radius: Int, dx: Int, dy: Int, blur: Int, color: Int, alpha: Int, ring_only: Bool) -> Unit
 fn gfx_draw_elevation_shadow(canvas: &mut GfxCanvas, x: Int, y: Int, w: Int, h: Int, radius: Int, elevation: Int, color: Int) -> Unit
 fn gfx_draw_arc(canvas: &mut GfxCanvas, cx: Int, cy: Int, r: Int, start_milli_deg: Int, sweep_milli_deg: Int, color: Int, thickness: Int) -> Unit
 fn gfx_fill_pie(canvas: &mut GfxCanvas, cx: Int, cy: Int, r: Int, start_milli_deg: Int, sweep_milli_deg: Int, color: Int, alpha: Int) -> Unit
@@ -328,6 +331,10 @@ fn gfx_bidi_mirror(cp: Int) -> Int
 fn gfx_bidi_visual_text(text: &String) -> String
 fn gfx_font_read_uint(data: &String, pos: Int) -> List<Int>
 fn gfx_font_read_int(data: &String, pos: Int) -> List<Int>
+fn gfx_is_hangul_syllable(cp: Int) -> Bool
+fn gfx_font_has_glyph(cp: Int) -> Bool
+fn gfx_hangul_place(out: &mut List<Int>, jamo_cp: Int, x0: Int, y0: Int, x1: Int, y1: Int, uniform: Bool) -> Int
+fn gfx_hangul_outline(cp: Int) -> List<Int>
 fn gfx_font_outline(cp: Int) -> List<Int>
 fn gfx_font_advance_milli(cp: Int, scale_milli: Int) -> Int
 fn gfx_text_cp_advance_milli(cp: Int, scale_milli: Int) -> Int

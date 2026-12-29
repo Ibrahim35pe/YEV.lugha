@@ -1,0 +1,160 @@
+// Host simulation of the phone live-data path
+// (std/live_api.yev + std/studio_ui.yev): build a small
+// studio app bound to the real Open-Meteo API, tap the
+// refresh button through studio_android_touch exactly as
+// the Android bridge delivers it, run the bridge poll
+// loop (live_poll + sleep) while the spawned HTTPS fetch
+// runs, and verify loading -> ok with the displayed label
+// replaced from the live response. Then bind a second app
+// to an unreachable host and verify loading -> error with
+// the old value kept. Finally render the ok frame and
+// save it as a PPM for visual inspection.
+//
+// This proves the code path on the host against the live
+// network. It does not prove DNS/TLS/CA-store behaviour on
+// a real phone; that needs the APK on the device.
+//
+// Build: yevc build studio/scripts/live_api_test.yev \
+//          -o /tmp/live_api_test --opt && /tmp/live_api_test
+import "../../std/live_api.yev";
+
+fn check(name: &String, ok: Bool) -> Int {
+    if ok {
+        println("ok - " + name);
+        return 0;
+    }
+    println("FAIL - " + name);
+    return 1;
+}
+
+fn build_live_app(url: &String) -> StudioAndroidApp {
+    var collected = studio_ui_new();
+    ui_live_source(&mut collected, url);
+    ui_live_field(&mut collected, &"temp",
+        &"current.temperature_2m", &"1dp");
+    ui_live_field(&mut collected, &"condition",
+        &"current.weather_code", &"wmo_ar");
+    ui_live_field(&mut collected, &"updated",
+        &"current.time", &"time_hm");
+    ui_screen(&mut collected, &"الرئيسية");
+    ui_add_panel(&mut collected, 16, 16, 328, 168,
+        &"طقسي — القاهرة الآن");
+    ui_add_label(&mut collected, 32, 30, 296, 30,
+        &"القاهرة، مصر");
+    ui_add_label(&mut collected, 32, 62, 180, 52,
+        &"{temp}°");
+    ui_add_label(&mut collected, 216, 72, 112, 30,
+        &"{condition}");
+    ui_add_label(&mut collected, 32, 148, 296, 22,
+        &"{live_status} ({updated})");
+    ui_add_button(&mut collected, 16, 518, 328, 48,
+        &"+ حدّث الطقس الآن");
+    ui_add_button(&mut collected, 16, 578, 62, 46,
+        &"الرئيسية");
+    var app = studio_android_create(&"طقسي", collected,
+        &"", 360, 640, 1000, 1, 1);
+    // Build-time seed, as build_apk.py injects.
+    studio_live_seed(&mut app, &"temp", &"0.0");
+    studio_live_seed(&mut app, &"condition", &"—");
+    studio_live_seed(&mut app, &"updated", &"--:--");
+    return app;
+}
+
+// Tap the refresh button centre (design 180,542 maps to
+// the same dp at 360x640) and run the bridge poll loop
+// until the fetch settles or the deadline passes.
+fn tap_and_wait(app: &mut StudioAndroidApp) -> Int {
+    let _down = studio_android_touch(app, 0, 180, 542);
+    let flags = studio_android_touch(app, 1, 180, 542);
+    var waited = 0;
+    while app.live_state == STUDIO_LIVE_LOADING
+        && waited < 40000 {
+        let _poll = live_poll(app);
+        if app.live_state == STUDIO_LIVE_LOADING {
+            sleep_ms(50);
+            waited = waited + 50;
+        }
+    }
+    return flags;
+}
+
+fn main() -> Int {
+    var fails = 0;
+    let url = "https://api.open-meteo.com/v1/forecast"
+        + "?latitude=30.0444&longitude=31.2357"
+        + "&current=temperature_2m,weather_code"
+        + "&timezone=Africa%2FCairo";
+    var app = build_live_app(&url);
+    fails = fails + check(&"seed shows before fetch",
+        app.collected.texts[2] == "0.0°");
+    let flags = tap_and_wait(&mut app);
+    fails = fails + check(&"tap starts animate loop",
+        (flags & STUDIO_FLAG_ANIMATE_START) != 0);
+    println("live state=" + to_string(app.live_state)
+        + " temp label=" + app.collected.texts[2]
+        + " condition=" + app.collected.texts[3]
+        + " status=" + app.collected.texts[4]);
+    fails = fails + check(&"live fetch ok",
+        app.live_state == STUDIO_LIVE_OK);
+    fails = fails + check(&"label updated from response",
+        app.collected.texts[2] != "0.0°"
+        && studio_contains(&app.collected.texts[2], &"°"));
+    fails = fails + check(&"status reports success",
+        studio_contains(&app.collected.texts[4],
+            &"تم التحديث"));
+    fails = fails + check(&"animate stopped after ok",
+        !app.live_animate);
+
+    // Render the settled frame for visual inspection.
+    let frame = studio_android_frame(&mut app, 720, 1280);
+    fails = fails + check(&"frame renders",
+        frame.len() == 720 * 1280);
+    var canvas = gfx_canvas_new(720, 1280, 0);
+    canvas.pixels = frame;
+    let saved = gfx_save_ppm(&canvas,
+        &"/tmp/live_api_frame.ppm");
+    println("frame saved=" + to_string(saved)
+        + " /tmp/live_api_frame.ppm");
+
+    // Error path: unreachable host keeps the seed value.
+    var bad = build_live_app(
+        &"https://yev-live-test.invalid/forecast");
+    let _bad_flags = tap_and_wait(&mut bad);
+    println("error state=" + to_string(bad.live_state)
+        + " status=" + bad.collected.texts[4]);
+    fails = fails + check(&"unreachable host errors",
+        bad.live_state == STUDIO_LIVE_ERROR);
+    fails = fails + check(&"old value kept on error",
+        bad.collected.texts[2] == "0.0°");
+    fails = fails + check(&"status reports the error",
+        studio_contains(&bad.collected.texts[4],
+            &"تعذّر الجلب"));
+
+    // Offline extraction: canned JSON, missing field, and
+    // a non-JSON body must fail without touching values.
+    var canned = build_live_app(&url);
+    let problem = live_apply_json(&mut canned,
+        &("{\"current\":{\"temperature_2m\":21.26,"
+        + "\"weather_code\":2,"
+        + "\"time\":\"2026-12-29T19:15\"}}"));
+    fails = fails + check(&"canned json applies",
+        problem.len() == 0
+        && canned.collected.texts[2] == "21.3°"
+        && canned.collected.texts[3] == "غائم جزئيًا");
+    let missing = live_apply_json(&mut canned,
+        &"{\"current\":{}}");
+    fails = fails + check(&"missing field named",
+        missing.len() > 0
+        && canned.collected.texts[2] == "21.3°");
+    let garbage = live_apply_json(&mut canned, &"nope");
+    fails = fails + check(&"bad json rejected",
+        garbage.len() > 0);
+
+    if fails == 0 {
+        println("LIVE API TEST PASSED");
+        return 0;
+    }
+    println("LIVE API TEST FAILED fails="
+        + to_string(fails));
+    return 1;
+}

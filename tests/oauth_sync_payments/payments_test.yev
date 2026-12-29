@@ -1,0 +1,420 @@
+// Payments tests for std/payments.yev.
+// Money/state/webhook units with known HMAC vectors,
+// plus a loopback gateway double (loopback_servers.py)
+// that enforces idempotency server-side and signs
+// webhooks independently with Python hmac.
+import "../../std/payments.yev";
+
+import "../../std/oauth.yev";
+
+struct Checks {
+    passed: Int,
+    failed: Int,
+}
+
+fn check(c: & mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond {
+        c.passed = c.passed + 1;
+        println("PASS " + name);
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL " + name);
+    }
+}
+
+fn port_from_env(name: &String, fallback: Int) -> Int {
+    match env(name) {
+        Some(value) => {
+            let parsed = pay_parse_uint(&value);
+            if parsed > 0 {
+                return parsed;
+            }
+            return fallback;
+        },
+        None => {
+            return fallback;
+        },
+    };
+    return fallback;
+}
+
+fn main() -> Int {
+    var c = Checks { passed: 0, failed: 0 };
+    let port = port_from_env(&"OSP_PAY_PORT", 18773);
+    let base = "http://127.0.0.1:" + to_string(port);
+    let secret = "whsec_testsecret";
+    let payload = r#"{"id":"evt_123","type":"charge.succeeded"}"#;
+
+    // --- money ---
+    check(
+        &mut c,
+        &"format amounts by currency exponent",
+        pay_format_amount(
+            1299,
+            &"USD"
+        ) == "12.99" && pay_format_amount(
+            5,
+            &"USD"
+        ) == "0.05" && pay_format_amount(
+            500,
+            &"JPY"
+        ) == "500" && pay_format_amount(
+            1234,
+            &"KWD"
+        ) == "1.234" && pay_format_amount(
+            0 - 250,
+            &"EUR"
+        ) == "-2.50" && pay_format_amount(100, &"XXX") == ""
+    );
+    var parse_ok = false;
+    match pay_parse_amount(&"12.99", &"USD") {
+        Some(value) => {
+            parse_ok = value == 1299;
+        },
+        None => {},
+    };
+    match pay_parse_amount(&"500", &"JPY") {
+        Some(value) => {
+            parse_ok = parse_ok && value == 500;
+        },
+        None => {
+            parse_ok = false;
+        },
+    };
+    match pay_parse_amount(&"1.2", &"KWD") {
+        Some(value) => {
+            parse_ok = parse_ok && value == 1200;
+        },
+        None => {
+            parse_ok = false;
+        },
+    };
+    check(&mut c, &"parse amounts to minor units", parse_ok);
+    var parse_rejects = true;
+    match pay_parse_amount(&"1.234", &"USD") {
+        Some(value) => {
+            parse_rejects = false;
+        },
+        None => {},
+    };
+    match pay_parse_amount(&"12.", &"USD") {
+        Some(value) => {
+            parse_rejects = false;
+        },
+        None => {},
+    };
+    match pay_parse_amount(&"abc", &"USD") {
+        Some(value) => {
+            parse_rejects = false;
+        },
+        None => {},
+    };
+    match pay_parse_amount(&"10.5", &"JPY") {
+        Some(value) => {
+            parse_rejects = false;
+        },
+        None => {},
+    };
+    check(&mut c, &"amount parsing is strict (no silent rounding)", parse_rejects);
+
+    // --- state machine ---
+    check(
+        &mut c,
+        &"state names round-trip",
+        pay_state_from_string(&pay_state_name(PAY_STATE_REQUIRES_ACTION))
+            == PAY_STATE_REQUIRES_ACTION && pay_state_from_string(&"processing")
+            == PAY_STATE_PENDING && pay_state_from_string(&"paid") == PAY_STATE_SUCCEEDED
+            && pay_state_from_string(&"nonsense") == PAY_STATE_UNKNOWN
+    );
+    check(
+        &mut c,
+        &"legal transitions",
+        pay_state_can_transition(
+            PAY_STATE_CREATED,
+            PAY_STATE_REQUIRES_ACTION
+        ) && pay_state_can_transition(
+            PAY_STATE_REQUIRES_ACTION,
+            PAY_STATE_SUCCEEDED
+        ) && pay_state_can_transition(
+            PAY_STATE_SUCCEEDED,
+            PAY_STATE_PARTIALLY_REFUNDED
+        ) && pay_state_can_transition(
+            PAY_STATE_PARTIALLY_REFUNDED,
+            PAY_STATE_REFUNDED
+        ) && pay_state_can_transition(PAY_STATE_SUCCEEDED, PAY_STATE_SUCCEEDED)
+    );
+    check(
+        &mut c,
+        &"illegal transitions refused",
+        !pay_state_can_transition(
+            PAY_STATE_SUCCEEDED,
+            PAY_STATE_FAILED
+        ) && !pay_state_can_transition(
+            PAY_STATE_FAILED,
+            PAY_STATE_SUCCEEDED
+        ) && !pay_state_can_transition(
+            PAY_STATE_REFUNDED,
+            PAY_STATE_SUCCEEDED
+        ) && !pay_state_can_transition(
+            PAY_STATE_CANCELED,
+            PAY_STATE_PENDING
+        ) && pay_state_is_terminal(PAY_STATE_REFUNDED) && !pay_state_is_terminal(PAY_STATE_SUCCEEDED)
+    );
+
+    // --- webhook known vectors (computed with Python hmac) ---
+    check(
+        &mut c,
+        &"webhook t=,v1= signature vector",
+        pay_webhook_sign(
+            &secret,
+            1700000000,
+            &payload
+        ) == "t=1700000000,v1=0eafdae3a7aab6a6ba1d64524c386dc898fb7f843fe5f2b9bcf43b67e80e0203"
+    );
+    check(
+        &mut c,
+        &"webhook sha256= signature vector",
+        pay_webhook_sign_simple(
+            &secret,
+            &payload
+        ) == "sha256=208a701988a52ec4f16d901a245c2daa435c0f8cbae0d9bff9fd686c430fffcc"
+    );
+    let event = pay_webhook_verify(
+        &secret,
+        &"t=1700000000,v1=0eafdae3a7aab6a6ba1d64524c386dc898fb7f843fe5f2b9bcf43b67e80e0203",
+        &payload,
+        1700000100,
+        300
+    );
+    check(
+        &mut c,
+        &"webhook verify ok + event parsed",
+        event.ok && event.event_id == "evt_123" && event.state == PAY_STATE_SUCCEEDED
+    );
+    let tampered = pay_webhook_verify(
+        &secret,
+        &"t=1700000000,v1=0eafdae3a7aab6a6ba1d64524c386dc898fb7f843fe5f2b9bcf43b67e80e0203",
+        &r#"{"id":"evt_123","type":"charge.succeeded","amount_minor":999999}"#,
+        1700000100,
+        300
+    );
+    check(
+        &mut c,
+        &"tampered webhook payload refused",
+        !tampered.ok && tampered.reason == "bad_signature"
+    );
+    let stale = pay_webhook_verify(
+        &secret,
+        &pay_webhook_sign(&secret, 1700000000, &payload),
+        &payload,
+        1700000000 + 3600,
+        300
+    );
+    check(
+        &mut c,
+        &"stale webhook refused (replay window)",
+        !stale.ok && stale.reason == "stale_timestamp"
+    );
+    let malformed = pay_webhook_verify(&secret, &"not-a-signature", &payload, 1700000100, 300);
+    check(
+        &mut c,
+        &"malformed signature header refused",
+        !malformed.ok && malformed.reason == "malformed_header"
+    );
+    let simple = pay_webhook_verify_simple(
+        &secret,
+        &"sha256=208a701988a52ec4f16d901a245c2daa435c0f8cbae0d9bff9fd686c430fffcc",
+        &payload
+    );
+    let simple_bad = pay_webhook_verify_simple(
+        &secret,
+        &"sha256=0000000000000000000000000000000000000000000000000000000000000000",
+        &payload
+    );
+    check(
+        &mut c,
+        &"simple webhook verify ok/bad",
+        simple.ok && !simple_bad.ok && simple_bad.reason == "bad_signature"
+    );
+    check(
+        &mut c,
+        &"apply_event enforces the state machine",
+        pay_apply_event(
+            PAY_STATE_REQUIRES_ACTION,
+            &event
+        ) == PAY_STATE_SUCCEEDED && pay_apply_event(PAY_STATE_REFUNDED, &event) == PAY_STATE_UNKNOWN
+    );
+
+    // --- response parsing (pure) ---
+    let charge_parsed = pay_parse_charge_response(201, &r#"{"id":"ch_1","status":"requires_action","amount_minor":1299,"currency":"USD","checkout_url":"https://pay.example.com/c/ch_1"}"#, &"idem_x");
+    check(
+        &mut c,
+        &"charge response parsed",
+        charge_parsed.ok && charge_parsed.id == "ch_1" && charge_parsed.state
+            == PAY_STATE_REQUIRES_ACTION && charge_parsed.amount_minor == 1299
+            && charge_parsed.idempotency_key == "idem_x"
+    );
+    let charge_error = pay_parse_charge_response(
+        402,
+        &r#"{"error":{"code":"card_declined","message":"Your card was declined."}}"#,
+        &"idem_x"
+    );
+    check(
+        &mut c,
+        &"nested gateway error parsed",
+        !charge_error.ok && charge_error.error_code == "card_declined"
+    );
+    let flat_error = pay_parse_charge_response(
+        404,
+        &r#"{"error":"charge_not_found","message":"no such charge"}"#,
+        &""
+    );
+    check(
+        &mut c,
+        &"flat gateway error parsed",
+        !flat_error.ok && flat_error.error_code == "charge_not_found"
+    );
+
+    // --- idempotency ledger ---
+    var ledger = pay_ledger_new();
+    let meta: List<(String, String)> = [("order", "42")];
+    let fingerprint = pay_request_fingerprint(1299, &"USD", &"Order 42", &meta);
+    check(
+        &mut c,
+        &"ledger new/replay/conflict",
+        pay_ledger_check(&ledger, &"key-1", &fingerprint) == PAY_IDEMPOTENCY_NEW
+    );
+    pay_ledger_record(&mut ledger, &"key-1", &fingerprint, &"ch_1");
+    check(
+        &mut c,
+        &"ledger replay returns same charge",
+        pay_ledger_check(
+            &ledger,
+            &"key-1",
+            &fingerprint
+        ) == PAY_IDEMPOTENCY_REPLAY && pay_ledger_charge_id(
+            &ledger,
+            &"key-1"
+        ) == "ch_1" && pay_ledger_check(
+            &ledger,
+            &"key-1",
+            &pay_request_fingerprint(999, &"USD", &"Order 42", &meta)
+        ) == PAY_IDEMPOTENCY_CONFLICT
+    );
+    var key_shape = false;
+    match pay_idempotency_key_generate() {
+        Some(key) => {
+            key_shape = key.len() == 37 && pay_find(&key, &"idem_", 0) == 0;
+        },
+        None => {},
+    };
+    check(&mut c, &"generated idempotency key shape", key_shape);
+
+    // --- loopback gateway end to end ---
+    let config = pay_config_new(&base, &"test-api-key", &secret);
+    let created = pay_create_charge(&config, 1299, &"USD", &"Order 42", &"order-42-key", &meta);
+    check(
+        &mut c,
+        &"create charge over loopback",
+        created.ok && created.id.len() > 0 && created.state == PAY_STATE_REQUIRES_ACTION
+            && created.amount_minor == 1299 && created.currency == "USD"
+            && created.checkout_url.len() > 0 && created.idempotency_key == "order-42-key"
+    );
+    let replayed = pay_create_charge(&config, 1299, &"USD", &"Order 42", &"order-42-key", &meta);
+    check(
+        &mut c,
+        &"idempotent replay returns the same charge",
+        replayed.ok && replayed.id == created.id
+    );
+    let stats = oauth_userinfo(&(base + "/test/stats"), &"unused");
+    check(
+        &mut c,
+        &"gateway created exactly one charge for the replayed key",
+        stats.ok && oauth_find(&stats.body, &r#""charges_created": 1"#, 0) >= 0
+    );
+    let conflict = pay_create_charge(&config, 999, &"USD", &"Order 42", &"order-42-key", &meta);
+    check(
+        &mut c,
+        &"same key + different amount is a conflict",
+        !conflict.ok && conflict.status == 409 && conflict.error_code == "idempotency_conflict"
+    );
+    let invalid_amount = pay_create_charge(&config, 0, &"USD", &"x", &"k2", &[]);
+    let invalid_currency = pay_create_charge(&config, 100, &"XXX", &"x", &"k3", &[]);
+    check(
+        &mut c,
+        &"invalid amount/currency refused locally",
+        !invalid_amount.ok && invalid_amount.error_code == "invalid_amount" && !invalid_currency.ok
+            && invalid_currency.error_code == "unknown_currency"
+    );
+    let captured = pay_capture_charge(&config, &created.id, &"capture-42");
+    check(
+        &mut c,
+        &"capture moves charge to succeeded",
+        captured.ok && captured.state == PAY_STATE_SUCCEEDED
+    );
+    let partial = pay_refund_charge(&config, &created.id, 299, &"refund-42-a");
+    check(
+        &mut c,
+        &"partial refund over loopback",
+        partial.ok && partial.amount_minor == 299 && partial.charge_id == created.id
+    );
+    let after_partial = pay_get_charge(&config, &created.id);
+    check(
+        &mut c,
+        &"charge is partially_refunded after partial refund",
+        after_partial.ok && after_partial.state == PAY_STATE_PARTIALLY_REFUNDED
+    );
+    let rest = pay_refund_charge(&config, &created.id, 0, &"refund-42-b");
+    let after_full = pay_get_charge(&config, &created.id);
+    check(
+        &mut c,
+        &"full remaining refund completes the refund",
+        rest.ok && rest.amount_minor == 1000 && after_full.ok && after_full.state
+            == PAY_STATE_REFUNDED
+    );
+    let second = pay_create_charge(&config, 500, &"JPY", &"Order 43", &"order-43-key", &[]);
+    let canceled = pay_cancel_charge(&config, &second.id, &"cancel-43");
+    check(
+        &mut c,
+        &"cancel a pending charge (JPY zero-decimal)",
+        second.ok && canceled.ok && canceled.state == PAY_STATE_CANCELED
+    );
+    let missing = pay_get_charge(&config, &"ch_does_not_exist");
+    check(
+        &mut c,
+        &"unknown charge is a named 404",
+        !missing.ok && missing.status == 404 && missing.error_code == "charge_not_found"
+    );
+    // Webhook signed independently by the Python gateway.
+    let fixture = oauth_userinfo(&(base + "/test/webhook?charge=" + created.id), &"unused");
+    var fixture_ok = false;
+    if fixture.ok {
+        let doc = match json_parse(&fixture.body) {
+            Ok(parsed) => parsed,
+            Err(reason) => json_null(),
+        };
+        let header = pay_json_string(&doc, &"header");
+        let body = pay_json_string(&doc, &"body");
+        let ts = pay_json_int(&doc, &"timestamp");
+        let verified = pay_webhook_verify(&secret, &header, &body, ts + 10, 300);
+        fixture_ok = verified.ok && verified.charge_id == created.id && verified.state
+            == PAY_STATE_SUCCEEDED && verified.amount_minor == 1299;
+        println("gateway webhook header=" + header);
+    }
+    check(&mut c, &"gateway-signed webhook verifies (independent Python HMAC)", fixture_ok);
+    // Plain http to a non-loopback gateway is refused.
+    let insecure_config = pay_config_new(&"http://pay.example.com", &"test-api-key", &secret);
+    let refused = pay_create_charge(&insecure_config, 100, &"USD", &"x", &"k9", &[]);
+    check(
+        &mut c,
+        &"plain http gateway refused",
+        !refused.ok && refused.error_code == "transport_error" && pay_find(
+            &refused.error_message,
+            &"loopback",
+            0
+        ) >= 0
+    );
+
+    println("payments_test passed=" + to_string(c.passed) + " failed=" + to_string(c.failed));
+    return c.failed;
+}
