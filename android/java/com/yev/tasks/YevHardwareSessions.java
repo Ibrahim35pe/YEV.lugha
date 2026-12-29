@@ -405,6 +405,15 @@ final class YevHardwareSessions {
         void onOutcome(int outcome);
     }
 
+    private static boolean providerEnabled(
+            LocationManager manager, String provider) {
+        try {
+            return manager.isProviderEnabled(provider);
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
     int startLocation(long minTimeMs, float minDistanceM,
                       boolean precise,
                       LocationCallback callback) {
@@ -446,22 +455,26 @@ final class YevHardwareSessions {
         // instead of falling back to network.
         boolean fineGranted = granted(Manifest.permission
                 .ACCESS_FINE_LOCATION);
+        // closure65-d: isProviderEnabled throws for a
+        // provider the device does not have, and the
+        // single try around the whole chain meant a
+        // missing GPS provider aborted the selection
+        // before the network fallback was ever tried
+        // (closure53-d meant to add that fallback).
+        // Ask per provider; a missing one is simply
+        // not enabled.
         String provider = null;
-        try {
-            if (precise && fineGranted
-                    && manager.isProviderEnabled(
-                            LocationManager.GPS_PROVIDER)) {
-                provider = LocationManager.GPS_PROVIDER;
-            } else if (manager.isProviderEnabled(
-                    LocationManager.NETWORK_PROVIDER)) {
-                provider = LocationManager.NETWORK_PROVIDER;
-            } else if (fineGranted
-                    && manager.isProviderEnabled(
-                            LocationManager.GPS_PROVIDER)) {
-                provider = LocationManager.GPS_PROVIDER;
-            }
-        } catch (IllegalArgumentException e) {
-            provider = null;
+        if (precise && fineGranted
+                && providerEnabled(manager,
+                        LocationManager.GPS_PROVIDER)) {
+            provider = LocationManager.GPS_PROVIDER;
+        } else if (providerEnabled(manager,
+                LocationManager.NETWORK_PROVIDER)) {
+            provider = LocationManager.NETWORK_PROVIDER;
+        } else if (fineGranted
+                && providerEnabled(manager,
+                        LocationManager.GPS_PROVIDER)) {
+            provider = LocationManager.GPS_PROVIDER;
         }
         if (provider == null) {
             return OUT_UNAVAILABLE;
@@ -891,7 +904,18 @@ final class YevHardwareSessions {
         if (scanner == null) {
             return OUT_UNAVAILABLE;
         }
-        stopBluetoothScan();
+        // closure66-d: the live scan was stopped before
+        // startScan, so a restart the radio refused
+        // (permission revoked / Bluetooth off between
+        // the checks above and here) killed a working
+        // scan and reported the failure -- the
+        // closure60-d/64-d restart order. Start the new
+        // scan first; only then stop the old one. The
+        // old callback stays the live one until the new
+        // scan is actually running, so its sightings
+        // keep delivering and a failed restart changes
+        // nothing.
+        final ScanCallback previousScan = scanCallback;
         final ScanCallback[] scanSelf = new ScanCallback[1];
         scanSelf[0] = new ScanCallback() {
             @Override
@@ -940,25 +964,26 @@ final class YevHardwareSessions {
                 }
             }
         };
-        scanCallback = scanSelf[0];
         try {
-            scanner.startScan(scanCallback);
-            return OUT_OK;
+            scanner.startScan(scanSelf[0]);
         } catch (SecurityException e) {
-            scanCallback = null;
             return OUT_PERMISSION_DENIED;
         } catch (IllegalStateException e) {
             // Bluetooth turned off between the isEnabled
             // check and startScan.
-            scanCallback = null;
             return OUT_UNAVAILABLE;
         }
+        scanCallback = scanSelf[0];
+        if (previousScan != null
+                && previousScan != scanSelf[0]) {
+            stopScanCallback(previousScan);
+        }
+        return OUT_OK;
     }
 
-    void stopBluetoothScan() {
-        if (scanCallback == null) {
-            return;
-        }
+    // closure66-d: stop one named scan (the replaced
+    // one above) without touching the live field.
+    private void stopScanCallback(ScanCallback target) {
         BluetoothManager manager = (BluetoothManager)
                 activity.getSystemService(
                         Context.BLUETOOTH_SERVICE);
@@ -968,13 +993,20 @@ final class YevHardwareSessions {
                 && adapter.getBluetoothLeScanner() != null) {
             try {
                 adapter.getBluetoothLeScanner()
-                        .stopScan(scanCallback);
+                        .stopScan(target);
             } catch (SecurityException
                     | IllegalStateException ignored) {
                 // Permission revoked / Bluetooth off
                 // mid-scan; nothing to stop.
             }
         }
+    }
+
+    void stopBluetoothScan() {
+        if (scanCallback == null) {
+            return;
+        }
+        stopScanCallback(scanCallback);
         scanCallback = null;
     }
 
@@ -1010,7 +1042,17 @@ final class YevHardwareSessions {
                 | NfcAdapter.FLAG_READER_NFC_V
                 | NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK;
         final Object session = new Object();
-        nfcSession = session;
+        // closure66-d: the session token was replaced
+        // before enableReaderMode, so a failed restart
+        // (activity not resumed, permission gone)
+        // gated off the still-registered old callback
+        // -- its tags were dropped as stale while
+        // activeKinds reported the new session live,
+        // then the catch nulled the token and reported
+        // idle with reader mode still enabled. Assign
+        // the token only once the new reader mode is
+        // actually on; a failed restart leaves the old
+        // session exactly as it was.
         try {
             adapter.enableReaderMode(activity,
                     (Tag tag) -> {
@@ -1032,11 +1074,9 @@ final class YevHardwareSessions {
             // throws instead of returning an outcome.
             // closure54-d: SecurityException when the NFC
             // permission is not declared, likewise.
-            if (nfcSession == session) {
-                nfcSession = null;
-            }
             return OUT_ERROR;
         }
+        nfcSession = session;
         return OUT_OK;
     }
 
@@ -1236,26 +1276,34 @@ final class YevHardwareSessions {
         if (uri == null || callback == null) {
             return OUT_ERROR;
         }
-        stopPlayback();
-        mediaPlayer = new MediaPlayer();
+        // closure66-d: stopPlayback() ran first, so a
+        // restart whose source could not be opened
+        // (bad URI, revoked grant, dead surface) killed
+        // the live playback and then reported OUT_ERROR
+        // -- the closure60-d location / closure64-d
+        // playPcm order, still present here. Configure
+        // the new player first; only a servable restart
+        // replaces the current playback.
+        MediaPlayer player = new MediaPlayer();
         try {
-            mediaPlayer.setDataSource(activity, uri);
+            player.setDataSource(activity, uri);
             if (surface != null) {
-                mediaPlayer.setSurface(surface);
+                player.setSurface(surface);
             }
-            mediaPlayer.setAudioAttributes(
+            player.setAudioAttributes(
                     new AudioAttributes.Builder()
                             .setUsage(AudioAttributes
                                     .USAGE_MEDIA)
                             .setContentType(AudioAttributes
                                     .CONTENT_TYPE_MOVIE)
                             .build());
+            stopPlayback();
+            mediaPlayer = player;
             // closure52-d: identity+generation checked in
             // every listener (see playbackGeneration): a
             // prepared event queued before stopPlayback
             // used to start() a released player and crash.
             final int generation = playbackGeneration;
-            final MediaPlayer player = mediaPlayer;
             mediaPlayer.setOnPreparedListener(mp -> {
                 if (generation != playbackGeneration
                         || mediaPlayer != player) {
@@ -1292,7 +1340,15 @@ final class YevHardwareSessions {
             // IllegalStateException (player in error
             // state from a bad source) crashed instead
             // of returning an outcome.
-            stopPlayback();
+            // closure66-d: release only the new player;
+            // if it was never assigned, the live
+            // playback it would have replaced is still
+            // playing and must not be stopped here.
+            if (mediaPlayer == player) {
+                stopPlayback();
+            } else {
+                player.release();
+            }
             return OUT_ERROR;
         }
     }
@@ -1679,8 +1735,19 @@ final class YevHardwareSessions {
         if (sensor == null) {
             return OUT_UNAVAILABLE;
         }
-        stopSensor();
-        sensorType = type;
+        // closure66-d: stopSensor() ran before
+        // registerListener, so a restart the framework
+        // refused (registerListener false /
+        // SecurityException for a gated sensor) killed
+        // the live subscription and reported OUT_ERROR
+        // -- the closure60-d/64-d restart order.
+        // Register the new listener first; only then
+        // unregister the old one. The old listener
+        // stays live until the new registration
+        // succeeds, so a failed restart changes
+        // nothing.
+        final SensorEventListener previousListener =
+            sensorListener;
         final SensorEventListener[] sensorSelf =
             new SensorEventListener[1];
         sensorSelf[0] = new SensorEventListener() {
@@ -1704,7 +1771,6 @@ final class YevHardwareSessions {
                                           int accuracy) {
             }
         };
-        sensorListener = sensorSelf[0];
         // closure53-d: a negative delay other than the
         // SENSOR_DELAY_* constants (-1..-3) is out of
         // contract for registerListener; clamp to normal.
@@ -1712,7 +1778,7 @@ final class YevHardwareSessions {
             ? delayUs : (delayUs < 0 ? 200000 : delayUs);
         boolean ok;
         try {
-            ok = manager.registerListener(sensorListener,
+            ok = manager.registerListener(sensorSelf[0],
                     sensor, delay, mainHandler);
         } catch (SecurityException e) {
             // closure54-d: permission-gated sensors
@@ -1721,9 +1787,13 @@ final class YevHardwareSessions {
             ok = false;
         }
         if (!ok) {
-            sensorListener = null;
-            sensorType = -1;
             return OUT_ERROR;
+        }
+        sensorListener = sensorSelf[0];
+        sensorType = type;
+        if (previousListener != null
+                && previousListener != sensorSelf[0]) {
+            manager.unregisterListener(previousListener);
         }
         return OUT_OK;
     }

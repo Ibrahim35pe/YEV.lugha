@@ -450,33 +450,84 @@ public final class YevA11yTree {
         if (rootIndex >= 0 && byIndex(rootIndex) == null) {
             return out;
         }
+        // closure65-d: subtree membership was tested by
+        // walking every node's full ancestor chain --
+        // O(n^2) HashMap lookups on a deep tree (the
+        // closure55-d cycle-check class, still present
+        // here): a scoped TalkBack search over an
+        // 8192-node chain stalled the binder thread.
+        // Collect the subtree once, O(n).
+        java.util.Set<Integer> subtree = null;
+        if (rootIndex >= 0) {
+            subtree = new java.util.HashSet<Integer>();
+            java.util.ArrayDeque<Node> stack =
+                new java.util.ArrayDeque<Node>();
+            stack.push(byIndex(rootIndex));
+            while (!stack.isEmpty()) {
+                Node cur = stack.pop();
+                if (!subtree.add(
+                        Integer.valueOf(cur.index))) {
+                    continue;
+                }
+                for (int i = 0; i < cur.children.size();
+                        i++) {
+                    Node child = byIndex(
+                        cur.children.get(i).intValue());
+                    if (child != null) {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+        // closure66-d: the substring test was the naive
+        // scan -- regionMatches at every offset, each
+        // comparing up to the whole query. A label of
+        // 4096 'a' chars (the per-field cap) against a
+        // 512-char query of 'a'*511+'b' (the query cap)
+        // cost ~2M char compares per node; measured
+        // 12.2 s for 2000 such nodes on the host, ~50 s
+        // at the 8192-node cap, on the TalkBack binder
+        // thread. KMP over case-folded chars is linear
+        // in the text; the failure table is built once
+        // per query, not per node.
+        char[] folded = new char[query.length()];
+        for (int i = 0; i < query.length(); i++) {
+            folded[i] = foldCase(query.charAt(i));
+        }
+        int[] failure = new int[folded.length];
+        for (int i = 1, k = 0; i < folded.length; i++) {
+            while (k > 0 && folded[i] != folded[k]) {
+                k = failure[k - 1];
+            }
+            if (folded[i] == folded[k]) {
+                k++;
+            }
+            failure[i] = k;
+        }
         for (int i = 0; i < nodes.size(); i++) {
             Node node = nodes.get(i);
-            if (rootIndex >= 0
-                    && !inSubtree(node, rootIndex)) {
+            if (subtree != null && !subtree.contains(
+                    Integer.valueOf(node.index))) {
                 continue;
             }
-            if (containsIgnoreCase(node.label, query)
-                    || containsIgnoreCase(node.value, query)) {
+            if (containsIgnoreCase(node.label, folded,
+                                   failure)
+                    || containsIgnoreCase(node.value,
+                                          folded, failure)) {
                 out.add(Integer.valueOf(node.index));
             }
         }
         return out;
     }
 
-    private boolean inSubtree(Node node, int rootIndex) {
-        Node cur = node;
-        // Parent links are cycle-free after parse; the
-        // bound is defence in depth on a binder thread.
-        for (int depth = 0; cur != null
-                && depth <= nodes.size(); depth++) {
-            if (cur.index == rootIndex) {
-                return true;
-            }
-            cur = cur.parent < 0 ? null
-                : byIndex(cur.parent);
-        }
-        return false;
+    // Case fold matching regionMatches(true, ...)
+    // equivalence for the characters that occur in
+    // spoken text: two chars fold equal when their
+    // upper-case forms are equal (Kelvin sign / k,
+    // long s / s, dotless i / I included).
+    private static char foldCase(char c) {
+        return Character.toLowerCase(
+            Character.toUpperCase(c));
     }
 
     /** Spoken state for TalkBack (API 30 state
@@ -526,13 +577,25 @@ public final class YevA11yTree {
         return out.length() == 0 ? null : out.toString();
     }
 
+    // KMP scan (closure66-d, see findByText): folded
+    // is the case-folded query, failure its prefix
+    // function. Linear in the text length.
     private static boolean containsIgnoreCase(
-            String text, String needle) {
-        int max = text.length() - needle.length();
-        for (int i = 0; i <= max; i++) {
-            if (text.regionMatches(true, i, needle, 0,
-                                   needle.length())) {
-                return true;
+            String text, char[] folded, int[] failure) {
+        if (folded.length == 0) {
+            return true;
+        }
+        int k = 0;
+        for (int i = 0; i < text.length(); i++) {
+            char c = foldCase(text.charAt(i));
+            while (k > 0 && c != folded[k]) {
+                k = failure[k - 1];
+            }
+            if (c == folded[k]) {
+                k++;
+                if (k == folded.length) {
+                    return true;
+                }
             }
         }
         return false;

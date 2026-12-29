@@ -48,7 +48,10 @@ int main(void) {
           yev_sens_period_us(200, 500000) == 500000);
     CHECK("period clamped to sane range",
           yev_sens_period_us(0, 0) == 1000 &&
-          yev_sens_period_us(99999, 0) == 1000000);
+          yev_sens_period_us(99999, 0) == 1000000 &&
+          /* closure66-d: no int overflow at INT_MAX */
+          yev_sens_period_us(2147483647, 0) == 1000000 &&
+          yev_sens_period_us(-2147483647, 0) == 1000);
     CHECK("accuracy mapping",
           yev_sens_accuracy(-1) == 0 &&
           yev_sens_accuracy(0) == 1 &&
@@ -456,9 +459,22 @@ int main(void) {
           yev_hs_capability_from_facts(
               YEV_ADAPTER_BLUETOOTH, 34, YEV_FACT_BLUETOOTH_HW,
               1) == YEV_CAP_NEEDS_PERMISSION &&
+          /* closure66-d: scan alone (or connect alone)
+           * is not READY -- the session reports device
+           * addresses and refuses without both. */
           yev_hs_capability_from_facts(
               YEV_ADAPTER_BLUETOOTH, 34,
               YEV_FACT_BLUETOOTH_HW | YEV_FACT_BT_SCAN_PERM, 1) ==
+              YEV_CAP_NEEDS_PERMISSION &&
+          yev_hs_capability_from_facts(
+              YEV_ADAPTER_BLUETOOTH, 34,
+              YEV_FACT_BLUETOOTH_HW |
+                  YEV_FACT_BT_CONNECT_PERM, 1) ==
+              YEV_CAP_NEEDS_PERMISSION &&
+          yev_hs_capability_from_facts(
+              YEV_ADAPTER_BLUETOOTH, 34,
+              YEV_FACT_BLUETOOTH_HW | YEV_FACT_BT_SCAN_PERM |
+                  YEV_FACT_BT_CONNECT_PERM, 1) ==
               YEV_CAP_READY &&
           yev_hs_capability_from_facts(
               YEV_ADAPTER_LOCATION, 34,
@@ -561,6 +577,14 @@ int main(void) {
         yev_frame_size(1242, 2688, &fw, &fh);
         CHECK("frame odd size keeps aspect",
               fw == 698 && fh == 1512);
+        /* closure66-d: extreme dimensions scale in
+         * int64 instead of overflowing int (UB). */
+        yev_frame_size(2147483647, 100, &fw, &fh);
+        CHECK("frame extreme width capped",
+              fw > 0 && fw <= 1920 && fh >= 1);
+        yev_frame_size(-2147483647, -2147483647, &fw, &fh);
+        CHECK("frame extreme negative clamps",
+              fw == 1 && fh == 1);
     }
     CHECK("density dpi buckets",
           yev_density_milli_from_dpi(160) == 1000 &&
@@ -609,7 +633,17 @@ int main(void) {
         yev_letterbox_rect(0, 0, 1080, 2400, &dx, &dy, &dw, &dh);
         CHECK("letterbox degenerate frame fills",
               dw == 1080 && dh == 2400);
+        /* closure66-d: extreme aspect clamps in
+         * int64 instead of truncating the quotient. */
+        yev_letterbox_rect(1, 100000, 2147483647, 100,
+                           &dx, &dy, &dw, &dh);
+        CHECK("letterbox extreme aspect stays in buffer",
+              dh == 100 && dw >= 1 && dw <= 2147483647 &&
+              dx >= 0 && dy == 0);
     }
+    CHECK("effective density extreme ratio clamped",
+          yev_effective_density_milli(2147483647, 100,
+                                      1, 100) == 1000);
     CHECK("window formats writable set",
           yev_window_format_writable(1) &&
           yev_window_format_writable(2) &&
@@ -866,7 +900,11 @@ int main(void) {
           && yev_key_unicode(153, YEV_META_NUM_LOCK) == '9'
           && yev_key_unicode(144, 0) == 0
           && yev_key_unicode(157, 0) == '+'
-          && yev_key_unicode(154, 0) == '/');
+          && yev_key_unicode(154, 0) == '/'
+          /* closure66-d: numpad equals/parens */
+          && yev_key_unicode(161, 0) == '='
+          && yev_key_unicode(162, 0) == '('
+          && yev_key_unicode(163, 0) == ')');
     CHECK("key unknown commits nothing",
           yev_key_unicode(4, 0) == 0
           && yev_key_unicode(0, 0) == 0

@@ -205,6 +205,67 @@ public final class YevA11yTreeTest {
                       "0|-1|0|8|وضع|||193|0|0|10|10|0|0\n")
                       .byIndex(0)) != null);
 
+        // closure65-d: scoped search over a deep chain
+        // (subtree collected once, not an ancestor walk
+        // per node): matches only inside the scope.
+        StringBuilder deep = new StringBuilder();
+        for (int i = 0; i < 4000; i++) {
+            deep.append(i).append('|').append(i - 1)
+                .append("|0|1|")
+                .append(i % 1000 == 0 ? "needle" : "node")
+                .append("|||1|0|0|10|10|0|0\n");
+        }
+        YevA11yTree chain = YevA11yTree.parse(
+                deep.toString());
+        check("deep chain scoped find by text",
+              chain.findByText("needle", 1500).size() == 2
+              && chain.findByText("needle", -1).size() == 4
+              && chain.findByText("needle", 3999)
+                      .isEmpty());
+
+        // closure66-d: adversarial text search. The
+        // naive offset scan took 12.2 s host-side for
+        // 2000 nodes with 4096-char 'a' labels against
+        // an 'a'*511+'b' query; KMP must answer the
+        // same (no match, and a match where the 'b'
+        // actually is) without the quadratic blowup.
+        // Case folding keeps regionMatches semantics
+        // for Kelvin sign / long s / dotless i.
+        StringBuilder adv = new StringBuilder();
+        StringBuilder aLabel = new StringBuilder();
+        for (int i = 0; i < 4096; i++) {
+            aLabel.append('a');
+        }
+        for (int i = 0; i < 2000; i++) {
+            adv.append(i).append("|-1|0|1|")
+                .append(i == 1999
+                        ? aLabel.substring(0, 4095) + "b"
+                        : aLabel.toString())
+                .append("|||1|0|0|10|10|0|0\n");
+        }
+        adv.append("2000|-1|0|1|")
+            .append("\u212aelvin \u017fecret \u0131spanak")
+            .append("|||1|0|0|10|10|0|0\n");
+        YevA11yTree advTree = YevA11yTree.parse(
+                adv.toString());
+        StringBuilder aQuery = new StringBuilder();
+        for (int i = 0; i < 511; i++) {
+            aQuery.append('a');
+        }
+        long advStart = System.nanoTime();
+        boolean advOk = advTree.findByText(
+                    aQuery.toString() + "c").isEmpty()
+                && advTree.findByText(
+                    aQuery.toString() + "b").size() == 1
+                && advTree.findByText("KELVIN SECRET")
+                        .size() == 1
+                && advTree.findByText("ISPANAK")
+                        .size() == 1;
+        long advMs = (System.nanoTime() - advStart)
+                / 1000000;
+        check("adversarial find by text is linear",
+              advOk && advMs < 5000);
+
         java.util.Locale.setDefault(previousLocale);
         System.out.println("CHECKS passed=" + passed
                            + " failed=" + failed);
