@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>YEV Studio — استوديو YEV</title>
+<title data-i18n="title">YEV Studio — استوديو YEV</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -67,110 +67,115 @@
 <body>
 <header>
   <h1>YEV Studio</h1>
-  <span class="sub">حرّر، افحص، ابنِ، اختبر، وشغّل برامج YEV بالمترجم الحقيقي</span>
+  <span class="sub" data-i18n="subtitle">حرّر، افحص، ابنِ، اختبر، وشغّل برامج YEV بالمترجم الحقيقي</span>
   <span class="spacer"></span>
-  <select id="examples" title="أمثلة" aria-label="أمثلة">
-    <option value="">أمثلة…</option>
-    <option value="hello">مرحبًا</option>
-    <option value="fib">فيبوناتشي</option>
-    <option value="class">كلاس وواجهة</option>
-    <option value="lists">قوائم وسلاسل</option>
-    <option value="spawn">مهام متوازية</option>
+  <label><span data-i18n="language">اللغة</span>
+    <select id="ui-lang" title="Language / اللغة" aria-label="Language / اللغة">
+      <option value="ar">العربية</option>
+      <option value="en">English</option>
+    </select></label>
+  <select id="examples" data-i18n-title="examples" data-i18n-aria="examples" title="أمثلة" aria-label="أمثلة">
+    <option value="" data-i18n="examplesEllipsis">أمثلة…</option>
+    <option value="hello" data-i18n="exHello">مرحبًا</option>
+    <option value="fib" data-i18n="exFib">فيبوناتشي</option>
+    <option value="class" data-i18n="exClass">كلاس وواجهة</option>
+    <option value="lists" data-i18n="exLists">قوائم وسلاسل</option>
+    <option value="spawn" data-i18n="exSpawn">مهام متوازية</option>
   </select>
-  <button id="btn-open" title="فتح ملف .yev من جهازك">فتح</button>
-  <button id="btn-download" title="تنزيل الكود كملف main.yev">تنزيل</button>
+  <button id="btn-open" title="فتح ملف .yev من جهازك" data-i18n="open" data-i18n-title="openTitle">فتح</button>
+  <button id="btn-download" title="تنزيل الكود كملف main.yev" data-i18n="download" data-i18n-title="downloadTitle">تنزيل</button>
   <input id="file-input" type="file" accept=".yev,text/plain" hidden>
-  <button id="btn-format" title="تنسيق الكود (yevc fmt) — Ctrl+Shift+F">تنسيق</button>
-  <button id="btn-check" title="فحص الأنواع والأخطاء (yevc check) — Ctrl+S">فحص</button>
-  <button id="btn-build" title="بناء البرنامج دون تشغيله (yevc build)">بناء</button>
-  <button id="btn-test" title="تشغيل كاختبار: مقارنة الخرج بالخرج المتوقع (yevc test)">اختبار</button>
-  <button id="btn-designer" title="المصمم المرئي للواجهات">المصمم</button>
-  <button id="btn-preview" title="معاينة بصرية لعناصر الواجهة ui_add_* في الكود">معاينة واجهة</button>
-  <button id="btn-packages" title="عارض الحزم: الصق yev.toml أو yev.lock في المحرر ثم اضغط">حزم</button>
-  <button id="btn-debug" title="المصحح: نقاط توقف وأوامر تصحيح (yevc debug)">مصحح</button>
-  <button id="btn-profile" title="الأداء: عدّادات استدعاء وأزمنة (yevc profile)">أداء</button>
-  <button id="btn-run" class="primary" title="بناء وتشغيل (Ctrl+Enter)">▶ تشغيل</button>
-  <button id="btn-stop" title="إيقاف البرنامج الجاري" disabled>■ إيقاف</button>
-  <button id="btn-build-plan" title="خطة البناء والتوقيع لأندرويد/iOS/سطح المكتب">خطة بناء/توقيع</button>
+  <button id="btn-format" title="تنسيق الكود (yevc fmt) — Ctrl+Shift+F" data-i18n="format" data-i18n-title="formatTitle">تنسيق</button>
+  <button id="btn-check" title="فحص الأنواع والأخطاء (yevc check) — Ctrl+S" data-i18n="check" data-i18n-title="checkTitle">فحص</button>
+  <button id="btn-build" title="بناء البرنامج دون تشغيله (yevc build)" data-i18n="build" data-i18n-title="buildTitle">بناء</button>
+  <button id="btn-test" title="تشغيل كاختبار: مقارنة الخرج بالخرج المتوقع (yevc test)" data-i18n="test" data-i18n-title="testTitle">اختبار</button>
+  <button id="btn-designer" title="المصمم المرئي للواجهات" data-i18n="designer" data-i18n-title="designerTitle">المصمم</button>
+  <button id="btn-preview" title="معاينة بصرية لعناصر الواجهة ui_add_* في الكود" data-i18n="preview" data-i18n-title="previewTitle">معاينة واجهة</button>
+  <button id="btn-packages" title="عارض الحزم: الصق yev.toml أو yev.lock في المحرر ثم اضغط" data-i18n="packages" data-i18n-title="packagesTitle">حزم</button>
+  <button id="btn-debug" title="المصحح: نقاط توقف وأوامر تصحيح (yevc debug)" data-i18n="debug" data-i18n-title="debugTitle">مصحح</button>
+  <button id="btn-profile" title="الأداء: عدّادات استدعاء وأزمنة (yevc profile)" data-i18n="profile" data-i18n-title="profileTitle">أداء</button>
+  <button id="btn-run" class="primary" title="بناء وتشغيل (Ctrl+Enter)" data-i18n="run" data-i18n-title="runTitle">▶ تشغيل</button>
+  <button id="btn-stop" title="إيقاف البرنامج الجاري" data-i18n="stop" data-i18n-title="stopTitle" disabled>■ إيقاف</button>
+  <button id="btn-build-plan" title="خطة البناء والتوقيع لأندرويد/iOS/سطح المكتب" data-i18n="buildPlan" data-i18n-title="buildPlanTitle">خطة بناء/توقيع</button>
 </header>
-<section id="build-plan" hidden aria-label="خطة البناء والتوقيع">
-  <strong>خطة بناء/توقيع</strong>
-  <label>المنصة
+<section id="build-plan" hidden data-i18n-aria="buildPlan" aria-label="خطة البناء والتوقيع">
+  <strong data-i18n="buildPlan">خطة بناء/توقيع</strong>
+  <label><span data-i18n="platform">المنصة</span>
     <select id="bp-platform">
       <option value="android">Android</option>
       <option value="ios">iOS</option>
-      <option value="desktop">سطح مكتب</option>
+      <option value="desktop" data-i18n="desktop">سطح مكتب</option>
     </select></label>
-  <label>الملف
+  <label><span data-i18n="profileFile">الملف</span>
     <select id="bp-profile">
       <option value="debug">debug</option>
       <option value="release">release</option>
     </select></label>
-  <label>الناتج
+  <label><span data-i18n="artifact">الناتج</span>
     <select id="bp-artifact">
-      <option value="">تلقائي</option>
+      <option value="" data-i18n="auto">تلقائي</option>
       <option value="apk">APK</option>
       <option value="aab">AAB</option>
       <option value="ipa">IPA</option>
       <option value="app">APP</option>
       <option value="binary">binary</option>
     </select></label>
-  <label><input type="checkbox" id="bp-sdk"> SDK موجود</label>
-  <label><input type="checkbox" id="bp-ndk"> NDK موجود</label>
-  <label><input type="checkbox" id="bp-bundletool"> bundletool موجود</label>
-  <label><input type="checkbox" id="bp-xcode"> Xcode موجود</label>
-  <label><input type="checkbox" id="bp-keystore"> keystore إصدار موجود</label>
-  <label><input type="checkbox" id="bp-alias"> alias موجود</label>
-  <label><input type="checkbox" id="bp-team"> فريق Apple موجود</label>
-  <label><input type="checkbox" id="bp-cert"> شهادة توقيع موجودة</label>
-  <label><input type="checkbox" id="bp-prov"> provisioning موجود</label>
-  <button id="bp-decide" class="primary">قرّر الخطة</button>
-  <span>لا تُدخل أي كلمة سر أو مفتاح — فقط هل المادة موجودة أم لا.</span>
+  <label><input type="checkbox" id="bp-sdk"> <span data-i18n="sdkPresent">SDK موجود</span></label>
+  <label><input type="checkbox" id="bp-ndk"> <span data-i18n="ndkPresent">NDK موجود</span></label>
+  <label><input type="checkbox" id="bp-bundletool"> <span data-i18n="bundletoolPresent">bundletool موجود</span></label>
+  <label><input type="checkbox" id="bp-xcode"> <span data-i18n="xcodePresent">Xcode موجود</span></label>
+  <label><input type="checkbox" id="bp-keystore"> <span data-i18n="keystorePresent">keystore إصدار موجود</span></label>
+  <label><input type="checkbox" id="bp-alias"> <span data-i18n="aliasPresent">alias موجود</span></label>
+  <label><input type="checkbox" id="bp-team"> <span data-i18n="teamPresent">فريق Apple موجود</span></label>
+  <label><input type="checkbox" id="bp-cert"> <span data-i18n="certPresent">شهادة توقيع موجودة</span></label>
+  <label><input type="checkbox" id="bp-prov"> <span data-i18n="provPresent">provisioning موجود</span></label>
+  <button id="bp-decide" class="primary" data-i18n="decidePlan">قرّر الخطة</button>
+  <span data-i18n="noSecrets">لا تُدخل أي كلمة سر أو مفتاح — فقط هل المادة موجودة أم لا.</span>
 </section>
-<section id="designer" hidden aria-label="المصمم المرئي">
+<section id="designer" hidden data-i18n-aria="visualDesigner" aria-label="المصمم المرئي">
   <div id="designer-bar">
-    <strong>المصمم المرئي</strong>
-    <span>أضف عنصرًا، اسحبه في اللوحة، عدّل خصائصه، ثم ولّد الكود:</span>
-    <button data-add="panel">لوحة</button>
-    <button data-add="label">نص</button>
-    <button data-add="button">زر</button>
-    <button data-add="checkbox">خانة اختيار</button>
-    <button data-add="slider">منزلق</button>
-    <button data-add="progress">تقدم</button>
-    <button data-add="textfield">حقل نص</button>
-    <button id="designer-delete">حذف المحدد</button>
-    <button id="designer-duplicate" title="نسخ المحدد">نسخ</button>
-    <button id="designer-align-left" title="محاذاة الإخوة لليسار">محاذاة يسار</button>
-    <button id="designer-align-right" title="محاذاة الإخوة لليمين">محاذاة يمين</button>
-    <button id="designer-align-top" title="محاذاة الإخوة للأعلى">محاذاة أعلى</button>
-    <button id="designer-align-bottom" title="محاذاة الإخوة للأسفل">محاذاة أسفل</button>
-    <button id="designer-align-center-x" title="محاذاة الإخوة للمنتصف أفقيًا">منتصف أفقي</button>
-    <button id="designer-align-center-y" title="محاذاة الإخوة للمنتصف رأسيًا">منتصف رأسي</button>
-    <button id="designer-distribute-x" title="توزيع الإخوة بمسافات متساوية أفقيًا">توزيع أفقي</button>
-    <button id="designer-distribute-y" title="توزيع الإخوة بمسافات متساوية رأسيًا">توزيع رأسي</button>
-    <button id="designer-group" title="تجميع الإخوة في لوحة">تجميع</button>
-    <button id="designer-ungroup" title="فك تجميع اللوحة المحددة">فك تجميع</button>
-    <button id="designer-match-size" title="مطابقة حجم الإخوة مع المحدد">مطابقة الحجم</button>
-    <button id="designer-undo" title="تراجع">تراجع</button>
-    <button id="designer-redo" title="إعادة">إعادة</button>
-    <button id="designer-save" title="حفظ التصميم JSON">حفظ التصميم</button>
-    <button id="designer-load" title="تحميل تصميم JSON">تحميل تصميم</button>
+    <strong data-i18n="visualDesigner">المصمم المرئي</strong>
+    <span data-i18n="designerHint">أضف عنصرًا، اسحبه في اللوحة، عدّل خصائصه، ثم ولّد الكود:</span>
+    <button data-add="panel" data-i18n="wPanel">لوحة</button>
+    <button data-add="label" data-i18n="wLabel">نص</button>
+    <button data-add="button" data-i18n="wButton">زر</button>
+    <button data-add="checkbox" data-i18n="wCheckbox">خانة اختيار</button>
+    <button data-add="slider" data-i18n="wSlider">منزلق</button>
+    <button data-add="progress" data-i18n="wProgress">تقدم</button>
+    <button data-add="textfield" data-i18n="wTextfield">حقل نص</button>
+    <button id="designer-delete" data-i18n="deleteSelected">حذف المحدد</button>
+    <button id="designer-duplicate" title="نسخ المحدد" data-i18n="duplicate" data-i18n-title="duplicateTitle">نسخ</button>
+    <button id="designer-align-left" title="محاذاة الإخوة لليسار" data-i18n="alignLeft" data-i18n-title="alignLeftTitle">محاذاة يسار</button>
+    <button id="designer-align-right" title="محاذاة الإخوة لليمين" data-i18n="alignRight" data-i18n-title="alignRightTitle">محاذاة يمين</button>
+    <button id="designer-align-top" title="محاذاة الإخوة للأعلى" data-i18n="alignTop" data-i18n-title="alignTopTitle">محاذاة أعلى</button>
+    <button id="designer-align-bottom" title="محاذاة الإخوة للأسفل" data-i18n="alignBottom" data-i18n-title="alignBottomTitle">محاذاة أسفل</button>
+    <button id="designer-align-center-x" title="محاذاة الإخوة للمنتصف أفقيًا" data-i18n="centerX" data-i18n-title="centerXTitle">منتصف أفقي</button>
+    <button id="designer-align-center-y" title="محاذاة الإخوة للمنتصف رأسيًا" data-i18n="centerY" data-i18n-title="centerYTitle">منتصف رأسي</button>
+    <button id="designer-distribute-x" title="توزيع الإخوة بمسافات متساوية أفقيًا" data-i18n="distributeX" data-i18n-title="distributeXTitle">توزيع أفقي</button>
+    <button id="designer-distribute-y" title="توزيع الإخوة بمسافات متساوية رأسيًا" data-i18n="distributeY" data-i18n-title="distributeYTitle">توزيع رأسي</button>
+    <button id="designer-group" title="تجميع الإخوة في لوحة" data-i18n="group" data-i18n-title="groupTitle">تجميع</button>
+    <button id="designer-ungroup" title="فك تجميع اللوحة المحددة" data-i18n="ungroup" data-i18n-title="ungroupTitle">فك تجميع</button>
+    <button id="designer-match-size" title="مطابقة حجم الإخوة مع المحدد" data-i18n="matchSize" data-i18n-title="matchSizeTitle">مطابقة الحجم</button>
+    <button id="designer-undo" title="تراجع" data-i18n="undo" data-i18n-title="undo">تراجع</button>
+    <button id="designer-redo" title="إعادة" data-i18n="redo" data-i18n-title="redo">إعادة</button>
+    <button id="designer-save" title="حفظ التصميم JSON" data-i18n="saveDesign" data-i18n-title="saveDesignTitle">حفظ التصميم</button>
+    <button id="designer-load" title="تحميل تصميم JSON" data-i18n="loadDesign" data-i18n-title="loadDesignTitle">تحميل تصميم</button>
     <input id="designer-file" type="file" accept="application/json,.json" hidden>
-    <button id="designer-generate" class="primary">توليد كود YEV</button>
+    <button id="designer-generate" class="primary" data-i18n="generateCode">توليد كود YEV</button>
   </div>
   <div id="designer-body">
     <div id="designer-canvas" dir="ltr"></div>
     <div id="designer-props">
-      <label>الاسم <input id="dp-name" dir="ltr"></label>
-      <label>النص <input id="dp-text"></label>
+      <label><span data-i18n="propName">الاسم</span> <input id="dp-name" dir="ltr"></label>
+      <label><span data-i18n="propText">النص</span> <input id="dp-text"></label>
       <label>x <input id="dp-x" type="number" dir="ltr"></label>
       <label>y <input id="dp-y" type="number" dir="ltr"></label>
-      <label>العرض <input id="dp-w" type="number" dir="ltr"></label>
-      <label>الارتفاع <input id="dp-h" type="number" dir="ltr"></label>
-      <label>القيمة <input id="dp-value" type="number" min="0" max="100" dir="ltr"></label>
-      <label><input id="dp-checked" type="checkbox"> مُعلّم</label>
-      <label>الأب <input id="dp-parent" dir="ltr" placeholder="panel name / فارغ"></label>
-      <div id="designer-preview" dir="ltr" aria-label="معاينة حية"></div>
+      <label><span data-i18n="propWidth">العرض</span> <input id="dp-w" type="number" dir="ltr"></label>
+      <label><span data-i18n="propHeight">الارتفاع</span> <input id="dp-h" type="number" dir="ltr"></label>
+      <label><span data-i18n="propValue">القيمة</span> <input id="dp-value" type="number" min="0" max="100" dir="ltr"></label>
+      <label><input id="dp-checked" type="checkbox"> <span data-i18n="propChecked">مُعلّم</span></label>
+      <label><span data-i18n="propParent">الأب</span> <input id="dp-parent" dir="ltr" data-i18n-placeholder="parentPlaceholder" placeholder="panel name / فارغ"></label>
+      <div id="designer-preview" dir="ltr" data-i18n-aria="livePreview" aria-label="معاينة حية"></div>
     </div>
   </div>
 </section>
@@ -193,34 +198,290 @@
     border-radius: 6px; padding: 4px 8px; }
 </style>
 <main>
-  <div id="file-tabs" dir="ltr" aria-label="ملفات المشروع"></div>
+  <div id="file-tabs" dir="ltr" data-i18n-aria="projectFiles" aria-label="ملفات المشروع"></div>
   <div id="editor-wrap">
     <div id="lines" aria-hidden="true">1</div>
     <div id="code-wrap">
       <pre id="highlight" aria-hidden="true"></pre>
-      <textarea id="editor" spellcheck="false" dir="ltr" aria-label="محرر كود YEV"></textarea>
+      <textarea id="editor" spellcheck="false" dir="ltr" data-i18n-aria="codeEditor" aria-label="محرر كود YEV"></textarea>
     </div>
   </div>
   <div id="io-wrap">
-    <label for="stdin">إدخال البرنامج (stdin):
-      <textarea id="stdin" rows="2" placeholder="نص يقرأه input()"></textarea></label>
-    <label for="expected">الخرج المتوقع للاختبار:
-      <textarea id="expected" rows="2" placeholder="الخرج المتوقع عند الضغط على اختبار"></textarea></label>
-    <label for="breakpoints">نقاط التوقف (أسطر/دوال، بفواصل):
+    <label for="stdin"><span data-i18n="stdinLabel">إدخال البرنامج (stdin):</span>
+      <textarea id="stdin" rows="2" data-i18n-placeholder="stdinPlaceholder" placeholder="نص يقرأه input()"></textarea></label>
+    <label for="expected"><span data-i18n="expectedLabel">الخرج المتوقع للاختبار:</span>
+      <textarea id="expected" rows="2" data-i18n-placeholder="expectedPlaceholder" placeholder="الخرج المتوقع عند الضغط على اختبار"></textarea></label>
+    <label for="breakpoints"><span data-i18n="breakpointsLabel">نقاط التوقف (أسطر/دوال، بفواصل):</span>
       <textarea id="breakpoints" rows="2" dir="ltr" placeholder="3, main"></textarea></label>
-    <label for="debug-commands">أوامر المصحح (أمر في كل سطر):
+    <label for="debug-commands"><span data-i18n="debugCommandsLabel">أوامر المصحح (أمر في كل سطر):</span>
       <textarea id="debug-commands" rows="2" dir="ltr" placeholder="locals&#10;print x + 1&#10;continue"></textarea></label>
-    <span><kbd>Ctrl</kbd>+<kbd>Enter</kbd> تشغيل · <kbd>Ctrl</kbd>+<kbd>S</kbd> فحص</span>
+    <span><kbd>Ctrl</kbd>+<kbd>Enter</kbd> <span data-i18n="runPlain">تشغيل</span> · <kbd>Ctrl</kbd>+<kbd>S</kbd> <span data-i18n="checkPlain">فحص</span></span>
   </div>
   <div id="output-wrap">
-    <div id="status"><span id="status-text">جاهز</span><span id="cursor">Ln 1, Col 1</span></div>
-    <div id="diagnostics" role="list" aria-label="الأخطاء والتحذيرات"></div>
+    <div id="status"><span id="status-text" data-i18n="ready">جاهز</span><span id="cursor">Ln 1, Col 1</span></div>
+    <div id="diagnostics" role="list" data-i18n-aria="diagnostics" aria-label="الأخطاء والتحذيرات"></div>
     <div id="preview" dir="ltr" hidden style="position:relative;min-height:120px;background:#10182e;border:1px solid #38508f;border-radius:8px;overflow:auto"></div>
     <pre id="output" dir="ltr"></pre>
   </div>
 </main>
 <script>
 "use strict";
+// Closure67-a: selectable UI language (Arabic RTL /
+// English LTR). The choice persists in localStorage
+// (yev-studio-lang) and can be forced with ?lang=en or
+// ?lang=ar. Arabic remains the default markup, so the
+// page is correct before this script runs.
+const STRINGS = {
+  ar: {
+    title: "YEV Studio — استوديو YEV", language: "اللغة",
+    subtitle: "حرّر، افحص، ابنِ، اختبر، وشغّل برامج YEV بالمترجم الحقيقي",
+    examples: "أمثلة", examplesEllipsis: "أمثلة…", exHello: "مرحبًا",
+    exFib: "فيبوناتشي", exClass: "كلاس وواجهة", exLists: "قوائم وسلاسل",
+    exSpawn: "مهام متوازية",
+    open: "فتح", openTitle: "فتح ملف .yev من جهازك",
+    download: "تنزيل", downloadTitle: "تنزيل الكود كملف main.yev",
+    format: "تنسيق", formatTitle: "تنسيق الكود (yevc fmt) — Ctrl+Shift+F",
+    check: "فحص", checkPlain: "فحص",
+    checkTitle: "فحص الأنواع والأخطاء (yevc check) — Ctrl+S",
+    build: "بناء", buildTitle: "بناء البرنامج دون تشغيله (yevc build)",
+    test: "اختبار", testTitle: "تشغيل كاختبار: مقارنة الخرج بالخرج المتوقع (yevc test)",
+    designer: "المصمم", designerTitle: "المصمم المرئي للواجهات",
+    preview: "معاينة واجهة", previewTitle: "معاينة بصرية لعناصر الواجهة ui_add_* في الكود",
+    packages: "حزم", packagesTitle: "عارض الحزم: الصق yev.toml أو yev.lock في المحرر ثم اضغط",
+    debug: "مصحح", debugTitle: "المصحح: نقاط توقف وأوامر تصحيح (yevc debug)",
+    profile: "أداء", profileTitle: "الأداء: عدّادات استدعاء وأزمنة (yevc profile)",
+    run: "▶ تشغيل", runPlain: "تشغيل", runTitle: "بناء وتشغيل (Ctrl+Enter)",
+    stop: "■ إيقاف", stopTitle: "إيقاف البرنامج الجاري",
+    buildPlan: "خطة بناء/توقيع",
+    buildPlanTitle: "خطة البناء والتوقيع لأندرويد/iOS/سطح المكتب",
+    platform: "المنصة", desktop: "سطح مكتب", profileFile: "الملف",
+    artifact: "الناتج", auto: "تلقائي",
+    sdkPresent: "SDK موجود", ndkPresent: "NDK موجود",
+    bundletoolPresent: "bundletool موجود", xcodePresent: "Xcode موجود",
+    keystorePresent: "keystore إصدار موجود", aliasPresent: "alias موجود",
+    teamPresent: "فريق Apple موجود", certPresent: "شهادة توقيع موجودة",
+    provPresent: "provisioning موجود", decidePlan: "قرّر الخطة",
+    noSecrets: "لا تُدخل أي كلمة سر أو مفتاح — فقط هل المادة موجودة أم لا.",
+    visualDesigner: "المصمم المرئي",
+    designerHint: "أضف عنصرًا، اسحبه في اللوحة، عدّل خصائصه، ثم ولّد الكود:",
+    wPanel: "لوحة", wLabel: "نص", wButton: "زر", wCheckbox: "خانة اختيار",
+    wSlider: "منزلق", wProgress: "تقدم", wTextfield: "حقل نص",
+    deleteSelected: "حذف المحدد", duplicate: "نسخ", duplicateTitle: "نسخ المحدد",
+    alignLeft: "محاذاة يسار", alignLeftTitle: "محاذاة الإخوة لليسار",
+    alignRight: "محاذاة يمين", alignRightTitle: "محاذاة الإخوة لليمين",
+    alignTop: "محاذاة أعلى", alignTopTitle: "محاذاة الإخوة للأعلى",
+    alignBottom: "محاذاة أسفل", alignBottomTitle: "محاذاة الإخوة للأسفل",
+    centerX: "منتصف أفقي", centerXTitle: "محاذاة الإخوة للمنتصف أفقيًا",
+    centerY: "منتصف رأسي", centerYTitle: "محاذاة الإخوة للمنتصف رأسيًا",
+    distributeX: "توزيع أفقي", distributeXTitle: "توزيع الإخوة بمسافات متساوية أفقيًا",
+    distributeY: "توزيع رأسي", distributeYTitle: "توزيع الإخوة بمسافات متساوية رأسيًا",
+    group: "تجميع", groupTitle: "تجميع الإخوة في لوحة",
+    ungroup: "فك تجميع", ungroupTitle: "فك تجميع اللوحة المحددة",
+    matchSize: "مطابقة الحجم", matchSizeTitle: "مطابقة حجم الإخوة مع المحدد",
+    undo: "تراجع", redo: "إعادة",
+    saveDesign: "حفظ التصميم", saveDesignTitle: "حفظ التصميم JSON",
+    loadDesign: "تحميل تصميم", loadDesignTitle: "تحميل تصميم JSON",
+    generateCode: "توليد كود YEV",
+    propName: "الاسم", propText: "النص", propWidth: "العرض",
+    propHeight: "الارتفاع", propValue: "القيمة", propChecked: "مُعلّم",
+    propParent: "الأب", parentPlaceholder: "panel name / فارغ",
+    livePreview: "معاينة حية", projectFiles: "ملفات المشروع",
+    codeEditor: "محرر كود YEV",
+    stdinLabel: "إدخال البرنامج (stdin):", stdinPlaceholder: "نص يقرأه input()",
+    expectedLabel: "الخرج المتوقع للاختبار:",
+    expectedPlaceholder: "الخرج المتوقع عند الضغط على اختبار",
+    breakpointsLabel: "نقاط التوقف (أسطر/دوال، بفواصل):",
+    debugCommandsLabel: "أوامر المصحح (أمر في كل سطر):",
+    ready: "جاهز", diagnostics: "الأخطاء والتحذيرات",
+    exampleLoaded: "تم تحميل المثال — اضغط تشغيل",
+    opened: "تم فتح {name}", noOutput: "(لا خرج)",
+    jumpTo: "الانتقال إلى هذا الموضع",
+    tokenPrompt: "الخادم يطلب رمز الوصول (token):",
+    stopping: "جارٍ الإيقاف…",
+    stoppedByButton: "{verb}: تم إيقافه بزر الإيقاف",
+    timedOut: "{verb}: تجاوز المهلة وتم إيقافه",
+    succeeded: "{verb}: نجح (exit 0)", truncated: " — الخرج مقصوص",
+    failedPhase: "{verb}: فشل في مرحلة {phase} (exit {exit})",
+    serverError: "خطأ في الاتصال بالخادم",
+    verbRun: "التشغيل", busyRun: "جارٍ البناء والتشغيل…",
+    verbCheck: "الفحص", busyCheck: "جارٍ الفحص…",
+    verbBuild: "البناء", busyBuild: "جارٍ البناء…",
+    buildOk: "البناء: نجح — حجم البرنامج {size} بايت",
+    verbTest: "الاختبار", busyTest: "جارٍ تشغيل الاختبار…",
+    busyFormat: "جارٍ التنسيق…", formatted: "تم التنسيق",
+    verbFormat: "التنسيق",
+    planReady: "الخطة جاهزة للبناء",
+    planBlocked: "الخطة فيها عوائق — انظر blockers",
+    planError: "خطأ في طلب الخطة",
+    busyPreview: "جارٍ بناء المعاينة…",
+    previewCount: "المعاينة: {count} عنصر واجهة",
+    previewError: "خطأ في المعاينة",
+    busyPackages: "جارٍ قراءة الحزم…",
+    packagesCount: "الحزم: {count} ({parts})",
+    integrityFailures: " — ⚠ {count} integrity failure(s)",
+    packagesError: "خطأ في قراءة الحزم",
+    addFile: "+ ملف", addFileTitle: "إضافة ملف .yev للمشروع",
+    fileNamePrompt: "اسم الملف (مثل lib.yev):",
+    badFileName: "اسم ملف غير صالح", deleteFile: "حذف الملف",
+    verbDebug: "المصحح", busyDebug: "جارٍ جلسة التصحيح…",
+    verbProfile: "الأداء", busyProfile: "جارٍ قياس الأداء…",
+    readyVersion: "جاهز — {version}",
+    yevcUnavailable: "تحذير: yevc غير متاح للخادم أو يلزم رمز وصول",
+    designError: "خطأ في التصميم: {error}",
+    designSaved: "تم حفظ التصميم", designLoaded: "تم تحميل التصميم",
+    badDesignFile: "ملف تصميم غير صالح",
+    codeGenerated: "تم توليد الكود من المصمم — احفظه في جذر المشروع حتى يعمل استيراد std/ui.yev"
+  },
+  en: {
+    title: "YEV Studio", language: "Language",
+    subtitle: "Edit, check, build, test, and run YEV programs with the real compiler",
+    examples: "Examples", examplesEllipsis: "Examples…", exHello: "Hello",
+    exFib: "Fibonacci", exClass: "Class and interface", exLists: "Lists and strings",
+    exSpawn: "Parallel tasks",
+    open: "Open", openTitle: "Open a .yev file from your device",
+    download: "Download", downloadTitle: "Download the code as main.yev",
+    format: "Format", formatTitle: "Format the code (yevc fmt) — Ctrl+Shift+F",
+    check: "Check", checkPlain: "check",
+    checkTitle: "Check types and errors (yevc check) — Ctrl+S",
+    build: "Build", buildTitle: "Build the program without running it (yevc build)",
+    test: "Test", testTitle: "Run as a test: compare output with the expected output (yevc test)",
+    designer: "Designer", designerTitle: "Visual UI designer",
+    preview: "UI preview", previewTitle: "Visual preview of the ui_add_* widgets in the code",
+    packages: "Packages", packagesTitle: "Package viewer: paste yev.toml or yev.lock in the editor, then click",
+    debug: "Debugger", debugTitle: "Debugger: breakpoints and debug commands (yevc debug)",
+    profile: "Profile", profileTitle: "Performance: call counts and timings (yevc profile)",
+    run: "▶ Run", runPlain: "run", runTitle: "Build and run (Ctrl+Enter)",
+    stop: "■ Stop", stopTitle: "Stop the running program",
+    buildPlan: "Build/sign plan",
+    buildPlanTitle: "Build and signing plan for Android/iOS/desktop",
+    platform: "Platform", desktop: "Desktop", profileFile: "Profile",
+    artifact: "Artifact", auto: "Automatic",
+    sdkPresent: "SDK present", ndkPresent: "NDK present",
+    bundletoolPresent: "bundletool present", xcodePresent: "Xcode present",
+    keystorePresent: "release keystore present", aliasPresent: "alias present",
+    teamPresent: "Apple team present", certPresent: "signing certificate present",
+    provPresent: "provisioning present", decidePlan: "Decide the plan",
+    noSecrets: "Never enter a password or key — only whether the material exists.",
+    visualDesigner: "Visual designer",
+    designerHint: "Add a widget, drag it on the canvas, edit its properties, then generate the code:",
+    wPanel: "Panel", wLabel: "Label", wButton: "Button", wCheckbox: "Checkbox",
+    wSlider: "Slider", wProgress: "Progress", wTextfield: "Text field",
+    deleteSelected: "Delete selected", duplicate: "Duplicate", duplicateTitle: "Duplicate selected",
+    alignLeft: "Align left", alignLeftTitle: "Align siblings left",
+    alignRight: "Align right", alignRightTitle: "Align siblings right",
+    alignTop: "Align top", alignTopTitle: "Align siblings top",
+    alignBottom: "Align bottom", alignBottomTitle: "Align siblings bottom",
+    centerX: "Center horizontally", centerXTitle: "Center siblings horizontally",
+    centerY: "Center vertically", centerYTitle: "Center siblings vertically",
+    distributeX: "Distribute horizontally", distributeXTitle: "Distribute siblings evenly horizontally",
+    distributeY: "Distribute vertically", distributeYTitle: "Distribute siblings evenly vertically",
+    group: "Group", groupTitle: "Group siblings into a panel",
+    ungroup: "Ungroup", ungroupTitle: "Ungroup the selected panel",
+    matchSize: "Match size", matchSizeTitle: "Match sibling sizes to the selected widget",
+    undo: "Undo", redo: "Redo",
+    saveDesign: "Save design", saveDesignTitle: "Save the design as JSON",
+    loadDesign: "Load design", loadDesignTitle: "Load a design JSON",
+    generateCode: "Generate YEV code",
+    propName: "Name", propText: "Text", propWidth: "Width",
+    propHeight: "Height", propValue: "Value", propChecked: "Checked",
+    propParent: "Parent", parentPlaceholder: "panel name / empty",
+    livePreview: "Live preview", projectFiles: "Project files",
+    codeEditor: "YEV code editor",
+    stdinLabel: "Program input (stdin):", stdinPlaceholder: "Text read by input()",
+    expectedLabel: "Expected output for the test:",
+    expectedPlaceholder: "Expected output when you click Test",
+    breakpointsLabel: "Breakpoints (lines/functions, comma-separated):",
+    debugCommandsLabel: "Debugger commands (one per line):",
+    ready: "Ready", diagnostics: "Errors and warnings",
+    exampleLoaded: "Example loaded — click Run",
+    opened: "Opened {name}", noOutput: "(no output)",
+    jumpTo: "Jump to this position",
+    tokenPrompt: "The server requires an access token:",
+    stopping: "Stopping…",
+    stoppedByButton: "{verb}: stopped with the Stop button",
+    timedOut: "{verb}: timed out and was stopped",
+    succeeded: "{verb}: succeeded (exit 0)", truncated: " — output truncated",
+    failedPhase: "{verb}: failed in phase {phase} (exit {exit})",
+    serverError: "Error talking to the server",
+    verbRun: "Run", busyRun: "Building and running…",
+    verbCheck: "Check", busyCheck: "Checking…",
+    verbBuild: "Build", busyBuild: "Building…",
+    buildOk: "Build: succeeded — program size {size} bytes",
+    verbTest: "Test", busyTest: "Running the test…",
+    busyFormat: "Formatting…", formatted: "Formatted",
+    verbFormat: "Format",
+    planReady: "The plan is ready to build",
+    planBlocked: "The plan has blockers — see blockers",
+    planError: "Error requesting the plan",
+    busyPreview: "Building the preview…",
+    previewCount: "Preview: {count} UI widget(s)",
+    previewError: "Preview error",
+    busyPackages: "Reading packages…",
+    packagesCount: "Packages: {count} ({parts})",
+    integrityFailures: " — ⚠ {count} integrity failure(s)",
+    packagesError: "Error reading packages",
+    addFile: "+ File", addFileTitle: "Add a .yev file to the project",
+    fileNamePrompt: "File name (e.g. lib.yev):",
+    badFileName: "Invalid file name", deleteFile: "Delete file",
+    verbDebug: "Debugger", busyDebug: "Running the debug session…",
+    verbProfile: "Profile", busyProfile: "Measuring performance…",
+    readyVersion: "Ready — {version}",
+    yevcUnavailable: "Warning: yevc is unavailable to the server, or an access token is required",
+    designError: "Design error: {error}",
+    designSaved: "Design saved", designLoaded: "Design loaded",
+    badDesignFile: "Invalid design file",
+    codeGenerated: "Code generated from the designer — save it at the project root so the std/ui.yev import works"
+  }
+};
+let uiLang = "ar";
+function t(key, vars) {
+  let text = (STRINGS[uiLang] && STRINGS[uiLang][key]) ||
+    STRINGS.ar[key] || key;
+  if (vars) {
+    for (const name of Object.keys(vars)) {
+      text = text.split("{" + name + "}").join(String(vars[name]));
+    }
+  }
+  return text;
+}
+function applyLanguage(lang) {
+  uiLang = lang === "en" ? "en" : "ar";
+  document.documentElement.lang = uiLang;
+  document.documentElement.dir = uiLang === "ar" ? "rtl" : "ltr";
+  document.title = t("title");
+  document.querySelectorAll("[data-i18n]").forEach(el => {
+    el.textContent = t(el.getAttribute("data-i18n"));
+  });
+  document.querySelectorAll("[data-i18n-title]").forEach(el => {
+    el.title = t(el.getAttribute("data-i18n-title"));
+  });
+  document.querySelectorAll("[data-i18n-aria]").forEach(el => {
+    el.setAttribute("aria-label",
+      t(el.getAttribute("data-i18n-aria")));
+  });
+  document.querySelectorAll("[data-i18n-placeholder]")
+    .forEach(el => {
+      el.placeholder =
+        t(el.getAttribute("data-i18n-placeholder"));
+    });
+  const selector = document.getElementById("ui-lang");
+  if (selector) selector.value = uiLang;
+  try { localStorage.setItem("yev-studio-lang", uiLang); }
+  catch (err) { /* storage unavailable */ }
+  if (typeof renderTabs === "function") renderTabs();
+}
+function initialLanguage() {
+  try {
+    const fromUrl = new URLSearchParams(location.search)
+      .get("lang");
+    if (fromUrl === "en" || fromUrl === "ar") return fromUrl;
+    const stored = localStorage.getItem("yev-studio-lang");
+    if (stored === "en" || stored === "ar") return stored;
+  } catch (err) { /* ignore */ }
+  // Server default (--lang / YEV_STUDIO_LANG) is rendered
+  // into the <html lang> attribute.
+  return document.documentElement.lang === "en" ? "en" : "ar";
+}
 const EXAMPLES = {
   hello: [
     'fn main() -> Int {',
@@ -416,7 +677,7 @@ document.getElementById("examples").addEventListener("change", (e) => {
   if (EXAMPLES[e.target.value]) {
     editor.value = EXAMPLES[e.target.value];
     refreshEditor(); saveDraft();
-    setStatus("تم تحميل المثال — اضغط تشغيل", "");
+    setStatus(t("exampleLoaded"), "");
   }
   e.target.value = "";
 });
@@ -428,7 +689,7 @@ fileInput.addEventListener("change", async () => {
   if (!file) return;
   editor.value = await file.text();
   refreshEditor(); saveDraft();
-  setStatus("تم فتح " + file.name, "ok");
+  setStatus(t("opened", { name: file.name }), "ok");
   fileInput.value = "";
 });
 document.getElementById("btn-download").addEventListener("click", () => {
@@ -453,7 +714,7 @@ function showOutput(stdout, stderr) {
     span.textContent = stderr;
     output.appendChild(span);
   }
-  if (!stdout && !stderr) output.textContent = "(لا خرج)";
+  if (!stdout && !stderr) output.textContent = t("noOutput");
 }
 function jumpTo(line, column) {
   const textLines = editor.value.split("\n");
@@ -479,7 +740,7 @@ function showDiagnostics(diagnostics) {
     button.className = diag.severity === "warning" ? "warning" : "";
     button.textContent = diag.file + ":" + diag.line + ":" + diag.column + " " +
       diag.severity + (diag.code ? "[" + diag.code + "]" : "") + ": " + diag.message;
-    button.title = "الانتقال إلى هذا الموضع";
+    button.title = t("jumpTo");
     button.addEventListener("click", () => jumpTo(diag.line, diag.column));
     diagnosticsBox.appendChild(button);
   }
@@ -506,7 +767,7 @@ async function callApi(path, payload) {
       method: "POST", headers: headers, body: JSON.stringify(payload)
     });
     if (response.status === 401) {
-      const token = prompt("الخادم يطلب رمز الوصول (token):");
+      const token = prompt(t("tokenPrompt"));
       if (token) {
         try { localStorage.setItem("yev-studio-token", token); } catch (err) { /* ignore */ }
         const retryHeaders = authHeaders();
@@ -532,17 +793,17 @@ async function stopCurrent() {
       method: "POST", headers: authHeaders(),
       body: JSON.stringify({ job: currentJob })
     });
-    setStatus("جارٍ الإيقاف…", "");
+    setStatus(t("stopping"), "");
   } catch (err) { /* the run request reports the outcome */ }
 }
 document.getElementById("btn-stop")
   .addEventListener("click", stopCurrent);
 
 function describe(data, verb) {
-  if (data.stopped) return verb + ": تم إيقافه بزر الإيقاف";
-  if (data.timed_out) return verb + ": تجاوز المهلة وتم إيقافه";
-  if (data.ok) return verb + ": نجح (exit 0)" + (data.truncated ? " — الخرج مقصوص" : "");
-  return verb + ": فشل في مرحلة " + data.phase + " (exit " + data.exit + ")";
+  if (data.stopped) return t("stoppedByButton", { verb: verb });
+  if (data.timed_out) return t("timedOut", { verb: verb });
+  if (data.ok) return t("succeeded", { verb: verb }) + (data.truncated ? t("truncated") : "");
+  return t("failedPhase", { verb: verb, phase: data.phase, exit: data.exit });
 }
 async function runAction(path, payload, verb, busy) {
   setStatus(busy, "");
@@ -555,40 +816,40 @@ async function runAction(path, payload, verb, busy) {
   } catch (err) {
     showOutput("", String(err));
     showDiagnostics([]);
-    setStatus("خطأ في الاتصال بالخادم", "err");
+    setStatus(t("serverError"), "err");
     return null;
   }
 }
 async function run() {
   if (typeof multiFile === "function" && multiFile()) {
     await runAction("/api/project", projectPayload("run"),
-      "التشغيل", "جارٍ البناء والتشغيل…");
+      t("verbRun"), t("busyRun"));
     return;
   }
   await runAction("/api/run",
     { source: editor.value, stdin: stdinInput.value },
-    "التشغيل", "جارٍ البناء والتشغيل…");
+    t("verbRun"), t("busyRun"));
 }
 async function check() {
   if (typeof multiFile === "function" && multiFile()) {
-    await runAction("/api/project", projectPayload("check"), "الفحص", "جارٍ الفحص…");
+    await runAction("/api/project", projectPayload("check"), t("verbCheck"), t("busyCheck"));
     return;
   }
-  await runAction("/api/check", { source: editor.value }, "الفحص", "جارٍ الفحص…");
+  await runAction("/api/check", { source: editor.value }, t("verbCheck"), t("busyCheck"));
 }
 async function build() {
-  const data = await runAction("/api/build", { source: editor.value }, "البناء", "جارٍ البناء…");
+  const data = await runAction("/api/build", { source: editor.value }, t("verbBuild"), t("busyBuild"));
   if (data && data.ok) {
-    setStatus("البناء: نجح — حجم البرنامج " + data.binary_size + " بايت", "ok");
+    setStatus(t("buildOk", { size: data.binary_size }), "ok");
   }
 }
 async function test() {
   await runAction("/api/test",
     { source: editor.value, expected: expectedInput.value },
-    "الاختبار", "جارٍ تشغيل الاختبار…");
+    t("verbTest"), t("busyTest"));
 }
 async function format() {
-  setStatus("جارٍ التنسيق…", "");
+  setStatus(t("busyFormat"), "");
   const selectionStart = editor.selectionStart;
   const scrollTop = editor.scrollTop;
   try {
@@ -601,15 +862,15 @@ async function format() {
       editor.scrollTop = scrollTop;
       refreshEditor(); saveDraft();
       showOutput("", ""); showDiagnostics([]);
-      setStatus("تم التنسيق", "ok");
+      setStatus(t("formatted"), "ok");
     } else {
       showOutput(data.stdout || "", data.stderr || "");
       showDiagnostics(data.diagnostics);
-      setStatus(describe(data, "التنسيق"), "err");
+      setStatus(describe(data, t("verbFormat")), "err");
     }
   } catch (err) {
     showOutput("", String(err));
-    setStatus("خطأ في الاتصال بالخادم", "err");
+    setStatus(t("serverError"), "err");
   }
 }
 
@@ -649,12 +910,12 @@ document.getElementById("bp-decide")
       const data = await callApi("/api/build-plan", payload);
       showOutput(JSON.stringify(data, null, 2), "");
       showDiagnostics([]);
-      setStatus(data.ready ? "الخطة جاهزة للبناء"
-        : "الخطة فيها عوائق — انظر blockers",
+      setStatus(data.ready ? t("planReady")
+        : t("planBlocked"),
         data.ready ? "ok" : "err");
     } catch (err) {
       showOutput("", String(err));
-      setStatus("خطأ في طلب الخطة", "err");
+      setStatus(t("planError"), "err");
     }
   });
 document.getElementById("btn-check").addEventListener("click", check);
@@ -662,7 +923,7 @@ document.getElementById("btn-build").addEventListener("click", build);
 document.getElementById("btn-test").addEventListener("click", test);
 document.getElementById("btn-format").addEventListener("click", format);
 async function preview() {
-  setStatus("جارٍ بناء المعاينة…", "");
+  setStatus(t("busyPreview"), "");
   try {
     const data = await callApi("/api/preview", { source: editor.value });
     const box = document.getElementById("preview");
@@ -684,10 +945,10 @@ async function preview() {
     }
     box.style.minHeight = maxY + "px";
     showOutput(data.widgets.length + " widget(s)", "");
-    setStatus("المعاينة: " + data.widgets.length + " عنصر واجهة", "ok");
+    setStatus(t("previewCount", { count: data.widgets.length }), "ok");
   } catch (err) {
     showOutput("", String(err));
-    setStatus("خطأ في المعاينة", "err");
+    setStatus(t("previewError"), "err");
   }
 }
 // The merged table needs both texts, but the editor holds
@@ -700,7 +961,7 @@ let lastManifest = "";
 let lastLock = "";
 let lastVerify = null;
 async function packages() {
-  setStatus("جارٍ قراءة الحزم…", "");
+  setStatus(t("busyPackages"), "");
   try {
     const text = editor.value;
     // Closure22: a JSON verify bundle ({"verify":[{name,
@@ -757,13 +1018,13 @@ async function packages() {
       (lastManifest && lastLock ? " + " : "") +
       (lastLock ? "yev.lock" : "") +
       (lastVerify ? " + verify" : "");
-    setStatus("الحزم: " + data.packages.length +
-      " (" + parts + ")" +
-      (bad ? " — ⚠ " + bad + " integrity failure(s)" : ""),
+    setStatus(t("packagesCount",
+        { count: data.packages.length, parts: parts }) +
+      (bad ? t("integrityFailures", { count: bad }) : ""),
       bad ? "err" : "ok");
   } catch (err) {
     showOutput("", String(err));
-    setStatus("خطأ في قراءة الحزم", "err");
+    setStatus(t("packagesError"), "err");
   }
 }
 document.getElementById("btn-preview").addEventListener("click", preview);
@@ -810,13 +1071,13 @@ function renderTabs() {
     box.appendChild(tab);
   }
   const add = document.createElement("button");
-  add.textContent = "+ ملف";
-  add.title = "إضافة ملف .yev للمشروع";
+  add.textContent = t("addFile");
+  add.title = t("addFileTitle");
   add.addEventListener("click", () => {
-    const name = prompt("اسم الملف (مثل lib.yev):", "lib.yev");
+    const name = prompt(t("fileNamePrompt"), "lib.yev");
     if (!name) return;
     if (!/^[A-Za-z0-9_.\/-]+\.yev$/.test(name) || name.includes("..")) {
-      setStatus("اسم ملف غير صالح", "err"); return;
+      setStatus(t("badFileName"), "err"); return;
     }
     projectFiles[currentFile] = editor.value;
     if (!(name in projectFiles)) projectFiles[name] = "";
@@ -827,7 +1088,7 @@ function renderTabs() {
   box.appendChild(add);
   if (Object.keys(projectFiles).length > 1) {
     const del = document.createElement("button");
-    del.textContent = "حذف الملف";
+    del.textContent = t("deleteFile");
     del.addEventListener("click", () => {
       delete projectFiles[currentFile];
       currentFile = Object.keys(projectFiles).sort()[0];
@@ -856,17 +1117,17 @@ async function debugSession() {
   if (multiFile()) {
     await runAction("/api/project",
       projectPayload("debug", { breakpoints: breakpoints, commands: commands }),
-      "المصحح", "جارٍ جلسة التصحيح…");
+      t("verbDebug"), t("busyDebug"));
   } else {
     await runAction("/api/debug",
       { source: editor.value, breakpoints: breakpoints, commands: commands },
-      "المصحح", "جارٍ جلسة التصحيح…");
+      t("verbDebug"), t("busyDebug"));
   }
 }
 async function profileSession() {
   const data = multiFile()
-    ? await runAction("/api/project", projectPayload("profile"), "الأداء", "جارٍ قياس الأداء…")
-    : await runAction("/api/profile", { source: editor.value }, "الأداء", "جارٍ قياس الأداء…");
+    ? await runAction("/api/project", projectPayload("profile"), t("verbProfile"), t("busyProfile"))
+    : await runAction("/api/profile", { source: editor.value }, t("verbProfile"), t("busyProfile"));
   if (data && data.profile && Array.isArray(data.profile.summary)) {
     const rows = data.profile.summary
       .slice()
@@ -878,10 +1139,22 @@ async function profileSession() {
 document.getElementById("btn-debug").addEventListener("click", debugSession);
 document.getElementById("btn-profile").addEventListener("click", profileSession);
 
+document.getElementById("ui-lang")
+  .addEventListener("change", (e) => {
+    applyLanguage(e.target.value);
+    try {
+      const url = new URL(location.href);
+      url.searchParams.set("lang", uiLang);
+      history.replaceState(null, "", url);
+    } catch (err) { /* file:// or similar */ }
+    setStatus(t("ready"), "");
+  });
+applyLanguage(initialLanguage());
+
 fetch("/api/health", { headers: authHeaders() }).then(r => r.json()).then(data => {
-  if (data.ok) setStatus("جاهز — " + data.yevc_version, "ok");
-  else setStatus("تحذير: yevc غير متاح للخادم أو يلزم رمز وصول", "err");
-}).catch(() => setStatus("جاهز", ""));
+  if (data.ok) setStatus(t("readyVersion", { version: data.yevc_version }), "ok");
+  else setStatus(t("yevcUnavailable"), "err");
+}).catch(() => setStatus(t("ready"), ""));
 </script>
 <script>
 "use strict";
@@ -922,7 +1195,7 @@ async function designOp(op) {
       headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
       body: JSON.stringify({ session: designSession, op }) });
     const data = await r.json();
-    if (!data.ok) { setStatus("خطأ في التصميم: " + (data.error || r.status), "err"); return null; }
+    if (!data.ok) { setStatus(t("designError", { error: data.error || r.status }), "err"); return null; }
     designSession = data.session;
     designWidgets = data.design.widgets;
     designPreview = data.preview.widgets;
@@ -930,7 +1203,7 @@ async function designOp(op) {
     document.getElementById("designer-redo").disabled = !data.can_redo;
     renderDesign();
     return data;
-  } catch (err) { setStatus("خطأ في الاتصال بالخادم", "err"); return null; }
+  } catch (err) { setStatus(t("serverError"), "err"); return null; }
 }
 function renderDesign() {
   designCanvas.innerHTML = "";
@@ -1138,7 +1411,7 @@ document.getElementById("designer-save").addEventListener("click", () => {
   a.download = "yev-design.json";
   a.click();
   URL.revokeObjectURL(a.href);
-  setStatus("تم حفظ التصميم", "ok");
+  setStatus(t("designSaved"), "ok");
 });
 document.getElementById("designer-load").addEventListener("click", () => {
   document.getElementById("designer-file").click();
@@ -1150,8 +1423,8 @@ document.getElementById("designer-file").addEventListener("change", async ev => 
     const parsed = JSON.parse(await file.text());
     const design = parsed.design || parsed;
     const data = await designOp({ op: "load", design });
-    if (data) { designSelected = ""; renderDesign(); setStatus("تم تحميل التصميم", "ok"); }
-  } catch (err) { setStatus("ملف تصميم غير صالح", "err"); }
+    if (data) { designSelected = ""; renderDesign(); setStatus(t("designLoaded"), "ok"); }
+  } catch (err) { setStatus(t("badDesignFile"), "err"); }
   ev.target.value = "";
 });
 document.getElementById("designer-generate").addEventListener("click", async () => {
@@ -1160,7 +1433,7 @@ document.getElementById("designer-generate").addEventListener("click", async () 
     const editor = document.getElementById("editor");
     editor.value = data.source;
     editor.dispatchEvent(new Event("input"));
-    setStatus("تم توليد الكود من المصمم — احفظه في جذر المشروع حتى يعمل استيراد std/ui.yev", "ok");
+    setStatus(t("codeGenerated"), "ok");
   }
 });
 document.getElementById("btn-designer").addEventListener("click", async () => {

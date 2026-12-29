@@ -119,7 +119,32 @@ fn prop_gave_up_result(name: &String, cfg: &PropConfig, cases_run: Int, discarde
 
 // ---------- generators ----------
 // Edge values of [lo, hi) in a fixed order, deduplicated.
+// closure67-b: midpoint / adjacency without overflow.
+// (failing - passing) trapped for a full-range shrink
+// (value Int::MIN in [Int::MIN, Int::MAX)), and
+// lo + (hi - lo) / 2 trapped in prop_int_edges there.
+fn prop_int_midpoint(a: Int, b: Int) -> Int {
+    if (a < 0 && b >= 0) || (b < 0 && a >= 0) {
+        return a / 2 + b / 2;
+    }
+    if a < b {
+        return a + (b - a) / 2;
+    }
+    return b + (a - b) / 2;
+}
+fn prop_int_adjacent(a: Int, b: Int) -> Bool {
+    if a == b {
+        return true;
+    }
+    if a < b {
+        return a + 1 == b;
+    }
+    return b + 1 == a;
+}
 fn prop_int_edges(lo: Int, hi: Int) -> List<Int> {
+    if hi <= lo {
+        return [];
+    }
     var raw: List<Int> = [];
     raw.push(lo);
     raw.push(hi - 1);
@@ -127,8 +152,10 @@ fn prop_int_edges(lo: Int, hi: Int) -> List<Int> {
     raw.push(1);
     raw.push(0 - 1);
     raw.push(lo + 1);
-    raw.push(hi - 2);
-    raw.push(lo + (hi - lo) / 2);
+    if hi - 1 > lo {
+        raw.push(hi - 2);
+    }
+    raw.push(prop_int_midpoint(lo, hi - 1));
     var out: List<Int> = [];
     var i = 0;
     while i < raw.len() {
@@ -156,7 +183,7 @@ fn prop_int_edges(lo: Int, hi: Int) -> List<Int> {
 // drawn only for non-edge cases, so replay matches.
 fn prop_gen_int(rng: &mut TestkitRng, lo: Int, hi: Int, case_index: Int) -> Int {
     let edges = prop_int_edges(lo, hi);
-    if case_index < edges.len() {
+    if case_index >= 0 && case_index < edges.len() {
         return edges[case_index];
     }
     return testkit_rng_range(rng, lo, hi);
@@ -174,8 +201,24 @@ fn prop_gen_bool(rng: &mut TestkitRng, case_index: Int) -> Bool {
 
 // Float in [lo, hi); edges lo, hi-epsilon-ish midpoint, 0.
 fn prop_gen_float(rng: &mut TestkitRng, lo: Float, hi: Float, case_index: Int) -> Float {
+    if lo != lo || hi != hi {
+        return 0.0 / 0.0;
+    }
     if case_index == 0 {
         return lo;
+    }
+    // closure67-b: an overflowed span (-1e308..1e308)
+    // made the midpoint and random cases inf/NaN instead
+    // of values in [lo, hi); interpolate from both ends.
+    if hi - lo == 1.0 / 0.0 {
+        if case_index == 1 {
+            return lo / 2.0 + hi / 2.0;
+        }
+        if case_index == 2 && lo <= 0.0 && 0.0 < hi {
+            return 0.0;
+        }
+        let t = testkit_rng_float01(rng);
+        return lo * (1.0 - t) + hi * t;
     }
     if case_index == 1 {
         return lo + (hi - lo) / 2.0;
@@ -217,6 +260,11 @@ fn prop_alphabet_chars(s: &String) -> List<String> {
 // non-ASCII alphabet yields valid UTF-8), length
 // 0..=max_len with edge lengths first (0, 1, max_len).
 fn prop_gen_string(rng: &mut TestkitRng, alphabet: &String, max_len: Int, case_index: Int) -> String {
+    // closure67-b: empty alphabet trapped on chars[0],
+    // and max_len == Int::MAX trapped on max_len + 1.
+    if max_len < 0 || alphabet.len() == 0 {
+        return "";
+    }
     var len = 0;
     if case_index == 0 {
         len = 0;
@@ -225,7 +273,11 @@ fn prop_gen_string(rng: &mut TestkitRng, alphabet: &String, max_len: Int, case_i
     } else if case_index == 2 {
         len = max_len;
     } else {
-        len = testkit_rng_range(rng, 0, max_len + 1);
+        if max_len == 9223372036854775807 {
+            len = testkit_rng_range(rng, 0, max_len);
+        } else {
+            len = testkit_rng_range(rng, 0, max_len + 1);
+        }
     }
     if len > max_len {
         len = max_len;
@@ -245,6 +297,9 @@ fn prop_gen_string(rng: &mut TestkitRng, alphabet: &String, max_len: Int, case_i
 // lengths first; elements are edge-biased (1 draw in 4 is
 // a range edge).
 fn prop_gen_list_int(rng: &mut TestkitRng, lo: Int, hi: Int, max_len: Int, case_index: Int) -> List<Int> {
+    if max_len < 0 {
+        return [];
+    }
     var len = 0;
     if case_index == 0 {
         len = 0;
@@ -253,7 +308,11 @@ fn prop_gen_list_int(rng: &mut TestkitRng, lo: Int, hi: Int, max_len: Int, case_
     } else if case_index == 2 {
         len = max_len;
     } else {
-        len = testkit_rng_range(rng, 0, max_len + 1);
+        if max_len == 9223372036854775807 {
+            len = testkit_rng_range(rng, 0, max_len);
+        } else {
+            len = testkit_rng_range(rng, 0, max_len + 1);
+        }
     }
     if len > max_len {
         len = max_len;
@@ -304,6 +363,9 @@ fn prop_show_list_int(xs: &List<Int>) -> String {
 // Simplest value in [lo, hi): 0 when in range, else the
 // nearer edge.
 fn prop_int_target(lo: Int, hi: Int) -> Int {
+    if hi <= lo {
+        return lo;
+    }
     if lo <= 0 && 0 < hi {
         return 0;
     }
@@ -337,14 +399,10 @@ fn prop_shrink_int_with(value: Int, lo: Int, hi: Int, pred: &PropPredInt, max_st
     var passing = target;
     var failing = value;
     while steps < max_steps {
-        var diff = failing - passing;
-        if diff < 0 {
-            diff = 0 - diff;
-        }
-        if diff <= 1 {
+        if prop_int_adjacent(failing, passing) {
             break;
         }
-        let mid = passing + (failing - passing) / 2;
+        let mid = prop_int_midpoint(passing, failing);
         steps = steps + 1;
         if pred.p(mid) {
             passing = mid;
@@ -372,14 +430,10 @@ fn prop_shrink_int_filtered(value: Int, lo: Int, hi: Int, assume: &PropPredInt, 
     var passing = target;
     var failing = value;
     while steps < max_steps {
-        var diff = failing - passing;
-        if diff < 0 {
-            diff = 0 - diff;
-        }
-        if diff <= 1 {
+        if prop_int_adjacent(failing, passing) {
             break;
         }
-        let mid = passing + (failing - passing) / 2;
+        let mid = prop_int_midpoint(passing, failing);
         steps = steps + 1;
         if assume.p(mid) && !pred.p(mid) {
             failing = mid;
@@ -466,14 +520,10 @@ fn prop_shrink_list_int_with(xs: &List<Int>, lo: Int, hi: Int, pred: &PropPredLi
                     var passing = target;
                     var failing = current[idx];
                     while steps < max_steps {
-                        var diff = failing - passing;
-                        if diff < 0 {
-                            diff = 0 - diff;
-                        }
-                        if diff <= 1 {
+                        if prop_int_adjacent(failing, passing) {
                             break;
                         }
-                        let mid = passing + (failing - passing) / 2;
+                        let mid = prop_int_midpoint(passing, failing);
                         var trial: List<Int> = [];
                         var k = 0;
                         while k < current.len() {
@@ -602,14 +652,10 @@ fn prop_shrink_pair_int(pred: &PropPredPairInt, a: Int, b: Int, lo: Int, hi: Int
                 var passing = target;
                 var failing = sa;
                 while steps < max_steps {
-                    var diff = failing - passing;
-                    if diff < 0 {
-                        diff = 0 - diff;
-                    }
-                    if diff <= 1 {
+                    if prop_int_adjacent(failing, passing) {
                         break;
                     }
-                    let mid = passing + (failing - passing) / 2;
+                    let mid = prop_int_midpoint(passing, failing);
                     steps = steps + 1;
                     if pred.p(mid, sb) {
                         passing = mid;
@@ -628,14 +674,10 @@ fn prop_shrink_pair_int(pred: &PropPredPairInt, a: Int, b: Int, lo: Int, hi: Int
                 var passing = target;
                 var failing = sb;
                 while steps < max_steps {
-                    var diff = failing - passing;
-                    if diff < 0 {
-                        diff = 0 - diff;
-                    }
-                    if diff <= 1 {
+                    if prop_int_adjacent(failing, passing) {
                         break;
                     }
-                    let mid = passing + (failing - passing) / 2;
+                    let mid = prop_int_midpoint(passing, failing);
                     steps = steps + 1;
                     if pred.p(sa, mid) {
                         passing = mid;
@@ -761,7 +803,11 @@ fn prop_for_all_string(cfg: &PropConfig, name: &String, alphabet: &String, max_l
 }
 
 fn prop_for_all_float(cfg: &PropConfig, name: &String, lo: Float, hi: Float, predicate: fn(Float) -> Bool) -> PropResult {
-    if cfg.cases <= 0 || hi <= lo {
+    // closure67-b: NaN bounds slipped past hi <= lo and
+    // generated NaN cases; infinite bounds likewise.
+    if cfg.cases <= 0 || !(lo < hi)
+        || (lo * 2.0 == lo && lo != 0.0)
+        || (hi * 2.0 == hi && hi != 0.0) {
         return prop_gave_up_result(name, cfg, 0, 0, &"no cases generated");
     }
     var rng = testkit_rng_new(cfg.seed);
@@ -957,10 +1003,23 @@ fn prop_shrink_commands(model: &PropStateful, initial: Int, commands: &List<Int>
 }
 
 fn prop_run_stateful(name: &String, cfg: &PropConfig, initial: Int, command_kinds: Int, max_commands: Int, model: &PropStateful) -> PropResult {
+    // closure67-b: negative cases reported PASS with
+    // cases_run < 0 (other runners give up), kinds <= 0
+    // generated only the invalid command 0, and
+    // max_commands == Int::MAX trapped on + 1.
+    if cfg.cases <= 0 || command_kinds <= 0
+        || max_commands < 0 {
+        return prop_gave_up_result(name, cfg, 0, 0, &"no cases generated");
+    }
     var rng = testkit_rng_new(cfg.seed);
     var case_index = 0;
     while case_index < cfg.cases {
-        let length = testkit_rng_range(&mut rng, 0, max_commands + 1);
+        var length = 0;
+        if max_commands == 9223372036854775807 {
+            length = testkit_rng_range(&mut rng, 0, max_commands);
+        } else {
+            length = testkit_rng_range(&mut rng, 0, max_commands + 1);
+        }
         var commands: List<Int> = [];
         var i = 0;
         while i < length {
@@ -987,6 +1046,58 @@ struct PropFailure {
     counterexample: String,
 }
 
+// closure67-b: percent-escape %, |, newline and CR in
+// name/counterexample. The old format silently lost any
+// failure whose name or counterexample contained | or a
+// newline (a string property over an alphabet with |
+// emits exactly that), so save reported true and load
+// returned nothing. Plain old lines load unchanged.
+fn prop_db_escape(s: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 37 {
+            out += "%25";
+        } else if b == 124 {
+            out += "%7C";
+        } else if b == 10 {
+            out += "%0A";
+        } else if b == 13 {
+            out += "%0D";
+        } else {
+            out += byte_string(b);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn prop_db_unescape(s: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        if s.byte_at(i) == 37 && i + 2 < s.len() {
+            let a = s.byte_at(i + 1);
+            let b = s.byte_at(i + 2);
+            var decoded = 0 - 1;
+            if a == 50 && b == 53 { decoded = 37; }
+            if a == 55 && b == 67 { decoded = 124; }
+            if a == 48 && b == 65 { decoded = 10; }
+            if a == 48 && b == 68 { decoded = 13; }
+            if decoded >= 0 {
+                out += byte_string(decoded);
+                i = i + 3;
+            } else {
+                out += byte_string(s.byte_at(i));
+                i = i + 1;
+            }
+        } else {
+            out += byte_string(s.byte_at(i));
+            i = i + 1;
+        }
+    }
+    return out;
+}
 fn prop_failure_db_save(path: &String, result: &PropResult) -> Bool {
     if result.passed || result.gave_up {
         return false;
@@ -1000,7 +1111,7 @@ fn prop_failure_db_save(path: &String, result: &PropResult) -> Bool {
             existing = "";
         },
     };
-    let line = result.name + "|" + to_string(result.seed) + "|" + to_string(result.failure_case) + "|" + result.counterexample + "\n";
+    let line = prop_db_escape(&result.name) + "|" + to_string(result.seed) + "|" + to_string(result.failure_case) + "|" + prop_db_escape(&result.counterexample) + "\n";
     return write_file(path, &(existing + line));
 }
 
@@ -1016,6 +1127,19 @@ fn prop_parse_int_text(s: &String) -> Int {
         let b = s.byte_at(i);
         if b < 48 || b > 57 {
             return 0;
+        }
+        // closure67-b: saturate instead of trapping on a
+        // long digit run in a hand-edited failure DB;
+        // Int::MIN itself parses exactly.
+        if value > (9223372036854775807 - (b - 48)) / 10 {
+            if sign < 0 {
+                if value == 922337203685477580
+                    && b - 48 == 8 && i == s.len() - 1 {
+                    return 0 - 9223372036854775807 - 1;
+                }
+                return 0 - 9223372036854775807;
+            }
+            return 9223372036854775807;
         }
         value = value * 10 + b - 48;
         i = i + 1;
@@ -1051,7 +1175,7 @@ fn prop_failure_db_load(path: &String) -> List<PropFailure> {
                     j = j + 1;
                 }
                 if fields.len() == 4 {
-                    out.push(PropFailure { name: fields[0].slice(0, fields[0].len()), seed: prop_parse_int_text(&fields[1]), failure_case: prop_parse_int_text(&fields[2]), counterexample: fields[3].slice(0, fields[3].len()) });
+                    out.push(PropFailure { name: prop_db_unescape(&fields[0]), seed: prop_parse_int_text(&fields[1]), failure_case: prop_parse_int_text(&fields[2]), counterexample: prop_db_unescape(&fields[3]) });
                 }
             }
             start = i + 1;
@@ -1066,6 +1190,12 @@ fn prop_failure_db_load(path: &String) -> List<PropFailure> {
 // entries. Returns the result; corpus size/buckets are
 // reported through the replay field on pass.
 fn prop_run_int_guided(name: &String, cfg: &PropConfig, lo: Int, hi: Int, buckets: Int, pred: &PropPredInt) -> PropResult {
+    // closure67-b: buckets <= 0 trapped on seen[0],
+    // negative cases reported PASS, and a full-range
+    // [lo, hi) trapped computing hi - lo / the bucket.
+    if cfg.cases <= 0 || hi <= lo || buckets <= 0 {
+        return prop_gave_up_result(name, cfg, 0, 0, &"no cases generated");
+    }
     var rng = testkit_rng_new(cfg.seed);
     var seen: List<Bool> = [];
     var b = 0;
@@ -1080,7 +1210,15 @@ fn prop_run_int_guided(name: &String, cfg: &PropConfig, lo: Int, hi: Int, bucket
         var value = 0;
         if corpus.len() > 0 && case_index % 2 == 1 {
             let base = corpus[testkit_rng_range(&mut rng, 0, corpus.len())];
-            value = base + testkit_rng_range(&mut rng, 0 - 8, 9);
+            let delta = testkit_rng_range(&mut rng, 0 - 8, 9);
+            if delta > 0 && base > 9223372036854775807 - delta {
+                value = 9223372036854775807;
+            } else if delta < 0
+                && base < 0 - 9223372036854775807 - 1 - delta {
+                value = 0 - 9223372036854775807 - 1;
+            } else {
+                value = base + delta;
+            }
             if value < lo {
                 value = lo;
             }
@@ -1090,13 +1228,26 @@ fn prop_run_int_guided(name: &String, cfg: &PropConfig, lo: Int, hi: Int, bucket
         } else {
             value = testkit_rng_range(&mut rng, lo, hi);
         }
-        let span = hi - lo;
         var bucket = 0;
-        if span > 0 {
-            bucket = (value - lo) * buckets / span;
-            if bucket >= buckets {
-                bucket = buckets - 1;
+        if lo < 0 && hi > 9223372036854775807 + lo {
+            let frac = (toFloat(value) / 2.0 - toFloat(lo) / 2.0)
+                / (toFloat(hi) / 2.0 - toFloat(lo) / 2.0);
+            bucket = toInt(frac * toFloat(buckets));
+        } else {
+            let span = hi - lo;
+            if span > 9223372036854775807 / buckets {
+                let frac = (toFloat(value) - toFloat(lo))
+                    / toFloat(span);
+                bucket = toInt(frac * toFloat(buckets));
+            } else {
+                bucket = (value - lo) * buckets / span;
             }
+        }
+        if bucket < 0 {
+            bucket = 0;
+        }
+        if bucket >= buckets {
+            bucket = buckets - 1;
         }
         if !seen[bucket] {
             seen[bucket] = true;
@@ -1107,7 +1258,7 @@ fn prop_run_int_guided(name: &String, cfg: &PropConfig, lo: Int, hi: Int, bucket
             var shrunk = value;
             var steps = 0;
             while steps < cfg.max_shrink_steps {
-                var candidate = lo + (shrunk - lo) / 2;
+                var candidate = prop_int_midpoint(lo, shrunk);
                 if candidate == shrunk {
                     candidate = shrunk - 1;
                 }
@@ -1137,6 +1288,20 @@ struct PropPredRecord {
 }
 
 fn prop_run_record(name: &String, cfg: &PropConfig, lows: &List<Int>, highs: &List<Int>, pred: &PropPredRecord) -> PropResult {
+    // closure67-b: mismatched lows/highs trapped on
+    // highs[i], empty fields passed vacuously, and
+    // negative cases reported PASS.
+    if cfg.cases <= 0 || lows.len() == 0
+        || lows.len() != highs.len() {
+        return prop_gave_up_result(name, cfg, 0, 0, &"no cases generated");
+    }
+    var v = 0;
+    while v < lows.len() {
+        if highs[v] <= lows[v] {
+            return prop_gave_up_result(name, cfg, 0, 0, &"no cases generated");
+        }
+        v = v + 1;
+    }
     var rng = testkit_rng_new(cfg.seed);
     var case_index = 0;
     while case_index < cfg.cases {
@@ -1153,7 +1318,7 @@ fn prop_run_record(name: &String, cfg: &PropConfig, lows: &List<Int>, highs: &Li
             while f < current.len() && steps < cfg.max_shrink_steps {
                 while current[f] > lows[f] && steps < cfg.max_shrink_steps {
                     var candidate = prop_copy_list(&current);
-                    candidate[f] = lows[f] + (current[f] - lows[f]) / 2;
+                    candidate[f] = prop_int_midpoint(lows[f], current[f]);
                     if candidate[f] == current[f] {
                         candidate[f] = current[f] - 1;
                     }

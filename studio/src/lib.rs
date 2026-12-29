@@ -38,6 +38,10 @@ pub struct Config {
 pub struct App {
     studio: Studio,
     registry: Option<Registry>,
+    /// Default Studio UI language: "ar" (RTL) or "en"
+    /// (LTR). The page's own selector (persisted in
+    /// localStorage, or `?lang=`) overrides this.
+    ui_lang: String,
 }
 
 impl App {
@@ -53,6 +57,28 @@ impl App {
                 token: config.token,
                 allow_anonymous_publish: config.allow_anonymous_publish,
             }),
+            ui_lang: "ar".to_string(),
+        }
+    }
+
+    /// Closure67-a: set the default Studio UI language
+    /// ("en" for English LTR, anything else Arabic RTL).
+    pub fn with_ui_lang(mut self, lang: &str) -> App {
+        self.ui_lang = if lang == "en" { "en" } else { "ar" }.to_string();
+        self
+    }
+
+    fn ui_html(&self) -> Vec<u8> {
+        if self.ui_lang == "en" {
+            studio::UI_HTML
+                .replacen(
+                    "<html lang=\"ar\" dir=\"rtl\">",
+                    "<html lang=\"en\" dir=\"ltr\">",
+                    1,
+                )
+                .into_bytes()
+        } else {
+            studio::UI_HTML.as_bytes().to_vec()
         }
     }
 
@@ -64,11 +90,7 @@ impl App {
         match segments.first().map(|s| s.as_str()) {
             None => {
                 if matches!(request.method.as_str(), "GET" | "HEAD") {
-                    Response::text(
-                        200,
-                        "text/html; charset=utf-8",
-                        studio::UI_HTML.as_bytes().to_vec(),
-                    )
+                    Response::text(200, "text/html; charset=utf-8", self.ui_html())
                 } else {
                     Response::error(405, "method not allowed")
                 }

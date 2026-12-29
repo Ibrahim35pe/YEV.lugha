@@ -302,6 +302,18 @@ fn rng_hex(rng: &mut Rng, digits: Int) -> String {
 // Distributions built on rng_float01. Same honesty as the header:
 // statistical PRNG, never for secrets (rng_uuid_v4 included).
 fn rng_ln(x: Float) -> Float {
+    // closure67-b: ln(0) / ln(negative) / ln(inf) looped
+    // forever in the range reduction below (0 * 2 stays 0,
+    // inf / 2 stays inf); IEEE results instead, as geo_ln.
+    if x != x || x < 0.0 {
+        return 0.0 / 0.0;
+    }
+    if x == 0.0 {
+        return 0.0 - 1.0 / 0.0;
+    }
+    if x * 2.0 == x {
+        return x;
+    }
     // Local ln (std files are self-contained): range reduction by
     // powers of two + atanh series, as in std/math ln_float.
     var m = x;
@@ -327,6 +339,15 @@ fn rng_ln(x: Float) -> Float {
     return 2.0 * sum + toFloat(k) * 0.6931471805599453;
 }
 fn rng_sqrt(x: Float) -> Float {
+    // closure67-b: sqrt(inf) looped forever (inf / 4 is
+    // inf), hanging rng_poisson(inf) and triangular
+    // samples whose span overflowed; sqrt(NaN) is NaN.
+    if x != x {
+        return x;
+    }
+    if x * 2.0 == x && x > 0.0 {
+        return x;
+    }
     if x <= 0.0 {
         return 0.0;
     }
@@ -386,6 +407,9 @@ fn rng_exponential(rng: &mut Rng, rate: Float) -> Float {
 // the interval; inverted bounds swapped). lo == hi returns lo.
 fn rng_triangular(rng: &mut Rng, lo: Float, hi: Float,
                   mode: Float) -> Float {
+    if lo != lo || hi != hi || mode != mode {
+        return 0.0 / 0.0;
+    }
     var low = lo;
     var high = hi;
     if low > high {
@@ -403,6 +427,23 @@ fn rng_triangular(rng: &mut Rng, lo: Float, hi: Float,
         peak = high;
     }
     let u = rng_float01(rng);
+    if high - low == 1.0 / 0.0 {
+        // closure67-b: overflowed span (-1e308..1e308):
+        // the plain form took sqrt(inf) and hung, and
+        // Python's triangular returns -inf there. Halved
+        // spans and sqrt factors keep every intermediate
+        // finite and the sample inside [low, high].
+        let span2 = high / 2.0 - low / 2.0;
+        let cut = (peak / 2.0 - low / 2.0) / span2;
+        if u < cut {
+            return low + 2.0 * rng_sqrt(u)
+                * rng_sqrt(span2)
+                * rng_sqrt(peak / 2.0 - low / 2.0);
+        }
+        return high - 2.0 * rng_sqrt(1.0 - u)
+            * rng_sqrt(span2)
+            * rng_sqrt(high / 2.0 - peak / 2.0);
+    }
     let cut = (peak - low) / (high - low);
     if u < cut {
         return low + rng_sqrt(u * (high - low) * (peak - low));
@@ -632,6 +673,11 @@ fn rng_poisson(rng: &mut Rng, lambda: Float) -> Int {
     if lambda <= 0.0 || lambda != lambda {
         return 0;
     }
+    if lambda * 2.0 == lambda {
+        // closure67-b: Poisson(inf) hung in rng_sqrt(inf);
+        // saturate like the large-lambda approximation.
+        return 9223372036854775807;
+    }
     if lambda > 30.0 {
         let approx = rng_normal(rng, lambda, rng_sqrt(lambda));
         if approx >= 9223372036854775808.0 {
@@ -766,8 +812,25 @@ fn rng_weibull(rng: &mut Rng, alpha: Float, beta: Float) -> Float {
     return beta * rng_pow_positive(t, 1.0 / alpha);
 }
 fn rng_pow_positive(x: Float, y: Float) -> Float {
+    // closure67-b: 0^0 is 1 (Python), a negative or NaN
+    // base hung in rng_ln, and inf^y hung there too.
+    if y == 0.0 {
+        return 1.0;
+    }
+    if x != x || y != y || x < 0.0 {
+        return 0.0 / 0.0;
+    }
     if x == 0.0 {
+        if y < 0.0 {
+            return 1.0 / 0.0;
+        }
         return 0.0;
+    }
+    if x * 2.0 == x {
+        if y < 0.0 {
+            return 0.0;
+        }
+        return x;
     }
     return rng_exp_local(y * rng_ln(x));
 }
@@ -787,6 +850,12 @@ fn rng_gamma(rng: &mut Rng, alpha: Float, beta: Float) -> Float {
     if alpha <= 0.0 || beta <= 0.0
         || alpha != alpha || beta != beta {
         return 0.0;
+    }
+    if alpha * 2.0 == alpha || beta * 2.0 == beta {
+        // closure67-b: gamma(inf, beta) spun in the
+        // Marsaglia-Tsang loop (d = inf, c = 0); the mean
+        // alpha * beta is infinite.
+        return 1.0 / 0.0;
     }
     if alpha < 1.0 {
         // Boost by gamma(alpha + 1) * u^(1/alpha).
