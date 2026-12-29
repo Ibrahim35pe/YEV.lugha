@@ -1,0 +1,41 @@
+// Runnable example for std/process.yev (see docs/std/process.md).
+// Build and run: yevc run examples/std/process.yev
+// Expected stdout:
+// echo-out=hello from echo
+// echo-code=0
+// err-code=7
+// err-text=oops
+// stdin-back=fed in
+// missing-errno=2
+import "../../std/process.yev";
+
+fn main() -> Int {
+    match process_run(["echo", "hello from echo"]) {
+        Result::Ok(out) => {
+            print("echo-out=" + out.stdout);
+            println("echo-code=" + to_string(out.exit_code));
+        },
+        Result::Err(e) => println(e.message),
+    };
+    match process_run(["/bin/sh", "-c", "echo oops >&2; exit 7"]) {
+        Result::Ok(out) => {
+            println("err-code=" + to_string(out.exit_code));
+            print("err-text=" + out.stderr);
+        },
+        Result::Err(e) => println(e.message),
+    };
+    var opts = process_options();
+    opts.stdin_text = "fed in";
+    opts.timeout_ms = 5000;
+    match process_run_with(["cat"], &opts) {
+        Result::Ok(out) => println("stdin-back=" + out.stdout),
+        Result::Err(e) => println(e.message),
+    };
+    match process_run(["yevc-no-such-program-xyz"]) {
+        Result::Ok(out) => println("unexpected"),
+        Result::Err(e) => {
+            println("missing-errno=" + to_string(e.errno));
+        },
+    };
+    return 0;
+}

@@ -1,0 +1,24 @@
+// Runnable example for std/sound.yev (see docs/std/sound.md).
+// Build and run: yevc run examples/std/sound.yev
+// Expected stdout:
+// chord_ms=400
+// beat_ms=640
+// peaks=8
+// note=C4
+import "../../std/sound.yev";
+
+fn main() -> Int {
+    let triad: List<Int> = [60, 64, 67];
+    let chord = snd_chord(&triad, 400, 8000, 700,
+                          AUDIO_WAVE_SINE);
+    println("chord_ms="
+        + to_string(audio_duration_ms(&chord)));
+    let steps: List<Int> = [1, 0, 2, 0];
+    let beat = snd_beat(&steps, 160, 8000, 800);
+    println("beat_ms="
+        + to_string(audio_duration_ms(&beat)));
+    println("peaks="
+        + to_string(snd_waveform_peaks(&chord, 8).len()));
+    println("note=" + snd_note_name(60));
+    return 0;
+}

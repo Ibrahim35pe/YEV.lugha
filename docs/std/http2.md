@@ -170,7 +170,7 @@ u16=4660
 
 ## Functions
 
-194 top-level functions. Methods on the types above are documented by their declarations in `std/http2.yev` and by `yevc doc std/http2.yev`.
+196 top-level functions. Methods on the types above are documented by their declarations in `std/http2.yev` and by `yevc doc std/http2.yev`.
 
 ```text
 fn http2_error_name(code: Int) -> String
@@ -182,6 +182,8 @@ fn http2_read_u16(data: &String, at: Int) -> Int
 fn http2_read_u24(data: &String, at: Int) -> Int
 fn http2_read_u32(data: &String, at: Int) -> Int
 fn http2_clone_string(s: &String) -> String
+fn http2_slice_boundary(data: &String, at: Int) -> Bool
+fn http2_byte_slice(data: &String, start: Int, end: Int) -> String
 fn http2_header(name: &String, value: &String) -> Http2Header
 fn http2_header_never_indexed(name: &String, value: &String) -> Http2Header
 fn http2_clone_header(h: &Http2Header) -> Http2Header

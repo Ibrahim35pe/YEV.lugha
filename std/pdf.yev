@@ -1,0 +1,146 @@
+// YEV PDF library (written in YEV): creates valid PDF 1.4
+// documents with text pages and correct xref offsets.
+// Scope, stated honestly: built-in Helvetica, Latin-1 text
+// (bytes 32..255 except controls are emitted as octal escapes),
+// multi-page text, title metadata. It is not a PDF reader,
+// and it does not embed fonts or shape Arabic inside PDF;
+// Arabic app text belongs in the UI/text engine, while this
+// unit is for reports/invoices/exports in Latin scripts.
+
+struct PdfDoc {
+    title: String,
+    pages: List<String>,
+}
+
+fn pdf_new(title: &String) -> PdfDoc {
+    return PdfDoc { title: title.slice(0, title.len()),
+                    pages: [] };
+}
+
+fn pdf_add_page(doc: &mut PdfDoc, text: &String) -> Unit {
+    doc.pages.push(text.slice(0, text.len()));
+}
+
+fn pdf_escape(text: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if b == 40 || b == 41 || b == 92 {
+            out = out + "\\" + text.slice(i, i + 1);
+        } else if b == 10 {
+            out = out + "\\n";
+        } else if b == 13 {
+            out = out + "\\r";
+        } else if b < 32 || b > 126 {
+            // Octal escape keeps byte offsets exact for Latin-1.
+            let hi = b / 64;
+            let mid = (b / 8) % 8;
+            let lo = b % 8;
+            out = out + "\\" + to_string(hi) + to_string(mid)
+                + to_string(lo);
+        } else {
+            out = out + text.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pdf_pad10(n: Int) -> String {
+    var s = to_string(n);
+    while s.len() < 10 {
+        s = "0" + s;
+    }
+    return s;
+}
+
+fn pdf_page_stream(text: &String) -> String {
+    // One Tj per line; empty page still gets a valid stream.
+    var stream = "BT /F1 12 Tf 14 TL 56 792 Td\n";
+    var start = 0;
+    var first = true;
+    var i = 0;
+    while i <= text.len() {
+        if i == text.len() || text.byte_at(i) == 10 {
+            let line = text.slice(start, i);
+            if !first {
+                stream = stream + "T*\n";
+            }
+            stream = stream + "(" + pdf_escape(&line)
+                + ") Tj\n";
+            first = false;
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    stream = stream + "ET\n";
+    return stream;
+}
+
+// Render the document. Object layout: 1 catalog, 2 pages,
+// 3 font, then page/content pairs, last info dictionary.
+fn pdf_render(doc: &PdfDoc) -> String {
+    let page_count = if doc.pages.len() == 0 { 1 }
+                     else { doc.pages.len() };
+    let object_count = 3 + page_count * 2 + 1;
+    var objects: List<String> = [];
+    objects.push("<< /Type /Catalog /Pages 2 0 R >>");
+    var kids = "";
+    var p = 0;
+    while p < page_count {
+        if p > 0 { kids = kids + " "; }
+        kids = kids + to_string(4 + p * 2) + " 0 R";
+        p = p + 1;
+    }
+    objects.push("<< /Type /Pages /Kids [" + kids
+        + "] /Count " + to_string(page_count) + " >>");
+    objects.push("<< /Type /Font /Subtype /Type1 "
+        + "/BaseFont /Helvetica /Encoding /WinAnsiEncoding >>");
+    p = 0;
+    while p < page_count {
+        let content_id = 5 + p * 2;
+        objects.push("<< /Type /Page /Parent 2 0 R "
+            + "/MediaBox [0 0 595 842] "
+            + "/Resources << /Font << /F1 3 0 R >> >> "
+            + "/Contents " + to_string(content_id) + " 0 R >>");
+        let text = if doc.pages.len() == 0 { "" }
+                   else { doc.pages[p].slice(0, doc.pages[p].len()) };
+        let stream = pdf_page_stream(&text);
+        objects.push("<< /Length " + to_string(stream.len())
+            + " >>\nstream\n" + stream + "endstream");
+        p = p + 1;
+    }
+    objects.push("<< /Title (" + pdf_escape(&doc.title)
+        + ") /Producer (YEV std/pdf.yev) >>");
+
+    var out = "%PDF-1.4\n";
+    var offsets: List<Int> = [];
+    var id = 1;
+    while id <= object_count {
+        offsets.push(out.len());
+        out = out + to_string(id) + " 0 obj\n"
+            + objects[id - 1] + "\nendobj\n";
+        id = id + 1;
+    }
+    let xref = out.len();
+    out = out + "xref\n0 " + to_string(object_count + 1) + "\n";
+    out = out + "0000000000 65535 f \n";
+    var j = 0;
+    while j < offsets.len() {
+        out = out + pdf_pad10(offsets[j]) + " 00000 n \n";
+        j = j + 1;
+    }
+    out = out + "trailer\n<< /Size "
+        + to_string(object_count + 1) + " /Root 1 0 R /Info "
+        + to_string(object_count) + " 0 R >>\nstartxref\n"
+        + to_string(xref) + "\n%%EOF\n";
+    return out;
+}
+
+fn pdf_is_valid_header(bytes: &String) -> Bool {
+    return bytes.len() > 8
+        && bytes.slice(0, 5) == "%PDF-"
+        && bytes.slice(bytes.len() - 6, bytes.len())
+            == "%%EOF\n";
+}

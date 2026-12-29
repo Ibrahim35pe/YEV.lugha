@@ -394,16 +394,18 @@ fn ws_decode_frame(data: &String) -> WsFrame {
     if data.len() < offset + length {
         return ws_frame_incomplete();
     }
-    var payload = data.slice(offset, offset + length);
+    var payload = "";
     if masked {
         var pieces: List<String> = [];
         var i = 0;
         while i < length {
             pieces.push(byte_string(
-                payload.byte_at(i) ^ key_bytes[i % 4]));
+                data.byte_at(offset + i) ^ key_bytes[i % 4]));
             i = i + 1;
         }
         payload = http_join_chunks(&pieces);
+    } else {
+        payload = data.slice(offset, offset + length);
     }
     if opcode == WS_OP_CLOSE && length >= 2 {
         // A reserved status code, or a reason that is not

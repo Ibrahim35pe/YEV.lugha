@@ -62,6 +62,57 @@ fn media_join_pieces(parts: List<String>) -> String {
     return cur[0].slice(0, cur[0].len());
 }
 
+// Byte-safe slice for binary data held in a String. Plain
+// String.slice refuses bounds that fall inside a UTF-8
+// sequence (runtime boundary check), so slicing PNG/JPEG
+// payloads at arbitrary byte offsets crashed the process
+// whenever the byte at a bound was a continuation byte
+// (128..191) -- found by decoding a 320x200 generated PNG.
+// Same approach as std/http2.yev http2_byte_slice: slice the
+// boundary-aligned middle in one piece, copy edge bytes
+// one by one with byte_string.
+fn media_slice_boundary(data: &String, at: Int) -> Bool {
+    if at <= 0 || at >= data.len() {
+        return true;
+    }
+    let byte = data.byte_at(at);
+    return byte < 128 || byte > 191;
+}
+fn media_byte_slice(data: &String, start: Int, end: Int)
+    -> String {
+    var lo = start;
+    var hi = end;
+    if lo < 0 { lo = 0; }
+    if hi > data.len() { hi = data.len(); }
+    if lo >= hi { return ""; }
+    if media_slice_boundary(data, lo)
+        && media_slice_boundary(data, hi) {
+        return data.slice(lo, hi);
+    }
+    var pieces: List<String> = [];
+    var at = lo;
+    while at < hi {
+        if !media_slice_boundary(data, at) {
+            pieces.push(byte_string(data.byte_at(at)));
+            at = at + 1;
+        } else {
+            var stop = hi;
+            while stop > at
+                && !media_slice_boundary(data, stop) {
+                stop = stop - 1;
+            }
+            if stop == at {
+                pieces.push(byte_string(data.byte_at(at)));
+                at = at + 1;
+            } else {
+                pieces.push(data.slice(at, stop));
+                at = stop;
+            }
+        }
+    }
+    return media_join_pieces(pieces);
+}
+
 fn media_clamp_sample(v: Int) -> Int {
     if v > MEDIA_SAMPLE_MAX {
         return MEDIA_SAMPLE_MAX;
@@ -930,7 +981,7 @@ fn media_zlib_stored(raw: &String) -> String {
         let nlen = 65535 - block_len;
         pieces.push(byte_string(nlen & 255));
         pieces.push(byte_string(nlen >> 8 & 255));
-        pieces.push(raw.slice(at, at + block_len));
+        pieces.push(media_byte_slice(&raw, at, at + block_len));
         at = at + block_len;
         done = last;
     }
@@ -1315,7 +1366,7 @@ fn media_deflate_compress(data: &String) -> String {
             let nlen = 65535 - block_len;
             pieces.push(byte_string(nlen & 255));
             pieces.push(byte_string(nlen >> 8 & 255));
-            pieces.push(data.slice(at, at + block_len));
+            pieces.push(media_byte_slice(data, at, at + block_len));
             at = at + block_len;
             done = last;
         }
@@ -1670,7 +1721,7 @@ fn media_zlib_decompress(data: &String) -> Option<String> {
     if (cmf & 15) != 8 || cmf >> 4 > 7 || (cmf * 256 + flg) % 31 != 0 || (flg & 32) != 0 {
         return Option::None;
     }
-    let body = data.slice(2, data.len() - 4);
+    let body = media_byte_slice(data, 2, data.len() - 4);
     match media_inflate(&body) {
         Some(raw) => {
             let want = data.byte_at(data.len() - 4) << 24 | data.byte_at(data.len() - 3) << 16 | data.byte_at(data.len() - 2) << 8 | data.byte_at(data.len() - 1);
@@ -1740,7 +1791,7 @@ fn media_gzip_member(data: &String, at: Int) -> (String, Int) {
         if pos + 2 > data.len() {
             return ("", 0 - 1);
         }
-        let header = data.slice(at, pos);
+        let header = media_byte_slice(data, at, pos);
         if (media_crc32(&header) & 65535) != media_read_u16le(data, pos) {
             return ("", 0 - 1);
         }
@@ -1770,7 +1821,7 @@ fn media_gzip_member(data: &String, at: Int) -> (String, Int) {
     while e < ends.len() {
         let end = ends[e];
         if end - 8 >= pos {
-            let body = data.slice(pos, end - 8);
+            let body = media_byte_slice(data, pos, end - 8);
             match media_inflate(&body) {
                 Some(raw) => {
                     let crc = media_read_u32le(data, end - 8);
@@ -2121,10 +2172,10 @@ fn media_png_decode(data: &String) -> Option<MediaPngImage> {
         if length < 0 || pos + 12 + length > data.len() {
             return Option::None;
         }
-        let kind = data.slice(pos + 4, pos + 8);
+        let kind = media_byte_slice(data, pos + 4, pos + 8);
         let body_at = pos + 8;
         let crc_want = media_read_u32be(data, body_at + length);
-        let crc_data = data.slice(pos + 4, body_at + length);
+        let crc_data = media_byte_slice(data, pos + 4, body_at + length);
         if media_crc32(&crc_data) != crc_want {
             return Option::None;
         }
@@ -2160,7 +2211,7 @@ fn media_png_decode(data: &String) -> Option<MediaPngImage> {
                 i = i + 1;
             }
         } else if kind == "IDAT" {
-            idat_pieces.push(data.slice(body_at, body_at + length));
+            idat_pieces.push(media_byte_slice(data, body_at, body_at + length));
         } else if kind == "IEND" {
             seen_iend = true;
         } else if data.byte_at(pos + 4) >= 65 && data.byte_at(pos + 4) <= 90 {
@@ -5491,9 +5542,9 @@ fn media_jpeg_metadata(data: &String) -> MediaJpegMetadata {
                 if icc_parts[index - 1].len() > 0 {
                     return media_jpeg_metadata_error(&"duplicate ICC chunk");
                 }
-                icc_parts[index - 1] = data.slice(seg + 14, seg_end);
+                icc_parts[index - 1] = media_byte_slice(data, seg + 14, seg_end);
             } else if marker == 254 {
-                meta.comment = data.slice(seg, seg_end);
+                meta.comment = media_byte_slice(data, seg, seg_end);
             } else if marker == 238 && length >= 14 && media_jpeg_bytes_equal(data, seg, &"Adobe") {
                 meta.adobe_transform = data.byte_at(seg + 11);
             }
@@ -6312,11 +6363,11 @@ fn media_jpeg_patch_dnl(data: &String) -> Option<String> {
                 if height < 1 {
                     return Option::None;
                 }
-                var patched = data.slice(0, sof_height_at);
+                var patched = media_byte_slice(data, 0, sof_height_at);
                 patched = patched + (&byte_string(height >> 8 & 255));
                 patched = patched + (&byte_string(height & 255));
-                patched = patched + (&data.slice(sof_height_at + 2, i));
-                patched = patched + (&data.slice(i + 6, data.len()));
+                patched = patched + (&media_byte_slice(data, sof_height_at + 2, i));
+                patched = patched + (&media_byte_slice(data, i + 6, data.len()));
                 return Option::Some(patched);
             }
             return Option::None;
@@ -8432,7 +8483,7 @@ fn media_jpeg_decode_hierarchical_result(data: &String) -> Result<MediaJpegImage
             }
             let seg = pos + 2;
             let seg_end = pos + length;
-            let raw = data.slice(marker_start, seg_end);
+            let raw = media_byte_slice(data, marker_start, seg_end);
             if marker == 222 {
                 // DHP: same layout as SOF.
                 if frames_done > 0 || in_frame {
@@ -8500,7 +8551,7 @@ fn media_jpeg_decode_hierarchical_result(data: &String) -> Result<MediaJpegImage
                 if scan_end < 0 {
                     return Result::Err("truncated scan in hierarchical JPEG");
                 }
-                frame_bytes = frame_bytes + (&data.slice(marker_start, scan_end));
+                frame_bytes = frame_bytes + (&media_byte_slice(data, marker_start, scan_end));
                 pos = scan_end;
                 var peek = data.byte_at(pos + 1);
                 var peek_pos = pos + 2;
@@ -9552,7 +9603,7 @@ fn media_jpeg_encode_hierarchical_dct_planes(width: Int, height: Int, components
     }
     pieces.push(media_jpeg_segment(222, &media_join_pieces(dhp)));
     // Base frame: the standalone stream without SOI/EOI.
-    pieces.push(base.slice(2, base.len() - 2));
+    pieces.push(media_byte_slice(&base, 2, base.len() - 2));
     pieces.push(media_jpeg_segment(223, &byte_string(17)));
     // Differential frame.
     if precision == 12 {

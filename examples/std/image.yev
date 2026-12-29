@@ -1,0 +1,26 @@
+// Runnable example for std/image.yev (see docs/std/image.md).
+// Build and run: yevc run examples/std/image.yev
+// Expected stdout:
+// sniff=png
+// roundtrip=32x24
+// thumb=16x16
+// brightness_milli=501
+import "../../std/image.yev";
+
+fn main() -> Int {
+    let pattern = img_test_pattern(32, 24);
+    let png = img_encode(&pattern, IMG_FORMAT_PNG, 0);
+    println("sniff=" + img_format_name(img_sniff(&png)));
+    match img_decode(&png) {
+        Some(back) => println("roundtrip="
+            + to_string(back.w) + "x" + to_string(back.h)),
+        None => println("roundtrip=failed"),
+    };
+    let thumb = img_thumbnail_square(&pattern, 16);
+    println("thumb=" + to_string(thumb.w) + "x"
+        + to_string(thumb.h));
+    var gray = gfx_canvas_new(4, 4, gfx_rgb(128, 128, 128));
+    println("brightness_milli="
+        + to_string(img_brightness_milli(&gray)));
+    return 0;
+}

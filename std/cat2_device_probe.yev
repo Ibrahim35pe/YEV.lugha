@@ -1,0 +1,144 @@
+// cat2: host device-capability probe (written in YEV, group2 sweep).
+// Reads Linux /proc + /sys facts through the language's read_file
+// builtin and reports honestly what THIS host exposes. Absence here
+// proves nothing about a phone: Android capabilities need the bridge
+// on the user's device. Never opens /dev nodes (could block); only
+// regular proc/sys files are read.
+
+fn cat2_probe_read(path: &String) -> String {
+    match read_file(path) {
+        Ok(text) => {
+            return text.slice(0, text.len());
+        },
+        Err(_) => {
+            return "";
+        }
+    };
+    return "";
+}
+fn cat2_probe_file_present(path: &String) -> Bool {
+    match read_file(path) {
+        Ok(_) => {
+            return true;
+        },
+        Err(_) => {
+            return false;
+        }
+    };
+    return false;
+}
+fn cat2_probe_trim(s: &String) -> String {
+    var start = 0;
+    var end = s.len();
+    while start < end {
+        let b = s.byte_at(start);
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            start = start + 1;
+        } else {
+            break;
+        }
+    }
+    while end > start {
+        let b = s.byte_at(end - 1);
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            end = end - 1;
+        } else {
+            break;
+        }
+    }
+    return s.slice(start, end);
+}
+fn cat2_probe_lines(text: &String) -> List<String> {
+    var out: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i <= text.len() {
+        if i == text.len() || text.byte_at(i) == 10 {
+            if i > start {
+                out.push(text.slice(start, i));
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Interface names from /proc/net/dev content (skips the 2 headers).
+fn cat2_probe_interfaces(proc_net_dev: &String) -> List<String> {
+    var out: List<String> = [];
+    let lines = cat2_probe_lines(proc_net_dev);
+    var i = 2;
+    while i < lines.len() {
+        var colon = 0 - 1;
+        var j = 0;
+        while j < lines[i].len() {
+            if lines[i].byte_at(j) == 58 { colon = j; }
+            j = j + 1;
+        }
+        if colon > 0 {
+            out.push(cat2_probe_trim(&lines[i].slice(0, colon)));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Wireless interfaces listed in /proc/net/wireless content.
+fn cat2_probe_wifi_count(proc_net_wireless: &String) -> Int {
+    let lines = cat2_probe_lines(proc_net_wireless);
+    var count = 0;
+    var i = 2;
+    while i < lines.len() {
+        var has_colon = false;
+        var j = 0;
+        while j < lines[i].len() {
+            if lines[i].byte_at(j) == 58 { has_colon = true; }
+            j = j + 1;
+        }
+        if has_colon { count = count + 1; }
+        i = i + 1;
+    }
+    return count;
+}
+// Default-route interface from /proc/net/route content, "" if none.
+fn cat2_probe_default_route_iface(proc_net_route: &String) -> String {
+    let lines = cat2_probe_lines(proc_net_route);
+    var i = 1;
+    while i < lines.len() {
+        let line = lines[i];
+        // Fields are tab-separated; destination 00000000 = default.
+        var fields: List<String> = [];
+        var start = 0;
+        var j = 0;
+        while j <= line.len() {
+            if j == line.len() || line.byte_at(j) == 9 {
+                fields.push(line.slice(start, j));
+                start = j + 1;
+            }
+            j = j + 1;
+        }
+        if fields.len() >= 2 && &fields[1] == &"00000000" {
+            return fields[0].slice(0, fields[0].len());
+        }
+        i = i + 1;
+    }
+    return "";
+}
+fn cat2_probe_contains(text: &String, needle: &String) -> Bool {
+    if needle.len() == 0 || needle.len() > text.len() {
+        return false;
+    }
+    var i = 0;
+    while i + needle.len() <= text.len() {
+        var same = true;
+        var j = 0;
+        while j < needle.len() {
+            if text.byte_at(i + j) != needle.byte_at(j) {
+                same = false;
+            }
+            j = j + 1;
+        }
+        if same { return true; }
+        i = i + 1;
+    }
+    return false;
+}

@@ -1,0 +1,322 @@
+// Studio shared design theme (written in YEV).
+//
+// One token set for the Studio live preview and the phone
+// renderer (std/studio_ui.yev): the preview CSS in
+// studio/src/ui.html uses these exact values, and the
+// phone engine reads them from here, so what the
+// developer sees in the preview is what the APK draws.
+// Dark is the authored identity; light is the settings
+// toggle variant. Palette is deliberately saturated with
+// strong card/background separation: the previous muted
+// navy read faded on the phone, especially after the old
+// low-resolution frame was bilinear-upscaled. Per-app
+// accent colours live in std/studio_ui.yev identity.
+import "gfx.yev";
+
+fn theme_bg_top(dark: Bool) -> Int {
+    if dark {
+        return gfx_rgb(4, 6, 26);
+    }
+    return gfx_rgb(238, 244, 255);
+}
+fn theme_bg_mid(dark: Bool) -> Int {
+    if dark {
+        return gfx_rgb(13, 11, 56);
+    }
+    return gfx_rgb(230, 238, 255);
+}
+fn theme_bg_bottom(dark: Bool) -> Int {
+    if dark {
+        return gfx_rgb(43, 15, 84);
+    }
+    return gfx_rgb(222, 232, 255);
+}
+fn theme_text(dark: Bool) -> Int {
+    if dark {
+        return gfx_rgb(250, 248, 255);
+    }
+    return gfx_rgb(13, 25, 52);
+}
+fn theme_muted(dark: Bool) -> Int {
+    if dark {
+        return gfx_rgb(205, 197, 255);
+    }
+    return gfx_rgb(62, 82, 120);
+}
+fn theme_faint(dark: Bool) -> Int {
+    if dark {
+        return gfx_rgb(181, 172, 232);
+    }
+    return gfx_rgb(92, 112, 148);
+}
+fn theme_card(dark: Bool) -> Int {
+    if dark {
+        return gfx_rgb(25, 23, 63);
+    }
+    return gfx_rgb(255, 255, 255);
+}
+fn theme_button(dark: Bool) -> Int {
+    if dark {
+        return gfx_rgb(35, 32, 77);
+    }
+    return gfx_rgb(255, 255, 255);
+}
+fn theme_field(dark: Bool) -> Int {
+    if dark {
+        return gfx_rgb(20, 18, 51);
+    }
+    return gfx_rgb(255, 255, 255);
+}
+fn theme_row(dark: Bool) -> Int {
+    if dark {
+        return gfx_rgb(27, 25, 66);
+    }
+    return gfx_rgb(255, 255, 255);
+}
+fn theme_border(dark: Bool) -> Int {
+    if dark {
+        return gfx_rgb(90, 84, 168);
+    }
+    return gfx_rgb(180, 198, 232);
+}
+fn theme_nav_bg(dark: Bool) -> Int {
+    if dark {
+        return gfx_rgb(8, 7, 31);
+    }
+    return gfx_rgb(255, 255, 255);
+}
+fn theme_primary_from() -> Int {
+    return gfx_rgb(124, 58, 237);
+}
+fn theme_primary_to() -> Int {
+    return gfx_rgb(217, 70, 239);
+}
+fn theme_accent() -> Int {
+    return gfx_rgb(192, 132, 252);
+}
+fn theme_selected_bg(dark: Bool) -> Int {
+    if dark {
+        return gfx_rgb(53, 32, 107);
+    }
+    return gfx_rgb(204, 251, 229);
+}
+fn theme_track(dark: Bool) -> Int {
+    if dark {
+        return gfx_rgb(62, 56, 116);
+    }
+    return gfx_rgb(190, 204, 232);
+}
+fn theme_radius_card() -> Int {
+    return 18;
+}
+fn theme_radius_button() -> Int {
+    return 14;
+}
+
+// ---- per-app identities (expansion) ----
+// A developer picks a vivid palette per app with
+// ui_set_identity(app, palette, icon_style) in build_ui;
+// palette 0 is the original Studio navy identity above,
+// unchanged. Palettes are saturated on purpose: each app
+// must be recognisable by colour alone, in dark and light.
+//   1 sunset  coral -> orange -> magenta (weather)
+//   2 violet  indigo -> violet -> fuchsia (money)
+//   3 forest  emerald -> lime -> gold (library)
+//   4 ocean   deep blue -> cyan -> sky
+//   5 crimson burgundy -> rose -> amber (fitness)
+//   6 plum    purple -> pink -> peach
+fn theme_palette_count() -> Int {
+    return 7;
+}
+fn theme_palette_name(palette: Int) -> String {
+    if palette == 1 { return "sunset"; }
+    if palette == 2 { return "violet"; }
+    if palette == 3 { return "forest"; }
+    if palette == 4 { return "ocean"; }
+    if palette == 5 { return "crimson"; }
+    if palette == 6 { return "plum"; }
+    return "studio";
+}
+fn theme_pal_bg_top(palette: Int, dark: Bool) -> Int {
+    if !dark {
+        if palette == 1 { return gfx_rgb(255, 243, 232); }
+        if palette == 2 { return gfx_rgb(243, 240, 255); }
+        if palette == 3 { return gfx_rgb(236, 253, 240); }
+        if palette == 4 { return gfx_rgb(232, 248, 255); }
+        if palette == 5 { return gfx_rgb(255, 238, 242); }
+        if palette == 6 { return gfx_rgb(253, 238, 250); }
+        return theme_bg_top(dark);
+    }
+    if palette == 1 { return gfx_rgb(43, 16, 32); }
+    if palette == 2 { return gfx_rgb(24, 12, 54); }
+    if palette == 3 { return gfx_rgb(6, 32, 24); }
+    if palette == 4 { return gfx_rgb(4, 26, 48); }
+    if palette == 5 { return gfx_rgb(42, 8, 20); }
+    if palette == 6 { return gfx_rgb(38, 10, 44); }
+    return theme_bg_top(dark);
+}
+fn theme_pal_bg_mid(palette: Int, dark: Bool) -> Int {
+    if !dark {
+        if palette == 1 { return gfx_rgb(255, 231, 214); }
+        if palette == 2 { return gfx_rgb(233, 226, 255); }
+        if palette == 3 { return gfx_rgb(220, 252, 226); }
+        if palette == 4 { return gfx_rgb(214, 240, 255); }
+        if palette == 5 { return gfx_rgb(255, 224, 233); }
+        if palette == 6 { return gfx_rgb(250, 224, 246); }
+        return theme_bg_mid(dark);
+    }
+    if palette == 1 { return gfx_rgb(74, 24, 44); }
+    if palette == 2 { return gfx_rgb(44, 20, 92); }
+    if palette == 3 { return gfx_rgb(10, 54, 38); }
+    if palette == 4 { return gfx_rgb(6, 48, 84); }
+    if palette == 5 { return gfx_rgb(76, 14, 34); }
+    if palette == 6 { return gfx_rgb(66, 18, 74); }
+    return theme_bg_mid(dark);
+}
+fn theme_pal_bg_bottom(palette: Int, dark: Bool) -> Int {
+    if !dark {
+        if palette == 1 { return gfx_rgb(255, 219, 196); }
+        if palette == 2 { return gfx_rgb(221, 210, 255); }
+        if palette == 3 { return gfx_rgb(200, 248, 208); }
+        if palette == 4 { return gfx_rgb(192, 230, 255); }
+        if palette == 5 { return gfx_rgb(255, 208, 222); }
+        if palette == 6 { return gfx_rgb(246, 206, 240); }
+        return theme_bg_bottom(dark);
+    }
+    if palette == 1 { return gfx_rgb(110, 34, 52); }
+    if palette == 2 { return gfx_rgb(70, 28, 128); }
+    if palette == 3 { return gfx_rgb(16, 82, 52); }
+    if palette == 4 { return gfx_rgb(8, 78, 128); }
+    if palette == 5 { return gfx_rgb(112, 22, 48); }
+    if palette == 6 { return gfx_rgb(98, 28, 104); }
+    return theme_bg_bottom(dark);
+}
+fn theme_pal_primary_from(palette: Int) -> Int {
+    if palette == 1 { return gfx_rgb(255, 94, 58); }
+    if palette == 2 { return gfx_rgb(124, 58, 237); }
+    if palette == 3 { return gfx_rgb(5, 160, 90); }
+    if palette == 4 { return gfx_rgb(2, 132, 199); }
+    if palette == 5 { return gfx_rgb(225, 29, 72); }
+    if palette == 6 { return gfx_rgb(192, 38, 211); }
+    return theme_primary_from();
+}
+fn theme_pal_primary_to(palette: Int) -> Int {
+    if palette == 1 { return gfx_rgb(219, 39, 119); }
+    if palette == 2 { return gfx_rgb(217, 70, 239); }
+    if palette == 3 { return gfx_rgb(132, 204, 22); }
+    if palette == 4 { return gfx_rgb(34, 211, 238); }
+    if palette == 5 { return gfx_rgb(249, 115, 22); }
+    if palette == 6 { return gfx_rgb(251, 146, 60); }
+    return theme_primary_to();
+}
+fn theme_pal_accent(palette: Int) -> Int {
+    if palette == 1 { return gfx_rgb(251, 146, 60); }
+    if palette == 2 { return gfx_rgb(192, 132, 252); }
+    if palette == 3 { return gfx_rgb(74, 222, 128); }
+    if palette == 4 { return gfx_rgb(56, 189, 248); }
+    if palette == 5 { return gfx_rgb(251, 113, 133); }
+    if palette == 6 { return gfx_rgb(240, 171, 252); }
+    return theme_accent();
+}
+fn theme_pal_card(palette: Int, dark: Bool) -> Int {
+    if !dark { return gfx_rgb(255, 255, 255); }
+    if palette == 1 { return gfx_rgb(66, 26, 42); }
+    if palette == 2 { return gfx_rgb(42, 26, 84); }
+    if palette == 3 { return gfx_rgb(14, 48, 36); }
+    if palette == 4 { return gfx_rgb(10, 44, 74); }
+    if palette == 5 { return gfx_rgb(68, 18, 34); }
+    if palette == 6 { return gfx_rgb(58, 22, 68); }
+    return theme_card(dark);
+}
+fn theme_pal_border(palette: Int, dark: Bool) -> Int {
+    if !dark {
+        if palette == 1 { return gfx_rgb(253, 186, 140); }
+        if palette == 2 { return gfx_rgb(196, 181, 253); }
+        if palette == 3 { return gfx_rgb(134, 239, 172); }
+        if palette == 4 { return gfx_rgb(125, 211, 252); }
+        if palette == 5 { return gfx_rgb(253, 164, 175); }
+        if palette == 6 { return gfx_rgb(240, 171, 252); }
+        return theme_border(dark);
+    }
+    if palette == 1 { return gfx_rgb(150, 64, 76); }
+    if palette == 2 { return gfx_rgb(104, 72, 180); }
+    if palette == 3 { return gfx_rgb(34, 120, 84); }
+    if palette == 4 { return gfx_rgb(28, 110, 160); }
+    if palette == 5 { return gfx_rgb(150, 44, 72); }
+    if palette == 6 { return gfx_rgb(140, 62, 150); }
+    return theme_border(dark);
+}
+fn theme_pal_selected_bg(palette: Int, dark: Bool) -> Int {
+    if dark {
+        if palette == 1 { return gfx_rgb(96, 38, 40); }
+        if palette == 2 { return gfx_rgb(66, 34, 120); }
+        if palette == 3 { return gfx_rgb(18, 74, 48); }
+        if palette == 4 { return gfx_rgb(10, 66, 104); }
+        if palette == 5 { return gfx_rgb(96, 26, 48); }
+        if palette == 6 { return gfx_rgb(84, 34, 96); }
+        return theme_selected_bg(dark);
+    }
+    if palette == 1 { return gfx_rgb(255, 224, 204); }
+    if palette == 2 { return gfx_rgb(237, 233, 254); }
+    if palette == 3 { return gfx_rgb(220, 252, 231); }
+    if palette == 4 { return gfx_rgb(224, 242, 254); }
+    if palette == 5 { return gfx_rgb(255, 228, 230); }
+    if palette == 6 { return gfx_rgb(250, 232, 255); }
+    return theme_selected_bg(dark);
+}
+fn theme_pal_nav_bg(palette: Int, dark: Bool) -> Int {
+    if !dark { return gfx_rgb(255, 255, 255); }
+    if palette == 1 { return gfx_rgb(36, 14, 28); }
+    if palette == 2 { return gfx_rgb(20, 10, 46); }
+    if palette == 3 { return gfx_rgb(5, 26, 20); }
+    if palette == 4 { return gfx_rgb(3, 22, 42); }
+    if palette == 5 { return gfx_rgb(36, 7, 18); }
+    if palette == 6 { return gfx_rgb(32, 9, 38); }
+    return theme_nav_bg(dark);
+}
+fn theme_pal_track(palette: Int, dark: Bool) -> Int {
+    if dark {
+        if palette == 1 { return gfx_rgb(104, 52, 62); }
+        if palette == 2 { return gfx_rgb(76, 54, 130); }
+        if palette == 3 { return gfx_rgb(30, 92, 66); }
+        if palette == 4 { return gfx_rgb(24, 84, 124); }
+        if palette == 5 { return gfx_rgb(104, 40, 58); }
+        if palette == 6 { return gfx_rgb(96, 48, 108); }
+        return theme_track(dark);
+    }
+    if palette == 1 { return gfx_rgb(254, 215, 170); }
+    if palette == 2 { return gfx_rgb(221, 214, 254); }
+    if palette == 3 { return gfx_rgb(187, 247, 208); }
+    if palette == 4 { return gfx_rgb(186, 230, 253); }
+    if palette == 5 { return gfx_rgb(254, 205, 211); }
+    if palette == 6 { return gfx_rgb(245, 208, 254); }
+    return theme_track(dark);
+}
+fn theme_pal_text(palette: Int, dark: Bool) -> Int {
+    if dark { return gfx_rgb(255, 250, 245); }
+    if palette == 1 { return gfx_rgb(67, 20, 7); }
+    if palette == 2 { return gfx_rgb(46, 16, 101); }
+    if palette == 3 { return gfx_rgb(5, 46, 22); }
+    if palette == 4 { return gfx_rgb(8, 47, 73); }
+    if palette == 5 { return gfx_rgb(80, 7, 36); }
+    if palette == 6 { return gfx_rgb(74, 4, 78); }
+    return theme_text(dark);
+}
+fn theme_pal_muted(palette: Int, dark: Bool) -> Int {
+    if dark {
+        if palette == 1 { return gfx_rgb(254, 205, 180); }
+        if palette == 2 { return gfx_rgb(216, 200, 255); }
+        if palette == 3 { return gfx_rgb(187, 247, 208); }
+        if palette == 4 { return gfx_rgb(186, 230, 253); }
+        if palette == 5 { return gfx_rgb(254, 205, 211); }
+        if palette == 6 { return gfx_rgb(245, 208, 254); }
+        return theme_muted(dark);
+    }
+    if palette == 1 { return gfx_rgb(154, 52, 18); }
+    if palette == 2 { return gfx_rgb(109, 40, 217); }
+    if palette == 3 { return gfx_rgb(22, 101, 52); }
+    if palette == 4 { return gfx_rgb(3, 105, 161); }
+    if palette == 5 { return gfx_rgb(190, 18, 60); }
+    if palette == 6 { return gfx_rgb(162, 28, 175); }
+    return theme_muted(dark);
+}

@@ -1,0 +1,319 @@
+// YEV cat3 image-extra library (written in YEV, group3 sweep).
+//
+// std/image.yev honestly states: no WebP/HEIC/AVIF codec
+// exists in YEV yet, so WebP sniffs as unknown. This unit
+// closes the parts that are real, verifiable computation:
+//   * a complete QOI codec (the simple lossless format other
+//     ecosystems ship in their image stacks): encode a canvas
+//     to spec-exact QOI bytes and decode them back pixel-exact,
+//     fail-closed on truncated/malformed input;
+//   * a WebP container probe: RIFF/WEBP recognition plus
+//     dimensions/alpha/animation facts from VP8X, VP8L and
+//     lossy VP8 headers, so a photo app can identify and lay
+//     out a real .webp before any pixel decode. Pixel decoding
+//     of WebP/HEIC/AVIF is NOT claimed here.
+
+import "image.yev";
+
+struct Cat3WebpInfo {
+    ok: Bool,
+    kind: String,
+    width: Int,
+    height: Int,
+    has_alpha: Bool,
+    has_animation: Bool,
+    error: String
+}
+
+fn cat3img_tag(data: &String, at: Int, tag: &String) -> Bool {
+    if at < 0 || at + tag.len() > data.len() {
+        return false;
+    }
+    var i = 0;
+    while i < tag.len() {
+        if data.byte_at(at + i) != tag.byte_at(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn cat3img_u32be(v: Int) -> String {
+    return byte_string((v >> 24) & 255)
+        + byte_string((v >> 16) & 255)
+        + byte_string((v >> 8) & 255)
+        + byte_string(v & 255);
+}
+fn cat3img_read_u32be(data: &String, at: Int) -> Int {
+    return (data.byte_at(at) << 24)
+        | (data.byte_at(at + 1) << 16)
+        | (data.byte_at(at + 2) << 8)
+        | data.byte_at(at + 3);
+}
+fn cat3img_read_u24le(data: &String, at: Int) -> Int {
+    return data.byte_at(at)
+        | (data.byte_at(at + 1) << 8)
+        | (data.byte_at(at + 2) << 16);
+}
+
+// ---- QOI codec ----
+
+fn cat3_qoi_is_qoi(data: &String) -> Bool {
+    return data.len() >= 14 && cat3img_tag(data, 0, &"qoif");
+}
+fn cat3_qoi_hash(r: Int, g: Int, b: Int, a: Int) -> Int {
+    return (r * 3 + g * 5 + b * 7 + a * 11) % 64;
+}
+// Encode an RGB canvas (alpha is opaque in the gfx model).
+// Returns "" for an empty canvas.
+fn cat3_qoi_encode(canvas: &GfxCanvas) -> String {
+    if canvas.is_empty() {
+        return "";
+    }
+    var out = "qoif" + cat3img_u32be(canvas.w)
+        + cat3img_u32be(canvas.h)
+        + byte_string(3) + byte_string(0);
+    var index_r: List<Int> = [];
+    var index_g: List<Int> = [];
+    var index_b: List<Int> = [];
+    index_r.resize(64, 0);
+    index_g.resize(64, 0);
+    index_b.resize(64, 0);
+    var prev_r = 0;
+    var prev_g = 0;
+    var prev_b = 0;
+    var run = 0;
+    let total = canvas.w * canvas.h;
+    var i = 0;
+    while i < total {
+        let pixel = canvas.pixels[i];
+        let r = gfx_red_of(pixel);
+        let g = gfx_green_of(pixel);
+        let b = gfx_blue_of(pixel);
+        let last = i == total - 1;
+        if r == prev_r && g == prev_g && b == prev_b {
+            run = run + 1;
+            if run == 62 || last {
+                out = out + byte_string(192 | (run - 1));
+                run = 0;
+            }
+        } else {
+            if run > 0 {
+                out = out + byte_string(192 | (run - 1));
+                run = 0;
+            }
+            let at = cat3_qoi_hash(r, g, b, 255);
+            if index_r[at] == r && index_g[at] == g
+                && index_b[at] == b {
+                out = out + byte_string(at);
+            } else {
+                index_r[at] = r;
+                index_g[at] = g;
+                index_b[at] = b;
+                let dr = r - prev_r;
+                let dg = g - prev_g;
+                let db = b - prev_b;
+                let dr_dg = dr - dg;
+                let db_dg = db - dg;
+                if dr >= 0 - 2 && dr <= 1 && dg >= 0 - 2
+                    && dg <= 1 && db >= 0 - 2 && db <= 1 {
+                    out = out + byte_string(64
+                        | ((dr + 2) << 4)
+                        | ((dg + 2) << 2) | (db + 2));
+                } else if dg >= 0 - 32 && dg <= 31
+                    && dr_dg >= 0 - 8 && dr_dg <= 7
+                    && db_dg >= 0 - 8 && db_dg <= 7 {
+                    out = out + byte_string(128 | (dg + 32))
+                        + byte_string(((dr_dg + 8) << 4)
+                            | (db_dg + 8));
+                } else {
+                    out = out + byte_string(254)
+                        + byte_string(r) + byte_string(g)
+                        + byte_string(b);
+                }
+            }
+            prev_r = r;
+            prev_g = g;
+            prev_b = b;
+        }
+        i = i + 1;
+    }
+    // End marker: seven 0x00 then 0x01.
+    var end = "";
+    var k = 0;
+    while k < 7 {
+        end = end + byte_string(0);
+        k = k + 1;
+    }
+    return out + end + byte_string(1);
+}
+// Decode QOI (3- or 4-channel; alpha is flattened onto the
+// canvas RGB model). None on any malformed/truncated input.
+fn cat3_qoi_decode(data: &String) -> Option<GfxCanvas> {
+    if !cat3_qoi_is_qoi(data) {
+        return Option::None;
+    }
+    let w = cat3img_read_u32be(data, 4);
+    let h = cat3img_read_u32be(data, 8);
+    let channels = data.byte_at(12);
+    if w <= 0 || h <= 0 || w > 100000 || h > 100000
+        || w > 268435456 / h
+        || (channels != 3 && channels != 4) {
+        return Option::None;
+    }
+    var canvas = gfx_canvas_new(w, h, GFX_BLACK);
+    if canvas.is_empty() {
+        return Option::None;
+    }
+    var index_r: List<Int> = [];
+    var index_g: List<Int> = [];
+    var index_b: List<Int> = [];
+    var index_a: List<Int> = [];
+    index_r.resize(64, 0);
+    index_g.resize(64, 0);
+    index_b.resize(64, 0);
+    index_a.resize(64, 0);
+    var r = 0;
+    var g = 0;
+    var b = 0;
+    var a = 255;
+    var run = 0;
+    var pos = 14;
+    let total = w * h;
+    var i = 0;
+    while i < total {
+        if run > 0 {
+            run = run - 1;
+        } else {
+            if pos >= data.len() {
+                return Option::None;
+            }
+            let tag = data.byte_at(pos);
+            pos = pos + 1;
+            if tag == 254 {
+                if pos + 3 > data.len() {
+                    return Option::None;
+                }
+                r = data.byte_at(pos);
+                g = data.byte_at(pos + 1);
+                b = data.byte_at(pos + 2);
+                pos = pos + 3;
+            } else if tag == 255 {
+                if pos + 4 > data.len() {
+                    return Option::None;
+                }
+                r = data.byte_at(pos);
+                g = data.byte_at(pos + 1);
+                b = data.byte_at(pos + 2);
+                a = data.byte_at(pos + 3);
+                pos = pos + 4;
+            } else if (tag & 192) == 0 {
+                r = index_r[tag];
+                g = index_g[tag];
+                b = index_b[tag];
+                a = index_a[tag];
+            } else if (tag & 192) == 64 {
+                r = (r + (((tag >> 4) & 3) - 2)) & 255;
+                g = (g + (((tag >> 2) & 3) - 2)) & 255;
+                b = (b + ((tag & 3) - 2)) & 255;
+            } else if (tag & 192) == 128 {
+                if pos >= data.len() {
+                    return Option::None;
+                }
+                let dg = (tag & 63) - 32;
+                let next = data.byte_at(pos);
+                pos = pos + 1;
+                r = (r + dg + (((next >> 4) & 15) - 8)) & 255;
+                g = (g + dg) & 255;
+                b = (b + dg + ((next & 15) - 8)) & 255;
+            } else {
+                run = tag & 63;
+            }
+            let at = cat3_qoi_hash(r, g, b, a);
+            index_r[at] = r;
+            index_g[at] = g;
+            index_b[at] = b;
+            index_a[at] = a;
+        }
+        canvas.pixels[i] = gfx_rgb(r, g, b);
+        i = i + 1;
+    }
+    return Option::Some(canvas);
+}
+
+// ---- WebP container probe ----
+
+fn cat3_webp_bad(error: &String) -> Cat3WebpInfo {
+    return Cat3WebpInfo {
+        ok: false, kind: "", width: 0, height: 0,
+        has_alpha: false, has_animation: false,
+        error: error.slice(0, error.len())
+    };
+}
+fn cat3_webp_probe(data: &String) -> Cat3WebpInfo {
+    if data.len() < 21 || !cat3img_tag(data, 0, &"RIFF")
+        || !cat3img_tag(data, 8, &"WEBP") {
+        return cat3_webp_bad(&"not RIFF/WEBP");
+    }
+    if cat3img_tag(data, 12, &"VP8X") {
+        if data.len() < 30 {
+            return cat3_webp_bad(&"truncated VP8X");
+        }
+        let flags = data.byte_at(20);
+        return Cat3WebpInfo {
+            ok: true, kind: "VP8X",
+            width: cat3img_read_u24le(data, 24) + 1,
+            height: cat3img_read_u24le(data, 27) + 1,
+            has_alpha: (flags & 16) != 0,
+            has_animation: (flags & 2) != 0,
+            error: ""
+        };
+    }
+    if cat3img_tag(data, 12, &"VP8L") {
+        if data.len() < 25 || data.byte_at(20) != 47 {
+            return cat3_webp_bad(&"bad VP8L signature");
+        }
+        let bits = data.byte_at(21)
+            | (data.byte_at(22) << 8)
+            | (data.byte_at(23) << 16)
+            | (data.byte_at(24) << 24);
+        return Cat3WebpInfo {
+            ok: true, kind: "VP8L",
+            width: (bits & 16383) + 1,
+            height: ((bits >> 14) & 16383) + 1,
+            has_alpha: ((bits >> 28) & 1) != 0,
+            has_animation: false,
+            error: ""
+        };
+    }
+    if cat3img_tag(data, 12, &"VP8 ") {
+        if data.len() < 30
+            || data.byte_at(23) != 157
+            || data.byte_at(24) != 1
+            || data.byte_at(25) != 42 {
+            return cat3_webp_bad(&"bad VP8 frame header");
+        }
+        let w = (data.byte_at(26)
+            | (data.byte_at(27) << 8)) & 16383;
+        let h = (data.byte_at(28)
+            | (data.byte_at(29) << 8)) & 16383;
+        if w <= 0 || h <= 0 {
+            return cat3_webp_bad(&"bad VP8 dimensions");
+        }
+        return Cat3WebpInfo {
+            ok: true, kind: "VP8", width: w, height: h,
+            has_alpha: false, has_animation: false, error: ""
+        };
+    }
+    return cat3_webp_bad(&"unknown WebP chunk");
+}
+// Format name including the formats std/image.yev cannot see.
+fn cat3_img_format_name(data: &String) -> String {
+    if cat3_webp_probe(data).ok {
+        return "webp";
+    }
+    if cat3_qoi_is_qoi(data) {
+        return "qoi";
+    }
+    return img_format_name(img_sniff(data));
+}

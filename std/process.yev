@@ -1,0 +1,293 @@
+// YEV standard library: yev.process (written in YEV).
+//
+// Run an external program and capture what it did:
+//
+//   import "process.yev";   // path relative to your file
+//
+//   match process_run(["yevc", "check", "main.yev"]) {
+//       Result::Ok(out) => {
+//           println(out.stdout);
+//           eprintln(out.stderr);
+//           println(out.exit_code);
+//       },
+//       Result::Err(e) => println(e.message),
+//   };
+//
+// With stdin, a deadline, a working directory and extra
+// environment variables:
+//
+//   var opts = process_options();
+//   opts.stdin_text = "input for the child";
+//   opts.timeout_ms = 5000;
+//   opts.cwd = "/tmp";
+//   opts.extra_env = ["KEY=value"];
+//   let result = process_run_with(["cat"], &opts);
+//
+// Semantics, pinned:
+//   * No shell is ever involved. argv is handed to
+//     execve exactly as written, so an argument containing
+//     spaces, quotes or ';' is one argument, never code.
+//   * A program name without '/' is looked up in PATH
+//     (opts.search_path, default true); no match is
+//     Err(errno 2), and a same-named file in the current
+//     directory is NOT run unless PATH says so. A name
+//     with '/' is used as written. With search_path
+//     false the name is used as written too.
+//   * stdout and stderr are captured separately and in
+//     full (up to 128 MiB each; past that the child is
+//     killed and the result is Err(errno 27)). Both are
+//     drained while stdin is fed, so a chatty child
+//     cannot deadlock the parent.
+//   * exit_code is the child's code 0..255, or -1 when
+//     the child died by signal; then signal holds the
+//     signal number (otherwise 0).
+//   * timeout_ms 0 (the default) means no deadline. A
+//     deadline kills the child's whole process group
+//     with SIGKILL; timed_out is then true and whatever
+//     output was captured before the kill is kept.
+//   * A program that cannot be started at all (missing,
+//     not executable, bad cwd, ...) is Err(ProcessError)
+//     with the real OS errno -- never a fake exit code.
+//     A program that ran and exited 127 is Ok with
+//     exit_code 127. The two are never confused.
+//   * The child inherits this process's environment;
+//     extra_env entries "KEY=value" are merged over it.
+//     The child runs in its own session with stdin,
+//     stdout and stderr connected to pipes; every other
+//     inherited file descriptor is closed before exec.
+//   * Build scripts and isolated plugins cannot use
+//     this unit: yevc refuses proc_run/process_run by
+//     name there. Ordinary programs are unrestricted --
+//     running a program you named is the point.
+//
+// The one runtime builtin under this unit is proc_run
+// (see src/checker.rs); everything above it is YEV.
+
+struct ProcessOptions {
+    stdin_text: String,
+    timeout_ms: Int,
+    cwd: String,
+    extra_env: List<String>,
+    search_path: Bool
+}
+
+struct ProcessOutput {
+    stdout: String,
+    stderr: String,
+    exit_code: Int,
+    signal: Int,
+    timed_out: Bool
+}
+
+struct ProcessError {
+    errno: Int,
+    message: String
+}
+
+// Default options: no stdin, no deadline, inherited cwd
+// and environment, PATH lookup on.
+fn process_options() -> ProcessOptions {
+    return ProcessOptions {
+        stdin_text: "",
+        timeout_ms: 0,
+        cwd: "",
+        extra_env: [],
+        search_path: true
+    };
+}
+
+// True only when the child ran to a clean exit 0.
+fn process_success(output: &ProcessOutput) -> Bool {
+    return !output.timed_out && output.signal == 0
+        && output.exit_code == 0;
+}
+
+// One-line human status: "exit 7", "signal 15", "timeout".
+fn process_status_text(output: &ProcessOutput) -> String {
+    if output.timed_out {
+        return "timeout";
+    }
+    if output.signal != 0 {
+        return "signal " + to_string(output.signal);
+    }
+    return "exit " + to_string(output.exit_code);
+}
+
+fn process_error_message(errno: Int, program: &String) -> String {
+    if errno == 2 {
+        return "program not found: " + program;
+    }
+    if errno == 13 {
+        return "permission denied (not executable?): " + program;
+    }
+    if errno == 8 {
+        return "exec format error (not a runnable binary): "
+            + program;
+    }
+    if errno == 20 {
+        return "not a directory (check cwd): " + program;
+    }
+    if errno == 21 {
+        return "is a directory: " + program;
+    }
+    if errno == 22 {
+        return "invalid argument (empty argv, NUL byte, "
+            + "bad env entry or negative timeout): " + program;
+    }
+    if errno == 27 {
+        return "output over the 128 MiB capture limit: "
+            + program;
+    }
+    if errno == 11 {
+        return "resource temporarily unavailable: " + program;
+    }
+    if errno == 36 {
+        return "file name too long: " + program;
+    }
+    if errno == 40 {
+        return "too many levels of symbolic links: " + program;
+    }
+    return "cannot run " + program + " (errno "
+        + to_string(errno) + ")";
+}
+
+fn process_parse_int(text: &String) -> Int {
+    var i = 0;
+    var sign = 1;
+    if text.len() > 0 && text.byte_at(0) == 45 {
+        sign = 0 - 1;
+        i = 1;
+    }
+    var value = 0;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if b < 48 || b > 57 {
+            return 0;
+        }
+        value = value * 10 + (b - 48);
+        i = i + 1;
+    }
+    return sign * value;
+}
+
+fn process_contains_byte(text: &String, byte: Int) -> Bool {
+    var i = 0;
+    while i < text.len() {
+        if text.byte_at(i) == byte {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Resolve a bare program name through PATH. Returns the
+// first executable regular file found, or None. An empty
+// PATH entry means the current directory, as in POSIX.
+fn process_resolve(program: &String) -> Option<String> {
+    if process_contains_byte(program, 47) {
+        return Option::Some(program.slice(0, program.len()));
+    }
+    var path = "/usr/local/bin:/usr/bin:/bin";
+    match env(&"PATH") {
+        Option::Some(value) => {
+            path = value;
+        },
+        Option::None => {
+        },
+    };
+    var start = 0;
+    var i = 0;
+    while i <= path.len() {
+        if i == path.len() || path.byte_at(i) == 58 {
+            var dir = path.slice(start, i);
+            if dir.len() == 0 {
+                dir = ".";
+            }
+            var candidate = dir + "/" + program;
+            // io_stat: [errno, kind, size, mtime, perms, ..]
+            // kind 0 = regular file; perms & 0o111 = any
+            // execute bit.
+            let fields = io_stat(&candidate, true);
+            if fields[0] == 0 && fields[1] == 0
+                && (fields[4] / 64) % 2 + (fields[4] / 8) % 2
+                    + fields[4] % 2 > 0 {
+                return Option::Some(candidate);
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return Option::None;
+}
+
+// Run argv with default options.
+fn process_run(argv: List<String>)
+    -> Result<ProcessOutput, ProcessError> {
+    let opts = process_options();
+    return process_run_with(argv, &opts);
+}
+
+// Run argv with explicit options. See the header for the
+// pinned semantics.
+fn process_run_with(argv: List<String>, options: &ProcessOptions)
+    -> Result<ProcessOutput, ProcessError> {
+    if argv.len() == 0 || argv[0].len() == 0 {
+        return Result::Err(ProcessError {
+            errno: 22,
+            message: "empty argv: name a program to run"
+        });
+    }
+    if options.timeout_ms < 0 {
+        return Result::Err(ProcessError {
+            errno: 22,
+            message: "timeout_ms must be 0 (no deadline) or positive"
+        });
+    }
+    var program = argv[0].slice(0, argv[0].len());
+    if options.search_path
+        && !process_contains_byte(&program, 47) {
+        match process_resolve(&program) {
+            Option::Some(found) => {
+                program = found;
+            },
+            Option::None => {
+                return Result::Err(ProcessError {
+                    errno: 2,
+                    message: process_error_message(2, &program)
+                });
+            },
+        };
+    }
+    var full_argv: List<String> = [program];
+    var i = 1;
+    while i < argv.len() {
+        full_argv.push(argv[i].slice(0, argv[i].len()));
+        i = i + 1;
+    }
+    var extra_env: List<String> = [];
+    var j = 0;
+    while j < options.extra_env.len() {
+        extra_env.push(
+            options.extra_env[j].slice(0, options.extra_env[j].len()));
+        j = j + 1;
+    }
+    match proc_run(full_argv, &options.stdin_text,
+        options.timeout_ms, &options.cwd, extra_env) {
+        Result::Ok(parts) => {
+            return Result::Ok(ProcessOutput {
+                stdout: parts[0].slice(0, parts[0].len()),
+                stderr: parts[1].slice(0, parts[1].len()),
+                exit_code: process_parse_int(&parts[2]),
+                signal: process_parse_int(&parts[3]),
+                timed_out: parts[4] == "1"
+            });
+        },
+        Result::Err(errno) => {
+            return Result::Err(ProcessError {
+                errno: errno,
+                message: process_error_message(errno, &argv[0])
+            });
+        },
+    }
+}

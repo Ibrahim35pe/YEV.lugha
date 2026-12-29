@@ -1,0 +1,342 @@
+// YEV cat3 game-progress library (written in YEV, group3 sweep).
+//
+// std/game.yev owns the world simulation; what a shipped game
+// still needed above it -- and what every large ecosystem ships
+// as a first-class capability (leaderboards, achievements,
+// level progression) -- lives here: a bounded best-per-player
+// leaderboard with a stable text form, score achievements, and
+// level unlock/star progression that refuses locked levels.
+// Pure computation over caller-owned values; no files, no
+// network, no clock (timestamps are caller-supplied).
+
+struct Cat3BoardEntry {
+    name: String,
+    score: Int,
+    at: Int
+}
+struct Cat3Board {
+    capacity: Int,
+    entries: List<Cat3BoardEntry>
+}
+struct Cat3Achievement {
+    id: String,
+    threshold: Int,
+    unlocked: Bool
+}
+struct Cat3Progress {
+    levels: Int,
+    stars: List<Int>,
+    best_score: List<Int>,
+    achievements: List<Cat3Achievement>
+}
+
+fn cat3gp_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+fn cat3gp_name_ok(name: &String) -> Bool {
+    if name.len() == 0 || name.len() > 64 {
+        return false;
+    }
+    var i = 0;
+    while i < name.len() {
+        let b = name.byte_at(i);
+        if b == 9 || b == 10 || b == 13 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn cat3gp_parse_int(s: &String) -> Int {
+    var i = 0;
+    var sign = 1;
+    if s.len() > 0 && s.byte_at(0) == 45 {
+        sign = 0 - 1;
+        i = 1;
+    }
+    if i >= s.len() {
+        return 0;
+    }
+    var value = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b < 48 || b > 57 {
+            return 0;
+        }
+        value = value * 10 + (b - 48);
+        i = i + 1;
+    }
+    return sign * value;
+}
+fn cat3gp_int_ok(s: &String) -> Bool {
+    var i = 0;
+    if s.len() > 0 && s.byte_at(0) == 45 {
+        i = 1;
+    }
+    if i >= s.len() {
+        return false;
+    }
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b < 48 || b > 57 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// ---- leaderboard ----
+
+fn cat3_board_new(capacity: Int) -> Cat3Board {
+    var cap = capacity;
+    if cap < 1 {
+        cap = 1;
+    }
+    if cap > 10000 {
+        cap = 10000;
+    }
+    return Cat3Board { capacity: cap, entries: [] };
+}
+fn cat3_board_size(board: &Cat3Board) -> Int {
+    return board.entries.len();
+}
+fn cat3_board_best(board: &Cat3Board, name: &String) -> Int {
+    var i = 0;
+    while i < board.entries.len() {
+        if board.entries[i].name == name {
+            return board.entries[i].score;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn cat3_board_rank(board: &Cat3Board, name: &String) -> Int {
+    var i = 0;
+    while i < board.entries.len() {
+        if board.entries[i].name == name {
+            return i + 1;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn cat3_board_top_name(board: &Cat3Board) -> String {
+    if board.entries.len() == 0 {
+        return "";
+    }
+    return cat3gp_copy(&board.entries[0].name);
+}
+// Submit a score. Only a player's best is kept; ordering is
+// score descending, earlier submission first on a tie. The
+// board is trimmed to capacity. Returns the player's rank
+// (1-based), or -1 when the submission was refused (bad name)
+// or did not make the board.
+fn cat3_board_submit(board: &mut Cat3Board, name: &String,
+                     score: Int, at: Int) -> Int {
+    if !cat3gp_name_ok(name) {
+        return 0 - 1;
+    }
+    var existing = 0 - 1;
+    var i = 0;
+    while i < board.entries.len() {
+        if board.entries[i].name == name {
+            existing = i;
+        }
+        i = i + 1;
+    }
+    if existing >= 0 && board.entries[existing].score >= score {
+        return existing + 1;
+    }
+    if existing >= 0 {
+        board.entries.remove(existing);
+    }
+    var pos = board.entries.len();
+    var j = 0;
+    while j < board.entries.len() {
+        if pos == board.entries.len()
+            && (score > board.entries[j].score
+                || (score == board.entries[j].score
+                    && at < board.entries[j].at)) {
+            pos = j;
+        }
+        j = j + 1;
+    }
+    board.entries.insert(pos, Cat3BoardEntry {
+        name: cat3gp_copy(name), score: score, at: at
+    });
+    while board.entries.len() > board.capacity {
+        board.entries.remove(board.entries.len() - 1);
+    }
+    return cat3_board_rank(board, name);
+}
+fn cat3_board_serialize(board: &Cat3Board) -> String {
+    var out = "CAT3BOARD1\n";
+    var i = 0;
+    while i < board.entries.len() {
+        out = out + board.entries[i].name + "\t"
+            + to_string(board.entries[i].score) + "\t"
+            + to_string(board.entries[i].at) + "\n";
+        i = i + 1;
+    }
+    return out;
+}
+// Fail-closed: a malformed line yields an empty board rather
+// than a half-loaded one.
+fn cat3_board_deserialize(text: &String,
+                          capacity: Int) -> Cat3Board {
+    var board = cat3_board_new(capacity);
+    var lines: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i <= text.len() {
+        if i == text.len() || text.byte_at(i) == 10 {
+            if i > start {
+                lines.push(text.slice(start, i));
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if lines.len() == 0 || lines[0] != "CAT3BOARD1" {
+        return cat3_board_new(capacity);
+    }
+    var n = 1;
+    while n < lines.len() {
+        let line = lines[n];
+        var tabs: List<Int> = [];
+        var k = 0;
+        while k < line.len() {
+            if line.byte_at(k) == 9 {
+                tabs.push(k);
+            }
+            k = k + 1;
+        }
+        if tabs.len() != 2 {
+            return cat3_board_new(capacity);
+        }
+        let name = line.slice(0, tabs[0]);
+        let score_text = line.slice(tabs[0] + 1, tabs[1]);
+        let at_text = line.slice(tabs[1] + 1, line.len());
+        if !cat3gp_name_ok(&name) || !cat3gp_int_ok(&score_text)
+            || !cat3gp_int_ok(&at_text) {
+            return cat3_board_new(capacity);
+        }
+        cat3_board_submit(&mut board, &name,
+                          cat3gp_parse_int(&score_text),
+                          cat3gp_parse_int(&at_text));
+        n = n + 1;
+    }
+    return board;
+}
+
+// ---- level progression + achievements ----
+
+fn cat3_progress_new(levels: Int) -> Cat3Progress {
+    var count = levels;
+    if count < 1 {
+        count = 1;
+    }
+    if count > 100000 {
+        count = 100000;
+    }
+    var stars: List<Int> = [];
+    var best: List<Int> = [];
+    stars.resize(count, 0);
+    best.resize(count, 0);
+    return Cat3Progress {
+        levels: count, stars: stars, best_score: best,
+        achievements: []
+    };
+}
+// Highest level the player may enter: level 1 always, then one
+// past the longest completed prefix. Completing a later level
+// out of order is refused by cat3_progress_complete_level, so
+// this can never skip.
+fn cat3_progress_unlocked_up_to(prog: &Cat3Progress) -> Int {
+    var level = 1;
+    while level <= prog.levels && prog.stars[level - 1] > 0 {
+        level = level + 1;
+    }
+    if level > prog.levels {
+        return prog.levels;
+    }
+    return level;
+}
+fn cat3_progress_is_unlocked(prog: &Cat3Progress,
+                             level: Int) -> Bool {
+    return level >= 1 && level <= prog.levels
+        && level <= cat3_progress_unlocked_up_to(prog);
+}
+fn cat3_progress_complete_level(prog: &mut Cat3Progress,
+                                level: Int, stars: Int,
+                                score: Int) -> Bool {
+    if !cat3_progress_is_unlocked(prog, level) {
+        return false;
+    }
+    if stars < 1 || stars > 3 || score < 0 {
+        return false;
+    }
+    if stars > prog.stars[level - 1] {
+        prog.stars[level - 1] = stars;
+    }
+    if score > prog.best_score[level - 1] {
+        prog.best_score[level - 1] = score;
+    }
+    return true;
+}
+fn cat3_progress_total_stars(prog: &Cat3Progress) -> Int {
+    var total = 0;
+    var i = 0;
+    while i < prog.stars.len() {
+        total = total + prog.stars[i];
+        i = i + 1;
+    }
+    return total;
+}
+fn cat3_progress_add_achievement(prog: &mut Cat3Progress,
+                                 id: &String,
+                                 threshold: Int) -> Bool {
+    if !cat3gp_name_ok(id) || threshold < 0 {
+        return false;
+    }
+    var i = 0;
+    while i < prog.achievements.len() {
+        if prog.achievements[i].id == id {
+            return false;
+        }
+        i = i + 1;
+    }
+    prog.achievements.push(Cat3Achievement {
+        id: cat3gp_copy(id), threshold: threshold,
+        unlocked: false
+    });
+    return true;
+}
+// Unlock every achievement whose score threshold is met;
+// returns how many were newly unlocked by this call.
+fn cat3_progress_unlock_by_score(prog: &mut Cat3Progress,
+                                 score: Int) -> Int {
+    var newly = 0;
+    var i = 0;
+    while i < prog.achievements.len() {
+        if !prog.achievements[i].unlocked
+            && score >= prog.achievements[i].threshold {
+            prog.achievements[i].unlocked = true;
+            newly = newly + 1;
+        }
+        i = i + 1;
+    }
+    return newly;
+}
+fn cat3_progress_achievement_unlocked(prog: &Cat3Progress,
+                                      id: &String) -> Bool {
+    var i = 0;
+    while i < prog.achievements.len() {
+        if prog.achievements[i].id == id {
+            return prog.achievements[i].unlocked;
+        }
+        i = i + 1;
+    }
+    return false;
+}

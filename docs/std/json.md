@@ -64,7 +64,7 @@ built="hello"
 
 ## Functions
 
-117 top-level functions. Methods on the types above are documented by their declarations in `std/json.yev` and by `yevc doc std/json.yev`.
+118 top-level functions. Methods on the types above are documented by their declarations in `std/json.yev` and by `yevc doc std/json.yev`.
 
 ```text
 fn json_null() -> Json
@@ -135,6 +135,7 @@ fn json_parse_hex4(p: &mut JsonParser) -> Int
 fn json_parse_string(p: &mut JsonParser) -> String
 fn json_number_value(token: &String) -> Float
 fn json_parse_number(p: &mut JsonParser) -> Json
+fn json_bytes_eq_at(text: &String, at: Int, needle: &String) -> Bool
 fn json_parse_value(p: &mut JsonParser, depth: Int) -> Json
 fn json_utf8_valid(s: &String) -> Bool
 fn json_parse(s: &String) -> Result<Json, String>

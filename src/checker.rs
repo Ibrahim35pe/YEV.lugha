@@ -423,22 +423,20 @@ pub const IO_BUILTINS: &[(&str, &str, &str, &str)] = &[
     // events can carry per-thread identity. Main thread id
     // equals the pid; spawned threads differ.
     ("io_thread_id", "", "I", "yev_rt_io_thread_id"),
-    // Closure69-b: process execution (std/io.yev
-    // process_run). io_process_run(program, args,
-    // stdin_text, env_entries, cwd, timeout_ms,
-    // max_output, flags) -> Result<List<String>, Int>:
-    // Ok([header, stdout, stderr]) where header is
-    // "<exit_code> <signal> <timed_out> <stdout_truncated>
-    // <stderr_truncated>" (exit_code -1 when signaled),
-    // Err(errno) when the program could not be started.
-    // flags: 1 capture stdout, 2 capture stderr,
-    // 4 feed stdin_text, 8 stdin from /dev/null,
-    // 16 env_entries replaces the inherited environment
-    // (otherwise it overlays it), 32 cwd is set.
-    // No shell is ever involved: program is execve'd
-    // directly with args as the exact argv tail.
-    // Semantics and caps: docs/closure69-b.md.
-    ("io_process_run", "SLSLSIII", "D", "yev_rt_io_process_run"),
+    // External process capture (std/process.yev wraps this
+    // in a typed API): proc_run(argv, stdin, timeout_ms,
+    // cwd, extra_env) -> Result<List<String>, Int errno>.
+    // Ok is [stdout, stderr, exit_code, signal, timed_out]
+    // with the last three as decimal text; exit_code is -1
+    // when the child died by signal (signal then holds the
+    // signal number, else 0), timed_out is "1" when the
+    // deadline killed the child's process group. Err is
+    // the spawn/exec errno (ENOENT, EACCES, ...), never a
+    // fake exit code. timeout_ms 0 means no deadline;
+    // cwd "" inherits; extra_env entries are "KEY=value"
+    // merged over the inherited environment. No shell is
+    // ever involved: argv is passed to execve as written.
+    ("proc_run", "LSISL", "D", "yev_rt_proc_run"),
 ];
 pub fn io_builtin(name: &str) -> Option<(&'static str, &'static str, &'static str)> {
     IO_BUILTINS
@@ -5503,38 +5501,25 @@ impl Checker {
             (Type::List(elem), "pop")
             | (Type::List(elem), "get")
             | (Type::List(elem), "remove") => Some(Type::Option(elem.clone())),
+            (Type::List(elem), "copy") if **elem == Type::Int => {
+                Some(Type::List(elem.clone()))
+            }
             (Type::List(_), "push")
             | (Type::List(_), "insert")
             | (Type::List(_), "clear")
+            | (Type::List(_), "fill_range")
             | (Type::List(_), "resize") => Some(Type::Unit),
             (Type::List(_), "contains")
             | (Type::List(_), "is_empty")
             | (Type::Str, "contains")
             | (Type::Str, "starts_with")
             | (Type::Str, "ends_with")
-            | (Type::Str, "is_empty")
-            // Closure69-c: Arabic-safe char API (see
-            // docs/closure69-c.md). `len`/`slice` stay
-            // byte-based for compatibility; the new
-            // names say their unit.
-            | (Type::Str, "is_valid_utf8") => Some(Type::Bool),
+            | (Type::Str, "is_empty") => Some(Type::Bool),
             (Type::List(_), "len")
             | (Type::Array(_, _), "len")
             | (Type::Str, "len")
-            | (Type::Str, "byte_len")
-            | (Type::Str, "char_count")
             | (Type::Str, "byte_at") => Some(Type::Int),
-            (Type::Str, "char_at")
-            | (Type::Str, "first_char")
-            | (Type::Str, "last_char") => {
-                Some(Type::Option(Box::new(Type::Char)))
-            }
-            (Type::Str, "chars") => {
-                Some(Type::List(Box::new(Type::Char)))
-            }
             (Type::Str, "slice")
-            | (Type::Str, "byte_slice")
-            | (Type::Str, "slice_chars")
             | (Type::Str, "trim")
             | (Type::Str, "upper")
             | (Type::Str, "lower")
@@ -5797,7 +5782,7 @@ impl Checker {
             "io_fsync_fd",
             "io_ftruncate",
             "io_thread_id",
-            "io_process_run",
+            "proc_run",
             "fsync_file",
             "fsync_dir",
             "list_dir",
@@ -9876,108 +9861,6 @@ impl Checker {
                     variant_call(vname, args),
                 )]
             }
-            "Ord" => {
-                // Variant declaration order, then payload
-                // lexicographic (the parser's plain-enum
-                // rule, closure68-a).
-                let mut arms = Vec::new();
-                for (idx, (vname, payload)) in info.variants.iter().enumerate() {
-                    let abinds: Vec<String> =
-                        (0..payload.len()).map(|i| format!("$a{i}")).collect();
-                    let mut inner_arms = Vec::new();
-                    for (oidx, (oname, opayload)) in info.variants.iter().enumerate() {
-                        let bbinds: Vec<String> =
-                            (0..opayload.len()).map(|i| format!("$b{i}")).collect();
-                        let body = if oidx == idx {
-                            let mut cmps = Vec::new();
-                            for (i, pty) in payload.iter().enumerate() {
-                                match derive_cmp_value(
-                                    derive_name(&abinds[i], span),
-                                    derive_name(&bbinds[i], span),
-                                    pty,
-                                    span,
-                                    &format!("variant `{vname}` payload"),
-                                ) {
-                                    Ok(cmp) => cmps.push(cmp),
-                                    Err(diag) => {
-                                        self.err(diag.span, diag.code, diag.message);
-                                        return Vec::new();
-                                    }
-                                }
-                            }
-                            crate::parser::cmp_chain(cmps, span, 0)
-                        } else if idx < oidx {
-                            crate::parser::ord_int(-1, span)
-                        } else {
-                            crate::parser::ord_int(1, span)
-                        };
-                        inner_arms.push(Arm {
-                            pattern: Pattern::Variant(oname.clone(), Pattern::bindings(bbinds)),
-                            guard: None,
-                            body: ArmBody::Expr(body),
-                            span,
-                        });
-                    }
-                    let inner = derive_ex(
-                        ExprKind::Match(Box::new(derive_name("other", span)), inner_arms),
-                        span,
-                    );
-                    arms.push(Arm {
-                        pattern: Pattern::Variant(vname.clone(), Pattern::bindings(abinds)),
-                        guard: None,
-                        body: ArmBody::Expr(inner),
-                        span,
-                    });
-                }
-                vec![mk(
-                    "cmp",
-                    vec![
-                        ("self".into(), self_ref.clone(), span),
-                        ("other".into(), self_ref, span),
-                    ],
-                    TypeExpr::Named("Int".into(), span),
-                    derive_ex(
-                        ExprKind::Match(Box::new(derive_name("self", span)), arms),
-                        span,
-                    ),
-                )]
-            }
-            "Hash" => {
-                let mut arms = Vec::new();
-                for (idx, (vname, payload)) in info.variants.iter().enumerate() {
-                    let binds: Vec<String> = (0..payload.len()).map(|i| format!("$v{i}")).collect();
-                    let mut parts = vec![crate::parser::ord_int(idx as i64, span)];
-                    for (i, pty) in payload.iter().enumerate() {
-                        match derive_hash_value(
-                            derive_name(&binds[i], span),
-                            pty,
-                            span,
-                            &format!("variant `{vname}` payload"),
-                        ) {
-                            Ok(part) => parts.push(part),
-                            Err(diag) => {
-                                self.err(diag.span, diag.code, diag.message);
-                                return Vec::new();
-                            }
-                        }
-                    }
-                    arms.push(Arm {
-                        pattern: Pattern::Variant(vname.clone(), Pattern::bindings(binds)),
-                        guard: None,
-                        body: ArmBody::Expr(crate::parser::hash_fold(parts, span, 0)),
-                        span,
-                    });
-                }
-                vec![mk(
-                    "hash",
-                    vec![("self".into(), self_ref, span)],
-                    TypeExpr::Named("Int".into(), span),
-                    derive_ex(
-                        ExprKind::Match(Box::new(derive_name("self", span)), arms),
-                        span,
-                    ),
-                )]
-            }
             "Serialize" | "Deserialize" => {
                 let prefix = if derive == "Serialize" {
                     "encode"
@@ -10399,8 +10282,6 @@ impl Checker {
                 "Eq" => "eq",
                 "Debug" => "debug",
                 "Default" => "default",
-                "Ord" => "cmp",
-                "Hash" => "hash",
                 "Serialize" => "data_encode",
                 "Deserialize" => "data_decode",
                 _ => continue,
@@ -10778,116 +10659,6 @@ impl Checker {
                         kind: ExprKind::StructLit(owner.to_string(), lit_fields),
                         span,
                     },
-                )]
-            }
-            "Ord" => {
-                let mut cmps = Vec::new();
-                // Class hierarchy: dynamic class orders
-                // first, matching Eq's same-class rule
-                // (a subclass instance is never cmp-equal
-                // to a base instance).
-                if self
-                    .classes
-                    .get(owner)
-                    .map(|c| c.in_hierarchy)
-                    .unwrap_or(false)
-                {
-                    let class_name_of = |base: &str| {
-                        derive_call(
-                            "class_name",
-                            vec![derive_ref(derive_name(base, span), span)],
-                            span,
-                        )
-                    };
-                    match derive_cmp_value(
-                        class_name_of("self"),
-                        class_name_of("other"),
-                        &Type::Str,
-                        span,
-                        "class name",
-                    ) {
-                        Ok(cmp) => cmps.push(cmp),
-                        Err(diag) => {
-                            self.err(diag.span, diag.code, diag.message);
-                            return Vec::new();
-                        }
-                    }
-                }
-                for f in fields {
-                    if f.name.starts_with("$lazy$") {
-                        continue;
-                    }
-                    match derive_cmp_value(
-                        field("self", &f.name),
-                        field("other", &f.name),
-                        &f.ty,
-                        span,
-                        &format!("field `{}`", f.name),
-                    ) {
-                        Ok(cmp) => cmps.push(cmp),
-                        Err(diag) => {
-                            self.err(diag.span, diag.code, diag.message);
-                            return Vec::new();
-                        }
-                    }
-                }
-                vec![mk(
-                    "cmp",
-                    vec![
-                        ("self".into(), self_ref.clone(), span),
-                        ("other".into(), self_ref, span),
-                    ],
-                    named("Int"),
-                    crate::parser::cmp_chain(cmps, span, 0),
-                )]
-            }
-            "Hash" => {
-                let mut parts = Vec::new();
-                if self
-                    .classes
-                    .get(owner)
-                    .map(|c| c.in_hierarchy)
-                    .unwrap_or(false)
-                {
-                    match derive_hash_value(
-                        derive_call(
-                            "class_name",
-                            vec![derive_ref(derive_name("self", span), span)],
-                            span,
-                        ),
-                        &Type::Str,
-                        span,
-                        "class name",
-                    ) {
-                        Ok(part) => parts.push(part),
-                        Err(diag) => {
-                            self.err(diag.span, diag.code, diag.message);
-                            return Vec::new();
-                        }
-                    }
-                }
-                for f in fields {
-                    if f.name.starts_with("$lazy$") {
-                        continue;
-                    }
-                    match derive_hash_value(
-                        field("self", &f.name),
-                        &f.ty,
-                        span,
-                        &format!("field `{}`", f.name),
-                    ) {
-                        Ok(part) => parts.push(part),
-                        Err(diag) => {
-                            self.err(diag.span, diag.code, diag.message);
-                            return Vec::new();
-                        }
-                    }
-                }
-                vec![mk(
-                    "hash",
-                    vec![("self".into(), self_ref, span)],
-                    named("Int"),
-                    crate::parser::hash_fold(parts, span, 0),
                 )]
             }
             "Serialize" => {
@@ -11946,6 +11717,8 @@ impl Checker {
                         | "insert"
                         | "clear"
                         | "resize"
+                        | "copy"
+                        | "fill_range"
                         | "contains"
                         | "is_empty"
                         | "len"
@@ -11953,17 +11726,8 @@ impl Checker {
                 "String" => matches!(
                     m.name.as_str(),
                     "len"
-                        | "byte_len"
                         | "byte_at"
                         | "slice"
-                        | "byte_slice"
-                        | "char_count"
-                        | "char_at"
-                        | "first_char"
-                        | "last_char"
-                        | "chars"
-                        | "slice_chars"
-                        | "is_valid_utf8"
                         | "contains"
                         | "starts_with"
                         | "ends_with"
@@ -13659,6 +13423,7 @@ impl Checker {
                                     | "is_empty"
                                     | "get"
                                     | "contains"
+                                    | "copy"
                                     | "clone"
                                     | "eq"
                                     | "debug"
@@ -13669,16 +13434,6 @@ impl Checker {
                                     | "trim"
                                     | "upper"
                                     | "lower"
-                                    // Closure69-c char API.
-                                    | "byte_len"
-                                    | "byte_slice"
-                                    | "char_count"
-                                    | "char_at"
-                                    | "first_char"
-                                    | "last_char"
-                                    | "chars"
-                                    | "slice_chars"
-                                    | "is_valid_utf8"
                             ),
                         };
                         if !pure_method {
@@ -13973,16 +13728,6 @@ impl Checker {
                                 | "trim"
                                 | "upper"
                                 | "lower"
-                                // Closure69-c char API.
-                                | "byte_len"
-                                | "byte_slice"
-                                | "char_count"
-                                | "char_at"
-                                | "first_char"
-                                | "last_char"
-                                | "chars"
-                                | "slice_chars"
-                                | "is_valid_utf8"
                         ),
                     };
                     if !pure_method {
@@ -16575,6 +16320,12 @@ impl Checker {
                 ok(vec![Type::Int, (**elem).clone()], Type::Unit, true)
             }
             (Type::List(_), "clear") => ok(vec![], Type::Unit, true),
+            (Type::List(elem), "copy") if **elem == Type::Int => {
+                ok(vec![], Type::List(elem.clone()), false)
+            }
+            (Type::List(elem), "fill_range") if **elem == Type::Int => {
+                ok(vec![Type::Int, Type::Int, Type::Int], Type::Unit, true)
+            }
             (Type::List(elem), "contains") | (Type::Array(elem, _), "contains") => {
                 ok(vec![(**elem).clone()], Type::Bool, false)
             }
@@ -16586,25 +16337,6 @@ impl Checker {
             }
             (Type::Str, "byte_at") => ok(vec![Type::Int], Type::Int, false),
             (Type::Str, "slice") => ok(vec![Type::Int, Type::Int], Type::Str, false),
-            // Closure69-c: Arabic-safe char API.
-            (Type::Str, "byte_len") | (Type::Str, "char_count") => {
-                ok(vec![], Type::Int, false)
-            }
-            (Type::Str, "byte_slice") | (Type::Str, "slice_chars") => {
-                ok(vec![Type::Int, Type::Int], Type::Str, false)
-            }
-            (Type::Str, "char_at") => ok(
-                vec![Type::Int],
-                Type::Option(Box::new(Type::Char)),
-                false,
-            ),
-            (Type::Str, "first_char") | (Type::Str, "last_char") => {
-                ok(vec![], Type::Option(Box::new(Type::Char)), false)
-            }
-            (Type::Str, "chars") => {
-                ok(vec![], Type::List(Box::new(Type::Char)), false)
-            }
-            (Type::Str, "is_valid_utf8") => ok(vec![], Type::Bool, false),
             (Type::Str, "contains") | (Type::Str, "starts_with") | (Type::Str, "ends_with") => {
                 ok(vec![sref()], Type::Bool, false)
             }
@@ -17713,29 +17445,6 @@ impl Checker {
                     // the same way (`let f = xs.push;`).
                     if let Some(ty) = self.check_builtin_method_value(e.span, base, &bt, field) {
                         return ty;
-                    }
-                }
-                // Closure67-a: `super.method` as a value used
-                // to fall through to the field diagnostic
-                // ("has no field or property"), which hid the
-                // real rule: a super method is only callable
-                // directly, it does not bind as a value.
-                if self.is_super_base(base)
-                    && self.readable_field_type(&bt, field).is_none()
-                    && self.property_sig(&bt, field, false).is_none()
-                    && self.property_sig(&bt, field, true).is_none()
-                {
-                    if let Type::Named(owner) = bt.deref() {
-                        if self.lookup_method(&owner, field).is_some() {
-                            self.err(
-                                e.span,
-                                "E102",
-                                format!(
-                                    "`super.{field}` cannot be used as a value; call it directly as `super.{field}(...)` or wrap it in a closure"
-                                ),
-                            );
-                            return Type::Error;
-                        }
                     }
                 }
                 let ft = self.field_type(e.span, &bt, field);
@@ -23190,6 +22899,32 @@ impl Checker {
                 }
                 Type::Unit
             }
+            (Type::List(elem), "copy") if **elem == Type::Int => {
+                if !args.is_empty() {
+                    self.err(span, "E102", "`copy` takes no arguments");
+                    for a in args {
+                        self.check_expr(a, None);
+                    }
+                }
+                Type::List(elem.clone())
+            }
+            (Type::List(elem), "fill_range") if **elem == Type::Int => {
+                self.check_mutable_base(span, base, &bt, "fill_range", true);
+                if args.len() != 3 {
+                    self.err(
+                        span,
+                        "E102",
+                        "`fill_range` takes start, count and value",
+                    );
+                }
+                for a in args.iter().take(3) {
+                    self.check_arg(a, &Type::Int);
+                }
+                for a in args.iter().skip(3) {
+                    self.check_expr(a, None);
+                }
+                Type::Unit
+            }
             (Type::List(elem), "contains") | (Type::Array(elem, _), "contains") => {
                 if args.len() != 1 {
                     self.err(span, "E102", "`contains` takes exactly one argument");
@@ -23210,53 +22945,9 @@ impl Checker {
                 }
                 Type::Int
             }
-            (Type::Str, "slice") | (Type::Str, "byte_slice") => {
+            (Type::Str, "slice") => {
                 if args.len() != 2 {
-                    self.err(
-                        span,
-                        "E102",
-                        format!("`{method}` takes exactly two arguments"),
-                    );
-                }
-                for arg in args {
-                    self.check_arg(arg, &Type::Int);
-                }
-                Type::Str
-            }
-            // Closure69-c: Arabic-safe char API. Indexing
-            // by char returns Option (like List.get);
-            // slice_chars clamps and never traps.
-            (Type::Str, "byte_len")
-            | (Type::Str, "char_count")
-            | (Type::Str, "chars")
-            | (Type::Str, "is_valid_utf8")
-            | (Type::Str, "first_char")
-            | (Type::Str, "last_char") => {
-                if !args.is_empty() {
-                    self.err(span, "E102", format!("`{method}` takes no arguments"));
-                    for a in args {
-                        self.check_expr(a, None);
-                    }
-                }
-                match method {
-                    "byte_len" | "char_count" => Type::Int,
-                    "chars" => Type::List(Box::new(Type::Char)),
-                    "is_valid_utf8" => Type::Bool,
-                    _ => Type::Option(Box::new(Type::Char)),
-                }
-            }
-            (Type::Str, "char_at") => {
-                if args.len() != 1 {
-                    self.err(span, "E102", "`char_at` takes exactly one argument");
-                }
-                for arg in args {
-                    self.check_arg(arg, &Type::Int);
-                }
-                Type::Option(Box::new(Type::Char))
-            }
-            (Type::Str, "slice_chars") => {
-                if args.len() != 2 {
-                    self.err(span, "E102", "`slice_chars` takes exactly two arguments");
+                    self.err(span, "E102", "`slice` takes exactly two arguments");
                 }
                 for arg in args {
                     self.check_arg(arg, &Type::Int);
@@ -25956,83 +25647,6 @@ fn derive_clone_value(value: Expr, ty: &Type, span: Span) -> Expr {
         // parameter bounded by `Clone`: the `clone` method.
         _ => derive_method(value, "clone", Vec::new(), span),
     }
-}
-
-// Closure68-a: `@derive(Ord)` / `@derive(Hash)` for
-// generic struct/enum instances and classes reuse the
-// parser's plain-type generators (cmp_value/hash_value)
-// over a faithful Type -> TypeExpr rendering, so the
-// ordering and hash values are identical however the
-// type was declared.
-fn ord_type_expr(ty: &Type, span: Span) -> TypeExpr {
-    let named = |n: &str| TypeExpr::Named(n.to_string(), span);
-    match ty {
-        Type::Bool => named("Bool"),
-        Type::Int => named("Int"),
-        Type::Int8 => named("Int8"),
-        Type::Int16 => named("Int16"),
-        Type::Int32 => named("Int32"),
-        Type::Byte => named("Byte"),
-        Type::UInt16 => named("UInt16"),
-        Type::UInt32 => named("UInt32"),
-        Type::UInt64 => named("UInt64"),
-        Type::Int128 => named("Int128"),
-        Type::UInt128 => named("UInt128"),
-        Type::Float => named("Float"),
-        Type::Float32 => named("Float32"),
-        Type::Float16 => named("Float16"),
-        Type::Char => named("Char"),
-        Type::Str => named("String"),
-        Type::Unit => named("Unit"),
-        Type::Option(inner) => TypeExpr::Option(Box::new(ord_type_expr(inner, span)), span),
-        Type::Result(ok, err) => TypeExpr::Result(
-            Box::new(ord_type_expr(ok, span)),
-            Box::new(ord_type_expr(err, span)),
-            span,
-        ),
-        Type::List(inner) => TypeExpr::List(Box::new(ord_type_expr(inner, span)), span),
-        Type::Array(inner, count) => TypeExpr::Generic(
-            "Array".to_string(),
-            vec![
-                ord_type_expr(inner, span),
-                TypeExpr::Named(format!("$const{count}"), span),
-            ],
-            span,
-        ),
-        Type::Tuple(items) => {
-            TypeExpr::Tuple(items.iter().map(|t| ord_type_expr(t, span)).collect(), span)
-        }
-        Type::Dyn(name, _) => TypeExpr::Generic(
-            "$dyn".to_string(),
-            vec![TypeExpr::Named(name.clone(), span)],
-            span,
-        ),
-        Type::Fn(_, params, ret) => TypeExpr::Fn(
-            params.iter().map(|t| ord_type_expr(t, span)).collect(),
-            Box::new(ord_type_expr(ret, span)),
-            span,
-        ),
-        Type::Ref(mutable, inner) => {
-            TypeExpr::Ref(*mutable, Box::new(ord_type_expr(inner, span)), span)
-        }
-        Type::Named(name) | Type::Param(name) => TypeExpr::Named(name.clone(), span),
-        Type::Never => named("Never"),
-        Type::Error => named("Error"),
-    }
-}
-
-fn derive_cmp_value(
-    a: Expr,
-    b: Expr,
-    ty: &Type,
-    span: Span,
-    what: &str,
-) -> Result<Expr, Diagnostic> {
-    crate::parser::cmp_value(a, b, &ord_type_expr(ty, span), span, what, 0)
-}
-
-fn derive_hash_value(value: Expr, ty: &Type, span: Span, what: &str) -> Result<Expr, Diagnostic> {
-    crate::parser::hash_value(value, &ord_type_expr(ty, span), span, what, 0)
 }
 
 fn derive_eq_value(a: Expr, b: Expr, ty: &Type, span: Span) -> Expr {

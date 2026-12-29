@@ -1,0 +1,17 @@
+// Raw strings: r"..." / r#"..."# / r##"..."## have no
+// escapes and may span lines, so embedded HTML/JSON
+// needs no escaping. f"..." interpolation still works
+// alongside them.
+// Expected stdout:
+// <section class="card">
+//   <h1 title="a\b">سلام</h1>
+// </section>
+// bytes=65
+fn main() -> Int {
+    let page = r#"<section class="card">
+  <h1 title="a\b">سلام</h1>
+</section>"#;
+    println(page);
+    println(f"bytes={page.len()}");
+    return 0;
+}

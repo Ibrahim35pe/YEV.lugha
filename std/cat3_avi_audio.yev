@@ -1,0 +1,182 @@
+// YEV cat3 AVI-with-audio muxer (written in YEV, group3).
+//
+// std/video_frames.yev honestly states its AVI has "no audio
+// track yet (video-only stream)". This unit muxes the same
+// MJPEG frames together with a real 16-bit PCM audio stream
+// into one RIFF AVI (vids + auds streams, interleaved
+// 00dc/01wb chunks, idx1 index) that ffmpeg/VLC/ffprobe read
+// as a two-stream file. Frames come from a VfClip, samples
+// from an AudioBuffer; nothing is transcoded or invented.
+
+import "video_frames.yev";
+import "audio.yev";
+
+// Count chunks of one tag inside the movi list (verification
+// helper: proves the audio really is in the file, by tag).
+fn cat3avi_count_chunks(data: &String, wanted: &String) -> Int {
+    if data.len() < 12 || !vf_tag_at(data, 0, &"RIFF") {
+        return 0;
+    }
+    var count = 0;
+    var pos = 12;
+    while pos + 8 <= data.len() {
+        let size = vf_read_u32le(data, pos + 4);
+        if size < 0 || pos + 8 + size > data.len() + 1 {
+            return count;
+        }
+        if vf_tag_at(data, pos, &"LIST")
+            && vf_tag_at(data, pos + 8, &"movi") {
+            var at = pos + 12;
+            let end = pos + 8 + size;
+            while at + 8 <= end && at + 8 <= data.len() {
+                let chunk_size = vf_read_u32le(data, at + 4);
+                if chunk_size < 0
+                    || at + 8 + chunk_size > data.len() {
+                    return count;
+                }
+                if vf_tag_at(data, at, wanted) {
+                    count = count + 1;
+                }
+                at = at + 8 + chunk_size + (chunk_size % 2);
+            }
+        }
+        pos = pos + 8 + size + (size % 2);
+    }
+    return count;
+}
+fn cat3_avi_audio_chunks(data: &String) -> Int {
+    return cat3avi_count_chunks(data, &"01wb");
+}
+fn cat3_avi_video_chunks(data: &String) -> Int {
+    return cat3avi_count_chunks(data, &"00dc");
+}
+
+// Mux clip + PCM audio. Audio is split into one chunk per
+// video frame (interleaved), the last chunk taking the
+// remainder. Returns "" on invalid input.
+fn cat3_avi_encode_with_audio(clip: &VfClip,
+                              audio: &AudioBuffer) -> String {
+    if !vf_clip_is_valid(clip) || clip.frames.len() == 0
+        || !audio_is_valid(audio) || audio.samples.len() == 0 {
+        return "";
+    }
+    let frames = clip.frames.len();
+    let channels = audio.channels;
+    let sample_rate = audio.sample_rate;
+    let audio_frames_total = audio.samples.len() / channels;
+    let bytes_per_frame = channels * 2;
+    let byte_rate = sample_rate * bytes_per_frame;
+    var max_frame = 0;
+    var i = 0;
+    while i < frames {
+        if clip.frames[i].len() > max_frame {
+            max_frame = clip.frames[i].len();
+        }
+        i = i + 1;
+    }
+    // avih (56 bytes), two streams.
+    var avih = vf_u32le(1000000 / clip.fps);
+    avih = avih + vf_u32le(max_frame * clip.fps + byte_rate);
+    avih = avih + vf_u32le(0);
+    avih = avih + vf_u32le(16);
+    avih = avih + vf_u32le(frames);
+    avih = avih + vf_u32le(0);
+    avih = avih + vf_u32le(2);
+    avih = avih + vf_u32le(max_frame);
+    avih = avih + vf_u32le(clip.w);
+    avih = avih + vf_u32le(clip.h);
+    avih = avih + vf_u32le(0) + vf_u32le(0)
+        + vf_u32le(0) + vf_u32le(0);
+    // Video stream header + BITMAPINFOHEADER.
+    var vstrh = "vids" + "MJPG";
+    vstrh = vstrh + vf_u32le(0);
+    vstrh = vstrh + vf_u16le(0) + vf_u16le(0);
+    vstrh = vstrh + vf_u32le(0);
+    vstrh = vstrh + vf_u32le(1);
+    vstrh = vstrh + vf_u32le(clip.fps);
+    vstrh = vstrh + vf_u32le(0);
+    vstrh = vstrh + vf_u32le(frames);
+    vstrh = vstrh + vf_u32le(max_frame);
+    vstrh = vstrh + vf_u32le(0 - 1);
+    vstrh = vstrh + vf_u32le(0);
+    vstrh = vstrh + vf_u16le(0) + vf_u16le(0)
+        + vf_u16le(clip.w) + vf_u16le(clip.h);
+    var vstrf = vf_u32le(40);
+    vstrf = vstrf + vf_u32le(clip.w) + vf_u32le(clip.h);
+    vstrf = vstrf + vf_u16le(1) + vf_u16le(24);
+    vstrf = vstrf + "MJPG";
+    vstrf = vstrf + vf_u32le(clip.w * clip.h * 3);
+    vstrf = vstrf + vf_u32le(0) + vf_u32le(0);
+    vstrf = vstrf + vf_u32le(0) + vf_u32le(0);
+    let vstrl = vf_list(&"strl",
+        &(vf_chunk(&"strh", &vstrh)
+            + vf_chunk(&"strf", &vstrf)));
+    // Audio stream header + WAVEFORMATEX (PCM).
+    var astrh = "auds" + byte_string(1) + byte_string(0)
+        + byte_string(0) + byte_string(0);
+    astrh = astrh + vf_u32le(0);
+    astrh = astrh + vf_u16le(0) + vf_u16le(0);
+    astrh = astrh + vf_u32le(0);
+    astrh = astrh + vf_u32le(bytes_per_frame);
+    astrh = astrh + vf_u32le(byte_rate);
+    astrh = astrh + vf_u32le(0);
+    astrh = astrh + vf_u32le(audio_frames_total);
+    astrh = astrh + vf_u32le(byte_rate);
+    astrh = astrh + vf_u32le(0 - 1);
+    astrh = astrh + vf_u32le(bytes_per_frame);
+    astrh = astrh + vf_u16le(0) + vf_u16le(0)
+        + vf_u16le(0) + vf_u16le(0);
+    var astrf = vf_u16le(1);
+    astrf = astrf + vf_u16le(channels);
+    astrf = astrf + vf_u32le(sample_rate);
+    astrf = astrf + vf_u32le(byte_rate);
+    astrf = astrf + vf_u16le(bytes_per_frame);
+    astrf = astrf + vf_u16le(16);
+    astrf = astrf + vf_u16le(0);
+    let astrl = vf_list(&"strl",
+        &(vf_chunk(&"strh", &astrh)
+            + vf_chunk(&"strf", &astrf)));
+    let hdrl = vf_list(&"hdrl",
+        &(vf_chunk(&"avih", &avih) + vstrl + astrl));
+    // Interleaved movi + idx1.
+    var movi_payload = "";
+    var idx = "";
+    var offset = 4;
+    let per_frame = audio_frames_total / frames;
+    var sample_at = 0;
+    var f = 0;
+    while f < frames {
+        let vchunk = vf_chunk(&"00dc", &clip.frames[f]);
+        idx = idx + "00dc" + vf_u32le(16)
+            + vf_u32le(offset)
+            + vf_u32le(clip.frames[f].len());
+        movi_payload = movi_payload + vchunk;
+        offset = offset + vchunk.len();
+        var take = per_frame;
+        if f == frames - 1 {
+            take = audio_frames_total - sample_at;
+        }
+        if take > 0 {
+            var pcm = "";
+            var s = 0;
+            while s < take * channels {
+                let value = audio.samples[sample_at * channels + s]
+                    & 65535;
+                pcm = pcm + vf_u16le(value);
+                s = s + 1;
+            }
+            let achunk = vf_chunk(&"01wb", &pcm);
+            idx = idx + "01wb" + vf_u32le(16)
+                + vf_u32le(offset)
+                + vf_u32le(pcm.len());
+            movi_payload = movi_payload + achunk;
+            offset = offset + achunk.len();
+            sample_at = sample_at + take;
+        }
+        f = f + 1;
+    }
+    let movi = vf_list(&"movi", &movi_payload);
+    let idx1 = vf_chunk(&"idx1", &idx);
+    let body = "AVI " + hdrl + movi + idx1;
+    return "RIFF" + vf_u32le(body.len()) + body;
+}

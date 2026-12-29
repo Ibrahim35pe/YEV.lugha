@@ -1,0 +1,106 @@
+// YEV motion library (written in YEV): easing curves,
+// crossfades and Ken Burns camera moves for still images,
+// UI transitions and frame-based video. All progress
+// values are per-mille (0..1000) so animation timing is
+// exact integer arithmetic, independent of frame rate:
+// the caller maps elapsed time to progress and these
+// functions shape it. Resampling delegates to the smooth
+// (area/bilinear) blit in std/gfx.yev, never nearest.
+
+import "gfx.yev";
+
+fn motion_clamp(t: Int) -> Int {
+    if t < 0 { return 0; }
+    if t > 1000 { return 1000; }
+    return t;
+}
+// Smoothstep: zero slope at both ends.
+fn motion_smoothstep(t: Int) -> Int {
+    let x = motion_clamp(t);
+    return x * x * (3000 - 2 * x) / 1000000;
+}
+// Ease-out cubic: fast start, gentle landing (UI entry).
+fn motion_ease_out_cubic(t: Int) -> Int {
+    let x = 1000 - motion_clamp(t);
+    return 1000 - x * x * x / 1000000;
+}
+// Ease-in-out cubic: gentle at both ends (camera moves).
+fn motion_ease_in_out_cubic(t: Int) -> Int {
+    let x = motion_clamp(t);
+    if x < 500 {
+        return 4 * x * x * x / 1000000;
+    }
+    let y = 2000 - 2 * x;
+    return 1000 - y * y * y / 2000000;
+}
+// Overshoot ease-out (back): settles past the target then
+// returns; output may exceed 1000 mid-flight by design.
+fn motion_ease_out_back(t: Int) -> Int {
+    let x = motion_clamp(t) - 1000;
+    // 1 + 2.7*(x/1000)^3 + 1.7*(x/1000)^2, per-mille.
+    return 1000 + (27 * x * x * x / 10000000
+        + 17 * x * x / 10000) / 10;
+}
+fn motion_lerp(from: Int, to: Int, t: Int) -> Int {
+    return from + (to - from) * motion_clamp(t) / 1000;
+}
+// Ping-pong phase 0..1000..0 for looping ambience.
+fn motion_ping_pong(t: Int) -> Int {
+    var x = t % 2000;
+    if x < 0 { x = x + 2000; }
+    if x > 1000 { return 2000 - x; }
+    return x;
+}
+// Crossfade two same-size canvases; mismatched sizes
+// return a clone of the destination (never a torn mix).
+fn motion_crossfade(from: &GfxCanvas, to: &GfxCanvas,
+                    t: Int) -> GfxCanvas {
+    if from.w != to.w || from.h != to.h
+        || from.pixels.len() != to.pixels.len() {
+        return to.clone();
+    }
+    let x = motion_smoothstep(t);
+    var out = to.clone();
+    var i = 0;
+    while i < out.pixels.len() {
+        out.pixels[i] = gfx_lerp_color(from.pixels[i],
+                                       to.pixels[i], x);
+        i = i + 1;
+    }
+    return out;
+}
+// Ken Burns frame: slow eased zoom + pan over a still,
+// rendered into an exact w x h canvas with smooth
+// resampling. zoom_mille is the extra scale at t=1000
+// (180 = +18%); pan_x/pan_y are per-mille of the frame
+// the camera drifts across. t is eased in-out here, so
+// callers pass raw linear progress.
+fn motion_ken_burns(src: &GfxCanvas, w: Int, h: Int,
+                    t: Int, zoom_mille: Int,
+                    pan_x: Int, pan_y: Int) -> GfxCanvas {
+    var out = gfx_canvas_new(w, h, gfx_rgb(0, 0, 0));
+    if w > 0 && h > 0 && src.w > 0 && src.h > 0 {
+    let e = motion_ease_in_out_cubic(t);
+    let scale = 1000 + zoom_mille * e / 1000;
+    let dw = w * scale / 1000;
+    let dh = h * scale / 1000;
+    let dx = (w - dw) / 2 - pan_x * w * e / 1000000;
+    let dy = (h - dh) / 2 - pan_y * h * e / 1000000;
+    gfx_blit_scaled_smooth(&mut out, src, dx, dy, dw, dh,
+                           0 - 1);
+    }
+    return out;
+}
+// Fade a canvas toward a colour (scene in/out).
+fn motion_fade(canvas: &GfxCanvas, color: Int,
+               t: Int) -> GfxCanvas {
+    var out = canvas.clone();
+    let x = motion_smoothstep(t);
+    var i = 0;
+    while i < out.pixels.len() {
+        out.pixels[i] = gfx_lerp_color(out.pixels[i],
+                                       color, x);
+        i = i + 1;
+    }
+    return out;
+}

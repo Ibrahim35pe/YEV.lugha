@@ -1,0 +1,310 @@
+// YEV cat3 playlist library (written in YEV, group3 sweep).
+//
+// std/audio.yev + std/sound.yev synthesise and analyse sound;
+// a music app above them still needs the queue every large
+// ecosystem ships: an ordered playlist with repeat modes,
+// deterministic shuffle, next/previous navigation and M3U
+// import/export. That is this unit. Pure computation; track
+// paths are opaque strings the platform player opens.
+
+const CAT3_REPEAT_OFF: Int = 0;
+const CAT3_REPEAT_ALL: Int = 1;
+const CAT3_REPEAT_ONE: Int = 2;
+
+struct Cat3Track {
+    title: String,
+    path: String,
+    duration_ms: Int
+}
+struct Cat3Playlist {
+    tracks: List<Cat3Track>,
+    current: Int,
+    repeat_mode: Int,
+    shuffle: Bool,
+    order: List<Int>,
+    order_pos: Int,
+    rng_state: Int
+}
+
+fn cat3pl_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+fn cat3pl_trim(s: &String) -> String {
+    var start = 0;
+    var end = s.len();
+    while start < end
+        && (s.byte_at(start) == 32 || s.byte_at(start) == 9
+            || s.byte_at(start) == 13) {
+        start = start + 1;
+    }
+    while end > start
+        && (s.byte_at(end - 1) == 32
+            || s.byte_at(end - 1) == 9
+            || s.byte_at(end - 1) == 13) {
+        end = end - 1;
+    }
+    return s.slice(start, end);
+}
+fn cat3pl_parse_uint(s: &String) -> Int {
+    var value = 0;
+    var i = 0;
+    var any = false;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 46 {
+            // Fractional seconds are truncated, not rounded:
+            // durations here are display/queue facts.
+            if any {
+                return value;
+            }
+            return 0 - 1;
+        }
+        if b < 48 || b > 57 {
+            return 0 - 1;
+        }
+        any = true;
+        value = value * 10 + (b - 48);
+        i = i + 1;
+    }
+    if !any {
+        return 0 - 1;
+    }
+    return value;
+}
+fn cat3pl_lines(text: &String) -> List<String> {
+    var lines: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i <= text.len() {
+        if i == text.len() || text.byte_at(i) == 10 {
+            if i > start {
+                lines.push(cat3pl_trim(
+                    &text.slice(start, i)));
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return lines;
+}
+
+fn cat3_playlist_new() -> Cat3Playlist {
+    return Cat3Playlist {
+        tracks: [], current: 0 - 1,
+        repeat_mode: CAT3_REPEAT_OFF, shuffle: false,
+        order: [], order_pos: 0 - 1, rng_state: 88172645463325252
+    };
+}
+fn cat3_playlist_add(pl: &mut Cat3Playlist, title: &String,
+                     path: &String,
+                     duration_ms: Int) -> Bool {
+    if path.len() == 0 || duration_ms < 0 {
+        return false;
+    }
+    pl.tracks.push(Cat3Track {
+        title: cat3pl_copy(title), path: cat3pl_copy(path),
+        duration_ms: duration_ms
+    });
+    if pl.current < 0 {
+        pl.current = 0;
+    }
+    return true;
+}
+fn cat3_playlist_count(pl: &Cat3Playlist) -> Int {
+    return pl.tracks.len();
+}
+fn cat3_playlist_total_ms(pl: &Cat3Playlist) -> Int {
+    var total = 0;
+    var i = 0;
+    while i < pl.tracks.len() {
+        total = total + pl.tracks[i].duration_ms;
+        i = i + 1;
+    }
+    return total;
+}
+fn cat3_playlist_current_title(pl: &Cat3Playlist) -> String {
+    if pl.current < 0 || pl.current >= pl.tracks.len() {
+        return "";
+    }
+    return cat3pl_copy(&pl.tracks[pl.current].title);
+}
+fn cat3_playlist_set_repeat(pl: &mut Cat3Playlist,
+                            mode: Int) -> Bool {
+    if mode < CAT3_REPEAT_OFF || mode > CAT3_REPEAT_ONE {
+        return false;
+    }
+    pl.repeat_mode = mode;
+    return true;
+}
+fn cat3pl_rand(pl: &mut Cat3Playlist) -> Int {
+    var x = pl.rng_state;
+    if x == 0 {
+        x = 88172645463325252;
+    }
+    x = x ^ (x << 13);
+    x = x ^ ((x >> 7) & 0x1FFFFFFFFFFFFFF);
+    x = x ^ (x << 17);
+    pl.rng_state = x;
+    return (x >> 32) & 0xFFFFFFFF;
+}
+// Enable/disable shuffle. Enabling builds a deterministic
+// permutation (seeded, so a test or a resumed session sees
+// the same order) with the current track first.
+fn cat3_playlist_set_shuffle(pl: &mut Cat3Playlist, on: Bool,
+                             seed: Int) -> Unit {
+    pl.shuffle = on;
+    pl.order = [];
+    pl.order_pos = 0 - 1;
+    if !on || pl.tracks.len() == 0 {
+        return;
+    }
+    if seed != 0 {
+        pl.rng_state = seed;
+    }
+    var i = 0;
+    while i < pl.tracks.len() {
+        pl.order.push(i);
+        i = i + 1;
+    }
+    var k = pl.order.len() - 1;
+    while k > 0 {
+        let j = cat3pl_rand(pl) % (k + 1);
+        let tmp = pl.order[k];
+        pl.order[k] = pl.order[j];
+        pl.order[j] = tmp;
+        k = k - 1;
+    }
+    // Current track first, so enabling shuffle never restarts
+    // or skips the song that is playing.
+    if pl.current >= 0 {
+        var at = 0;
+        while at < pl.order.len() {
+            if pl.order[at] == pl.current {
+                let tmp2 = pl.order[0];
+                pl.order[0] = pl.order[at];
+                pl.order[at] = tmp2;
+            }
+            at = at + 1;
+        }
+    }
+    pl.order_pos = 0;
+}
+// Advance to the next track; returns its index, or -1 when
+// playback ends (repeat off at the last track). Repeat-one
+// returns the same track. The playlist is left on the last
+// track when it ends, never in an invalid state.
+fn cat3_playlist_next(pl: &mut Cat3Playlist) -> Int {
+    if pl.tracks.len() == 0 || pl.current < 0 {
+        return 0 - 1;
+    }
+    if pl.repeat_mode == CAT3_REPEAT_ONE {
+        return pl.current;
+    }
+    if pl.shuffle && pl.order.len() == pl.tracks.len() {
+        if pl.order_pos + 1 < pl.order.len() {
+            pl.order_pos = pl.order_pos + 1;
+            pl.current = pl.order[pl.order_pos];
+            return pl.current;
+        }
+        if pl.repeat_mode == CAT3_REPEAT_ALL {
+            pl.order_pos = 0;
+            pl.current = pl.order[0];
+            return pl.current;
+        }
+        return 0 - 1;
+    }
+    if pl.current + 1 < pl.tracks.len() {
+        pl.current = pl.current + 1;
+        return pl.current;
+    }
+    if pl.repeat_mode == CAT3_REPEAT_ALL {
+        pl.current = 0;
+        return pl.current;
+    }
+    return 0 - 1;
+}
+fn cat3_playlist_previous(pl: &mut Cat3Playlist) -> Int {
+    if pl.tracks.len() == 0 || pl.current < 0 {
+        return 0 - 1;
+    }
+    if pl.shuffle && pl.order.len() == pl.tracks.len() {
+        if pl.order_pos > 0 {
+            pl.order_pos = pl.order_pos - 1;
+            pl.current = pl.order[pl.order_pos];
+            return pl.current;
+        }
+        return 0 - 1;
+    }
+    if pl.current > 0 {
+        pl.current = pl.current - 1;
+        return pl.current;
+    }
+    return 0 - 1;
+}
+
+// ---- M3U import/export ----
+
+fn cat3_playlist_to_m3u(pl: &Cat3Playlist) -> String {
+    var out = "#EXTM3U\n";
+    var i = 0;
+    while i < pl.tracks.len() {
+        out = out + "#EXTINF:"
+            + to_string(pl.tracks[i].duration_ms / 1000)
+            + "," + pl.tracks[i].title + "\n"
+            + pl.tracks[i].path + "\n";
+        i = i + 1;
+    }
+    return out;
+}
+// Parse M3U: #EXTINF:<seconds>,<title> lines bind to the next
+// path line; bare path lines get an empty title and unknown
+// (0) duration; other # directives are ignored. A malformed
+// EXTINF duration fails the whole parse (empty playlist).
+fn cat3_playlist_from_m3u(text: &String) -> Cat3Playlist {
+    var pl = cat3_playlist_new();
+    let lines = cat3pl_lines(text);
+    var pending_title = "";
+    var pending_ms = 0;
+    var have_pending = false;
+    var i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        if line.starts_with(&"#EXTINF:") {
+            let rest = line.slice(8, line.len());
+            var comma = 0 - 1;
+            var k = 0;
+            while k < rest.len() && comma < 0 {
+                if rest.byte_at(k) == 44 {
+                    comma = k;
+                }
+                k = k + 1;
+            }
+            if comma < 0 {
+                return cat3_playlist_new();
+            }
+            let seconds = cat3pl_parse_uint(
+                &rest.slice(0, comma));
+            if seconds < 0 {
+                return cat3_playlist_new();
+            }
+            pending_ms = seconds * 1000;
+            pending_title = rest.slice(comma + 1, rest.len());
+            have_pending = true;
+        } else if line.starts_with(&"#") {
+            // Header and other directives carry no track.
+        } else if line.len() > 0 {
+            var title = "";
+            var ms = 0;
+            if have_pending {
+                title = pending_title;
+                ms = pending_ms;
+            }
+            cat3_playlist_add(&mut pl, &title, &line, ms);
+            have_pending = false;
+            pending_title = "";
+            pending_ms = 0;
+        }
+        i = i + 1;
+    }
+    return pl;
+}

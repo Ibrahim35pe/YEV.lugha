@@ -1,0 +1,369 @@
+// YEV category-sweep group 4 (AI): text retrieval --
+// TF-IDF vectorisation + cosine search and BM25 ranking,
+// the capability scikit-learn's TfidfVectorizer and
+// search engines (Elasticsearch/Lucene) provide and YEV
+// lacked (sweep: zero tfidf/bm25 in std/; std/ai had
+// cosine/top-k/chunking over caller-supplied vectors but
+// no way to turn documents into vectors). This is the
+// local, offline half of RAG: index Arabic/English
+// documents on-device, retrieve the relevant ones, then
+// hand them to whatever model std/ai gates.
+//
+// Tokenisation is UTF-8-safe (bytes, never mid-character
+// slices) and Arabic-aware: tatweel and vowel marks are
+// dropped and the common letter variants are folded
+// (أ إ آ -> ا, ة -> ه, ى -> ي) so "المدرسة" and
+// "المدرسه" meet in the index, the same normalisation
+// Arabic search analysers apply. English is lowercased.
+// No stemming is claimed: "كتاب/كتب" stay distinct,
+// documented rather than silently approximated.
+//
+// Scoring, exactly as published:
+//   tf-idf: tf = count/doc_len,
+//           idf = ln((1+N)/(1+df)) + 1 (sklearn smooth_idf),
+//           vectors L2-normalised, cosine similarity.
+//   BM25:   k1=1.2, b=0.75,
+//           idf = ln(1 + (N-df+0.5)/(df+0.5)) (Lucene form).
+// Scores are returned per-mille (score_milli) so callers
+// and tests compare exact integers, like std/ai.
+
+import "ml.yev";
+
+// Decode one UTF-8 codepoint at byte offset i.
+// Returns [codepoint, byte_width]; invalid bytes decode
+// as themselves with width 1 so tokenising never traps.
+fn cat4_decode_cp(s: &String, i: Int) -> List<Int> {
+    let b = s.byte_at(i);
+    if b < 128 {
+        return [b, 1];
+    }
+    if b >= 240 && i + 3 < s.len() {
+        return [
+            (b & 7) * 262144 + (s.byte_at(i + 1) & 63) * 4096 + (s.byte_at(i + 2) & 63) * 64
+                + (s.byte_at(i + 3) & 63),
+            4
+        ];
+    }
+    if b >= 224 && i + 2 < s.len() {
+        return [(b & 15) * 4096 + (s.byte_at(i + 1) & 63) * 64 + (s.byte_at(i + 2) & 63), 3];
+    }
+    if b >= 192 && i + 1 < s.len() {
+        return [(b & 31) * 64 + (s.byte_at(i + 1) & 63), 2];
+    }
+    return [b, 1];
+}
+
+fn cat4_encode_cp(cp: Int) -> String {
+    if cp < 128 {
+        return byte_string(cp);
+    }
+    if cp < 2048 {
+        return byte_string(192 + cp / 64) + byte_string(128 + cp % 64);
+    }
+    if cp < 65536 {
+        return byte_string(224 + cp / 4096) + byte_string(128 + cp / 64 % 64)
+            + byte_string(128 + cp % 64);
+    }
+    return byte_string(240 + cp / 262144) + byte_string(128 + cp / 4096 % 64)
+        + byte_string(128 + cp / 64 % 64) + byte_string(128 + cp % 64);
+}
+
+// Fold one codepoint for indexing; -1 = drop it.
+fn cat4_fold_cp(cp: Int) -> Int {
+    if cp >= 65 && cp <= 90 {
+        return cp + 32; // ASCII lower
+    }
+    // Arabic vowel marks, superscript alef, tatweel.
+    if cp >= 1611 && cp <= 1618 || cp == 1648 || cp == 1600 {
+        return 0 - 1;
+    }
+    if cp == 1570 || cp == 1571 || cp == 1573 {
+        return 1575; // آ أ إ -> ا
+    }
+    if cp == 1577 {
+        return 1607; // ة -> ه
+    }
+    if cp == 1609 {
+        return 1610; // ى -> ي
+    }
+    return cp;
+}
+
+fn cat4_is_token_cp(cp: Int) -> Bool {
+    if cp >= 97 && cp <= 122 {
+        return true;
+    }
+    if cp >= 48 && cp <= 57 {
+        return true;
+    }
+    // Arabic letters block (after folding, marks are gone).
+    if cp >= 1569 && cp <= 1610 {
+        return true;
+    }
+    // Other scripts' letters are kept as token material;
+    // only ASCII punctuation/space separates.
+    if cp >= 128 {
+        return true;
+    }
+    return false;
+}
+
+// Split text into normalised index tokens.
+fn cat4_tokenize(text: &String) -> List<String> {
+    var tokens: List<String> = [];
+    var current = "";
+    var i = 0;
+    while i < text.len() {
+        let decoded = cat4_decode_cp(text, i);
+        let folded = cat4_fold_cp(decoded[0]);
+        if folded >= 0 && cat4_is_token_cp(folded) {
+            current += cat4_encode_cp(folded);
+        } else if folded >= 0 {
+            if current.len() > 0 {
+                tokens.push(current);
+                current = "";
+            }
+        }
+        // folded < 0: dropped mark, token continues.
+        i = i + decoded[1];
+    }
+    if current.len() > 0 {
+        tokens.push(current);
+    }
+    return tokens;
+}
+
+struct Cat4TextIndex {
+    vocab: List<String>,
+    df: List<Int>,
+    idf: List<Float>,
+    // Per-document term counts over vocab (for BM25).
+    counts: List<List<Int>>,
+    // Per-document L2-normalised TF-IDF vectors.
+    vectors: List<List<Float>>,
+    doc_lens: List<Int>,
+    avg_doc_len: Float,
+    doc_count: Int,
+}
+
+fn cat4_vocab_index(vocab: &List<String>, token: &String) -> Int {
+    var i = 0;
+    while i < vocab.len() {
+        if vocab[i] == token {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// Build the index. Empty documents are kept (they simply
+// never match) so doc ids stay aligned with the input.
+fn cat4_text_index(docs: &List<String>) -> Cat4TextIndex {
+    var vocab: List<String> = [];
+    var doc_tokens: List<List<String>> = [];
+    var d = 0;
+    while d < docs.len() {
+        let tokens = cat4_tokenize(&docs[d]);
+        var t = 0;
+        while t < tokens.len() {
+            if cat4_vocab_index(&vocab, &tokens[t]) < 0 {
+                vocab.push(tokens[t].slice(0, tokens[t].len()));
+            }
+            t = t + 1;
+        }
+        doc_tokens.push(tokens);
+        d = d + 1;
+    }
+    let n = docs.len();
+    var df: List<Int> = [];
+    var counts: List<List<Int>> = [];
+    var doc_lens: List<Int> = [];
+    var total_len = 0;
+    d = 0;
+    while d < n {
+        var row: List<Int> = [];
+        var v = 0;
+        while v < vocab.len() {
+            row.push(0);
+            v = v + 1;
+        }
+        var t = 0;
+        while t < doc_tokens[d].len() {
+            let at = cat4_vocab_index(&vocab, &doc_tokens[d][t]);
+            row[at] = row[at] + 1;
+            t = t + 1;
+        }
+        counts.push(row);
+        doc_lens.push(doc_tokens[d].len());
+        total_len = total_len + doc_tokens[d].len();
+        d = d + 1;
+    }
+    var v = 0;
+    while v < vocab.len() {
+        var seen = 0;
+        d = 0;
+        while d < n {
+            if counts[d][v] > 0 {
+                seen = seen + 1;
+            }
+            d = d + 1;
+        }
+        df.push(seen);
+        v = v + 1;
+    }
+    var idf: List<Float> = [];
+    v = 0;
+    while v < vocab.len() {
+        idf.push(ml_ln(toFloat(1 + n) / toFloat(1 + df[v])) + 1.0);
+        v = v + 1;
+    }
+    var vectors: List<List<Float>> = [];
+    d = 0;
+    while d < n {
+        var row: List<Float> = [];
+        var norm_sq: Float = 0.0;
+        v = 0;
+        while v < vocab.len() {
+            var weight: Float = 0.0;
+            if doc_lens[d] > 0 && counts[d][v] > 0 {
+                weight = toFloat(counts[d][v]) / toFloat(doc_lens[d]) * idf[v];
+            }
+            row.push(weight);
+            norm_sq = norm_sq + weight * weight;
+            v = v + 1;
+        }
+        let norm = ml_sqrt(norm_sq);
+        if norm > 0.0 {
+            var normalized: List<Float> = [];
+            v = 0;
+            while v < row.len() {
+                normalized.push(row[v] / norm);
+                v = v + 1;
+            }
+            row = normalized;
+        }
+        vectors.push(row);
+        d = d + 1;
+    }
+    var avg: Float = 0.0;
+    if n > 0 {
+        avg = toFloat(total_len) / toFloat(n);
+    }
+    return Cat4TextIndex {
+        vocab: vocab,
+        df: df,
+        idf: idf,
+        counts: counts,
+        vectors: vectors,
+        doc_lens: doc_lens,
+        avg_doc_len: avg,
+        doc_count: n
+    };
+}
+
+struct Cat4Hit {
+    doc: Int,
+    score_milli: Int,
+}
+
+// Rank by a score list: best first, ties keep the lower
+// doc id first, zero/negative scores are not hits.
+fn cat4_rank(scores: &List<Float>, k: Int) -> List<Cat4Hit> {
+    var hits: List<Cat4Hit> = [];
+    var used: List<Bool> = [];
+    var i = 0;
+    while i < scores.len() {
+        used.push(false);
+        i = i + 1;
+    }
+    var picked = 0;
+    while picked < k && picked < scores.len() {
+        var best = 0 - 1;
+        var j = 0;
+        while j < scores.len() {
+            if !used[j] && scores[j] > 0.0 && (best < 0 || scores[j] > scores[best]) {
+                best = j;
+            }
+            j = j + 1;
+        }
+        if best < 0 {
+            picked = k;
+        } else {
+            used[best] = true;
+            hits.push(Cat4Hit { doc: best, score_milli: toInt(scores[best] * 1e3 + 0.5) });
+            picked = picked + 1;
+        }
+    }
+    return hits;
+}
+
+// TF-IDF cosine search (score_milli 0..1000).
+fn cat4_tfidf_search(index: &Cat4TextIndex, query: &String, k: Int) -> List<Cat4Hit> {
+    let tokens = cat4_tokenize(query);
+    var query_vec: List<Float> = [];
+    var v = 0;
+    while v < index.vocab.len() {
+        query_vec.push(0.0);
+        v = v + 1;
+    }
+    var t = 0;
+    while t < tokens.len() {
+        let at = cat4_vocab_index(&index.vocab, &tokens[t]);
+        if at >= 0 && tokens.len() > 0 {
+            query_vec[at] = query_vec[at] + 1.0 / toFloat(tokens.len()) * index.idf[at];
+        }
+        t = t + 1;
+    }
+    var norm_sq: Float = 0.0;
+    v = 0;
+    while v < query_vec.len() {
+        norm_sq = norm_sq + query_vec[v] * query_vec[v];
+        v = v + 1;
+    }
+    let norm = ml_sqrt(norm_sq);
+    var scores: List<Float> = [];
+    var d = 0;
+    while d < index.doc_count {
+        var score: Float = 0.0;
+        if norm > 0.0 {
+            v = 0;
+            while v < query_vec.len() {
+                score = score + query_vec[v] / norm * index.vectors[d][v];
+                v = v + 1;
+            }
+        }
+        scores.push(score);
+        d = d + 1;
+    }
+    return cat4_rank(&scores, k);
+}
+
+// BM25 search (Lucene idf form; score_milli is the raw
+// BM25 score x1000, not bounded by 1000).
+fn cat4_bm25_search(index: &Cat4TextIndex, query: &String, k: Int) -> List<Cat4Hit> {
+    let tokens = cat4_tokenize(query);
+    let k1: Float = 1.2;
+    let b: Float = 0.75;
+    var scores: List<Float> = [];
+    var d = 0;
+    while d < index.doc_count {
+        var score: Float = 0.0;
+        var t = 0;
+        while t < tokens.len() {
+            let at = cat4_vocab_index(&index.vocab, &tokens[t]);
+            if at >= 0 && index.counts[d][at] > 0 && index.avg_doc_len > 0.0 {
+                let df = toFloat(index.df[at]);
+                let n = toFloat(index.doc_count);
+                let idf = ml_ln(1.0 + (n - df + 0.5) / (df + 0.5));
+                let tf = toFloat(index.counts[d][at]);
+                let len_norm = 1.0 - b + b * toFloat(index.doc_lens[d]) / index.avg_doc_len;
+                score = score + idf * tf * (k1 + 1.0) / (tf + k1 * len_norm);
+            }
+            t = t + 1;
+        }
+        scores.push(score);
+        d = d + 1;
+    }
+    return cat4_rank(&scores, k);
+}

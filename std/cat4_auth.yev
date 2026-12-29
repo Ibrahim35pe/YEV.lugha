@@ -1,0 +1,561 @@
+// YEV category-sweep group 4 (security & authentication):
+// HOTP (RFC 4226), TOTP (RFC 6238) and JWT HS256
+// (RFC 7515/7519) -- the two-factor and token
+// capabilities every large ecosystem ships (otpauth /
+// pyotp / otplib, jsonwebtoken / PyJWT) and YEV lacked:
+// the sweep found zero totp/hotp/oauth code in std/ and
+// "JWT" only as a base64url comment in std/encoding.yev
+// plus log-scrubbing patterns.
+//
+// Built only on YEV's own std/hash digests and
+// std/encoding base32. No home-grown hash: HMAC is
+// RFC 2104 over SHA-1/SHA-256/SHA-512 from std/hash.
+// SHA-1 appears ONLY as the RFC 6238 default
+// authenticator algorithm (HMAC-SHA1 is not broken by
+// SHA-1 collision attacks); new deployments should
+// prefer SHA-256 where their authenticator allows it.
+//
+// Security rules enforced here:
+//   * TOTP verify checks the whole acceptance window
+//     with no early exit and compares codes in
+//     constant time (source-level; see the same caveat
+//     as secureCompare in std/security.yev).
+//   * JWT verify accepts HS256 ONLY. alg=none and
+//     RS256/HS384 confusion tokens are rejected before
+//     any signature work, the signature is compared in
+//     constant time, and exp/nbf (when present) are
+//     enforced against caller-supplied time. A token
+//     without exp is reported valid-but-no-expiry via
+//     has_exp so the caller decides policy.
+//   * Secrets are byte lists, never logged or returned
+//     inside result structs.
+
+import "hash.yev";
+
+import "encoding.yev";
+
+const CAT4_ALGO_SHA1: Int = 1;
+
+const CAT4_ALGO_SHA256: Int = 256;
+
+const CAT4_ALGO_SHA512: Int = 512;
+
+fn cat4_bytes_of(s: &String) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        out.push(s.byte_at(i));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cat4_string_of(bytes: &List<Int>) -> String {
+    var out = "";
+    var i = 0;
+    while i < bytes.len() {
+        out += byte_string(bytes[i] & 255);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cat4_digest(algo: Int, data: &List<Int>) -> List<Int> {
+    let text = cat4_string_of(data);
+    if algo == CAT4_ALGO_SHA1 {
+        return sha1_digest(&text);
+    }
+    if algo == CAT4_ALGO_SHA512 {
+        return sha512_digest(&text);
+    }
+    return sha256_digest(&text);
+}
+
+fn cat4_block_size(algo: Int) -> Int {
+    if algo == CAT4_ALGO_SHA512 {
+        return 128;
+    }
+    return 64;
+}
+
+// HMAC (RFC 2104) over the chosen std/hash digest.
+fn cat4_hmac(algo: Int, key: &List<Int>, message: &List<Int>) -> List<Int> {
+    let block = cat4_block_size(algo);
+    var key_bytes: List<Int> = [];
+    if key.len() > block {
+        key_bytes = cat4_digest(algo, key);
+    } else {
+        var i = 0;
+        while i < key.len() {
+            key_bytes.push(key[i] & 255);
+            i = i + 1;
+        }
+    }
+    while key_bytes.len() < block {
+        key_bytes.push(0);
+    }
+    var inner: List<Int> = [];
+    var outer: List<Int> = [];
+    var i = 0;
+    while i < block {
+        inner.push(key_bytes[i] ^ 54);
+        outer.push(key_bytes[i] ^ 92);
+        i = i + 1;
+    }
+    i = 0;
+    while i < message.len() {
+        inner.push(message[i] & 255);
+        i = i + 1;
+    }
+    let inner_hash = cat4_digest(algo, &inner);
+    i = 0;
+    while i < inner_hash.len() {
+        outer.push(inner_hash[i]);
+        i = i + 1;
+    }
+    return cat4_digest(algo, &outer);
+}
+
+// Constant-time equality (source-level) over byte lists.
+fn cat4_ct_equal(a: &List<Int>, b: &List<Int>) -> Bool {
+    var diff = a.len() ^ b.len();
+    var i = 0;
+    var limit = a.len();
+    if b.len() > limit {
+        limit = b.len();
+    }
+    while i < limit {
+        var av = 0;
+        var bv = 0;
+        if i < a.len() {
+            av = a[i] & 255;
+        }
+        if i < b.len() {
+            bv = b[i] & 255;
+        }
+        diff = diff | av ^ bv;
+        i = i + 1;
+    }
+    return diff == 0;
+}
+
+// ---- HOTP / TOTP ----
+fn cat4_pow10(n: Int) -> Int {
+    var out = 1;
+    var i = 0;
+    while i < n {
+        out = out * 10;
+        i = i + 1;
+    }
+    return out;
+}
+
+// RFC 4226 HOTP. digits 6..8 (authenticator range);
+// returns -1 for invalid input instead of a fake code.
+fn cat4_hotp(secret: &List<Int>, counter: Int, digits: Int, algo: Int) -> Int {
+    if secret.len() == 0 || counter < 0 || digits < 6 || digits > 8 || algo != CAT4_ALGO_SHA1
+        && algo != CAT4_ALGO_SHA256 && algo != CAT4_ALGO_SHA512 {
+        return 0 - 1;
+    }
+    var msg: List<Int> = [];
+    var shift = 56;
+    while shift >= 0 {
+        msg.push(counter >> shift & 255);
+        shift = shift - 8;
+    }
+    let mac = cat4_hmac(algo, secret, &msg);
+    let offset = mac[mac.len() - 1] & 15;
+    let binary = (mac[offset] & 127) << 24 | (mac[offset + 1] & 255) << 16
+        | (mac[offset + 2] & 255) << 8 | mac[offset + 3] & 255;
+    return binary % cat4_pow10(digits);
+}
+
+// RFC 6238 TOTP at a Unix time. period defaults are the
+// caller's choice; 30 is the authenticator standard.
+fn cat4_totp(secret: &List<Int>, unix_seconds: Int, period: Int, digits: Int, algo: Int) -> Int {
+    if unix_seconds < 0 || period <= 0 {
+        return 0 - 1;
+    }
+    return cat4_hotp(secret, unix_seconds / period, digits, algo);
+}
+
+// Verify a presented code allowing +/- window steps of
+// clock drift. All candidates are always computed and
+// compared, so timing does not reveal which step hit.
+fn cat4_totp_verify(
+    secret: &List<Int>,
+    code: Int,
+    unix_seconds: Int,
+    period: Int,
+    digits: Int,
+    algo: Int,
+    window: Int
+) -> Bool {
+    if code < 0 || window < 0 || window > 5 || unix_seconds < 0 || period <= 0 {
+        return false;
+    }
+    let step = unix_seconds / period;
+    var matched = 0;
+    var delta = 0 - window;
+    while delta <= window {
+        let candidate = cat4_hotp(secret, step + delta, digits, algo);
+        // Constant-time integer compare via byte lists.
+        let a: List<Int> = [code >> 24 & 255, code >> 16 & 255, code >> 8 & 255, code & 255];
+        let b: List<Int> = [
+            candidate >> 24 & 255,
+            candidate >> 16 & 255,
+            candidate >> 8 & 255,
+            candidate & 255
+        ];
+        if cat4_ct_equal(&a, &b) {
+            matched = matched | 1;
+        }
+        delta = delta + 1;
+    }
+    return matched == 1;
+}
+
+// Parse an authenticator secret as shown to users:
+// base32, any case, spaces/hyphens allowed, padding
+// optional. None for anything malformed.
+fn cat4_totp_secret_from_base32(text: &String) -> Option<List<Int>> {
+    var cleaned = "";
+    var i = 0;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if b == 32 || b == 9 || b == 45 {
+            // skip grouping characters
+        } else if b >= 97 && b <= 122 {
+            cleaned += byte_string(b - 32);
+        } else {
+            cleaned += byte_string(b);
+        }
+        i = i + 1;
+    }
+    if cleaned.len() == 0 {
+        return Option::None;
+    }
+    while cleaned.len() % 8 != 0 {
+        cleaned += "=";
+    }
+    return base32_decode_bytes(&cleaned);
+}
+
+fn cat4_percent_encode(s: &String) -> String {
+    let hex = "0123456789ABCDEF";
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        let unreserved = b >= 65 && b <= 90 || b >= 97 && b <= 122 || b >= 48 && b <= 57 || b == 45
+            || b == 46 || b == 95 || b == 126;
+        if unreserved {
+            out += byte_string(b);
+        } else {
+            out += "%";
+            out += hex.slice(b / 16, b / 16 + 1);
+            out += hex.slice(b % 16, b % 16 + 1);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// otpauth:// URI for QR enrolment (Key URI Format).
+fn cat4_otpauth_uri(
+    issuer: &String,
+    account: &String,
+    secret_base32: &String,
+    digits: Int,
+    period: Int,
+    algo: Int
+) -> String {
+    var algo_name = "SHA1";
+    if algo == CAT4_ALGO_SHA256 {
+        algo_name = "SHA256";
+    } else if algo == CAT4_ALGO_SHA512 {
+        algo_name = "SHA512";
+    }
+    return "otpauth://totp/" + cat4_percent_encode(issuer) + ":" + cat4_percent_encode(account)
+        + "?secret=" + secret_base32 + "&issuer=" + cat4_percent_encode(issuer) + "&algorithm="
+        + algo_name + "&digits=" + to_string(digits) + "&period=" + to_string(period);
+}
+
+// ---- JWT HS256 ----
+fn cat4_b64url_encode(bytes: &List<Int>) -> String {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    var out = "";
+    var i = 0;
+    while i + 3 <= bytes.len() {
+        let n = (bytes[i] & 255) << 16 | (bytes[i + 1] & 255) << 8 | bytes[i + 2] & 255;
+        out += alphabet.slice(n >> 18 & 63, (n >> 18 & 63) + 1);
+        out += alphabet.slice(n >> 12 & 63, (n >> 12 & 63) + 1);
+        out += alphabet.slice(n >> 6 & 63, (n >> 6 & 63) + 1);
+        out += alphabet.slice(n & 63, (n & 63) + 1);
+        i = i + 3;
+    }
+    let rest = bytes.len() - i;
+    if rest == 1 {
+        let n = (bytes[i] & 255) << 16;
+        out += alphabet.slice(n >> 18 & 63, (n >> 18 & 63) + 1);
+        out += alphabet.slice(n >> 12 & 63, (n >> 12 & 63) + 1);
+    } else if rest == 2 {
+        let n = (bytes[i] & 255) << 16 | (bytes[i + 1] & 255) << 8;
+        out += alphabet.slice(n >> 18 & 63, (n >> 18 & 63) + 1);
+        out += alphabet.slice(n >> 12 & 63, (n >> 12 & 63) + 1);
+        out += alphabet.slice(n >> 6 & 63, (n >> 6 & 63) + 1);
+    }
+    return out;
+}
+
+fn cat4_b64url_value(b: Int) -> Int {
+    if b >= 65 && b <= 90 {
+        return b - 65;
+    }
+    if b >= 97 && b <= 122 {
+        return b - 97 + 26;
+    }
+    if b >= 48 && b <= 57 {
+        return b - 48 + 52;
+    }
+    if b == 45 {
+        return 62;
+    }
+    if b == 95 {
+        return 63;
+    }
+    return 0 - 1;
+}
+
+// Strict unpadded base64url decode to bytes. Rejects
+// padding, standard-alphabet '+'/'/', impossible
+// lengths and non-zero trailing pad bits.
+fn cat4_b64url_decode(text: &String) -> Option<List<Int>> {
+    if text.len() % 4 == 1 {
+        return Option::None;
+    }
+    var out: List<Int> = [];
+    var acc = 0;
+    var acc_bits = 0;
+    var i = 0;
+    while i < text.len() {
+        let v = cat4_b64url_value(text.byte_at(i));
+        if v < 0 {
+            return Option::None;
+        }
+        acc = acc << 6 | v;
+        acc_bits = acc_bits + 6;
+        if acc_bits >= 8 {
+            acc_bits = acc_bits - 8;
+            out.push(acc >> acc_bits & 255);
+            acc = acc & (1 << acc_bits) - 1;
+        }
+        i = i + 1;
+    }
+    if acc != 0 {
+        return Option::None;
+    }
+    return Option::Some(out);
+}
+
+// Sign a JSON payload as HS256. The caller owns the
+// payload JSON (claims); header is fixed by design so
+// no caller can smuggle a different alg.
+fn cat4_jwt_sign_hs256(payload_json: &String, secret: &List<Int>) -> String {
+    let header = r#"{"alg":"HS256","typ":"JWT"}"#;
+    let signing_input = cat4_b64url_encode(&cat4_bytes_of(&header)) + "."
+        + cat4_b64url_encode(&cat4_bytes_of(payload_json));
+    let mac = cat4_hmac(CAT4_ALGO_SHA256, secret, &cat4_bytes_of(&signing_input));
+    return signing_input + "." + cat4_b64url_encode(&mac);
+}
+
+const CAT4_JWT_OK: Int = 0;
+
+const CAT4_JWT_MALFORMED: Int = 1;
+
+const CAT4_JWT_BAD_ALG: Int = 2;
+
+const CAT4_JWT_BAD_SIGNATURE: Int = 3;
+
+const CAT4_JWT_EXPIRED: Int = 4;
+
+const CAT4_JWT_NOT_YET_VALID: Int = 5;
+
+struct Cat4JwtResult {
+    valid: Bool,
+    reason: Int,
+    payload_json: String,
+    has_exp: Bool,
+    exp: Int,
+}
+
+fn cat4_jwt_bad(reason: Int) -> Cat4JwtResult {
+    return Cat4JwtResult { valid: false, reason: reason, payload_json: "", has_exp: false, exp: 0 };
+}
+
+// Minimal JSON field readers for flat claim objects.
+// They find "key" then ':' then the value; nested
+// objects with the same key name are out of scope and
+// documented as such (claims we enforce -- alg, exp,
+// nbf -- are top-level by RFC 7519).
+fn cat4_json_find_value(json: &String, key: &String) -> Int {
+    let needle = r#"""# + key + r#"""#;
+    var i = 0;
+    while i + needle.len() <= json.len() {
+        var j = 0;
+        var same = true;
+        while j < needle.len() {
+            if json.byte_at(i + j) != needle.byte_at(j) {
+                same = false;
+                j = needle.len();
+            } else {
+                j = j + 1;
+            }
+        }
+        if same {
+            var k = i + needle.len();
+            while k < json.len() && (json.byte_at(k) == 32 || json.byte_at(k) == 9) {
+                k = k + 1;
+            }
+            if k < json.len() && json.byte_at(k) == 58 {
+                k = k + 1;
+                while k < json.len() && (json.byte_at(k) == 32 || json.byte_at(k) == 9) {
+                    k = k + 1;
+                }
+                return k;
+            }
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn cat4_json_string_field(json: &String, key: &String) -> Option<String> {
+    let at = cat4_json_find_value(json, key);
+    if at < 0 || at >= json.len() || json.byte_at(at) != 34 {
+        return Option::None;
+    }
+    var out = "";
+    var i = at + 1;
+    while i < json.len() && json.byte_at(i) != 34 {
+        if json.byte_at(i) == 92 {
+            // Escapes in alg/typ are never legitimate here.
+            return Option::None;
+        }
+        out += byte_string(json.byte_at(i));
+        i = i + 1;
+    }
+    if i >= json.len() {
+        return Option::None;
+    }
+    return Option::Some(out);
+}
+
+fn cat4_json_int_field(json: &String, key: &String) -> Option<Int> {
+    let at = cat4_json_find_value(json, key);
+    if at < 0 || at >= json.len() {
+        return Option::None;
+    }
+    var i = at;
+    var sign = 1;
+    if json.byte_at(i) == 45 {
+        sign = 0 - 1;
+        i = i + 1;
+    }
+    var value = 0;
+    var digits = 0;
+    while i < json.len() && json.byte_at(i) >= 48 && json.byte_at(i) <= 57 {
+        value = value * 10 + (json.byte_at(i) - 48);
+        digits = digits + 1;
+        i = i + 1;
+    }
+    if digits == 0 {
+        return Option::None;
+    }
+    return Option::Some(sign * value);
+}
+
+// Verify an HS256 token at `now_seconds` (Unix time,
+// caller-supplied so tests and offline checks are
+// deterministic). See header for the enforced rules.
+fn cat4_jwt_verify_hs256(token: &String, secret: &List<Int>, now_seconds: Int) -> Cat4JwtResult {
+    // Split into exactly three dot-separated parts.
+    var dots: List<Int> = [];
+    var i = 0;
+    while i < token.len() {
+        if token.byte_at(i) == 46 {
+            dots.push(i);
+        }
+        i = i + 1;
+    }
+    if dots.len() != 2 || dots[0] == 0 || dots[1] == dots[0] + 1 || dots[1] + 1 >= token.len() {
+        return cat4_jwt_bad(CAT4_JWT_MALFORMED);
+    }
+    let header_b64 = token.slice(0, dots[0]);
+    let payload_b64 = token.slice(dots[0] + 1, dots[1]);
+    let signature_b64 = token.slice(dots[1] + 1, token.len());
+    let header_bytes = match cat4_b64url_decode(&header_b64) {
+        Some(b) => b,
+        None => {
+            return cat4_jwt_bad(CAT4_JWT_MALFORMED);
+        },
+    };
+    let header_json = cat4_string_of(&header_bytes);
+    let alg = match cat4_json_string_field(&header_json, &"alg") {
+        Some(a) => a,
+        None => {
+            return cat4_jwt_bad(CAT4_JWT_BAD_ALG);
+        },
+    };
+    if alg != "HS256" {
+        return cat4_jwt_bad(CAT4_JWT_BAD_ALG);
+    }
+    let signature = match cat4_b64url_decode(&signature_b64) {
+        Some(b) => b,
+        None => {
+            return cat4_jwt_bad(CAT4_JWT_MALFORMED);
+        },
+    };
+    let signing_input = token.slice(0, dots[1]);
+    let expected = cat4_hmac(CAT4_ALGO_SHA256, secret, &cat4_bytes_of(&signing_input));
+    if !cat4_ct_equal(&signature, &expected) {
+        return cat4_jwt_bad(CAT4_JWT_BAD_SIGNATURE);
+    }
+    let payload_bytes = match cat4_b64url_decode(&payload_b64) {
+        Some(b) => b,
+        None => {
+            return cat4_jwt_bad(CAT4_JWT_MALFORMED);
+        },
+    };
+    let payload_json = cat4_string_of(&payload_bytes);
+    var has_exp = false;
+    var exp = 0;
+    match cat4_json_int_field(&payload_json, &"exp") {
+        Some(v) => {
+            has_exp = true;
+            exp = v;
+        },
+        None => {},
+    };
+    if has_exp && now_seconds >= exp {
+        var r = cat4_jwt_bad(CAT4_JWT_EXPIRED);
+        r.has_exp = true;
+        r.exp = exp;
+        return r;
+    }
+    match cat4_json_int_field(&payload_json, &"nbf") {
+        Some(nbf) => {
+            if now_seconds < nbf {
+                return cat4_jwt_bad(CAT4_JWT_NOT_YET_VALID);
+            }
+        },
+        None => {},
+    };
+    return Cat4JwtResult {
+        valid: true,
+        reason: CAT4_JWT_OK,
+        payload_json: payload_json,
+        has_exp: has_exp,
+        exp: exp
+    };
+}

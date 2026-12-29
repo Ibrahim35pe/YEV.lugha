@@ -1,0 +1,15 @@
+// Runnable example for std/api_client.yev (see docs/std/api_client.md).
+// Build and run: yevc run examples/std/api_client.yev
+// Expected stdout:
+// fmt1=10.6
+// fmt2=53.88
+// bad_url_status=0
+import "../../std/api_client.yev";
+
+fn main() -> Int {
+    println("fmt1=" + api_fmt1(10.64));
+    println("fmt2=" + api_fmt2(53.876));
+    let bad = api_get_json(&"http://example.com/insecure");
+    println("bad_url_status=" + to_string(bad.status));
+    return 0;
+}

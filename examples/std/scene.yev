@@ -1,0 +1,14 @@
+// Runnable example for std/scene.yev (see docs/std/scene.md).
+// Build and run: yevc run examples/std/scene.yev
+// Expected stdout:
+// scene=160x100
+// pixels=16000
+import "../../std/scene.yev";
+
+fn main() -> Int {
+    let canvas = scene_canvas(160, 100, 0, 420);
+    println("scene=" + to_string(canvas.w) + "x"
+        + to_string(canvas.h));
+    println("pixels=" + to_string(canvas.pixels.len()));
+    return 0;
+}

@@ -1,0 +1,463 @@
+// YEV standard library: yev.arabic_text (written in YEV).
+//
+// Safe Arabic / UTF-8 slicing and measuring, built on
+// std/text.yev (which already has the full Unicode
+// machinery: grapheme clusters per UAX #29, codepoint
+// slicing, normalization, collation). This unit is the
+// small, total-function surface a UI actually needs:
+//
+//   import "arabic_text.yev";  // path relative to your file
+//
+//   let title = "بِسْمِ ٱللَّهِ ٱلرَّحْمَـٰنِ";
+//   utf8_safe_grapheme_count(&title)          // perceived chars
+//   utf8_safe_slice_graphemes(&title, 0, 5)   // never splits
+//   utf8_safe_truncate_graphemes(&title, 8, &"…")
+//   utf8_safe_display_width(&title)           // terminal cells
+//   arabic_strip_harakat(&title)              // remove vowel marks
+//
+// Pinned semantics:
+//   * Every function here is total: any Int index
+//     (negative, past the end, start > end) is clamped
+//     or answered with "" / None, never a panic. In
+//     particular nothing here calls String.slice or
+//     byte_at outside a verified boundary -- the raw
+//     byte slice panics mid-character, which is exactly
+//     the crash this unit exists to prevent.
+//   * Grapheme indices count user-perceived characters:
+//     a base letter plus its harakat/shadda is one
+//     grapheme and is never cut apart. Negative grapheme
+//     indices count from the end (Python-style).
+//   * Byte ranges (utf8_safe_slice_bytes) snap inward
+//     to codepoint boundaries, so the result is always
+//     whole characters and never longer than asked.
+//   * Invalid UTF-8 bytes are treated as single units
+//     (the std/text.yev convention) and copied whole;
+//     utf8_safe_is_valid / utf8_safe_sanitize are the
+//     strict check and the U+FFFD repair when wanted.
+//     (std/encoding.yev has the codec-level utf8_*
+//     family; names here are utf8_safe_* to coexist.)
+//   * The arabic_* transforms rebuild the string from
+//     codepoints, so invalid UTF-8 bytes in the input
+//     come back as the corresponding Latin-1 character;
+//     sanitize first when the input is untrusted bytes.
+//   * Display width is terminal cells: combining marks
+//     and joiners are 0, East-Asian wide and emoji are
+//     2, everything else (Arabic letters and digits
+//     included) is 1, control characters and tab are 0.
+//     It is a measuring aid, not a shaping engine: it
+//     does not reorder bidi text or form ligatures.
+
+import "text.yev";
+
+struct TextMeasure {
+    bytes: Int,
+    codepoints: Int,
+    graphemes: Int,
+    width: Int
+}
+
+// All four measures of a string in one pass family.
+fn utf8_safe_measure(text: &String) -> TextMeasure {
+    return TextMeasure {
+        bytes: text.len(),
+        codepoints: length_codepoints(text),
+        graphemes: length_graphemes(text),
+        width: utf8_safe_display_width(text)
+    };
+}
+
+fn utf8_safe_byte_count(text: &String) -> Int {
+    return text.len();
+}
+
+fn utf8_safe_codepoint_count(text: &String) -> Int {
+    return length_codepoints(text);
+}
+
+fn utf8_safe_grapheme_count(text: &String) -> Int {
+    return length_graphemes(text);
+}
+
+// Normalize a grapheme index: negative counts from the
+// end, then clamp into [0, count].
+fn utf8_safe_norm_index(index: Int, count: Int) -> Int {
+    var i = index;
+    if i < 0 {
+        i = i + count;
+    }
+    if i < 0 {
+        i = 0;
+    }
+    if i > count {
+        i = count;
+    }
+    return i;
+}
+
+// Slice by grapheme indices [start, end). Negative
+// indices count from the end; both clamp; start >= end
+// after clamping gives "".
+fn utf8_safe_slice_graphemes(text: &String, start: Int,
+        end: Int) -> String {
+    let parts = graphemes(text);
+    let count = parts.len();
+    let lo = utf8_safe_norm_index(start, count);
+    let hi = utf8_safe_norm_index(end, count);
+    if lo >= hi {
+        return "";
+    }
+    var pieces: List<String> = [];
+    var i = lo;
+    while i < hi {
+        pieces.push(parts[i].slice(0, parts[i].len()));
+        i = i + 1;
+    }
+    return text_join_pieces(pieces);
+}
+
+// First n graphemes (n <= 0 gives "").
+fn utf8_safe_take_graphemes(text: &String, n: Int) -> String {
+    if n <= 0 {
+        return "";
+    }
+    return utf8_safe_slice_graphemes(text, 0, n);
+}
+
+// Everything after the first n graphemes (n <= 0 gives
+// the whole string, n past the end gives "").
+fn utf8_safe_drop_graphemes(text: &String, n: Int) -> String {
+    if n <= 0 {
+        return text.slice(0, text.len());
+    }
+    return utf8_safe_slice_graphemes(
+        text, n, utf8_safe_grapheme_count(text));
+}
+
+// Grapheme at index i (negative counts from the end),
+// or None when out of range.
+fn utf8_safe_grapheme_at(text: &String, index: Int)
+    -> Option<String> {
+    let parts = graphemes(text);
+    var i = index;
+    if i < 0 {
+        i = i + parts.len();
+    }
+    if i < 0 || i >= parts.len() {
+        return Option::None;
+    }
+    return Option::Some(parts[i].slice(0, parts[i].len()));
+}
+
+// Slice by byte offsets [start, end), snapped inward to
+// codepoint boundaries: start moves forward to the next
+// boundary, end moves back to the previous one. The
+// result never splits a character and never panics,
+// whatever the offsets.
+fn utf8_safe_slice_bytes(text: &String, start: Int,
+        end: Int) -> String {
+    var lo = start;
+    var hi = end;
+    if lo < 0 {
+        lo = 0;
+    }
+    if hi > text.len() {
+        hi = text.len();
+    }
+    if lo > text.len() {
+        lo = text.len();
+    }
+    if hi < 0 {
+        hi = 0;
+    }
+    if lo >= hi {
+        return "";
+    }
+    // Codepoint boundary offsets, ascending, incl. both
+    // ends of the string.
+    var offsets: List<Int> = [];
+    var i = 0;
+    while i < text.len() {
+        offsets.push(i);
+        i = i + text_codepoint_len(text, i);
+    }
+    offsets.push(text.len());
+    var snapped_lo = text.len();
+    var snapped_hi = 0;
+    var k = 0;
+    while k < offsets.len() {
+        if offsets[k] >= lo && offsets[k] < snapped_lo {
+            snapped_lo = offsets[k];
+        }
+        if offsets[k] <= hi && offsets[k] > snapped_hi {
+            snapped_hi = offsets[k];
+        }
+        k = k + 1;
+    }
+    if snapped_lo >= snapped_hi {
+        return "";
+    }
+    return text.slice(snapped_lo, snapped_hi);
+}
+
+// Truncate to at most max_graphemes graphemes, replacing
+// the cut tail with ellipsis when truncation happens.
+// When the ellipsis alone is at least max_graphemes
+// long it is itself cut to fit. max <= 0 gives "".
+fn utf8_safe_truncate_graphemes(text: &String,
+        max_graphemes: Int, ellipsis: &String) -> String {
+    if max_graphemes <= 0 {
+        return "";
+    }
+    if utf8_safe_grapheme_count(text) <= max_graphemes {
+        return text.slice(0, text.len());
+    }
+    let ell = utf8_safe_grapheme_count(ellipsis);
+    if ell >= max_graphemes {
+        return utf8_safe_take_graphemes(ellipsis, max_graphemes);
+    }
+    return utf8_safe_take_graphemes(text, max_graphemes - ell)
+        + ellipsis;
+}
+
+// Strict UTF-8 validity: every byte belongs to a
+// well-formed sequence (no overlong forms, surrogates
+// or values past U+10FFFF; std/text.yev's decoder
+// already rejects those, decoding them byte by byte,
+// which is what this check detects).
+fn utf8_safe_is_valid(text: &String) -> Bool {
+    var i = 0;
+    while i < text.len() {
+        let (cp, step) = text_decode_codepoint(text, i);
+        if text.byte_at(i) >= 128 && step == 1 {
+            return false;
+        }
+        i = i + step;
+    }
+    return true;
+}
+
+// Replace each invalid UTF-8 byte with U+FFFD, keeping
+// every valid character byte-identical.
+fn utf8_safe_sanitize(text: &String) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < text.len() {
+        let (cp, step) = text_decode_codepoint(text, i);
+        if text.byte_at(i) >= 128 && step == 1 {
+            pieces.push(text_encode_codepoint(65533));
+            i = i + 1;
+        } else {
+            pieces.push(text.slice(i, i + step));
+            i = i + step;
+        }
+    }
+    return text_join_pieces(pieces);
+}
+
+// Width of one codepoint in terminal cells (see header).
+fn utf8_safe_codepoint_width(cp: Int) -> Int {
+    if cp < 32 || (cp >= 127 && cp < 160) {
+        return 0;
+    }
+    // Combining marks: Arabic harakat/shadda and the
+    // general combining blocks, plus joiners and marks
+    // that render with no advance of their own.
+    if cp >= 1611 && cp <= 1631 {
+        return 0;
+    }
+    if cp == 1648 || (cp >= 1750 && cp <= 1773) {
+        return 0;
+    }
+    if cp >= 768 && cp <= 879 {
+        return 0;
+    }
+    if cp >= 8203 && cp <= 8207 {
+        return 0;
+    }
+    if cp == 65279 || cp == 173 {
+        return 0;
+    }
+    // East-Asian wide / fullwidth / emoji ranges.
+    if (cp >= 4352 && cp <= 4447)
+        || (cp >= 11904 && cp <= 42191)
+        || (cp >= 44032 && cp <= 55203)
+        || (cp >= 63744 && cp <= 64255)
+        || (cp >= 65072 && cp <= 65103)
+        || (cp >= 65280 && cp <= 65376)
+        || (cp >= 65504 && cp <= 65510)
+        || (cp >= 127744 && cp <= 129791)
+        || (cp >= 131072 && cp <= 262141) {
+        return 2;
+    }
+    return 1;
+}
+
+fn utf8_safe_display_width(text: &String) -> Int {
+    let cps = text_codepoints(text);
+    var width = 0;
+    var i = 0;
+    while i < cps.len() {
+        width = width + utf8_safe_codepoint_width(cps[i]);
+        i = i + 1;
+    }
+    return width;
+}
+
+// Truncate so the display width fits max_width cells,
+// grapheme by grapheme, with ellipsis counted in the
+// budget when truncation happens. max_width <= 0 gives
+// "". A single grapheme wider than the budget is cut
+// rather than overflowing it.
+fn utf8_safe_truncate_width(text: &String, max_width: Int,
+        ellipsis: &String) -> String {
+    if max_width <= 0 {
+        return "";
+    }
+    if utf8_safe_display_width(text) <= max_width {
+        return text.slice(0, text.len());
+    }
+    let ell_width = utf8_safe_display_width(ellipsis);
+    if ell_width >= max_width {
+        return utf8_safe_truncate_width(ellipsis, max_width, &"");
+    }
+    let budget = max_width - ell_width;
+    let parts = graphemes(text);
+    var pieces: List<String> = [];
+    var used = 0;
+    var i = 0;
+    var fitting = true;
+    while i < parts.len() && fitting {
+        let w = utf8_safe_display_width(&parts[i]);
+        if used + w > budget {
+            fitting = false;
+        } else {
+            pieces.push(parts[i].slice(0, parts[i].len()));
+            used = used + w;
+            i = i + 1;
+        }
+    }
+    pieces.push(ellipsis.slice(0, ellipsis.len()));
+    return text_join_pieces(pieces);
+}
+
+// ---- Arabic-specific helpers ----
+
+// Arabic blocks: Arabic, Arabic Supplement, Arabic
+// Extended-A/B, presentation forms, Rumi numerals and
+// Arabic mathematical alphabetic symbols.
+fn arabic_is_arabic_codepoint(cp: Int) -> Bool {
+    return (cp >= 1536 && cp <= 1791)
+        || (cp >= 1872 && cp <= 1919)
+        || (cp >= 2208 && cp <= 2303)
+        || (cp >= 2160 && cp <= 2207)
+        || (cp >= 64336 && cp <= 65023)
+        || (cp >= 65136 && cp <= 65279)
+        || (cp >= 69248 && cp <= 69279)
+        || (cp >= 126464 && cp <= 126719);
+}
+
+fn arabic_contains_arabic(text: &String) -> Bool {
+    let cps = text_codepoints(text);
+    var i = 0;
+    while i < cps.len() {
+        if arabic_is_arabic_codepoint(cps[i]) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// True when Arabic letters are at least as many as
+// Latin letters and at least one Arabic letter exists:
+// the usual "is this field RTL?" test. Digits and
+// punctuation do not vote.
+fn arabic_is_mostly_arabic(text: &String) -> Bool {
+    let cps = text_codepoints(text);
+    var arabic = 0;
+    var latin = 0;
+    var i = 0;
+    while i < cps.len() {
+        let cp = cps[i];
+        if arabic_is_arabic_codepoint(cp)
+            && !(cp >= 1632 && cp <= 1641)
+            && !(cp >= 1776 && cp <= 1785) {
+            arabic = arabic + 1;
+        } else if (cp >= 65 && cp <= 90)
+            || (cp >= 97 && cp <= 122) {
+            latin = latin + 1;
+        }
+        i = i + 1;
+    }
+    return arabic > 0 && arabic >= latin;
+}
+
+// Remove Arabic vowel marks (harakat, shadda, sukun,
+// superscript alef and the Quranic annotation marks),
+// keeping base letters and tatweel.
+fn arabic_strip_harakat(text: &String) -> String {
+    let cps = text_codepoints(text);
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < cps.len() {
+        let cp = cps[i];
+        let mark = (cp >= 1611 && cp <= 1631)
+            || cp == 1648
+            || (cp >= 1750 && cp <= 1764)
+            || (cp >= 1767 && cp <= 1773);
+        if !mark {
+            pieces.push(text_encode_codepoint(cp));
+        }
+        i = i + 1;
+    }
+    return text_join_pieces(pieces);
+}
+
+// Remove tatweel/kashida (U+0640) stretching characters.
+fn arabic_strip_tatweel(text: &String) -> String {
+    let cps = text_codepoints(text);
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < cps.len() {
+        if cps[i] != 1600 {
+            pieces.push(text_encode_codepoint(cps[i]));
+        }
+        i = i + 1;
+    }
+    return text_join_pieces(pieces);
+}
+
+// Arabic-Indic (٠١٢٣) and Eastern Arabic-Indic (۰۱۲۳)
+// digits become ASCII digits; everything else is kept.
+fn arabic_normalize_digits(text: &String) -> String {
+    let cps = text_codepoints(text);
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < cps.len() {
+        var cp = cps[i];
+        if cp >= 1632 && cp <= 1641 {
+            cp = 48 + (cp - 1632);
+        } else if cp >= 1776 && cp <= 1785 {
+            cp = 48 + (cp - 1776);
+        }
+        pieces.push(text_encode_codepoint(cp));
+        i = i + 1;
+    }
+    return text_join_pieces(pieces);
+}
+
+// ASCII digits become Arabic-Indic digits (٠١٢٣).
+fn arabic_to_arabic_digits(text: &String) -> String {
+    let cps = text_codepoints(text);
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < cps.len() {
+        var cp = cps[i];
+        if cp >= 48 && cp <= 57 {
+            cp = 1632 + (cp - 48);
+        }
+        pieces.push(text_encode_codepoint(cp));
+        i = i + 1;
+    }
+    return text_join_pieces(pieces);
+}

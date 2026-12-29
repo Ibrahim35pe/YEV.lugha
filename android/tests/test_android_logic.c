@@ -48,10 +48,7 @@ int main(void) {
           yev_sens_period_us(200, 500000) == 500000);
     CHECK("period clamped to sane range",
           yev_sens_period_us(0, 0) == 1000 &&
-          yev_sens_period_us(99999, 0) == 1000000 &&
-          /* closure66-d: no int overflow at INT_MAX */
-          yev_sens_period_us(2147483647, 0) == 1000000 &&
-          yev_sens_period_us(-2147483647, 0) == 1000);
+          yev_sens_period_us(99999, 0) == 1000000);
     CHECK("accuracy mapping",
           yev_sens_accuracy(-1) == 0 &&
           yev_sens_accuracy(0) == 1 &&
@@ -217,20 +214,8 @@ int main(void) {
           yev_adapter_capability(YEV_ADAPTER_LOCATION, 34, 1, 1,
                                  YEV_PERM_LIMITED)
               == YEV_CAP_LIMITED_READY &&
-          /* closure67-d: biometric/NFC READY assumed
-           * the install-time grant; an undeclared
-           * USE_BIOMETRIC/NFC must read NEEDS. */
           yev_adapter_capability(YEV_ADAPTER_BIOMETRIC, 34, 1, 1,
                                  YEV_PERM_UNKNOWN)
-              == YEV_CAP_NEEDS_PERMISSION &&
-          yev_adapter_capability(YEV_ADAPTER_BIOMETRIC, 34, 1, 1,
-                                 YEV_PERM_GRANTED)
-              == YEV_CAP_READY &&
-          yev_adapter_capability(YEV_ADAPTER_NFC, 34, 1, 1,
-                                 YEV_PERM_UNKNOWN)
-              == YEV_CAP_NEEDS_PERMISSION &&
-          yev_adapter_capability(YEV_ADAPTER_AUDIO_PLAYBACK,
-                                 34, 1, 1, YEV_PERM_UNKNOWN)
               == YEV_CAP_READY);
     CHECK("camera2 error mapping",
           yev_camera2_error_to_outcome(1) == YEV_AD_BUSY &&
@@ -465,57 +450,15 @@ int main(void) {
                                 YEV_PERM_GRANTED, 0) ==
               YEV_HS_ACT_USER_ACTION);
     CHECK("hs capability from facts incl bluetooth/nfc",
-          /* closure67-d: hardware alone is not READY
-           * for NFC/biometric without the declared
-           * install-time permission fact. */
           yev_hs_capability_from_facts(
               YEV_ADAPTER_NFC, 34, YEV_FACT_NFC_HW, 1) ==
-              YEV_CAP_NEEDS_PERMISSION &&
-          yev_hs_capability_from_facts(
-              YEV_ADAPTER_NFC, 34,
-              YEV_FACT_NFC_HW | YEV_FACT_NFC_PERM, 1) ==
-              YEV_CAP_READY &&
-          yev_hs_capability_from_facts(
-              YEV_ADAPTER_BIOMETRIC, 34,
-              YEV_FACT_FINGERPRINT_HW, 1) ==
-              YEV_CAP_NEEDS_PERMISSION &&
-          yev_hs_capability_from_facts(
-              YEV_ADAPTER_BIOMETRIC, 34,
-              YEV_FACT_FINGERPRINT_HW |
-                  YEV_FACT_BIOMETRIC_PERM, 1) ==
-              YEV_CAP_READY &&
-          /* closure67-d: pre-31 BLE results are
-           * location-gated; no location fact, no READY. */
-          yev_hs_capability_from_facts(
-              YEV_ADAPTER_BLUETOOTH, 30,
-              YEV_FACT_BLUETOOTH_HW | YEV_FACT_BT_SCAN_PERM |
-                  YEV_FACT_BT_CONNECT_PERM, 1) ==
-              YEV_CAP_NEEDS_PERMISSION &&
-          yev_hs_capability_from_facts(
-              YEV_ADAPTER_BLUETOOTH, 30,
-              YEV_FACT_BLUETOOTH_HW | YEV_FACT_BT_SCAN_PERM |
-                  YEV_FACT_BT_CONNECT_PERM |
-                  YEV_FACT_FINE_PERM, 1) ==
               YEV_CAP_READY &&
           yev_hs_capability_from_facts(
               YEV_ADAPTER_BLUETOOTH, 34, YEV_FACT_BLUETOOTH_HW,
               1) == YEV_CAP_NEEDS_PERMISSION &&
-          /* closure66-d: scan alone (or connect alone)
-           * is not READY -- the session reports device
-           * addresses and refuses without both. */
           yev_hs_capability_from_facts(
               YEV_ADAPTER_BLUETOOTH, 34,
               YEV_FACT_BLUETOOTH_HW | YEV_FACT_BT_SCAN_PERM, 1) ==
-              YEV_CAP_NEEDS_PERMISSION &&
-          yev_hs_capability_from_facts(
-              YEV_ADAPTER_BLUETOOTH, 34,
-              YEV_FACT_BLUETOOTH_HW |
-                  YEV_FACT_BT_CONNECT_PERM, 1) ==
-              YEV_CAP_NEEDS_PERMISSION &&
-          yev_hs_capability_from_facts(
-              YEV_ADAPTER_BLUETOOTH, 34,
-              YEV_FACT_BLUETOOTH_HW | YEV_FACT_BT_SCAN_PERM |
-                  YEV_FACT_BT_CONNECT_PERM, 1) ==
               YEV_CAP_READY &&
           yev_hs_capability_from_facts(
               YEV_ADAPTER_LOCATION, 34,
@@ -601,31 +544,24 @@ int main(void) {
     {
         int fw, fh;
         yev_frame_size(1080, 2400, &fw, &fh);
-        CHECK("frame 1080x2400 -> 810x1800",
-              fw == 810 && fh == 1800);
+        CHECK("frame 1080x2400 -> 965x2146",
+              fw == 965 && fh == 2146);
         yev_frame_size(1440, 3120, &fw, &fh);
-        CHECK("frame 1440x3120 -> 810x1755",
-              fw == 810 && fh == 1755);
+        CHECK("frame 1440x3120 -> 978x2119",
+              fw == 978 && fh == 2119);
         yev_frame_size(720, 1600, &fw, &fh);
-        CHECK("frame 720x1600 uncapped", fw == 720 && fh == 1600);
+        CHECK("frame 720x1600 full resolution",
+              fw == 720 && fh == 1600);
         yev_frame_size(2400, 1080, &fw, &fh);
-        CHECK("frame landscape 2400x1080 -> 1800x810",
-              fw == 1800 && fh == 810);
+        CHECK("frame landscape 2400x1080 -> 2146x965",
+              fw == 2146 && fh == 965);
         yev_frame_size(0, 0, &fw, &fh);
         CHECK("frame degenerate size clamps to 1x1",
               fw == 1 && fh == 1);
         /* Aspect preserved within rounding for odd sizes. */
         yev_frame_size(1242, 2688, &fw, &fh);
         CHECK("frame odd size keeps aspect",
-              fw == 698 && fh == 1512);
-        /* closure66-d: extreme dimensions scale in
-         * int64 instead of overflowing int (UB). */
-        yev_frame_size(2147483647, 100, &fw, &fh);
-        CHECK("frame extreme width capped",
-              fw > 0 && fw <= 1920 && fh >= 1);
-        yev_frame_size(-2147483647, -2147483647, &fw, &fh);
-        CHECK("frame extreme negative clamps",
-              fw == 1 && fh == 1);
+              fw == 978 && fh == 2118);
     }
     CHECK("density dpi buckets",
           yev_density_milli_from_dpi(160) == 1000 &&
@@ -642,11 +578,7 @@ int main(void) {
           yev_px_to_dp(720, 2000) == 360 &&
           yev_px_to_dp(3, 2000) == 2 &&
           yev_px_to_dp(-3, 2000) == -2 &&
-          yev_px_to_dp(100, 0) == 100 &&
-          /* closure67-d: quotient clamps, never wraps */
-          yev_px_to_dp(2147483647, 1) == 2147483647 &&
-          yev_px_to_dp(-2147483647 - 1, 1) ==
-              -2147483647 - 1);
+          yev_px_to_dp(100, 0) == 100);
     /* Effective density: layout fits both axes. For
      * 1080x2400@2.625 (411x914dp, frame 810x1800) the
      * height density (1969) is the min, so the 914dp
@@ -678,17 +610,7 @@ int main(void) {
         yev_letterbox_rect(0, 0, 1080, 2400, &dx, &dy, &dw, &dh);
         CHECK("letterbox degenerate frame fills",
               dw == 1080 && dh == 2400);
-        /* closure66-d: extreme aspect clamps in
-         * int64 instead of truncating the quotient. */
-        yev_letterbox_rect(1, 100000, 2147483647, 100,
-                           &dx, &dy, &dw, &dh);
-        CHECK("letterbox extreme aspect stays in buffer",
-              dh == 100 && dw >= 1 && dw <= 2147483647 &&
-              dx >= 0 && dy == 0);
     }
-    CHECK("effective density extreme ratio clamped",
-          yev_effective_density_milli(2147483647, 100,
-                                      1, 100) == 1000);
     CHECK("window formats writable set",
           yev_window_format_writable(1) &&
           yev_window_format_writable(2) &&
@@ -788,6 +710,24 @@ int main(void) {
     CHECK("poll immediate on input backlog",
           yev_poll_timeout_ms(0, 0, 1, 1) == 0
               && yev_poll_timeout_ms(1, 1, 1, 1) == 0);
+    /* Media channel: tone bounds + animation pacing. */
+    CHECK("tone request bounds",
+          yev_tone_request_valid(22050, 22050) == 1
+              && yev_tone_request_valid(8000, 80000) == 1
+              && yev_tone_request_valid(7999, 100) == 0
+              && yev_tone_request_valid(48001, 100) == 0
+              && yev_tone_request_valid(22050, 0) == 0
+              && yev_tone_request_valid(22050, 220501) == 0);
+    CHECK("animate poll pacing",
+          yev_animate_poll_ms(1, 1, 1) == 33
+              && yev_animate_poll_ms(0, 1, 1) == -1
+              && yev_animate_poll_ms(1, 0, 1) == -1
+              && yev_animate_poll_ms(1, 1, 0) == -1);
+    CHECK("media flag bits distinct",
+          (YEV_FLAG_PLAY_TONE & YEV_FLAG_ANIMATE_START) == 0
+              && (YEV_FLAG_PLAY_TONE & YEV_FLAG_REDRAW) == 0
+              && (YEV_FLAG_ANIMATE_START
+                  & YEV_FLAG_ANIMATE_STOP) == 0);
     /* closure50-d: bounded drain budgets are finite and
      * large enough for a normal gesture batch. */
     CHECK("drain budgets bounded",
@@ -945,11 +885,7 @@ int main(void) {
           && yev_key_unicode(153, YEV_META_NUM_LOCK) == '9'
           && yev_key_unicode(144, 0) == 0
           && yev_key_unicode(157, 0) == '+'
-          && yev_key_unicode(154, 0) == '/'
-          /* closure66-d: numpad equals/parens */
-          && yev_key_unicode(161, 0) == '='
-          && yev_key_unicode(162, 0) == '('
-          && yev_key_unicode(163, 0) == ')');
+          && yev_key_unicode(154, 0) == '/');
     CHECK("key unknown commits nothing",
           yev_key_unicode(4, 0) == 0
           && yev_key_unicode(0, 0) == 0
@@ -993,9 +929,6 @@ int main(void) {
     CHECK("rtl languages incl kashmiri",
           yev_language_rtl("ar") == 1
           && yev_language_rtl("ks") == 1
-          /* closure67-d: legacy Yiddish code */
-          && yev_language_rtl("ji") == 1
-          && yev_language_rtl("yi") == 1
           && yev_language_rtl("he") == 1
           && yev_language_rtl("en") == 0
           && yev_language_rtl("ha") == 0

@@ -1,0 +1,112 @@
+// cat2: weather domain library (written in YEV, category sweep group2).
+// WMO weather-code names (Arabic/English, as returned by Open-Meteo),
+// precipitation/severity classes, simple alerts and forecast aggregates.
+// Fetching is the caller's job via std/api_client (no secret key needed
+// for Open-Meteo).
+
+fn cat2_weather_code_name_ar(code: Int) -> String {
+    if code == 0 { return "صافٍ"; }
+    if code == 1 { return "صافٍ غالبًا"; }
+    if code == 2 { return "غائم جزئيًا"; }
+    if code == 3 { return "غائم"; }
+    if code == 45 || code == 48 { return "ضباب"; }
+    if code == 51 || code == 53 || code == 55 { return "رذاذ"; }
+    if code == 56 || code == 57 { return "رذاذ متجمد"; }
+    if code == 61 { return "مطر خفيف"; }
+    if code == 63 { return "مطر"; }
+    if code == 65 { return "مطر غزير"; }
+    if code == 66 || code == 67 { return "مطر متجمد"; }
+    if code == 71 { return "ثلج خفيف"; }
+    if code == 73 { return "ثلج"; }
+    if code == 75 { return "ثلج كثيف"; }
+    if code == 77 { return "حبيبات ثلج"; }
+    if code == 80 || code == 81 { return "زخات مطر"; }
+    if code == 82 { return "زخات عنيفة"; }
+    if code == 85 || code == 86 { return "زخات ثلج"; }
+    if code == 95 { return "عاصفة رعدية"; }
+    if code == 96 || code == 99 { return "عاصفة رعدية مع بَرَد"; }
+    return "غير معروف";
+}
+fn cat2_weather_code_is_precip(code: Int) -> Bool {
+    return (code >= 51 && code <= 67) || (code >= 71 && code <= 77)
+        || (code >= 80 && code <= 82) || (code >= 85 && code <= 86)
+        || code >= 95;
+}
+// 0 calm, 1 noticeable, 2 severe, 3 dangerous.
+fn cat2_weather_code_severity(code: Int) -> Int {
+    if code == 65 || code == 75 || code == 82 || code == 95 {
+        return 2;
+    }
+    if code == 96 || code == 99 { return 3; }
+    if cat2_weather_code_is_precip(code) || code == 45 || code == 48 {
+        return 1;
+    }
+    return 0;
+}
+fn cat2_weather_alert_ar(temp_c: Float, wind_kmh: Float,
+        code: Int) -> String {
+    if cat2_weather_code_severity(code) >= 3 {
+        return "تنبيه: عاصفة خطيرة";
+    }
+    if temp_c >= 42.0 { return "تنبيه: موجة حر شديدة"; }
+    if temp_c <= 0.0 { return "تنبيه: صقيع"; }
+    if wind_kmh >= 60.0 { return "تنبيه: رياح قوية"; }
+    if cat2_weather_code_severity(code) == 2 {
+        return "تنبيه: طقس سيئ";
+    }
+    return "";
+}
+// Rough feels-like: wind cools, humidity (0..100) warms. Documented
+// approximation for display, not a meteorological index.
+fn cat2_weather_feels_like_c(temp_c: Float, wind_kmh: Float,
+        humidity_pct: Float) -> Float {
+    var feels = temp_c;
+    if temp_c < 20.0 {
+        feels = feels - wind_kmh * 0.08;
+    }
+    if temp_c > 26.0 {
+        feels = feels + (humidity_pct - 50.0) * 0.04;
+    }
+    return feels;
+}
+fn cat2_weather_min(values: &List<Float>) -> Float {
+    if values.len() == 0 { return 0.0; }
+    var best = values[0];
+    var i = 1;
+    while i < values.len() {
+        if values[i] < best { best = values[i]; }
+        i = i + 1;
+    }
+    return best;
+}
+fn cat2_weather_max(values: &List<Float>) -> Float {
+    if values.len() == 0 { return 0.0; }
+    var best = values[0];
+    var i = 1;
+    while i < values.len() {
+        if values[i] > best { best = values[i]; }
+        i = i + 1;
+    }
+    return best;
+}
+fn cat2_weather_avg(values: &List<Float>) -> Float {
+    if values.len() == 0 { return 0.0; }
+    var sum = 0.0;
+    var i = 0;
+    while i < values.len() {
+        sum = sum + values[i];
+        i = i + 1;
+    }
+    return sum / toFloat(values.len());
+}
+fn cat2_weather_precip_days(codes: &List<Int>) -> Int {
+    var count = 0;
+    var i = 0;
+    while i < codes.len() {
+        if cat2_weather_code_is_precip(codes[i]) {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}

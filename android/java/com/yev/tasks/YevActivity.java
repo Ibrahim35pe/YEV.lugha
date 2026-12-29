@@ -14,7 +14,20 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
+import android.graphics.Color;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.Editable;
+import android.text.InputType;
+import android.text.TextWatcher;
+import android.view.KeyEvent;
 import android.view.SurfaceView;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputConnectionWrapper;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
@@ -142,6 +155,21 @@ public class YevActivity extends NativeActivity {
     // (forced fresh on create/resume/config-change).
     private int cachedOsBits;
     private long cachedOsBitsAtMs = -1;
+    // IME editor bridge: NativeActivity has no
+    // InputConnection, so ANativeActivity_showSoftInput
+    // had no editor to attach to and the keyboard never
+    // appeared (and Arabic commit text could not reach
+    // native code at all). A real 1x1 transparent EditText
+    // owns the IME composing region; its changes are
+    // diffed (YevImeDiff) and forwarded as delete+insert
+    // deltas. The visible field stays the YEV-drawn one.
+    private EditText imeEditor;
+    private String imeLastSent = "";
+    private boolean imeSyncing;
+    private final Handler mainHandler =
+        new Handler(Looper.getMainLooper());
+    private Runnable pendingInsetsPush;
+    private int lastImeBottomPx;
 
     // ---- native entry points (yev_android_bridge.c) ----
     private native void nativeWarmIntent(String uri,
@@ -159,6 +187,23 @@ public class YevActivity extends NativeActivity {
                                             int androidAction,
                                             String arg);
     private native String nativeExportText();
+    private native void nativeTextDelta(int deleteCodepoints,
+                                        String insert);
+    // Embedded media state (YevMedia -> bridge -> YEV).
+    native void nativeMediaEvent(int id, int state,
+                                 int positionMs,
+                                 int durationMs);
+    private YevMedia media;
+
+    // Called from native code on YEV_FLAG_MEDIA with the
+    // queued std/media_player.yev commands.
+    public void yevMediaCommand(String commands) {
+        if (media == null) {
+            media = new YevMedia(this);
+        }
+        media.command(commands);
+    }
+    private native void nativeImeKey(int code);
 
     // Crash self-report (closure43): the user cannot read
     // logcat. An uncaught Java exception is recorded in the
@@ -236,6 +281,7 @@ public class YevActivity extends NativeActivity {
         installCrashReporter();
         super.onCreate(savedInstanceState);
         installEdgeToEdge();
+        installImeEditor();
         installAccessibilityHost();
         installInsetsListener();
         pushOsSettings(true);
@@ -261,6 +307,10 @@ public class YevActivity extends NativeActivity {
     @Override
     protected void onDestroy() {
         destroyed = true;
+        if (media != null) {
+            media.releaseAll();
+            media = null;
+        }
         super.onDestroy();
     }
 
@@ -268,6 +318,14 @@ public class YevActivity extends NativeActivity {
     public void onConfigurationChanged(Configuration config) {
         super.onConfigurationChanged(config);
         pushOsSettings(true);
+    }
+
+    @Override
+    protected void onPause() {
+        if (media != null) {
+            media.onPause();
+        }
+        super.onPause();
     }
 
     @Override
@@ -330,6 +388,220 @@ public class YevActivity extends NativeActivity {
         } else if (requestCode == REQUEST_EXPORT) {
             handleExportResult(resultCode, data);
         }
+    }
+
+    // ---- IME editor bridge ----
+
+    private void installImeEditor() {
+        EditText editor = new EditText(this) {
+            @Override
+            public InputConnection onCreateInputConnection(
+                    EditorInfo outAttrs) {
+                InputConnection base =
+                    super.onCreateInputConnection(outAttrs);
+                if (base == null) {
+                    return null;
+                }
+                return new InputConnectionWrapper(base,
+                                                  true) {
+                    @Override
+                    public boolean deleteSurroundingText(
+                            int beforeLength,
+                            int afterLength) {
+                        // Editor empty but the YEV draft
+                        // is not: backspace must delete in
+                        // YEV, not vanish into the empty
+                        // editor.
+                        if (beforeLength > 0
+                                && getText().length() == 0) {
+                            nativeTextDelta(beforeLength,
+                                            "");
+                            return true;
+                        }
+                        return super.deleteSurroundingText(
+                            beforeLength, afterLength);
+                    }
+
+                    @Override
+                    public boolean sendKeyEvent(
+                            KeyEvent event) {
+                        if (event.getAction()
+                                == KeyEvent.ACTION_DOWN
+                                && event.getKeyCode()
+                                    == KeyEvent.KEYCODE_DEL
+                                && getText().length() == 0) {
+                            nativeTextDelta(1, "");
+                            return true;
+                        }
+                        if (event.getAction()
+                                == KeyEvent.ACTION_DOWN
+                                && (event.getKeyCode()
+                                        == KeyEvent
+                                            .KEYCODE_ENTER
+                                    || event.getKeyCode()
+                                        == KeyEvent
+                                            .KEYCODE_NUMPAD_ENTER)) {
+                            nativeImeKey(66);
+                            return true;
+                        }
+                        return super.sendKeyEvent(event);
+                    }
+                };
+            }
+
+            @Override
+            protected void onSelectionChanged(int selStart,
+                                              int selEnd) {
+                super.onSelectionChanged(selStart, selEnd);
+                // The YEV draft model appends at the end;
+                // keep the editor cursor there so deltas
+                // always apply at the same place.
+                int len = getText().length();
+                if (selStart != len || selEnd != len) {
+                    setSelection(len);
+                }
+            }
+        };
+        editor.setLayoutParams(new FrameLayout.LayoutParams(
+            1, 1));
+        editor.setAlpha(0.0f);
+        editor.setBackgroundColor(Color.TRANSPARENT);
+        editor.setTextColor(Color.TRANSPARENT);
+        editor.setCursorVisible(false);
+        editor.setFocusable(true);
+        editor.setFocusableInTouchMode(true);
+        editor.setClickable(false);
+        editor.setLongClickable(false);
+        editor.setImportantForAccessibility(
+            View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        editor.setInputType(InputType.TYPE_CLASS_TEXT
+            | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        editor.setImeOptions(EditorInfo.IME_ACTION_DONE
+            | EditorInfo.IME_FLAG_NO_EXTRACT_UI
+            | EditorInfo.IME_FLAG_NO_FULLSCREEN);
+        editor.setOnEditorActionListener(
+            new android.widget.TextView
+                .OnEditorActionListener() {
+                @Override
+                public boolean onEditorAction(
+                        android.widget.TextView view,
+                        int actionId, KeyEvent event) {
+                    if (actionId
+                            == EditorInfo.IME_ACTION_DONE) {
+                        nativeImeKey(66);
+                        return true;
+                    }
+                    return false;
+                }
+            });
+        editor.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s,
+                                          int start,
+                                          int count,
+                                          int after) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s,
+                                      int start, int before,
+                                      int count) {
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                if (imeSyncing || destroyed) {
+                    return;
+                }
+                String now = s.toString();
+                int[] d = YevImeDiff.diff(imeLastSent, now);
+                imeLastSent = now;
+                String insert = now.substring(d[1], d[2]);
+                if (d[0] > 0 || insert.length() > 0) {
+                    nativeTextDelta(d[0], insert);
+                }
+            }
+        });
+        imeEditor = editor;
+        addContentView(editor,
+                       new FrameLayout.LayoutParams(1, 1));
+    }
+
+    // Called from native code (any thread) on
+    // YEV_FLAG_SHOW_KEYBOARD.
+    public void yevShowKeyboard() {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (destroyed || imeEditor == null) {
+                    return;
+                }
+                imeEditor.requestFocus();
+                InputMethodManager imm =
+                    (InputMethodManager) getSystemService(
+                        Context.INPUT_METHOD_SERVICE);
+                if (imm == null) {
+                    return;
+                }
+                boolean shown = imm.showSoftInput(
+                    imeEditor,
+                    InputMethodManager.SHOW_IMPLICIT);
+                if (!shown) {
+                    // Window focus may not have settled on
+                    // the first tap; retry once shortly.
+                    imeEditor.postDelayed(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (destroyed) {
+                                return;
+                            }
+                            imeEditor.requestFocus();
+                            InputMethodManager retry =
+                                (InputMethodManager)
+                                    getSystemService(
+                                        Context
+                                            .INPUT_METHOD_SERVICE);
+                            if (retry != null) {
+                                retry.showSoftInput(
+                                    imeEditor,
+                                    InputMethodManager
+                                        .SHOW_IMPLICIT);
+                            }
+                        }
+                    }, 80);
+                }
+            }
+        });
+    }
+
+    // Called from native code (any thread) on
+    // YEV_FLAG_HIDE_KEYBOARD.
+    public void yevHideKeyboard() {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (imeEditor == null) {
+                    return;
+                }
+                InputMethodManager imm =
+                    (InputMethodManager) getSystemService(
+                        Context.INPUT_METHOD_SERVICE);
+                if (imm != null) {
+                    imm.hideSoftInputFromWindow(
+                        imeEditor.getWindowToken(), 0);
+                }
+                imeEditor.clearFocus();
+                // Next field starts from an empty editor;
+                // the YEV draft keeps its text and typing
+                // appends to it (backspace on the empty
+                // editor deletes in YEV, see the input
+                // connection wrapper).
+                imeSyncing = true;
+                imeEditor.setText("");
+                imeLastSent = "";
+                imeSyncing = false;
+            }
+        });
     }
 
     // ---- intent forwarding ----
@@ -458,17 +730,8 @@ public class YevActivity extends NativeActivity {
                     : getWindow().getDecorView();
                 try {
                     host.announceForAccessibility(text);
-                } catch (RuntimeException e) {
-                    // Accessibility off (IllegalState), or
-                    // closure68-d: the capped text is
-                    // still 512K chars -- over 1 MiB
-                    // parcelled UTF-16, past the binder
-                    // transaction limit -- so the a11y IPC
-                    // itself throws
-                    // TransactionTooLargeException. Only
-                    // IllegalState was caught, so a huge
-                    // announcement crashed the app on the
-                    // main thread instead of going unsaid.
+                } catch (IllegalStateException e) {
+                    // Accessibility off: announcement is moot.
                 }
             }
         });
@@ -870,25 +1133,6 @@ public class YevActivity extends NativeActivity {
             deliverFileResult(2, OUTCOME_NOT_FOUND, "");
             return;
         }
-        // closure68-d: encode BEFORE opening the
-        // destination. closure52-d moved the text fetch
-        // ahead of the truncating open, but getBytes
-        // still ran after it: an export large enough to
-        // OOM the encode left the user's chosen file
-        // emptied and then reported TOO_BIG -- the
-        // previous export was destroyed by a failure
-        // that touched nothing yet. Encoding first
-        // keeps the old file intact on that path.
-        byte[] bytes;
-        try {
-            bytes = text.getBytes("UTF-8");
-        } catch (OutOfMemoryError e) {
-            deliverFileResult(2, OUTCOME_TOO_BIG, "");
-            return;
-        } catch (java.io.UnsupportedEncodingException e) {
-            deliverFileResult(2, OUTCOME_NOT_FOUND, "");
-            return;
-        }
         OutputStream out = null;
         int outcome = OUTCOME_OK;
         try {
@@ -898,7 +1142,7 @@ public class YevActivity extends NativeActivity {
                 deliverFileResult(2, OUTCOME_NOT_FOUND, "");
                 return;
             }
-            out.write(bytes);
+            out.write(text.getBytes("UTF-8"));
             out.flush();
         } catch (SecurityException e) {
             outcome = OUTCOME_GRANT_DENIED;
@@ -908,10 +1152,10 @@ public class YevActivity extends NativeActivity {
             // TOO_BIG; same failure, same name.
             outcome = OUTCOME_TOO_BIG;
         } catch (IOException | RuntimeException e) {
-            // closure58-d: a huge export can OOM; name it
-            // instead of killing the process mid-export.
-            // (closure68-d moved the encode itself ahead
-            // of the truncating open, above.)
+            // closure58-d: getBytes on a huge export can
+            // OOM; name it instead of killing the process
+            // mid-export (the destination may already be
+            // truncated, but the app survives to say so).
             outcome = OUTCOME_NOT_FOUND;
         } finally {
             if (out != null) {
@@ -975,7 +1219,53 @@ public class YevActivity extends NativeActivity {
                             lastInsetT = safe.top;
                             lastInsetR = safe.right;
                             lastInsetB = safe.bottom;
-                            pushOsSettings(false);
+                            // Keyboard animation dispatches
+                            // insets every frame; pushing
+                            // each one re-entered native
+                            // code and redrew the whole
+                            // frame per animation step --
+                            // the typing lag. Coalesce IME
+                            // inset changes and push once
+                            // when they settle; the final
+                            // layout is identical.
+                            int imeBottom = insets.getInsets(
+                                WindowInsets.Type.ime())
+                                .bottom;
+                            if (imeBottom > 0
+                                    && imeBottom
+                                        != lastImeBottomPx) {
+                                lastImeBottomPx = imeBottom;
+                                if (pendingInsetsPush
+                                        != null) {
+                                    mainHandler
+                                        .removeCallbacks(
+                                            pendingInsetsPush);
+                                }
+                                pendingInsetsPush =
+                                    new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            pendingInsetsPush =
+                                                null;
+                                            if (!destroyed) {
+                                                pushOsSettings(
+                                                    false);
+                                            }
+                                        }
+                                    };
+                                mainHandler.postDelayed(
+                                    pendingInsetsPush, 120);
+                            } else {
+                                lastImeBottomPx = imeBottom;
+                                if (pendingInsetsPush
+                                        != null) {
+                                    mainHandler
+                                        .removeCallbacks(
+                                            pendingInsetsPush);
+                                    pendingInsetsPush = null;
+                                }
+                                pushOsSettings(false);
+                            }
                             return insets;
                         }
                         lastInsetL = insets
@@ -1008,27 +1298,13 @@ public class YevActivity extends NativeActivity {
                 });
     }
 
-    // closure69-d: ONE density source. The bridge seeds
-    // layout dp from AConfiguration densityDpi; this shim
-    // converted insets/a11y bounds with DisplayMetrics
-    // .density, which can differ after a display-size
-    // change, so insets landed in a different dp space
-    // than the layout they inset. Configuration
-    // .densityDpi is the same fact the bridge reads.
-    private float density() {
-        int dpi = getResources().getConfiguration()
-            .densityDpi;
-        if (dpi > 0 && dpi != Configuration
-                .DENSITY_DPI_UNDEFINED) {
-            return dpi / 160.0f;
-        }
+    private int pxToDp(int px) {
         float density = getResources().getDisplayMetrics()
             .density;
-        return density > 0 ? density : 1.0f;
-    }
-
-    private int pxToDp(int px) {
-        return Math.round(px / density());
+        if (density <= 0) {
+            density = 1.0f;
+        }
+        return Math.round(px / density);
     }
 
     private void pushOsSettings(boolean forceBits) {
@@ -1451,7 +1727,11 @@ public class YevActivity extends NativeActivity {
                     node.children.size(), 1, false));
         }
         // Bounds: YEV dp -> screen px via density + host offset.
-        float density = density();
+        float density = getResources().getDisplayMetrics()
+            .density;
+        if (density <= 0) {
+            density = 1.0f;
+        }
         int left = Math.round(node.x * density);
         int top = Math.round(node.y * density);
         int right = Math.round((node.x + node.w) * density);

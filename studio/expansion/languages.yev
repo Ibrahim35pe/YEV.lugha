@@ -1,0 +1,132 @@
+// لوحة لغات: ترسم تحية وعددًا وشهرًا بـ18 لغة بمحرك
+// نص YEV نفسه (std/gfx.yev + std/localization.yev)
+// وتطبع حالة كل لغة: حروف مفقودة، اتجاه، تنسيق عدد.
+import "../../std/gfx.yev";
+import "../../std/localization.yev";
+
+fn missing(text: &String) -> Int {
+    let cps = gfx_utf8_decode(text);
+    var miss = 0;
+    var i = 0;
+    while i < cps.len() {
+        if cps[i] > 32 && gfx_font_meta(cps[i]).len() == 0 {
+            miss = miss + 1;
+        }
+        i = i + 1;
+    }
+    return miss;
+}
+
+fn row(canvas: &mut GfxCanvas, y: Int, code: &String,
+       name: &String, greeting: &String,
+       accent: Int) -> Unit {
+    gfx_fill_rounded_rect(canvas, 24, y, 852, 52, 14,
+                          gfx_rgb(27, 38, 76), 255);
+    canvas.fill_rect(24, y + 8, 8, 36, accent);
+    let label = code + " " + name;
+    let _a = gfx_draw_text_milli_weighted(
+        canvas, 48, y + 14, &label,
+        gfx_rgb(180, 198, 232), 1700, 600);
+    let sample = greeting + "  •  "
+        + loc_format_int(code, 1234567) + "  •  "
+        + loc_month_name(code, 1);
+    let w = gfx_measure_text_milli_weighted(
+        &sample, 1900, 600);
+    var x = 852 - w;
+    if x < 250 { x = 250; }
+    let _b = gfx_draw_text_milli_weighted(
+        canvas, x, y + 12, &sample,
+        gfx_rgb(255, 250, 245), 1900, 600);
+    let miss = missing(greeting);
+    let status = if miss == 0 { "FULL" } else { "MISSING-GLYPHS" };
+    println(code + " " + name + " status=" + status
+        + " missing=" + to_string(miss)
+        + " dir=" + to_string(loc_direction(code))
+        + " num=" + loc_format_int(code, 1234567)
+        + " month=" + loc_month_name(code, 1)
+        + " plural2=" + to_string(
+            loc_plural_category(code, 2))
+        + " supported=" + to_string(
+            loc_is_supported(code)));
+}
+
+fn main() -> Int {
+    var canvas = gfx_canvas_new(900, 1160,
+                                gfx_rgb(11, 18, 38));
+    let _t = gfx_draw_text_milli_weighted(
+        &mut canvas, 24, 18,
+        &"YEV — 18 languages / لغات الواجهة",
+        gfx_rgb(255, 255, 255), 2600, 700);
+    var y = 70;
+    row(&mut canvas, y, &"ar-EG", &"Arabic",
+        &"مرحبًا بك في التطبيق", gfx_rgb(5, 196, 140));
+    y = y + 60;
+    row(&mut canvas, y, &"en-US", &"English",
+        &"Welcome to the app", gfx_rgb(59, 130, 246));
+    y = y + 60;
+    row(&mut canvas, y, &"fr-FR", &"French",
+        &"Bienvenue dans l'application",
+        gfx_rgb(124, 58, 237));
+    y = y + 60;
+    row(&mut canvas, y, &"es-ES", &"Spanish",
+        &"Bienvenido a la aplicación",
+        gfx_rgb(249, 115, 22));
+    y = y + 60;
+    row(&mut canvas, y, &"de-DE", &"German",
+        &"Willkommen in der Anwendung ß",
+        gfx_rgb(234, 179, 8));
+    y = y + 60;
+    row(&mut canvas, y, &"pt-BR", &"Portuguese",
+        &"Bem-vindo ao aplicativo çãõ",
+        gfx_rgb(34, 197, 94));
+    y = y + 60;
+    row(&mut canvas, y, &"it-IT", &"Italian",
+        &"Benvenuto nell'applicazione",
+        gfx_rgb(20, 184, 166));
+    y = y + 60;
+    row(&mut canvas, y, &"tr-TR", &"Turkish",
+        &"Uygulamaya hoş geldiniz ğşıİ",
+        gfx_rgb(225, 29, 72));
+    y = y + 60;
+    row(&mut canvas, y, &"ru-RU", &"Russian",
+        &"Добро пожаловать в приложение",
+        gfx_rgb(99, 102, 241));
+    y = y + 60;
+    row(&mut canvas, y, &"el-GR", &"Greek",
+        &"Καλώς ήρθατε στην εφαρμογή",
+        gfx_rgb(14, 165, 233));
+    y = y + 60;
+    row(&mut canvas, y, &"he-IL", &"Hebrew",
+        &"ברוכים הבאים לאפליקציה",
+        gfx_rgb(56, 189, 248));
+    y = y + 60;
+    row(&mut canvas, y, &"fa-IR", &"Persian",
+        &"به برنامه خوش آمدید پچگژ",
+        gfx_rgb(132, 204, 22));
+    y = y + 60;
+    row(&mut canvas, y, &"ur-PK", &"Urdu",
+        &"ایپ میں خوش آمدید ےھٹڈڑ",
+        gfx_rgb(16, 185, 129));
+    y = y + 60;
+    row(&mut canvas, y, &"hi-IN", &"Hindi",
+        &"ऐप में आपका स्वागत है",
+        gfx_rgb(251, 146, 60));
+    y = y + 60;
+    row(&mut canvas, y, &"zh-CN", &"Chinese",
+        &"欢迎使用该应用", gfx_rgb(239, 68, 68));
+    y = y + 60;
+    row(&mut canvas, y, &"ja-JP", &"Japanese",
+        &"アプリへようこそ", gfx_rgb(236, 72, 153));
+    y = y + 60;
+    row(&mut canvas, y, &"ko-KR", &"Korean",
+        &"앱에 오신 것을 환영합니다",
+        gfx_rgb(168, 85, 247));
+    y = y + 60;
+    row(&mut canvas, y, &"th-TH", &"Thai",
+        &"ยินดีต้อนรับสู่แอป", gfx_rgb(245, 158, 11));
+    let ok = gfx_save_ppm(
+        &canvas,
+        &"/home/hatch/workspace/yev-studio-apk/screens-expansion/languages.ppm");
+    println("saved=" + to_string(ok));
+    return 0;
+}

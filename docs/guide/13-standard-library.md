@@ -1,6 +1,6 @@
 # The standard library
 
-The standard library is 98 units in `std/`, every one written in
+The standard library is 131 units in `std/`, every one written in
 YEV itself — from `core`, `text`, `collections`, `math`, `time`
 (with the full embedded IANA database, 498 zones) and
 `localization` (105 locales) to TLS 1.2/1.3, HTTP/2, QUIC, DNS,

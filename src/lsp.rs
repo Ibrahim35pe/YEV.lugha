@@ -129,6 +129,7 @@ impl Json {
 struct JsonParser<'a> {
     chars: Vec<char>,
     pos: usize,
+    depth: usize,
     _marker: std::marker::PhantomData<&'a ()>,
 }
 
@@ -137,6 +138,7 @@ impl JsonParser<'_> {
         let mut p = JsonParser {
             chars: text.chars().collect(),
             pos: 0,
+            depth: 0,
             _marker: std::marker::PhantomData,
         };
         let value = p.value()?;
@@ -175,6 +177,15 @@ impl JsonParser<'_> {
         Some(())
     }
     fn value(&mut self) -> Option<Json> {
+        if self.depth >= 64 {
+            return None;
+        }
+        self.depth += 1;
+        let result = self.value_inner();
+        self.depth -= 1;
+        result
+    }
+    fn value_inner(&mut self) -> Option<Json> {
         match self.peek()? {
             '{' => {
                 self.pos += 1;
@@ -840,7 +851,7 @@ const BUILTINS: &[&str] = &[
     "io_fsync_fd",
     "io_ftruncate",
     "io_thread_id",
-    "io_process_run",
+    "proc_run",
     "fsync_file",
     "fsync_dir",
     "list_dir",
@@ -941,6 +952,9 @@ pub fn run() -> std::process::ExitCode {
                 }
                 Ok(_) => {}
                 Err(_) => return std::process::ExitCode::from(1),
+            }
+            if line.len() > 8192 {
+                return std::process::ExitCode::from(1);
             }
             let line = line.trim();
             if line.is_empty() {
@@ -3552,6 +3566,32 @@ fn scan_literal(source: &str, span: Span) -> String {
         out.push('f');
         i += 1;
     }
+    // Raw string r"..." / r#"..."#: no escapes, ends at a
+    // quote followed by the same number of '#'.
+    if chars.get(i) == Some(&'r') {
+        let mut hashes = 0usize;
+        while chars.get(i + 1 + hashes) == Some(&'#') {
+            hashes += 1;
+        }
+        if chars.get(i + 1 + hashes) == Some(&'"') {
+            for _ in 0..hashes + 2 {
+                out.push(chars[i]);
+                i += 1;
+            }
+            while i < chars.len() {
+                let c = chars[i];
+                out.push(c);
+                i += 1;
+                if c == '"'
+                    && (0..hashes).all(|k| chars.get(i + k) == Some(&'#'))
+                {
+                    out.extend(std::iter::repeat_n('#', hashes));
+                    break;
+                }
+            }
+            return out;
+        }
+    }
     if chars.get(i) != Some(&'"') {
         return out;
     }
@@ -5755,8 +5795,8 @@ const BUILTIN_SIGS: &[(&str, &str)] = &[
     ),
     ("io_thread_id", "fn io_thread_id() -> Int"),
     (
-        "io_process_run",
-        "fn io_process_run(program: String, args: List<String>, stdin_text: String, env_entries: List<String>, cwd: String, timeout_ms: Int, max_output: Int, flags: Int) -> Result<List<String>, Int>",
+        "proc_run",
+        "fn proc_run(argv: List<String>, stdin: String, timeout_ms: Int, cwd: String, extra_env: List<String>) -> Result<List<String>, Int>",
     ),
     ("fsync_file", "fn fsync_file(path: String) -> Bool"),
     ("fsync_dir", "fn fsync_dir(path: String) -> Bool"),
@@ -5992,7 +6032,8 @@ fn builtin_methods(type_name: &str) -> &'static [&'static str] {
             "is_empty",
         ],
         "List" => &[
-            "push", "pop", "get", "remove", "insert", "clear", "resize", "contains", "is_empty",
+            "push", "pop", "get", "remove", "insert", "clear", "resize", "copy", "fill_range",
+            "contains", "is_empty",
             "len",
         ],
         "Task" => &["join"],

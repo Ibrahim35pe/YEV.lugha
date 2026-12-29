@@ -31,8 +31,52 @@ enum {
     YEV_FLAG_EXPORT_FILE = 512,
     YEV_FLAG_SECURE_BACKUP = 1024,
     YEV_FLAG_SECURE_RESTORE = 2048,
-    YEV_FLAG_SENSORS_CHANGED = 4096
+    YEV_FLAG_SENSORS_CHANGED = 4096,
+    /* Media channel (std/image.yev, std/sound.yev,
+     * std/video_frames.yev): PLAY_TONE asks the bridge to
+     * pull PCM16 samples from the app's optional
+     * yev_android_tone_samples/rate functions (weak
+     * symbols; apps without them ignore the flag) and
+     * play them through AudioTrack. ANIMATE_START/STOP
+     * switch the bridge frame loop to ~30 fps redraws
+     * while foregrounded, which is how a YEV app shows
+     * real moving video frames; the app advances its
+     * own timeline inside yev_android_frame. */
+    YEV_FLAG_PLAY_TONE = 8192,
+    YEV_FLAG_ANIMATE_START = 16384,
+    YEV_FLAG_ANIMATE_STOP = 32768,
+    /* Embedded media (std/media_player.yev): the app
+     * queues player commands (open/play/pause/seek/
+     * volume/fullscreen/close for a real video, audio
+     * or image from URL/file/content/asset); the bridge
+     * pulls them via the optional weak
+     * yev_android_media_command and forwards them to
+     * the shim overlay, which decodes with the phone
+     * codec (MediaPlayer) exactly as other languages'
+     * video widgets do. State/position/duration flow
+     * back through yev_android_media_event. */
+    YEV_FLAG_MEDIA = 65536
 };
+
+/* A tone request is playable only inside sane bounds:
+ * a real sample rate and at most ten seconds of PCM, so
+ * a buggy app cannot allocate an unbounded AudioTrack. */
+static inline int yev_tone_request_valid(int64_t rate,
+                                         int64_t count) {
+    if (rate < 8000 || rate > 48000) return 0;
+    if (count <= 0 || count > rate * 10) return 0;
+    return 1;
+}
+/* Frame-loop pacing while animating: ~30 fps, and only
+ * with a window in the foreground (background animation
+ * would burn battery for frames nobody sees). Returns
+ * the poll timeout, or -1 when animation must not run. */
+static inline int yev_animate_poll_ms(int animate,
+                                      int has_window,
+                                      int foreground) {
+    if (!animate || !has_window || !foreground) return -1;
+    return 33;
+}
 
 /* ---- OS-settings bits (yev_android_os_settings) ----
  * Mirror YevActivity OS_* and yev_tasks.yev YEV_OS_*.
@@ -167,14 +211,9 @@ static inline const char* yev_sens_permission(int std_type) {
  * itself allows (min_delay_us from ASensor_getMinDelay). */
 static inline int yev_sens_period_us(int period_ms,
                                      int min_delay_us) {
-    /* closure66-d: period_ms * 1000 overflowed int
-     * (UB) for a period above ~24 days in ms, before
-     * the clamp below could run. Clamp in ms first;
-     * the result is unchanged for every real period. */
-    int us;
-    if (period_ms <= 1) us = 1000;     /* never above 1 kHz */
-    else if (period_ms >= 1000) us = 1000000;
-    else us = period_ms * 1000;        /* never below 1 Hz */
+    int us = period_ms * 1000;
+    if (us < 1000) us = 1000;          /* never above 1 kHz */
+    if (us > 1000000) us = 1000000;    /* never below 1 Hz */
     if (min_delay_us > us) us = min_delay_us;
     return us;
 }
@@ -417,16 +456,6 @@ static inline int yev_key_unicode(int keycode, int meta) {
         return (meta & YEV_META_NUM_LOCK) ? '.' : 0;
     case 159:                               /* NUMPAD_COMMA */
         return (meta & YEV_META_NUM_LOCK) ? ',' : 0;
-    /* closure66-d: the numpad equals/paren keys
-     * (161-163, android/keycodes.h) were the last
-     * printable hardware keys mapped nowhere: dead
-     * on every numpad that has them, like the
-     * closure61-d punctuation before them. They are
-     * not Num-Lock gated (KeyEvent.getUnicodeChar
-     * returns them either way, like NUMPAD_ADD). */
-    case 161: return '=';                   /* NUMPAD_EQUALS */
-    case 162: return '(';            /* NUMPAD_LEFT_PAREN */
-    case 163: return ')';           /* NUMPAD_RIGHT_PAREN */
     default: return 0;
     }
 }
@@ -516,11 +545,6 @@ static inline int yev_language_rtl(const char* language) {
            (a == 'u' && b == 'g') || /* Uyghur */
            (a == 'd' && b == 'v') || /* Divehi */
            (a == 'y' && b == 'i') || /* Yiddish */
-           /* closure67-d: Android's Java locale still
-            * reports the legacy code "ji" for Yiddish
-            * (like "iw" for Hebrew above, which was
-            * handled); "ji" laid out LTR. */
-           (a == 'j' && b == 'i') || /* Yiddish, legacy */
            (a == 'k' && b == 's');   /* Kashmiri */
 }
 
@@ -892,20 +916,11 @@ static inline int yev_adapter_capability(int adapter, int sdk,
     if (sdk < min_sdk) return YEV_CAP_UNSUPPORTED_SDK;
     if (!has_hardware) return YEV_CAP_NO_HARDWARE;
     if (!os_enabled) return YEV_CAP_OS_DISABLED;
-    if (adapter == YEV_ADAPTER_AUDIO_PLAYBACK) {
-        return YEV_CAP_READY; /* no permission, ever */
+    if (adapter == YEV_ADAPTER_BIOMETRIC ||
+        adapter == YEV_ADAPTER_AUDIO_PLAYBACK ||
+        adapter == YEV_ADAPTER_NFC) {
+        return YEV_CAP_READY; /* no runtime permission */
     }
-    /* closure67-d: biometric and NFC have no *runtime*
-     * permission, but they do have a manifest one
-     * (USE_BIOMETRIC / NFC, install-time). Capability
-     * returned READY for every perm_state, so an app
-     * that never declared either was told the session
-     * was ready and then refused by the framework
-     * (enableReaderMode / authenticate throw
-     * SecurityException) -- the closure66-d Bluetooth
-     * truth class. A declared install-time grant reads
-     * GRANTED from checkSelfPermission, so requiring
-     * it changes nothing for a correctly declared app. */
     switch (perm_state) {
     case YEV_PERM_GRANTED: return YEV_CAP_READY;
     case YEV_PERM_LIMITED: return YEV_CAP_LIMITED_READY;
@@ -1129,13 +1144,7 @@ enum {
     YEV_FACT_BLUETOOTH_HW = 2048,
     YEV_FACT_NFC_HW = 4096,
     YEV_FACT_BT_SCAN_PERM = 8192,
-    YEV_FACT_BT_CONNECT_PERM = 16384,
-    /* closure67-d: install-time permission facts for
-     * the two adapters whose capability used to assume
-     * the grant (see yev_adapter_capability). New bits
-     * only; older YEV apps ignore them. */
-    YEV_FACT_BIOMETRIC_PERM = 32768,
-    YEV_FACT_NFC_PERM = 65536
+    YEV_FACT_BT_CONNECT_PERM = 16384
 };
 
 /* ---- wave 12: hot reload decision layer ---- */
@@ -1280,9 +1289,7 @@ static inline int yev_gpu_quality_step(int quality, int max_quality,
     }
     if (quality < max_quality && thermal == 0 &&
         !battery_saver && frames_since_change >= 240 &&
-        /* closure66-d: ema_frame_us * 5 overflowed
-         * int for a pathological frame time. */
-        (int64_t)ema_frame_us * 5 < (int64_t)budget * 3) {
+        ema_frame_us * 5 < budget * 3) {
         return 1;
     }
     return 0;
@@ -1667,42 +1674,19 @@ static inline int yev_hs_capability_from_facts(int kind,
     case YEV_ADAPTER_BIOMETRIC:
         has_hw = (facts & (YEV_FACT_FINGERPRINT_HW |
                            YEV_FACT_FACE_HW)) != 0;
-        /* closure67-d: was unconditionally GRANTED. */
-        if (facts & YEV_FACT_BIOMETRIC_PERM)
-            perm = YEV_PERM_GRANTED;
+        perm = YEV_PERM_GRANTED;
         break;
     case YEV_ADAPTER_AUDIO_PLAYBACK:
         has_hw = 1; perm = YEV_PERM_GRANTED; break;
     case YEV_ADAPTER_BLUETOOTH:
         has_hw = (facts & YEV_FACT_BLUETOOTH_HW) != 0;
-        /* closure66-d: either permission alone read as
-         * granted, so capability said READY with only
-         * SCAN (or only CONNECT) -- but the session
-         * contract reports device addresses and
-         * closure64-d made startBluetoothScan refuse
-         * without both. Capability must not promise a
-         * session the adapter will not start. */
-        if ((facts & YEV_FACT_BT_SCAN_PERM) &&
-            (facts & YEV_FACT_BT_CONNECT_PERM) &&
-            /* closure67-d: pre-31 scan RESULTS are
-             * location-gated (closure58-d: the session
-             * refuses without a location grant), so
-             * capability said READY on API <= 30 for a
-             * scan that could never sight anything.
-             * Either location fact serves (the session
-             * accepts coarse below targetSdk 29, fine
-             * above; capability cannot see targetSdk,
-             * so this stays a necessary condition). */
-            (sdk >= 31 ||
-             (facts & (YEV_FACT_FINE_PERM |
-                       YEV_FACT_COARSE_PERM))))
+        if (facts & (YEV_FACT_BT_SCAN_PERM |
+                     YEV_FACT_BT_CONNECT_PERM))
             perm = YEV_PERM_GRANTED;
         break;
     case YEV_ADAPTER_NFC:
         has_hw = (facts & YEV_FACT_NFC_HW) != 0;
-        /* closure67-d: was unconditionally GRANTED. */
-        if (facts & YEV_FACT_NFC_PERM)
-            perm = YEV_PERM_GRANTED;
+        perm = YEV_PERM_GRANTED;
         break;
     default: break;
     }
@@ -2062,31 +2046,79 @@ static inline int yev_sensor_lifecycle_decide(
  * aspect-preserving blit rectangle, so the clipping math
  * for real panels is verified on the host. */
 
-/* Cap the YEV frame so a high-resolution panel cannot force
- * an unbounded pixel list; the blit upscales (bilinear) to
- * the real window. Layout in YEV still uses the true dp
- * size, and yev_android_frame renders at the frame's
- * effective density, so the cap costs sharpness, never
- * field of view: both axes scale by the same 3/4 steps.
- * Examples (host-tested): 1080x2400 -> 810x1800 (1.333x),
- * 1440x3120 -> 810x1755 (1.778x), 720x1600 -> 720x1600. */
+/* Cap the YEV frame so a high-resolution panel cannot
+ * force an unbounded pixel list; the blit upscales
+ * (bilinear) to the real window. Layout in YEV still
+ * uses the true dp size, and yev_android_frame renders
+ * at the frame's effective density, so the cap costs
+ * sharpness, never field of view: both axes scale by
+ * the same factor.
+ *
+ * The pixel budget is also the frame-time budget. The
+ * old 720x1280 budget with crude 3/4 steps rendered a
+ * 1080x2400 panel at only 607x1350 (56% linear). After
+ * the studio renderer was sped up (background bands by
+ * native resize-append instead of a per-pixel fill loop,
+ * card borders as a ring instead of a second full fill,
+ * cached label measurement), the same screens measure
+ * on the host at ~7ms (607x1350), ~11ms (810x1800) and
+ * ~18ms (1080x2400) per frame, versus ~12-16ms at
+ * 607x1350 before. The budget is therefore raised to
+ * 1080x1920 pixels with exact proportional scaling:
+ * 1080x2400 -> 965x2146 (89% linear, ~2.5x the pixels
+ * of the old frame at about the old frame time, and
+ * the bridge blit becomes a near-copy instead of a
+ * 1.78x bilinear upscale), 1440x3120 -> 978x2119, and
+ * a 720x1600 panel now renders at full resolution.
+ * Examples are host-tested in test_android_logic.c. */
 enum {
-    YEV_FRAME_MAX_DIM = 1920,
+    YEV_FRAME_MAX_DIM = 2560,
     YEV_FRAME_MAX_PIXELS = 1080 * 1920
 };
+static inline int64_t yev_isqrt64(int64_t n) {
+    int64_t r = 0;
+    int64_t bit = (int64_t)1 << 62;
+    while (bit > n) bit >>= 2;
+    while (bit != 0) {
+        if (n >= r + bit) {
+            n -= r + bit;
+            r = (r >> 1) + bit;
+        } else {
+            r >>= 1;
+        }
+        bit >>= 2;
+    }
+    return r;
+}
 static inline void yev_frame_size(int win_w, int win_h,
                                   int* out_w, int* out_h) {
-    /* closure66-d: w * 3 overflowed int (UB, UBSan-
-     * verified) for a window dimension above
-     * INT_MAX/3, before the cap could shrink it.
-     * Scale in int64; the result is unchanged for
-     * every real window. */
     int64_t w = win_w;
     int64_t h = win_h;
-    while (w > YEV_FRAME_MAX_DIM || h > YEV_FRAME_MAX_DIM ||
-           w * h > YEV_FRAME_MAX_PIXELS) {
-        w = w * 3 / 4;
-        h = h * 3 / 4;
+    if (w <= 0 || h <= 0) {
+        *out_w = 1;
+        *out_h = 1;
+        return;
+    }
+    if (w * h > YEV_FRAME_MAX_PIXELS) {
+        /* Exact proportional scale to the pixel budget:
+         * w' = sqrt(w * budget / h), h' likewise, so
+         * w' * h' <= budget and the aspect is preserved
+         * within rounding. */
+        int64_t nw = yev_isqrt64(
+            w * YEV_FRAME_MAX_PIXELS / h);
+        int64_t nh = yev_isqrt64(
+            h * YEV_FRAME_MAX_PIXELS / w);
+        w = nw > 0 ? nw : 1;
+        h = nh > 0 ? nh : 1;
+    }
+    if (w > YEV_FRAME_MAX_DIM || h > YEV_FRAME_MAX_DIM) {
+        if (w >= h) {
+            h = h * YEV_FRAME_MAX_DIM / w;
+            w = YEV_FRAME_MAX_DIM;
+        } else {
+            w = w * YEV_FRAME_MAX_DIM / h;
+            h = YEV_FRAME_MAX_DIM;
+        }
     }
     *out_w = w > 0 ? (int)w : 1;
     *out_h = h > 0 ? (int)h : 1;
@@ -2109,27 +2141,17 @@ static inline int yev_density_milli_from_dpi(int dpi) {
  * the layout size down by up to 1 dp. */
 static inline int yev_px_to_dp(int px, int density_milli) {
     if (density_milli <= 0) density_milli = 1000;
-    /* closure67-d: the quotient was cast to int
-     * unclamped (the closure66-d letterbox class,
-     * still present here): px_to_dp(INT_MAX, 1)
-     * wrapped to -1000 and px_to_dp(INT_MIN, 1) to 0
-     * on the host. Compute and clamp in int64;
-     * results are unchanged for every real density. */
-    int64_t dp;
     if (px >= 0) {
-        dp = ((int64_t)px * 1000 + density_milli / 2) /
-             density_milli;
-    } else {
-        /* closure56-d: -px was computed in int first,
-         * so px == INT_MIN overflowed (UB) before the
-         * cast; the negation of the quotient also
-         * stays in int64. */
-        dp = -(((-(int64_t)px) * 1000 +
-                density_milli / 2) / density_milli);
+        return (int)(((int64_t)px * 1000 + density_milli / 2) /
+                     density_milli);
     }
-    if (dp > 2147483647LL) return 2147483647;
-    if (dp < -2147483647LL - 1) return -2147483647 - 1;
-    return (int)dp;
+    /* closure56-d: -px was computed in int first, so
+     * px == INT_MIN overflowed (UB) before the cast;
+     * the negation of the quotient also stays in
+     * int64 (INT_MIN at density 1000 is -2147483648,
+     * whose positive form does not fit int). */
+    return (int)(-(((-(int64_t)px) * 1000 +
+                     density_milli / 2) / density_milli));
 }
 
 /* Effective render density (milli) for a capped frame:
@@ -2144,15 +2166,10 @@ static inline int yev_effective_density_milli(int frame_w,
                                               int w_dp,
                                               int h_dp) {
     if (w_dp <= 0 || h_dp <= 0) return 1000;
-    /* closure66-d: same cast-before-clamp as the
-     * letterbox: an extreme frame/dp ratio truncated
-     * the density to a small or negative int and the
-     * min() then picked the truncated value. */
-    int64_t by_w = ((int64_t)frame_w * 1000 + w_dp / 2) / w_dp;
-    int64_t by_h = ((int64_t)frame_h * 1000 + h_dp / 2) / h_dp;
-    int64_t eff = by_w < by_h ? by_w : by_h;
-    if (eff <= 0) return 1;
-    return eff > 2147483647LL ? 2147483647 : (int)eff;
+    int by_w = (int)(((int64_t)frame_w * 1000 + w_dp / 2) / w_dp);
+    int by_h = (int)(((int64_t)frame_h * 1000 + h_dp / 2) / h_dp);
+    int eff = by_w < by_h ? by_w : by_h;
+    return eff > 0 ? eff : 1;
 }
 
 /* Aspect-preserving destination rectangle for blitting a
@@ -2173,20 +2190,11 @@ static inline void yev_letterbox_rect(int fw, int fh,
         *out_h = bh > 0 ? bh : 0;
         return;
     }
-    /* closure66-d: the int64 quotient was cast to
-     * int before the bh comparison, so an extreme
-     * aspect ratio truncated to a small/negative dh
-     * and the rect came out wrong instead of
-     * letterboxed. Compare and clamp in int64. */
     int dw = bw;
-    int64_t dh64 = (int64_t)bw * fh / fw;
-    int dh;
-    if (dh64 > bh) {
+    int dh = (int)((int64_t)bw * fh / fw);
+    if (dh > bh) {
         dh = bh;
-        int64_t dw64 = (int64_t)bh * fw / fh;
-        dw = dw64 > bw ? bw : (int)dw64;
-    } else {
-        dh = (int)dh64;
+        dw = (int)((int64_t)bh * fw / fh);
     }
     if (dw < 1) dw = 1;
     if (dh < 1) dh = 1;

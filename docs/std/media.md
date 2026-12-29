@@ -89,10 +89,12 @@ clamp=-32768
 
 ## Functions
 
-267 top-level functions. Methods on the types above are documented by their declarations in `std/media.yev` and by `yevc doc std/media.yev`.
+269 top-level functions. Methods on the types above are documented by their declarations in `std/media.yev` and by `yevc doc std/media.yev`.
 
 ```text
 fn media_join_pieces(parts: List<String>) -> String
+fn media_slice_boundary(data: &String, at: Int) -> Bool
+fn media_byte_slice(data: &String, start: Int, end: Int) -> String
 fn media_clamp_sample(v: Int) -> Int
 fn media_abs_int(v: Int) -> Int
 fn media_sin(x: Float) -> Float

@@ -1,0 +1,20 @@
+// Runnable example for std/media_player.yev (see docs/std/media_player.md).
+// Build and run: yevc run examples/std/media_player.yev
+// Expected stdout:
+// playing=true
+// progress_mille=250
+// clock=0:15
+import "../../std/media_player.yev";
+
+fn main() -> Int {
+    var player = media_video(1, &"asset:clip.mp4");
+    media_set_rect(&mut player, 16, 100, 328, 205);
+    let _flags = media_play(&mut player);
+    let _event = media_apply_event(&mut player, 1,
+        MEDIA_STATE_PLAYING, 15000, 60000);
+    println("playing=" + to_string(media_is_playing(&player)));
+    println("progress_mille="
+        + to_string(media_progress_mille(&player)));
+    println("clock=" + media_clock(15000));
+    return 0;
+}

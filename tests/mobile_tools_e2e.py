@@ -334,7 +334,19 @@ def main():
         for dirpath, _dirs, files in os.walk(
                 os.path.join(app, "android")):
             for name in files:
+                # Launcher PNGs are binary resources; the
+                # text scan below is for template leakage.
+                if name.endswith(".png"):
+                    continue
                 generated += read(os.path.join(dirpath, name))
+        for density in ("mdpi", "hdpi", "xhdpi",
+                        "xxhdpi", "xxxhdpi"):
+            icon = os.path.join(
+                app, "android/res",
+                f"mipmap-{density}/ic_launcher.png")
+            assert os.path.isfile(icon), icon
+            with open(icon, "rb") as fh:
+                assert fh.read(8) == b"\x89PNG\r\n\x1a\n"
         assert "com.yev.tasks" not in generated
         assert "yevtasks" not in generated
         assert "com.example.store.YevActivity" in generated

@@ -1,0 +1,2174 @@
+// Emoji and icon drawing (written in YEV).
+//
+// The text engine's font table has no emoji glyphs, so an
+// emoji inside a label used to render as "?". This unit
+// draws the common emoji as vector shapes on a gfx canvas
+// instead -- no external font, no image assets, no other
+// language. About 150 common codepoints are drawn as
+// recognisable shapes (faces, hands, hearts, weather,
+// objects, food, animals, transport, status symbols);
+// emoji_has lists exactly those. Unknown emoji report
+// false from emoji_draw and are removed by emoji_strip,
+// so they never show as "?". Skin-tone modifiers,
+// variation selectors and ZWJ sequences are handled: a
+// sequence draws its first component once.
+import "gfx.yev";
+
+fn emoji_has(cp: Int) -> Bool {
+    // Faces and people
+    if cp >= 128512 && cp <= 128567 {
+        return true;
+    }
+    if cp == 129300 || cp == 129303 || cp == 129315
+        || cp == 129321 || cp == 129392 || cp == 129395
+        || cp == 128100 || cp == 128101 || cp == 128104
+        || cp == 128105 || cp == 128118 || cp == 127939
+        || cp == 128694 || cp == 127946 || cp == 127947
+        || cp == 128692 || cp == 129496 {
+        return true;
+    }
+    // Hands and body
+    if cp == 128075 || cp == 128077 || cp == 128078
+        || cp == 128076 || cp == 128079 || cp == 128591
+        || cp == 128170 || cp == 128064 || cp == 128072
+        || cp == 128073 || cp == 129309 || cp == 9994
+        || cp == 9996 || cp == 128400 {
+        return true;
+    }
+    // Hearts, nature, weather
+    if cp == 10084 || cp == 128148 || cp == 128150
+        || cp == 128153 || cp == 128154 || cp == 128155
+        || cp == 128156 || cp == 128420 || cp == 129293
+        || cp == 129505 || cp == 10024 || cp == 11088
+        || cp == 127775 || cp == 128293 || cp == 128167
+        || cp == 9889 || cp == 9728 || cp == 127769
+        || cp == 9729 || cp == 127752 || cp == 10052
+        || cp == 9924 || cp == 127757 || cp == 127795
+        || cp == 127796 || cp == 127800 || cp == 127801
+        || cp == 127803 || cp == 127808 || cp == 127755
+        || cp == 127776 || cp == 127747 || cp == 127749
+        || cp == 127756 || cp == 127878 || cp == 129517 {
+        return true;
+    }
+    // Animals
+    if cp == 128031 || cp == 128034 || cp == 128038
+        || cp == 128048 || cp == 128049 || cp == 128054
+        || cp == 128060 || cp == 129409 || cp == 129419 {
+        return true;
+    }
+    // Food and drink
+    if cp == 9749 || cp == 127822 || cp == 127820
+        || cp == 127827 || cp == 127828 || cp == 127829
+        || cp == 127838 || cp == 127839 || cp == 127856
+        || cp == 127861 || cp == 129380 || cp == 129483 {
+        return true;
+    }
+    // Objects, work, money, tech
+    if cp == 128241 || cp == 128187 || cp == 8986
+        || cp == 128247 || cp == 127925 || cp == 127911
+        || cp == 127908 || cp == 127916 || cp == 128250
+        || cp == 128266 || cp == 128263 || cp == 128246
+        || cp == 128218 || cp == 128214 || cp == 9999
+        || cp == 128221 || cp == 128204 || cp == 128206
+        || cp == 9986 || cp == 128274 || cp == 128275
+        || cp == 128273 || cp == 128269 || cp == 128161
+        || cp == 128267 || cp == 128176 || cp == 128181
+        || cp == 128184 || cp == 128179 || cp == 128722
+        || cp == 127873 || cp == 127881 || cp == 127882
+        || cp == 127880 || cp == 127942 || cp == 127941
+        || cp == 129351 || cp == 129352 || cp == 129353
+        || cp == 127919 || cp == 128640 || cp == 128188
+        || cp == 127891 || cp == 128081 || cp == 128142
+        || cp == 128737 || cp == 129522 || cp == 128367
+        || cp == 129528 || cp == 128138 || cp == 129514
+        || cp == 128300 || cp == 128301 || cp == 128208
+        || cp == 128394 || cp == 128396 || cp == 127912
+        || cp == 128085 || cp == 128087 || cp == 128095
+        || cp == 127890 || cp == 128374 {
+        return true;
+    }
+    // Places and transport
+    if cp == 127968 || cp == 127970 || cp == 127973
+        || cp == 127974 || cp == 127976 || cp == 127978
+        || cp == 127979 || cp == 127981 || cp == 128332
+        || cp == 9992 || cp == 128663 || cp == 128652
+        || cp == 128646 || cp == 128690 || cp == 9973
+        || cp == 127958 || cp == 127956 || cp == 127753 {
+        return true;
+    }
+    // Time, status, communication, charts, files
+    if cp == 9200 || cp == 9201 || cp == 9203
+        || cp == 8987 || cp == 128336 || cp == 128197
+        || cp == 128198 || cp == 128467 || cp == 9989
+        || cp == 10060 || cp == 9888 || cp == 10071
+        || cp == 10067 || cp == 10133 || cp == 10134
+        || cp == 10004 || cp == 10006 || cp == 9654
+        || cp == 9208 || cp == 128260 || cp == 128200
+        || cp == 128201 || cp == 128202 || cp == 128203
+        || cp == 128230 || cp == 9881 || cp == 128295
+        || cp == 128296 || cp == 128222 || cp == 9993
+        || cp == 128231 || cp == 128172 || cp == 128205
+        || cp == 128506 || cp == 128276 || cp == 128193
+        || cp == 128194 || cp == 128199 || cp == 128240
+        || cp == 128278 || cp == 127991 || cp == 129534
+        || cp == 128177 || cp == 9917 || cp == 127936
+        || cp == 127918 {
+        return true;
+    }
+    return false;
+}
+
+// True for codepoints that are emoji (or emoji plumbing:
+// modifiers, variation selectors, ZWJ, keycap, regional
+// indicators) and therefore must never reach the text
+// engine, which would draw them as "?".
+fn emoji_is_emoji(cp: Int) -> Bool {
+    if cp == 65039 || cp == 8205 || cp == 8419 {
+        return true;
+    }
+    if cp >= 127995 && cp <= 127999 {
+        return true;
+    }
+    if cp >= 127462 && cp <= 127487 {
+        return true;
+    }
+    if cp >= 126976 && cp <= 129791 {
+        return true;
+    }
+    // Misc symbols / dingbats / technical with emoji
+    // presentation, plus arrows and geometric shapes
+    // commonly used as emoji.
+    if cp >= 8986 && cp <= 9210 {
+        return true;
+    }
+    if cp >= 9728 && cp <= 10175 {
+        return true;
+    }
+    if cp == 11088 || cp == 11013 || cp == 11014
+        || cp == 11015 || cp == 11035 || cp == 11036
+        || cp == 8482 || cp == 8505 || cp == 8596
+        || cp == 8597 || cp == 8598 || cp == 8599
+        || cp == 8600 || cp == 8601 || cp == 8617
+        || cp == 8618 || cp == 12336 || cp == 12349
+        || cp == 12951 || cp == 12953 {
+        return true;
+    }
+    return false;
+}
+
+fn emoji_is_modifier(cp: Int) -> Bool {
+    return cp == 65039 || cp == 8205 || cp == 8419
+        || (cp >= 127995 && cp <= 127999);
+}
+
+// All drawable emoji in the text, in order. A ZWJ sequence
+// contributes its first component only; a regional
+// indicator pair contributes one flag marker (127462).
+fn emoji_all(text: &String) -> List<Int> {
+    var out: List<Int> = [];
+    // Fast path: no emoji lead byte, no decode.
+    var trigger = false;
+    var bi = 0;
+    while bi < text.len() {
+        let b = text.byte_at(bi);
+        if b == 240 || b == 226 || b == 239 {
+            trigger = true;
+            bi = text.len();
+        }
+        bi = bi + 1;
+    }
+    if trigger {
+        let cps = gfx_utf8_decode(text);
+        var joined = false;
+        var i = 0;
+        while i < cps.len() {
+            let cp = cps[i];
+            if cp == 8205 {
+                joined = true;
+            } else if emoji_is_modifier(cp) {
+                // plumbing: skip
+            } else if cp >= 127462 && cp <= 127487 {
+                if !joined {
+                    out.push(127462);
+                }
+                joined = false;
+                if i + 1 < cps.len()
+                    && cps[i + 1] >= 127462
+                    && cps[i + 1] <= 127487 {
+                    i = i + 1;
+                }
+            } else if emoji_has(cp) {
+                if !joined {
+                    out.push(cp);
+                }
+                joined = false;
+            } else {
+                joined = false;
+            }
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+fn emoji_first(text: &String) -> Int {
+    let all = emoji_all(text);
+    if all.len() > 0 {
+        return all[0];
+    }
+    return 0;
+}
+
+fn emoji_strip(text: &String) -> String {
+    let cps = gfx_utf8_decode(text);
+    var out = "";
+    var i = 0;
+    while i < cps.len() {
+        if !emoji_is_emoji(cps[i]) {
+            out = out + gfx_utf8_encode_one(cps[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- small drawing helpers (all sizes in pixels) ----
+
+fn emoji_disc(canvas: &mut GfxCanvas, cx: Int, cy: Int,
+              r: Int, color: Int) -> Unit {
+    if r > 0 {
+        gfx_fill_circle_aa(canvas, cx, cy, r, color, 255);
+    }
+}
+
+fn emoji_line(canvas: &mut GfxCanvas, x0: Int, y0: Int,
+              x1: Int, y1: Int, color: Int,
+              t: Int) -> Unit {
+    gfx_draw_line_thick_aa(canvas, x0, y0, x1, y1, color,
+                           255, t);
+}
+
+fn emoji_rect(canvas: &mut GfxCanvas, x: Int, y: Int,
+              w: Int, h: Int, r: Int,
+              color: Int) -> Unit {
+    if w > 0 && h > 0 {
+        gfx_fill_rounded_rect(canvas, x, y, w, h, r, color,
+                              255);
+    }
+}
+
+fn emoji_tri(canvas: &mut GfxCanvas, x0: Int, y0: Int,
+             x1: Int, y1: Int, x2: Int, y2: Int,
+             color: Int) -> Unit {
+    gfx_fill_triangle_aa(canvas, x0, y0, x1, y1, x2, y2,
+                         color, 255);
+}
+
+// Upper semicircle arc (rainbow, headphones) drawn as
+// segments, so no background-coloured erase is needed and
+// the icon works on light and dark cards alike.
+fn emoji_arc(canvas: &mut GfxCanvas, cx: Int, cy: Int,
+             r: Int, color: Int, t: Int) -> Unit {
+    let fx = [0 - 100, 0 - 87, 0 - 50, 0, 50, 87, 100];
+    let fy = [0, 0 - 50, 0 - 87, 0 - 100, 0 - 87, 0 - 50,
+              0];
+    var k = 0;
+    while k < 6 {
+        emoji_line(canvas, cx + fx[k] * r / 100,
+                   cy + fy[k] * r / 100,
+                   cx + fx[k + 1] * r / 100,
+                   cy + fy[k + 1] * r / 100, color, t);
+        k = k + 1;
+    }
+}
+
+fn emoji_heart(canvas: &mut GfxCanvas, cx: Int, cy: Int,
+               s: Int, color: Int, t: Int) -> Unit {
+    emoji_disc(canvas, cx - s / 3, cy - s / 4, s / 2, color);
+    emoji_disc(canvas, cx + s / 3, cy - s / 4, s / 2, color);
+    emoji_tri(canvas, cx - s * 3 / 4, cy - s / 8, cx + s * 3 / 4,
+              cy - s / 8, cx, cy + s, color);
+    let _t = t;
+}
+
+fn emoji_star(canvas: &mut GfxCanvas, cx: Int, cy: Int,
+              s: Int, color: Int, t: Int) -> Unit {
+    // Five-point star as triangles from the centre to
+    // alternating outer/inner vertices.
+    let ox = [0, 59, 95, 36, 0 - 36, 0 - 95, 0 - 59];
+    let oy = [0 - 100, 0 - 31, 31, 100, 100, 31, 0 - 31];
+    let ix = [0, 22, 59, 0, 0 - 59, 0 - 22, 0];
+    let iy = [0 - 38, 0 - 12, 12, 38, 12, 0 - 12,
+              0 - 38];
+    var k = 0;
+    while k < 5 {
+        let a = k;
+        let b = if k + 1 < 5 { k + 1 } else { 0 };
+        // outer vertex k, inner vertices around it
+        let vx = [0, 95, 59, 0 - 59, 0 - 95];
+        let vy = [0 - 100, 0 - 31, 81, 81, 0 - 31];
+        let wx = [22, 36, 0, 0 - 36, 0 - 22];
+        let wy = [0 - 31, 31, 38, 31, 0 - 31];
+        emoji_tri(canvas, cx, cy, cx + vx[a] * s / 100,
+                  cy + vy[a] * s / 100,
+                  cx + wx[a] * s / 100,
+                  cy + wy[a] * s / 100, color);
+        emoji_tri(canvas, cx, cy, cx + vx[a] * s / 100,
+                  cy + vy[a] * s / 100,
+                  cx + wx[if a == 0 { 4 } else { a - 1 }]
+                      * s / 100,
+                  cy + wy[if a == 0 { 4 } else { a - 1 }]
+                      * s / 100, color);
+        let _b = b;
+        k = k + 1;
+    }
+    let _ox = ox;
+    let _oy = oy;
+    let _ix = ix;
+    let _iy = iy;
+    let _t = t;
+}
+
+fn emoji_check(canvas: &mut GfxCanvas, cx: Int, cy: Int,
+               s: Int, color: Int, t: Int) -> Unit {
+    emoji_line(canvas, cx - s / 2, cy, cx - s / 6,
+               cy + s / 2, color, t);
+    emoji_line(canvas, cx - s / 6, cy + s / 2, cx + s / 2,
+               cy - s / 2, color, t);
+}
+
+fn emoji_cross(canvas: &mut GfxCanvas, cx: Int, cy: Int,
+               s: Int, color: Int, t: Int) -> Unit {
+    emoji_line(canvas, cx - s / 2, cy - s / 2, cx + s / 2,
+               cy + s / 2, color, t);
+    emoji_line(canvas, cx + s / 2, cy - s / 2, cx - s / 2,
+               cy + s / 2, color, t);
+}
+
+fn emoji_doc(canvas: &mut GfxCanvas, cx: Int, cy: Int,
+             s: Int, paper: Int, line_col: Int,
+             t: Int) -> Unit {
+    emoji_rect(canvas, cx - s * 2 / 3 - 2, cy - s - 2,
+               s * 4 / 3 + 4, s * 2 + 4, s / 5,
+               gfx_rgb(148, 163, 184));
+    emoji_rect(canvas, cx - s * 2 / 3, cy - s, s * 4 / 3,
+               s * 2, s / 5, paper);
+    var k = 0;
+    while k < 3 {
+        let ly = cy - s / 2 + k * s / 2;
+        emoji_line(canvas, cx - s / 3, ly, cx + s / 3, ly,
+                   line_col, t);
+        k = k + 1;
+    }
+}
+
+fn emoji_face(canvas: &mut GfxCanvas, cx: Int, cy: Int,
+              s: Int, skin: Int) -> Unit {
+    emoji_disc(canvas, cx, cy, s, skin);
+}
+
+fn emoji_eyes(canvas: &mut GfxCanvas, cx: Int, cy: Int,
+              s: Int, color: Int) -> Unit {
+    let r = if s / 8 > 2 { s / 8 } else { 2 };
+    emoji_disc(canvas, cx - s / 3, cy - s / 4, r, color);
+    emoji_disc(canvas, cx + s / 3, cy - s / 4, r, color);
+}
+
+fn emoji_smile(canvas: &mut GfxCanvas, cx: Int, cy: Int,
+               s: Int, color: Int, t: Int) -> Unit {
+    emoji_line(canvas, cx - s / 2, cy + s / 4, cx - s / 5,
+               cy + s / 2, color, t);
+    emoji_line(canvas, cx - s / 5, cy + s / 2, cx + s / 5,
+               cy + s / 2, color, t);
+    emoji_line(canvas, cx + s / 5, cy + s / 2, cx + s / 2,
+               cy + s / 4, color, t);
+}
+
+fn emoji_frown(canvas: &mut GfxCanvas, cx: Int, cy: Int,
+               s: Int, color: Int, t: Int) -> Unit {
+    emoji_line(canvas, cx - s / 2, cy + s * 2 / 3,
+               cx - s / 5, cy + s / 3, color, t);
+    emoji_line(canvas, cx - s / 5, cy + s / 3, cx + s / 5,
+               cy + s / 3, color, t);
+    emoji_line(canvas, cx + s / 5, cy + s / 3, cx + s / 2,
+               cy + s * 2 / 3, color, t);
+}
+
+// Draw one emoji centred at (cx, cy) with the given
+// diameter in pixels. Returns false for unsupported
+// codepoints (draw nothing rather than a placeholder).
+fn emoji_draw(canvas: &mut GfxCanvas, cp: Int, cx: Int,
+              cy: Int, size: Int) -> Bool {
+    if size < 8 {
+        return false;
+    }
+    let s = size / 2;
+    let t = if size >= 36 { 4 } else { 3 };
+    let ink = gfx_rgb(100, 116, 139);
+    let white = gfx_rgb(255, 255, 255);
+    let gold = gfx_rgb(250, 204, 21);
+    let red = gfx_rgb(239, 68, 68);
+    let blue = gfx_rgb(59, 130, 246);
+    let green = gfx_rgb(14, 164, 122);
+    let skin = gfx_rgb(242, 194, 125);
+
+    // ---- faces ----
+    if (cp >= 128512 && cp <= 128567) || cp == 129300
+        || cp == 129303 || cp == 129315 || cp == 129321
+        || cp == 129392 || cp == 129395 {
+        var face = gold;
+        if cp == 128545 || cp == 128544 {
+            face = gfx_rgb(249, 115, 22);
+        }
+        emoji_face(canvas, cx, cy, s, face);
+        if cp == 129395 {
+            // party hat
+            emoji_tri(canvas, cx - s / 2, cy - s * 2 / 3,
+                      cx + s / 2, cy - s * 2 / 3, cx,
+                      cy - s - s / 2, gfx_rgb(139, 92, 246));
+        }
+        if cp == 128519 {
+            // halo
+            gfx_draw_circle_aa(canvas, cx, cy - s - 2,
+                               s / 2, gold, 255);
+        }
+        if cp == 128526 {
+            // sunglasses
+            emoji_rect(canvas, cx - s * 3 / 4, cy - s / 2,
+                       s * 3 / 2, s / 2, s / 4,
+                       gfx_rgb(30, 30, 30));
+            emoji_smile(canvas, cx, cy, s, ink, t);
+            return true;
+        }
+        if cp == 128525 || cp == 129392 {
+            emoji_heart(canvas, cx - s / 3, cy - s / 4,
+                        s / 3, red, t);
+            emoji_heart(canvas, cx + s / 3, cy - s / 4,
+                        s / 3, red, t);
+            emoji_smile(canvas, cx, cy, s, ink, t);
+            return true;
+        }
+        if cp == 129321 {
+            emoji_star(canvas, cx - s / 3, cy - s / 4,
+                       s / 3, ink, t);
+            emoji_star(canvas, cx + s / 3, cy - s / 4,
+                       s / 3, ink, t);
+            emoji_smile(canvas, cx, cy, s, ink, t);
+            return true;
+        }
+        if cp == 128514 || cp == 129315 || cp == 128557
+            || cp == 128546 {
+            // tears
+            emoji_disc(canvas, cx - s * 3 / 4, cy, s / 4,
+                       blue);
+            emoji_disc(canvas, cx + s * 3 / 4, cy, s / 4,
+                       blue);
+        }
+        if cp == 128564 || cp == 128522 || cp == 128524
+            || cp == 128531 {
+            // closed happy/sleepy eyes
+            emoji_line(canvas, cx - s / 2, cy - s / 4,
+                       cx - s / 6, cy - s / 4, ink, t);
+            emoji_line(canvas, cx + s / 6, cy - s / 4,
+                       cx + s / 2, cy - s / 4, ink, t);
+        } else if cp == 128540 || cp == 128521 {
+            // wink
+            emoji_disc(canvas, cx - s / 3, cy - s / 4, 3,
+                       ink);
+            emoji_line(canvas, cx + s / 6, cy - s / 4,
+                       cx + s / 2, cy - s / 4, ink, t);
+        } else if cp == 128545 || cp == 128544
+            || cp == 128548 {
+            // angry brows
+            emoji_line(canvas, cx - s / 2, cy - s / 2,
+                       cx - s / 6, cy - s / 4, ink, t);
+            emoji_line(canvas, cx + s / 2, cy - s / 2,
+                       cx + s / 6, cy - s / 4, ink, t);
+            emoji_eyes(canvas, cx, cy, s, ink);
+        } else {
+            emoji_eyes(canvas, cx, cy, s, ink);
+        }
+        if cp == 128513 || cp == 128516 || cp == 128518
+            || cp == 128514 || cp == 129315 {
+            // open grin
+            emoji_rect(canvas, cx - s / 2, cy + s / 5,
+                       s, s / 2, s / 4, white);
+        } else if cp == 128546 || cp == 128557
+            || cp == 128542 || cp == 128543
+            || cp == 128545 || cp == 128544
+            || cp == 128532 || cp == 128534
+            || cp == 128553 || cp == 128555 {
+            emoji_frown(canvas, cx, cy, s, ink, t);
+        } else if cp == 128558 || cp == 128559
+            || cp == 128562 || cp == 128561 {
+            emoji_disc(canvas, cx, cy + s / 3, s / 4, ink);
+        } else if cp == 128528 || cp == 128529
+            || cp == 128566 {
+            emoji_line(canvas, cx - s / 3, cy + s / 3,
+                       cx + s / 3, cy + s / 3, ink, t);
+        } else if cp == 129300 {
+            emoji_line(canvas, cx - s / 3, cy + s / 3,
+                       cx + s / 4, cy + s / 3, ink, t);
+            emoji_disc(canvas, cx + s / 3, cy + s / 2,
+                       s / 4, skin);
+        } else {
+            emoji_smile(canvas, cx, cy, s, ink, t);
+        }
+        if cp == 128567 {
+            emoji_rect(canvas, cx - s * 2 / 3, cy,
+                       s * 4 / 3, s * 2 / 3, s / 4, white);
+        }
+        if cp == 128536 || cp == 128538 {
+            emoji_heart(canvas, cx + s * 2 / 3, cy + s / 3,
+                        s / 3, red, t);
+        }
+        return true;
+    }
+
+    // ---- people ----
+    if cp == 128100 || cp == 128104 || cp == 128105
+        || cp == 128118 || cp == 128101 {
+        emoji_disc(canvas, cx, cy - s / 3, s / 2, skin);
+        emoji_disc(canvas, cx, cy + s, s * 2 / 3,
+                   if cp == 128105 {
+                       gfx_rgb(219, 39, 119)
+                   } else {
+                       blue
+                   });
+        if cp == 128101 {
+            emoji_disc(canvas, cx - s * 2 / 3, cy - s / 4,
+                       s / 3, skin);
+            emoji_disc(canvas, cx + s * 2 / 3, cy - s / 4,
+                       s / 3, skin);
+        }
+        return true;
+    }
+    if cp == 127939 || cp == 128694 || cp == 127946
+        || cp == 127947 || cp == 128692 || cp == 129496 {
+        // active person: head, torso, legs (pose varies
+        // only by the accent colour / wheel)
+        emoji_disc(canvas, cx + s / 3, cy - s * 2 / 3,
+                   s / 3, skin);
+        emoji_line(canvas, cx + s / 3, cy - s / 3, cx,
+                   cy + s / 4, green, t + 2);
+        emoji_line(canvas, cx, cy + s / 4, cx - s * 2 / 3,
+                   cy + s, ink, t + 1);
+        emoji_line(canvas, cx, cy + s / 4, cx + s / 2,
+                   cy + s * 2 / 3, ink, t + 1);
+        if cp == 128692 {
+            gfx_draw_circle_aa(canvas, cx - s / 2,
+                               cy + s * 2 / 3, s / 3, ink,
+                               255);
+            gfx_draw_circle_aa(canvas, cx + s / 2,
+                               cy + s * 2 / 3, s / 3, ink,
+                               255);
+        }
+        if cp == 127947 {
+            emoji_line(canvas, cx - s, cy - s / 2, cx + s,
+                       cy - s / 2, ink, t);
+            emoji_rect(canvas, cx - s, cy - s * 2 / 3, t,
+                       s / 3, 1, red);
+            emoji_rect(canvas, cx + s - t, cy - s * 2 / 3,
+                       t, s / 3, 1, red);
+        }
+        return true;
+    }
+
+    // ---- hands ----
+    if cp == 128075 || cp == 128077 || cp == 128078
+        || cp == 128076 || cp == 128079 || cp == 128591
+        || cp == 128170 || cp == 128072 || cp == 128073
+        || cp == 129309 || cp == 9994 || cp == 9996
+        || cp == 128400 {
+        if cp == 128170 {
+            // flexed arm: fist, bicep bulge, forearm
+            emoji_disc(canvas, cx + s / 2, cy - s * 2 / 3,
+                       s / 3, skin);
+            emoji_line(canvas, cx + s / 2, cy - s * 2 / 3,
+                       cx + s / 3, cy, skin, t + 5);
+            emoji_disc(canvas, cx, cy - s / 4, s / 2, skin);
+            emoji_line(canvas, cx, cy, cx - s * 2 / 3,
+                       cy + s, skin, t + 5);
+            return true;
+        }
+        if cp == 128591 {
+            // pressed palms: two tall palms meeting at the
+            // centre seam, finger grooves, sleeve cuffs
+            emoji_rect(canvas, cx - s * 2 / 3, cy - s,
+                       s * 2 / 3, s * 5 / 3, s / 3, skin);
+            emoji_rect(canvas, cx, cy - s, s * 2 / 3,
+                       s * 5 / 3, s / 3,
+                       gfx_rgb(232, 183, 115));
+            emoji_line(canvas, cx, cy - s, cx,
+                       cy + s * 2 / 3,
+                       gfx_rgb(180, 130, 70), t);
+            emoji_line(canvas, cx - s / 3, cy - s * 2 / 3,
+                       cx - s / 3, cy,
+                       gfx_rgb(217, 164, 95), t);
+            emoji_line(canvas, cx + s / 3, cy - s * 2 / 3,
+                       cx + s / 3, cy,
+                       gfx_rgb(217, 164, 95), t);
+            emoji_rect(canvas, cx - s * 2 / 3, cy + s * 2 / 3,
+                       s * 2 / 3, s / 3, 2, blue);
+            emoji_rect(canvas, cx, cy + s * 2 / 3,
+                       s * 2 / 3, s / 3, 2, green);
+            return true;
+        }
+        if cp == 9996 {
+            emoji_rect(canvas, cx - s / 2, cy, s, s, s / 3,
+                       skin);
+            emoji_line(canvas, cx - s / 4, cy, cx - s / 2,
+                       cy - s, skin, t + 3);
+            emoji_line(canvas, cx + s / 4, cy, cx + s / 2,
+                       cy - s, skin, t + 3);
+            return true;
+        }
+        if cp == 128076 {
+            gfx_draw_circle_aa(canvas, cx - s / 3, cy + s / 3,
+                               s / 3, skin, 255);
+            var k2 = 0;
+            while k2 < 3 {
+                emoji_line(canvas, cx + k2 * s / 3, cy,
+                           cx + k2 * s / 3, cy - s, skin,
+                           t + 2);
+                k2 = k2 + 1;
+            }
+            emoji_rect(canvas, cx - s / 2, cy, s + s / 4,
+                       s * 2 / 3, s / 3, skin);
+            gfx_draw_circle_aa(canvas, cx - s / 3, cy + s / 3,
+                               s / 3, gfx_rgb(217, 164, 95),
+                               255);
+            return true;
+        }
+        if cp == 128072 || cp == 128073 {
+            let dir = if cp == 128073 { 1 } else { 0 - 1 };
+            emoji_rect(canvas, cx - s / 2, cy - s / 3, s,
+                       s * 2 / 3, s / 4, skin);
+            emoji_line(canvas, cx, cy - s / 6,
+                       cx + dir * s, cy - s / 6, skin,
+                       t + 3);
+            return true;
+        }
+        if cp == 129309 {
+            emoji_disc(canvas, cx - s / 3, cy, s / 2, skin);
+            emoji_disc(canvas, cx + s / 3, cy, s / 2,
+                       gfx_rgb(217, 164, 95));
+            emoji_line(canvas, cx - s, cy - s / 2, cx - s / 3,
+                       cy, blue, t + 3);
+            emoji_line(canvas, cx + s, cy - s / 2, cx + s / 3,
+                       cy, green, t + 3);
+            return true;
+        }
+        // palm + fingers; thumbs up/down flips the thumb
+        let flip = if cp == 128078 { 0 - 1 } else { 1 };
+        emoji_rect(canvas, cx - s / 2,
+                   cy - flip * s / 4 - s / 2, s, s + s / 4,
+                   s / 3, skin);
+        var k = 0;
+        let fingers = if cp == 9996 { 2 } else { 4 };
+        while k < fingers {
+            let fx = cx - s / 2 + 3 + k * (s / 4);
+            emoji_line(canvas, fx, cy - flip * s / 4,
+                       fx, cy - flip * s, skin, t + 2);
+            k = k + 1;
+        }
+        if cp == 128076 {
+            gfx_draw_circle_aa(canvas, cx + s / 3,
+                               cy - s / 2, s / 3, skin,
+                               255);
+        } else {
+            emoji_line(canvas, cx + s / 2, cy, cx + s,
+                       cy - flip * s / 3, skin, t + 2);
+        }
+        return true;
+    }
+    if cp == 128064 {
+        emoji_disc(canvas, cx - s / 2, cy, s / 2, white);
+        emoji_disc(canvas, cx + s / 2, cy, s / 2, white);
+        emoji_disc(canvas, cx - s / 2, cy, s / 5, ink);
+        emoji_disc(canvas, cx + s / 2, cy, s / 5, ink);
+        return true;
+    }
+
+    // ---- hearts and sparkles ----
+    if cp == 10084 || cp == 128153 || cp == 128154
+        || cp == 128155 || cp == 128156 || cp == 128420
+        || cp == 129293 || cp == 129505 || cp == 128148
+        || cp == 128150 {
+        var color = red;
+        if cp == 128153 {
+            color = blue;
+        } else if cp == 128154 {
+            color = green;
+        } else if cp == 128155 {
+            color = gold;
+        } else if cp == 128156 {
+            color = gfx_rgb(139, 92, 246);
+        } else if cp == 128420 {
+            color = gfx_rgb(30, 30, 30);
+        } else if cp == 129293 {
+            color = white;
+        } else if cp == 129505 {
+            color = gfx_rgb(249, 115, 22);
+        } else if cp == 128150 {
+            color = gfx_rgb(236, 72, 153);
+        }
+        emoji_heart(canvas, cx, cy, s, color, t);
+        if cp == 128148 {
+            emoji_line(canvas, cx, cy - s / 2, cx - s / 5,
+                       cy, white, t);
+            emoji_line(canvas, cx - s / 5, cy, cx + s / 5,
+                       cy + s / 3, white, t);
+        }
+        if cp == 128150 {
+            emoji_star(canvas, cx + s * 2 / 3, cy - s * 2 / 3,
+                       s / 3, gold, t);
+        }
+        return true;
+    }
+    if cp == 10024 || cp == 127776 || cp == 127878 {
+        emoji_star(canvas, cx - s / 3, cy, s * 2 / 3, gold,
+                   t);
+        emoji_star(canvas, cx + s / 2, cy - s / 2, s / 3,
+                   gold, t);
+        emoji_star(canvas, cx + s / 2, cy + s / 2, s / 4,
+                   gold, t);
+        return true;
+    }
+    if cp == 11088 || cp == 127775 {
+        emoji_star(canvas, cx, cy, s, gold, t);
+        if cp == 127775 {
+            gfx_draw_circle_aa(canvas, cx, cy, s, gold,
+                               255);
+        }
+        return true;
+    }
+
+    // ---- nature and weather ----
+    if cp == 128293 {
+        emoji_tri(canvas, cx - s * 2 / 3, cy + s / 2,
+                  cx + s * 2 / 3, cy + s / 2, cx + s / 4,
+                  cy - s, gfx_rgb(249, 115, 22));
+        emoji_tri(canvas, cx - s * 2 / 3, cy + s / 2,
+                  cx - s / 4, cy - s / 2, cx + s / 4,
+                  cy - s, gfx_rgb(234, 88, 12));
+        emoji_disc(canvas, cx, cy + s / 3, s * 2 / 3,
+                   gfx_rgb(249, 115, 22));
+        emoji_tri(canvas, cx - s / 3, cy + s / 2,
+                  cx + s / 3, cy + s / 2, cx, cy - s / 3,
+                   gold);
+        emoji_disc(canvas, cx, cy + s / 2, s / 3, gold);
+        return true;
+    }
+    if cp == 128167 {
+        emoji_tri(canvas, cx - s / 2, cy + s / 3,
+                  cx + s / 2, cy + s / 3, cx, cy - s, blue);
+        emoji_disc(canvas, cx, cy + s / 3, s / 2, blue);
+        return true;
+    }
+    if cp == 9889 {
+        emoji_tri(canvas, cx + s / 4, cy - s, cx - s / 2,
+                  cy + s / 4, cx, cy + s / 4, gold);
+        emoji_tri(canvas, cx, cy, cx - s / 4, cy + s,
+                  cx + s / 2, cy - s / 4, gold);
+        return true;
+    }
+    if cp == 9728 || cp == 128161 {
+        if cp == 128161 {
+            emoji_disc(canvas, cx, cy - s / 5, s * 2 / 3,
+                       gold);
+            emoji_rect(canvas, cx - s / 4, cy + s / 3,
+                       s / 2, s / 2, 2,
+                       gfx_rgb(100, 116, 139));
+            return true;
+        }
+        emoji_disc(canvas, cx, cy, s / 2, gold);
+        var k = 0;
+        while k < 8 {
+            let dx = [0, s, s, s, 0, 0 - s, 0 - s, 0 - s];
+            let dy = [0 - s, 0 - s, 0, s, s, s, 0, 0 - s];
+            emoji_line(canvas, cx + dx[k] * 2 / 3,
+                       cy + dy[k] * 2 / 3, cx + dx[k],
+                       cy + dy[k], gold, t);
+            k = k + 1;
+        }
+        return true;
+    }
+    if cp == 127769 {
+        // Crescent as a triangle fan between the outer
+        // left arc and the inner arc (no bg erase).
+        let ox = [0, 0 - 50, 0 - 87, 0 - 100, 0 - 87,
+                  0 - 50, 0];
+        let oy = [0 - 100, 0 - 87, 0 - 50, 0, 50, 87,
+                  100];
+        let ix = [30, 0 - 10, 0 - 35, 0 - 45, 0 - 35,
+                  0 - 10, 30];
+        var k = 0;
+        while k < 6 {
+            emoji_tri(canvas,
+                      cx + ox[k] * s / 100,
+                      cy + oy[k] * s / 100,
+                      cx + ox[k + 1] * s / 100,
+                      cy + oy[k + 1] * s / 100,
+                      cx + ix[k] * s / 100,
+                      cy + oy[k] * s / 100, gold);
+            emoji_tri(canvas,
+                      cx + ox[k + 1] * s / 100,
+                      cy + oy[k + 1] * s / 100,
+                      cx + ix[k + 1] * s / 100,
+                      cy + oy[k + 1] * s / 100,
+                      cx + ix[k] * s / 100,
+                      cy + oy[k] * s / 100, gold);
+            k = k + 1;
+        }
+        return true;
+    }
+    if cp == 9729 {
+        let cloud = gfx_rgb(226, 232, 240);
+        emoji_disc(canvas, cx - s / 3, cy + s / 6, s / 2,
+                   cloud);
+        emoji_disc(canvas, cx + s / 4, cy - s / 6, s * 2 / 3,
+                   cloud);
+        emoji_rect(canvas, cx - s * 3 / 4, cy, s * 3 / 2,
+                   s / 2, s / 4, cloud);
+        return true;
+    }
+    if cp == 127752 {
+        let cols = [red, gfx_rgb(249, 115, 22), gold,
+                    green, blue];
+        var k = 0;
+        while k < 5 {
+            emoji_arc(canvas, cx, cy + s * 2 / 3,
+                      s - k * t, cols[k], t);
+            k = k + 1;
+        }
+        emoji_disc(canvas, cx - s, cy + s * 2 / 3, s / 4,
+                   white);
+        emoji_disc(canvas, cx + s, cy + s * 2 / 3, s / 4,
+                   white);
+        return true;
+    }
+    if cp == 10052 {
+        var k = 0;
+        while k < 6 {
+            let dx = [0, s, s, 0, 0 - s, 0 - s];
+            let dy = [0 - s, 0 - s / 2, s / 2, s, s / 2,
+                      0 - s / 2];
+            emoji_line(canvas, cx, cy, cx + dx[k],
+                       cy + dy[k], gfx_rgb(125, 211, 252),
+                       t);
+            k = k + 1;
+        }
+        return true;
+    }
+    if cp == 9924 {
+        emoji_disc(canvas, cx, cy + s / 3, s * 2 / 3, white);
+        emoji_disc(canvas, cx, cy - s / 2, s / 2, white);
+        emoji_eyes(canvas, cx, cy - s / 4, s / 2, ink);
+        emoji_tri(canvas, cx, cy - s / 2, cx + s / 2,
+                  cy - s / 3, cx, cy - s / 4,
+                  gfx_rgb(249, 115, 22));
+        return true;
+    }
+    if cp == 127757 {
+        emoji_disc(canvas, cx, cy, s, blue);
+        emoji_disc(canvas, cx - s / 3, cy - s / 4, s / 3,
+                   green);
+        emoji_disc(canvas, cx + s / 3, cy + s / 4, s / 3,
+                   green);
+        emoji_disc(canvas, cx + s / 4, cy - s / 2, s / 4,
+                   green);
+        return true;
+    }
+    if cp == 127795 || cp == 127796 {
+        emoji_rect(canvas, cx - t, cy, t * 2, s, 1,
+                   gfx_rgb(146, 64, 14));
+        if cp == 127796 {
+            var k = 0;
+            while k < 5 {
+                let dx = [0 - s, 0 - s / 2, 0, s / 2, s];
+                emoji_line(canvas, cx, cy - s / 3,
+                           cx + dx[k], cy - s, green, t);
+                k = k + 1;
+            }
+        } else {
+            emoji_disc(canvas, cx, cy - s / 3, s * 2 / 3,
+                       green);
+            emoji_disc(canvas, cx - s / 2, cy, s / 3,
+                       green);
+            emoji_disc(canvas, cx + s / 2, cy, s / 3,
+                       green);
+        }
+        return true;
+    }
+    if cp == 127800 || cp == 127801 || cp == 127803
+        || cp == 127808 {
+        emoji_line(canvas, cx, cy + s, cx, cy, green, t);
+        if cp == 127808 {
+            var k = 0;
+            while k < 4 {
+                let dx = [0 - s / 2, s / 2, 0 - s / 2,
+                          s / 2];
+                let dy = [0 - s / 2, 0 - s / 2, s / 4,
+                          s / 4];
+                emoji_disc(canvas, cx + dx[k], cy + dy[k],
+                           s / 3, green);
+                k = k + 1;
+            }
+        } else {
+            var color = gfx_rgb(244, 114, 182);
+            if cp == 127801 {
+                color = red;
+            } else if cp == 127803 {
+                color = gold;
+            }
+            var k = 0;
+            while k < 5 {
+                let dx = [0, s / 2, s / 3, 0 - s / 3,
+                          0 - s / 2];
+                let dy = [0 - s, 0 - s / 2, s / 4, s / 4,
+                          0 - s / 2];
+                emoji_disc(canvas, cx + dx[k] * 2 / 3,
+                           cy - s / 3 + dy[k] * 2 / 3,
+                           s / 3, color);
+                k = k + 1;
+            }
+            emoji_disc(canvas, cx, cy - s / 3, s / 4,
+                       gfx_rgb(146, 64, 14));
+        }
+        return true;
+    }
+    if cp == 127755 {
+        emoji_tri(canvas, cx - s, cy + s, cx + s, cy + s,
+                  cx, cy - s, gfx_rgb(100, 116, 139));
+        emoji_disc(canvas, cx, cy - s * 3 / 4, s / 3, red);
+        emoji_line(canvas, cx, cy - s / 2, cx - s / 4, cy,
+                   red, t);
+        return true;
+    }
+
+    // ---- animals ----
+    if cp == 128049 || cp == 128054 || cp == 128060
+        || cp == 128048 || cp == 129409 {
+        var fur = gfx_rgb(249, 115, 22);
+        if cp == 128054 {
+            fur = gfx_rgb(217, 164, 95);
+        } else if cp == 128060 {
+            fur = white;
+        } else if cp == 128048 {
+            fur = gfx_rgb(226, 232, 240);
+        } else if cp == 129409 {
+            fur = gfx_rgb(234, 88, 12);
+        }
+        if cp == 129409 {
+            emoji_disc(canvas, cx, cy, s, fur);
+            emoji_disc(canvas, cx, cy, s * 2 / 3, gold);
+        } else {
+            emoji_tri(canvas, cx - s * 2 / 3, cy - s / 3,
+                      cx - s / 2, cy - s, cx - s / 6,
+                      cy - s * 2 / 3, fur);
+            emoji_tri(canvas, cx + s * 2 / 3, cy - s / 3,
+                      cx + s / 2, cy - s, cx + s / 6,
+                      cy - s * 2 / 3, fur);
+            emoji_disc(canvas, cx, cy, s * 3 / 4, fur);
+        }
+        if cp == 128060 {
+            emoji_disc(canvas, cx - s / 3, cy - s / 4,
+                       s / 4, ink);
+            emoji_disc(canvas, cx + s / 3, cy - s / 4,
+                       s / 4, ink);
+        }
+        emoji_eyes(canvas, cx, cy, s * 3 / 4, ink);
+        emoji_disc(canvas, cx, cy + s / 4, s / 6,
+                   gfx_rgb(236, 72, 153));
+        return true;
+    }
+    if cp == 128038 {
+        emoji_disc(canvas, cx, cy, s * 2 / 3, blue);
+        emoji_disc(canvas, cx + s / 2, cy - s / 2, s / 3,
+                   blue);
+        emoji_tri(canvas, cx + s * 2 / 3, cy - s / 2,
+                  cx + s, cy - s / 3, cx + s * 2 / 3,
+                  cy - s / 6, gold);
+        emoji_disc(canvas, cx - s / 4, cy, s / 3,
+                   gfx_rgb(37, 99, 235));
+        return true;
+    }
+    if cp == 128031 {
+        emoji_disc(canvas, cx - s / 4, cy, s / 2,
+                   gfx_rgb(14, 165, 233));
+        emoji_tri(canvas, cx + s / 6, cy, cx + s,
+                  cy - s / 2, cx + s, cy + s / 2,
+                  gfx_rgb(14, 165, 233));
+        emoji_disc(canvas, cx - s / 2, cy - s / 6, 3,
+                   white);
+        return true;
+    }
+    if cp == 128034 {
+        emoji_disc(canvas, cx, cy, s * 2 / 3, green);
+        emoji_disc(canvas, cx + s * 2 / 3, cy - s / 3,
+                   s / 3, gfx_rgb(52, 211, 153));
+        emoji_line(canvas, cx - s / 2, cy, cx + s / 2, cy,
+                   gfx_rgb(6, 95, 70), t);
+        return true;
+    }
+    if cp == 129419 {
+        emoji_disc(canvas, cx - s / 2, cy - s / 3, s / 2,
+                   gfx_rgb(139, 92, 246));
+        emoji_disc(canvas, cx + s / 2, cy - s / 3, s / 2,
+                   gfx_rgb(139, 92, 246));
+        emoji_disc(canvas, cx - s / 2, cy + s / 3, s / 3,
+                   gfx_rgb(236, 72, 153));
+        emoji_disc(canvas, cx + s / 2, cy + s / 3, s / 3,
+                   gfx_rgb(236, 72, 153));
+        emoji_line(canvas, cx, cy - s, cx, cy + s, ink,
+                   t + 1);
+        return true;
+    }
+
+    // ---- food and drink ----
+    if cp == 9749 || cp == 127861 {
+        emoji_rect(canvas, cx - s * 2 / 3, cy - s / 3,
+                   s * 4 / 3, s, s / 4, white);
+        emoji_rect(canvas, cx - s * 2 / 3, cy - s / 3,
+                   s * 4 / 3, s / 3, s / 5,
+                   gfx_rgb(146, 64, 14));
+        gfx_draw_circle_aa(canvas, cx + s * 2 / 3, cy,
+                           s / 3, white, 255);
+        emoji_line(canvas, cx - s / 3, cy - s,
+                   cx - s / 4, cy - s / 2,
+                   gfx_rgb(148, 163, 184), t);
+        emoji_line(canvas, cx + s / 4, cy - s,
+                   cx + s / 3, cy - s / 2,
+                   gfx_rgb(148, 163, 184), t);
+        return true;
+    }
+    if cp == 129380 || cp == 129483 {
+        emoji_tri(canvas, cx - s / 2, cy - s / 2,
+                  cx + s / 2, cy - s / 2, cx + s / 3,
+                  cy + s, gfx_rgb(125, 211, 252));
+        emoji_tri(canvas, cx + s / 2, cy - s / 2,
+                  cx - s / 2, cy - s / 2, cx - s / 3,
+                  cy + s, gfx_rgb(186, 230, 253));
+        emoji_line(canvas, cx + s / 4, cy - s / 2,
+                   cx + s / 2, cy - s, red, t + 1);
+        return true;
+    }
+    if cp == 127822 || cp == 127827 {
+        var color = red;
+        if cp == 127827 {
+            color = gfx_rgb(220, 38, 38);
+        }
+        emoji_disc(canvas, cx - s / 4, cy + s / 6, s / 2,
+                   color);
+        emoji_disc(canvas, cx + s / 4, cy + s / 6, s / 2,
+                   color);
+        emoji_line(canvas, cx, cy - s / 4, cx + s / 5,
+                   cy - s * 2 / 3, gfx_rgb(146, 64, 14),
+                   t);
+        emoji_disc(canvas, cx + s / 3, cy - s * 2 / 3,
+                   s / 4, green);
+        return true;
+    }
+    if cp == 127820 {
+        emoji_line(canvas, cx - s * 2 / 3, cy - s * 2 / 3,
+                   cx - s / 3, cy + s / 2, gold, t + 4);
+        emoji_line(canvas, cx - s / 3, cy + s / 2,
+                   cx + s * 2 / 3, cy + s / 3, gold,
+                   t + 4);
+        return true;
+    }
+    if cp == 127838 || cp == 127828 || cp == 127829
+        || cp == 127839 || cp == 127856 {
+        if cp == 127829 {
+            emoji_tri(canvas, cx - s, cy - s / 2, cx + s,
+                      cy - s / 2, cx, cy + s, gold);
+            emoji_disc(canvas, cx - s / 3, cy - s / 6,
+                       s / 4, red);
+            emoji_disc(canvas, cx + s / 3, cy - s / 6,
+                       s / 4, red);
+            emoji_disc(canvas, cx, cy + s / 3, s / 4, red);
+            return true;
+        }
+        if cp == 127856 {
+            emoji_rect(canvas, cx - s * 2 / 3, cy - s / 3,
+                       s * 4 / 3, s * 2 / 3, s / 5, white);
+            emoji_rect(canvas, cx - s * 2 / 3, cy - s / 2,
+                       s * 4 / 3, s / 3, s / 5,
+                       gfx_rgb(236, 72, 153));
+            emoji_disc(canvas, cx, cy - s * 2 / 3, s / 4,
+                       red);
+            emoji_rect(canvas, cx - s * 3 / 4, cy + s / 3,
+                       s * 3 / 2, s / 4, s / 6,
+                       gfx_rgb(148, 163, 184));
+            return true;
+        }
+        if cp == 127839 {
+            emoji_rect(canvas, cx - s / 2, cy - s / 4, s,
+                       s + s / 4, s / 5, red);
+            var k = 0;
+            while k < 4 {
+                emoji_line(canvas,
+                           cx - s / 3 + k * s / 4, cy,
+                           cx - s / 3 + k * s / 4,
+                           cy - s, gold, t + 2);
+                k = k + 1;
+            }
+            return true;
+        }
+        // bread / burger
+        emoji_rect(canvas, cx - s * 3 / 4, cy - s / 2,
+                   s * 3 / 2, s / 2, s / 3,
+                   gfx_rgb(217, 164, 95));
+        if cp == 127828 {
+            emoji_rect(canvas, cx - s * 3 / 4, cy, s * 3 / 2,
+                       s / 4, s / 6, green);
+            emoji_rect(canvas, cx - s * 3 / 4, cy + s / 4,
+                       s * 3 / 2, s / 4, s / 6,
+                       gfx_rgb(146, 64, 14));
+        }
+        emoji_rect(canvas, cx - s * 3 / 4, cy + s / 2,
+                   s * 3 / 2, s / 3, s / 4,
+                   gfx_rgb(217, 164, 95));
+        return true;
+    }
+
+    // ---- status symbols ----
+    if cp == 9989 {
+        emoji_disc(canvas, cx, cy, s, green);
+        emoji_check(canvas, cx, cy, s, white, t);
+        return true;
+    }
+    if cp == 10060 {
+        emoji_disc(canvas, cx, cy, s, red);
+        emoji_cross(canvas, cx, cy, s, white, t);
+        return true;
+    }
+    if cp == 9888 {
+        emoji_tri(canvas, cx - s, cy + s * 3 / 4, cx + s,
+                  cy + s * 3 / 4, cx, cy - s, gold);
+        emoji_line(canvas, cx, cy - s / 3, cx, cy + s / 4,
+                   ink, t + 1);
+        emoji_disc(canvas, cx, cy + s / 2, 3, ink);
+        return true;
+    }
+    if cp == 10071 || cp == 10067 {
+        emoji_disc(canvas, cx, cy, s,
+                   if cp == 10071 { red } else { blue });
+        if cp == 10071 {
+            emoji_line(canvas, cx, cy - s / 2, cx,
+                       cy + s / 4, white, t + 1);
+            emoji_disc(canvas, cx, cy + s / 2, 3, white);
+        } else {
+            emoji_line(canvas, cx - s / 4, cy - s / 3,
+                       cx + s / 4, cy - s / 2, white, t);
+            emoji_line(canvas, cx + s / 4, cy - s / 2,
+                       cx, cy, white, t);
+            emoji_disc(canvas, cx, cy + s / 2, 3, white);
+        }
+        return true;
+    }
+    if cp == 10133 || cp == 10134 || cp == 10004
+        || cp == 10006 || cp == 9654 || cp == 9208 {
+        if cp == 10133 {
+            emoji_line(canvas, cx - s / 2, cy, cx + s / 2,
+                       cy, green, t + 2);
+            emoji_line(canvas, cx, cy - s / 2, cx,
+                       cy + s / 2, green, t + 2);
+        } else if cp == 10134 {
+            emoji_line(canvas, cx - s / 2, cy, cx + s / 2,
+                       cy, red, t + 2);
+        } else if cp == 10004 {
+            emoji_check(canvas, cx, cy, s, green, t + 1);
+        } else if cp == 10006 {
+            emoji_cross(canvas, cx, cy, s, red, t + 1);
+        } else if cp == 9654 {
+            emoji_tri(canvas, cx - s / 2, cy - s * 2 / 3,
+                      cx - s / 2, cy + s * 2 / 3,
+                      cx + s * 2 / 3, cy, green);
+        } else {
+            emoji_rect(canvas, cx - s / 2, cy - s * 2 / 3,
+                       s / 3, s * 4 / 3, 2, ink);
+            emoji_rect(canvas, cx + s / 6, cy - s * 2 / 3,
+                       s / 3, s * 4 / 3, 2, ink);
+        }
+        return true;
+    }
+    if cp == 128260 {
+        gfx_draw_circle_aa(canvas, cx, cy, s * 2 / 3,
+                           green, 255);
+        emoji_tri(canvas, cx + s / 3, cy - s, cx + s,
+                  cy - s / 2, cx + s / 4, cy - s / 4,
+                  green);
+        emoji_tri(canvas, cx - s / 3, cy + s, cx - s,
+                  cy + s / 2, cx - s / 4, cy + s / 4,
+                  green);
+        return true;
+    }
+    if cp == 127462 {
+        // flag (regional indicator pair)
+        emoji_line(canvas, cx - s * 2 / 3, cy - s,
+                   cx - s * 2 / 3, cy + s, ink, t);
+        emoji_rect(canvas, cx - s * 2 / 3, cy - s,
+                   s * 4 / 3, s * 2 / 3, 2, green);
+        emoji_rect(canvas, cx - s * 2 / 3, cy - s / 3,
+                   s * 4 / 3, s / 3, 2, white);
+        return true;
+    }
+
+    // ---- time ----
+    if cp == 9200 || cp == 9201 || cp == 128336
+        || cp == 8986 || cp == 129517 {
+        if cp == 8986 {
+            emoji_rect(canvas, cx - s / 3, cy - s, s * 2 / 3,
+                       s / 2, 2, ink);
+            emoji_rect(canvas, cx - s / 3, cy + s / 2,
+                       s * 2 / 3, s / 2, 2, ink);
+        }
+        emoji_disc(canvas, cx, cy, s * 3 / 4, white);
+        gfx_draw_circle_aa(canvas, cx, cy, s * 3 / 4, ink,
+                           255);
+        emoji_line(canvas, cx, cy, cx, cy - s / 2, ink,
+                   t);
+        emoji_line(canvas, cx, cy, cx + s / 3, cy, ink,
+                   t);
+        if cp == 129517 {
+            emoji_tri(canvas, cx, cy - s / 2, cx - s / 5,
+                      cy, cx + s / 5, cy, red);
+            emoji_tri(canvas, cx, cy + s / 2, cx - s / 5,
+                      cy, cx + s / 5, cy, blue);
+        }
+        if cp == 9200 {
+            emoji_disc(canvas, cx - s * 2 / 3, cy - s * 2 / 3,
+                       s / 4, gold);
+            emoji_disc(canvas, cx + s * 2 / 3, cy - s * 2 / 3,
+                       s / 4, gold);
+        }
+        return true;
+    }
+    if cp == 9203 || cp == 8987 {
+        emoji_line(canvas, cx - s / 2, cy - s, cx + s / 2,
+                   cy - s, ink, t + 1);
+        emoji_line(canvas, cx - s / 2, cy + s, cx + s / 2,
+                   cy + s, ink, t + 1);
+        emoji_tri(canvas, cx - s / 2, cy - s, cx + s / 2,
+                  cy - s, cx, cy, gold);
+        emoji_tri(canvas, cx - s / 2, cy + s, cx + s / 2,
+                  cy + s, cx, cy, gold);
+        return true;
+    }
+    if cp == 128197 || cp == 128198 || cp == 128467 {
+        emoji_rect(canvas, cx - s * 3 / 4, cy - s * 2 / 3,
+                   s * 3 / 2, s * 4 / 3, s / 5, white);
+        emoji_rect(canvas, cx - s * 3 / 4, cy - s * 2 / 3,
+                   s * 3 / 2, s / 3, s / 5, red);
+        var k = 0;
+        while k < 3 {
+            emoji_disc(canvas, cx - s / 3 + k * s / 3,
+                       cy + s / 6, 3, ink);
+            emoji_disc(canvas, cx - s / 3 + k * s / 3,
+                       cy + s / 2, 3, ink);
+            k = k + 1;
+        }
+        return true;
+    }
+
+    // ---- charts, files, office ----
+    if cp == 128200 || cp == 128201 || cp == 128202 {
+        emoji_line(canvas, cx - s, cy + s, cx + s, cy + s,
+                   ink, t);
+        emoji_line(canvas, cx - s, cy + s, cx - s, cy - s,
+                   ink, t);
+        if cp == 128202 {
+            var k = 0;
+            while k < 3 {
+                let bh = s / 2 + k * s / 3;
+                emoji_rect(canvas,
+                           cx - s * 2 / 3 + k * s * 2 / 3,
+                           cy + s - bh, s / 3, bh, 2,
+                           blue);
+                k = k + 1;
+            }
+        } else {
+            let dir = if cp == 128200 { 0 - 1 } else { 1 };
+            emoji_line(canvas, cx - s * 2 / 3,
+                       cy - dir * s / 3, cx - s / 6,
+                       cy + dir * s / 6, green, t + 1);
+            emoji_line(canvas, cx - s / 6, cy + dir * s / 6,
+                       cx + s * 2 / 3, cy + dir * s * 2 / 3,
+                       green, t + 1);
+            emoji_tri(canvas, cx + s * 2 / 3,
+                      cy + dir * s * 2 / 3, cx + s / 3,
+                      cy + dir * s * 2 / 3, cx + s * 2 / 3,
+                      cy + dir * s / 3, green);
+        }
+        return true;
+    }
+    if cp == 128203 || cp == 128221 || cp == 129534
+        || cp == 128240 {
+        emoji_doc(canvas, cx, cy, s, white, blue, t);
+        if cp == 128203 {
+            emoji_rect(canvas, cx - s / 3, cy - s - 2,
+                       s * 2 / 3, s / 3, 2,
+                       gfx_rgb(100, 116, 139));
+        }
+        if cp == 128221 {
+            emoji_line(canvas, cx + s / 4, cy + s / 2,
+                       cx + s, cy - s / 4, gold, t + 2);
+        }
+        return true;
+    }
+    if cp == 128218 || cp == 128214 {
+        emoji_rect(canvas, cx - s * 3 / 4, cy - s * 2 / 3,
+                   s * 3 / 2, s * 4 / 3, s / 5,
+                   if cp == 128218 { blue } else { white });
+        emoji_line(canvas, cx, cy - s * 2 / 3, cx,
+                   cy + s * 2 / 3, white, t);
+        if cp == 128218 {
+            emoji_rect(canvas, cx - s * 3 / 4, cy - s / 6,
+                       s * 3 / 2, s / 4, 1, gold);
+        } else {
+            emoji_line(canvas, cx - s / 2, cy - s / 4,
+                       cx - s / 6, cy - s / 4, ink, t);
+            emoji_line(canvas, cx + s / 6, cy - s / 4,
+                       cx + s / 2, cy - s / 4, ink, t);
+        }
+        return true;
+    }
+    if cp == 128193 || cp == 128194 || cp == 128199
+        || cp == 128230 {
+        var color = gold;
+        if cp == 128230 {
+            color = gfx_rgb(217, 164, 95);
+        }
+        emoji_rect(canvas, cx - s, cy - s / 2, s * 2,
+                   s + s / 3, s / 5, color);
+        if cp == 128230 {
+            emoji_line(canvas, cx - s, cy - s / 6, cx + s,
+                       cy - s / 6, gfx_rgb(146, 64, 14),
+                       t);
+            emoji_line(canvas, cx, cy - s / 2, cx,
+                       cy + s * 5 / 6,
+                       gfx_rgb(146, 64, 14), t);
+        } else {
+            emoji_rect(canvas, cx - s, cy - s * 2 / 3,
+                       s * 2 / 3, s / 3, s / 6, color);
+        }
+        return true;
+    }
+    if cp == 128204 {
+        emoji_disc(canvas, cx, cy - s / 3, s / 2, red);
+        emoji_line(canvas, cx, cy + s / 6, cx, cy + s, ink,
+                   t);
+        return true;
+    }
+    if cp == 128206 {
+        gfx_draw_circle_aa(canvas, cx, cy, s * 2 / 3,
+                           gfx_rgb(100, 116, 139), 255);
+        gfx_draw_circle_aa(canvas, cx, cy, s / 3,
+                           gfx_rgb(100, 116, 139), 255);
+        return true;
+    }
+    if cp == 9986 {
+        gfx_draw_circle_aa(canvas, cx - s / 2, cy + s / 2,
+                           s / 3, ink, 255);
+        gfx_draw_circle_aa(canvas, cx + s / 2, cy + s / 2,
+                           s / 3, ink, 255);
+        emoji_line(canvas, cx - s / 3, cy + s / 3,
+                   cx + s * 2 / 3, cy - s, ink, t);
+        emoji_line(canvas, cx + s / 3, cy + s / 3,
+                   cx - s * 2 / 3, cy - s, ink, t);
+        return true;
+    }
+    if cp == 9999 || cp == 128394 || cp == 128396 {
+        emoji_line(canvas, cx - s * 2 / 3, cy + s * 2 / 3,
+                   cx + s / 3, cy - s * 3 / 4, gold,
+                   t + 3);
+        emoji_tri(canvas, cx - s * 2 / 3, cy + s * 2 / 3,
+                  cx - s / 3, cy + s / 2, cx - s / 2,
+                  cy + s, ink);
+        return true;
+    }
+    if cp == 128208 {
+        emoji_tri(canvas, cx - s, cy + s, cx + s, cy + s,
+                  cx - s, cy - s, gold);
+        emoji_line(canvas, cx - s / 3, cy + s / 3,
+                   cx + s / 3, cy + s / 3, white, t);
+        emoji_line(canvas, cx - s / 3, cy + s / 3,
+                   cx - s / 3, cy - s / 3, white, t);
+        emoji_line(canvas, cx - s / 3, cy - s / 3,
+                   cx + s / 3, cy + s / 3, white, t);
+        return true;
+    }
+    if cp == 127912 {
+        emoji_disc(canvas, cx, cy, s, gfx_rgb(217, 164, 95));
+        emoji_disc(canvas, cx - s / 2, cy - s / 3, s / 4,
+                   red);
+        emoji_disc(canvas, cx, cy - s / 2, s / 4, blue);
+        emoji_disc(canvas, cx + s / 2, cy - s / 3, s / 4,
+                   green);
+        emoji_disc(canvas, cx + s / 3, cy + s / 3, s / 4,
+                   white);
+        return true;
+    }
+    if cp == 128278 || cp == 127991 {
+        emoji_rect(canvas, cx - s / 2, cy - s, s, s + s / 2,
+                   s / 5, red);
+        emoji_tri(canvas, cx - s / 2, cy + s / 2,
+                  cx - s / 2, cy + s, cx, cy + s / 2, red);
+        emoji_tri(canvas, cx + s / 2, cy + s / 2,
+                  cx + s / 2, cy + s, cx, cy + s / 2, red);
+        emoji_disc(canvas, cx, cy - s / 2, s / 5, white);
+        return true;
+    }
+
+    // ---- money and shopping ----
+    if cp == 128176 || cp == 128181 || cp == 128184
+        || cp == 128179 || cp == 128177 {
+        if cp == 128179 {
+            emoji_rect(canvas, cx - s, cy - s * 2 / 3,
+                       s * 2, s * 4 / 3, s / 5, blue);
+            emoji_rect(canvas, cx - s, cy - s / 3, s * 2,
+                       s / 3, 1, ink);
+            emoji_rect(canvas, cx - s * 2 / 3, cy + s / 4,
+                       s * 2 / 3, s / 4, 2, gold);
+            return true;
+        }
+        if cp == 128176 {
+            emoji_disc(canvas, cx, cy + s / 4, s * 3 / 4,
+                       green);
+            emoji_tri(canvas, cx - s / 3, cy - s / 4,
+                      cx + s / 3, cy - s / 4, cx,
+                      cy - s, green);
+            emoji_disc(canvas, cx, cy + s / 4, s / 3, gold);
+            return true;
+        }
+        emoji_rect(canvas, cx - s, cy - s / 2, s * 2, s,
+                   s / 6, green);
+        emoji_disc(canvas, cx, cy, s / 3,
+                   gfx_rgb(187, 247, 208));
+        if cp == 128184 {
+            emoji_line(canvas, cx - s, cy - s / 2,
+                       cx - s / 2, cy - s, green, t + 2);
+            emoji_line(canvas, cx + s, cy - s / 2,
+                       cx + s / 2, cy - s, green, t + 2);
+        }
+        return true;
+    }
+    if cp == 128722 {
+        emoji_line(canvas, cx - s, cy - s * 2 / 3,
+                   cx - s * 2 / 3, cy + s / 3, ink, t + 1);
+        emoji_line(canvas, cx - s * 2 / 3, cy + s / 3,
+                   cx + s * 2 / 3, cy + s / 3, ink, t + 1);
+        emoji_line(canvas, cx + s * 2 / 3, cy + s / 3,
+                   cx + s, cy - s * 2 / 3, ink, t + 1);
+        emoji_line(canvas, cx - s, cy - s * 2 / 3,
+                   cx + s, cy - s * 2 / 3, ink, t + 1);
+        emoji_line(canvas, cx - s / 3, cy - s * 2 / 3,
+                   cx - s / 3, cy + s / 3,
+                   gfx_rgb(100, 116, 139), t);
+        emoji_line(canvas, cx + s / 3, cy - s * 2 / 3,
+                   cx + s / 3, cy + s / 3,
+                   gfx_rgb(100, 116, 139), t);
+        emoji_disc(canvas, cx - s / 2, cy + s * 2 / 3, s / 5,
+                   ink);
+        emoji_disc(canvas, cx + s / 2, cy + s * 2 / 3, s / 5,
+                   ink);
+        return true;
+    }
+    if cp == 127873 {
+        emoji_rect(canvas, cx - s * 3 / 4, cy - s / 4,
+                   s * 3 / 2, s + s / 4, s / 6, red);
+        emoji_rect(canvas, cx - s, cy - s * 2 / 3, s * 2,
+                   s / 2, s / 6, gfx_rgb(220, 38, 38));
+        emoji_rect(canvas, cx - t, cy - s * 2 / 3, t * 2,
+                   s + s * 2 / 3, 1, gold);
+        gfx_draw_circle_aa(canvas, cx - s / 3, cy - s * 3 / 4,
+                           s / 4, gold, 255);
+        gfx_draw_circle_aa(canvas, cx + s / 3, cy - s * 3 / 4,
+                           s / 4, gold, 255);
+        return true;
+    }
+
+    // ---- celebration and awards ----
+    if cp == 127881 || cp == 127882 {
+        let cols = [red, blue, green, gold,
+                    gfx_rgb(139, 92, 246)];
+        var k = 0;
+        while k < 5 {
+            emoji_disc(canvas, cx + (k - 2) * s / 2,
+                       cy - s + (k % 3) * s / 2, 4,
+                       cols[k]);
+            emoji_line(canvas, cx + (k - 2) * s / 2,
+                       cy - s / 2 + (k % 3) * s / 2,
+                       cx + (k - 2) * s / 2 + s / 4,
+                       cy - s / 4 + (k % 3) * s / 2,
+                       cols[k], t);
+            k = k + 1;
+        }
+        emoji_tri(canvas, cx - s, cy + s, cx - s / 4,
+                  cy + s / 4, cx - s / 2, cy + s,
+                  gfx_rgb(245, 158, 11));
+        return true;
+    }
+    if cp == 127880 {
+        emoji_disc(canvas, cx, cy - s / 4, s * 2 / 3, red);
+        emoji_tri(canvas, cx - s / 5, cy + s / 3,
+                  cx + s / 5, cy + s / 3, cx, cy + s / 2,
+                  red);
+        emoji_line(canvas, cx, cy + s / 2, cx - s / 4,
+                   cy + s, ink, t);
+        return true;
+    }
+    if cp == 127942 || cp == 127941 || cp == 129351
+        || cp == 129352 || cp == 129353 {
+        if cp == 127942 {
+            emoji_rect(canvas, cx - s / 2, cy - s, s,
+                       s + s / 4, s / 4, gold);
+            gfx_draw_circle_aa(canvas, cx - s * 2 / 3,
+                               cy - s * 2 / 3, s / 3, gold,
+                               255);
+            gfx_draw_circle_aa(canvas, cx + s * 2 / 3,
+                               cy - s * 2 / 3, s / 3, gold,
+                               255);
+            emoji_rect(canvas, cx - t, cy + s / 4, t * 2,
+                       s / 2, 1, gold);
+            emoji_rect(canvas, cx - s / 2, cy + s * 3 / 4,
+                       s, s / 4, 2,
+                       gfx_rgb(146, 64, 14));
+            return true;
+        }
+        var medal = gold;
+        if cp == 129352 {
+            medal = gfx_rgb(203, 213, 225);
+        } else if cp == 129353 {
+            medal = gfx_rgb(217, 119, 6);
+        }
+        emoji_tri(canvas, cx - s / 2, cy - s, cx, cy - s,
+                  cx - s / 4, cy, blue);
+        emoji_tri(canvas, cx + s / 2, cy - s, cx, cy - s,
+                  cx + s / 4, cy, red);
+        emoji_disc(canvas, cx, cy + s / 3, s * 2 / 3,
+                   medal);
+        emoji_star(canvas, cx, cy + s / 3, s / 3,
+                   gfx_rgb(146, 64, 14), t);
+        return true;
+    }
+    if cp == 127919 {
+        emoji_disc(canvas, cx, cy, s, red);
+        emoji_disc(canvas, cx, cy, s * 2 / 3, white);
+        emoji_disc(canvas, cx, cy, s / 3, red);
+        return true;
+    }
+    if cp == 128081 {
+        emoji_tri(canvas, cx - s, cy + s / 2, cx - s,
+                  cy - s / 2, cx - s / 3, cy, gold);
+        emoji_tri(canvas, cx - s / 3, cy + s / 2,
+                  cx, cy - s, cx + s / 3, cy + s / 2,
+                  gold);
+        emoji_tri(canvas, cx + s, cy + s / 2, cx + s,
+                  cy - s / 2, cx + s / 3, cy, gold);
+        emoji_rect(canvas, cx - s, cy + s / 2, s * 2,
+                   s / 3, 2, gold);
+        return true;
+    }
+    if cp == 128142 {
+        emoji_tri(canvas, cx - s * 2 / 3, cy - s / 3,
+                  cx + s * 2 / 3, cy - s / 3, cx, cy + s,
+                  gfx_rgb(125, 211, 252));
+        emoji_tri(canvas, cx - s, cy - s / 3,
+                  cx - s / 2, cy - s, cx + s / 2, cy - s,
+                  gfx_rgb(186, 230, 253));
+        emoji_tri(canvas, cx + s, cy - s / 3,
+                  cx + s / 2, cy - s, cx - s / 2, cy - s,
+                  gfx_rgb(186, 230, 253));
+        return true;
+    }
+
+    // ---- tech and media ----
+    if cp == 128241 {
+        emoji_rect(canvas, cx - s / 2, cy - s, s, s * 2,
+                   s / 4, ink);
+        emoji_rect(canvas, cx - s / 2 + 3, cy - s + 6,
+                   s - 6, s * 2 - 14, s / 6, blue);
+        emoji_disc(canvas, cx, cy + s - 4, 2, white);
+        return true;
+    }
+    if cp == 128187 || cp == 128250 {
+        emoji_rect(canvas, cx - s, cy - s * 2 / 3, s * 2,
+                   s + s / 3, s / 6, ink);
+        emoji_rect(canvas, cx - s + 3, cy - s * 2 / 3 + 3,
+                   s * 2 - 6, s + s / 3 - 6, s / 8, blue);
+        if cp == 128187 {
+            emoji_rect(canvas, cx - s, cy + s * 2 / 3,
+                       s * 2, s / 4, 2,
+                       gfx_rgb(100, 116, 139));
+        } else {
+            emoji_tri(canvas, cx - s / 4, cy - s / 4,
+                      cx - s / 4, cy + s / 4, cx + s / 3,
+                      cy, white);
+        }
+        return true;
+    }
+    if cp == 128247 {
+        emoji_rect(canvas, cx - s, cy - s / 2, s * 2,
+                   s + s / 4, s / 5,
+                   gfx_rgb(51, 65, 85));
+        emoji_rect(canvas, cx - s / 3, cy - s * 3 / 4,
+                   s * 2 / 3, s / 3, s / 6,
+                   gfx_rgb(51, 65, 85));
+        emoji_disc(canvas, cx, cy + s / 8, s / 2, blue);
+        emoji_disc(canvas, cx, cy + s / 8, s / 4, ink);
+        emoji_disc(canvas, cx + s * 2 / 3, cy - s / 3, 3,
+                   gold);
+        return true;
+    }
+    if cp == 127925 {
+        let note = gfx_rgb(167, 139, 250);
+        emoji_disc(canvas, cx - s / 3, cy + s * 2 / 3,
+                   s / 3, note);
+        emoji_disc(canvas, cx + s * 2 / 3, cy + s / 3,
+                   s / 3, note);
+        emoji_line(canvas, cx, cy + s * 2 / 3, cx,
+                   cy - s, note, t);
+        emoji_line(canvas, cx + s, cy + s / 3, cx + s,
+                   cy - s * 2 / 3, note, t);
+        emoji_line(canvas, cx, cy - s, cx + s,
+                   cy - s * 2 / 3, note, t + 2);
+        return true;
+    }
+    if cp == 127911 {
+        emoji_arc(canvas, cx, cy + s / 4, s * 3 / 4, ink,
+                  t + 1);
+        emoji_rect(canvas, cx - s, cy, s / 3, s * 2 / 3,
+                   s / 6, ink);
+        emoji_rect(canvas, cx + s * 2 / 3, cy, s / 3,
+                   s * 2 / 3, s / 6, ink);
+        return true;
+    }
+    if cp == 127908 {
+        emoji_rect(canvas, cx - s / 3, cy - s, s * 2 / 3,
+                   s + s / 4, s / 3,
+                   gfx_rgb(100, 116, 139));
+        gfx_draw_circle_aa(canvas, cx, cy + s / 4, s / 2,
+                           ink, 255);
+        emoji_line(canvas, cx, cy + s * 3 / 4, cx, cy + s,
+                   ink, t);
+        return true;
+    }
+    if cp == 127916 {
+        emoji_rect(canvas, cx - s, cy - s / 2, s * 2,
+                   s + s / 4, s / 6, ink);
+        emoji_rect(canvas, cx - s, cy - s, s * 2, s / 2,
+                   s / 6, gfx_rgb(51, 65, 85));
+        var k = 0;
+        while k < 4 {
+            emoji_line(canvas, cx - s + k * s / 2, cy - s,
+                       cx - s / 2 + k * s / 2, cy - s / 2,
+                       white, t);
+            k = k + 1;
+        }
+        emoji_tri(canvas, cx - s / 4, cy, cx - s / 4,
+                  cy + s / 2, cx + s / 3, cy + s / 4,
+                  white);
+        return true;
+    }
+    if cp == 128266 || cp == 128263 {
+        emoji_rect(canvas, cx - s, cy - s / 3, s / 2,
+                   s * 2 / 3, 2, blue);
+        emoji_tri(canvas, cx - s / 2, cy - s / 3,
+                  cx - s / 2, cy + s / 3, cx + s / 4,
+                  cy - s, blue);
+        emoji_tri(canvas, cx - s / 2, cy + s / 3,
+                  cx + s / 4, cy + s, cx + s / 4, cy - s,
+                  blue);
+        if cp == 128266 {
+            emoji_arc(canvas, cx + s / 4, cy + s / 2,
+                      s / 2, blue, t);
+            emoji_line(canvas, cx + s * 3 / 4, cy - s / 2,
+                       cx + s * 3 / 4, cy + s / 2, blue,
+                       t);
+        } else {
+            emoji_cross(canvas, cx + s / 2, cy, s / 2, red,
+                        t);
+        }
+        return true;
+    }
+    if cp == 128246 {
+        var k = 0;
+        while k < 4 {
+            let bh = s / 2 + k * s / 3;
+            emoji_rect(canvas, cx - s + k * s / 2,
+                       cy + s - bh, s / 3, bh, 2,
+                       if k < 3 { green } else {
+                           gfx_rgb(100, 116, 139)
+                       });
+            k = k + 1;
+        }
+        return true;
+    }
+    if cp == 128267 {
+        emoji_rect(canvas, cx - s, cy - s / 2, s * 7 / 4,
+                   s, s / 5, white);
+        emoji_rect(canvas, cx - s + 3, cy - s / 2 + 3,
+                   s * 5 / 4, s - 6, s / 6, green);
+        emoji_rect(canvas, cx + s * 3 / 4, cy - s / 4,
+                   s / 4, s / 2, 2, white);
+        return true;
+    }
+    if cp == 128274 || cp == 128275 {
+        if cp == 128275 {
+            emoji_arc(canvas, cx - s / 4, cy - s / 6,
+                      s / 2, gold, t + 1);
+            emoji_line(canvas, cx - s * 3 / 4, cy - s / 6,
+                       cx - s * 3 / 4, cy + s / 4, gold,
+                       t + 1);
+        } else {
+            emoji_arc(canvas, cx, cy - s / 6, s / 2, gold,
+                      t + 1);
+            emoji_line(canvas, cx - s / 2, cy - s / 6,
+                       cx - s / 2, cy + s / 4, gold, t + 1);
+            emoji_line(canvas, cx + s / 2, cy - s / 6,
+                       cx + s / 2, cy + s / 4, gold, t + 1);
+        }
+        emoji_rect(canvas, cx - s * 2 / 3, cy - s / 6,
+                   s * 4 / 3, s + s / 6, s / 5, gold);
+        emoji_disc(canvas, cx, cy + s / 3, s / 5, ink);
+        return true;
+    }
+    if cp == 128273 {
+        gfx_draw_circle_aa(canvas, cx - s / 3, cy - s / 3,
+                           s / 2, gold, 255);
+        emoji_line(canvas, cx, cy, cx + s, cy + s, gold,
+                   t + 2);
+        emoji_line(canvas, cx + s * 2 / 3, cy + s * 2 / 3,
+                   cx + s, cy + s / 3, gold, t + 1);
+        return true;
+    }
+    if cp == 128269 {
+        gfx_draw_circle_aa(canvas, cx - s / 4, cy - s / 4,
+                           s * 2 / 3, blue, 255);
+        emoji_line(canvas, cx + s / 4, cy + s / 4, cx + s,
+                   cy + s, ink, t + 2);
+        return true;
+    }
+    if cp == 128737 {
+        emoji_tri(canvas, cx - s * 2 / 3, cy - s,
+                  cx + s * 2 / 3, cy - s, cx, cy + s,
+                  blue);
+        emoji_tri(canvas, cx - s * 2 / 3, cy - s, cx,
+                  cy - s, cx, cy + s,
+                  gfx_rgb(37, 99, 235));
+        emoji_check(canvas, cx, cy - s / 6, s * 2 / 3,
+                    white, t);
+        return true;
+    }
+    if cp == 129522 {
+        emoji_line(canvas, cx - s / 2, cy - s, cx - s / 2,
+                   cy + s / 3, red, t + 5);
+        emoji_line(canvas, cx + s / 2, cy - s, cx + s / 2,
+                   cy + s / 3, red, t + 5);
+        emoji_line(canvas, cx - s / 2, cy + s / 3,
+                   cx + s / 2, cy + s / 3, red, t + 5);
+        emoji_rect(canvas, cx - s / 2 - t, cy - s, t * 2,
+                   s / 2, 1, white);
+        emoji_rect(canvas, cx + s / 2 - t, cy - s, t * 2,
+                   s / 2, 1, white);
+        return true;
+    }
+    if cp == 128367 {
+        emoji_rect(canvas, cx - s / 3, cy - s / 4,
+                   s * 2 / 3, s + s / 4, s / 6, white);
+        emoji_disc(canvas, cx, cy - s * 2 / 3, s / 3, gold);
+        emoji_disc(canvas, cx, cy - s * 2 / 3, s / 6,
+                   gfx_rgb(249, 115, 22));
+        return true;
+    }
+    if cp == 129528 {
+        emoji_disc(canvas, cx - s / 2, cy - s / 2, s / 3,
+                   gfx_rgb(217, 164, 95));
+        emoji_disc(canvas, cx + s / 2, cy - s / 2, s / 3,
+                   gfx_rgb(217, 164, 95));
+        emoji_disc(canvas, cx, cy, s * 3 / 4,
+                   gfx_rgb(217, 164, 95));
+        emoji_eyes(canvas, cx, cy, s * 3 / 4, ink);
+        emoji_disc(canvas, cx, cy + s / 3, s / 4,
+                   gfx_rgb(245, 222, 179));
+        return true;
+    }
+    if cp == 128138 {
+        emoji_line(canvas, cx - s * 2 / 3, cy + s * 2 / 3,
+                   cx + s / 3, cy - s / 3, white, t + 6);
+        emoji_line(canvas, cx, cy, cx + s * 2 / 3,
+                   cy - s * 2 / 3, red, t + 6);
+        return true;
+    }
+    if cp == 129514 || cp == 128300 || cp == 128301 {
+        if cp == 128301 {
+            emoji_line(canvas, cx - s, cy + s / 2,
+                       cx + s / 2, cy - s, blue, t + 4);
+            emoji_line(canvas, cx - s / 4, cy + s, cx - s / 4,
+                       cy + s / 4, ink, t);
+            emoji_line(canvas, cx + s / 2, cy + s, cx,
+                       cy + s / 4, ink, t);
+            return true;
+        }
+        emoji_line(canvas, cx - s / 2, cy + s, cx + s / 2,
+                   cy - s, ink, t + 3);
+        emoji_rect(canvas, cx - s * 2 / 3, cy + s - t,
+                   s * 4 / 3, t, 1, ink);
+        emoji_disc(canvas, cx + s / 2, cy - s, s / 4, blue);
+        return true;
+    }
+
+    // ---- clothing ----
+    if cp == 128085 || cp == 128087 || cp == 128095
+        || cp == 127890 || cp == 128374 || cp == 127891 {
+        if cp == 128085 {
+            emoji_rect(canvas, cx - s / 2, cy - s * 2 / 3,
+                       s, s + s / 3, s / 5, blue);
+            emoji_tri(canvas, cx - s / 2, cy - s * 2 / 3,
+                      cx - s, cy - s / 6, cx - s / 2,
+                      cy + s / 6, blue);
+            emoji_tri(canvas, cx + s / 2, cy - s * 2 / 3,
+                      cx + s, cy - s / 6, cx + s / 2,
+                      cy + s / 6, blue);
+            return true;
+        }
+        if cp == 128087 {
+            emoji_tri(canvas, cx - s / 3, cy - s,
+                      cx + s / 3, cy - s, cx + s, cy + s,
+                      gfx_rgb(236, 72, 153));
+            emoji_tri(canvas, cx - s / 3, cy - s, cx - s,
+                      cy + s, cx + s, cy + s,
+                      gfx_rgb(236, 72, 153));
+            return true;
+        }
+        if cp == 128095 {
+            emoji_rect(canvas, cx - s, cy, s * 2, s / 2,
+                       s / 4, red);
+            emoji_rect(canvas, cx - s, cy + s / 2, s * 2,
+                       s / 4, 2, white);
+            emoji_line(canvas, cx - s / 2, cy, cx - s / 4,
+                       cy - s / 2, red, t + 2);
+            return true;
+        }
+        if cp == 127890 {
+            emoji_rect(canvas, cx - s * 2 / 3, cy - s,
+                       s * 4 / 3, s * 2, s / 3, green);
+            emoji_rect(canvas, cx - s / 2, cy, s, s * 2 / 3,
+                       s / 5, gfx_rgb(6, 95, 70));
+            return true;
+        }
+        if cp == 128374 {
+            emoji_rect(canvas, cx - s, cy - s / 3, s * 2 / 3,
+                       s * 2 / 3, s / 4, ink);
+            emoji_rect(canvas, cx + s / 3, cy - s / 3,
+                       s * 2 / 3, s * 2 / 3, s / 4, ink);
+            emoji_line(canvas, cx - s / 3, cy - s / 6,
+                       cx + s / 3, cy - s / 6, ink, t);
+            return true;
+        }
+        // graduation cap
+        emoji_tri(canvas, cx - s, cy - s / 4, cx + s,
+                  cy - s / 4, cx, cy - s, ink);
+        emoji_tri(canvas, cx - s, cy - s / 4, cx, cy + s / 4,
+                  cx + s, cy - s / 4, ink);
+        emoji_line(canvas, cx + s, cy - s / 4, cx + s,
+                   cy + s / 2, gold, t);
+        emoji_disc(canvas, cx + s, cy + s * 2 / 3, s / 5,
+                   gold);
+        return true;
+    }
+    if cp == 128188 {
+        emoji_rect(canvas, cx - s, cy - s / 3, s * 2,
+                   s + s / 3, s / 5,
+                   gfx_rgb(146, 64, 14));
+        gfx_draw_circle_aa(canvas, cx, cy - s / 3, s / 3,
+                           gfx_rgb(146, 64, 14), 255);
+        emoji_rect(canvas, cx - s, cy + s / 6, s * 2, t,
+                   1, gold);
+        emoji_rect(canvas, cx - s / 4, cy, s / 2, s / 3,
+                   2, gold);
+        return true;
+    }
+
+    // ---- places and transport ----
+    if cp == 127968 || cp == 127973 || cp == 127974
+        || cp == 127976 || cp == 127978 || cp == 127979
+        || cp == 127970 || cp == 127981 || cp == 128332 {
+        var wall = gfx_rgb(245, 222, 179);
+        if cp == 127973 || cp == 127974 {
+            wall = white;
+        } else if cp == 128332 {
+            wall = gfx_rgb(187, 247, 208);
+        }
+        emoji_rect(canvas, cx - s * 2 / 3, cy - s / 6,
+                   s * 4 / 3, s + s / 6, s / 6, wall);
+        if cp == 128332 {
+            emoji_disc(canvas, cx, cy - s / 3, s / 2, green);
+            emoji_rect(canvas, cx - s, cy - s, s / 3,
+                       s * 2, 2, wall);
+            emoji_rect(canvas, cx + s * 2 / 3, cy - s,
+                       s / 3, s * 2, 2, wall);
+            emoji_disc(canvas, cx, cy - s, s / 5, gold);
+        } else {
+            emoji_tri(canvas, cx - s, cy - s / 6, cx + s,
+                      cy - s / 6, cx, cy - s, red);
+        }
+        emoji_rect(canvas, cx - s / 5, cy + s / 3, s * 2 / 5,
+                   s * 2 / 3, s / 6,
+                   gfx_rgb(146, 64, 14));
+        if cp == 127973 {
+            emoji_line(canvas, cx - s / 3, cy + s / 6,
+                       cx + s / 3, cy + s / 6, red, t + 1);
+            emoji_line(canvas, cx, cy - s / 6, cx,
+                       cy + s / 2, red, t + 1);
+        }
+        if cp == 127981 {
+            emoji_rect(canvas, cx + s / 3, cy - s, s / 3,
+                       s, 2, gfx_rgb(100, 116, 139));
+        }
+        return true;
+    }
+    if cp == 9992 {
+        emoji_line(canvas, cx - s, cy + s / 2, cx + s,
+                   cy - s / 2, blue, t + 3);
+        emoji_tri(canvas, cx - s / 4, cy, cx + s / 4,
+                  cy - s / 4, cx - s / 2, cy - s, blue);
+        emoji_tri(canvas, cx - s / 4, cy, cx + s / 4,
+                  cy - s / 4, cx - s / 2, cy + s, blue);
+        return true;
+    }
+    if cp == 128663 || cp == 128652 || cp == 128646 {
+        var color = red;
+        if cp == 128652 {
+            color = gold;
+        } else if cp == 128646 {
+            color = blue;
+        }
+        emoji_rect(canvas, cx - s, cy - s / 6, s * 2,
+                   s * 2 / 3, s / 5, color);
+        emoji_rect(canvas, cx - s * 2 / 3, cy - s * 2 / 3,
+                   s * 4 / 3, s / 2, s / 5, color);
+        emoji_rect(canvas, cx - s / 2, cy - s * 2 / 3 + 3,
+                   s, s / 3, s / 6,
+                   gfx_rgb(186, 230, 253));
+        emoji_disc(canvas, cx - s / 2, cy + s / 2, s / 4,
+                   ink);
+        emoji_disc(canvas, cx + s / 2, cy + s / 2, s / 4,
+                   ink);
+        return true;
+    }
+    if cp == 128690 {
+        gfx_draw_circle_aa(canvas, cx - s / 2, cy + s / 3,
+                           s / 2, ink, 255);
+        gfx_draw_circle_aa(canvas, cx + s / 2, cy + s / 3,
+                           s / 2, ink, 255);
+        emoji_line(canvas, cx - s / 2, cy + s / 3, cx,
+                   cy - s / 3, red, t);
+        emoji_line(canvas, cx, cy - s / 3, cx + s / 2,
+                   cy + s / 3, red, t);
+        emoji_line(canvas, cx - s / 2, cy + s / 3, cx + s / 4,
+                   cy + s / 3, red, t);
+        return true;
+    }
+    if cp == 9973 {
+        emoji_tri(canvas, cx, cy - s, cx, cy + s / 3,
+                  cx + s * 2 / 3, cy + s / 3, white);
+        emoji_tri(canvas, cx - s / 4, cy - s / 2,
+                  cx - s / 4, cy + s / 3, cx - s * 2 / 3,
+                  cy + s / 3, gfx_rgb(186, 230, 253));
+        emoji_tri(canvas, cx - s * 3 / 4, cy + s / 2,
+                  cx + s * 3 / 4, cy + s / 2, cx + s / 3,
+                  cy + s, gfx_rgb(146, 64, 14));
+        emoji_tri(canvas, cx - s * 3 / 4, cy + s / 2,
+                  cx - s / 3, cy + s, cx + s / 3, cy + s,
+                  gfx_rgb(146, 64, 14));
+        return true;
+    }
+    if cp == 127958 || cp == 127956 || cp == 127753
+        || cp == 127747 || cp == 127749 || cp == 127756 {
+        if cp == 127956 {
+            emoji_tri(canvas, cx - s, cy + s, cx + s,
+                      cy + s, cx, cy - s,
+                      gfx_rgb(100, 116, 139));
+            emoji_tri(canvas, cx - s / 4, cy - s / 2,
+                      cx + s / 4, cy - s / 2, cx, cy - s,
+                      white);
+            return true;
+        }
+        emoji_disc(canvas, cx + s / 2, cy - s / 2, s / 3,
+                   gold);
+        emoji_line(canvas, cx - s, cy + s / 2, cx + s,
+                   cy + s / 2, blue, t + 2);
+        emoji_line(canvas, cx - s, cy + s, cx + s, cy + s,
+                   blue, t + 2);
+        if cp == 127753 {
+            emoji_line(canvas, cx - s * 2 / 3, cy + s / 2,
+                       cx, cy - s / 3, ink, t);
+            emoji_line(canvas, cx + s * 2 / 3, cy + s / 2,
+                       cx, cy - s / 3, ink, t);
+        }
+        return true;
+    }
+
+    // ---- communication ----
+    if cp == 128222 {
+        emoji_line(canvas, cx - s * 2 / 3, cy - s * 2 / 3,
+                   cx - s / 3, cy + s / 3, green, t + 5);
+        emoji_line(canvas, cx - s / 3, cy + s / 3,
+                   cx + s * 2 / 3, cy + s * 2 / 3, green,
+                   t + 5);
+        emoji_disc(canvas, cx - s * 2 / 3, cy - s * 2 / 3,
+                   s / 3, green);
+        emoji_disc(canvas, cx + s * 2 / 3, cy + s * 2 / 3,
+                   s / 3, green);
+        return true;
+    }
+    if cp == 9993 || cp == 128231 {
+        emoji_rect(canvas, cx - s, cy - s * 2 / 3, s * 2,
+                   s * 4 / 3, s / 6, white);
+        emoji_line(canvas, cx - s, cy - s * 2 / 3, cx,
+                   cy + s / 6, blue, t);
+        emoji_line(canvas, cx + s, cy - s * 2 / 3, cx,
+                   cy + s / 6, blue, t);
+        if cp == 128231 {
+            emoji_disc(canvas, cx + s * 2 / 3, cy - s * 2 / 3,
+                       s / 3, red);
+        }
+        return true;
+    }
+    if cp == 128172 {
+        emoji_rect(canvas, cx - s, cy - s * 2 / 3, s * 2,
+                   s + s / 3, s / 3, blue);
+        emoji_tri(canvas, cx - s / 3, cy + s * 2 / 3,
+                  cx + s / 6, cy + s * 2 / 3, cx - s / 3,
+                  cy + s, blue);
+        var k = 0;
+        while k < 3 {
+            emoji_disc(canvas, cx - s / 2 + k * s / 2, cy,
+                       3, white);
+            k = k + 1;
+        }
+        return true;
+    }
+    if cp == 128205 {
+        emoji_disc(canvas, cx, cy - s / 4, s * 2 / 3, red);
+        emoji_tri(canvas, cx - s / 2, cy, cx + s / 2, cy,
+                  cx, cy + s, red);
+        emoji_disc(canvas, cx, cy - s / 4, s / 4, white);
+        return true;
+    }
+    if cp == 128506 {
+        emoji_rect(canvas, cx - s, cy - s * 2 / 3, s * 2,
+                   s * 4 / 3, s / 6,
+                   gfx_rgb(187, 247, 208));
+        emoji_line(canvas, cx - s / 3, cy - s * 2 / 3,
+                   cx - s / 3, cy + s * 2 / 3, green, t);
+        emoji_line(canvas, cx + s / 3, cy - s * 2 / 3,
+                   cx + s / 3, cy + s * 2 / 3, green, t);
+        emoji_disc(canvas, cx, cy, s / 4, red);
+        return true;
+    }
+    if cp == 128276 {
+        let bell = gfx_rgb(245, 158, 11);
+        emoji_disc(canvas, cx, cy - s / 4, s * 2 / 3, bell);
+        emoji_rect(canvas, cx - s, cy + s / 3, s * 2,
+                   s / 3, s / 4, bell);
+        emoji_disc(canvas, cx, cy + s * 2 / 3, s / 4, bell);
+        return true;
+    }
+
+    // ---- sport and games ----
+    if cp == 9917 || cp == 127936 {
+        var color = white;
+        if cp == 127936 {
+            color = gfx_rgb(249, 115, 22);
+        }
+        emoji_disc(canvas, cx, cy, s, color);
+        gfx_draw_circle_aa(canvas, cx, cy, s, ink, 255);
+        if cp == 9917 {
+            emoji_disc(canvas, cx, cy, s / 3, ink);
+            emoji_disc(canvas, cx - s * 2 / 3, cy - s / 3,
+                       s / 4, ink);
+            emoji_disc(canvas, cx + s * 2 / 3, cy - s / 3,
+                       s / 4, ink);
+            emoji_disc(canvas, cx, cy + s * 2 / 3, s / 4,
+                       ink);
+        } else {
+            emoji_line(canvas, cx - s, cy, cx + s, cy, ink,
+                       t);
+            emoji_line(canvas, cx, cy - s, cx, cy + s, ink,
+                       t);
+            gfx_draw_circle_aa(canvas, cx - s, cy, s * 2 / 3,
+                               ink, 255);
+            gfx_draw_circle_aa(canvas, cx + s, cy, s * 2 / 3,
+                               ink, 255);
+        }
+        return true;
+    }
+    if cp == 127918 {
+        emoji_rect(canvas, cx - s, cy - s / 2, s * 2,
+                   s + s / 4, s / 3,
+                   gfx_rgb(51, 65, 85));
+        emoji_line(canvas, cx - s * 2 / 3, cy, cx - s / 4,
+                   cy, white, t);
+        emoji_line(canvas, cx - s / 2, cy - s / 4,
+                   cx - s / 2, cy + s / 4, white, t);
+        emoji_disc(canvas, cx + s / 2, cy - s / 6, s / 5,
+                   red);
+        emoji_disc(canvas, cx + s * 3 / 4, cy + s / 6,
+                   s / 5, gold);
+        return true;
+    }
+    if cp == 128640 {
+        let body = gfx_rgb(226, 232, 240);
+        emoji_disc(canvas, cx, cy - s / 4, s / 2, body);
+        emoji_rect(canvas, cx - s / 2, cy - s / 2, s,
+                   s + s / 3, s / 2, body);
+        emoji_disc(canvas, cx, cy - s / 3, s / 4, blue);
+        emoji_tri(canvas, cx - s / 2, cy + s / 3,
+                  cx - s, cy + s, cx - s / 3, cy + s, red);
+        emoji_tri(canvas, cx + s / 2, cy + s / 3, cx + s,
+                  cy + s, cx + s / 3, cy + s, red);
+        emoji_disc(canvas, cx, cy + s * 3 / 4, s / 3,
+                   gfx_rgb(249, 115, 22));
+        return true;
+    }
+
+    // ---- tools ----
+    if cp == 9881 {
+        let gear = gfx_rgb(100, 116, 139);
+        var k = 0;
+        while k < 8 {
+            let dx = [0, s, s, s, 0, 0 - s, 0 - s, 0 - s];
+            let dy = [0 - s, 0 - s, 0, s, s, s, 0, 0 - s];
+            emoji_line(canvas, cx + dx[k] * 2 / 3,
+                       cy + dy[k] * 2 / 3, cx + dx[k],
+                       cy + dy[k], gear, t + 2);
+            k = k + 1;
+        }
+        emoji_disc(canvas, cx, cy, s * 2 / 3, gear);
+        gfx_draw_circle_aa(canvas, cx, cy, s / 3, white,
+                           255);
+        return true;
+    }
+    if cp == 128295 {
+        gfx_draw_circle_aa(canvas, cx - s / 3, cy - s / 3,
+                           s / 2, gfx_rgb(100, 116, 139),
+                           255);
+        emoji_line(canvas, cx, cy, cx + s, cy + s,
+                   gfx_rgb(100, 116, 139), t + 3);
+        return true;
+    }
+    if cp == 128296 {
+        emoji_rect(canvas, cx - s * 2 / 3, cy - s, s + s / 3,
+                   s / 2, s / 6,
+                   gfx_rgb(100, 116, 139));
+        emoji_line(canvas, cx, cy - s / 2, cx - s / 3,
+                   cy + s, gfx_rgb(146, 64, 14), t + 3);
+        return true;
+    }
+    return false;
+}

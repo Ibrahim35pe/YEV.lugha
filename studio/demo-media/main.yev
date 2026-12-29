@@ -1,0 +1,45 @@
+// وسائط حقيقية داخل المعاينة — صورة وفيديو حقيقيان
+// من ملفات المشروع، يظهران داخل معاينة الهاتف الحية
+// جنب الكود، والفيديو يتحرك داخل المعاينة نفسها.
+
+import "../../std/media_player.yev";
+
+struct UiApp {
+    widgets: Int,
+    screens: Int,
+}
+
+fn ui_screen(app: &mut UiApp, name: &String) -> Int {
+    app.screens = app.screens + 1;
+    println("شاشة: " + name);
+    return app.screens;
+}
+fn ui_add_label(app: &mut UiApp, x: Int, y: Int, w: Int, h: Int, text: &String) -> Int {
+    app.widgets = app.widgets + 1;
+    return app.widgets;
+}
+fn ui_add_button(app: &mut UiApp, x: Int, y: Int, w: Int, h: Int, text: &String) -> Int {
+    app.widgets = app.widgets + 1;
+    return app.widgets;
+}
+
+fn build_ui(app: &mut UiApp) -> Int {
+    ui_screen(app, &"الوسائط");
+    ui_add_label(app, 16, 18, 328, 34, &"صورة وفيديو حقيقيان");
+    ui_add_label(app, 16, 252, 328, 26, &"صورة حقيقية — فيورد");
+    ui_add_label(app, 16, 492, 328, 26, &"فيديو حقيقي — زهرة CC0");
+    ui_add_button(app, 16, 540, 328, 48, &"تشغيل داخل التطبيق");
+    return app.widgets;
+}
+
+fn main() -> Int {
+    var app = UiApp { widgets: 0, screens: 0 };
+    build_ui(&mut app);
+    var photo = media_image(3, &"category-sweep/group3/media/real-photo.jpg");
+    media_set_rect(&mut photo, 16, 58, 328, 188);
+    var clip = media_video(1, &"category-sweep/group3/media/real-video.mp4");
+    media_set_rect(&mut clip, 16, 296, 328, 188);
+    println(media_play(&mut clip));
+    println("وسائط حقيقية جاهزة");
+    return 0;
+}

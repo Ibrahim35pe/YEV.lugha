@@ -1,0 +1,580 @@
+// YEV standard library: external JSON API client
+// (written in YEV), over std/https.yev + std/json.yev.
+//
+// What a developer actually needs to call a public API
+// (Open-Meteo, Frankfurter, JSONPlaceholder, ...) from
+// YEV without secret keys and without another language:
+//
+//   let r = api_get_json(&"https://api.open-meteo.com/...");
+//   if r.status == 200 { let doc = json_parse(&r.body); }
+//
+// Honest behaviour, no silent fallbacks:
+// - TLS certificate verification is mandatory (the
+//   https layer has no skip-verify mode). Trust anchors
+//   come from $SSL_CERT_FILE or the system CA bundle.
+//   Anchors our X.509 parser cannot parse are dropped
+//   one by one (counted in api_ca_dropped) instead of
+//   failing the whole bundle: 3 of 121 anchors in a
+//   typical bundle are unparseable today, and dropping
+//   them keeps verification real for the other 118.
+// - Accept-Encoding: identity is requested, so bodies
+//   arrive as plain JSON (the https layer passes content
+//   coding through; a gzipped body is reported, not
+//   silently mis-parsed).
+// - Redirects (301/302/307/308) are followed up to 3
+//   hops, https only.
+// - When https_proxy/HTTPS_PROXY/http_proxy is set in
+//   the environment (corporate networks, sandboxes), the
+//   connection goes through an HTTP CONNECT tunnel and
+//   TLS runs over it end to end; credentials are read
+//   from the environment at runtime, never embedded.
+//   Without a proxy the host is dialled directly
+//   (tcp_connect resolves names).
+// - Every failure is a named error string in the
+//   response; status 0 means no HTTP response arrived.
+
+import "https.yev";
+import "json.yev";
+import "encoding.yev";
+
+struct ApiResponse {
+    status: Int,
+    body: String,
+    error: String,
+    via_proxy: Bool,
+    redirects: Int,
+    ca_dropped: Int,
+    location: String
+}
+
+fn api_fail(error: &String) -> ApiResponse {
+    return ApiResponse {
+        status: 0, body: "",
+        error: error.slice(0, error.len()),
+        via_proxy: false, redirects: 0, ca_dropped: 0,
+        location: ""
+    };
+}
+
+fn api_find_from(s: &String, needle: &String,
+                 start: Int) -> Int {
+    var i = start;
+    while i + needle.len() <= s.len() {
+        if s.slice(i, i + needle.len()) == needle {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn api_env(name: &String) -> String {
+    match env(name) {
+        Some(value) => {
+            return value.slice(0, value.len());
+        },
+        None => {
+            return "";
+        }
+    };
+    return "";
+}
+
+// Split a PEM bundle and keep only anchors the X.509
+// parser accepts; returns (filtered_pem, dropped_count).
+fn api_filter_ca(pem: &String) -> (String, Int) {
+    var out = "";
+    var pos = 0;
+    var dropped = 0;
+    var searching = true;
+    while searching {
+        let begin = api_find_from(
+            pem, &"-----BEGIN CERTIFICATE-----", pos);
+        if begin < 0 {
+            searching = false;
+        } else {
+            let end = api_find_from(
+                pem, &"-----END CERTIFICATE-----", begin);
+            if end < 0 {
+                searching = false;
+                dropped = dropped + 1;
+            } else {
+                let one = pem.slice(begin, end + 25);
+                let parsed = x509_parse_pem_all(&one);
+                let ok = match parsed {
+                    Some(certs) => certs.len() > 0,
+                    None => false
+                };
+                if ok {
+                    out = out + one + "\n";
+                } else {
+                    dropped = dropped + 1;
+                }
+                pos = end + 25;
+            }
+        }
+    }
+    return (out, dropped);
+}
+
+fn api_ca_bundle() -> (String, Int) {
+    var candidates: List<String> = [];
+    let from_env = api_env(&"SSL_CERT_FILE");
+    if from_env.len() > 0 {
+        candidates.push(from_env);
+    }
+    candidates.push("/etc/ssl/certs/ca-certificates.crt");
+    candidates.push("/etc/ssl/cert.pem");
+    var i = 0;
+    while i < candidates.len() {
+        let raw = match read_file(&candidates[i]) {
+            Ok(content) => content,
+            Err(e) => ""
+        };
+        if raw.len() > 0 {
+            return api_filter_ca(&raw);
+        }
+        i = i + 1;
+    }
+    return ("", 0);
+}
+
+struct ApiProxy {
+    host: String,
+    port: Int,
+    auth: String
+}
+
+fn api_parse_int(text: &String) -> Int {
+    var value = 0;
+    var i = 0;
+    if text.len() == 0 {
+        return 0 - 1;
+    }
+    while i < text.len() {
+        let d = text.byte_at(i) - 48;
+        if d < 0 || d > 9 {
+            return 0 - 1;
+        }
+        value = value * 10 + d;
+        i = i + 1;
+    }
+    return value;
+}
+
+// Parse [http://][user:pass@]host[:port] from the proxy
+// environment; empty host means "no proxy configured".
+fn api_proxy_from_env() -> ApiProxy {
+    var raw = api_env(&"https_proxy");
+    if raw.len() == 0 {
+        raw = api_env(&"HTTPS_PROXY");
+    }
+    if raw.len() == 0 {
+        raw = api_env(&"http_proxy");
+    }
+    if raw.len() == 0 {
+        raw = api_env(&"HTTP_PROXY");
+    }
+    if raw.len() == 0 {
+        return ApiProxy { host: "", port: 0, auth: "" };
+    }
+    var rest = raw.slice(0, raw.len());
+    let scheme = api_find_from(&rest, &"://", 0);
+    if scheme >= 0 {
+        rest = rest.slice(scheme + 3, rest.len());
+    }
+    let slash = api_find_from(&rest, &"/", 0);
+    if slash >= 0 {
+        rest = rest.slice(0, slash);
+    }
+    var auth = "";
+    let at = api_find_from(&rest, &"@", 0);
+    if at >= 0 {
+        auth = base64_encode(&rest.slice(0, at));
+        rest = rest.slice(at + 1, rest.len());
+    }
+    var host = rest.slice(0, rest.len());
+    var port = 3128;
+    let colon = api_find_from(&rest, &":", 0);
+    if colon >= 0 {
+        host = rest.slice(0, colon);
+        let parsed = api_parse_int(
+            &rest.slice(colon + 1, rest.len()));
+        if parsed > 0 {
+            port = parsed;
+        }
+    }
+    return ApiProxy { host: host, port: port, auth: auth };
+}
+
+// Open an HTTP CONNECT tunnel; returns fd or -1 and sets
+// error through the returned tuple.
+fn api_connect_tunnel(proxy: &ApiProxy, host: &String,
+                      port: Int) -> (Int, String) {
+    let fd = tcp_connect(&proxy.host, proxy.port);
+    if fd < 0 {
+        return (0 - 1, "proxy connect failed: "
+            + proxy.host);
+    }
+    var request = "CONNECT " + host + ":"
+        + to_string(port) + " HTTP/1.1\r\nHost: " + host
+        + ":" + to_string(port) + "\r\n";
+    if proxy.auth.len() > 0 {
+        request = request + "Proxy-Authorization: Basic "
+            + proxy.auth + "\r\n";
+    }
+    request = request + "Proxy-Connection: Keep-Alive\r\n"
+        + "\r\n";
+    if !tcp_send(fd, &request) {
+        tcp_close(fd);
+        return (0 - 1, "proxy CONNECT send failed");
+    }
+    var head = "";
+    var done = false;
+    while !done {
+        let chunk = tcp_recv(fd);
+        if chunk.len() == 0 {
+            tcp_close(fd);
+            return (0 - 1,
+                "proxy closed during CONNECT");
+        }
+        head = head + chunk;
+        let end = api_find_from(&head, &"\r\n\r\n", 0);
+        if end >= 0 {
+            if end + 4 < head.len() {
+                tcp_close(fd);
+                return (0 - 1,
+                    "proxy sent bytes before TLS");
+            }
+            done = true;
+        }
+        if head.len() > 16384 {
+            tcp_close(fd);
+            return (0 - 1, "proxy CONNECT head too large");
+        }
+    }
+    if api_find_from(&head, &" 200", 0) < 0 {
+        tcp_close(fd);
+        let m = if head.len() < 80 {
+            head.len()
+        } else {
+            80
+        };
+        return (0 - 1, "proxy CONNECT refused: "
+            + head.slice(0, m));
+    }
+    return (fd, "");
+}
+
+struct ApiUrl {
+    host: String,
+    port: Int,
+    path: String,
+    error: String
+}
+
+fn api_parse_url(url: &String) -> ApiUrl {
+    var rest = url.slice(0, url.len());
+    if api_find_from(&rest, &"https://", 0) != 0 {
+        return ApiUrl {
+            host: "", port: 0, path: "",
+            error: "only https:// API URLs are supported"
+        };
+    }
+    rest = rest.slice(8, rest.len());
+    var authority = rest.slice(0, rest.len());
+    var path = "/";
+    let slash = api_find_from(&rest, &"/", 0);
+    if slash >= 0 {
+        authority = rest.slice(0, slash);
+        path = rest.slice(slash, rest.len());
+    }
+    var host = authority.slice(0, authority.len());
+    var port = 443;
+    let colon = api_find_from(&authority, &":", 0);
+    if colon >= 0 {
+        host = authority.slice(0, colon);
+        let parsed = api_parse_int(&authority.slice(
+            colon + 1, authority.len()));
+        if parsed <= 0 {
+            return ApiUrl {
+                host: "", port: 0, path: "",
+                error: "bad port in API URL"
+            };
+        }
+        port = parsed;
+    }
+    if host.len() == 0 {
+        return ApiUrl {
+            host: "", port: 0, path: "",
+            error: "missing host in API URL"
+        };
+    }
+    return ApiUrl {
+        host: host, port: port, path: path, error: ""
+    };
+}
+
+fn api_status_of(raw: &String) -> Int {
+    // "HTTP/1.1 200 OK"
+    let first = api_find_from(raw, &" ", 0);
+    if first < 0 || first + 4 > raw.len() {
+        return 0;
+    }
+    return api_parse_int(
+        &raw.slice(first + 1, first + 4));
+}
+
+// One GET, no redirect following.
+fn api_get_once(url: &String, ca_pem: &String,
+                ca_dropped: Int) -> ApiResponse {
+    let parsed = api_parse_url(url);
+    if parsed.error.len() > 0 {
+        return api_fail(&parsed.error);
+    }
+    let request = "GET " + parsed.path + " HTTP/1.1\r\n"
+        + "Host: " + parsed.host + "\r\n"
+        + "User-Agent: yev-api-client\r\n"
+        + "Accept: application/json\r\n"
+        + "Accept-Encoding: identity\r\n"
+        + "Connection: close\r\n\r\n";
+    let proxy = api_proxy_from_env();
+    var raw = "";
+    var via_proxy = false;
+    if proxy.host.len() > 0 {
+        via_proxy = true;
+        let tunnel = api_connect_tunnel(
+            &proxy, &parsed.host, parsed.port);
+        if tunnel.0 < 0 {
+            var failed = api_fail(&tunnel.1);
+            failed.via_proxy = true;
+            failed.ca_dropped = ca_dropped;
+            return failed;
+        }
+        var config = tls_client_config(ca_pem, &"");
+        config.alpn_list = ["h2", "http/1.1"];
+        var connected = tls_connect_config_on_fd(
+            tunnel.0, &parsed.host, &config);
+        var conn = match connected {
+            Ok(c) => c,
+            Err(reason) => {
+                var failed = api_fail(&reason);
+                failed.via_proxy = true;
+                failed.ca_dropped = ca_dropped;
+                return failed;
+            }
+        };
+        let negotiated = tls_negotiated_alpn(&conn);
+        var result = if &negotiated == &"h2" {
+            https_request_via_h2(conn, &parsed.host,
+                                 &request)
+        } else {
+            https_request_http1(conn, &request)
+        };
+        match result {
+            Ok(got) => {
+                raw = got;
+            },
+            Err(reason) => {
+                var failed = api_fail(&reason);
+                failed.via_proxy = true;
+                failed.ca_dropped = ca_dropped;
+                return failed;
+            }
+        };
+    } else {
+        var result = https_request_raw(
+            &parsed.host, parsed.port, &parsed.host,
+            ca_pem, &request);
+        match result {
+            Ok(got) => {
+                raw = got;
+            },
+            Err(reason) => {
+                var failed = api_fail(&reason);
+                failed.ca_dropped = ca_dropped;
+                return failed;
+            }
+        };
+    }
+    let encoding = http_header_value(
+        &raw, &"content-encoding");
+    if encoding.len() > 0 && &encoding != &"identity" {
+        var failed = api_fail(
+            &("API answered content-encoding " + encoding
+              + " despite identity request"));
+        failed.via_proxy = via_proxy;
+        failed.ca_dropped = ca_dropped;
+        return failed;
+    }
+    return ApiResponse {
+        status: api_status_of(&raw),
+        body: http_request_body(&raw),
+        error: "",
+        via_proxy: via_proxy,
+        redirects: 0,
+        ca_dropped: ca_dropped,
+        location: http_header_value(&raw, &"location")
+    };
+}
+
+// GET a JSON API URL, following up to 3 https redirects.
+fn api_get_json(url: &String) -> ApiResponse {
+    let bundle = api_ca_bundle();
+    if bundle.0.len() == 0 {
+        return api_fail(
+            &"no CA bundle found (set SSL_CERT_FILE)");
+    }
+    var current = url.slice(0, url.len());
+    var hops = 0;
+    var final = api_fail(&"unreachable");
+    var done = false;
+    while !done {
+        var response = api_get_once(
+            &current, &bundle.0, bundle.1);
+        response.redirects = hops;
+        let status = response.status;
+        let loc = response.location.slice(
+            0, response.location.len());
+        let is_redirect = status == 301 || status == 302
+            || status == 307 || status == 308;
+        if !is_redirect {
+            final = response;
+            done = true;
+        } else if hops >= 3 {
+            response.error = "too many API redirects";
+            final = response;
+            done = true;
+        } else if loc.len() == 0 {
+            response.error =
+                "API redirect without Location";
+            final = response;
+            done = true;
+        } else if api_find_from(&loc, &"https://", 0)
+            == 0 {
+            current = loc.slice(0, loc.len());
+            hops = hops + 1;
+        } else if loc.byte_at(0) == 47 {
+            let parsed = api_parse_url(&current);
+            current = "https://" + parsed.host + loc;
+            hops = hops + 1;
+        } else {
+            response.error =
+                "unsupported API redirect target";
+            final = response;
+            done = true;
+        }
+    }
+    return final;
+}
+
+// ---- small JSON/formatting helpers for API apps ----
+
+fn api_json_child(doc: &Json, key: &String) -> Json {
+    match json_object_get(doc, key) {
+        Some(value) => {
+            return value;
+        },
+        None => {
+            return json_null();
+        }
+    };
+    return json_null();
+}
+
+fn api_json_num(doc: &Json, key: &String) -> Float {
+    match json_object_get_number(doc, key) {
+        Some(value) => {
+            return value;
+        },
+        None => {
+            return 0.0;
+        }
+    };
+    return 0.0;
+}
+
+fn api_json_str(doc: &Json, key: &String) -> String {
+    match json_object_get_string(doc, key) {
+        Some(value) => {
+            return value;
+        },
+        None => {
+            return "";
+        }
+    };
+    return "";
+}
+
+// Format with one decimal, e.g. 10.6, -3.0, 0.5.
+fn api_fmt1(value: Float) -> String {
+    var scaled = value * 10.0;
+    var sign = "";
+    if scaled < 0.0 {
+        sign = "-";
+        scaled = 0.0 - scaled;
+    }
+    var whole = 0;
+    var rest = scaled;
+    while rest >= 1.0 {
+        whole = whole + 1;
+        rest = rest - 1.0;
+    }
+    if rest >= 0.5 {
+        whole = whole + 1;
+    }
+    return sign + to_string(whole / 10) + "."
+        + to_string(whole % 10);
+}
+
+// Format with two decimals (currency rates).
+fn api_fmt2(value: Float) -> String {
+    var scaled = value * 100.0;
+    var sign = "";
+    if scaled < 0.0 {
+        sign = "-";
+        scaled = 0.0 - scaled;
+    }
+    var whole = 0;
+    var rest = scaled;
+    while rest >= 1.0 {
+        whole = whole + 1;
+        rest = rest - 1.0;
+    }
+    if rest >= 0.5 {
+        whole = whole + 1;
+    }
+    var frac = whole % 100;
+    var frac_text = to_string(frac);
+    if frac < 10 {
+        frac_text = "0" + frac_text;
+    }
+    return sign + to_string(whole / 100) + "."
+        + frac_text;
+}
+
+// Format with four decimals (small exchange rates).
+fn api_fmt4(value: Float) -> String {
+    var scaled = value * 10000.0;
+    var sign = "";
+    if scaled < 0.0 {
+        sign = "-";
+        scaled = 0.0 - scaled;
+    }
+    var whole = 0;
+    var rest = scaled;
+    while rest >= 1.0 {
+        whole = whole + 1;
+        rest = rest - 1.0;
+    }
+    if rest >= 0.5 {
+        whole = whole + 1;
+    }
+    var frac = whole % 10000;
+    var frac_text = to_string(frac);
+    while frac_text.len() < 4 {
+        frac_text = "0" + frac_text;
+    }
+    return sign + to_string(whole / 10000) + "."
+        + frac_text;
+}

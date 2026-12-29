@@ -1,0 +1,195 @@
+// Host behaviour test for std/studio_ui.yev + std/emoji.yev:
+// long-press delete, added-row persistence, export/import
+// roundtrip, haptic setting, multi-emoji labels.
+// Build: yevc build studio/scripts/studio_ui_test.yev \
+//          -o /tmp/studio_ui_test --opt && /tmp/studio_ui_test
+import "../../std/studio_ui.yev";
+
+fn check(name: &String, ok: Bool) -> Int {
+    if ok {
+        println("ok - " + name);
+        return 0;
+    }
+    println("FAIL - " + name);
+    return 1;
+}
+
+fn build_app() -> StudioAndroidApp {
+    var collected = studio_ui_new();
+    ui_screen(&mut collected, &"الرئيسية");
+    ui_add_label(&mut collected, 16, 16, 328, 32,
+                 &"صباح الإنجاز 👋🔥✅");
+    ui_add_button(&mut collected, 16, 578, 76, 46,
+                  &"الرئيسية");
+    ui_add_button(&mut collected, 100, 578, 76, 46,
+                  &"مهامي");
+    ui_add_button(&mut collected, 184, 578, 76, 46,
+                  &"الإعدادات");
+    ui_screen(&mut collected, &"مهامي");
+    ui_add_label(&mut collected, 16, 16, 328, 32, &"مهامي");
+    ui_add_checkbox(&mut collected, 16, 172, 328, 52,
+                    &"مهمة أولى", 0);
+    ui_add_checkbox(&mut collected, 16, 232, 328, 52,
+                    &"مهمة ثانية", 0);
+    ui_add_button(&mut collected, 16, 578, 76, 46,
+                  &"الرئيسية");
+    ui_add_button(&mut collected, 100, 578, 76, 46,
+                  &"مهامي");
+    ui_add_button(&mut collected, 184, 578, 76, 46,
+                  &"الإعدادات");
+    ui_screen(&mut collected, &"الإعدادات");
+    ui_add_checkbox(&mut collected, 16, 64, 328, 50,
+                    &"إشعارات التذكير", 0);
+    ui_add_checkbox(&mut collected, 16, 124, 328, 50,
+                    &"اهتزاز عند الإنجاز", 0);
+    ui_add_button(&mut collected, 16, 578, 76, 46,
+                  &"الرئيسية");
+    ui_add_button(&mut collected, 100, 578, 76, 46,
+                  &"مهامي");
+    ui_add_button(&mut collected, 184, 578, 76, 46,
+                  &"الإعدادات");
+    return studio_android_create(&"نبض", collected, &"",
+                                 360, 640, 1000, 1, 1);
+}
+
+fn main() -> Int {
+    var fails = 0;
+    // Emoji library breadth + sequences
+    fails = fails + check(&"emoji cart drawn",
+                          emoji_has(128722));
+    fails = fails + check(&"emoji cross drawn",
+                          emoji_has(10060));
+    fails = fails + check(&"emoji coffee drawn",
+                          emoji_has(9749));
+    fails = fails + check(&"emoji sequence counts once",
+        emoji_all(&"👨‍👩‍👧 👍🏽 🇪🇬").len() == 3);
+    fails = fails + check(&"unknown emoji stripped",
+        emoji_strip(&"أ 🦄 ب") == "أ  ب");
+
+    var app = build_app();
+    app.screen = 1;
+    // Normal tap toggles the first task (row centre).
+    let _d1 = studio_android_touch(&mut app, 0, 180, 201);
+    let _u1 = studio_android_touch(&mut app, 1, 180, 201);
+    fails = fails + check(&"tap toggles task",
+                          app.collected.values[5] == 1);
+    // Long-press deletes the second task.
+    let _d2 = studio_android_touch(&mut app, 0, 180, 260);
+    app.press_start_ms = monotonic_ms() - 700;
+    let _u2 = studio_android_touch(&mut app, 1, 180, 260);
+    fails = fails + check(&"long-press deletes task",
+                          app.collected.values[6] == 0 - 1);
+    fails = fails + check(&"deleted row not hit",
+        studio_hit(&app, 180, 260) != 6);
+
+    // Added row + draft with colon survive payload v3.
+    app.collected.kinds.push(4);
+    app.collected.screen_of.push(1);
+    app.collected.xs.push(16);
+    app.collected.ys.push(292);
+    app.collected.ws.push(328);
+    app.collected.hs.push(48);
+    app.collected.values.push(0);
+    app.collected.texts.push("مهمة مضافة — عمل");
+    app.collected.drafts.push("ملاحظة: مهمة, جدًا");
+    app.collected.widgets = app.collected.kinds.len();
+    let payload = studio_payload(&app);
+    var app2 = build_app();
+    let restored = studio_android_secure_restore(
+        &mut app2, &payload);
+    fails = fails + check(&"payload v3 restores",
+                          restored >= 0);
+    fails = fails + check(&"added row survives restart",
+        app2.collected.kinds.len()
+            == app.collected.kinds.len()
+        && app2.collected.texts[app2.collected.kinds.len()
+                                - 1]
+            == "مهمة مضافة — عمل");
+    fails = fails + check(&"deleted row stays deleted",
+                          app2.collected.values[6] == 0 - 1);
+    fails = fails + check(&"draft colon/comma preserved",
+        app2.collected.drafts[app2.collected.kinds.len()
+                              - 1]
+            == "ملاحظة: مهمة, جدًا");
+
+    // Export -> import roundtrip into a fresh app.
+    let exported = studio_android_share_text(&app);
+    var app3 = build_app();
+    let imported = studio_android_file_result(
+        &mut app3, 0, 0, &exported);
+    fails = fails + check(&"export/import roundtrip",
+        imported >= 0
+        && app3.collected.kinds.len()
+            == app.collected.kinds.len());
+    var app4 = build_app();
+    let _bad = studio_android_file_result(
+        &mut app4, 0, 0, &"ملف عشوائي");
+    fails = fails + check(&"bad import rejected honestly",
+        app4.toast == "الملف لا يحتوي بيانات صالحة");
+
+    // Haptic setting off strips the haptic flag.
+    fails = fails + check(&"haptic setting respected",
+        studio_strip_haptic(&app, 1 | 64) == 1);
+
+    // Frame renders at the new cap size for a 1080x2400
+    // panel and contains the multi-emoji label screen.
+    app.screen = 0;
+    let frame = studio_android_frame(&mut app, 965, 2146);
+    fails = fails + check(&"frame at 965x2146",
+                          frame.len() == 965 * 2146);
+
+    // Per-app identity differs and is overridable.
+    let nabdh_id = studio_identity_for(&"نبض");
+    let souqna_id = studio_identity_for(&"سوقنا");
+    fails = fails + check(&"identity differs per app",
+        nabdh_id.0 != souqna_id.0
+        && nabdh_id.2 != souqna_id.2);
+    studio_set_identity(&mut app, gfx_rgb(255, 0, 128),
+                        gfx_rgb(0, 128, 255), 2);
+    fails = fails + check(&"identity overridable",
+        app.accent == gfx_rgb(255, 0, 128)
+        && app.icon_style == 2);
+
+    // Keyboard-open layout: nav inset stays small, the
+    // rest is keyboard height, content compresses above it.
+    app.safe_b = 324;
+    fails = fails + check(&"keyboard layout split",
+        studio_nav_inset_dp(&app) == 24
+        && studio_keyboard_dp(&app) == 300);
+    app.safe_b = 24;
+    fails = fails + check(&"gesture bar layout",
+        studio_nav_inset_dp(&app) == 24
+        && studio_keyboard_dp(&app) == 0);
+
+    // IME delta simulation: Arabic typing, composing
+    // replacement (delete+insert), English, backspace on
+    // an empty editor deleting the YEV draft.
+    var app5 = build_app();
+    app5.screen = 1;
+    app5.focused = 4;
+    app5.collected.drafts[4] = "";
+    let _t1 = studio_android_text(&mut app5, &"مرحب");
+    let _k1 = studio_android_key(&mut app5, 67);
+    let _k2 = studio_android_key(&mut app5, 67);
+    let _t2 = studio_android_text(&mut app5, &"حبًا");
+    fails = fails + check(&"arabic ime delta",
+        app5.collected.drafts[4] == "مرحبًا");
+    let _t3 = studio_android_text(&mut app5, &" task");
+    fails = fails + check(&"mixed ime append",
+        app5.collected.drafts[4] == "مرحبًا task");
+    var del = 0;
+    while del < 5 {
+        let _kd = studio_android_key(&mut app5, 67);
+        del = del + 1;
+    }
+    fails = fails + check(&"ime backspace deletes draft",
+        app5.collected.drafts[4] == "مرحبًا");
+
+    if fails == 0 {
+        println("STUDIO UI TEST PASSED");
+        return 0;
+    }
+    println("STUDIO UI TEST FAILED fails="
+        + to_string(fails));
+    return 1;
+}

@@ -1,0 +1,86 @@
+// Frame-time bench for the phone UI engine (host only).
+// Renders the real Nabdh + Souqna home screens through
+// std/studio_ui.yev at three frame sizes and prints
+// ms/frame (warm text cache, like a redraw on the phone).
+// Build: yevc build studio/scripts/frame_bench.yev \
+//          -o /tmp/frame_bench --opt
+import "../../std/studio_ui.yev";
+
+fn bench_home(app: &mut UiApp) -> Int {
+    ui_screen(app, &"الرئيسية");
+    ui_add_panel(app, 16, 16, 328, 120, &"نبض — يومك في لمحة");
+    ui_add_label(app, 32, 32, 296, 28, &"صباح الإنجاز 👋");
+    ui_add_label(app, 32, 64, 296, 24, &"أنجزت 2 من 4 مهام اليوم");
+    ui_add_progress(app, 32, 94, 296, 30, &"تقدم اليوم", 60);
+    ui_add_panel(app, 16, 152, 156, 96, &"تركيز اليوم");
+    ui_add_label(app, 32, 168, 124, 28, &"75 دقيقة");
+    ui_add_label(app, 32, 200, 124, 22, &"أفضل من أمس");
+    ui_add_panel(app, 188, 152, 156, 96, &"سلسلة الإنجاز");
+    ui_add_label(app, 204, 168, 124, 28, &"7 أيام 🔥");
+    ui_add_label(app, 204, 200, 124, 22, &"واصل التقدم");
+    ui_add_label(app, 16, 268, 328, 26, &"مهام اليوم");
+    ui_add_checkbox(app, 16, 302, 328, 44, &"مراجعة خطة الأسبوع", 1);
+    ui_add_checkbox(app, 16, 354, 328, 44, &"تمرين صباحي 30 دقيقة", 1);
+    ui_add_checkbox(app, 16, 406, 328, 44, &"قراءة 20 صفحة", 0);
+    ui_add_button(app, 16, 470, 328, 52, &"+ مهمة جديدة");
+    ui_add_button(app, 16, 578, 76, 46, &"الرئيسية");
+    ui_add_button(app, 100, 578, 76, 46, &"مهامي");
+    ui_add_button(app, 184, 578, 76, 46, &"إحصاءات");
+    ui_add_button(app, 268, 578, 76, 46, &"الإعدادات");
+    ui_screen(app, &"المنتجات");
+    ui_add_label(app, 16, 16, 328, 32, &"المنتجات 🛒");
+    ui_add_textfield(app, 16, 56, 328, 48, &"ابحث عن منتج…");
+    ui_add_button(app, 16, 116, 100, 38, &"الكل");
+    ui_add_button(app, 126, 116, 100, 38, &"أغذية");
+    ui_add_button(app, 236, 116, 108, 38, &"مشروبات");
+    ui_add_label(app, 16, 170, 328, 46, &"قهوة مختصة · مشروبات · 85 جنيه · مخزون 35");
+    ui_add_label(app, 16, 224, 328, 46, &"عسل طبيعي · أغذية · 160 جنيه · مخزون 23");
+    ui_add_label(app, 16, 278, 328, 46, &"تمر فاخر · أغذية · 95 جنيه · مخزون 4");
+    ui_add_label(app, 16, 332, 328, 46, &"زيت زيتون · أغذية · 210 جنيه · مخزون 15");
+    ui_add_button(app, 16, 470, 328, 52, &"+ إضافة منتج");
+    ui_add_button(app, 16, 578, 76, 46, &"الرئيسية");
+    ui_add_button(app, 100, 578, 76, 46, &"المنتجات");
+    ui_add_button(app, 184, 578, 76, 46, &"الطلبات");
+    ui_add_button(app, 268, 578, 76, 46, &"إحصاءات");
+    return app.widgets;
+}
+
+fn bench_size(w: Int, h: Int, frames: Int) -> Int {
+    var collected = studio_ui_new();
+    bench_home(&mut collected);
+    var app = studio_android_create(&"نبض", collected, &"",
+                                   411, 914, 2625, 1, 1);
+    var checksum = 0;
+    var warm = 0;
+    while warm < 5 {
+        app.screen = warm % 2;
+        let f = studio_android_frame(&mut app, w, h);
+        checksum = checksum + f[w * h / 2] % 97;
+        warm = warm + 1;
+    }
+    let start = monotonic_ms();
+    var i = 0;
+    while i < frames {
+        app.screen = i % 2;
+        let f = studio_android_frame(&mut app, w, h);
+        checksum = checksum + f[w * h / 2] % 97
+            + f[w * h / 3] % 89;
+        i = i + 1;
+    }
+    let elapsed = monotonic_ms() - start;
+    println(to_string(w) + "x" + to_string(h)
+        + " frames=" + to_string(frames)
+        + " total_ms=" + to_string(elapsed)
+        + " us_per_frame="
+        + to_string(elapsed * 1000 / frames)
+        + " checksum=" + to_string(checksum));
+    return elapsed;
+}
+
+fn main() -> Int {
+    bench_size(607, 1350, 60);
+    bench_size(810, 1800, 60);
+    bench_size(965, 2146, 60);
+    bench_size(1080, 2400, 60);
+    return 0;
+}

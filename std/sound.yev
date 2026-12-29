@@ -1,0 +1,291 @@
+// YEV sound library (written in YEV): composition and
+// display analysis above std/audio.yev.
+//
+// std/audio.yev owns synthesis primitives and codecs
+// (WAV/FLAC/MP3/AAC/MIDI); this unit adds what a music or
+// media app needs above them: chords and arpeggios from
+// MIDI notes, a tiny drum kit (kick/snare/hat synthesised
+// from pitch-drop sine and filtered noise), a step beat
+// sequencer, a melody-with-chords song builder, and the
+// waveform-peak / spectrum-bar reductions a player UI
+// draws. Everything is pure PCM in AudioBuffer; playback
+// itself is the platform adapter's job (Android bridge
+// FLAG_PLAY_TONE feeds these samples to AudioTrack).
+//
+// Honest scope: no sampled instruments, no effects rack
+// beyond what audio.yev already has, mono composition
+// (stereo is audio_stereo in audio.yev).
+
+import "audio.yev";
+
+const SND_DRUM_KICK: Int = 1;
+const SND_DRUM_SNARE: Int = 2;
+const SND_DRUM_HAT: Int = 3;
+
+fn snd_abs(v: Int) -> Int {
+    if v < 0 { return 0 - v; }
+    return v;
+}
+
+// Several MIDI notes sounding together, gain-normalised
+// so the chord peak stays near the requested volume.
+fn snd_chord(midis: &List<Int>, duration_ms: Int,
+             sample_rate: Int, volume_per_mille: Int,
+             wave: Int) -> AudioBuffer {
+    var out = audio_silence(duration_ms, sample_rate, 1);
+    if midis.len() == 0 { return audio_silence(duration_ms, sample_rate, 1); }
+    let each = volume_per_mille / midis.len();
+    var i = 0;
+    while i < midis.len() {
+        if midis[i] >= 0 {
+            let note = audio_melody_note(
+                midis[i], duration_ms, sample_rate,
+                each, wave);
+            out = audio_mix(&out, &note, 1000, 1000);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Chord notes one after another (each note_ms long).
+fn snd_arpeggio(midis: &List<Int>, note_ms: Int,
+                sample_rate: Int, volume_per_mille: Int,
+                wave: Int) -> AudioBuffer {
+    return audio_melody(midis, note_ms, sample_rate,
+                        volume_per_mille, wave);
+}
+
+// One drum hit. Kick: sine sweeping 150->50 Hz with a
+// fast decay. Snare: noise burst + 190 Hz body. Hat:
+// short high-passed-feel noise tick (difference of
+// successive noise samples emphasises the top end).
+fn snd_drum(kind: Int, sample_rate: Int,
+            volume_per_mille: Int) -> AudioBuffer {
+    var ms = 120;
+    if kind == SND_DRUM_SNARE { ms = 160; }
+    if kind == SND_DRUM_HAT { ms = 60; }
+    var out = audio_buffer_new(sample_rate, 1);
+    if sample_rate <= 0 { return audio_buffer_new(sample_rate, 1); }
+    let frames = sample_rate * ms / 1000;
+    var noise_state = 22222 + kind * 777;
+    var prev_noise = 0;
+    var phase: Float = 0.0;
+    var i = 0;
+    while i < frames {
+        let t = toFloat(i) / toFloat(frames);
+        let decay = (1.0 - t) * (1.0 - t);
+        noise_state = noise_state ^ (noise_state << 13);
+        noise_state = noise_state
+            ^ ((noise_state >> 7) & 0x1FFFFFFFFFFFFFF);
+        noise_state = noise_state ^ (noise_state << 17);
+        let draw = (noise_state >> 32) & 0xFFFFFFFF;
+        let noise = toFloat(draw) / 2147483648.0 - 1.0;
+        var value: Float = 0.0;
+        if kind == SND_DRUM_KICK {
+            let freq = 150.0 - 100.0 * t;
+            phase = phase + freq / toFloat(sample_rate);
+            value = audio_wave_value(AUDIO_WAVE_SINE, phase)
+                * decay;
+        } else if kind == SND_DRUM_SNARE {
+            phase = phase + 190.0 / toFloat(sample_rate);
+            value = (noise * 0.7
+                + audio_wave_value(AUDIO_WAVE_SINE, phase)
+                    * 0.3) * decay;
+        } else {
+            let tick = noise - toFloat(prev_noise) / 32768.0;
+            value = tick * 0.6 * decay;
+        }
+        prev_noise = toInt(noise * 32767.0);
+        let amp = toFloat(AUDIO_SAMPLE_MAX)
+            * toFloat(volume_per_mille) / 1000.0;
+        out.samples.push(audio_clamp_sample(
+            toInt(value * amp)));
+        i = i + 1;
+    }
+    return out;
+}
+
+// Step sequencer: steps are drum kinds (0 = rest), each
+// step_ms long, hits mixed at their step offsets.
+fn snd_beat(steps: &List<Int>, step_ms: Int,
+            sample_rate: Int,
+            volume_per_mille: Int) -> AudioBuffer {
+    let total_ms = steps.len() * step_ms;
+    var out = audio_silence(total_ms, sample_rate, 1);
+    var i = 0;
+    while i < steps.len() {
+        if steps[i] != 0 {
+            let hit = snd_drum(steps[i], sample_rate,
+                               volume_per_mille);
+            let at = i * step_ms * sample_rate / 1000;
+            var j = 0;
+            while j < hit.samples.len()
+                && at + j < out.samples.len() {
+                out.samples[at + j] = audio_clamp_sample(
+                    out.samples[at + j] + hit.samples[j]);
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// Melody over a repeating chord progression. chords is a
+// flat list of chord roots (MIDI); each chord is a major
+// triad lasting chord_ms, melody notes are note_ms each.
+// The two layers are mixed and soft-limited.
+fn snd_song(melody: &List<Int>, chord_roots: &List<Int>,
+            note_ms: Int, chord_ms: Int,
+            sample_rate: Int,
+            volume_per_mille: Int) -> AudioBuffer {
+    let mel = audio_melody(melody, note_ms, sample_rate,
+                           volume_per_mille,
+                           AUDIO_WAVE_TRIANGLE);
+    var chords = audio_buffer_new(sample_rate, 1);
+    var i = 0;
+    while i < chord_roots.len() {
+        let triad: List<Int> = [chord_roots[i],
+            chord_roots[i] + 4, chord_roots[i] + 7];
+        let chord = snd_chord(&triad, chord_ms,
+            sample_rate, volume_per_mille * 2 / 3,
+            AUDIO_WAVE_SINE);
+        chords = audio_concat(&chords, &chord);
+        i = i + 1;
+    }
+    let mixed = audio_mix(&mel, &chords, 1000, 800);
+    return audio_limit(&mixed, 950);
+}
+
+// ---- display analysis ----
+
+// Peak absolute level per bucket, per-mille of full
+// scale: the bars a waveform view draws.
+fn snd_waveform_peaks(buf: &AudioBuffer,
+                      buckets: Int) -> List<Int> {
+    var out: List<Int> = [];
+    if buckets <= 0 {
+        var empty: List<Int> = [];
+        return empty;
+    }
+    out.resize(buckets, 0);
+    let frames = audio_frames(buf);
+    if frames == 0 {
+        var zeros: List<Int> = [];
+        zeros.resize(buckets, 0);
+        return zeros;
+    }
+    var i = 0;
+    while i < frames {
+        var peak = 0;
+        var ch = 0;
+        while ch < buf.channels {
+            let v = snd_abs(
+                buf.samples[i * buf.channels + ch]);
+            if v > peak { peak = v; }
+            ch = ch + 1;
+        }
+        let bucket = i * buckets / frames;
+        let mille = peak * 1000 / AUDIO_SAMPLE_MAX;
+        if mille > out[bucket] { out[bucket] = mille; }
+        i = i + 1;
+    }
+    return out;
+}
+// Spectrum bars: FFT magnitudes grouped into `bars`
+// log-spaced bands, normalised per-mille to the loudest.
+fn snd_spectrum_bars(buf: &AudioBuffer,
+                     bars: Int) -> List<Int> {
+    var out: List<Int> = [];
+    if bars <= 0 {
+        var empty: List<Int> = [];
+        return empty;
+    }
+    out.resize(bars, 0);
+    let mags = audio_fft_magnitudes(buf, 2048);
+    if mags.len() < 16 {
+        var zeros: List<Int> = [];
+        zeros.resize(bars, 0);
+        return zeros;
+    }
+    // Bands double in width: band b covers bins
+    // [2^b, 2^(b+1)) scaled to the available spectrum.
+    var raw: List<Float> = [];
+    raw.resize(bars, 0.0);
+    var b = 0;
+    while b < bars {
+        var lo = 1;
+        var k = 0;
+        while k < b { lo = lo * 2; k = k + 1; }
+        var hi = lo * 2;
+        // Map the 2^bars range onto mags.len()/2 bins.
+        var top = 1;
+        var t = 0;
+        while t < bars { top = top * 2; t = t + 1; }
+        let bin_lo = lo * (mags.len() / 2) / top;
+        var bin_hi = hi * (mags.len() / 2) / top;
+        if bin_hi <= bin_lo { bin_hi = bin_lo + 1; }
+        if bin_hi > mags.len() / 2 {
+            bin_hi = mags.len() / 2;
+        }
+        var peak: Float = 0.0;
+        var bin = bin_lo;
+        while bin < bin_hi {
+            if mags[bin] > peak { peak = mags[bin]; }
+            bin = bin + 1;
+        }
+        raw[b] = peak;
+        b = b + 1;
+    }
+    var loudest: Float = 0.0;
+    var i = 0;
+    while i < bars {
+        if raw[i] > loudest { loudest = raw[i]; }
+        i = i + 1;
+    }
+    if loudest <= 0.0 {
+        var zeros2: List<Int> = [];
+        zeros2.resize(bars, 0);
+        return zeros2;
+    }
+    var j = 0;
+    while j < bars {
+        out[j] = toInt(raw[j] * 1000.0 / loudest);
+        j = j + 1;
+    }
+    return out;
+}
+// Note name for display: "C4", "F#3", ... (MIDI 60 = C4).
+fn snd_note_name(midi: Int) -> String {
+    let names: List<String> = ["C", "C#", "D", "D#", "E",
+        "F", "F#", "G", "G#", "A", "A#", "B"];
+    var pc = midi % 12;
+    if pc < 0 { pc = pc + 12; }
+    let octave = midi / 12 - 1;
+    return names[pc].slice(0, names[pc].len())
+        + to_string(octave);
+}
+
+// Master polish for synthesized playback: gentle
+// low-pass to remove harsh harmonics, a short feedback
+// echo as room ambience, loudness normalisation and
+// click-free fades. This is what makes a generated
+// song sound produced instead of beeping.
+fn snd_polish(buf: &AudioBuffer) -> AudioBuffer {
+    let warm = audio_lowpass(buf, 12500.0);
+    let room = audio_echo(&warm, 135, 240, 3);
+    let level = audio_normalize(&room, 920);
+    let faded = audio_fade_in(&level, 12);
+    return audio_fade_out(&faded, 90);
+}
+fn snd_song_polished(melody: &List<Int>,
+                     chord_roots: &List<Int>,
+                     note_ms: Int, chord_ms: Int,
+                     sample_rate: Int,
+                     volume_per_mille: Int)
+    -> AudioBuffer {
+    let song = snd_song(melody, chord_roots, note_ms,
+                        chord_ms, sample_rate,
+                        volume_per_mille);
+    return snd_polish(&song);
+}

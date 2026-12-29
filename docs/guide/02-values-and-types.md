@@ -83,37 +83,24 @@ fn main() -> Int {
 
 Strings are UTF-8. The catalogued text operations (graphemes,
 normalization, case folding, collation) live in `std/text.yev`;
-see its [reference page](../std/text.md).
+see its [reference page](../std/text.md). For safe Arabic
+slicing and measuring there is `std/arabic_text.yev`, whose
+functions clamp every index instead of panicking mid-character.
 
-A plain string `"..."` processes escapes (`\n`, `\"`, `\\`,
-`\u{...}`) and stays on one line; `f"...{expr}..."` interpolates.
-A **raw string** takes every character literally — no escape
-processing, no interpolation — which is what Windows paths,
-regular expressions and embedded text want. Add `#` delimiters
-(`r#"..."#`, `r##"..."##`, ...) when the content itself contains
-quotes; the literal ends at the first quote followed by exactly
-the opening number of `#`s. Newlines are allowed as written
-(a CRLF pair becomes one LF). A raw literal is a plain `String`
-everywhere a string literal is allowed: expressions, patterns,
-`const`, default arguments, annotation arguments, import paths.
-There is no raw interpolated form (`rf"..."` is an error); write
-`f"..."` with escapes, or concatenate `r"..." + to_string(x)`.
+A raw string `r"..."`, `r#"..."#` or `r##"..."##` has no
+escapes at all and may span lines; it ends at a quote followed
+by exactly as many `#` as opened it. That is the form for
+embedded HTML, JSON or regex text. Interpolated strings
+`f"...{expr}..."` are the complementary form.
 
 ```yev
 fn main() -> Int {
-    println(r"C:\Users\ibrahim\file.txt");
-    println(r"^\d{3}-\w+$");
-    println(r#"she said "سلام" \o/"#);
-    println(r"a\nb");
-    println(r"a\nb".len());
+    let page = r#"<a href="x">\d+</a>"#;
+    println(page);
     return 0;
 }
 ```
 
 ```output
-C:\Users\ibrahim\file.txt
-^\d{3}-\w+$
-she said "سلام" \o/
-a\nb
-4
+<a href="x">\d+</a>
 ```

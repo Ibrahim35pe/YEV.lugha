@@ -1,0 +1,251 @@
+// YEV standard library: cat1_booking (written in YEV).
+// Booking slots, cancellation refunds, delivery fees/ETA and
+// order-status transitions. Times are minutes from midnight
+// (or any common epoch) so overlap logic stays exact.
+// Added by category-sweep group1: no slot/booking/delivery
+// helpers existed in std before this unit.
+
+// Half-open [start, end) overlap: back-to-back slots do not clash.
+fn cat1_slots_overlap(a_start: Int, a_end: Int, b_start: Int, b_end: Int) -> Bool {
+    return a_start < b_end && b_start < a_end;
+}
+
+// Is [start,end) free against parallel lists of booked starts/ends?
+fn cat1_slot_free(start: Int, end: Int, booked_starts: &List<Int>, booked_ends: &List<Int>) -> Bool {
+    if end <= start {
+        return false;
+    }
+    var i = 0;
+    while i < booked_starts.len() && i < booked_ends.len() {
+        if cat1_slots_overlap(start, end, booked_starts[i], booked_ends[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Earliest start >= window_start where a duration-long slot fits
+// before window_end, stepping by step minutes. -1 when none fits.
+fn cat1_earliest_slot(window_start: Int, window_end: Int, duration: Int, step: Int, booked_starts: &List<Int>, booked_ends: &List<Int>) -> Int {
+    var s = window_start;
+    var stride = step;
+    if stride <= 0 {
+        stride = 15;
+    }
+    while s + duration <= window_end {
+        if cat1_slot_free(s, s + duration, booked_starts, booked_ends) {
+            return s;
+        }
+        s = s + stride;
+    }
+    return 0 - 1;
+}
+
+// Nights between two day-numbers; 0 when checkout <= checkin.
+fn cat1_nights(checkin_day: Int, checkout_day: Int) -> Int {
+    let n = checkout_day - checkin_day;
+    if n < 0 {
+        return 0;
+    }
+    return n;
+}
+
+// Stay price: nightly rate * nights, weekend uplift pct applied
+// to weekend_nights of those nights.
+fn cat1_stay_price(nightly_minor: Int, nights: Int, weekend_nights: Int, weekend_uplift_pct: Int) -> Int {
+    if nights <= 0 {
+        return 0;
+    }
+    var weekend = weekend_nights;
+    if weekend > nights {
+        weekend = nights;
+    }
+    if weekend < 0 {
+        weekend = 0;
+    }
+    let weekday_price = nightly_minor * (nights - weekend);
+    let uplift = nightly_minor * weekend_uplift_pct / 100;
+    return weekday_price + (nightly_minor + uplift) * weekend;
+}
+
+// Cancellation refund percent by hours before start:
+// >=72h full, >=24h half, otherwise none.
+fn cat1_cancellation_refund_pct(hours_before: Int) -> Int {
+    if hours_before >= 72 { return 100; }
+    if hours_before >= 24 { return 50; }
+    return 0;
+}
+
+fn cat1_cancellation_refund(amount_minor: Int, hours_before: Int) -> Int {
+    let pct = cat1_cancellation_refund_pct(hours_before);
+    return (amount_minor * pct + 50) / 100;
+}
+
+// ---------- delivery ----------
+
+// Fee: base + per-km beyond included_km, plus heavy surcharge
+// per kg above included_kg. All money in minor units.
+fn cat1_delivery_fee(distance_km: Float, weight_kg: Float, base_minor: Int, included_km: Float, per_km_minor: Int, included_kg: Float, per_kg_minor: Int) -> Int {
+    var fee = base_minor;
+    if distance_km > included_km {
+        let extra_km = distance_km - included_km;
+        fee = fee + toInt(extra_km * toFloat(per_km_minor) + 0.5);
+    }
+    if weight_kg > included_kg {
+        let extra_kg = weight_kg - included_kg;
+        fee = fee + toInt(extra_kg * toFloat(per_kg_minor) + 0.5);
+    }
+    return fee;
+}
+
+// ETA minutes: preparation + travel at avg speed, rounded up.
+fn cat1_delivery_eta_minutes(distance_km: Float, avg_speed_kmh: Float, prep_minutes: Int) -> Int {
+    if avg_speed_kmh <= 0.0 {
+        return prep_minutes;
+    }
+    let travel = distance_km / avg_speed_kmh * 60.0;
+    var travel_min = toInt(travel);
+    if toFloat(travel_min) < travel {
+        travel_min = travel_min + 1;
+    }
+    return prep_minutes + travel_min;
+}
+
+// Order status codes: 0 placed, 1 preparing, 2 on_the_way,
+// 3 delivered, 4 cancelled. Forward one step, or cancel from
+// placed/preparing only; delivered/cancelled are terminal.
+fn cat1_order_transition_ok(from_status: Int, to_status: Int) -> Bool {
+    if from_status == 0 {
+        return to_status == 1 || to_status == 4;
+    }
+    if from_status == 1 {
+        return to_status == 2 || to_status == 4;
+    }
+    if from_status == 2 {
+        return to_status == 3;
+    }
+    return false;
+}
+
+fn cat1_order_status_name(status: Int) -> String {
+    if status == 0 { return "placed"; }
+    if status == 1 { return "preparing"; }
+    if status == 2 { return "on_the_way"; }
+    if status == 3 { return "delivered"; }
+    if status == 4 { return "cancelled"; }
+    return "unknown";
+}
+
+// ---------- ecosystem-parity additions (group1) ----------
+// Dynamic pricing, group discounts, capacity/overbooking,
+// late checkout, delivery zones, surge pricing, minimum order,
+// nearest-neighbour route ordering and time windows — as in
+// large ecosystems' booking/delivery libraries, in YEV.
+
+// Occupancy-based price: >=85% +30, >=60% +15, <40% -10.
+fn cat1_dynamic_price(base_minor: Int, occupancy_pct: Int) -> Int {
+    if occupancy_pct >= 85 {
+        return base_minor + base_minor * 30 / 100;
+    }
+    if occupancy_pct >= 60 {
+        return base_minor + base_minor * 15 / 100;
+    }
+    if occupancy_pct < 40 {
+        return base_minor - base_minor * 10 / 100;
+    }
+    return base_minor;
+}
+
+fn cat1_group_discount_pct(guests: Int) -> Int {
+    if guests >= 10 { return 15; }
+    if guests >= 5 { return 10; }
+    return 0;
+}
+
+fn cat1_capacity_ok(already_booked: Int, requested: Int, capacity: Int) -> Bool {
+    return requested > 0 && already_booked + requested <= capacity;
+}
+
+// Sellable limit allowing for expected no-shows.
+fn cat1_overbooking_limit(capacity: Int, no_show_pct: Int) -> Int {
+    return capacity + capacity * no_show_pct / 100;
+}
+
+// Late-checkout fee: grace minutes free, then per started hour.
+fn cat1_late_checkout_fee(hourly_minor: Int, minutes_late: Int, grace_minutes: Int) -> Int {
+    if minutes_late <= grace_minutes {
+        return 0;
+    }
+    let billable = minutes_late - grace_minutes;
+    let hours = (billable + 59) / 60;
+    return hours * hourly_minor;
+}
+
+// Delivery zone 1 (<=3km), 2 (<=8km), 3 (<=15km), 0 = not served.
+fn cat1_delivery_zone(distance_km: Float) -> Int {
+    if distance_km <= 3.0 { return 1; }
+    if distance_km <= 8.0 { return 2; }
+    if distance_km <= 15.0 { return 3; }
+    return 0;
+}
+
+fn cat1_surge_fee(fee_minor: Int, surge_pct: Int) -> Int {
+    return fee_minor + fee_minor * surge_pct / 100;
+}
+
+// How much more is needed to reach a minimum order (0 = met).
+fn cat1_min_order_shortfall(subtotal_minor: Int, minimum_minor: Int) -> Int {
+    if subtotal_minor >= minimum_minor {
+        return 0;
+    }
+    return minimum_minor - subtotal_minor;
+}
+
+fn cat1_time_window_ok(arrival_min: Int, window_start: Int, window_end: Int) -> Bool {
+    return arrival_min >= window_start && arrival_min <= window_end;
+}
+
+// Nearest-neighbour visit order over lat/lon points (parallel
+// lists), returning point indices. Euclidean approximation on
+// degrees: fine for ordering stops within one city; use the geo
+// unit for exact leg distances.
+fn cat1_route_nearest(start_lat: Float, start_lon: Float, lats: &List<Float>, lons: &List<Float>) -> List<Int> {
+    var order: List<Int> = [];
+    var visited: List<Bool> = [];
+    var i = 0;
+    while i < lats.len() {
+        visited.push(false);
+        i = i + 1;
+    }
+    var cur_lat = start_lat;
+    var cur_lon = start_lon;
+    var picked = 0;
+    while picked < lats.len() {
+        var best = 0 - 1;
+        var best_dist = 0.0;
+        var j = 0;
+        while j < lats.len() {
+            if !visited[j] {
+                let dlat = lats[j] - cur_lat;
+                let dlon = lons[j] - cur_lon;
+                let dist = dlat * dlat + dlon * dlon;
+                if best < 0 || dist < best_dist {
+                    best = j;
+                    best_dist = dist;
+                }
+            }
+            j = j + 1;
+        }
+        if best < 0 {
+            picked = lats.len();
+        } else {
+            visited[best] = true;
+            order.push(best);
+            cur_lat = lats[best];
+            cur_lon = lons[best];
+            picked = picked + 1;
+        }
+    }
+    return order;
+}

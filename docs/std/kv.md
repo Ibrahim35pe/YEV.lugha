@@ -92,7 +92,7 @@ missing=
 
 ## Functions
 
-127 top-level functions. Methods on the types above are documented by their declarations in `std/kv.yev` and by `yevc doc std/kv.yev`.
+128 top-level functions. Methods on the types above are documented by their declarations in `std/kv.yev` and by `yevc doc std/kv.yev`.
 
 ```text
 fn kv_join_pieces(parts: List<String>) -> String
@@ -178,6 +178,7 @@ fn kv_apply_batch_if(path: &String, expected: &List<KvExpectation>, puts: &List<
 fn kv_join_ref(pieces: &List<String>) -> String
 fn kv_copy_pairs(pairs: &List<KvPair>) -> List<KvPair>
 fn kv_utf8_valid(s: &String) -> Bool
+fn kv_utf8_width(b: Int) -> Int
 fn kv_json_escape(s: &String) -> String
 fn kv_export_json(path: &String) -> Option<String>
 fn kv_json_skip_ws(p: &mut KvJsonParser) -> Unit

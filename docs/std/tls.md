@@ -162,7 +162,7 @@ hash_len=32
 
 ## Functions
 
-184 top-level functions. Methods on the types above are documented by their declarations in `std/tls.yev` and by `yevc doc std/tls.yev`.
+186 top-level functions. Methods on the types above are documented by their declarations in `std/tls.yev` and by `yevc doc std/tls.yev`.
 
 ```text
 fn tls_client_config(ca_pem: &String, alpn: &String) -> TlsClientConfig
@@ -278,6 +278,8 @@ fn tls_ocsp_fetch(uri: &String, leaf: &X509Certificate, issuer: &X509Certificate
 fn tls_verify_chain_full(chain: &List<X509Certificate>, roots: &List<X509Certificate>, hostname: &String, now_epoch: Int, purpose: Int, crl_pem: &String, require_crl: Bool, staple: &List<Int>, fetch_aia: Bool, require_ocsp: Bool) -> String
 fn tls_connect(host: &String, port: Int, server_name: &String, ca_pem: &String, alpn: &String) -> Result<TlsClient, String>
 fn tls_connect_config(host: &String, port: Int, server_name: &String, config: &TlsClientConfig) -> Result<TlsClient, String>
+fn tls_connect_config_on_fd(fd: Int, server_name: &String, config: &TlsClientConfig) -> Result<TlsClient, String>
+fn tls_connect_config_inner(host: &String, port: Int, server_name: &String, config: &TlsClientConfig, preset_fd: Int) -> Result<TlsClient, String>
 fn tls13_client_finish(hs: &TlsClientHandshake) -> Result<TlsClient, String>
 fn tls12_client_finish(hs: &TlsClientHandshake) -> Result<TlsClient, String>
 fn tls_last_error(client: &TlsClient) -> String

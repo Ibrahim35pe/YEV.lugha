@@ -88,7 +88,7 @@ valid=true
 
 ## Functions
 
-157 top-level functions. Methods on the types above are documented by their declarations in `std/accessibility.yev` and by `yevc doc std/accessibility.yev`.
+158 top-level functions. Methods on the types above are documented by their declarations in `std/accessibility.yev` and by `yevc doc std/accessibility.yev`.
 
 ```text
 fn a11y_new() -> A11yTree
@@ -131,6 +131,7 @@ fn a11y_channel_linear(byte: Int) -> Float
 fn a11y_luminance_milli(color: Int) -> Int
 fn a11y_luminance(color: Int) -> Float
 fn a11y_contrast_milli(fg: Int, bg: Int) -> Int
+fn a11y_contrast_at_least(fg: Int, bg: Int, target_milli: Int) -> Bool
 fn a11y_meets_aa(fg: Int, bg: Int, large_text: Bool) -> Bool
 fn a11y_meets_aaa(fg: Int, bg: Int, large_text: Bool) -> Bool
 fn a11y_issue_name(code: Int) -> String

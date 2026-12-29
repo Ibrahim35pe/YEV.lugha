@@ -1,0 +1,418 @@
+// سوقنا | Souqna — تطبيق متجر ومبيعات احترافي كامل مكتوب بـYEV
+// مشروع تجريبي ثانٍ داخل YEV Studio: افتحه في المحرر، عدّل
+// أي نص أو عنصر، وستتحدث المعاينة الحية جنب الكود فورًا.
+// شغّله بزر التشغيل: ينفّذ عمليات حقيقية على بياناته
+// (إضافة، بحث، تعديل، بيع، حذف، حسابات، حفظ) ويطبع النتيجة.
+
+// ---------- طبقة الواجهة ----------
+// كل شاشة تُبنى بعناصر ui_add_* بإحداثيات هاتف 360×640.
+// الاستوديو يقرأ هذه العناصر نفسها لعرض المعاينة الحية.
+
+struct UiApp {
+    widgets: Int,
+    screens: Int,
+}
+
+fn ui_screen(app: &mut UiApp, name: &String) -> Int {
+    app.screens = app.screens + 1;
+    println("شاشة: " + name);
+    return app.screens;
+}
+fn ui_add_panel(app: &mut UiApp, x: Int, y: Int, w: Int, h: Int, text: &String) -> Int {
+    app.widgets = app.widgets + 1;
+    return app.widgets;
+}
+fn ui_add_label(app: &mut UiApp, x: Int, y: Int, w: Int, h: Int, text: &String) -> Int {
+    app.widgets = app.widgets + 1;
+    return app.widgets;
+}
+fn ui_add_button(app: &mut UiApp, x: Int, y: Int, w: Int, h: Int, text: &String) -> Int {
+    app.widgets = app.widgets + 1;
+    return app.widgets;
+}
+fn ui_add_textfield(app: &mut UiApp, x: Int, y: Int, w: Int, h: Int, text: &String) -> Int {
+    app.widgets = app.widgets + 1;
+    return app.widgets;
+}
+fn ui_add_checkbox(app: &mut UiApp, x: Int, y: Int, w: Int, h: Int, text: &String, checked: Int) -> Int {
+    app.widgets = app.widgets + 1;
+    return app.widgets;
+}
+fn ui_add_slider(app: &mut UiApp, x: Int, y: Int, w: Int, h: Int, text: &String, value: Int) -> Int {
+    app.widgets = app.widgets + 1;
+    return app.widgets;
+}
+fn ui_add_progress(app: &mut UiApp, x: Int, y: Int, w: Int, h: Int, text: &String, value: Int) -> Int {
+    app.widgets = app.widgets + 1;
+    return app.widgets;
+}
+
+// ---------- نموذج البيانات ----------
+
+struct Product {
+    name: String,
+    category: String,
+    price: Int,
+    stock: Int,
+    sold: Int,
+}
+
+struct Order {
+    customer: String,
+    items: Int,
+    total: Int,
+    delivered: Bool,
+}
+
+fn add_product(products: &mut List<Product>, name: String, category: String, price: Int, stock: Int, sold: Int) -> Int {
+    products.push(Product { name: name, category: category, price: price, stock: stock, sold: sold });
+    return products.len();
+}
+
+fn add_order(orders: &mut List<Order>, customer: String, items: Int, total: Int) -> Int {
+    orders.push(Order { customer: customer, items: items, total: total, delivered: false });
+    return orders.len();
+}
+
+fn search_products(products: &List<Product>, word: &String) -> Int {
+    var found = 0;
+    var i = 0;
+    while i < products.len() {
+        if products[i].name == word || products[i].category == word {
+            found = found + 1;
+        }
+        i = i + 1;
+    }
+    return found;
+}
+
+fn edit_product(products: &mut List<Product>, index: Int, price: Int, stock: Int) -> Bool {
+    if index < 0 || index >= products.len() {
+        return false;
+    }
+    var p = products[index];
+    p.price = price;
+    p.stock = stock;
+    products[index] = p;
+    return true;
+}
+
+// بيع كمية من منتج: يخصم من المخزون ويزيد المباع
+// ويرجع قيمة البيع، أو صفرًا عند عدم كفاية المخزون.
+fn sell_product(products: &mut List<Product>, index: Int, qty: Int) -> Int {
+    if index < 0 || index >= products.len() || qty <= 0 {
+        return 0;
+    }
+    var p = products[index];
+    if p.stock < qty {
+        return 0;
+    }
+    let amount = p.price * qty;
+    p.stock = p.stock - qty;
+    p.sold = p.sold + qty;
+    products[index] = p;
+    return amount;
+}
+
+fn delete_product(products: &mut List<Product>, index: Int) -> Bool {
+    if index < 0 || index >= products.len() {
+        return false;
+    }
+    var kept: List<Product> = [];
+    var i = 0;
+    while i < products.len() {
+        if i != index {
+            kept.push(products[i]);
+        }
+        i = i + 1;
+    }
+    products.clear();
+    var j = 0;
+    while j < kept.len() {
+        products.push(kept[j]);
+        j = j + 1;
+    }
+    return true;
+}
+
+fn inventory_value(products: &List<Product>) -> Int {
+    var total = 0;
+    var i = 0;
+    while i < products.len() {
+        total = total + products[i].price * products[i].stock;
+        i = i + 1;
+    }
+    return total;
+}
+
+fn low_stock_count(products: &List<Product>, limit: Int) -> Int {
+    var n = 0;
+    var i = 0;
+    while i < products.len() {
+        if products[i].stock <= limit {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+fn total_sold(products: &List<Product>) -> Int {
+    var total = 0;
+    var i = 0;
+    while i < products.len() {
+        total = total + products[i].sold;
+        i = i + 1;
+    }
+    return total;
+}
+
+fn orders_total(orders: &List<Order>) -> Int {
+    var total = 0;
+    var i = 0;
+    while i < orders.len() {
+        total = total + orders[i].total;
+        i = i + 1;
+    }
+    return total;
+}
+
+fn deliver_order(orders: &mut List<Order>, index: Int) -> Bool {
+    if index < 0 || index >= orders.len() {
+        return false;
+    }
+    var o = orders[index];
+    o.delivered = true;
+    orders[index] = o;
+    return true;
+}
+
+fn delivered_count(orders: &List<Order>) -> Int {
+    var n = 0;
+    var i = 0;
+    while i < orders.len() {
+        if orders[i].delivered {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+// حفظ محلي: تسلسل نصي بسيط قابل للاسترجاع
+fn serialize(products: &List<Product>, orders: &List<Order>) -> String {
+    var out = "souqna-v1\n";
+    var i = 0;
+    while i < products.len() {
+        let p = products[i];
+        out = out + p.name + "|" + p.category + "|"
+            + to_string(p.price) + "|"
+            + to_string(p.stock) + "|"
+            + to_string(p.sold) + "\n";
+        i = i + 1;
+    }
+    var j = 0;
+    while j < orders.len() {
+        let o = orders[j];
+        out = out + "طلب|" + o.customer + "|"
+            + to_string(o.items) + "|"
+            + to_string(o.total) + "|"
+            + to_string(o.delivered) + "\n";
+        j = j + 1;
+    }
+    return out;
+}
+
+// ---------- الشاشات ----------
+
+fn screen_home(app: &mut UiApp) -> Int {
+    ui_screen(app, &"الرئيسية");
+    ui_add_panel(app, 16, 16, 328, 124, &"سوقنا — متجرك في لمحة");
+    ui_add_label(app, 32, 30, 296, 28, &"أهلًا بك في سوقنا 🛒");
+    ui_add_label(app, 32, 64, 296, 24, &"مبيعات اليوم {revenue} جنيه");
+    ui_add_progress(app, 32, 96, 296, 28, &"هدف اليوم", 62);
+    ui_add_panel(app, 16, 156, 156, 96, &"طلبات اليوم");
+    ui_add_label(app, 32, 172, 124, 28, &"18 طلبًا");
+    ui_add_label(app, 32, 204, 124, 22, &"3 قيد التجهيز");
+    ui_add_panel(app, 188, 156, 156, 96, &"تنبيه مخزون");
+    ui_add_label(app, 204, 172, 124, 28, &"منتج واحد");
+    ui_add_label(app, 204, 204, 124, 22, &"قارب ينفد");
+    ui_add_label(app, 16, 270, 328, 26, &"الأكثر مبيعًا");
+    ui_add_label(app, 16, 306, 328, 40, &"قهوة مختصة — 125 قطعة");
+    ui_add_label(app, 16, 354, 328, 40, &"تمر فاخر — 87 قطعة");
+    ui_add_label(app, 16, 402, 328, 40, &"شاي أخضر — 64 قطعة");
+    ui_add_button(app, 16, 470, 328, 52, &"+ منتج جديد");
+    ui_add_button(app, 16, 578, 76, 46, &"الرئيسية");
+    ui_add_button(app, 100, 578, 76, 46, &"المنتجات");
+    ui_add_button(app, 184, 578, 76, 46, &"الطلبات");
+    ui_add_button(app, 268, 578, 76, 46, &"إحصاءات");
+    return app.widgets;
+}
+
+fn screen_products(app: &mut UiApp) -> Int {
+    ui_screen(app, &"المنتجات");
+    ui_add_label(app, 16, 16, 328, 32, &"المنتجات");
+    ui_add_textfield(app, 16, 56, 328, 48, &"ابحث عن منتج…");
+    ui_add_button(app, 16, 116, 100, 38, &"الكل");
+    ui_add_button(app, 126, 116, 100, 38, &"أغذية");
+    ui_add_button(app, 236, 116, 108, 38, &"مشروبات");
+    ui_add_label(app, 16, 170, 328, 46, &"قهوة مختصة · مشروبات · 85 جنيه · مخزون 35");
+    ui_add_label(app, 16, 224, 328, 46, &"عسل طبيعي · أغذية · 160 جنيه · مخزون 23");
+    ui_add_label(app, 16, 278, 328, 46, &"تمر فاخر · أغذية · 95 جنيه · مخزون 4");
+    ui_add_label(app, 16, 332, 328, 46, &"زيت زيتون · أغذية · 210 جنيه · مخزون 15");
+    ui_add_label(app, 16, 386, 328, 46, &"شاي أخضر · مشروبات · 50 جنيه · مخزون 20");
+    ui_add_button(app, 16, 470, 328, 52, &"+ إضافة منتج");
+    ui_add_button(app, 16, 578, 76, 46, &"الرئيسية");
+    ui_add_button(app, 100, 578, 76, 46, &"المنتجات");
+    ui_add_button(app, 184, 578, 76, 46, &"الطلبات");
+    ui_add_button(app, 268, 578, 76, 46, &"إحصاءات");
+    return app.widgets;
+}
+
+fn screen_add(app: &mut UiApp) -> Int {
+    ui_screen(app, &"منتج جديد");
+    ui_add_label(app, 16, 16, 328, 32, &"منتج جديد");
+    ui_add_label(app, 16, 60, 328, 22, &"اسم المنتج");
+    ui_add_textfield(app, 16, 88, 328, 50, &"مثال: شوكولاتة داكنة");
+    ui_add_label(app, 16, 152, 328, 22, &"التصنيف");
+    ui_add_button(app, 16, 180, 100, 40, &"أغذية");
+    ui_add_button(app, 126, 180, 100, 40, &"مشروبات");
+    ui_add_button(app, 236, 180, 108, 40, &"حلويات");
+    ui_add_label(app, 16, 238, 328, 22, &"السعر بالجنيه");
+    ui_add_slider(app, 16, 266, 328, 36, &"60 جنيه", 30);
+    ui_add_label(app, 16, 318, 328, 22, &"كمية المخزون");
+    ui_add_slider(app, 16, 346, 328, 36, &"50 قطعة", 50);
+    ui_add_checkbox(app, 16, 398, 328, 44, &"تنبيه عند انخفاض المخزون", 1);
+    ui_add_button(app, 16, 470, 200, 54, &"حفظ المنتج");
+    ui_add_button(app, 228, 470, 116, 54, &"إلغاء");
+    return app.widgets;
+}
+
+fn screen_orders(app: &mut UiApp) -> Int {
+    ui_screen(app, &"الطلبات");
+    ui_add_label(app, 16, 16, 328, 32, &"طلبات اليوم");
+    ui_add_textfield(app, 16, 56, 328, 48, &"ابحث باسم العميل…");
+    ui_add_checkbox(app, 16, 120, 328, 52, &"أحمد — 3 منتجات — 425 جنيه", 1);
+    ui_add_checkbox(app, 16, 182, 328, 52, &"سارة — منتجان — 320 جنيه", 0);
+    ui_add_checkbox(app, 16, 244, 328, 52, &"محمود — 5 منتجات — 640 جنيه", 0);
+    ui_add_panel(app, 16, 316, 328, 92, &"إجمالي الطلبات");
+    ui_add_label(app, 32, 332, 296, 28, &"1385 جنيه 💰");
+    ui_add_label(app, 32, 366, 296, 22, &"تم تسليم طلب من 3");
+    ui_add_button(app, 16, 470, 328, 52, &"تأكيد التسليم");
+    ui_add_button(app, 16, 578, 76, 46, &"الرئيسية");
+    ui_add_button(app, 100, 578, 76, 46, &"المنتجات");
+    ui_add_button(app, 184, 578, 76, 46, &"الطلبات");
+    ui_add_button(app, 268, 578, 76, 46, &"إحصاءات");
+    return app.widgets;
+}
+
+fn screen_stats(app: &mut UiApp) -> Int {
+    ui_screen(app, &"إحصاءات");
+    ui_add_label(app, 16, 16, 328, 32, &"إحصاءات المبيعات");
+    ui_add_panel(app, 16, 58, 328, 172, &"مبيعات كل تصنيف");
+    ui_add_progress(app, 32, 86, 296, 28, &"مشروبات — 189 قطعة", 84);
+    ui_add_progress(app, 32, 118, 296, 28, &"أغذية — 149 قطعة", 66);
+    ui_add_progress(app, 32, 150, 296, 28, &"حلويات — 0 قطعة", 4);
+    ui_add_progress(app, 32, 182, 296, 28, &"هدف الشهر", 71);
+    ui_add_panel(app, 16, 246, 156, 92, &"إجمالي المباع");
+    ui_add_label(app, 32, 262, 124, 30, &"338");
+    ui_add_label(app, 32, 298, 124, 22, &"قطعة");
+    ui_add_panel(app, 188, 246, 156, 92, &"قيمة المخزون");
+    ui_add_label(app, 204, 262, 124, 30, &"{stockValue}");
+    ui_add_label(app, 204, 298, 124, 22, &"جنيه");
+    ui_add_label(app, 16, 356, 328, 24, &"أقوى منتج: قهوة مختصة");
+    ui_add_progress(app, 16, 388, 328, 30, &"قهوة مختصة — 125 قطعة", 88);
+    ui_add_button(app, 16, 578, 76, 46, &"الرئيسية");
+    ui_add_button(app, 100, 578, 76, 46, &"المنتجات");
+    ui_add_button(app, 184, 578, 76, 46, &"الطلبات");
+    ui_add_button(app, 268, 578, 76, 46, &"إحصاءات");
+    return app.widgets;
+}
+
+fn screen_settings(app: &mut UiApp) -> Int {
+    ui_screen(app, &"الإعدادات");
+    ui_add_label(app, 16, 16, 328, 32, &"إعدادات المتجر ⚙️");
+    ui_add_checkbox(app, 16, 64, 328, 50, &"الوضع الداكن", 1);
+    ui_add_checkbox(app, 16, 124, 328, 50, &"إشعارات الطلبات الجديدة", 1);
+    ui_add_checkbox(app, 16, 184, 328, 50, &"تنبيه انخفاض المخزون", 1);
+    ui_add_label(app, 16, 254, 328, 22, &"حد تنبيه المخزون");
+    ui_add_slider(app, 16, 284, 328, 36, &"5 قطع", 10);
+    ui_add_button(app, 16, 344, 328, 50, &"تصدير بيانات المتجر");
+    ui_add_button(app, 16, 406, 328, 50, &"استيراد نسخة محفوظة");
+    ui_add_label(app, 16, 478, 328, 24, &"سوقنا 1.2 — مكتوب بالكامل بـYEV");
+    ui_add_button(app, 16, 578, 76, 46, &"الرئيسية");
+    ui_add_button(app, 100, 578, 76, 46, &"المنتجات");
+    ui_add_button(app, 184, 578, 76, 46, &"الطلبات");
+    ui_add_button(app, 268, 578, 76, 46, &"إحصاءات");
+    return app.widgets;
+}
+
+fn build_ui(app: &mut UiApp) -> Int {
+    screen_home(app);
+    screen_products(app);
+    screen_add(app);
+    screen_orders(app);
+    screen_stats(app);
+    screen_settings(app);
+    return app.widgets;
+}
+
+// ---------- التشغيل ----------
+
+fn main() -> Int {
+    var products: List<Product> = [];
+    add_product(&mut products, "قهوة مختصة", "مشروبات", 85, 40, 120);
+    add_product(&mut products, "شاي أخضر", "مشروبات", 45, 8, 64);
+    add_product(&mut products, "عسل طبيعي", "أغذية", 160, 25, 38);
+    add_product(&mut products, "تمر فاخر", "أغذية", 95, 4, 87);
+    add_product(&mut products, "زيت زيتون", "أغذية", 210, 15, 22);
+    add_product(&mut products, "مكسرات مشكلة", "أغذية", 130, 30, 51);
+    add_product(&mut products, "شوكولاتة داكنة", "حلويات", 60, 50, 0);
+    println("منتجات بعد الإضافة: " + to_string(products.len()));
+    println("نتائج بحث «أغذية»: "
+        + to_string(search_products(&products, &"أغذية")));
+
+    edit_product(&mut products, 1, 50, 20);
+    println("سعر الشاي بعد التعديل: "
+        + to_string(products[1].price)
+        + " ومخزونه: " + to_string(products[1].stock));
+
+    var revenue = 0;
+    revenue = revenue + sell_product(&mut products, 0, 5);
+    revenue = revenue + sell_product(&mut products, 2, 2);
+    let rejected = sell_product(&mut products, 3, 10);
+    println("إيراد بيع اليوم: " + to_string(revenue) + " جنيه");
+    println("بيع مرفوض لنفاد المخزون: " + to_string(rejected));
+
+    delete_product(&mut products, 5);
+    println("منتجات بعد الحذف: " + to_string(products.len()));
+    println("قيمة المخزون: "
+        + to_string(inventory_value(&products)) + " جنيه");
+    println("منتجات قاربت على النفاد: "
+        + to_string(low_stock_count(&products, 5)));
+    println("إجمالي القطع المباعة: "
+        + to_string(total_sold(&products)));
+
+    var orders: List<Order> = [];
+    add_order(&mut orders, "أحمد", 3, 425);
+    add_order(&mut orders, "سارة", 2, 320);
+    add_order(&mut orders, "محمود", 5, 640);
+    deliver_order(&mut orders, 0);
+    println("طلبات اليوم: " + to_string(orders.len())
+        + " بإجمالي " + to_string(orders_total(&orders)) + " جنيه");
+    println("طلبات تم تسليمها: "
+        + to_string(delivered_count(&orders)));
+
+    let saved = serialize(&products, &orders);
+    println("حجم الحفظ المحلي: " + to_string(saved.len()) + " بايت");
+
+    var app = UiApp { widgets: 0, screens: 0 };
+    build_ui(&mut app);
+    println("شاشات التطبيق: " + to_string(app.screens));
+    println("عناصر الواجهة: " + to_string(app.widgets));
+    println("preview:revenue=" + to_string(revenue));
+    println("preview:stockValue=" + to_string(inventory_value(&products)));
+    println("preview:ordersTotal=" + to_string(orders_total(&orders)));
+    println("سوقنا جاهز ✅");
+    return 0;
+}

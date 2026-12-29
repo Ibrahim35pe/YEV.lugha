@@ -151,7 +151,32 @@ yev_rt_die_fatal:
 
 # ---- memcpy: rdi=dst, rsi=src, rdx=len ----
 yev_rt_memcpy:
+    # 32-byte blocks + qword/byte tail: the byte loop
+    # made every megabyte copy (frame buffers, list
+    # growth) a multi-millisecond stall.
     xor ecx, ecx
+.Lmc_big:
+    lea rax, [rcx + 32]
+    cmp rax, rdx
+    ja .Lmc_word
+    mov rax, [rsi + rcx]
+    mov [rdi + rcx], rax
+    mov rax, [rsi + rcx + 8]
+    mov [rdi + rcx + 8], rax
+    mov rax, [rsi + rcx + 16]
+    mov [rdi + rcx + 16], rax
+    mov rax, [rsi + rcx + 24]
+    mov [rdi + rcx + 24], rax
+    add rcx, 32
+    jmp .Lmc_big
+.Lmc_word:
+    lea rax, [rcx + 8]
+    cmp rax, rdx
+    ja .Lmc_loop
+    mov rax, [rsi + rcx]
+    mov [rdi + rcx], rax
+    add rcx, 8
+    jmp .Lmc_word
 .Lmc_loop:
     cmp rcx, rdx
     jae .Lmc_done
@@ -2498,14 +2523,6 @@ yev_rt_string_slice:
     # instead; byte bounds on character boundaries keep
     # their exact meaning.
     mov rax, [rdi]
-    # closure65-d: an empty slice manufactures no
-    # string content, so no bound can split a
-    # character: slice(k, k) inside a multi-byte
-    # character (or binary data) is the empty string,
-    # not a boundary trap. Non-empty bounds keep the
-    # closure61-a trap below.
-    cmp rsi, rdx
-    je .Lslice61_make
     # closure62-a: bound 0 is always a boundary, even when
     # the first byte is a UTF-8 continuation byte in a
     # binary string (pixel rows copied with slice(0, len)
@@ -3918,6 +3935,83 @@ yev_rt_list_resize:
     pop r12
     pop rbx
     pop rbp
+    ret
+
+# ---- list_copy_int: rdi=list -> rax=new List<Int> ----
+# Native memcpy clone for Int lists (frame buffers are
+# megabytes; a YEV push loop cost ~47ms per phone frame
+# at 965x2146, the copy ~1ms). Elements are plain ints,
+# so the shallow copy is a full independent copy.
+    .globl yev_rt_list_copy_int
+yev_rt_list_copy_int:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    sub rsp, 8
+    mov rbx, rdi
+    mov r12, [rbx + 8]
+    mov rax, 1
+    shl rax, 39
+    cmp r12, rax
+    ja .Laz_oom
+    mov edi, 24
+    call yev_rt_alloc_zero
+    mov r13, rax
+    test r12, r12
+    jz .Lcopy_done
+    lea rdi, [r12 * 8]
+    call yev_rt_alloc_zero
+    mov [r13], rax
+    mov [r13 + 8], r12
+    mov [r13 + 16], r12
+    mov rdi, rax
+    mov rsi, [rbx]
+    lea rdx, [r12 * 8]
+    call yev_rt_memcpy
+.Lcopy_done:
+    mov rax, r13
+    add rsp, 8
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+# ---- list_fill_range: rdi=list, rsi=start, rdx=count,
+# rcx=value. Fills [start, start+count) clamped to the
+# list bounds (negative start/count fill nothing past
+# the clamp); never grows the list.
+    .globl yev_rt_list_fill_range
+yev_rt_list_fill_range:
+    mov rax, [rdi + 8]
+    test rsi, rsi
+    jns .Lfill_start_ok
+    add rdx, rsi
+    xor esi, esi
+.Lfill_start_ok:
+    test rdx, rdx
+    jle .Lfill_done
+    cmp rsi, rax
+    jae .Lfill_done
+    mov r8, rax
+    sub r8, rsi
+    cmp rdx, r8
+    jbe .Lfill_count_ok
+    mov rdx, r8
+.Lfill_count_ok:
+    mov rax, [rdi]
+    lea rax, [rax + rsi * 8]
+    xor r8d, r8d
+.Lfill_loop:
+    cmp r8, rdx
+    jae .Lfill_done
+    mov [rax + r8 * 8], rcx
+    inc r8
+    jmp .Lfill_loop
+.Lfill_done:
+    xor eax, eax
     ret
 
     .globl yev_rt_list_contains_int
@@ -32607,6 +32701,971 @@ yev_rt_io_thread_id:
     syscall
     ret
 
+# proc_run: rdi=List<String> argv, rsi=&String stdin,
+# rdx=timeout_ms (0 = no deadline), rcx=&String cwd
+# ("" = inherit), r8=List<String> extra_env ("KEY=value",
+# merged over the inherited environment)
+#   -> Result<List<String>, Int errno>
+# Ok = [stdout, stderr, exit_code, signal, timed_out]
+# (last three decimal text; exit_code -1 when signalled).
+# Err = spawn/exec errno from the child's error pipe, so
+# a missing program is never confused with a program that
+# ran and exited 127. No shell: execve(argv[0], argv,
+# envp) exactly as given; PATH lookup is std/process.yev.
+# The child gets its own session, so a timeout SIGKILLs
+# the whole process group; stdin is written and both
+# output pipes are drained concurrently with poll(2), so
+# a child filling stderr while stdin is still being fed
+# cannot deadlock the parent. Output is capped at
+# 128 MiB per stream (Err EFBIG past that, child killed).
+# Between fork and exec the child runs only syscalls on
+# pre-built arrays (no allocator, no locks), so calling
+# this from a spawned task is safe.
+    .globl yev_rt_proc_run
+yev_rt_proc_run:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 8704
+    mov [rsp], rdi
+    mov [rsp + 8], rsi
+    mov [rsp + 16], rdx
+    mov [rsp + 24], rcx
+    mov [rsp + 32], r8
+    xor eax, eax
+    mov [rsp + 40], rax
+    mov [rsp + 48], rax
+    mov [rsp + 56], rax
+    mov [rsp + 64], rax
+    mov [rsp + 72], rax
+    mov qword ptr [rsp + 80], -1
+    mov [rsp + 88], rax
+    mov [rsp + 96], rax
+    mov [rsp + 104], rax
+    mov [rsp + 112], rax
+    mov [rsp + 120], rax
+    mov [rsp + 128], rax
+    mov [rsp + 136], rax
+    mov [rsp + 144], rax
+    mov [rsp + 152], rax
+    mov [rsp + 160], rax
+    mov [rsp + 168], rax
+    mov [rsp + 272], rax
+    mov [rsp + 280], rax
+    mov [rsp + 288], rax
+    mov rax, -1
+    mov [rsp + 208], rax
+    mov [rsp + 216], rax
+    mov [rsp + 224], rax
+    mov [rsp + 232], rax
+    mov [rsp + 240], rax
+    mov [rsp + 248], rax
+    mov [rsp + 256], rax
+    mov [rsp + 264], rax
+    # ---- validate ----
+    cmp qword ptr [rsp + 16], 0
+    jl .Lproc_einval
+    mov rax, [rsp]
+    mov rax, [rax + 8]
+    test rax, rax
+    jz .Lproc_einval
+    cmp rax, 1024
+    ja .Lproc_einval
+    mov rax, [rsp + 32]
+    cmp qword ptr [rax + 8], 1024
+    ja .Lproc_einval
+    xor r12d, r12d
+.Lproc_val_argv:
+    mov rax, [rsp]
+    cmp r12, [rax + 8]
+    jae .Lproc_val_cwd
+    mov rax, [rax]
+    mov rdi, [rax + r12 * 8]
+    test r12, r12
+    jnz .Lproc_val_argv_str
+    cmp qword ptr [rdi + 8], 0
+    je .Lproc_einval
+.Lproc_val_argv_str:
+    call .Lproc_str_ok
+    test rax, rax
+    jz .Lproc_einval
+    inc r12
+    jmp .Lproc_val_argv
+.Lproc_val_cwd:
+    mov rdi, [rsp + 24]
+    call .Lproc_str_ok
+    test rax, rax
+    jz .Lproc_einval
+    xor r12d, r12d
+.Lproc_val_env:
+    mov rax, [rsp + 32]
+    cmp r12, [rax + 8]
+    jae .Lproc_build_argv
+    mov rax, [rax]
+    mov rdi, [rax + r12 * 8]
+    call .Lproc_str_ok
+    test rax, rax
+    jz .Lproc_einval
+    # must be KEY=value with a non-empty key
+    mov rax, [rsp + 32]
+    mov rax, [rax]
+    mov rbx, [rax + r12 * 8]
+    xor ecx, ecx
+.Lproc_val_env_key:
+    cmp rcx, [rbx + 8]
+    jae .Lproc_einval
+    mov rax, [rbx]
+    cmp byte ptr [rax + rcx], 61
+    je .Lproc_val_env_key_done
+    inc rcx
+    jmp .Lproc_val_env_key
+.Lproc_val_env_key_done:
+    test rcx, rcx
+    jz .Lproc_einval
+    inc r12
+    jmp .Lproc_val_env
+    # ---- argv array ----
+.Lproc_build_argv:
+    mov rax, [rsp]
+    mov rdi, [rax + 8]
+    inc rdi
+    shl rdi, 3
+    call yev_rt_alloc_zero
+    mov [rsp + 40], rax
+    xor r12d, r12d
+.Lproc_fill_argv:
+    mov rax, [rsp]
+    cmp r12, [rax + 8]
+    jae .Lproc_build_env
+    mov rax, [rax]
+    mov rax, [rax + r12 * 8]
+    mov rax, [rax]
+    mov rcx, [rsp + 40]
+    mov [rcx + r12 * 8], rax
+    inc r12
+    jmp .Lproc_fill_argv
+    # ---- envp array: inherited, extra_env merged over ----
+.Lproc_build_env:
+    mov qword ptr [rsp + 312], 0
+    mov qword ptr [rsp + 320], 0
+    mov rax, [rip + yev_argv]
+    test rax, rax
+    jz .Lproc_env_alloc
+    mov rcx, [rip + yev_argc]
+    lea rax, [rax + rcx * 8 + 8]
+    mov [rsp + 320], rax
+    xor ecx, ecx
+.Lproc_env_count:
+    cmp rcx, 4096
+    jae .Lproc_env_counted
+    mov rax, [rsp + 320]
+    cmp qword ptr [rax + rcx * 8], 0
+    je .Lproc_env_counted
+    inc rcx
+    jmp .Lproc_env_count
+.Lproc_env_counted:
+    mov [rsp + 312], rcx
+.Lproc_env_alloc:
+    mov rdi, [rsp + 312]
+    mov rax, [rsp + 32]
+    add rdi, [rax + 8]
+    inc rdi
+    shl rdi, 3
+    call yev_rt_alloc_zero
+    mov [rsp + 48], rax
+    xor r12d, r12d
+.Lproc_env_copy:
+    cmp r12, [rsp + 312]
+    jae .Lproc_env_merge
+    mov rax, [rsp + 320]
+    mov rax, [rax + r12 * 8]
+    mov rcx, [rsp + 48]
+    mov [rcx + r12 * 8], rax
+    inc r12
+    jmp .Lproc_env_copy
+.Lproc_env_merge:
+    xor r12d, r12d
+.Lproc_env_each:
+    mov rax, [rsp + 32]
+    cmp r12, [rax + 8]
+    jae .Lproc_pipes
+    mov rax, [rax]
+    mov rbx, [rax + r12 * 8]
+    # r13 = key length of this entry
+    xor r13d, r13d
+.Lproc_env_keylen:
+    mov rax, [rbx]
+    cmp byte ptr [rax + r13], 61
+    je .Lproc_env_search
+    inc r13
+    jmp .Lproc_env_keylen
+.Lproc_env_search:
+    xor r14d, r14d
+.Lproc_env_scan:
+    cmp r14, [rsp + 312]
+    jae .Lproc_env_append
+    mov rax, [rsp + 48]
+    mov r15, [rax + r14 * 8]
+    xor ecx, ecx
+.Lproc_env_cmp:
+    cmp rcx, r13
+    jae .Lproc_env_cmp_eq
+    mov rax, [rbx]
+    mov al, [rax + rcx]
+    cmp al, [r15 + rcx]
+    jne .Lproc_env_next
+    inc rcx
+    jmp .Lproc_env_cmp
+.Lproc_env_cmp_eq:
+    cmp byte ptr [r15 + rcx], 61
+    jne .Lproc_env_next
+    mov rax, [rbx]
+    mov rcx, [rsp + 48]
+    mov [rcx + r14 * 8], rax
+    jmp .Lproc_env_done_one
+.Lproc_env_next:
+    inc r14
+    jmp .Lproc_env_scan
+.Lproc_env_append:
+    mov rax, [rbx]
+    mov rcx, [rsp + 312]
+    mov rdx, [rsp + 48]
+    mov [rdx + rcx * 8], rax
+    inc qword ptr [rsp + 312]
+.Lproc_env_done_one:
+    inc r12
+    jmp .Lproc_env_each
+    # ---- pipes (all close-on-exec) ----
+.Lproc_pipes:
+    xor r12d, r12d
+.Lproc_pipe_one:
+    cmp r12, 4
+    jae .Lproc_fork
+    mov rax, 293
+    lea rdi, [rsp + 392]
+    mov rsi, 524288
+    syscall
+    test rax, rax
+    js .Lproc_sys_err
+    mov eax, [rsp + 392]
+    lea rcx, [r12 * 2]
+    mov [rsp + rcx * 8 + 208], rax
+    mov eax, [rsp + 396]
+    mov [rsp + rcx * 8 + 216], rax
+    inc r12
+    jmp .Lproc_pipe_one
+.Lproc_fork:
+    # Keep every pipe fd above 2 so the child's dup2 and
+    # close_range cannot clobber a pipe end when the
+    # parent itself was started with a closed std fd.
+    xor r12d, r12d
+.Lproc_raise_fd:
+    cmp r12, 8
+    jae .Lproc_do_fork
+    mov rbx, [rsp + r12 * 8 + 208]
+    cmp rbx, 2
+    ja .Lproc_raise_next
+    mov rax, 72
+    mov rdi, rbx
+    mov rsi, 1030
+    mov rdx, 10
+    syscall
+    test rax, rax
+    js .Lproc_sys_err
+    mov [rsp + r12 * 8 + 208], rax
+    mov rax, 3
+    mov rdi, rbx
+    syscall
+.Lproc_raise_next:
+    inc r12
+    jmp .Lproc_raise_fd
+.Lproc_do_fork:
+    mov rax, 57
+    syscall
+    test rax, rax
+    js .Lproc_sys_err
+    jz .Lproc_child
+    mov [rsp + 56], rax
+    # parent: close the child's ends
+    mov rdi, [rsp + 208]
+    call .Lproc_close_fd
+    mov qword ptr [rsp + 208], -1
+    mov rdi, [rsp + 232]
+    call .Lproc_close_fd
+    mov qword ptr [rsp + 232], -1
+    mov rdi, [rsp + 248]
+    call .Lproc_close_fd
+    mov qword ptr [rsp + 248], -1
+    mov rdi, [rsp + 264]
+    call .Lproc_close_fd
+    mov qword ptr [rsp + 264], -1
+    # parent ends nonblocking
+    mov rdi, [rsp + 216]
+    call .Lproc_nonblock
+    mov rdi, [rsp + 224]
+    call .Lproc_nonblock
+    mov rdi, [rsp + 240]
+    call .Lproc_nonblock
+    mov rdi, [rsp + 256]
+    call .Lproc_nonblock
+    mov rax, [rsp + 8]
+    cmp qword ptr [rax + 8], 0
+    jne .Lproc_deadline
+    mov rdi, [rsp + 216]
+    call .Lproc_close_fd
+    mov qword ptr [rsp + 216], -1
+.Lproc_deadline:
+    cmp qword ptr [rsp + 16], 0
+    je .Lproc_buffers
+    call yev_rt_monotonic_ms
+    add rax, [rsp + 16]
+    mov [rsp + 64], rax
+.Lproc_buffers:
+    mov edi, 65536
+    call yev_rt_alloc_zero
+    mov [rsp + 128], rax
+    mov qword ptr [rsp + 144], 65536
+    mov edi, 65536
+    call yev_rt_alloc_zero
+    mov [rsp + 152], rax
+    mov qword ptr [rsp + 168], 65536
+    # ---- capture loop ----
+.Lproc_loop:
+    cmp qword ptr [rsp + 104], 0
+    jne .Lproc_loop_check
+    mov rax, 61
+    mov rdi, [rsp + 56]
+    lea rsi, [rsp + 96]
+    mov rdx, 1
+    xor r10d, r10d
+    syscall
+    cmp rax, [rsp + 56]
+    je .Lproc_reaped
+    cmp rax, -4
+    je .Lproc_loop_check
+    test rax, rax
+    jns .Lproc_loop_check
+    cmp rax, -10
+    jne .Lproc_loop_check
+    mov qword ptr [rsp + 104], 1
+    jmp .Lproc_loop_check
+.Lproc_reaped:
+    mov qword ptr [rsp + 104], 1
+    call .Lproc_decode_status
+    mov rdi, [rsp + 216]
+    call .Lproc_close_fd
+    mov qword ptr [rsp + 216], -1
+.Lproc_loop_check:
+    cmp qword ptr [rsp + 104], 0
+    je .Lproc_timeout_check
+    cmp qword ptr [rsp + 224], 0
+    jge .Lproc_timeout_check
+    cmp qword ptr [rsp + 240], 0
+    jge .Lproc_timeout_check
+    cmp qword ptr [rsp + 256], 0
+    jge .Lproc_timeout_check
+    jmp .Lproc_finish
+.Lproc_timeout_check:
+    cmp qword ptr [rsp + 64], 0
+    je .Lproc_poll
+    call yev_rt_monotonic_ms
+    mov [rsp + 336], rax
+    cmp rax, [rsp + 64]
+    jl .Lproc_poll
+    cmp qword ptr [rsp + 72], 0
+    jne .Lproc_hard_stop_check
+    mov qword ptr [rsp + 72], 1
+    mov rdi, [rsp + 56]
+    call .Lproc_kill_group
+    jmp .Lproc_poll
+.Lproc_hard_stop_check:
+    # Five seconds past the deadline something outside
+    # the killed group still holds a pipe; stop waiting
+    # on it rather than hang forever.
+    mov rax, [rsp + 64]
+    add rax, 5000
+    cmp [rsp + 336], rax
+    jl .Lproc_poll
+    mov rdi, [rsp + 216]
+    call .Lproc_close_fd
+    mov qword ptr [rsp + 216], -1
+    mov rdi, [rsp + 224]
+    call .Lproc_close_fd
+    mov qword ptr [rsp + 224], -1
+    mov rdi, [rsp + 240]
+    call .Lproc_close_fd
+    mov qword ptr [rsp + 240], -1
+    mov rdi, [rsp + 256]
+    call .Lproc_close_fd
+    mov qword ptr [rsp + 256], -1
+    jmp .Lproc_finish
+.Lproc_poll:
+    mov rax, [rsp + 224]
+    mov [rsp + 176], eax
+    mov dword ptr [rsp + 180], 1
+    mov rax, [rsp + 240]
+    mov [rsp + 184], eax
+    mov dword ptr [rsp + 188], 1
+    mov rax, [rsp + 256]
+    mov [rsp + 192], eax
+    mov dword ptr [rsp + 196], 1
+    mov rax, [rsp + 216]
+    mov [rsp + 200], eax
+    mov dword ptr [rsp + 204], 4
+    mov qword ptr [rsp + 344], 50
+    cmp qword ptr [rsp + 64], 0
+    je .Lproc_do_poll
+    call yev_rt_monotonic_ms
+    mov rcx, [rsp + 64]
+    sub rcx, rax
+    cmp rcx, 50
+    jge .Lproc_do_poll
+    test rcx, rcx
+    jg .Lproc_poll_ms_set
+    mov qword ptr [rsp + 344], 0
+    jmp .Lproc_do_poll
+.Lproc_poll_ms_set:
+    mov [rsp + 344], rcx
+.Lproc_do_poll:
+    mov rax, 7
+    lea rdi, [rsp + 176]
+    mov rsi, 4
+    mov rdx, [rsp + 344]
+    syscall
+    cmp rax, -4
+    je .Lproc_loop
+    test rax, rax
+    js .Lproc_loop
+    # exec-error pipe
+    mov eax, [rsp + 196]
+    shr eax, 16
+    test eax, eax
+    je .Lproc_read_out
+    cmp qword ptr [rsp + 256], 0
+    jl .Lproc_read_out
+    mov rax, 0
+    mov rdi, [rsp + 256]
+    lea rsi, [rsp + 352]
+    add rsi, [rsp + 272]
+    mov rdx, 8
+    sub rdx, [rsp + 272]
+    syscall
+    cmp rax, -4
+    je .Lproc_read_out
+    cmp rax, -11
+    je .Lproc_read_out
+    test rax, rax
+    jg .Lproc_err_got
+    mov rdi, [rsp + 256]
+    call .Lproc_close_fd
+    mov qword ptr [rsp + 256], -1
+    jmp .Lproc_read_out
+.Lproc_err_got:
+    add [rsp + 272], rax
+    cmp qword ptr [rsp + 272], 4
+    jl .Lproc_read_out
+    mov eax, [rsp + 352]
+    mov [rsp + 112], rax
+    # stdout
+.Lproc_read_out:
+    mov eax, [rsp + 180]
+    shr eax, 16
+    test eax, eax
+    je .Lproc_read_err
+    cmp qword ptr [rsp + 224], 0
+    jl .Lproc_read_err
+    mov rax, 0
+    mov rdi, [rsp + 224]
+    lea rsi, [rsp + 512]
+    mov rdx, 8192
+    syscall
+    cmp rax, -4
+    je .Lproc_read_err
+    cmp rax, -11
+    je .Lproc_read_err
+    test rax, rax
+    jg .Lproc_out_got
+    mov rdi, [rsp + 224]
+    call .Lproc_close_fd
+    mov qword ptr [rsp + 224], -1
+    jmp .Lproc_read_err
+.Lproc_out_got:
+    lea rdi, [rsp + 128]
+    lea rsi, [rsp + 512]
+    mov rdx, rax
+    call .Lproc_append
+    test rax, rax
+    jnz .Lproc_overflow
+    # stderr
+.Lproc_read_err:
+    mov eax, [rsp + 188]
+    shr eax, 16
+    test eax, eax
+    je .Lproc_write_in
+    cmp qword ptr [rsp + 240], 0
+    jl .Lproc_write_in
+    mov rax, 0
+    mov rdi, [rsp + 240]
+    lea rsi, [rsp + 512]
+    mov rdx, 8192
+    syscall
+    cmp rax, -4
+    je .Lproc_write_in
+    cmp rax, -11
+    je .Lproc_write_in
+    test rax, rax
+    jg .Lproc_errstream_got
+    mov rdi, [rsp + 240]
+    call .Lproc_close_fd
+    mov qword ptr [rsp + 240], -1
+    jmp .Lproc_write_in
+.Lproc_errstream_got:
+    lea rdi, [rsp + 152]
+    lea rsi, [rsp + 512]
+    mov rdx, rax
+    call .Lproc_append
+    test rax, rax
+    jnz .Lproc_overflow
+    # stdin
+.Lproc_write_in:
+    mov eax, [rsp + 204]
+    shr eax, 16
+    test eax, eax
+    je .Lproc_loop
+    cmp qword ptr [rsp + 216], 0
+    jl .Lproc_loop
+    mov rax, [rsp + 8]
+    mov rdx, [rax + 8]
+    sub rdx, [rsp + 120]
+    cmp rdx, 8192
+    jbe .Lproc_write_len_ok
+    mov rdx, 8192
+.Lproc_write_len_ok:
+    test rdx, rdx
+    jz .Lproc_stdin_done
+    mov rsi, [rax]
+    add rsi, [rsp + 120]
+    mov rdi, [rsp + 216]
+    mov rax, 1
+    syscall
+    cmp rax, -4
+    je .Lproc_loop
+    cmp rax, -11
+    je .Lproc_loop
+    test rax, rax
+    jg .Lproc_stdin_advanced
+    jmp .Lproc_stdin_done
+.Lproc_stdin_advanced:
+    add [rsp + 120], rax
+    mov rax, [rsp + 8]
+    mov rax, [rax + 8]
+    cmp [rsp + 120], rax
+    jl .Lproc_loop
+.Lproc_stdin_done:
+    mov rdi, [rsp + 216]
+    call .Lproc_close_fd
+    mov qword ptr [rsp + 216], -1
+    jmp .Lproc_loop
+.Lproc_overflow:
+    mov qword ptr [rsp + 280], 27
+    mov rdi, [rsp + 56]
+    call .Lproc_kill_group
+    jmp .Lproc_finish_err
+.Lproc_finish:
+    cmp qword ptr [rsp + 104], 0
+    jne .Lproc_finish_close
+.Lproc_finish_wait:
+    mov rax, 61
+    mov rdi, [rsp + 56]
+    lea rsi, [rsp + 96]
+    xor edx, edx
+    xor r10d, r10d
+    syscall
+    cmp rax, -4
+    je .Lproc_finish_wait
+    cmp rax, [rsp + 56]
+    jne .Lproc_finish_close
+    mov qword ptr [rsp + 104], 1
+    call .Lproc_decode_status
+.Lproc_finish_close:
+    mov rdi, [rsp + 216]
+    call .Lproc_close_fd
+    mov rdi, [rsp + 224]
+    call .Lproc_close_fd
+    mov rdi, [rsp + 240]
+    call .Lproc_close_fd
+    mov rdi, [rsp + 256]
+    call .Lproc_close_fd
+    cmp qword ptr [rsp + 112], 0
+    je .Lproc_result
+    mov rax, [rsp + 112]
+    mov [rsp + 280], rax
+    jmp .Lproc_err_cleanup
+.Lproc_finish_err:
+    # overflow: reap the killed child, then Err
+    cmp qword ptr [rsp + 104], 0
+    jne .Lproc_finish_err_close
+.Lproc_finish_err_wait:
+    mov rax, 61
+    mov rdi, [rsp + 56]
+    lea rsi, [rsp + 96]
+    xor edx, edx
+    xor r10d, r10d
+    syscall
+    cmp rax, -4
+    je .Lproc_finish_err_wait
+.Lproc_finish_err_close:
+    mov rdi, [rsp + 216]
+    call .Lproc_close_fd
+    mov rdi, [rsp + 224]
+    call .Lproc_close_fd
+    mov rdi, [rsp + 240]
+    call .Lproc_close_fd
+    mov rdi, [rsp + 256]
+    call .Lproc_close_fd
+    jmp .Lproc_err_cleanup
+.Lproc_result:
+    call yev_rt_list_new
+    mov [rsp + 288], rax
+    mov rdi, [rsp + 128]
+    mov rsi, [rsp + 136]
+    call yev_rt_string_from
+    mov rsi, rax
+    mov rdi, [rsp + 288]
+    call yev_rt_list_push
+    mov rdi, [rsp + 152]
+    mov rsi, [rsp + 160]
+    call yev_rt_string_from
+    mov rsi, rax
+    mov rdi, [rsp + 288]
+    call yev_rt_list_push
+    mov rdi, [rsp + 80]
+    lea rsi, [rsp + 360]
+    call .Lproc_itoa
+    lea rdi, [rsp + 360]
+    mov rsi, rax
+    call yev_rt_string_from
+    mov rsi, rax
+    mov rdi, [rsp + 288]
+    call yev_rt_list_push
+    mov rdi, [rsp + 88]
+    lea rsi, [rsp + 360]
+    call .Lproc_itoa
+    lea rdi, [rsp + 360]
+    mov rsi, rax
+    call yev_rt_string_from
+    mov rsi, rax
+    mov rdi, [rsp + 288]
+    call yev_rt_list_push
+    mov rdi, [rsp + 72]
+    lea rsi, [rsp + 360]
+    call .Lproc_itoa
+    lea rdi, [rsp + 360]
+    mov rsi, rax
+    call yev_rt_string_from
+    mov rsi, rax
+    mov rdi, [rsp + 288]
+    call yev_rt_list_push
+    mov rdi, [rsp + 128]
+    call yev_rt_free
+    mov rdi, [rsp + 152]
+    call yev_rt_free
+    mov rdi, [rsp + 40]
+    call yev_rt_free
+    mov rdi, [rsp + 48]
+    call yev_rt_free
+    mov edi, 16
+    call yev_rt_alloc_zero
+    mov qword ptr [rax], 0
+    mov rcx, [rsp + 288]
+    mov [rax + 8], rcx
+    jmp .Lproc_ret
+.Lproc_einval:
+    mov qword ptr [rsp + 280], 22
+    jmp .Lproc_err_cleanup
+.Lproc_sys_err:
+    neg rax
+    mov [rsp + 280], rax
+.Lproc_err_cleanup:
+    xor r12d, r12d
+.Lproc_err_close:
+    cmp r12, 8
+    jae .Lproc_err_free
+    mov rdi, [rsp + r12 * 8 + 208]
+    call .Lproc_close_fd
+    inc r12
+    jmp .Lproc_err_close
+.Lproc_err_free:
+    mov rdi, [rsp + 128]
+    test rdi, rdi
+    jz .Lproc_err_free2
+    call yev_rt_free
+.Lproc_err_free2:
+    mov rdi, [rsp + 152]
+    test rdi, rdi
+    jz .Lproc_err_free3
+    call yev_rt_free
+.Lproc_err_free3:
+    mov rdi, [rsp + 40]
+    test rdi, rdi
+    jz .Lproc_err_free4
+    call yev_rt_free
+.Lproc_err_free4:
+    mov rdi, [rsp + 48]
+    test rdi, rdi
+    jz .Lproc_err_make
+    call yev_rt_free
+.Lproc_err_make:
+    mov edi, 16
+    call yev_rt_alloc_zero
+    mov qword ptr [rax], 1
+    mov rcx, [rsp + 280]
+    mov [rax + 8], rcx
+.Lproc_ret:
+    add rsp, 8704
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+    # ---- child: syscalls only from here to exec ----
+.Lproc_child:
+    mov rax, 112
+    syscall
+    mov rax, 33
+    mov rdi, [rsp + 208]
+    xor esi, esi
+    syscall
+    test rax, rax
+    js .Lproc_child_fail
+    mov rax, 33
+    mov rdi, [rsp + 232]
+    mov rsi, 1
+    syscall
+    test rax, rax
+    js .Lproc_child_fail
+    mov rax, 33
+    mov rdi, [rsp + 248]
+    mov rsi, 2
+    syscall
+    test rax, rax
+    js .Lproc_child_fail
+    # close everything above 2 except the error pipe
+    mov rbx, [rsp + 264]
+    cmp rbx, 3
+    jle .Lproc_child_close_rest
+    mov rax, 436
+    mov rdi, 3
+    lea rsi, [rbx - 1]
+    xor edx, edx
+    syscall
+.Lproc_child_close_rest:
+    mov rax, 436
+    lea rdi, [rbx + 1]
+    mov rsi, 4294967295
+    xor edx, edx
+    syscall
+    # SIGPIPE back to default (the runtime ignores it;
+    # an ignored disposition would survive exec)
+    xor eax, eax
+    mov [rsp + 400], rax
+    mov [rsp + 408], rax
+    mov [rsp + 416], rax
+    mov [rsp + 424], rax
+    mov [rsp + 432], rax
+    mov [rsp + 440], rax
+    mov rax, 13
+    mov rdi, 13
+    lea rsi, [rsp + 400]
+    xor edx, edx
+    mov r10, 8
+    syscall
+    mov rax, [rsp + 24]
+    cmp qword ptr [rax + 8], 0
+    je .Lproc_child_exec
+    mov rdi, [rax]
+    mov rax, 80
+    syscall
+    test rax, rax
+    js .Lproc_child_fail
+.Lproc_child_exec:
+    mov rax, [rsp + 40]
+    mov rdi, [rax]
+    mov rsi, rax
+    mov rdx, [rsp + 48]
+    mov rax, 59
+    syscall
+.Lproc_child_fail:
+    neg rax
+    mov [rsp + 352], eax
+    mov rax, 1
+    mov rdi, [rsp + 264]
+    lea rsi, [rsp + 352]
+    mov rdx, 4
+    syscall
+    mov rax, 231
+    mov rdi, 127
+    syscall
+    # ---- helpers ----
+# .Lproc_str_ok: rdi=String* -> rax=1 when no NUL byte
+.Lproc_str_ok:
+    xor ecx, ecx
+.Lproc_str_ok_loop:
+    cmp rcx, [rdi + 8]
+    jae .Lproc_str_ok_yes
+    mov rax, [rdi]
+    cmp byte ptr [rax + rcx], 0
+    je .Lproc_str_ok_no
+    inc rcx
+    jmp .Lproc_str_ok_loop
+.Lproc_str_ok_yes:
+    mov rax, 1
+    ret
+.Lproc_str_ok_no:
+    xor eax, eax
+    ret
+# .Lproc_close_fd: rdi=fd (negative is a no-op)
+.Lproc_close_fd:
+    test rdi, rdi
+    js .Lproc_close_ret
+    mov rax, 3
+    syscall
+.Lproc_close_ret:
+    ret
+# .Lproc_nonblock: rdi=fd
+.Lproc_nonblock:
+    push rbx
+    mov rbx, rdi
+    mov rax, 72
+    mov rsi, 3
+    xor edx, edx
+    syscall
+    test rax, rax
+    js .Lproc_nonblock_ret
+    or rax, 2048
+    mov rdx, rax
+    mov rax, 72
+    mov rdi, rbx
+    mov rsi, 4
+    syscall
+.Lproc_nonblock_ret:
+    pop rbx
+    ret
+# .Lproc_kill_group: rdi=pid; SIGKILL the group and pid
+.Lproc_kill_group:
+    push rbx
+    mov rbx, rdi
+    mov rax, 62
+    mov rdi, rbx
+    neg rdi
+    mov rsi, 9
+    syscall
+    mov rax, 62
+    mov rdi, rbx
+    mov rsi, 9
+    syscall
+    pop rbx
+    ret
+# .Lproc_decode_status: frame is at rsp+8 on entry;
+# status at frame+96, exit_code +80, signal +88.
+.Lproc_decode_status:
+    mov rax, [rsp + 104]
+    mov rcx, rax
+    and rcx, 127
+    jnz .Lproc_decode_signal
+    shr rax, 8
+    and rax, 255
+    mov [rsp + 88], rax
+    mov qword ptr [rsp + 96], 0
+    ret
+.Lproc_decode_signal:
+    cmp rcx, 127
+    je .Lproc_decode_stopped
+    mov [rsp + 96], rcx
+    mov qword ptr [rsp + 88], -1
+    ret
+.Lproc_decode_stopped:
+    mov qword ptr [rsp + 96], 0
+    mov qword ptr [rsp + 88], -1
+    ret
+# .Lproc_append: rdi=&{buf,len,cap}, rsi=src, rdx=n
+# -> rax=0, or 27 when the stream would pass 128 MiB
+.Lproc_append:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov rax, [rbx + 8]
+    add rax, r13
+    cmp rax, 134217728
+    ja .Lproc_append_over
+.Lproc_append_grow:
+    mov rax, [rbx + 8]
+    add rax, r13
+    cmp rax, [rbx + 16]
+    jbe .Lproc_append_copy
+    mov rdi, [rbx]
+    mov rsi, [rbx + 16]
+    add rsi, rsi
+    mov [rbx + 16], rsi
+    call yev_rt_realloc
+    mov [rbx], rax
+    jmp .Lproc_append_grow
+.Lproc_append_copy:
+    mov rdi, [rbx]
+    add rdi, [rbx + 8]
+    mov rsi, r12
+    mov rdx, r13
+    call yev_rt_memcpy
+    add [rbx + 8], r13
+    xor eax, eax
+    jmp .Lproc_append_ret
+.Lproc_append_over:
+    mov rax, 27
+.Lproc_append_ret:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+# .Lproc_itoa: rdi=value, rsi=buf(32) -> rax=len
+.Lproc_itoa:
+    xor ecx, ecx
+    test rdi, rdi
+    jns .Lproc_itoa_digits
+    mov byte ptr [rsi], 45
+    inc rcx
+    neg rdi
+.Lproc_itoa_digits:
+    # digits reversed into buf+16..
+    lea r8, [rsi + 16]
+    xor r9d, r9d
+    mov rax, rdi
+    mov r10, 10
+.Lproc_itoa_loop:
+    xor edx, edx
+    div r10
+    add dl, 48
+    mov [r8 + r9], dl
+    inc r9
+    test rax, rax
+    jnz .Lproc_itoa_loop
+.Lproc_itoa_copy:
+    test r9, r9
+    jz .Lproc_itoa_done
+    dec r9
+    mov al, [r8 + r9]
+    mov [rsi + rcx], al
+    inc rcx
+    jmp .Lproc_itoa_copy
+.Lproc_itoa_done:
+    mov rax, rcx
+    ret
+
     .globl yev_rt_io_watch_open
 yev_rt_io_watch_open:
     push rbx
@@ -33097,1303 +34156,3 @@ yev_rt_udp_recv_from_ecn:
     .align 8
 yev26_last_recv_ecn: .zero 8
     .text
-
-# ---- closure69-b: process execution (io_process_run) ----
-# Run one external program directly with execve: no shell
-# is ever involved, argv is exactly [program, args...], so
-# shell metacharacters in an argument are inert data.
-# Shared verbatim by the syscall and libc x86-64 runtimes;
-# the self-host compiler embeds the same block (String /
-# List layout shims yev_w13_* and yev_proc_list_* /
-# yev_proc_enum only). AArch64 implements the same symbol
-# over bionic/glibc libc calls.
-#
-# io_process_run(program, args, stdin_text, env_entries,
-#   cwd, timeout_ms, max_output, flags)
-#   -> Result<List<String>, Int>
-# Ok([header, stdout, stderr]); header is
-# "<exit_code> <signal> <timed_out> <stdout_truncated>
-#  <stderr_truncated>" (exit_code -1 when the child was
-# killed by a signal, signal 0 when it exited normally).
-# Err(errno) when the program could not be started at all
-# (missing file, permission, bad cwd, invalid input):
-# the child reports its pre-exec errno over a CLOEXEC
-# pipe, so a failed exec is never mistaken for a program
-# that ran and exited 127.
-# flags: 1 capture stdout (else inherit), 2 capture
-# stderr (else inherit), 4 feed stdin_text (else
-# inherit), 8 stdin from /dev/null, 16 env_entries is
-# the whole environment (else it overlays the inherited
-# one), 32 cwd is set (chdir in the child before exec).
-# timeout_ms 0 = no deadline; on expiry the child's
-# whole process group gets SIGTERM, then SIGKILL after
-# a 200 ms grace. max_output caps each captured stream
-# (0 = 16 MiB default, hard limit 64 MiB): a stream
-# that exceeds the cap is truncated to the cap, flagged
-# in the header, and the group is SIGKILLed, so output
-# size and runtime stay bounded. The child runs in its
-# own session/process group (setsid) with SIGPIPE reset
-# to SIG_DFL (the runtime ignores it), all signals
-# unblocked, and PR_SET_PDEATHSIG=SIGTERM so it does
-# not outlive a killed parent. Between fork and exec
-# the child issues raw syscalls only (no allocation, no
-# locks), which is what makes fork safe here even with
-# other runtime threads running.
-# Caps (EINVAL/E2BIG beyond): program/cwd 4096 bytes,
-# 1024 args and 1024 env entries, each arg/env entry
-# 131072 bytes, argv+env total 1 MiB, stdin 64 MiB,
-# timeout at most 2^31-1 ms. A NUL byte in program, an
-# arg, an env entry or cwd is EINVAL, never a silently
-# truncated different value. Env entries must be
-# "NAME=value" with a non-empty NAME.
-#
-# Frame (rbx): 0 prog_str 8 args 16 stdin_str 24 env
-# 32 cwd_str 40 timeout 48 max_out 56 flags
-# 64 prog_cstr 72 argv_arr 80 envp_arr 88 stdin_ptr
-# 96 stdin_len 104 cwd_cstr
-# 112 in_r 120 in_w 128 out_r 136 out_w 144 err_r
-# 152 err_w 160 exec_r 168 exec_w 176 null_fd
-# 184 pid 192 parent_pid 200 exit_code 208 signal
-# 216 timed_out 224 trunc_out 232 trunc_err
-# 240 spawn_errno 248 out_buf 256 out_len 264 out_cap
-# 272 err_buf 280 err_len 288 err_cap 296 stdin_off
-# 304 deadline 312 grace 320 kill_stage 328 child_done
-# 336 exec_done 344 exec_got 352 exec_val 360 total
-# 368 i 376 j 384 pollfds(32) 416 header(128)
-# 544 scratch(32) 576 wait_status 584 poll_timeout
-# 592 now 600 tmp 608 env_total 616 argv_count
-# 624 result 632 header_len
-
-# now_ms (CLOCK_MONOTONIC) -> rax. Clobbers rcx, rdx,
-# rsi, rdi, r8.
-yev_proc_now_ms:
-    sub rsp, 24
-    mov rax, 228
-    mov rdi, 1
-    mov rsi, rsp
-    syscall
-    mov rax, [rsp]
-    mov rcx, 1000
-    imul rax, rcx
-    mov rcx, [rsp + 8]
-    mov r8, rax
-    mov rax, rcx
-    xor edx, edx
-    mov rcx, 1000000
-    div rcx
-    add rax, r8
-    add rsp, 24
-    ret
-
-# fmt_int: rdi = buf, rsi = signed value -> rax = bytes
-# written (no NUL). Clobbers rcx, rdx, r8, r9.
-yev_proc_fmt_int:
-    xor r8d, r8d
-    test rsi, rsi
-    jns .Lproc_fi_digits
-    mov byte ptr [rdi], 45
-    inc r8
-    neg rsi
-.Lproc_fi_digits:
-    # digits reversed into a stack scratch
-    sub rsp, 32
-    xor ecx, ecx
-    mov rax, rsi
-    mov r9, 10
-.Lproc_fi_loop:
-    xor edx, edx
-    div r9
-    add dl, 48
-    mov [rsp + rcx], dl
-    inc rcx
-    test rax, rax
-    jnz .Lproc_fi_loop
-.Lproc_fi_copy:
-    test rcx, rcx
-    jz .Lproc_fi_done
-    dec rcx
-    mov dl, [rsp + rcx]
-    mov [rdi + r8], dl
-    inc r8
-    jmp .Lproc_fi_copy
-.Lproc_fi_done:
-    add rsp, 32
-    mov rax, r8
-    ret
-
-# copy_cstr: rdi = &String, rsi = max length -> rax =
-# fresh NUL-terminated copy, or 0 when the string is
-# longer than max or contains a NUL byte. rdx = length
-# (valid when rax != 0). Preserves rbx, r12-r15.
-yev_proc_copy_cstr:
-    push rbx
-    push r12
-    push r13
-    push r14
-    mov rbx, rsi
-    call yev_w13_str
-    mov r12, rax
-    mov r13, rdx
-    cmp r13, rbx
-    ja .Lproc_cc_bad
-    lea rdi, [r13 + 1]
-    call yev_rt_alloc_zero
-    mov r14, rax
-    xor ecx, ecx
-.Lproc_cc_loop:
-    cmp rcx, r13
-    jae .Lproc_cc_done
-    mov al, [r12 + rcx]
-    test al, al
-    jz .Lproc_cc_bad_free
-    mov [r14 + rcx], al
-    inc rcx
-    jmp .Lproc_cc_loop
-.Lproc_cc_done:
-    mov rax, r14
-    mov rdx, r13
-    jmp .Lproc_cc_ret
-.Lproc_cc_bad_free:
-    mov rdi, r14
-    call yev_rt_free
-.Lproc_cc_bad:
-    xor eax, eax
-    xor edx, edx
-.Lproc_cc_ret:
-    pop r14
-    pop r13
-    pop r12
-    pop rbx
-    ret
-
-# close_fd: rdi = fd (ignored when negative).
-yev_proc_close:
-    test rdi, rdi
-    js .Lproc_cl_ret
-    mov rax, 3
-    syscall
-.Lproc_cl_ret:
-    ret
-
-# ensure_gt2: rdi = fd -> rax = fd above 2 (dup'd with
-# F_DUPFD_CLOEXEC when it landed on a std fd because the
-# parent had one closed), or negative errno. Keeping
-# every pipe fd above 2 is what lets the child dup2
-# onto 0/1/2 and then close the originals safely.
-yev_proc_ensure_gt2:
-    cmp rdi, 2
-    ja .Lproc_eg_ok
-    push rbx
-    mov rbx, rdi
-    mov rax, 72
-    mov rsi, 1030
-    mov rdx, 3
-    syscall
-    test rax, rax
-    js .Lproc_eg_ret
-    push rax
-    mov rax, 3
-    mov rdi, rbx
-    syscall
-    pop rax
-.Lproc_eg_ret:
-    pop rbx
-    ret
-.Lproc_eg_ok:
-    mov rax, rdi
-    ret
-
-# set_nonblock: rdi = fd (parent pipe ends only; the
-# child's ends stay blocking, they are separate open
-# file descriptions).
-yev_proc_set_nonblock:
-    push rbx
-    mov rbx, rdi
-    mov rax, 72
-    mov rsi, 3
-    xor edx, edx
-    syscall
-    test rax, rax
-    js .Lproc_sn_ret
-    or rax, 2048
-    mov rdx, rax
-    mov rax, 72
-    mov rdi, rbx
-    mov rsi, 4
-    syscall
-.Lproc_sn_ret:
-    pop rbx
-    ret
-
-# make_pipe: rdi = frame, rsi = offset of read-end slot
-# (write end is the next slot) -> rax = 0 or errno.
-# Both ends O_CLOEXEC and above fd 2.
-yev_proc_make_pipe:
-    push rbx
-    push r12
-    mov rbx, rdi
-    mov r12, rsi
-    mov rax, 293
-    lea rdi, [rbx + 544]
-    mov rsi, 524288
-    syscall
-    test rax, rax
-    js .Lproc_mp_err
-    mov eax, [rbx + 544]
-    mov [rbx + r12], rax
-    mov eax, [rbx + 548]
-    mov [rbx + r12 + 8], rax
-    mov rdi, [rbx + r12]
-    call yev_proc_ensure_gt2
-    test rax, rax
-    js .Lproc_mp_err2
-    mov [rbx + r12], rax
-    mov rdi, [rbx + r12 + 8]
-    call yev_proc_ensure_gt2
-    test rax, rax
-    js .Lproc_mp_err2
-    mov [rbx + r12 + 8], rax
-    xor eax, eax
-    jmp .Lproc_mp_ret
-.Lproc_mp_err:
-    neg rax
-    jmp .Lproc_mp_ret
-.Lproc_mp_err2:
-    neg rax
-.Lproc_mp_ret:
-    pop r12
-    pop rbx
-    ret
-
-# env_name_eq: rdi = "NAME=..." cstr, rsi = "NAME=..."
-# cstr -> rax = 1 when the names (up to '=') match.
-yev_proc_env_name_eq:
-    xor ecx, ecx
-.Lproc_en_loop:
-    mov al, [rdi + rcx]
-    mov dl, [rsi + rcx]
-    cmp al, 61
-    je .Lproc_en_a_end
-    cmp dl, 61
-    je .Lproc_en_no
-    cmp al, dl
-    jne .Lproc_en_no
-    test al, al
-    jz .Lproc_en_no
-    inc rcx
-    jmp .Lproc_en_loop
-.Lproc_en_a_end:
-    cmp dl, 61
-    jne .Lproc_en_no
-    mov rax, 1
-    ret
-.Lproc_en_no:
-    xor eax, eax
-    ret
-
-# kill_group: rdi = frame, rsi = signal. Kills the
-# child's process group and the child itself (the
-# direct kill covers the race where the deadline fires
-# before the child finished setsid). Never called
-# after the child was reaped, so the pid cannot have
-# been reused.
-yev_proc_kill_group:
-    push rbx
-    push r12
-    mov rbx, rdi
-    mov r12, rsi
-    mov rax, 62
-    mov rdi, [rbx + 184]
-    neg rdi
-    mov rsi, r12
-    syscall
-    # direct kill only while unreaped: after reaping the
-    # pid may be reused, while the group id stays safe
-    # for as long as a captured pipe is still open (the
-    # group then still holds our grandchildren)
-    cmp qword ptr [rbx + 328], 0
-    jne .Lproc_kg_ret
-    mov rax, 62
-    mov rdi, [rbx + 184]
-    mov rsi, r12
-    syscall
-.Lproc_kg_ret:
-    pop r12
-    pop rbx
-    ret
-
-    .globl yev_rt_io_process_run
-yev_rt_io_process_run:
-    push rbx
-    push r12
-    push r13
-    push r14
-    push r15
-    sub rsp, 640
-    mov rbx, rsp
-    # zero the frame, then store inputs (arg 7/8 are on
-    # the stack at frame+688 / frame+696)
-    mov r12, rdi
-    mov r13, rsi
-    mov r14, rdx
-    mov r15, rcx
-    mov rdi, rbx
-    xor eax, eax
-    mov rcx, 640
-    rep stosb
-    mov [rbx], r12
-    mov [rbx + 8], r13
-    mov [rbx + 16], r14
-    mov [rbx + 24], r15
-    mov [rbx + 32], r8
-    mov [rbx + 40], r9
-    mov rax, [rbx + 688]
-    mov [rbx + 48], rax
-    mov rax, [rbx + 696]
-    mov [rbx + 56], rax
-    mov qword ptr [rbx + 200], -1
-    lea rdi, [rbx + 112]
-    mov rcx, 9
-.Lproc_init_fds:
-    mov qword ptr [rdi], -1
-    add rdi, 8
-    dec rcx
-    jnz .Lproc_init_fds
-    # ---- validate scalar inputs ----
-    mov rax, [rbx + 56]
-    test rax, -64
-    jnz .Lproc_einval
-    mov rax, [rbx + 56]
-    and rax, 12
-    cmp rax, 12
-    je .Lproc_einval
-    mov rax, [rbx + 40]
-    test rax, rax
-    js .Lproc_einval
-    cmp rax, 2147483647
-    ja .Lproc_einval
-    mov rax, [rbx + 48]
-    test rax, rax
-    js .Lproc_einval
-    cmp rax, 67108864
-    ja .Lproc_einval
-    test rax, rax
-    jnz .Lproc_max_ok
-    mov qword ptr [rbx + 48], 16777216
-.Lproc_max_ok:
-    # ---- program ----
-    mov rdi, [rbx]
-    mov rsi, 4096
-    call yev_proc_copy_cstr
-    test rax, rax
-    jz .Lproc_einval
-    test rdx, rdx
-    jz .Lproc_einval
-    mov [rbx + 64], rax
-    mov [rbx + 360], rdx
-    # ---- argv array ----
-    mov rdi, [rbx + 8]
-    call yev_w13_list_len
-    cmp rax, 1024
-    ja .Lproc_e2big
-    mov [rbx + 616], rax
-    lea rdi, [rax * 8 + 16]
-    call yev_rt_alloc_zero
-    mov [rbx + 72], rax
-    mov rcx, [rbx + 64]
-    mov [rax], rcx
-    mov qword ptr [rbx + 368], 0
-.Lproc_argv_loop:
-    mov rax, [rbx + 368]
-    cmp rax, [rbx + 616]
-    jae .Lproc_argv_done
-    mov rdi, [rbx + 8]
-    mov rsi, rax
-    call yev_w13_list_get
-    mov rdi, rax
-    mov rsi, 131072
-    call yev_proc_copy_cstr
-    test rax, rax
-    jz .Lproc_einval
-    add [rbx + 360], rdx
-    cmp qword ptr [rbx + 360], 1048576
-    ja .Lproc_e2big
-    mov rcx, [rbx + 368]
-    mov rdx, [rbx + 72]
-    mov [rdx + rcx * 8 + 8], rax
-    inc qword ptr [rbx + 368]
-    jmp .Lproc_argv_loop
-.Lproc_argv_done:
-    # ---- env overlay entries (copied + validated) ----
-    mov rdi, [rbx + 24]
-    call yev_w13_list_len
-    cmp rax, 1024
-    ja .Lproc_e2big
-    mov [rbx + 608], rax
-    lea rdi, [rax * 8 + 8]
-    call yev_rt_alloc_zero
-    mov [rbx + 600], rax
-    mov qword ptr [rbx + 368], 0
-.Lproc_env_loop:
-    mov rax, [rbx + 368]
-    cmp rax, [rbx + 608]
-    jae .Lproc_env_done
-    mov rdi, [rbx + 24]
-    mov rsi, rax
-    call yev_w13_list_get
-    mov rdi, rax
-    mov rsi, 131072
-    call yev_proc_copy_cstr
-    test rax, rax
-    jz .Lproc_einval
-    # must contain '=' with a non-empty name
-    xor ecx, ecx
-.Lproc_env_scan:
-    cmp rcx, rdx
-    jae .Lproc_einval
-    cmp byte ptr [rax + rcx], 61
-    je .Lproc_env_name_ok
-    inc rcx
-    jmp .Lproc_env_scan
-.Lproc_env_name_ok:
-    test rcx, rcx
-    jz .Lproc_einval
-    add [rbx + 360], rdx
-    cmp qword ptr [rbx + 360], 1048576
-    ja .Lproc_e2big
-    mov rcx, [rbx + 368]
-    mov rdx, [rbx + 600]
-    mov [rdx + rcx * 8], rax
-    inc qword ptr [rbx + 368]
-    jmp .Lproc_env_loop
-.Lproc_env_done:
-    # ---- build the final envp array ----
-    mov rax, [rbx + 56]
-    test rax, 16
-    jnz .Lproc_env_replace
-    # inherited envp = argv + (argc + 1) pointers
-    mov rax, [rip + yev_argv]
-    test rax, rax
-    jz .Lproc_env_no_inherited
-    mov rcx, [rip + yev_argc]
-    lea r12, [rax + rcx * 8 + 8]
-    xor r13d, r13d
-.Lproc_env_count:
-    cmp r13, 8192
-    jae .Lproc_env_counted
-    cmp qword ptr [r12 + r13 * 8], 0
-    je .Lproc_env_counted
-    inc r13
-    jmp .Lproc_env_count
-.Lproc_env_counted:
-    lea rdi, [r13 * 8]
-    mov rax, [rbx + 608]
-    lea rdi, [rdi + rax * 8 + 8]
-    call yev_rt_alloc_zero
-    mov [rbx + 80], rax
-    mov qword ptr [rbx + 368], 0
-    mov qword ptr [rbx + 376], 0
-.Lproc_env_inh_loop:
-    mov rax, [rbx + 368]
-    cmp rax, r13
-    jae .Lproc_env_append
-    mov r14, [r12 + rax * 8]
-    # skip when an overlay entry has the same name
-    xor r15d, r15d
-.Lproc_env_skip_scan:
-    cmp r15, [rbx + 608]
-    jae .Lproc_env_keep
-    mov rax, [rbx + 600]
-    mov rsi, [rax + r15 * 8]
-    mov rdi, r14
-    call yev_proc_env_name_eq
-    test rax, rax
-    jnz .Lproc_env_skip
-    inc r15
-    jmp .Lproc_env_skip_scan
-.Lproc_env_keep:
-    mov rax, [rbx + 376]
-    mov rcx, [rbx + 80]
-    mov [rcx + rax * 8], r14
-    inc qword ptr [rbx + 376]
-.Lproc_env_skip:
-    inc qword ptr [rbx + 368]
-    jmp .Lproc_env_inh_loop
-.Lproc_env_append:
-    mov qword ptr [rbx + 368], 0
-.Lproc_env_app_loop:
-    mov rax, [rbx + 368]
-    cmp rax, [rbx + 608]
-    jae .Lproc_env_built
-    mov rcx, [rbx + 600]
-    mov rcx, [rcx + rax * 8]
-    mov rax, [rbx + 376]
-    mov rdx, [rbx + 80]
-    mov [rdx + rax * 8], rcx
-    inc qword ptr [rbx + 376]
-    inc qword ptr [rbx + 368]
-    jmp .Lproc_env_app_loop
-.Lproc_env_no_inherited:
-.Lproc_env_replace:
-    mov rax, [rbx + 600]
-    mov [rbx + 80], rax
-.Lproc_env_built:
-    # ---- cwd ----
-    mov rax, [rbx + 56]
-    test rax, 32
-    jz .Lproc_cwd_done
-    mov rdi, [rbx + 32]
-    mov rsi, 4096
-    call yev_proc_copy_cstr
-    test rax, rax
-    jz .Lproc_einval
-    test rdx, rdx
-    jz .Lproc_einval
-    mov [rbx + 104], rax
-.Lproc_cwd_done:
-    # ---- stdin payload ----
-    mov rax, [rbx + 56]
-    test rax, 4
-    jz .Lproc_stdin_done
-    mov rdi, [rbx + 16]
-    call yev_w13_str
-    cmp rdx, 67108864
-    ja .Lproc_e2big
-    mov [rbx + 88], rax
-    mov [rbx + 96], rdx
-.Lproc_stdin_done:
-    # ---- pipes ----
-    mov rdi, rbx
-    mov rsi, 160
-    call yev_proc_make_pipe
-    test rax, rax
-    jnz .Lproc_fail_errno
-    mov rax, [rbx + 56]
-    test rax, 4
-    jz .Lproc_pipe_out
-    mov rdi, rbx
-    mov rsi, 112
-    call yev_proc_make_pipe
-    test rax, rax
-    jnz .Lproc_fail_errno
-.Lproc_pipe_out:
-    mov rax, [rbx + 56]
-    test rax, 1
-    jz .Lproc_pipe_err
-    mov rdi, rbx
-    mov rsi, 128
-    call yev_proc_make_pipe
-    test rax, rax
-    jnz .Lproc_fail_errno
-.Lproc_pipe_err:
-    mov rax, [rbx + 56]
-    test rax, 2
-    jz .Lproc_pipe_done
-    mov rdi, rbx
-    mov rsi, 144
-    call yev_proc_make_pipe
-    test rax, rax
-    jnz .Lproc_fail_errno
-.Lproc_pipe_done:
-    mov rax, [rbx + 56]
-    test rax, 8
-    jz .Lproc_null_done
-    mov rax, 2
-    lea rdi, [rip + .Lproc_devnull]
-    mov rsi, 524288
-    xor edx, edx
-    syscall
-    test rax, rax
-    js .Lproc_fail_neg
-    mov rdi, rax
-    call yev_proc_ensure_gt2
-    test rax, rax
-    js .Lproc_fail_neg
-    mov [rbx + 176], rax
-.Lproc_null_done:
-    # parent ends nonblocking
-    mov rdi, [rbx + 160]
-    call yev_proc_set_nonblock
-    cmp qword ptr [rbx + 120], 0
-    jl .Lproc_nb_out
-    mov rdi, [rbx + 120]
-    call yev_proc_set_nonblock
-.Lproc_nb_out:
-    cmp qword ptr [rbx + 128], 0
-    jl .Lproc_nb_err
-    mov rdi, [rbx + 128]
-    call yev_proc_set_nonblock
-.Lproc_nb_err:
-    cmp qword ptr [rbx + 144], 0
-    jl .Lproc_nb_done
-    mov rdi, [rbx + 144]
-    call yev_proc_set_nonblock
-.Lproc_nb_done:
-    mov rax, 39
-    syscall
-    mov [rbx + 192], rax
-    cmp qword ptr [rbx + 40], 0
-    je .Lproc_fork
-    call yev_proc_now_ms
-    add rax, [rbx + 40]
-    mov [rbx + 304], rax
-.Lproc_fork:
-    # flush any buffered parent output so an inheriting
-    # child cannot overtake it (libc runtime only; the
-    # syscall/self-host helper is a no-op)
-    call yev_proc_flush
-    mov rax, 57
-    syscall
-    test rax, rax
-    js .Lproc_fail_neg
-    jz .Lproc_child
-    mov [rbx + 184], rax
-    # ---- parent: close the child's ends ----
-    mov rdi, [rbx + 112]
-    call yev_proc_close
-    mov qword ptr [rbx + 112], -1
-    mov rdi, [rbx + 136]
-    call yev_proc_close
-    mov qword ptr [rbx + 136], -1
-    mov rdi, [rbx + 152]
-    call yev_proc_close
-    mov qword ptr [rbx + 152], -1
-    mov rdi, [rbx + 168]
-    call yev_proc_close
-    mov qword ptr [rbx + 168], -1
-    mov rdi, [rbx + 176]
-    call yev_proc_close
-    mov qword ptr [rbx + 176], -1
-    cmp qword ptr [rbx + 96], 0
-    jne .Lproc_loop
-    mov rdi, [rbx + 120]
-    call yev_proc_close
-    mov qword ptr [rbx + 120], -1
-.Lproc_loop:
-    # done when reaped and every pipe reached EOF/close
-    cmp qword ptr [rbx + 328], 0
-    je .Lproc_poll
-    cmp qword ptr [rbx + 240], 0
-    jne .Lproc_finish
-    cmp qword ptr [rbx + 160], 0
-    jge .Lproc_poll
-    cmp qword ptr [rbx + 128], 0
-    jge .Lproc_poll
-    cmp qword ptr [rbx + 144], 0
-    jge .Lproc_poll
-    cmp qword ptr [rbx + 120], 0
-    jge .Lproc_poll
-    jmp .Lproc_finish
-.Lproc_poll:
-    call yev_proc_now_ms
-    mov [rbx + 592], rax
-    mov qword ptr [rbx + 584], 100
-    cmp qword ptr [rbx + 320], 0
-    jne .Lproc_poll_grace
-    cmp qword ptr [rbx + 304], 0
-    je .Lproc_poll_build
-    mov rax, [rbx + 304]
-    sub rax, [rbx + 592]
-    jmp .Lproc_poll_clamp
-.Lproc_poll_grace:
-    mov rax, [rbx + 312]
-    sub rax, [rbx + 592]
-.Lproc_poll_clamp:
-    test rax, rax
-    jns .Lproc_poll_clamp2
-    xor eax, eax
-.Lproc_poll_clamp2:
-    cmp rax, 100
-    jae .Lproc_poll_build
-    mov [rbx + 584], rax
-.Lproc_poll_build:
-    # pollfds: exec_r, out_r, err_r (POLLIN), in_w
-    # (POLLOUT); a closed slot keeps fd -1, which poll
-    # ignores (and an all-closed set is a plain sleep
-    # while waiting for the child to exit).
-    mov rax, [rbx + 160]
-    mov [rbx + 384], eax
-    mov byte ptr [rbx + 388], 1
-    mov byte ptr [rbx + 389], 0
-    mov byte ptr [rbx + 390], 0
-    mov byte ptr [rbx + 391], 0
-    mov rax, [rbx + 128]
-    mov [rbx + 392], eax
-    mov byte ptr [rbx + 396], 1
-    mov byte ptr [rbx + 397], 0
-    mov byte ptr [rbx + 398], 0
-    mov byte ptr [rbx + 399], 0
-    mov rax, [rbx + 144]
-    mov [rbx + 400], eax
-    mov byte ptr [rbx + 404], 1
-    mov byte ptr [rbx + 405], 0
-    mov byte ptr [rbx + 406], 0
-    mov byte ptr [rbx + 407], 0
-    mov rax, [rbx + 120]
-    mov [rbx + 408], eax
-    mov byte ptr [rbx + 412], 4
-    mov byte ptr [rbx + 413], 0
-    mov byte ptr [rbx + 414], 0
-    mov byte ptr [rbx + 415], 0
-    mov rax, 7
-    lea rdi, [rbx + 384]
-    mov rsi, 4
-    mov rdx, [rbx + 584]
-    syscall
-    # ---- exec-error pipe ----
-    cmp qword ptr [rbx + 160], 0
-    jl .Lproc_read_out
-    movzx eax, byte ptr [rbx + 390]
-    test eax, eax
-    jz .Lproc_read_out
-.Lproc_exec_read:
-    mov rax, 0
-    mov rdi, [rbx + 160]
-    lea rsi, [rbx + 352]
-    add rsi, [rbx + 344]
-    mov rdx, 4
-    sub rdx, [rbx + 344]
-    syscall
-    cmp rax, -4
-    je .Lproc_exec_read
-    cmp rax, -11
-    je .Lproc_read_out
-    test rax, rax
-    jg .Lproc_exec_got
-    # EOF or error: exec succeeded (CLOEXEC) unless a
-    # partial errno arrived
-    mov rdi, [rbx + 160]
-    call yev_proc_close
-    mov qword ptr [rbx + 160], -1
-    mov qword ptr [rbx + 336], 1
-    cmp qword ptr [rbx + 344], 0
-    je .Lproc_read_out
-    cmp qword ptr [rbx + 344], 4
-    jae .Lproc_read_out
-    mov qword ptr [rbx + 240], 5
-    jmp .Lproc_read_out
-.Lproc_exec_got:
-    add [rbx + 344], rax
-    cmp qword ptr [rbx + 344], 4
-    jb .Lproc_exec_read
-    mov eax, [rbx + 352]
-    mov [rbx + 240], rax
-    mov rdi, [rbx + 160]
-    call yev_proc_close
-    mov qword ptr [rbx + 160], -1
-    mov qword ptr [rbx + 336], 1
-.Lproc_read_out:
-    cmp qword ptr [rbx + 128], 0
-    jl .Lproc_read_err
-    movzx eax, byte ptr [rbx + 398]
-    test eax, eax
-    jz .Lproc_read_err
-    mov rdi, rbx
-    xor esi, esi
-    call yev_proc_read_stream
-.Lproc_read_err:
-    cmp qword ptr [rbx + 144], 0
-    jl .Lproc_write_in
-    movzx eax, byte ptr [rbx + 406]
-    test eax, eax
-    jz .Lproc_write_in
-    mov rdi, rbx
-    mov rsi, 1
-    call yev_proc_read_stream
-.Lproc_write_in:
-    cmp qword ptr [rbx + 120], 0
-    jl .Lproc_reap
-    movzx eax, byte ptr [rbx + 414]
-    test eax, eax
-    jz .Lproc_reap
-.Lproc_write_loop:
-    mov rax, [rbx + 96]
-    sub rax, [rbx + 296]
-    test rax, rax
-    jz .Lproc_write_close
-    cmp rax, 65536
-    jbe .Lproc_write_size
-    mov rax, 65536
-.Lproc_write_size:
-    mov rdx, rax
-    mov rax, 1
-    mov rdi, [rbx + 120]
-    mov rsi, [rbx + 88]
-    add rsi, [rbx + 296]
-    syscall
-    cmp rax, -4
-    je .Lproc_write_loop
-    cmp rax, -11
-    je .Lproc_reap
-    test rax, rax
-    jle .Lproc_write_close
-    add [rbx + 296], rax
-    jmp .Lproc_write_loop
-.Lproc_write_close:
-    mov rdi, [rbx + 120]
-    call yev_proc_close
-    mov qword ptr [rbx + 120], -1
-.Lproc_reap:
-    cmp qword ptr [rbx + 328], 0
-    jne .Lproc_deadline
-    mov rax, 61
-    mov rdi, [rbx + 184]
-    lea rsi, [rbx + 576]
-    mov rdx, 1
-    xor r10d, r10d
-    syscall
-    cmp rax, -10
-    je .Lproc_reap_echild
-    cmp rax, [rbx + 184]
-    jne .Lproc_deadline
-    mov qword ptr [rbx + 328], 1
-    mov rax, [rbx + 576]
-    mov rcx, rax
-    and rcx, 127
-    jnz .Lproc_reap_signal
-    shr rax, 8
-    and rax, 255
-    mov [rbx + 200], rax
-    mov qword ptr [rbx + 208], 0
-    jmp .Lproc_reap_close_in
-.Lproc_reap_signal:
-    mov [rbx + 208], rcx
-    mov qword ptr [rbx + 200], -1
-.Lproc_reap_echild:
-    # SIGCHLD was ignored in the parent, so the kernel
-    # auto-reaped the child and its status is lost:
-    # report exit -1 / signal 0 rather than hang
-    mov qword ptr [rbx + 328], 1
-    jmp .Lproc_reap_close_in
-.Lproc_reap_close_in:
-    mov rdi, [rbx + 120]
-    call yev_proc_close
-    mov qword ptr [rbx + 120], -1
-.Lproc_deadline:
-    call yev_proc_now_ms
-    mov [rbx + 592], rax
-    cmp qword ptr [rbx + 320], 0
-    jne .Lproc_grace_check
-    cmp qword ptr [rbx + 304], 0
-    je .Lproc_loop
-    cmp rax, [rbx + 304]
-    jb .Lproc_loop
-    # deadline: SIGTERM the group, SIGKILL after grace.
-    # Applies even when the child already exited but a
-    # grandchild still holds a captured pipe open.
-    mov qword ptr [rbx + 216], 1
-    mov qword ptr [rbx + 320], 1
-    mov rax, [rbx + 592]
-    add rax, 200
-    mov [rbx + 312], rax
-    mov rdi, rbx
-    mov rsi, 15
-    call yev_proc_kill_group
-    jmp .Lproc_loop
-.Lproc_grace_check:
-    cmp rax, [rbx + 312]
-    jb .Lproc_loop
-    mov qword ptr [rbx + 320], 2
-    mov rax, [rbx + 592]
-    add rax, 1000
-    mov [rbx + 312], rax
-    mov rdi, rbx
-    mov rsi, 9
-    call yev_proc_kill_group
-    jmp .Lproc_loop
-.Lproc_finish:
-    mov rdi, [rbx + 160]
-    call yev_proc_close
-    mov rdi, [rbx + 128]
-    call yev_proc_close
-    mov rdi, [rbx + 144]
-    call yev_proc_close
-    mov rdi, [rbx + 120]
-    call yev_proc_close
-    cmp qword ptr [rbx + 240], 0
-    jne .Lproc_spawn_err
-    # header: exit signal timed_out trunc_out trunc_err
-    lea r12, [rbx + 416]
-    mov rdi, r12
-    mov rsi, [rbx + 200]
-    call yev_proc_fmt_int
-    add r12, rax
-    mov byte ptr [r12], 32
-    inc r12
-    mov rdi, r12
-    mov rsi, [rbx + 208]
-    call yev_proc_fmt_int
-    add r12, rax
-    mov byte ptr [r12], 32
-    inc r12
-    mov rdi, r12
-    mov rsi, [rbx + 216]
-    call yev_proc_fmt_int
-    add r12, rax
-    mov byte ptr [r12], 32
-    inc r12
-    mov rdi, r12
-    mov rsi, [rbx + 224]
-    call yev_proc_fmt_int
-    add r12, rax
-    mov byte ptr [r12], 32
-    inc r12
-    mov rdi, r12
-    mov rsi, [rbx + 232]
-    call yev_proc_fmt_int
-    add r12, rax
-    lea rax, [rbx + 416]
-    sub r12, rax
-    mov [rbx + 632], r12
-    call yev_proc_list_new
-    mov [rbx + 624], rax
-    lea rdi, [rbx + 416]
-    mov rsi, [rbx + 632]
-    call yev_rt_string_from
-    mov rdi, [rbx + 624]
-    mov rsi, rax
-    call yev_proc_list_push
-    mov rdi, [rbx + 248]
-    mov rsi, [rbx + 256]
-    call yev_rt_string_from
-    mov rdi, [rbx + 624]
-    mov rsi, rax
-    call yev_proc_list_push
-    mov rdi, [rbx + 272]
-    mov rsi, [rbx + 280]
-    call yev_rt_string_from
-    mov rdi, [rbx + 624]
-    mov rsi, rax
-    call yev_proc_list_push
-    mov rdi, [rbx + 248]
-    call yev_rt_free
-    mov rdi, [rbx + 272]
-    call yev_rt_free
-    xor edi, edi
-    mov rsi, [rbx + 624]
-    call yev_proc_enum
-    jmp .Lproc_ret
-.Lproc_spawn_err:
-    mov rdi, 1
-    mov rsi, [rbx + 240]
-    call yev_proc_enum
-    jmp .Lproc_ret
-.Lproc_einval:
-    mov rdi, 1
-    mov rsi, 22
-    call yev_proc_enum
-    jmp .Lproc_ret
-.Lproc_e2big:
-    mov rdi, 1
-    mov rsi, 7
-    call yev_proc_enum
-    jmp .Lproc_ret
-.Lproc_fail_neg:
-    neg rax
-.Lproc_fail_errno:
-    mov r12, rax
-    lea rdi, [rbx + 112]
-    mov rcx, 9
-.Lproc_fail_close:
-    push rcx
-    push rdi
-    mov rdi, [rdi]
-    call yev_proc_close
-    pop rdi
-    pop rcx
-    add rdi, 8
-    dec rcx
-    jnz .Lproc_fail_close
-    mov rdi, 1
-    mov rsi, r12
-    call yev_proc_enum
-.Lproc_ret:
-    add rsp, 640
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop rbx
-    ret
-
-# read_stream: rdi = frame, rsi = 0 stdout / 1 stderr.
-# One nonblocking drain pass. On exceeding max_output:
-# keep exactly max_output bytes, flag truncation, kill
-# the group with SIGKILL and close the read end.
-yev_proc_read_stream:
-    push rbx
-    push r12
-    push r13
-    push r14
-    mov rbx, rdi
-    # r12 = fd slot offset, r13 = buf field offset,
-    # r14 = trunc field offset
-    test rsi, rsi
-    jnz .Lproc_rs_err
-    mov r12, 128
-    mov r13, 248
-    mov r14, 224
-    jmp .Lproc_rs_loop
-.Lproc_rs_err:
-    mov r12, 144
-    mov r13, 272
-    mov r14, 232
-.Lproc_rs_loop:
-    mov rax, [rbx + r13 + 8]
-    cmp rax, [rbx + 48]
-    jae .Lproc_rs_probe
-    # ensure capacity for len + 8192 (capped max+1)
-    mov rcx, [rbx + r13 + 16]
-    lea rdx, [rax + 8192]
-    cmp rcx, rdx
-    jae .Lproc_rs_read
-    mov rcx, [rbx + r13 + 16]
-    test rcx, rcx
-    jnz .Lproc_rs_grow
-    mov rcx, 8192
-    jmp .Lproc_rs_cap
-.Lproc_rs_grow:
-    add rcx, rcx
-.Lproc_rs_cap:
-    cmp rcx, rdx
-    jae .Lproc_rs_cap2
-    mov rcx, rdx
-.Lproc_rs_cap2:
-    mov rax, [rbx + 48]
-    inc rax
-    cmp rcx, rax
-    jbe .Lproc_rs_alloc
-    mov rcx, rax
-.Lproc_rs_alloc:
-    push rcx
-    mov rdi, rcx
-    call yev_rt_alloc_zero
-    pop rcx
-    mov [rbx + 600], rax
-    mov [rbx + 608], rcx
-    mov rdi, rax
-    mov rsi, [rbx + r13]
-    mov rcx, [rbx + r13 + 8]
-    rep movsb
-    mov rdi, [rbx + r13]
-    call yev_rt_free
-    mov rax, [rbx + 600]
-    mov [rbx + r13], rax
-    mov rax, [rbx + 608]
-    mov [rbx + r13 + 16], rax
-.Lproc_rs_read:
-    mov rdx, [rbx + 48]
-    sub rdx, [rbx + r13 + 8]
-    inc rdx
-    cmp rdx, 8192
-    jbe .Lproc_rs_size
-    mov rdx, 8192
-.Lproc_rs_size:
-    mov rax, 0
-    mov rdi, [rbx + r12]
-    mov rsi, [rbx + r13]
-    add rsi, [rbx + r13 + 8]
-    syscall
-    cmp rax, -4
-    je .Lproc_rs_loop
-    cmp rax, -11
-    je .Lproc_rs_ret
-    test rax, rax
-    jle .Lproc_rs_close
-    add [rbx + r13 + 8], rax
-    mov rax, [rbx + r13 + 8]
-    cmp rax, [rbx + 48]
-    ja .Lproc_rs_trunc
-    jmp .Lproc_rs_loop
-.Lproc_rs_probe:
-    # already at the cap: one more byte means truncated
-    mov rax, 0
-    mov rdi, [rbx + r12]
-    lea rsi, [rbx + 544]
-    mov rdx, 1
-    syscall
-    cmp rax, -4
-    je .Lproc_rs_probe
-    cmp rax, -11
-    je .Lproc_rs_ret
-    test rax, rax
-    jle .Lproc_rs_close
-.Lproc_rs_trunc:
-    mov rax, [rbx + 48]
-    mov [rbx + r13 + 8], rax
-    mov qword ptr [rbx + r14], 1
-    mov qword ptr [rbx + 320], 2
-    call yev_proc_now_ms
-    add rax, 1000
-    mov [rbx + 312], rax
-    mov rdi, rbx
-    mov rsi, 9
-    call yev_proc_kill_group
-.Lproc_rs_close:
-    mov rdi, [rbx + r12]
-    call yev_proc_close
-    mov qword ptr [rbx + r12], -1
-.Lproc_rs_ret:
-    pop r14
-    pop r13
-    pop r12
-    pop rbx
-    ret
-
-# ---- child path: raw syscalls only, no allocation ----
-.Lproc_child:
-    mov rax, 112
-    syscall
-    # PR_SET_PDEATHSIG = SIGTERM
-    mov rax, 157
-    mov rdi, 1
-    mov rsi, 15
-    xor edx, edx
-    xor r10d, r10d
-    xor r8d, r8d
-    syscall
-    mov rax, 110
-    syscall
-    cmp rax, [rbx + 192]
-    jne .Lproc_child_exit
-    # unblock all signals (timeout kill must land even
-    # when the calling thread had SIGTERM blocked)
-    mov rax, 14
-    mov rdi, 2
-    lea rsi, [rip + .Lproc_zero_mask]
-    xor edx, edx
-    mov r10, 8
-    syscall
-    # SIGPIPE back to SIG_DFL (the runtime ignores it;
-    # an exec'd program must see the normal disposition)
-    mov rax, 13
-    mov rdi, 13
-    lea rsi, [rip + .Lproc_zero_mask]
-    xor edx, edx
-    mov r10, 8
-    syscall
-    # stdin
-    mov rax, [rbx + 56]
-    test rax, 4
-    jnz .Lproc_child_stdin_pipe
-    mov rax, [rbx + 56]
-    test rax, 8
-    jz .Lproc_child_stdout
-    mov rax, 33
-    mov rdi, [rbx + 176]
-    xor esi, esi
-    syscall
-    test rax, rax
-    js .Lproc_child_fail
-    jmp .Lproc_child_stdout
-.Lproc_child_stdin_pipe:
-    mov rax, 33
-    mov rdi, [rbx + 112]
-    xor esi, esi
-    syscall
-    test rax, rax
-    js .Lproc_child_fail
-.Lproc_child_stdout:
-    mov rax, [rbx + 56]
-    test rax, 1
-    jz .Lproc_child_stderr
-    mov rax, 33
-    mov rdi, [rbx + 136]
-    mov rsi, 1
-    syscall
-    test rax, rax
-    js .Lproc_child_fail
-.Lproc_child_stderr:
-    mov rax, [rbx + 56]
-    test rax, 2
-    jz .Lproc_child_close
-    mov rax, 33
-    mov rdi, [rbx + 152]
-    mov rsi, 2
-    syscall
-    test rax, rax
-    js .Lproc_child_fail
-.Lproc_child_close:
-    # close every pipe fd except exec_w (slot 168),
-    # which stays open until exec closes it (CLOEXEC)
-    # or the failure report below writes the errno
-    lea r12, [rbx + 112]
-    mov r13, 7
-.Lproc_child_close_loop:
-    mov rdi, [r12]
-    test rdi, rdi
-    js .Lproc_child_close_next
-    mov rax, 3
-    syscall
-.Lproc_child_close_next:
-    add r12, 8
-    dec r13
-    jnz .Lproc_child_close_loop
-    mov rdi, [rbx + 176]
-    test rdi, rdi
-    js .Lproc_child_cwd
-    mov rax, 3
-    syscall
-.Lproc_child_cwd:
-    cmp qword ptr [rbx + 104], 0
-    je .Lproc_child_exec
-    mov rax, 80
-    mov rdi, [rbx + 104]
-    syscall
-    test rax, rax
-    js .Lproc_child_fail
-.Lproc_child_exec:
-    mov rax, 59
-    mov rdi, [rbx + 64]
-    mov rsi, [rbx + 72]
-    mov rdx, [rbx + 80]
-    syscall
-.Lproc_child_fail:
-    neg rax
-    mov [rbx + 352], eax
-    xor r12d, r12d
-.Lproc_child_report:
-    cmp r12, 4
-    jae .Lproc_child_exit
-    mov rax, 1
-    mov rdi, [rbx + 168]
-    lea rsi, [rbx + 352]
-    add rsi, r12
-    mov rdx, 4
-    sub rdx, r12
-    syscall
-    test rax, rax
-    jle .Lproc_child_exit
-    add r12, rax
-    jmp .Lproc_child_report
-.Lproc_child_exit:
-    mov rax, 231
-    mov rdi, 127
-    syscall
-    .section .rodata
-.Lproc_devnull: .asciz "/dev/null"
-.Lproc_zero_mask: .zero 40
-    .text
-
-# Stage 0 layout helpers for the block above: List is
-# {ptr, len, cap} and an enum/Result is {tag, payload}.
-yev_proc_list_new:
-    jmp yev_rt_list_new
-yev_proc_list_push:
-    jmp yev_rt_list_push
-yev_proc_enum:
-    push rbx
-    push r12
-    mov rbx, rdi
-    mov r12, rsi
-    mov edi, 16
-    call yev_rt_alloc_zero
-    mov [rax], rbx
-    mov [rax + 8], r12
-    pop r12
-    pop rbx
-    ret
-
-# Syscall runtime output is unbuffered write(2).
-yev_proc_flush:
-    ret

@@ -1,0 +1,505 @@
+// YEV video-frames library (written in YEV): real moving
+// pictures above the media engine.
+//
+// std/video.yev is the platform-independent decision model
+// (codec/container rules, recorder/playback state) and by
+// design holds no media bytes. This unit is the missing
+// media layer: a clip is a sequence of JPEG frames (the
+// std/media.yev codec), it encodes to and decodes from a
+// real RIFF AVI file with MJPG video (playable by ffmpeg/
+// VLC and friends), exports an animated GIF89a with a
+// NETSCAPE loop, and carries a pure playback timeline
+// (play/pause/seek/loop/tick) a player UI drives.
+//
+// Honest scope: there is no H.264/HEVC/VP9/AV1 encoder or
+// decoder in YEV and no MP4/WebM muxer yet -- claiming
+// them would be a lie; MJPEG-in-AVI and animated GIF are
+// the real, verifiable formats today. No audio track in
+// the AVI yet (video-only stream). Frame dimensions are
+// fixed per clip; adding a different size is refused.
+
+import "media.yev";
+
+struct VfClip {
+    w: Int,
+    h: Int,
+    fps: Int,
+    // One JPEG byte string per frame.
+    frames: List<String>
+}
+struct VfPlayer {
+    frame_count: Int,
+    fps: Int,
+    position_ms: Int,
+    playing: Bool,
+    loop_playback: Bool,
+    finished: Bool
+}
+
+fn vf_clip_new(w: Int, h: Int, fps: Int) -> VfClip {
+    var rate = fps;
+    if rate < 1 { rate = 1; }
+    if rate > 120 { rate = 120; }
+    return VfClip { w: w, h: h, fps: rate, frames: [] };
+}
+fn vf_clip_is_valid(clip: &VfClip) -> Bool {
+    return clip.w > 0 && clip.h > 0 && clip.fps > 0;
+}
+fn vf_clip_frame_count(clip: &VfClip) -> Int {
+    return clip.frames.len();
+}
+fn vf_clip_duration_ms(clip: &VfClip) -> Int {
+    if clip.fps <= 0 { return 0; }
+    return clip.frames.len() * 1000 / clip.fps;
+}
+fn vf_clip_total_bytes(clip: &VfClip) -> Int {
+    var total = 0;
+    var i = 0;
+    while i < clip.frames.len() {
+        total = total + clip.frames[i].len();
+        i = i + 1;
+    }
+    return total;
+}
+// Append a canvas as a JPEG frame. Refuses (false) a
+// canvas whose size differs from the clip's.
+fn vf_clip_add_canvas(clip: &mut VfClip,
+                      canvas: &GfxCanvas,
+                      quality: Int) -> Bool {
+    if !vf_clip_is_valid(clip) || canvas.is_empty()
+        || canvas.w != clip.w || canvas.h != clip.h {
+        return false;
+    }
+    let jpeg = media_jpeg_encode(canvas, quality);
+    if jpeg.len() == 0 { return false; }
+    clip.frames.push(jpeg);
+    return true;
+}
+// Append already-encoded JPEG bytes (validated by magic
+// and by the codec's own info parser for dimensions).
+fn vf_clip_add_jpeg(clip: &mut VfClip,
+                    jpeg: &String) -> Bool {
+    if !vf_clip_is_valid(clip)
+        || !media_jpeg_is_jpeg(jpeg) {
+        return false;
+    }
+    let info = media_jpeg_info(jpeg);
+    if !info.ok || info.width != clip.w
+        || info.height != clip.h {
+        return false;
+    }
+    clip.frames.push(media_byte_slice(jpeg, 0, jpeg.len()));
+    return true;
+}
+fn vf_clip_frame_jpeg(clip: &VfClip, index: Int) -> String {
+    if index < 0 || index >= clip.frames.len() {
+        return "";
+    }
+    return media_byte_slice(&clip.frames[index], 0,
+                            clip.frames[index].len());
+}
+fn vf_clip_frame_canvas(clip: &VfClip,
+                        index: Int) -> Option<GfxCanvas> {
+    if index < 0 || index >= clip.frames.len() {
+        return Option::None;
+    }
+    return media_jpeg_decode_canvas(&clip.frames[index]);
+}
+// Frame index shown at a timeline position (clamped).
+fn vf_clip_frame_at_ms(clip: &VfClip, ms: Int) -> Int {
+    if clip.frames.len() == 0 || clip.fps <= 0 {
+        return 0 - 1;
+    }
+    var index = ms * clip.fps / 1000;
+    if index < 0 { index = 0; }
+    if index >= clip.frames.len() {
+        index = clip.frames.len() - 1;
+    }
+    return index;
+}
+
+// ---- little-endian writers/readers ----
+
+fn vf_u16le(v: Int) -> String {
+    return byte_string(v & 255)
+        + byte_string((v >> 8) & 255);
+}
+fn vf_u32le(v: Int) -> String {
+    return byte_string(v & 255)
+        + byte_string((v >> 8) & 255)
+        + byte_string((v >> 16) & 255)
+        + byte_string((v >> 24) & 255);
+}
+fn vf_read_u32le(data: &String, at: Int) -> Int {
+    if at < 0 || at + 4 > data.len() { return 0; }
+    return data.byte_at(at)
+        | (data.byte_at(at + 1) << 8)
+        | (data.byte_at(at + 2) << 16)
+        | (data.byte_at(at + 3) << 24);
+}
+fn vf_tag_at(data: &String, at: Int, tag: &String) -> Bool {
+    if at < 0 || at + tag.len() > data.len() {
+        return false;
+    }
+    var i = 0;
+    while i < tag.len() {
+        if data.byte_at(at + i) != tag.byte_at(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn vf_chunk(tag: &String, payload: &String) -> String {
+    var out = tag.slice(0, tag.len())
+        + vf_u32le(payload.len())
+        + media_byte_slice(payload, 0, payload.len());
+    if payload.len() % 2 == 1 {
+        out = out + byte_string(0);
+    }
+    return out;
+}
+fn vf_list(kind: &String, payload: &String) -> String {
+    return vf_chunk(&"LIST",
+        &(kind.slice(0, kind.len())
+            + media_byte_slice(payload, 0, payload.len())));
+}
+
+// ---- AVI (RIFF, MJPG video, idx1 index) ----
+
+fn vf_avi_encode(clip: &VfClip) -> String {
+    if !vf_clip_is_valid(clip) || clip.frames.len() == 0 {
+        return "";
+    }
+    let frames = clip.frames.len();
+    let microsec = 1000000 / clip.fps;
+    var max_frame = 0;
+    var i = 0;
+    while i < frames {
+        if clip.frames[i].len() > max_frame {
+            max_frame = clip.frames[i].len();
+        }
+        i = i + 1;
+    }
+    // avih (56 bytes)
+    var avih = vf_u32le(microsec);
+    avih = avih + vf_u32le(max_frame * clip.fps);
+    avih = avih + vf_u32le(0);          // padding
+    avih = avih + vf_u32le(16);         // AVIF_HASINDEX
+    avih = avih + vf_u32le(frames);
+    avih = avih + vf_u32le(0);          // initial frames
+    avih = avih + vf_u32le(1);          // streams
+    avih = avih + vf_u32le(max_frame);  // suggested buffer
+    avih = avih + vf_u32le(clip.w);
+    avih = avih + vf_u32le(clip.h);
+    avih = avih + vf_u32le(0) + vf_u32le(0)
+        + vf_u32le(0) + vf_u32le(0);    // reserved
+    // strh (56 bytes)
+    var strh = "vids" + "MJPG";
+    strh = strh + vf_u32le(0);          // flags
+    strh = strh + vf_u16le(0) + vf_u16le(0);
+    strh = strh + vf_u32le(0);          // initial frames
+    strh = strh + vf_u32le(1);          // scale
+    strh = strh + vf_u32le(clip.fps);   // rate
+    strh = strh + vf_u32le(0);          // start
+    strh = strh + vf_u32le(frames);     // length
+    strh = strh + vf_u32le(max_frame);
+    strh = strh + vf_u32le(0 - 1);      // quality (default)
+    strh = strh + vf_u32le(0);          // sample size
+    strh = strh + vf_u16le(0) + vf_u16le(0)
+        + vf_u16le(clip.w) + vf_u16le(clip.h);
+    // strf BITMAPINFOHEADER (40 bytes)
+    var strf = vf_u32le(40);
+    strf = strf + vf_u32le(clip.w) + vf_u32le(clip.h);
+    strf = strf + vf_u16le(1) + vf_u16le(24);
+    strf = strf + "MJPG";
+    strf = strf + vf_u32le(clip.w * clip.h * 3);
+    strf = strf + vf_u32le(0) + vf_u32le(0);
+    strf = strf + vf_u32le(0) + vf_u32le(0);
+    let strl = vf_list(&"strl",
+        &(vf_chunk(&"strh", &strh)
+            + vf_chunk(&"strf", &strf)));
+    let hdrl = vf_list(&"hdrl",
+        &(vf_chunk(&"avih", &avih) + strl));
+    // movi + idx1. Index offsets are relative to the
+    // start of the 'movi' fourcc, the convention ffmpeg
+    // and VLC both accept.
+    var movi_payload = "";
+    var idx = "";
+    var offset = 4;
+    var f = 0;
+    while f < frames {
+        let chunk = vf_chunk(&"00dc", &clip.frames[f]);
+        idx = idx + "00dc" + vf_u32le(16)
+            + vf_u32le(offset)
+            + vf_u32le(clip.frames[f].len());
+        movi_payload = movi_payload + chunk;
+        offset = offset + chunk.len();
+        f = f + 1;
+    }
+    let movi = vf_list(&"movi", &movi_payload);
+    let idx1 = vf_chunk(&"idx1", &idx);
+    let body = "AVI " + hdrl + movi + idx1;
+    return "RIFF" + vf_u32le(body.len()) + body;
+}
+
+// Decode an MJPG AVI (ours or another writer's): walks
+// the RIFF chunks, reads avih for geometry/fps, collects
+// 00dc/00db JPEG frames from the movi list. Refuses
+// (None) anything that is not RIFF/AVI or has no frames.
+fn vf_avi_decode(data: &String) -> Option<VfClip> {
+    if data.len() < 12 || !vf_tag_at(data, 0, &"RIFF")
+        || !vf_tag_at(data, 8, &"AVI ") {
+        return Option::None;
+    }
+    var w = 0;
+    var h = 0;
+    var fps = 0;
+    var frames: List<String> = [];
+    var pos = 12;
+    while pos + 8 <= data.len() {
+        let size = vf_read_u32le(data, pos + 4);
+        if size < 0 || pos + 8 + size > data.len() + 1 {
+            return Option::None;
+        }
+        if vf_tag_at(data, pos, &"LIST")
+            && vf_tag_at(data, pos + 8, &"hdrl") {
+            // avih is the first chunk inside hdrl.
+            let avih_at = pos + 12;
+            if vf_tag_at(data, avih_at, &"avih")
+                && vf_read_u32le(data, avih_at + 4) >= 40 {
+                let microsec = vf_read_u32le(
+                    data, avih_at + 8);
+                if microsec > 0 {
+                    fps = 1000000 / microsec;
+                }
+                w = vf_read_u32le(data, avih_at + 8 + 32);
+                h = vf_read_u32le(data, avih_at + 8 + 36);
+            }
+        } else if vf_tag_at(data, pos, &"LIST")
+            && vf_tag_at(data, pos + 8, &"movi") {
+            var at = pos + 12;
+            let end = pos + 8 + size;
+            while at + 8 <= end && at + 8 <= data.len() {
+                let chunk_size = vf_read_u32le(data, at + 4);
+                if chunk_size < 0
+                    || at + 8 + chunk_size > data.len() {
+                    return Option::None;
+                }
+                if vf_tag_at(data, at, &"00dc")
+                    || vf_tag_at(data, at, &"00db") {
+                    frames.push(media_byte_slice(
+                        data, at + 8,
+                        at + 8 + chunk_size));
+                }
+                at = at + 8 + chunk_size
+                    + (chunk_size % 2);
+            }
+        }
+        pos = pos + 8 + size + (size % 2);
+    }
+    if frames.len() == 0 {
+        return Option::None;
+    }
+    // Geometry fallback: the first frame's own header.
+    if w <= 0 || h <= 0 {
+        let info = media_jpeg_info(&frames[0]);
+        if !info.ok {
+            return Option::None;
+        }
+        w = info.width;
+        h = info.height;
+    }
+    if fps <= 0 { fps = 24; }
+    var clip = vf_clip_new(w, h, fps);
+    var i = 0;
+    while i < frames.len() {
+        if !media_jpeg_is_jpeg(&frames[i]) {
+            return Option::None;
+        }
+        clip.frames.push(frames[i]);
+        i = i + 1;
+    }
+    return Option::Some(clip);
+}
+fn vf_avi_save(clip: &VfClip, path: &String) -> Bool {
+    let bytes = vf_avi_encode(clip);
+    if bytes.len() == 0 { return false; }
+    return write_file(path, &bytes);
+}
+fn vf_avi_load(path: &String) -> Option<VfClip> {
+    match read_file(path) {
+        Ok(data) => { return vf_avi_decode(&data); },
+        Err(e) => { return Option::None; },
+    };
+}
+fn vf_is_avi(data: &String) -> Bool {
+    return data.len() >= 12 && vf_tag_at(data, 0, &"RIFF")
+        && vf_tag_at(data, 8, &"AVI ");
+}
+
+// ---- animated GIF89a export ----
+
+// 3-3-2 palette (same quantisation as the still GIF
+// encoder): recognisable, banded on gradients -- stated
+// plainly rather than hidden.
+fn vf_gif_indices(canvas: &GfxCanvas) -> List<Int> {
+    var indices: List<Int> = [];
+    var i = 0;
+    while i < canvas.pixels.len() {
+        let c = canvas.pixels[i];
+        indices.push(((gfx_red_of(c) >> 5) << 5)
+            | ((gfx_green_of(c) >> 5) << 2)
+            | (gfx_blue_of(c) >> 6));
+        i = i + 1;
+    }
+    return indices;
+}
+fn vf_gif_encode(clip: &VfClip) -> String {
+    if !vf_clip_is_valid(clip) || clip.frames.len() == 0
+        || clip.w > 65535 || clip.h > 65535 {
+        return "";
+    }
+    var pieces: List<String> = [];
+    var header = "GIF89a";
+    header = header + vf_u16le(clip.w)
+        + vf_u16le(clip.h);
+    header = header + byte_string(247)   // GCT 256, 8-bit
+        + byte_string(0) + byte_string(0);
+    var palette = "";
+    var i = 0;
+    while i < 256 {
+        let r = ((i >> 5) & 7) * 255 / 7;
+        let g = ((i >> 2) & 7) * 255 / 7;
+        let b = (i & 3) * 255 / 3;
+        palette = palette + byte_string(r)
+            + byte_string(g) + byte_string(b);
+        i = i + 1;
+    }
+    pieces.push(header + palette);
+    // NETSCAPE2.0 loop forever.
+    pieces.push(byte_string(33) + byte_string(255)
+        + byte_string(11) + "NETSCAPE2.0"
+        + byte_string(3) + byte_string(1)
+        + vf_u16le(0) + byte_string(0));
+    var delay_cs = 100 / clip.fps;
+    if delay_cs < 2 { delay_cs = 2; }
+    var f = 0;
+    while f < clip.frames.len() {
+        match vf_clip_frame_canvas(clip, f) {
+            Some(canvas) => {
+                // Graphic Control Extension.
+                pieces.push(byte_string(33)
+                    + byte_string(249) + byte_string(4)
+                    + byte_string(0)
+                    + vf_u16le(delay_cs)
+                    + byte_string(0) + byte_string(0));
+                var desc = byte_string(44);
+                desc = desc + vf_u16le(0) + vf_u16le(0)
+                    + vf_u16le(clip.w) + vf_u16le(clip.h)
+                    + byte_string(0);
+                pieces.push(desc);
+                pieces.push(byte_string(8));
+                pieces.push(media_gif_lzw_encode(
+                    &vf_gif_indices(&canvas), 8));
+            },
+            None => { return ""; },
+        };
+        f = f + 1;
+    }
+    pieces.push(byte_string(59));
+    return media_join_pieces(pieces);
+}
+fn vf_gif_save(clip: &VfClip, path: &String) -> Bool {
+    let bytes = vf_gif_encode(clip);
+    if bytes.len() == 0 { return false; }
+    return write_file(path, &bytes);
+}
+
+// ---- playback timeline (pure) ----
+
+fn vf_player_new(frame_count: Int, fps: Int,
+                 loop_playback: Bool) -> VfPlayer {
+    var rate = fps;
+    if rate < 1 { rate = 1; }
+    return VfPlayer { frame_count: frame_count, fps: rate,
+        position_ms: 0, playing: false,
+        loop_playback: loop_playback, finished: false };
+}
+fn vf_player_duration_ms(player: &VfPlayer) -> Int {
+    if player.fps <= 0 { return 0; }
+    return player.frame_count * 1000 / player.fps;
+}
+fn vf_player_frame(player: &VfPlayer) -> Int {
+    if player.frame_count <= 0 { return 0 - 1; }
+    var index = player.position_ms * player.fps / 1000;
+    if index < 0 { index = 0; }
+    if index >= player.frame_count {
+        index = player.frame_count - 1;
+    }
+    return index;
+}
+fn vf_player_play(player: &mut VfPlayer) -> Unit {
+    if player.finished {
+        player.position_ms = 0;
+        player.finished = false;
+    }
+    player.playing = true;
+}
+fn vf_player_pause(player: &mut VfPlayer) -> Unit {
+    player.playing = false;
+}
+fn vf_player_toggle(player: &mut VfPlayer) -> Bool {
+    if player.playing {
+        vf_player_pause(player);
+    } else {
+        vf_player_play(player);
+    }
+    return player.playing;
+}
+fn vf_player_seek_ms(player: &mut VfPlayer,
+                     ms: Int) -> Int {
+    let duration = vf_player_duration_ms(player);
+    var at = ms;
+    if at < 0 { at = 0; }
+    if duration > 0 && at >= duration {
+        at = duration - 1;
+    }
+    player.position_ms = at;
+    player.finished = false;
+    return vf_player_frame(player);
+}
+fn vf_player_seek_frame(player: &mut VfPlayer,
+                        frame: Int) -> Int {
+    if player.fps <= 0 { return 0 - 1; }
+    return vf_player_seek_ms(player,
+                             frame * 1000 / player.fps);
+}
+// Advance by elapsed wall time; returns the frame to
+// show. At the end: loop wraps, otherwise playback
+// stops on the last frame with finished=true.
+fn vf_player_tick(player: &mut VfPlayer,
+                  elapsed_ms: Int) -> Int {
+    if player.playing && elapsed_ms > 0 {
+        player.position_ms = player.position_ms
+            + elapsed_ms;
+        let duration = vf_player_duration_ms(player);
+        if duration > 0
+            && player.position_ms >= duration {
+            if player.loop_playback {
+                player.position_ms =
+                    player.position_ms % duration;
+            } else {
+                player.position_ms = duration - 1;
+                player.playing = false;
+                player.finished = true;
+            }
+        }
+    }
+    return vf_player_frame(player);
+}
+fn vf_player_progress_milli(player: &VfPlayer) -> Int {
+    let duration = vf_player_duration_ms(player);
+    if duration <= 0 { return 0; }
+    return player.position_ms * 1000 / duration;
+}

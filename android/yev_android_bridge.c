@@ -54,7 +54,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -127,26 +126,9 @@ static int crash_claim(void) {
 static void crash_release(void) {
     atomic_store(&crash_claimed, 0);
 }
-/* closure68-d: non-spinning claim for normal-context
- * record maintenance (see crash_clear_stale_record):
- * if a handler owns the claim, skip rather than wait
- * and then clear the record it is writing. */
-static int crash_try_claim(void) {
-    int expected = 0;
-    return atomic_compare_exchange_strong(&crash_claimed,
-                                          &expected, 1);
-}
 static volatile sig_atomic_t crash_installed = 0;
 static int crash_fd = -1;
 static char crash_path[1024];
-/* closure68-d: identity (size + mtime) of the crash
- * record as found at first install in this process,
- * so the first posted frame can tell a previous
- * session's undismissed record from one written
- * during this session (see crash_clear_stale_record). */
-static int crash_snapshot_valid = 0;
-static off_t crash_snapshot_size = -1;
-static struct timespec crash_snapshot_mtime;
 static char crash_altstack[65536];
 static struct sigaction crash_prev[32];
 
@@ -216,38 +198,6 @@ static void crash_clear_record(void) {
         int closed = close(fd);
         (void)closed;
     }
-}
-
-/* closure68-d: an undismissed record was cleared only
- * by the launcher dialog's Continue button. Entries
- * that bypass the launcher -- a deep link, a share, a
- * notification tap, all addressed to YevActivity
- * directly -- could run the app successfully for
- * days, and the next icon launch still showed the
- * old crash as "the app closed last time". Once a
- * usable frame has posted, startup demonstrably
- * survived, so a record byte-identical to the one
- * found at install is stale and is cleared here.
- * A record written during this session (size/mtime
- * changed: the Java uncaught handler, which does not
- * take the native claim) is kept, and the try-claim
- * keeps a concurrent native handler's record safe:
- * if it owns the claim, clearing is skipped and the
- * status quo (launcher dialog) applies. */
-static void crash_clear_stale_record(void) {
-    if (!crash_snapshot_valid || crash_snapshot_size <= 0 ||
-        crash_path[0] == '\0') {
-        return;
-    }
-    if (!crash_try_claim()) return;
-    struct stat st;
-    if (stat(crash_path, &st) == 0 &&
-        st.st_size == crash_snapshot_size &&
-        st.st_mtim.tv_sec == crash_snapshot_mtime.tv_sec &&
-        st.st_mtim.tv_nsec == crash_snapshot_mtime.tv_nsec) {
-        crash_clear_record();
-    }
-    crash_release();
 }
 
 static void crash_signal_handler(int sig, siginfo_t* info,
@@ -325,18 +275,6 @@ static void crash_install(const char* internal) {
     }
     if (crash_fd < 0) {
         crash_fd = open(crash_path, O_WRONLY | O_CREAT, 0600);
-    }
-    if (!crash_installed) {
-        /* closure68-d: snapshot the record this process
-         * inherited (see crash_clear_stale_record).
-         * After the pre-open above, so a first-ever
-         * launch snapshots the empty file it created. */
-        struct stat st;
-        if (stat(crash_path, &st) == 0) {
-            crash_snapshot_size = st.st_size;
-            crash_snapshot_mtime = st.st_mtim;
-            crash_snapshot_valid = 1;
-        }
     }
     if (crash_installed) return;
     crash_installed = 1;
@@ -498,6 +436,24 @@ extern int64_t _YEVyev__android__adapter__facts(void* app,
 extern int64_t _YEVyev__android__sensor__event(
     void* app, int64_t type, int64_t x_milli, int64_t y_milli,
     int64_t z_milli, int64_t accuracy);
+/* Media channel (optional): an app that wants sound
+ * defines yev_android_tone_samples (List<Int> PCM16 mono)
+ * and yev_android_tone_rate and returns YEV_FLAG_PLAY_TONE.
+ * Weak symbols keep every older app linking and running
+ * unchanged -- without them the flag is a no-op. */
+extern YevSeq* _YEVyev__android__tone__samples(void* app)
+    __attribute__((weak));
+extern int64_t _YEVyev__android__tone__rate(void* app)
+    __attribute__((weak));
+/* Embedded media channel (optional, std/media_player.yev):
+ * command queue out, state events in. Weak symbols keep
+ * older apps linking unchanged. */
+extern YevSeq* _YEVyev__android__media__command(void* app)
+    __attribute__((weak));
+extern int64_t _YEVyev__android__media__event(
+    void* app, int64_t id, int64_t state,
+    int64_t position_ms, int64_t duration_ms)
+    __attribute__((weak));
 
 /* Flag bits returned by YEV: YEV_FLAG_* in
  * yev_android_logic.h (mirror yev_tasks.yev). */
@@ -582,6 +538,11 @@ typedef struct {
      * a pending request lost. */
     _Atomic int pending_permission;
     _Atomic int pending_probe;
+    /* Media animation loop (YEV_FLAG_ANIMATE_START/STOP):
+     * while set, foregrounded and windowed, the bridge
+     * thread redraws at ~30 fps so the app can show real
+     * moving video frames from yev_android_frame. */
+    _Atomic int animate;
     _Atomic int perm_known_code;
     char internal_path[1024];
     ASensorManager* sensor_manager;
@@ -1513,35 +1474,25 @@ static jobject make_route_pending_intent(JNIEnv* env,
     jstring extra_name = (*env)->NewStringUTF(env, YEV_NOTIF_EXTRA_ROUTE);
     jstring extra_value = (*env)->NewStringUTF(env, route);
     /* Each fluent call returns `this` as a NEW local ref;
-     * discarding it leaks one ref per call.
-     * closure66-d: clear between fluent calls -- a
-     * throwing setter left the exception pending while
-     * the next JNI call ran, which is undefined (and
-     * aborts under CheckJNI). Track failure so a
-     * half-built intent is refused, not posted. */
-    int fluent_ok = action && extra_name && extra_value &&
-        !jni_clear_exception(env);
-    if (fluent_ok && set_action) {
+     * discarding it leaks one ref per call. */
+    if (set_action) {
         (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
             env, intent, set_action, action));
-        fluent_ok = !jni_clear_exception(env);
     }
-    if (fluent_ok && put_extra) {
+    if (put_extra) {
         (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
             env, intent, put_extra, extra_name, extra_value));
-        fluent_ok = !jni_clear_exception(env);
     }
     /* FLAG_ACTIVITY_NEW_TASK | CLEAR_TOP | SINGLE_TOP */
-    if (fluent_ok && add_flags) {
+    if (add_flags) {
         (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
             env, intent, add_flags,
             0x10000000 | 0x04000000 | 0x20000000));
-        fluent_ok = !jni_clear_exception(env);
     }
     (*env)->DeleteLocalRef(env, action);
     (*env)->DeleteLocalRef(env, extra_name);
     (*env)->DeleteLocalRef(env, extra_value);
-    if (!fluent_ok || jni_clear_exception(env)) {
+    if (jni_clear_exception(env)) {
         (*env)->DeleteLocalRef(env, intent);
         return NULL;
     }
@@ -1704,97 +1655,54 @@ static void post_notification(void) {
     jstring category =
         (*env)->NewStringUTF(env, YEV_NOTIF_CATEGORY_REMINDER);
     /* Fluent setters return `this` as a new local ref each;
-     * delete every return or each notification leaks ~10.
-     * closure66-d: clear between setters (see
-     * make_route_pending_intent): a throwing setter
-     * left the exception pending across the next JNI
-     * call, and the half-built notification was posted
-     * anyway. Track failure and refuse the post. */
-    int fluent_ok = title && text && category &&
-        !jni_clear_exception(env);
-    if (fluent_ok && set_title) {
-        (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
-            env, builder, set_title, title));
-        fluent_ok = !jni_clear_exception(env);
-    }
-    if (fluent_ok && set_text) {
-        (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
-            env, builder, set_text, text));
-        fluent_ok = !jni_clear_exception(env);
-    }
-    if (fluent_ok && set_category) {
-        (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
-            env, builder, set_category, category));
-        fluent_ok = !jni_clear_exception(env);
-    }
+     * delete every return or each notification leaks ~10. */
+    if (set_title) (*env)->DeleteLocalRef(env,
+        (*env)->CallObjectMethod(env, builder, set_title, title));
+    if (set_text) (*env)->DeleteLocalRef(env,
+        (*env)->CallObjectMethod(env, builder, set_text, text));
+    if (set_category) (*env)->DeleteLocalRef(env,
+        (*env)->CallObjectMethod(env, builder, set_category, category));
     /* android.R.drawable.ic_dialog_info */
-    if (fluent_ok && set_icon) {
-        (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
-            env, builder, set_icon, 17301659));
-        fluent_ok = !jni_clear_exception(env);
-    }
-    if (fluent_ok && set_auto_cancel) {
-        (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
-            env, builder, set_auto_cancel, JNI_TRUE));
-        fluent_ok = !jni_clear_exception(env);
-    }
+    if (set_icon) (*env)->DeleteLocalRef(env,
+        (*env)->CallObjectMethod(env, builder, set_icon, 17301659));
+    if (set_auto_cancel) (*env)->DeleteLocalRef(env,
+        (*env)->CallObjectMethod(env, builder, set_auto_cancel, JNI_TRUE));
     /* VISIBILITY_PRIVATE: generic on the lock screen. */
-    if (fluent_ok && set_visibility) {
-        (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
-            env, builder, set_visibility, 0));
-        fluent_ok = !jni_clear_exception(env);
-    }
+    if (set_visibility) (*env)->DeleteLocalRef(env,
+        (*env)->CallObjectMethod(env, builder, set_visibility, 0));
     /* PRIORITY_DEFAULT for pre-channel devices. */
-    if (fluent_ok && set_priority) {
-        (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
-            env, builder, set_priority, 0));
-        fluent_ok = !jni_clear_exception(env);
-    }
-    jobject tap = fluent_ok ? make_route_pending_intent(
-        env, YEV_NOTIF_ROUTE_OPEN, 3001) : NULL;
+    if (set_priority) (*env)->DeleteLocalRef(env,
+        (*env)->CallObjectMethod(env, builder, set_priority, 0));
+    jobject tap = make_route_pending_intent(
+        env, YEV_NOTIF_ROUTE_OPEN, 3001);
     if (tap) {
-        if (set_content_intent) {
-            (*env)->DeleteLocalRef(env,
-                (*env)->CallObjectMethod(
-                    env, builder, set_content_intent, tap));
-            fluent_ok = !jni_clear_exception(env);
-        }
+        if (set_content_intent) (*env)->DeleteLocalRef(env,
+            (*env)->CallObjectMethod(env, builder, set_content_intent,
+                                     tap));
         (*env)->DeleteLocalRef(env, tap);
     }
-    jobject open_action = fluent_ok
-        ? make_route_pending_intent(
-              env, YEV_NOTIF_ROUTE_OPEN, 3002)
-        : NULL;
+    jobject open_action = make_route_pending_intent(
+        env, YEV_NOTIF_ROUTE_OPEN, 3002);
     if (open_action) {
         jstring label = (*env)->NewStringUTF(env, "المتبقية");
-        if (add_action) {
-            (*env)->DeleteLocalRef(env,
-                (*env)->CallObjectMethod(
-                    env, builder, add_action, 17301659,
-                    label, open_action));
-            fluent_ok = !jni_clear_exception(env);
-        }
+        if (add_action) (*env)->DeleteLocalRef(env,
+            (*env)->CallObjectMethod(env, builder, add_action,
+                                     17301659, label, open_action));
         (*env)->DeleteLocalRef(env, label);
         (*env)->DeleteLocalRef(env, open_action);
     }
-    jobject done_action = fluent_ok
-        ? make_route_pending_intent(
-              env, YEV_NOTIF_ROUTE_DONE, 3003)
-        : NULL;
+    jobject done_action = make_route_pending_intent(
+        env, YEV_NOTIF_ROUTE_DONE, 3003);
     if (done_action) {
         jstring label = (*env)->NewStringUTF(env, "المنجزة");
-        if (add_action) {
-            (*env)->DeleteLocalRef(env,
-                (*env)->CallObjectMethod(
-                    env, builder, add_action, 17301659,
-                    label, done_action));
-            fluent_ok = !jni_clear_exception(env);
-        }
+        if (add_action) (*env)->DeleteLocalRef(env,
+            (*env)->CallObjectMethod(env, builder, add_action,
+                                     17301659, label, done_action));
         (*env)->DeleteLocalRef(env, label);
         (*env)->DeleteLocalRef(env, done_action);
     }
     jni_clear_exception(env);
-    jobject notification = (fluent_ok && build)
+    jobject notification = build
         ? (*env)->CallObjectMethod(env, builder, build) : NULL;
     (*env)->DeleteLocalRef(env, title);
     (*env)->DeleteLocalRef(env, text);
@@ -1854,13 +1762,6 @@ static void haptic_tick(void) {
     int has_hw = has_vibrator &&
         (*env)->CallBooleanMethod(env, vibrator, has_vibrator) ==
             JNI_TRUE;
-    /* closure66-d: a throwing hasVibrator left the
-     * exception pending while the JNI calls below ran
-     * -- calling most JNI functions with a pending
-     * exception is undefined and can abort the
-     * process. Every other call in this helper clears
-     * after itself; this one did not. */
-    if (jni_clear_exception(env)) has_hw = 0;
     int amplitude_control = 0;
     if (g.activity->sdkVersion >= 26) {
         jmethodID has_amplitude = (*env)->GetMethodID(
@@ -2229,19 +2130,6 @@ static void push_adapter_facts(void) {
             YEV_ADAPTER_BLUETOOTH, YEV_BT_CONNECT,
             g.activity->sdkVersion)) == 0)
         facts |= YEV_FACT_BT_CONNECT_PERM;
-    /* closure67-d: biometric/NFC install-time
-     * permission facts. Capability used to assume
-     * both grants, so an app declaring neither read
-     * READY for sessions the framework then refused.
-     * USE_BIOMETRIC does not exist before API 28,
-     * where the adapter is unsupported anyway and
-     * the check simply reads denied. */
-    if (check_permission(env, yev_adapter_permission(
-            YEV_ADAPTER_BIOMETRIC, 0)) == 0)
-        facts |= YEV_FACT_BIOMETRIC_PERM;
-    if (check_permission(env, yev_adapter_permission(
-            YEV_ADAPTER_NFC, 0)) == 0)
-        facts |= YEV_FACT_NFC_PERM;
     int gles = gles_version_milli(env);
     int tier = yev_gpu_tier_from_facts(gles,
                     (facts & YEV_FACT_VULKAN_HW) ? 11 : 0,
@@ -2571,21 +2459,10 @@ static int secure_exception_outcome(JNIEnv* env) {
     (*env)->ExceptionClear(env);
     int outcome = YEV_OUTCOME_UNAVAILABLE;
     if (thrown) {
-        /* closure68-d: KeyPermanentlyInvalidatedException
-         * is API 23+ (api-versions.xml) and minSdk is
-         * 21: on API 21-22 the FindClass threw
-         * NoClassDefFoundError, and the AEADBadTag
-         * FindClass below then ran with that exception
-         * pending. Secure storage is unavailable below
-         * 23 (see secure_key), so there is no
-         * invalidated-key outcome to name there. */
-        jclass invalidated =
-            (g.activity && g.activity->sdkVersion >= 23)
-                ? (*env)->FindClass(
-                      env,
-                      "android/security/keystore/"
-                      "KeyPermanentlyInvalidatedException")
-                : NULL;
+        jclass invalidated = (*env)->FindClass(
+            env,
+            "android/security/keystore/"
+            "KeyPermanentlyInvalidatedException");
         jclass bad_tag = (*env)->FindClass(
             env, "javax/crypto/AEADBadTagException");
         jni_clear_exception(env);
@@ -2610,15 +2487,6 @@ static int secure_exception_outcome(JNIEnv* env) {
 static jobject secure_key(JNIEnv* env, int* outcome) {
     *outcome = YEV_OUTCOME_UNAVAILABLE;
     if (!env || !g.activity) return NULL;
-    /* closure68-d: AndroidKeyStore AES keys and
-     * KeyGenParameterSpec are API 23+ (api-versions.xml)
-     * and minSdk is 21. Unguarded, a secure backup or
-     * restore on API 21-22 ran a chain of JNI calls
-     * with the FindClass NoClassDefFoundError pending
-     * (the closure66-d exception-discipline class)
-     * before finally reporting unavailable. Name the
-     * truth up front, like the other API-gated paths. */
-    if (g.activity->sdkVersion < 23) return NULL;
     jobject key = NULL;
     jobject keystore = NULL;
     jobject generator = NULL;
@@ -2734,33 +2602,13 @@ static jobject secure_key(JNIEnv* env, int* outcome) {
             (*env)->DeleteLocalRef(env, generator_cls);
             goto done;
         }
-        /* Fluent setters return `this` as new local refs.
-         * closure66-d: clear between setters (see
-         * make_route_pending_intent) and refuse a
-         * half-configured key spec instead of building
-         * it anyway. */
+        /* Fluent setters return `this` as new local refs. */
         (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
             env, builder, set_modes, modes));
-        int fluent_ok = !jni_clear_exception(env);
-        if (fluent_ok) {
-            (*env)->DeleteLocalRef(env,
-                (*env)->CallObjectMethod(
-                    env, builder, set_paddings, paddings));
-            fluent_ok = !jni_clear_exception(env);
-        }
-        if (fluent_ok) {
-            (*env)->DeleteLocalRef(env,
-                (*env)->CallObjectMethod(
-                    env, builder, set_key_size, 256));
-            fluent_ok = !jni_clear_exception(env);
-        }
-        if (!fluent_ok) {
-            (*env)->DeleteLocalRef(env, gcm);
-            (*env)->DeleteLocalRef(env, no_padding);
-            (*env)->DeleteLocalRef(env, spec_builder_cls);
-            (*env)->DeleteLocalRef(env, generator_cls);
-            goto done;
-        }
+        (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
+            env, builder, set_paddings, paddings));
+        (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(
+            env, builder, set_key_size, 256));
         if (g.activity->sdkVersion >= 28) {
             jmethodID set_unlocked = (*env)->GetMethodID(
                 env, spec_builder_cls, "setUnlockedDeviceRequired",
@@ -3217,6 +3065,150 @@ static int secure_restore_read(void) {
     return outcome;
 }
 
+/* ---------- media channel: tone playback ---------- */
+/* The samples are generated in YEV (std/sound.yev over
+ * std/audio.yev); the bridge only owns the AudioTrack.
+ * One track at a time: a new request stops and releases
+ * the previous one. media_mutex serialises handle_flags
+ * callers (bridge/main/JNI threads). */
+static pthread_mutex_t media_mutex =
+    PTHREAD_MUTEX_INITIALIZER;
+static jobject media_track; /* global ref, media_mutex */
+
+static void stop_tone_locked(JNIEnv* env) {
+    if (!media_track || !env) {
+        media_track = NULL;
+        return;
+    }
+    jclass cls = (*env)->GetObjectClass(env, media_track);
+    jmethodID stop = cls ? (*env)->GetMethodID(
+        env, cls, "stop", "()V") : NULL;
+    jmethodID release = cls ? (*env)->GetMethodID(
+        env, cls, "release", "()V") : NULL;
+    (*env)->DeleteLocalRef(env, cls);
+    if (stop && !jni_clear_exception(env)) {
+        (*env)->CallVoidMethod(env, media_track, stop);
+        jni_clear_exception(env);
+    }
+    if (release && !jni_clear_exception(env)) {
+        (*env)->CallVoidMethod(env, media_track, release);
+        jni_clear_exception(env);
+    }
+    (*env)->DeleteGlobalRef(env, media_track);
+    media_track = NULL;
+}
+static void stop_tone(void) {
+    JNIEnv* env = jni_env();
+    pthread_mutex_lock(&media_mutex);
+    stop_tone_locked(env);
+    pthread_mutex_unlock(&media_mutex);
+}
+static void play_tone(void) {
+    if (!_YEVyev__android__tone__samples
+        || !_YEVyev__android__tone__rate) {
+        LOGI("play_tone: app defines no tone samples");
+        return;
+    }
+    JNIEnv* env = jni_env();
+    if (!env) return;
+    /* Pull and copy the PCM under g.mutex: the YEV list
+     * is GC-owned and must not be read after unlocking. */
+    pthread_mutex_lock(&g.mutex);
+    int64_t rate = g.app
+        ? _YEVyev__android__tone__rate(g.app) : 0;
+    YevSeq* samples = g.app
+        ? _YEVyev__android__tone__samples(g.app) : NULL;
+    int64_t count = samples ? samples->len : 0;
+    int16_t* pcm = NULL;
+    if (samples && samples->ptr
+        && yev_tone_request_valid(rate, count)) {
+        pcm = malloc((size_t)count * sizeof(int16_t));
+        if (pcm) {
+            const int64_t* src =
+                (const int64_t*)samples->ptr;
+            for (int64_t i = 0; i < count; i++) {
+                int64_t v = src[i];
+                if (v > 32767) v = 32767;
+                if (v < -32768) v = -32768;
+                pcm[i] = (int16_t)v;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g.mutex);
+    if (!pcm) {
+        LOGE("play_tone: invalid request rate=%lld "
+             "count=%lld", (long long)rate,
+             (long long)count);
+        return;
+    }
+    pthread_mutex_lock(&media_mutex);
+    stop_tone_locked(env);
+    jclass cls = (*env)->FindClass(
+        env, "android/media/AudioTrack");
+    jmethodID ctor = cls ? (*env)->GetMethodID(
+        env, cls, "<init>", "(IIIIII)V") : NULL;
+    jobject track = NULL;
+    if (ctor && !jni_clear_exception(env)) {
+        /* STREAM_MUSIC=3, CHANNEL_OUT_MONO=4,
+         * ENCODING_PCM_16BIT=2, MODE_STATIC=0. The
+         * deprecated constructor is used deliberately:
+         * it exists on every API level the bridge
+         * supports (minSdk 23), unlike Builder (API 23+
+         * but with different failure modes). */
+        track = (*env)->NewObject(
+            env, cls, ctor, 3, (jint)rate, 4, 2,
+            (jint)(count * 2), 0);
+        if (jni_clear_exception(env)) track = NULL;
+    }
+    if (track) {
+        jmethodID get_state = (*env)->GetMethodID(
+            env, cls, "getState", "()I");
+        jint state = get_state
+            ? (*env)->CallIntMethod(env, track, get_state)
+            : 0;
+        jni_clear_exception(env);
+        jmethodID write = (*env)->GetMethodID(
+            env, cls, "write", "([SII)I");
+        jmethodID play = (*env)->GetMethodID(
+            env, cls, "play", "()V");
+        jshortArray buf = (*env)->NewShortArray(
+            env, (jsize)count);
+        if (state == 1 /* STATE_INITIALIZED */ && write
+            && play && buf
+            && !jni_clear_exception(env)) {
+            (*env)->SetShortArrayRegion(
+                env, buf, 0, (jsize)count, pcm);
+            jint written = (*env)->CallIntMethod(
+                env, track, write, buf, 0, (jint)count);
+            jni_clear_exception(env);
+            if (written > 0) {
+                (*env)->CallVoidMethod(env, track, play);
+                jni_clear_exception(env);
+                media_track = (*env)->NewGlobalRef(
+                    env, track);
+                LOGI("play_tone: %lld samples at %lld Hz",
+                     (long long)written,
+                     (long long)rate);
+            }
+        }
+        (*env)->DeleteLocalRef(env, buf);
+        if (!media_track) {
+            jmethodID release = (*env)->GetMethodID(
+                env, cls, "release", "()V");
+            if (release && !jni_clear_exception(env)) {
+                (*env)->CallVoidMethod(env, track, release);
+                jni_clear_exception(env);
+            }
+        }
+        (*env)->DeleteLocalRef(env, track);
+    } else {
+        LOGE("play_tone: AudioTrack creation failed");
+    }
+    (*env)->DeleteLocalRef(env, cls);
+    pthread_mutex_unlock(&media_mutex);
+    free(pcm);
+}
+
 /* ---------- flag handling ---------- */
 
 static void handle_flags(int64_t flags) {
@@ -3246,13 +3238,14 @@ static void handle_flags(int64_t flags) {
         /* The semantic tree changed with the frame. */
         call_activity_void("yevA11yChanged");
     }
-    if ((flags & YEV_FLAG_SHOW_KEYBOARD) && g.activity) {
-        ANativeActivity_showSoftInput(
-            g.activity, ANATIVEACTIVITY_SHOW_SOFT_INPUT_FORCED);
+    if (flags & YEV_FLAG_SHOW_KEYBOARD) {
+        /* The shim's real EditText editor owns the IME;
+         * ANativeActivity_showSoftInput had no editor to
+         * attach to, so the keyboard never appeared. */
+        call_activity_void("yevShowKeyboard");
     }
-    if ((flags & YEV_FLAG_HIDE_KEYBOARD) && g.activity) {
-        ANativeActivity_hideSoftInput(
-            g.activity, ANATIVEACTIVITY_HIDE_SOFT_INPUT_NOT_ALWAYS);
+    if (flags & YEV_FLAG_HIDE_KEYBOARD) {
+        call_activity_void("yevHideKeyboard");
     }
     if (flags & YEV_FLAG_REQUEST_PERMISSION) {
         request_notification_permission();
@@ -3327,6 +3320,35 @@ static void handle_flags(int64_t flags) {
     }
     if (flags & YEV_FLAG_SENSORS_CHANGED) {
         request_sensor_refresh();
+    }
+    if (flags & YEV_FLAG_PLAY_TONE) {
+        play_tone();
+    }
+    if (flags & YEV_FLAG_ANIMATE_START) {
+        g.animate = 1;
+        pthread_mutex_lock(&g.mutex);
+        g.dirty = 1;
+        pthread_mutex_unlock(&g.mutex);
+        if (g.looper) ALooper_wake(g.looper);
+    }
+    if (flags & YEV_FLAG_ANIMATE_STOP) {
+        g.animate = 0;
+    }
+    if (flags & YEV_FLAG_MEDIA) {
+        if (_YEVyev__android__media__command) {
+            pthread_mutex_lock(&g.mutex);
+            YevSeq* text = g.app
+                ? _YEVyev__android__media__command(g.app)
+                : NULL;
+            int64_t len = 0;
+            char* copy = yev_string_dup_len(text, &len);
+            pthread_mutex_unlock(&g.mutex);
+            if (copy && len > 0) {
+                call_activity_string_len(
+                    "yevMediaCommand", copy, len);
+            }
+            free(copy);
+        }
     }
     drain_announcements();
     depth--;
@@ -3484,6 +3506,74 @@ Java_com_yev_tasks_YevActivity_nativeFileResult(
     gc_set_transient_root(NULL);
     pthread_mutex_unlock(&g.mutex);
     free(copy);
+    if (flags > 0) handle_flags(flags);
+}
+
+/* IME editor delta from the shim (YevImeDiff): delete N
+ * codepoints before the cursor, then insert text. This is
+ * how Arabic/English commit and composing text reaches
+ * YEV; the hardware-keycode path below only ever mapped
+ * ASCII. Applied through the existing key/text contract
+ * under one lock, so one keystroke is one redraw. */
+JNIEXPORT void JNICALL
+Java_com_yev_tasks_YevActivity_nativeTextDelta(
+    JNIEnv* env, jobject thiz, jint delete_codepoints,
+    jstring insert) {
+    if (!jni_from_live_activity(env, thiz)) return;
+    if (!g.app) return;
+    if (delete_codepoints < 0) delete_codepoints = 0;
+    if (delete_codepoints > 10000) delete_codepoints = 10000;
+    int too_big = 0;
+    int64_t len = 0;
+    char* copy = jstring_dup_capped_len(env, insert,
+                                        65536, &too_big,
+                                        &len);
+    if (too_big) {
+        free(copy);
+        return;
+    }
+    pthread_mutex_lock(&g.mutex);
+    int64_t flags = 0;
+    if (g.app) {
+        for (int i = 0; i < delete_codepoints; i++) {
+            flags |= _YEVyev__android__key(g.app, 67);
+        }
+        if (copy && len > 0) {
+            YevSeq* seq = yev_rt_string_from(copy, len);
+            gc_set_transient_root(seq);
+            flags |= _YEVyev__android__text(g.app, seq);
+            gc_set_transient_root(NULL);
+        }
+    }
+    pthread_mutex_unlock(&g.mutex);
+    free(copy);
+    if (flags > 0) handle_flags(flags);
+}
+
+JNIEXPORT void JNICALL
+Java_com_yev_tasks_YevActivity_nativeImeKey(
+    JNIEnv* env, jobject thiz, jint code) {
+    if (!jni_from_live_activity(env, thiz)) return;
+    if (!g.app) return;
+    pthread_mutex_lock(&g.mutex);
+    int64_t flags = g.app
+        ? _YEVyev__android__key(g.app, code) : 0;
+    pthread_mutex_unlock(&g.mutex);
+    if (flags > 0) handle_flags(flags);
+}
+
+JNIEXPORT void JNICALL
+Java_com_yev_tasks_YevActivity_nativeMediaEvent(
+    JNIEnv* env, jobject thiz, jint id, jint state,
+    jint position_ms, jint duration_ms) {
+    if (!jni_from_live_activity(env, thiz)) return;
+    if (!_YEVyev__android__media__event) return;
+    pthread_mutex_lock(&g.mutex);
+    int64_t flags = g.app
+        ? _YEVyev__android__media__event(
+              g.app, id, state, position_ms, duration_ms)
+        : 0;
+    pthread_mutex_unlock(&g.mutex);
     if (flags > 0) handle_flags(flags);
 }
 
@@ -4000,11 +4090,6 @@ static void render_locked(void) {
         snprintf(marker, sizeof(marker), "%s/yev_starting.txt",
                  g.internal_path);
         unlink(marker);
-        /* closure68-d: same proof of survival clears a
-         * previous session's undismissed crash record
-         * when this launch bypassed the launcher dialog
-         * (deep link / share / notification tap). */
-        crash_clear_stale_record();
     }
     crash_first_frame_done = 1;
     crash_set_stage(YEV_STAGE_RUNNING);
@@ -4141,12 +4226,11 @@ static int64_t handle_input_event(AInputEvent* event) {
             crash_set_stage(YEV_STAGE_RUNNING);
             return 0;
         }
-        /* The NDK exposes no unicode-char accessor and
-         * NativeActivity has no InputConnection, so IME commit
-         * text (e.g. Arabic from Gboard) cannot reach native
-         * code. Hardware/soft keycodes are mapped to ASCII
-         * here; Arabic entry uses the in-YEV on-screen
-         * keyboard (yev_tasks.yev). Documented, not hidden. */
+        /* Hardware keycodes are mapped to ASCII here.
+         * Soft-keyboard commit/composing text (Arabic
+         * included) arrives through the shim's real
+         * EditText editor as nativeTextDelta deltas;
+         * NativeActivity alone has no InputConnection. */
         /* closure61-d: full US-layout mapping in the
          * logic header (Caps Lock, Shift+digit/punct,
          * numpad, punctuation); Ctrl/Alt/Meta chords
@@ -4251,6 +4335,13 @@ static void* bridge_thread(void* unused) {
             atomic_compare_exchange_strong(
                 &g.pending_size, &expected, pending);
         }
+        /* Media animation: while the app asked for it
+         * and is foregrounded with a window, every loop
+         * pass is a new video frame (~30 fps via the
+         * poll timeout below). */
+        int animate_ms = yev_animate_poll_ms(
+            g.animate, g.window != NULL, g.foreground);
+        if (animate_ms >= 0) g.dirty = 1;
         int should_render = g.dirty && g.window != NULL;
         int do_probe = 0;
         if (should_render) {
@@ -4272,6 +4363,9 @@ static void* bridge_thread(void* unused) {
         int poll_ms = yev_poll_timeout_ms(
             g.dirty, g.window != NULL, g.render_blocked,
             g.input_backlog);
+        if (animate_ms >= 0 && poll_ms > animate_ms) {
+            poll_ms = animate_ms;
+        }
         /* closure55-d: claim atomically; read-then-clear
          * lost a refresh/stop requested between the two
          * (main thread sets them without g.mutex). */
@@ -4434,6 +4528,15 @@ static void clear_starting_marker(void) {
 }
 
 static void send_lifecycle(int code) {
+    if (code == LC_PAUSE || code == LC_STOP
+        || code == LC_DESTROY) {
+        /* Media never runs in the background: stop the
+         * animation loop and any playing tone. The app
+         * re-requests ANIMATE_START on resume if its
+         * player is still playing. */
+        g.animate = 0;
+        stop_tone();
+    }
     if (code == LC_PAUSE || code == LC_STOP) {
         crash_set_stage(YEV_STAGE_PAUSE);
     } else if (code == LC_DESTROY) {
@@ -4811,12 +4914,7 @@ void ANativeActivity_onCreate(ANativeActivity* activity, void* saved_state,
         int64_t result = _YEVyev__android__deep__link(g.app, link);
         pthread_mutex_unlock(&g.mutex);
         if (result > 0) cold_flags |= result;
-        /* closure66-d: the URI itself was logged whole.
-         * A deep link is sender-controlled and can carry
-         * tokens in its query; logcat is readable by
-         * other tooling on the device. The warm path
-         * already logs only the result. */
-        LOGI("deep link -> %lld", (long long)result);
+        LOGI("deep link %s -> %lld", uri, (long long)result);
         free(uri);
     }
 

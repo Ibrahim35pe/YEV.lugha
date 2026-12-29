@@ -1,0 +1,435 @@
+// YEV standard library: cat1_life (written in YEV).
+// Productivity / education / health / fitness calculations.
+// Added by category-sweep group1: none of these domain helpers
+// (priority, pomodoro, GPA, SM-2, BMI/BMR/TDEE, pace, 1RM,
+// heart-rate zones, MET calories) existed in std before.
+
+// ---------- productivity ----------
+
+// Higher = do sooner. urgency/importance are 1..5,
+// due_in_days <= 0 means due today or overdue.
+fn cat1_task_priority(urgency: Int, importance: Int, due_in_days: Int) -> Int {
+    var score = urgency * 10 + importance * 15;
+    if due_in_days <= 0 {
+        score = score + 50;
+    } else if due_in_days <= 1 {
+        score = score + 30;
+    } else if due_in_days <= 7 {
+        score = score + 10;
+    }
+    return score;
+}
+
+// Total focused minutes for n pomodoros.
+fn cat1_pomodoro_focus_minutes(sessions: Int, focus_min: Int) -> Int {
+    if sessions <= 0 {
+        return 0;
+    }
+    return sessions * focus_min;
+}
+
+// Wall-clock minutes incl. breaks; long break after every 4th.
+fn cat1_pomodoro_total_minutes(sessions: Int, focus_min: Int, short_break: Int, long_break: Int) -> Int {
+    if sessions <= 0 {
+        return 0;
+    }
+    var total = sessions * focus_min;
+    var i = 1;
+    while i < sessions {
+        if i % 4 == 0 {
+            total = total + long_break;
+        } else {
+            total = total + short_break;
+        }
+        i = i + 1;
+    }
+    return total;
+}
+
+// Current streak: consecutive true days ending at the list end.
+fn cat1_streak(days: &List<Bool>) -> Int {
+    var count = 0;
+    var i = days.len() - 1;
+    while i >= 0 {
+        if days[i] {
+            count = count + 1;
+            i = i - 1;
+        } else {
+            return count;
+        }
+    }
+    return count;
+}
+
+// ---------- education ----------
+
+// Letter grade for a 0..100 score.
+fn cat1_grade_letter(score: Int) -> String {
+    if score >= 90 { return "A"; }
+    if score >= 80 { return "B"; }
+    if score >= 70 { return "C"; }
+    if score >= 60 { return "D"; }
+    return "F";
+}
+
+// Grade points on a 4.0 scale for a 0..100 score.
+fn cat1_grade_points(score: Int) -> Float {
+    if score >= 90 { return 4.0; }
+    if score >= 80 { return 3.0; }
+    if score >= 70 { return 2.0; }
+    if score >= 60 { return 1.0; }
+    return 0.0;
+}
+
+// Credit-weighted GPA; scores/credits are parallel lists.
+fn cat1_gpa(scores: &List<Int>, credits: &List<Int>) -> Float {
+    var weighted = 0.0;
+    var total_credits = 0;
+    var i = 0;
+    while i < scores.len() && i < credits.len() {
+        weighted = weighted + cat1_grade_points(scores[i]) * toFloat(credits[i]);
+        total_credits = total_credits + credits[i];
+        i = i + 1;
+    }
+    if total_credits <= 0 {
+        return 0.0;
+    }
+    return weighted / toFloat(total_credits);
+}
+
+// Quiz percent, rounded; 0 when there are no questions.
+fn cat1_quiz_percent(correct: Int, total: Int) -> Int {
+    if total <= 0 {
+        return 0;
+    }
+    return toInt(toFloat(correct) * 100.0 / toFloat(total) + 0.5);
+}
+
+// SM-2 spaced repetition: next interval in days.
+// quality 0..5 (<3 = forgotten, restart), repetitions = successful
+// reviews so far, ease = current ease factor (>= 1.3).
+fn cat1_srs_next_interval(quality: Int, repetitions: Int, prev_interval_days: Int, ease: Float) -> Int {
+    if quality < 3 {
+        return 1;
+    }
+    if repetitions <= 0 {
+        return 1;
+    }
+    if repetitions == 1 {
+        return 6;
+    }
+    var e = ease;
+    if e < 1.3 {
+        e = 1.3;
+    }
+    let next = toFloat(prev_interval_days) * e;
+    var days = toInt(next + 0.5);
+    if days < 1 {
+        days = 1;
+    }
+    return days;
+}
+
+// SM-2 ease update, floored at 1.3.
+fn cat1_srs_next_ease(quality: Int, ease: Float) -> Float {
+    let q = toFloat(5 - quality);
+    var next = ease + (0.1 - q * (0.08 + q * 0.02));
+    if next < 1.3 {
+        next = 1.3;
+    }
+    return next;
+}
+
+// ---------- health ----------
+
+fn cat1_bmi(weight_kg: Float, height_m: Float) -> Float {
+    if height_m <= 0.0 {
+        return 0.0;
+    }
+    return weight_kg / (height_m * height_m);
+}
+
+fn cat1_bmi_category(bmi: Float) -> String {
+    if bmi < 18.5 { return "underweight"; }
+    if bmi < 25.0 { return "normal"; }
+    if bmi < 30.0 { return "overweight"; }
+    return "obese";
+}
+
+// Mifflin-St Jeor basal metabolic rate (kcal/day).
+fn cat1_bmr(weight_kg: Float, height_cm: Float, age_years: Int, is_male: Bool) -> Float {
+    var base = 10.0 * weight_kg + 6.25 * height_cm - 5.0 * toFloat(age_years);
+    if is_male {
+        base = base + 5.0;
+    } else {
+        base = base - 161.0;
+    }
+    return base;
+}
+
+// activity_factor: 1.2 sedentary .. 1.9 athlete.
+fn cat1_tdee(bmr: Float, activity_factor: Float) -> Float {
+    return bmr * activity_factor;
+}
+
+// Suggested water intake, ml/day (35 ml per kg).
+fn cat1_water_ml(weight_kg: Float) -> Int {
+    return toInt(weight_kg * 35.0 + 0.5);
+}
+
+// Blood-pressure category (mmHg). Informational, not a diagnosis.
+fn cat1_bp_category(systolic: Int, diastolic: Int) -> String {
+    if systolic >= 140 || diastolic >= 90 { return "high"; }
+    if systolic >= 130 || diastolic >= 80 { return "elevated"; }
+    if systolic >= 120 { return "elevated"; }
+    return "normal";
+}
+
+// ---------- fitness ----------
+
+// Pace in seconds per km; 0 when distance is not positive.
+fn cat1_pace_sec_per_km(distance_km: Float, seconds: Int) -> Int {
+    if distance_km <= 0.0 {
+        return 0;
+    }
+    return toInt(toFloat(seconds) / distance_km + 0.5);
+}
+
+// "5:30" style pace text from seconds per km.
+fn cat1_pace_format(sec_per_km: Int) -> String {
+    let m = sec_per_km / 60;
+    let s = sec_per_km % 60;
+    var s_text = to_string(s);
+    if s < 10 {
+        s_text = "0" + s_text;
+    }
+    return to_string(m) + ":" + s_text;
+}
+
+fn cat1_speed_kmh(distance_km: Float, seconds: Int) -> Float {
+    if seconds <= 0 {
+        return 0.0;
+    }
+    return distance_km / (toFloat(seconds) / 3600.0);
+}
+
+// Epley one-rep max estimate (kg).
+fn cat1_one_rep_max(weight_kg: Float, reps: Int) -> Float {
+    if reps <= 0 {
+        return 0.0;
+    }
+    if reps == 1 {
+        return weight_kg;
+    }
+    return weight_kg * (1.0 + toFloat(reps) / 30.0);
+}
+
+// Training volume: sets * reps * weight.
+fn cat1_volume(sets: Int, reps: Int, weight_kg: Float) -> Float {
+    return toFloat(sets * reps) * weight_kg;
+}
+
+fn cat1_max_heart_rate(age_years: Int) -> Int {
+    return 220 - age_years;
+}
+
+// Zone 1..5 by percent of max HR; 0 below zone 1.
+fn cat1_hr_zone(bpm: Int, age_years: Int) -> Int {
+    let max_hr = cat1_max_heart_rate(age_years);
+    if max_hr <= 0 {
+        return 0;
+    }
+    let pct = toFloat(bpm) * 100.0 / toFloat(max_hr);
+    if pct >= 90.0 { return 5; }
+    if pct >= 80.0 { return 4; }
+    if pct >= 70.0 { return 3; }
+    if pct >= 60.0 { return 2; }
+    if pct >= 50.0 { return 1; }
+    return 0;
+}
+
+// Calories via MET: kcal = MET * kg * hours.
+fn cat1_calories_met(met: Float, weight_kg: Float, minutes: Int) -> Int {
+    let kcal = met * weight_kg * (toFloat(minutes) / 60.0);
+    return toInt(kcal + 0.5);
+}
+
+// ---------- ecosystem-parity additions (group1) ----------
+// Eisenhower matrix, business-day recurrence, focus score,
+// Leitner boxes, mastery/negative marking, course progress,
+// reading time, macros/calorie goal, sleep, VO2max, ACWR,
+// progression and rest guidance — as in large ecosystems'
+// productivity/education/health/fitness libraries, in YEV.
+
+// Quadrant 1 do, 2 schedule, 3 delegate, 4 eliminate.
+fn cat1_eisenhower(urgent: Bool, important: Bool) -> Int {
+    if urgent && important { return 1; }
+    if important { return 2; }
+    if urgent { return 3; }
+    return 4;
+}
+
+// Next business day number; weekday 0=Mon .. 6=Sun for `day`.
+fn cat1_next_business_day(day: Int, weekday: Int) -> Int {
+    if weekday == 4 { return day + 3; }
+    if weekday == 5 { return day + 2; }
+    return day + 1;
+}
+
+// Completion percent minus 2 points per interruption, floored 0.
+fn cat1_focus_score(completed: Int, planned: Int, interruptions: Int) -> Int {
+    if planned <= 0 {
+        return 0;
+    }
+    var score = completed * 100 / planned - interruptions * 2;
+    if score < 0 {
+        score = 0;
+    }
+    if score > 100 {
+        score = 100;
+    }
+    return score;
+}
+
+// Leitner box review interval in days (box 1..5, clamped).
+fn cat1_leitner_interval(box: Int) -> Int {
+    if box <= 1 { return 1; }
+    if box == 2 { return 2; }
+    if box == 3 { return 4; }
+    if box == 4 { return 7; }
+    return 15;
+}
+
+fn cat1_mastery_percent(correct: Int, attempts: Int) -> Int {
+    if attempts <= 0 {
+        return 0;
+    }
+    return toInt(toFloat(correct) * 100.0 / toFloat(attempts) + 0.5);
+}
+
+// Score x100 with negative marking: penalty_x100 is the penalty
+// per wrong answer in hundredths of a mark (25 = 0.25).
+fn cat1_negative_marking_x100(correct: Int, wrong: Int, marks_each: Int, penalty_x100: Int) -> Int {
+    return correct * marks_each * 100 - wrong * penalty_x100;
+}
+
+fn cat1_course_progress_percent(done_lessons: Int, total_lessons: Int) -> Int {
+    if total_lessons <= 0 {
+        return 0;
+    }
+    var pct = done_lessons * 100 / total_lessons;
+    if pct > 100 {
+        pct = 100;
+    }
+    return pct;
+}
+
+// Reading time in whole minutes, rounded up.
+fn cat1_reading_minutes(words: Int, words_per_minute: Int) -> Int {
+    if words <= 0 || words_per_minute <= 0 {
+        return 0;
+    }
+    return (words + words_per_minute - 1) / words_per_minute;
+}
+
+fn cat1_certificate_eligible(progress_pct: Int, quiz_pct: Int, min_progress: Int, min_quiz: Int) -> Bool {
+    return progress_pct >= min_progress && quiz_pct >= min_quiz;
+}
+
+// Macro grams from a calorie budget (protein/carbs 4 kcal/g,
+// fat 9 kcal/g), rounded.
+fn cat1_protein_grams(calories: Int, pct: Int) -> Int {
+    return toInt(toFloat(calories * pct) / 100.0 / 4.0 + 0.5);
+}
+
+fn cat1_carbs_grams(calories: Int, pct: Int) -> Int {
+    return toInt(toFloat(calories * pct) / 100.0 / 4.0 + 0.5);
+}
+
+fn cat1_fat_grams(calories: Int, pct: Int) -> Int {
+    return toInt(toFloat(calories * pct) / 100.0 / 9.0 + 0.5);
+}
+
+// Daily calorie goal for losing weekly_loss_kg_x10/10 kg per
+// week (7700 kcal per kg), never below 1200.
+fn cat1_calorie_goal(tdee: Float, weekly_loss_kg_x10: Int) -> Int {
+    let deficit = toFloat(weekly_loss_kg_x10) / 10.0 * 7700.0 / 7.0;
+    var goal = toInt(tdee - deficit + 0.5);
+    if goal < 1200 {
+        goal = 1200;
+    }
+    return goal;
+}
+
+// Healthy weight range (kg) for a height: BMI 18.5..24.9.
+fn cat1_ideal_weight_range(height_m: Float) -> (Float, Float) {
+    let h2 = height_m * height_m;
+    return (18.5 * h2, 24.9 * h2);
+}
+
+// Full 90-minute sleep cycles in a night.
+fn cat1_sleep_cycles(minutes: Int) -> Int {
+    if minutes <= 0 {
+        return 0;
+    }
+    return minutes / 90;
+}
+
+// Accumulated sleep debt vs a nightly target.
+fn cat1_sleep_debt_minutes(target_minutes: Int, actual_nights: &List<Int>) -> Int {
+    var debt = 0;
+    var i = 0;
+    while i < actual_nights.len() {
+        if actual_nights[i] < target_minutes {
+            debt = debt + (target_minutes - actual_nights[i]);
+        }
+        i = i + 1;
+    }
+    return debt;
+}
+
+// VO2max estimate from the 12-minute Cooper test (metres).
+fn cat1_vo2max_cooper(distance_m: Int) -> Float {
+    return (toFloat(distance_m) - 504.9) / 44.73;
+}
+
+// Acute:chronic workload ratio and its risk band.
+fn cat1_acwr(acute_load: Float, chronic_load: Float) -> Float {
+    if chronic_load <= 0.0 {
+        return 0.0;
+    }
+    return acute_load / chronic_load;
+}
+
+fn cat1_acwr_band(ratio: Float) -> String {
+    if ratio < 0.8 { return "low"; }
+    if ratio <= 1.3 { return "optimal"; }
+    if ratio <= 1.5 { return "caution"; }
+    return "high";
+}
+
+// Progressive overload: add increment when target reps are hit.
+fn cat1_next_weight(current_kg: Float, reps_done: Int, target_reps: Int, increment_kg: Float) -> Float {
+    if reps_done >= target_reps {
+        return current_kg + increment_kg;
+    }
+    return current_kg;
+}
+
+// Approx percent of 1RM for a rep count (Epley inverse).
+fn cat1_percent_of_1rm(reps: Int) -> Int {
+    if reps <= 0 {
+        return 0;
+    }
+    if reps == 1 {
+        return 100;
+    }
+    return toInt(100.0 / (1.0 + toFloat(reps) / 30.0) + 0.5);
+}
+
+// Rest guidance in seconds by intensity percent of 1RM.
+fn cat1_rest_seconds(intensity_pct: Int) -> Int {
+    if intensity_pct >= 85 { return 180; }
+    if intensity_pct >= 65 { return 90; }
+    return 60;
+}
