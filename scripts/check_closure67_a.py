@@ -191,6 +191,15 @@ fn main() -> Int {
     println(to_string((g)(pick)));
     return 0; }
 """, "2\n3\n4\n"),
+    ("derive_ord_hash", """@derive(Ord, Hash, Eq)
+struct S { n: Int }
+fn main() -> Int {
+    let a = S { n: 1 };
+    let b = S { n: 2 };
+    println(to_string(a.cmp(&b)));
+    println(to_string(a.hash() == a.hash()));
+    return 0; }
+""", "-1\ntrue\n"),
     ("must_use_nontracking", """@must_use fn make() -> Int { return 1; }
 fn main() -> Int {
     let (a, b) = (make(), 2);
@@ -217,12 +226,9 @@ NEGATIVE_LT = [
      "actor A { fn go(xs: Int...) -> Int"
      " { return xs.len(); } }\n"
      "fn main() -> Int { return 0; }\n", "E205"),
-    ("derive_ord",
-     "@derive(Ord)\nstruct S { n: Int }\n"
-     "fn main() -> Int { return 0; }\n", "E205"),
-    ("derive_hash",
-     "@derive(Hash)\nstruct S { n: Int }\n"
-     "fn main() -> Int { return 0; }\n", "E205"),
+    # @derive(Ord/Hash) were E205 remainders in batch 67;
+    # closure68-a implemented them, so they are positive
+    # parity cases above now, not negatives.
     ("fn_param_pattern",
      "fn add((a, b): (Int, Int)) -> Int"
      " { return a + b; }\n"

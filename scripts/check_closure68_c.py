@@ -80,8 +80,8 @@ def main():
           and "closure68-c" in anim
           and "closure68-c" in a11y,
           "marker closure68-c")
-    check(len(list((ROOT / "std").glob("*.yev"))) == 118,
-          "still 118 std units")
+    check(len(list((ROOT / "std").glob("*.yev"))) == 162,
+          "162 std units (44 added after closure69)")
     check(YEVC.exists(), f"yevc missing at {YEVC}")
 
     probe = r'''

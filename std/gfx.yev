@@ -230,6 +230,65 @@ fn gfx_lerp_color(c1: Int, c2: Int, t: Int) -> Int {
                    gfx_lerp_byte(gfx_blue_of(c1), gfx_blue_of(c2),
                                  tt));
 }
+// Exact-fraction colour interpolation (closure66-c): the
+// row/column gradients below rounded row/(h-1) to
+// per-mille and then derived the channel from that, a
+// double rounding -- a 7-row black-to-white gradient read
+// 212 at row 5 against the exact 212.5 -> 213, the same
+// defect closure65-c fixed in gradient stops. num/den is
+// the exact fraction, rounded once per channel; the
+// dithered twin dithers the exact fractional part.
+fn gfx_lerp_color_frac(c1: Int, c2: Int, num: Int,
+                       den: Int) -> Int {
+    if den <= 0 || num <= 0 {
+        return c1 & 16777215;
+    }
+    if num >= den {
+        return c2 & 16777215;
+    }
+    return gfx_rgb(
+        gfx_clamp_byte(gfx_red_of(c1) + gfx_round_div(
+            (gfx_red_of(c2) - gfx_red_of(c1)) * num, den)),
+        gfx_clamp_byte(gfx_green_of(c1) + gfx_round_div(
+            (gfx_green_of(c2) - gfx_green_of(c1)) * num, den)),
+        gfx_clamp_byte(gfx_blue_of(c1) + gfx_round_div(
+            (gfx_blue_of(c2) - gfx_blue_of(c1)) * num, den)));
+}
+fn gfx_lerp_byte_dithered_frac(a: Int, b: Int, num: Int,
+                               den: Int, x: Int,
+                               y: Int) -> Int {
+    if den <= 0 || num <= 0 {
+        return gfx_clamp_byte(a);
+    }
+    if num >= den {
+        return gfx_clamp_byte(b);
+    }
+    // Exact value is (a*den + (b-a)*num) / den; floor it
+    // (numerator is non-negative for byte channels) and
+    // dither the fractional part over the Bayer cell, as
+    // gfx_lerp_byte_dithered does for per-mille t.
+    let total = a * den + (b - a) * num;
+    var base = total / den;
+    let frac = total - base * den;
+    if frac * 32 > (gfx_dither_bayer4(x, y) * 2 + 1) * den {
+        base = base + 1;
+    }
+    return gfx_clamp_byte(base);
+}
+fn gfx_lerp_color_dithered_frac(c1: Int, c2: Int, num: Int,
+                                den: Int, x: Int,
+                                y: Int) -> Int {
+    return gfx_rgb(
+        gfx_lerp_byte_dithered_frac(gfx_red_of(c1),
+                                    gfx_red_of(c2), num, den,
+                                    x, y),
+        gfx_lerp_byte_dithered_frac(gfx_green_of(c1),
+                                    gfx_green_of(c2), num, den,
+                                    x, y),
+        gfx_lerp_byte_dithered_frac(gfx_blue_of(c1),
+                                    gfx_blue_of(c2), num, den,
+                                    x, y));
+}
 // Lighten (amount > 0, toward white) or darken (amount < 0, toward
 // black) by amount per-mille, clamped to -1000..1000. Used for
 // hover/pressed/disabled widget shades in std/ui.yev.
@@ -789,10 +848,15 @@ impl GfxCanvas {
             x_hi = self.w - dx;
         }
         while y < y_end {
-            let sy = y * src.h / dh;
+            // Centre sampling (closure66-c), like
+            // drawImage/blit_scaled_smooth: corner
+            // sampling picked texel 0 of a 3-texel strip
+            // drawn 1px wide instead of its centre, and
+            // 0/1 instead of 0/2 drawn 2px wide.
+            let sy = (2 * y + 1) * src.h / (2 * dh);
             var x = x_lo;
             while x < x_hi {
-                let sx = x * src.w / dw;
+                let sx = (2 * x + 1) * src.w / (2 * dw);
                 let c = src.pixels[sy * src.w + sx];
                 if c != transparent {
                     self.set_pixel(dx + x, dy + y, c);
@@ -818,11 +882,9 @@ impl GfxCanvas {
             row_end = self.h - y;
         }
         while row < row_end {
-            var t = 0;
-            if h > 1 {
-                t = gfx_round_div(row * 1000, h - 1);
-            }
-            self.fill_rect(x, y + row, w, 1, gfx_lerp_color(c1, c2, t));
+            self.fill_rect(x, y + row, w, 1,
+                           gfx_lerp_color_frac(c1, c2, row,
+                                               h - 1));
             row = row + 1;
         }
     }
@@ -840,11 +902,9 @@ impl GfxCanvas {
             col_end = self.w - x;
         }
         while col < col_end {
-            var t = 0;
-            if w > 1 {
-                t = gfx_round_div(col * 1000, w - 1);
-            }
-            self.fill_rect(x + col, y, 1, h, gfx_lerp_color(c1, c2, t));
+            self.fill_rect(x + col, y, 1, h,
+                           gfx_lerp_color_frac(c1, c2, col,
+                                               w - 1));
             col = col + 1;
         }
     }
@@ -876,15 +936,11 @@ impl GfxCanvas {
             col_end = self.w - x;
         }
         while row < row_end {
-            var t = 0;
-            if h > 1 {
-                t = gfx_round_div(row * 1000, h - 1);
-            }
             var col = col_lo;
             while col < col_end {
                 self.pixels[(y + row) * self.w + x + col]
-                    = gfx_lerp_color_dithered(c1, c2, t, x + col,
-                                              y + row);
+                    = gfx_lerp_color_dithered_frac(
+                        c1, c2, row, h - 1, x + col, y + row);
                 col = col + 1;
             }
             row = row + 1;
@@ -913,15 +969,11 @@ impl GfxCanvas {
             row_end = self.h - y;
         }
         while col < col_end {
-            var t = 0;
-            if w > 1 {
-                t = gfx_round_div(col * 1000, w - 1);
-            }
             var row = row_lo;
             while row < row_end {
                 self.pixels[(y + row) * self.w + x + col]
-                    = gfx_lerp_color_dithered(c1, c2, t, x + col,
-                                              y + row);
+                    = gfx_lerp_color_dithered_frac(
+                        c1, c2, row, h - 1, x + col, y + row);
                 row = row + 1;
             }
             col = col + 1;
@@ -1628,7 +1680,13 @@ fn gfx_arabic_joining(cp: Int) -> Int {
         // broke joining between dual letters; U+08E2 is
         // the exception (non-joining, bidi AN, prepend).
         || (cp >= 2250 && cp <= 2273)
-        || (cp >= 2275 && cp <= 2303) {
+        || (cp >= 2275 && cp <= 2303)
+        // Arabic Extended-C marks U+10EFD..U+10EFF
+        // (closure67-c): the block was absent, so the
+        // mark broke joining (beh either side shaped
+        // isolated), classed strong R, split from its
+        // cluster and charged a '?' advance.
+        || (cp >= 69373 && cp <= 69375) {
         return GFX_AR_JOIN_TRANSPARENT;
     }
     // Arabic Supplement and Extended-A letters
@@ -2663,6 +2721,70 @@ fn gfx_color_to_hsv(c: &GfxColor) -> (Int, Int, Int) {
 // magenta, which is what gradient/palette code expects.
 // Achromatic endpoints borrow the other end's hue so a
 // grey->red ramp does not swing through unrelated hues.
+// Exact HSL coordinates (closure68-c): interpolating the
+// per-mille-rounded (h, s, l) of gfx_color_to_hsl put
+// ~23% of sampled midpoints a full LSB off the exact HSL
+// interpolation -- rgb(194,107,48) -> rgb(249,14,199) at
+// t=443 read green 31 against the exact 30, the same
+// double rounding closure67-c fixed for OKLab. Carry the
+// exact coordinates (hue degrees, s, l as doubles, as
+// anim_lerp_color_oklab does) and round only the final
+// channel; the 1e-9 epsilon keeps an exact .5 channel
+// rounding up instead of depending on the last bit of
+// the double. gfx_color_to_hsl keeps its rounded
+// reporting values.
+fn gfx_hsl_exact(c: Int) -> (Float, Float, Float) {
+    let r = gfx_red_of(c);
+    let g = gfx_green_of(c);
+    let b = gfx_blue_of(c);
+    var mx = r;
+    if g > mx {
+        mx = g;
+    }
+    if b > mx {
+        mx = b;
+    }
+    var mn = r;
+    if g < mn {
+        mn = g;
+    }
+    if b < mn {
+        mn = b;
+    }
+    let sum = toFloat(mx + mn);
+    let l = sum / 510.0;
+    let d = mx - mn;
+    if d == 0 {
+        return (0.0, 0.0, l);
+    }
+    let s = if sum <= 255.0 {
+        toFloat(d) / sum
+    } else {
+        toFloat(d) / (510.0 - sum)
+    };
+    var h = 0.0;
+    if mx == r {
+        h = 60.0 * toFloat(g - b) / toFloat(d);
+        if h < 0.0 {
+            h = h + 360.0;
+        }
+    } else if mx == g {
+        h = 120.0 + 60.0 * toFloat(b - r) / toFloat(d);
+    } else {
+        h = 240.0 + 60.0 * toFloat(r - g) / toFloat(d);
+    }
+    return (h, s, l);
+}
+fn gfx_hsl_channel_byte(v: Float) -> Int {
+    var x = v * 255.0 + 0.500000001;
+    if x < 0.0 {
+        x = 0.0;
+    }
+    if x > 255.0 {
+        x = 255.0;
+    }
+    return toInt(x);
+}
 fn gfx_lerp_color_hsl(c1: Int, c2: Int, t: Int) -> Int {
     var tt = t;
     if tt < 0 {
@@ -2671,27 +2793,71 @@ fn gfx_lerp_color_hsl(c1: Int, c2: Int, t: Int) -> Int {
     if tt > 1000 {
         tt = 1000;
     }
-    let a = gfx_color_to_hsl(&gfx_color_from_packed(c1, 255));
-    let b = gfx_color_to_hsl(&gfx_color_from_packed(c2, 255));
+    if tt == 0 {
+        return c1 & 16777215;
+    }
+    if tt == 1000 {
+        return c2 & 16777215;
+    }
+    let a = gfx_hsl_exact(c1);
+    let b = gfx_hsl_exact(c2);
     var h1 = a.0;
     var h2 = b.0;
-    if a.1 == 0 {
+    if a.1 == 0.0 {
         h1 = h2;
     }
-    if b.1 == 0 {
+    if b.1 == 0.0 {
         h2 = h1;
     }
     var dh = h2 - h1;
-    if dh > 180000 {
-        dh = dh - 360000;
+    if dh > 180.0 {
+        dh = dh - 360.0;
     }
-    if dh < 0 - 180000 {
-        dh = dh + 360000;
+    if dh < 0.0 - 180.0 {
+        dh = dh + 360.0;
     }
-    let h = h1 + gfx_round_div(dh * tt, 1000);
-    let s = a.1 + gfx_round_div((b.1 - a.1) * tt, 1000);
-    let l = a.2 + gfx_round_div((b.2 - a.2) * tt, 1000);
-    return gfx_color_packed(&gfx_color_hsl(h, s, l));
+    let frac = toFloat(tt) / 1000.0;
+    var h = h1 + dh * frac;
+    if h >= 360.0 {
+        h = h - 360.0;
+    }
+    if h < 0.0 {
+        h = h + 360.0;
+    }
+    let s = a.1 + (b.1 - a.1) * frac;
+    let l = a.2 + (b.2 - a.2) * frac;
+    var q = 2.0 * l - 1.0;
+    if q < 0.0 {
+        q = 0.0 - q;
+    }
+    let chroma = (1.0 - q) * s;
+    var sector = toInt(h / 60.0);
+    if sector < 0 {
+        sector = 0;
+    }
+    if sector > 5 {
+        sector = 5;
+    }
+    var f = h / 60.0 - toFloat(sector);
+    if sector % 2 == 1 {
+        f = 1.0 - f;
+    }
+    let hi = gfx_hsl_channel_byte(l + chroma / 2.0);
+    let lo = gfx_hsl_channel_byte(l - chroma / 2.0);
+    let mid = gfx_hsl_channel_byte(
+        l - chroma / 2.0 + chroma * f);
+    if sector == 0 {
+        return gfx_rgb(hi, mid, lo);
+    } else if sector == 1 {
+        return gfx_rgb(mid, hi, lo);
+    } else if sector == 2 {
+        return gfx_rgb(lo, hi, mid);
+    } else if sector == 3 {
+        return gfx_rgb(lo, mid, hi);
+    } else if sector == 4 {
+        return gfx_rgb(mid, lo, hi);
+    }
+    return gfx_rgb(hi, lo, mid);
 }
 
 // --- Transform (catalog type): 2D affine, per-mille matrix ---
@@ -3534,8 +3700,14 @@ fn gfx_draw_line_aa(canvas: &mut GfxCanvas, x0: Int, y0: Int,
         // high with the fraction flipped.
         let y_base = gfx_floor_div_mille(intery);
         let frac = intery - y_base * 1000;
-        let cover_hi = frac * 255 / 1000;
-        let cover_lo = 255 - cover_hi;
+        // Each coverage rounds to nearest (closure66-c):
+        // truncating cover_hi and giving cover_lo the
+        // remainder biased the pair -- at frac 500 the
+        // two half-covered pixels read alpha 128/127
+        // (red 127/128 on white) where both are exactly
+        // half covered and round to 128.
+        let cover_hi = (frac * 255 + 500) / 1000;
+        let cover_lo = ((1000 - frac) * 255 + 500) / 1000;
         if steep {
             canvas.blend_pixel(y_base, x, color, cover_lo);
             canvas.blend_pixel(y_base + 1, x, color, cover_hi);
@@ -4900,7 +5072,16 @@ fn gfx_blit_scaled_smooth(canvas: &mut GfxCanvas, src: &GfxCanvas,
                         let c = src.pixels[
                             (yw.0 + j) * src.w + xw.0 + i2];
                         if c != transparent {
-                            let wgt = xw.1[i2] * yw.1[j] / 1000;
+                            // Full weight product (closure66-c):
+                            // dividing by 1e6 truncated each
+                            // texel weight (the box/bilinear
+                            // branches below divided by 1000
+                            // the same way), so an 8x13 -> 7x9
+                            // downscale read 122 where the
+                            // exact area average is 123. The
+                            // final division renormalises by
+                            // wsum, so the scale is free.
+                            let wgt = xw.1[i2] * yw.1[j];
                             rsum = rsum + gfx_red_of(c) * wgt;
                             gsum = gsum + gfx_green_of(c) * wgt;
                             bsum = bsum + gfx_blue_of(c) * wgt;
@@ -4928,7 +5109,7 @@ fn gfx_blit_scaled_smooth(canvas: &mut GfxCanvas, src: &GfxCanvas,
                         if wx < 0 { wx = 0; }
                         let c = src.pixels[sy * src.w + sx];
                         if c != transparent {
-                            let wgt = wx * wy / 1000;
+                            let wgt = wx * wy;
                             rsum = rsum + gfx_red_of(c) * wgt;
                             gsum = gsum + gfx_green_of(c) * wgt;
                             bsum = bsum + gfx_blue_of(c) * wgt;
@@ -4962,7 +5143,7 @@ fn gfx_blit_scaled_smooth(canvas: &mut GfxCanvas, src: &GfxCanvas,
                         let wy = if j == 0 { 1000 - ty } else { ty };
                         let c = src.pixels[sy * src.w + sx];
                         if c != transparent {
-                            let wgt = wx * wy / 1000;
+                            let wgt = wx * wy;
                             rsum = rsum + gfx_red_of(c) * wgt;
                             gsum = gsum + gfx_green_of(c) * wgt;
                             bsum = bsum + gfx_blue_of(c) * wgt;
@@ -4989,7 +5170,11 @@ fn gfx_blit_scaled_smooth(canvas: &mut GfxCanvas, src: &GfxCanvas,
 // optional gradient easing below.
 fn gfx_smoothstep_mille(t: Int) -> Int {
     let tt = gfx_clamp_int(t, 0, 1000);
-    return tt * tt * (3000 - 2 * tt) / 1000000;
+    // Rounded to nearest per-mille (closure65-c): the
+    // truncating division read 258 at t=333 against the
+    // exact 258.81, biasing every shadow falloff and
+    // eased gradient segment dark by up to a per-mille.
+    return (tt * tt * (3000 - 2 * tt) + 500000) / 1000000;
 }
 // Soft drop shadow of a rounded rect (closure48-a; previously the
 // UI could only stamp a hard offset copy at fixed alpha). The
@@ -5075,12 +5260,23 @@ fn gfx_shadow_impl(canvas: &mut GfxCanvas, x: Int,
             let sd = gfx_rounded_rect_sd_mille(xx, yy, sx, sy, w, h,
                                                r_mille);
             if sd < half {
-                var fall = 1000;
+                // Exact falloff (closure67-c): the
+                // per-mille smoothstep was rounded first
+                // and the alpha derived from it, a double
+                // rounding -- a blur-4 shadow corner pixel
+                // read red 233 against the exact 232.
+                // With t = n/d the smoothstep is
+                // n*n*(3d-2n)/d^3; alpha rounds once.
+                // blur is clamped to 256, so d <= 257000
+                // and a*n*n*(3d-2n) stays inside Int64.
+                var eff = a;
                 if sd > 0 - half {
-                    fall = gfx_smoothstep_mille(
-                        (half - sd) * 1000 / (2 * half));
+                    let n = half - sd;
+                    let d = 2 * half;
+                    eff = gfx_round_div(
+                        a * n * n * (3 * d - 2 * n),
+                        d * d * d);
                 }
-                let eff = (a * fall + 500) / 1000;
                 if eff > 0 {
                     canvas.blend_pixel(xx, yy, color, eff);
                 }
@@ -5228,34 +5424,61 @@ fn gfx_gradient_sample_eased(g: &GfxGradient, t_mille: Int,
             if p1 == p0 {
                 return (g.stops[i + 4], g.stops[i + 5]);
             }
-            var local = gfx_round_div((t - p0) * 1000, p1 - p0);
+            // Exact local fraction (closure65-c): rounding
+            // it to per-mille first shifted narrow segments
+            // by a full LSB -- stops 6 per-mille apart,
+            // white to black, sampled at t=1 read 212
+            // against the exact 212.5 -> 213, because the
+            // local fraction 1/6 rounded to 167 per-mille.
+            // The plain sample carries the exact
+            // (t-p0)/(p1-p0) weights; the eased sample
+            // still goes through per-mille smoothstep,
+            // which is its definition.
+            var w0 = p1 - t;
+            var w1 = t - p0;
+            var wsum = p1 - p0;
             if smooth {
-                local = gfx_smoothstep_mille(local);
+                // Exact smoothstep weights (closure67-c):
+                // rounding the local fraction to per-mille,
+                // then the smoothstep to per-mille, then
+                // the channel was a triple rounding -- a
+                // 16-per-mille black-to-white segment
+                // sampled at 13 read 232 against the exact
+                // smoothstep(13/16) channel 231. With
+                // f = n/d the eased weight is
+                // n*n*(3d-2n)/d^3, carried whole; the
+                // divisions below renormalise by wsum.
+                let n = w1;
+                let d = wsum;
+                w1 = n * n * (3 * d - 2 * n);
+                wsum = d * d * d;
+                w0 = wsum - w1;
             }
             let a0 = g.stops[i + 2];
             let a1 = g.stops[i + 5];
-            let alpha = gfx_lerp_byte(a0, a1, local);
+            let alpha = gfx_round_div(a0 * w0 + a1 * w1,
+                                      wsum);
             if alpha == 0 {
                 return (GFX_BLACK, 0);
             }
-            // Premultiplied numerator / alpha denominator; the
-            // denominator is alpha x 1000 before rounding, so the
-            // quotient is the straight colour directly.
-            let den = a0 * (1000 - local) + a1 * local;
+            // Premultiplied numerator / alpha denominator,
+            // so the quotient is the straight colour
+            // directly, rounded once.
+            let den = a0 * w0 + a1 * w1;
             if den == 0 {
                 return (GFX_BLACK, 0);
             }
             let c0 = g.stops[i + 1];
             let c1 = g.stops[i + 4];
             let r = gfx_round_div(
-                gfx_red_of(c0) * a0 * (1000 - local)
-                    + gfx_red_of(c1) * a1 * local, den);
+                gfx_red_of(c0) * a0 * w0
+                    + gfx_red_of(c1) * a1 * w1, den);
             let gg = gfx_round_div(
-                gfx_green_of(c0) * a0 * (1000 - local)
-                    + gfx_green_of(c1) * a1 * local, den);
+                gfx_green_of(c0) * a0 * w0
+                    + gfx_green_of(c1) * a1 * w1, den);
             let b = gfx_round_div(
-                gfx_blue_of(c0) * a0 * (1000 - local)
-                    + gfx_blue_of(c1) * a1 * local, den);
+                gfx_blue_of(c0) * a0 * w0
+                    + gfx_blue_of(c1) * a1 * w1, den);
             return (gfx_rgb(r, gg, b), alpha);
         }
         i = i + 3;
@@ -5785,7 +6008,7 @@ fn gfx_bitmap_sample(b: &GfxBitmap, u_mille: Int, v_mille: Int,
     return (b.canvas.pixels[y * w + x], b.alphas[y * w + x]);
 }
 // Resampling weights for one destination pixel (closure50-c):
-// returns (first_source_index, weights_per_mille). The kernel
+// returns (first_source_index, weights_per_million). The kernel
 // is a tent whose radius grows with the downscale factor, so
 // shrinking averages the covered texels (box-like area
 // weighting at integer ratios) instead of point-sampling --
@@ -5798,13 +6021,24 @@ fn gfx_resample_weights(i: Int, dw: Int, sw: Int) -> (Int, List<Int>) {
     if sw > dw {
         // Downscale: exact area (box) weights -- the overlap
         // of the destination footprint [i*sw/dw, (i+1)*sw/dw)
-        // with each source texel, in milli-texels. A tent
-        // kernel here still aliased a checkerboard (130
-        // instead of the true area average 128).
-        let lo = i * sw * 1000 / dw;
-        let hi = (i + 1) * sw * 1000 / dw;
-        var first = lo / 1000;
-        var last = (hi - 1) / 1000;
+        // with each source texel. Overlaps are counted in
+        // 1/dw-texel units (overlap * dw), so the footprint
+        // edges are exact rationals, not milli-texels
+        // truncated toward zero. A tent kernel here still
+        // aliased a checkerboard (130 instead of the true
+        // area average 128).
+        // Weights are per-million, not per-mille
+        // (closure65-c): normalising to per-mille rounded
+        // every weight to 0 once a footprint covered more
+        // than ~2000 texels, so a 3000x1 black bitmap drawn
+        // at 1x1 (a photo thumbnail) painted nothing at all
+        // -- the white background showed through where the
+        // exact area average is black, and a half-black /
+        // half-white strip read 255 instead of 128.
+        // Callers divide by the actual weight sum, so the
+        // scale is theirs to ignore.
+        var first = i * sw / dw;
+        var last = ((i + 1) * sw - 1) / dw;
         if first < 0 {
             first = 0;
         }
@@ -5815,29 +6049,43 @@ fn gfx_resample_weights(i: Int, dw: Int, sw: Int) -> (Int, List<Int>) {
         var total = 0;
         var j = first;
         while j <= last {
-            let overlap = gfx_min_int(hi, (j + 1) * 1000)
-                - gfx_max_int(lo, j * 1000);
+            let overlap = gfx_min_int((j + 1) * dw,
+                                      (i + 1) * sw)
+                - gfx_max_int(j * dw, i * sw);
             let wgt = gfx_max_int(overlap, 0);
             weights.push(wgt);
             total = total + wgt;
             j = j + 1;
         }
         if total <= 0 {
-            return (gfx_clamp_int(first, 0, sw - 1), [1000]);
+            return (gfx_clamp_int(first, 0, sw - 1),
+                    [1000000]);
         }
         var k = 0;
         while k < weights.len() {
-            weights[k] = (weights[k] * 1000 + total / 2) / total;
+            weights[k] = gfx_div_round(weights[k] * 1000000,
+                                       total);
             k = k + 1;
         }
         return (first, weights);
     }
     // Upscale/same size: bilinear tent, radius one texel.
-    // Centre in milli-texels (texel-centre coordinates).
-    let centre = (2 * i + 1) * sw * 500 / dw - 500;
-    let radius = 1000;
-    var first = gfx_floor_div(centre - radius, 1000);
-    var last = gfx_floor_div(centre + radius, 1000);
+    // Exact centre weights (closure67-c): the centre was
+    // floored to milli-texels before the tent weights
+    // were derived, shifting every weight by up to a
+    // milli-texel -- a 2-texel strip drawn 37px wide
+    // read 8 at pixel 13 against the exact tent average
+    // 8.5 -> 9. The centre is the exact fraction
+    // ((2i+1)*sw - dw) / (2*dw) in texel-centre
+    // coordinates, so the tent weight of texel j is
+    // proportional to 2*dw - |2*dw*j - ((2i+1)*sw - dw)|,
+    // carried whole; callers renormalise by the sum.
+    let centre_num = (2 * i + 1) * sw - dw;
+    let centre_den = 2 * dw;
+    var first = gfx_floor_div(centre_num - centre_den,
+                              centre_den);
+    var last = gfx_floor_div(centre_num + centre_den,
+                             centre_den);
     if first < 0 {
         first = 0;
     }
@@ -5848,11 +6096,11 @@ fn gfx_resample_weights(i: Int, dw: Int, sw: Int) -> (Int, List<Int>) {
     var total = 0;
     var j = first;
     while j <= last {
-        var d = j * 1000 - centre;
+        var d = j * centre_den - centre_num;
         if d < 0 {
             d = 0 - d;
         }
-        var wgt = radius - d;
+        var wgt = centre_den - d;
         if wgt < 0 {
             wgt = 0;
         }
@@ -5862,12 +6110,13 @@ fn gfx_resample_weights(i: Int, dw: Int, sw: Int) -> (Int, List<Int>) {
     }
     if total <= 0 {
         let near = gfx_clamp_int(
-            gfx_div_round(centre, 1000), 0, sw - 1);
-        return (near, [1000]);
+            gfx_div_round(centre_num, centre_den), 0, sw - 1);
+        return (near, [1000000]);
     }
     var k = 0;
     while k < weights.len() {
-        weights[k] = (weights[k] * 1000 + total / 2) / total;
+        weights[k] = gfx_div_round(weights[k] * 1000000,
+                                   total);
         k = k + 1;
     }
     return (first, weights);
@@ -5936,8 +6185,9 @@ fn drawImage(canvas: &mut GfxCanvas, bitmap: &GfxBitmap, dx: Int,
                     }
                     j = j + 1;
                 }
-                // Weights are per-mille per axis but rounding
-                // can make an axis sum to 999 or 1001
+                // Weights are per-million per axis but
+                // rounding can make an axis sum to 999999
+                // or 1000001
                 // (closure56-c): dividing by a fixed 1e6 made
                 // an opaque 3x3 drawn at 1x1 blend at alpha
                 // 254, leaving 0x010101 over white. Divide by
@@ -6261,6 +6511,20 @@ fn gfx_isqrt_round(n: Int) -> Int {
     }
     return r;
 }
+// Round(sqrt(n / d)) exactly, half up (closure65-c): the
+// gamma blends rounded the squared average to an integer
+// first and then rounded its root, a double rounding
+// that read 0 where the exact root is 0.71 -- black at
+// alpha 128 over a 1/255 grey vanished instead of
+// rounding to 1, and ~1.3% of the blend grid was a full
+// LSB off. floor(2*sqrt(n/d)) decides the rounding with
+// no intermediate approximation.
+fn gfx_isqrt_round_div(n: Int, d: Int) -> Int {
+    if n <= 0 || d <= 0 {
+        return 0;
+    }
+    return (gfx_isqrt(4 * n / d) + 1) / 2;
+}
 // Alpha-blend in approximate linear light (gamma 2.0: square,
 // blend, square-root back) instead of gamma-encoded sRGB values.
 // Half white over black is ~180 here, not 128 -- the physically
@@ -6275,12 +6539,15 @@ fn gfx_blend_gamma2(dst: Int, src: Int, alpha: Int) -> Int {
         return src & 16777215;
     }
     let inv = 255 - a;
-    let r = gfx_isqrt_round((gfx_red_of(src) * gfx_red_of(src) * a
-        + gfx_red_of(dst) * gfx_red_of(dst) * inv + 127) / 255);
-    let g = gfx_isqrt_round((gfx_green_of(src) * gfx_green_of(src) * a
-        + gfx_green_of(dst) * gfx_green_of(dst) * inv + 127) / 255);
-    let b = gfx_isqrt_round((gfx_blue_of(src) * gfx_blue_of(src) * a
-        + gfx_blue_of(dst) * gfx_blue_of(dst) * inv + 127) / 255);
+    let r = gfx_isqrt_round_div(
+        gfx_red_of(src) * gfx_red_of(src) * a
+            + gfx_red_of(dst) * gfx_red_of(dst) * inv, 255);
+    let g = gfx_isqrt_round_div(
+        gfx_green_of(src) * gfx_green_of(src) * a
+            + gfx_green_of(dst) * gfx_green_of(dst) * inv, 255);
+    let b = gfx_isqrt_round_div(
+        gfx_blue_of(src) * gfx_blue_of(src) * a
+            + gfx_blue_of(dst) * gfx_blue_of(dst) * inv, 255);
     return gfx_rgb(r, g, b);
 }
 // gfx_lerp_color in the same approximate linear light.
@@ -6292,15 +6559,15 @@ fn gfx_lerp_color_gamma2(c1: Int, c2: Int, t: Int) -> Int {
     if tt > 1000 {
         tt = 1000;
     }
-    let r = gfx_isqrt_round((gfx_red_of(c1) * gfx_red_of(c1)
-        * (1000 - tt) + gfx_red_of(c2) * gfx_red_of(c2) * tt
-        + 500) / 1000);
-    let g = gfx_isqrt_round((gfx_green_of(c1) * gfx_green_of(c1)
-        * (1000 - tt) + gfx_green_of(c2) * gfx_green_of(c2) * tt
-        + 500) / 1000);
-    let b = gfx_isqrt_round((gfx_blue_of(c1) * gfx_blue_of(c1)
-        * (1000 - tt) + gfx_blue_of(c2) * gfx_blue_of(c2) * tt
-        + 500) / 1000);
+    let r = gfx_isqrt_round_div(
+        gfx_red_of(c1) * gfx_red_of(c1) * (1000 - tt)
+            + gfx_red_of(c2) * gfx_red_of(c2) * tt, 1000);
+    let g = gfx_isqrt_round_div(
+        gfx_green_of(c1) * gfx_green_of(c1) * (1000 - tt)
+            + gfx_green_of(c2) * gfx_green_of(c2) * tt, 1000);
+    let b = gfx_isqrt_round_div(
+        gfx_blue_of(c1) * gfx_blue_of(c1) * (1000 - tt)
+            + gfx_blue_of(c2) * gfx_blue_of(c2) * tt, 1000);
     return gfx_rgb(r, g, b);
 }
 // One compositing layer: offscreen canvas + placement + opacity +
@@ -6921,8 +7188,17 @@ fn drawCircle(ctx: &mut GfxContext, cx: Int, cy: Int,
                                 + dy * dy * 1000000);
                         fill_cov = gfx_clamp_int(
                             500 - (dist - rx * 1000), 0, 1000);
+                        // Ring centre in milli-pixels
+                        // (closure66-c): rx - t/2 truncated
+                        // for odd t, shifting the ring half
+                        // a pixel outward -- r=10, t=3 read
+                        // full ink at the rim pixel (exact
+                        // coverage 500, alpha 128) and none
+                        // at the inner edge. The clipped
+                        // path below already used sd + t*500.
                         var off = dist
-                            - gfx_max_int(rx - t / 2, 0) * 1000;
+                            - gfx_max_int(rx * 1000 - t * 500,
+                                          0);
                         if off < 0 {
                             off = 0 - off;
                         }
@@ -6989,11 +7265,37 @@ fn drawCircle(ctx: &mut GfxContext, cx: Int, cy: Int,
             // ellipses (1px; thicker strokes stamp rings).
             let t = gfx_max_int(ctx.paint.stroke_width, 1);
             if rx == ry {
-                gfx_draw_arc_aa(&mut ctx.canvas, centre.0,
-                                centre.1,
-                                gfx_max_int(rx - t / 2, 0),
-                                0, 360000, ctx.paint.color,
-                                ctx.paint.alpha, t);
+                // Annulus in milli-pixels (closure66-c),
+                // not gfx_draw_arc_aa at rx - t/2: the
+                // whole-pixel ring centre truncated for
+                // odd t (see the fill+stroke union above).
+                var yy = centre.1 - ry - bound_pad - 1;
+                while yy <= centre.1 + ry + bound_pad + 1 {
+                    var xx = centre.0 - rx - bound_pad - 1;
+                    while xx <= centre.0 + rx + bound_pad + 1 {
+                        let dx = xx - centre.0;
+                        let dy = yy - centre.1;
+                        let dist = gfx_isqrt(
+                            dx * dx * 1000000
+                                + dy * dy * 1000000);
+                        var off = dist
+                            - gfx_max_int(rx * 1000 - t * 500,
+                                          0);
+                        if off < 0 {
+                            off = 0 - off;
+                        }
+                        let cov = gfx_clamp_int(
+                            500 - (off - t * 500), 0, 1000);
+                        if cov > 0 {
+                            ctx.canvas.blend_pixel(
+                                xx, yy, ctx.paint.color,
+                                gfx_cov_alpha(
+                                    cov, ctx.paint.alpha));
+                        }
+                        xx = xx + 1;
+                    }
+                    yy = yy + 1;
+                }
             } else {
                 // One annulus pass (closure57-c): stamping t
                 // 1px rings blended alpha at every overlap,
@@ -17663,16 +17965,109 @@ fn gfx_is_spacing_mark(cp: Int) -> Bool {
             || (cp >= 4199 && cp <= 4205)
             || (cp >= 4227 && cp <= 4228)
             || (cp >= 4231 && cp <= 4236) || cp == 4239
-            || (cp >= 4250 && cp <= 4252)));
+            || (cp >= 4250 && cp <= 4252))
+        // SE-Asian spacing marks (closure66-c), the Mc
+        // twin of the combining table below: Balinese
+        // tedung U+1B35, Limbu/Buginese/Sundanese vowel
+        // signs split from their base cluster and charged
+        // a '?' advance where the Indic Mc signs join.
+        || (cp >= 5909 && cp <= 7415
+            && (cp == 5909 || cp == 5940 || (cp >= 6435 && cp <= 6438)
+                || (cp >= 6441 && cp <= 6443)|| (cp >= 6448 && cp <= 6449)
+                || (cp >= 6451 && cp <= 6456)|| (cp >= 6681 && cp <= 6682)
+                || cp == 6741|| cp == 6743 || cp == 6753
+                || (cp >= 6755 && cp <= 6756)|| (cp >= 6765 && cp <= 6770)
+                || cp == 6916|| cp == 6965 || cp == 6971
+                || (cp >= 6973 && cp <= 6977)|| (cp >= 6979 && cp <= 6980)
+                || cp == 7042|| cp == 7073 || (cp >= 7078 && cp <= 7079)
+                || cp == 7082|| cp == 7143 || (cp >= 7146 && cp <= 7148)
+                || cp == 7150|| (cp >= 7154 && cp <= 7155)
+                || (cp >= 7204 && cp <= 7211)|| (cp >= 7220 && cp <= 7221)
+                || cp == 7393 || cp == 7415))
+        // Remaining Mc spacing marks (closure67-c):
+        // every Mc codepoint the tables above missed
+        // (Devanagari U+093B, Syloti/Saurashtra/Kayah/
+        // Rejang/Javanese/Cham/Tai Viet/Meetei leftovers
+        // and the astral Indic blocks) split from its
+        // base cluster and charged a '?' advance. The
+        // list is the exact Unicode Mc set minus the
+        // ranges above, gated so Latin/Arabic text
+        // never scans it.
+        || (cp >= 2363 && (cp == 2363 || (cp >= 12334 && cp <= 12335)
+            || (cp >= 43043 && cp <= 43044) || cp == 43047
+            || (cp >= 43136 && cp <= 43137) || (cp >= 43188 && cp <= 43203)
+            || (cp >= 43346 && cp <= 43347) || cp == 43395
+            || (cp >= 43444 && cp <= 43445) || (cp >= 43450 && cp <= 43451)
+            || (cp >= 43454 && cp <= 43456) || (cp >= 43567 && cp <= 43568)
+            || (cp >= 43571 && cp <= 43572) || cp == 43597 || cp == 43643
+            || cp == 43645 || cp == 43755 || (cp >= 43758 && cp <= 43759)
+            || cp == 43765 || (cp >= 44003 && cp <= 44004)
+            || (cp >= 44006 && cp <= 44007) || (cp >= 44009 && cp <= 44010)
+            || cp == 44012 || cp == 69632 || cp == 69634 || cp == 69762
+            || (cp >= 69808 && cp <= 69810) || (cp >= 69815 && cp <= 69816)
+            || cp == 69932 || (cp >= 69957 && cp <= 69958) || cp == 70018
+            || (cp >= 70067 && cp <= 70069) || (cp >= 70079 && cp <= 70080)
+            || cp == 70094 || (cp >= 70188 && cp <= 70190)
+            || (cp >= 70194 && cp <= 70195) || cp == 70197
+            || (cp >= 70368 && cp <= 70370) || (cp >= 70402 && cp <= 70403)
+            || (cp >= 70462 && cp <= 70463) || (cp >= 70465 && cp <= 70468)
+            || (cp >= 70471 && cp <= 70472) || (cp >= 70475 && cp <= 70477)
+            || cp == 70487 || (cp >= 70498 && cp <= 70499)
+            || (cp >= 70709 && cp <= 70711) || (cp >= 70720 && cp <= 70721)
+            || cp == 70725 || (cp >= 70832 && cp <= 70834) || cp == 70841
+            || (cp >= 70843 && cp <= 70846) || cp == 70849
+            || (cp >= 71087 && cp <= 71089) || (cp >= 71096 && cp <= 71099)
+            || cp == 71102 || (cp >= 71216 && cp <= 71218)
+            || (cp >= 71227 && cp <= 71228) || cp == 71230 || cp == 71340
+            || (cp >= 71342 && cp <= 71343) || cp == 71350
+            || (cp >= 71456 && cp <= 71457) || cp == 71462
+            || (cp >= 71724 && cp <= 71726) || cp == 71736
+            || (cp >= 71984 && cp <= 71989) || (cp >= 71991 && cp <= 71992)
+            || cp == 71997 || cp == 72000 || cp == 72002
+            || (cp >= 72145 && cp <= 72147) || (cp >= 72156 && cp <= 72159)
+            || cp == 72164 || cp == 72249 || (cp >= 72279 && cp <= 72280)
+            || cp == 72343 || cp == 72751 || cp == 72766 || cp == 72873
+            || cp == 72881 || cp == 72884 || (cp >= 73098 && cp <= 73102)
+            || (cp >= 73107 && cp <= 73108) || cp == 73110
+            || (cp >= 73461 && cp <= 73462) || cp == 73475
+            || (cp >= 73524 && cp <= 73525) || (cp >= 73534 && cp <= 73535)
+            || cp == 73537 || (cp >= 94033 && cp <= 94087)
+            || (cp >= 94192 && cp <= 94193)
+            || (cp >= 119141 && cp <= 119142)
+            || (cp >= 119149 && cp <= 119154))));
 }
 // Virama/coeng signs: the following consonant joins the
 // same cluster (closure54-c: a conjunct split after the
 // virama, leaving half the ligature on the next line).
 fn gfx_is_virama(cp: Int) -> Bool {
+    // Tagalog/Khmer coeng and the Saurashtra/Rejang/
+    // Javanese/Meetei viramas join the list (closure66-c):
+    // a Khmer conjunct cluster ended after the coeng, so
+    // wrap/backspace split the subscript consonant off.
+    // Remaining virama/halanta/killer signs
+    // (closure67-c): Malayalam, Lao, Tibetan halanta,
+    // Myanmar asat, Sundanese and the astral Indic
+    // viramas (Brahmi, Kaithi, Chakma, Sharada, Khojki,
+    // Grantha, Newa, Tirhuta, Siddham, Modi, Takri,
+    // Ahom, Dogra, Dives Akuru, Nandinagari, Zanabazar,
+    // Bhaiksuki, Gondi, Kawi, Kharoshthi) ended the
+    // cluster before the subscript consonant.
     return cp == 2381 || cp == 2509 || cp == 2637 || cp == 2765
         || cp == 2893 || cp == 3021 || cp == 3149 || cp == 3277
         || cp == 3405 || cp == 3530 || cp == 4153 || cp == 6090
-        || cp == 6980;
+        || cp == 6980 || cp == 5908 || cp == 6098
+        || cp == 43204 || cp == 43347 || cp == 43456
+        || cp == 43766 || cp == 3387 || cp == 3388
+        || cp == 3770 || cp == 3972 || cp == 4154
+        || cp == 6099 || cp == 7083 || cp == 68159
+        || cp == 69702 || cp == 69744 || cp == 69817
+        || cp == 69939 || cp == 70080 || cp == 70197
+        || cp == 70378 || cp == 70477 || cp == 70722
+        || cp == 70850 || cp == 71103 || cp == 71231
+        || cp == 71350 || cp == 71467 || cp == 71737
+        || cp == 71997 || cp == 71998 || cp == 72160
+        || cp == 72244 || cp == 72767 || cp == 73028
+        || cp == 73029 || cp == 73111 || cp == 73537;
 }
 // Combining marks (Unicode Mn/Me, the major blocks): they take
 // the direction/level of their base letter (UAX #9 class NSM),
@@ -17717,7 +18112,26 @@ fn gfx_is_combining_mark(cp: Int) -> Bool {
         || (cp >= 6068 && cp <= 6099)
         || (cp >= 2250 && cp <= 2303 && cp != 2274)
         || (cp >= 8400 && cp <= 8447)
+        // Combining Diacritical Marks Extended
+        // (U+1AB0..U+1ACE) and Supplement (U+1DC0..U+1DFF)
+        // (closure65-c): phonetic transcription marks
+        // split from their base letter, read as bidi
+        // neutrals and charged a full '?' advance, where
+        // the main combining block U+0300..U+036F above
+        // already joined its cluster. The astral marks of
+        // the RTL scripts below (Kharoshthi, Manichaean,
+        // Hanifi Rohingya, Yezidi, Sogdian, Adlam) join
+        // theirs the same way.
+        || (cp >= 6832 && cp <= 6862)
+        || (cp >= 7616 && cp <= 7679)
+        || (cp >= 68097 && cp <= 68111)
+        || (cp >= 68325 && cp <= 68326)
+        || (cp >= 68900 && cp <= 68903)
+        || (cp >= 69291 && cp <= 69292)
+        || (cp >= 69446 && cp <= 69456)
+        || (cp >= 125252 && cp <= 125258)
         || (cp >= 65024 && cp <= 65039)
+        || (cp >= 917760 && cp <= 917999)
         || (cp >= 127995 && cp <= 127999)
         || cp == 6980
         // Remaining Mn/Me marks of the Indic, Tibetan and
@@ -17770,7 +18184,146 @@ fn gfx_is_combining_mark(cp: Int) -> Bool {
                 || (cp >= 4190 && cp <= 4192)
                 || (cp >= 4209 && cp <= 4212) || cp == 4226
                 || (cp >= 4229 && cp <= 4230) || cp == 4237
-                || cp == 4253));
+                || cp == 4253))
+        // SE-Asian and related Mn/Me marks (closure66-c):
+        // Tagalog/Hanunoo/Buhid/Tagbanwa, Limbu, Buginese,
+        // Balinese, Sundanese, Lepcha, Vedic and the
+        // A600..ABFF scripts (Syloti, Saurashtra, Kayah,
+        // Rejang, Javanese, Cham, Tai Viet, Meetei) split
+        // from their base, read as bidi neutrals and
+        // charged a '?' advance -- a Balinese vowel sign
+        // U+1B36 measured as a separate letter. Astral
+        // Glagolitic combining letters, Greek musical
+        // marks, Bassa Vah tones and the Toto tone join
+        // theirs too. Range-gated as above.
+        || (cp >= 5906 && cp <= 7417
+            && ((cp >= 5906 && cp <= 5908) || (cp >= 5938 && cp <= 5939)
+                || (cp >= 5970 && cp <= 5971)|| (cp >= 6002 && cp <= 6003)
+                || cp == 6109|| (cp >= 6155 && cp <= 6157) || cp == 6159
+                || (cp >= 6277 && cp <= 6278)|| cp == 6313
+                || (cp >= 6432 && cp <= 6434)|| (cp >= 6439 && cp <= 6440)
+                || cp == 6450|| (cp >= 6457 && cp <= 6459)
+                || (cp >= 6679 && cp <= 6680)|| cp == 6683 || cp == 6742
+                || (cp >= 6744 && cp <= 6750)|| cp == 6752 || cp == 6754
+                || (cp >= 6757 && cp <= 6764)|| (cp >= 6771 && cp <= 6780)
+                || cp == 6783|| (cp >= 6912 && cp <= 6915) || cp == 6964
+                || (cp >= 6966 && cp <= 6970)|| cp == 6972 || cp == 6978
+                || (cp >= 7019 && cp <= 7027)|| (cp >= 7040 && cp <= 7041)
+                || (cp >= 7074 && cp <= 7077)|| (cp >= 7080 && cp <= 7081)
+                || (cp >= 7083 && cp <= 7085)|| cp == 7142
+                || (cp >= 7144 && cp <= 7145)|| cp == 7149
+                || (cp >= 7151 && cp <= 7153)|| (cp >= 7212 && cp <= 7219)
+                || (cp >= 7222 && cp <= 7223)|| (cp >= 7376 && cp <= 7378)
+                || (cp >= 7380 && cp <= 7392)|| (cp >= 7394 && cp <= 7400)
+                || cp == 7405|| cp == 7412 || (cp >= 7416 && cp <= 7417)))
+        || (cp >= 42607 && cp <= 44013
+            && ((cp >= 42607 && cp <= 42610) || (cp >= 42612 && cp <= 42621)
+                || (cp >= 42654 && cp <= 42655)
+                || (cp >= 42736 && cp <= 42737)|| cp == 43010 || cp == 43014
+                || cp == 43019|| (cp >= 43045 && cp <= 43046) || cp == 43052
+                || (cp >= 43204 && cp <= 43205)
+                || (cp >= 43232 && cp <= 43249)|| cp == 43263
+                || (cp >= 43302 && cp <= 43309)
+                || (cp >= 43335 && cp <= 43345)
+                || (cp >= 43392 && cp <= 43394)|| cp == 43443
+                || (cp >= 43446 && cp <= 43449)
+                || (cp >= 43452 && cp <= 43453)|| cp == 43493
+                || (cp >= 43561 && cp <= 43566)
+                || (cp >= 43569 && cp <= 43570)
+                || (cp >= 43573 && cp <= 43574)|| cp == 43587 || cp == 43596
+                || cp == 43644|| cp == 43696 || (cp >= 43698 && cp <= 43700)
+                || (cp >= 43703 && cp <= 43704)
+                || (cp >= 43710 && cp <= 43711)|| cp == 43713
+                || (cp >= 43756 && cp <= 43757)|| cp == 43766 || cp == 44005
+                || cp == 44008|| cp == 44013))
+        || (cp >= 92912 && cp <= 123566
+            && ((cp >= 92912 && cp <= 92916)
+                || (cp >= 119362 && cp <= 119364)
+                || (cp >= 122880 && cp <= 122886)
+                || (cp >= 122888 && cp <= 122904)
+                || (cp >= 122907 && cp <= 122913)
+                || (cp >= 122915 && cp <= 122916)
+                || (cp >= 122918 && cp <= 122922)|| cp == 123566)
+        // Remaining Mn/Me combining marks (closure67-c):
+        // Syriac superscript alaph, NKo dantayalan,
+        // Hebrew varika, Coptic/Cyrillic combining
+        // letters, kana voiced marks, combining half
+        // marks, Ethiopic marks, Kharoshthi/Sogdian
+        // marks, Arabic Extended-C and the astral Indic
+        // blocks split from their base, read as strong
+        // or neutral bidi letters and charged a '?'
+        // advance. The list is the exact Unicode Mn/Me
+        // set minus the ranges above, gated so Latin,
+        // Hebrew and Arabic text never scans it.
+        || (cp >= 1809 && (cp == 1809 || cp == 2045 || (cp >= 2631 && cp <= 2632)
+            || (cp >= 2635 && cp <= 2636) || cp == 2879 || cp == 3008
+            || (cp >= 3134 && cp <= 3136) || (cp >= 3146 && cp <= 3148)
+            || cp == 3263 || cp == 3270 || cp == 3276 || cp == 3540
+            || cp == 3542 || (cp >= 4157 && cp <= 4158)
+            || (cp >= 4957 && cp <= 4959) || (cp >= 11503 && cp <= 11505)
+            || cp == 11647 || (cp >= 11744 && cp <= 11775)
+            || (cp >= 12330 && cp <= 12333) || (cp >= 12441 && cp <= 12442)
+            || cp == 64286 || (cp >= 65056 && cp <= 65071) || cp == 66045
+            || cp == 66272 || (cp >= 66422 && cp <= 66426)
+            || (cp >= 68152 && cp <= 68154) || cp == 68159
+            || (cp >= 69373 && cp <= 69375) || (cp >= 69506 && cp <= 69509)
+            || cp == 69633 || (cp >= 69688 && cp <= 69702) || cp == 69744
+            || (cp >= 69747 && cp <= 69748) || (cp >= 69759 && cp <= 69761)
+            || (cp >= 69811 && cp <= 69814) || (cp >= 69817 && cp <= 69818)
+            || cp == 69826 || (cp >= 69888 && cp <= 69890)
+            || (cp >= 69927 && cp <= 69931) || (cp >= 69933 && cp <= 69940)
+            || cp == 70003 || (cp >= 70016 && cp <= 70017)
+            || (cp >= 70070 && cp <= 70078) || (cp >= 70089 && cp <= 70092)
+            || cp == 70095 || (cp >= 70191 && cp <= 70193) || cp == 70196
+            || (cp >= 70198 && cp <= 70199) || cp == 70206 || cp == 70209
+            || cp == 70367 || (cp >= 70371 && cp <= 70378)
+            || (cp >= 70400 && cp <= 70401) || (cp >= 70459 && cp <= 70460)
+            || cp == 70464 || (cp >= 70502 && cp <= 70508)
+            || (cp >= 70512 && cp <= 70516) || (cp >= 70712 && cp <= 70719)
+            || (cp >= 70722 && cp <= 70724) || cp == 70726 || cp == 70750
+            || (cp >= 70835 && cp <= 70840) || cp == 70842
+            || (cp >= 70847 && cp <= 70848) || (cp >= 70850 && cp <= 70851)
+            || (cp >= 71090 && cp <= 71093) || (cp >= 71100 && cp <= 71101)
+            || (cp >= 71103 && cp <= 71104) || (cp >= 71132 && cp <= 71133)
+            || (cp >= 71219 && cp <= 71226) || cp == 71229
+            || (cp >= 71231 && cp <= 71232) || cp == 71339 || cp == 71341
+            || (cp >= 71344 && cp <= 71349) || cp == 71351
+            || (cp >= 71453 && cp <= 71455) || (cp >= 71458 && cp <= 71461)
+            || (cp >= 71463 && cp <= 71467) || (cp >= 71727 && cp <= 71735)
+            || (cp >= 71737 && cp <= 71738) || (cp >= 71995 && cp <= 71996)
+            || cp == 71998 || cp == 72003 || (cp >= 72148 && cp <= 72151)
+            || (cp >= 72154 && cp <= 72155) || cp == 72160
+            || (cp >= 72193 && cp <= 72202) || (cp >= 72243 && cp <= 72248)
+            || (cp >= 72251 && cp <= 72254) || cp == 72263
+            || (cp >= 72273 && cp <= 72278) || (cp >= 72281 && cp <= 72283)
+            || (cp >= 72330 && cp <= 72342) || (cp >= 72344 && cp <= 72345)
+            || (cp >= 72752 && cp <= 72758) || (cp >= 72760 && cp <= 72765)
+            || cp == 72767 || (cp >= 72850 && cp <= 72871)
+            || (cp >= 72874 && cp <= 72880) || (cp >= 72882 && cp <= 72883)
+            || (cp >= 72885 && cp <= 72886) || (cp >= 73009 && cp <= 73014)
+            || cp == 73018 || (cp >= 73020 && cp <= 73021)
+            || (cp >= 73023 && cp <= 73029) || cp == 73031
+            || (cp >= 73104 && cp <= 73105) || cp == 73109 || cp == 73111
+            || (cp >= 73459 && cp <= 73460) || (cp >= 73472 && cp <= 73473)
+            || (cp >= 73526 && cp <= 73530) || cp == 73536 || cp == 73538
+            || cp == 78912 || (cp >= 78919 && cp <= 78933)
+            || (cp >= 92976 && cp <= 92982) || cp == 94031
+            || (cp >= 94095 && cp <= 94098) || cp == 94180
+            || (cp >= 113821 && cp <= 113822)
+            || (cp >= 118528 && cp <= 118573)
+            || (cp >= 118576 && cp <= 118598)
+            || (cp >= 119143 && cp <= 119145)
+            || (cp >= 119163 && cp <= 119170)
+            || (cp >= 119173 && cp <= 119179)
+            || (cp >= 119210 && cp <= 119213)
+            || (cp >= 121344 && cp <= 121398)
+            || (cp >= 121403 && cp <= 121452) || cp == 121461
+            || cp == 121476 || (cp >= 121499 && cp <= 121503)
+            || (cp >= 121505 && cp <= 121519) || cp == 123023
+            || (cp >= 123184 && cp <= 123190)
+            || (cp >= 123628 && cp <= 123631)
+            || (cp >= 124140 && cp <= 124143)
+            || (cp >= 125136 && cp <= 125142))));
 }
 fn gfx_bidi_class(cp: Int) -> Int {
     // Controls and soft hyphen are BN (closure54-c): bell,
@@ -17797,10 +18350,28 @@ fn gfx_bidi_class(cp: Int) -> Int {
         return GFX_BD_AL;
     }
     if cp == 8203 || cp == 8204 || cp == 8205 || cp == 65279
-        || cp == 8288
+        || cp == 8288 || cp == 6158
+        // Invisible operators and deprecated format
+        // controls are BN (closure67-c): function
+        // application / invisible times read as neutrals
+        // with a '?' advance and could reorder away
+        // from the formula they join.
+        || (cp >= 8289 && cp <= 8292)
+        || (cp >= 8298 && cp <= 8303)
+        || (cp >= 113824 && cp <= 113827)
+        || (cp >= 119155 && cp <= 119162)
+        || cp == 917505
         || (cp >= 8234 && cp <= 8238)
         || (cp >= 8294 && cp <= 8297)
-        || (cp >= 917760 && cp <= 917999) {
+        // Tag characters U+E0020..U+E007F are BN
+        // (closure65-c); the range here used to be
+        // U+E0100..U+E01EF, the variation-selector
+        // supplement, so a subdivision flag's tags read
+        // as neutrals with a '?' advance each and split
+        // from the flag, while a real variation selector
+        // (NSM in UAX #9) was classed BN and dropped
+        // from its base letter's level.
+        || (cp >= 917536 && cp <= 917631) {
         return GFX_BD_BN;
     }
     // Unicode WS set (closure56-c): NBSP is CS, not WS --
@@ -17845,7 +18416,13 @@ fn gfx_bidi_class(cp: Int) -> Int {
         || (cp >= 7232 && cp <= 7241)
         || (cp >= 7248 && cp <= 7257)
         || cp == 178 || cp == 179 || cp == 185
-        || (cp >= 188 && cp <= 190) {
+        // Superscript/subscript digits and digit-full-
+        // stop forms are EN (closure67-c); the vulgar
+        // fractions U+00BC..U+00BE are ON in UAX #9, not
+        // EN, so "1\u00bd" anchored as a number.
+        || cp == 8304 || (cp >= 8308 && cp <= 8313)
+        || (cp >= 8320 && cp <= 8329)
+        || (cp >= 9352 && cp <= 9371) {
         // Fullwidth digits are EN too (closure54-c); they
         // fell through to neutral and reordered in RTL text.
         return GFX_BD_EN;
@@ -17859,6 +18436,13 @@ fn gfx_bidi_class(cp: Int) -> Int {
         return GFX_BD_EN;
     }
     if cp >= 1632 && cp <= 1641 {
+        return GFX_BD_AN;
+    }
+    // Hanifi Rohingya and Rumi digits are AN
+    // (closure67-c); they classed AL/R by block, so a
+    // number in either anchored neutrals as a letter.
+    if (cp >= 68912 && cp <= 68921)
+        || (cp >= 69216 && cp <= 69246) {
         return GFX_BD_AN;
     }
     // U+06DD/U+06DE are joining-transparent (Cf) but AN/ON
@@ -17903,9 +18487,30 @@ fn gfx_bidi_class(cp: Int) -> Int {
     // presentation forms. These used to be ON (or, for Hebrew,
     // the only one covered), so a Syriac word inside Latin text
     // was drawn in logical order -- backwards.
-    if (cp >= 1424 && cp <= 1535) || (cp >= 1792 && cp <= 1871)
-        || (cp >= 1920 && cp <= 2047) || (cp >= 2048 && cp <= 2143)
-        || (cp >= 64285 && cp <= 64335) {
+    // Syriac and Thaana are AL, not R (closure65-c): classing
+    // them R skipped the W2 rule, so European digits after a
+    // Syriac word stayed EN instead of becoming AN and took
+    // the wrong level. The NKo symbols/comma/exclamation
+    // (U+07F6..U+07F9) are ON, not strong R. The astral RTL
+    // scripts (Cypriot through Elymaic, Mende Kikakui, Adlam)
+    // were neutrals, so a word in any of them inside Latin
+    // text resolved to the paragraph direction and drew in
+    // logical order; Hanifi Rohingya, Sogdian and the
+    // Siyaq/Arabic-mathematical blocks are AL like Arabic.
+    if (cp >= 1792 && cp <= 1871) || (cp >= 1920 && cp <= 1983)
+        || (cp >= 2144 && cp <= 2154)
+        || (cp >= 68864 && cp <= 69007)
+        || (cp >= 69424 && cp <= 69487)
+        || (cp >= 126064 && cp <= 126719) {
+        return GFX_BD_AL;
+    }
+    if cp >= 2038 && cp <= 2041 {
+        return GFX_BD_ON;
+    }
+    if (cp >= 1424 && cp <= 1535) || (cp >= 1984 && cp <= 2143)
+        || (cp >= 64285 && cp <= 64335)
+        || (cp >= 67584 && cp <= 69631)
+        || (cp >= 124928 && cp <= 125279) {
         return GFX_BD_R;
     }
     // Terminators/separators incl. fullwidth forms and
@@ -17916,17 +18521,43 @@ fn gfx_bidi_class(cp: Int) -> Int {
         || cp == 8240 || cp == 8241
         || (cp >= 8352 && cp <= 8383)
         || cp == 65284 || cp == 65504 || cp == 65505
-        || cp == 65509 || cp == 65510 {
+        || cp == 65509 || cp == 65510
+        // Remaining terminators (closure67-c): number
+        // sign, degree, plus-minus, primes, estimated
+        // sign and the script currency signs (Armenian
+        // dram, Bengali/Gujarati/Tamil rupee, baht, riel,
+        // som) detached from their number in RTL text.
+        || cp == 35 || cp == 176 || cp == 177
+        || cp == 1423 || cp == 2546 || cp == 2547
+        || cp == 2555 || cp == 2801 || cp == 3065
+        || cp == 3647 || cp == 6107
+        || (cp >= 8242 && cp <= 8244) || cp == 8384
+        || cp == 8446 || cp == 8723
+        || (cp >= 43064 && cp <= 43065)
+        || cp == 65119 || cp == 65129 || cp == 65130
+        || cp == 65283 || cp == 65285
+        || (cp >= 73693 && cp <= 73696) || cp == 125439 {
         return GFX_BD_ET;
     }
     if cp == 45 || cp == 8722 || cp == 43
-        || cp == 65291 || cp == 65293 {
+        || cp == 65291 || cp == 65293
+        // Superscript/subscript and small plus/minus
+        // are ES (closure67-c).
+        || cp == 8314 || cp == 8315 || cp == 8330
+        || cp == 8331 || cp == 64361 || cp == 65122
+        || cp == 65123 {
         return GFX_BD_ES;
     }
-    if cp == 44 || cp == 46 || cp == 47 || cp == 58 || cp == 59
-        || cp == 160 || cp == 8239
-        || cp == 65292 || cp == 65294 || cp == 65306
-        || cp == 65307 {
+    // Semicolon is ON in UAX #9, not CS (closure67-c):
+    // classing it CS made "1;2" inside Arabic text
+    // resolve as one number. Fraction slash and the
+    // small/fullwidth comma, full stop, colon and
+    // solidus are CS and were neutrals.
+    if cp == 44 || cp == 46 || cp == 47 || cp == 58
+        || cp == 160 || cp == 8239 || cp == 8260
+        || cp == 65072 || cp == 65074 || cp == 65077
+        || cp == 65292 || cp == 65294 || cp == 65295
+        || cp == 65306 {
         return GFX_BD_CS;
     }
     // Strong LTR scripts (closure51-c): the old table stopped at
@@ -17949,7 +18580,11 @@ fn gfx_bidi_class(cp: Int) -> Int {
         || (cp >= 44032 && cp <= 55215)
         || (cp >= 63744 && cp <= 64255)
         || (cp >= 65313 && cp <= 65370)
-        || (cp >= 131072 && cp <= 196607) {
+        || (cp >= 131072 && cp <= 196607)
+        // CJK extensions G..I (closure67-c) sat past
+        // the U+2FFFF cap and classed neutral, so an
+        // ideograph there reordered inside RTL text.
+        || (cp >= 196608 && cp <= 205743) {
         return GFX_BD_L;
     }
     return GFX_BD_ON;
@@ -18458,6 +19093,73 @@ fn gfx_bidi_mirror(cp: Int) -> Int {
     if cp >= 8847 && cp <= 8850 {
         return if cp % 2 == 1 { cp + 1 } else { cp - 1 };
     }
+    // Remaining distinct-glyph bracket/relation pairs
+    // (closure66-c): Tibetan/Ogham/editorial brackets,
+    // the quill square brackets, white tortoise-shell
+    // brackets, curved angle brackets, open subset /
+    // bag delimiters and the not-subset / normal-
+    // subgroup / double-subset families kept their LTR
+    // glyph inside RTL text. (Self-mirroring glyphs --
+    // integrals, summation, arrows -- correctly keep
+    // their codepoint; only pairs whose mirror is a
+    // different codepoint are listed. Adjacent pairs
+    // swap by parity; values are the Unicode
+    // Bidi_Mirroring_Glyph pairs.)
+    if (cp >= 5787 && cp <= 5788)
+        || (cp >= 8261 && cp <= 8262)
+        || (cp >= 10179 && cp <= 10182)
+        || (cp >= 11785 && cp <= 11786)
+        || (cp >= 11861 && cp <= 11868) {
+        // Pairs starting on an odd codepoint.
+        return if cp % 2 == 1 { cp + 1 } else { cp - 1 };
+    }
+    if (cp >= 3898 && cp <= 3901)
+        || (cp >= 8836 && cp <= 8837)
+        || (cp >= 8840 && cp <= 8843)
+        || (cp >= 8882 && cp <= 8887)
+        || (cp >= 8912 && cp <= 8913)
+        || (cp >= 8930 && cp <= 8933)
+        || (cp >= 10184 && cp <= 10185)
+        || (cp >= 10748 && cp <= 10749)
+        || (cp >= 11778 && cp <= 11781)
+        || (cp >= 11788 && cp <= 11789)
+        || (cp >= 11804 && cp <= 11805)
+        || (cp >= 11808 && cp <= 11817)
+        || (cp >= 12312 && cp <= 12313) {
+        return if cp % 2 == 0 { cp + 1 } else { cp - 1 };
+    }
+    // Supplemental mathematical relation pairs
+    // (closure67-c): semidirect products, outer join,
+    // long tacks, wiggly fences and the U+2A79..U+2AFA
+    // less/precedes/subset families kept their LTR
+    // glyph inside RTL text, so an Arabic formula in
+    // slanted-equal or subset relations read backwards.
+    // Adjacent Bidi_Mirroring_Glyph pairs swap by
+    // parity, as above.
+    if (cp >= 8905 && cp <= 8908)
+        || (cp >= 10197 && cp <= 10198)
+        || (cp >= 10205 && cp <= 10206)
+        || (cp >= 10705 && cp <= 10706)
+        || (cp >= 10797 && cp <= 10798)
+        || (cp >= 10873 && cp <= 10882)
+        || (cp >= 10885 && cp <= 10890)
+        || (cp >= 10893 && cp <= 10894)
+        || (cp >= 10901 && cp <= 10914)
+        || (cp >= 10927 && cp <= 10962)
+        || (cp >= 10965 && cp <= 10966)
+        || (cp >= 10999 && cp <= 11002) {
+        return if cp % 2 == 1 { cp + 1 } else { cp - 1 };
+    }
+    if (cp >= 10210 && cp <= 10213)
+        || (cp >= 10664 && cp <= 10671)
+        || (cp >= 10688 && cp <= 10689)
+        || (cp >= 10708 && cp <= 10709)
+        || (cp >= 10712 && cp <= 10715)
+        || (cp >= 10728 && cp <= 10729)
+        || (cp >= 10804 && cp <= 10805)
+        || (cp >= 10918 && cp <= 10921) {
+        return if cp % 2 == 0 { cp + 1 } else { cp - 1 };
+    }
     return cp;
 }
 // One line of text in visual order (brackets mirrored), for
@@ -18745,7 +19447,12 @@ fn gfx_font_advance_milli(cp: Int, scale_milli: Int) -> Int {
     if meta.len() == 0 {
         meta = gfx_font_meta(63);
     }
-    return meta[0] * scale_milli * 48 / 5000;
+    // Rounded to the nearest milli-pixel (closure67-c):
+    // truncation biased every advance down by up to a
+    // milli-pixel ('?' is 5337.6 milli-px at scale
+    // 1000 and read 5337), so measured widths and drawn
+    // origins drifted left a fraction per glyph.
+    return gfx_div_round(meta[0] * scale_milli * 48, 5000);
 }
 fn gfx_text_cp_advance_milli(cp: Int, scale_milli: Int) -> Int {
     if gfx_is_spacing_mark(cp)
@@ -18934,7 +19641,8 @@ fn gfx_kern_em(prev_in: Int, cur_in: Int) -> Int {
 }
 fn gfx_kern_milli(prev: Int, cur: Int,
                    scale_milli: Int) -> Int {
-    return gfx_kern_em(prev, cur) * scale_milli * 48 / 5000;
+    return gfx_div_round(
+        gfx_kern_em(prev, cur) * scale_milli * 48, 5000);
 }
 // Latin composition (closure48-b): base + combining mark to
 // the precomposed codepoint, or -1 when there is none in the
@@ -19627,7 +20335,9 @@ fn gfx_draw_text_direct(canvas: &mut GfxCanvas, x: Int, y: Int,
                             var my = baseline;
                             if pcp == 1613 || pcp == 1616
                                 || pcp == 1621 || pcp == 1622
-                                || pcp == 1628 || pcp == 1631 {
+                                || pcp == 1628 || pcp == 1631
+                                || (pcp >= 69373
+                                    && pcp <= 69375) {
                                 my = baseline
                                     + mark_stack_below * 160
                                         * scale_milli * 48 / 5000;
@@ -19977,8 +20687,17 @@ fn gfx_draw_text_milli_clipped(canvas: &mut GfxCanvas, x: Int,
             // stays 255, zero stays zero -- keeps small
             // Arabic dots and Latin stems legible, the same
             // correction FreeType-style renderers apply.
-            let cov = sum / 4;
-            let alpha = cov + cov * (255 - cov) / 340;
+            // Exact coverage (closure66-c): cov was
+            // sum / 4 truncated (63 for quarter coverage,
+            // exact 63.75) and the stem-darkening term
+            // truncated again, so every partial text pixel
+            // read 1-2 alpha low (86/158/214 against the
+            // exact 88/159/215 for 1/4, 1/2, 3/4 coverage)
+            // -- small Arabic dots and Latin stems washed
+            // out by that much on every label. With
+            // cov = sum/4 the formula cov + cov*(255-cov)/510
+            // is sum*(3060-sum)/8160, rounded once.
+            let alpha = (sum * (3060 - sum) + 4080) / 8160;
             if alpha > 0 {
                 ink.push((py << 32) | (px << 16) | alpha);
             }
@@ -20188,14 +20907,48 @@ fn gfx_is_break_space(cp: Int) -> Bool {
         || cp == 12288;
 }
 fn gfx_is_prepend(cp: Int) -> Bool {
-    // Brahmi number sign/joiner U+110BD/U+110CD are
-    // Prepend too (closure64-c); they split from the
-    // number they prefix.
+    // The exact UAX #29 Prepend set (closure68-c, checked
+    // against the GraphemeBreakProperty table in
+    // std/regex.yev): the Kaithi number sign is U+110BD
+    // (69821), not 69757 -- an unassigned codepoint that
+    // glued itself to the next letter while the real sign
+    // split from its number -- Sharada U+111C4/U+111C5
+    // (om/danda) are not Prepend and were glued to the
+    // following letter, and the Dives Akuru, Zanabazar,
+    // Soyombo, Masaram Gondi and Kawi prefixed signs were
+    // missing, so each split from its base.
     return (cp >= 1536 && cp <= 1541) || cp == 1757
         || cp == 1807 || cp == 2192 || cp == 2193
-        || cp == 2274 || cp == 3406 || cp == 69757
-        || cp == 69837
-        || (cp >= 70082 && cp <= 70085);
+        || cp == 2274 || cp == 3406 || cp == 69821
+        || cp == 69837 || cp == 70082 || cp == 70083
+        || cp == 71999 || cp == 72001 || cp == 72250
+        || (cp >= 72324 && cp <= 72329) || cp == 73030
+        || cp == 73474;
+}
+// Grapheme_Cluster_Break = Control (UAX #29 GB4/GB5,
+// closure68-c): break after and before these, whatever
+// follows. Only C0/C1 counted before, so a combining
+// mark after an LRM, ZWSP or BOM joined the format
+// character's cluster (backspace at a line start ate
+// the mark with the invisible control) and a Prepend
+// glued itself to an LRM. CR/LF are their own classes
+// and are handled by the caller. Ranges are the
+// GraphemeBreakProperty table in std/regex.yev.
+fn gfx_is_gcb_control(cp: Int) -> Bool {
+    return (cp >= 0 && cp <= 9) || cp == 11 || cp == 12
+        || (cp >= 14 && cp <= 31)
+        || (cp >= 127 && cp <= 159) || cp == 173
+        || cp == 1564 || cp == 6158 || cp == 8203
+        || cp == 8206 || cp == 8207
+        || (cp >= 8232 && cp <= 8238)
+        || (cp >= 8288 && cp <= 8303) || cp == 65279
+        || (cp >= 65520 && cp <= 65531)
+        || (cp >= 78896 && cp <= 78911)
+        || (cp >= 113824 && cp <= 113827)
+        || (cp >= 119155 && cp <= 119162)
+        || (cp >= 917504 && cp <= 917535)
+        || (cp >= 917632 && cp <= 917759)
+        || (cp >= 918000 && cp <= 921599);
 }
 fn gfx_text_cluster_end(cps: &List<Int>, start: Int) -> Int {
     var i = start + 1;
@@ -20210,7 +20963,7 @@ fn gfx_text_cluster_end(cps: &List<Int>, start: Int) -> Int {
     // were single clusters, so backspace at a line start ate
     // the newline with the mark and wrap could strand them.
     if start < cps.len() && (cps[start] < 32
-        || (cps[start] >= 127 && cps[start] <= 159)) {
+        || gfx_is_gcb_control(cps[start])) {
         return i;
     }
     // Prepend chain + base is one cluster (closure55-c):
@@ -20219,7 +20972,8 @@ fn gfx_text_cluster_end(cps: &List<Int>, start: Int) -> Int {
     // prepend still breaks before it (GB5 wins over GB9b).
     while start < cps.len() && i <= cps.len()
         && gfx_is_prepend(cps[i - 1]) && i < cps.len()
-        && cps[i] >= 32 && !(cps[i] >= 127 && cps[i] <= 159) {
+        && cps[i] != 10 && cps[i] != 13
+        && !gfx_is_gcb_control(cps[i]) {
         i = i + 1;
     }
     // Hangul GB6-GB8 (closure56-c): L x (L|V|LV|LVT),
@@ -20232,16 +20986,21 @@ fn gfx_text_cluster_end(cps: &List<Int>, start: Int) -> Int {
         let next = cps[i];
         // Extended jamo blocks too (closure63-c):
         // L-extended U+A960..A97C, V-extended
-        // U+D7B0..D7C6 and T-extended U+D7FB..D7FF are
+        // U+D7B0..D7C6 and T-extended U+D7CB..D7FB are
         // the same GCB classes, but only the main block
         // joined, so an archaic syllable spelled with
-        // extended jamo split at every letter.
+        // extended jamo split at every letter. The
+        // T-extended range is U+D7CB..D7FB (55243..55291,
+        // closure68-c): it read U+D7FB..D7FF, so almost
+        // every extended trailing jamo split from its
+        // syllable while four unassigned codepoints
+        // joined as if they were trailing jamo.
         let prev_l = (prev >= 4352 && prev <= 4447)
             || (prev >= 43360 && prev <= 43388);
         let prev_v = (prev >= 4448 && prev <= 4519)
             || (prev >= 55216 && prev <= 55238);
         let prev_t = (prev >= 4520 && prev <= 4607)
-            || (prev >= 55291 && prev <= 55295);
+            || (prev >= 55243 && prev <= 55291);
         let prev_lv = prev >= 44032 && prev <= 55203
             && (prev - 44032) % 28 == 0;
         let prev_lvt = prev >= 44032 && prev <= 55203
@@ -20251,7 +21010,7 @@ fn gfx_text_cluster_end(cps: &List<Int>, start: Int) -> Int {
         let next_v = (next >= 4448 && next <= 4519)
             || (next >= 55216 && next <= 55238);
         let next_t = (next >= 4520 && next <= 4607)
-            || (next >= 55291 && next <= 55295);
+            || (next >= 55243 && next <= 55291);
         let next_lv = next >= 44032 && next <= 55203
             && (next - 44032) % 28 == 0;
         let next_lvt = next >= 44032 && next <= 55203
@@ -20297,7 +21056,22 @@ fn gfx_text_cluster_end(cps: &List<Int>, start: Int) -> Int {
                 // characters belong to the base cluster.
                 || gfx_is_combining_mark(cps[i])
                 || gfx_is_spacing_mark(cps[i])
-                || (cps[i] >= 917760 && cps[i] <= 917999)) {
+                // Halfwidth katakana voiced/semi-voiced
+                // sound marks U+FF9E/U+FF9F are GCB Extend
+                // (closure68-c) but category Lm, so the
+                // Mn/Me/Mc tables never covered them and
+                // they split from their kana. Cluster-only:
+                // their bidi class stays L and they keep
+                // their own advance, as UAX #9 has them.
+                || cps[i] == 65438 || cps[i] == 65439
+                || (cps[i] >= 917760 && cps[i] <= 917999)
+                // Tag characters (closure65-c): the
+                // England/Scotland/Wales flag sequence
+                // split after the black flag, so wrap or
+                // backspace stranded its tags. The range
+                // above is the variation-selector
+                // supplement, which also joins.
+                || (cps[i] >= 917536 && cps[i] <= 917631)) {
             i = i + 1;
         }
         // A virama pulls the next consonant into the
@@ -20310,6 +21084,7 @@ fn gfx_text_cluster_end(cps: &List<Int>, start: Int) -> Int {
         // was one cluster, so backspace ate the space
         // with the letter.
         if i > start && i < cps.len() && cps[i] > 32
+            && !gfx_is_gcb_control(cps[i])
             && (gfx_is_virama(cps[i - 1])
                 || (cps[i - 1] == 8205 && i - 2 >= start
                     && gfx_is_virama(cps[i - 2]))) {
@@ -20329,7 +21104,8 @@ fn gfx_text_cluster_end(cps: &List<Int>, start: Int) -> Int {
             again = true;
         }
         if i < cps.len() && cps[i] == 8205 {
-            if i + 1 < cps.len() && cps[i + 1] > 32 {
+            if i + 1 < cps.len() && cps[i + 1] > 32
+                && !gfx_is_gcb_control(cps[i + 1]) {
                 i = i + 2;
                 again = true;
             } else {

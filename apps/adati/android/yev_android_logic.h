@@ -31,8 +31,52 @@ enum {
     YEV_FLAG_EXPORT_FILE = 512,
     YEV_FLAG_SECURE_BACKUP = 1024,
     YEV_FLAG_SECURE_RESTORE = 2048,
-    YEV_FLAG_SENSORS_CHANGED = 4096
+    YEV_FLAG_SENSORS_CHANGED = 4096,
+    /* Media channel (std/image.yev, std/sound.yev,
+     * std/video_frames.yev): PLAY_TONE asks the bridge to
+     * pull PCM16 samples from the app's optional
+     * yev_android_tone_samples/rate functions (weak
+     * symbols; apps without them ignore the flag) and
+     * play them through AudioTrack. ANIMATE_START/STOP
+     * switch the bridge frame loop to ~30 fps redraws
+     * while foregrounded, which is how a YEV app shows
+     * real moving video frames; the app advances its
+     * own timeline inside yev_android_frame. */
+    YEV_FLAG_PLAY_TONE = 8192,
+    YEV_FLAG_ANIMATE_START = 16384,
+    YEV_FLAG_ANIMATE_STOP = 32768,
+    /* Embedded media (std/media_player.yev): the app
+     * queues player commands (open/play/pause/seek/
+     * volume/fullscreen/close for a real video, audio
+     * or image from URL/file/content/asset); the bridge
+     * pulls them via the optional weak
+     * yev_android_media_command and forwards them to
+     * the shim overlay, which decodes with the phone
+     * codec (MediaPlayer) exactly as other languages'
+     * video widgets do. State/position/duration flow
+     * back through yev_android_media_event. */
+    YEV_FLAG_MEDIA = 65536
 };
+
+/* A tone request is playable only inside sane bounds:
+ * a real sample rate and at most ten seconds of PCM, so
+ * a buggy app cannot allocate an unbounded AudioTrack. */
+static inline int yev_tone_request_valid(int64_t rate,
+                                         int64_t count) {
+    if (rate < 8000 || rate > 48000) return 0;
+    if (count <= 0 || count > rate * 10) return 0;
+    return 1;
+}
+/* Frame-loop pacing while animating: ~30 fps, and only
+ * with a window in the foreground (background animation
+ * would burn battery for frames nobody sees). Returns
+ * the poll timeout, or -1 when animation must not run. */
+static inline int yev_animate_poll_ms(int animate,
+                                      int has_window,
+                                      int foreground) {
+    if (!animate || !has_window || !foreground) return -1;
+    return 33;
+}
 
 /* ---- OS-settings bits (yev_android_os_settings) ----
  * Mirror YevActivity OS_* and main.yev YEV_OS_*.
@@ -2062,31 +2106,79 @@ static inline int yev_sensor_lifecycle_decide(
  * aspect-preserving blit rectangle, so the clipping math
  * for real panels is verified on the host. */
 
-/* Cap the YEV frame so a high-resolution panel cannot force
- * an unbounded pixel list; the blit upscales (bilinear) to
- * the real window. Layout in YEV still uses the true dp
- * size, and yev_android_frame renders at the frame's
- * effective density, so the cap costs sharpness, never
- * field of view: both axes scale by the same 3/4 steps.
- * Examples (host-tested): 1080x2400 -> 810x1800 (1.333x),
- * 1440x3120 -> 810x1755 (1.778x), 720x1600 -> 720x1600. */
+/* Cap the YEV frame so a high-resolution panel cannot
+ * force an unbounded pixel list; the blit upscales
+ * (bilinear) to the real window. Layout in YEV still
+ * uses the true dp size, and yev_android_frame renders
+ * at the frame's effective density, so the cap costs
+ * sharpness, never field of view: both axes scale by
+ * the same factor.
+ *
+ * The pixel budget is also the frame-time budget. The
+ * old 720x1280 budget with crude 3/4 steps rendered a
+ * 1080x2400 panel at only 607x1350 (56% linear). After
+ * the studio renderer was sped up (background bands by
+ * native resize-append instead of a per-pixel fill loop,
+ * card borders as a ring instead of a second full fill,
+ * cached label measurement), the same screens measure
+ * on the host at ~7ms (607x1350), ~11ms (810x1800) and
+ * ~18ms (1080x2400) per frame, versus ~12-16ms at
+ * 607x1350 before. The budget is therefore raised to
+ * 1080x1920 pixels with exact proportional scaling:
+ * 1080x2400 -> 965x2146 (89% linear, ~2.5x the pixels
+ * of the old frame at about the old frame time, and
+ * the bridge blit becomes a near-copy instead of a
+ * 1.78x bilinear upscale), 1440x3120 -> 978x2119, and
+ * a 720x1600 panel now renders at full resolution.
+ * Examples are host-tested in test_android_logic.c. */
 enum {
-    YEV_FRAME_MAX_DIM = 1920,
+    YEV_FRAME_MAX_DIM = 2560,
     YEV_FRAME_MAX_PIXELS = 1080 * 1920
 };
+static inline int64_t yev_isqrt64(int64_t n) {
+    int64_t r = 0;
+    int64_t bit = (int64_t)1 << 62;
+    while (bit > n) bit >>= 2;
+    while (bit != 0) {
+        if (n >= r + bit) {
+            n -= r + bit;
+            r = (r >> 1) + bit;
+        } else {
+            r >>= 1;
+        }
+        bit >>= 2;
+    }
+    return r;
+}
 static inline void yev_frame_size(int win_w, int win_h,
                                   int* out_w, int* out_h) {
-    /* closure66-d: w * 3 overflowed int (UB, UBSan-
-     * verified) for a window dimension above
-     * INT_MAX/3, before the cap could shrink it.
-     * Scale in int64; the result is unchanged for
-     * every real window. */
     int64_t w = win_w;
     int64_t h = win_h;
-    while (w > YEV_FRAME_MAX_DIM || h > YEV_FRAME_MAX_DIM ||
-           w * h > YEV_FRAME_MAX_PIXELS) {
-        w = w * 3 / 4;
-        h = h * 3 / 4;
+    if (w <= 0 || h <= 0) {
+        *out_w = 1;
+        *out_h = 1;
+        return;
+    }
+    if (w * h > YEV_FRAME_MAX_PIXELS) {
+        /* Exact proportional scale to the pixel budget:
+         * w' = sqrt(w * budget / h), h' likewise, so
+         * w' * h' <= budget and the aspect is preserved
+         * within rounding. */
+        int64_t nw = yev_isqrt64(
+            w * YEV_FRAME_MAX_PIXELS / h);
+        int64_t nh = yev_isqrt64(
+            h * YEV_FRAME_MAX_PIXELS / w);
+        w = nw > 0 ? nw : 1;
+        h = nh > 0 ? nh : 1;
+    }
+    if (w > YEV_FRAME_MAX_DIM || h > YEV_FRAME_MAX_DIM) {
+        if (w >= h) {
+            h = h * YEV_FRAME_MAX_DIM / w;
+            w = YEV_FRAME_MAX_DIM;
+        } else {
+            w = w * YEV_FRAME_MAX_DIM / h;
+            h = YEV_FRAME_MAX_DIM;
+        }
     }
     *out_w = w > 0 ? (int)w : 1;
     *out_h = h > 0 ? (int)h : 1;

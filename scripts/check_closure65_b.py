@@ -5,7 +5,7 @@
 Differential oracles: Python math / configparser / csv /
 float() / difflib. Every defect was reproduced (trap or
 wrong value) before fixing. Additions only, no new units
-(still 118):
+(118 then; 162 after later units):
 
 1. math: radians(1e308) overflowed to inf (x * pi before
    dividing; true 1.745e306); erf(1e-200) was exactly 0
@@ -63,8 +63,8 @@ for unit in ("math", "ini", "csv", "time", "datetime"):
     check("closure65-b fix in " + unit,
           "closure65-b" in (ROOT / "std" / (unit + ".yev"))
           .read_text())
-check("118 std units",
-      len(list((ROOT / "std").glob("*.yev"))) == 118)
+check("162 std units",
+      len(list((ROOT / "std").glob("*.yev"))) == 162)
 
 # Oracles.
 check("oracle radians/erf/sin",

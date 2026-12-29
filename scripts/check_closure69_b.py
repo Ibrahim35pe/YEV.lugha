@@ -37,8 +37,8 @@ def read(rel):
 
 
 # ---- static wiring ----
-check("118 std units (no new unit)",
-      len(list((ROOT / "std").glob("*.yev"))) == 118)
+check("162 std units (no new unit)",
+      len(list((ROOT / "std").glob("*.yev"))) == 162)
 check("checker builtin table",
       '"io_process_run"' in read("src/checker.rs")
       and '"SLSLSIII"' in read("src/checker.rs"))

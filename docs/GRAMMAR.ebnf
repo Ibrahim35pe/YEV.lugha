@@ -58,14 +58,37 @@ struct_lit     = ident "{" field_init { "," field_init } [ "," ] "}" ;
 field_init     = ident ":" expr ;
 list_lit       = "[" [ expr { "," expr } ] "]" ;
 
-literal        = int_lit | float_lit | string_lit | "true" | "false"
+literal        = int_lit | float_lit | string_lit
+               | raw_string_lit | "true" | "false"
                | char_lit | byte_lit ;
+raw_string_lit = "r" { "#" } '"' { any_char } '"' { "#" } ;
                  (* int_lit/float_lit may carry a type suffix:
                     i8 i16 i32 i64 u8 u16 u32 u64 f32 f64, e.g.
                     40i32, 0xFFu8, 1.5f32, 2f32; unsuffixed
                     literals are Int/Float. char_lit is 'a',
                     '\n', '\u{1F600}'; byte_lit is b'a', b'\x41'
-                    (ASCII only). See docs/NUMERIC_TYPES.md. *)
+                    (ASCII only). See docs/NUMERIC_TYPES.md.
+                    string_lit is "..." with escapes (\", \\,
+                    \n, \t, \r, \0, \u{...}) on one line;
+                    interp_string below is f"...{expr}...".
+                    Closure69-a raw_string_lit: r"..." takes
+                    every character literally (no escapes, no
+                    interpolation; \n is two characters), and
+                    r#"..."# / r##"..."## add matching '#'
+                    delimiters so the content may contain '"'
+                    (and '"#' with two hashes, ...). The
+                    literal ends at the first '"' followed by
+                    exactly the opening number of '#'s.
+                    Newlines are allowed as written; a CRLF
+                    pair normalizes to one LF. Type String,
+                    usable wherever string_lit is (expression,
+                    pattern, annotation argument, import
+                    path, const, default argument). The 'r'
+                    must touch the delimiter; 'r' alone stays
+                    an identifier. Raw interpolated strings
+                    (rf"..." / fr"...") are not supported and
+                    are diagnosed E001, as are unterminated
+                    or mismatched raw delimiters. *)
 ident          = ( letter | "_" ) { letter | digit | "_" } ;
 
 (* Reserved in MVP: fn struct enum const let var if else while for in
@@ -499,7 +522,7 @@ guard_stmt     = "guard" expr "else" block ;
    forms (the method-table entry is used, as for the binary
    form's lookup). *)
 annotation     = "@" ident [ "(" [ ann_arg { "," ann_arg } ] ")" ] ;
-ann_arg        = ident | string_lit ;
+ann_arg        = ident | string_lit | raw_string_lit ;
 annotated_item = { annotation } item ;
 macro_decl     = "macro" ident "(" [ ident { "," ident }
                  [ "," ident "..." ] | ident "..." ] ")"

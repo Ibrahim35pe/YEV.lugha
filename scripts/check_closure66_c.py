@@ -87,8 +87,8 @@ def main():
           in mui, "mui signature kept")
     check("closure66-c" in gfx and "closure66-c" in mui,
           "marker closure66-c")
-    check(len(list((ROOT / "std").glob("*.yev"))) == 118,
-          "still 118 std units")
+    check(len(list((ROOT / "std").glob("*.yev"))) == 162,
+          "162 std units (44 added after closure69)")
     check(YEVC.exists(), f"yevc missing at {YEVC}")
 
     probe = r'''

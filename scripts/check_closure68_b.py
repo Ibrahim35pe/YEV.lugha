@@ -6,7 +6,7 @@ Fresh subset absent from the recent audit lists.
 Differential oracles: Python idna (UTS #46), math.isclose,
 pathlib, MQTT 3.1.1 sections 1.5.3/2.2.3/4.7. Every
 defect was reproduced (trap or wrong value) on the base
-before fixing. Additions only, no new units (still 118):
+before fixing. Additions only, no new units in this batch (118 then; 162 after later units):
 
 1. generator: gen_range trapped on overflow after its
    last value at the INT_MAX/INT_MIN edge (the async
@@ -60,8 +60,8 @@ for unit in ("generator", "log", "net_idna", "testkit",
     check("closure68-b fix in " + unit,
           "closure68-b" in (ROOT / "std" / (unit + ".yev"))
           .read_text())
-check("118 std units",
-      len(list((ROOT / "std").glob("*.yev"))) == 118)
+check("162 std units",
+      len(list((ROOT / "std").glob("*.yev"))) == 162)
 
 # Oracles.
 check("oracle isclose/pathlib",

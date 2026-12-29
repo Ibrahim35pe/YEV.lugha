@@ -211,9 +211,14 @@ static inline const char* yev_sens_permission(int std_type) {
  * itself allows (min_delay_us from ASensor_getMinDelay). */
 static inline int yev_sens_period_us(int period_ms,
                                      int min_delay_us) {
-    int us = period_ms * 1000;
-    if (us < 1000) us = 1000;          /* never above 1 kHz */
-    if (us > 1000000) us = 1000000;    /* never below 1 Hz */
+    /* closure66-d: period_ms * 1000 overflowed int
+     * (UB) for a period above ~24 days in ms, before
+     * the clamp below could run. Clamp in ms first;
+     * the result is unchanged for every real period. */
+    int us;
+    if (period_ms <= 1) us = 1000;     /* never above 1 kHz */
+    else if (period_ms >= 1000) us = 1000000;
+    else us = period_ms * 1000;        /* never below 1 Hz */
     if (min_delay_us > us) us = min_delay_us;
     return us;
 }
@@ -456,6 +461,16 @@ static inline int yev_key_unicode(int keycode, int meta) {
         return (meta & YEV_META_NUM_LOCK) ? '.' : 0;
     case 159:                               /* NUMPAD_COMMA */
         return (meta & YEV_META_NUM_LOCK) ? ',' : 0;
+    /* closure66-d: the numpad equals/paren keys
+     * (161-163, android/keycodes.h) were the last
+     * printable hardware keys mapped nowhere: dead
+     * on every numpad that has them, like the
+     * closure61-d punctuation before them. They are
+     * not Num-Lock gated (KeyEvent.getUnicodeChar
+     * returns them either way, like NUMPAD_ADD). */
+    case 161: return '=';                   /* NUMPAD_EQUALS */
+    case 162: return '(';            /* NUMPAD_LEFT_PAREN */
+    case 163: return ')';           /* NUMPAD_RIGHT_PAREN */
     default: return 0;
     }
 }
@@ -545,6 +560,11 @@ static inline int yev_language_rtl(const char* language) {
            (a == 'u' && b == 'g') || /* Uyghur */
            (a == 'd' && b == 'v') || /* Divehi */
            (a == 'y' && b == 'i') || /* Yiddish */
+           /* closure67-d: Android's Java locale still
+            * reports the legacy code "ji" for Yiddish
+            * (like "iw" for Hebrew above, which was
+            * handled); "ji" laid out LTR. */
+           (a == 'j' && b == 'i') || /* Yiddish, legacy */
            (a == 'k' && b == 's');   /* Kashmiri */
 }
 
@@ -916,11 +936,20 @@ static inline int yev_adapter_capability(int adapter, int sdk,
     if (sdk < min_sdk) return YEV_CAP_UNSUPPORTED_SDK;
     if (!has_hardware) return YEV_CAP_NO_HARDWARE;
     if (!os_enabled) return YEV_CAP_OS_DISABLED;
-    if (adapter == YEV_ADAPTER_BIOMETRIC ||
-        adapter == YEV_ADAPTER_AUDIO_PLAYBACK ||
-        adapter == YEV_ADAPTER_NFC) {
-        return YEV_CAP_READY; /* no runtime permission */
+    if (adapter == YEV_ADAPTER_AUDIO_PLAYBACK) {
+        return YEV_CAP_READY; /* no permission, ever */
     }
+    /* closure67-d: biometric and NFC have no *runtime*
+     * permission, but they do have a manifest one
+     * (USE_BIOMETRIC / NFC, install-time). Capability
+     * returned READY for every perm_state, so an app
+     * that never declared either was told the session
+     * was ready and then refused by the framework
+     * (enableReaderMode / authenticate throw
+     * SecurityException) -- the closure66-d Bluetooth
+     * truth class. A declared install-time grant reads
+     * GRANTED from checkSelfPermission, so requiring
+     * it changes nothing for a correctly declared app. */
     switch (perm_state) {
     case YEV_PERM_GRANTED: return YEV_CAP_READY;
     case YEV_PERM_LIMITED: return YEV_CAP_LIMITED_READY;
@@ -1144,7 +1173,13 @@ enum {
     YEV_FACT_BLUETOOTH_HW = 2048,
     YEV_FACT_NFC_HW = 4096,
     YEV_FACT_BT_SCAN_PERM = 8192,
-    YEV_FACT_BT_CONNECT_PERM = 16384
+    YEV_FACT_BT_CONNECT_PERM = 16384,
+    /* closure67-d: install-time permission facts for
+     * the two adapters whose capability used to assume
+     * the grant (see yev_adapter_capability). New bits
+     * only; older YEV apps ignore them. */
+    YEV_FACT_BIOMETRIC_PERM = 32768,
+    YEV_FACT_NFC_PERM = 65536
 };
 
 /* ---- wave 12: hot reload decision layer ---- */
@@ -1289,7 +1324,9 @@ static inline int yev_gpu_quality_step(int quality, int max_quality,
     }
     if (quality < max_quality && thermal == 0 &&
         !battery_saver && frames_since_change >= 240 &&
-        ema_frame_us * 5 < budget * 3) {
+        /* closure66-d: ema_frame_us * 5 overflowed
+         * int for a pathological frame time. */
+        (int64_t)ema_frame_us * 5 < (int64_t)budget * 3) {
         return 1;
     }
     return 0;
@@ -1674,19 +1711,42 @@ static inline int yev_hs_capability_from_facts(int kind,
     case YEV_ADAPTER_BIOMETRIC:
         has_hw = (facts & (YEV_FACT_FINGERPRINT_HW |
                            YEV_FACT_FACE_HW)) != 0;
-        perm = YEV_PERM_GRANTED;
+        /* closure67-d: was unconditionally GRANTED. */
+        if (facts & YEV_FACT_BIOMETRIC_PERM)
+            perm = YEV_PERM_GRANTED;
         break;
     case YEV_ADAPTER_AUDIO_PLAYBACK:
         has_hw = 1; perm = YEV_PERM_GRANTED; break;
     case YEV_ADAPTER_BLUETOOTH:
         has_hw = (facts & YEV_FACT_BLUETOOTH_HW) != 0;
-        if (facts & (YEV_FACT_BT_SCAN_PERM |
-                     YEV_FACT_BT_CONNECT_PERM))
+        /* closure66-d: either permission alone read as
+         * granted, so capability said READY with only
+         * SCAN (or only CONNECT) -- but the session
+         * contract reports device addresses and
+         * closure64-d made startBluetoothScan refuse
+         * without both. Capability must not promise a
+         * session the adapter will not start. */
+        if ((facts & YEV_FACT_BT_SCAN_PERM) &&
+            (facts & YEV_FACT_BT_CONNECT_PERM) &&
+            /* closure67-d: pre-31 scan RESULTS are
+             * location-gated (closure58-d: the session
+             * refuses without a location grant), so
+             * capability said READY on API <= 30 for a
+             * scan that could never sight anything.
+             * Either location fact serves (the session
+             * accepts coarse below targetSdk 29, fine
+             * above; capability cannot see targetSdk,
+             * so this stays a necessary condition). */
+            (sdk >= 31 ||
+             (facts & (YEV_FACT_FINE_PERM |
+                       YEV_FACT_COARSE_PERM))))
             perm = YEV_PERM_GRANTED;
         break;
     case YEV_ADAPTER_NFC:
         has_hw = (facts & YEV_FACT_NFC_HW) != 0;
-        perm = YEV_PERM_GRANTED;
+        /* closure67-d: was unconditionally GRANTED. */
+        if (facts & YEV_FACT_NFC_PERM)
+            perm = YEV_PERM_GRANTED;
         break;
     default: break;
     }
@@ -2141,17 +2201,27 @@ static inline int yev_density_milli_from_dpi(int dpi) {
  * the layout size down by up to 1 dp. */
 static inline int yev_px_to_dp(int px, int density_milli) {
     if (density_milli <= 0) density_milli = 1000;
+    /* closure67-d: the quotient was cast to int
+     * unclamped (the closure66-d letterbox class,
+     * still present here): px_to_dp(INT_MAX, 1)
+     * wrapped to -1000 and px_to_dp(INT_MIN, 1) to 0
+     * on the host. Compute and clamp in int64;
+     * results are unchanged for every real density. */
+    int64_t dp;
     if (px >= 0) {
-        return (int)(((int64_t)px * 1000 + density_milli / 2) /
-                     density_milli);
+        dp = ((int64_t)px * 1000 + density_milli / 2) /
+             density_milli;
+    } else {
+        /* closure56-d: -px was computed in int first,
+         * so px == INT_MIN overflowed (UB) before the
+         * cast; the negation of the quotient also
+         * stays in int64. */
+        dp = -(((-(int64_t)px) * 1000 +
+                density_milli / 2) / density_milli);
     }
-    /* closure56-d: -px was computed in int first, so
-     * px == INT_MIN overflowed (UB) before the cast;
-     * the negation of the quotient also stays in
-     * int64 (INT_MIN at density 1000 is -2147483648,
-     * whose positive form does not fit int). */
-    return (int)(-(((-(int64_t)px) * 1000 +
-                     density_milli / 2) / density_milli));
+    if (dp > 2147483647LL) return 2147483647;
+    if (dp < -2147483647LL - 1) return -2147483647 - 1;
+    return (int)dp;
 }
 
 /* Effective render density (milli) for a capped frame:
@@ -2166,10 +2236,15 @@ static inline int yev_effective_density_milli(int frame_w,
                                               int w_dp,
                                               int h_dp) {
     if (w_dp <= 0 || h_dp <= 0) return 1000;
-    int by_w = (int)(((int64_t)frame_w * 1000 + w_dp / 2) / w_dp);
-    int by_h = (int)(((int64_t)frame_h * 1000 + h_dp / 2) / h_dp);
-    int eff = by_w < by_h ? by_w : by_h;
-    return eff > 0 ? eff : 1;
+    /* closure66-d: same cast-before-clamp as the
+     * letterbox: an extreme frame/dp ratio truncated
+     * the density to a small or negative int and the
+     * min() then picked the truncated value. */
+    int64_t by_w = ((int64_t)frame_w * 1000 + w_dp / 2) / w_dp;
+    int64_t by_h = ((int64_t)frame_h * 1000 + h_dp / 2) / h_dp;
+    int64_t eff = by_w < by_h ? by_w : by_h;
+    if (eff <= 0) return 1;
+    return eff > 2147483647LL ? 2147483647 : (int)eff;
 }
 
 /* Aspect-preserving destination rectangle for blitting a
@@ -2190,11 +2265,20 @@ static inline void yev_letterbox_rect(int fw, int fh,
         *out_h = bh > 0 ? bh : 0;
         return;
     }
+    /* closure66-d: the int64 quotient was cast to
+     * int before the bh comparison, so an extreme
+     * aspect ratio truncated to a small/negative dh
+     * and the rect came out wrong instead of
+     * letterboxed. Compare and clamp in int64. */
     int dw = bw;
-    int dh = (int)((int64_t)bw * fh / fw);
-    if (dh > bh) {
+    int64_t dh64 = (int64_t)bw * fh / fw;
+    int dh;
+    if (dh64 > bh) {
         dh = bh;
-        dw = (int)((int64_t)bh * fw / fh);
+        int64_t dw64 = (int64_t)bh * fw / fh;
+        dw = dw64 > bw ? bw : (int)dw64;
+    } else {
+        dh = (int)dh64;
     }
     if (dw < 1) dw = 1;
     if (dh < 1) dh = 1;
