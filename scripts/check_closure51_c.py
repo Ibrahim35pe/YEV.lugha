@@ -180,7 +180,9 @@ fn main() -> Int {
 
 EXPECT = {
     "bidi_georgian": 0, "bidi_devanagari": 0, "bidi_thai": 0,
-    "bidi_syriac": 1, "bidi_thaana": 1, "bidi_nko": 1,
+    # Syriac/Thaana are AL (2), not R (1) -- corrected in
+    # closure65-c; this expectation pinned the wrong class.
+    "bidi_syriac": 2, "bidi_thaana": 2, "bidi_nko": 1,
     "bidi_hebrew_point": 5, "bidi_malayalam": 0, "bidi_cjk_ext": 0,
     "cluster_crlf": 3, "cluster_jamo": 3, "cluster_hebrew": 3,
     "measure_pointed": 42, "measure_plain": 42,

@@ -2498,6 +2498,14 @@ yev_rt_string_slice:
     # instead; byte bounds on character boundaries keep
     # their exact meaning.
     mov rax, [rdi]
+    # closure65-d: an empty slice manufactures no
+    # string content, so no bound can split a
+    # character: slice(k, k) inside a multi-byte
+    # character (or binary data) is the empty string,
+    # not a boundary trap. Non-empty bounds keep the
+    # closure61-a trap below.
+    cmp rsi, rdx
+    je .Lslice61_make
     # closure62-a: bound 0 is always a boundary, even when
     # the first byte is a UTF-8 continuation byte in a
     # binary string (pixel rows copied with slice(0, len)
