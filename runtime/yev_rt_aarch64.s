@@ -10769,6 +10769,21 @@ yev_rt_net_idna_to_ascii:
 // valid IDNA encoding, e.g. "xn--9ca"), an
 // alphanumeric first encoding char, and no
 // underscore (outside the punycode alphabet).
+// closure67-d: shape alone still accepted A-labels
+// x86-64 UTS #46 rejects -- incomplete punycode
+// ("xn--zzzz", "xn--a-b"), encodings decoding to
+// control codepoints ("xn--abc" -> U+0082 U+0081
+// U+0080) or to a hyphen-edged label
+// ("xn--bcher--kva" -> "bcher-" with an accent).
+// The encoding is now punycode-decoded (RFC 3492)
+// and the decoded label sanity-checked: at least
+// one non-ASCII codepoint, no hyphen edge, ASCII
+// part LDH, no controls/surrogates/noncharacters/
+// private-use. Full IDNA2008 derived-property,
+// bidi and joiner validation (e.g. "xn--n3h", a
+// snowman) and non-ASCII label encoding remain
+// the declared AArch64 gap; std/net.yev's UTS #46
+// layer covers those in YEV itself.
 // In: x5 = label offset, x6 = label length,
 // x19 = input. Out: w0 = 0 ok, 1 bad. Preserves
 // x1, x2, x3, x19, x20.
@@ -10816,7 +10831,7 @@ yev_rt_net_idna_to_ascii:
     mov x7, 4
 .La64_ia_lc_scan:
     cmp x7, x6
-    b.hs .La64_ia_lc_ok
+    b.hs .La64_ia_pd_decode
     add x9, x5, x7
     ldrb w8, [x19, x9]
     cmp w8, 95
@@ -10828,6 +10843,287 @@ yev_rt_net_idna_to_ascii:
     ret
 .La64_ia_lc_bad:
     mov w0, 1
+    ret
+
+
+// closure67-d: RFC 3492 punycode decode of the
+// "xn--" encoding at x19+x5+4, length x6-4, plus
+// the decoded-label sanity check described above.
+// Frame: saved x21-x28, codepoint buffer at
+// sp+128 (64 words; a label is at most 63 bytes,
+// so the decoded form fits). x21 = encoding ptr,
+// x22 = encoding len, x23 = read index,
+// x24 = decoded len, x25 = i, x26 = n (codepoint),
+// x27 = bias, x28 = buffer. Algorithm verified
+// against the x86-64 runtime oracle cases and
+// valid A-labels before transcription; this path
+// is assemble-verified here (no AArch64 executor
+// on this host), the same proof level as the
+// closure65/66-d AArch64 IDNA checks.
+.La64_ia_pd_decode:
+    sub sp, sp, 512
+    stp x29, x30, [sp]
+    mov x29, sp
+    str x21, [sp, 16]
+    str x22, [sp, 24]
+    str x23, [sp, 32]
+    str x24, [sp, 40]
+    str x25, [sp, 48]
+    str x26, [sp, 56]
+    str x27, [sp, 64]
+    str x28, [sp, 72]
+    add x21, x19, x5
+    add x21, x21, 4
+    sub x22, x6, 4
+    add x28, sp, 128
+    // Find the last hyphen (the delimiter); the
+    // basic part before it copies through folded.
+    mov x9, -1
+    mov x7, 0
+.La64_ia_pd_find:
+    cmp x7, x22
+    b.hs .La64_ia_pd_found
+    ldrb w8, [x21, x7]
+    cmp w8, 45
+    b.ne .La64_ia_pd_find_next
+    mov x9, x7
+.La64_ia_pd_find_next:
+    add x7, x7, 1
+    b .La64_ia_pd_find
+.La64_ia_pd_found:
+    cmp x9, 0
+    b.lt .La64_ia_pd_no_basic
+    mov x24, x9
+    add x23, x9, 1
+    b .La64_ia_pd_copy
+.La64_ia_pd_no_basic:
+    mov x24, 0
+    mov x23, 0
+.La64_ia_pd_copy:
+    mov x7, 0
+.La64_ia_pd_copy_loop:
+    cmp x7, x24
+    b.hs .La64_ia_pd_init
+    ldrb w8, [x21, x7]
+    cmp w8, 65
+    b.lo .La64_ia_pd_copy_store
+    cmp w8, 90
+    b.hi .La64_ia_pd_copy_store
+    add w8, w8, 32
+.La64_ia_pd_copy_store:
+    str w8, [x28, x7, lsl 2]
+    add x7, x7, 1
+    b .La64_ia_pd_copy_loop
+.La64_ia_pd_init:
+    mov x25, 0
+    mov x26, 128
+    mov x27, 72
+.La64_ia_pd_outer:
+    cmp x23, x22
+    b.hs .La64_ia_pd_validate
+    mov x11, x25
+    mov x12, 1
+    mov x13, 36
+.La64_ia_pd_inner:
+    cmp x23, x22
+    b.hs .La64_ia_pd_bad
+    ldrb w14, [x21, x23]
+    add x23, x23, 1
+    cmp w14, 97
+    b.lo .La64_ia_pd_digit_upper
+    cmp w14, 122
+    b.hi .La64_ia_pd_bad
+    sub w14, w14, 97
+    b .La64_ia_pd_digit_done
+.La64_ia_pd_digit_upper:
+    cmp w14, 65
+    b.lo .La64_ia_pd_digit_num
+    cmp w14, 90
+    b.hi .La64_ia_pd_bad
+    sub w14, w14, 65
+    b .La64_ia_pd_digit_done
+.La64_ia_pd_digit_num:
+    cmp w14, 48
+    b.lo .La64_ia_pd_bad
+    cmp w14, 57
+    b.hi .La64_ia_pd_bad
+    sub w14, w14, 48
+    add w14, w14, 26
+.La64_ia_pd_digit_done:
+    cmp x13, x27
+    b.ls .La64_ia_pd_t_one
+    add x16, x27, 26
+    cmp x13, x16
+    b.hs .La64_ia_pd_t_max
+    sub x15, x13, x27
+    b .La64_ia_pd_have_t
+.La64_ia_pd_t_one:
+    mov x15, 1
+    b .La64_ia_pd_have_t
+.La64_ia_pd_t_max:
+    mov x15, 26
+.La64_ia_pd_have_t:
+    movz x16, 0xe100
+    movk x16, 0x5f5, lsl 16
+    cmp x12, x16
+    b.hi .La64_ia_pd_bad
+    madd x25, x14, x12, x25
+    movz x16, 0xc200
+    movk x16, 0xbeb, lsl 16
+    cmp x25, x16
+    b.hi .La64_ia_pd_bad
+    cmp x14, x15
+    b.lo .La64_ia_pd_inner_done
+    mov x16, 36
+    sub x16, x16, x15
+    mul x12, x12, x16
+    add x13, x13, 36
+    b .La64_ia_pd_inner
+.La64_ia_pd_inner_done:
+    add x16, x24, 1
+    // bias = adapt(i - oldi, out_len + 1, oldi == 0)
+    sub x17, x25, x11
+    cbnz x11, .La64_ia_pd_adapt_half
+    mov x9, 700
+    udiv x17, x17, x9
+    b .La64_ia_pd_adapt_add
+.La64_ia_pd_adapt_half:
+    lsr x17, x17, 1
+.La64_ia_pd_adapt_add:
+    udiv x9, x17, x16
+    add x17, x17, x9
+    mov x9, 0
+.La64_ia_pd_adapt_loop:
+    cmp x17, 455
+    b.ls .La64_ia_pd_adapt_done
+    mov x10, 35
+    udiv x17, x17, x10
+    add x9, x9, 36
+    b .La64_ia_pd_adapt_loop
+.La64_ia_pd_adapt_done:
+    mov x10, 36
+    mul x10, x10, x17
+    add x14, x17, 38
+    udiv x10, x10, x14
+    add x27, x9, x10
+    udiv x9, x25, x16
+    movz x10, 0xffff
+    movk x10, 0x10, lsl 16
+    cmp x9, x10
+    b.hi .La64_ia_pd_bad
+    add x26, x26, x9
+    msub x25, x9, x16, x25
+    // Insert n at position i, shifting right.
+    mov x9, x24
+.La64_ia_pd_shift:
+    cmp x9, x25
+    b.ls .La64_ia_pd_insert
+    sub x10, x9, 1
+    ldr w14, [x28, x10, lsl 2]
+    str w14, [x28, x9, lsl 2]
+    sub x9, x9, 1
+    b .La64_ia_pd_shift
+.La64_ia_pd_insert:
+    str w26, [x28, x25, lsl 2]
+    add x24, x24, 1
+    add x25, x25, 1
+    b .La64_ia_pd_outer
+.La64_ia_pd_validate:
+    cbz x24, .La64_ia_pd_bad
+    ldr w7, [x28]
+    cmp w7, 45
+    b.eq .La64_ia_pd_bad
+    sub x7, x24, 1
+    ldr w7, [x28, x7, lsl 2]
+    cmp w7, 45
+    b.eq .La64_ia_pd_bad
+    mov x9, 0
+    mov x7, 0
+.La64_ia_pd_check_loop:
+    cmp x7, x24
+    b.hs .La64_ia_pd_check_done
+    ldr w8, [x28, x7, lsl 2]
+    cmp w8, 128
+    b.hs .La64_ia_pd_check_nonascii
+    cmp w8, 45
+    b.eq .La64_ia_pd_check_next
+    cmp w8, 48
+    b.lo .La64_ia_pd_bad
+    cmp w8, 57
+    b.ls .La64_ia_pd_check_next
+    cmp w8, 97
+    b.lo .La64_ia_pd_bad
+    cmp w8, 122
+    b.hi .La64_ia_pd_bad
+    b .La64_ia_pd_check_next
+.La64_ia_pd_check_nonascii:
+    mov x9, 1
+    cmp w8, 160
+    b.lo .La64_ia_pd_bad
+    mov w10, 55296
+    cmp w8, w10
+    b.lo .La64_ia_pd_check_range
+    mov w10, 57343
+    cmp w8, w10
+    b.ls .La64_ia_pd_bad
+.La64_ia_pd_check_range:
+    mov w10, 1114111
+    cmp w8, w10
+    b.hi .La64_ia_pd_bad
+    mov w10, 65533
+    cmp w8, w10
+    b.eq .La64_ia_pd_bad
+    mov w10, 64976
+    cmp w8, w10
+    b.lo .La64_ia_pd_check_plane
+    mov w10, 65007
+    cmp w8, w10
+    b.ls .La64_ia_pd_bad
+.La64_ia_pd_check_plane:
+    and w10, w8, 65535
+    mov w11, 65534
+    cmp w10, w11
+    b.hs .La64_ia_pd_bad
+    mov w10, 57344
+    cmp w8, w10
+    b.lo .La64_ia_pd_check_next
+    mov w10, 63743
+    cmp w8, w10
+    b.ls .La64_ia_pd_bad
+    mov w10, 983040
+    cmp w8, w10
+    b.lo .La64_ia_pd_check_next
+    movz w10, 0xfffd
+    movk w10, 0xf, lsl 16
+    cmp w8, w10
+    b.ls .La64_ia_pd_bad
+    mov w10, 1048576
+    cmp w8, w10
+    b.lo .La64_ia_pd_check_next
+    movz w10, 0xfffd
+    movk w10, 0x10, lsl 16
+    cmp w8, w10
+    b.ls .La64_ia_pd_bad
+.La64_ia_pd_check_next:
+    add x7, x7, 1
+    b .La64_ia_pd_check_loop
+.La64_ia_pd_check_done:
+    cbz x9, .La64_ia_pd_bad
+    mov w0, 0
+    b .La64_ia_pd_ret
+.La64_ia_pd_bad:
+    mov w0, 1
+.La64_ia_pd_ret:
+    ldr x21, [sp, 16]
+    ldr x22, [sp, 24]
+    ldr x23, [sp, 32]
+    ldr x24, [sp, 40]
+    ldr x25, [sp, 48]
+    ldr x26, [sp, 56]
+    ldr x27, [sp, 64]
+    ldr x28, [sp, 72]
+    ldp x29, x30, [sp]
+    add sp, sp, 512
     ret
 
 # net_search_domains (AArch64): parse /etc/resolv.conf
