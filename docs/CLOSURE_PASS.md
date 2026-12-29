@@ -1185,3 +1185,16 @@ coverage/gradient/blit, bidi mirrors, mark clusters, 48dp icon
 floor; a11y KMP search, session restart truth, D2D extraction
 rules, JNI exception refusal, A64 IDNA labels. Checks 66a-d +
 65b 0 failures. Detail: docs/closure66.md. No push, no app sent.
+
+## Batch 67
+Self-host parity: overloaded/generic values in assignment/callee/
+payload contexts, fn-type mangling + angle-scan fixes, super-value
+E102, variadic trait/actor E205; fixed point byte-identical
+(22,453,768 B, SHA-256 679181d1…). Studio language selectable
+العربية/English (persisted, ?lang=, --lang, RTL/LTR, 166 keys).
+geo/maps/location Payne–Hanek, random hangs, proptest shrink/PASS/
+failure-DB; tab contrast AA, avatar 48dp, Extended-C marks, bidi
+classes, exact color rounding; session restart order, permission
+truth, app-id/version-code refusals, A64 IDNA decode validation.
+Checks 67a-d 0 failures, fmt/clippy clean, cargo test 166/166.
+Detail: docs/closure67.md. No push, no app sent.

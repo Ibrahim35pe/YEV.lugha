@@ -1,0 +1,75 @@
+// Closure67-a: overloaded values in the contexts the
+// self-hosted tools used to reject while Stage 0
+// accepted them (field/index assignment, overloaded and
+// generic callees, nested/unspaced generics, closure and
+// block tails, variant payloads), plus the encode fix
+// that lets an overloaded declaration take an fn-type
+// parameter at all.
+fn pick(x: Int) -> Int { return x + 1; }
+fn pick(x: String) -> String { return x + "?"; }
+
+struct H { f: fn(Int) -> Int }
+struct Box<T> { value: T }
+
+fn apply(f: fn(Int) -> Int, x: Int) -> Int {
+    return f(x);
+}
+fn apply(f: fn(String) -> String, x: String) -> String {
+    return f(x);
+}
+fn id<T>(f: fn(T) -> T) -> fn(T) -> T { return f; }
+fn make() -> Option<fn(Int) -> Int> {
+    return Option::Some(pick);
+}
+
+fn main() -> Int {
+    // Overloaded callee, selected by the other argument.
+    println(to_string(apply(pick, 1)));
+    println(apply(pick, "hi"));
+    // Generic callee, bound by the other argument and
+    // by the annotated return type.
+    let g: fn(Int) -> Int = id(pick);
+    println(to_string(g(2)));
+    // Field and index assignment.
+    var h = H { f: pick };
+    h.f = pick;
+    println(to_string(h.f(3)));
+    var fs: List<fn(Int) -> Int> = [pick];
+    fs[0] = pick;
+    println(to_string(fs[0](4)));
+    // Nested and unspaced generics.
+    let nested: List<List<fn(Int) -> Int>> = [[pick]];
+    println(to_string(nested[0][0](5)));
+    let boxed: Box<fn(Int) -> Int> = Box { value: pick };
+    println(to_string(boxed.value(6)));
+    let unspaced: List<List<fn(Int)->Int>>=[[pick]];
+    println(to_string(unspaced[0][0](7)));
+    // Closure return, closure tail, block tail.
+    let maker = || -> fn(Int) -> Int { return pick; };
+    println(to_string(maker()(8)));
+    let maker2: fn() -> fn(Int) -> Int = || {
+        return pick;
+    };
+    println(to_string(maker2()(9)));
+    let blocky: fn(Int) -> Int = { let x = 1; pick };
+    println(to_string(blocky(10)));
+    // Variant payload under an annotated expectation.
+    let wrapped: Option<fn(Int) -> Int> =
+        Option::Some(pick);
+    let wf: fn(Int) -> Int = match wrapped {
+        Option::Some(f) => f,
+        Option::None => pick
+    };
+    println(to_string(wf(11)));
+    let mf: fn(Int) -> Int = match make() {
+        Option::Some(f) => f,
+        Option::None => pick
+    };
+    println(to_string(mf(12)));
+    // Closure parameter annotation selects the overload.
+    let call_it = |f: fn(Int) -> Int| -> Int {
+        return f(13);
+    };
+    println(to_string(call_it(pick)));
+    return 0;
+}
