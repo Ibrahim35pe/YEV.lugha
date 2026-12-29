@@ -248,6 +248,36 @@ fn text_encode_codepoint(cp: Int) -> String {
         + byte_string(128 + (cp / 64) % 64)
         + byte_string(128 + cp % 64);
 }
+// Byte slice that never traps on invalid UTF-8
+// (closure69-c): String.slice traps when a bound lands
+// on a continuation byte, which char/cluster offsets
+// of invalid bytes legitimately do (each invalid byte
+// is its own char, so e.g. the middle byte of a
+// surrogate encoding is a char boundary here but a
+// continuation byte to the runtime). Bounds on real
+// character boundaries take the plain slice; other
+// bounds build the result byte by byte, preserving
+// the original bytes exactly.
+fn text_safe_byte_slice(s: &String, start: Int,
+                        end: Int) -> String {
+    if start >= end {
+        return "";
+    }
+    let start_ok = start == 0 || s.byte_at(start) < 128
+        || s.byte_at(start) > 191;
+    let end_ok = end == s.len() || s.byte_at(end) < 128
+        || s.byte_at(end) > 191;
+    if start_ok && end_ok {
+        return s.slice(start, end);
+    }
+    var pieces: List<String> = [];
+    var i = start;
+    while i < end {
+        pieces.push(byte_string(s.byte_at(i)));
+        i = i + 1;
+    }
+    return text_join_pieces(pieces);
+}
 // The Unicode White_Space property (what Python str.strip and
 // Rust str::trim remove): ASCII whitespace including VT/FF, NEL,
 // NBSP, Ogham space, U+2000..U+200A, line/paragraph separators,
@@ -1652,7 +1682,8 @@ fn text_reverse_codepoints(s: &String) -> String {
     var k = starts.len() - 1;
     while k >= 0 {
         let at = starts[k];
-        pieces.push(s.slice(at, at + text_codepoint_len(s, at)));
+        pieces.push(text_safe_byte_slice(s, at,
+            at + text_codepoint_len(s, at)));
         k = k - 1;
     }
     return text_join_pieces(pieces);
@@ -1701,7 +1732,7 @@ fn text_slice_codepoints(s: &String, start: Int, end: Int) -> String {
     if to == total {
         byte_to = s.len();
     }
-    return s.slice(byte_from, byte_to);
+    return text_safe_byte_slice(s, byte_from, byte_to);
 }
 // Truncate to at most max_codepoints codepoints, replacing the
 // cut tail with `ellipsis` when truncation happens. If max is
@@ -2879,7 +2910,8 @@ fn text_segments_at(s: &String,
     var out: List<String> = [];
     var i = 0;
     while i + 1 < boundaries.len() {
-        out.push(s.slice(boundaries[i], boundaries[i + 1]));
+        out.push(text_safe_byte_slice(s, boundaries[i],
+            boundaries[i + 1]));
         i = i + 1;
     }
     return out;
@@ -3020,7 +3052,8 @@ fn text_slice_graphemes(text: &String, start: Int,
     if lo >= hi || count <= 0 {
         return "";
     }
-    return text.slice(boundaries[lo], boundaries[hi]);
+    return text_safe_byte_slice(text, boundaries[lo],
+        boundaries[hi]);
 }
 // Effect: reverse by grapheme cluster, so emoji/combining
 // sequences survive reversal intact.
@@ -4846,4 +4879,300 @@ fn text_collate_compare_locale(a: &String, b: &String,
     return text_key_compare(
         &text_collation_key_locale(a, strength, locale),
         &text_collation_key_locale(b, strength, locale));
+}
+
+// ---- Arabic-safe char and cluster API (closure69-c) ----
+//
+// Three units, always named, never mixed:
+//   byte    -- String.len() / byte_len(), byte_at,
+//              slice / byte_slice, `for b in s`.
+//              Arabic letters are 2 bytes, so byte
+//              indices split them; byte APIs trap on a
+//              bound inside a multi-byte character.
+//   char    -- one Unicode codepoint: char_count(),
+//              char_at(i) -> Option<Char>, chars(),
+//              slice_chars(a, b), and the text_char_*
+//              functions below. Combining marks are
+//              their own chars.
+//   cluster -- one user-perceived character for
+//              cursor movement, backspace, truncation
+//              and reversal: a base letter with its
+//              combining marks (shadda, harakat), a
+//              lam-alef ligature, an emoji ZWJ sequence,
+//              a flag pair, an Indic conjunct. The
+//              text_cluster_* functions below.
+// grapheme (graphemes(), grapheme_count(),
+// text_grapheme_at, text_slice_graphemes,
+// text_reverse_graphemes) is the strict UAX #29 unit:
+// identical to cluster except lam-alef is two
+// graphemes, because UAX #29 has no lam-alef rule.
+// Arabic editing should use cluster; interchange with
+// UAX #29 tools should use grapheme.
+//
+// Indexing rules, the same at every level: *_at(i)
+// returns Option and negative i is None (like
+// List.get); slice_*(a, b) never traps, negative
+// indices count from the end and both ends clamp
+// (Python-style, like text_slice_codepoints; the older
+// text_slice_graphemes keeps its clamp-only rule).
+// first_*/last_* return Option, None on "".
+//
+// Invalid UTF-8: each invalid byte is one char whose
+// codepoint is the byte value (text_decode_codepoint),
+// so counting, indexing, slicing and reversal never
+// trap and slicing/reversal preserve the original
+// bytes exactly. chars()/text_chars() expose that
+// byte value as a Char, which re-encodes as two UTF-8
+// bytes, so joining chars does not round-trip invalid
+// input; text_is_valid_utf8 / is_valid_utf8() tells
+// the cases apart.
+
+// Effect: number of chars (codepoints). Cost O(n).
+fn text_char_count(s: &String) -> Int {
+    return text_codepoint_count(s);
+}
+// Effect: true when s is well-formed UTF-8. Cost O(n).
+fn text_is_valid_utf8(s: &String) -> Bool {
+    var i = 0;
+    while i < s.len() {
+        let (cp, step) = text_decode_codepoint(s, i);
+        if step == 1 && cp >= 128 {
+            return false;
+        }
+        i = i + step;
+    }
+    return true;
+}
+// Effect: the chars of s, for iteration:
+// `for c in text_chars(&s) { ... }` (never bytes).
+// Cost O(n).
+fn text_chars(s: &String) -> List<Char> {
+    var out: List<Char> = [];
+    var i = 0;
+    while i < s.len() {
+        let (cp, step) = text_decode_codepoint(s, i);
+        out.push(toChar(cp));
+        i = i + step;
+    }
+    return out;
+}
+// Effect: char at char index i, or None out of range
+// (negative included). Cost O(n).
+fn text_char_at(s: &String, i: Int) -> Option<Char> {
+    if i < 0 {
+        return Option::None;
+    }
+    var idx = 0;
+    var at = 0;
+    while at < s.len() {
+        let (cp, step) = text_decode_codepoint(s, at);
+        if idx == i {
+            return Option::Some(toChar(cp));
+        }
+        idx = idx + 1;
+        at = at + step;
+    }
+    return Option::None;
+}
+// Effect: first / last char, or None on "". Cost O(1)
+// / O(n).
+fn text_first_char(s: &String) -> Option<Char> {
+    return text_char_at(s, 0);
+}
+fn text_last_char(s: &String) -> Option<Char> {
+    var result: Option<Char> = Option::None;
+    var at = 0;
+    while at < s.len() {
+        let (cp, step) = text_decode_codepoint(s, at);
+        result = Option::Some(toChar(cp));
+        at = at + step;
+    }
+    return result;
+}
+// Effect: slice by char indices [start, end),
+// Python-style negative indices and clamping; never
+// traps, never splits a multi-byte char. Cost O(n).
+fn text_slice_chars(s: &String, start: Int,
+                    end: Int) -> String {
+    return text_slice_codepoints(s, start, end);
+}
+// Effect: reverse by char. Combining marks move with
+// their own char, so a shadda ends up on the previous
+// letter; text_reverse_clusters is the Arabic-safe
+// reversal. Cost O(n).
+fn text_reverse_chars(s: &String) -> String {
+    return text_reverse_codepoints(s);
+}
+// Effect: byte offset of each char start, plus the
+// final byte length (text_codepoint_offsets under the
+// char name). Cost O(n).
+fn text_char_offsets(s: &String) -> List<Int> {
+    return text_codepoint_offsets(s);
+}
+
+// Alef variants that form the lam-alef ligature,
+// mirroring std/gfx.yev gfx_arabic_is_alef.
+fn text_is_alef(cp: Int) -> Bool {
+    return cp == 1570 || cp == 1571 || cp == 1573
+        || cp == 1575;
+}
+// Arabic transparent marks (harakat, shadda, Quranic
+// marks): they do not affect joining, so they may sit
+// between lam and alef. Mirrors the transparent set of
+// std/gfx.yev gfx_arabic_joining.
+fn text_is_arabic_transparent(cp: Int) -> Bool {
+    return (cp >= 1611 && cp <= 1631) || cp == 1648
+        || (cp >= 2200 && cp <= 2207)
+        || (cp >= 1552 && cp <= 1562)
+        || (cp >= 1750 && cp <= 1764)
+        || (cp >= 1767 && cp <= 1768)
+        || (cp >= 1770 && cp <= 1773)
+        || (cp >= 2250 && cp <= 2273)
+        || (cp >= 2275 && cp <= 2303)
+        || (cp >= 69373 && cp <= 69375);
+}
+// Effect: cluster boundaries as byte offsets, always
+// including 0 and s.len() (empty s gives [0]). The
+// UAX #29 grapheme boundaries with one Arabic
+// addition: a boundary between lam (plus any
+// transparent marks or ZWJ) and an alef variant is
+// removed, so لا is one cluster, as in the gfx text
+// engine's gfx_text_cluster_end. Cost O(n log table).
+fn text_cluster_boundaries(s: &String) -> List<Int> {
+    let gb = text_grapheme_boundaries(s);
+    if s.len() == 0 {
+        return [0];
+    }
+    let cps = text_to_codepoints(s);
+    let offsets = text_codepoint_offsets(s);
+    var out: List<Int> = [0];
+    var bi = 1;
+    while bi + 1 < gb.len() {
+        let boundary = gb[bi];
+        // Codepoint index starting at this boundary.
+        var i = 0;
+        while i < offsets.len() && offsets[i] != boundary {
+            i = i + 1;
+        }
+        var merge = false;
+        if i < cps.len() && text_is_alef(cps[i]) {
+            var j = i - 1;
+            while j >= 0
+                && (text_is_arabic_transparent(cps[j])
+                    || cps[j] == 8205) {
+                j = j - 1;
+            }
+            merge = j >= 0 && cps[j] == 1604;
+        }
+        if !merge {
+            out.push(boundary);
+        }
+        bi = bi + 1;
+    }
+    out.push(s.len());
+    return out;
+}
+// Effect: the clusters of s, for iteration:
+// `for c in text_clusters(&s) { ... }`. Cost O(n).
+fn text_clusters(s: &String) -> List<String> {
+    return text_segments_at(s, &text_cluster_boundaries(s));
+}
+// Effect: number of clusters. Cost O(n log table).
+fn text_cluster_count(s: &String) -> Int {
+    return text_cluster_boundaries(s).len() - 1;
+}
+// Effect: cluster at cluster index i, or None out of
+// range (negative included). Cost O(n).
+fn text_cluster_at(s: &String, i: Int) -> Option<String> {
+    let parts = text_clusters(s);
+    if i < 0 || i >= parts.len() {
+        return Option::None;
+    }
+    return Option::Some(
+        parts[i].slice(0, parts[i].len()));
+}
+// Effect: first / last cluster, or None on "".
+fn text_first_cluster(s: &String) -> Option<String> {
+    return text_cluster_at(s, 0);
+}
+fn text_last_cluster(s: &String) -> Option<String> {
+    return text_cluster_at(s, text_cluster_count(s) - 1);
+}
+// Normalise one slice index: negative counts from the
+// end, then clamp to [0, total].
+fn text_norm_slice_index(v: Int, total: Int) -> Int {
+    var out = v;
+    if out < 0 {
+        out = out + total;
+    }
+    if out < 0 {
+        out = 0;
+    }
+    if out > total {
+        out = total;
+    }
+    return out;
+}
+// Effect: slice by cluster indices [start, end),
+// Python-style negative indices and clamping; never
+// traps and never splits a cluster (a lam-alef or a
+// letter+shadda at either end stays whole). Cost O(n).
+fn text_slice_clusters(s: &String, start: Int,
+                       end: Int) -> String {
+    let boundaries = text_cluster_boundaries(s);
+    let count = boundaries.len() - 1;
+    let lo = text_norm_slice_index(start, count);
+    let hi = text_norm_slice_index(end, count);
+    if lo >= hi {
+        return "";
+    }
+    return text_safe_byte_slice(s, boundaries[lo],
+        boundaries[hi]);
+}
+// Effect: reverse by cluster, so لا, letter+shadda
+// and emoji ZWJ sequences survive reversal intact.
+// Cost O(n).
+fn text_reverse_clusters(s: &String) -> String {
+    let parts = text_clusters(s);
+    var pieces: List<String> = [];
+    var i = parts.len() - 1;
+    while i >= 0 {
+        pieces.push(parts[i].slice(0, parts[i].len()));
+        i = i - 1;
+    }
+    return text_join_pieces(pieces);
+}
+// Effect: byte offset of cluster index i (i may equal
+// the cluster count, giving s.len()), or -1 out of
+// range. Cost O(n).
+fn text_byte_offset_of_cluster(s: &String,
+                               i: Int) -> Int {
+    let boundaries = text_cluster_boundaries(s);
+    if i < 0 || i >= boundaries.len() {
+        return 0 - 1;
+    }
+    return boundaries[i];
+}
+// Effect: cluster index of a byte offset, or -1 when
+// the offset is not on a cluster boundary / out of
+// range. Cost O(n).
+fn text_cluster_index_of_byte(s: &String,
+                              at: Int) -> Int {
+    let boundaries = text_cluster_boundaries(s);
+    var i = 0;
+    while i < boundaries.len() {
+        if boundaries[i] == at {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+// Effect: first / last grapheme (strict UAX #29), or
+// None on "". Cost O(n).
+fn text_first_grapheme(s: &String) -> Option<String> {
+    return text_grapheme_at(s, 0);
+}
+fn text_last_grapheme(s: &String) -> Option<String> {
+    return text_grapheme_at(s, grapheme_count(s) - 1);
 }

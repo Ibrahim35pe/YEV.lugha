@@ -2489,6 +2489,12 @@ fn plugin_sandbox_permission_for(name: &String) -> String {
     if name == "extern" || name == "unsafe" || name == "macro" || name == "spawn" || name == "spawn_cancellable" || name == "exit" || name == "panic" || name == "input" || name == "assert" || name == "assert_eq" || name == "assert_ne" || name == "async" || name == "actor" || name == "await" {
         return "!";
     }
+    // Closure69-b: process execution is always refused
+    // in the plugin sandbox (before the io_ rule below
+    // would classify io_process_run as storage-write).
+    if name == "io_process_run" || plugin_sandbox_starts_with(name, &"process_") {
+        return "!";
+    }
     if name == "print" || name == "println" || name == "eprint" || name == "eprintln" {
         return "log";
     }

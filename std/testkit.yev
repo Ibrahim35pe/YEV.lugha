@@ -65,7 +65,22 @@ fn testkit_rng_range(rng: &mut TestkitRng, lo: Int, hi: Int) -> Int {
     // Width without overflow: hi > lo, but hi - lo can still
     // overflow for near-full-range bounds.
     if lo < 0 && hi > 9223372036854775807 + lo {
-        return lo + testkit_rng_next(rng) % 1000000;
+        // closure68-b: scale a [0,1) draw over the whole
+        // width. The old fallback only ever returned
+        // lo..lo+1000000, so a full-range draw never
+        // left the bottom million values. Float scaling
+        // has the documented slight bias of the wide
+        // path below; the result is clamped into range.
+        let u = testkit_rng_float01(rng);
+        let span = toFloat(hi) - toFloat(lo);
+        var value = toFloat(lo) + span * u;
+        if value >= toFloat(hi) {
+            return hi - 1;
+        }
+        if value < toFloat(lo) {
+            return lo;
+        }
+        return toInt(value);
     }
     let width = hi - lo;
     if width <= TESTKIT_RNG_MODULUS {
@@ -87,7 +102,31 @@ fn testkit_rng_range_inclusive(rng: &mut TestkitRng, lo: Int,
         return lo;
     }
     if hi == 9223372036854775807 {
-        return testkit_rng_range(rng, lo, hi);
+        // closure68-b: hi + 1 would overflow, but
+        // range(lo, hi) never returned hi at all, so
+        // INT_MAX was unreachable inclusively. Scale a
+        // [0,1) draw over lo..hi inclusive instead
+        // (exact for narrow widths at the edge).
+        if lo == hi {
+            return lo;
+        }
+        if lo > 0 {
+            // Narrow positive width fits an Int offset;
+            // float scaling would collapse lo..hi near
+            // INT_MAX to a single Float (2^63).
+            return lo + testkit_rng_range(
+                rng, 0, hi - lo + 1);
+        }
+        let u = testkit_rng_float01(rng);
+        let span = toFloat(hi) - toFloat(lo) + 1.0;
+        var value = toFloat(lo) + span * u;
+        if value >= toFloat(hi) {
+            return hi;
+        }
+        if value < toFloat(lo) {
+            return lo;
+        }
+        return toInt(value);
     }
     return testkit_rng_range(rng, lo, hi + 1);
 }
@@ -301,8 +340,13 @@ fn testkit_abs_float(x: Float) -> Float {
 fn testkit_assert_near(suite: &mut TestkitSuite, name: &String,
                        got: Float, want: Float,
                        tolerance: Float) -> Bool {
+    // closure68-b: exact equality passes first, so
+    // assert_near(inf, inf, 0) holds like Python
+    // math.isclose (inf - inf is NaN and failed).
+    // NaN on either side still fails via got == want.
     let ok = tolerance >= 0.0 && got == got && want == want
-        && testkit_abs_float(got - want) <= tolerance;
+        && (got == want
+            || testkit_abs_float(got - want) <= tolerance);
     return testkit_record(suite, name, ok, &"float mismatch");
 }
 fn testkit_assert_in_range(suite: &mut TestkitSuite,
@@ -639,7 +683,15 @@ fn testkit_eventually(suite: &mut TestkitSuite, name: &String,
                       condition: fn() -> Bool) -> Bool {
     // Monotonic deadline: a wall-clock jump must not extend
     // or cut short the wait (same rule as yev.time).
-    let deadline = monotonic_ms() + timeout_ms;
+    // closure68-b: saturate the deadline; a huge
+    // timeout_ms overflowed monotonic_ms() + timeout
+    // and trapped before the first check.
+    let now = monotonic_ms();
+    var deadline = 9223372036854775807;
+    if timeout_ms <= 0
+        || now <= 9223372036854775807 - timeout_ms {
+        deadline = now + timeout_ms;
+    }
     var ok = condition();
     while !ok && monotonic_ms() < deadline {
         sleep_ms(1);

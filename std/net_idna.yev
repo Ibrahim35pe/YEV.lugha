@@ -353,6 +353,17 @@ fn ni_map_label(label: &String, transitional: Bool) -> String {
         if cp == 12290 || cp == 65294 || cp == 65377 {
             cp = 46;
         }
+        // closure68-b: UTS #46 "ignored" characters are
+        // removed by mapping (soft hyphen, Mongolian
+        // vowel separator, ZWSP, word joiner, BOM);
+        // they used to be punycoded into the label, so
+        // "a<SHY>b" encoded differently from every
+        // UTS #46 processor ("ab").
+        if cp == 173 || cp == 6158 || cp == 8203
+            || cp == 8288 || cp == 65279 {
+            i = i + 1;
+            continue;
+        }
         mapped.push(cp);
         i = i + 1;
     }
@@ -496,8 +507,50 @@ fn ni_label_error(label: &String, strict: Bool) -> String {
             || (cp & 65534) == 65534 {
             return "noncharacter in label";
         }
-        if cp >= 8203 && cp <= 8207 || cp >= 8234 && cp <= 8238 || cp >= 8288 && cp <= 8292 || cp == 65279 {
+        if cp >= 8206 && cp <= 8207 || cp >= 8234 && cp <= 8238 || cp >= 8289 && cp <= 8292 {
             return "format character in label";
+        }
+        // closure68-b: general-category gate the header
+        // always claimed. Symbols (snowman, emoji,
+        // currency), separators (NBSP) and punctuation
+        // other than hyphen / non-strict underscore /
+        // the CONTEXTJ middle dots are disallowed in
+        // UTS #46; they used to punycode and validate.
+        if cp >= 128 {
+            let gc = text_general_category(cp);
+            let first = gc.byte_at(0);
+            if first == 83 || first == 90 {
+                return "symbol or separator in label";
+            }
+            if first == 80 && cp != 183 && cp != 903
+                && cp != 8231 && cp != 12539 {
+                return "punctuation in label";
+            }
+            if i == 0 && first == 77 {
+                return "label begins with combining mark";
+            }
+        }
+        // closure68-b: ZWJ/ZWNJ are CONTEXTJ, not blanket
+        // format errors: a Persian label with ZWNJ
+        // between Arabic letters is valid UTS #46 and
+        // used to be refused, while the edge check
+        // below was dead code. Require a joining
+        // context: RTL letter or combining mark before,
+        // a non-ASCII letter after (approximation of
+        // RFC 5892 CONTEXTJ, named in the doc).
+        if cp == 8204 || cp == 8205 {
+            if i == 0 || i + 1 >= cps.len() {
+                return "joiner at label edge";
+            }
+            let prev = cps[i - 1];
+            let next = cps[i + 1];
+            let prev_ok = ni_is_rtl_letter(prev)
+                || text_general_category(prev).byte_at(0) == 77;
+            let next_ok = next >= 128
+                && text_general_category(next).byte_at(0) == 76;
+            if !prev_ok || !next_ok {
+                return "joiner without joining context";
+            }
         }
         i = i + 1;
     }
@@ -601,6 +654,52 @@ fn ni_to_ascii(domain: &String, options: &NiOptions) -> NiResult {
             return ni_error(&"invalid UTF-8 in label");
         }
         let mapped = ni_map_label(&raw, options.transitional);
+        // closure68-b: an already-encoded A-label is
+        // valid ToASCII input (UTS #46); it used to fail
+        // the positions 3-4 hyphen rule, so
+        // ni_to_ascii("xn--bcher-kva.ch") errored while
+        // the runtime resolver accepted it. Validate by
+        // decode + exact re-encode, as ni_to_unicode
+        // does, so spoofed A-labels still fail.
+        if mapped.len() >= 4 && mapped.slice(0, 4) == "xn--" {
+            if mapped.len() == 4 {
+                return ni_error(
+                    &"A-label has no punycode content");
+            }
+            let decoded = ni_punycode_decode(
+                &mapped.slice(4, mapped.len()));
+            if !decoded.ok {
+                return ni_error(&decoded.error);
+            }
+            let u_label = ni_from_codepoints(
+                &decoded.codepoints);
+            if ni_is_ascii(&u_label) {
+                return ni_error(
+                    &"A-label decodes to plain ASCII");
+            }
+            let u_err = ni_label_error(
+                &u_label, options.strict);
+            if u_err.len() > 0 {
+                return ni_error(&u_err);
+            }
+            var re_options = NiOptions {
+                transitional: false,
+                strict: options.strict,
+                verify_dns_length: options.verify_dns_length
+            };
+            let re = ni_to_ascii(&u_label, &re_options);
+            if !re.ok || re.value != mapped {
+                return ni_error(
+                    &"A-label does not round-trip");
+            }
+            if options.verify_dns_length
+                && mapped.len() > 63 {
+                return ni_error(&"label too long");
+            }
+            out_labels.push(ni_copy_str(&mapped));
+            i = i + 1;
+            continue;
+        }
         let err = ni_label_error(&mapped, options.strict);
         if err.len() > 0 {
             return ni_error(&err);
@@ -733,6 +832,21 @@ fn ni_to_unicode(domain: &String, options: &NiOptions) -> NiResult {
         }
         out += ni_copy_str(&out_labels[i]);
         i = i + 1;
+    }
+    // closure68-b: verify_dns_length was ignored here;
+    // a 64-byte label (or a >253 domain) passed
+    // ToUnicode while ToASCII refused it. Measure the
+    // A-label form, which is what DNS carries.
+    if options.verify_dns_length {
+        var ascii_options = NiOptions {
+            transitional: false,
+            strict: options.strict,
+            verify_dns_length: true
+        };
+        let ascii = ni_to_ascii(domain, &ascii_options);
+        if !ascii.ok {
+            return ni_error(&ascii.error);
+        }
     }
     return NiResult { ok: true, error: "", value: out };
 }
