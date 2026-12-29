@@ -1,0 +1,47 @@
+// Closure batch 69, track C: Arabic-safe char API.
+//
+// Byte, char and cluster are three named units:
+//   s.len() / s.byte_len()  bytes (سلام = 8)
+//   s.char_count()          codepoints (سلام = 4)
+//   text_cluster_count(&s)  user-perceived characters
+//                           (سلام = 3, لا is one cluster)
+// Indexing by char/cluster returns Option; slicing by
+// char/cluster never traps and never splits Arabic.
+import "../std/text.yev";
+
+fn opt_char(c: Option<Char>) -> Int {
+    match c {
+        Option::Some(v) => toInt(v),
+        Option::None => 0 - 1,
+    }
+}
+
+fn main() -> Int {
+    let s = "سلام";
+    println("bytes=" + to_string(s.byte_len()));
+    println("chars=" + to_string(s.char_count()));
+    println("clusters=" + to_string(text_cluster_count(&s)));
+    println("graphemes=" + to_string(grapheme_count(&s)));
+    println("first=" + to_string(opt_char(s.first_char())));
+    println("last=" + to_string(opt_char(s.last_char())));
+    println("char_at_1=" + to_string(opt_char(s.char_at(1))));
+    println("char_at_oob=" + to_string(opt_char(s.char_at(99))));
+    println("slice_chars=" + s.slice_chars(1, 3));
+    println("slice_clusters=" + text_slice_clusters(&s, 1, 2));
+    println("reverse_clusters=" + text_reverse_clusters(&s));
+    var joined = "";
+    for c in s.chars() {
+        joined = joined + to_string(c);
+    }
+    println("chars_join=" + joined);
+    var parts = "";
+    for cl in text_clusters(&s) {
+        parts = parts + "[" + cl + "]";
+    }
+    println("cluster_parts=" + parts);
+    let shadda = "بّ";
+    println("shadda_chars=" + to_string(shadda.char_count()));
+    println("shadda_clusters=" + to_string(text_cluster_count(&shadda)));
+    println("valid=" + to_string(s.is_valid_utf8()));
+    return 0;
+}

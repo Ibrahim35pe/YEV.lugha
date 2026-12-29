@@ -84,3 +84,36 @@ fn main() -> Int {
 Strings are UTF-8. The catalogued text operations (graphemes,
 normalization, case folding, collation) live in `std/text.yev`;
 see its [reference page](../std/text.md).
+
+A plain string `"..."` processes escapes (`\n`, `\"`, `\\`,
+`\u{...}`) and stays on one line; `f"...{expr}..."` interpolates.
+A **raw string** takes every character literally — no escape
+processing, no interpolation — which is what Windows paths,
+regular expressions and embedded text want. Add `#` delimiters
+(`r#"..."#`, `r##"..."##`, ...) when the content itself contains
+quotes; the literal ends at the first quote followed by exactly
+the opening number of `#`s. Newlines are allowed as written
+(a CRLF pair becomes one LF). A raw literal is a plain `String`
+everywhere a string literal is allowed: expressions, patterns,
+`const`, default arguments, annotation arguments, import paths.
+There is no raw interpolated form (`rf"..."` is an error); write
+`f"..."` with escapes, or concatenate `r"..." + to_string(x)`.
+
+```yev
+fn main() -> Int {
+    println(r"C:\Users\ibrahim\file.txt");
+    println(r"^\d{3}-\w+$");
+    println(r#"she said "سلام" \o/"#);
+    println(r"a\nb");
+    println(r"a\nb".len());
+    return 0;
+}
+```
+
+```output
+C:\Users\ibrahim\file.txt
+^\d{3}-\w+$
+she said "سلام" \o/
+a\nb
+4
+```

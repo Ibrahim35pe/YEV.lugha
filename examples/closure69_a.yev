@@ -1,0 +1,33 @@
+// Closure69-a: raw string literals. `r"..."` takes every
+// character literally -- no escape processing -- and
+// `r#"..."#` / `r##"..."##` add `#` delimiters so the
+// content may contain quotes. A raw literal is a plain
+// String everywhere a string literal is allowed.
+const WIN_PATH: String = r"C:\Users\ibrahim\Documents\file.txt";
+const REGEX: String = r"^\d{3}-\w+$";
+
+fn greet(name: String, punct: String = r"!") -> String {
+    return "hi " + name + punct;
+}
+
+fn main() -> Int {
+    println(WIN_PATH);
+    println(REGEX);
+    println(r#"she said "سلام" \o/"#);
+    println(r##"hash "# inside"##);
+    let multi: String = r"line one
+line two \n is not an escape here";
+    println(multi);
+    println(f"interp {r#"}"#} done");
+    let s: String = r"a\nb";
+    println(s.len());
+    println(s == "a\\nb");
+    match s {
+        r"a\nb" => println("pattern matched"),
+        _ => println("no match")
+    };
+    println(greet("yev"));
+    let r: Int = 7;
+    println(r);
+    return 0;
+}

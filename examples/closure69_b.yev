@@ -1,0 +1,89 @@
+// Closure69-b: process execution (std/io.yev
+// process_run / process_run_with). No shell is ever
+// involved: arguments are exact argv entries, so the
+// metacharacters below are inert data. Run:
+//
+//   yevc run examples/closure69_b.yev
+//
+// Expected stdout:
+// echo: مرحبا ; rm -rf /
+// exit=0 success=true
+// stdin: hello-stdin
+// false exit=1
+// missing: NotFound
+// timeout: timed_out=true
+
+import "../std/io.yev";
+
+fn show_exit(result: &ProcessResult) -> String {
+    match result.exit_code {
+        Some(code) => {
+            return to_string(code);
+        },
+        None => {
+            return "none";
+        },
+    };
+    return "none";
+}
+
+fn main() -> Int {
+    // Arabic argument plus shell metacharacters, passed
+    // as two exact argv entries to /bin/echo.
+    match process_run(&"/bin/echo", &["مرحبا", "; rm -rf /"]) {
+        Ok(result) => {
+            print("echo: " + &result.stdout);
+            println("exit=" + &show_exit(&result) + " success=" + &to_string(process_success(&result)));
+        },
+        Err(error) => {
+            println("echo failed: " + &io_error_to_string(&error));
+            return 1;
+        },
+    };
+    // Feed stdin, capture stdout.
+    var options = process_options_new();
+    options.stdin_text = Option::Some("hello-stdin\n");
+    match process_run_with(&"/bin/cat", &[], &options) {
+        Ok(result) => {
+            print("stdin: " + &result.stdout);
+        },
+        Err(error) => {
+            println("cat failed: " + &io_error_to_string(&error));
+            return 1;
+        },
+    };
+    // A non-zero exit is a result, not an error.
+    match process_run(&"/bin/false", &[]) {
+        Ok(result) => {
+            println("false exit=" + &show_exit(&result));
+        },
+        Err(error) => {
+            println("false failed: " + &io_error_to_string(&error));
+            return 1;
+        },
+    };
+    // A missing program is a typed error.
+    match process_run(&"/nonexistent/yev-no-such-program", &[]) {
+        Ok(result) => {
+            println("missing: unexpectedly ran");
+            return 1;
+        },
+        Err(error) => {
+            println("missing: " + &io_error_kind(&error));
+        },
+    };
+    // Timeout kills the child's process group.
+    var slow = process_options_new();
+    slow.timeout_ms = 200;
+    slow.stdin_null = true;
+    match process_run_with(&"/bin/sleep", &["30"], &slow) {
+        Ok(result) => {
+            println("timeout: timed_out=" + &to_string(result.timed_out));
+        },
+        Err(error) => {
+            println("sleep failed: " + &io_error_to_string(&error));
+            return 1;
+        },
+    };
+    return 0;
+}

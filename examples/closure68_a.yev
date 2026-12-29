@@ -1,0 +1,59 @@
+// Closure batch 68-a: @derive(Ord) / @derive(Hash).
+// Ord generates cmp(self, other) -> Int (-1/0/1,
+// lexicographic in declaration order); Hash generates
+// hash(self) -> Int (bounded modular mix, equal values
+// hash equally). Works on structs, enums, generic
+// instances and classes, in Stage 0 and the
+// self-hosted tools with identical results.
+
+@derive(Ord, Hash, Eq)
+struct Point {
+    x: Int,
+    name: String
+}
+
+@derive(Ord, Hash, Eq)
+enum Shape {
+    Dot,
+    Circle(Float),
+    Rect(Int, Int)
+}
+
+@derive(Ord, Hash, Eq)
+struct Box<T> {
+    value: T
+}
+
+@derive(Ord, Hash, Eq)
+class Animal {
+    pub legs: Int = 4,
+}
+
+class Dog extends Animal {
+    pub good: Bool = true,
+}
+
+fn main() -> Int {
+    let a = Point { x: 1, name: "a" };
+    let b = Point { x: 1, name: "b" };
+    let c = Point { x: 2, name: "a" };
+    println(a.cmp(&b));
+    println(b.cmp(&a));
+    println(a.cmp(&c));
+    println(a.cmp(&a));
+    println(a.hash() == Point { x: 1, name: "a" }.hash());
+    println(Shape::Dot.cmp(&Shape::Circle(1.5)));
+    println(Shape::Circle(1.5).cmp(&Shape::Circle(2.5)));
+    println(Shape::Rect(1, 9).cmp(&Shape::Rect(2, 0)));
+    println(Shape::Dot.hash() == Shape::Dot.hash());
+    let bx = Box { value: 3 };
+    let by = Box { value: 4 };
+    println(bx.cmp(&by));
+    println(bx.hash() == Box { value: 3 }.hash());
+    let animal = Animal { };
+    let dog = Dog { };
+    println(animal.cmp(&animal));
+    println(animal.hash() == Animal { }.hash());
+    println(dog.legs);
+    return 0;
+}
