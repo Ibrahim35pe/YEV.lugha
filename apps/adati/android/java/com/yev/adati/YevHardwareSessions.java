@@ -112,6 +112,15 @@ final class YevHardwareSessions {
     private CancellationSignal biometricCancel;
     private AudioTrack audioTrack;
     private MediaPlayer mediaPlayer;
+    // closure67-d: a media player still preparing
+    // (openMedia). The live playback keeps playing
+    // until the pending one is prepared; only then
+    // does it replace it. stopPlayback releases both.
+    private MediaPlayer pendingMediaPlayer;
+    // closure67-d: pause requested while a pending
+    // player prepares; honoured at promotion instead
+    // of starting over the caller's pause.
+    private boolean mediaPauseRequested;
     // closure52-d: playback callbacks (marker/prepared/
     // completion/error) captured the caller's callback
     // with no identity check. Stopping or superseding a
@@ -479,7 +488,18 @@ final class YevHardwareSessions {
         if (provider == null) {
             return OUT_UNAVAILABLE;
         }
-        stopLocation();
+        // closure67-d: stopLocation() ran before
+        // requestLocationUpdates, so a restart the
+        // framework refused (provider vanished or
+        // permission revoked between the checks above
+        // and the request) killed the live subscription
+        // and then reported OUT_ERROR -- the
+        // closure60/64/66-d restart order, still present
+        // here. Request the new subscription first; on
+        // failure restore the old listener as live (it
+        // was never removed), on success remove it.
+        final LocationListener previousListener =
+            locationListener;
         final LocationListener[] self =
             new LocationListener[1];
         self[0] = new LocationListener() {
@@ -557,11 +577,15 @@ final class YevHardwareSessions {
             manager.requestLocationUpdates(provider,
                     minTimeMs, minDistanceM,
                     locationListener, Looper.getMainLooper());
-            return OUT_OK;
         } catch (SecurityException | IllegalArgumentException e) {
-            locationListener = null;
+            locationListener = previousListener;
             return OUT_ERROR;
         }
+        if (previousListener != null
+                && previousListener != self[0]) {
+            manager.removeUpdates(previousListener);
+        }
+        return OUT_OK;
     }
 
     void stopLocation() {
@@ -738,6 +762,19 @@ final class YevHardwareSessions {
         // owning prompt may clear its own signal.
         final CancellationSignal[] mine =
             new CancellationSignal[1];
+        // closure67-d: every terminal path delivered
+        // unconditionally. A prompt cancelled and
+        // replaced still delivered its stale error to
+        // the old caller (every other session drops
+        // stale callbacks by identity), and the
+        // negative button plus a following
+        // BIOMETRIC_ERROR_NEGATIVE_BUTTON could each
+        // deliver -- the second as OUT_ERROR, although
+        // the logic header maps 13 to CANCELLED. One
+        // delivery per prompt, only while it is the
+        // live one; cancelBiometric() therefore
+        // delivers nothing, like the other stop* calls.
+        final boolean[] delivered = new boolean[1];
         BiometricPrompt prompt;
         try {
             BiometricPrompt.Builder builder =
@@ -760,10 +797,8 @@ final class YevHardwareSessions {
             prompt = builder
                     .setNegativeButton(negativeText, executor,
                             (dialog, which) -> {
-                                if (biometricCancel == mine[0]) {
-                                    biometricCancel = null;
-                                }
-                                callback.onOutcome(
+                                deliverBiometric(callback,
+                                        mine, delivered,
                                         OUT_CANCELLED);
                             })
                     .build();
@@ -785,24 +820,26 @@ final class YevHardwareSessions {
                                     .AuthenticationResult r) {
                         // Result only: no CryptoObject, no
                         // biometric data crosses the bridge.
-                        if (biometricCancel == mine[0]) {
-                            biometricCancel = null;
-                        }
-                        callback.onOutcome(OUT_OK);
+                        deliverBiometric(callback, mine,
+                                delivered, OUT_OK);
                     }
 
                     @Override
                     public void onAuthenticationError(
                             int errorCode, CharSequence err) {
-                        if (biometricCancel == mine[0]) {
-                            biometricCancel = null;
-                        }
-                        callback.onOutcome(
+                        deliverBiometric(callback, mine,
+                                delivered,
                                 errorCode == BiometricPrompt
                                         .BIOMETRIC_ERROR_USER_CANCELED
                                         || errorCode
                                         == BiometricPrompt
                                         .BIOMETRIC_ERROR_CANCELED
+                                        // 13 = NEGATIVE_BUTTON
+                                        // (no public framework
+                                        // constant; the logic
+                                        // header maps it to
+                                        // CANCELLED)
+                                        || errorCode == 13
                                         ? OUT_CANCELLED
                                         : OUT_ERROR);
                     }
@@ -817,6 +854,21 @@ final class YevHardwareSessions {
             return OUT_ERROR;
         }
         return OUT_OK;
+    }
+
+    // closure67-d: single-delivery gate (see
+    // startBiometric). Only the live prompt delivers,
+    // and only once.
+    private void deliverBiometric(
+            BiometricCallback callback,
+            CancellationSignal[] mine,
+            boolean[] delivered, int outcome) {
+        if (delivered[0] || biometricCancel != mine[0]) {
+            return;
+        }
+        delivered[0] = true;
+        biometricCancel = null;
+        callback.onOutcome(outcome);
     }
 
     void cancelBiometric() {
@@ -1127,13 +1179,21 @@ final class YevHardwareSessions {
         if (minBuffer <= 0) {
             return OUT_UNAVAILABLE;
         }
-        stopPlayback();
+        // closure67-d: closure64-d moved only the
+        // buffer check ahead of stopPlayback(); the
+        // track construction, state check, write and
+        // marker setup still ran after it, so a restart
+        // failing at any of those killed the live
+        // playback and then reported OUT_ERROR. Build
+        // and load the new track first; only a servable
+        // restart replaces the current playback.
+        AudioTrack track;
         try {
             // closure56-d: AudioTrack.Builder is API 23+
             // and minSdk is 21; the deprecated constructor
             // is the pre-23 path (same static mode).
             if (Build.VERSION.SDK_INT < 23) {
-                audioTrack = new AudioTrack(
+                track = new AudioTrack(
                         AudioManager.STREAM_MUSIC,
                         sampleRateHz,
                         AudioFormat.CHANNEL_OUT_MONO,
@@ -1142,15 +1202,15 @@ final class YevHardwareSessions {
                                 samples.length * 2),
                         AudioTrack.MODE_STATIC);
             } else {
-            audioTrack = new AudioTrack.Builder()
+            track = new AudioTrack.Builder()
                     .setAudioAttributes(
                             new AudioAttributes.Builder()
                                     .setUsage(AudioAttributes
                                             .USAGE_MEDIA)
-                                    .setContentType(
+                                            .setContentType(
                                             AudioAttributes
                                                     .CONTENT_TYPE_MUSIC)
-                                    .build())
+                                            .build())
                     .setAudioFormat(new AudioFormat.Builder()
                             .setSampleRate(sampleRateHz)
                             .setChannelMask(AudioFormat
@@ -1165,13 +1225,11 @@ final class YevHardwareSessions {
             }
         } catch (IllegalArgumentException
                 | UnsupportedOperationException e) {
-            audioTrack = null;
             return OUT_ERROR;
         }
-        if (audioTrack.getState()
+        if (track.getState()
                 != AudioTrack.STATE_INITIALIZED) {
-            audioTrack.release();
-            audioTrack = null;
+            track.release();
             return OUT_ERROR;
         }
         // closure52-d: write() can accept fewer samples
@@ -1179,22 +1237,23 @@ final class YevHardwareSessions {
         // was still set at samples.length, so it never
         // fired, no outcome was ever delivered, and the
         // track sat held until the next stop.
-        int written = audioTrack.write(samples, 0,
-                                       samples.length);
+        int written = track.write(samples, 0,
+                                  samples.length);
         if (written != samples.length) {
-            stopPlayback();
+            track.release();
             return OUT_ERROR;
         }
-        final int generation = playbackGeneration;
-        final AudioTrack track = audioTrack;
         // closure54-d: a failed marker meant no outcome
         // was ever delivered and the track sat held.
-        if (audioTrack.setNotificationMarkerPosition(
+        if (track.setNotificationMarkerPosition(
                 samples.length) != AudioTrack.SUCCESS) {
-            stopPlayback();
+            track.release();
             return OUT_ERROR;
         }
-        audioTrack.setPlaybackPositionUpdateListener(
+        stopPlayback();
+        audioTrack = track;
+        final int generation = playbackGeneration;
+        track.setPlaybackPositionUpdateListener(
                 new AudioTrack
                         .OnPlaybackPositionUpdateListener() {
                     @Override
@@ -1212,7 +1271,7 @@ final class YevHardwareSessions {
                     }
                 }, mainHandler);
         try {
-            audioTrack.play();
+            track.play();
         } catch (IllegalStateException e) {
             stopPlayback();
             return OUT_ERROR;
@@ -1221,6 +1280,10 @@ final class YevHardwareSessions {
     }
 
     void pausePlayback() {
+        if (mediaPlayer != null
+                || pendingMediaPlayer != null) {
+            mediaPauseRequested = true;
+        }
         if (audioTrack != null) {
             try {
                 audioTrack.pause();
@@ -1239,6 +1302,7 @@ final class YevHardwareSessions {
     }
 
     void resumePlayback() {
+        mediaPauseRequested = false;
         if (audioTrack != null) {
             try {
                 audioTrack.play();
@@ -1254,6 +1318,7 @@ final class YevHardwareSessions {
     }
 
     void stopPlayback() {
+        mediaPauseRequested = false;
         playbackGeneration++;
         if (audioTrack != null) {
             try {
@@ -1266,6 +1331,10 @@ final class YevHardwareSessions {
         if (mediaPlayer != null) {
             mediaPlayer.release();
             mediaPlayer = null;
+        }
+        if (pendingMediaPlayer != null) {
+            pendingMediaPlayer.release();
+            pendingMediaPlayer = null;
         }
     }
 
@@ -1294,43 +1363,77 @@ final class YevHardwareSessions {
                     new AudioAttributes.Builder()
                             .setUsage(AudioAttributes
                                     .USAGE_MEDIA)
-                            .setContentType(AudioAttributes
+                                    .setContentType(AudioAttributes
                                     .CONTENT_TYPE_MOVIE)
                             .build());
-            stopPlayback();
-            mediaPlayer = player;
-            // closure52-d: identity+generation checked in
-            // every listener (see playbackGeneration): a
-            // prepared event queued before stopPlayback
-            // used to start() a released player and crash.
+            // closure67-d: closure66-d configured the
+            // new player before stopping the old, but
+            // prepareAsync failure (unreachable host,
+            // unsupported codec, grant revoked after
+            // setDataSource) still landed after the old
+            // playback was stopped: a failed restart
+            // silenced a working player and reported
+            // OUT_ERROR. The new player now prepares as
+            // pendingMediaPlayer while the live playback
+            // keeps playing; it replaces it only once
+            // prepared. A superseded pending player is
+            // released and its callbacks gated by
+            // identity (closure52-d).
+            if (pendingMediaPlayer != null) {
+                pendingMediaPlayer.release();
+            }
+            mediaPauseRequested = false;
+            pendingMediaPlayer = player;
             final int generation = playbackGeneration;
-            mediaPlayer.setOnPreparedListener(mp -> {
+            player.setOnPreparedListener(mp -> {
                 if (generation != playbackGeneration
-                        || mediaPlayer != player) {
+                        || pendingMediaPlayer != player) {
                     return;
                 }
-                try {
-                    mp.start();
-                } catch (IllegalStateException e) {
-                    callback.onOutcome(OUT_ERROR);
-                    return;
+                pendingMediaPlayer = null;
+                boolean paused = mediaPauseRequested;
+                stopPlayback();
+                mediaPauseRequested = paused;
+                mediaPlayer = player;
+                final int liveGeneration =
+                    playbackGeneration;
+                player.setOnCompletionListener(done -> {
+                    if (liveGeneration
+                            == playbackGeneration
+                            && mediaPlayer == player) {
+                        callback.onOutcome(OUT_OK);
+                    }
+                });
+                player.setOnErrorListener(
+                        (failed, what, extra) -> {
+                    if (liveGeneration
+                            == playbackGeneration
+                            && mediaPlayer == player) {
+                        callback.onOutcome(OUT_ERROR);
+                    }
+                    return true;
+                });
+                if (!paused) {
+                    try {
+                        mp.start();
+                    } catch (IllegalStateException e) {
+                        callback.onOutcome(OUT_ERROR);
+                        return;
+                    }
                 }
                 callback.onOutcome(OUT_OK);
             });
-            mediaPlayer.setOnCompletionListener(mp -> {
-                if (generation == playbackGeneration
-                        && mediaPlayer == player) {
-                    callback.onOutcome(OUT_OK);
-                }
-            });
-            mediaPlayer.setOnErrorListener((mp, what, extra) -> {
-                if (generation == playbackGeneration
-                        && mediaPlayer == player) {
+            player.setOnErrorListener((mp, what, extra) -> {
+                if (pendingMediaPlayer == player) {
+                    // Prepare failed: the live playback
+                    // was never touched.
+                    pendingMediaPlayer = null;
+                    player.release();
                     callback.onOutcome(OUT_ERROR);
                 }
                 return true;
             });
-            mediaPlayer.prepareAsync();
+            player.prepareAsync();
             return OUT_OK;
         } catch (java.io.IOException
                 | IllegalArgumentException
@@ -1340,15 +1443,13 @@ final class YevHardwareSessions {
             // IllegalStateException (player in error
             // state from a bad source) crashed instead
             // of returning an outcome.
-            // closure66-d: release only the new player;
-            // if it was never assigned, the live
-            // playback it would have replaced is still
-            // playing and must not be stopped here.
-            if (mediaPlayer == player) {
-                stopPlayback();
-            } else {
-                player.release();
+            // closure66-d/67-d: release only the new
+            // player; the live playback it would have
+            // replaced is still playing.
+            if (pendingMediaPlayer == player) {
+                pendingMediaPlayer = null;
             }
+            player.release();
             return OUT_ERROR;
         }
     }
@@ -1887,7 +1988,8 @@ final class YevHardwareSessions {
         if (scanCallback != null) {
             kinds.add("bluetooth");
         }
-        if (audioTrack != null || mediaPlayer != null) {
+        if (audioTrack != null || mediaPlayer != null
+                || pendingMediaPlayer != null) {
             kinds.add("audio_playback");
         }
         if (videoRecorder != null) {
