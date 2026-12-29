@@ -2488,15 +2488,20 @@ fn a11y_set_described_by(sem: &mut A11ySemantics, id: Int,
     let at = a11y_semantics_ensure(sem, id);
     sem.described_by[at] = description_id;
 }
-// Range position per-mille; -1 when no range / empty span.
+// Range position per-mille, rounded to nearest
+// (closure68-c: truncation read 2 of 3 as 666 per-mille
+// and the spoken percent below truncated again to 66,
+// so a slider at two thirds announced 66 percent
+// instead of 67); -1 when no range / empty span.
 fn a11y_range_milli(sem: &A11ySemantics, id: Int) -> Int {
     let at = a11y_semantics_index(sem, id);
     if at < 0 || !sem.has_range[at]
         || sem.range_max[at] <= sem.range_min[at] {
         return 0 - 1;
     }
-    return (sem.range_now[at] - sem.range_min[at]) * 1000
-        / (sem.range_max[at] - sem.range_min[at]);
+    let span = sem.range_max[at] - sem.range_min[at];
+    return ((sem.range_now[at] - sem.range_min[at]) * 1000
+        + span / 2) / span;
 }
 // Full spoken description including the semantics store:
 // base description, then required/invalid+error, expanded,
@@ -2565,7 +2570,7 @@ fn a11y_describe_semantic(tree: &A11yTree,
     let milli = a11y_range_milli(sem, id);
     if milli >= 0 {
         out += ", ";
-        out += a11y_int_to_string(milli / 10);
+        out += a11y_int_to_string((milli + 5) / 10);
         out += " percent";
     }
     return out;
