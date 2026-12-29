@@ -53,10 +53,13 @@ for rel in ("runtime/yev_rt_syscall.s", "runtime/yev_rt.s",
     check("no shell path baked into " + rel,
           "/bin/sh" not in read(rel))
 check("selfhost checker table",
-      "io_process_run:SLSLSIII>D" in read("selfhost/checker.yev"))
+      "io_process_run:SLSLSIII>D" in read("selfhost/checker.yev")
+      and "proc_run:LSISL>D" in read("selfhost/checker.yev"))
 check("selfhost compiler table + runtime",
       "io_process_run:SLSLSIII>D" in read("selfhost/compiler.yev")
-      and "yev_rt_io_process_run" in read("selfhost/compiler.yev"))
+      and "yev_rt_io_process_run" in read("selfhost/compiler.yev")
+      and "proc_run:LSISL>D" in read("selfhost/compiler.yev")
+      and "yev_rt_proc_run" in read("selfhost/compiler.yev"))
 check("std API present",
       all(s in read("std/io.yev") for s in (
           "fn process_run(", "fn process_run_with(",
@@ -506,6 +509,19 @@ else:
                     + '        Err(e) => { println("err="'
                     + " + &io_error_kind(&e)); },\n"
                     + "    };\n"
+                    + '    match proc_run(["/bin/echo",'
+                    + ' "proc-ok"], &"", 0, &"", []) {\n'
+                    + "        Ok(parts) => { print(parts[0]);"
+                    + ' println("proc_exit=" + &parts[2]); },\n'
+                    + '        Err(errno) => { println("err="'
+                    + " + &to_string(errno)); },\n"
+                    + "    };\n"
+                    + '    match proc_run(["/nonexistent/yev-nope"],'
+                    + ' &"", 0, &"", []) {\n'
+                    + '        Ok(parts) => { println("unexpected"); },\n'
+                    + '        Err(errno) => { println("missing="'
+                    + " + &to_string(errno)); },\n"
+                    + "    };\n"
                     + "    return 0;\n}\n")
                 asm = td / "prog.s"
                 r = subprocess.run(
@@ -536,9 +552,15 @@ else:
                               r.returncode == 0
                               and r.stdout ==
                               "selfhost-ok ; inert\n"
-                              "timed_out=true\n")
+                              "timed_out=true\n"
+                              "proc-ok\n"
+                              "proc_exit=0\n"
+                              "missing=2\n")
                         if r.stdout != ("selfhost-ok ; inert\n"
-                                        "timed_out=true\n"):
+                                        "timed_out=true\n"
+                                        "proc-ok\n"
+                                        "proc_exit=0\n"
+                                        "missing=2\n"):
                             print("selfhost stdout %r stderr %r"
                                   % (r.stdout, r.stderr[:500]))
 
