@@ -375,6 +375,108 @@ fn skip_space(src: &String, pos: Int) -> Int {
     return i;
 }
 
+// Closure69-a: raw string literals. `r"..."` takes every
+// character literally (no escape processing, so `\n` is two
+// characters and a Windows path or regex needs no doubling);
+// `r#"..."#`, `r##"..."##`, ... add `#` delimiters so the
+// content may contain `"` (and `"#` with two hashes, ...).
+// The literal ends at the first `"` followed by exactly the
+// opening number of `#`s. Newlines are allowed as written;
+// a CRLF pair normalizes to one LF, as in Stage 0. A raw
+// literal is a plain String everywhere a string literal is
+// allowed (K_STRING, decoded text), so parser/checker/
+// compiler need no other change. Raw interpolated strings
+// (rf"..." / fr"...") are not supported; see lex_at.
+fn raw_string_hashes(src: &String, start: Int) -> Int {
+    // start at `r`; the hash count if src[start..] opens a
+    // raw string (r, then hashes, then `"`), else -1.
+    let n: Int = src.len();
+    if start >= n || src.byte_at(start) != 114 {
+        return 0 - 1;
+    }
+    var i: Int = start + 1;
+    var hashes: Int = 0;
+    while i < n && src.byte_at(i) == 35 {
+        hashes = hashes + 1;
+        i = i + 1;
+    }
+    if i < n && src.byte_at(i) == 34 {
+        return hashes;
+    }
+    return 0 - 1;
+}
+
+fn raw_string_end(src: &String, start: Int,
+                  hashes: Int) -> Int {
+    // start at `r` with `hashes` from raw_string_hashes;
+    // offset just past the closing quote+hashes, or -1.
+    let n: Int = src.len();
+    var i: Int = start + 1 + hashes + 1;
+    while i < n {
+        if src.byte_at(i) == 34 {
+            var k: Int = 0;
+            while k < hashes && i + 1 + k < n
+                && src.byte_at(i + 1 + k) == 35 {
+                k = k + 1;
+            }
+            if k == hashes {
+                return i + 1 + hashes;
+            }
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn lex_raw_string(src: &String, start: Int) -> Tok {
+    let hashes: Int = raw_string_hashes(src, start);
+    let end: Int = raw_string_end(src, start, hashes);
+    if end < 0 {
+        var msg: String =
+            "unterminated raw string literal: expected closing `\"";
+        var k: Int = 0;
+        while k < hashes {
+            msg = msg + "#";
+            k = k + 1;
+        }
+        msg = msg + "`";
+        return Tok { kind: K_EOF, text: "", start: start,
+                     end: die_lex_int(src, start, &msg) };
+    }
+    let body_start: Int = start + 1 + hashes + 1;
+    let body_end: Int = end - 1 - hashes;
+    var has_crlf: Bool = false;
+    var i: Int = body_start;
+    while i + 1 < body_end {
+        if src.byte_at(i) == 13 && src.byte_at(i + 1) == 10 {
+            has_crlf = true;
+        }
+        i = i + 1;
+    }
+    if !has_crlf {
+        return Tok { kind: K_STRING,
+                     text: src.slice(body_start, body_end),
+                     start: start, end: end };
+    }
+    var pieces: List<String> = [];
+    var seg: Int = body_start;
+    i = body_start;
+    while i < body_end {
+        if src.byte_at(i) == 13 && i + 1 < body_end
+            && src.byte_at(i + 1) == 10 {
+            pieces.push(src.slice(seg, i));
+            pieces.push("\n");
+            i = i + 2;
+            seg = i;
+        } else {
+            i = i + 1;
+        }
+    }
+    pieces.push(src.slice(seg, body_end));
+    return Tok { kind: K_STRING, text: join_pieces(pieces),
+                 start: start, end: end };
+}
+
 fn lex_string(src: &String, start: Int) -> Tok {
     // start points at the opening quote; text is the decoded value.
     let n: Int = src.len();
@@ -524,7 +626,14 @@ fn scan_fstring_end(src: &String, start: Int) -> Int {
             var in_str: Bool = false;
             while i < n && depth > 0 {
                 let c: Int = src.byte_at(i);
-                if in_str {
+                if !in_str && c == 114
+                    && raw_string_hashes(src, i) >= 0 {
+                    // Closure69-a: braces/quotes inside a
+                    // raw literal in the hole are text.
+                    let raw_end: Int = meta_scan_raw_string(
+                        src, i);
+                    i = raw_end - 1;
+                } else if in_str {
                     if c == 92 {
                         i = i + 1;
                     } else if c == 34 {
@@ -562,6 +671,31 @@ fn lex_at(src: &String, pos: Int) -> Tok {
         // parse_fstring re-scans it and parses each {expr} in place.
         let end: Int = scan_fstring_end(src, start);
         return Tok { kind: K_FSTRING, text: "", start: start, end: end };
+    }
+    // Closure69-a: raw string literal, a plain K_STRING.
+    if b == 114 && raw_string_hashes(src, start) >= 0 {
+        return lex_raw_string(src, start);
+    }
+    if ((b == 114 && start + 1 < n
+            && src.byte_at(start + 1) == 102)
+        || (b == 102 && start + 1 < n
+            && src.byte_at(start + 1) == 114))
+        && start + 2 < n
+        && (src.byte_at(start + 2) == 34
+            || src.byte_at(start + 2) == 35) {
+        return Tok { kind: K_EOF, text: "", start: start,
+                     end: die_lex_int(src, start,
+                         &"raw interpolated strings (rf\"...\" / fr\"...\") are not supported; use f\"...\" with escapes, or r\"...\" concatenated with to_string(...)") };
+    }
+    if b == 102 && start + 1 < n && src.byte_at(start + 1) == 35 {
+        return Tok { kind: K_EOF, text: "", start: start,
+                     end: die_lex_int(src, start,
+                         &"interpolated strings do not take `#` delimiters; write f\"...\" (raw interpolated strings are not supported)") };
+    }
+    if b == 114 && start + 1 < n && src.byte_at(start + 1) == 35 {
+        return Tok { kind: K_EOF, text: "", start: start,
+                     end: die_lex_int(src, start,
+                         &"a raw string delimiter is `r`, optional `#`s, then `\"` with no space (e.g. r#\"...\"#)") };
     }
     if b == 39 || (b == 98 && start + 1 < n && src.byte_at(start + 1) == 39) {
         var ci: Int = start;
@@ -3901,7 +4035,7 @@ fn merge_moved(c: &mut Checker, a: &List<Int>,
 // "name:ARGS>RET;..." with I Int, S &String, B Bool,
 // L List<String>. Returns "ARGS>RET" or "".
 fn net_builtin_sig(name: &String) -> String {
-    let table: String = "tcp_connect:SI>I;tcp_listen:I>I;tcp_accept:I>I;tcp_send:IS>B;tcp_recv:I>S;tcp_close:I>B;udp_bind:I>I;udp_connect:ISI>B;udp_send:IS>B;udp_send_to:ISIS>B;udp_recv:I>S;udp_recv_from:I>S;udp_peer_host:I>S;udp_peer_port:I>I;udp_local_port:I>I;udp_close:I>B;tcp_set_timeout:II>B;udp_set_timeout:II>B;net_resolve:S>S;net_parse_ip:S>S;net_last_error:>I;net_error_string:I>S;net_hostname:>S;tcp_connect_timeout:SII>I;tcp_listen_addr:SI>I;tcp_listen6:I>I;tcp_accept_timeout:II>I;tcp_peer_host:I>S;tcp_peer_port:I>I;tcp_local_host:I>S;tcp_local_port:I>I;tcp_recv_n:II>S;tcp_shutdown:II>B;tcp_set_read_timeout:II>B;tcp_set_write_timeout:II>B;udp_set_read_timeout:II>B;udp_set_write_timeout:II>B;tcp_set_nodelay:IB>B;tcp_get_nodelay:I>I;tcp_set_keepalive:IB>B;tcp_get_keepalive:I>I;tcp_set_keepalive_params:IIII>B;udp_bind_addr:SI>I;udp_bind6:I>I;udp_bind_reuse_addr:SI>I;udp_local_host:I>S;udp_disconnect:I>B;udp_peek:I>S;udp_set_broadcast:IB>B;udp_get_broadcast:I>I;udp_set_ttl:II>B;udp_get_ttl:I>I;udp_set_multicast_ttl:II>B;udp_set_multicast_loop:IB>B;udp_join_multicast:IS>B;udp_leave_multicast:IS>B;sock_set_recv_buffer:II>B;sock_set_send_buffer:II>B;sock_get_recv_buffer:I>I;sock_get_send_buffer:I>I;sock_set_reuseaddr:IB>B;sock_get_reuseaddr:I>I;net_clear_error:>I;net_idna_to_ascii:S>S;net_search_domains:>S;tcp_connect_happy:SIII>I;tcp_connect_start:SI>I;sock_connect_result:I>I;tcp_connect_deadline:SII>I;tcp_accept_deadline:II>I;sock_poll:III>I;sock_poll_cancel:IIII>I;net_cancel_new:>I;net_cancel_signal:I>B;sock_set_nonblocking:IB>B;sock_get_nonblocking:I>I;sock_set_read_deadline:II>B;sock_set_write_deadline:II>B;udp_shutdown:II>B;udp_recv_trunc:II>S;udp_last_datagram_len:>I;tcp_send_parts:IL>I;udp_send_parts:IL>B;udp_send_batch:IL>I;udp_recv_batch:III>S;sock_set_reuseport:IB>B;sock_get_reuseport:I>I;sock_set_v6only:IB>B;sock_get_v6only:I>I;sock_set_linger:IBI>B;sock_get_linger:I>I;tcp_info:I>S;tcp_set_quickack:IB>B;tcp_get_quickack:I>I;tcp_set_cork:IB>B;udp_join_multicast_if:ISS>B;udp_leave_multicast_if:ISS>B;udp_join_source_multicast:ISSS>B;udp_leave_source_multicast:ISSS>B;udp_set_multicast_if:IS>B;udp_join_multicast6:ISI>B;udp_leave_multicast6:ISI>B;sock_family:I>I;io_read_file:S>R;io_read_range:SII>R;io_write_file:SS>I;io_append_file:SS>I;io_copy_file:SS>I;io_rename:SS>I;io_remove:S>I;io_mkdir:S>I;io_rmdir:S>I;io_list_dir:S>D;io_stat:SB>N;io_statvfs:S>N;io_watch_open:S>I;io_watch_next:II>S;io_watch_close:I>B;io_chmod:SI>I;io_open_rw:SB>I;io_pread:III>R;io_pwrite:IIS>I;io_lock_range:IIIB>I;io_unlock_range:III>I;io_close_fd:I>I;io_fsync_fd:I>I;io_ftruncate:II>I;io_thread_id:>I;udp_set_ecn:II>B;udp_get_ecn:I>I;udp_set_recv_ecn:IB>B;udp_recv_from_ecn:I>S;udp_last_recv_ecn:>I;net_nss_hosts:>S;net_sort_addresses:S>S;net_connect_errors:>S;sock_open:II>I;sock_bind:ISI>B;sock_listen:II>B;sock_connect:ISI>B;udp_recv_batch_from:III>S";
+    let table: String = "tcp_connect:SI>I;tcp_listen:I>I;tcp_accept:I>I;tcp_send:IS>B;tcp_recv:I>S;tcp_close:I>B;udp_bind:I>I;udp_connect:ISI>B;udp_send:IS>B;udp_send_to:ISIS>B;udp_recv:I>S;udp_recv_from:I>S;udp_peer_host:I>S;udp_peer_port:I>I;udp_local_port:I>I;udp_close:I>B;tcp_set_timeout:II>B;udp_set_timeout:II>B;net_resolve:S>S;net_parse_ip:S>S;net_last_error:>I;net_error_string:I>S;net_hostname:>S;tcp_connect_timeout:SII>I;tcp_listen_addr:SI>I;tcp_listen6:I>I;tcp_accept_timeout:II>I;tcp_peer_host:I>S;tcp_peer_port:I>I;tcp_local_host:I>S;tcp_local_port:I>I;tcp_recv_n:II>S;tcp_shutdown:II>B;tcp_set_read_timeout:II>B;tcp_set_write_timeout:II>B;udp_set_read_timeout:II>B;udp_set_write_timeout:II>B;tcp_set_nodelay:IB>B;tcp_get_nodelay:I>I;tcp_set_keepalive:IB>B;tcp_get_keepalive:I>I;tcp_set_keepalive_params:IIII>B;udp_bind_addr:SI>I;udp_bind6:I>I;udp_bind_reuse_addr:SI>I;udp_local_host:I>S;udp_disconnect:I>B;udp_peek:I>S;udp_set_broadcast:IB>B;udp_get_broadcast:I>I;udp_set_ttl:II>B;udp_get_ttl:I>I;udp_set_multicast_ttl:II>B;udp_set_multicast_loop:IB>B;udp_join_multicast:IS>B;udp_leave_multicast:IS>B;sock_set_recv_buffer:II>B;sock_set_send_buffer:II>B;sock_get_recv_buffer:I>I;sock_get_send_buffer:I>I;sock_set_reuseaddr:IB>B;sock_get_reuseaddr:I>I;net_clear_error:>I;net_idna_to_ascii:S>S;net_search_domains:>S;tcp_connect_happy:SIII>I;tcp_connect_start:SI>I;sock_connect_result:I>I;tcp_connect_deadline:SII>I;tcp_accept_deadline:II>I;sock_poll:III>I;sock_poll_cancel:IIII>I;net_cancel_new:>I;net_cancel_signal:I>B;sock_set_nonblocking:IB>B;sock_get_nonblocking:I>I;sock_set_read_deadline:II>B;sock_set_write_deadline:II>B;udp_shutdown:II>B;udp_recv_trunc:II>S;udp_last_datagram_len:>I;tcp_send_parts:IL>I;udp_send_parts:IL>B;udp_send_batch:IL>I;udp_recv_batch:III>S;sock_set_reuseport:IB>B;sock_get_reuseport:I>I;sock_set_v6only:IB>B;sock_get_v6only:I>I;sock_set_linger:IBI>B;sock_get_linger:I>I;tcp_info:I>S;tcp_set_quickack:IB>B;tcp_get_quickack:I>I;tcp_set_cork:IB>B;udp_join_multicast_if:ISS>B;udp_leave_multicast_if:ISS>B;udp_join_source_multicast:ISSS>B;udp_leave_source_multicast:ISSS>B;udp_set_multicast_if:IS>B;udp_join_multicast6:ISI>B;udp_leave_multicast6:ISI>B;sock_family:I>I;io_read_file:S>R;io_read_range:SII>R;io_write_file:SS>I;io_append_file:SS>I;io_copy_file:SS>I;io_rename:SS>I;io_remove:S>I;io_mkdir:S>I;io_rmdir:S>I;io_list_dir:S>D;io_stat:SB>N;io_statvfs:S>N;io_watch_open:S>I;io_watch_next:II>S;io_watch_close:I>B;io_chmod:SI>I;io_open_rw:SB>I;io_pread:III>R;io_pwrite:IIS>I;io_lock_range:IIIB>I;io_unlock_range:III>I;io_close_fd:I>I;io_fsync_fd:I>I;io_ftruncate:II>I;io_thread_id:>I;udp_set_ecn:II>B;udp_get_ecn:I>I;udp_set_recv_ecn:IB>B;udp_recv_from_ecn:I>S;udp_last_recv_ecn:>I;net_nss_hosts:>S;net_sort_addresses:S>S;net_connect_errors:>S;sock_open:II>I;sock_bind:ISI>B;sock_listen:II>B;sock_connect:ISI>B;udp_recv_batch_from:III>S;io_process_run:SLSLSIII>D";
     var i: Int = 0;
     while i < table.len() {
         var end: Int = i;
@@ -4003,7 +4137,10 @@ fn skip_block(src: &String, pos: Int) -> Int {
     let n: Int = src.len();
     while i < n && depth > 0 {
         let b: Int = src.byte_at(i);
-        if b == 34 {
+        if b == 114 && raw_string_hashes(src, i) >= 0 {
+            let tok: Tok = lex_raw_string(src, i);
+            i = tok.end;
+        } else if b == 34 {
             let tok: Tok = lex_string(src, i);
             i = tok.end;
         } else if b == 39 || (b == 98 && i + 1 < n
@@ -4499,6 +4636,34 @@ fn register_method(c: &mut Checker, src: &String, pos: Int,
         var msg: String = "method `";
         msg = msg + &name;
         msg = msg + "` is a builtin of `Generator` and cannot be redefined";
+        return die_sem_int(src, pos, &"E101", &msg);
+    }
+    if str_eq(owner, &"String")
+        && (str_eq(&name, &"len")
+            || str_eq(&name, &"byte_len")
+            || str_eq(&name, &"byte_at")
+            || str_eq(&name, &"slice")
+            || str_eq(&name, &"byte_slice")
+            || str_eq(&name, &"char_count")
+            || str_eq(&name, &"char_at")
+            || str_eq(&name, &"first_char")
+            || str_eq(&name, &"last_char")
+            || str_eq(&name, &"chars")
+            || str_eq(&name, &"slice_chars")
+            || str_eq(&name, &"is_valid_utf8")
+            || str_eq(&name, &"contains")
+            || str_eq(&name, &"starts_with")
+            || str_eq(&name, &"ends_with")
+            || str_eq(&name, &"trim")
+            || str_eq(&name, &"upper")
+            || str_eq(&name, &"lower")
+            || str_eq(&name, &"repeat")
+            || str_eq(&name, &"is_empty")) {
+        // Closure69-c: String builtins cannot be
+        // redefined (Stage 0 parity).
+        var msg: String = "method `";
+        msg = msg + &name;
+        msg = msg + "` is a builtin of `String` and cannot be redefined";
         return die_sem_int(src, pos, &"E101", &msg);
     }
     if str_eq(owner, &"Task")
@@ -9699,6 +9864,44 @@ fn method_call_type(c: &mut Checker, src: &String, pos: Int,
             arity_check(c, src, pos, 1, &what);
             return "String";
         }
+        // Closure69-c: Arabic-safe char API.
+        if str_eq(method, &"byte_len")
+            || str_eq(method, &"char_count") {
+            arity_check(c, src, pos, 0, &what);
+            return "Int";
+        }
+        if str_eq(method, &"byte_slice")
+            || str_eq(method, &"slice_chars") {
+            arity_check(c, src, pos, 2, &what);
+            if arg_types.len() == 2 {
+                expect_compat(c, src, pos, &"Int",
+                              &arg_types[0], &what);
+                expect_compat(c, src, pos, &"Int",
+                              &arg_types[1], &what);
+            }
+            return "String";
+        }
+        if str_eq(method, &"char_at") {
+            arity_check(c, src, pos, 1, &what);
+            if arg_types.len() == 1 {
+                expect_compat(c, src, pos, &"Int",
+                              &arg_types[0], &what);
+            }
+            return "(Option Char)";
+        }
+        if str_eq(method, &"first_char")
+            || str_eq(method, &"last_char") {
+            arity_check(c, src, pos, 0, &what);
+            return "(Option Char)";
+        }
+        if str_eq(method, &"chars") {
+            arity_check(c, src, pos, 0, &what);
+            return "(List Char)";
+        }
+        if str_eq(method, &"is_valid_utf8") {
+            arity_check(c, src, pos, 0, &what);
+            return "Bool";
+        }
     }
     if str_eq(&type_head(&recv), &"List") {
         let args: List<String> = type_args(&recv);
@@ -9749,6 +9952,21 @@ fn method_call_type(c: &mut Checker, src: &String, pos: Int,
             arity_check(c, src, pos, 0, &what);
             check_mut_receiver(c, src, pos, recv_place, recv_type,
                                &what);
+            return "Unit";
+        }
+        if str_eq(method, &"resize") {
+            // Closure68-a: Stage 0 has List.resize
+            // (std/gfx.yev uses it); the self-hosted
+            // checker rejected it E101, so it could not
+            // check the big apps at all.
+            arity_check(c, src, pos, 2, &what);
+            check_mut_receiver(c, src, pos, recv_place,
+                               recv_type, &what);
+            if c.arg_types.len() == 2 {
+                expect_compat(c, src, pos, &elem,
+                              &arg_types[1],
+                              &"`resize` value");
+            }
             return "Unit";
         }
         if str_eq(method, &"contains") {
@@ -10990,6 +11208,24 @@ fn bound_method_type(c: &mut Checker, src: &String,
         } else if str_eq(field, &"repeat") {
             params.push("Int");
             ret = "String";
+        } else if str_eq(field, &"byte_len")
+            || str_eq(field, &"char_count") {
+            ret = "Int";
+        } else if str_eq(field, &"byte_slice")
+            || str_eq(field, &"slice_chars") {
+            params.push("Int");
+            params.push("Int");
+            ret = "String";
+        } else if str_eq(field, &"char_at") {
+            params.push("Int");
+            ret = "(Option Char)";
+        } else if str_eq(field, &"first_char")
+            || str_eq(field, &"last_char") {
+            ret = "(Option Char)";
+        } else if str_eq(field, &"chars") {
+            ret = "(List Char)";
+        } else if str_eq(field, &"is_valid_utf8") {
+            ret = "Bool";
         }
     } else if str_eq(&type_head(&recv), &"List") {
         let args: List<String> = type_args(&recv);
@@ -13009,13 +13245,22 @@ fn summary_refutable(s: &String) -> Bool {
 
 fn push_pattern_local(c: &mut Checker, src: &String, pos: Int,
                       name: String, ty: String) -> Unit {
-    if c.checking == 1 && c.pat_borrowed == 1
-        && ty.len() > 2
-        && !is_copy_type(c, &ty) {
-        var msg: String = "cannot move `";
-        msg = msg + &name;
-        msg = msg + "` out of a borrowed scrutinee";
-        die_sem_int(src, pos, &"E201", &msg);
+    // Closure68-a: a non-Copy binding out of a borrowed
+    // scrutinee binds by reference, as Stage 0 does
+    // (`match self { E::A(n, s) => s.len() }` with
+    // `self: &Self`); the old code rejected every such
+    // binding E201, which also broke the checker on
+    // @derive(Ord/Hash) enum methods. Moving the
+    // binding into an owned position still fails the
+    // type check (&T where T is expected).
+    if c.pat_borrowed == 1 && ty.len() > 2
+        && !is_copy_type(c, &ty)
+        && !is_ref_type(&ty) {
+        var bind_ty: String = "(& ";
+        bind_ty = bind_ty + &ty;
+        bind_ty = bind_ty + ")";
+        push_local(c, dup(&name), bind_ty, 2);
+        return;
     }
     push_local(c, name, ty, 2);
 }
@@ -13348,7 +13593,8 @@ fn let_starts_pattern(src: &String, pos: Int) -> Bool {
     if b == 40 {
         return !plain_tuple_let_ahead(src, p);
     }
-    if is_digit(b) || b == 34 || b == 45 {
+    if is_digit(b) || b == 34 || b == 45
+        || raw_string_hashes(src, p) >= 0 {
         return true;
     }
     if b == 46 && p + 1 < src.len() && src.byte_at(p + 1) == 46 {
@@ -18355,6 +18601,12 @@ fn meta_needs_expand(src: &String, inline_imports: Int) -> Bool {
             if !closed {
                 i = n;
             }
+        } else if b == 114
+            && raw_string_hashes(src, i) >= 0 {
+            // Closure69-a: raw content is text, never a
+            // macro/annotation/import trigger.
+            i = meta_scan_raw_string(src, i);
+            prev = 6;
         } else if b == 34 || (b == 102 && i + 1 < n
             && src.byte_at(i + 1) == 34) {
             let is_f: Bool = b == 102;
@@ -18546,6 +18798,21 @@ fn meta_scan_string(src: &String, start: Int) -> Int {
     return n;
 }
 
+// Closure69-a: raw string r"..." / r#"..."# as one token;
+// start at `r`, returns past the closing delimiter, or
+// src.len() when unterminated (the lexer reports it).
+fn meta_scan_raw_string(src: &String, start: Int) -> Int {
+    let hashes: Int = raw_string_hashes(src, start);
+    if hashes < 0 {
+        return start + 1;
+    }
+    let end: Int = raw_string_end(src, start, hashes);
+    if end < 0 {
+        return src.len();
+    }
+    return end;
+}
+
 fn meta_scan_char(src: &String, start: Int) -> Int {
     // start at the opening quote of a char/byte literal.
     let n: Int = src.len();
@@ -18585,7 +18852,10 @@ fn meta_scan_fstring(src: &String, start: Int) -> Int {
                 i = i + 1;
                 while i < n && depth > 0 {
                     let c: Int = src.byte_at(i);
-                    if c == 34 {
+                    if c == 114
+                        && raw_string_hashes(src, i) >= 0 {
+                        i = meta_scan_raw_string(src, i);
+                    } else if c == 34 {
                         i = meta_scan_string(src, i);
                     } else if c == 39 {
                         i = meta_scan_char(src, i);
@@ -18659,7 +18929,12 @@ fn meta_tokenize(src: &String) -> List<MTok> {
             let start: Int = i;
             let col: Int = i - line_start + 1;
             var kind: Int = 5;
-            if b == 102 && i + 1 < n
+            if b == 114
+                && raw_string_hashes(src, i) >= 0 {
+                // Closure69-a: raw string, copied verbatim.
+                kind = 2;
+                i = meta_scan_raw_string(src, i);
+            } else if b == 102 && i + 1 < n
                 && src.byte_at(i + 1) == 34 {
                 kind = 3;
                 i = meta_scan_fstring(src, i);
@@ -18923,6 +19198,36 @@ fn meta_match_bracket(toks: &List<MTok>, i: Int) -> Int {
 }
 
 fn meta_unescape_string(raw: &String) -> String {
+    // Closure69-a: a raw literal decodes to its content
+    // exactly (CRLF normalized, as in the lexer).
+    if raw.len() >= 2 && raw.byte_at(0) == 114
+        && raw_string_hashes(raw, 0) >= 0
+        && raw_string_end(raw, 0,
+                          raw_string_hashes(raw, 0))
+            == raw.len() {
+        let hashes: Int = raw_string_hashes(raw, 0);
+        let body: String = raw.slice(1 + hashes + 1,
+                                     raw.len() - 1 - hashes);
+        if !meta_contains(&body, &"\r\n") {
+            return dup(&body);
+        }
+        var pieces: List<String> = [];
+        var seg: Int = 0;
+        var bi: Int = 0;
+        while bi < body.len() {
+            if body.byte_at(bi) == 13 && bi + 1 < body.len()
+                && body.byte_at(bi + 1) == 10 {
+                pieces.push(body.slice(seg, bi));
+                pieces.push("\n");
+                bi = bi + 2;
+                seg = bi;
+            } else {
+                bi = bi + 1;
+            }
+        }
+        pieces.push(body.slice(seg, body.len()));
+        return meta_join(&pieces);
+    }
     // raw includes the quotes (or not, for fragments).
     var s: String = dup(raw);
     if s.len() >= 2 && s.byte_at(0) == 34 {
@@ -19438,6 +19743,532 @@ fn meta_eq_value(m: &Meta, pos: Int, a: &String,
     return meta_derive_unsupported(m, pos, &"Eq", what, ty);
 }
 
+// Closure68-a: @derive(Ord) / @derive(Hash) generation,
+// mirroring src/parser.rs cmp_value/hash_value exactly
+// (same ordering, same hash values): cmp is -1/0/1
+// lexicographic in declaration order (enum variants by
+// declaration, None < Some, Ok < Err, lists
+// lexicographic then length, Float total order with
+// NaN greatest and -0.0 == +0.0, Bool false < true);
+// hash is the bounded modular mix (modulus 1000000007,
+// seed 17, factor 31) folded over fields / variant
+// index + payload, so Eq-equal values hash equally.
+
+fn meta_is_int_ty(t: &String) -> Bool {
+    return str_eq(t, &"Int") || str_eq(t, &"Int64")
+        || str_eq(t, &"Int8") || str_eq(t, &"Int16")
+        || str_eq(t, &"Int32") || str_eq(t, &"Byte")
+        || str_eq(t, &"UInt8") || str_eq(t, &"UInt16")
+        || str_eq(t, &"UInt32") || str_eq(t, &"UInt64")
+        || str_eq(t, &"Int128") || str_eq(t, &"UInt128")
+        || str_eq(t, &"YevWideI128")
+        || str_eq(t, &"YevWideU128");
+}
+
+fn meta_is_float_ty(t: &String) -> Bool {
+    return str_eq(t, &"Float") || str_eq(t, &"Float64")
+        || str_eq(t, &"Float16") || str_eq(t, &"Float32")
+        || str_eq(t, &"YevWideF16");
+}
+
+fn meta_hash_mix(m: &Meta, h: &String, x: &String,
+                 depth: Int) -> String {
+    let hh: String = meta_local(m, &"hh", depth);
+    let hx: String = meta_local(m, &"hx", depth);
+    var out: String = "({ var ";
+    out = out + &hh;
+    out = out + ": Int = (";
+    out = out + h;
+    out = out + "); var ";
+    out = out + &hx;
+    out = out + ": Int = (";
+    out = out + x;
+    out = out + "); (";
+    out = out + &hh;
+    out = out + " * 31 + ((";
+    out = out + &hx;
+    out = out + " % 1000000007) + 1000000007) % 1000000007) % 1000000007 })";
+    return out;
+}
+
+fn meta_cmp_chain(m: &Meta, cmps: &List<String>,
+                  depth: Int) -> String {
+    if cmps.len() == 0 {
+        return "0";
+    }
+    let c: String = meta_local(m, &"c", depth);
+    var out: String = "({ var ";
+    out = out + &c;
+    out = out + ": Int = 0;";
+    var i: Int = 0;
+    while i < cmps.len() {
+        out = out + " if ";
+        out = out + &c;
+        out = out + " == 0 { ";
+        out = out + &c;
+        out = out + " = (";
+        out = out + &cmps[i];
+        out = out + "); }";
+        i = i + 1;
+    }
+    out = out + " ";
+    out = out + &c;
+    out = out + " })";
+    return out;
+}
+
+fn meta_hash_fold(m: &Meta, parts: &List<String>,
+                  depth: Int) -> String {
+    var acc: String = "17";
+    var i: Int = 0;
+    while i < parts.len() {
+        acc = meta_hash_mix(m, &acc, &parts[i], depth);
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn meta_cmp_value(m: &Meta, pos: Int, a: &String,
+                  b: &String, ty: &String,
+                  what: &String, depth: Int) -> String {
+    if str_eq(ty, &"Int128") || str_eq(ty, &"UInt128")
+        || str_eq(ty, &"YevWideI128")
+        || str_eq(ty, &"YevWideU128") {
+        // Wide integers desugar to limb structs with
+        // lt/gt methods; `<` on the struct does not
+        // check in the self-hosted tools.
+        var out: String = "(if (";
+        out = out + a;
+        out = out + ").lt(&(";
+        out = out + b;
+        out = out + ")) { 0 - 1 } else if (";
+        out = out + a;
+        out = out + ").gt(&(";
+        out = out + b;
+        out = out + ")) { 1 } else { 0 })";
+        return out;
+    }
+    if meta_is_int_ty(ty) || str_eq(ty, &"Char")
+        || str_eq(ty, &"String") {
+        var out: String = "(if (";
+        out = out + a;
+        out = out + ") < (";
+        out = out + b;
+        out = out + ") { 0 - 1 } else if (";
+        out = out + a;
+        out = out + ") > (";
+        out = out + b;
+        out = out + ") { 1 } else { 0 })";
+        return out;
+    }
+    if meta_is_float_ty(ty) {
+        var fa: String = dup(a);
+        var fb: String = dup(b);
+        if str_eq(ty, &"Float16")
+            || str_eq(ty, &"YevWideF16") {
+            fa = "(" + fa + ").v";
+            fb = "(" + fb + ").v";
+        } else if str_eq(ty, &"Float32") {
+            fa = "toFloat(" + fa + ")";
+            fb = "toFloat(" + fb + ")";
+        }
+        var out: String = "(if (";
+        out = out + &fa;
+        out = out + ") != (";
+        out = out + &fa;
+        out = out + ") { if (";
+        out = out + &fb;
+        out = out + ") != (";
+        out = out + &fb;
+        out = out + ") { 0 } else { 1 } } else if (";
+        out = out + &fb;
+        out = out + ") != (";
+        out = out + &fb;
+        out = out + ") { 0 - 1 } else if (";
+        out = out + &fa;
+        out = out + ") < (";
+        out = out + &fb;
+        out = out + ") { 0 - 1 } else if (";
+        out = out + &fa;
+        out = out + ") > (";
+        out = out + &fb;
+        out = out + ") { 1 } else { 0 })";
+        return out;
+    }
+    if str_eq(ty, &"Bool") {
+        var out: String = "(if (";
+        out = out + a;
+        out = out + ") == (";
+        out = out + b;
+        out = out + ") { 0 } else if (";
+        out = out + a;
+        out = out + ") { 1 } else { 0 - 1 })";
+        return out;
+    }
+    if str_eq(ty, &"Unit") {
+        return "0";
+    }
+    let head: String = meta_type_head(ty);
+    let args: List<String> = meta_type_args(ty);
+    if str_eq(&head, &"Option") && args.len() == 1 {
+        let av: String = meta_local(m, &"a", depth);
+        let bv: String = meta_local(m, &"b", depth);
+        let inner: String = meta_cmp_value(
+            m, pos, &av, &bv, &args[0], what, depth + 1);
+        var out: String = "(match ";
+        out = out + a;
+        out = out + " { Some(";
+        out = out + &av;
+        out = out + ") => (match ";
+        out = out + b;
+        out = out + " { Some(";
+        out = out + &bv;
+        out = out + ") => ";
+        out = out + &inner;
+        out = out + ", None => 1 }), None => (match ";
+        out = out + b;
+        out = out + " { Some(_) => 0 - 1, None => 0 }) })";
+        return out;
+    }
+    if str_eq(&head, &"Result") && args.len() == 2 {
+        let av: String = meta_local(m, &"a", depth);
+        let bv: String = meta_local(m, &"b", depth);
+        let ok_cmp: String = meta_cmp_value(
+            m, pos, &av, &bv, &args[0], what, depth + 1);
+        let err_cmp: String = meta_cmp_value(
+            m, pos, &av, &bv, &args[1], what, depth + 1);
+        var out: String = "(match ";
+        out = out + a;
+        out = out + " { Ok(";
+        out = out + &av;
+        out = out + ") => (match ";
+        out = out + b;
+        out = out + " { Ok(";
+        out = out + &bv;
+        out = out + ") => ";
+        out = out + &ok_cmp;
+        out = out + ", Err(_) => 0 - 1 }), Err(";
+        out = out + &av;
+        out = out + ") => (match ";
+        out = out + b;
+        out = out + " { Ok(_) => 1, Err(";
+        out = out + &bv;
+        out = out + ") => ";
+        out = out + &err_cmp;
+        out = out + " }) })";
+        return out;
+    }
+    if (str_eq(&head, &"List") && args.len() == 1)
+        || (str_eq(&head, &"generic") && args.len() == 3
+            && str_eq(&args[0], &"Array")) {
+        var inner_ty: String = dup(&args[0]);
+        if str_eq(&head, &"generic") {
+            inner_ty = dup(&args[1]);
+        }
+        let c: String = meta_local(m, &"c", depth);
+        let i_v: String = meta_local(m, &"i", depth);
+        var a_at: String = dup(a);
+        a_at = a_at + "[";
+        a_at = a_at + &i_v;
+        a_at = a_at + "]";
+        var b_at: String = dup(b);
+        b_at = b_at + "[";
+        b_at = b_at + &i_v;
+        b_at = b_at + "]";
+        let elem: String = meta_cmp_value(
+            m, pos, &a_at, &b_at, &inner_ty, what,
+            depth + 1);
+        var out: String = "({ var ";
+        out = out + &c;
+        out = out + ": Int = 0; var ";
+        out = out + &i_v;
+        out = out + ": Int = 0; while ";
+        out = out + &c;
+        out = out + " == 0 && ";
+        out = out + &i_v;
+        out = out + " < ";
+        out = out + a;
+        out = out + ".len() && ";
+        out = out + &i_v;
+        out = out + " < ";
+        out = out + b;
+        out = out + ".len() { ";
+        out = out + &c;
+        out = out + " = (";
+        out = out + &elem;
+        out = out + "); ";
+        out = out + &i_v;
+        out = out + " += 1; } if ";
+        out = out + &c;
+        out = out + " != 0 { ";
+        out = out + &c;
+        out = out + " } else if ";
+        out = out + a;
+        out = out + ".len() < ";
+        out = out + b;
+        out = out + ".len() { 0 - 1 } else if ";
+        out = out + a;
+        out = out + ".len() > ";
+        out = out + b;
+        out = out + ".len() { 1 } else { 0 } })";
+        return out;
+    }
+    if str_eq(&head, &"tuple-type") {
+        var cmps: List<String> = [];
+        var i: Int = 0;
+        while i < args.len() {
+            var a_at: String = dup(a);
+            a_at = a_at + ".";
+            a_at = a_at + int_to_string(i);
+            var b_at: String = dup(b);
+            b_at = b_at + ".";
+            b_at = b_at + int_to_string(i);
+            cmps.push(meta_cmp_value(
+                m, pos, &a_at, &b_at, &args[i], what,
+                depth + 1));
+            i = i + 1;
+        }
+        return meta_cmp_chain(m, &cmps, depth);
+    }
+    if str_eq(&head, &"generic")
+        || (args.len() == 0 && ty.byte_at(0) != 40) {
+        var out: String = dup(a);
+        out = out + ".cmp(&";
+        out = out + b;
+        out = out + ")";
+        return out;
+    }
+    return meta_derive_unsupported(m, pos, &"Ord", what, ty);
+}
+
+fn meta_hash_value(m: &Meta, pos: Int, value: &String,
+                   ty: &String, what: &String,
+                   depth: Int) -> String {
+    if str_eq(ty, &"Int8") || str_eq(ty, &"Int16")
+        || str_eq(ty, &"Int32") || str_eq(ty, &"Byte")
+        || str_eq(ty, &"UInt8") || str_eq(ty, &"UInt16")
+        || str_eq(ty, &"UInt32") || str_eq(ty, &"Char") {
+        var inner: String = "toInt(";
+        inner = inner + value;
+        inner = inner + ")";
+        return meta_hash_mix(m, &"17", &inner, depth);
+    }
+    if str_eq(ty, &"Int") || str_eq(ty, &"Int64")
+        || str_eq(ty, &"UInt64") || str_eq(ty, &"Int128")
+        || str_eq(ty, &"UInt128")
+        || str_eq(ty, &"YevWideI128")
+        || str_eq(ty, &"YevWideU128") {
+        var modulus: String = "1000000007";
+        if str_eq(ty, &"UInt64") {
+            modulus = "toUInt64(1000000007)";
+        }
+        var inner: String = "(";
+        inner = inner + value;
+        if str_eq(ty, &"Int128")
+            || str_eq(ty, &"YevWideI128") {
+            // Generated after the wide desugar, so the
+            // modulus is a limb struct literal and the
+            // remainder goes through the rem method.
+            inner = inner
+                + ").rem(&YevWideI128 { a: 1000000007, b: 0, c: 0, d: 0 })";
+        } else if str_eq(ty, &"UInt128")
+            || str_eq(ty, &"YevWideU128") {
+            inner = inner
+                + ").rem(&YevWideU128 { a: 1000000007, b: 0, c: 0, d: 0 })";
+        } else {
+            inner = inner + " % ";
+            inner = inner + &modulus;
+            inner = inner + ")";
+        }
+        if !str_eq(ty, &"Int") && !str_eq(ty, &"Int64") {
+            var wrapped: String = "toInt(";
+            if str_eq(ty, &"Int128")
+                || str_eq(ty, &"YevWideI128") {
+                wrapped = "__yev_w_i128_to_int(";
+            } else if str_eq(ty, &"UInt128")
+                || str_eq(ty, &"YevWideU128") {
+                wrapped = "__yev_w_u128_to_int(";
+            }
+            wrapped = wrapped + &inner;
+            wrapped = wrapped + ")";
+            inner = wrapped;
+        }
+        return meta_hash_mix(m, &"17", &inner, depth);
+    }
+    if meta_is_float_ty(ty) {
+        let fv: String = meta_local(m, &"fv", depth);
+        var as_float: String = dup(value);
+        if str_eq(ty, &"Float16")
+            || str_eq(ty, &"YevWideF16") {
+            as_float = "(";
+            as_float = as_float + value;
+            as_float = as_float + ").v";
+        } else if str_eq(ty, &"Float32") {
+            as_float = "toFloat(";
+            as_float = as_float + value;
+            as_float = as_float + ")";
+        }
+        var bits: String = "float_bits(";
+        bits = bits + &fv;
+        bits = bits + ")";
+        var out: String = "({ let ";
+        out = out + &fv;
+        out = out + " = ";
+        out = out + &as_float;
+        out = out + "; if ";
+        out = out + &fv;
+        out = out + " != ";
+        out = out + &fv;
+        out = out + " { ";
+        out = out + meta_hash_mix(
+            m, &"17", &"987654321", depth);
+        out = out + " } else if ";
+        out = out + &fv;
+        out = out + " == 0.0 { ";
+        out = out + meta_hash_mix(m, &"17", &"0", depth);
+        out = out + " } else { ";
+        out = out + meta_hash_mix(m, &"17", &bits, depth);
+        out = out + " } })";
+        return out;
+    }
+    if str_eq(ty, &"Bool") {
+        var out: String = "(if (";
+        out = out + value;
+        out = out + ") { 1231 } else { 1237 })";
+        return out;
+    }
+    if str_eq(ty, &"Unit") {
+        return meta_hash_mix(m, &"17", &"0", depth);
+    }
+    if str_eq(ty, &"String") {
+        let h: String = meta_local(m, &"h", depth);
+        let i_v: String = meta_local(m, &"i", depth);
+        var byte_at: String = dup(value);
+        byte_at = byte_at + ".byte_at(";
+        byte_at = byte_at + &i_v;
+        byte_at = byte_at + ")";
+        var out: String = "({ var ";
+        out = out + &h;
+        out = out + ": Int = 2166136261 % 1000000007; var ";
+        out = out + &i_v;
+        out = out + ": Int = 0; while ";
+        out = out + &i_v;
+        out = out + " < ";
+        out = out + value;
+        out = out + ".len() { ";
+        out = out + &h;
+        out = out + " = ";
+        out = out + meta_hash_mix(
+            m, &h, &byte_at, depth + 1);
+        out = out + "; ";
+        out = out + &i_v;
+        out = out + " += 1; } ";
+        out = out + &h;
+        out = out + " })";
+        return out;
+    }
+    let head: String = meta_type_head(ty);
+    let args: List<String> = meta_type_args(ty);
+    if str_eq(&head, &"Option") && args.len() == 1 {
+        let v: String = meta_local(m, &"v", depth);
+        let inner: String = meta_hash_value(
+            m, pos, &v, &args[0], what, depth + 1);
+        var some_parts: List<String> = ["1", inner];
+        var none_parts: List<String> = ["0"];
+        var out: String = "(match ";
+        out = out + value;
+        out = out + " { Some(";
+        out = out + &v;
+        out = out + ") => ";
+        out = out + meta_hash_fold(m, &some_parts, depth);
+        out = out + ", None => ";
+        out = out + meta_hash_fold(m, &none_parts, depth);
+        out = out + " })";
+        return out;
+    }
+    if str_eq(&head, &"Result") && args.len() == 2 {
+        let v: String = meta_local(m, &"v", depth);
+        let ok_hash: String = meta_hash_value(
+            m, pos, &v, &args[0], what, depth + 1);
+        let err_hash: String = meta_hash_value(
+            m, pos, &v, &args[1], what, depth + 1);
+        var ok_parts: List<String> = ["0", ok_hash];
+        var err_parts: List<String> = ["1", err_hash];
+        var out: String = "(match ";
+        out = out + value;
+        out = out + " { Ok(";
+        out = out + &v;
+        out = out + ") => ";
+        out = out + meta_hash_fold(m, &ok_parts, depth);
+        out = out + ", Err(";
+        out = out + &v;
+        out = out + ") => ";
+        out = out + meta_hash_fold(m, &err_parts, depth);
+        out = out + " })";
+        return out;
+    }
+    if (str_eq(&head, &"List") && args.len() == 1)
+        || (str_eq(&head, &"generic") && args.len() == 3
+            && str_eq(&args[0], &"Array")) {
+        var inner_ty: String = dup(&args[0]);
+        if str_eq(&head, &"generic") {
+            inner_ty = dup(&args[1]);
+        }
+        let h: String = meta_local(m, &"h", depth);
+        let i_v: String = meta_local(m, &"i", depth);
+        var at: String = dup(value);
+        at = at + "[";
+        at = at + &i_v;
+        at = at + "]";
+        let elem: String = meta_hash_value(
+            m, pos, &at, &inner_ty, what, depth + 1);
+        var len_expr: String = dup(value);
+        len_expr = len_expr + ".len()";
+        var out: String = "({ var ";
+        out = out + &h;
+        out = out + ": Int = ";
+        out = out + meta_hash_mix(
+            m, &"17", &len_expr, depth);
+        out = out + "; var ";
+        out = out + &i_v;
+        out = out + ": Int = 0; while ";
+        out = out + &i_v;
+        out = out + " < ";
+        out = out + value;
+        out = out + ".len() { ";
+        out = out + &h;
+        out = out + " = ";
+        out = out + meta_hash_mix(
+            m, &h, &elem, depth + 1);
+        out = out + "; ";
+        out = out + &i_v;
+        out = out + " += 1; } ";
+        out = out + &h;
+        out = out + " })";
+        return out;
+    }
+    if str_eq(&head, &"tuple-type") {
+        var parts: List<String> = [];
+        var i: Int = 0;
+        while i < args.len() {
+            var at: String = dup(value);
+            at = at + ".";
+            at = at + int_to_string(i);
+            parts.push(meta_hash_value(
+                m, pos, &at, &args[i], what, depth + 1));
+            i = i + 1;
+        }
+        return meta_hash_fold(m, &parts, depth);
+    }
+    if str_eq(&head, &"generic")
+        || (args.len() == 0 && ty.byte_at(0) != 40) {
+        var out: String = dup(value);
+        out = out + ".hash()";
+        return out;
+    }
+    return meta_derive_unsupported(m, pos, &"Hash", what, ty);
+}
+
 fn meta_clone_value(m: &Meta, pos: Int, value: &String,
                     ty: &String, what: &String,
                     depth: Int) -> String {
@@ -19715,6 +20546,50 @@ fn meta_derive_struct_src(m: &Meta, pos: Int,
                 i = i + 1;
             }
             out = out + " } }\n";
+        } else if str_eq(&derive, &"Ord") {
+            var cmps: List<String> = [];
+            var i: Int = 0;
+            while i < field_names.len() {
+                if !meta_starts(&field_names[i],
+                                &"__yev_lazy_") {
+                    var a: String = "self.";
+                    a = a + &field_names[i];
+                    var b: String = "other.";
+                    b = b + &field_names[i];
+                    var what: String = "field `";
+                    what = what + &field_names[i];
+                    what = what + "`";
+                    cmps.push(meta_cmp_value(
+                        m, pos, &a, &b, &field_tys[i],
+                        &what, 0));
+                }
+                i = i + 1;
+            }
+            out = out
+                + "fn cmp(self: &Self, other: &Self) -> Int { ";
+            out = out + meta_cmp_chain(m, &cmps, 0);
+            out = out + " }\n";
+        } else if str_eq(&derive, &"Hash") {
+            var parts: List<String> = [];
+            var i: Int = 0;
+            while i < field_names.len() {
+                if !meta_starts(&field_names[i],
+                                &"__yev_lazy_") {
+                    var at: String = "self.";
+                    at = at + &field_names[i];
+                    var what: String = "field `";
+                    what = what + &field_names[i];
+                    what = what + "`";
+                    parts.push(meta_hash_value(
+                        m, pos, &at, &field_tys[i],
+                        &what, 0));
+                }
+                i = i + 1;
+            }
+            out = out
+                + "fn hash(self: &Self) -> Int { ";
+            out = out + meta_hash_fold(m, &parts, 0);
+            out = out + " }\n";
         } else if str_eq(&derive, &"Default") {
             out = out + "fn default() -> Self { ";
             out = out + name;
@@ -19757,7 +20632,9 @@ fn meta_derive_enum_src(m: &Meta, pos: Int, name: &String,
                         var_payloads: &List<String>) -> String {
     var d: Int = 0;
     while d < derives.len() {
-        if !str_eq(&derives[d], &"Default") {
+        if !str_eq(&derives[d], &"Default")
+            && !str_eq(&derives[d], &"Ord")
+            && !str_eq(&derives[d], &"Hash") {
             var vi: Int = 0;
             while vi < var_names.len() {
                 let payload: List<String> = meta_split_semi(
@@ -19929,6 +20806,131 @@ fn meta_derive_enum_src(m: &Meta, pos: Int, name: &String,
                     }
                     out = out + ")";
                 }
+                out = out + ", ";
+                vi = vi + 1;
+            }
+            out = out + "} }\n";
+        } else if str_eq(&derive, &"Ord") {
+            out = out
+                + "fn cmp(self: &Self, other: &Self) -> Int { match self { ";
+            var vi: Int = 0;
+            while vi < var_names.len() {
+                let payload: List<String> = meta_split_semi(
+                    &var_payloads[vi]);
+                let has: Bool = payload.len() > 0
+                    && payload[0].len() > 0;
+                out = out + &var_names[vi];
+                if has {
+                    out = out + "(";
+                    var pi: Int = 0;
+                    while pi < payload.len() {
+                        if pi > 0 {
+                            out = out + ", ";
+                        }
+                        out = out + meta_local(
+                            m, &"a", pi);
+                        pi = pi + 1;
+                    }
+                    out = out + ")";
+                }
+                out = out + " => match other { ";
+                var oi: Int = 0;
+                while oi < var_names.len() {
+                    let opayload: List<String> =
+                        meta_split_semi(&var_payloads[oi]);
+                    let ohas: Bool = opayload.len() > 0
+                        && opayload[0].len() > 0;
+                    out = out + &var_names[oi];
+                    if ohas {
+                        out = out + "(";
+                        var pi: Int = 0;
+                        while pi < opayload.len() {
+                            if pi > 0 {
+                                out = out + ", ";
+                            }
+                            out = out + meta_local(
+                                m, &"b", pi);
+                            pi = pi + 1;
+                        }
+                        out = out + ")";
+                    }
+                    out = out + " => ";
+                    if oi == vi {
+                        var cmps: List<String> = [];
+                        if has {
+                            var pi: Int = 0;
+                            while pi < payload.len() {
+                                var what: String =
+                                    "variant `";
+                                what = what
+                                    + &var_names[vi];
+                                what = what
+                                    + "` payload";
+                                cmps.push(meta_cmp_value(
+                                    m, pos,
+                                    &meta_local(
+                                        m, &"a", pi),
+                                    &meta_local(
+                                        m, &"b", pi),
+                                    &payload[pi],
+                                    &what, 0));
+                                pi = pi + 1;
+                            }
+                        }
+                        out = out + meta_cmp_chain(
+                            m, &cmps, 0);
+                    } else if vi < oi {
+                        out = out + "0 - 1";
+                    } else {
+                        out = out + "1";
+                    }
+                    out = out + ", ";
+                    oi = oi + 1;
+                }
+                out = out + "}, ";
+                vi = vi + 1;
+            }
+            out = out + "} }\n";
+        } else if str_eq(&derive, &"Hash") {
+            out = out
+                + "fn hash(self: &Self) -> Int { match self { ";
+            var vi: Int = 0;
+            while vi < var_names.len() {
+                let payload: List<String> = meta_split_semi(
+                    &var_payloads[vi]);
+                let has: Bool = payload.len() > 0
+                    && payload[0].len() > 0;
+                out = out + &var_names[vi];
+                if has {
+                    out = out + "(";
+                    var pi: Int = 0;
+                    while pi < payload.len() {
+                        if pi > 0 {
+                            out = out + ", ";
+                        }
+                        out = out + meta_local(
+                            m, &"v", pi);
+                        pi = pi + 1;
+                    }
+                    out = out + ")";
+                }
+                out = out + " => ";
+                var parts: List<String> = [
+                    int_to_string(vi)];
+                if has {
+                    var pi: Int = 0;
+                    while pi < payload.len() {
+                        var what: String = "variant `";
+                        what = what + &var_names[vi];
+                        what = what + "` payload";
+                        parts.push(meta_hash_value(
+                            m, pos,
+                            &meta_local(m, &"v", pi),
+                            &payload[pi], &what, 0));
+                        pi = pi + 1;
+                    }
+                }
+                out = out + meta_hash_fold(m, &parts, 0);
                 out = out + ", ";
                 vi = vi + 1;
             }
@@ -20636,7 +21638,10 @@ fn mt_fstring(m: &mut Meta, tok: MTok,
             var j: Int = i + 1;
             while j < n && depth > 0 {
                 let c: Int = raw.byte_at(j);
-                if c == 34 {
+                if c == 114
+                    && raw_string_hashes(&raw, j) >= 0 {
+                    j = meta_scan_raw_string(&raw, j);
+                } else if c == 34 {
                     j = meta_scan_string(&raw, j);
                 } else if c == 39 {
                     j = meta_scan_char(&raw, j);
@@ -22271,7 +23276,11 @@ fn meta_validate_annotations(toks: &List<MTok>,
                 } else if str_eq(&part, &"Debug")
                     || str_eq(&part, &"Eq")
                     || str_eq(&part, &"Clone")
-                    || str_eq(&part, &"Default") {
+                    || str_eq(&part, &"Default")
+                    || str_eq(&part, &"Ord")
+                    || str_eq(&part, &"Hash")
+                    || str_eq(&part, &"Serialize")
+                    || str_eq(&part, &"Deserialize") {
                     var q: Int = 0;
                     while q < derives.len() {
                         if str_eq(&derives[q], &part) {
@@ -22288,14 +23297,14 @@ fn meta_validate_annotations(toks: &List<MTok>,
                     var msg: String = "unknown derive `";
                     msg = msg + &part;
                     msg = msg
-                        + "` (supported: Debug, Eq, Clone, Default)";
+                        + "` (supported: Debug, Eq, Clone, Default, Ord, Hash, Serialize, Deserialize)";
                     meta_die(toks, poss[i], &msg);
                 }
                 k = k + 1;
             }
             if derives.len() == 0 {
                 meta_die(toks, poss[i],
-                         &"`@derive` needs at least one of Debug, Eq, Clone, Default");
+                         &"`@derive` needs at least one of Debug, Eq, Clone, Default, Ord, Hash, Serialize, Deserialize");
             }
         } else {
             var msg: String = "unknown annotation `@";
@@ -28254,15 +29263,27 @@ fn lt_infer_type(toks: &List<MTok>, d: &LtDecls,
                     toks, d, vars, a, open - 2);
                 let head: String = lt_type_head(&recv);
                 if str_eq(&head, &"String") {
+                    // Closure69-c char API.
                     if str_eq(&mname, &"len")
+                        || str_eq(&mname, &"byte_len")
+                        || str_eq(&mname, &"char_count")
                         || str_eq(&mname, &"byte_at") {
                         return "Int";
                     }
                     if str_eq(&mname, &"contains")
                         || str_eq(&mname, &"starts_with")
                         || str_eq(&mname, &"ends_with")
+                        || str_eq(&mname, &"is_valid_utf8")
                         || str_eq(&mname, &"is_empty") {
                         return "Bool";
+                    }
+                    if str_eq(&mname, &"char_at")
+                        || str_eq(&mname, &"first_char")
+                        || str_eq(&mname, &"last_char") {
+                        return "Option<Char>";
+                    }
+                    if str_eq(&mname, &"chars") {
+                        return "List<Char>";
                     }
                     return "String";
                 }
@@ -36364,6 +37385,568 @@ fn lt_is_prim(ty: &String) -> Bool {
         || str_eq(ty, &"Char") || str_eq(ty, &"Unit");
 }
 
+// Closure68-a: @derive(Ord) / @derive(Hash) for the lt
+// derive paths (generic instantiations, Serialize-mixed
+// plain types, extended/generic classes), generating
+// the same ordering and hash values as src/parser.rs
+// cmp_value/hash_value and the meta expansion above.
+// Returns "" for an unsupported type (the caller dies
+// E205 with the field context).
+
+fn lt_is_int_ty(ty: &String) -> Bool {
+    return str_eq(ty, &"Int") || str_eq(ty, &"Int64")
+        || str_eq(ty, &"Int8") || str_eq(ty, &"Int16")
+        || str_eq(ty, &"Int32") || str_eq(ty, &"Byte")
+        || str_eq(ty, &"UInt8") || str_eq(ty, &"UInt16")
+        || str_eq(ty, &"UInt32") || str_eq(ty, &"UInt64")
+        || str_eq(ty, &"Int128") || str_eq(ty, &"UInt128")
+        || str_eq(ty, &"YevWideI128")
+        || str_eq(ty, &"YevWideU128");
+}
+
+fn lt_is_float_ty(ty: &String) -> Bool {
+    return str_eq(ty, &"Float") || str_eq(ty, &"Float64")
+        || str_eq(ty, &"Float16") || str_eq(ty, &"Float32")
+        || str_eq(ty, &"YevWideF16");
+}
+
+fn lt_hash_mix(h: &String, x: &String,
+               depth: Int) -> String {
+    var hh: String = "__yev_lt_hh";
+    hh = hh + int_to_string(depth);
+    var hx: String = "__yev_lt_hx";
+    hx = hx + int_to_string(depth);
+    var out: String = "({ var ";
+    out = out + &hh;
+    out = out + ": Int = (";
+    out = out + h;
+    out = out + "); var ";
+    out = out + &hx;
+    out = out + ": Int = (";
+    out = out + x;
+    out = out + "); (";
+    out = out + &hh;
+    out = out + " * 31 + ((";
+    out = out + &hx;
+    out = out + " % 1000000007) + 1000000007) % 1000000007) % 1000000007 })";
+    return out;
+}
+
+fn lt_cmp_chain(cmps: &List<String>, depth: Int) -> String {
+    if cmps.len() == 0 {
+        return "0";
+    }
+    var c: String = "__yev_lt_c";
+    c = c + int_to_string(depth);
+    var out: String = "({ var ";
+    out = out + &c;
+    out = out + ": Int = 0;";
+    var i: Int = 0;
+    while i < cmps.len() {
+        out = out + " if ";
+        out = out + &c;
+        out = out + " == 0 { ";
+        out = out + &c;
+        out = out + " = (";
+        out = out + &cmps[i];
+        out = out + "); }";
+        i = i + 1;
+    }
+    out = out + " ";
+    out = out + &c;
+    out = out + " })";
+    return out;
+}
+
+fn lt_hash_fold(parts: &List<String>, depth: Int) -> String {
+    var acc: String = "17";
+    var i: Int = 0;
+    while i < parts.len() {
+        acc = lt_hash_mix(&acc, &parts[i], depth);
+        i = i + 1;
+    }
+    return acc;
+}
+
+// Tuple type text "(Int,String)" -> [Int, String];
+// anything else -> [].
+fn lt_tuple_args(ty: &String) -> List<String> {
+    if ty.len() >= 2 && ty.byte_at(0) == 40
+        && ty.byte_at(ty.len() - 1) == 41 {
+        let inner: String = ty.slice(1, ty.len() - 1);
+        if inner.len() == 0 {
+            return [];
+        }
+        return lt_split_type_list(&inner);
+    }
+    return [];
+}
+
+fn lt_cmp_expr(d: &LtDecls, ty: &String, a: &String,
+               b: &String, depth: Int) -> String {
+    if str_eq(ty, &"Int128") || str_eq(ty, &"UInt128")
+        || str_eq(ty, &"YevWideI128")
+        || str_eq(ty, &"YevWideU128") {
+        var out: String = "(if (";
+        out = out + a;
+        out = out + ").lt(&(";
+        out = out + b;
+        out = out + ")) { 0 - 1 } else if (";
+        out = out + a;
+        out = out + ").gt(&(";
+        out = out + b;
+        out = out + ")) { 1 } else { 0 })";
+        return out;
+    }
+    if lt_is_int_ty(ty) || str_eq(ty, &"Char")
+        || str_eq(ty, &"String") {
+        var out: String = "(if (";
+        out = out + a;
+        out = out + ") < (";
+        out = out + b;
+        out = out + ") { 0 - 1 } else if (";
+        out = out + a;
+        out = out + ") > (";
+        out = out + b;
+        out = out + ") { 1 } else { 0 })";
+        return out;
+    }
+    if lt_is_float_ty(ty) {
+        var fa: String = dup(a);
+        var fb: String = dup(b);
+        if str_eq(ty, &"Float16")
+            || str_eq(ty, &"YevWideF16") {
+            fa = "(" + fa + ").v";
+            fb = "(" + fb + ").v";
+        } else if str_eq(ty, &"Float32") {
+            fa = "toFloat(" + fa + ")";
+            fb = "toFloat(" + fb + ")";
+        }
+        var out: String = "(if (";
+        out = out + &fa;
+        out = out + ") != (";
+        out = out + &fa;
+        out = out + ") { if (";
+        out = out + &fb;
+        out = out + ") != (";
+        out = out + &fb;
+        out = out + ") { 0 } else { 1 } } else if (";
+        out = out + &fb;
+        out = out + ") != (";
+        out = out + &fb;
+        out = out + ") { 0 - 1 } else if (";
+        out = out + &fa;
+        out = out + ") < (";
+        out = out + &fb;
+        out = out + ") { 0 - 1 } else if (";
+        out = out + &fa;
+        out = out + ") > (";
+        out = out + &fb;
+        out = out + ") { 1 } else { 0 })";
+        return out;
+    }
+    if str_eq(ty, &"Bool") {
+        var out: String = "(if (";
+        out = out + a;
+        out = out + ") == (";
+        out = out + b;
+        out = out + ") { 0 } else if (";
+        out = out + a;
+        out = out + ") { 1 } else { 0 - 1 })";
+        return out;
+    }
+    if str_eq(ty, &"Unit") {
+        return "0";
+    }
+    if lt_starts(ty, &"&") {
+        return "";
+    }
+    let head: String = lt_type_head(ty);
+    let args: List<String> = lt_type_args(ty);
+    if str_eq(&head, &"fn") {
+        return "";
+    }
+    if str_eq(&head, &"Option") && args.len() == 1 {
+        var av: String = "__yev_lt_a";
+        av = av + int_to_string(depth);
+        var bv: String = "__yev_lt_b";
+        bv = bv + int_to_string(depth);
+        let inner: String = lt_cmp_expr(
+            d, &args[0], &av, &bv, depth + 1);
+        if inner.len() == 0 {
+            return "";
+        }
+        var out: String = "(match ";
+        out = out + a;
+        out = out + " { Some(";
+        out = out + &av;
+        out = out + ") => (match ";
+        out = out + b;
+        out = out + " { Some(";
+        out = out + &bv;
+        out = out + ") => ";
+        out = out + &inner;
+        out = out + ", None => 1 }), None => (match ";
+        out = out + b;
+        out = out + " { Some(_) => 0 - 1, None => 0 }) })";
+        return out;
+    }
+    if str_eq(&head, &"Result") && args.len() == 2 {
+        var av: String = "__yev_lt_a";
+        av = av + int_to_string(depth);
+        var bv: String = "__yev_lt_b";
+        bv = bv + int_to_string(depth);
+        let ok_cmp: String = lt_cmp_expr(
+            d, &args[0], &av, &bv, depth + 1);
+        let err_cmp: String = lt_cmp_expr(
+            d, &args[1], &av, &bv, depth + 1);
+        if ok_cmp.len() == 0 || err_cmp.len() == 0 {
+            return "";
+        }
+        var out: String = "(match ";
+        out = out + a;
+        out = out + " { Ok(";
+        out = out + &av;
+        out = out + ") => (match ";
+        out = out + b;
+        out = out + " { Ok(";
+        out = out + &bv;
+        out = out + ") => ";
+        out = out + &ok_cmp;
+        out = out + ", Err(_) => 0 - 1 }), Err(";
+        out = out + &av;
+        out = out + ") => (match ";
+        out = out + b;
+        out = out + " { Ok(_) => 1, Err(";
+        out = out + &bv;
+        out = out + ") => ";
+        out = out + &err_cmp;
+        out = out + " }) })";
+        return out;
+    }
+    if (str_eq(&head, &"List") && args.len() == 1)
+        || (str_eq(&head, &"Array") && args.len() == 2) {
+        var c: String = "__yev_lt_c";
+        c = c + int_to_string(depth);
+        var i_v: String = "__yev_lt_i";
+        i_v = i_v + int_to_string(depth);
+        var a_at: String = dup(a);
+        a_at = a_at + "[";
+        a_at = a_at + &i_v;
+        a_at = a_at + "]";
+        var b_at: String = dup(b);
+        b_at = b_at + "[";
+        b_at = b_at + &i_v;
+        b_at = b_at + "]";
+        let elem: String = lt_cmp_expr(
+            d, &args[0], &a_at, &b_at, depth + 1);
+        if elem.len() == 0 {
+            return "";
+        }
+        var out: String = "({ var ";
+        out = out + &c;
+        out = out + ": Int = 0; var ";
+        out = out + &i_v;
+        out = out + ": Int = 0; while ";
+        out = out + &c;
+        out = out + " == 0 && ";
+        out = out + &i_v;
+        out = out + " < ";
+        out = out + a;
+        out = out + ".len() && ";
+        out = out + &i_v;
+        out = out + " < ";
+        out = out + b;
+        out = out + ".len() { ";
+        out = out + &c;
+        out = out + " = (";
+        out = out + &elem;
+        out = out + "); ";
+        out = out + &i_v;
+        out = out + " += 1; } if ";
+        out = out + &c;
+        out = out + " != 0 { ";
+        out = out + &c;
+        out = out + " } else if ";
+        out = out + a;
+        out = out + ".len() < ";
+        out = out + b;
+        out = out + ".len() { 0 - 1 } else if ";
+        out = out + a;
+        out = out + ".len() > ";
+        out = out + b;
+        out = out + ".len() { 1 } else { 0 } })";
+        return out;
+    }
+    let tuple_args: List<String> = lt_tuple_args(ty);
+    if tuple_args.len() > 0 {
+        var cmps: List<String> = [];
+        var i: Int = 0;
+        while i < tuple_args.len() {
+            var a_at: String = dup(a);
+            a_at = a_at + ".";
+            a_at = a_at + int_to_string(i);
+            var b_at: String = dup(b);
+            b_at = b_at + ".";
+            b_at = b_at + int_to_string(i);
+            let elem: String = lt_cmp_expr(
+                d, &tuple_args[i], &a_at, &b_at, depth + 1);
+            if elem.len() == 0 {
+                return "";
+            }
+            cmps.push(elem);
+            i = i + 1;
+        }
+        return lt_cmp_chain(&cmps, depth);
+    }
+    var out: String = dup(a);
+    out = out + ".cmp(&";
+    out = out + b;
+    out = out + ")";
+    return out;
+}
+
+fn lt_hash_expr(d: &LtDecls, ty: &String,
+                value: &String, depth: Int) -> String {
+    if str_eq(ty, &"Int8") || str_eq(ty, &"Int16")
+        || str_eq(ty, &"Int32") || str_eq(ty, &"Byte")
+        || str_eq(ty, &"UInt8") || str_eq(ty, &"UInt16")
+        || str_eq(ty, &"UInt32") || str_eq(ty, &"Char") {
+        var inner: String = "toInt(";
+        inner = inner + value;
+        inner = inner + ")";
+        return lt_hash_mix(&"17", &inner, depth);
+    }
+    if str_eq(ty, &"Int") || str_eq(ty, &"Int64")
+        || str_eq(ty, &"UInt64") || str_eq(ty, &"Int128")
+        || str_eq(ty, &"UInt128")
+        || str_eq(ty, &"YevWideI128")
+        || str_eq(ty, &"YevWideU128") {
+        var modulus: String = "1000000007";
+        if str_eq(ty, &"UInt64") {
+            modulus = "toUInt64(1000000007)";
+        }
+        var inner: String = "(";
+        inner = inner + value;
+        if str_eq(ty, &"Int128")
+            || str_eq(ty, &"YevWideI128") {
+            // Generated after the wide desugar, so the
+            // modulus is a limb struct literal and the
+            // remainder goes through the rem method.
+            inner = inner
+                + ").rem(&YevWideI128 { a: 1000000007, b: 0, c: 0, d: 0 })";
+        } else if str_eq(ty, &"UInt128")
+            || str_eq(ty, &"YevWideU128") {
+            inner = inner
+                + ").rem(&YevWideU128 { a: 1000000007, b: 0, c: 0, d: 0 })";
+        } else {
+            inner = inner + " % ";
+            inner = inner + &modulus;
+            inner = inner + ")";
+        }
+        if !str_eq(ty, &"Int") && !str_eq(ty, &"Int64") {
+            var wrapped: String = "toInt(";
+            if str_eq(ty, &"Int128")
+                || str_eq(ty, &"YevWideI128") {
+                wrapped = "__yev_w_i128_to_int(";
+            } else if str_eq(ty, &"UInt128")
+                || str_eq(ty, &"YevWideU128") {
+                wrapped = "__yev_w_u128_to_int(";
+            }
+            wrapped = wrapped + &inner;
+            wrapped = wrapped + ")";
+            inner = wrapped;
+        }
+        return lt_hash_mix(&"17", &inner, depth);
+    }
+    if lt_is_float_ty(ty) {
+        var fv: String = "__yev_lt_fv";
+        fv = fv + int_to_string(depth);
+        var as_float: String = dup(value);
+        if str_eq(ty, &"Float16")
+            || str_eq(ty, &"YevWideF16") {
+            as_float = "(";
+            as_float = as_float + value;
+            as_float = as_float + ").v";
+        } else if str_eq(ty, &"Float32") {
+            as_float = "toFloat(";
+            as_float = as_float + value;
+            as_float = as_float + ")";
+        }
+        var bits: String = "float_bits(";
+        bits = bits + &fv;
+        bits = bits + ")";
+        var out: String = "({ let ";
+        out = out + &fv;
+        out = out + " = ";
+        out = out + &as_float;
+        out = out + "; if ";
+        out = out + &fv;
+        out = out + " != ";
+        out = out + &fv;
+        out = out + " { ";
+        out = out + lt_hash_mix(&"17", &"987654321", depth);
+        out = out + " } else if ";
+        out = out + &fv;
+        out = out + " == 0.0 { ";
+        out = out + lt_hash_mix(&"17", &"0", depth);
+        out = out + " } else { ";
+        out = out + lt_hash_mix(&"17", &bits, depth);
+        out = out + " } })";
+        return out;
+    }
+    if str_eq(ty, &"Bool") {
+        var out: String = "(if (";
+        out = out + value;
+        out = out + ") { 1231 } else { 1237 })";
+        return out;
+    }
+    if str_eq(ty, &"Unit") {
+        return lt_hash_mix(&"17", &"0", depth);
+    }
+    if str_eq(ty, &"String") {
+        var h: String = "__yev_lt_h";
+        h = h + int_to_string(depth);
+        var i_v: String = "__yev_lt_i";
+        i_v = i_v + int_to_string(depth);
+        var byte_at: String = dup(value);
+        byte_at = byte_at + ".byte_at(";
+        byte_at = byte_at + &i_v;
+        byte_at = byte_at + ")";
+        var out: String = "({ var ";
+        out = out + &h;
+        out = out + ": Int = 2166136261 % 1000000007; var ";
+        out = out + &i_v;
+        out = out + ": Int = 0; while ";
+        out = out + &i_v;
+        out = out + " < ";
+        out = out + value;
+        out = out + ".len() { ";
+        out = out + &h;
+        out = out + " = ";
+        out = out + lt_hash_mix(&h, &byte_at, depth + 1);
+        out = out + "; ";
+        out = out + &i_v;
+        out = out + " += 1; } ";
+        out = out + &h;
+        out = out + " })";
+        return out;
+    }
+    if lt_starts(ty, &"&") {
+        return "";
+    }
+    let head: String = lt_type_head(ty);
+    let args: List<String> = lt_type_args(ty);
+    if str_eq(&head, &"fn") {
+        return "";
+    }
+    if str_eq(&head, &"Option") && args.len() == 1 {
+        var v: String = "__yev_lt_v";
+        v = v + int_to_string(depth);
+        let inner: String = lt_hash_expr(
+            d, &args[0], &v, depth + 1);
+        if inner.len() == 0 {
+            return "";
+        }
+        var some_parts: List<String> = ["1", inner];
+        var none_parts: List<String> = ["0"];
+        var out: String = "(match ";
+        out = out + value;
+        out = out + " { Some(";
+        out = out + &v;
+        out = out + ") => ";
+        out = out + lt_hash_fold(&some_parts, depth);
+        out = out + ", None => ";
+        out = out + lt_hash_fold(&none_parts, depth);
+        out = out + " })";
+        return out;
+    }
+    if str_eq(&head, &"Result") && args.len() == 2 {
+        var v: String = "__yev_lt_v";
+        v = v + int_to_string(depth);
+        let ok_hash: String = lt_hash_expr(
+            d, &args[0], &v, depth + 1);
+        let err_hash: String = lt_hash_expr(
+            d, &args[1], &v, depth + 1);
+        if ok_hash.len() == 0 || err_hash.len() == 0 {
+            return "";
+        }
+        var ok_parts: List<String> = ["0", ok_hash];
+        var err_parts: List<String> = ["1", err_hash];
+        var out: String = "(match ";
+        out = out + value;
+        out = out + " { Ok(";
+        out = out + &v;
+        out = out + ") => ";
+        out = out + lt_hash_fold(&ok_parts, depth);
+        out = out + ", Err(";
+        out = out + &v;
+        out = out + ") => ";
+        out = out + lt_hash_fold(&err_parts, depth);
+        out = out + " })";
+        return out;
+    }
+    if (str_eq(&head, &"List") && args.len() == 1)
+        || (str_eq(&head, &"Array") && args.len() == 2) {
+        var h: String = "__yev_lt_h";
+        h = h + int_to_string(depth);
+        var i_v: String = "__yev_lt_i";
+        i_v = i_v + int_to_string(depth);
+        var at: String = dup(value);
+        at = at + "[";
+        at = at + &i_v;
+        at = at + "]";
+        let elem: String = lt_hash_expr(
+            d, &args[0], &at, depth + 1);
+        if elem.len() == 0 {
+            return "";
+        }
+        var len_expr: String = dup(value);
+        len_expr = len_expr + ".len()";
+        var out: String = "({ var ";
+        out = out + &h;
+        out = out + ": Int = ";
+        out = out + lt_hash_mix(&"17", &len_expr, depth);
+        out = out + "; var ";
+        out = out + &i_v;
+        out = out + ": Int = 0; while ";
+        out = out + &i_v;
+        out = out + " < ";
+        out = out + value;
+        out = out + ".len() { ";
+        out = out + &h;
+        out = out + " = ";
+        out = out + lt_hash_mix(&h, &elem, depth + 1);
+        out = out + "; ";
+        out = out + &i_v;
+        out = out + " += 1; } ";
+        out = out + &h;
+        out = out + " })";
+        return out;
+    }
+    let tuple_args: List<String> = lt_tuple_args(ty);
+    if tuple_args.len() > 0 {
+        var parts: List<String> = [];
+        var i: Int = 0;
+        while i < tuple_args.len() {
+            var at: String = dup(value);
+            at = at + ".";
+            at = at + int_to_string(i);
+            let elem: String = lt_hash_expr(
+                d, &tuple_args[i], &at, depth + 1);
+            if elem.len() == 0 {
+                return "";
+            }
+            parts.push(elem);
+            i = i + 1;
+        }
+        return lt_hash_fold(&parts, depth);
+    }
+    var out: String = dup(value);
+    out = out + ".hash()";
+    return out;
+}
+
 fn lt_clone_expr(d: &LtDecls, ty: &String,
                  value: &String, depth: Int) -> String {
     if lt_is_prim(ty) {
@@ -36789,7 +38372,10 @@ fn lt_derive_class(toks: &List<MTok>, d: &LtDecls,
     var ancestor_has_clone: Bool = false;
     var ancestor_has_eq: Bool = false;
     var ancestor_has_debug: Bool = false;
+    var ancestor_has_ord: Bool = false;
+    var ancestor_has_hash: Bool = false;
     var eq_param_ty: String = dup(&name);
+    var cmp_param_ty: String = dup(&name);
     if d.ty_parent[ti].len() > 0 {
         var cur: String = lt_type_head(&d.ty_parent[ti]);
         var steps: Int = 0;
@@ -36810,6 +38396,13 @@ fn lt_derive_class(toks: &List<MTok>, d: &LtDecls,
                     ancestor_has_eq = true;
                     eq_param_ty = dup(&cur);
                 }
+                if lt_in_list(&cderives, &"Ord") {
+                    ancestor_has_ord = true;
+                    cmp_param_ty = dup(&cur);
+                }
+                if lt_in_list(&cderives, &"Hash") {
+                    ancestor_has_hash = true;
+                }
                 var fi: Int = 0;
                 while fi < d.fn_name.len() {
                     if str_eq(&d.fn_owner[fi], &cur) {
@@ -36824,6 +38417,13 @@ fn lt_derive_class(toks: &List<MTok>, d: &LtDecls,
                         if str_eq(&d.fn_name[fi], &"eq") {
                             ancestor_has_eq = true;
                             eq_param_ty = dup(&cur);
+                        }
+                        if str_eq(&d.fn_name[fi], &"cmp") {
+                            ancestor_has_ord = true;
+                            cmp_param_ty = dup(&cur);
+                        }
+                        if str_eq(&d.fn_name[fi], &"hash") {
+                            ancestor_has_hash = true;
                         }
                     }
                     fi = fi + 1;
@@ -37051,6 +38651,121 @@ fn lt_derive_class(toks: &List<MTok>, d: &LtDecls,
                 fi = fi + 1;
             }
             methods = methods + " }; }\n";
+        } else if str_eq(&derive, &"Ord") {
+            // Closure68-a: like Eq, a hidden field-cmp
+            // helper plus dispatch, so a subclass cmp
+            // compares its flattened fields through an
+            // ancestor-typed other; dynamic class name
+            // orders first (Stage 0's rule).
+            methods = methods + "pub ";
+            if ancestor_has_ord {
+                methods = methods + "override ";
+            }
+            methods = methods
+                + "fn __yev_lt_cmp_fields(self: &Self, other: &";
+            methods = methods + &name;
+            methods = methods + ") -> Int { return ";
+            var cmps: List<String> = [];
+            var fi: Int = 0;
+            while fi < fields.name.len() {
+                if !lt_starts(&fields.name[fi],
+                              &"__yev_lazy_") {
+                    var a: String = "self.";
+                    a = a + &fields.name[fi];
+                    var b: String = "other.";
+                    b = b + &fields.name[fi];
+                    let expr: String = lt_cmp_expr(
+                        d, &fields.ty[fi], &a, &b, 0);
+                    if expr.len() == 0 {
+                        var msg: String =
+                            "in synthesized @derive method `";
+                        msg = msg + &display;
+                        msg = msg + "::cmp`: field `";
+                        msg = msg + &fields.name[fi];
+                        msg = msg + "` of type `";
+                        msg = msg + &fields.ty[fi];
+                        msg = msg
+                            + "` does not support Ord";
+                        lt_die(toks, d.ty_name_i[ti],
+                               &"E205", &msg);
+                    }
+                    cmps.push(expr);
+                }
+                fi = fi + 1;
+            }
+            methods = methods + lt_cmp_chain(&cmps, 0);
+            methods = methods + "; }\n";
+            methods = methods + "pub ";
+            if ancestor_has_ord {
+                methods = methods + "override ";
+            }
+            methods = methods
+                + "fn cmp(self: &Self, other: &";
+            methods = methods + &cmp_param_ty;
+            methods = methods
+                + ") -> Int { if class_name(self) != class_name(other) { return (if class_name(self) < class_name(other) { 0 - 1 } else { 1 }); } return __yev_lt_cmp_dispatch_";
+            methods = methods + &name;
+            methods = methods + "(self, other); }\n";
+            impls = impls + "fn __yev_lt_cmp_dispatch_";
+            impls = impls + &name;
+            impls = impls + "(a: &";
+            impls = impls + &name;
+            impls = impls + ", other: &";
+            impls = impls + &cmp_param_ty;
+            impls = impls
+                + ") -> Int { return a.__yev_lt_cmp_fields(other); }\n";
+        } else if str_eq(&derive, &"Hash") {
+            methods = methods + "pub ";
+            if ancestor_has_hash {
+                methods = methods + "override ";
+            }
+            methods = methods
+                + "fn hash(self: &Self) -> Int { return ";
+            var parts: List<String> = [];
+            var in_hierarchy: Bool =
+                d.ty_parent[ti].len() > 0;
+            var ci: Int = 0;
+            while ci < d.ty_name.len() {
+                if d.ty_parent[ci].len() > 0
+                    && str_eq(
+                        &lt_type_head(&d.ty_parent[ci]),
+                        &d.ty_name[ti]) {
+                    in_hierarchy = true;
+                }
+                ci = ci + 1;
+            }
+            if in_hierarchy {
+                let name_hash: String = lt_hash_expr(
+                    d, &"String", &"class_name(self)", 0);
+                parts.push(name_hash);
+            }
+            var fi: Int = 0;
+            while fi < fields.name.len() {
+                if !lt_starts(&fields.name[fi],
+                              &"__yev_lazy_") {
+                    var value: String = "self.";
+                    value = value + &fields.name[fi];
+                    let expr: String = lt_hash_expr(
+                        d, &fields.ty[fi], &value, 0);
+                    if expr.len() == 0 {
+                        var msg: String =
+                            "in synthesized @derive method `";
+                        msg = msg + &display;
+                        msg = msg + "::hash`: field `";
+                        msg = msg + &fields.name[fi];
+                        msg = msg + "` of type `";
+                        msg = msg + &fields.ty[fi];
+                        msg = msg
+                            + "` does not support Hash";
+                        lt_die(toks, d.ty_name_i[ti],
+                               &"E205", &msg);
+                    }
+                    parts.push(expr);
+                }
+                fi = fi + 1;
+            }
+            methods = methods + lt_hash_fold(&parts, 0);
+            methods = methods + "; }\n";
         } else if str_eq(&derive, &"Serialize") {
             impls = impls + "impl DataEncode for ";
             impls = impls + &name;
@@ -37293,7 +39008,7 @@ fn lt_derive_class(toks: &List<MTok>, d: &LtDecls,
             var msg: String = "unknown derive `";
             msg = msg + &derive;
             msg = msg
-                + "` (supported: Clone, Eq, Debug, Default, Serialize, Deserialize)";
+                + "` (supported: Clone, Eq, Debug, Default, Ord, Hash, Serialize, Deserialize)";
             lt_die(toks, d.ty_name_i[ti], &"E205", &msg);
         }
         di = di + 1;
@@ -37355,6 +39070,8 @@ fn lt_derive_value(toks: &List<MTok>, d: &LtDecls,
             || str_eq(&derive, &"Eq")
             || str_eq(&derive, &"Debug")
             || str_eq(&derive, &"Default")
+            || str_eq(&derive, &"Ord")
+            || str_eq(&derive, &"Hash")
             || str_eq(&derive, &"Serialize")
             || str_eq(&derive, &"Deserialize") {
             // Function/borrowed fields cannot derive.
@@ -37725,6 +39442,223 @@ fn lt_derive_value(toks: &List<MTok>, d: &LtDecls,
                 }
                 impls = impls + " }; } }\n";
             }
+        } else if str_eq(&derive, &"Ord") {
+            impls = impls + "impl " + &name
+                + " { fn cmp(self: &Self, other: &Self) -> Int { ";
+            if is_enum {
+                impls = impls + "match self { ";
+                fi = 0;
+                while fi < fnames.len() {
+                    let payload: List<String> =
+                        lt_split_type_list(&ftys[fi]);
+                    impls = impls + &fnames[fi];
+                    if payload.len() > 0 {
+                        impls = impls + "(";
+                        var pi: Int = 0;
+                        while pi < payload.len() {
+                            if pi > 0 {
+                                impls = impls + ", ";
+                            }
+                            impls = impls + "__yev_lt_a";
+                            impls = impls
+                                + int_to_string(pi);
+                            pi = pi + 1;
+                        }
+                        impls = impls + ")";
+                    }
+                    impls = impls + " => match other { ";
+                    var oi: Int = 0;
+                    while oi < fnames.len() {
+                        let opayload: List<String> =
+                            lt_split_type_list(&ftys[oi]);
+                        impls = impls + &fnames[oi];
+                        if opayload.len() > 0 {
+                            impls = impls + "(";
+                            var pi: Int = 0;
+                            while pi < opayload.len() {
+                                if pi > 0 {
+                                    impls = impls + ", ";
+                                }
+                                impls = impls
+                                    + "__yev_lt_b";
+                                impls = impls
+                                    + int_to_string(pi);
+                                pi = pi + 1;
+                            }
+                            impls = impls + ")";
+                        }
+                        impls = impls + " => ";
+                        if oi == fi {
+                            var cmps: List<String> = [];
+                            var pi: Int = 0;
+                            while pi < payload.len() {
+                                var a: String =
+                                    "__yev_lt_a";
+                                a = a + int_to_string(pi);
+                                var b: String =
+                                    "__yev_lt_b";
+                                b = b + int_to_string(pi);
+                                let expr: String =
+                                    lt_cmp_expr(
+                                        d, &payload[pi],
+                                        &a, &b, 0);
+                                if expr.len() == 0 {
+                                    var msg: String =
+                                        "in synthesized @derive method `";
+                                    msg = msg + &display;
+                                    msg = msg
+                                        + "::cmp`: variant `";
+                                    msg = msg
+                                        + &fnames[fi];
+                                    msg = msg
+                                        + "` payload of type `";
+                                    msg = msg
+                                        + &payload[pi];
+                                    msg = msg
+                                        + "` does not support Ord";
+                                    lt_die(
+                                        toks,
+                                        d.ty_name_i[ti],
+                                        &"E205", &msg);
+                                }
+                                cmps.push(expr);
+                                pi = pi + 1;
+                            }
+                            impls = impls
+                                + lt_cmp_chain(&cmps, 0);
+                        } else if fi < oi {
+                            impls = impls + "0 - 1";
+                        } else {
+                            impls = impls + "1";
+                        }
+                        impls = impls + ", ";
+                        oi = oi + 1;
+                    }
+                    impls = impls + "}, ";
+                    fi = fi + 1;
+                }
+                impls = impls + "} } }\n";
+            } else {
+                var cmps: List<String> = [];
+                fi = 0;
+                while fi < fnames.len() {
+                    if !lt_starts(&fnames[fi],
+                                  &"__yev_lazy_") {
+                        var a: String = "self.";
+                        a = a + &fnames[fi];
+                        var b: String = "other.";
+                        b = b + &fnames[fi];
+                        let expr: String = lt_cmp_expr(
+                            d, &ftys[fi], &a, &b, 0);
+                        if expr.len() == 0 {
+                            var msg: String =
+                                "in synthesized @derive method `";
+                            msg = msg + &display;
+                            msg = msg
+                                + "::cmp`: field `";
+                            msg = msg + &fnames[fi];
+                            msg = msg + "` of type `";
+                            msg = msg + &ftys[fi];
+                            msg = msg
+                                + "` does not support Ord";
+                            lt_die(toks, d.ty_name_i[ti],
+                                   &"E205", &msg);
+                        }
+                        cmps.push(expr);
+                    }
+                    fi = fi + 1;
+                }
+                impls = impls + "return "
+                    + lt_cmp_chain(&cmps, 0) + "; } }\n";
+            }
+        } else if str_eq(&derive, &"Hash") {
+            impls = impls + "impl " + &name
+                + " { fn hash(self: &Self) -> Int { ";
+            if is_enum {
+                impls = impls + "match self { ";
+                fi = 0;
+                while fi < fnames.len() {
+                    let payload: List<String> =
+                        lt_split_type_list(&ftys[fi]);
+                    impls = impls + &fnames[fi];
+                    if payload.len() > 0 {
+                        impls = impls + "(";
+                        var pi: Int = 0;
+                        while pi < payload.len() {
+                            if pi > 0 {
+                                impls = impls + ", ";
+                            }
+                            impls = impls + "__yev_lt_v";
+                            impls = impls
+                                + int_to_string(pi);
+                            pi = pi + 1;
+                        }
+                        impls = impls + ")";
+                    }
+                    impls = impls + " => ";
+                    var parts: List<String> = [
+                        int_to_string(fi)];
+                    var pi: Int = 0;
+                    while pi < payload.len() {
+                        var v: String = "__yev_lt_v";
+                        v = v + int_to_string(pi);
+                        let expr: String = lt_hash_expr(
+                            d, &payload[pi], &v, 0);
+                        if expr.len() == 0 {
+                            var msg: String =
+                                "in synthesized @derive method `";
+                            msg = msg + &display;
+                            msg = msg
+                                + "::hash`: variant `";
+                            msg = msg + &fnames[fi];
+                            msg = msg
+                                + "` payload of type `";
+                            msg = msg + &payload[pi];
+                            msg = msg
+                                + "` does not support Hash";
+                            lt_die(toks, d.ty_name_i[ti],
+                                   &"E205", &msg);
+                        }
+                        parts.push(expr);
+                        pi = pi + 1;
+                    }
+                    impls = impls
+                        + lt_hash_fold(&parts, 0);
+                    impls = impls + ", ";
+                    fi = fi + 1;
+                }
+                impls = impls + "} } }\n";
+            } else {
+                var parts: List<String> = [];
+                fi = 0;
+                while fi < fnames.len() {
+                    if !lt_starts(&fnames[fi],
+                                  &"__yev_lazy_") {
+                        var value: String = "self.";
+                        value = value + &fnames[fi];
+                        let expr: String = lt_hash_expr(
+                            d, &ftys[fi], &value, 0);
+                        if expr.len() == 0 {
+                            var msg: String =
+                                "in synthesized @derive method `";
+                            msg = msg + &display;
+                            msg = msg
+                                + "::hash`: field `";
+                            msg = msg + &fnames[fi];
+                            msg = msg + "` of type `";
+                            msg = msg + &ftys[fi];
+                            msg = msg
+                                + "` does not support Hash";
+                            lt_die(toks, d.ty_name_i[ti],
+                                   &"E205", &msg);
+                        }
+                        parts.push(expr);
+                    }
+                    fi = fi + 1;
+                }
+                impls = impls + "return "
+                    + lt_hash_fold(&parts, 0) + "; } }\n";
+            }
         } else if str_eq(&derive, &"Serialize") {
             impls = impls + "impl DataEncode for " + &name
                 + " { fn data_encode(self: Self) -> Result<Json, String> { ";
@@ -38089,7 +40023,7 @@ fn lt_derive_value(toks: &List<MTok>, d: &LtDecls,
             var msg: String = "unknown derive `";
             msg = msg + &derive;
             msg = msg
-                + "` (supported: Clone, Eq, Debug, Default, Serialize, Deserialize)";
+                + "` (supported: Clone, Eq, Debug, Default, Ord, Hash, Serialize, Deserialize)";
             lt_die(toks, d.ty_name_i[ti], &"E205", &msg);
         }
         di = di + 1;
@@ -38283,6 +40217,26 @@ fn lt_pass_derive_super(toks: &List<MTok>) -> LtOut {
                     needs_lt = true;
                 }
                 di = di + 1;
+            }
+            // Closure68-a: a base class with a subclass
+            // deriving Ord/Hash needs the lt generation
+            // (dynamic class-name term + dispatch, as
+            // Stage 0); the meta expansion only sees the
+            // plain class and would generate field-only
+            // cmp/hash, asymmetric against the subclass.
+            if !needs_lt
+                && (lt_in_list(&derives, &"Ord")
+                    || lt_in_list(&derives, &"Hash")) {
+                var ci: Int = 0;
+                while ci < d.ty_name.len() {
+                    if d.ty_parent[ci].len() > 0
+                        && str_eq(
+                            &lt_type_head(&d.ty_parent[ci]),
+                            &d.ty_name[ti]) {
+                        needs_lt = true;
+                    }
+                    ci = ci + 1;
+                }
             }
             if needs_lt {
                 lt_check_data_import(toks, &d, ti, &derives);
