@@ -2802,6 +2802,21 @@ impl Parser {
                     "generic actor methods are not supported; the mailbox message type must be concrete",
                 ));
             }
+            // Closure67-a: a variadic handler used to slip
+            // through as a `List<T>` parameter and then fail
+            // inside the generated handle method with a
+            // list-element mismatch. The mailbox message
+            // type is fixed, like a trait signature.
+            if method.variadic {
+                return Err(Diagnostic::new(
+                    method.span,
+                    "E205",
+                    format!(
+                        "actor handler `{}` cannot be variadic; the mailbox message type is fixed, so take a `List<T>` parameter instead",
+                        method.name
+                    ),
+                ));
+            }
             let receiver_ok = matches!(
                 method.params.first(),
                 Some((pname, TypeExpr::Ref(_, inner, _), _))
@@ -6324,7 +6339,23 @@ impl Parser {
                 loop {
                     let (pname, pspan) = self.ident()?;
                     self.expect(&Tok::Colon, "`:`")?;
+                    // Closure67-a: name the real problem
+                    // instead of `expected )`, found `...`.
+                    if *self.peek() == Tok::Ellipsis {
+                        return Err(Diagnostic::new(
+                            pspan,
+                            "E205",
+                            "a trait method cannot be variadic; the trait signature is fixed, so take a `List<T>` parameter instead",
+                        ));
+                    }
                     let ty = self.parse_type()?;
+                    if *self.peek() == Tok::Ellipsis {
+                        return Err(Diagnostic::new(
+                            pspan,
+                            "E205",
+                            "a trait method cannot be variadic; the trait signature is fixed, so take a `List<T>` parameter instead",
+                        ));
+                    }
                     if *self.peek() == Tok::Eq {
                         return Err(Diagnostic::new(
                             pspan,

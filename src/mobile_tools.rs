@@ -392,8 +392,76 @@ fn known_data_type(name: &str) -> bool {
 // Identifiers
 // ---------------------------------------------------------------------
 
+/// Java reserved words (JLS keywords + the literals
+/// true/false/null): none can be a package segment.
+/// closure67-d: valid_android_id accepted e.g.
+/// com.example.class, and generation then emitted
+/// `package com.example.class;` into every shim file
+/// -- javac rejects it ("<identifier> expected"), so
+/// a declared-valid id produced an unbuildable app
+/// with the failure surfacing far from its cause.
+/// Contextual keywords (var/record/yield/sealed/
+/// permits) are legal identifiers and stay allowed.
+const JAVA_RESERVED_SEGMENTS: &[&str] = &[
+    "abstract",
+    "assert",
+    "boolean",
+    "break",
+    "byte",
+    "case",
+    "catch",
+    "char",
+    "class",
+    "const",
+    "continue",
+    "default",
+    "do",
+    "double",
+    "else",
+    "enum",
+    "extends",
+    "final",
+    "finally",
+    "float",
+    "for",
+    "goto",
+    "if",
+    "implements",
+    "import",
+    "instanceof",
+    "int",
+    "interface",
+    "long",
+    "native",
+    "new",
+    "package",
+    "private",
+    "protected",
+    "public",
+    "return",
+    "short",
+    "static",
+    "strictfp",
+    "super",
+    "switch",
+    "synchronized",
+    "this",
+    "throw",
+    "throws",
+    "transient",
+    "try",
+    "void",
+    "volatile",
+    "while",
+    "true",
+    "false",
+    "null",
+];
+
 /// Android `applicationId`: at least two dot-separated segments,
-/// each starting with a letter, then letters/digits/underscores.
+/// each starting with a letter, then letters/digits/underscores,
+/// and no segment a Java reserved word (the id is also the
+/// generated shim's Java package).
 pub fn valid_android_id(id: &str) -> bool {
     let segments: Vec<&str> = id.split('.').collect();
     segments.len() >= 2
@@ -402,6 +470,7 @@ pub fn valid_android_id(id: &str) -> bool {
             !seg.is_empty()
                 && seg.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
                 && seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !JAVA_RESERVED_SEGMENTS.contains(seg)
         })
 }
 
@@ -877,7 +946,7 @@ fn ensure_generatable(cfg: &MobileConfig, platform: &str) -> MResult<()> {
     }
     if platform == "android" && !valid_android_id(cfg.app_id()) {
         return Err(MobileError::refused(format!(
-            "invalid applicationId `{}` (need at least two dot-separated segments, each starting with a letter, letters/digits/underscores only)",
+            "invalid applicationId `{}` (need at least two dot-separated segments, each starting with a letter, letters/digits/underscores only, no Java reserved word as a segment)",
             cfg.app_id()
         )));
     }
@@ -2394,7 +2463,7 @@ pub fn check_project(dir: &Path, cfg: &MobileConfig) -> Vec<Finding> {
         push("error", 
             "invalid-application-id",
             format!(
-                "invalid applicationId `{}` (at least two dot-separated segments, each starting with a letter, letters/digits/underscores only)",
+                "invalid applicationId `{}` (at least two dot-separated segments, each starting with a letter, letters/digits/underscores only, no Java reserved word as a segment)",
                 cfg.app_id()
             ),
         );
@@ -2810,7 +2879,7 @@ pub fn init_mobile(dir: &Path, options: &InitOptions) -> MResult<InitReport> {
     }
     if !valid_common_id(&options.id) {
         return Err(MobileError::refused(format!(
-            "invalid id `{}`: use reverse-DNS like com.example.app (at least two segments, each starting with a letter, letters/digits/underscores only, so it is valid as both applicationId and BundleIdentifier)",
+            "invalid id `{}`: use reverse-DNS like com.example.app (at least two segments, each starting with a letter, letters/digits/underscores only, no Java reserved word as a segment, so it is valid as both applicationId and BundleIdentifier)",
             options.id
         )));
     }
@@ -4852,8 +4921,15 @@ pub fn build_android(
             "target_android = {target_sdk} must be between min_android ({min_sdk}) and 35"
         )));
     }
-    if options.version_code < 1 {
-        return Err(MobileError::refused("--version-code must be >= 1"));
+    // closure67-d: only >= 1 was checked, so
+    // --version-code 3000000000 was accepted here and
+    // failed much later in aapt2 ("invalid
+    // android:versionCode") after the whole build.
+    // 2100000000 is the store maximum.
+    if !(1..=2_100_000_000).contains(&options.version_code) {
+        return Err(MobileError::refused(
+            "--version-code must be between 1 and 2100000000",
+        ));
     }
     let version_name = options
         .version_name
@@ -6084,8 +6160,10 @@ fn cmd_mobile_build(args: &[String]) -> ExitCode {
             },
             "--version-code" => match take_value(&mut i) {
                 Some(v) => match v.trim().parse::<u32>() {
-                    Ok(n) if n >= 1 => options.version_code = n,
-                    _ => return usage_error("`mobile build --version-code` needs an integer >= 1"),
+                    Ok(n) if (1..=2_100_000_000).contains(&n) => options.version_code = n,
+                    _ => return usage_error(
+                        "`mobile build --version-code` needs an integer between 1 and 2100000000",
+                    ),
                 },
                 None => return usage_error("`mobile build --version-code` needs a number"),
             },
@@ -6197,6 +6275,15 @@ mod tests {
         assert!(!valid_common_id("com.1example.app"));
         assert!(valid_android_id("com.example.my_app"));
         assert!(valid_ios_id("com.example.my-app"));
+        // closure67-d: a Java reserved segment makes
+        // the generated shim package uncompilable.
+        assert!(!valid_android_id("com.example.class"));
+        assert!(!valid_android_id("com.new.app"));
+        assert!(!valid_android_id("int.example.app"));
+        assert!(!valid_common_id("com.example.true"));
+        // Contextual keywords are legal package segments.
+        assert!(valid_android_id("com.example.record"));
+        assert!(valid_android_id("com.example.var"));
     }
 
     #[test]
