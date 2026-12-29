@@ -312,6 +312,33 @@ fn loc_atan2(y: Float, x: Float) -> Float {
     if loc_is_nan(y) || loc_is_nan(x) {
         return 0.0 / 0.0;
     }
+    // closure66-b: IEEE infinities -- atan2(inf, inf) is
+    // pi/4, not NaN from inf / inf; a lone infinite x is
+    // 0 or +-pi (signed zeros included).
+    if !loc_is_finite(y) && !loc_is_finite(x) {
+        var base = LOC_PI / 4.0;
+        if x < 0.0 {
+            base = 3.0 * LOC_PI / 4.0;
+        }
+        if y < 0.0 {
+            return 0.0 - base;
+        }
+        return base;
+    }
+    if !loc_is_finite(x) {
+        let y_neg = y < 0.0
+            || (y == 0.0 && (1.0 / y) < 0.0);
+        if x > 0.0 {
+            if y_neg {
+                return (0.0 - 1.0) * 0.0;
+            }
+            return 0.0;
+        }
+        if y_neg {
+            return 0.0 - LOC_PI;
+        }
+        return LOC_PI;
+    }
     if x > 0.0 {
         return loc_atan(y / x);
     }
@@ -1629,9 +1656,13 @@ fn loc_track_from_gpx(text: &String) -> LocGpxResult {
                 // elevations no valid fix can carry are
                 // refused (imported fixes must satisfy
                 // loc_fix_is_valid and re-export cleanly).
+                // closure66-b: byte-wise tag test; the
+                // slice trapped when junk after the number
+                // was multi-byte text cut by the 6-byte
+                // window, instead of returning bad-elevation.
                 if next < 0 || next + 6 > close
-                    || text.slice(next, next + 6)
-                        != "</ele>"
+                    || loc_gpx_find(text, &"</ele>", next)
+                        != next
                     || value < 0.0 - 1000.0
                     || value > 30000.0 {
                     return LocGpxResult {

@@ -316,14 +316,11 @@ fn maps14_clip_lat(lat: Float) -> Float {
     return lat;
 }
 fn maps14_normalize_lon(lon: Float) -> Float {
-    var out = lon;
-    while out < 0.0 - 180.0 {
-        out = out + 360.0;
-    }
-    while out >= 180.0 {
-        out = out - 360.0;
-    }
-    return out;
+    // closure66-b: the subtract-360 loop never finished
+    // for infinity and effectively hung for huge finite
+    // longitudes; maps_normalize_lon is exact (fmod) for
+    // every finite Float and NaN for non-finite input.
+    return maps_normalize_lon(lon);
 }
 // Recover the full code nearest the reference locality
 // from a short code. A full code returns itself

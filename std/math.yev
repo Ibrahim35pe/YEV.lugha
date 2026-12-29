@@ -932,8 +932,11 @@ fn exp_float(x: Float) -> Float {
 // ---------- Trigonometry / hyperbolic (auto-std wave) ----------
 // sin/cos use Cody-Waite range reduction by pi/2 (two-part pi/2
 // with an exact Dekker two-product) and Taylor kernels on
-// [-pi/4, pi/4]; accurate to a few ulp for |x| up to about 1e16
-// and gracefully degrading beyond (no Payne-Hanek).
+// [-pi/4, pi/4]; accurate to a few ulp for |x| up to about 1e12.
+// closure66-b: past 1e12 a Payne-Hanek reduction (below) pins
+// the residue for every finite Float, closing the closure65-b
+// remainder where sin/cos/tan returned NaN past 1e17 (and were
+// already wrong in the second decimal at 1.4e17).
 // NaN propagates; sin/cos/tan of infinity are NaN, like Python.
 const MATH_PI: Float = 3.141592653589793;
 const MATH_TAU: Float = 6.283185307179586;
@@ -999,14 +1002,138 @@ fn math_reduce_pi2(x: Float) -> (Float, Int) {
     }
     return (r, k);
 }
+// Payne-Hanek reduction for large finite x > 0 (closure66-b).
+// x = m * 2^s with m the 53-bit mantissa; y = x * (2/pi) is
+// formed as m * A / 2^128 where A is the first s + 128 binary
+// digits of 2/pi as an integer, so y's fractional part and its
+// integer part mod 4 are exact to 2^-75 however large x is
+// (the table holds 1196 digits; s + 128 <= 1099 for the
+// largest finite Float). 26-bit limbs keep every product and
+// carry inside Int. Returns (r, k) as math_reduce_pi2 does.
+fn math_ph_two_over_pi() -> List<Int> {
+    return [
+        42722829, 48555073, 21659401, 56087029, 13858563,
+        28715353, 38736100, 4324945, 26128250, 62674459,
+        29957006, 37899730, 58726692, 49193117, 6588223,
+        35515164, 46442140, 65964067, 24988590, 54822121,
+        41009306, 54917092, 5137525, 37323603, 15192690,
+        4585659, 58608142, 52426903, 67074070, 25231090,
+        63202006, 34237727, 28629499, 15891632, 40752081,
+        37709470, 25143477, 55737260, 33225084, 24853767,
+        15195689, 19476134, 50255852, 18845021, 2185228,
+        50622407
+    ];
+}
+fn math_reduce_pi2_huge(x: Float) -> (Float, Int) {
+    let bits = float_bits(x);
+    let exponent = ((bits >> 52) & 2047) - 1023;
+    let mantissa = (bits & 4503599627370495)
+        + 4503599627370496;
+    let s = exponent - 52;
+    let nbits = s + 128;
+    let mask = 67108863;
+    let table = math_ph_two_over_pi();
+    // A: first nbits binary digits of 2/pi, little-endian
+    // 26-bit limbs. Bit p of A is digit nbits - p of 2/pi.
+    var a: List<Int> = [];
+    let a_limbs = (nbits + 25) / 26;
+    var i = 0;
+    while i < a_limbs {
+        a.push(0);
+        i = i + 1;
+    }
+    var p = 0;
+    while p < nbits {
+        let digit = nbits - p;
+        let chunk = table[(digit - 1) / 26];
+        let bit = (chunk >> (25 - (digit - 1) % 26)) & 1;
+        if bit == 1 {
+            a[p / 26] = a[p / 26] | (1 << (p % 26));
+        }
+        p = p + 1;
+    }
+    // y_scaled = mantissa * A; y = y_scaled / 2^128.
+    var y: List<Int> = [];
+    i = 0;
+    while i < a_limbs + 3 {
+        y.push(0);
+        i = i + 1;
+    }
+    var mi = 0;
+    while mi < 3 {
+        let m_limb = (mantissa >> (26 * mi)) & mask;
+        var carry = 0;
+        var j = 0;
+        while j < a_limbs {
+            let t = y[mi + j] + m_limb * a[j] + carry;
+            y[mi + j] = t & mask;
+            carry = t >> 26;
+            j = j + 1;
+        }
+        var at = mi + a_limbs;
+        while carry > 0 {
+            let t = y[at] + carry;
+            y[at] = t & mask;
+            carry = t >> 26;
+            at = at + 1;
+        }
+        mi = mi + 1;
+    }
+    // Integer part of y mod 4 is bits 128..129 of y_scaled;
+    // the fraction is the bits below 128. Round y to the
+    // nearest integer n: signed fraction in [-1/2, 1/2].
+    var k = ((y[128 / 26] >> (128 % 26)) & 1)
+        + 2 * ((y[129 / 26] >> (129 % 26)) & 1);
+    var f_hi = 0;
+    var t = 0;
+    while t < 54 {
+        let pos = 128 - 54 + t;
+        f_hi = f_hi
+            + (((y[pos / 26] >> (pos % 26)) & 1) << t);
+        t = t + 1;
+    }
+    var f_lo = 0;
+    t = 0;
+    while t < 53 {
+        let pos = 128 - 54 - 53 + t;
+        f_lo = f_lo
+            + (((y[pos / 26] >> (pos % 26)) & 1) << t);
+        t = t + 1;
+    }
+    var signed_frac: Float = 0.0;
+    if f_hi >= 9007199254740992 {
+        signed_frac = toFloat(f_hi - 18014398509481984)
+            / 18014398509481984.0;
+        k = (k + 1) % 4;
+    } else {
+        signed_frac = toFloat(f_hi) / 18014398509481984.0;
+    }
+    signed_frac = signed_frac
+        + toFloat(f_lo) / 9007199254740992.0
+            / 18014398509481984.0;
+    let r = signed_frac * 1.5707963267948966
+        + signed_frac * 6.123233995736766e-17;
+    return (r, k);
+}
+fn math_reduce_pi2_any(x: Float) -> (Float, Int) {
+    if abs_float(x) > 1000000000000.0 {
+        if x < 0.0 {
+            let (r, k) = math_reduce_pi2_huge(0.0 - x);
+            // x = -(k*pi/2 + r) = (-k)*pi/2 - r.
+            return (0.0 - r, (4 - k) % 4);
+        }
+        return math_reduce_pi2_huge(x);
+    }
+    return math_reduce_pi2(x);
+}
 fn sin_float(x: Float) -> Float {
-    if math_is_nan(x) || x * 2.0 == x && x != 0.0 {
+    if math_is_nan(x) || math_is_inf(x) {
         return 0.0 / 0.0;
     }
     if x == 0.0 {
         return x;
     }
-    let (r, k) = math_reduce_pi2(x);
+    let (r, k) = math_reduce_pi2_any(x);
     if k == 0 {
         return math_sin_kernel(r);
     }
@@ -1019,10 +1146,10 @@ fn sin_float(x: Float) -> Float {
     return 0.0 - math_cos_kernel(r);
 }
 fn cos_float(x: Float) -> Float {
-    if math_is_nan(x) || x * 2.0 == x && x != 0.0 {
+    if math_is_nan(x) || math_is_inf(x) {
         return 0.0 / 0.0;
     }
-    let (r, k) = math_reduce_pi2(x);
+    let (r, k) = math_reduce_pi2_any(x);
     if k == 0 {
         return math_cos_kernel(r);
     }
@@ -1264,11 +1391,14 @@ fn cbrt_float(x: Float) -> Float {
     return sign * y;
 }
 // Degrees/radians conversion, like Python math.degrees/radians.
+// closure65-b: multiply by the precomputed factor, as CPython
+// does; x * MATH_PI overflowed to Infinity for radians(1e308)
+// whose true value 1.745e306 is finite.
 fn degrees_float(x: Float) -> Float {
-    return x * 180.0 / MATH_PI;
+    return x * 57.29577951308232;
 }
 fn radians_float(x: Float) -> Float {
-    return x * MATH_PI / 180.0;
+    return x * 0.017453292519943295;
 }
 
 // ---------- Deepen wave 9 additions ----------
@@ -1570,6 +1700,21 @@ fn math_erfc_positive(x: Float) -> Float {
 // 1 - erfc_positive(x) cancelled catastrophically for small
 // x (erf(1e-12) was off by 5e-5 relative).
 fn math_erf_positive(x: Float) -> Float {
+    // closure65-b: for tiny x, x*x underflows to 0 and the
+    // P(1/2, x^2) form returned exactly 0 (erf(1e-200) is
+    // 1.128e-200, not 0). The Maclaurin series in x itself
+    // keeps full relative precision there.
+    if x <= 0.5 {
+        var term = x;
+        var total = x;
+        var n = 1;
+        while n <= 30 {
+            term = 0.0 - term * x * x / toFloat(n);
+            total = total + term / toFloat(2 * n + 1);
+            n = n + 1;
+        }
+        return total * 1.1283791670955126;
+    }
     let xx = x * x;
     if xx >= 1.5 {
         return 1.0 - math_erfc_positive(x);

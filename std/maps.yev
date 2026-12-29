@@ -163,6 +163,51 @@ fn maps_clamp(x: Float, lo: Float, hi: Float) -> Float {
     }
     return x;
 }
+// Exact remainder modulo 360 for finite x (closure66-b,
+// as geo_fmod_360): the trunc(x / 360) conversion trapped
+// for |x| past about 3e21 (maps_normalize_lon(1e30) crashed
+// the caller) and rounds back to x itself well before
+// that. Subtracting the largest 360 * 2^k not past |x| is
+// exact by Sterbenz for the integer-valued huge case.
+fn maps_fmod_360(x: Float) -> Float {
+    var v = x;
+    if maps_abs(v) < 360.0 {
+        return v;
+    }
+    if maps_abs(v) < 4503599627370496.0 {
+        return v - toFloat(toInt(v / 360.0)) * 360.0;
+    }
+    while maps_abs(v) >= 360.0 {
+        var m = 360.0;
+        while m * 2.0 <= maps_abs(v) {
+            m = m * 2.0;
+        }
+        if v > 0.0 {
+            v = v - m;
+        } else {
+            v = v + m;
+        }
+    }
+    return v;
+}
+// Byte-wise prefix test (closure66-b): slice(i, i + n)
+// traps inside multi-byte text, so an Arabic tile URL
+// template or GeoJSON property crashed the scan instead
+// of simply not matching.
+fn maps_bytes_eq_at(text: &String, at: Int,
+        needle: &String) -> Bool {
+    if at < 0 || at + needle.len() > text.len() {
+        return false;
+    }
+    var i = 0;
+    while i < needle.len() {
+        if text.byte_at(at + i) != needle.byte_at(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
 fn maps_sqrt(x: Float) -> Float {
     if maps_is_nan(x) || x < 0.0 {
         return 0.0 / 0.0;
@@ -278,6 +323,33 @@ fn maps_atan2(y: Float, x: Float) -> Float {
     if maps_is_nan(y) || maps_is_nan(x) {
         return 0.0 / 0.0;
     }
+    // closure66-b: IEEE infinities -- atan2(inf, inf) is
+    // pi/4, not NaN from inf / inf (as geo_atan2 fixed in
+    // closure64-b); a lone infinite x is 0 or +-pi.
+    if !maps_is_finite(y) && !maps_is_finite(x) {
+        var base = MAPS_PI / 4.0;
+        if x < 0.0 {
+            base = 3.0 * MAPS_PI / 4.0;
+        }
+        if y < 0.0 {
+            return 0.0 - base;
+        }
+        return base;
+    }
+    if !maps_is_finite(x) {
+        let y_neg = y < 0.0
+            || (y == 0.0 && (1.0 / y) < 0.0);
+        if x > 0.0 {
+            if y_neg {
+                return (0.0 - 1.0) * 0.0;
+            }
+            return 0.0;
+        }
+        if y_neg {
+            return 0.0 - MAPS_PI;
+        }
+        return MAPS_PI;
+    }
     if x > 0.0 {
         return maps_atan(y / x);
     }
@@ -381,10 +453,7 @@ fn maps_normalize_lon(lon: Float) -> Float {
     if !maps_is_finite(lon) {
         return 0.0 / 0.0;
     }
-    var v = lon;
-    if maps_abs(v) >= 360.0 {
-        v = v - toFloat(toInt(v / 360.0)) * 360.0;
-    }
+    var v = maps_fmod_360(lon);
     while v >= 180.0 {
         v = v - 360.0;
     }
@@ -604,11 +673,7 @@ fn maps_camera_clamp(c: &MapsCamera) -> MapsCamera {
         || !maps_is_finite(c.tilt_deg) {
         return maps_camera_new(0.0, 0.0, 0.0, 0.0, 0.0);
     }
-    var bearing = c.bearing_deg;
-    if maps_abs(bearing) >= 360.0 {
-        bearing = bearing
-            - toFloat(toInt(bearing / 360.0)) * 360.0;
-    }
+    var bearing = maps_fmod_360(c.bearing_deg);
     while bearing >= 360.0 {
         bearing = bearing - 360.0;
     }
@@ -1385,10 +1450,7 @@ fn maps_normalize_bearing(deg: Float) -> Float {
     if !maps_is_finite(deg) {
         return 0.0 / 0.0;
     }
-    var v = deg;
-    if maps_abs(v) >= 360.0 {
-        v = v - toFloat(toInt(v / 360.0)) * 360.0;
-    }
+    var v = maps_fmod_360(deg);
     while v >= 360.0 { v = v - 360.0; }
     while v < 0.0 { v = v + 360.0; }
     return v;
@@ -2159,7 +2221,7 @@ fn maps_count_occurrences(s: &String, needle: &String) -> Int {
     var count = 0;
     var i = 0;
     while i + needle.len() <= s.len() {
-        if s.slice(i, i + needle.len()) == needle {
+        if maps_bytes_eq_at(s, i, needle) {
             count = count + 1;
             i = i + needle.len();
         } else {
@@ -2205,16 +2267,69 @@ fn maps_replace_all(s: &String, needle: &String,
     var out = "";
     var i = 0;
     while i < s.len() {
-        if i + needle.len() <= s.len()
-            && s.slice(i, i + needle.len()) == needle {
+        if maps_bytes_eq_at(s, i, needle) {
             out = out + replacement;
             i = i + needle.len();
         } else {
-            out = out + s.slice(i, i + 1);
+            out = out + byte_string(s.byte_at(i));
             i = i + 1;
         }
     }
     return out;
+}
+// The index-th codepoint of s as a string (closure66-b):
+// subdomains rotate by character, and slice(at, at + 1)
+// trapped on a multi-byte subdomain letter.
+fn maps_codepoint_string(s: &String, index: Int) -> String {
+    var seen = 0;
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        var width = 1;
+        if b >= 240 {
+            width = 4;
+        } else if b >= 224 {
+            width = 3;
+        } else if b >= 192 {
+            width = 2;
+        }
+        if i + width > s.len() {
+            width = 1;
+        }
+        if seen == index {
+            var out = "";
+            var k = 0;
+            while k < width {
+                out = out + byte_string(s.byte_at(i + k));
+                k = k + 1;
+            }
+            return out;
+        }
+        seen = seen + 1;
+        i = i + width;
+    }
+    return "";
+}
+fn maps_codepoint_count(s: &String) -> Int {
+    var seen = 0;
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        var width = 1;
+        if b >= 240 {
+            width = 4;
+        } else if b >= 224 {
+            width = 3;
+        } else if b >= 192 {
+            width = 2;
+        }
+        if i + width > s.len() {
+            width = 1;
+        }
+        seen = seen + 1;
+        i = i + width;
+    }
+    return seen;
 }
 // Expand one tile URL; "" when provider/tile/zoom invalid.
 // Subdomain rotates deterministically by (x + y).
@@ -2234,9 +2349,10 @@ fn maps_tile_url(p: &MapsTileProvider, tile_x: Int,
     }
     var url = maps_copy(&p.url_template);
     if p.subdomains.len() > 0 {
-        let at = (tile_x + tile_y) % p.subdomains.len();
+        let at = (tile_x + tile_y)
+            % maps_codepoint_count(&p.subdomains);
         url = maps_replace_all(&url, &"{s}",
-                               &p.subdomains.slice(at, at + 1));
+            &maps_codepoint_string(&p.subdomains, at));
     }
     url = maps_replace_all(&url, &"{z}", &to_string(zoom));
     url = maps_replace_all(&url, &"{x}", &to_string(tile_x));
@@ -2755,7 +2871,7 @@ fn maps_geojson_parse_points(text: &String)
     var at = 0 - 1;
     var i = 0;
     while i + key.len() <= text.len() {
-        if text.slice(i, i + key.len()) == key {
+        if maps_bytes_eq_at(text, i, &key) {
             at = i + key.len();
             i = text.len();
         } else {
